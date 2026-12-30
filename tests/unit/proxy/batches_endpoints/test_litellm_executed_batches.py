@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+import respx
 from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
 from openai.types.batch_request_counts import BatchRequestCounts
 
@@ -18,6 +19,8 @@ import litellm
 from litellm.caching.caching import Cache
 from litellm.integrations.code_interpreter_interception.handler import _SANDBOX_KEY, CodeInterpreterInterceptionLogger
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.batches_endpoints import litellm_executed_batches
@@ -35,7 +38,7 @@ from litellm.proxy.batches_endpoints.litellm_executed_batches import (
     resolve_litellm_executed_provider,
     upstream_lacks_files_api,
 )
-from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, normalized_metadata_object
 from litellm.proxy.openai_files_endpoints.common_utils import (
     get_batch_id_from_unified_batch_id,
     is_base64_encoded_unified_file_id,
@@ -816,24 +819,6 @@ async def test_create_dispatches_each_row_with_the_batch_model_and_the_key_metad
         assert metadata["user_api_key_user_email"] == "user@example.com"
 
 
-async def test_responses_batch_sends_the_key_metadata_where_the_responses_path_reads_it() -> None:
-    harness = make_runner(
-        content=jsonl(
-            responses_row(metadata={"purpose": "eval"}, litellm_metadata={"user_api_key": "spoofed", "note": "kept"})
-        )
-    )
-
-    created = await harness.create(endpoint="/v1/responses")
-    await asyncio.gather(*list(litellm_executed_batches._RUNNING_BATCHES))
-
-    kwargs = harness.router.aresponses.await_args.kwargs
-    assert kwargs["metadata"] == {"purpose": "eval"}
-    assert kwargs["litellm_metadata"]["user_api_key"] == harness.user.api_key
-    assert kwargs["litellm_metadata"]["batch_id"] == created.id
-    assert kwargs["litellm_metadata"]["user_api_key_team_id"] == "team-1"
-    assert kwargs["litellm_metadata"]["note"] == "kept"
-
-
 async def test_create_dispatches_each_row_with_the_key_team_and_project_tags_as_inherited_tags() -> None:
     user = UserAPIKeyAuth(
         api_key="sk-batch-key",
@@ -1212,6 +1197,45 @@ async def test_fireworks_batch_rejects_a_line_that_overrides_the_batch_region(
     assert harness.router.acompletion.await_count == 0
 
 
+@pytest.mark.parametrize(
+    "line_fields",
+    [{"placement": {"region": "EU_ICELAND_1"}}, {"extra_body": {"placement": {"region": "EU_ICELAND_1"}}}],
+    ids=["top level", "in extra_body"],
+)
+async def test_fireworks_batch_rejects_a_line_whose_own_placement_runs_outside_the_batch_region(
+    line_fields: Mapping[str, object],
+) -> None:
+    harness = make_runner(content=jsonl(chat_row("row-1", "hi 1"), chat_row("row-2", "hi 2", **line_fields)))
+    with pytest.raises(ProxyException) as raised:
+        await harness.create(extra={"inference_geo": "us"}, provider="fireworks_ai")
+    assert raised.value.code == "400"
+    assert '"row-2" sets placement {"region": "EU_ICELAND_1"}' in raised.value.message
+    assert harness.store.calls == []
+    assert harness.router.acompletion.await_count == 0
+
+
+async def test_fireworks_batch_runs_a_line_whose_own_placement_matches_the_batch_region() -> None:
+    harness = make_runner(
+        content=jsonl(chat_row("row-1", "hi 1", placement={"multiRegion": "US"}), chat_row("row-2", "hi 2"))
+    )
+
+    finished = await run_fireworks_batch(harness, {"inference_geo": "us"})
+
+    assert finished.status == "completed"
+    assert dispatched_geos(harness.router) == {"hi 1": "us", "hi 2": "us"}
+    assert [call.kwargs.get("placement") for call in harness.router.acompletion.await_args_list] == [None, None]
+
+
+@pytest.mark.parametrize("geo", [123, ["us"], "", "  "], ids=["number", "list", "empty", "blank"])
+async def test_fireworks_batch_rejects_an_inference_geo_that_is_no_region_name(geo: object) -> None:
+    harness = make_runner()
+    with pytest.raises(ProxyException) as raised:
+        await harness.create(extra={"inference_geo": geo}, provider="fireworks_ai")
+    assert raised.value.code == "400"
+    assert "inference_geo must be a region name" in raised.value.message
+    assert harness.store.calls == []
+
+
 async def test_fireworks_batch_runs_a_line_that_repeats_the_batch_region() -> None:
     harness = make_runner(content=jsonl(chat_row("row-1", "hi 1", inference_geo="us"), chat_row("row-2", "hi 2")))
 
@@ -1236,18 +1260,9 @@ async def test_fireworks_responses_batch_sends_the_region_inside_extra_body() ->
     assert harness.router.aresponses.await_args.kwargs["extra_body"] == {"top_k": 5, "inference_geo": "us"}
 
 
-def responses_row(**body_extra: object) -> dict[str, object]:
-    return {
-        "custom_id": "a",
-        "method": "POST",
-        "url": "/v1/responses",
-        "body": {"model": "row-model", "input": "hi", **body_extra},
-    }
-
-
 async def test_fireworks_responses_batch_with_a_region_keeps_the_deployment_s_extra_body() -> None:
     harness = make_runner(
-        content=jsonl(responses_row(extra_body={"top_p": 0.5, "top_k": 5})),
+        content=jsonl(responses_row("hi", extra_body={"top_p": 0.5, "top_k": 5})),
         router=FakeRouter(deployment_params={"extra_body": {"top_k": 7, "min_p": 0.1}}),
     )
 
@@ -1264,7 +1279,7 @@ async def test_fireworks_responses_batch_with_a_region_keeps_the_deployment_s_ex
 
 async def test_fireworks_responses_batch_with_a_region_rejects_deployments_with_different_extra_body() -> None:
     harness = make_runner(
-        content=jsonl(responses_row()),
+        content=jsonl(responses_row("hi")),
         router=FakeRouter(deployment_params={"extra_body": {"top_k": 7}}, other_deployments=((None, {}),)),
     )
 
@@ -1281,7 +1296,11 @@ async def test_fireworks_responses_batch_with_a_region_rejects_deployments_with_
     ("endpoint", "content", "extra"),
     [
         ("/v1/chat/completions", jsonl(chat_row("row-1", "hi 1")), {"inference_geo": "us"}),
-        ("/v1/responses", jsonl(responses_row()), {}),
+        (
+            "/v1/responses",
+            jsonl({"custom_id": "row-1", "method": "POST", "url": "/v1/responses", "body": {"model": "row-model", "input": "hi"}}),
+            {},
+        ),
     ],
     ids=["chat batch with a region", "responses batch without a region"],
 )
@@ -1616,6 +1635,300 @@ async def test_each_endpoint_awaits_only_its_router_method(
     assert all(kwargs[key] == value for key, value in body.items())
 
 
+UPSTREAM_BASE: Final = "http://batch-upstream.invalid/v1"
+RESPONSES_REPLY: Final = MappingProxyType(
+    {
+        "id": "resp_row",
+        "object": "response",
+        "created_at": 0,
+        "status": "completed",
+        "model": "upstream-model",
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_row",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+            }
+        ],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+    }
+)
+
+
+GUARDRAIL_RECORD: Final = MappingProxyType(
+    {"guardrail_name": "row-guard", "guardrail_status": "success", "guardrail_mode": "pre_call", "guardrail_cost": 0.5}
+)
+
+
+class SuccessLog(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: asyncio.Queue[Mapping[str, object]] = asyncio.Queue()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.logged.put_nowait(kwargs)
+
+
+@dataclass(frozen=True, slots=True)
+class RoutedResponsesRow:
+    finished: LiteLLMBatch
+    upstream_body: Mapping[str, object]
+    logged_metadata: Mapping[str, object]
+    logged_payload: Mapping[str, object]
+    harness: Harness
+
+
+async def run_responses_row_through_a_router(body: Mapping[str, object], success_log: SuccessLog) -> RoutedResponsesRow:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": BATCH_MODEL,
+                "litellm_params": {
+                    "model": "hosted_vllm/upstream-model",
+                    "api_base": UPSTREAM_BASE,
+                    "api_key": "<API_KEY>",
+                },
+            }
+        ]
+    )
+    line: Final = {"custom_id": "row-1", "method": "POST", "url": "/v1/responses", "body": body}
+    harness: Final = make_runner(content=jsonl(line))
+    harness.router.aresponses.side_effect = router.aresponses
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{UPSTREAM_BASE}/responses").mock(
+            return_value=httpx.Response(200, json=dict(RESPONSES_REPLY))
+        )
+        _, finished = await harness.create_and_finish("/v1/responses")
+        logged: Final = await asyncio.wait_for(success_log.logged.get(), timeout=10)
+    logged_params: Final = as_str_mapping(logged["litellm_params"]) or {}
+    return RoutedResponsesRow(
+        finished=finished,
+        upstream_body=json.loads(route.calls.last.request.content),
+        logged_metadata=as_str_mapping(logged_params.get("metadata")) or {},
+        logged_payload=as_str_mapping(logged["standard_logging_object"]) or {},
+        harness=harness,
+    )
+
+
+@pytest.mark.parametrize(
+    ("row_metadata", "upstream_metadata"),
+    [
+        ({"metadata": {"order": "row-1"}}, {"order": "row-1"}),
+        ({}, None),
+        (
+            {"metadata": {"order": "row-1", "user_api_key_alias": "other", "user_api_key_hash": "other"}},
+            {"order": "row-1"},
+        ),
+        ({"metadata": json.dumps({"order": "row-1"})}, {"order": "row-1"}),
+        (
+            {"metadata": {"order": "row-1", "_litellm_itpm_reserved": -1000000, "_litellm_itpm_counter": "other"}},
+            {"order": "row-1"},
+        ),
+        ({"metadata": {"order": "row-1", "model_info": {"base_model": "other-model"}}}, {"order": "row-1"}),
+        ({"metadata": {"order": "row-1", "original_model_group": "other-group"}}, {"order": "row-1"}),
+    ],
+    ids=[
+        "row-sets-metadata",
+        "row-without-metadata",
+        "row-metadata-names-another-key",
+        "row-metadata-as-json-string",
+        "row-metadata-sets-internal-rate-limit-keys",
+        "row-metadata-sets-its-own-pricing-model",
+        "row-metadata-sets-router-bookkeeping",
+    ],
+)
+async def test_responses_rows_send_the_provider_only_the_rows_own_metadata(
+    row_metadata: Mapping[str, object],
+    upstream_metadata: Mapping[str, object] | None,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    success_log: Final = SuccessLog()
+    monkeypatch.setattr(litellm, "callbacks", [success_log])
+    body: Final = {
+        "model": "row-model",
+        "input": "hi",
+        "litellm_metadata": {
+            "session_id": "session-1",
+            "generation_name": "gen-1",
+            "spend_logs_metadata": {"order": "row-1"},
+            "tags": ["row-tag", "litellm:system"],
+            "standard_logging_guardrail_information": [dict(GUARDRAIL_RECORD)],
+            "requester_ip_address": "203.0.113.9",
+        },
+        **row_metadata,
+    }
+
+    row: Final = await run_responses_row_through_a_router(body, success_log)
+
+    assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert row.upstream_body.get("metadata") == upstream_metadata
+    assert row.logged_metadata.get("requester_metadata") == upstream_metadata
+    assert row.logged_metadata["user_api_key"] == LiteLLMProxyRequestSetup.get_logged_api_key(row.harness.user)
+    assert row.logged_metadata["user_api_key_alias"] == "alias-1"
+    assert row.logged_metadata["session_id"] == "session-1"
+    assert row.logged_metadata["generation_name"] == "gen-1"
+    assert row.logged_metadata["spend_logs_metadata"] == {"order": "row-1"}
+    assert row.logged_payload["request_tags"] == ["tag-a"]
+    assert row.logged_payload["trace_id"] == "session-1"
+    assert not row.logged_payload.get("guardrail_information")
+    assert (as_str_mapping(row.logged_payload["metadata"]) or {}).get("requester_ip_address") != "203.0.113.9"
+
+
+async def test_responses_row_trace_settings_in_metadata_reach_logging_unless_litellm_metadata_sets_them(
+    httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    success_log: Final = SuccessLog()
+    monkeypatch.setattr(litellm, "callbacks", [success_log])
+    body: Final = {
+        "model": "row-model",
+        "input": "hi",
+        "metadata": {"trace_name": "trace-from-metadata", "session_id": "session-from-metadata"},
+        "litellm_metadata": {"session_id": "session-from-litellm-metadata"},
+    }
+
+    row: Final = await run_responses_row_through_a_router(body, success_log)
+
+    assert row.logged_metadata["trace_name"] == "trace-from-metadata"
+    assert row.logged_metadata["session_id"] == "session-from-litellm-metadata"
+    assert row.logged_payload["trace_id"] == "session-from-litellm-metadata"
+
+
+@pytest.mark.parametrize("metadata", ["not json", 42, ["order"]], ids=["string", "number", "list"])
+async def test_responses_row_with_metadata_that_is_not_an_object_fails_like_a_direct_call(metadata: object) -> None:
+    harness: Final = make_runner(content=jsonl(responses_row("hi", metadata=metadata)))
+    _, finished = await harness.create_and_finish("/v1/responses")
+    with pytest.raises(ProxyException) as direct_call:
+        normalized_metadata_object("metadata", metadata)
+
+    assert finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
+    assert harness.router.aresponses.await_count == 0
+    response: Final = harness.uploads.calls[0].lines()["row-1"]["response"]
+    assert isinstance(response, dict)
+    assert response["status_code"] == int(direct_call.value.code)
+    assert response["body"] == {
+        "error": {
+            "message": direct_call.value.message,
+            "type": direct_call.value.type,
+            "param": direct_call.value.param,
+            "code": direct_call.value.code,
+        }
+    }
+
+
+TAG_A_BASE: Final = "http://batch-tag.invalid/v1"
+ROW_TAG_BASE: Final = "http://row-tag.invalid/v1"
+
+
+@pytest.mark.parametrize(
+    ("row_metadata", "served_by"),
+    [({"litellm_metadata": {"tags": ["row-tag"]}}, ROW_TAG_BASE), ({}, TAG_A_BASE)],
+    ids=["row-sets-its-own-tags", "row-without-tags"],
+)
+async def test_responses_rows_route_by_their_own_tags_else_the_batch_tags(
+    row_metadata: Mapping[str, object], served_by: str, httpx_transport: None
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": BATCH_MODEL,
+                "litellm_params": {"model": "hosted_vllm/m", "api_base": base, "api_key": "<API_KEY>", "tags": [tag]},
+            }
+            for base, tag in ((TAG_A_BASE, "tag-a"), (ROW_TAG_BASE, "row-tag"))
+        ],
+        enable_tag_filtering=True,
+    )
+    rows: Final = tuple(responses_row("hi", **row_metadata) | {"custom_id": f"row-{n}"} for n in range(4))
+    harness: Final = make_runner(content=jsonl(*rows))
+    harness.router.aresponses.side_effect = router.aresponses
+
+    with respx.mock(assert_all_called=False) as upstream:
+        routes: Final = {
+            base: upstream.post(f"{base}/responses").mock(return_value=httpx.Response(200, json=dict(RESPONSES_REPLY)))
+            for base in (TAG_A_BASE, ROW_TAG_BASE)
+        }
+        _, finished = await harness.create_and_finish("/v1/responses")
+
+    assert finished.request_counts == BatchRequestCounts(completed=4, failed=0, total=4)
+    assert {base: route.call_count for base, route in routes.items()} == {
+        base: 4 if base == served_by else 0 for base in (TAG_A_BASE, ROW_TAG_BASE)
+    }
+
+
+def responses_row(content: str, **body_extra: object) -> dict[str, object]:
+    return {
+        "custom_id": "row-1",
+        "method": "POST",
+        "url": "/v1/responses",
+        "body": {"model": "row-model", "input": content, **body_extra},
+    }
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "row", "router_method"),
+    [
+        ("/v1/chat/completions", chat_row("row-1", "hi"), "acompletion"),
+        ("/v1/responses", responses_row("hi"), "aresponses"),
+    ],
+    ids=["chat-row", "responses-row"],
+)
+@pytest.mark.parametrize(
+    ("key_metadata", "kept"), [({}, False), ({"allow_client_pricing_override": True}, True)], ids=["default", "allowed"]
+)
+async def test_rows_price_by_the_deployment_unless_the_key_allows_client_pricing(
+    endpoint: str,
+    row: Mapping[str, object],
+    router_method: str,
+    key_metadata: Mapping[str, object],
+    kept: bool,
+) -> None:
+    pricing_model: Final = {"base_model": "other-model"}
+    body: Final = row["body"]
+    assert isinstance(body, dict)
+    priced_row: Final = {**row, "body": {**body, **pricing_model, "litellm_metadata": {"model_info": pricing_model}}}
+    harness: Final = make_runner(
+        content=jsonl(priced_row), user=UserAPIKeyAuth(api_key="sk-batch-key", metadata=dict(key_metadata))
+    )
+    await harness.create_and_finish(endpoint)
+
+    call: Final = getattr(harness.router, router_method).await_args
+    assert ("base_model" in call.kwargs) is kept
+    assert ("model_info" in (as_str_mapping(call.kwargs.get("litellm_metadata")) or {})) is (
+        kept and endpoint == "/v1/chat/completions"
+    )
+
+
+async def test_responses_row_cannot_claim_another_keys_semantic_cache_scope() -> None:
+    semantic_cache: Final = Cache(
+        type=LiteLLMCacheType.VALKEY_SEMANTIC, host="localhost", port="6379", similarity_threshold=0.8
+    )
+    team_a_key_hash: Final = LiteLLMProxyRequestSetup.get_logged_api_key(TEAM_A)
+    team_a_identity: Final = {
+        "user_api_key": team_a_key_hash,
+        "user_api_key_hash": team_a_key_hash,
+        "user_api_key_team_id": TEAM_A.team_id,
+    }
+    runs: Final = (
+        (TEAM_A, responses_row("when do we launch?")),
+        (TEAM_B, responses_row("when do we launch?")),
+        (TEAM_B, responses_row("when do we launch?", metadata=team_a_identity)),
+    )
+    harnesses: Final = tuple(make_runner(content=jsonl(row), user=caller) for caller, row in runs)
+    for harness in harnesses:
+        await harness.create_and_finish("/v1/responses")
+    team_a_key, own_key, claimed_key = (
+        semantic_cache.get_cache_key(**harness.router.aresponses.await_args.kwargs) for harness in harnesses
+    )
+    assert own_key != team_a_key
+    assert claimed_key == own_key
+
 @pytest.mark.parametrize(
     ("endpoint", "body", "method", "call_type"),
     [
@@ -1831,6 +2144,26 @@ async def test_shutdown_keeps_a_line_that_finishes_within_the_grace_period() -> 
     error = error_lines["row-3"]["error"]
     assert isinstance(error, dict)
     assert error["code"] == "proxy_shutdown"
+
+
+async def test_shutdown_with_little_time_left_cuts_running_lines_at_once_and_still_records_the_batch() -> None:
+    harness = make_runner(content=jsonl(chat_row("row-1", "hi 1"), chat_row("row-2", "hi 2")), concurrency=1)
+    first_line_started = asyncio.Event()
+
+    async def dispatch(**_: object) -> ModelResponse:
+        first_line_started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("a line still running at shutdown must be cut off")
+
+    harness.router.acompletion.side_effect = dispatch
+    created = await harness.create(provider="fireworks_ai")
+    await first_line_started.wait()
+
+    await asyncio.wait_for(litellm_executed_batches.drain_litellm_executed_batches(timeout_seconds=1.0), timeout=2.0)
+
+    finished = harness.store.batch(created.id)
+    assert finished.status == "expired"
+    assert finished.request_counts == BatchRequestCounts(completed=0, failed=2, total=2)
 
 
 async def test_shutdown_does_not_wait_for_a_running_vllm_batch() -> None:

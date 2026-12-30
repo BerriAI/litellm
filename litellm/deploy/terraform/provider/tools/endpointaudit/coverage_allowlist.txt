@@ -139,6 +139,7 @@ POST /team/model/delete
 
 # Users manage their own connections in the dashboard or CLI. Terraform cannot sign in for them
 GET /credentials/user_connections
+POST /credentials/{credential_name}/user_connection
 POST /credentials/{credential_name}/user_connection/claude_code
 POST /credentials/{credential_name}/user_connection/start
 POST /credentials/{credential_name}/user_connection/poll
@@ -151,6 +152,7 @@ POST /cache/settings                              # known gap: cache settings re
 GET /coordination_redis/settings                  # known gap: coordination redis settings resource
 POST /coordination_redis/settings                 # known gap: coordination redis settings resource
 GET /router/settings                              # known gap: router settings data source
+PATCH /router/settings                            # known gap: router settings resource
 GET /router/fields                                # known gap: router settings data source
 GET /config/block_requests_for_models_without_pricing   # known gap: proxy config resource
 PATCH /config/block_requests_for_models_without_pricing # known gap: proxy config resource

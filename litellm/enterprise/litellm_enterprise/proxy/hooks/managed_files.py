@@ -214,26 +214,38 @@ def _model_list_entry_provider(entry: Mapping[str, object]) -> str | None:
             return None
 
 
-def _stored_model_provider(row: "PrismaManagedObjectRow", llm_router: Router) -> str | None:
-    batch_obj: Final = _parse_managed_batch_row(row)
-    if batch_obj is None or batch_obj.model is None:
-        return None
+def _model_name_provider(model: str, llm_router: Router, team_id: str | None) -> str | None:
     registry: Final = llm_router.registry()
     named: Final = frozenset(
         _deployment_provider(deployment)
-        for model_id in registry.names(batch_obj.model, kind="ids")
+        for model_id in registry.names(model, kind="ids")
         if (deployment := registry.deployment(model_id)) is not None
     )
     providers: Final = named or frozenset(
-        _model_list_entry_provider(entry)
-        for entry in registry.deployments(batch_obj.model, source="wildcard", team_id=row.team_id)
+        _model_list_entry_provider(entry) for entry in registry.deployments(model, source="wildcard", team_id=team_id)
     )
     return next(iter(providers)) if len(providers) == 1 else None
 
 
+def _stored_model_provider(row: "PrismaManagedObjectRow", llm_router: Router) -> str | None:
+    batch_obj: Final = _parse_managed_batch_row(row)
+    if batch_obj is None or batch_obj.model is None:
+        return None
+    return _model_name_provider(batch_obj.model, llm_router, row.team_id)
+
+
+def _encoded_model_provider(row: "PrismaManagedObjectRow", llm_router: Router) -> str | None:
+    model: Final = decode_model_from_file_id(row.unified_object_id)
+    if model is None:
+        return _stored_model_provider(row, llm_router)
+    return _model_name_provider(model, llm_router, row.team_id) or _model_provider(model, None)
+
+
 def _batch_row_provider(row: "PrismaManagedObjectRow", llm_router: Router) -> str | None:
     unified_batch_id: Final = _is_base64_encoded_unified_file_id(row.unified_object_id)
-    model_id: Final = get_model_id_from_unified_batch_id(unified_batch_id) if unified_batch_id else None
+    if not unified_batch_id:
+        return _encoded_model_provider(row, llm_router)
+    model_id: Final = get_model_id_from_unified_batch_id(unified_batch_id)
     deployment: Final = llm_router.registry().deployment(model_id) if model_id else None
     return _stored_model_provider(row, llm_router) if deployment is None else _deployment_provider(deployment)
 
@@ -257,7 +269,10 @@ def _without_other_providers_batches(provider: str, llm_router: Router) -> Mappi
 
 
 def _batch_row_on_provider(row: "PrismaManagedObjectRow", provider: str, llm_router: Router) -> bool:
-    return _batch_row_provider(row, llm_router) == provider
+    row_provider: Final = _batch_row_provider(row, llm_router)
+    if row_provider is None:
+        return not _is_base64_encoded_unified_file_id(row.unified_object_id)
+    return row_provider == provider
 
 
 def _parse_managed_batch_row(row: "PrismaManagedObjectRow") -> Optional[LiteLLMBatch]:

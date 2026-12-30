@@ -2283,6 +2283,7 @@ async def get_user_info_from_db(
             _sso_result_to_dict(result).get("email_verified")  # pyright: ignore[reportUnknownArgumentType]  # untyped IdP dict
         )
 
+        matched_lookup_id: str | None = None  # rebind-ok: set to the lookup id that finds the account
         for user_id in potential_user_ids:
             user_info = await get_existing_user_info_from_db(
                 user_id=user_id,
@@ -2294,11 +2295,19 @@ async def get_user_info_from_db(
                 email_verified=email_verified,
             )
             if user_info is not None:
+                matched_lookup_id = user_id
                 break
+        handler_role: Final = None if user_defined_values is None else user_defined_values.get("user_role")
         found_by_mapped_id_only: Final = (
             user_info is not None
             and user_info.user_id == mapped_user_id
             and mapped_user_id not in (alternate_user_id, provider_id)
+            and (
+                matched_lookup_id == mapped_user_id
+                or _should_use_role_from_sso_response(
+                    handler_role.value if isinstance(handler_role, LitellmUserRoles) else handler_role
+                )
+            )
         )
 
         verbose_proxy_logger.debug(

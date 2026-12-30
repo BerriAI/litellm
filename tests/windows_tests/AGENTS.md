@@ -5,3 +5,5 @@ The `windows-sdk` job in `.github/workflows/test-merge-smoke.yml` is the only pl
 A test that cannot run off Windows carries a `skipif` on `sys.platform`, so collecting this folder on another OS never fails
 
 Windows-only names such as `CTRL_BREAK_EVENT` come from `litellm/proxy/rust_forward/platform/windows.py`, which spells them out so the type checker accepts them on every OS. `test_rust_forward_platform.py` pins those constants to the stdlib
+
+The job builds the dashboard into the full SDK wheel before the install check, so the check covers the paths a release wheel ships

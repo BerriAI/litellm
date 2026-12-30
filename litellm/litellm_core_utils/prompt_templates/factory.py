@@ -32,7 +32,12 @@ import litellm.types
 import litellm.types.llms
 from litellm import verbose_logger
 from litellm._uuid import uuid
-from litellm.constants import MAX_IMAGE_URL_DOWNLOAD_SIZE_MB, REDACTED_BY_LITELLM
+from litellm.constants import (
+    LITELLM_TRUNCATED_PAYLOAD_FIELD,
+    LITELLM_TRUNCATION_MARKER_PATTERN,
+    MAX_IMAGE_URL_DOWNLOAD_SIZE_MB,
+    REDACTED_BY_LITELLM,
+)
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.cloud_storage_security import is_s3_uri
 from litellm.litellm_core_utils.core_helpers import (
@@ -41,6 +46,7 @@ from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     require_attributes,
 )
+from litellm.litellm_core_utils.prompt_templates.file_id_utils import get_format_from_file_id
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     anthropic_system_messages,
     find_anthropic_server_tool_result,
@@ -1611,6 +1617,12 @@ def _gemini_media_format(fields: Mapping[str, object]) -> str | None:
     return hint if isinstance(hint, str) else None
 
 
+def gemini_file_detail(part: Mapping[str, object]) -> str | None:
+    file: Final = {**part, **(as_str_mapping(part.get("file")) or {})}
+    detail: Final = file.get("resolution") or file.get("detail")
+    return detail if isinstance(detail, str) else None
+
+
 def _gemini_media_processing(fields: Mapping[str, object]) -> str | None:
     processing: Final = fields.get("processing")
     return processing.upper() if isinstance(processing, str) and processing else None
@@ -1695,11 +1707,10 @@ def gemini_media_source(content: Mapping[str, object], *, prefer_file_id: bool =
     if source is None:
         return None
     file_format: Final = _gemini_media_format(file)
-    file_detail: Final = file.get("resolution") or file.get("detail")
     return GeminiMediaSource(
         url=_gemini_inline_url(source, file_format) if source == file_data else source,
         format=file_format,
-        detail=file_detail if isinstance(file_detail, str) else None,
+        detail=gemini_file_detail(content),
         video_metadata=as_str_mapping(file.get("video_metadata")),
         inline_in_tool_result=source == file_data,
         document_metadata=as_str_mapping(file.get("document_metadata")),
@@ -2969,6 +2980,26 @@ def anthropic_infer_file_id_content_type(
         return "container_upload"
 
 
+def _anthropic_file_id_block_type(
+    file_id: str, format: str | None
+) -> Literal["document", "image", "document_url", "container_upload"]:
+    return (
+        select_anthropic_content_block_type_for_file(format)
+        if format
+        else anthropic_infer_file_id_content_type(file_id)
+    )
+
+
+def becomes_anthropic_container_upload(part: object) -> bool:
+    fields: Final = as_str_mapping(part)
+    file: Final = as_str_mapping(fields.get("file")) if fields is not None and fields.get("type") == "file" else None
+    file_id: Final = file.get("file_id") if file is not None and not file.get("file_data") else None
+    if file is None or not isinstance(file_id, str) or not file_id:
+        return False
+    format: Final = file.get("format", get_format_from_file_id(file_id))
+    return _anthropic_file_id_block_type(file_id, format if isinstance(format, str) else None) == "container_upload"
+
+
 def anthropic_process_openai_file_message(
     message: ChatCompletionFileObject,
 ) -> AnthropicMessagesDocumentParam | AnthropicMessagesImageParam | AnthropicMessagesContainerUploadParam:
@@ -2998,11 +3029,7 @@ def anthropic_process_openai_file_message(
         )
         return anthropic_document_param
     elif file_id:
-        content_block_type: Final = (
-            select_anthropic_content_block_type_for_file(format)
-            if format
-            else anthropic_infer_file_id_content_type(file_id)
-        )
+        content_block_type: Final = _anthropic_file_id_block_type(file_id, format)
         return_block_param: (
             AnthropicMessagesDocumentParam | AnthropicMessagesImageParam | AnthropicMessagesContainerUploadParam | None
         ) = None
@@ -5062,6 +5089,19 @@ def parse_mime_type(base64_data: str) -> str | None:
 _parse_mime_type = parse_mime_type
 
 
+_STORED_CUT_MARKER: Final = re.compile(LITELLM_TRUNCATION_MARKER_PATTERN)
+_STORED_CUT_DATA_URL_MESSAGE: Final = (
+    "Bedrock Converse cannot send this file or image, because LiteLLM stored it in its spend logs cut to the "
+    "MAX_STRING_LENGTH_PROMPT_IN_DB limit. Send the file again, which for a previous_response_id follow-up means "
+    "sending the whole conversation in input without previous_response_id, or ask the proxy admin to raise "
+    "MAX_STRING_LENGTH_PROMPT_IN_DB."
+)
+_UNREADABLE_DATA_URL_MESSAGE: Final = (
+    "Bedrock Converse cannot read this base64 data URL. "
+    "Send it as `data:<media type>;base64,<data>`, with exactly one comma, right before the data."
+)
+
+
 class BedrockImageProcessor:
     """Handles both sync and async image processing for Bedrock conversations."""
 
@@ -5116,7 +5156,11 @@ class BedrockImageProcessor:
     @staticmethod
     def _parse_base64_image(image_url: str) -> tuple[str, str, str]:
         """Parse base64 encoded image data."""
-        image_metadata, img_without_base_64 = image_url.split(",")
+        if LITELLM_TRUNCATED_PAYLOAD_FIELD in image_url and _STORED_CUT_MARKER.search(image_url):
+            raise litellm.BadRequestError(message=_STORED_CUT_DATA_URL_MESSAGE, model="", llm_provider="bedrock")
+        image_metadata, separator, img_without_base_64 = image_url.partition(",")
+        if not separator or "," in img_without_base_64:
+            raise litellm.BadRequestError(message=_UNREADABLE_DATA_URL_MESSAGE, model="", llm_provider="bedrock")
 
         # Extract MIME type using regular expression
         mime_type_match: Final = re.match(r"data:(.*?);base64", image_metadata)
@@ -5310,7 +5354,7 @@ class BedrockImageProcessor:
 
         if is_s3_uri(image_url):
             return cls._create_s3_block(image_url, format, bucket_owner)
-        if "base64" in image_url:
+        if "base64" in image_url and not image_url.startswith(("http://", "https://")):
             img_bytes, mime_type, image_format = cls._parse_base64_image(image_url)
         elif "http://" in image_url or "https://" in image_url:
             img_bytes, mime_type = BedrockImageProcessor.get_image_details(image_url)
@@ -5333,7 +5377,7 @@ class BedrockImageProcessor:
 
         if is_s3_uri(image_url):
             return cls._create_s3_block(image_url, format, bucket_owner)
-        if "base64" in image_url:
+        if "base64" in image_url and not image_url.startswith(("http://", "https://")):
             img_bytes, mime_type, image_format = cls._parse_base64_image(image_url)
         elif "http://" in image_url or "https://" in image_url:
             img_bytes, mime_type = await BedrockImageProcessor.get_image_details_async(image_url)
@@ -7419,7 +7463,7 @@ def add_cache_point_tool_block(
             cache_point_block: Final[CachePointBlock] = {"type": "default"}
             if isinstance(cache_control, dict) and "ttl" in cache_control:
                 ttl: Final = cache_control["ttl"]
-                if ttl in ["5m", "1h"] and bedrock_cache_point_ttl_supported(model, deployment_model):
+                if ttl in ["5m", "1h"] and bedrock_cache_point_ttl_supported(model, deployment_model, model_info):
                     cache_point_block["ttl"] = ttl
             return {"cachePoint": cache_point_block}
     return None

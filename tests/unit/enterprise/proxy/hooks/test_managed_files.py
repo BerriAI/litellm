@@ -5171,6 +5171,62 @@ async def test_list_batches_on_a_provider_route_skips_an_edited_batch_whose_mode
     assert page["data"] == []
 
 
+def _provider_route_router() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "fw-model",
+                "litellm_params": {"model": "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash"},
+                "model_info": {"id": "fw-deployment"},
+            },
+            {
+                "model_name": "openai-model",
+                "litellm_params": {"model": "openai/gpt-4o-mini"},
+                "model_info": {"id": "openai-deployment"},
+            },
+        ]
+    )
+
+
+@pytest.mark.parametrize(("provider", "listed"), [("openai", True), ("fireworks_ai", False)])
+@pytest.mark.asyncio
+async def test_list_batches_on_a_provider_route_places_a_batch_by_the_model_in_its_encoded_id(provider, listed):
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    row = _managed_batch_row(0)
+    row.unified_object_id = encode_file_id_with_model("batch_raw000", "openai-model", id_type="batch")
+    proxy_managed_files = PROXY_LiteLLMManagedFiles(DualCache(), prisma_client=_fake_managed_object_table([row]))
+
+    page = await proxy_managed_files.list_user_batches(
+        user_api_key_dict=UserAPIKeyAuth(user_id="test-user"),
+        limit=20,
+        provider=provider,
+        llm_router=_provider_route_router(),
+    )
+
+    assert [batch.id for batch in page["data"]] == ([row.unified_object_id] if listed else [])
+
+
+@pytest.mark.parametrize("provider", ["openai", "fireworks_ai"])
+@pytest.mark.asyncio
+async def test_list_batches_on_a_provider_route_keeps_a_raw_provider_batch_it_cannot_place(provider):
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    row = _managed_batch_row(0)
+    row.unified_object_id = "batch_6b35451f0c2a4e8a9d1f3b7c"
+    row.file_object = json.dumps({**json.loads(row.file_object), "model": None})
+    proxy_managed_files = PROXY_LiteLLMManagedFiles(DualCache(), prisma_client=_fake_managed_object_table([row]))
+
+    page = await proxy_managed_files.list_user_batches(
+        user_api_key_dict=UserAPIKeyAuth(user_id="test-user"),
+        limit=20,
+        provider=provider,
+        llm_router=_provider_route_router(),
+    )
+
+    assert [batch.id for batch in page["data"]] == [row.unified_object_id]
+
+
 @pytest.mark.asyncio
 async def test_list_batches_rejects_unknown_after_cursor():
     """An ``after`` that does not resolve to a batch the caller can see is a

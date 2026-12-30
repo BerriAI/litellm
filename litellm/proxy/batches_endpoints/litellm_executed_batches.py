@@ -18,9 +18,16 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid as uuid_module
-from litellm.constants import EXACT_CACHE_PARTITION_METADATA_KEY, LITELLM_EXECUTED_BATCH_CONCURRENCY
+from litellm.constants import (
+    EXACT_CACHE_PARTITION_METADATA_KEY,
+    INTERNAL_KWARG_PREFIX,
+    LITELLM_EXECUTED_BATCH_CONCURRENCY,
+    LITELLM_TRACE_CONTROL_METADATA_FIELDS,
+    LOGGING_INTEGRATION_ID_METADATA_KEYS,
+    ROUTING_REQUEST_TAGS_METADATA_KEY,
+)
 from litellm.integrations.prometheus import PrometheusLogger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.llms.base_llm.files.storage_backend import BaseFileStorageBackend
 from litellm.llms.base_llm.files.storage_backend_factory import get_storage_backend
@@ -28,7 +35,15 @@ from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import is_request_body_safe
-from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, metadata_variable_name_for_route
+from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
+from litellm.proxy.litellm_pre_call_utils import (
+    ROUTER_RESERVED_METADATA_FIELDS,
+    LiteLLMProxyRequestSetup,
+    client_pricing_fields_stripped_for,
+    client_pricing_metadata_fields_stripped_for,
+    metadata_variable_name_for_route,
+    normalized_metadata_object,
+)
 from litellm.proxy.openai_files_endpoints.common_utils import (
     LITELLM_EXECUTED_BATCH_ID_PREFIX,
     router_default_drop_params,
@@ -60,6 +75,11 @@ TERMINAL_BATCH_STATUSES: Final[frozenset[str]] = frozenset({"completed", "failed
 _STOP_STATUSES: Final[frozenset[str]] = TERMINAL_BATCH_STATUSES | frozenset({"cancelling"})
 _BATCH_ENDPOINT_ADAPTER: Final[TypeAdapter[BatchEndpoint]] = TypeAdapter(BatchEndpoint)
 _BODY_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_ROW_LITELLM_METADATA_FIELDS: Final = (
+    LITELLM_TRACE_CONTROL_METADATA_FIELDS
+    | LOGGING_INTEGRATION_ID_METADATA_KEYS
+    | frozenset({"generation_name", "spend_logs_metadata"})
+)
 _CANCEL_POLL_SECONDS: Final = 1.0
 _HEARTBEAT_SECONDS: Final = 30.0
 _STALE_AFTER_SECONDS: Final = 180.0
@@ -73,6 +93,7 @@ _UNFINISHED_MESSAGES: Final[Mapping[str, str]] = MappingProxyType(
 )
 _SHUTDOWN_DRAIN_SECONDS: Final = 10.0
 _SHUTDOWN_LINE_GRACE_SECONDS: Final = 7.0
+_SHUTDOWN_RESULTS_SECONDS: Final = _SHUTDOWN_DRAIN_SECONDS - _SHUTDOWN_LINE_GRACE_SECONDS
 _REGION_FIELDS: Final = ("inference_geo", "placement")
 _US_PLACEMENT: Final[Mapping[str, str]] = MappingProxyType({"multiRegion": "US"})
 _FIREWORKS_WITHHELD_CONFIG: Final[Mapping[str, object]] = MappingProxyType({"placement": None})
@@ -99,8 +120,8 @@ _NO_HEADERS: Final[Mapping[str, str]] = MappingProxyType({})
 class _ErrorDetail(TypedDict):
     message: ReadOnly[str]
     type: ReadOnly[str]
-    param: ReadOnly[None]
-    code: ReadOnly[None]
+    param: ReadOnly[str | None]
+    code: ReadOnly[str | None]
 
 
 class _ErrorBody(TypedDict):
@@ -139,6 +160,60 @@ def _without_proxy_owned_metadata(body: Mapping[str, object]) -> Mapping[str, ob
     if claimed is None:
         return body
     return {**body, "litellm_metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(claimed))}
+
+
+def _row_metadata_object(slot: str, value: object) -> Mapping[str, object]:
+    return {} if value is None else normalized_metadata_object(slot, value)
+
+
+def _without_internal_keys(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in fields.items() if not key.startswith(INTERNAL_KWARG_PREFIX)}
+
+
+def _without_fields(fields: Mapping[str, object], dropped: frozenset[str]) -> Mapping[str, object]:
+    return {key: value for key, value in fields.items() if key not in dropped}
+
+
+def _without_client_pricing(body: Mapping[str, object], user: UserAPIKeyAuth) -> Mapping[str, object]:
+    claimed: Final = as_str_mapping(body.get("litellm_metadata"))
+    stripped_claim: Final = (
+        {}
+        if claimed is None
+        else {"litellm_metadata": _without_fields(claimed, client_pricing_metadata_fields_stripped_for(user))}
+    )
+    return {**_without_fields(body, client_pricing_fields_stripped_for(user)), **stripped_claim}
+
+
+def _caller_tags(fields: Mapping[str, object]) -> tuple[str, ...]:
+    tags: Final = as_object_list(fields.get("tags")) or ()
+    return tuple(tag for tag in tags if isinstance(tag, str) and not is_system_tag(tag))
+
+
+def _provider_metadata(body: Mapping[str, object], own: Mapping[str, object]) -> Mapping[str, object]:
+    if body.get("metadata") is None:
+        return {}
+    return {"metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(own))}
+
+
+def _requester_metadata(body: Mapping[str, object], own: Mapping[str, object]) -> Mapping[str, object]:
+    if body.get("metadata") is None:
+        return {}
+    return {"requester_metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(own))}
+
+
+def _row_caller_fields(caller: Mapping[str, object], own: Mapping[str, object]) -> Mapping[str, object]:
+    kept: Final = {key: value for key, value in caller.items() if key in _ROW_LITELLM_METADATA_FIELDS}
+    promoted: Final = {
+        key: value for key, value in own.items() if key in LITELLM_TRACE_CONTROL_METADATA_FIELDS and key not in kept
+    }
+    return {**promoted, **kept}
+
+
+def _session_of(trace_fields: Mapping[str, object], body: Mapping[str, object]) -> Mapping[str, object]:
+    session_id: Final = trace_fields.get("session_id")
+    if not isinstance(session_id, str) or not session_id or "litellm_session_id" in body:
+        return {}
+    return {"litellm_session_id": session_id}
 
 
 @dataclass(frozen=True, slots=True)
@@ -430,6 +505,8 @@ def _fireworks_line_params(
 
 def _fireworks_region_params(region: Mapping[str, object], drops_params: bool) -> Mapping[str, object]:
     requested_geo: Final = region.get("inference_geo")
+    if requested_geo is not None and not (isinstance(requested_geo, str) and requested_geo.strip()):
+        raise batch_error(400, f'inference_geo must be a region name such as "us", not {json.dumps(requested_geo)}')
     placement: Final = region.get("placement")
     placement_geo: Final = "us" if placement == _US_PLACEMENT else None
     if placement is not None and placement_geo is None and not drops_params:
@@ -450,13 +527,24 @@ def _extra_body_of(body: Mapping[str, object]) -> Mapping[str, object]:
     return _BODY_ADAPTER.validate_python(extra_body) if isinstance(extra_body, Mapping) else _NO_FIELDS
 
 
-def _line_regions(body: Mapping[str, object]) -> tuple[object, ...]:
-    return tuple(place["inference_geo"] for place in (body, _extra_body_of(body)) if "inference_geo" in place)
+def _line_region_fields(place: Mapping[str, object]) -> Iterator[tuple[str, object, object]]:
+    if "inference_geo" in place:
+        yield "inference_geo", place["inference_geo"], place["inference_geo"]
+    if "placement" in place:
+        placement: Final = place["placement"]
+        yield "placement", placement, "us" if placement == _US_PLACEMENT else placement
 
 
-def _foreign_regions(lines: Sequence[BatchInputLine], batch_geo: object) -> Iterator[tuple[str, object]]:
+def _line_regions(body: Mapping[str, object]) -> Iterator[tuple[str, object, object]]:
+    for place in (body, _extra_body_of(body)):
+        yield from _line_region_fields(place)
+
+
+def _foreign_regions(lines: Sequence[BatchInputLine], batch_geo: object) -> Iterator[tuple[str, str, object]]:
     for line in lines:
-        yield from ((line.custom_id, geo) for geo in _line_regions(line.body) if geo != batch_geo)
+        yield from (
+            (line.custom_id, field, value) for field, value, geo in _line_regions(line.body) if geo != batch_geo
+        )
 
 
 def _line_region_conflict(lines: Sequence[BatchInputLine], line_params: Mapping[str, object]) -> str | None:
@@ -466,9 +554,9 @@ def _line_region_conflict(lines: Sequence[BatchInputLine], line_params: Mapping[
     conflict: Final = next(_foreign_regions(lines, batch_geo), None)
     if conflict is None:
         return None
-    custom_id, line_geo = conflict
+    custom_id, field, value = conflict
     return (
-        f"Line {json.dumps(custom_id)} sets inference_geo {json.dumps(line_geo)}, but the batch runs every line "
+        f"Line {json.dumps(custom_id)} sets {field} {json.dumps(value)}, but the batch runs every line "
         f"with inference_geo {json.dumps(batch_geo)}. Remove it from the line or send the same region"
     )
 
@@ -491,18 +579,21 @@ def _with_region(
     region: Mapping[str, object],
     configured_extra_body: Mapping[str, object],
 ) -> Mapping[str, object]:
-    if endpoint != "/v1/responses" or not region:
-        return {**region, **body}
-    return {**body, "extra_body": {**configured_extra_body, **_extra_body_of(body), **region}}
+    if not region:
+        return body
+    line: Final = _without_line_placement(body)
+    if endpoint != "/v1/responses":
+        return {**region, **line}
+    return {**line, "extra_body": {**configured_extra_body, **_extra_body_of(line), **region}}
 
 
-def _with_row_metadata(
-    endpoint: BatchEndpoint, body: Mapping[str, object], row_metadata: Mapping[str, object]
-) -> Mapping[str, object]:
-    key: Final = metadata_variable_name_for_route(endpoint)
-    if key == "metadata":
-        return {**body, "metadata": row_metadata}
-    return {**body, key: {**(as_str_mapping(body.get(key)) or _NO_FIELDS), **row_metadata}}
+def _without_placement(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in fields.items() if key != "placement"}
+
+
+def _without_line_placement(body: Mapping[str, object]) -> Mapping[str, object]:
+    line: Final = _without_placement(body)
+    return line if "extra_body" not in body else {**line, "extra_body": _without_placement(_extra_body_of(body))}
 
 
 def _forget_batch(task: asyncio.Task[None]) -> None:
@@ -515,13 +606,15 @@ async def drain_litellm_executed_batches(
     running: Final = tuple((task, run) for task, run in _RUNNING_BATCHES.items() if run.drains_on_shutdown)
     if not running:
         return
+    timeout: Final = max(0.0, min(timeout_seconds, _SHUTDOWN_DRAIN_SECONDS))
+    grace: Final = min(line_grace_seconds, max(0.0, timeout - _SHUTDOWN_RESULTS_SECONDS))
     for _, run in running:
         run.draining.set()
     tasks: Final = tuple(task for task, _ in running)
-    await asyncio.wait(tasks, timeout=line_grace_seconds)
+    await asyncio.wait(tasks, timeout=grace)
     for _, run in running:
         run.interrupt.set()
-    await asyncio.wait(tasks, timeout=timeout_seconds - line_grace_seconds)
+    await asyncio.wait(tasks, timeout=timeout - grace)
 
 
 def _validate_endpoint(endpoint: object) -> BatchEndpoint:
@@ -532,11 +625,18 @@ def _validate_endpoint(endpoint: object) -> BatchEndpoint:
 
 
 def _status_code_of(error: Exception) -> int:
+    if isinstance(error, ProxyException) and error.code.isdigit():
+        return int(error.code)
     status_code: Final[object] = getattr(error, "status_code", None)
     return status_code if isinstance(status_code, int) else 500
 
 
 def _error_body(error: Exception) -> _ErrorBody:
+    if isinstance(error, ProxyException):
+        proxy_body: Final[_ErrorBody] = {
+            "error": {"message": error.message, "type": error.type, "param": error.param, "code": error.code}
+        }
+        return proxy_body
     body: Final[_ErrorBody] = {
         "error": {"message": str(error), "type": type(error).__name__, "param": None, "code": None}
     }
@@ -872,18 +972,41 @@ class LiteLLMExecutedBatchRunner:
         return RowOutcome(custom_id=line.custom_id, status_code=200, body=body, succeeded=True)
 
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
-        body: Final = _with_region(
-            run.endpoint, _without_proxy_owned_metadata(line.body), run.line_params, run.configured_extra_body
-        )
+        body: Final = _without_client_pricing(line.body, run.user_api_key_dict)
         params: Final = MappingProxyType(
             {
                 **run.withheld_config,
-                **_with_row_metadata(run.endpoint, body, self._row_metadata(run)),
+                **_with_region(
+                    run.endpoint, _without_proxy_owned_metadata(body), run.line_params, run.configured_extra_body
+                ),
                 "model": run.model,
+                **self._proxy_metadata(run, body),
                 "disable_fallbacks": True,
             }
         )
         return _dump(await self._router_call(run.endpoint)(**params))
+
+    def _proxy_metadata(self, run: _BatchRun, body: Mapping[str, object]) -> Mapping[str, object]:
+        if metadata_variable_name_for_route(run.endpoint) == "metadata":
+            return {"metadata": self._row_metadata(run)}
+        caller: Final = _row_metadata_object("litellm_metadata", body.get("litellm_metadata"))
+        own: Final = _without_fields(
+            _without_internal_keys(_row_metadata_object("metadata", body.get("metadata"))),
+            ROUTER_RESERVED_METADATA_FIELDS | client_pricing_metadata_fields_stripped_for(run.user_api_key_dict),
+        )
+        caller_fields: Final = _row_caller_fields(caller, own)
+        row_tags: Final = _caller_tags(caller)
+        routing_tags: Final = {ROUTING_REQUEST_TAGS_METADATA_KEY: list(row_tags)} if row_tags else {}
+        return {
+            **_provider_metadata(body, own),
+            "litellm_metadata": {
+                **caller_fields,
+                **_requester_metadata(body, own),
+                **self._row_metadata(run),
+                **routing_tags,
+            },
+            **_session_of(caller_fields, body),
+        }
 
     def _router_call(self, endpoint: BatchEndpoint) -> _RouterCall:
         method: Final[object] = getattr(self.llm_router, _ROUTER_METHODS[endpoint], None)

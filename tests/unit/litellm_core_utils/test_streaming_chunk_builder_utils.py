@@ -10,12 +10,15 @@ import respx
 
 import litellm
 from litellm import ChatCompletionUsageBlock, stream_chunk_builder
+from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import (
     ChunkProcessor,
     stream_chunk_builder_text_completion,
 )
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator
+from litellm.proxy.hooks.responses_id_security import ResponsesIDSecurity
 from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
     ChatCompletionMessageToolCall,
@@ -2565,7 +2568,10 @@ def _usage_free_stream_completion_tokens(respx_mock: respx.MockRouter, field: st
             200,
             text=_openai_sse(
                 {"choices": [{"index": 0, "delta": {"role": "assistant", field: ""}, "finish_reason": None}]},
-                *({"choices": [{"index": 0, "delta": {field: piece}, "finish_reason": None}]} for piece in _REFUSAL_PIECES),
+                *(
+                    {"choices": [{"index": 0, "delta": {field: piece}, "finish_reason": None}]}
+                    for piece in _REFUSAL_PIECES
+                ),
                 {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
             ),
             headers={"content-type": "text/event-stream"},
@@ -3613,3 +3619,186 @@ def test_rebuilt_gemini_stream_keeps_every_signature_and_the_whole_server_side_t
             }
         ],
     }
+
+
+def _logprob_entry(token: str, logprob: float) -> dict[str, object]:
+    return {"token": token, "logprob": logprob, "bytes": None, "top_logprobs": []}
+
+
+def _logprobs_chunk(index: int, token: str, logprobs: object) -> dict[str, object]:
+    choice: Final = {
+        "index": index,
+        "delta": {"role": "assistant", "content": token},
+        "logprobs": logprobs,
+        "finish_reason": None,
+    }
+    return {"id": "1", "object": "chat.completion.chunk", "created": 1, "model": "gpt-4o", "choices": [choice]}
+
+
+def test_rebuilt_chat_stream_keeps_the_logprobs_of_every_chunk() -> None:
+    rebuilt: Final = stream_chunk_builder(
+        [
+            _logprobs_chunk(0, "Yes", {"content": [_logprob_entry("Yes", -0.1)]}),
+            _logprobs_chunk(0, " sure", {"content": [_logprob_entry(" sure", -0.7)]}),
+            _logprobs_chunk(0, "", None),
+        ]
+    )
+
+    assert rebuilt.choices[0].message.content == "Yes sure"
+    assert rebuilt.choices[0].logprobs.model_dump() == {
+        "content": [_logprob_entry("Yes", -0.1), _logprob_entry(" sure", -0.7)],
+        "refusal": None,
+    }
+
+
+def test_rebuilt_chat_stream_keeps_each_choice_its_own_logprobs() -> None:
+    rebuilt: Final = stream_chunk_builder(
+        [
+            _logprobs_chunk(0, "Yes", {"content": [_logprob_entry("Yes", -0.1)]}),
+            _logprobs_chunk(1, "No", {"content": [_logprob_entry("No", -0.9)]}),
+            _logprobs_chunk(0, " sure", {"content": [_logprob_entry(" sure", -0.7)]}),
+        ]
+    )
+
+    assert [choice.logprobs.model_dump()["content"] for choice in rebuilt.choices] == [
+        [_logprob_entry("Yes", -0.1), _logprob_entry(" sure", -0.7)],
+        [_logprob_entry("No", -0.9)],
+    ]
+
+
+def test_rebuilt_chat_stream_joins_refusal_logprobs() -> None:
+    rebuilt: Final = stream_chunk_builder(
+        [
+            _logprobs_chunk(0, "", {"content": None, "refusal": [_logprob_entry("I", -0.2)]}),
+            _logprobs_chunk(0, "", {"content": None, "refusal": [_logprob_entry(" can't", -0.3)]}),
+        ]
+    )
+
+    assert rebuilt.choices[0].logprobs.model_dump() == {
+        "content": None,
+        "refusal": [_logprob_entry("I", -0.2), _logprob_entry(" can't", -0.3)],
+    }
+
+
+@pytest.mark.parametrize("logprobs", [None, {"content": []}, {"content": None}])
+def test_rebuilt_chat_stream_without_token_logprobs_has_no_logprobs(logprobs: object) -> None:
+    rebuilt: Final = stream_chunk_builder([_logprobs_chunk(0, "Yes", logprobs), _logprobs_chunk(0, " sure", logprobs)])
+
+    assert rebuilt.choices[0].message.content == "Yes sure"
+    assert getattr(rebuilt.choices[0], "logprobs", None) is None
+
+
+def test_rebuilt_chat_stream_a_guardrail_may_rewrite_has_no_logprobs() -> None:
+    logging_obj: Final = Logging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "q"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=None,
+        litellm_call_id="call",
+        function_id="fn",
+    )
+    logging_obj.drops_stream_token_ids = True
+
+    rebuilt: Final = stream_chunk_builder(
+        [
+            _logprobs_chunk(0, "Yes", {"content": [_logprob_entry("Yes", -0.1)]}),
+            _logprobs_chunk(0, " sure", {"content": [_logprob_entry(" sure", -0.7)]}),
+        ],
+        logging_obj=logging_obj,
+    )
+
+    assert rebuilt.choices[0].message.content == "Yes sure"
+    assert getattr(rebuilt.choices[0], "logprobs", None) is None
+
+
+class _GuardrailReplayingACopy(CustomGuardrail):
+    pass
+
+
+class _CallbackRewritingTheStream(CustomLogger):
+    async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+        async for chunk in response:
+            yield chunk
+
+
+class _CallbackRewritingEachChunk(CustomLogger):
+    async def async_post_call_streaming_hook(self, user_api_key_dict, response):
+        return response
+
+
+class _CallbackRewritingTheReply(CustomLogger):
+    async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+        return response
+
+
+@pytest.mark.parametrize(
+    "callback",
+    [
+        _GuardrailReplayingACopy(guardrail_name="mask"),
+        _CallbackRewritingTheStream(),
+        _CallbackRewritingEachChunk(),
+        _CallbackRewritingTheReply(),
+    ],
+    ids=lambda callback: type(callback).__name__,
+)
+def test_rebuilt_chat_stream_has_no_logprobs_while_a_callback_that_can_rewrite_replies_is_registered(
+    monkeypatch: pytest.MonkeyPatch, callback: CustomLogger
+) -> None:
+    from litellm.llms.base_llm.base_model_iterator import convert_model_response_to_streaming
+
+    monkeypatch.setattr(litellm, "callbacks", [callback])
+
+    masked: Final = _masked(_rebuilt_yes_sure())
+    replayed_copy: Final = convert_model_response_to_streaming(litellm.ModelResponse(**masked.model_dump()))
+
+    assert replayed_copy.choices[0].delta.content == "<MASKED>"
+    assert getattr(replayed_copy.choices[0], "logprobs", None) is None
+
+
+@pytest.mark.parametrize(
+    "callback", [CustomLogger(), ResponsesIDSecurity()], ids=lambda callback: type(callback).__name__
+)
+def test_rebuilt_chat_stream_keeps_logprobs_beside_a_logger_and_a_hook_litellm_ships(
+    monkeypatch: pytest.MonkeyPatch, callback: CustomLogger
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [callback])
+
+    assert [entry.token for entry in _rebuilt_yes_sure().choices[0].logprobs.content] == ["Yes", " sure"]
+
+
+def _rebuilt_yes_sure() -> litellm.ModelResponse:
+    return stream_chunk_builder(
+        [
+            _logprobs_chunk(0, "Yes", {"content": [_logprob_entry("Yes", -0.1)]}),
+            _logprobs_chunk(0, " sure", {"content": [_logprob_entry(" sure", -0.7)]}),
+        ]
+    )
+
+
+def _masked(response: litellm.ModelResponse) -> litellm.ModelResponse:
+    choice: Final = response.choices[0]
+    message: Final = choice.message.model_copy(update={"content": "<MASKED>"})
+    return response.model_copy(update={"choices": [choice.model_copy(update={"message": message})]})
+
+
+def test_rebuilt_logprobs_are_not_replayed_as_a_stream_whose_text_may_have_been_rewritten() -> None:
+    from litellm.llms.base_llm.base_model_iterator import convert_model_response_to_streaming
+
+    replayed: Final = convert_model_response_to_streaming(_masked(_rebuilt_yes_sure()))
+
+    assert replayed.choices[0].delta.content == "<MASKED>"
+    assert getattr(replayed.choices[0], "logprobs", None) is None
+
+
+def test_rebuilt_logprobs_read_back_from_a_cache_are_replayed_as_a_stream() -> None:
+    from litellm.llms.base_llm.base_model_iterator import convert_model_response_to_streaming
+
+    cached: Final = litellm.ModelResponse(**json.loads(_rebuilt_yes_sure().model_dump_json()))
+
+    replayed: Final = convert_model_response_to_streaming(cached)
+
+    assert replayed.choices[0].logprobs.model_dump()["content"] == [
+        _logprob_entry("Yes", -0.1),
+        _logprob_entry(" sure", -0.7),
+    ]
