@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mappi
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 from urllib.parse import quote, unquote, urlsplit
@@ -112,6 +113,11 @@ _SECRET: Final = re.compile(
     r"(?:^|_)(?:api_key|password|secret|token|authorization|headers|credentials|credential_values|env_vars|private_key|litellm_params)$",
     re.I,
 )
+_MCP_SECRET: Final = frozenset(
+    {"auth_value", "static_headers", "env", "args", "command", "aws_secret_access_key", "health_check_error"}
+)
+_MCP_LOCATION: Final = ("url", "uri", "endpoint", "issuer", "spec_path")
+_KEY_ID: Final = re.compile(r"[a-f0-9]{64}")
 _ARGUMENTS: Final[TypeAdapter[Mapping[str, JsonValue]]] = TypeAdapter(Mapping[str, JsonValue])
 _JSON: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _SETTINGS: Final = TypeAdapter(Mapping[str, object])
@@ -480,7 +486,8 @@ def _create_http_app(
             if result.structured_content is not None
             else [block.model_dump(mode="json") for block in result.content]
         )
-        output: Final = json.dumps(json.loads(json.dumps(value), object_hook=_redacted)).replace(
+        redact: Final = partial(_redacted, mcp=operations[name].path.startswith("/v1/mcp/"))
+        output: Final = json.dumps(json.loads(json.dumps(value), object_hook=redact)).replace(
             caller.get().headers["authorization"].partition(" ")[2], "[redacted]"
         )
         view: Final = _SETTINGS.validate_python(args.get("response", {})).get(
@@ -524,8 +531,29 @@ def _arguments(args: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
     )
 
 
-def _redacted(fields: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
-    return {key: "[redacted]" if _SECRET.search(key) else item for key, item in fields.items()}
+def _redacted(fields: Mapping[str, JsonValue], mcp: bool = False) -> Mapping[str, JsonValue]:
+    def safe(key: str, item: JsonValue) -> JsonValue:
+        name: Final = key.lower()
+        if name == "litellm_params":
+            try:
+                params: Final = json.loads(item, object_hook=_redacted) if isinstance(item, str) else item
+            except ValueError:
+                return "[redacted]"
+            if not isinstance(params, dict):
+                return "[redacted]"
+            return {field: params[field] for field in ("model", "litellm_credential_name") if field in params}
+        if mcp and (
+            name in _MCP_SECRET
+            or (isinstance(item, str) and name.endswith(_MCP_LOCATION) and any(mark in item for mark in "@?#"))
+        ):
+            return "[redacted]"
+        if not _SECRET.search(key) or item is None or (isinstance(item, (int, float)) and not isinstance(item, bool)):
+            return item
+        if name in {"api_key", "token"} and isinstance(item, str) and _KEY_ID.fullmatch(item):
+            return item
+        return "[redacted]"
+
+    return {key: safe(key, item) for key, item in fields.items()}
 
 
 def _profile(response: "httpx2.Response", tool: str | None) -> Authorization:
