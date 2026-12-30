@@ -43,9 +43,10 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE,  # pyright: ignore[reportPrivateUsage]  # one canonical list of deployment credential fields
     clientside_credential_keys,
     is_blank_credential,
+    is_credential_string,
 )
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS, STORED_S3_BUCKET_PARAM
-from litellm.litellm_core_utils.core_helpers import prompt_management_callback_names
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, prompt_management_callback_names
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, reject_api_key_secret_reference
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
@@ -57,6 +58,10 @@ from litellm.litellm_core_utils.url_utils import (
 )
 from litellm.llms.azure.passthrough.transformation import AZURE_DEPLOYMENT_SEGMENT, azure_router_model_in_endpoint
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
+from litellm.llms.sap.credentials import (
+    credential_document_names_server_files,
+    reject_credential_document_naming_server_files,
+)
 from litellm.proxy._types import *
 from litellm.proxy.auth.route_checks import GEMINI_V1_ACTION_ROUTE, RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import (
@@ -458,6 +463,14 @@ _DEPLOYMENT_LIST: Final = TypeAdapter(tuple[DeploymentTypedDict, ...], config=Co
 def _model_group_deployments(
     model: str, llm_router: Router, team_id: str | None = None
 ) -> Sequence[DeploymentTypedDict]:
+    return _routed_group_deployments(model, llm_router, team_id) or _deployments_serving_litellm_model(
+        model, llm_router, team_id
+    )
+
+
+def _routed_group_deployments(
+    model: str, llm_router: Router, team_id: str | None = None
+) -> Sequence[DeploymentTypedDict]:
     registry: Final = llm_router.registry()
     provider_group: Final = model.split("/", 1)[0]
     if team_id is not None and registry.routing_group(model) is None:
@@ -471,6 +484,21 @@ def _model_group_deployments(
         or (registry.deployments(provider_group, team_id=team_id) if provider_group in provider_list else None)
         or ()
     )
+
+
+def _deployments_serving_litellm_model(
+    model: str, llm_router: Router, team_id: str | None
+) -> Sequence[DeploymentTypedDict]:
+    """The deployments the proxy serves a provider model name with when no group or wildcard has that name."""
+    return tuple(
+        deployment
+        for deployment in llm_router.registry().deployments(team_id=team_id) or ()
+        if _configured_model(deployment["litellm_params"]) == model
+    )
+
+
+def _configured_model(litellm_params: Mapping[str, object]) -> object:
+    return litellm_params.get("model")
 
 
 _VERTEX_TARGET_READING_PROVIDERS: Final[frozenset[str]] = frozenset(
@@ -537,8 +565,16 @@ def _leaves_aws_region_to_caller(litellm_params: Mapping[str, object]) -> bool:
     )
 
 
+def _never_reads_aws_fields(litellm_params: Mapping[str, object]) -> bool:
+    provider: Final = _deployment_provider(litellm_params)
+    return provider is not None and provider not in _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS
+
+
 def _deployment_allows(param: str, request_body_value: object, litellm_params: LiteLLMParamsTypedDict) -> bool:
-    return (param == "aws_region_name" and _leaves_aws_region_to_caller(litellm_params)) or _is_param_allowed(
+    return (
+        param == "aws_region_name"
+        and (_leaves_aws_region_to_caller(litellm_params) or _never_reads_aws_fields(litellm_params))
+    ) or _is_param_allowed(
         param=param,
         request_body_value=request_body_value,
         configurable_clientside_auth_params=deployment_clientside_auth_params(litellm_params),
@@ -849,6 +885,7 @@ _BANNED_REQUEST_BODY_PARAMS: Final[tuple[str, ...]] = (
     "allow_legacy_cloud_file_ids",
     "sagemaker_base_url",
     "deployment_url",
+    "gigachat_auth_url",
     # NVIDIA Riva fields consumed by the audio-transcription handler
     # via ``optional_params``. Banned for the same reason as the
     # provider-specific entries above: a caller-supplied value retargets
@@ -926,7 +963,9 @@ def _routed_opt_in_hop(
 ) -> tuple[frozenset[str], frozenset[str]]:
     frontier, reached = frontier_and_reached
     llm_router, team_id = router_and_team
-    deployments: Final = chain.from_iterable(_model_group_deployments(model, llm_router, team_id) for model in frontier)
+    deployments: Final = chain.from_iterable(
+        _routed_group_deployments(model, llm_router, team_id) for model in frontier
+    )
     routed_groups: Final = frozenset(deployment["model_name"] for deployment in deployments) - reached
     fallbacks: Final = frozenset[str]().union(
         *(router_fallback_model_names(name, llm_router, _EVERY_FALLBACK_TYPE) for name in routed_groups)
@@ -1164,6 +1203,22 @@ def _is_credential_document(api_key: object) -> bool:
         return True
 
 
+def reject_non_admin_server_file_key(values: Mapping[str, object] | None, user_api_key_dict: UserAPIKeyAuth) -> None:
+    if values is None or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return
+    embedding_config: Final = as_str_mapping(values.get("litellm_embedding_config")) or {}
+    if any(credential_document_names_server_files(saved.get("api_key")) for saved in (values, embedding_config)):
+        raise ProxyException(
+            message=(
+                "Only proxy admins can save an api_key credential document that names certificate or key files on "
+                "the server. Put the PEM inline in the document's certificate and key fields instead."
+            ),
+            type=ProxyErrorTypes.auth_error.value,
+            code=status.HTTP_403_FORBIDDEN,
+            param="api_key",
+        )
+
+
 def reject_unopted_credential_document(api_key: object, general_settings: Mapping[str, object]) -> None:
     """A fallback may use a different provider, so a model group's permission cannot authorize a document."""
     if general_settings.get("allow_client_side_credentials") is not True and _is_credential_document(api_key):
@@ -1207,6 +1262,7 @@ def _check_banned_params(
             _reject_secret_references(body)
     if "api_key" in body:
         reject_unopted_credential_document(body["api_key"], general_settings)
+        reject_credential_document_naming_server_files(body["api_key"])
     for param in banned_params:
         if param not in body:
             continue
@@ -1395,6 +1451,75 @@ def _reject_url_valued_fallback_target(value: str) -> None:
         )
 
 
+_OWN_GIGACHAT_CREDENTIALS: Final[tuple[str, ...]] = ("api_key", "gigachat_access_token")
+
+
+def _sends_own_gigachat_credential(params: Mapping[str, object]) -> bool:
+    return any(is_credential_string(params.get(key)) for key in _OWN_GIGACHAT_CREDENTIALS)
+
+
+def _sets_unusable_gigachat_credential(params: Mapping[str, object]) -> bool:
+    return any(key in params and not is_credential_string(params.get(key)) for key in _OWN_GIGACHAT_CREDENTIALS)
+
+
+_GigachatLevel: TypeAlias = tuple[Mapping[str, object], tuple[Mapping[str, object], ...]]
+
+
+def _with_nested_gigachat_levels(
+    level: Mapping[str, object], inherited: tuple[Mapping[str, object], ...]
+) -> Iterator[_GigachatLevel]:
+    sources: Final = (level, *inherited)
+    yield level, sources
+    yield from ((nested, (nested, *sources)) for nested in _nested_configs(level))
+
+
+def _user_config_gigachat_levels(request_body: Mapping[str, object]) -> Iterator[_GigachatLevel]:
+    user_config: Final = _coerce_metadata_to_dict(request_body.get("user_config"))
+    if user_config is None:
+        return
+    defaults: Final = _coerce_metadata_to_dict(user_config.get("default_litellm_params"))
+    if defaults is not None:
+        yield from _with_nested_gigachat_levels(defaults, ())
+    inherited: Final = () if defaults is None else (defaults,)
+    for target in _iter_user_config_fallback_targets(user_config):
+        yield from _with_nested_gigachat_levels(target, inherited)
+    entries: Final = _mappings_in(user_config.get("model_list"))
+    deployments: Final = (_coerce_metadata_to_dict(entry.get("litellm_params")) for entry in entries)
+    for params in (deployment for deployment in deployments if deployment is not None):
+        yield from _with_nested_gigachat_levels(params, inherited)
+
+
+def _gigachat_levels(request_body: Mapping[str, object]) -> Iterator[_GigachatLevel]:
+    yield from _with_nested_gigachat_levels(request_body, ())
+    fallback_targets: Final = iter_request_fallback_targets(request_body)
+    for target in (target for target in fallback_targets if isinstance(target, Mapping)):
+        yield from _with_nested_gigachat_levels(target, ())
+    yield from _user_config_gigachat_levels(request_body)
+
+
+def _sets_gigachat_auth_url(params: Mapping[str, object]) -> bool:
+    return not is_blank_credential(params.get("gigachat_auth_url"))
+
+
+def _leaves_gigachat_auth_url_without_own_credential(level: _GigachatLevel) -> bool:
+    params, sources = level
+    return _sets_gigachat_auth_url(params) and not any(map(_sends_own_gigachat_credential, sources))
+
+
+def _reject_gigachat_auth_url_without_own_credential(request_body: Mapping[str, object]) -> None:
+    levels: Final = tuple(_gigachat_levels(request_body))
+    if not any(_sets_gigachat_auth_url(params) for params, _ in levels):
+        return
+    if any(_sets_unusable_gigachat_credential(params) for params, _ in levels) or any(
+        map(_leaves_gigachat_auth_url_without_own_credential, levels)
+    ):
+        raise ValueError(
+            "Rejected Request: a request that sets gigachat_auth_url must also send its own api_key or "
+            "gigachat_access_token, and every api_key or gigachat_access_token it sets must be a non-empty string, "
+            "so the model's own GigaChat credentials are never sent to a token URL the request chose."
+        )
+
+
 def is_request_body_safe(
     request_body: Mapping[str, object],
     general_settings: Mapping[str, object],
@@ -1546,6 +1671,7 @@ def is_request_body_safe(
         opt_in_groups=opt_in_groups,
         defer_model_checks=defer_model_checks,
     )
+    _reject_user_config_redis(request_body.get("user_config"))
     litellm_params: Final = _coerce_metadata_to_dict(request_body.get("litellm_params"))
     if litellm_params is not None:
         _reject_request_credential_params(litellm_params, manages_deployments=manages_deployments)
@@ -1564,7 +1690,9 @@ def is_request_body_safe(
             )
     for user_config_params in _user_config_litellm_params(request_body):
         reject_api_key_secret_reference(user_config_params)
+        reject_credential_document_naming_server_files(user_config_params.get("api_key"))
         _reject_user_config_secret_references(user_config_params)
+    _reject_gigachat_auth_url_without_own_credential(request_body)
     return True
 
 
@@ -1604,6 +1732,21 @@ def _mappings_within(value: object, depth: int) -> Iterator[Mapping[str, object]
 
 def _fallbacks_only(extra_body: Mapping[str, object]) -> Mapping[str, object]:
     return MappingProxyType({key: value for key, value in extra_body.items() if key == "fallbacks"})
+
+
+_USER_CONFIG_REDIS_SETTINGS: Final = ("redis_url", "redis_host", "redis_port", "redis_password", "redis_db")
+
+
+def _reject_user_config_redis(user_config: object) -> None:
+    """The router a request's ``user_config`` builds fills any Redis setting it leaves out from the proxy's own
+    ``REDIS_*`` environment, so a Redis the request names would receive the proxy's Redis credentials."""
+    config: Final = _coerce_metadata_to_dict(user_config) or {}
+    named: Final = next((setting for setting in _USER_CONFIG_REDIS_SETTINGS if config.get(setting) is not None), None)
+    if named is not None:
+        raise ValueError(
+            f"Rejected Request: user_config.{named} is not allowed in the request body, since the proxy connects "
+            "only to a Redis its admin configures."
+        )
 
 
 def _stored_credential_name_only(params: Mapping[str, object]) -> Mapping[str, object]:
@@ -2085,6 +2228,14 @@ def route_in_additonal_public_routes(current_route: str):
         return False
 
 
+def route_without_root_path(path: str, root_path: str) -> str:
+    # Starlette's get_route_path: auth must see the route the request is dispatched to, so root_path
+    # comes off only as written and on a whole segment.
+    if root_path and (path == root_path or path.startswith(root_path + "/")):
+        return path[len(root_path) :] or "/"
+    return path
+
+
 def get_request_route(request: Request) -> str:
     """
     Resolve the request route from the ASGI scope, with ``root_path`` stripped.
@@ -2105,16 +2256,10 @@ def get_request_route(request: Request) -> str:
         if not isinstance(scope, dict):
             return str(request.url.path)
         scope_fields: Final[Mapping[str, object]] = MappingProxyType(scope)
-        raw_path: Final[str] = str(scope_fields.get("path", request.url.path))
-        root_path: Final[str] = str(scope_fields.get("app_root_path", scope_fields.get("root_path", "")))
-        if not isinstance(raw_path, str):
-            return str(request.url.path)
-        # Starlette's get_route_path: auth must see the route the request is dispatched to, so root_path
-        # comes off only as written and on a whole segment.
-        if root_path and (raw_path == root_path or raw_path.startswith(root_path + "/")):
-            stripped: Final = raw_path[len(root_path) :]
-            return stripped or "/"
-        return raw_path
+        return route_without_root_path(
+            str(scope_fields.get("path", request.url.path)),
+            str(scope_fields.get("app_root_path", scope_fields.get("root_path", ""))),
+        )
     except Exception as e:
         verbose_proxy_logger.debug(
             "error on get_request_route: %s, defaulting to request.url.path=%s", e, request.url.path

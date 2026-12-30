@@ -247,6 +247,13 @@ describe("isModelCompatibleWithEndpoint / filterModelsForEndpoint", () => {
     expect(isModelCompatibleWithEndpoint(batchModel, EndpointType.REALTIME)).toBe(false);
   });
 
+  it("lists interactions-mode models for the interactions endpoint only", () => {
+    const omniModel: ModelGroup = { model_group: "gemini-omni", mode: "interactions" };
+    expect(isModelCompatibleWithEndpoint(omniModel, EndpointType.INTERACTIONS)).toBe(true);
+    expect(isModelCompatibleWithEndpoint(omniModel, EndpointType.CHAT)).toBe(false);
+    expect(determineEndpointType("gemini-omni", [omniModel])).toBe(EndpointType.INTERACTIONS);
+  });
+
   it("keeps completion-mode models for the chat endpoint", () => {
     const completionModel: ModelGroup = { model_group: "davinci-002", mode: "completion" };
     expect(isModelCompatibleWithEndpoint(completionModel, EndpointType.CHAT)).toBe(true);

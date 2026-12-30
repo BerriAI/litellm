@@ -31,6 +31,7 @@ from ..common_utils import (
     error_response_text,
     get_all_bedrock_regions,
     strip_bedrock_runtime_route_suffix,
+    task_budget_betas,
 )
 from .invoke_handler import AWSEventStreamDecoder, make_call
 
@@ -398,7 +399,11 @@ class BedrockConverseLLM(BaseAWSLLM):
             headers = {"Content-Type": "application/json", **extra_headers}
 
         # Filter beta headers in HTTP headers before making the request
-        headers = update_headers_with_filtered_beta(headers=headers, provider="bedrock_converse")
+        headers = update_headers_with_filtered_beta(
+            headers=headers,
+            provider="bedrock_converse",
+            keep=task_budget_betas(optional_params.get("output_config")),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # optional_params is a bare dict
+        )
 
         ### ROUTING (ASYNC, STREAMING, SYNC)
         if acompletion:
