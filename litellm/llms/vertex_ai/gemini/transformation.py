@@ -776,7 +776,7 @@ def process_gemini_media(
             _blob: Final[BlobType] = {"data": image["data"], "mime_type": image["media_type"]}
             part = {"inline_data": cast(BlobType, _blob)}
             return _apply_gemini_metadata(part, model, media_resolution_enum, video_metadata, custom_llm_provider)
-        raise litellm.BadRequestError(
+        raise litellm.ImageFetchError(
             message=f"Invalid image received - {image_url[:_MAX_ECHOED_IMAGE_URL_CHARS]}",
             model=model or "",
             llm_provider=custom_llm_provider or "vertex_ai",
