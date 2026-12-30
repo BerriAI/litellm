@@ -327,6 +327,34 @@ def test_responses_call_folds_developer_items_and_keeps_the_closing_one_as_a_sys
     )
 
 
+@respx.mock
+def test_responses_call_stores_a_folded_developer_item_and_sends_the_closing_one_as_a_user_turn_on_a_system_first_deployment() -> (
+    None
+):
+    route: Final = _fireworks_responses_route("accounts/fireworks/models/qwen3p8-2p4t-a95b")
+    litellm.responses(
+        model="fireworks_ai/accounts/fireworks/models/qwen3p8-2p4t-a95b",
+        input=[
+            {"role": "user", "content": "Hi there"},
+            {"role": "developer", "content": "Answer with exactly one word."},
+            {"role": "user", "content": "What is the capital of France?"},
+            {"type": "message", "role": "assistant", "content": "Paris"},
+            {"role": "developer", "content": "Reply with PONG."},
+        ],
+        model_info={"id": "deployment-1", "supports_mid_conversation_system": False},
+        api_key="fw-test-key",
+    )
+    body: Final = _routed_body(route)
+    assert body.get("instructions") is None
+    assert tuple(body["input"]) == (
+        {"type": "message", "role": "system", "content": "Answer with exactly one word."},
+        {"role": "user", "content": "Hi there"},
+        {"role": "user", "content": "What is the capital of France?"},
+        {"type": "message", "role": "assistant", "content": "Paris"},
+        {"role": "user", "content": "Reply with PONG.", "type": "message"},
+    )
+
+
 def test_responses_call_folds_instructions_and_developer_item_into_instructions_with_reasoning_replayed() -> None:
     client: Final = _mock_http_client(_fireworks_response("accounts/fireworks/models/qwen3p8-2p4t-a95b"))
     with patch(HTTPX_CLIENT_FACTORY, return_value=client):
