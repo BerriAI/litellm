@@ -13,6 +13,7 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
     await_llm_call_cancelling_on_disconnect,
+    cancel_on_disconnect_enabled,
     log_llm_api_exception,
     resolve_litellm_call_id,
 )
@@ -85,7 +86,7 @@ async def rerank(
         ### CALL HOOKS ### - modify incoming data / reject request before calling the model
         data = await proxy_logging_obj.pre_call_hook(user_api_key_dict=user_api_key_dict, data=data, call_type="rerank")
 
-        cancel_on_disconnect: Final = bool(general_settings.get("cancel_on_disconnect", False))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # untyped general_settings
+        cancel_on_disconnect: Final = cancel_on_disconnect_enabled(general_settings)  # pyright: ignore[reportUnknownArgumentType]  # untyped general_settings
         if cancel_on_disconnect:
             logging_obj, data = litellm.utils.function_setup(  # rebind-ok: the except block logs this request data
                 original_function=CallTypes.arerank.value,
