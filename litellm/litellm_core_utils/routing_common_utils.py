@@ -37,6 +37,7 @@ from litellm.types.utils import (
 _V = TypeVar("_V")
 
 MID_STREAM_CONTINUATION_KWARG: Final = "_mid_stream_continuation"
+SPEND_ONLY_TEAM_ID_METADATA_KEY: Final = "user_api_key_team_id_is_spend_label"
 ROUTER_ONLY_CALL_KWARGS: Final = frozenset({"silent_model", "include_fallback_errors", MID_STREAM_CONTINUATION_KWARG})
 _DEPLOYMENT_ROWS_ADAPTER: Final[TypeAdapter[tuple[Mapping[str, object], ...]]] = TypeAdapter(
     tuple[Mapping[str, object], ...]
@@ -184,12 +185,15 @@ def team_may_use_deployment(owner_team_id: object, team_id: str | None) -> bool:
 
 
 def get_request_team_id(request_kwargs: Mapping[str, object] | None) -> str | None:
-    """The caller's team id, from whichever metadata bucket this surface writes to."""
+    """The caller's team id, from whichever metadata bucket this surface writes to. A team id the proxy
+    marked as a spend-only label is not the caller's team."""
     if request_kwargs is None:
         return None
     for bucket_name in ("metadata", "litellm_metadata"):
-        bucket = request_kwargs.get(bucket_name)
-        team_id = bucket.get("user_api_key_team_id") if isinstance(bucket, Mapping) else None
+        bucket = as_str_mapping(request_kwargs.get(bucket_name))
+        if bucket is None or bucket.get(SPEND_ONLY_TEAM_ID_METADATA_KEY) is True:
+            continue
+        team_id = bucket.get("user_api_key_team_id")
         if isinstance(team_id, str) and team_id:
             return team_id
     return None

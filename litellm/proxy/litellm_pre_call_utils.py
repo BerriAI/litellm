@@ -511,6 +511,7 @@ def sanitize_for_log(value: object) -> str:
 
 
 from litellm.litellm_core_utils.routing_common_utils import (
+    SPEND_ONLY_TEAM_ID_METADATA_KEY,
     metadata_defaults_under_request,
     resolve_model_group_alias,
 )
@@ -3263,7 +3264,12 @@ class LiteLLMProxyRequestSetup:
             data[_metadata_variable_name] = {  # rebind-ok: sanitize the legacy request metadata before trusted stamping
                 key: value for key, value in incoming_metadata.items() if key not in protected_keys
             }
-        data[_metadata_variable_name].update(user_api_key_logged_metadata)
+        spend_only_team_label: Final = (
+            {SPEND_ONLY_TEAM_ID_METADATA_KEY: True}
+            if not user_api_key_dict.team_id and user_api_key_dict.mcp_passthrough_team_id
+            else {}
+        )
+        data[_metadata_variable_name].update({**user_api_key_logged_metadata, **spend_only_team_label})
         data[_metadata_variable_name]["user_api_key"] = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
 
         # Key-owned agent_id for spend attribution; keep existing (e.g. from header) if key has none
