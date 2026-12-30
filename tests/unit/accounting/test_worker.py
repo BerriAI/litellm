@@ -120,6 +120,11 @@ def _transaction_over(ledger: _LedgerSQL, leader: str | None = None) -> MagicMoc
     async def query(statement: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if '"LiteLLM_CronJob"' in statement:
             return ({"taken_at": "2026-01-01 00:00:00"},) if leader in (None, args[0]) else ()
+        if "FOR NO KEY UPDATE OF current_key" in statement:
+            return tuple(
+                {"queued_token": token, "current_token": token}
+                for token in TypeAdapter(list[str]).validate_python(args[0])
+            )
         return await ledger.query(statement, *args)
 
     async def execute(statement: str, *args: object) -> int:

@@ -5,7 +5,7 @@ Handles finding keys that need rotation based on their individual schedules.
 """
 
 from collections.abc import Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Final
 
 from litellm._logging import verbose_proxy_logger
@@ -20,6 +20,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.hooks.key_management_event_hooks import KeyManagementEventHooks
 from litellm.proxy.management_endpoints.key_management_endpoints import (  # noqa: F401  # legacy module exports
+    ROTATED_KEY_SPEND_RETENTION,
     _calculate_key_rotation_time,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     calculate_key_rotation_time,
     regenerate_key_fn,
@@ -36,9 +37,6 @@ if TYPE_CHECKING:
     from prisma import models as prisma_models
 
     from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
-
-
-ROTATED_KEY_SPEND_RETENTION: Final = timedelta(days=1)
 
 
 class KeyRotationManager:

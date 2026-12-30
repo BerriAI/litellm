@@ -668,13 +668,9 @@ async def _spend_update_tx(
 
 
 # A regenerate that commits while the lookup waits on its row lock drops that row from the result, so look again.
-_ROTATED_KEY_LOOKUP_ATTEMPTS: Final = 3
+_CURRENT_KEY_LOOKUP_ATTEMPTS: Final = 3
 
-_LIVE_KEY_TOKENS_SQL: Final = """
-SELECT token FROM "LiteLLM_VerificationToken" WHERE token = ANY($1::text[]) ORDER BY token FOR NO KEY UPDATE
-"""
-
-_ROTATED_KEY_TOKENS_SQL: Final = """
+_CURRENT_KEY_TOKENS_SQL: Final = """
 WITH RECURSIVE rotated(queued_token, token, hops) AS (
     SELECT token, active_token_id, 1
     FROM "LiteLLM_DeprecatedVerificationToken"
@@ -684,10 +680,15 @@ WITH RECURSIVE rotated(queued_token, token, hops) AS (
     FROM rotated
     JOIN "LiteLLM_DeprecatedVerificationToken" AS next_rotation ON next_rotation.token = rotated.token
     WHERE rotated.hops < 10
+),
+resolved(queued_token, token) AS (
+    SELECT token, token FROM "LiteLLM_VerificationToken" WHERE token = ANY($1::text[])
+    UNION ALL
+    SELECT queued_token, token FROM rotated
 )
-SELECT rotated.queued_token AS queued_token, current_key.token AS current_token
-FROM rotated
-JOIN "LiteLLM_VerificationToken" AS current_key ON current_key.token = rotated.token
+SELECT resolved.queued_token AS queued_token, current_key.token AS current_token
+FROM resolved
+JOIN "LiteLLM_VerificationToken" AS current_key ON current_key.token = resolved.token
 ORDER BY current_key.token
 FOR NO KEY UPDATE OF current_key
 """
@@ -698,27 +699,21 @@ async def _spend_by_current_token(
 ) -> Mapping[str, float]:
     """Spend queued under a hash that /key/regenerate has since replaced is charged to the key's current hash.
 
-    Both reads lock the rows they return, so a regenerate cannot move a key to a new hash between the read and the
-    increment that follows it in this transaction.
+    The read locks every key row it returns, in token order, so a regenerate cannot move a key to a new hash between
+    the read and the increment that follows it in this transaction.
     """
-    live: Final = frozenset(
-        str(row["token"]) for row in await transaction.query_raw(_LIVE_KEY_TOKENS_SQL, list(key_list_transactions))
-    )
-    replaced: Final = [token for token in key_list_transactions if token not in live]
-    if not replaced:
-        return key_list_transactions
-    rotated: Final[dict[str, str]] = {}  # mutable-ok: filled over the lookup attempts below
-    for _ in range(_ROTATED_KEY_LOOKUP_ATTEMPTS):
-        unresolved = [token for token in replaced if token not in rotated]
+    current: Final[dict[str, str]] = {}  # mutable-ok: filled over the lookup attempts below
+    for _ in range(_CURRENT_KEY_LOOKUP_ATTEMPTS):
+        unresolved = [token for token in key_list_transactions if token not in current]
         if not unresolved:
             break
-        rotated.update(
-            (str(row["queued_token"]), str(row["current_token"]))
-            for row in await transaction.query_raw(_ROTATED_KEY_TOKENS_SQL, unresolved)
-        )
+        found = await transaction.query_raw(_CURRENT_KEY_TOKENS_SQL, unresolved)
+        if not found:
+            break
+        current.update((str(row["queued_token"]), str(row["current_token"])) for row in found)
     spend: Final[dict[str, float]] = {}  # mutable-ok: sums the queued hashes that resolve to one key
     for token, response_cost in key_list_transactions.items():
-        current_token = rotated.get(token, token)
+        current_token = current.get(token, token)
         spend[current_token] = spend.get(current_token, 0.0) + response_cost
     return spend
 

@@ -7270,6 +7270,9 @@ def _grace_period_seconds(requested: str | None) -> int | _InvalidGracePeriod:
         return 0
 
 
+ROTATED_KEY_SPEND_RETENTION: Final = timedelta(days=1)
+
+
 async def _insert_deprecated_key(
     tx: _KeyUpdateTx,
     old_token_hash: str,
@@ -7294,6 +7297,9 @@ async def _insert_deprecated_key(
                 "revoke_at": revoke_at,
             },
         },
+    )
+    await tx.litellm_deprecatedverificationtoken.delete_many(
+        where={"revoke_at": {"lt": datetime.now(timezone.utc) - ROTATED_KEY_SPEND_RETENTION}}
     )
     verbose_proxy_logger.debug("Deprecated key retained until %s", revoke_at)
 
