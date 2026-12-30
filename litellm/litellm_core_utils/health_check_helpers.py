@@ -229,10 +229,13 @@ def wildcard_health_check_models(wildcard: str, custom_llm_provider: str) -> tup
     ranked_model_ids: Final = tuple(
         (ranked_model.model.removeprefix(provider_prefix), ranked_model)
         for ranked_model in rank_chat_models_from_llm_provider(custom_llm_provider)
-        if not _priced_per_generated_clip(ranked_model.model, custom_llm_provider)
     )
+    unbilled_model_ids: Final = tuple(
+        ranked for ranked in ranked_model_ids if not _priced_per_generated_clip(ranked[1].model, custom_llm_provider)
+    )
+    served_unbilled: Final = tuple(ranked for ranked in unbilled_model_ids if model_regex.fullmatch(ranked[0]))
     served_model_ids: Final = sorted(
-        (ranked for ranked in ranked_model_ids if model_regex.fullmatch(ranked[0])),
+        served_unbilled or (ranked for ranked in ranked_model_ids if model_regex.fullmatch(ranked[0])),
         key=lambda ranked: (ranked[1].is_past_deprecation_date, ranked[1].route_rank, ranked[1].cost, ranked[0]),
     )
     served_probes: Final = itertools.islice(
@@ -240,7 +243,8 @@ def wildcard_health_check_models(wildcard: str, custom_llm_provider: str) -> tup
         WILDCARD_HEALTH_CHECK_SERVED_MODEL_COUNT,
     )
     provider_probes: Final = (
-        f"{provider_prefix}{model_id}" for model_id, _ in ranked_model_ids[:WILDCARD_HEALTH_CHECK_PROVIDER_MODEL_COUNT]
+        f"{provider_prefix}{model_id}"
+        for model_id, _ in unbilled_model_ids[:WILDCARD_HEALTH_CHECK_PROVIDER_MODEL_COUNT]
     )
     return tuple(dict.fromkeys((*served_probes, *provider_probes)))
 
