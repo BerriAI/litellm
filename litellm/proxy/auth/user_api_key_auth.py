@@ -540,7 +540,7 @@ async def body_check_served_models(
             dict.fromkeys(
                 (
                     *request_fallback_model_names(request_data),
-                    *router_settings_fallback_model_names(router_settings, (*selected_names, *models)),
+                    *router_settings_fallback_model_names(router_settings, (*selected_names, *models), request_data),
                 )
             )
         ),

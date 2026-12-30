@@ -14179,16 +14179,22 @@ async def test_only_a_proxy_admin_may_name_a_stored_credential_in_a_request_body
 @pytest.mark.asyncio
 @pytest.mark.parametrize("field", ["vertex_project", "vertex_location"])
 @pytest.mark.parametrize(
-    "key_fields, body_model, is_allowed",
+    "key_fields, body_model, body_fallbacks, is_allowed",
     [
-        ({}, "no-vertex", True),
-        ({"router_settings": {"fallbacks": [{"no-vertex": ["no-vertex-backup"]}]}}, "no-vertex", True),
-        ({"router_settings": {"fallbacks": [{"no-vertex": ["pinned-vertex"]}]}}, "no-vertex", False),
-        ({"router_settings": {"model_group_alias": {"no-vertex": "pinned-vertex"}}}, "no-vertex", False),
-        ({"router_settings": {"fallbacks": [{"no-vertex": ["opted-in-vertex"]}]}}, "no-vertex", True),
-        ({"router_settings": {"fallbacks": [{"no-vertex": ["pinned-vertex"]}]}}, "opted-in-vertex", True),
-        ({"router_settings": {"fallbacks": [{"*": ["pinned-vertex"]}]}}, "opted-in-vertex", False),
-        ({}, "smart-router", True),
+        ({}, "no-vertex", None, True),
+        ({"router_settings": {"fallbacks": [{"no-vertex": ["no-vertex-backup"]}]}}, "no-vertex", None, True),
+        ({"router_settings": {"fallbacks": [{"no-vertex": ["pinned-vertex"]}]}}, "no-vertex", None, False),
+        ({"router_settings": {"model_group_alias": {"no-vertex": "pinned-vertex"}}}, "no-vertex", None, False),
+        ({"router_settings": {"fallbacks": [{"no-vertex": ["opted-in-vertex"]}]}}, "no-vertex", None, True),
+        ({"router_settings": {"fallbacks": [{"no-vertex": ["pinned-vertex"]}]}}, "opted-in-vertex", None, True),
+        ({"router_settings": {"fallbacks": [{"*": ["pinned-vertex"]}]}}, "opted-in-vertex", None, False),
+        (
+            {"router_settings": {"fallbacks": [{"no-vertex": ["pinned-vertex"]}]}},
+            "no-vertex",
+            ["no-vertex-backup"],
+            True,
+        ),
+        ({}, "smart-router", None, True),
     ],
     ids=[
         "plain_group",
@@ -14198,6 +14204,7 @@ async def test_only_a_proxy_admin_may_name_a_stored_credential_in_a_request_body
         "router_settings_fallback_to_opted_in_vertex",
         "another_models_router_settings_fallback_to_pinned_vertex",
         "router_settings_generic_fallback_to_pinned_vertex",
+        "request_fallbacks_replace_the_router_settings_fallback",
         "strategy_router_leaves_the_field_to_its_tiers",
     ],
 )
@@ -14206,6 +14213,7 @@ async def test_body_vertex_fields_are_checked_against_every_model_the_key_can_be
     field: str,
     key_fields: Mapping[str, object],
     body_model: str,
+    body_fallbacks: list[str] | None,
     is_allowed: bool,
 ) -> None:
     from litellm.proxy.utils import ProxyLogging
@@ -14258,7 +14266,12 @@ async def test_body_vertex_fields_are_checked_against_every_model_the_key_can_be
                 "type": "http.request",
                 "more_body": False,
                 "body": json.dumps(
-                    {"model": body_model, "messages": [{"role": "user", "content": "hi"}], field: "caller-chosen"}
+                    {
+                        "model": body_model,
+                        "messages": [{"role": "user", "content": "hi"}],
+                        field: "caller-chosen",
+                        **({} if body_fallbacks is None else {"fallbacks": body_fallbacks}),
+                    }
                 ).encode(),
             }
         ),

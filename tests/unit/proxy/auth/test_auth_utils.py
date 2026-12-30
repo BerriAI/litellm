@@ -9410,25 +9410,53 @@ def test_a_strategy_router_group_leaves_vertex_fields_to_the_tier_it_picks(param
     assert check(served_models=("smart-router",)) is True
 
 
+_KEY_FALLBACK_AND_CONTEXT_WINDOW_FALLBACK: Final = {
+    "fallbacks": [{"openai/requested": ["pinned"]}],
+    "context_window_fallbacks": [{"openai/requested": ["bigger"]}],
+}
+
+
 @pytest.mark.parametrize(
-    "router_settings, expected",
+    "router_settings, request_body, expected",
     [
-        ({"fallbacks": [{"requested": ["first"]}, {"first": ["second"]}]}, ("first", "second")),
-        ({"fallbacks": [{"another-model": ["pinned"]}]}, ()),
-        ({"fallbacks": [{"*": ["generic"]}]}, ("generic",)),
-        ({"context_window_fallbacks": [{"requested": ["bigger"]}]}, ("bigger",)),
-        ({"content_policy_fallbacks": [{"requested": ["safer"]}]}, ("safer",)),
+        ({"fallbacks": [{"openai/requested": ["first"]}, {"first": ["second"]}]}, {}, ("first", "second")),
+        ({"fallbacks": [{"another-model": ["pinned"]}]}, {}, ()),
+        ({"fallbacks": [{"*": ["generic"]}]}, {}, ("generic",)),
+        ({"fallbacks": [{"*": ["generic"]}, {"openai/requested": ["specific"]}, {"specific": []}]}, {}, ("specific",)),
+        ({"fallbacks": [{"requested": ["pinned"]}]}, {}, ("pinned",)),
+        ({"fallbacks": [{"another-model": ["unused"], "openai/requested": ["pinned"]}]}, {}, ()),
+        ({"fallbacks": ["pinned"]}, {}, ("pinned",)),
         (
-            {"default_fallbacks": ["default"], "fallbacks": [{"default": ["after-default"]}]},
-            ("after-default", "default"),
+            {"fallbacks": [{"openai/requested": [{"model": "pinned", "fallbacks": ["nested"]}]}]},
+            {},
+            ("nested", "pinned"),
         ),
+        ({"context_window_fallbacks": [{"openai/requested": ["bigger"]}]}, {}, ("bigger",)),
+        ({"content_policy_fallbacks": [{"openai/requested": ["safer"]}]}, {}, ("safer",)),
+        ({"default_fallbacks": ["default"]}, {}, ()),
+        (_KEY_FALLBACK_AND_CONTEXT_WINDOW_FALLBACK, {"fallbacks": ["own"]}, ("bigger",)),
+        (_KEY_FALLBACK_AND_CONTEXT_WINDOW_FALLBACK, {"user_config": {"fallbacks": ["own"]}}, ("bigger",)),
     ],
-    ids=["chained", "another_models_fallback", "generic", "context_window", "content_policy", "default_fallbacks"],
+    ids=[
+        "chained",
+        "another_models_fallback",
+        "generic",
+        "generic_behind_a_specific_chain",
+        "keyed_without_the_provider_prefix",
+        "only_the_first_key_of_an_entry",
+        "plain_list",
+        "nested_in_a_target",
+        "context_window",
+        "content_policy",
+        "default_fallbacks_never_apply_per_request",
+        "request_sends_its_own_fallbacks",
+        "request_user_config_sends_its_own_fallbacks",
+    ],
 )
-def test_router_settings_fallbacks_count_only_what_the_requested_model_can_reach(
-    router_settings: dict[str, object], expected: tuple[str, ...]
+def test_router_settings_fallbacks_count_only_what_the_router_would_send_the_requested_model_to(
+    router_settings: dict[str, object], request_body: dict[str, object], expected: tuple[str, ...]
 ) -> None:
-    assert router_settings_fallback_model_names(router_settings, ("requested",)) == expected
+    assert router_settings_fallback_model_names(router_settings, ("openai/requested",), request_body) == expected
 
 
 @pytest.mark.parametrize("param", _VERTEX_TARGET_PARAMS)

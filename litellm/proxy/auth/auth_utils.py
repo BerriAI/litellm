@@ -46,7 +46,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     is_credential_string,
 )
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS, STORED_S3_BUCKET_PARAM
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, prompt_management_callback_names
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, prompt_management_callback_names
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, reject_api_key_secret_reference
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
@@ -1430,48 +1430,49 @@ def model_name_holds_a_newline(name: object) -> bool:
     return isinstance(name, str) and "\n" in name
 
 
-def _keyed_fallback_entry(entry: object) -> Mapping[str, object] | None:
-    keyed: Final = as_str_mapping(entry)
-    if not keyed or not all(as_object_list(targets) is not None for targets in keyed.values()):
-        return None
-    return keyed
+@dataclass(frozen=True, slots=True)
+class _RouterSettingsFallbacks:
+    router_settings: Mapping[str, object]
+    fields: tuple[str, ...]
 
 
-def _keyed_fallback_targets(value: object, sources: frozenset[str]) -> Iterator[str | Mapping[str, object]]:
-    for entry in as_object_list(value) or ():
-        if (keyed := _keyed_fallback_entry(entry)) is None:
-            yield from _iter_fallback_targets([entry], 0)
-            continue
-        for primary, targets in keyed.items():
-            if primary in sources or primary == "*":
-                yield from _iter_fallback_targets(targets, 0)
+def _router_settings_fallback_targets(fallbacks: _RouterSettingsFallbacks, model: str) -> Iterator[str]:
+    from litellm.router_utils.fallback_event_handlers import continuation_fallback_targets
+
+    targets: Final = chain.from_iterable(
+        continuation_fallback_targets(fallbacks.router_settings.get(field), (model,)) for field in fallbacks.fields
+    )
+    nested: Final = chain.from_iterable(_iter_fallback_targets([target], 0) for target in targets)
+    return (name for target in nested if (name := fallback_target_model_name(target)) is not None)
 
 
 def _router_settings_fallback_hop(
-    frontier_and_reached: tuple[frozenset[str], frozenset[str]], router_settings: Mapping[str, object]
+    frontier_and_reached: tuple[frozenset[str], frozenset[str]], fallbacks: _RouterSettingsFallbacks
 ) -> tuple[frozenset[str], frozenset[str]]:
     frontier, reached = frontier_and_reached
-    targets: Final = chain.from_iterable(
-        _keyed_fallback_targets(router_settings.get(field), frontier) for field in _FALLBACK_FIELDS
-    )
     next_hop: Final = (
-        frozenset(name for target in targets if (name := fallback_target_model_name(target)) is not None) - reached
+        frozenset(chain.from_iterable(_router_settings_fallback_targets(fallbacks, model) for model in frontier))
+        - reached
     )
     return next_hop, reached | next_hop
 
 
 def router_settings_fallback_model_names(
-    router_settings: Mapping[str, object], models: tuple[str, ...]
+    router_settings: Mapping[str, object], models: tuple[str, ...], request_body: Mapping[str, object]
 ) -> tuple[str, ...]:
-    defaults: Final = frozenset(
-        name
-        for target in _iter_fallback_targets(router_settings.get("default_fallbacks"), 0)
-        if (name := fallback_target_model_name(target)) is not None
+    """The groups key or team router_settings fallbacks send `models` to, matched the way the router matches them.
+
+    A fallback field the request sets itself, top level or in user_config, replaces the key's for that request.
+    """
+    user_config: Final = as_str_mapping(request_body.get("user_config")) or MappingProxyType({})
+    fallbacks: Final = _RouterSettingsFallbacks(
+        router_settings=router_settings,
+        fields=tuple(field for field in _FALLBACK_FIELDS if field not in request_body and field not in user_config),
     )
-    start: Final = frozenset(models) | defaults
-    hops: Final = accumulate(repeat(router_settings), _router_settings_fallback_hop, initial=(start, start))
+    start: Final = frozenset(models)
+    hops: Final = accumulate(repeat(fallbacks), _router_settings_fallback_hop, initial=(start, start))
     _, reached = next(hop for hop in hops if not hop[0])
-    return tuple(sorted(reached - frozenset(models)))
+    return tuple(sorted(reached - start))
 
 
 def request_fallback_model_names(request_body: Mapping[str, object]) -> tuple[str, ...]:
