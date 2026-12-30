@@ -127,7 +127,6 @@ CHAT_PARAM_CONTRACTS: Final[Mapping[str, ParamContract]] = {
             }
         }
     ),
-    "mcp_servers": _rejected_unless_dropped("mcp_servers"),
     "container": _rejected_unless_dropped("container"),
     "context_management": _forwarded_as({}),
     "compaction": _rejected_unless_dropped("compaction"),
@@ -136,6 +135,16 @@ CHAT_PARAM_CONTRACTS: Final[Mapping[str, ParamContract]] = {
     "speed": _rejected_unless_dropped("speed"),
     "inference_geo": _rejected_unless_dropped("inference_geo"),
     "safeguards": _forwarded_as({}),
+    "thread": ParamContract(
+        drop_params_off=Rejected(
+            'litellm.BadRequestError: AzureException BadRequestError - {"type": "error", "error": '
+            '{"type": "invalid_request_error", "message": "message threads are not supported for provider azure. '
+            "Send the request without thread, or set drop_params to serve it without a server-side thread\", "
+            '"details": {"error_code": "thread_unsupported_request"}}}',
+            error_details={"error_code": "thread_unsupported_request"},
+        ),
+        drop_params_on=Forwarded({}),
+    ),
     "resumption": _rejected_unless_dropped("resumption"),
     "server_timeout_minutes": _rejected_unless_dropped("server_timeout_minutes"),
     "diagnostics": _rejected_unless_dropped("diagnostics"),
@@ -144,6 +153,7 @@ CHAT_PARAM_CONTRACTS: Final[Mapping[str, ParamContract]] = {
 RESPONSES_PARAM_CONTRACTS: Final[Mapping[str, ParamContract]] = {
     "tools": _forwarded_as(_RESPONSES_TOOLS),
     "tool_choice": _forwarded_as({**_RESPONSES_TOOLS, "tool_choice": {"type": "function", "name": "get_weather"}}),
+    "mcp_servers": _rejected_unless_dropped("mcp_servers"),
 }
 
 
@@ -156,7 +166,9 @@ def _reaches_azure(param: str, azure_error: str) -> str:
 
 KNOWN_BUGS: Final[Mapping[str, str]] = {
     "top_k": _reaches_azure("top_k", "Unknown parameter: 'top_k'. Did you mean 'top_p'?"),
-    "mcp_servers": _reaches_azure("mcp_servers", "Unknown parameter: 'mcp_servers'."),
+    "mcp_servers": "`mcp_servers` reaches the Azure Responses API unchanged with or without drop_params, next to its "
+    "`mcp_toolset` tool rewritten as a function tool named `litellm_unnamed_tool_0`, and Azure answers 400 "
+    "`Unknown parameter: 'mcp_servers'.`",
     "container": "the Anthropic `code_execution_20250825` tool sent with `container` reaches Azure chat completions "
     "unchanged with or without drop_params, and Azure answers 400 `Invalid value: 'code_execution_20250825'. "
     "Supported values are: 'function' and 'custom'.`",
@@ -174,7 +186,7 @@ DROPPED_BY_DROP_PARAMS: Final = frozenset({"speed"})
 
 
 def test_azure_contracts_cover_every_shared_param() -> None:
-    assert {"thread", *CHAT_PARAM_CONTRACTS, *RESPONSES_PARAM_CONTRACTS} == set(MESSAGES_PARAMS)
+    assert {*CHAT_PARAM_CONTRACTS, *RESPONSES_PARAM_CONTRACTS} == set(MESSAGES_PARAMS)
 
 
 @pytest.mark.parametrize("drop_params", DROP_PARAMS_SETTINGS, ids=lambda value: f"drop_params-{value}")
@@ -189,35 +201,3 @@ def test_messages_params_azure(param: str, drop_params: bool | None, gateway: Ga
     )
     assert_param_contract(base, param, contracts[param], drop_params, gateway, provider)
 
-
-@pytest.mark.parametrize("drop_params", (None, False), ids=lambda value: f"drop_params-{value}")
-def test_thread_is_rejected_on_azure(drop_params: bool | None, gateway: Gateway, provider: SharedProvider) -> None:
-    response: Final = gateway.request(
-        "POST",
-        CHAT_BASE.litellm_endpoint,
-        {
-            **CHAT_BASE.litellm_request,
-            **MESSAGES_PARAMS["thread"],
-            **({} if drop_params is None else {"drop_params": drop_params}),
-        },
-    )
-    assert provider.received() == ()
-    assert (response.status_code, response.json()) == (
-        400,
-        {
-            "type": "error",
-            "error": {
-                "type": "invalid_request_error",
-                "message": 'litellm.BadRequestError: AzureException BadRequestError - {"type": "error", "error": '
-                '{"type": "invalid_request_error", "message": "message threads are not supported for provider azure. '
-                "Send the request without thread, or set drop_params to serve it without a server-side thread\", "
-                '"details": {"error_code": "thread_unsupported_request"}}}\n\n'
-                f"LiteLLM: model group 'azure/{AZURE_MODEL}' failed with the error above. No fallback was attempted.",
-                "details": {"error_code": "thread_unsupported_request"},
-            },
-        },
-    )
-
-
-def test_thread_is_dropped_on_azure_with_drop_params(gateway: Gateway, provider: SharedProvider) -> None:
-    assert_param_contract(CHAT_BASE, "thread", _forwarded_as({}), True, gateway, provider)
