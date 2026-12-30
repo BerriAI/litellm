@@ -6,6 +6,7 @@ import copy
 import hashlib
 import io
 import json
+import logging
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -646,13 +647,20 @@ def _log_failed_guess(target: _RequestTarget, error: AnthropicError, failure: An
 
 
 def _log_resend(target: _RequestTarget, rejection: AnthropicError | Timeout) -> None:
+    host: Final = urlparse(target.api_base).hostname
     verbose_logger.info(
-        "%s at %s answered %s, so LiteLLM sends the request once more with a repair. The host said: %.500s",
+        "%s at %s answered %s, so LiteLLM sends the request once more with a repair",
         target.model,
-        urlparse(target.api_base).hostname,
+        host,
         rejection.status_code,
-        redact_string(str(rejection)),
     )
+    if verbose_logger.isEnabledFor(logging.DEBUG):
+        verbose_logger.debug(
+            "%s at %s answered the request before the repair with: %.500s",
+            target.model,
+            host,
+            redact_string(str(rejection)),
+        )
 
 
 def _send_repairing_rejected_requests(

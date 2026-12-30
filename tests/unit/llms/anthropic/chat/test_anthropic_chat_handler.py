@@ -6045,7 +6045,7 @@ async def test_anthropic_chat_bills_a_resend_that_times_out_over_the_default_tra
         "client": AsyncHTTPHandler(timeout=0.5) if is_async else HTTPHandler(timeout=0.5),
     }
     try:
-        with pytest.raises(litellm.Timeout) as caught, caplog.at_level(logging.INFO, logger="LiteLLM"):
+        with pytest.raises(litellm.Timeout) as caught, caplog.at_level(logging.DEBUG, logger="LiteLLM"):
             _ = await _replies(request, is_async=is_async, stream=stream)
     finally:
         release.set()
@@ -6054,7 +6054,10 @@ async def test_anthropic_chat_bills_a_resend_that_times_out_over_the_default_tra
 
     assert resend_arrived.is_set()
     assert _provider_billed_the_failure(caught.value)
-    assert any(rejection in record.getMessage() for record in caplog.records)
+    resend_lines: Final = [record for record in caplog.records if "sends the request once more" in record.getMessage()]
+    assert [record.levelno for record in resend_lines] == [logging.INFO]
+    assert rejection not in resend_lines[0].getMessage()
+    assert any(record.levelno == logging.DEBUG and rejection in record.getMessage() for record in caplog.records)
 
 
 @pytest.mark.asyncio
