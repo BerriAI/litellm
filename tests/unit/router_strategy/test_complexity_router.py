@@ -10645,7 +10645,6 @@ class TestRedactedLoggingDropsPromptText:
         "request_kwargs",
         [
             pytest.param({"turn_off_message_logging": True}, id="request"),
-            # The proxy stamps a key's or team's callback setting on the request as a string.
             pytest.param({"turn_off_message_logging": "True"}, id="key_or_team"),
             pytest.param({"metadata": {"turn_off_message_logging": True}}, id="request_metadata"),
         ],
