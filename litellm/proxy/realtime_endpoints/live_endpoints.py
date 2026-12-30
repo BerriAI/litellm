@@ -26,7 +26,14 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper, encrypt_value_helper
 from litellm.proxy.common_utils.http_parsing_utils import form_labelled_body_error
 from litellm.proxy.realtime_endpoints.live_delegation import authorize_live_delegation, deployment_delegation
-from litellm.proxy.realtime_endpoints.sideband import join_sideband, webrtc_calls_are_metered
+from litellm.proxy.realtime_endpoints.sideband import (
+    SIDEBAND_ATTACH_TIMEOUT_SECONDS,
+    SidebandClientWebSocket,
+    end_call,
+    join_sideband,
+    run_detached,
+    webrtc_calls_are_metered,
+)
 from litellm.realtime_api.main import live_guardrails_configured, live_session_upstream
 from litellm.types.llms.custom_http import httpxSpecialProvider
 
@@ -154,32 +161,49 @@ def _attachable_session(  # pyright: ignore[reportUnusedFunction]  # the attach 
     return None if owned is None else owned.session
 
 
-async def _start_live_billing_sideband(session: _LiveSession, user_api_key_dict: UserAPIKeyAuth) -> bool:
-    """Meter a WebRTC session from the proxy's own sideband, since its audio and usage bypass the proxy.
-    False when the sideband could not join the session."""
+async def _meter(
+    client: SidebandClientWebSocket,
+    session: _LiveSession,
+    user_api_key_dict: UserAPIKeyAuth,
+    attach: LiveAttach,
+    *,
+    limits_apply: bool = True,
+) -> None:
     from litellm.proxy.proxy_server import (
         _route_realtime_websocket_session,  # pyright: ignore[reportPrivateUsage]  # the WebSocket session route owns live metering
     )
 
+    await _route_realtime_websocket_session(
+        client,  # pyright: ignore[reportArgumentType]  # only the socket surface the session route reads
+        user_api_key_dict.model_copy(),
+        route_model=session.model,
+        model=None,
+        intent=None,
+        guardrails=None,
+        request_path=_LIVE_SESSIONS_PATH,
+        live_session_start={"type": "session.start", "session": {"model": session.model}},
+        live_attach=attach,
+        pinned_deployment_id=session.deployment_id,
+        limits_apply=limits_apply,
+    )
+
+
+async def _start_live_billing_sideband(session: _LiveSession, user_api_key_dict: UserAPIKeyAuth) -> bool:
+    """Meter a WebRTC session from the proxy's own sideband, since its audio and usage bypass the proxy.
+    False when the sideband could not join the session."""
     return await join_sideband(
         _LIVE_SESSIONS_PATH,
         session.session_id,
-        lambda client, metered_seconds: _route_realtime_websocket_session(
-            client,  # pyright: ignore[reportArgumentType]  # only the socket surface the session route reads
-            user_api_key_dict.model_copy(),
-            route_model=session.model,
-            model=None,
-            intent=None,
-            guardrails=None,
-            request_path=_LIVE_SESSIONS_PATH,
-            live_session_start={"type": "session.start", "session": {"model": session.model}},
-            live_attach=LiveAttach(
+        lambda client, metered_seconds: _meter(
+            client,
+            session,
+            user_api_key_dict,
+            LiveAttach(
                 session_id=session.session_id,
                 metered=True,
                 metered_seconds=metered_seconds,
                 on_metered=client.bill_seconds,
             ),
-            pinned_deployment_id=session.deployment_id,
         ),
     )
 
@@ -232,6 +256,55 @@ async def _post_session(upstream: LiveUpstream, body: Mapping[str, object] | Non
         )
     except httpx.HTTPStatusError as error:
         return error.response
+
+
+async def _closed_and_billed(session: _LiveSession, user_api_key_dict: UserAPIKeyAuth) -> bool:
+    """End a session the proxy could not meter from a sideband that bills what the provider reports for it.
+    The session already runs and bills upstream, so the key's own limits do not turn this sideband away."""
+    return await end_call(
+        _LIVE_SESSIONS_PATH,
+        lambda client, _metered_seconds: _meter(
+            client,
+            session,
+            user_api_key_dict,
+            LiveAttach(session_id=session.session_id, metered=True, closes_session=True),
+            limits_apply=False,
+        ),
+    )
+
+
+async def _hung_up(upstream: LiveUpstream, session_id: str) -> bool:
+    http_client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.PassThroughEndpoint)
+    try:
+        response: Final = await http_client.post(  # pyright: ignore[reportUnknownMemberType]  # untyped dict params
+            _http_url(upstream, _session_action_path(session_id, "hangup")),
+            headers=dict(upstream.headers),
+            timeout=SIDEBAND_ATTACH_TIMEOUT_SECONDS,
+        )
+    except Exception:  # noqa: BLE001  # a hangup that fails in any way, a timeout included, leaves the error log below
+        return False
+    return response.is_success
+
+
+async def _end_unmetered_session(
+    session: _LiveSession, upstream: LiveUpstream, user_api_key_dict: UserAPIKeyAuth
+) -> None:
+    if await _closed_and_billed(session, user_api_key_dict):
+        return
+    if await _hung_up(upstream, session.session_id):
+        verbose_proxy_logger.warning(
+            "The proxy hung up Live session %s on deployment %s, which it could not meter, so what the provider "
+            "billed for it is on no key",
+            session.session_id,
+            session.deployment_id,
+        )
+        return
+    verbose_proxy_logger.error(
+        "The proxy could neither meter nor end Live session %s on deployment %s, so it may still be running "
+        "and what the provider bills for it is on no key",
+        session.session_id,
+        session.deployment_id,
+    )
 
 
 def _trunk_password(body: Mapping[str, object] | None) -> str | None:
@@ -363,14 +436,6 @@ async def _admit_session(
     )
 
 
-async def _ended_call(upstream: LiveUpstream, session_id: str) -> bool:
-    try:
-        response: Final = await _post_session(upstream, None, _session_action_path(session_id, "hangup"))
-    except Exception:  # noqa: BLE001  # any failure here must still reach the caller as a 503 that carries the token
-        return False
-    return response.is_success
-
-
 async def _refusal_unless_metered(
     session: _LiveSession,
     upstream: LiveUpstream,
@@ -388,11 +453,12 @@ async def _refusal_unless_metered(
     if await _start_live_billing_sideband(session, user_api_key_dict):
         return None
     if not call_is_live:
+        run_detached(_end_unmetered_session(session, upstream, user_api_key_dict))
         raise HTTPException(
             status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="The proxy could not join this session to meter it, so the session was not started",
         )
-    if await _ended_call(upstream, session.session_id):
+    if await _hung_up(upstream, session.session_id):
         raise HTTPException(
             status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="The proxy could not join this call to meter it, so it asked the provider to end the call",

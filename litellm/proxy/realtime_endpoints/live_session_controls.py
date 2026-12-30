@@ -37,8 +37,8 @@ from litellm.proxy.realtime_endpoints.live_endpoints import (
     _attachable_session,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
     _authorize_session_model,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
     _created_session,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
-    _ended_call,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
     _http_url,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
+    _hung_up,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
     _LiveSession,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
     _post_session,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
     _provider_answer,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
@@ -315,7 +315,7 @@ async def _refuse_a_fork_beyond_its_delegation(
     except (ProxyException, HTTPException):
         raise
     except Exception as unreadable:  # noqa: BLE001  # no sideband on the fork, so it is ended by hangup and refused
-        await _ended_call(deployment.upstream, forked_id)
+        await _hung_up(deployment.upstream, forked_id)
         raise HTTPException(
             status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE, detail=_FORK_UNREADABLE
         ) from unreadable

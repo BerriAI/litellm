@@ -53,7 +53,7 @@ def _wheel_metadata_tags(archive: zipfile.ZipFile, members: tuple[zipfile.ZipInf
 
 
 def _load_native_module(native_path: Path) -> ModuleType | None:
-    module_spec: Final = importlib.util.spec_from_file_location("litellm.rust_bridge._rust", native_path)
+    module_spec: Final = importlib.util.spec_from_file_location("litellm_runtime._rust", native_path)
     if module_spec is None or module_spec.loader is None:
         return None
     try:
@@ -84,7 +84,7 @@ def main(
         return 1
 
     wheel_identity: Final = wheel_tags[0].split("-")
-    if len(wheel_identity) != 2 or wheel_identity[0] != "litellm" or not wheel_identity[1]:
+    if len(wheel_identity) != 2 or wheel_identity[0] != "litellm_runtime" or not wheel_identity[1]:
         sys.stderr.write(f"unexpected wheel identity: {wheel_tags[0]}\n")
         return 1
 
@@ -118,7 +118,7 @@ def main(
         native_members: Final = tuple(
             member
             for member in wheel_members
-            if member.filename.startswith("litellm/rust_bridge/_rust.") and member.filename.endswith(".so")
+            if member.filename.startswith("litellm_runtime/_rust.") and member.filename.endswith(".so")
         )
         if len(native_members) != 1:
             sys.stderr.write(f"expected one native extension, found {len(native_members)}\n")
@@ -128,20 +128,7 @@ def main(
             member.filename
             for member in wheel_members
             if member.filename.endswith((".pdb", ".dwp", ".rlib", ".rmeta", "Cargo.toml", "Cargo.lock"))
-            or member.filename.startswith(
-                (
-                    "litellm/deploy/",
-                    "litellm/ui/",
-                    "litellm/vscode-extension/",
-                    "litellm/enterprise/",
-                    "litellm/proxy-extras/",
-                    "litellm/rust/",
-                    "litellm/packaging/",
-                    "litellm/scripts/",
-                    "litellm/runtime/",
-                    "litellm/schema.prisma",
-                )
-            )
+            or member.filename.startswith("litellm/")
             or any(part.endswith(".dSYM") for part in PurePosixPath(member.filename).parts)
         )
         native_member: Final = native_members[0]
@@ -150,13 +137,11 @@ def main(
         native_path.parent.mkdir(parents=True, exist_ok=True)
         native_bytes: Final = archive.read(native_member)
         native_path.write_bytes(native_bytes)
+        tokenizer_dir: Final = Path(__file__).parents[2] / "litellm/litellm_core_utils/tokenizers"
         duplicated_vocabularies: Final = tuple(
-            member.filename
-            for member in wheel_members
-            if member.filename.startswith("litellm/litellm_core_utils/tokenizers/")
-            and re.fullmatch(r"[0-9a-f]{40}", PurePosixPath(member.filename).name)
-            and member.file_size > 0
-            and archive.read(member) in native_bytes
+            path.name
+            for path in tokenizer_dir.iterdir()
+            if re.fullmatch(r"[0-9a-f]{40}", path.name) and path.read_bytes() in native_bytes
         )
 
     wheel_metadata_tags_match: Final = (
@@ -172,7 +157,7 @@ def main(
         capture_output=True,
         text=True,
     ).stdout.strip()
-    pyproject: Final = (Path(__file__).parents[2] / "pyproject.toml").read_text()
+    pyproject: Final = (Path(__file__).parents[2] / "litellm/packaging/litellm-runtime/pyproject.toml").read_text()
     maturin_match: Final = re.search(r'"maturin==([^";]+)', pyproject)
     if maturin_match is None:
         sys.stderr.write("build-system does not pin an exact Maturin version\n")
