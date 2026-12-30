@@ -591,3 +591,33 @@ def test_a_round_whose_last_chunk_carries_its_tool_call_and_the_marker_still_end
     )
 
     assert choice["message"]["tool_calls"] == [_logged_shell_call(MASKED_ARGUMENTS)]
+
+
+def test_every_round_replayed_as_one_chunk_drops_only_the_logged_call_the_client_never_received():
+    weather_call: Final = {
+        "id": "call_weather",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+    }
+    replayed: Final = _replayed_as_one_chunk(
+        _ran_tools_delta(
+            content="Permission denied: run_shell",
+            tool_calls=[
+                {
+                    "index": 1,
+                    "id": "call_weather",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": '{"key": "alpha"}{"city": "Paris"}'},
+                }
+            ],
+        ),
+        "tool_calls",
+    )
+
+    (choice,) = _overlaid_choices(
+        [_logged_choice([_logged_shell_call(SECRET_ARGUMENTS), weather_call], None, "tool_calls")],
+        served_stream_output_texts(replayed),
+    )
+
+    assert (choice["message"]["tool_calls"], choice["finish_reason"]) == ([weather_call], "tool_calls")
+    assert SECRET_ARGUMENTS not in repr(choice)

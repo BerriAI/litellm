@@ -200,11 +200,10 @@ def _with_served_tool_calls(served: ServedChoiceText, choices: Sequence[Streamin
         combined_stream_tool_calls,
     )
 
-    last_round: Final = _last_model_round(choices)
+    last_round, replayed = _last_model_round(choices)
+    calls: Final = combined_stream_tool_calls(last_round)
     return served._replace(
-        tool_calls=(
-            None if last_round is None else tuple(call.model_dump() for call in combined_stream_tool_calls(last_round))
-        ),
+        tool_calls=tuple({"id": call.id} for call in calls) if replayed else tuple(call.model_dump() for call in calls),
         finish_reason=next(
             (choice.finish_reason for choice in reversed(choices) if choice.finish_reason is not None), None
         ),
@@ -216,18 +215,18 @@ def _ran_proxy_tools(choice: StreamingChoices) -> bool:
     return isinstance(fields, Mapping) and any(field in fields for field in _PROXY_TOOL_RUN_FIELDS)
 
 
-def _last_model_round(choices: Sequence[StreamingChoices]) -> Sequence[StreamingChoices] | None:
+def _last_model_round(choices: Sequence[StreamingChoices]) -> tuple[Sequence[StreamingChoices], bool]:
     """When the proxy runs MCP tools itself inside a streamed chat call, each model call streams in turn and the chunk
     that ends a round marks the tools it ran, while the logged reply holds only the last model call. A marked chunk
-    that carries tool calls and ends the stream is every round replayed as one chunk, which no longer tells the last
-    call's tool calls apart, so it yields None and the logged ones stay."""
+    that carries tool calls and ends the stream is every round replayed as one chunk, whose calls join every round's
+    arguments, so only the ids it served are trusted."""
     marked: Final = tuple(position for position, choice in enumerate(choices) if _ran_proxy_tools(choice))
     if not marked:
-        return choices
+        return choices, False
     last: Final = marked[-1]
     if last == len(choices) - 1 and choices[last].delta.tool_calls:
-        return None
-    return choices[last + 1 :]
+        return choices[last:], True
+    return choices[last + 1 :], False
 
 
 def _chat_chunk_texts(chunk: ModelResponseStream) -> tuple[tuple[int, ServedChoiceText], ...]:
@@ -338,8 +337,16 @@ def _served_tool_calls(
         return {}
     if tuple(map(_visible_call, logged_calls)) == tuple(map(_visible_call, served_calls)):
         return {}
-    logged_by_id: Final = {_visible_call(call)[0]: _as_json_object(call) or {} for call in logged_calls}
-    return {"tool_calls": [{**logged_by_id.get(call.get("id"), {}), **call} for call in served_calls] or None}
+    logged_by_id: Final = {_visible_call(call)[0]: _as_json_object(call) for call in logged_calls}
+    merged: Final = tuple(_served_call(logged_by_id.get(call.get("id")), call) for call in served_calls)
+    kept: Final = [call for call in merged if call is not None]
+    return {} if kept == logged_calls else {"tool_calls": kept or None}
+
+
+def _served_call(logged: Mapping[str, object] | None, served: Mapping[str, object]) -> Mapping[str, object] | None:
+    if "function" not in served and "custom" not in served:
+        return logged
+    return {**(logged or {}), **served}
 
 
 def _served_finish_reason(choice_obj: Mapping[str, object], served: ServedChoiceText) -> Mapping[str, object]:
