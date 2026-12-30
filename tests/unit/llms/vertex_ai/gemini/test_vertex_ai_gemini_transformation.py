@@ -587,6 +587,40 @@ def test_original_detail_sizes_a_files_api_tool_result_only_when_typed_as_an_ima
     assert result[-1]["parts"][0]["function_response"]["parts"] == [expected]
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        pytest.param("DATA:IMAGE/PNG;BASE64,aW1hZ2U=", id="whole-header-in-capitals"),
+        pytest.param(" data:image/png;base64,aW1hZ2U=", id="leading-space"),
+    ],
+)
+def test_a_data_url_in_any_case_or_after_leading_spaces_is_sent_inline(url: str) -> None:
+    messages: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}
+    ]
+
+    result: Final = gemini_convert_messages_with_history(
+        messages, model="gemini-3.8-flash", custom_llm_provider="gemini"
+    )
+
+    assert result[-1]["parts"][0] == {"inline_data": {"data": "aW1hZ2U=", "mime_type": "image/png"}}
+
+
+def test_an_image_that_is_neither_a_link_nor_a_data_url_is_a_bad_request() -> None:
+    url: Final = "ftp://example.com/" + "a" * 5000
+    messages: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}
+    ]
+
+    with pytest.raises(
+        litellm.BadRequestError, match=re.escape("Invalid image received - ftp://example.com/")
+    ) as raised:
+        gemini_convert_messages_with_history(messages, model="gemini-3.8-flash", custom_llm_provider="gemini")
+
+    assert raised.value.status_code == 400
+    assert url not in str(raised.value)
+
+
 def test_original_detail_respects_a_model_without_per_part_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
     model: Final = "gemini-4-argon"
     monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {"supports_part_media_resolution": False})

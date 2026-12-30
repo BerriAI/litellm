@@ -12,6 +12,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Final, Literal
 
+from typing_extensions import ReadOnly, TypedDict
+
 import httpx
 import jsonschema
 import pytest
@@ -2157,8 +2159,20 @@ def _clairic_vendor_result(state_text: str | None = None) -> Mapping[str, object
     }
 
 
+class _LoggedErrorInformation(TypedDict):
+    error_code: ReadOnly[str]
+
+
+class _LoggedFailure(TypedDict):
+    error_information: ReadOnly[_LoggedErrorInformation]
+
+
+_LOGGED_FAILURE: Final = TypeAdapter(_LoggedFailure)
+
+
 class _BlockWithoutRaising(CustomGuardrail):
     failures_seen: tuple[Exception, ...] = ()
+    logged_error_codes: tuple[str, ...] = ()
 
     async def async_pre_call_hook(
         self,
@@ -2180,6 +2194,12 @@ class _BlockWithoutRaising(CustomGuardrail):
     ) -> None:
         self.failures_seen = (*self.failures_seen, original_exception)
 
+    async def async_log_failure_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        logged: Final = _LOGGED_FAILURE.validate_python(kwargs.get("standard_logging_object"))
+        self.logged_error_codes = (*self.logged_error_codes, logged["error_information"]["error_code"])
+
 
 @pytest.mark.parametrize(
     ("endpoint", "request_body", "upstream_url"),
@@ -2190,7 +2210,7 @@ class _BlockWithoutRaising(CustomGuardrail):
     ),
     ids=("systemone", "openai_format", "extraction"),
 )
-def test_a_guardrail_block_with_exceptions_disabled_answers_400_and_reaches_failure_callbacks_as_the_block(
+def test_a_guardrail_block_with_exceptions_disabled_answers_400_and_is_logged_as_a_400_failure_with_the_block(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
@@ -2213,7 +2233,8 @@ def test_a_guardrail_block_with_exceptions_disabled_answers_400_and_reaches_fail
         "error": "Violated guardrail policy",
         "reason": "Bedrock guardrail cannot scan 1 attachment(s)",
     }, response.text
-    assert [type(failure) for failure in blocker.failures_seen] == [ModifyResponseException]
+    assert [isinstance(failure, ModifyResponseException) for failure in blocker.failures_seen] == [True]
+    assert blocker.logged_error_codes == ("400",)
 
 
 @pytest.mark.parametrize(

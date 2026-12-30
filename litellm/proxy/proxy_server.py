@@ -618,9 +618,11 @@ from litellm.proxy.common_request_processing import (  # noqa: F401, RUF100  # l
     ProxyBaseLLMRequestProcessing,
     arm_disconnect_drain,
     bill_detached_stream_drains_on_shutdown,
+    client_failure,
     close_guarded_stream,
     create_response,
     first_stream_frame_refused,
+    guardrail_block_answered_as_bad_request,
     is_azure_model_router_request,
     log_llm_api_exception,
     open_sse_before_first_byte,
@@ -15727,29 +15729,31 @@ async def audio_speech(
             raise
 
     except Exception as e:
+        answered: Final = guardrail_block_answered_as_bad_request(e)
         await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
-            original_exception=e,
+            original_exception=answered,
             request_data=data,
             dispatched_call_type=CallTypes.aspeech.value,
         )
         log_llm_api_exception(e, litellm_call_id)
-        if isinstance(e, ProxyException):
-            raise with_litellm_call_id(e, litellm_call_id)
-        if isinstance(e, HTTPException):
+        failure: Final = client_failure(answered)
+        if isinstance(failure, ProxyException):
+            raise with_litellm_call_id(failure, litellm_call_id)
+        if isinstance(failure, HTTPException):
             raise HTTPException(
-                status_code=e.status_code,
-                detail=e.detail,
+                status_code=failure.status_code,
+                detail=failure.detail,
                 headers=under_caller_headers(
-                    relayable_headers(e.headers or {}), {LITELLM_CALL_ID_HEADER: litellm_call_id}
+                    relayable_headers(failure.headers or {}), {LITELLM_CALL_ID_HEADER: litellm_call_id}
                 ),
             )
         raise route_failure_proxy_exception(
-            e,
-            str(attribute_of(e, "message", e)),
+            failure,
+            str(attribute_of(failure, "message", failure)),
             status.HTTP_500_INTERNAL_SERVER_ERROR,
             headers=litellm_call_id_headers(litellm_call_id),
-            openai_code=getattr(e, "code", None),
+            openai_code=getattr(failure, "code", None),
         )
 
 

@@ -29,6 +29,7 @@ from litellm.litellm_core_utils.core_helpers import (
     drops_unsupported_params,
     has_attributes,
 )
+from litellm.litellm_core_utils.data_url import parse_base64_data_url
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.prompt_templates.common_utils import is_blank_content
 from litellm.litellm_core_utils.prompt_templates.factory import (
@@ -664,6 +665,9 @@ def _normalize_and_validate_gemini_mime_type(mime_type: str, model: str | None) 
     return get_file_mime_type_for_file_type(file_type)
 
 
+_MAX_ECHOED_IMAGE_URL_CHARS: Final = 100
+
+
 def process_gemini_media(
     image_url: str,
     format: str | None = None,
@@ -767,12 +771,16 @@ def process_gemini_media(
             file_data = FileDataType(mime_type=image_type, file_uri=image_url)
             part = {"file_data": file_data}
             return _apply_gemini_metadata(part, model, media_resolution_enum, video_metadata, custom_llm_provider)
-        elif "http://" in image_url or "https://" in image_url or "base64" in image_url:
+        elif "http://" in image_url or "https://" in image_url or parse_base64_data_url(image_url) is not None:
             image: Final = convert_to_anthropic_image_obj(image_url, format=format, max_bytes=max_download_bytes)
             _blob: Final[BlobType] = {"data": image["data"], "mime_type": image["media_type"]}
             part = {"inline_data": cast(BlobType, _blob)}
             return _apply_gemini_metadata(part, model, media_resolution_enum, video_metadata, custom_llm_provider)
-        raise Exception(f"Invalid image received - {image_url}")
+        raise litellm.BadRequestError(
+            message=f"Invalid image received - {image_url[:_MAX_ECHOED_IMAGE_URL_CHARS]}",
+            model=model or "",
+            llm_provider=custom_llm_provider or "vertex_ai",
+        )
     except Exception as e:
         raise e
 

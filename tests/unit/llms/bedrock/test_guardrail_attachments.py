@@ -576,6 +576,31 @@ def test_png_bytes_under_another_image_type_are_sent_to_bedrock(data: dict, call
 
 
 @pytest.mark.parametrize(
+    "url",
+    [
+        pytest.param(f" data:image/png;base64,{PNG_B64}", id="leading-space"),
+        pytest.param(f"\tdata:image/png;base64,{PNG_B64}", id="leading-tab"),
+        pytest.param(f"DATA:IMAGE/PNG;BASE64,{PNG_B64}", id="whole-header-in-capitals"),
+    ],
+)
+def test_a_data_url_the_chat_parser_reads_is_sent_to_bedrock(url: str) -> None:
+    found = find_request_attachments(
+        _chat({"type": "image_url", "image_url": {"url": url}}), CallTypes.acompletion.value, False, False
+    )
+
+    assert (found.images, found.unscannable) == ((_png_item(),), ())
+
+
+def test_text_before_the_data_scheme_is_not_read_as_an_image() -> None:
+    url = f"see data:image/png;base64,{PNG_B64}"
+    found = find_request_attachments(
+        _chat({"type": "image_url", "image_url": {"url": url}}), CallTypes.acompletion.value, False, False
+    )
+
+    assert (found.images, found.unscannable) == ((), ("image_url (remote URL or file id)",))
+
+
+@pytest.mark.parametrize(
     "mime, raw, label",
     [
         pytest.param("image/png", _png_bytes(8001, 10), "image_url (over 8000 pixels)", id="png-too-wide"),

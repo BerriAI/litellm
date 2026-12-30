@@ -8385,12 +8385,38 @@ def test_bedrock_tool_calling_pt():
         (r"data:image\/jpeg;base64,1234", "image/jpeg"),
         ("DATA:image/png;BASE64,1234", "image/png"),
         ("Data:image/jpeg;Base64,1234", "image/jpeg"),
+        ("DATA:IMAGE/PNG;BASE64,1234", "image/png"),
+        (" data:image/png;base64,1234", "image/png"),
+        ("\tdata:image/png;base64,1234", "image/png"),
     ],
 )
 def test_base64_image_input(url, expected_media_type):
     response = convert_to_anthropic_image_obj(openai_image_url=url, format=None)
 
     assert (response["media_type"], response["data"]) == (expected_media_type, "1234")
+
+
+def test_text_before_the_data_scheme_is_not_read_as_an_image():
+    with pytest.raises(Exception, match="not a base64 data URL"):
+        convert_to_anthropic_image_obj(openai_image_url="see data:image/png;base64,1234", format=None)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        pytest.param("DATA:IMAGE/PNG;BASE64,aW1hZ2U=", id="whole-header-in-capitals"),
+        pytest.param(" data:image/png;base64,aW1hZ2U=", id="leading-space"),
+    ],
+)
+def test_bedrock_reads_a_data_url_in_any_case_or_after_leading_spaces(url):
+    block = BedrockImageProcessor.process_image_sync(url)
+
+    assert block == {"image": {"source": {"bytes": "aW1hZ2U="}, "format": "png"}}
+
+
+def test_bedrock_refuses_base64_text_that_is_not_a_data_url():
+    with pytest.raises(ValueError, match="Unsupported image type"):
+        BedrockImageProcessor.process_image_sync("note;base64,aW1hZ2U=")
 
 
 def test_create_anthropic_image_param_with_http_url():
