@@ -122,6 +122,7 @@ from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropi
 from litellm.llms.base_llm.auth.provider_oauth import provider_oauth_token
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.common_utils import (
+    BedrockModelInfo,
     bedrock_price_region,
     bedrock_runtime_endpoint,
     ensure_bedrock_anthropic_messages_tool_names,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped request dict
@@ -1749,10 +1750,12 @@ def _with_call_settings(
 def _bedrock_price_region(request: Mapping[str, object]) -> str | None:
     if _resolved_provider(request) != "bedrock":
         return None
-    api_base: Final = optional_str(request.get("api_base"))
-    return bedrock_price_region(
-        "invoke", _requested_model(request), api_base or bedrock_runtime_endpoint(request), request
+    model: Final = _requested_model(request)
+    route: Final = (
+        "claude_platform" if BedrockModelInfo.named_bedrock_route(model, None) == "claude_platform" else "invoke"
     )
+    api_base: Final = optional_str(request.get("api_base"))
+    return bedrock_price_region(route, model, api_base or bedrock_runtime_endpoint(request), request)
 
 
 def _pricing_identity(request: Mapping[str, object], logger: object) -> PricingIdentity | None:

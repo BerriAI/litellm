@@ -1785,6 +1785,73 @@ async def test_claude_platform_bills_the_claude_platform_row(server: RecordingSe
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("no_platform_env")
+@pytest.mark.parametrize("stream", (False, True), ids=("message", "stream"))
+async def test_claude_platform_bills_its_own_row_over_a_bedrock_row_for_its_region(
+    server: RecordingServer, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "bedrock/us-east-1/claude_platform/claude-sonnet-4-5",
+        {"litellm_provider": "bedrock", "mode": "chat"},
+    )
+    model_cost_table.changed_in_place()
+    server.default_response = ResponseSpec(body=MESSAGES_RESPONSE, events=MESSAGES_EVENTS if stream else ())
+    billing: Final = _Billing()
+
+    with rebound(litellm, "callbacks", [billing]):
+        response: Final = await _platform(server, api_key="k", aws_region_name="us-east-1", stream=stream)
+        if stream:
+            await _drain(response)
+        await billing.wait_for(1)
+
+    [billed] = billing.billed
+    prompt_cost, completion_cost = litellm.cost_per_token(
+        model="claude_platform/claude-sonnet-4-5",
+        custom_llm_provider="bedrock",
+        prompt_tokens=int(str(billed["prompt_tokens"])),
+        completion_tokens=int(str(billed["completion_tokens"])),
+    )
+    assert_served_natively(server)
+    assert prompt_cost + completion_cost > 0
+    assert math.isclose(float(str(billed["response_cost"])), prompt_cost + completion_cost)
+
+
+@pytest.mark.asyncio
+async def test_bedrock_invoke_bills_the_bedrock_row_for_its_region(
+    server: RecordingServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    invoked: Final = BEDROCK_MODEL.removeprefix("bedrock/")
+    regional_input_cost: Final = 7e-06
+    regional_output_cost: Final = 3e-05
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"bedrock/us-east-1/{invoked}",
+        {
+            **litellm.model_cost[invoked],
+            "input_cost_per_token": regional_input_cost,
+            "output_cost_per_token": regional_output_cost,
+        },
+    )
+    model_cost_table.changed_in_place()
+    server.default_response = ResponseSpec(body=MESSAGES_RESPONSE)
+    billing: Final = _Billing()
+
+    with rebound(litellm, "callbacks", [billing]):
+        await _rust(server)
+        await billing.wait_for(1)
+
+    [billed] = billing.billed
+    expected: Final = (
+        int(str(billed["prompt_tokens"])) * regional_input_cost
+        + int(str(billed["completion_tokens"])) * regional_output_cost
+    )
+    assert_served_natively(server)
+    assert expected > 0
+    assert math.isclose(float(str(billed["response_cost"])), expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_platform_env")
 @pytest.mark.parametrize(
     ("route", "raised", "status"),
     (
