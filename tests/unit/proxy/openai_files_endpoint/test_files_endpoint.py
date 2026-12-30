@@ -1462,6 +1462,45 @@ def test_batch_upload_sends_rows_naming_only_allowed_stores_to_the_provider(
 
 
 @pytest.mark.parametrize(
+    "general_settings, caller, store_field, expected_status, expected_type",
+    [
+        (
+            {"vector_store_deny_by_default": True},
+            UserAPIKeyAuth(api_key="sk-no-grants").model_copy(update={"via_virtual_key": True}),
+            ["vs_any"],
+            401,
+            "key_vector_store_access_denied",
+        ),
+        ({}, _KEY_ALLOWING_ONE_STORE, 123, 400, "invalid_request_error"),
+    ],
+    ids=["deny by default, key without grants", "allowlist, malformed vector_store_ids"],
+)
+def test_batch_upload_answers_a_row_like_the_direct_call_under_each_vector_store_policy(
+    batch_upload_seams,
+    monkeypatch: pytest.MonkeyPatch,
+    general_settings: dict[str, object],
+    caller: UserAPIKeyAuth,
+    store_field: object,
+    expected_status: int,
+    expected_type: str,
+):
+    _, provider_upload, _ = batch_upload_seams
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", general_settings)
+    row: Final = {
+        "custom_id": "row-store",
+        "method": "POST",
+        "url": "/v1/chat/completions",
+        "body": {"model": "gemini-2.0-flash", "messages": [{"role": "user", "content": "hi"}], "vector_store_ids": store_field},
+    }
+
+    response = _upload_rows_as(caller, _rows(_ROW_WITHOUT_A_STORE, row))
+
+    assert response.status_code == expected_status, response.text
+    assert response.json()["error"]["type"] == expected_type
+    provider_upload.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
     "model, expected_drop_params",
     [("vertex-batch-drop", True), ("vertex-batch-keep", False)],
 )
