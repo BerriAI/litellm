@@ -67,7 +67,9 @@ _CHAT_CALL_TYPES: Final = frozenset(
     )
 )
 _EMBEDDING_CALL_TYPES: Final = frozenset({CallTypes.embedding.value, CallTypes.aembedding.value})
-_DECISIONS_CALL_TYPES: Final = frozenset({CallTypes.decisions.value, CallTypes.adecisions.value})
+_DECISIONS_CALL_TYPES: Final = frozenset(
+    {CallTypes.decisions.value, CallTypes.adecisions.value, CallTypes.systemone.value, CallTypes.asystemone.value}
+)
 _SEARCH_CALL_TYPES: Final = frozenset({CallTypes.search.value, CallTypes.asearch.value})
 _TRANSCRIPTION_CALL_TYPES: Final = frozenset({CallTypes.transcription.value, CallTypes.atranscription.value})
 
