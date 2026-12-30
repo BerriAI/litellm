@@ -21,7 +21,7 @@
       "routes": ["openai"]
     },
     "gemini-4-neon": {
-      "model": "gemini-4-carbon",
+      "model": "gemini-4-hydrogen",
       "routes": ["gemini", "vertex_ai"]
     }
   },
