@@ -5,6 +5,10 @@ suite="${1:?integration suite required}"
 mode="${2:-standard}"
 side="${3:-}"
 requested_workers="${INTEGRATION_WORKERS:-}"
+integration_deadline=""
+if [ -n "${INTEGRATION_BUDGET_SECONDS:-}" ]; then
+  integration_deadline="$(( $(date +%s) + INTEGRATION_BUDGET_SECONDS ))"
+fi
 license_env=()
 if [ -n "${LITELLM_LICENSE:-}" ]; then
   license_env=("LITELLM_LICENSE=$LITELLM_LICENSE")
@@ -265,6 +269,7 @@ env -i PATH="$PATH" HOME="$HOME" PYTHONPATH="$PYTHONPATH" \
   DATABASE_URL="$DATABASE_URL" \
   "${shared_services[@]}" "${worker_coverage[@]}" \
   INTEGRATION_WORKERS="${INTEGRATION_WORKERS:-1}" \
+  INTEGRATION_DEADLINE="$integration_deadline" \
   LITELLM_MODE=PRODUCTION \
   "${license_env[@]}" \
   INTEGRATION_SEED="$INTEGRATION_SEED" \

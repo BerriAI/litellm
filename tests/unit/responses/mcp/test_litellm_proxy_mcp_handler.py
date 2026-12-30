@@ -578,6 +578,7 @@ async def test_execute_tool_calls_reports_an_unmapped_tool_failure_inside_the_ne
     )
 
     assert results[0]["result"].startswith("Error executing tool")
+    assert results[0].get("is_error") is True
     call_tool_mock.assert_not_awaited()
     post_call_failure_hook.assert_awaited_once()
     reported_inside_a_nested_tool_call.assert_called_once_with(True)
@@ -802,6 +803,7 @@ async def test_mcp_block_behavior_preserves_failure_logging_and_propagates_only_
         assert results[0]["tool_call_id"] == "blocked-call"
         expected_prefix: Final = "Tool call failed" if "http" in error_kind else "Tool call blocked"
         assert results[0]["result"].startswith(expected_prefix)
+        assert results[0].get("is_error") is True
     failure_hook.assert_awaited_once()
 
 
@@ -859,6 +861,7 @@ async def test_initialized_content_filter_blocks_mcp_according_to_its_config(
         assert len(results) == 1
         assert results[0]["tool_call_id"] == "blocked"
         assert "Content blocked: keyword 'forbiddenmarker' detected" in results[0]["result"]
+        assert results[0].get("is_error") is True
     client.call_tool.assert_not_awaited()
 
 
@@ -2020,6 +2023,39 @@ async def test_execute_tool_calls_returns_proxy_result_without_logging(monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("is_error", "marked"), [(True, {"is_error": True}), (False, {})])
+async def test_execute_tool_calls_marks_a_result_the_mcp_server_flagged_as_an_error(
+    monkeypatch: pytest.MonkeyPatch, is_error: bool, marked: dict[str, bool]
+) -> None:
+    monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", types.SimpleNamespace(proxy_logging_obj=None))
+    fake_manager: Final = types.SimpleNamespace(
+        catalog=types.SimpleNamespace(operation=nullcontext),
+        get_registry=MagicMock(return_value={}),
+        call_tool=AsyncMock(
+            return_value=CallToolResult(content=[TextContent(type="text", text="disk full")], is_error=is_error)
+        ),
+        guardrails_for_tool_call=MagicMock(return_value=()),
+        server_for_tool_call=MagicMock(return_value=None),
+        get_mcp_server_from_tool_name=MagicMock(return_value=None),
+        get_mcp_server_by_name=MagicMock(return_value=None),
+    )
+    monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", fake_manager)
+    monkeypatch.setattr(
+        importlib.import_module("litellm.responses.mcp.litellm_proxy_mcp_handler"),
+        "function_setup",
+        lambda *_args, **_kwargs: (None, None),
+    )
+
+    results: Final = await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
+        tool_server_map={"save": "disk"},
+        tool_calls=[{"id": "call-1", "function": {"name": "save", "arguments": "{}"}}],
+        user_api_key_auth=None,
+    )
+
+    assert results == [{"tool_call_id": "call-1", "result": "disk full", "name": "save", **marked}]
+
+
+@pytest.mark.asyncio
 async def test_execute_tool_calls_passes_logging_details_to_proxy_hook(monkeypatch: pytest.MonkeyPatch) -> None:
     result = CallToolResult(content=[TextContent(type="text", text="ok")], isError=False)
     proxy_logging_obj = MagicMock()
@@ -2609,6 +2645,59 @@ def test_create_follow_up_input_keeps_each_reasoning_item_before_its_function_ca
         "call-1",
         "rs_2",
         "call-2",
+    ]
+
+
+@pytest.mark.parametrize("text_before_reasoning", [False, True])
+def test_create_follow_up_input_keeps_text_between_the_reasoning_items_it_was_written_between(
+    text_before_reasoning: bool,
+):
+    """Claude rejects signed reasoning sent back on the other side of the text it was written next to."""
+    turn: Final = [
+        {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "blob-1"},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Checking first."}]},
+        {"type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": "blob-2"},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Calling foo."}]},
+        {"type": "function_call", "call_id": "call-1", "name": "foo", "arguments": "{}"},
+    ]
+    follow_up: Final = LiteLLM_Proxy_MCP_Handler.create_follow_up_input(
+        response=ResponsesAPIResponse(
+            id="resp_first",
+            created_at=1234567890,
+            model="claude-opus-4-6",
+            object="response",
+            status="completed",
+            output=[
+                {**item, "status": "completed"}
+                if item["type"] == "message"
+                else {**item, "id": "fc_1"}
+                if item["type"] == "function_call"
+                else item
+                for item in turn
+            ],
+            parallel_tool_calls=False,
+            tool_choice="auto",
+            tools=[],
+        ),
+        tool_results=[{"tool_call_id": "call-1", "name": "foo", "result": "done"}],
+        original_input="hi",
+        preserve_reasoning=True,
+        text_before_reasoning=text_before_reasoning,
+    )
+
+    assert follow_up == [
+        {"type": "message", "role": "user", "content": "hi"},
+        *(
+            [
+                {"type": "message", "role": "assistant", "content": [*turn[1]["content"], *turn[3]["content"]]},
+                turn[0],
+                turn[2],
+                turn[4],
+            ]
+            if text_before_reasoning
+            else turn
+        ),
+        {"type": "function_call_output", "call_id": "call-1", "output": "done"},
     ]
 
 
