@@ -40,6 +40,7 @@ import litellm
 import litellm.proxy.proxy_server as ps
 from litellm.proxy.management_helpers.audit_logs import track_audit_task
 from litellm.proxy.proxy_server import (
+    ProxyConfig,
     ProxyStartupEvent,
     cleanup_router_config_variables,
     cost_tracking,
@@ -801,8 +802,10 @@ async def _initialize_without_a_database(
         ("llm_model_list", None),
         ("general_settings", {}),
         ("user_config_file_path", None),
+        ("proxy_config", ProxyConfig()),
     ):
         monkeypatch.setattr(ps, name, value)
+    monkeypatch.setattr(litellm, "secret_manager_client", None)
 
     await initialize_from_worker_config(
         {
