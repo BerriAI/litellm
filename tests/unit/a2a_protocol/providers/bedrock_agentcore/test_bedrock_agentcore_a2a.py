@@ -806,6 +806,33 @@ def test_verified_token_requires_the_aws_endpoint_and_sigv4(setting: str, monkey
         BedrockAgentCoreA2ATransformation.get_url_and_signed_request("id", SAMPLE_PARAMS, params)
 
 
+def test_verified_token_is_forwarded_when_the_call_s_own_aws_keys_win_over_the_env_bearer_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pydantic import SecretStr
+
+    from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import TOKEN_HEADER_PREFIX, CallerTokenParams
+    from litellm.a2a_protocol.providers.bedrock_agentcore.transformation import BedrockAgentCoreA2ATransformation
+
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "test-aws-bearer")
+    arn: Final = "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/qa"
+    params: Final = CallerTokenParams(
+        {
+            "model": "bedrock/agentcore/" + arn,
+            "aws_access_key_id": "caller-key-id",
+            "aws_secret_access_key": "caller-secret",
+            "aws_region_name": "us-west-2",
+        },
+        SecretStr("test-material"),
+        arn,
+    )
+
+    headers: Final = BedrockAgentCoreA2ATransformation.get_url_and_signed_request("id", SAMPLE_PARAMS, params)[1]
+
+    assert headers["Authorization"].startswith("AWS4-HMAC-SHA256 Credential=caller-key-id/")
+    assert any(name.lower().startswith(TOKEN_HEADER_PREFIX.lower()) for name in headers)
+
+
 _CREDENTIAL_ARN: Final = "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/named"
 _NAMED_AGENT: Final = {
     "model": f"bedrock/agentcore/{_CREDENTIAL_ARN}",

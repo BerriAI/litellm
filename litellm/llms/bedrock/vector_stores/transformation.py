@@ -12,6 +12,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.exceptions import BadRequestError
+from litellm.litellm_core_utils.aws_partition import is_aws_host
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, drops_unsupported_params, keyword_arguments
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
 from litellm.llms.base_llm.vector_store.transformation import BaseVectorStoreConfig
@@ -512,7 +513,7 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
             optional_params=optional_params,
             request_data=request_data,
             api_base=api_base,
-            supports_bearer_token=False,
+            supports_bearer_token=not is_aws_host(api_base),
         )
 
     def _get_source_document(

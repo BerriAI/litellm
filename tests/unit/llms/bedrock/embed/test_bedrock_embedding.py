@@ -1555,6 +1555,31 @@ def test_bedrock_embedding_bearer_token_never_runs_the_sigv4_credential_chain(mo
     assert mock_post.call_args.kwargs["headers"]["Authorization"] == "Bearer env-bearer-token-12345"
 
 
+def test_bedrock_embedding_signs_with_the_call_s_own_aws_keys_over_the_env_bearer_token(monkeypatch):
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "env-bearer-token-12345")
+    client = HTTPHandler()
+
+    with patch.object(client, "post") as mock_post:
+        mock_response = Mock()
+        mock_response.status_code = 200
+        mock_response.text = json.dumps(titan_embedding_response)
+        mock_response.json = lambda: json.loads(mock_response.text)
+        mock_post.return_value = mock_response
+
+        litellm.embedding(
+            model="bedrock/amazon.titan-embed-text-v1",
+            input=test_input,
+            client=client,
+            aws_region_name="us-west-2",
+            aws_access_key_id="caller-key-id",
+            aws_secret_access_key="caller-secret",
+        )
+
+    assert mock_post.call_args.kwargs["headers"]["Authorization"].startswith(
+        "AWS4-HMAC-SHA256 Credential=caller-key-id/"
+    )
+
+
 @pytest.mark.asyncio
 async def test_async_single_func_embeddings_signs_off_the_event_loop(monkeypatch):
     """Regression for issue #40165: Titan, Nova, and TwelveLabs embeddings sign one SigV4 request per

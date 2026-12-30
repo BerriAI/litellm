@@ -53,6 +53,17 @@ def get_bedrock_host_region(url: str | None) -> str | None:
     return match["region"]
 
 
+_AWS_DNS_SUFFIXES: Final = frozenset(
+    {partition.dns_suffix for partition in (_COMMERCIAL_PARTITION, *_PARTITIONS_BY_REGION_PREFIX.values())}
+    | {"api.aws"}
+)
+
+
+def is_aws_host(url: str) -> bool:
+    host: Final = urllib.parse.urlparse(url).hostname or ""
+    return any(host.endswith(f".{suffix}") for suffix in _AWS_DNS_SUFFIXES)
+
+
 def get_bedrock_arn_region(value: str) -> str | None:
     match: Final = _BEDROCK_ARN_REGION_PATTERN.match(urllib.parse.unquote(value))
     return match["region"] if match is not None else None

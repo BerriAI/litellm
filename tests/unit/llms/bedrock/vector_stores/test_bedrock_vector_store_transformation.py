@@ -550,6 +550,38 @@ async def test_search_signs_with_aws_keys_and_never_sends_a_bedrock_api_key(
     assert retrieve_route.calls.last.request.headers["authorization"].startswith(expected_authorization)
 
 
+KB_GATEWAY_URL: Final = "https://kb-gateway.example.internal/knowledgebases/T37J8R4WTM/retrieve"
+KB_VPC_ENDPOINT_URL: Final = (
+    "https://vpce-0a1b2c3d-x1y2z3.bedrock-agent-runtime.us-east-1.vpce.amazonaws.com/knowledgebases/T37J8R4WTM/retrieve"
+)
+
+
+@pytest.mark.parametrize(
+    ("api_base", "call_credentials", "expected_authorization"),
+    [
+        (KB_GATEWAY_URL, {}, "Bearer env-token"),
+        (KB_GATEWAY_URL, CALLER_AWS_KEYS, "AWS4-HMAC-SHA256 Credential=caller-key-id/"),
+        (KB_VPC_ENDPOINT_URL, {}, "AWS4-HMAC-SHA256 Credential=host-key-id/"),
+    ],
+    ids=["gateway_call_carries_none", "gateway_call_carries_keys", "aws_vpc_endpoint_call_carries_none"],
+)
+def test_search_sent_to_a_gateway_keeps_the_env_bearer_token_unless_the_call_names_aws_keys(
+    monkeypatch: pytest.MonkeyPatch, api_base: str, call_credentials: Mapping[str, str], expected_authorization: str
+):
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "env-token")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "host-key-id")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "host-secret")
+
+    headers, _ = BedrockVectorStoreConfig().sign_request(
+        headers={},
+        optional_params={"aws_region_name": "us-east-1", **call_credentials},
+        request_data={"retrievalQuery": {"text": "vacation policy"}},
+        api_base=api_base,
+    )
+
+    assert str(headers["Authorization"]).startswith(expected_authorization)
+
+
 async def _search_with_filters(respx_mock: respx.MockRouter, filters: object, **kwargs: object) -> respx.Route:
     import litellm
 

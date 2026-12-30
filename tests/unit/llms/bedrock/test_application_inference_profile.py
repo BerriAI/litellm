@@ -359,6 +359,19 @@ def test_profile_is_looked_up_with_a_sigv4_get_in_the_arns_region_that_gives_up_
     assert request.extensions["timeout"] == {"connect": 1.0, "read": 5.0, "write": 5.0, "pool": 5.0}
 
 
+def test_profile_is_looked_up_with_the_call_s_own_aws_keys_over_the_env_bearer_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", BEARER_TOKEN)
+    worker: Final = _worker(_control_plane())
+
+    found: Final = worker.resolve({**STATIC_KEYS, "aws_region_name": PROFILE_REGION})
+
+    assert found == HAIKU_5_5
+    (request,) = _requests_of(worker.control_plane)
+    assert _signed_by_static_keys(request)
+
+
 @pytest.mark.parametrize("bearer_source", ["api_key", "environment"])
 def test_bedrock_api_key_looks_up_with_a_bearer_token_on_the_regional_host_even_with_a_control_plane_endpoint(
     bearer_source: str, monkeypatch: pytest.MonkeyPatch

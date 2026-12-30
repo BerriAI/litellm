@@ -107,6 +107,27 @@ def test_prepare_request_bearer_token_never_runs_the_sigv4_credential_chain(monk
     assert request.prepped.headers["Authorization"] == f"Bearer {bearer_token}"
 
 
+def test_prepare_request_signs_with_the_call_s_own_aws_keys_over_the_env_bearer_token(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "-".join(["bearer", "value", "from", "env"]))
+
+    request = BedrockImageEdit()._prepare_request(
+        model=INPAINT_MODEL,
+        image=[io.BytesIO(b"fake-png")],
+        prompt="make it warmer",
+        optional_params={
+            "aws_region_name": "us-west-2",
+            "aws_access_key_id": "caller-key-id",
+            "aws_secret_access_key": "caller-secret",
+        },
+        api_base=None,
+        extra_headers=None,
+        logging_obj=Mock(),
+        api_key=None,
+    )
+
+    assert request.prepped.headers["Authorization"].startswith("AWS4-HMAC-SHA256 Credential=caller-key-id/")
+
+
 @pytest.mark.respx(assert_all_called=True)
 def test_image_edit_goes_to_the_model_id_arn_region_over_the_model_path_region(
     respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch
