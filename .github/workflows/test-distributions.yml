@@ -92,7 +92,8 @@ jobs:
           rc="${version}rc1"
           sed -i -e "s/^version = \"$version\"/version = \"$rc\"/" \
             -e "s/litellm-runtime==$version\"/litellm-runtime==$rc\"/" \
-            pyproject.toml litellm/packaging/litellm-{core,runtime}/pyproject.toml
+            pyproject.toml litellm/packaging/litellm-core/pyproject.toml
+          sed -i "s/^version = \"$version\"/version = \"${version}-rc.1\"/" litellm/packaging/litellm-runtime/pyproject.toml
           for source in . litellm/packaging/litellm-{core,runtime}; do
             uv build --wheel "$source" --out-dir "$wheels"
           done

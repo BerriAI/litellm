@@ -243,7 +243,7 @@ class TestProxyInitializationHelpers:
             result: Final = CliRunner().invoke(run_server, ["--version"])
 
         assert result.exit_code == 0, result.output
-        assert result.output.strip() == f"LiteLLM: Current Version = {litellm._version.version}"
+        assert result.stdout.strip() == f"LiteLLM: Current Version = {litellm._version.version}"
 
     @pytest.mark.parametrize(
         ("host", "sends_master_key"),

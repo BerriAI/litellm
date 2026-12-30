@@ -42,7 +42,9 @@ A stock backend cannot build these projects from their folders
 - `uv` warns that `tool.uv.build-backend` is configured while another backend is named. That table is read by `uv_build` when it builds the staged copy
 - The root `litellm` backend is `.github/packaging/build_backend.py`. It maps the CLI and dashboard to their installed locations and stamps the wheel release
 
-Both SDK wheels and the runtime wheel carry their release in `_release.py` inside the import package. Set the release in the manifests before building the archives. Editing the version inside an unpacked core or runtime archive leaves the old release in `_release.py`, and the wheel built from it is refused or reports the wrong version. The core and runtime backends stage the release alongside their Python sources for both wheels and source archives. The full SDK adds it when mapping the wheel and writing RECORD. The source SDK declares `version = None` in the same module so editable installs use metadata. A missing module means the SDK is incomplete.
+Both SDK wheels carry the release in `litellm/_release.py`. The core backend stages it before building the archive, so set the version before staging. The full SDK adds it when mapping the wheel and writing RECORD. The source SDK declares `version = None` in the same module so editable installs use metadata. A missing module means the SDK is incomplete.
+
+The Python bridge build script reads the runtime project's version from its own `pyproject.toml` in the checkout or the unpacked runtime archive. It normalizes the version using PEP 440 and compiles it into `_rust.__version__`. The bridge crate's Cargo version is independent.
 
 The crates would build with stock Maturin if everything they compile in lived under `litellm/rust`. That would remove the `litellm-proxy` and `litellm-runtime` backends, and it means changing where the cost map is read from
 

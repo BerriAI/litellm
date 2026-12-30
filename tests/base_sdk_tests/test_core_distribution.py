@@ -425,6 +425,7 @@ import litellm
 from litellm.rust_bridge import _rust
 from litellm_runtime import _rust as native
 assert _rust is native
+assert native.__version__ == litellm._version.version
 print(litellm._version.version)
 """
     command: Final = [sys.executable, "-ISB", "-c", probe, str(tmp_path), str(target)]
@@ -432,14 +433,15 @@ print(litellm._version.version)
 
 
 @pytest.mark.parametrize("incomplete", ["litellm", "litellm_runtime"])
-def test_a_missing_wheel_release_cannot_be_replaced_by_matching_metadata(
+def test_install_records_cannot_replace_a_missing_sdk_release_or_runtime_binary(
     wheel_pair: tuple[Path, str, str], tmp_path: Path, incomplete: str
 ) -> None:
-    target, _, release = wheel_pair
-    shutil.copytree(target / incomplete, tmp_path / incomplete, ignore=shutil.ignore_patterns("_release.py"))
-    if incomplete == "litellm_runtime":
-        (record,) = target.parent.glob("litellm_runtime-*.dist-info")
-        shutil.copytree(record, tmp_path / record.name)
+    target, distribution, release = wheel_pair
+    missing: Final = "_release.py" if incomplete == "litellm" else "_rust.*"
+    shutil.copytree(target / incomplete, tmp_path / incomplete, ignore=shutil.ignore_patterns(missing))
+    name: Final = distribution if incomplete == "litellm" else incomplete
+    (record,) = target.parent.glob(f"{name}-*.dist-info")
+    shutil.copytree(record, tmp_path / record.name)
     probe: Final = """
 import sys
 sys.path[:0] = sys.argv[1:]
@@ -456,6 +458,7 @@ else:
     if incomplete == "litellm":
         assert "litellm._release" in message
     else:
+        assert "Missing LiteLLM runtime" in message
         assert f"python -m pip install --force-reinstall litellm-runtime==={release}" in message
 
 

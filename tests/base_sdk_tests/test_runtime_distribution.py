@@ -81,22 +81,6 @@ def test_runtime_source_build_rejects_a_manifest_it_cannot_rewrite(source: Path,
     assert result.returncode != 0 and "source archive manifest" in result.stderr, result.stderr
 
 
-def test_runtime_source_archive_embeds_the_release_its_metadata_reports(source: Path) -> None:
-    manifest: Final = source / PACKAGE / "pyproject.toml"
-    current: Final = tomllib.loads(manifest.read_text())["project"]["version"]
-    manifest.write_text(manifest.read_text().replace(f'version = "{current}"', f'version = "{current}-rc.1"', 1))
-    result: Final = build_source_archive(source)
-    assert result.returncode == 0, result.stderr
-    (sdist,) = (source / PACKAGE / "dist").glob("*.tar.gz")
-    root: Final = sdist.name.removesuffix(".tar.gz")
-    with tarfile.open(sdist) as archive:
-        info: Final = archive.extractfile(f"{root}/PKG-INFO")
-        release: Final = archive.extractfile(f"{root}/litellm_runtime/_release.py")
-        assert info is not None and release is not None
-        reported: Final = email.message_from_bytes(info.read())["Version"]
-        assert release.read().decode() == f"version = {reported!r}\n"
-
-
 def test_runtime_source_build_preserves_locked_workspace(tmp_path: Path) -> None:
     subprocess.run(
         ["uv", "build", "--sdist", "--python", sys.executable, "--out-dir", str(tmp_path)],
@@ -142,11 +126,13 @@ def test_runtime_installs_without_sdk_and_embeds_current_catalog(tmp_path: Path,
     python: Final = env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     subprocess.run(["uv", "pip", "install", "--python", str(python), str(wheel)], check=True)
     probe: Final = """
+from importlib.metadata import version
 import importlib.util
 import sys
 from litellm_runtime import _rust
 
 assert importlib.util.find_spec("litellm") is None
+assert _rust.__version__ == version("litellm-runtime")
 sys.stdout.buffer.write(_rust.bundled_model_cost_map())
 """
     catalog: Final = subprocess.check_output([str(python), "-I", "-c", probe], cwd=tmp_path)
