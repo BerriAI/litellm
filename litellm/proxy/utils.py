@@ -4428,7 +4428,7 @@ class ProxyLogging:
             )
 
         client_system_prompt_fold: Final = folded_client_system_prompt(data, call_type)  # pyright: ignore[reportUnknownArgumentType]  # data is the untyped request body
-        data.update(client_system_prompt_fold)  # pyright: ignore[reportUnknownMemberType]  # data is the untyped request body
+        data.update(client_system_prompt_fold.updates)  # pyright: ignore[reportUnknownMemberType]  # data is the untyped request body
 
         # Snapshotted here, before _maybe_execute_pipelines or any guardrail in
         # this hook has run, so a scan_raw_request guardrail's block/pass
@@ -5204,7 +5204,7 @@ class ProxyLogging:
             return self._start_during_call(callback, request, user_api_key_dict, call_type, guardrails_only)
 
         fold: Final = folded_client_system_prompt(data, call_type)
-        scanned: Final = {**data, **fold} if fold else data
+        scanned: Final = {**data, **fold.updates} if fold.updates else data
         scanned_at_start: Final = MappingProxyType(dict(scanned))
         try:
             _ = kwargs_after(
@@ -5212,7 +5212,7 @@ class ProxyLogging:
             )
         finally:
             if scanned is not data:
-                changes: Final = changes_made_to_view(scanned, scanned_at_start, fold)
+                changes: Final = changes_made_to_view(scanned, scanned_at_start, fold.updates)
                 data.update(changes.updates)
                 for key in changes.removed:
                     _ = data.pop(key, None)

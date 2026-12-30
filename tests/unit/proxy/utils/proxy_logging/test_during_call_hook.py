@@ -312,6 +312,8 @@ async def test_keys_the_live_request_gains_or_changes_while_during_call_guardrai
     [
         pytest.param("aresponses", "input", [{"role": "user", "content": "hi"}], id="responses-list-input"),
         pytest.param("atext_completion", "prompt", ["hi"], id="text-completion-list-prompt"),
+        pytest.param("aresponses", "input", "hi", id="responses-string-input"),
+        pytest.param("atext_completion", "prompt", "hi", id="text-completion-string-prompt"),
     ],
 )
 async def test_a_moderator_reading_the_route_text_blocks_a_keyword_in_the_client_system_prompt(
