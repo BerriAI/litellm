@@ -626,10 +626,10 @@ class _ProxyHeldUnreapedByAnotherLite:
         return pid
 
     def killpg(self, _pgid: int, sig: int) -> None:
-        if self._exited:
-            raise PermissionError
         if sig != 0:
             self.received.append(("group", sig))
+        if self._exited:
+            raise PermissionError
         if sig == signal.SIGTERM:
             self._exited = True
 
@@ -641,13 +641,16 @@ class _ProxyHeldUnreapedByAnotherLite:
 @pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
 def test_stop_from_another_terminal_treats_a_group_macos_refuses_after_sigterm_as_stopped(monkeypatch):
     proxy = _ProxyHeldUnreapedByAnotherLite()
+    waits: list[float] = []
     monkeypatch.setattr(process_module.os, "getsid", proxy.getsid)
     monkeypatch.setattr(process_module.os, "killpg", proxy.killpg)
     monkeypatch.setattr(process_module.os, "kill", proxy.kill)
+    monkeypatch.setattr(process_module.time, "sleep", waits.append)
 
     terminate(proxy.pid, 4321, grace_period=5)
 
     assert proxy.received == [("group", signal.SIGTERM)]
+    assert waits == []
 
 
 @pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
@@ -678,6 +681,18 @@ def test_stop_shrugs_off_the_refused_sigkill_when_the_last_worker_exits_just_bef
     assert [sig for sig in sent if sig != 0] == [signal.SIGTERM]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
+def test_stop_never_reports_a_live_proxy_this_user_may_not_signal_as_stopped(monkeypatch):
+    def _refuse(_pgid: int, _sig: int) -> None:
+        raise PermissionError
+
+    monkeypatch.setattr(process_module.os, "getsid", lambda pid: pid)
+    monkeypatch.setattr(process_module.os, "killpg", _refuse)
+
+    with pytest.raises(PermissionError):
+        terminate(4242, 4321, grace_period=0)
+
+
 class _ProxyThatExitsOnSigterm:
     """A launched proxy that exits on SIGTERM and stays a zombie until polled, with the group answers the OS gives."""
 
@@ -702,16 +717,18 @@ class _ProxyThatExitsOnSigterm:
 
     def killpg(self, pgid: int, sig: int) -> None:
         assert pgid == self.pid
+        if sig == signal.SIGKILL:
+            self.received.append(sig)
         if self._state == "reaped" and self._worker_probes_left > 0:
             self._worker_probes_left -= 1
-            if sig != 0:
+            if sig not in (0, signal.SIGKILL):
                 self.received.append(sig)
             return
         if self._state == "reaped":
             raise self._reaped_group_answer
         if self._state == "exited" and self._zombie_group_answer is not None:
             raise self._zombie_group_answer
-        if sig != 0:
+        if sig not in (0, signal.SIGKILL):
             self.received.append(sig)
         if sig == signal.SIGTERM:
             self._state = "exited"

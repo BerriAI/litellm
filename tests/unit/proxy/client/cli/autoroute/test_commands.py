@@ -218,6 +218,8 @@ class TestStartCommand:
         assert json.loads(pid_record_path.read_text())["pid"] == 777
         assert json.loads(backup_path.read_text()) == newer_backup
         assert json.loads(claude_settings_path.read_text()) == newer_settings
+        assert "newer `lite autoroute start` now owns Claude Code settings" in result.output
+        assert "bind the now-free port 5483" in result.output
 
     def test_teardown_still_restores_settings_when_the_pid_record_turned_unreadable(self, monkeypatch, tmp_path):
         config_path, log_path, claude_settings_path, backup_path, pid_record_path = _patch_paths(monkeypatch, tmp_path)
@@ -263,6 +265,34 @@ class TestStartCommand:
 
         assert result.exit_code != 0
         assert json.loads(pid_record_path.read_text())["pid"] == 777
+
+    def test_teardown_after_stop_ran_elsewhere_says_settings_were_already_restored(self, monkeypatch, tmp_path):
+        config_path, _log_path, claude_settings_path, backup_path, pid_record_path = _patch_paths(monkeypatch, tmp_path)
+        config_path.write_text(yaml.safe_dump({"model_list": []}))
+        claude_settings_path.write_text(json.dumps({"theme": "dark"}))
+        _silence_signal_handling(monkeypatch)
+        monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=555))
+        monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
+        monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
+        monkeypatch.setattr(commands_module, "stop_launched_proxy", lambda proc, **k: None)
+        monkeypatch.setattr(commands_module.secrets, "token_urlsafe", lambda n: "fixed-master-key")
+
+        def stop_in_another_terminal(self, timeout=None):
+            if backup_path.exists():
+                claude_settings_path.write_text(json.dumps(json.loads(backup_path.read_text())["content"]))
+                backup_path.unlink()
+                pid_record_path.unlink(missing_ok=True)
+            return True
+
+        monkeypatch.setattr("threading.Event.wait", stop_in_another_terminal)
+
+        result = self.runner.invoke(start)
+
+        assert result.exit_code == 0, result.output
+        assert "and restored Claude Code settings" not in result.output
+        assert "Claude Code settings were already restored" in result.output
+        assert "bind the now-free port 5483" in result.output
+        assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}
 
     def test_teardown_reports_clean_error_when_backup_is_corrupt(self, monkeypatch, tmp_path):
         """A corrupt backup at teardown time (e.g. a concurrent process wrote garbage to it) must

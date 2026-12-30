@@ -88,17 +88,27 @@ def _release_session(pid: int, *, restore: bool) -> None:
         _restore_claude_settings_or_report()
 
 
-def _finish_teardown(pid: int, port: int) -> None:
+def _settle_claude_settings(pid: int) -> str | None:
+    """What stopping did with Claude Code settings, or None when restoring them failed, which is already reported."""
     if _recorded_for_another_session(pid):
-        click.echo(
-            "\nStopped ephemeral proxy. A newer `lite autoroute start` now owns Claude Code settings, so they were "
+        return (
+            "Stopped ephemeral proxy. A newer `lite autoroute start` now owns Claude Code settings, so they were "
             "left as they are."
         )
-        return
     clear_pid_record()
+    had_backup: Final = AUTOROUTE_BACKUP_PATH.exists()
     if not _restore_claude_settings_or_report():
+        return None
+    if had_backup:
+        return "Stopped ephemeral proxy and restored Claude Code settings."
+    return "Stopped ephemeral proxy. Claude Code settings were already restored, by `lite autoroute stop` or by hand."
+
+
+def _finish_teardown(pid: int, port: int) -> None:
+    said: Final = _settle_claude_settings(pid)
+    if said is None:
         return
-    click.echo("\nStopped ephemeral proxy and restored Claude Code settings.")
+    click.echo(f"\n{said}")
     click.echo(
         f"Restart any Claude Code session still open from this session, or another local account could "
         f"bind the now-free port {port} and receive its requests. Do not use `lite autoroute start` on a "
