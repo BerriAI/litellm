@@ -80,6 +80,7 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     _parse_request_data_by_content_type,
     _registered_pass_through_routes,
     _truncate_upstream_error_body,
+    _warn_once_entry_never_serves,
     _update_metadata_with_tags_in_header,
     _with_trace_context,
     chat_completion_pass_through_endpoint,
@@ -1922,6 +1923,7 @@ def pass_through_sync_app(monkeypatch: pytest.MonkeyPatch) -> Iterator[FastAPI]:
     saved_registry: Final = dict(_registered_pass_through_routes)
     saved_openai_routes: Final = tuple(LiteLLMRoutes.openai_routes.value)
     _registered_pass_through_routes.clear()
+    _warn_once_entry_never_serves.cache_clear()
     app: Final = FastAPI()
     monkeypatch.setattr(proxy_server, "app", app)
     monkeypatch.setattr(proxy_server, "premium_user", True)
@@ -2022,6 +2024,25 @@ async def test_an_entry_warns_the_operator_only_when_a_built_in_route_keeps_it_f
     ]
     assert bool(never_serves_warnings) is warns
     assert all(path in message for message in never_serves_warnings)
+
+
+@pytest.mark.asyncio
+async def test_an_entry_a_built_in_route_answers_warns_once_however_many_syncs_run(
+    pass_through_sync_app: FastAPI, caplog: pytest.LogCaptureFixture
+) -> None:
+    pass_through_sync_app.add_api_route("/builtin-admin", _built_in_handler, methods=["GET"])
+    entries: Final = [{"id": "admin-entry", "path": "/builtin-admin", "target": "http://example.com", "auth": True}]
+
+    with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+        for _ in range(3):
+            await initialize_pass_through_endpoints(entries)
+
+    never_serves_warnings: Final = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "never serves" in record.getMessage()
+    ]
+    assert len(never_serves_warnings) == 1
 
 
 def _configured_handler() -> None:

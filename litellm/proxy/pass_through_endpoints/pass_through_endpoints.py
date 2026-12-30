@@ -4649,6 +4649,15 @@ def _placed_ahead(routes: Sequence[BaseRoute], moving: BaseRoute, before: BaseRo
     return (*kept[:at], moving, *kept[at:])
 
 
+@cache
+def _warn_once_entry_never_serves(path: str, methods: tuple[str, ...]) -> None:
+    verbose_proxy_logger.warning(
+        "Pass through endpoint %s with methods %s never serves, since a built-in route already answers it",
+        path,
+        list(methods),
+    )
+
+
 class SafeRouteAdder:
     """
     Wrapper class for adding routes to FastAPI app.
@@ -4811,11 +4820,7 @@ class InitPassThroughEndpointHelpers:
 
         serving: Final = SafeRouteAdder.serving_routes(app, path, methods)
         if SafeRouteAdder.any_builtin_route(serving):
-            verbose_proxy_logger.warning(
-                "Pass through endpoint %s with methods %s never serves, since a built-in route already answers it",
-                path,
-                methods,
-            )
+            _warn_once_entry_never_serves(path, tuple(sorted(methods)))
             InitPassThroughEndpointHelpers.forget_routes((route_key,))
             return False
 
@@ -4910,11 +4915,7 @@ class InitPassThroughEndpointHelpers:
 
         serving: Final = SafeRouteAdder.serving_routes(app, wildcard_path, methods)
         if SafeRouteAdder.any_builtin_route(serving):
-            verbose_proxy_logger.warning(
-                "Pass through endpoint %s with methods %s never serves, since a built-in route already answers it",
-                wildcard_path,
-                methods,
-            )
+            _warn_once_entry_never_serves(wildcard_path, tuple(sorted(methods)))
             InitPassThroughEndpointHelpers.forget_routes((route_key,))
             return False
 
