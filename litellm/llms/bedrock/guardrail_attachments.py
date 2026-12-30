@@ -56,6 +56,7 @@ _IMAGE_FORMAT_BY_MIME: Final[Mapping[str, BedrockImageFormat]] = MappingProxyTyp
 _CHAT_CALL_TYPES: Final = frozenset({CallTypes.completion.value, CallTypes.acompletion.value})
 _RESPONSES_CALL_TYPES: Final = frozenset({CallTypes.responses.value, CallTypes.aresponses.value})
 _SYSTEMONE_CALL_TYPES: Final = frozenset({CallTypes.systemone.value, CallTypes.asystemone.value})
+_EXTRACTION_CALL_TYPES: Final = frozenset({CallTypes.extraction.value, CallTypes.aextraction.value})
 _DECISIONS_CALL_TYPES: Final = frozenset(
     {CallTypes.decisions.value, CallTypes.adecisions.value, *_SYSTEMONE_CALL_TYPES}
 )
@@ -98,7 +99,7 @@ def find_request_attachments(
             for entry in entries
             if _in_scope(entry, skip_tool_messages, scan_only_tool_results)
         ),
-        *(() if scan_only_tool_results else _decisions_media(data, call_type)),
+        *(() if scan_only_tool_results else _top_level_media(data, call_type)),
     )
     return RequestAttachments(
         images=tuple(result.item for result in classified if isinstance(result, _Image)),
@@ -107,9 +108,15 @@ def find_request_attachments(
     )
 
 
+def _top_level_media(data: Mapping[str, object], call_type: str) -> tuple[_Image | _Unscannable, ...]:
+    if call_type in _EXTRACTION_CALL_TYPES:
+        return tuple(map(_classify_decisions_image, _list_items(data.get("images"))))
+    if call_type in _DECISIONS_CALL_TYPES:
+        return _decisions_media(data, call_type)
+    return ()
+
+
 def _decisions_media(data: Mapping[str, object], call_type: str) -> tuple[_Image | _Unscannable, ...]:
-    if call_type not in _DECISIONS_CALL_TYPES:
-        return ()
     return (
         *_systemone_images(data, call_type),
         *(_Unscannable("audio") for _ in _list_items(data.get("audio"))),

@@ -785,6 +785,40 @@ def test_systemone_always_sends_images_so_they_are_checked_without_state(call_ty
     assert attachments.unscannable == ("image (remote URL or file id)",)
 
 
+@pytest.mark.parametrize("call_type", [CallTypes.extraction.value, CallTypes.aextraction.value])
+@pytest.mark.parametrize(
+    "images, scanned, unscannable",
+    [
+        pytest.param([f"data:image/png;base64,{PNG_B64}"], (_png_item(),), (), id="png-data-url"),
+        pytest.param([{"content_type": "image/jpeg", "base64": JPEG_B64}], (_jpeg_item(),), (), id="jpeg"),
+        pytest.param([f"data:image/webp;base64,{WEBP_B64}"], (), ("image (image/webp)",), id="webp-data-url"),
+        pytest.param([{"content_type": "image/gif", "base64": GIF_B64}], (), ("image (image/gif)",), id="gif"),
+    ],
+)
+def test_extraction_images_reach_the_bedrock_attachment_check(
+    call_type: str, images: list[object], scanned: tuple[dict, ...], unscannable: tuple[str, ...]
+) -> None:
+    attachments = find_request_attachments(
+        {"state": "Invoice", "fields": {"vendor": {"type": "text"}}, "images": images}, call_type, False, False
+    )
+
+    assert attachments.images == scanned
+    assert attachments.unscannable == unscannable
+
+
+def test_extraction_images_are_not_checked_when_only_tool_results_are_scanned() -> None:
+    attachments = find_request_attachments(
+        {"state": "Invoice", "images": [f"data:image/webp;base64,{WEBP_B64}"]},
+        CallTypes.aextraction.value,
+        False,
+        False,
+        scan_only_tool_results=True,
+    )
+
+    assert attachments.images == ()
+    assert attachments.unscannable == ()
+
+
 @pytest.mark.parametrize("call_type", DECISIONS_CALL_TYPES)
 def test_decisions_top_level_media_is_not_checked_when_only_tool_results_are_scanned(call_type: str) -> None:
     data = {
