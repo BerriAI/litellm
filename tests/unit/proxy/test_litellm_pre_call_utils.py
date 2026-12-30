@@ -46,7 +46,7 @@ from litellm.constants import (
     USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
 )
 from litellm.integrations.otel.model.config import is_otel_v2_enabled
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_litellm_metadata_from_kwargs
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, get_litellm_metadata_from_kwargs
 from litellm.litellm_core_utils.ecb_reference_rates import EcbReferenceRates
 from litellm.litellm_core_utils.get_provider_specific_headers import (
     ProviderSpecificHeaderUtils,
@@ -2331,6 +2331,10 @@ _FALLBACK_ENTRY_NEVER_KEPT: Final[dict[str, object]] = {
     "include_guardrail_response": True,
     "client_side_timeout": True,
     "client_side_stream_ttft_timeout": True,
+    "timeout": 0.01,
+    "request_timeout": 0.01,
+    "stream_timeout": 0.01,
+    "stream_ttft_timeout": 2,
 }
 
 
@@ -2338,10 +2342,11 @@ async def _pre_call_body(
     body: dict[str, object],
     key_metadata: dict[str, object] | None = None,
     user_api_key_dict: UserAPIKeyAuth | None = None,
+    path: str = "/v1/chat/completions",
 ) -> dict[str, object]:
     return await add_litellm_data_to_request(
         data={"model": "primary", "messages": [{"role": "user", "content": "hello"}], **body},
-        request=_request_for("/v1/chat/completions"),
+        request=_request_for(path),
         user_api_key_dict=user_api_key_dict or UserAPIKeyAuth(api_key="hashed-key", metadata=key_metadata or {}),
         proxy_config=MagicMock(),
         general_settings={},
@@ -2393,6 +2398,11 @@ _CLIENT_ENTRY: Final = _entry(**_FALLBACK_ENTRY_OPT_IN_FIELDS, **_FALLBACK_ENTRY
             id="entry-without-model",
         ),
         pytest.param(
+            {"fallbacks": [{"tags": [_CLIENT_ENTRY]}]},
+            {"fallbacks": [{"tags": [_FALLBACK_ENTRY_KEPT]}]},
+            id="group-named-tags",
+        ),
+        pytest.param(
             {"fallbacks": ["fallback-a", {"model": "fallback-b"}]},
             {"fallbacks": ["fallback-a", {"model": "fallback-b"}]},
             id="entries-without-controls",
@@ -2429,28 +2439,47 @@ async def test_fallback_entry_keeps_message_logging_turned_off() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("entry", "marker"),
-    [
-        pytest.param({"timeout": 0.01}, "client_side_timeout", id="timeout"),
-        pytest.param({"request_timeout": 0.01}, "client_side_timeout", id="request_timeout"),
-        pytest.param({"stream_timeout": 0.01}, "client_side_timeout", id="stream_timeout"),
-        pytest.param({"stream_ttft_timeout": 2}, "client_side_stream_ttft_timeout", id="stream_ttft_timeout"),
-    ],
-)
-async def test_fallback_entry_timeout_marks_the_request_as_caller_timed(entry: dict[str, object], marker: str) -> None:
-    updated: Final = await _pre_call_body({"fallbacks": [_entry(), {"primary": [_entry(**entry)]}]})
+async def test_fallback_entry_timeouts_are_dropped_and_leave_the_request_unmarked() -> None:
+    updated: Final = await _pre_call_body(
+        {"fallbacks": [_entry(timeout=0.01), {"primary": [_entry(stream_ttft_timeout=2, request_timeout=0.01)]}]}
+    )
 
-    assert updated.get(marker) is True
-    assert updated["fallbacks"] == [_entry(), {"primary": [_entry(**entry)]}]
+    assert updated["fallbacks"] == [_entry(), {"primary": [_entry()]}]
+    assert "client_side_timeout" not in updated
+    assert "client_side_stream_ttft_timeout" not in updated
 
 
 @pytest.mark.asyncio
-async def test_fallback_entries_without_a_caller_timeout_leave_the_request_unmarked() -> None:
-    updated: Final = await _pre_call_body({"fallbacks": [_entry(stream_ttft_timeout=0), _entry(timeout=None)]})
+async def test_fallback_entry_metadata_reaches_the_provider_on_routes_where_metadata_is_a_provider_field() -> None:
+    updated: Final = await _pre_call_body(
+        {
+            "fallbacks": [
+                _entry(
+                    metadata={"src": "entry", "user_api_key_hash": "forged", "tags": ["litellm:forged", "plain"]},
+                    litellm_metadata={"tags": ["fallback"]},
+                )
+            ]
+        },
+        path="/v1/responses",
+    )
 
-    assert "client_side_timeout" not in updated
-    assert "client_side_stream_ttft_timeout" not in updated
+    assert updated["fallbacks"] == [_entry(metadata={"src": "entry", "tags": ["plain"]})]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_metadata", "added"), [({}, True), ({"guardrails": {"modify_guardrails": False}}, False)]
+)
+async def test_fallback_entry_guardrails_join_the_requests_own_for_a_team_allowed_to_modify_guardrails(
+    team_metadata: dict[str, object], added: bool
+) -> None:
+    updated: Final = await _pre_call_body(
+        {"fallbacks": [_entry(guardrails=["entry-pii-mask"])]},
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", team_metadata=team_metadata),
+    )
+
+    assert updated["fallbacks"] == [_entry()]
+    assert ("entry-pii-mask" in (as_object_list(updated["metadata"].get("guardrails")) or ())) is added
 
 
 @pytest.mark.asyncio
@@ -2479,8 +2508,8 @@ async def test_fallback_entry_user_is_dropped_only_when_the_key_hash_overwrites_
         ),
         pytest.param(
             {"pricing_currency": "EUR", "input_cost_per_token": 0.5, "fallbacks": [_entry(output_cost_per_token=0.5)]},
-            {"input_cost_per_token": 0.625, "fallbacks": [_entry(output_cost_per_token=0.5)]},
-            id="entry-without-currency-stays-usd",
+            {"input_cost_per_token": 0.625, "fallbacks": [_entry(output_cost_per_token=0.625)]},
+            id="entry-without-currency-uses-the-request-currency",
         ),
         pytest.param(
             {
@@ -2518,11 +2547,19 @@ async def test_fallback_entry_prices_are_converted_to_usd_like_the_top_level_for
 
 
 @pytest.mark.asyncio
-async def test_fallback_entry_currency_without_a_price_is_refused_like_the_top_level() -> None:
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param({"fallbacks": [_entry(pricing_currency="EUR")]}, id="entry-currency-without-a-price"),
+        pytest.param(
+            {"pricing_currency": "EUR", "input_cost_per_token": 0.5, "fallbacks": [_entry(input_cost_per_second=0.5)]},
+            id="request-currency-over-an-unconvertible-entry-price",
+        ),
+    ],
+)
+async def test_fallback_entry_currency_is_refused_where_the_top_level_refuses_it(body: dict[str, object]) -> None:
     with pytest.raises(ProxyException) as refused:
-        await _pre_call_body(
-            {"fallbacks": [_entry(pricing_currency="EUR")]}, key_metadata={"allow_client_pricing_override": True}
-        )
+        await _pre_call_body(body, key_metadata={"allow_client_pricing_override": True})
 
     assert refused.value.code == "400"
     assert refused.value.param == "pricing_currency"
