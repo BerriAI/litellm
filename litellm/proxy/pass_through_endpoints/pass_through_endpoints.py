@@ -26,7 +26,7 @@ from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass
 from datetime import datetime
 from functools import cache, reduce
-from itertools import chain, count, groupby, product, starmap, takewhile
+from itertools import chain, count, groupby, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeAlias, TypedDict, TypeVar, cast
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -4649,7 +4649,7 @@ class SafeRouteAdder:
         return any(id(route) not in lazy_owned for route in SafeRouteAdder._colliding_routes(app, path, methods))
 
     @staticmethod
-    def remove_unregistered_routes(app: FastAPI, keep: AbstractSet[tuple[str, str]] = frozenset()) -> None:
+    def remove_unregistered_routes(app: FastAPI) -> None:
         def registered_route_path(route_info: Mapping[str, object]) -> str | None:
             path: Final = route_info.get("path")
             if not isinstance(path, str):
@@ -4668,7 +4668,7 @@ class SafeRouteAdder:
                 return ()
             return tuple((starlette_path, method.upper()) for method in methods)
 
-        registered: Final = keep | frozenset(
+        registered: Final = frozenset(
             chain.from_iterable(map(registered_route_methods, _registered_pass_through_routes.values()))
         )
         app.router.routes[:] = [  # rebind-ok: the app owns its route table
@@ -5202,31 +5202,16 @@ def _get_combined_pass_through_endpoints(
     config_pass_through_endpoints: list[dict[str, object]],
 ):
     """Get combined pass-through endpoints from db + config"""
-    config_entries: Final = frozenset(map(id, config_pass_through_endpoints))
-    replacements: Final = MappingProxyType(
-        {
-            route: endpoint
-            for endpoint in reversed(pass_through_endpoints)
-            if id(endpoint) not in config_entries and (route := _route_served(endpoint)) is not None
-        }
-    )
-    in_config_order: Final = tuple(
-        {
-            id(endpoint): endpoint
-            for endpoint in (
-                replacements.get(_route_served(entry) or _NO_ROUTE, entry) for entry in config_pass_through_endpoints
-            )
-        }.values()
-    )
-    placed: Final = frozenset(map(id, in_config_order))
-    return [*in_config_order, *(endpoint for endpoint in pass_through_endpoints if id(endpoint) not in placed)]
+    saved_copies: Final = frozenset(map(_saved_route_key, pass_through_endpoints)) - {None}
+    return pass_through_endpoints + [
+        endpoint for endpoint in config_pass_through_endpoints if _saved_route_key(endpoint) not in saved_copies
+    ]
 
 
-_NO_ROUTE: Final = ("", frozenset[str](), False)
 _ALL_PASS_THROUGH_METHODS: Final = ("GET", "POST", "PUT", "DELETE", "PATCH")
 
 
-def _route_served(endpoint: object) -> tuple[str, frozenset[str], bool] | None:
+def _saved_route_key(endpoint: object) -> tuple[str, str, frozenset[str], bool] | None:
     try:
         validated: Final = (
             endpoint
@@ -5235,8 +5220,10 @@ def _route_served(endpoint: object) -> tuple[str, frozenset[str], bool] | None:
         )
     except ValidationError:
         return None
+    if validated.id is None:
+        return None
     methods: Final = frozenset(method.upper() for method in validated.methods or _ALL_PASS_THROUGH_METHODS)
-    return (validated.path, methods, validated.include_subpath)
+    return (validated.id, validated.path, methods, validated.include_subpath)
 
 
 async def _register_pass_through_endpoint(
@@ -5525,66 +5512,9 @@ async def initialize_pass_through_endpoints(
             _registered_pass_through_routes[endpoint_key] = _leaving_served_methods(
                 registered_routes[endpoint_key], served_methods
             )
-    _mirror_app_route_order(app, combined_pass_through_endpoints)
     if not builtin_pass_through_routes_first():
         SafeRouteAdder.remove_unregistered_routes(app)
     return tuple(failure for _, failure in failures if failure is not None)
-
-
-def _mirror_app_route_order(
-    app: FastAPI, registered: Sequence[Mapping[str, object] | PassThroughGenericEndpoint]
-) -> None:
-    app_positions: Final = MappingProxyType(
-        dict(reversed(tuple(chain.from_iterable(starmap(_app_route_positions, enumerate(app.routes))))))
-    )
-    endpoint_ids: Final = tuple(
-        endpoint.id if isinstance(endpoint, PassThroughGenericEndpoint) else endpoint.get("id")
-        for endpoint in registered
-    )
-    endpoint_rank: Final = MappingProxyType(
-        {endpoint_id: index for index, endpoint_id in reversed(tuple(enumerate(endpoint_ids)))}
-    )
-    in_order: Final = sorted(
-        _registered_pass_through_routes.items(),
-        key=lambda item: (
-            _app_route_position(item[1], app_positions),
-            endpoint_rank.get(item[1]["endpoint_id"], len(endpoint_rank)),
-        ),
-    )
-    _registered_pass_through_routes.clear()
-    _registered_pass_through_routes.update(in_order)
-
-
-def _app_route_positions(index: int, route: BaseRoute) -> tuple[tuple[tuple[str, str], int], ...]:
-    if not isinstance(route, Route):
-        return ()
-    return tuple(((route.path, method), index) for method in route.methods or ())
-
-
-def _app_route_position(route: _RegisteredPassThroughRoute, app_positions: Mapping[tuple[str, str], int]) -> int:
-    path: Final = route["path"]
-    if path is None:
-        return len(app_positions)
-    starlette_path: Final = path if route["type"] == "exact" else f"{path}/{{subpath:path}}"
-    return min(
-        (app_positions.get((starlette_path, method), len(app_positions)) for method in _route_methods(route)),
-        default=len(app_positions),
-    )
-
-
-def _config_file_route_slots() -> frozenset[tuple[str, str]]:
-    from litellm.proxy.proxy_server import config_passthrough_endpoints
-
-    return frozenset(chain.from_iterable(map(_route_slots, config_passthrough_endpoints or ())))
-
-
-def _route_slots(endpoint: object) -> tuple[tuple[str, str], ...]:
-    served: Final = _route_served(endpoint)
-    if served is None:
-        return ()
-    path, methods, include_subpath = served
-    paths: Final = (path, f"{path}/{{subpath:path}}") if include_subpath else (path,)
-    return tuple(product(paths, methods))
 
 
 def _get_pass_through_endpoints_from_config() -> list[PassThroughGenericEndpoint]:
@@ -6103,7 +6033,7 @@ async def delete_pass_through_endpoints(
     # Remove routes from registry
     InitPassThroughEndpointHelpers.remove_endpoint_routes(endpoint_id)
     if not builtin_pass_through_routes_first():
-        SafeRouteAdder.remove_unregistered_routes(app, keep=_config_file_route_slots())
+        SafeRouteAdder.remove_unregistered_routes(app)
 
     ## Update db
     updated_data: Final = ConfigFieldUpdate(

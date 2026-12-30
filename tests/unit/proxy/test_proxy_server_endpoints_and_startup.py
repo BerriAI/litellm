@@ -1519,7 +1519,7 @@ async def test_a_reload_takes_a_rotated_config_header_secret_and_restores_a_drop
             {"id": "config-route", "path": "/team-a/decide", "target": "https://config.example/decide"},
             {"id": "team-a", "path": "/team-a/decide", "target": "https://saved.example/decide"},
             ("POST", "/team-a/decide"),
-            {"from": "saved"},
+            {"from": "config"},
         ),
         (
             {"id": "team-a", "path": "/team-a/config", "target": "https://config.example/decide"},
@@ -1552,13 +1552,13 @@ async def test_a_reload_takes_a_rotated_config_header_secret_and_restores_a_drop
     ],
     ids=[
         "an old copy of the saved route",
-        "a config route with the saved route's path and methods",
+        "a config route with another id at the saved route's path and methods",
         "a config route that only shares its id",
         "a config route for other methods on the saved route's path",
         "a config route's subpaths under a saved exact route",
     ],
 )
-async def test_a_saved_pass_through_overrides_only_the_config_file_entry_serving_the_same_requests(
+async def test_a_saved_pass_through_overrides_only_a_config_file_copy_of_itself(
     monkeypatch: pytest.MonkeyPatch,
     config_entry: dict[str, object],
     saved_entry: dict[str, object],
@@ -1604,7 +1604,7 @@ async def test_a_saved_pass_through_overrides_only_the_config_file_entry_serving
 
 
 @pytest.mark.asyncio
-async def test_paths_under_a_config_subpath_parent_follow_its_saved_replacement_and_return_after_its_delete(
+async def test_paths_under_a_config_subpath_parent_keep_its_target_through_a_saved_route_of_its_shape_and_its_delete(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import respx
@@ -1675,7 +1675,7 @@ async def test_paths_under_a_config_subpath_parent_follow_its_saved_replacement_
         _registered_pass_through_routes.clear()
         _registered_pass_through_routes.update(saved_registry)
 
-    assert (while_replaced, after_its_delete) == ({"from": "saved parent"}, {"from": "config parent"})
+    assert (while_replaced, after_its_delete) == ({"from": "config parent"}, {"from": "config parent"})
 
 
 _ROUTE_A: Final = {"id": "route-a", "path": "/team-p/a", "target": "https://child.example/a"}
