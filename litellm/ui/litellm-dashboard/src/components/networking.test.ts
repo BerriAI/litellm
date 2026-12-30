@@ -1274,6 +1274,27 @@ describe("getUiConfig runtime backend discovery", () => {
     expect(networking.getGatewayBaseUrl()).toBe("https://gateway.example.com");
   });
 
+  it("pins the gateway to the control plane while a control-plane session is registered", async () => {
+    const { networking } = await loadNetworkingWithGateway("https://gateway.example.com");
+    const { registerControlPlaneProxy } = await import("@/lib/http/controlPlaneProxy");
+    const session = {
+      prefix: "/api/v1",
+      dataplane: "qa",
+      token: "",
+      canRead: true,
+      canWrite: true,
+      expire: vi.fn(),
+    };
+    expect(networking.isGatewayPinnedByControlPlane()).toBe(false);
+
+    const unregister = registerControlPlaneProxy(session);
+
+    expect(networking.isGatewayPinnedByControlPlane()).toBe(true);
+    expect(networking.getGatewayBaseUrl()).toBe("https://ui.example.com");
+    unregister();
+    expect(networking.isGatewayPinnedByControlPlane()).toBe(false);
+  });
+
   it.each([
     ["404", { ok: false }],
     [

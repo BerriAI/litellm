@@ -53,11 +53,11 @@ describe("GatewayUrlsSettings", () => {
   it("removes only the chosen entry", async () => {
     await setup([us, eu]);
 
-    fireEvent.click(screen.getByRole("button", { name: "Remove gateway URL 1" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove gateway URL 2" }));
     fireEvent.click(saveButton());
 
     await waitFor(() => expect(network.updateUiSettings).toHaveBeenCalledTimes(1));
-    expect(network.updateUiSettings).toHaveBeenCalledWith("test-token", { gateway_urls: [eu] });
+    expect(network.updateUiSettings).toHaveBeenCalledWith("test-token", { gateway_urls: [us] });
   });
 
   it("explains an invalid entry and does not save it", async () => {
