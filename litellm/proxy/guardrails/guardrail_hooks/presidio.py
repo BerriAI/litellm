@@ -839,7 +839,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         self.apply_to_output = apply_to_output
         self.mask_tool_calls: Final = mask_tool_calls
         self._callback_role = _callback_role
-        self.presidio_concurrent_calls = presidio_concurrent_calls
+        self.presidio_concurrent_calls = presidio_concurrent_calls is True
 
         # When output_parse_pii or apply_to_output is enabled, the guardrail must
         # also run on post_call to unmask/mask the response.  Expand the event_hook

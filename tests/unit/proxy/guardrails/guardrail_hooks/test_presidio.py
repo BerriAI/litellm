@@ -7642,6 +7642,30 @@ async def test_apply_guardrail_records_its_verdict_on_a_request_dict_that_starts
     assert [record["guardrail_name"] for record in recorded] == ["presidio-pii"]
 
 
+@pytest.mark.parametrize("configured, expected", [("false", False), ("true", False), (True, True)])
+def test_the_presidio_callback_turns_on_concurrent_calls_only_for_a_boolean_true(
+    monkeypatch: pytest.MonkeyPatch, configured: object, expected: bool
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    initialize_callbacks_on_proxy(
+        value=["presidio"],
+        premium_user=False,
+        config_file_path="config.yaml",
+        litellm_settings={},
+        callback_specific_params={
+            "presidio": {
+                "presidio_analyzer_api_base": "http://presidio.test/",
+                "presidio_anonymizer_api_base": "http://presidio.test/",
+                "presidio_concurrent_calls": configured,
+            }
+        },
+    )
+    (guardrail,) = litellm.callbacks
+
+    assert isinstance(guardrail, OPTIONAL_PresidioPIIMasking)
+    assert guardrail.presidio_concurrent_calls is expected
+
+
 @pytest.mark.asyncio
 async def test_the_presidio_callback_masks_reply_text_and_leaves_tool_calls_as_the_model_wrote_them(
     monkeypatch: pytest.MonkeyPatch,
