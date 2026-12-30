@@ -26,6 +26,7 @@ from litellm.compression.message_stubbing import (
 from litellm.compression.retrieval_tool import build_retrieval_tool
 from litellm.compression.scoring.bm25 import bm25_score_messages
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.harness_context import human_text
 from litellm.litellm_core_utils.token_counter import token_counter
 from litellm.types.compression import CompressedResult
 from litellm.types.utils import CallTypes
@@ -168,23 +169,6 @@ def _normalize_messages_for_compression(
             }
         )
     return normalized_messages, original_messages
-
-
-def _without_tool_results(content: object) -> object:
-    """Anthropic sends tool results in ``role: user`` messages, so what is left is what the user sent."""
-    parts: Final = as_object_list(content)
-    if parts is None:
-        return content
-    return [part for part in parts if (as_str_mapping(part) or {}).get("type") != "tool_result"]
-
-
-def _last_user_text(messages: Sequence[Mapping[str, object]]) -> str:
-    user_texts: Final = (
-        _content_to_text(_without_tool_results(msg.get("content")))
-        for msg in reversed(messages)
-        if msg.get("role") == "user"
-    )
-    return next((text for text in user_texts if text.strip()), "")
 
 
 def _extract_tool_use_ids(content: object) -> list[str]:
@@ -330,22 +314,28 @@ def _holds_tool_result(content: object) -> bool:
 
 
 def _request_index(messages: Sequence[Mapping[str, object]]) -> int | None:
-    """The newest user turn with text and no tool result. Text sent beside a tool result survives on its own, since a
-    left-out tool exchange keeps that text and stubs only the result."""
+    """The newest user turn holding text its user typed, past the tool results and harness reminders beside it."""
     return next(
         (
             index
             for index in reversed(range(len(messages)))
-            if messages[index].get("role") == "user"
-            and not _holds_tool_result(messages[index].get("content"))
-            and _content_to_text(messages[index].get("content")).strip()
+            if messages[index].get("role") == "user" and human_text(messages[index].get("content"))
         ),
         None,
     )
 
 
+def _ranking_query(messages: Sequence[Mapping[str, object]], request: int | None) -> str:
+    if request is not None:
+        return human_text(messages[request].get("content"))
+    return next(
+        (_content_to_text(msg.get("content", "")) for msg in reversed(messages) if msg.get("role") == "user"), ""
+    )
+
+
 def _request_kept_whole(
     messages: Sequence[Mapping[str, object]],
+    request: int | None,
     kept_indices: AbstractSet[int],
     model: str,
     sent_beside_kept_rows: int,
@@ -353,9 +343,9 @@ def _request_kept_whole(
 ) -> tuple[int, ...]:
     """When the last user message is not the request, as mid tool loop, the request is kept whole while it fits under
     ``limit`` beside everything else sent whole. A request under 2% of ``limit`` is kept anyway, since its stub would
-    save almost nothing and the rest of the prompt decides whether it overflows."""
-    request: Final = _request_index(messages)
-    if request is None or request in kept_indices:
+    save almost nothing and the rest of the prompt decides whether it overflows. A request typed beside a tool result
+    needs nothing more, since a left-out tool exchange keeps its text and stubs only the result."""
+    if request is None or request in kept_indices or _holds_tool_result(messages[request].get("content")):
         return ()
     request_tokens: Final = token_counter(model=model, messages=[dict(messages[request])])
     if request_tokens <= limit * _ALWAYS_KEPT_REQUEST_SHARE_OF_LIMIT:
@@ -1041,7 +1031,8 @@ def compress(
         )
 
     # Extract query for relevance scoring
-    query: Final = _last_user_text(original_messages)
+    request_index: Final = _request_index(original_messages)
+    query: Final = _ranking_query(original_messages, request_index)
 
     # Score each message
     bm25_scores: Final = bm25_score_messages(query, normalized_messages)
@@ -1128,6 +1119,7 @@ def compress(
     kept_indices.update(
         _request_kept_whole(
             original_messages,
+            request_index,
             kept_indices,
             model,
             sent_beside_kept_rows=sum(left_out for _whole, left_out in tool_exchange_costs)

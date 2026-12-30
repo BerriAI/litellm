@@ -258,7 +258,7 @@ def test_history_is_ranked_against_the_users_request_not_a_tool_result(
         {"role": "assistant", "content": "ok"},
         {"role": "user", "content": billing},
         {"role": "assistant", "content": "ok"},
-        {"role": "user", "content": _document("memo", 20)},
+        {"role": "user", "content": _document("memo")},
         {"role": "assistant", "content": "ok"},
         *turns_after_the_documents,
     )
@@ -302,6 +302,29 @@ def test_the_users_request_is_sent_whole_while_the_agent_calls_tools(
         *request_turns,
         _SEARCH_CALL,
         {"role": "user", "content": [_SEARCH_RESULT]},
+    )
+
+    sent: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=_tokens(_REQUEST),
+        compression_target=_tokens(_REQUEST),
+        stub_attachments_past_tokens=_tokens(_REQUEST) * 2,
+    )["messages"]
+
+    assert sent[2] == messages[2]
+    assert sent[0]["content"] != messages[0]["content"]
+
+
+def test_a_harness_reminder_beside_a_tool_result_is_not_taken_for_the_users_request() -> None:
+    reminder: Final = {"type": "text", "text": "<system-reminder>Keep the todo list current.</system-reminder>"}
+    messages: Final = (
+        {"role": "user", "content": _document("kubernetes ingress certificate")},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": _REQUEST},
+        _SEARCH_CALL,
+        {"role": "user", "content": [_SEARCH_RESULT, reminder]},
     )
 
     sent: Final = compress(
