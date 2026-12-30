@@ -460,3 +460,27 @@ def test_a_responses_stream_is_served_as_its_last_terminal_event(terminal: objec
 
     assert _output_texts(with_served_output_texts(_responses_reply(RAW, "Paris"), served)) == _output_texts(final_reply)
     assert served_stream_output_texts(chunks[1:2]) is None
+
+
+def test_a_served_responses_item_is_found_by_its_id_when_the_served_output_adds_or_reorders_items():
+    served_reply: Final = _responses_reply(MASKED, "<CITY>")
+    served_items: Final = served_reply.model_dump()["output"]
+    shifted: Final = served_reply.model_copy(
+        update={"output": [{"type": "mcp_list_tools", "id": "mcpl-1", "server_label": "s", "tools": []}, *reversed(served_items)]}
+    )
+    logged: Final = _responses_reply(RAW, "Paris")
+    served: Final = served_stream_output_texts(_served_reply_stream(shifted))
+
+    served_texts: Final = (MASKED, json.dumps({"city": "<CITY>"}))
+    assert _output_texts(with_served_output_texts(logged, served)) == served_texts
+    assert _output_texts(overlay_served_output_texts(logged.model_dump(), served)) == served_texts
+
+
+def test_a_responses_terminal_event_takes_the_served_output():
+    served: Final = served_stream_output_texts(_served_reply_stream(_responses_reply(MASKED, "<CITY>")))
+    logged: Final = ResponseCompletedEvent(type="response.completed", response=_responses_reply(RAW, "Paris"))
+
+    overlaid: Final = with_served_output_texts(logged, served)
+
+    assert _output_texts(overlaid.response) == (MASKED, json.dumps({"city": "<CITY>"}))
+    assert _output_texts(logged.response) == (RAW, json.dumps({"city": "Paris"}))

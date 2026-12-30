@@ -5240,7 +5240,9 @@ class Logging(LiteLLMLoggingBaseClass):
 
             result = self.normalize_endpoint_logging_result(result)
             if self.stream is not True:
-                result = self._as_served_response(result)  # rebind-ok: bridged chat calls log the served response
+                result = with_served_output_texts(  # rebind-ok: log the response the caller was served
+                    self._as_served_response(result), self.model_call_details.get(SERVED_OUTPUT_TEXTS_KEY)
+                )
             if isinstance(result, VideoObject):
                 self.model_call_details[POLLED_VIDEO_STATUS_KWARG] = result.status
             if isinstance(result, LiteLLMBatch):

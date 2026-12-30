@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
+from types import MappingProxyType
 from typing import Final, Literal, NamedTuple, TypeAlias, TypeVar
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
@@ -268,11 +269,27 @@ def _corresponds(logged_item: object, served_item: object) -> bool:
     )
 
 
+def _item_id(item: object) -> str | None:
+    fields: Final = _as_json_object(item)
+    item_id: Final = fields.get("id") if fields is not None else None
+    return item_id if isinstance(item_id, str) else None
+
+
+def _served_counterpart(
+    logged_item: object, index: int, served: ServedResponsesOutput, served_by_id: Mapping[str, object]
+) -> object:
+    item_id: Final = _item_id(logged_item)
+    by_position: Final = served.items[index] if index < len(served.items) else None
+    candidate: Final = served_by_id.get(item_id) if item_id is not None else by_position
+    return candidate if candidate is not None and _corresponds(logged_item, candidate) else logged_item
+
+
 def _served_output_items(logged_items: Sequence[object], served: ServedResponsesOutput) -> tuple[object, ...]:
-    return tuple(
-        served.items[index] if index < len(served.items) and _corresponds(item, served.items[index]) else item
-        for index, item in enumerate(logged_items)
+    ids: Final = tuple(_item_id(item) for item in served.items)
+    served_by_id: Final = MappingProxyType(
+        {item_id: item for item_id, item in zip(ids, served.items, strict=True) if item_id is not None}
     )
+    return tuple(_served_counterpart(item, index, served, served_by_id) for index, item in enumerate(logged_items))
 
 
 def _overlaid_output(logged: Mapping[str, object], served: ServedResponsesOutput) -> Mapping[str, object] | None:
@@ -315,6 +332,9 @@ def overlay_served_output_texts(
 
 
 def with_served_output_texts(response: _Response, served_texts: object) -> _Response:
+    if isinstance(response, _RESPONSES_TERMINAL_EVENTS) and isinstance(served_texts, ServedResponsesOutput):
+        served_reply: Final = with_served_output_texts(response.response, served_texts)
+        return response if served_reply is response.response else response.model_copy(update={"response": served_reply})
     if isinstance(response, ResponsesAPIResponse) and isinstance(served_texts, ServedResponsesOutput):
         logged_items: Final = _output_items(response)
         output: Final = _served_output_items(logged_items, served_texts)
