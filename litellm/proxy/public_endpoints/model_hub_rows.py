@@ -64,15 +64,15 @@ def _serving_pass_through_endpoints() -> Iterator[PassThroughGenericEndpoint]:
 
 def _publicly_served(deployment: Mapping[str, object]) -> bool:
     match deployment.get("model_info"):
-        case {"team_id": str()}:
+        case {"team_id": str()} | {"blocked": True}:
             return False
         case _:
             return not is_undiscoverable_deployment(deployment)
 
 
 def _published_by_every_model_group(model_group: str, router: "Router", team_id: str | None) -> bool:
-    deployments: Final = router.registry().deployments(model_group, team_id=team_id)
-    return not deployments or any(_publicly_served(deployment) for deployment in deployments)
+    deployments: Final = router.registry().deployments(model_group, team_id=team_id) or ()
+    return any(_publicly_served(deployment) for deployment in deployments)
 
 
 def is_public_model_group(model_group: str, router: "Router", team_id: str | None) -> bool:
