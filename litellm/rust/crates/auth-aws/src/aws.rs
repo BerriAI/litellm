@@ -51,6 +51,8 @@ pub struct AwsAuthService {
     providers: Cache<AwsAuthConfig, SharedCredentialsProvider>,
     credentials: Cache<AwsAuthConfig, Credentials>,
     loader: Arc<dyn ProviderLoader>,
+    env: Env,
+    fs: Fs,
 }
 
 impl Default for AwsAuthService {
@@ -70,6 +72,8 @@ impl AwsAuthService {
                 .expire_after(CredentialExpiry)
                 .build(),
             loader,
+            env: Env::real(),
+            fs: Fs::real(),
         }
     }
 
@@ -467,8 +471,8 @@ impl AwsAuthService {
                     selection,
                     call_keys,
                     environment_keys,
-                    &Fs::real(),
-                    &Env::real(),
+                    &self.fs,
+                    &self.env,
                 )
                 .await)
             }
@@ -529,24 +533,53 @@ impl AwsAuthService {
         let entry = self
             .credentials
             .entry(resolved.clone())
-            .or_try_insert_with(async {
-                let provider = self
-                    .providers
-                    .try_get_with(
-                        resolved.clone(),
-                        self.loader.load(resolved.clone(), flow.clone()),
-                    )
-                    .await
-                    .map_err(|error| (*error).clone())?;
-                provider
-                    .provide_credentials()
-                    .await
-                    .map_err(Error::credentials(flow.credential_flow()))
-            })
+            .or_try_insert_with(self.provided_credentials(resolved, flow))
             .await
             .map_err(|error| (*error).clone())?;
         let fetched_now = entry.is_fresh();
         Ok((entry.into_value(), fetched_now))
+    }
+
+    /// aws-config's profile provider hands out its setup error (a profile no file defines) once
+    /// and an "already taken" error on every later call, which also stops the chain before its
+    /// container and instance metadata providers. So a provider whose lookup failed is never asked
+    /// again: the next call builds a fresh one, and a provider kept from an earlier call that now
+    /// fails gets one more try through a fresh one.
+    async fn provided_credentials(
+        &self,
+        resolved: &AwsAuthConfig,
+        flow: &AwsAuthFlow,
+    ) -> Result<Credentials, Error> {
+        let (provider, built_now) = self.provider(resolved, flow).await?;
+        let failure = match provider.provide_credentials().await {
+            Ok(credentials) => return Ok(credentials),
+            Err(failure) => failure,
+        };
+        self.providers.invalidate(resolved).await;
+        if built_now {
+            return Err(Error::credentials(flow.credential_flow())(failure));
+        }
+        let (fresh, _) = self.provider(resolved, flow).await?;
+        let retried = fresh.provide_credentials().await;
+        if retried.is_err() {
+            self.providers.invalidate(resolved).await;
+        }
+        retried.map_err(Error::credentials(flow.credential_flow()))
+    }
+
+    async fn provider(
+        &self,
+        resolved: &AwsAuthConfig,
+        flow: &AwsAuthFlow,
+    ) -> Result<(SharedCredentialsProvider, bool), Error> {
+        let entry = self
+            .providers
+            .entry(resolved.clone())
+            .or_try_insert_with(self.loader.load(resolved.clone(), flow.clone()))
+            .await
+            .map_err(|error| (*error).clone())?;
+        let built_now = entry.is_fresh();
+        Ok((entry.into_value(), built_now))
     }
 }
 
@@ -2845,20 +2878,25 @@ region = us-east-1
         }
     }
 
-    async fn instance_metadata_failure(status: u16) -> Error {
+    async fn instance_metadata_answer(status: u16) -> aws_config::imds::client::error::ImdsError {
         use aws_smithy_runtime_api::client::http::{SharedHttpConnector, http_client_fn};
         let config = aws_config::provider_config::ProviderConfig::without_region()
             .with_http_client(http_client_fn(move |_, _| {
                 SharedHttpConnector::new(InstanceMetadataConnector(status))
             }));
-        let failure = aws_config::imds::Client::builder()
+        aws_config::imds::Client::builder()
             .configure(&config)
             .max_attempts(1)
             .build()
             .get("/latest/meta-data/iam/security-credentials/")
             .await
-            .unwrap_err();
-        Error::credentials(CredentialFlow::DefaultChain)(CredentialsError::provider_error(failure))
+            .unwrap_err()
+    }
+
+    async fn instance_metadata_failure(status: u16) -> Error {
+        Error::credentials(CredentialFlow::DefaultChain)(CredentialsError::provider_error(
+            instance_metadata_answer(status).await,
+        ))
     }
 
     #[rstest::rstest]
@@ -4676,5 +4714,282 @@ region = us-east-1
         .await;
         assert_eq!(named, failure);
         assert!(!named.is_unusable_caller_credentials());
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum ChainTail {
+        Empty,
+        Credentials,
+        ContainerOutage,
+        InstanceMetadataAbsent,
+    }
+
+    impl ChainTail {
+        async fn provider(self) -> SharedCredentialsProvider {
+            match self {
+                Self::Empty => SharedCredentialsProvider::new(
+                    aws_credential_types::credential_fn::provide_credentials_fn(|| async {
+                        Err(CredentialsError::not_loaded(
+                            "no providers in chain provided credentials",
+                        ))
+                    }),
+                ),
+                Self::Credentials => SharedCredentialsProvider::new(Credentials::new(
+                    "chain-access",
+                    "chain-secret",
+                    None,
+                    None,
+                    "chain",
+                )),
+                Self::ContainerOutage => SharedCredentialsProvider::new(
+                    aws_credential_types::credential_fn::provide_credentials_fn(|| async {
+                        Err(CredentialsError::provider_error(
+                            "container credentials endpoint answered 500",
+                        ))
+                    }),
+                ),
+                Self::InstanceMetadataAbsent => SharedCredentialsProvider::new(
+                    aws_credential_types::credential_fn::provide_credentials_fn(|| async {
+                        Err(CredentialsError::provider_error(
+                            instance_metadata_answer(405).await,
+                        ))
+                    }),
+                ),
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct RoleOverSource(SharedCredentialsProvider);
+
+    impl ProvideCredentials for RoleOverSource {
+        fn provide_credentials<'a>(
+            &'a self,
+        ) -> aws_credential_types::provider::future::ProvideCredentials<'a>
+        where
+            Self: 'a,
+        {
+            aws_credential_types::provider::future::ProvideCredentials::new(async move {
+                self.0.provide_credentials().await.map_err(|failure| {
+                    CredentialsError::provider_error(role_source_failure(failure))
+                })
+            })
+        }
+    }
+
+    struct ProfileChainLoader {
+        files: std::path::PathBuf,
+        aws_profile: Option<&'static str>,
+        tail: ChainTail,
+    }
+
+    impl ProviderLoader for ProfileChainLoader {
+        fn load(&self, _: AwsAuthConfig, flow: AwsAuthFlow) -> ProviderFuture<'_> {
+            Box::pin(async move {
+                use aws_runtime::env_config::file::{EnvConfigFileKind, EnvConfigFiles};
+                let files = EnvConfigFiles::builder()
+                    .include_default_config_file(false)
+                    .include_default_credentials_file(false)
+                    .with_file(EnvConfigFileKind::Config, self.files.join("config"))
+                    .with_file(
+                        EnvConfigFileKind::Credentials,
+                        self.files.join("credentials"),
+                    )
+                    .build();
+                let profile = profile_provider(
+                    self.aws_profile.unwrap_or("default"),
+                    Some("us-east-1".into()),
+                    aws_config::provider_config::ProviderConfig::without_region(),
+                    aws_config::profile::ProfileFileCredentialsProvider::builder()
+                        .profile_files(files),
+                )
+                .await?;
+                let chain = SharedCredentialsProvider::new(
+                    aws_config::meta::credentials::CredentialsProviderChain::first_try(
+                        "Profile", profile,
+                    )
+                    .or_else("Tail", self.tail.provider().await),
+                );
+                Ok(match flow {
+                    AwsAuthFlow::AssumeRole { .. } => {
+                        SharedCredentialsProvider::new(RoleOverSource(chain))
+                    }
+                    _ => chain,
+                })
+            })
+        }
+    }
+
+    fn chain_service(
+        dir: &tempfile::TempDir,
+        aws_profile: Option<&'static str>,
+        tail: ChainTail,
+    ) -> AwsAuthService {
+        AwsAuthService {
+            env: profile_env(dir, aws_profile),
+            fs: Fs::real(),
+            ..AwsAuthService::new(Arc::new(ProfileChainLoader {
+                files: dir.path().to_path_buf(),
+                aws_profile,
+                tail,
+            }))
+        }
+    }
+
+    fn full_text(error: &Error) -> String {
+        std::iter::successors(Some(error as &dyn std::error::Error), |cause| {
+            cause.source()
+        })
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ")
+    }
+
+    fn environment(
+        variables: &'static [(&'static str, &'static str)],
+    ) -> impl Fn(&str) -> Option<String> + Sync {
+        move |name: &str| {
+            variables
+                .iter()
+                .find(|(variable, _)| *variable == name)
+                .map(|(_, value)| (*value).to_owned())
+        }
+    }
+
+    const MISSING_AWS_PROFILE: &str = "the AWS profile absent that AWS_PROFILE selects is not in the AWS config or credentials files";
+
+    fn region_only_call() -> AwsAuthConfig {
+        AwsAuthConfig {
+            region_name: Some("us-east-1".into()),
+            ..AwsAuthConfig::default()
+        }
+    }
+
+    fn role_call() -> AwsAuthConfig {
+        AwsAuthConfig {
+            role_name: Some("arn:aws:iam::123456789012:role/litellm-qa".into()),
+            ..region_only_call()
+        }
+    }
+
+    fn call_access_key_only() -> AwsAuthConfig {
+        AwsAuthConfig {
+            access_key_id: Some("litellm-qa-call-key".into()),
+            ..region_only_call()
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::missing_aws_profile(
+        Some("absent"),
+        ChainTail::Empty,
+        region_only_call(),
+        &[],
+        Some(MISSING_AWS_PROFILE)
+    )]
+    #[case::missing_aws_profile_behind_a_role(
+        Some("absent"),
+        ChainTail::Empty,
+        role_call(),
+        &[],
+        Some(MISSING_AWS_PROFILE)
+    )]
+    #[case::missing_aws_profile_on_a_host_without_aws_instance_metadata(
+        Some("absent"),
+        ChainTail::InstanceMetadataAbsent,
+        region_only_call(),
+        &[],
+        Some(MISSING_AWS_PROFILE)
+    )]
+    #[case::missing_aws_profile_beside_an_environment_access_key(
+        Some("absent"),
+        ChainTail::Empty,
+        region_only_call(),
+        &[(AWS_ACCESS_KEY_ID, "litellm-qa-environment-key")],
+        Some(MISSING_AWS_PROFILE)
+    )]
+    #[case::call_access_key_beside_a_missing_aws_profile(
+        Some("absent"),
+        ChainTail::Empty,
+        call_access_key_only(),
+        &[],
+        Some("this call's AWS settings give an access key ID without a secret access key, set both or neither")
+    )]
+    #[case::container_outage_behind_a_missing_aws_profile(
+        Some("absent"),
+        ChainTail::ContainerOutage,
+        region_only_call(),
+        &[],
+        None
+    )]
+    #[case::empty_default_chain(None, ChainTail::Empty, region_only_call(), &[], Some(NO_CREDENTIALS_FOUND))]
+    #[case::role_source_found_nothing(None, ChainTail::Empty, role_call(), &[], Some(NO_CREDENTIALS_FOUND))]
+    #[case::no_aws_instance_metadata(
+        None,
+        ChainTail::InstanceMetadataAbsent,
+        region_only_call(),
+        &[],
+        Some(NO_CREDENTIALS_FOUND)
+    )]
+    #[case::environment_access_key_only(
+        None,
+        ChainTail::Empty,
+        region_only_call(),
+        &[(AWS_ACCESS_KEY_ID, "litellm-qa-environment-key")],
+        Some("the environment sets AWS_ACCESS_KEY_ID without AWS_SECRET_ACCESS_KEY, set both or neither")
+    )]
+    #[tokio::test]
+    async fn a_failed_lookup_answers_the_same_on_every_call(
+        profile_dir: tempfile::TempDir,
+        #[case] aws_profile: Option<&'static str>,
+        #[case] tail: ChainTail,
+        #[case] call: AwsAuthConfig,
+        #[case] variables: &'static [(&'static str, &'static str)],
+        #[case] message: Option<&str>,
+    ) {
+        let auth = chain_service(&profile_dir, aws_profile, tail);
+        let lookup = environment(variables);
+        let first = auth
+            .resolve_credentials(call.clone(), &lookup)
+            .await
+            .unwrap_err();
+        let second = auth
+            .resolve_credentials(call.clone(), &lookup)
+            .await
+            .unwrap_err();
+        let third = auth.resolve_credentials(call, &lookup).await.unwrap_err();
+        assert_eq!(full_text(&second), full_text(&first));
+        assert_eq!(full_text(&third), full_text(&first));
+        assert_eq!(
+            second.is_unusable_caller_credentials(),
+            first.is_unusable_caller_credentials()
+        );
+        assert_eq!(
+            third.is_unusable_caller_credentials(),
+            first.is_unusable_caller_credentials()
+        );
+        assert_eq!(first.is_unusable_caller_credentials(), message.is_some());
+        if let Some(message) = message {
+            assert_eq!(first.to_string(), message);
+        }
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn a_provider_kept_from_an_earlier_call_gets_a_fresh_try_when_it_fails(
+        profile_dir: tempfile::TempDir,
+    ) {
+        let auth = chain_service(&profile_dir, Some("absent"), ChainTail::Credentials);
+        let first = auth
+            .resolve_credentials(region_only_call(), &no_env)
+            .await
+            .unwrap();
+        auth.invalidate_credentials(region_only_call(), &no_env)
+            .await;
+        let second = auth
+            .resolve_credentials(region_only_call(), &no_env)
+            .await
+            .unwrap();
+        assert_eq!(second.access_key_id(), first.access_key_id());
     }
 }

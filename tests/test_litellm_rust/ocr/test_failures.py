@@ -1141,3 +1141,60 @@ async def test_ocr_contract_a_role_sourcing_itself_without_keys_stays_a_server_e
     with pytest.raises(litellm.APIConnectionError) as caught:
         await call_textract(server, asynchronous, aws_session_name=tmp_path.name, **arguments)
     assert caught.value.status_code == 500
+
+
+@dataclass(frozen=True, slots=True)
+class TextractFailure:
+    error_type: type[Exception]
+    status_code: int | None
+    message: str
+
+
+async def textract_failure(server: RecordingServer, asynchronous: bool, **arguments: object) -> TextractFailure:
+    with pytest.raises((litellm.AuthenticationError, litellm.APIConnectionError)) as caught:
+        await call_textract(server, asynchronous, **arguments)
+    return TextractFailure(type(caught.value), caught.value.status_code, str(caught.value))
+
+
+MISSING_AWS_PROFILE: Final = (
+    "the AWS profile litellm-qa-missing-profile that AWS_PROFILE selects is not in the AWS config or credentials files"
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("arguments", "instance_metadata_status", "cause"),
+    [
+        ({}, None, MISSING_AWS_PROFILE),
+        ({"aws_role_name": TEXTRACT_ROLE}, None, MISSING_AWS_PROFILE),
+        ({}, 405, MISSING_AWS_PROFILE),
+        (
+            {"aws_access_key_id": "litellm-qa-call-key"},
+            None,
+            "this call's AWS settings give an access key ID without a secret access key, set both or neither",
+        ),
+    ],
+    ids=["default-chain", "role-source", "instance-metadata-method-not-allowed", "call-access-key-only"],
+)
+async def test_ocr_contract_a_missing_aws_profile_is_named_on_every_call(
+    server: RecordingServer,
+    asynchronous: bool,
+    arguments: dict[str, str],
+    instance_metadata_status: int | None,
+    cause: str,
+    aws_config_file: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AWS_PROFILE", "litellm-qa-missing-profile")
+    server.expected_requests = 0
+    if instance_metadata_status is not None:
+        serve_instance_metadata(server, monkeypatch, instance_metadata_status)
+    first: Final = await textract_failure(server, asynchronous, aws_session_name=tmp_path.name, **arguments)
+    second: Final = await textract_failure(server, asynchronous, aws_session_name=tmp_path.name, **arguments)
+    third: Final = await textract_failure(server, asynchronous, aws_session_name=tmp_path.name, **arguments)
+    assert (first.error_type, first.status_code) == (litellm.AuthenticationError, 401)
+    assert cause in first.message
+    assert second == first
+    assert third == first
