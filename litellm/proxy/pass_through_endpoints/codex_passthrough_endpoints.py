@@ -7,6 +7,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol
+from urllib.parse import urlencode
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -35,6 +36,7 @@ from litellm.proxy.auth.core import proxy_settings
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.codex_model_catalog import (
+    CODEX_CATALOG_LIMIT_PARAM,
     CodexCatalogRow,
     bundled_codex_models,
     codex_catalog_byte_limit,
@@ -675,6 +677,13 @@ def _with_etag(response: Response, content: bytes | str, etag: str | None) -> Re
     )
 
 
+def _without_catalog_limit(request: Request) -> Request:
+    if CODEX_CATALOG_LIMIT_PARAM not in request.query_params:
+        return request
+    kept: Final = tuple(pair for pair in request.query_params.multi_items() if pair[0] != CODEX_CATALOG_LIMIT_PARAM)
+    return Request({**request.scope, "query_string": urlencode(kept).encode()}, request.receive)
+
+
 async def _catalog(
     request: Request,
     user_api_key_dict: UserAPIKeyAuth,
@@ -686,7 +695,7 @@ async def _catalog(
     from litellm.proxy.proxy_server import llm_router
 
     upstream: Final = await pass_through_request(
-        request=request,
+        request=_without_catalog_limit(request),
         target=f"{CHATGPT_API_BASE}/models",
         custom_headers=dict(headers),
         user_api_key_dict=user_api_key_dict,
@@ -712,7 +721,7 @@ async def _catalog(
         merged_codex_catalog,
         upstream_body,
         rows,
-        byte_limit=codex_catalog_byte_limit(client_version),
+        byte_limit=codex_catalog_byte_limit(client_version, request.query_params.get(CODEX_CATALOG_LIMIT_PARAM)),
         client_version=client_version,
     )
     return _with_etag(upstream, merged if merged is not None else upstream_body, etag)

@@ -23,6 +23,7 @@ from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError
 
 from litellm.proxy.common_utils.codex_model_catalog import (
     CODEX_BASE_INSTRUCTIONS_PATH,
+    CODEX_UNLIMITED_CATALOG_QUERY,
     CodexCatalogRow,
     CodexStockCatalog,
     CodexStockModel,
@@ -879,7 +880,7 @@ def _fetch_configured(
         return _NO_CONFIGURED
     if client_version is None:
         return _keep_codex_values(named | tiered | prioritized, "`codex --version` printed no version", warn)
-    url: Final = f"{base_url.rstrip('/')}/v1/models?{urlencode({'client_version': client_version})}"
+    url: Final = f"{base_url.rstrip('/')}/v1/models?{urlencode({'client_version': client_version, **CODEX_UNLIMITED_CATALOG_QUERY})}"
     served: Final = _fetch_validated(url, api_key, CodexStockCatalog, get=get)
     if served is None:
         return _keep_codex_values(named | tiered | prioritized, f"{url} served no Codex catalog", warn)

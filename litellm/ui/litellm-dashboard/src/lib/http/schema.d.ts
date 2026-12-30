@@ -12466,6 +12466,11 @@ export interface paths {
          *                     model that Codex release does not know, the reasoning efforts
          *                     `/model_group/info` reports that it can parse; absent, the OpenAI shape
          *                     below is returned
+         *     - codex_catalog_limit: Codex 0.174.0 and later drop a catalog over 1 MiB when they read it from
+         *                     the provider's `base_url` for want of a `model_catalog_url`, so the catalog is
+         *                     cut to 1 MiB for them. Set `codex_catalog_limit=none` on the `model_catalog_url`
+         *                     itself to get every model there. Keep it out of the provider's `query_params`,
+         *                     which Codex also sends on the `base_url` read it still limits
          *     - include_metadata: Include additional metadata in the response with fallback information
          *     - fallback_type: Type of fallbacks to include ("general", "context_window", "content_policy")
          *                     Defaults to "general" when include_metadata=true
@@ -24670,6 +24675,11 @@ export interface paths {
          *                     model that Codex release does not know, the reasoning efforts
          *                     `/model_group/info` reports that it can parse; absent, the OpenAI shape
          *                     below is returned
+         *     - codex_catalog_limit: Codex 0.174.0 and later drop a catalog over 1 MiB when they read it from
+         *                     the provider's `base_url` for want of a `model_catalog_url`, so the catalog is
+         *                     cut to 1 MiB for them. Set `codex_catalog_limit=none` on the `model_catalog_url`
+         *                     itself to get every model there. Keep it out of the provider's `query_params`,
+         *                     which Codex also sends on the `base_url` read it still limits
          *     - include_metadata: Include additional metadata in the response with fallback information
          *     - fallback_type: Type of fallbacks to include ("general", "context_window", "content_policy")
          *                     Defaults to "general" when include_metadata=true
@@ -80191,6 +80201,7 @@ export interface operations {
                 scope?: string | null;
                 healthy_only?: boolean | null;
                 client_version?: string | null;
+                codex_catalog_limit?: string | null;
             };
             header?: never;
             path?: never;
@@ -98426,6 +98437,7 @@ export interface operations {
                 scope?: string | null;
                 healthy_only?: boolean | null;
                 client_version?: string | null;
+                codex_catalog_limit?: string | null;
             };
             header?: never;
             path?: never;

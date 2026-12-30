@@ -625,6 +625,33 @@ def test_codex_format_carries_configured_service_tiers(client, auth_as, patched_
 
 
 @pytest.mark.parametrize("params", [{}, {"scope": "expand"}])
+def test_codex_catalog_limit_none_lifts_the_1_mib_cut_on_both_listing_paths(
+    client: TestClient, auth_as: _AuthAs, monkeypatch: pytest.MonkeyPatch, params: Mapping[str, str]
+) -> None:
+    """Codex 0.174.0 and later drop a catalog over 1 MiB that they read from the provider's `base_url`, so the
+    route cuts it for them unless the request carries `codex_catalog_limit=none`, as a `model_catalog_url` can."""
+    vllm: Final = {"model": "hosted_vllm/qa-local-coder", "api_base": "https://vllm.example/v1"}
+    names: Final = [f"gateway-model-{index}" for index in range(60)]
+    router: Final = litellm.Router(model_list=[{"model_name": name, "litellm_params": vllm} for name in names])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", router.model_list)
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+
+    with auth_as():
+        cut: Final = client.get("/v1/models", params={**params, "client_version": "0.180.0"})
+        whole: Final = client.get(
+            "/v1/models", params={**params, "client_version": "0.180.0", "codex_catalog_limit": "none"}
+        )
+
+    cut_slugs: Final = [model["slug"] for model in cut.json()["models"]]
+    assert len(cut.content) <= 1024 * 1024 < len(whole.content), (len(cut.content), len(whole.content))
+    assert cut_slugs == names[: len(cut_slugs)] and 0 < len(cut_slugs) < len(names), cut_slugs
+    assert [model["slug"] for model in whole.json()["models"]] == names
+
+
+@pytest.mark.parametrize("params", [{}, {"scope": "expand"}])
 def test_codex_reasoning_levels_are_the_ones_the_requesting_codex_parses(client, auth_as, monkeypatch, params):
     """Both listing paths hand the route's ``client_version`` to the catalog: Codex before 0.138.0 cannot
     parse max, so it is offered there only to a newer release."""

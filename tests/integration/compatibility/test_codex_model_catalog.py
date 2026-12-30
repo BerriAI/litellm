@@ -563,6 +563,39 @@ def test_a_tiered_model_listed_last_survives_the_byte_cut(gateway: Gateway) -> N
         assert [string_value(entry["slug"]) for entry in _entries(whole)] == listing
 
 
+@pytest.mark.parametrize("client_version", ["0.174.0", "0.180.0"])
+def test_a_codex_that_caps_a_discovered_catalog_gets_one_within_its_limit(
+    gateway: Gateway, client_version: str
+) -> None:
+    """Codex 0.174.0 and later read the catalog from the provider's `base_url` when no `model_catalog_url` is set, and
+    drop a body over 1 MiB read that way, keeping only their bundled models (`codex-rs/model-provider/src/models_endpoint.rs`
+    at rust-v0.174.0 and rust-v0.180.0, read 2026-12-30). That read and a `model_catalog_url` read send the same
+    request, so the proxy cuts for both unless the `model_catalog_url` carries `codex_catalog_limit=none`. Codex
+    0.173.0 never reads the catalog without a `model_catalog_url` and takes any size."""
+    with gateway.scenario() as scenario:
+        plain: Final = tuple(scenario.model() for _ in range(52))
+        tiered: Final = scenario.model(model_info={"service_tiers": ["ultrafast"]})
+        key: Final = scenario.key(models=[*plain, tiered])
+        listing: Final = eventually(
+            lambda: _plain_ids(gateway, key=key), lambda ids: set(ids) == {*plain, tiered}, seconds=CONVERGENCE_SECONDS
+        )
+        uncapped: Final = _catalog_response(gateway, key=key, params={"client_version": "0.173.0"})
+        assert len(uncapped.content) > 1024 * 1024, len(uncapped.content)
+        assert [string_value(entry["slug"]) for entry in _entries(uncapped)] == listing
+
+        discovered: Final = _catalog_response(gateway, key=key, params={"client_version": client_version})
+        slugs: Final = [string_value(entry["slug"]) for entry in _entries(discovered)]
+        assert len(discovered.content) <= 1024 * 1024, len(discovered.content)
+        assert 0 < len(slugs) < len(listing), (len(slugs), len(listing))
+        assert slugs == [*plain[: len(slugs) - 1], tiered], slugs
+
+        opted_out: Final = _catalog_response(
+            gateway, key=key, params={"client_version": client_version, "codex_catalog_limit": "none"}
+        )
+        assert len(opted_out.content) > 1024 * 1024, len(opted_out.content)
+        assert [string_value(entry["slug"]) for entry in _entries(opted_out)] == listing
+
+
 def test_an_oversized_tiered_model_is_left_out_alone(gateway: Gateway) -> None:
     """A tier description longer than Codex's whole byte limit makes an entry that can never fit;
     it is taken first as a tiered entry, so the cut passes over it and still keeps the models after it."""

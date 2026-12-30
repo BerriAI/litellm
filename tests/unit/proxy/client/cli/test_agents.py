@@ -1553,7 +1553,7 @@ class TestCodexModelSync:
             "http://localhost:4000/v1/models",
             "http://localhost:4000/v1/model/info",
             "http://localhost:4000/model_group/info",
-            "http://localhost:4000/v1/models?client_version=0.165.0",
+            "http://localhost:4000/v1/models?client_version=0.165.0&codex_catalog_limit=none",
         ]
         assert captured["headers"] == {"Authorization": "Bearer sk-key"}
         path = self._catalog_path(result)
@@ -2060,7 +2060,7 @@ class TestCodexModelSync:
             served=self._served(("gpt-5.5", "Served", [])),
         )
 
-        assert "http://localhost:4000/v1/models?client_version=0.165.0" in captured["urls"]
+        assert "http://localhost:4000/v1/models?client_version=0.165.0&codex_catalog_limit=none" in captured["urls"]
         assert captured["headers"] == {"Authorization": "Bearer sk-key"}
 
     @pytest.mark.parametrize(
@@ -2110,7 +2110,7 @@ class TestCodexModelSync:
                 None,
                 [
                     "litellm: Codex keeps its own display names, service tiers and model order: "
-                    "http://localhost:4000/v1/models?client_version=0.165.0 served no Codex catalog"
+                    "http://localhost:4000/v1/models?client_version=0.165.0&codex_catalog_limit=none served no Codex catalog"
                 ],
             ),
             (
