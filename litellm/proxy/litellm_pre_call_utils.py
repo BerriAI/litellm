@@ -104,6 +104,7 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
 )
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
 from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call, redacts_no_log_request
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.sensitive_data_masker import mask_credentials_in_payload
@@ -3633,6 +3634,27 @@ class LiteLLMProxyRequestSetup:
         )
 
 
+def logged_request_body(body: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: _logged_user_config(value) if key == "user_config" else value for key, value in body.items()}
+
+
+def _logged_user_config(user_config: object) -> object:
+    return _masked_api_base_query_keys(mask_credentials_in_payload(user_config))
+
+
+def _masked_api_base_query_keys(node: object) -> object:
+    mapping: Final = as_str_mapping(node)
+    if mapping is not None:
+        return {
+            key: mask_api_base_credentials(value)
+            if key == "api_base" and isinstance(value, str)
+            else _masked_api_base_query_keys(value)
+            for key, value in mapping.items()
+        }
+    items: Final = as_object_list(node)
+    return node if items is None else [_masked_api_base_query_keys(item) for item in items]
+
+
 def refresh_proxy_server_request_body_snapshot(
     data: MutableMapping[str, object],
     *,
@@ -3679,11 +3701,9 @@ def refresh_proxy_server_request_body_snapshot(
         | _CALLBACK_CREDENTIAL_KEYS
     )
     body: Final = {
-        **{
-            k: mask_credentials_in_payload(v) if k == "user_config" else v
-            for k, v in without_server_streaming_classification(data).items()
-            if k not in _body_snapshot_exclude
-        },
+        **logged_request_body(
+            {k: v for k, v in without_server_streaming_classification(data).items() if k not in _body_snapshot_exclude}
+        ),
         **({"no-log": True} if is_redacted_no_log_call(data) else {}),
     }
     proxy_server_request["body"] = body

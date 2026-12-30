@@ -1170,7 +1170,9 @@ async def test_chat_completions_body_field_named_request_headers_stays_in_the_lo
 async def test_logged_body_masks_the_provider_keys_in_user_config_while_routing_keeps_them() -> None:
     from litellm.proxy.proxy_server import ProxyConfig
 
-    secrets: Final = {name: f"caller-{name}-{uuid.uuid4().hex}" for name in ("deployment", "defaults", "search")}
+    secrets: Final = {
+        name: f"caller-{name}-{uuid.uuid4().hex}" for name in ("deployment", "defaults", "search", "url_query")
+    }
     user_config: Final = {
         "model_list": [
             {
@@ -1182,7 +1184,10 @@ async def test_logged_body_masks_the_provider_keys_in_user_config_while_routing_
                 },
             }
         ],
-        "default_litellm_params": {"api_key": secrets["defaults"]},
+        "default_litellm_params": {
+            "api_key": secrets["defaults"],
+            "api_base": f"https://generativelanguage.example/v1?key={secrets['url_query']}",
+        },
         "search_tools": [
             {"search_tool_name": "web", "litellm_params": {"search_provider": "tavily", "api_key": secrets["search"]}}
         ],
