@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 from types import MappingProxyType
 from typing import Final, List, Optional
 
@@ -24,18 +25,21 @@ def _is_listed(callback_name: str, disabled_callbacks: List[str]) -> bool:
     return any(name in disabled_callbacks for name in {callback_name, *_DISABLE_ALIASES.get(callback_name, ())})
 
 
+def _lowercase_names(listed: Iterable[object]) -> List[str]:
+    return [name.strip().lower() for name in listed if isinstance(name, str)]
+
+
 def _is_another_callback_on_the_generic_api_class(callback: CustomLogger | CustomLoggerV2) -> bool:
     """Whether ``callback`` is a ``GenericAPILogger`` built for sumologic, rubrik or a ``callback_settings`` entry
     rather than for the ``generic_api`` callback, which the UI calls ``custom_callback_api``."""
     from litellm.integrations.generic_api.generic_api_callback import GenericAPILogger
-    from litellm.litellm_core_utils.logging_callback_manager import _generic_api_logger_cache
+    from litellm.litellm_core_utils.logging_callback_manager import generic_api_logger_name
 
-    if not isinstance(callback, GenericAPILogger):
-        return False
-    built_for: Final = callback.callback_name or next(
-        (name for name, logger in tuple(_generic_api_logger_cache.items()) if logger is callback), "generic_api"
+    return isinstance(callback, GenericAPILogger) and generic_api_logger_name(callback) not in (
+        None,
+        "generic_api",
+        "custom_callback_api",
     )
-    return built_for not in ("generic_api", "custom_callback_api")
 
 
 def _names_answered_to(callback: CustomLogger | CustomLoggerV2) -> frozenset[str]:
@@ -106,8 +110,7 @@ class EnterpriseCallbackControls:
         if header is None and stored is None:
             return None
         from_header: Final = [cb.strip().lower() for cb in header.split(",")] if header is not None else []
-        from_key: Final = [name.strip().lower() for name in stored or () if isinstance(name, str)]
-        return list(dict.fromkeys([*from_header, *from_key]))
+        return list(dict.fromkeys([*from_header, *_lowercase_names(stored or ())]))
 
     @staticmethod
     def _should_allow_dynamic_callback_disabling():
