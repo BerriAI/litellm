@@ -1995,6 +1995,12 @@ async def _never_answers(request: httpx.Request) -> httpx.Response:
     raise httpx.ReadTimeout("no answer", request=request)
 
 
+async def _answers_after_an_hour(request: httpx.Request) -> httpx.Response:
+    """Good keys, long after any read timeout: only the check's own deadline ends this wait."""
+    await asyncio.sleep(3600)
+    return httpx.Response(200, json=_jwks(_OTHER_KEY), request=request)
+
+
 class _VirtualClockLoop(asyncio.SelectorEventLoop):
     """Moves its clock to the next timer whenever nothing is ready, so timeouts and sleeps take no real time."""
 
@@ -2221,7 +2227,7 @@ async def test_a_servers_issuer_is_not_a_login() -> None:
 
 
 def test_a_hanging_issuer_does_not_hold_the_list(_idps: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> None:
-    _idps.get("https://hanging.example/keys").mock(side_effect=_never_answers)
+    _idps.get("https://hanging.example/keys").mock(side_effect=_answers_after_an_hour)
     upstream: Final = count_tool_upstream({"n": 1}, queue.SimpleQueue())
     manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(upstream))
     for name, keys_url in (("billing", "https://hanging.example/keys"), ("crm", _OWN_KEYS_URL)):
