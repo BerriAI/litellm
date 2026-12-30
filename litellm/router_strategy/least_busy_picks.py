@@ -2,6 +2,7 @@ import asyncio
 import functools
 import re
 import time
+import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from itertools import chain
 from typing import Final, NamedTuple, Protocol, TypeVar
@@ -16,6 +17,8 @@ SELECTION_RESERVATION_TTL_SECONDS: Final = 30.0
 _T = TypeVar("_T")
 _SCRIPT_INDEX: Final = TypeAdapter(int)
 _LIVE_PICKS: Final = TypeAdapter(tuple[int, ...])
+_ONE_SERVER_PROBES: Final = 16
+_ONE_SERVER_PROBE_TTL_SECONDS: Final = 10
 _REFUSED_FOR_NOW: Final = re.compile(
     r"(?:^|: -)(?:BUSY|MASTERDOWN|MISCONF|NOREPLICAS|OOM|READONLY|TRYAGAIN) "
     r"|command not allowed when used memory > 'maxmemory'"
@@ -72,6 +75,13 @@ for i = 1, #KEYS do
   redis.call('ZREM', KEYS[i], ARGV[1])
 end
 return 0
+"""
+# KEYS: probe keys, each written by its own command. Answers 1 when the server running the script holds every one.
+_ONE_SERVER_SCRIPT: Final = """
+for i = 1, #KEYS do
+  if redis.call('EXISTS', KEYS[i]) == 0 then return 0 end
+end
+return 1
 """
 # KEYS: each candidate's picks. Answers how many of each are live.
 _LIVE_PICKS_SCRIPT: Final = """
@@ -135,6 +145,11 @@ def picks_key(deployment_id: str) -> str:
 
 def _picks_keys(deployment_ids: Sequence[str]) -> tuple[str, ...]:
     return tuple(picks_key(deployment_id) for deployment_id in deployment_ids)
+
+
+def _one_server_probe_keys() -> tuple[str, ...]:
+    probe: Final = uuid.uuid4().hex
+    return tuple(f"least_busy_one_server:{probe}:{index}" for index in range(_ONE_SERVER_PROBES))
 
 
 class Candidate(NamedTuple):
@@ -207,12 +222,14 @@ class RedisPicks:
     """``SharedPicks`` in one Lua call over the deployments' picks and their in-flight counters. A server whose
     keys sit in several slots refuses that call: Redis Cluster always, and a sharded database behind one endpoint
     or a Redis proxy answers it with an error, after which this store splits for ``rejoin_after`` seconds before
-    it tries the one call again, since a proxy's error may pass. A refusal Redis gives every worker for a while,
-    such as OOM, only fails that call. Split, it reads the live picks, then the counters, then reserves, counting
+    it tries the one call again, since a proxy's error may pass. A proxy that sends a script to its first key's
+    server without checking the others answers no error, so before its first one-call pick the store writes probe
+    keys one command each and splits unless one script finds them all. A refusal Redis gives every worker for a
+    while, such as OOM, only fails that call. Split, it reads the live picks, then the counters, then reserves, counting
     each candidate's picks as the larger of its two reads, so a call another worker starts between the reads
     counts as its pick or its count whichever way that worker started it."""
 
-    __slots__ = ("_clock", "_cluster", "_joined_from", "redis", "rejoin_after", "ttl_ms")
+    __slots__ = ("_clock", "_cluster", "_joined_from", "_one_server", "redis", "rejoin_after", "ttl_ms")
 
     def __init__(
         self,
@@ -227,6 +244,7 @@ class RedisPicks:
         self._clock: Final = clock
         self._cluster: Final = isinstance(redis, RedisClusterCache)
         self._joined_from = 0.0
+        self._one_server = False
 
     def _joins(self) -> bool:
         return not self._cluster and self._clock() >= self._joined_from
@@ -234,9 +252,37 @@ class RedisPicks:
     def _split_for_a_while(self) -> None:
         self._joined_from = self._clock() + self.rejoin_after
 
+    def _joins_on_one_server(self) -> bool:
+        if not self._joins():
+            return False
+        if self._one_server:
+            return True
+        probe: Final = _one_server_probe_keys()
+        for key in probe:
+            self.redis.increment_with_floor(key, 1, _ONE_SERVER_PROBE_TTL_SECONDS)
+        return self._settle_probe(outcome(functools.partial(self.redis.run_sync_script, _ONE_SERVER_SCRIPT, probe, ())))
+
+    async def _async_joins_on_one_server(self) -> bool:
+        if not self._joins():
+            return False
+        if self._one_server:
+            return True
+        probe: Final = _one_server_probe_keys()
+        await asyncio.gather(
+            *(self.redis.async_increment_with_floor(key, 1, _ONE_SERVER_PROBE_TTL_SECONDS) for key in probe)
+        )
+        return self._settle_probe(await async_outcome(self.redis.async_register_script(_ONE_SERVER_SCRIPT)(probe, ())))
+
+    def _settle_probe(self, answer: object) -> bool:
+        if not _refused_across_slots(answer) and _SCRIPT_INDEX.validate_python(_answer(answer)) == 1:
+            self._one_server = True
+            return True
+        self._split_for_a_while()
+        return False
+
     def pick(self, candidates: Sequence[Candidate], counter_keys: Sequence[str], token: str) -> int:
         picks: Final = _picks_keys([candidate.deployment_id for candidate in candidates])
-        if self._joins():
+        if self._joins_on_one_server():
             joined: Final = outcome(
                 functools.partial(
                     self.redis.run_sync_script,
@@ -258,7 +304,7 @@ class RedisPicks:
     async def async_pick(self, candidates: Sequence[Candidate], counter_keys: Sequence[str], token: str) -> int:
         script: Final = self.redis.async_register_script(_PICK_SCRIPT)
         picks: Final = _picks_keys([candidate.deployment_id for candidate in candidates])
-        if self._joins():
+        if await self._async_joins_on_one_server():
             joined: Final = await async_outcome(
                 script((*picks, *counter_keys), _script_args(candidates, token, self.ttl_ms))
             )
@@ -271,7 +317,7 @@ class RedisPicks:
 
     def start(self, deployment_id: str, token: str, counter_key: str, counter_ttl: int) -> None:
         picks: Final = picks_key(deployment_id)
-        if self._joins():
+        if self._joins() and self._one_server:
             joined: Final = outcome(
                 functools.partial(self.redis.run_sync_script, _START_SCRIPT, (counter_key, picks), (counter_ttl, token))
             )

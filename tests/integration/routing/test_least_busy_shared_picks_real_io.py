@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import threading
 import uuid
+import zlib
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from pathlib import Path
@@ -307,6 +308,48 @@ def test_a_split_pick_counts_a_call_a_joined_worker_starts_between_its_reads(red
     assert split.pick(_IDLE, counters, "") == 1
 
 
+class FirstKeyRoutingProxy(RedisCache):
+    """A Redis proxy over two servers, as twemproxy is: each key's command goes to the server that key hashes to,
+    and a whole script to its first key's server, with no check that its other keys live there."""
+
+    def __init__(self, servers: tuple[RedisCache, RedisCache], *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self.servers = servers
+
+    def server_of(self, key: str) -> RedisCache:
+        return self.servers[zlib.crc32(key.encode()) % 2]
+
+    def increment_with_floor(self, key: str, value: int, ttl: int) -> int:
+        return self.server_of(key).increment_with_floor(key, value, ttl)
+
+    def batch_get_counts(self, key_list: list[str]) -> tuple[int | None, ...]:
+        return tuple(self.server_of(key).batch_get_counts([key])[0] for key in key_list)
+
+    def run_sync_script(self, script: str, keys: Sequence[str], args: Sequence[str | int]) -> object:
+        return self.server_of(keys[0]).run_sync_script(script, keys, args)
+
+
+def test_behind_a_proxy_that_sends_a_script_to_its_first_keys_server_a_pick_still_reads_every_counter(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "first").mkdir()
+    (tmp_path / "second").mkdir()
+    with owned_redis(tmp_path / "first") as first, owned_redis(tmp_path / "second") as second:
+        servers: Final = (
+            RedisCache(host=first.host, port=first.port),
+            RedisCache(host=second.host, port=second.port),
+        )
+        proxy: Final = FirstKeyRoutingProxy(servers, host=first.host, port=first.port)
+        busy: Final = next(
+            key
+            for key in (f"least-busy-count-a-{index}" for index in range(64))
+            if proxy.server_of(key) is not proxy.server_of(picks_key("a"))
+        )
+        proxy.increment_with_floor(busy, 3, 600)
+
+        assert RedisPicks(proxy).pick(_IDLE, (busy, "least-busy-count-b"), "") == 1
+
+
 class RefusesOneScript(RedisCache):
     """Answers the first script with an error reply, then serves as usual."""
 
@@ -347,7 +390,7 @@ def test_a_refused_script_splits_picks_only_until_the_store_tries_one_call_again
     clock.now = 61.0
     picks.pick(_IDLE, counters, "")
 
-    assert redis.keys_per_script == [4, 2, 2, 2, 2, 4]
+    assert redis.keys_per_script == [16, 2, 2, 2, 2, 16, 4]
 
 
 @pytest.mark.parametrize(
@@ -376,7 +419,7 @@ def test_a_refusal_redis_gives_every_worker_fails_the_start_without_splitting_la
         picks.start("a", "token", counters[0], 60)
     picks.pick(_IDLE, counters, "")
 
-    assert redis.keys_per_script == [2, 4]
+    assert redis.keys_per_script == [1, 16, 4]
 
 
 def _worker(redis: RedisCache) -> LeastBusyLoggingHandler:

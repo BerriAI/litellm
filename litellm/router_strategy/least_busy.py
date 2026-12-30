@@ -276,7 +276,7 @@ def _warn_unreadable(model_group: str, error: Exception) -> None:
     log_redis_failure(
         verbose_router_logger,
         logging.WARNING,
-        f"least-busy routing could not read the shared in-flight counts for {model_group}, "
+        f"least-busy routing could not use the shared in-flight counts and picks for {model_group}, "
         "falling back to this worker's own counts",
         error,
     )
