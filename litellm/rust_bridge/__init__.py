@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Final
 
 from litellm._version import version as _sdk_version
 from litellm.rust_bridge.configuration import rust
-from litellm.rust_bridge.runtime_release import judge, refusal, releases_recorded_beside
+from litellm.rust_bridge.runtime_release import judge, refusal, release_on_disk
 
 
 def _installed_runtime() -> str | None:
@@ -19,29 +19,23 @@ def _installed_runtime() -> str | None:
         return None
 
 
-def _sdk_records(package: Path) -> frozenset[str]:
-    return releases_recorded_beside(package, "litellm") | releases_recorded_beside(package, "litellm-core")
+def _sdk_on_disk() -> str:
+    package: Final = Path(__file__).parents[1]
+    return release_on_disk(package, "litellm") or release_on_disk(package, "litellm-core") or _sdk_version
 
 
-def _runtime_records() -> frozenset[str]:
+def _runtime_on_disk() -> str | None:
     spec: Final = find_spec("litellm_runtime")
     if spec is None or not spec.submodule_search_locations:
-        return frozenset()
-    return releases_recorded_beside(Path(spec.submodule_search_locations[0]), "litellm-runtime")
+        return _installed_runtime()
+    return release_on_disk(Path(spec.submodule_search_locations[0]), "litellm-runtime") or _installed_runtime()
 
 
 if TYPE_CHECKING:
     from . import _rust as _rust
 else:
-    _refusal: Final = refusal(
-        _sdk_version,
-        judge(
-            _sdk_version,
-            _installed_runtime(),
-            _sdk_records(Path(__file__).parents[1]),
-            _runtime_records(),
-        ),
-    )
+    _sdk: Final = _sdk_on_disk()
+    _refusal: Final = refusal(_sdk, judge(_sdk, _runtime_on_disk()))
     if _refusal is not None:
         raise _refusal
 

@@ -1,7 +1,9 @@
+import hashlib
+from base64 import urlsafe_b64encode
 from dataclasses import dataclass
-from importlib.metadata import distributions
+from importlib.metadata import Distribution, distributions
 from pathlib import Path
-from typing import TypeAlias
+from typing import Final, TypeAlias
 
 from typing_extensions import assert_never
 
@@ -31,21 +33,49 @@ class OtherRelease:
 Verdict: TypeAlias = SameRelease | UnknownSdkRelease | NoRuntime | OtherRelease
 
 
-def releases_recorded_beside(package: Path, name: str) -> frozenset[str]:
-    return frozenset(found.version for found in distributions(name=name, path=[str(package.parent)]))
+def _files_only_in(record: Distribution, others: frozenset[tuple[str, str]]) -> tuple[tuple[Path, str], ...]:
+    return tuple(
+        sorted(
+            (Path(str(record.locate_file(file))), file.hash.value)
+            for file in record.files or []
+            if file.hash is not None
+            and file.hash.mode == "sha256"
+            and not file.parts[0].endswith(".dist-info")
+            and (str(file), file.hash.value) not in others
+        )
+    )
 
 
-def judge(
-    sdk: str,
-    runtime: str | None,
-    sdk_records: frozenset[str] = frozenset(),
-    runtime_records: frozenset[str] = frozenset(),
-) -> Verdict:
+def _listed(record: Distribution) -> frozenset[tuple[str, str]]:
+    return frozenset((str(file), file.hash.value) for file in record.files or [] if file.hash is not None)
+
+
+def _on_disk(file: Path, sha256: str) -> bool:
+    if not file.is_file():
+        return False
+    return urlsafe_b64encode(hashlib.sha256(file.read_bytes()).digest()).rstrip(b"=").decode() == sha256
+
+
+def _is_the_release_on_disk(record: Distribution, records: tuple[Distribution, ...]) -> bool:
+    empty: Final[frozenset[tuple[str, str]]] = frozenset()
+    others: Final = empty.union(*(_listed(other) for other in records if other is not record))
+    own: Final = _files_only_in(record, others)
+    return bool(own) and _on_disk(*own[0])
+
+
+def release_on_disk(package: Path, name: str) -> str | None:
+    records: Final = tuple(distributions(name=name, path=[str(package.parent)]))
+    if len(records) == 1:
+        return records[0].version
+    return next((record.version for record in records if _is_the_release_on_disk(record, records)), None)
+
+
+def judge(sdk: str, runtime: str | None) -> Verdict:
     if runtime is None:
         return NoRuntime()
     if sdk == UNKNOWN:
         return UnknownSdkRelease()
-    if runtime == sdk or not sdk_records.isdisjoint(runtime_records):
+    if runtime == sdk:
         return SameRelease()
     return OtherRelease(runtime)
 
