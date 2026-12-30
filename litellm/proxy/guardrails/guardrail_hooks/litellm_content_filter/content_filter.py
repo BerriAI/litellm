@@ -93,18 +93,19 @@ GAP_WORD_TOKENIZER: Final = re.compile(r"\b\w+\b")
 SENTENCE_TERMINATORS: Final = re.compile(r"[.!?]+")
 ESCAPED_LINE_BREAK: Final = re.compile(r"\\[nr]")
 WINDOWS_PATH_NAME: Final = r"""[^\s\\"'`<>|:*?]+"""
-WINDOWS_PATH_WORD: Final = r"""[^\s\\"'`<>|:*?]*[^\s\\"'`<>|:*?.]"""
+WINDOWS_PATH_WORD: Final = r"""[^\s\\"'`<>|:*?]*[^\s\\"'`<>|:*?.,;]"""
 WINDOWS_PATH_FOLDER: Final = (
     rf"""(?:{WINDOWS_PATH_WORD}(?: {WINDOWS_PATH_WORD}){{1,4}}(?P=separator)(?![nr])"""
     rf"""|{WINDOWS_PATH_WORD}(?P=separator))"""
 )
 WINDOWS_PATH_ROOT: Final = (
-    r"""(?:(?:(?<=\\[nrt])|\b)[A-Za-z]:|(?<![\w%])%[A-Za-z_][\w()]*%"""
-    r"""|(?<![\\\w])(?=(?P<unc>\\{1,2})(?P=unc)[\w$-])(?P=unc))"""
+    r"""(?:(?:(?<=\\[nrt])|\b)[A-Za-z]:|(?<![\w%\\])%[A-Za-z_][\w()]*%"""
+    r"""|(?<![\\\w])(?=(?P<unc>\\{1,2})(?P=unc)(?![nrt])[\w$-])(?P=unc))"""
 )
-WINDOWS_PATH_OR_ESCAPED_LINE_BREAK: Final = re.compile(
-    rf"""(?P<path>{WINDOWS_PATH_ROOT}(?P<separator>\\{{1,4}})(?:{WINDOWS_PATH_FOLDER})*{WINDOWS_PATH_NAME})|\\[nr]"""
+WINDOWS_PATH: Final = re.compile(
+    rf"""{WINDOWS_PATH_ROOT}(?P<separator>\\{{1,4}})(?:{WINDOWS_PATH_FOLDER})*{WINDOWS_PATH_NAME}"""
 )
+WINDOWS_PATH_HINT: Final = re.compile(r"""%\\|\\\\|:\\(?<=\b[A-Za-z]:\\)|:\\(?<=\\[nrt][A-Za-z]:\\)""")
 
 
 WORD_NUMBER_MAP: Final = {
@@ -390,12 +391,40 @@ class CategoryFileData(TypedDict, total=False):
     match_whole_words: ReadOnly[bool]
 
 
-def _unescape_line_breaks_outside_windows_paths(match: re.Match[str]) -> str:
-    path: Final = match["path"]
-    if path is None:
-        return " \n"
-    folders: Final = path.split(match["separator"])[1:]
-    return path if any(folder[:1] not in ("", "n", "r") for folder in folders) else ESCAPED_LINE_BREAK.sub(" \n", path)
+def _is_unambiguous_path(match: re.Match[str]) -> bool:
+    return any(folder[:1] not in ("", "n", "r") for folder in match[0].split(match["separator"])[1:])
+
+
+def _path_root_start(text: str, hint: re.Match[str]) -> int:
+    match hint[0]:
+        case "%\\":
+            return text.rfind("%", 0, hint.start())
+        case "\\\\":
+            return hint.start()
+        case _:
+            return hint.start() - 1
+
+
+def _merged_spans(spans: Sequence[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
+    if not spans:
+        return ()
+    reach: Final = tuple(itertools.accumulate((end for _, end in spans), max))
+    firsts: Final = tuple(index for index, (start, _) in enumerate(spans) if index == 0 or start >= reach[index - 1])
+    lasts: Final = (*(index - 1 for index in firsts[1:]), len(spans) - 1)
+    return tuple((spans[first][0], reach[last]) for first, last in zip(firsts, lasts, strict=True))
+
+
+def _windows_path_spans(text: str) -> tuple[tuple[int, int], ...]:
+    roots: Final = frozenset(map(partial(_path_root_start, text), WINDOWS_PATH_HINT.finditer(text))) - frozenset((-1,))
+    paths: Final = (WINDOWS_PATH.match(text, root) for root in sorted(roots))
+    return _merged_spans(tuple(path.span() for path in paths if path is not None and _is_unambiguous_path(path)))
+
+
+def _with_spans_as_written(text: str, unescaped: str, spans: Sequence[tuple[int, int]]) -> str:
+    bounds: Final = (0, *itertools.chain.from_iterable(spans), len(text))
+    return "".join(
+        (unescaped, text)[index % 2][start:end] for index, (start, end) in enumerate(itertools.pairwise(bounds))
+    )
 
 
 def _scan_views(text: str) -> tuple[str, ...]:
@@ -413,9 +442,10 @@ def _keyword_scan_views(text: str) -> tuple[str, ...]:
     name holds spaces only between separators that cannot be line breaks. Masking patterns keep every view, since
     masking a folder name costs nothing.
     """
-    if ":\\" not in text and "%\\" not in text and "\\\\" not in text:
-        return _scan_views(text)
-    unescaped: Final = WINDOWS_PATH_OR_ESCAPED_LINE_BREAK.sub(_unescape_line_breaks_outside_windows_paths, text)
+    views: Final = _scan_views(text)
+    if len(views) == 1 or WINDOWS_PATH_HINT.search(text) is None:
+        return views
+    unescaped: Final = _with_spans_as_written(text, views[1], _windows_path_spans(text))
     return (text,) if unescaped == text else (text, unescaped)
 
 
