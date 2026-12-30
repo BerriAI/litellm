@@ -4,10 +4,11 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, Literal, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -22,7 +23,7 @@ from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
-from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.batches_endpoints import litellm_executed_batches
 from litellm.proxy.batches_endpoints.litellm_executed_batches import (
     BatchEndpoint,
@@ -50,6 +51,7 @@ from litellm.router import Router
 from litellm.types.caching import ExactCacheScope, LiteLLMCacheType
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest, OpenAIFileObject, OpenAIFilesPurpose
 from litellm.types.utils import CallTypes, EmbeddingResponse, LiteLLMBatch, ModelResponse, SpecialEnums
+from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
 
 BATCH_MODEL: Final = "batch-model"
 DEPLOYMENT_ID: Final = "deployment-id-1"
@@ -1444,6 +1446,145 @@ async def test_every_row_sending_one_session_id_gets_a_fresh_code_interpreter_sa
 
     assert "notebook" not in sandbox_keys
     assert len(set(sandbox_keys)) == len(callers)
+
+
+def row_for(endpoint: str, custom_id: str, **body_extra: object) -> dict[str, object]:
+    row: Final = (
+        chat_row(custom_id, "hi", **body_extra) if endpoint == CHAT_ENDPOINT else responses_row("hi", **body_extra)
+    )
+    return {**row, "custom_id": custom_id}
+
+
+def file_search(store_id: str) -> list[dict[str, object]]:
+    return [{"type": "file_search", "vector_store_ids": [store_id]}]
+
+
+def row_response(harness: Harness, custom_id: str) -> object:
+    lines: Final = dict(chain.from_iterable(call.lines().items() for call in harness.uploads.calls))
+    return lines[custom_id]["response"]
+
+
+def forbidden(message: str) -> dict[str, object]:
+    return {"error": {"message": message, "type": "permission_error", "param": None, "code": "403"}}
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "router_method", "field", "naming"),
+    [
+        (CHAT_ENDPOINT, "acompletion", "vector_store_ids", lambda store: [store]),
+        (CHAT_ENDPOINT, "acompletion", "tools", file_search),
+        ("/v1/responses", "aresponses", "tools", file_search),
+    ],
+    ids=["chat-vector-store-ids", "chat-file-search", "responses-file-search"],
+)
+async def test_a_row_naming_a_store_outside_the_key_allowlist_fails_like_a_direct_call_while_the_other_row_runs(
+    endpoint: str, router_method: str, field: str, naming: Callable[[str], object]
+) -> None:
+    key: Final = UserAPIKeyAuth(
+        api_key="sk-batch-key",
+        user_id="user-1",
+        object_permission_id="key-permission",
+        object_permission=LiteLLM_ObjectPermissionTable(
+            object_permission_id="key-permission", vector_stores=["vs_granted"]
+        ),
+    )
+    harness: Final = make_runner(
+        content=jsonl(
+            row_for(endpoint, "denied", **{field: naming("vs_other")}),
+            row_for(endpoint, "granted", **{field: naming("vs_granted")}),
+        ),
+        user=key,
+    )
+    _, finished = await harness.create_and_finish(endpoint)
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=1, total=2)
+    assert [set(call.lines()) for call in harness.uploads.calls] == [{"granted"}, {"denied"}]
+    denied: Final = row_response(harness, "denied")
+    assert isinstance(denied, dict)
+    assert (denied["status_code"], denied["body"]["error"]["type"]) == (401, "key_vector_store_access_denied")
+    router_call: Final = getattr(harness.router, router_method)
+    router_call.assert_awaited_once()
+    assert router_call.await_args.kwargs[field] == naming("vs_granted")
+
+
+@pytest.mark.parametrize(
+    ("caller_team", "status_code"), [("team-1", 403), ("team-b", 200)], ids=["another-team", "owning-team"]
+)
+async def test_a_responses_row_naming_a_store_registered_to_another_team_fails_like_a_direct_call(
+    caller_team: str, status_code: int
+) -> None:
+    registry: Final = VectorStoreRegistry(
+        [{"vector_store_id": "vs_team_b", "custom_llm_provider": "openai", "team_id": "team-b"}]
+    )
+    harness: Final = make_runner(
+        content=jsonl(row_for("/v1/responses", "row-1", tools=file_search("vs_team_b"))),
+        user=UserAPIKeyAuth(api_key="sk-batch-key", user_id="user-1", team_id=caller_team),
+    )
+    with patch.object(litellm, "vector_store_registry", registry):
+        await harness.create_and_finish("/v1/responses")
+
+    response: Final = row_response(harness, "row-1")
+    assert isinstance(response, dict)
+    reply: Final = harness.router.aresponses.return_value.model_dump(mode="json")
+    assert harness.router.aresponses.await_count == (1 if status_code == 200 else 0)
+    assert (response["status_code"], response["body"]) == (
+        status_code,
+        reply
+        if status_code == 200
+        else forbidden("Access denied: You do not have permission to access this vector store"),
+    )
+
+
+S3_DOCUMENT: Final = "s3://media-bucket/doc.pdf"
+S3_MEDIA_PARTS: Final = MappingProxyType(
+    {
+        CHAT_ENDPOINT: {
+            "messages": [{"role": "user", "content": [{"type": "file", "file": {"file_id": S3_DOCUMENT}}]}]
+        },
+        "/v1/responses": {"input": [{"role": "user", "content": [{"type": "input_file", "file_url": S3_DOCUMENT}]}]},
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "router_method"), [(CHAT_ENDPOINT, "acompletion"), ("/v1/responses", "aresponses")]
+)
+@pytest.mark.parametrize(
+    ("user_role", "general_settings", "status_code"),
+    [
+        (LitellmUserRoles.INTERNAL_USER, {}, 403),
+        (LitellmUserRoles.PROXY_ADMIN, {}, 200),
+        (LitellmUserRoles.INTERNAL_USER, {"allowed_client_side_s3_buckets": ["media-bucket"]}, 200),
+    ],
+    ids=["unlisted-bucket", "proxy-admin", "listed-bucket"],
+)
+async def test_a_row_reading_s3_media_from_an_unlisted_bucket_fails_like_a_direct_call(
+    endpoint: str,
+    router_method: str,
+    user_role: LitellmUserRoles,
+    general_settings: Mapping[str, object],
+    status_code: int,
+) -> None:
+    harness: Final = make_runner(
+        content=jsonl(row_for(endpoint, "row-1", **S3_MEDIA_PARTS[endpoint])),
+        user=UserAPIKeyAuth(api_key="sk-batch-key", user_id="user-1", user_role=user_role),
+        general_settings=general_settings,
+    )
+    await harness.create_and_finish(endpoint)
+
+    response: Final = row_response(harness, "row-1")
+    assert isinstance(response, dict)
+    router_call: Final = getattr(harness.router, router_method)
+    assert router_call.await_count == (1 if status_code == 200 else 0)
+    assert (response["status_code"], response["body"]) == (
+        status_code,
+        router_call.return_value.model_dump(mode="json")
+        if status_code == 200
+        else forbidden(
+            "Raw s3:// URIs can only name a bucket listed in `general_settings.allowed_client_side_s3_buckets` "
+            f"({S3_DOCUMENT}). Ask the proxy admin to list the bucket there."
+        ),
+    )
 
 
 async def test_cancel_unknown_batch_is_404() -> None:

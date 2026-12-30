@@ -13,6 +13,7 @@ from openai.types.batch import Errors
 from openai.types.batch_error import BatchError
 from openai.types.batch_request_counts import BatchRequestCounts
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from starlette.exceptions import HTTPException
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
@@ -34,7 +35,13 @@ from litellm.llms.base_llm.files.storage_backend_factory import get_storage_back
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
+from litellm.proxy.auth.auth_checks import names_vector_stores, vector_store_access_check_for_request
 from litellm.proxy.auth.auth_utils import is_request_body_safe
+from litellm.proxy.common_request_processing import (
+    proxy_exception_from_http_exception,
+    refuse_response_vector_stores_the_key_may_not_use,
+    refuse_s3_media_the_key_may_not_read,
+)
 from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
 from litellm.proxy.litellm_pre_call_utils import (
     ROUTER_RESERVED_METADATA_FIELDS,
@@ -738,6 +745,7 @@ class LiteLLMExecutedBatchRunner:
 
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
         body: Final = _without_client_pricing(line.body, run.user_api_key_dict)
+        await self._refuse_what_the_key_may_not_send(run, {**body, "model": run.model})
         params: Final = MappingProxyType(
             {
                 **_without_proxy_owned_metadata(body),
@@ -747,6 +755,18 @@ class LiteLLMExecutedBatchRunner:
             }
         )
         return _dump(await self._router_call(run.endpoint)(**params))
+
+    async def _refuse_what_the_key_may_not_send(self, run: _BatchRun, row: Mapping[str, object]) -> None:
+        try:
+            await refuse_s3_media_the_key_may_not_read(
+                row, run.user_api_key_dict, self.general_settings, self.managed_files
+            )
+            if run.endpoint == "/v1/responses":
+                await refuse_response_vector_stores_the_key_may_not_use(row, run.user_api_key_dict, self.managed_files)
+            elif names_vector_stores(row):
+                await vector_store_access_check_for_request(row, run.user_api_key_dict)
+        except HTTPException as e:
+            raise proxy_exception_from_http_exception(e, {}) from e
 
     def _proxy_metadata(self, run: _BatchRun, body: Mapping[str, object]) -> Mapping[str, object]:
         if metadata_variable_name_for_route(run.endpoint) == "metadata":
