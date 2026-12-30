@@ -1214,61 +1214,107 @@ async def test_body_aws_fields_are_judged_against_the_model_a_prompt_template_sw
     assert next(iter(body_fields)) in str(rejection.value)
 
 
-class _DuringCallOnlyGuardrail(CustomGuardrail):
+
+class _ChecksEachStepDifferently(CustomGuardrail):
+    """Masks the prompt in its pre-call hook and refuses it in its during-call hook."""
+
+    def __init__(self, event_hook: GuardrailEventHooks | None, **kwargs: object) -> None:
+        super().__init__(guardrail_name="two-steps", default_on=True, event_hook=event_hook, **kwargs)
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+    ) -> dict:
+        return {**data, "messages": [{"role": "user", "content": "masked"}]}
+
+    async def async_moderation_hook(
+        self, data: dict, user_api_key_dict: UserAPIKeyAuth, call_type: CallTypesLiteral
+    ) -> None:
+        raise HTTPException(status_code=400, detail="refused by its during-call check")
+
+
+class _ChecksOnlyDuringTheCall(CustomGuardrail):
     def __init__(self, event_hook: GuardrailEventHooks | None) -> None:
         super().__init__(guardrail_name="during-only", default_on=True, event_hook=event_hook)
 
     async def async_moderation_hook(
         self, data: dict, user_api_key_dict: UserAPIKeyAuth, call_type: CallTypesLiteral
-    ) -> None:
-        raise HTTPException(status_code=400, detail="blocked by its during-call check")
+    ) -> str:
+        if "SECRET" in str(data.get("messages")):
+            raise HTTPException(status_code=400, detail="refused by its during-call check")
+        return "looks fine"
+
+
+async def _pre_call_step(
+    proxy_logging: ProxyLogging, auth: UserAPIKeyAuth, data: Dict[str, Any], *, without_during_call_step: bool
+) -> Dict[str, Any] | str:
+    route = route_without_during_call_step() if without_during_call_step else contextlib.nullcontext()
+    with route:
+        try:
+            return await proxy_logging.pre_call_hook(user_api_key_dict=auth, data=data, call_type="pass_through_endpoint")
+        except HTTPException as refused:
+            return str(refused.detail)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("event_hook", [GuardrailEventHooks.during_call, None])
-@pytest.mark.parametrize("without_during_call_step", [True, False])
-async def test_pre_call_step_runs_a_guardrail_with_only_a_during_call_hook_where_no_during_call_step_follows(
+@pytest.mark.parametrize(
+    ("guardrail", "without_during_call_step", "stream", "outcome"),
+    [
+        (_ChecksEachStepDifferently(GuardrailEventHooks.during_call), True, False, "refused by its during-call check"),
+        (_ChecksEachStepDifferently(GuardrailEventHooks.during_call), False, False, "here is my SECRET"),
+        (_ChecksEachStepDifferently(GuardrailEventHooks.pre_call), True, False, "masked"),
+        (_ChecksEachStepDifferently(None), True, False, "refused by its during-call check"),
+        (_ChecksEachStepDifferently(None), False, False, "masked"),
+        (_ChecksOnlyDuringTheCall(GuardrailEventHooks.during_call), True, False, "refused by its during-call check"),
+        (_ChecksOnlyDuringTheCall(GuardrailEventHooks.pre_call), True, False, "here is my SECRET"),
+        (
+            _ChecksEachStepDifferently(
+                GuardrailEventHooks.during_call, stream_scope={"during_call": "non_streaming"}
+            ),
+            True,
+            True,
+            "here is my SECRET",
+        ),
+    ],
+    ids=[
+        "routed-to-during-call-runs-its-during-call-check",
+        "routed-to-during-call-waits-for-the-during-call-step",
+        "routed-to-pre-call-runs-only-its-pre-call-hook",
+        "every-step-runs-both-checks",
+        "every-step-leaves-the-during-call-check-to-its-step",
+        "only-a-during-call-hook",
+        "only-a-during-call-hook-routed-to-pre-call",
+        "during-call-stream-scope-still-applies",
+    ],
+)
+async def test_pre_call_step_runs_the_check_of_the_step_a_request_is_routed_to_where_no_during_call_step_follows(
     proxy_logging,
     make_user_api_key_auth,
     monkeypatch,
-    event_hook: GuardrailEventHooks | None,
+    guardrail: CustomGuardrail,
     without_during_call_step: bool,
+    stream: bool,
+    outcome: str,
 ):
-    monkeypatch.setattr(litellm, "callbacks", [_DuringCallOnlyGuardrail(event_hook)])
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
     proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
-    route = route_without_during_call_step() if without_during_call_step else contextlib.nullcontext()
-    outcome = (
-        pytest.raises(HTTPException, match="blocked by its during-call check")
-        if without_during_call_step
-        else contextlib.nullcontext()
+    request: Final = {**_secret_request(), "stream": stream}
+
+    result: Final = await _pre_call_step(
+        proxy_logging, make_user_api_key_auth(), request, without_during_call_step=without_during_call_step
     )
 
-    with route, outcome:
-        await proxy_logging.pre_call_hook(
-            user_api_key_dict=make_user_api_key_auth(), data=_secret_request(), call_type="pass_through_endpoint"
-        )
-
-
-class _AllowingDuringCallOnlyGuardrail(CustomGuardrail):
-    def __init__(self) -> None:
-        super().__init__(guardrail_name="allows", default_on=True, event_hook=GuardrailEventHooks.during_call)
-
-    async def async_moderation_hook(
-        self, data: dict, user_api_key_dict: UserAPIKeyAuth, call_type: CallTypesLiteral
-    ) -> str:
-        return "looks fine"
+    assert (result if isinstance(result, str) else result["messages"][0]["content"]) == outcome
 
 
 @pytest.mark.asyncio
 async def test_a_passing_during_call_check_before_the_call_forwards_the_request_unchanged(
     proxy_logging, make_user_api_key_auth, monkeypatch
 ):
-    monkeypatch.setattr(litellm, "callbacks", [_AllowingDuringCallOnlyGuardrail()])
+    monkeypatch.setattr(litellm, "callbacks", [_ChecksOnlyDuringTheCall(GuardrailEventHooks.during_call)])
     proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+    request: Final = {"messages": [{"role": "user", "content": "hello"}], "model": "m"}
 
-    with route_without_during_call_step():
-        out = await proxy_logging.pre_call_hook(
-            user_api_key_dict=make_user_api_key_auth(), data=_secret_request(), call_type="pass_through_endpoint"
-        )
+    result: Final = await _pre_call_step(proxy_logging, make_user_api_key_auth(), request, without_during_call_step=True)
 
-    assert out["messages"] == _secret_request()["messages"]
+    assert not isinstance(result, str)
+    assert result["messages"] == [{"role": "user", "content": "hello"}]

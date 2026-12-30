@@ -2725,12 +2725,17 @@ def _overrides_moderation_hook(callback: CustomLogger) -> bool:
     return _overrides_hook(callback, "async_moderation_hook")
 
 
-def _runs_its_during_call_check_before_the_call(callback: CustomGuardrail) -> bool:
+class _RoutesRequestsToSteps(Protocol):
+    def should_run_guardrail(self, data: Mapping[str, object], event_type: GuardrailEventHooks) -> bool: ...
+
+
+def _runs_during_call_check_before_the_call(
+    callback: _RoutesRequestsToSteps, data: Mapping[str, object], event_type: GuardrailEventHooks
+) -> bool:
     return (
-        route_has_no_during_call_step()
-        and not routes_through_apply_guardrail(callback)
-        and _overrides_moderation_hook(callback)
-        and not _overrides_hook(callback, "async_pre_call_hook")
+        event_type is GuardrailEventHooks.pre_call
+        and route_has_no_during_call_step()
+        and callback.should_run_guardrail(data=data, event_type=GuardrailEventHooks.during_call) is True
     )
 
 
@@ -3741,15 +3746,6 @@ class ProxyLogging:
 
         target: Final = unified_guardrail if use_unified else callback
 
-        if (
-            hook_type == "pre_call"
-            and user_api_key_dict is not None
-            and _runs_its_during_call_check_before_the_call(callback)
-        ):
-            _ = await callback.async_moderation_hook(
-                data=data, user_api_key_dict=user_api_key_dict, call_type=call_type
-            )
-            return None
         if hook_type == "pre_call":
             return await target.async_pre_call_hook(
                 user_api_key_dict=user_api_key_dict,
@@ -3848,8 +3844,18 @@ class ProxyLogging:
         if event_type is GuardrailEventHooks.pre_call and call_type in MCP_GUARDRAIL_CALL_TYPES:
             event_type = GuardrailEventHooks.pre_mcp_call
 
+        runs_during_call_check: Final = _runs_during_call_check_before_the_call(callback, data, event_type)
+
         # Check if the guardrail should run for this request
         if callback.should_run_guardrail(data=data, event_type=event_type) is not True:
+            if runs_during_call_check:
+                await self._run_during_call_guardrail(
+                    callback=callback,
+                    data=data,
+                    user_api_key_dict=user_api_key_dict,
+                    user_api_key_auth_dict=user_api_key_dict,
+                    call_type=call_type,
+                )
             return None
 
         guardrail_name: Final = callback.guardrail_name
@@ -3929,6 +3935,14 @@ class ProxyLogging:
                     user_api_key_dict=user_api_key_dict,
                 )
 
+        if runs_during_call_check:
+            await self._run_during_call_guardrail(
+                callback=callback,
+                data=data,  # pyright: ignore[reportUnknownArgumentType]  # legacy untyped data dict in _process_guardrail_callback
+                user_api_key_dict=user_api_key_dict,
+                user_api_key_auth_dict=user_api_key_dict,
+                call_type=call_type,
+            )
         return data
 
     async def _run_sequential_guardrail_callback(
@@ -4332,7 +4346,10 @@ class ProxyLogging:
             return True
         return any(
             isinstance(callback, CustomGuardrail)
-            and callback.should_run_guardrail(data=request_data, event_type=event_type)
+            and (
+                callback.should_run_guardrail(data=request_data, event_type=event_type)
+                or _runs_during_call_check_before_the_call(callback, request_data, event_type)
+            )
             for callback in caps.resolved_callbacks
         )
 

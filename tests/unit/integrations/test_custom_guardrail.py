@@ -19,7 +19,6 @@ from litellm.integrations.custom_guardrail import (
     request_is_streaming,
     guardrail_request_data_with_streaming,
     log_guardrail_information,
-    route_without_during_call_step,
     without_server_streaming_classification,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -549,39 +548,6 @@ _STREAM_SCOPE_HOOKS: Final = (
     GuardrailEventHooks.during_call,
     GuardrailEventHooks.post_call,
 )
-
-
-class TestCustomGuardrailOnRoutesWithoutDuringCallStep:
-    @pytest.mark.parametrize(
-        ("event_hook", "without_during_call_step", "runs"),
-        [
-            (GuardrailEventHooks.during_call, True, True),
-            (GuardrailEventHooks.during_call, False, False),
-            ([GuardrailEventHooks.during_call, GuardrailEventHooks.post_call], True, True),
-            (GuardrailEventHooks.post_call, True, False),
-            (GuardrailEventHooks.logging_only, True, False),
-        ],
-    )
-    def test_pre_call_step_takes_the_during_call_check_only_where_no_during_call_step_follows(
-        self, event_hook: GuardrailEventHooks | list[GuardrailEventHooks], without_during_call_step: bool, runs: bool
-    ):
-        guardrail = CustomGuardrail(guardrail_name="g", default_on=True, event_hook=event_hook)
-        route = route_without_during_call_step() if without_during_call_step else contextlib.nullcontext()
-
-        with route:
-            assert guardrail.should_run_guardrail({}, GuardrailEventHooks.pre_call) is runs
-
-    @pytest.mark.parametrize(("stream", "runs"), [(True, False), (False, True)])
-    def test_a_during_call_check_taken_before_the_call_keeps_its_own_stream_scope(self, stream: bool, runs: bool):
-        guardrail = CustomGuardrail(
-            guardrail_name="g",
-            default_on=True,
-            event_hook=GuardrailEventHooks.during_call,
-            stream_scope={"during_call": "non_streaming"},
-        )
-
-        with route_without_during_call_step():
-            assert guardrail.should_run_guardrail({"stream": stream}, GuardrailEventHooks.pre_call) is runs
 
 
 class TestCustomGuardrailStreamScope:
