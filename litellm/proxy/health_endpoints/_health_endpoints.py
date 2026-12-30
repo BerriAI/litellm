@@ -30,6 +30,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE,  # pyright: ignore[reportPrivateUsage]  # one canonical list, shared with the router path
     blank_request_credentials_over_configured,
     clientside_credential_keys,
+    configured_key_kept_off_another_provider,
     is_blank_credential,
 )
 from litellm.litellm_core_utils.custom_logger_registry import CustomLoggerRegistry
@@ -248,7 +249,7 @@ def _config_base_for_health_check(
         allow_client_side_credentials,
         selected_by_id=selected_by_id,
     ):
-        return dict(config_params)
+        return {**config_params, **configured_key_kept_off_another_provider(request_params, config_params)}
     return {key: value for key, value in config_params.items() if key not in _CONFIG_CONNECTION_FIELDS}
 
 

@@ -5513,6 +5513,27 @@ class TestConfigBaseForHealthCheck:
         assert merged["api_key"] == "sk-new-deployment"
         assert "sk-configured" not in str(merged)
 
+    @pytest.mark.parametrize(
+        ("config", "expected_key"),
+        [
+            ({"model": "gpt-5.4-mini", "api_key": "stored-openai-key"}, None),
+            (
+                {"model": "allam-2-7b", "api_base": "https://api.groq.com/openai/v1", "api_key": "stored-groq-key"},
+                "stored-groq-key",
+            ),
+        ],
+        ids=["another-providers-endpoint", "own-providers-endpoint"],
+    )
+    def test_client_side_api_base_keeps_the_stored_key_on_its_own_providers_endpoint(
+        self, config: dict[str, str], expected_key: str | None
+    ) -> None:
+        request: Final = {"api_base": "https://api.groq.com/openai/v1"}
+        merged: Final = {
+            **self._base(config, request, allow_client_side_credentials=True, selected_by_id=False),
+            **request,
+        }
+        assert merged.get("api_key") == expected_key
+
     def test_destination_override_without_own_key_inherits_no_credential(self):
         """A request that redirects the destination but supplies no credential
         of its own gets none from the configuration."""

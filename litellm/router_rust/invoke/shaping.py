@@ -844,7 +844,11 @@ def update_kwargs_with_deployment(
         )
     for key in blank_request_credentials_over_configured(kwargs, deployment_params, defaults):
         kwargs.pop(key)
-    key_kept_off_another_provider: Final = configured_key_kept_off_another_provider(kwargs, deployment_params, defaults)
+    key_kept_off_another_provider: Final = (
+        NO_PARAMS
+        if function_name == "_ageneric_api_call_with_fallbacks"
+        else configured_key_kept_off_another_provider(kwargs, deployment_params, defaults)
+    )
     forwarded_authorization: Final = forwarded_caller_authorization(kwargs, deployment_params)
     if is_clientside_credential(request_kwargs=dict(kwargs)) or forwarded_authorization is not None:
         model_info, deployment_model, deployment_api_base = (  # rebind-ok: rebound as the Python router rebinds it

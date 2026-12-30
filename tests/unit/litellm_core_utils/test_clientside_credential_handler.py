@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 
@@ -119,3 +120,78 @@ def test_caller_endpoint_on_a_known_provider_host_with_a_named_credential(
 
     assert route.call_count == 1
     assert route.calls.last.request.headers["authorization"] == f"Bearer {expected_bearer}"
+
+
+RESPONSE: Final = MappingProxyType(
+    {
+        "id": "resp_test",
+        "object": "response",
+        "created_at": 0,
+        "status": "completed",
+        "model": "test-model",
+        "output": [
+            {
+                "id": "msg_test",
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+            }
+        ],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("deployment", "credential_values"),
+    [
+        (MappingProxyType({"model": "gpt-5.4-mini", "api_key": "deployment-openai-key"}), None),
+        (
+            MappingProxyType({"model": "gpt-5.4-mini", "litellm_credential_name": "stored"}),
+            MappingProxyType({"api_key": "deployment-openai-key"}),
+        ),
+    ],
+    ids=["inline-key", "named-credential"],
+)
+@pytest.mark.asyncio
+async def test_responses_with_a_caller_api_base_keeps_the_deployments_provider_and_key(
+    monkeypatch: pytest.MonkeyPatch,
+    deployment: Mapping[str, str],
+    credential_values: Mapping[str, str] | None,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "env-openai-key")
+    monkeypatch.setenv("GROQ_API_KEY", "env-groq-key")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        []
+        if credential_values is None
+        else [CredentialItem(credential_name="stored", credential_values=dict(credential_values), credential_info={})],
+    )
+    router: Final = Router(model_list=[{"model_name": "chat", "litellm_params": dict(deployment)}])
+    with respx.mock(assert_all_called=True) as mock:
+        route: Final = mock.post(f"{GROQ_BASE}/responses").mock(return_value=httpx.Response(200, json=dict(RESPONSE)))
+        await router.aresponses(model="chat", input="hi", api_base=GROQ_BASE)
+
+    assert route.call_count == 1
+    assert route.calls.last.request.headers["authorization"] == "Bearer deployment-openai-key"
+
+
+def test_a_caller_endpoint_never_starts_a_chatgpt_login_for_a_deployment_with_its_own_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.delenv("CHATGPT_AUTH_FILE", raising=False)
+    router: Final = Router(
+        model_list=[{"model_name": "chat", "litellm_params": {"model": "chatgpt/gpt-5.4", "api_key": "relay-key"}}]
+    )
+    with respx.mock(assert_all_called=False) as mock:
+        any_request: Final = mock.route().mock(return_value=httpx.Response(500))
+        response: Final = router.completion(
+            model="chat", messages=[{"role": "user", "content": "hi"}], api_base=GROQ_BASE, mock_response="hi"
+        )
+
+    assert response.choices[0].message.content == "hi"
+    assert any_request.call_count == 0
