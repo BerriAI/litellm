@@ -1015,14 +1015,14 @@ class OpenTelemetryV2(CustomLogger):
         error message. The instrumentor still owns the span's lifecycle, so this
         never ends it. The exception event is recorded only when nothing stamped
         this span already — ``async_post_call_failure_hook`` and the ``auth`` phase
-        span record their own, and a second event would duplicate it. When the hook
-        stamped a provider's error on an authenticated request, the exception here is
-        only the ``ProxyException`` around it, so the stamp stays and just
+        span record their own, and a second event would duplicate it. Once a
+        request has passed auth, that stamp holds the original error and the exception
+        here is only the ``ProxyException`` around it, so the stamp stays and just
         ``error.code`` is repinned to the real response status."""
         if span is None or not is_recordable_span(span):
             return
-        stamped: Final = getattr(span, "attributes", None) or ()
-        if LiteLLMError.LLM_PROVIDER in stamped and REQUEST_AUTH.get() is not None:
+        already_stamped: Final = Error.TYPE in (getattr(span, "attributes", None) or ())
+        if already_stamped and REQUEST_AUTH.get() is not None:
             span.set_attribute(LiteLLMError.CODE, str(status_code))
             return
         stamp_error(
@@ -1030,7 +1030,7 @@ class OpenTelemetryV2(CustomLogger):
             _span_error_from_exception(
                 exception, status_code=status_code, capture_content=self._capture_span_content()
             ),
-            record_event=Error.TYPE not in stamped,
+            record_event=not already_stamped,
         )
 
     async def async_post_call_failure_hook(

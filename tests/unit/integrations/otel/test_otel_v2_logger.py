@@ -1676,10 +1676,9 @@ def test_record_error_attributes_on_span_does_not_duplicate_an_already_stamped_e
     assert span.status.status_code is StatusCode.ERROR
 
 
-@pytest.mark.parametrize(
-    ("passed_auth", "llm_provider", "kept"), ((True, "openai", True), (False, "openai", False), (True, None, False))
-)
-def test_record_error_attributes_on_span_keeps_only_a_provider_error_the_hook_stamped(passed_auth, llm_provider, kept):
+@pytest.mark.parametrize("llm_provider", ("openai", None))
+@pytest.mark.parametrize("passed_auth", (True, False))
+def test_record_error_attributes_on_span_keeps_the_hooks_error_once_auth_passed(passed_auth, llm_provider):
     """LIT-12414: the exception handler sees the ``ProxyException`` built around the
     provider's error, and used to overwrite the class the failure hook had stamped."""
     from litellm.exceptions import RateLimitError
@@ -1699,8 +1698,8 @@ def test_record_error_attributes_on_span_keeps_only_a_provider_error_the_hook_st
         logger.record_error_attributes_on_span(server, _proxy_exc("wrapped", 503), 503)
     server.end()
     (span,) = exporter.get_finished_spans()
-    assert span.attributes["error.type"] == ("RateLimitError" if kept else "ProxyException")
-    assert span.attributes["error.message"] == (original.message if kept else "wrapped")
+    assert span.attributes["error.type"] == ("RateLimitError" if passed_auth else "ProxyException")
+    assert span.attributes["error.message"] == (original.message if passed_auth else "wrapped")
     assert span.attributes["litellm.provider.error.code"] == "503"
     assert span.status.status_code is StatusCode.ERROR
     assert [e.attributes["exception.type"] for e in span.events] == ["RateLimitError"]

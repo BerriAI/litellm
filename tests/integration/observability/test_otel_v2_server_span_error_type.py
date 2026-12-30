@@ -104,6 +104,7 @@ def _server_span(spans: tuple[Span, ...]) -> Span:
         pytest.param("/v1/chat/completions", "status-429", {**_CHAT, "stream": True}, "RateLimitError", id="stream"),
         pytest.param("/v1/messages", "status-429", {**_CHAT, "max_tokens": 16}, "RateLimitError", id="messages"),
         pytest.param("/v1/responses", "status-429", {"input": "fail upstream"}, "RateLimitError", id="responses"),
+        pytest.param("/v1/moderations", "status-429", {"input": "fail upstream"}, "RateLimitError", id="moderations"),
     ),
 )
 def test_server_span_keeps_the_provider_error_class(
@@ -129,19 +130,18 @@ def test_server_span_keeps_the_provider_error_class(
 
 @pytest.mark.parametrize(
     ("refused", "reason"),
-    (("spent-key", "Budget has been exceeded"), ("unknown-model", "Invalid model name"), ("malformed-body", "JSON")),
+    (("spent-key", "Budget has been exceeded"), ("malformed-body", "JSON")),
 )
-def test_server_span_of_a_request_the_proxy_refused_stays_a_proxy_exception(
+def test_server_span_of_a_request_that_failed_auth_or_parsing_stays_a_proxy_exception(
     rig: Rig, refused: str, reason: str
 ) -> None:
     trace_id: Final = uuid.uuid4().hex
     key: Final = (
         str(rig.proxy.post("/key/generate", {"max_budget": 0})["key"]) if refused == "spent-key" else rig.proxy.key
     )
-    model: Final = "no-such-model" if refused == "unknown-model" else "status-429"
     response: Final = rig.proxy.client.post(
         "/v1/chat/completions",
-        content="{" if refused == "malformed-body" else json.dumps({"model": model, **_CHAT}),
+        content="{" if refused == "malformed-body" else json.dumps({"model": "status-429", **_CHAT}),
         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json", **_trace_headers(trace_id)},
     )
     assert response.status_code >= 400, response.text
