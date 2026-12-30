@@ -1995,10 +1995,50 @@ async def test_a_protected_entry_a_built_in_route_serves_leaves_that_route_as_it
     before: Final = _route_treatment("/builtin-admin")
 
     await initialize_pass_through_endpoints(
-        [{"id": "admin-entry", "path": "/builtin-admin", "target": "http://example.com", "auth": True}]
+        [
+            {
+                "id": "admin-entry",
+                "path": "/builtin-admin",
+                "target": "http://example.com",
+                "auth": True,
+                "methods": ["GET"],
+            }
+        ]
     )
 
     assert _route_treatment("/builtin-admin") == before
+
+
+def _answers_with_the_entry(app: FastAPI, method: str, path: str) -> bool:
+    from starlette.routing import Match
+
+    scope: Final = {"type": "http", "method": method, "path": path, "root_path": "", "headers": [], "query_string": b""}
+    matched: Final = next((route for route in app.router.routes if route.matches(dict(scope))[0] is Match.FULL), None)
+    return matched is not None and getattr(matched.endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "earlier_methods", [None, ["POST"]], ids=["created with both methods", "grown from POST alone"]
+)
+async def test_an_entry_beside_a_built_in_route_forwards_the_methods_the_built_in_route_does_not_answer(
+    pass_through_sync_app: FastAPI, earlier_methods: list[str] | None
+) -> None:
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    pass_through_sync_app.add_api_route("/builtin-admin", _built_in_handler, methods=["GET"])
+    entry: Final = {"id": "admin-entry", "path": "/builtin-admin", "target": "http://example.com", "auth": True}
+    if earlier_methods is not None:
+        await initialize_pass_through_endpoints([{**entry, "methods": earlier_methods}])
+
+    await initialize_pass_through_endpoints([{**entry, "methods": ["GET", "POST"]}])
+
+    assert (
+        _answers_with_the_entry(pass_through_sync_app, "POST", "/builtin-admin"),
+        _answers_with_the_entry(pass_through_sync_app, "GET", "/builtin-admin"),
+        RouteChecks.is_auth_enforced_pass_through_route(route="/builtin-admin", method="POST"),
+        RouteChecks.is_auth_enforced_pass_through_route(route="/builtin-admin", method="GET"),
+    ) == (True, False, True, False)
 
 
 @pytest.mark.asyncio
