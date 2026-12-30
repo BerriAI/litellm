@@ -1069,12 +1069,46 @@ def with_named_credential(kwargs: Mapping[str, object]) -> Mapping[str, object]:
     return {**kwargs, **_named_credential_values(kwargs)}
 
 
-def load_credentials_from_list(kwargs: dict[str, object], call_type: str | None = None) -> None:
+def load_credentials_from_list(
+    kwargs: dict[str, object], call_type: str | None = None, model: str | None = None
+) -> None:
     """
     Updates kwargs with the credentials if credential_name in kwarg, then swaps an admin-configured oidc/ api_key
-    reference for the secret it points to, read now so a rotated token is used on the next call
+    reference for the secret it points to, read now so a rotated token is used on the next call, then swaps in an
+    OpenAI OAuth client credentials bearer when the deployment asks for one
     """
     kwargs.update(_credential_updates(kwargs, _named_credential_values(kwargs), call_type=call_type))
+    if kwargs.get("oauth_client_credentials") is True:
+        kwargs.update(_openai_oauth_updates(kwargs, model))
+
+
+_POSITIONAL_PARAMETER_KINDS: Final = frozenset(
+    {inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD}
+)
+
+
+@lru_cache(maxsize=None)
+def _model_position(function: Callable[..., object]) -> int:
+    return next(
+        (
+            index
+            for index, parameter in enumerate(inspect.signature(function).parameters.values())
+            if parameter.name == "model" and parameter.kind in _POSITIONAL_PARAMETER_KINDS
+        ),
+        0,
+    )
+
+
+def _call_model(function: Callable[..., object], args: tuple[object, ...], kwargs: Mapping[str, object]) -> str | None:
+    position: Final = _model_position(function)
+    model: Final = kwargs.get("model") if "model" in kwargs or len(args) <= position else args[position]
+    return model if isinstance(model, str) else None
+
+
+def _openai_oauth_updates(merged: Mapping[str, object], model: str | None) -> Mapping[str, object]:
+    from litellm.llms.openai.oauth_client_credentials import openai_oauth_credential_updates
+
+    return openai_oauth_credential_updates(merged, model)
 
 
 def resolved_api_key_update(kwargs: Mapping[str, object], call_type: str | None = None) -> Mapping[str, object]:
@@ -1100,12 +1134,23 @@ def _api_key_update(secret: str | None, credential_values: Mapping[str, object])
     return MappingProxyType({**checked_upstream, "api_key": secret})
 
 
-async def acredential_updates(kwargs: Mapping[str, object], call_type: str | None = None) -> Mapping[str, object]:
+async def acredential_updates(
+    kwargs: Mapping[str, object], call_type: str | None = None, model: str | None = None
+) -> Mapping[str, object]:
     credential_values: Final = _named_credential_values(kwargs)
-    return await _resolved_off_the_event_loop(
+    updates: Final = await _resolved_off_the_event_loop(
         partial(_credential_updates, kwargs, credential_values, call_type=call_type),
         _api_key_after_credentials(kwargs, credential_values),
     )
+    oauth_requested: Final = (
+        updates["oauth_client_credentials"]
+        if "oauth_client_credentials" in updates
+        else kwargs.get("oauth_client_credentials")
+    )
+    if oauth_requested is not True:
+        return updates
+    oauth_updates: Final = await asyncio.to_thread(_openai_oauth_updates, {**kwargs, **updates}, model)
+    return MappingProxyType({**updates, **oauth_updates})
 
 
 def _api_key_after_credentials(kwargs: Mapping[str, object], credential_values: Mapping[str, object]) -> object:
@@ -2782,7 +2827,7 @@ def client(original_function):
                 kwargs["messages"] = signature_free_messages
 
             ## LOAD CREDENTIALS
-            load_credentials_from_list(kwargs, call_type)
+            load_credentials_from_list(kwargs, call_type, _call_model(original_function, args, kwargs))  # pyright: ignore[reportUnknownArgumentType]  # the wrapped function and its arguments are untyped
             from litellm.llms.github_copilot.per_user_auth import attach_github_copilot_user_session
 
             attach_github_copilot_user_session(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
@@ -3065,7 +3110,7 @@ def client(original_function):
 
             kwargs["litellm_logging_obj"] = logging_obj
             ## LOAD CREDENTIALS
-            kwargs.update(await acredential_updates(kwargs, call_type))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # kwargs is the untyped request dict
+            kwargs.update(await acredential_updates(kwargs, call_type, _call_model(original_function, args, kwargs)))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # kwargs is the untyped request dict
             from litellm.llms.github_copilot.per_user_auth import (
                 aattach_github_copilot_user_session,
                 github_copilot_shared_login_api_base,
