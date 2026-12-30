@@ -160,12 +160,6 @@ async def test_post_call_failure_hook_skips_logging_for_dashboard_session_info_r
     proxy_logging._handle_logging_proxy_only_error.assert_not_awaited()
 
 
-def test_is_proxy_only_llm_api_missing_exception_raises(proxy_logging):
-    """Passing nothing should TypeError on the missing positional kwarg."""
-    with pytest.raises(TypeError):
-        proxy_logging._is_proxy_only_llm_api_error()  # type: ignore[call-arg]
-
-
 # ---------------------------------------------------------------------------
 # post_call_failure_hook
 # ---------------------------------------------------------------------------

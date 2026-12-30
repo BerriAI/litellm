@@ -219,25 +219,6 @@ class ConfigRepository:
                 )
         return answer
 
-    async def delete_param(self, param_name: str) -> bool:
-        """Delete a config parameter from the database."""
-        try:
-            await self._config_table.delete(where={"param_name": param_name})
-            return True
-        except Exception:
-            return False
-
-    async def get_all_params(self) -> dict[str, object]:
-        """Get all config parameters from the database."""
-        records: Final = await self._config_table.find_many()
-        result: Final[dict[str, object]] = {}
-        for record in records:
-            param_value: object = record.param_value
-            if isinstance(param_value, str):
-                param_value = _decoded_json(param_value)
-            result[record.param_name] = param_value
-        return result
-
     async def delete_params_older_than(self, prefix: str, before: datetime) -> int:
         """Expire operational config records using the timestamp written by revision claims."""
         return await self._config_table.delete_many(

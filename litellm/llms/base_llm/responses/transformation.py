@@ -40,7 +40,7 @@ STANDARD_MODE_REASONING_FIELD_VALUES: Final[ReasoningFieldValues] = types.Mappin
     {**STANDARD_MODE_WITHOUT_CONTEXT_REASONING_FIELD_VALUES, "context": None}
 )
 ANY_REASONING_FIELD_VALUES: Final[ReasoningFieldValues] = types.MappingProxyType(
-    {**SUMMARY_ONLY_REASONING_FIELD_VALUES, "mode": None, "context": None}
+    {**SUMMARY_ONLY_REASONING_FIELD_VALUES, "mode": None, "context": None, "experimental": None}
 )
 
 

@@ -70,12 +70,14 @@ your own RSA keypair. If unset, an RSA-2048 keypair is auto-generated at startup
 
 import base64
 import contextlib
+import functools
 import hashlib
 import itertools
 import os
 import re
 import time
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Generator, Mapping, Sequence
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Final, Optional
 
 import httpx
@@ -948,46 +950,56 @@ def _inherited_tags(user_api_key_dict: UserAPIKeyAuth) -> tuple[str, ...]:
     return tuple(tag for tag in dict.fromkeys(tags) if not is_system_tag(tag))
 
 
+@functools.lru_cache(maxsize=8)
+def _owning_server_prefixes(literal_heads: tuple[str, ...], known_prefixes: frozenset[str]) -> Mapping[str, str | None]:
+    """The longest of ``known_prefixes`` each of ``literal_heads`` carries, or None when it carries none.
+    Resolved once for a whole registry, so listing many servers does not rescan every prefix per server."""
+    from litellm.proxy.mcp_server.utils import MCP_TOOL_PREFIX_SEPARATOR
+
+    longest_first: Final = sorted(known_prefixes, key=len, reverse=True)
+    return {
+        head: next(
+            (prefix for prefix in longest_first if head.startswith(f"{prefix}{MCP_TOOL_PREFIX_SEPARATOR}")), None
+        )
+        for head in literal_heads
+    }
+
+
 def _policy_tool_models_for_server(
-    server_tool_prefixes: Sequence[str], other_server_tool_prefixes: Sequence[str]
+    server_tool_prefixes: Sequence[str], known_server_tool_prefixes: frozenset[str]
 ) -> tuple[str, ...]:
     """The MCP tool models policy attachments are scoped to that can name a tool of the server answering
-    to ``server_tool_prefixes``. A model is judged by its text up to the first ``*``: it is dropped when
-    the longest known prefix of that text belongs to another server, so a server aliased ``docs`` never
-    signs for a tool of one aliased ``docs-prod``, unless a wildcard follows and this server's own prefix
-    extends that text, as ``docs-*`` also covers the tools of ``docs-prod``. A listing names no tool, so
-    it is matched as each of these to keep a policy scoped to one tool signing the listing that makes the
-    tool callable."""
-    from litellm.proxy.mcp_server.utils import (
-        MCP_TOOL_PREFIX_SEPARATOR,
-        match_known_server_prefix,
-        normalize_server_name,
-    )
+    to ``server_tool_prefixes``, given the normalized prefixes of every registered server. A model is
+    judged by its text up to the first ``*``: it is kept when the longest known prefix of that text is
+    this server's, so a server aliased ``docs`` never signs for a tool of one aliased ``docs-prod``, or
+    when a wildcard follows and this server's own prefix extends that text, as ``docs-*`` also covers
+    the tools of ``docs-prod``. A model whose text carries no registered prefix names no server's tool
+    and is dropped. A listing names no tool, so it is matched as each of these to keep a policy scoped
+    to one tool signing the listing that makes the tool callable."""
+    from litellm.proxy.mcp_server.utils import MCP_TOOL_PREFIX_SEPARATOR, normalize_server_name
     from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
 
     own_prefixes: Final = frozenset(normalize_server_name(prefix) for prefix in server_tool_prefixes if prefix)
-    known_prefixes: Final = (*server_tool_prefixes, *other_server_tool_prefixes)
-
-    def can_name_a_tool_of_this_server(tool_pattern: str) -> bool:
-        literal_head, wildcard, _ = tool_pattern.partition("*")
-        owner: Final = match_known_server_prefix(literal_head, known_prefixes)
-        return (
-            owner is None
-            or owner[0] in own_prefixes
-            or (
-                bool(wildcard)
-                and any(f"{prefix}{MCP_TOOL_PREFIX_SEPARATOR}".startswith(literal_head) for prefix in own_prefixes)
-            )
-        )
-
     models: Final = itertools.chain.from_iterable(
         attachment.models or () for attachment in get_attachment_registry().get_all_attachments()
     )
+    patterns: Final = {
+        model: model.removeprefix(MCP_SPEND_LOG_MODEL_PREFIX).partition("*")
+        for model in models
+        if model.startswith(MCP_SPEND_LOG_MODEL_PREFIX)
+    }
+    owners: Final = _owning_server_prefixes(
+        tuple(dict.fromkeys(literal_head for literal_head, _, _ in patterns.values())),
+        known_server_tool_prefixes | own_prefixes,
+    )
     return tuple(
         model
-        for model in dict.fromkeys(models)
-        if model.startswith(MCP_SPEND_LOG_MODEL_PREFIX)
-        and can_name_a_tool_of_this_server(model.removeprefix(MCP_SPEND_LOG_MODEL_PREFIX))
+        for model, (literal_head, wildcard, _) in patterns.items()
+        if owners[literal_head] in own_prefixes
+        or (
+            bool(wildcard)
+            and any(f"{prefix}{MCP_TOOL_PREFIX_SEPARATOR}".startswith(literal_head) for prefix in own_prefixes)
+        )
     )
 
 
@@ -1028,12 +1040,15 @@ async def inject_mcp_jwt_headers_for_upstream(
     mcp_tool_name: str = "",
     server_guardrails: Sequence[str] = (),
     listed_tool_models: Sequence[str] = (),
+    called_tool_name: str = "",
 ) -> dict[str, str]:
     """
     Sign outbound MCP headers when MCPJWTSigner is enabled for the caller or the MCP server.
 
     Used by tools/list paths that do not go through proxy pre_call_hook. ``listed_tool_models`` are the
     tool models a listing is also matched as, so a policy scoped to one of the server's tools signs it.
+    ``called_tool_name`` is the tool a call is listing the server to find, so the listing is signed
+    whenever that call is.
     """
     merged: Final = dict(extra_headers or {})
     latest_signer: Final = get_mcp_jwt_signer()
@@ -1097,6 +1112,8 @@ async def inject_mcp_jwt_headers_for_upstream(
 
     async def signers_by_model() -> AsyncIterator[MCPJWTSigner | None]:
         yield await enabled_signer(f"{MCP_SPEND_LOG_MODEL_PREFIX}{mcp_tool_name or 'list_tools'}")
+        if called_tool_name:
+            yield await enabled_signer(f"{MCP_SPEND_LOG_MODEL_PREFIX}{called_tool_name}")
         for model in _models_attached_to_caller(listed_tool_models, user_api_key_dict, selection_data_for("")):
             yield await enabled_signer(model)
 
@@ -1132,6 +1149,19 @@ async def inject_mcp_jwt_headers_for_upstream(
     return merged
 
 
+_tool_call_listing_for: Final[ContextVar[str]] = ContextVar("mcp_jwt_signer_tool_call_listing_for", default="")
+
+
+@contextlib.contextmanager
+def signing_listings_as_tool_call(tool_name: str) -> Generator[None]:
+    """Sign the listings made inside as the call of ``tool_name`` is signed, since the call lists to find its tool."""
+    token: Final = _tool_call_listing_for.set(tool_name)
+    try:
+        yield
+    finally:
+        _tool_call_listing_for.reset(token)
+
+
 async def inject_mcp_jwt_headers_for_listing(
     listing_auths: Sequence[UserAPIKeyAuth],
     extra_headers: Mapping[str, str] | None = None,
@@ -1139,10 +1169,11 @@ async def inject_mcp_jwt_headers_for_listing(
     *,
     server_guardrails: Sequence[str] = (),
     server_tool_prefixes: Sequence[str] = (),
-    other_server_tool_prefixes: Sequence[str] = (),
+    known_server_tool_prefixes: frozenset[str] = frozenset(),
 ) -> dict[str, str]:  # mutable-ok: the manager keeps adding upstream headers to the result
     """``extra_headers`` signed for the first of ``listing_auths`` the signer is enabled for, else unchanged."""
-    listed_tool_models: Final = _policy_tool_models_for_server(server_tool_prefixes, other_server_tool_prefixes)
+    listed_tool_models: Final = _policy_tool_models_for_server(server_tool_prefixes, known_server_tool_prefixes)
+    called_tool_name: Final = _tool_call_listing_for.get()
     unsigned: Final = dict(extra_headers or {})
     for listing_auth in listing_auths:
         signed = await inject_mcp_jwt_headers_for_upstream(
@@ -1152,6 +1183,7 @@ async def inject_mcp_jwt_headers_for_listing(
             for_list_tools=True,
             server_guardrails=server_guardrails,
             listed_tool_models=listed_tool_models,
+            called_tool_name=called_tool_name,
         )
         if signed != unsigned:
             return signed

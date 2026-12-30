@@ -71,6 +71,12 @@ describe("ModelPricingSummary", () => {
     expect(screen.getByText("Output: $0.0002/s")).toBeInTheDocument();
   });
 
+  it("shows one input price for a model with both a token price and an input per-second rate", () => {
+    render(<ModelPricingSummary model={{ input_cost: "2.50", output_cost: "10.00", input_cost_per_second: 0.0001 }} />);
+    expect(screen.getByText("Input: $2.50/1M tokens")).toBeInTheDocument();
+    expect(screen.queryByText("Input: $0.0001/s")).not.toBeInTheDocument();
+  });
+
   it("renders a dash when the model has no pricing at all", () => {
     render(<ModelPricingSummary model={{ input_cost: null, output_cost: null }} />);
     expect(screen.getByText("-")).toBeInTheDocument();

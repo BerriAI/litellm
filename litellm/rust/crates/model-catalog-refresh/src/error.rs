@@ -25,6 +25,14 @@ enum Repr {
     S3Body(#[source] ByteStreamError),
     #[error("S3 GetObject timed out")]
     S3Timeout(#[source] Elapsed),
+    #[error("invalid file URL, it must name a local absolute path")]
+    FileUrl,
+    #[error("could not read the cost map file")]
+    FileRead(#[source] std::io::Error),
+    #[error("an earlier read of the cost map file has not returned")]
+    FileReadStuck,
+    #[error("the cost map file is over the {limit} byte limit")]
+    FileTooLarge { limit: u64 },
     #[error("invalid GCS URL")]
     GcsUri,
     #[error("Google access token unavailable")]
@@ -38,6 +46,22 @@ enum Repr {
 impl Error {
     pub fn unsupported_scheme(scheme: String) -> Self {
         Self(Box::new(Repr::UnsupportedScheme { scheme }))
+    }
+
+    pub(crate) fn invalid_file_url() -> Self {
+        Self(Box::new(Repr::FileUrl))
+    }
+
+    pub(crate) fn file_read(cause: std::io::Error) -> Self {
+        Self(Box::new(Repr::FileRead(cause)))
+    }
+
+    pub(crate) fn file_read_stuck() -> Self {
+        Self(Box::new(Repr::FileReadStuck))
+    }
+
+    pub(crate) fn file_too_large(limit: u64) -> Self {
+        Self(Box::new(Repr::FileTooLarge { limit }))
     }
 
     pub(crate) fn invalid_gcs_url() -> Self {
