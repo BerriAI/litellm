@@ -39,7 +39,9 @@ _PINS: Final = TypeAdapter(list[str | dict[str, object]], config=ConfigDict(hide
 _CALLER_ENDPOINT_WITHOUT_OWN_KEYS: Final = (
     "Rejected Request: a Bedrock rerank request sent to its own api_base or aws_bedrock_runtime_endpoint must sign "
     "with only its own aws_access_key_id and aws_secret_access_key (plus an optional aws_session_token), so the "
-    "model's and the proxy's AWS credentials never sign a request to an endpoint the request chose."
+    "model's and the proxy's AWS credentials never sign a request to an endpoint the request chose. A request can "
+    "send those keys only when the model lists them in configurable_clientside_auth_params or the proxy sets "
+    "allow_client_side_credentials."
 )
 _CALLER_SIGNING_FIELDS: Final = frozenset(
     {
