@@ -35,6 +35,61 @@ export function readDecisionsForm(raw: string): DecisionsFormPayload | undefined
   return json.ok ? formPayloadInInputOrder.safeParse(json.value).data : undefined;
 }
 
+export type EditableDecisionsInput = { editable: true; text: string; images: string[] } | { editable: false };
+
+export function readEditableInput(input: DecisionsFormPayload["input"]): EditableDecisionsInput {
+  if (input === undefined) {
+    return { editable: true, text: "", images: [] };
+  }
+  if (typeof input === "string") {
+    return { editable: true, text: input, images: [] };
+  }
+  if (input.length !== 1) {
+    return { editable: false };
+  }
+  const [message] = input;
+  if (message.role !== undefined && message.role !== "user") {
+    return { editable: false };
+  }
+  if (typeof message.content === "string") {
+    return { editable: true, text: message.content, images: [] };
+  }
+  const texts: string[] = [];
+  const images: string[] = [];
+  for (const part of message.content) {
+    if (part.type === "input_text") {
+      texts.push(part.text);
+    } else if (part.type === "input_image" && part.detail == null) {
+      images.push(part.image_url);
+    } else {
+      return { editable: false };
+    }
+  }
+  if (texts.length > 1) {
+    return { editable: false };
+  }
+  return { editable: true, text: texts[0] ?? "", images };
+}
+
+export function writeEditableInput(
+  text: string,
+  images: readonly string[],
+): NonNullable<DecisionsFormPayload["input"]> {
+  if (images.length === 0) {
+    return text;
+  }
+  return [
+    {
+      role: "user",
+      type: "message",
+      content: [
+        ...(text !== "" ? [{ type: "input_text" as const, text }] : []),
+        ...images.map((image_url) => ({ type: "input_image" as const, image_url })),
+      ],
+    },
+  ];
+}
+
 export function retypeDecisionQuestion(
   question: DecisionsFormQuestion,
   type: DecisionsQuestionType,

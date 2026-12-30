@@ -1175,6 +1175,8 @@ class ModelGroupInfo(LiteLLMBaseModel):
     otpm: int | None = None
     supports_parallel_function_calling: bool = Field(default=False)
     supports_vision: bool = Field(default=False)
+    supports_audio_input: bool = Field(default=False)
+    supports_video_input: bool = Field(default=False)
     supports_web_search: bool = Field(default=False)
     supports_url_context: bool = Field(default=False)
     supports_continuation: bool = Field(default=False)

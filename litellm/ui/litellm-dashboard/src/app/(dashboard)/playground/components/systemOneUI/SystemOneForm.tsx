@@ -9,6 +9,8 @@ import type { ParseKeys, TFunction } from "i18next";
 import { useId, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AddButton, FormFrame, QuestionCardHeader, RemoveButton } from "./DecisionFormControls";
+import { ClipAttachments, ImageAttachments } from "./MediaAttachments";
+import type { DecisionModelInfo } from "../../llm_calls/system_one";
 import {
   blankQuestion,
   freeName,
@@ -17,6 +19,7 @@ import {
   renameKey,
   replaceAt,
   retype,
+  withMediaField,
   withNoulCriterion,
   withoutKey,
   type ChoiceQuestion,
@@ -26,6 +29,7 @@ import {
   type QuestionType,
   type ScoreQuestion,
 } from "./lib/formPayload";
+import { MAX_AUDIO_CLIPS, MAX_VIDEO_CLIPS, resolveImageLimits } from "./lib/mediaValidation";
 import type { SystemOnePayloadValidation } from "./lib/validatePayload";
 
 const QUESTION_TYPES: readonly QuestionType[] = ["choice", "noul", "score"];
@@ -44,9 +48,10 @@ const isQuestionType = (value: unknown): value is QuestionType => QUESTION_TYPES
 
 interface SystemOneFormProps {
   value: string;
-  onChange: (value: string) => void;
+  onChange: (value: string | ((current: string) => string)) => void;
   validation: SystemOnePayloadValidation;
   onReset: () => void;
+  modelInfo?: DecisionModelInfo;
 }
 
 interface QuestionEditorProps<Q extends FormQuestion> {
@@ -282,7 +287,7 @@ function QuestionCard({ name, index, question, taken, onChange, onRename, onRemo
   );
 }
 
-export default function SystemOneForm({ value, onChange, validation, onReset }: SystemOneFormProps) {
+export default function SystemOneForm({ value, onChange, validation, onReset, modelInfo }: SystemOneFormProps) {
   const { t } = useTranslation();
   const stateId = useId();
   const form = useMemo(() => readForm(value), [value]);
@@ -300,8 +305,22 @@ export default function SystemOneForm({ value, onChange, validation, onReset }: 
 
   const questions = form.questions ?? {};
   const names = Object.keys(questions);
+  const images = form.images ?? [];
+  const audio = form.audio ?? [];
+  const videos = form.videos ?? [];
+  const imageLimits = resolveImageLimits(modelInfo?.providers);
+  const showAudio = Boolean(modelInfo?.supports_audio_input) || audio.length > 0;
+  const showVideos = Boolean(modelInfo?.supports_video_input) || videos.length > 0;
   const write = (next: FormPayload) => onChange(JSON.stringify(next, null, 2));
   const writeQuestions = (next: Record<string, FormQuestion>) => write({ ...form, questions: next });
+  const updateMedia = (field: "images" | "audio" | "videos", updater: (current: readonly string[]) => string[]) =>
+    onChange((raw) => {
+      const latest = readForm(raw);
+      if (latest === undefined) {
+        return raw;
+      }
+      return JSON.stringify(withMediaField(latest, field, updater(latest[field] ?? [])), null, 2);
+    });
 
   return (
     <FormFrame validation={validation}>
@@ -315,6 +334,23 @@ export default function SystemOneForm({ value, onChange, validation, onReset }: 
           placeholder={t("playground.systemOne.systemOneForm.inputPlaceholder")}
           onChange={(event) => write({ ...form, state: event.target.value })}
         />
+        <ImageAttachments images={images} limits={imageLimits} onChange={(updater) => updateMedia("images", updater)} />
+        {showAudio && (
+          <ClipAttachments
+            kind="audio"
+            clips={audio}
+            maxClips={MAX_AUDIO_CLIPS}
+            onChange={(updater) => updateMedia("audio", updater)}
+          />
+        )}
+        {showVideos && (
+          <ClipAttachments
+            kind="video"
+            clips={videos}
+            maxClips={MAX_VIDEO_CLIPS}
+            onChange={(updater) => updateMedia("videos", updater)}
+          />
+        )}
       </div>
       {Object.entries(questions).map(([name, question], index) => (
         <QuestionCard

@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { openAIDecisionsExample } from "./example";
-import { readDecisionsForm, retypeDecisionQuestion, type DecisionsFormQuestion } from "./openAIDecisionsForm";
+import {
+  readDecisionsForm,
+  readEditableInput,
+  retypeDecisionQuestion,
+  writeEditableInput,
+  type DecisionsFormQuestion,
+} from "./openAIDecisionsForm";
 import { validateOpenAIDecisionsPayload } from "./validatePayload";
 
 describe("readDecisionsForm", () => {
@@ -75,5 +81,46 @@ describe("retypeDecisionQuestion", () => {
       choices: [{ value: "option_1" }, { value: "option_2" }],
     });
     expect(choice.choices).toEqual([{ value: false }, { value: "other" }]);
+  });
+});
+
+describe("readEditableInput and writeEditableInput", () => {
+  it("converts between plain string input and user message content parts when images are attached or removed", () => {
+    expect(readEditableInput("hello")).toEqual({ editable: true, text: "hello", images: [] });
+    expect(writeEditableInput("hello", [])).toBe("hello");
+
+    const withImages = writeEditableInput("check this", ["https://example.com/a.png"]);
+    expect(withImages).toEqual([
+      {
+        role: "user",
+        type: "message",
+        content: [
+          { type: "input_text", text: "check this" },
+          { type: "input_image", image_url: "https://example.com/a.png" },
+        ],
+      },
+    ]);
+    expect(readEditableInput(withImages)).toEqual({
+      editable: true,
+      text: "check this",
+      images: ["https://example.com/a.png"],
+    });
+  });
+
+  it("falls back to non-editable for multi-message inputs or input_image parts with detail", () => {
+    expect(
+      readEditableInput([
+        { role: "user", content: "first" },
+        { role: "user", content: "second" },
+      ]),
+    ).toEqual({ editable: false });
+    expect(
+      readEditableInput([
+        {
+          role: "user",
+          content: [{ type: "input_image", image_url: "https://example.com/a.png", detail: "high" }],
+        },
+      ]),
+    ).toEqual({ editable: false });
   });
 });
