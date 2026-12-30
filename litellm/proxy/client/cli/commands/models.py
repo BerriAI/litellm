@@ -346,7 +346,7 @@ _PARAM_HELP: Final = (
     "Model parameters in key=value format (can be specified multiple times). "
     "A number, true/false, or JSON list or object is sent as that type unless the parameter takes text. "
     "A JSON list or object still goes out parsed for a chat parameter that also takes one, like tool_choice. "
-    "Digits with a leading zero, like 0042, stay text, "
+    "Digits with a leading zero, like 0042, stay text, except for a number chat parameter like max_tokens, "
     """and so does any value in double quotes, which are removed, like -p guardrailVersion='"1"'. """
     "A parameter litellm does not declare whose name reads as a secret, like token, keeps its text, JSON included. "
     "A bare null is refused"
@@ -411,7 +411,8 @@ def _takes_text_value(name: str) -> bool:
 
 def _null_refusal(name: str) -> str:
     refusal: Final = f"--param {name}=null is not supported, so leave it out"
-    return f"{refusal}, or send the text null with -p {name}='\"null\"'" if _takes_text_value(name) else refusal
+    offers_text: Final = name != "model" and _takes_text_value(name)
+    return f"{refusal}, or send the text null with -p {name}='\"null\"'" if offers_text else refusal
 
 
 def _typed_param_value(name: str, value: str) -> JsonValue:
@@ -440,8 +441,15 @@ def _typed_param_value(name: str, value: str) -> JsonValue:
         raise click.UsageError(f"--param {name}={value} is not a valid value for {name}") from None
 
 
+def _key_value(option: str, raw: str) -> tuple[str, str]:
+    name, separator, value = raw.partition("=")
+    if not separator:
+        raise click.UsageError(f"{option} {raw} needs key=value")
+    return name, value
+
+
 def _typed_params(param: tuple[str, ...]) -> Mapping[str, JsonValue]:
-    return {name: _typed_param_value(name, value) for name, value in (p.split("=", 1) for p in param)}
+    return {name: _typed_param_value(name, value) for name, value in (_key_value("--param", p) for p in param)}
 
 
 @models.command("add")
@@ -468,7 +476,7 @@ def add_model(ctx: click.Context, model_name: str, param: tuple[str, ...], info:
             f"--param model=<provider>/<model> is required, the upstream model {model_name} routes to, "
             f"like -p model=<provider>/{model_name}"
         )
-    model_info: Final = dict(i.split("=", 1) for i in info) if info else None
+    model_info: Final = dict(_key_value("--info", i) for i in info) if info else None
 
     client: Final = create_client(ctx)
     result: Final = client.models.new(
@@ -497,7 +505,7 @@ def add_model(ctx: click.Context, model_name: str, param: tuple[str, ...], info:
 def update_model(ctx: click.Context, model_id: str, param: tuple[str, ...], info: tuple[str, ...]) -> None:
     """Update an existing model's configuration"""
     model_params: Final = _typed_params(param)
-    model_info: Final = dict(i.split("=", 1) for i in info) if info else None
+    model_info: Final = dict(_key_value("--info", i) for i in info) if info else None
 
     info_id: Final = (model_info or {}).get("id")
     if info_id is not None and info_id != model_id:

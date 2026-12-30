@@ -708,7 +708,14 @@ def test_models_commands_refuse_a_bare_null(mock_client, cli_runner, command, se
 
 @pytest.mark.parametrize(
     ("name", "offers_text"),
-    [("max_tokens", False), ("input_cost_per_token", False), ("tags", False), ("user", True), ("custom_meta", True)],
+    [
+        ("max_tokens", False),
+        ("input_cost_per_token", False),
+        ("tags", False),
+        ("model", False),
+        ("user", True),
+        ("custom_meta", True),
+    ],
 )
 def test_models_update_suggests_the_text_null_only_for_params_that_take_text(mock_client, cli_runner, name, offers_text):
     result = cli_runner.invoke(cli, ["models", "update", "model-123", "-p", f"{name}=null"])
@@ -716,6 +723,22 @@ def test_models_update_suggests_the_text_null_only_for_params_that_take_text(moc
     assert result.exit_code == 2, result.output
     assert (f"-p {name}='\"null\"'" in result.output) is offers_text
     mock_client.return_value.models.update.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("command", "sender"),
+    [
+        (["add", "gpt-6.1-sol", "-p", "model=openai/gpt-6.1-sol"], "new"),
+        (["update", "model-123"], "update"),
+    ],
+)
+@pytest.mark.parametrize(("option", "raw"), [("--param", "max_tokens"), ("--info", "mode")])
+def test_models_commands_refuse_an_option_without_key_value(mock_client, cli_runner, command, sender, option, raw):
+    result = cli_runner.invoke(cli, ["models", *command, option, raw])
+
+    assert result.exit_code == 2, result.output
+    assert f"{option} {raw} needs key=value" in result.output
+    getattr(mock_client.return_value.models, sender).assert_not_called()
 
 
 def test_models_add_sends_a_quoted_null_as_text(mock_client, cli_runner):
