@@ -46,7 +46,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     is_credential_string,
 )
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS, STORED_S3_BUCKET_PARAM
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, prompt_management_callback_names
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, prompt_management_callback_names
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, reject_api_key_secret_reference
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
@@ -1430,14 +1430,19 @@ def model_name_holds_a_newline(name: object) -> bool:
     return isinstance(name, str) and "\n" in name
 
 
+def _keyed_fallback_entry(entry: object) -> Mapping[str, object] | None:
+    keyed: Final = as_str_mapping(entry)
+    if not keyed or not all(as_object_list(targets) is not None for targets in keyed.values()):
+        return None
+    return keyed
+
+
 def _keyed_fallback_targets(value: object, sources: frozenset[str]) -> Iterator[str | Mapping[str, object]]:
-    if not isinstance(value, list):
-        return
-    for entry in value:
-        if not (isinstance(entry, Mapping) and entry and all(isinstance(targets, list) for targets in entry.values())):
+    for entry in as_object_list(value) or ():
+        if (keyed := _keyed_fallback_entry(entry)) is None:
             yield from _iter_fallback_targets([entry], 0)
             continue
-        for primary, targets in entry.items():
+        for primary, targets in keyed.items():
             if primary in sources or primary == "*":
                 yield from _iter_fallback_targets(targets, 0)
 
