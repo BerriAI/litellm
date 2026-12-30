@@ -471,6 +471,30 @@ async def test_a_request_api_base_never_gets_the_proxys_env_databricks_token(
     assert not caller.called
 
 
+@pytest.fixture
+def _proxy_wide_key(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    monkeypatch.setenv("DATABRICKS_API_BASE", f"{_ADMIN_WORKSPACE}/serving-endpoints")
+    for name in ("DATABRICKS_API_KEY", "DATABRICKS_TOKEN", "DATABRICKS_CLIENT_ID", "DATABRICKS_CLIENT_SECRET"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("DATABRICKS_HOST", raising=False)
+    monkeypatch.setattr(litellm, request.param, "proxy-wide-key")
+
+
+@pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("_proxy_wide_key", ["api_key", "databricks_key"], indirect=True)
+@pytest.mark.parametrize("route", sorted(_ROUTES))
+async def test_a_request_api_base_never_gets_the_proxys_litellm_wide_key(
+    route: str, _proxy_wide_key: None, respx_mock: respx.MockRouter
+) -> None:
+    caller: Final = respx_mock.route(host="caller.example").respond(json={})
+
+    with pytest.raises(litellm.BadRequestError, match="chose its own api_base"):
+        await _ROUTES[route](_router(), {"api_base": _CALLER_BASE})
+
+    assert not caller.called
+
+
 @pytest.mark.parametrize("_env_databricks_token", ["DATABRICKS_API_KEY"], indirect=True)
 def test_a_request_without_its_own_api_base_still_runs_on_the_env_databricks_token(
     _env_databricks_token: None, respx_mock: respx.MockRouter

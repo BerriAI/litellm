@@ -451,9 +451,10 @@ class DatabricksAgentConfig(BaseConfig):
         return DatabricksException(status_code=status_code, message=error_message)
 
     def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        chose_api_base: Final = refuses_env_credentials(client_chose_api_base(target.litellm_params), target.api_base)
         api_base, api_key = self.resolve_api_base_and_key(
             api_base=target.api_base or litellm.api_base,
-            api_key=target.api_key or litellm.api_key,
+            api_key=target.api_key or (None if chose_api_base else litellm.api_key),
         )
         return replace(
             target,
