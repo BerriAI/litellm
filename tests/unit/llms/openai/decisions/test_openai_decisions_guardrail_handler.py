@@ -370,6 +370,46 @@ async def test_an_image_in_a_tool_call_output_reaches_the_guardrail() -> None:
     assert guardrail.seen_images == (image,)
 
 
+def _responses_output_message(order: str) -> Mapping[str, object]:
+    return {
+        "id": "msg_1",
+        "type": "message",
+        "status": "completed",
+        "role": "assistant",
+        "content": [
+            {
+                "type": "output_text",
+                "text": f"Order {order} ships today",
+                "annotations": [{"type": "url_citation", "url": f"https://shop.example.com/{order}", "title": order}],
+                "logprobs": [{"token": order, "logprob": -0.5}],
+            }
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_the_annotations_and_logprobs_of_an_assistant_message_are_scanned_and_masked() -> None:
+    guardrail: Final = _RecordingGuardrail(masked="4411")
+
+    result: Final = await DecisionsHandler().process_input_messages(
+        {
+            "model": "decider",
+            "input": [_responses_output_message("4411")],
+            "questions": [{"type": "predicate", "name": "shipped", "instructions": "Shipped?"}],
+        },
+        guardrail,
+    )
+
+    assert guardrail.seen_texts is not None
+    assert [text for text in guardrail.seen_texts if "4411" in text] == [
+        "Order 4411 ships today",
+        "https://shop.example.com/4411",
+        "4411",
+        "4411",
+    ]
+    assert _without_metadata(result)["input"] == [_responses_output_message("[MASKED]")]
+
+
 _QUESTION_IMAGE: Final = "data:image/png;base64,iVBORw0KGgo4411"
 
 

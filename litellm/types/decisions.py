@@ -478,10 +478,15 @@ OpenAIDecisionContentPart: TypeAlias = Annotated[
 ]
 
 
+OpenAIDecisionItemStatus: TypeAlias = Literal["in_progress", "completed", "incomplete"]
+
+
 class OpenAIDecisionInputMessage(LiteLLMPydanticObjectBase):
     role: Literal["user", "developer", "system"] = "user"
     type: Literal["message"] = "message"
     content: str | Sequence[OpenAIDecisionContentPart]
+    id: str | None = None
+    status: OpenAIDecisionItemStatus | None = None
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -497,6 +502,8 @@ class OpenAIDecisionInputMessage(LiteLLMPydanticObjectBase):
 class OpenAIDecisionOutputText(LiteLLMPydanticObjectBase):
     type: Literal["output_text"]
     text: str
+    annotations: Sequence[Mapping[str, object]] | None = None
+    logprobs: Sequence[object] | None = None
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -516,7 +523,6 @@ OpenAIDecisionToolOutputPart: TypeAlias = Annotated[
     OpenAIDecisionInputText | OpenAIDecisionInputImage,
     Field(discriminator="type"),
 ]
-OpenAIDecisionItemStatus: TypeAlias = Literal["in_progress", "completed", "incomplete"]
 
 
 class OpenAIDecisionAssistantMessage(LiteLLMPydanticObjectBase):
@@ -524,6 +530,8 @@ class OpenAIDecisionAssistantMessage(LiteLLMPydanticObjectBase):
     type: Literal["message"] = "message"
     content: str | Sequence[OpenAIDecisionAssistantPart]
     phase: Literal["commentary", "final_answer"] | None = None
+    id: str | None = None
+    status: OpenAIDecisionItemStatus | None = None
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 

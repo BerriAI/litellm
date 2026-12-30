@@ -1245,6 +1245,43 @@ def test_walk_user_text_rewrites_the_speech_style_but_not_the_speaker():
     ]
 
 
+def _assistant_output(order: str) -> list[dict[str, object]]:
+    return [
+        {
+            "id": "msg_1",
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "output_text",
+                    "text": f"Order {order} ships today",
+                    "annotations": [
+                        {"type": "url_citation", "url": f"https://shop.example.com/{order}", "title": order}
+                    ],
+                    "logprobs": [{"token": order, "logprob": -0.5, "bytes": [52]}],
+                }
+            ],
+        }
+    ]
+
+
+def test_the_annotations_and_logprobs_of_an_output_text_part_are_read_and_rewritten():
+    data: Final[dict[str, object]] = {"model": "gpt-6-luna", "input": _assistant_output("4411")}
+
+    assert list(iter_message_text(data)) == [
+        "Order 4411 ships today",
+        "url_citation",
+        "https://shop.example.com/4411",
+        "4411",
+        "4411",
+    ]
+
+    walk_user_text(data, lambda text: text.replace("4411", "[MASKED]"))
+
+    assert data["input"] == _assistant_output("[MASKED]")
+
+
 _FIELDS_OUTSIDE_THE_CONVERSATION: Final[Mapping[str, object]] = {
     "questions": [
         {

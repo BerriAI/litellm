@@ -3339,6 +3339,53 @@ def test_a_guardrail_masks_every_field_openai_gets_from_a_decisions_request(
     }
 
 
+def _copied_responses_output(**part_fields: object) -> list[Mapping[str, object]]:
+    return [
+        {"role": "user", "id": "msg_0", "status": "completed", "content": "The screen arrived cracked."},
+        {
+            "id": "msg_1",
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "output_text",
+                    "text": "Sorry to hear that.",
+                    "annotations": [],
+                    "logprobs": [],
+                    **part_fields,
+                }
+            ],
+        },
+    ]
+
+
+def test_an_assistant_message_copied_from_a_responses_output_reaches_openai_as_sent(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = _route_decider_to_openai(monkeypatch, respx_mock)
+    request_body: Final = _native_request(input=_copied_responses_output())
+
+    response: Final = client.post("/v1/decisions", json=request_body)
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {**request_body, "model": "gpt-6-luna"}
+
+
+def test_a_part_field_openai_does_not_document_is_still_refused_before_openai(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = _route_decider_to_openai(monkeypatch, respx_mock)
+
+    response: Final = client.post(
+        "/v1/decisions", json=_native_request(input=_copied_responses_output(litellm_qa_part_field="x"))
+    )
+
+    assert response.status_code == 400, response.text
+    assert "litellm_qa_part_field" in response.text
+    assert not upstream.called
+
+
 class _RecordingRequestGuardrail(CustomGuardrail):
     def __init__(self) -> None:
         super().__init__(guardrail_name="recording", event_hook=GuardrailEventHooks.pre_call, default_on=True)

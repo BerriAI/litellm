@@ -39,9 +39,11 @@ from litellm.types.decisions import (
     DecisionsUsage,
     NoulAnswer,
     OpenAIChoiceAnswer,
+    OpenAIDecisionAssistantMessage,
     OpenAIDecisionInput,
     OpenAIDecisionInputMessage,
     OpenAIDecisionInputText,
+    OpenAIDecisionOutputText,
     OpenAIDecisionPromptCacheBreakpoint,
     OpenAIDecisionPromptCacheOptions,
     OpenAIDecisionResponse,
@@ -4248,13 +4250,20 @@ def test_openai_is_not_called_when_dropping_malformed_images_leaves_no_input(res
 _INPUT_ITEMS_OUTSIDE_THE_SCHEMA: Final[tuple[Mapping[str, object], ...]] = (
     {"type": "litellm_qa_item", "content": "review"},
     {"role": "user", "content": "review", "litellm_qa_item_field": "x"},
+    {"role": "assistant", "id": "msg_1", "content": "Sorry.", "litellm_qa_item_field": "x"},
+    {"role": "assistant", "content": [{"type": "output_text", "text": "Sorry.", "litellm_qa_part_field": "x"}]},
+    {"role": "user", "content": [{"type": "input_text", "text": "review", "annotations": []}]},
 )
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("openai_default_base")
 @pytest.mark.parametrize("entry_point", ("decisions", "adecisions", "router.decisions", "router.adecisions"))
-@pytest.mark.parametrize("item", _INPUT_ITEMS_OUTSIDE_THE_SCHEMA, ids=("item_type", "item_field"))
+@pytest.mark.parametrize(
+    "item",
+    _INPUT_ITEMS_OUTSIDE_THE_SCHEMA,
+    ids=("item_type", "item_field", "assistant_field", "output_text_field", "input_text_annotations"),
+)
 async def test_an_input_item_outside_the_schema_is_refused_before_openai(
     item: Mapping[str, object], entry_point: str, respx_mock: respx.MockRouter
 ) -> None:
@@ -8238,6 +8247,114 @@ def test_openai_gets_assistant_and_tool_items_as_sent(
         "input": list(items),
         "questions": list(_PREDICATE_QUESTIONS),
     }
+
+
+_URL_CITATION: Final[Mapping[str, object]] = {
+    "type": "url_citation",
+    "start_index": 0,
+    "end_index": 5,
+    "url": "https://help.example.com/refunds",
+    "title": "Refund policy",
+}
+_TOKEN_LOGPROB: Final[Mapping[str, object]] = {"token": "Sorry", "logprob": -0.01, "bytes": [83], "top_logprobs": []}
+_ITEMS_WITH_FIELDS_A_RESPONSES_OUTPUT_CARRIES: Final[Mapping[str, Mapping[str, object]]] = {
+    "assistant_id": {"role": "assistant", "id": "msg_1", "content": "Sorry."},
+    "assistant_status": {"role": "assistant", "status": "completed", "content": "Sorry."},
+    "assistant_id_and_status_null": {"role": "assistant", "id": None, "status": None, "content": "Sorry."},
+    "output_text_annotations": {
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "Sorry.", "annotations": [dict(_URL_CITATION)]}],
+    },
+    "output_text_logprobs": {
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "Sorry.", "logprobs": [dict(_TOKEN_LOGPROB)]}],
+    },
+    "user_id_and_status": {"role": "user", "id": "msg_2", "status": "completed", "content": "Refund me."},
+    "developer_id_and_status": {"role": "developer", "id": "msg_3", "status": "incomplete", "content": "Be fair."},
+    "system_id_and_status": {"role": "system", "id": "msg_4", "status": "in_progress", "content": "Be fair."},
+    "responses_output_message": {
+        "id": "msg_0123456789abcdef",
+        "type": "message",
+        "status": "completed",
+        "role": "assistant",
+        "content": [
+            {
+                "type": "output_text",
+                "text": "Sorry.",
+                "annotations": [dict(_URL_CITATION)],
+                "logprobs": [dict(_TOKEN_LOGPROB)],
+            }
+        ],
+    },
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_default_base")
+@pytest.mark.parametrize("through_router", (False, True), ids=("sdk", "router"))
+@pytest.mark.parametrize("method", ("decisions", "adecisions"))
+@pytest.mark.parametrize(
+    "item",
+    tuple(_ITEMS_WITH_FIELDS_A_RESPONSES_OUTPUT_CARRIES.values()),
+    ids=tuple(_ITEMS_WITH_FIELDS_A_RESPONSES_OUTPUT_CARRIES),
+)
+async def test_openai_gets_the_item_fields_a_responses_output_carries_as_sent(
+    item: Mapping[str, object], through_router: bool, method: str, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post(_OPENAI_DECISIONS_URL).respond(json=_OPENAI_PREDICATE_RESPONSE)
+    target, connection = _native_caller(through_router)
+    decision_input: Final = [dict(_ORDER_QUESTION), dict(item)]
+
+    await _decide(target, method, **connection, input=decision_input, questions=list(_PREDICATE_QUESTIONS))
+
+    assert json.loads(route.calls[0].request.content) == {
+        "model": "gpt-6-luna",
+        "input": decision_input,
+        "questions": list(_PREDICATE_QUESTIONS),
+    }
+
+
+@pytest.mark.usefixtures("openai_default_base")
+def test_pydantic_items_send_the_responses_output_fields_they_set(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(_OPENAI_DECISIONS_URL).respond(json=_OPENAI_PREDICATE_RESPONSE)
+
+    litellm.decisions(
+        model="openai/gpt-6-luna",
+        api_key="caller-key",
+        input=[
+            OpenAIDecisionInputMessage(id="msg_2", status="completed", content="Refund me."),
+            OpenAIDecisionAssistantMessage(
+                role="assistant",
+                id="msg_1",
+                content=[OpenAIDecisionOutputText(type="output_text", text="Sorry.", annotations=[_URL_CITATION])],
+            ),
+        ],
+        questions=list(_PREDICATE_QUESTIONS),
+    )
+
+    assert json.loads(route.calls[0].request.content)["input"] == [
+        {"role": "user", "type": "message", "content": "Refund me.", "id": "msg_2", "status": "completed"},
+        {
+            "role": "assistant",
+            "type": "message",
+            "id": "msg_1",
+            "content": [{"type": "output_text", "text": "Sorry.", "annotations": [dict(_URL_CITATION)]}],
+        },
+    ]
+
+
+def test_a_translating_provider_takes_a_message_with_an_id_and_status_like_one_without(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(json=_RESPONSE)
+    send: Final = partial(
+        litellm.decisions, model="perplexity/pplx-decider-v1-27b", api_key="caller-key", questions=_PREDICATE_QUESTIONS
+    )
+
+    send(input=[{"role": "user", "content": "Refund me."}])
+    send(input=[{"role": "user", "id": "msg_2", "status": "completed", "content": "Refund me."}])
+
+    assert json.loads(route.calls[1].request.content) == json.loads(route.calls[0].request.content)
 
 
 @pytest.mark.asyncio

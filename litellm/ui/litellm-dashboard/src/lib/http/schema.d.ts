@@ -69062,12 +69062,16 @@ export interface operations {
                              */
                             type: "input_json";
                         })[];
+                        /** Id */
+                        id?: string | null;
                         /**
                          * Role
                          * @default user
                          * @enum {string}
                          */
                         role?: "user" | "developer" | "system";
+                        /** Status */
+                        status?: ("in_progress" | "completed" | "incomplete") | null;
                         /**
                          * Type
                          * @default message
@@ -69077,6 +69081,12 @@ export interface operations {
                     } | {
                         /** Content */
                         content: string | ({
+                            /** Annotations */
+                            annotations?: {
+                                [key: string]: unknown;
+                            }[] | null;
+                            /** Logprobs */
+                            logprobs?: unknown[] | null;
                             /** Text */
                             text: string;
                             /**
@@ -69093,6 +69103,8 @@ export interface operations {
                              */
                             type: "refusal";
                         })[];
+                        /** Id */
+                        id?: string | null;
                         /** Phase */
                         phase?: ("commentary" | "final_answer") | null;
                         /**
@@ -69100,6 +69112,8 @@ export interface operations {
                          * @constant
                          */
                         role: "assistant";
+                        /** Status */
+                        status?: ("in_progress" | "completed" | "incomplete") | null;
                         /**
                          * Type
                          * @default message
@@ -94753,12 +94767,16 @@ export interface operations {
                              */
                             type: "input_json";
                         })[];
+                        /** Id */
+                        id?: string | null;
                         /**
                          * Role
                          * @default user
                          * @enum {string}
                          */
                         role?: "user" | "developer" | "system";
+                        /** Status */
+                        status?: ("in_progress" | "completed" | "incomplete") | null;
                         /**
                          * Type
                          * @default message
@@ -94768,6 +94786,12 @@ export interface operations {
                     } | {
                         /** Content */
                         content: string | ({
+                            /** Annotations */
+                            annotations?: {
+                                [key: string]: unknown;
+                            }[] | null;
+                            /** Logprobs */
+                            logprobs?: unknown[] | null;
                             /** Text */
                             text: string;
                             /**
@@ -94784,6 +94808,8 @@ export interface operations {
                              */
                             type: "refusal";
                         })[];
+                        /** Id */
+                        id?: string | null;
                         /** Phase */
                         phase?: ("commentary" | "final_answer") | null;
                         /**
@@ -94791,6 +94817,8 @@ export interface operations {
                          * @constant
                          */
                         role: "assistant";
+                        /** Status */
+                        status?: ("in_progress" | "completed" | "incomplete") | null;
                         /**
                          * Type
                          * @default message

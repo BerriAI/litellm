@@ -13061,6 +13061,17 @@
                                     ],
                                     "title": "Content"
                                   },
+                                  "id": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Id"
+                                  },
                                   "role": {
                                     "default": "user",
                                     "enum": [
@@ -13070,6 +13081,22 @@
                                     ],
                                     "title": "Role",
                                     "type": "string"
+                                  },
+                                  "status": {
+                                    "anyOf": [
+                                      {
+                                        "enum": [
+                                          "in_progress",
+                                          "completed",
+                                          "incomplete"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Status"
                                   },
                                   "type": {
                                     "const": "message",
@@ -13101,6 +13128,33 @@
                                             {
                                               "additionalProperties": false,
                                               "properties": {
+                                                "annotations": {
+                                                  "anyOf": [
+                                                    {
+                                                      "items": {
+                                                        "additionalProperties": true,
+                                                        "type": "object"
+                                                      },
+                                                      "type": "array"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ],
+                                                  "title": "Annotations"
+                                                },
+                                                "logprobs": {
+                                                  "anyOf": [
+                                                    {
+                                                      "items": {},
+                                                      "type": "array"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ],
+                                                  "title": "Logprobs"
+                                                },
                                                 "text": {
                                                   "title": "Text",
                                                   "type": "string"
@@ -13145,6 +13199,17 @@
                                     ],
                                     "title": "Content"
                                   },
+                                  "id": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Id"
+                                  },
                                   "phase": {
                                     "anyOf": [
                                       {
@@ -13164,6 +13229,22 @@
                                     "const": "assistant",
                                     "title": "Role",
                                     "type": "string"
+                                  },
+                                  "status": {
+                                    "anyOf": [
+                                      {
+                                        "enum": [
+                                          "in_progress",
+                                          "completed",
+                                          "incomplete"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Status"
                                   },
                                   "type": {
                                     "const": "message",
@@ -15900,6 +15981,17 @@
                                     ],
                                     "title": "Content"
                                   },
+                                  "id": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Id"
+                                  },
                                   "role": {
                                     "default": "user",
                                     "enum": [
@@ -15909,6 +16001,22 @@
                                     ],
                                     "title": "Role",
                                     "type": "string"
+                                  },
+                                  "status": {
+                                    "anyOf": [
+                                      {
+                                        "enum": [
+                                          "in_progress",
+                                          "completed",
+                                          "incomplete"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Status"
                                   },
                                   "type": {
                                     "const": "message",
@@ -15940,6 +16048,33 @@
                                             {
                                               "additionalProperties": false,
                                               "properties": {
+                                                "annotations": {
+                                                  "anyOf": [
+                                                    {
+                                                      "items": {
+                                                        "additionalProperties": true,
+                                                        "type": "object"
+                                                      },
+                                                      "type": "array"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ],
+                                                  "title": "Annotations"
+                                                },
+                                                "logprobs": {
+                                                  "anyOf": [
+                                                    {
+                                                      "items": {},
+                                                      "type": "array"
+                                                    },
+                                                    {
+                                                      "type": "null"
+                                                    }
+                                                  ],
+                                                  "title": "Logprobs"
+                                                },
                                                 "text": {
                                                   "title": "Text",
                                                   "type": "string"
@@ -15984,6 +16119,17 @@
                                     ],
                                     "title": "Content"
                                   },
+                                  "id": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Id"
+                                  },
                                   "phase": {
                                     "anyOf": [
                                       {
@@ -16003,6 +16149,22 @@
                                     "const": "assistant",
                                     "title": "Role",
                                     "type": "string"
+                                  },
+                                  "status": {
+                                    "anyOf": [
+                                      {
+                                        "enum": [
+                                          "in_progress",
+                                          "completed",
+                                          "incomplete"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "title": "Status"
                                   },
                                   "type": {
                                     "const": "message",
