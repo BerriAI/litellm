@@ -543,3 +543,37 @@ def test_sync_stream_that_fails_mid_generation_closes_its_response(respx_mock: r
 
     assert exc_info.value.is_pre_first_chunk is False
     assert body.closed
+
+
+@pytest.mark.parametrize(
+    ("api_base", "expected_authorization"),
+    [
+        (
+            "https://runtime.sagemaker.us-east-1.amazonaws.com/endpoints/phi-4/invocations",
+            "AWS4-HMAC-SHA256 Credential=host-key-id/",
+        ),
+        ("https://sagemaker-gateway.example.internal/endpoints/phi-4/invocations", "Bearer env-token"),
+        ("https://abc123.execute-api.us-east-1.amazonaws.com/prod/endpoints/phi-4/invocations", "Bearer env-token"),
+    ],
+    ids=[
+        "aws_endpoint_signs_with_aws_credentials",
+        "gateway_keeps_the_env_token",
+        "aws_hosted_api_gateway_keeps_the_env_token",
+    ],
+)
+def test_sign_request_sends_the_env_bedrock_api_key_only_to_a_non_aws_endpoint(
+    monkeypatch: pytest.MonkeyPatch, api_base: str, expected_authorization: str
+):
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "env-token")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "host-key-id")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "host-secret")
+
+    headers, _ = SagemakerChatConfig().sign_request(
+        headers={},
+        optional_params={"aws_region_name": "us-east-1"},
+        request_data={"model": "phi-4", "messages": [{"role": "user", "content": "hi"}]},
+        api_base=api_base,
+        model="phi-4",
+    )
+
+    assert str(headers["Authorization"]).startswith(expected_authorization)

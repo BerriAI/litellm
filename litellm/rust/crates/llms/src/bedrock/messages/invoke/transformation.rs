@@ -8,7 +8,7 @@ use crate::{
         NativeOutputSupport,
     },
 };
-use litellm_auth::CredentialPlacement;
+use litellm_auth::{AwsParams, CredentialPlacement};
 use litellm_secret_value::SecretValue;
 
 use litellm_auth_aws::{
@@ -76,10 +76,12 @@ pub const BEDROCK_INVOKE_MESSAGES_CONFIG: BedrockInvokeMessagesConfig = BedrockI
 
 pub(crate) fn bearer_token(
     api_key: Option<&str>,
+    params: &AwsParams,
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Option<String> {
     match api_key {
         Some(key) => Some(key.to_string()),
+        None if params.names_sigv4_identity() => None,
         None => env_lookup(AWS_BEARER_TOKEN_BEDROCK),
     }
     .filter(|token| !token.is_empty())
@@ -304,7 +306,7 @@ impl MessagesAuth for BedrockInvokeMessagesConfig {
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Result<ValidatedEnvironment, Error> {
         let headers = invoke_headers(headers, litellm_params)?;
-        if let Some(token) = bearer_token(api_key, env_lookup) {
+        if let Some(token) = bearer_token(api_key, &litellm_params.aws, env_lookup) {
             return Ok(ValidatedEnvironment {
                 headers,
                 auth: AuthScheme::Credential {
@@ -439,7 +441,6 @@ impl MessagesReply for BedrockInvokeMessagesConfig {
 mod tests {
     use rstest::rstest;
 
-    use litellm_auth::AwsParams;
     use litellm_auth_aws::constants::DEFAULT_BEDROCK_REGION;
 
     use super::*;
@@ -645,6 +646,52 @@ mod tests {
                     (DEFAULT_BEDROCK_REGION, BEDROCK_SERVICE)
                 );
             }
+            (other, _) => panic!("unexpected auth {other:?}"),
+        }
+    }
+
+    fn calling_with(access_key_id: Option<&str>, secret_access_key: Option<&str>) -> LitellmParams {
+        LitellmParams {
+            aws: AwsParams {
+                aws_access_key_id: access_key_id.map(str::to_string),
+                aws_secret_access_key: secret_access_key.map(str::to_string),
+                ..AwsParams::default()
+            },
+            ..LitellmParams::default()
+        }
+    }
+
+    #[rstest]
+    #[case::the_call_s_keys(calling_with(Some("caller-key-id"), Some("caller-secret")), None)]
+    #[case::a_key_id_without_its_secret(
+        calling_with(Some("caller-key-id"), None),
+        Some("env-token")
+    )]
+    #[case::no_call_identity(LitellmParams::default(), Some("env-token"))]
+    fn the_env_bearer_token_applies_only_when_the_call_names_no_aws_identity(
+        #[case] litellm_params: LitellmParams,
+        #[case] expected_bearer: Option<&str>,
+    ) {
+        let env = |name: &str| (name == AWS_BEARER_TOKEN_BEDROCK).then(|| "env-token".to_string());
+        let validated = BedrockInvokeMessagesConfig
+            .validate_environment(
+                Vec::new(),
+                None,
+                "anthropic.claude-3",
+                &MessagesOptionalParams::default(),
+                &litellm_params,
+                &env,
+            )
+            .unwrap();
+        match (validated.auth, expected_bearer) {
+            (
+                AuthScheme::Credential {
+                    placement: CredentialPlacement::Bearer,
+                    secret,
+                },
+                Some(expected),
+            ) => assert_eq!(secret.expose(), expected),
+            (AuthScheme::AwsSigV4 { .. }, None) => {}
             (other, _) => panic!("unexpected auth {other:?}"),
         }
     }

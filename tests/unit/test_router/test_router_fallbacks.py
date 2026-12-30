@@ -2455,8 +2455,8 @@ _SIGV4: Final = "AWS4-HMAC-SHA256 "
             "bedrock",
             None,
             {"AWS_BEARER_TOKEN_BEDROCK": "env-bearer"},
-            {"anthropic": "Bearer env-bearer", "opaque": f"Bearer {_OPAQUE_CALLER_KEY}"},
-            id="bedrock-env-bearer",
+            {"anthropic": _SIGV4, "opaque": _SIGV4},
+            id="bedrock-deployment-keys-outrank-the-env-bearer",
         ),
         pytest.param(
             "bedrock_mantle",

@@ -180,6 +180,17 @@ impl AwsParams {
         &NAMES
     }
 
+    pub fn names_sigv4_identity(&self) -> bool {
+        let is_set =
+            |value: &&Option<String>| value.as_deref().is_some_and(|value| !value.is_empty());
+        [&self.aws_access_key_id, &self.aws_secret_access_key]
+            .iter()
+            .all(is_set)
+            || [&self.aws_role_name, &self.aws_profile_name]
+                .iter()
+                .any(is_set)
+    }
+
     /// The value under a wire name, read through serde so the names can never drift from
     /// the struct.
     pub fn get(&self, wire: &str) -> Option<String> {

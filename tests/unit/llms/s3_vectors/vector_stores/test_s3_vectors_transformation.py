@@ -313,3 +313,66 @@ class TestS3VectorsVectorStoreConfig:
         result = config.map_openai_params(non_default_params, optional_params, False)
 
         assert result["maxResults"] == 5
+
+
+S3_VECTORS_QUERY_URL = "https://s3vectors.us-west-2.api.aws/QueryVectors"
+CALLER_AWS_KEYS = {"aws_access_key_id": "caller-key-id", "aws_secret_access_key": "caller-secret"}
+
+
+@pytest.mark.parametrize(
+    ("call_credentials", "expected_authorization"),
+    [
+        (CALLER_AWS_KEYS, "AWS4-HMAC-SHA256 Credential=caller-key-id/"),
+        ({"api_key": "caller-token", **CALLER_AWS_KEYS}, "AWS4-HMAC-SHA256 Credential=caller-key-id/"),
+        ({}, "AWS4-HMAC-SHA256 Credential=host-key-id/"),
+        ({"api_key": "caller-token"}, "AWS4-HMAC-SHA256 Credential=host-key-id/"),
+    ],
+    ids=["call_carries_keys", "call_carries_api_key_and_keys", "call_carries_none", "call_carries_only_an_api_key"],
+)
+def test_sign_request_signs_with_aws_keys_and_never_sends_a_bedrock_api_key(
+    monkeypatch, call_credentials, expected_authorization
+):
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "env-token")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "host-key-id")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "host-secret")
+    optional_params = {"aws_region_name": "us-west-2", **call_credentials}
+
+    headers, _ = S3VectorsVectorStoreConfig().sign_request(
+        headers={},
+        optional_params=optional_params,
+        request_data={"indexName": "test-index"},
+        api_base=S3_VECTORS_QUERY_URL,
+        api_key=optional_params.get("api_key"),
+    )
+
+    assert headers["Authorization"].startswith(expected_authorization)
+
+
+S3_VECTORS_GATEWAY_URL = "https://vectors-gateway.example.internal/QueryVectors"
+
+
+@pytest.mark.parametrize(
+    "gateway_url",
+    [S3_VECTORS_GATEWAY_URL, "https://abc123.execute-api.us-west-2.amazonaws.com/prod/QueryVectors"],
+    ids=["private_gateway", "aws_hosted_api_gateway"],
+)
+@pytest.mark.parametrize(
+    ("call_credentials", "expected_authorization"),
+    [({}, "Bearer env-token"), (CALLER_AWS_KEYS, "AWS4-HMAC-SHA256 Credential=caller-key-id/")],
+    ids=["call_carries_none", "call_carries_keys"],
+)
+def test_sign_request_to_a_gateway_keeps_the_env_bearer_token_unless_the_call_names_aws_keys(
+    monkeypatch: pytest.MonkeyPatch, gateway_url: str, call_credentials: Mapping[str, str], expected_authorization: str
+):
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "env-token")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "host-key-id")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "host-secret")
+
+    headers, _ = S3VectorsVectorStoreConfig().sign_request(
+        headers={},
+        optional_params={"aws_region_name": "us-west-2", **call_credentials},
+        request_data={"indexName": "test-index"},
+        api_base=gateway_url,
+    )
+
+    assert headers["Authorization"].startswith(expected_authorization)

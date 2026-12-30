@@ -14,6 +14,7 @@ import httpx
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.aws_event_stream import EventStreamTally
+from litellm.litellm_core_utils.aws_partition import is_aws_service_host
 from litellm.litellm_core_utils.llm_response_utils.get_headers import provider_request_id_headers
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
@@ -169,6 +170,7 @@ class AmazonInvokeAgentConfig(BaseConfig, BaseAWSLLM):
             stream=stream,
             fake_stream=fake_stream,
             api_key=api_key,
+            supports_bearer_token=api_key is not None or not is_aws_service_host(api_base, "bedrock-agent-runtime"),
         )
 
     def _get_agent_id_and_alias_id(self, model: str) -> tuple[str, str]:

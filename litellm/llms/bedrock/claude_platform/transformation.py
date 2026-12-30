@@ -10,7 +10,7 @@ from litellm.llms.anthropic.chat.transformation import (
     request_extra_body,
 )
 from litellm.llms.anthropic.common_utils import AnthropicError
-from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.bedrock import AwsAuthParams
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
 
@@ -84,9 +84,8 @@ class BedrockClaudePlatformConfig(BedrockClaudePlatformMixin, AnthropicConfig):
                 model=model,
             )
 
-        api_key = api_key or get_secret_str("ANTHROPIC_AWS_API_KEY")
         anthropic_headers: Final = self.get_anthropic_headers(
-            api_key=api_key,
+            api_key=self._claude_platform_api_key(api_key, AwsAuthParams.model_validate(optional_params)),
             auth_token=None,
             computer_tool_used=self.is_computer_tool_used(tools=optional_params.get("tools")),
             prompt_caching_set=self.is_cache_control_set(messages=messages),

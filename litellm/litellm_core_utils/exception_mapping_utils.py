@@ -1244,22 +1244,29 @@ def is_aws_credential_error(error: BaseException) -> bool:
     return _aws_credential_error_status(error) is not None
 
 
-def _map_aws_credential_error(*, model: str, original_exception: _ProviderHTTPException, error_str: str) -> None:
+def _map_aws_credential_error(
+    *,
+    model: str,
+    original_exception: _ProviderHTTPException,
+    error_str: str,
+    llm_provider: str = "bedrock",
+    exception_label: str = "BedrockException",
+) -> None:
     if not isinstance(original_exception, BaseException):
         return
     match _aws_credential_error_status(original_exception):
         case 403:
             raise PermissionDeniedError(
-                message=f"BedrockException PermissionDeniedError - {error_str}",
+                message=f"{exception_label} PermissionDeniedError - {error_str}",
                 model=model,
-                llm_provider="bedrock",
+                llm_provider=llm_provider,
                 response=_bedrock_response_with_status(original_exception, 403),
             )
         case 401:
             raise AuthenticationError(
-                message=f"BedrockException Invalid Authentication - {error_str}",
+                message=f"{exception_label} Invalid Authentication - {error_str}",
                 model=model,
-                llm_provider="bedrock",
+                llm_provider=llm_provider,
                 response=_bedrock_response_with_status(original_exception, 401),
             )
         case None:
@@ -1276,6 +1283,15 @@ def _map_bedrock_exception(
     exception_provider: str,
     extra_information: str,
 ) -> None:
+    if custom_llm_provider == "s3_vectors":
+        _map_aws_credential_error(
+            model=model,
+            original_exception=original_exception,
+            error_str=error_str,
+            llm_provider="s3_vectors",
+            exception_label="S3VectorsException",
+        )
+        return
     _map_aws_credential_error(model=model, original_exception=original_exception, error_str=error_str)
     if custom_llm_provider == "bedrock_mantle":
         mantle_context_window_message = _get_bedrock_mantle_context_window_message(error_str)
@@ -3150,7 +3166,7 @@ def exception_type(
                     exception_provider=exception_provider,
                     extra_information=extra_information,
                 )
-            elif custom_llm_provider in ("bedrock", "bedrock_mantle"):
+            elif custom_llm_provider in ("bedrock", "bedrock_mantle", "s3_vectors"):
                 _map_bedrock_exception(
                     model=model,
                     original_exception=mappable_exception,

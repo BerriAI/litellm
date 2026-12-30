@@ -70,11 +70,12 @@ async def test_bearer_only_sdk_sync_async_requests_do_not_require_aws_credential
         for source in ("argument", "environment"):
             if source == "environment":
                 monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", TOKEN)
+                monkeypatch.setenv("AWS_PROFILE", "integration-profile-must-not-be-read")
             parameters: Final = {
                 "model": MODEL,
                 "api_key": TOKEN if source == "argument" else None,
                 "aws_region_name": "us-east-1",
-                "aws_profile_name": "integration-profile-must-not-be-read",
+                **({"aws_profile_name": "integration-profile-must-not-be-read"} if source == "argument" else {}),
                 "aws_bedrock_runtime_endpoint": wire.url,
                 "timeout": 5,
                 "num_retries": 0,
