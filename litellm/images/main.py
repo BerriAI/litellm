@@ -492,7 +492,10 @@ def image_generation(
             request_azure_ad_token: Final = (
                 azure_ad_token_param if isinstance(azure_ad_token_param, str) and azure_ad_token_param else None
             )
-            azure_ad_token: Final = request_azure_ad_token or get_secret_str("AZURE_AD_TOKEN")
+            deployment_azure_ad_token: Final = str_param(litellm_params_dict, "azure_ad_token")  # pyright: ignore[reportUnknownArgumentType]  # get_litellm_params returns untyped dict
+            azure_ad_token: Final = (
+                request_azure_ad_token or deployment_azure_ad_token or get_secret_str("AZURE_AD_TOKEN")
+            )
 
             if not api_key and not (
                 request_azure_ad_token
