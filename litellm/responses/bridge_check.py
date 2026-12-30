@@ -794,6 +794,7 @@ def chat_completion_ends_in_responses_api(
     tools: Sequence[Mapping[str, object]] | None = None,
     reasoning_effort: str | Mapping[str, object] | None = None,
     reasoning_summary: object | None = None,
+    web_search_options: OpenAIWebSearchOptions | None = None,
     api_base: str | None = None,
     base_model: str | None = None,
 ) -> bool:
@@ -815,6 +816,7 @@ def chat_completion_ends_in_responses_api(
     model_info, _resolved = responses_api_bridge_check(
         model=resolved_model,
         custom_llm_provider=provider,
+        web_search_options=web_search_options,
         tools=tools,
         reasoning_effort=reasoning_effort,
         reasoning_summary=reasoning_summary,
@@ -879,6 +881,7 @@ def chat_request_ends_in_responses_api(chat_kwargs: Mapping[str, object]) -> boo
             resolved_effort, chat_kwargs.get("extra_body"), custom_llm_provider=provider, api_base=api_base
         ),
         reasoning_summary=peek_reasoning_summary_aliases(chat_kwargs),
+        web_search_options=None if chat_kwargs.get("web_search_options") is None else OpenAIWebSearchOptions(),
         api_base=api_base,
         base_model=base_model,
     )

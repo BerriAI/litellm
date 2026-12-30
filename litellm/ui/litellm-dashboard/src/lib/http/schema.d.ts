@@ -52,8 +52,7 @@ export interface paths {
          * Jwks Json
          * @description JSON Web Key Set endpoint.
          *
-         *     Returns the RSA public key used by MCPJWTSigner to sign outbound MCP tokens.
-         *     MCP servers and gateways use this endpoint to verify liteLLM-issued JWTs.
+         *     Returns the public signing keys used by MCPJWTSigner to sign outbound MCP and A2A tokens.
          *
          *     Returns an empty key set if MCPJWTSigner is not configured.
          */

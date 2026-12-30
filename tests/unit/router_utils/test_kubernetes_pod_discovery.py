@@ -2802,6 +2802,76 @@ async def test_router_async_retry_uses_next_discovered_pod(monkeypatch: pytest.M
     assert hosts == ("10.0.0.1", "10.0.0.2")
 
 
+async def _session_calls_while_its_pod_fails(
+    monkeypatch: pytest.MonkeyPatch, session_id: str, calls: int, **request: str
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The answers ``calls`` overlapping calls of one session get while its pod answers 500, and the pods called."""
+    loop: Final = asyncio.get_running_loop()
+    pods: Final = ("10.0.0.1", "10.0.0.2")
+
+    async def getaddrinfo(
+        host: str | None,
+        port: str | int | None,
+        family: int = 0,
+        type: int = 0,
+        proto: int = 0,
+        flags: int = 0,
+    ) -> list[_AddrInfo]:
+        return _records(*pods, port=int(port or 0))
+
+    monkeypatch.setattr(loop, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock() as respx_mock:
+        route: Final = respx_mock.post(url__regex=re.compile(r"http://10\.0\.0\.[12]:8000/v1/chat/completions"))
+        _clear_proxy_environment(monkeypatch)
+        router: Final = Router(model_list=[_deployment()], num_retries=1, retry_after=0)
+
+        async def call() -> str:
+            response: Final = await router.acompletion(
+                model="gpu-model",
+                messages=[{"role": "user", "content": "hello"}],
+                metadata={"session_id": session_id},
+                **request,
+            )
+            return str(response.choices[0].message.content)
+
+        route.mock(return_value=httpx.Response(200, json=_CHAT_RESPONSE))
+        _ = await call()
+        session_pod: Final = route.calls.last.request.url.host
+
+        def response_for(sent: httpx.Request) -> httpx.Response:
+            if sent.url.host == session_pod:
+                return httpx.Response(500, json={"error": {"message": "retryable", "type": "server_error"}})
+            return httpx.Response(200, json=_CHAT_RESPONSE)
+
+        route.mock(side_effect=response_for)
+        earlier_calls: Final = route.call_count
+        answers: Final = await asyncio.gather(*(call() for _ in range(calls)), return_exceptions=True)
+        return (
+            tuple(str(answer) for answer in answers),
+            tuple(
+                "session pod" if sent.request.url.host == session_pod else "healthy pod"
+                for sent in tuple(route.calls)[earlier_calls:]
+            ),
+        )
+
+
+@pytest.mark.asyncio
+async def test_session_sending_its_own_api_key_retries_on_the_healthy_pod(monkeypatch: pytest.MonkeyPatch) -> None:
+    answers, called = await _session_calls_while_its_pod_fails(monkeypatch, "chat-session", 1, api_key="caller-key")
+
+    assert answers == ("ok",)
+    assert called == ("session pod", "healthy pod")
+
+
+@pytest.mark.asyncio
+async def test_overlapping_session_calls_all_retry_on_the_healthy_pod(monkeypatch: pytest.MonkeyPatch) -> None:
+    answers, called = await _session_calls_while_its_pod_fails(monkeypatch, "chat-session", 3)
+
+    assert answers == ("ok", "ok", "ok")
+    assert sorted(called) == ["healthy pod"] * 3 + ["session pod"] * 3
+
+
 def test_router_sync_retry_uses_next_discovered_pod(monkeypatch: pytest.MonkeyPatch) -> None:
     attempts: Final = count()
 
