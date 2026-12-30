@@ -14,7 +14,10 @@ from pydantic import BeforeValidator, ConfigDict, TypeAdapter, ValidationError
 from pydantic.main import IncEx
 from typing_extensions import ReadOnly, TypedDict
 
+from litellm._logging import verbose_proxy_logger
+from litellm.models.team import LiteLLM_TeamRebuiltFromToken
 from litellm.proxy._types import (
+    UI_TEAM_ID,
     LiteLLM_ObjectPermissionTable,
     LiteLLM_TeamMembership,
     LiteLLM_TeamTable,
@@ -26,6 +29,17 @@ from litellm.types.llms.base import LiteLLMBaseModel
 _MODEL_ALIASES_ADAPTER: Final = TypeAdapter(dict[str, str])
 _JSON_COLUMNS: Final[Mapping[str, IncEx | bool]] = MappingProxyType(
     {"metadata": True, "litellm_model_table": MappingProxyType({"model_aliases": True})}
+)
+
+
+_NO_ORGANIZATION_FIELDS: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "organization_alias": None,
+        "organization_metadata": None,
+        "organization_max_budget": None,
+        "organization_tpm_limit": None,
+        "organization_rpm_limit": None,
+    }
 )
 
 
@@ -124,20 +138,11 @@ async def team_grant_billing_auth_update(
     if auth.org_id is not None or team_object.organization_id is None:
         return team_auth_update
 
-    organization_auth_fields: Final[Mapping[str, object]] = MappingProxyType(
-        {
-            "organization_alias": None,
-            "organization_metadata": None,
-            "organization_max_budget": None,
-            "organization_tpm_limit": None,
-            "organization_rpm_limit": None,
-        }
-    )
     from litellm.proxy.auth.auth_checks import get_org_object_for_request
     from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
 
     if prisma_client is None:
-        return MappingProxyType({**team_auth_update, **organization_auth_fields})
+        return MappingProxyType({**team_auth_update, **_NO_ORGANIZATION_FIELDS})
     org_object: Final = await get_org_object_for_request(
         org_id=team_object.organization_id,
         prisma_client=prisma_client,
@@ -146,7 +151,7 @@ async def team_grant_billing_auth_update(
         proxy_logging_obj=proxy_logging_obj,
     )
     if org_object is None:
-        return MappingProxyType({**team_auth_update, **organization_auth_fields})
+        return MappingProxyType({**team_auth_update, **_NO_ORGANIZATION_FIELDS})
     budget: Final = org_object.litellm_budget_table
     return MappingProxyType(
         {
@@ -158,6 +163,45 @@ async def team_grant_billing_auth_update(
             "organization_rpm_limit": budget.rpm_limit if budget is not None else None,
         }
     )
+
+
+def in_team_organization(key: UserAPIKeyAuth, team: LiteLLM_TeamTable) -> UserAPIKeyAuth:
+    """A key moved to its team's organization when ``strict_organization_membership`` is on.
+
+    The fields of the organization it leaves are cleared, so central auth loads the new organization's."""
+    from litellm.proxy.management_endpoints.common_utils import strict_org_membership_enabled
+
+    if (
+        team.organization_id == key.org_id
+        or isinstance(team, LiteLLM_TeamRebuiltFromToken)
+        or not strict_org_membership_enabled()
+    ):
+        return key
+    return key.model_copy(update={"org_id": team.organization_id, **_NO_ORGANIZATION_FIELDS})
+
+
+async def in_loaded_team_organization(key: UserAPIKeyAuth, *, check_db_only: bool = False) -> UserAPIKeyAuth:
+    """``in_team_organization`` for a key read without its team. An unreadable team leaves the key as it is."""
+    from litellm.proxy.auth.auth_checks import get_team_object
+    from litellm.proxy.management_endpoints.common_utils import strict_org_membership_enabled
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    if key.team_id is None or key.team_id == UI_TEAM_ID or not strict_org_membership_enabled():
+        return key
+    try:
+        team: Final = await get_team_object(
+            team_id=key.team_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            parent_otel_span=key.parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+            check_db_only=check_db_only,
+            for_auth=True,
+        )
+    except Exception as e:  # noqa: BLE001  # the checks that need the team refuse the request on their own read
+        verbose_proxy_logger.warning("Team %s unreadable, its key keeps its stored organization: %s", key.team_id, e)
+        return key
+    return in_team_organization(key, team)
 
 
 def _json_columns(team_object: LiteLLM_TeamTable) -> _TeamJsonColumns:

@@ -180,6 +180,7 @@ from litellm.proxy.auth.oauth2_proxy_hook import handle_oauth2_proxy_request
 from litellm.proxy.auth.resolvers import CredentialRef, Principal
 from litellm.proxy.auth.resolvers.store import IdentityStore
 from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.auth.team_grants import in_team_organization
 from litellm.proxy.auth.trusted_proxy_utils import get_trusted_proxy_cidrs
 from litellm.proxy.common_utils.cache_coordinator import EventDrivenCacheCoordinator
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
@@ -2290,21 +2291,41 @@ def _team_fields_newer_than_key(key: UserAPIKeyAuth, team: LiteLLM_TeamTableCach
     )
 
 
+async def _cached_team(
+    team_id: str, user_api_key_cache: UserApiKeyCache, parent_otel_span: Span | None
+) -> LiteLLM_TeamTableCachedObj | None:
+    try:
+        return await get_team_object_from_cache(
+            key=AuthObject.team(team_id),
+            user_api_key_cache=user_api_key_cache,
+            parent_otel_span=parent_otel_span,
+            for_auth=True,
+        )
+    except Exception:  # noqa: BLE001  # an unreadable team entry is treated like a team cache miss
+        return None
+
+
 async def _cached_team_fields_for_key(
     key: UserAPIKeyAuth, user_api_key_cache: UserApiKeyCache, parent_otel_span: Span | None
 ) -> Mapping[str, object] | None:
     if key.team_id is None or key.team_id == UI_TEAM_ID:
         return MappingProxyType({})
-    try:
-        team: Final = await get_team_object_from_cache(
-            key=AuthObject.team(key.team_id),
-            user_api_key_cache=user_api_key_cache,
-            parent_otel_span=parent_otel_span,
-            for_auth=True,
-        )
-        return None if team is None else _team_fields_newer_than_key(key, team)
-    except Exception:  # noqa: BLE001  # an unreadable team entry is treated like a team cache miss
-        return None
+    team: Final = await _cached_team(key.team_id, user_api_key_cache, parent_otel_span)
+    return None if team is None else _team_fields_newer_than_key(key, team)
+
+
+async def _in_cached_team_organization(
+    key: UserAPIKeyAuth, user_api_key_cache: UserApiKeyCache, parent_otel_span: Span | None
+) -> UserAPIKeyAuth:
+    """Without its team cached, a key may be in another organization, so no organization limit refuses it here."""
+    from litellm.proxy.management_endpoints.common_utils import strict_org_membership_enabled
+
+    if key.team_id is None or key.team_id == UI_TEAM_ID or not strict_org_membership_enabled():
+        return key
+    team: Final = await _cached_team(key.team_id, user_api_key_cache, parent_otel_span)
+    if team is None:
+        return key.model_copy(update={"organization_tpm_limit": None, "organization_rpm_limit": None})
+    return in_team_organization(key, team)
 
 
 async def _reject_from_headers_before_reading_body(
@@ -2346,7 +2367,7 @@ async def _reject_from_headers_before_reading_body(
         return
     hashed_token: Final = hash_token(bearer_token)
     try:
-        cached_key: Final = IdentityStore.key_from_principal(
+        stored_key: Final = IdentityStore.key_from_principal(
             await IdentityStore(prisma_client, user_api_key_cache, check_cache_only=True).resolve(
                 hashed_token=hashed_token
             )
@@ -2354,6 +2375,7 @@ async def _reject_from_headers_before_reading_body(
     except Exception:  # noqa: BLE001  # any cache miss defers to the full auth path below
         return
     parent_otel_span: Final[Span | None] = getattr(request.state, "parent_otel_span", None)
+    cached_key: Final = await _in_cached_team_organization(stored_key, user_api_key_cache, parent_otel_span)
     if cached_key.blocked is True:
         record_request_caller(cached_key.model_copy(update={"via_virtual_key": True}))
         request_data: Final = dict(await _preflight_failure_request_data(request, route, cached_key))

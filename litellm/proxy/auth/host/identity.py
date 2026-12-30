@@ -21,6 +21,7 @@ from litellm.proxy.auth.host.facts import (
     with_team,
 )
 from litellm.proxy.auth.jwt import auth_from_result, jwt_result
+from litellm.proxy.auth.team_grants import in_loaded_team_organization, in_team_organization
 from litellm.rust_bridge._rust import (
     RustAuthOutcome,
     RustIdentity,
@@ -69,7 +70,7 @@ def _linked_key(
 def _with_team_grant(token: UserAPIKeyAuth, grant: RustTeamGrant) -> UserAPIKeyAuth:
     match grant:
         case RustTeamGrant.Loaded(team=team):
-            return with_team(token, team.object_permission, team.metadata)
+            return with_team(in_team_organization(token, team), team.object_permission, team.metadata)
         case RustTeamGrant.KeyCopy(object_permission=object_permission):
             return with_team(token, object_permission, token.team_metadata)
         case _:
@@ -112,9 +113,8 @@ async def project(outcome: RustAuthOutcome, host: PythonAuthHost) -> UserAPIKeyA
         ):
             key_token: Final = _context_token(context)
             user: Final = context.owner if key_token.user_id is not None else policy_user
-            return await _virtual_key(
-                host, auto_registered_key(key_token, claims, end_user_id, user_email, org_id, user), context
-            )
+            registered: Final = auto_registered_key(key_token, claims, end_user_id, user_email, org_id, user)
+            return await _virtual_key(host, _with_team_grant(registered, context.team), context)
         case RustIdentity.AutoRegisteredJwt(
             claims=claims,
             end_user_id=end_user_id,
@@ -124,7 +124,8 @@ async def project(outcome: RustAuthOutcome, host: PythonAuthHost) -> UserAPIKeyA
             key=key,
             project=project,
         ):
-            return with_project(auto_registered_key(key, claims, end_user_id, user_email, org_id, policy_user), project)
+            unchecked: Final = auto_registered_key(key, claims, end_user_id, user_email, org_id, policy_user)
+            return with_project(await in_loaded_team_organization(unchecked), project)
         case RustIdentity.Jwt() as jwt_identity:
             return auth_from_result(jwt_result(jwt_identity, host.api_key), host.parent_otel_span)
         case None:

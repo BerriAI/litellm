@@ -241,6 +241,21 @@ async def test_newer_cached_team_values_replace_the_keys_copy() -> None:
     assert (token.token, token.team_id, token.team_models, token.team_max_budget) == ("hashed", "t", ["new"], 5.0)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("strict", "expected"), [(True, ("team-org", None)), (False, ("key-org", 1.0))])
+async def test_a_newer_cached_team_moves_the_key_to_its_organization_under_strict_membership(
+    monkeypatch: pytest.MonkeyPatch, strict: bool, expected: tuple[str, float | None]
+) -> None:
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", strict)
+    key: Final = UserAPIKeyAuth(token="hashed", team_id="t", org_id="key-org", organization_max_budget=1.0)
+    team: Final = LiteLLM_TeamTableCachedObj(team_id="t", organization_id="team-org", max_budget=5.0)
+
+    token: Final = await _host().with_team(key, team)
+
+    assert (token.org_id, token.organization_max_budget) == expected
+    assert token.team_max_budget == 5.0
+
+
 def _host_whose_team_read_fails(monkeypatch: pytest.MonkeyPatch, error: Exception) -> PythonAuthHost:
     install_rust_auth_stores(monkeypatch, RustAuthStores(team=FakeTeamStore(rows={"team-a": error})))
     return replace(_host(), prisma_client=SimpleNamespace())  # pyright: ignore[reportArgumentType]  # the team read goes through the repository

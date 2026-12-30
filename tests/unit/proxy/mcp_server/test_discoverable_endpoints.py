@@ -18000,3 +18000,28 @@ async def test_a_save_that_loses_to_another_sign_in_reuses_the_replica_copy_when
     )
 
     assert (result, server.client_id) == ("reused", "winner")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("credential", ["virtual-key", "mapped-jwt"])
+@pytest.mark.parametrize(("strict", "expected"), [(True, "team-org"), (False, "key-org")])
+async def test_the_bridge_resolves_a_team_key_in_its_teams_organization_under_strict_membership(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, credential: str, strict: bool, expected: str
+) -> None:
+    from litellm.models.team import LiteLLM_TeamTableCachedObj
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth, hash_token
+    from litellm.proxy.mcp_server.bridge_token_flow import resolve_mcp_request_auth
+
+    presented: Final = "sk-team-key"
+    key: Final = UserAPIKeyAuth(token=hash_token(presented), team_id="t", org_id="key-org")
+    rust_auth_stores.team.rows["t"] = LiteLLM_TeamTableCachedObj(team_id="t", organization_id="team-org")
+    patches, jwt_token = _jwt_auth_patches(key)
+    request: Final = _token_request({"x-litellm-api-key": presented if credential == "virtual-key" else jwt_token})
+    with patches:
+        monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", strict)
+
+        resolved: Final = await resolve_mcp_request_auth(request)
+
+    assert isinstance(resolved, UserAPIKeyAuth)
+    assert (resolved.token, resolved.org_id) == (key.token, expected)

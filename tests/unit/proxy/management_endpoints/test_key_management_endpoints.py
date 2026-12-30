@@ -26925,3 +26925,108 @@ async def test_a_permission_save_that_finds_its_key_gone_writes_nothing():
 
     assert (refused.value.status_code, "may have just been rotated" in str(refused.value.detail)) == (404, True)
     tx.litellm_objectpermissiontable.upsert.assert_not_awaited()
+
+
+_KEY_IN_TEAM_A: Final = LiteLLM_VerificationToken(token="hashed", team_id="team-a", organization_id="org-pinned")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("strict", "sent", "stored", "expected"),
+    [
+        pytest.param(True, {"organization_id": "org-c"}, _KEY_IN_TEAM_A, "org-a", id="another-organization"),
+        pytest.param(True, {"organization_id": None}, _KEY_IN_TEAM_A, "org-a", id="organization-cleared"),
+        pytest.param(True, {"team_id": "team-b"}, _KEY_IN_TEAM_A, "org-b", id="another-team"),
+        pytest.param(True, {"team_id": "team-none"}, _KEY_IN_TEAM_A, None, id="team-with-no-organization"),
+        pytest.param(
+            True,
+            {"organization_id": "org-c"},
+            LiteLLM_VerificationToken(token="hashed"),
+            "org-c",
+            id="key-with-no-team",
+        ),
+        pytest.param(True, {"team_id": None, "organization_id": "org-c"}, _KEY_IN_TEAM_A, "org-c", id="team-removed"),
+        pytest.param(True, {"team_id": "gone", "organization_id": "org-c"}, _KEY_IN_TEAM_A, "org-c", id="team-gone"),
+        pytest.param(True, {"team_id": "team-a"}, _KEY_IN_TEAM_A, "untouched", id="same-team"),
+        pytest.param(True, {"max_budget": 5.0}, _KEY_IN_TEAM_A, "untouched", id="unrelated-field"),
+        pytest.param(False, {"organization_id": "org-c"}, _KEY_IN_TEAM_A, "org-c", id="setting-off"),
+        pytest.param(False, {"team_id": "team-b"}, _KEY_IN_TEAM_A, "untouched", id="setting-off-another-team"),
+    ],
+)
+async def test_a_key_in_a_team_is_stored_with_its_teams_organization_under_strict_membership(
+    monkeypatch: pytest.MonkeyPatch,
+    strict: bool,
+    sent: Mapping[str, str | float | None],
+    stored: LiteLLM_VerificationToken,
+    expected: str | None,
+) -> None:
+    install_rust_auth_stores(monkeypatch, RustAuthStores(team=_teams_in_organizations()))
+    monkeypatch.setitem(litellm.proxy.proxy_server.general_settings, "strict_organization_membership", strict)
+
+    prepared: Final = await prepare_key_update_data(
+        UpdateKeyRequest(key="sk-1", **sent), stored, prisma_client=MagicMock()
+    )
+
+    assert prepared.get("organization_id", "untouched") == expected
+
+
+def _teams_in_organizations() -> FakeTeamStore:
+    return FakeTeamStore(
+        writer={
+            "team-a": LiteLLM_TeamTableCachedObj(team_id="team-a", organization_id="org-a"),
+            "team-b": LiteLLM_TeamTableCachedObj(team_id="team-b", organization_id="org-b"),
+            "team-none": LiteLLM_TeamTableCachedObj(team_id="team-none"),
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("strict", "sent", "refused"),
+    [
+        pytest.param(True, {"organization_id": "org-c"}, True, id="another-organization-sent"),
+        pytest.param(True, {}, True, id="another-organization-stored"),
+        pytest.param(False, {"organization_id": "org-c"}, False, id="setting-off"),
+    ],
+)
+async def test_guaranteed_throughput_of_a_team_key_is_checked_against_the_organization_it_is_stored_with(
+    monkeypatch: pytest.MonkeyPatch, strict: bool, sent: Mapping[str, str], refused: bool
+) -> None:
+    install_rust_auth_stores(monkeypatch, RustAuthStores(team=_teams_in_organizations()))
+    monkeypatch.setitem(litellm.proxy.proxy_server.general_settings, "strict_organization_membership", strict)
+    cache: Final = UserApiKeyCache()
+    for organization in (
+        _organization("org-a", {"model_tpm_limit": {"gpt-5.6": 100}}),
+        _organization("org-c", {}),
+        _organization("org-pinned", {}),
+    ):
+        await cache.async_set_cache(
+            key=AuthObject.org(organization.organization_id),
+            value=organization,
+            model_type=LiteLLM_OrganizationTable,
+        )
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
+    update: Final = _validate_update_key_data(
+        data=UpdateKeyRequest(
+            key="sk-1", tpm_limit_type="guaranteed_throughput", model_tpm_limit={"gpt-5.6": 200}, **sent
+        ),
+        existing_key_row=_KEY_IN_TEAM_A,
+        user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, api_key="sk-admin"),
+        llm_router=None,
+        premium_user=True,
+        prisma_client=prisma_client,
+        user_api_key_cache=cache,
+    )
+
+    if refused:
+        with pytest.raises(HTTPException, match="greater than organization TPM limit=100"):
+            await update
+    else:
+        await update
+
+
+def _organization(organization_id: str, metadata: dict[str, object]) -> LiteLLM_OrganizationTable:
+    return LiteLLM_OrganizationTable(
+        organization_id=organization_id, budget_id="b", models=[], created_by="a", updated_by="a", metadata=metadata
+    )

@@ -25,6 +25,8 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.cost.shared.guardrail_cost import proxy_recorded
 from litellm.llms.gemini.empty_image_response import UnservedImageError
 from litellm.models.tag import LiteLLM_TagTable
+from litellm.models.team import LiteLLM_TeamTableCachedObj
+from litellm.proxy import proxy_server
 from litellm.proxy._types import (
     ConfigGeneralSettings,
     ProxyErrorTypes,
@@ -85,6 +87,7 @@ from litellm.types.utils import (
     Usage,
 )
 from litellm.types.videos.main import VideoObject
+from tests.unit.proxy.rust_auth_stores import FakeKeyStore, FakeTeamStore, RustAuthStores, install_rust_auth_stores
 
 
 @pytest.mark.asyncio
@@ -2828,6 +2831,30 @@ async def test_enrich_failure_metadata_with_full_key_lookup():
         assert result["user_api_key_org_id"] == "fetched-org-id"
         assert result["user_api_key_project_id"] == "fetched-project-id"
         assert result["user_api_key_team_alias"] == "fetched-team-alias"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("strict", "teams_organization", "expected"),
+    [(True, None, None), (True, "team-org", "team-org"), (False, None, "key-org")],
+    ids=["team-with-no-organization", "team-in-another-organization", "setting-off"],
+)
+async def test_a_request_that_names_no_organization_is_not_charged_to_the_one_its_team_key_stores(
+    monkeypatch: pytest.MonkeyPatch, strict: bool, teams_organization: str | None, expected: str | None
+) -> None:
+    team: Final = LiteLLM_TeamTableCachedObj(team_id="t", organization_id=teams_organization)
+    row: Final = {"token": "team-key-hash", "team_id": "t", "org_id": "key-org"}
+    install_rust_auth_stores(
+        monkeypatch,
+        RustAuthStores(key=FakeKeyStore(rows={"team-key-hash": row}), team=FakeTeamStore(rows={"t": team})),
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", strict)
+
+    enriched: Final = await ProxyDBLogger._enrich_failure_metadata_with_key_info({"user_api_key": "team-key-hash"})
+
+    assert (enriched["user_api_key_team_id"], enriched["user_api_key_org_id"]) == ("t", expected)
 
 
 @pytest.mark.asyncio

@@ -1187,6 +1187,10 @@ _LOCK_ORG_KEYS_SQL: Final = (
     'SELECT 1 AS locked FROM "LiteLLM_VerificationToken" WHERE organization_id = $1 '
     'ORDER BY token COLLATE "C" FOR UPDATE'
 )
+_DELETE_ORG_KEYS_OF_NO_REMAINING_TEAM_SQL: Final = (
+    'DELETE FROM "LiteLLM_VerificationToken" k WHERE k.organization_id = $1 '
+    'AND NOT EXISTS (SELECT 1 FROM "LiteLLM_TeamTable" t WHERE t.team_id = k.team_id)'
+)
 
 
 async def _delete_organization_keys(
@@ -1204,7 +1208,10 @@ async def _delete_organization_keys(
     )
     async with prisma_client.tx() as transaction:
         _ = await transaction.query_raw(_LOCK_ORG_KEYS_SQL, organization_id)
-        _ = await transaction.litellm_verificationtoken.delete_many(where={"organization_id": organization_id})
+        if strict_org_membership_enabled():
+            _ = await transaction.execute_raw(_DELETE_ORG_KEYS_OF_NO_REMAINING_TEAM_SQL, organization_id)
+        else:
+            _ = await transaction.litellm_verificationtoken.delete_many(where={"organization_id": organization_id})
     await delete_cache_key_objects(
         hashed_tokens=hashed_tokens_to_delete,
         user_api_key_cache=user_api_key_cache,

@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from prisma.errors import ClientNotConnectedError, UniqueViolationError
 
+from litellm.proxy import proxy_server
 from litellm.proxy._types import (
     BudgetNewRequest,
     LiteLLM_OrganizationMembershipTable,
@@ -1593,8 +1594,9 @@ def test_organization_routes_reach_their_handler_with_enterprise_license(monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("strict", [False, True])
 async def test_delete_organization_evicts_the_cache_of_the_keys_it_deletes(
-    monkeypatch, rust_auth_stores: RustAuthStores
+    monkeypatch, rust_auth_stores: RustAuthStores, strict: bool
 ):
     """/organization/delete bulk-deletes the org's keys without going through /key/delete, so the
     key objects and the jwt_key_mapping entries (issuer-scoped ones included) pointing at them
@@ -1633,11 +1635,13 @@ async def test_delete_organization_evicts_the_cache_of_the_keys_it_deletes(
         return_value=[SimpleNamespace(token="hashed-org-key")]
     )
 
-    async def cascading_delete_many(where):
+    async def cascading_delete(*_: object, **__: object) -> int:
         jwt_table.cascade(("hashed-org-key",))
         return 1
 
-    prisma_client.db.litellm_verificationtoken.delete_many = AsyncMock(side_effect=cascading_delete_many)
+    prisma_client.db.litellm_verificationtoken.delete_many = AsyncMock(side_effect=cascading_delete)
+    prisma_client.db.execute_raw = AsyncMock(side_effect=cascading_delete)
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", strict)
     prisma_client.db.litellm_jwtkeymapping = jwt_table
     prisma_client.db.litellm_organizationtable.delete = AsyncMock(return_value=MagicMock())
 

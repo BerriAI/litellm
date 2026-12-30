@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Awaitable, Callable
+from types import SimpleNamespace
 from typing import Final
 
 import pytest
@@ -9,14 +10,17 @@ from litellm.models.end_user import LiteLLM_EndUserTable
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
 from litellm.models.team import LiteLLM_TeamTableCachedObj
 from litellm.models.user import LiteLLM_UserTable
+from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ProjectTableCachedObj
 from litellm.proxy.auth.host import identity as auth_identity
 from litellm.proxy.auth.host.facts import EndUserRow
 from litellm.proxy.auth.host.python import PythonAuthHost
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.rust_bridge._rust import RustDenial, RustIdentity, RustKeyContext, RustTeamGrant
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
+from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
 
 
 class _Outcome:
@@ -382,3 +386,79 @@ async def test_an_auto_registered_key_the_core_passes_no_org_for_keeps_its_own(
     )
 
     assert token.org_id == "key-org"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("strict", "grant", "expected"),
+    [
+        pytest.param(
+            True,
+            RustTeamGrant.Loaded(team=LiteLLM_TeamTableCachedObj(team_id="t", organization_id="team-org")),
+            ("team-org", None),
+            id="team-loaded",
+        ),
+        pytest.param(
+            True,
+            RustTeamGrant.Loaded(team=LiteLLM_TeamTableCachedObj(team_id="t")),
+            (None, None),
+            id="team-with-no-organization",
+        ),
+        pytest.param(True, RustTeamGrant.KeyCopy(object_permission=None), ("key-org", 5), id="team-unreadable"),
+        pytest.param(
+            False,
+            RustTeamGrant.Loaded(team=LiteLLM_TeamTableCachedObj(team_id="t", organization_id="team-org")),
+            ("key-org", 5),
+            id="setting-off",
+        ),
+    ],
+)
+async def test_under_strict_membership_a_virtual_key_is_in_its_loaded_teams_organization(
+    monkeypatch: pytest.MonkeyPatch,
+    project_outcome: Callable[[RustIdentity], Awaitable[UserAPIKeyAuth]],
+    strict: bool,
+    grant: RustTeamGrant,
+    expected: tuple[str | None, int | None],
+) -> None:
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", strict)
+    key: Final = UserAPIKeyAuth(token="hashed", team_id="t", org_id="key-org", organization_rpm_limit=5)
+
+    token: Final = await project_outcome(RustIdentity.VirtualKey(context=_context(key, team=grant)))
+
+    assert (token.org_id, token.organization_rpm_limit) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key_checks", [True, False], ids=["key-checks", "no-key-checks"])
+@pytest.mark.parametrize(("strict", "expected"), [(True, "team-org"), (False, "jwt-org")])
+async def test_a_team_key_created_for_a_jwt_is_in_its_teams_organization_from_its_first_request(
+    monkeypatch: pytest.MonkeyPatch,
+    project_outcome: Callable[[RustIdentity], Awaitable[UserAPIKeyAuth]],
+    strict: bool,
+    expected: str,
+    key_checks: bool,
+) -> None:
+    team: Final = LiteLLM_TeamTableCachedObj(team_id="t", organization_id="team-org")
+    install_rust_auth_stores(monkeypatch, RustAuthStores(team=FakeTeamStore(rows={"t": team})))
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", strict)
+    key: Final = UserAPIKeyAuth(token="hashed", team_id="t", org_id="jwt-org")
+    claims: Final = {"sub": "u"}
+
+    token: Final = await project_outcome(
+        RustIdentity.AutoRegisteredJwtKey(
+            claims=claims,
+            end_user_id=None,
+            user_email=None,
+            org_id="jwt-org",
+            user=None,
+            context=_context(key, team=RustTeamGrant.Loaded(team=team)),
+        )
+        if key_checks
+        else RustIdentity.AutoRegisteredJwt(
+            claims=claims, end_user_id=None, user_email=None, org_id="jwt-org", user=None, key=key, project=None
+        )
+    )
+
+    assert token.org_id == expected

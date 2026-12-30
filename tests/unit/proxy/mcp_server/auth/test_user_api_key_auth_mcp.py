@@ -8101,6 +8101,39 @@ class TestMCPDcrBridgeDelegateAdmission:
         assert admitted.api_key == key_hash
         assert admitted.via_virtual_key is True
 
+    @pytest.mark.parametrize("fresh", [False, True])
+    @pytest.mark.parametrize(
+        ("strict", "expected"), [(True, ("team-org", None)), (False, ("key-org", 7))], ids=["strict", "setting-off"]
+    )
+    async def test_a_reloaded_team_key_is_in_its_teams_organization_under_strict_membership(
+        self, monkeypatch: pytest.MonkeyPatch, strict: bool, expected: tuple[str, int | None], fresh: bool
+    ) -> None:
+        from litellm.models.team import LiteLLM_TeamTableCachedObj
+        from litellm.proxy import proxy_server
+        from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+        from tests.unit.proxy.rust_auth_stores import (
+            FakeKeyStore,
+            FakeTeamStore,
+            RustAuthStores,
+            install_rust_auth_stores,
+        )
+
+        key_hash = "team-key-hash"
+        row = {"token": key_hash, "team_id": "t", "org_id": "key-org", "organization_rpm_limit": 7}
+        teams = FakeTeamStore(
+            rows={"t": LiteLLM_TeamTableCachedObj(team_id="t", organization_id="replica-org" if fresh else "team-org")},
+            writer={"t": LiteLLM_TeamTableCachedObj(team_id="t", organization_id="team-org")},
+        )
+        install_rust_auth_stores(monkeypatch, RustAuthStores(key=FakeKeyStore(rows={key_hash: row}), team=teams))
+        monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+        monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+        monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", strict)
+
+        admitted = await MCPRequestHandler._reload_admitted_key(key_hash, check_db_only=fresh)
+
+        assert (admitted.org_id, admitted.organization_rpm_limit) == expected
+        assert (admitted.api_key, admitted.via_virtual_key) == (key_hash, True)
+
     async def test_reload_admitted_key_returns_admin_for_master_key_hash(self):
         """An envelope sealed under the master key has no DB row to reload; the reload resolves it
         to the PROXY_ADMIN auth context (api_key is the alias, never the hash) rather than failing.

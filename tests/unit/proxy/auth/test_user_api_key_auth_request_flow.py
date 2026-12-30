@@ -13418,6 +13418,78 @@ async def test_early_rate_limit_check_still_refuses_other_limits_when_the_team_i
     ) == ((True, None, None) if limited_by is None else (False, "429", limited_by))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "strict, blocked, team, expected",
+    [
+        pytest.param(True, False, LiteLLM_TeamTableCachedObj(team_id="team-a", organization_id="org-b"), None, id="team-in-another-organization"),
+        pytest.param(True, False, None, None, id="team-not-cached"),
+        pytest.param(True, False, LiteLLM_TeamTableCachedObj(team_id="team-a", organization_id="org-a"), ("429", "org-a"), id="team-in-the-limited-organization"),
+        pytest.param(False, False, LiteLLM_TeamTableCachedObj(team_id="team-a", organization_id="org-b"), ("429", "org-a"), id="setting-off"),
+        pytest.param(False, False, None, ("429", "org-a"), id="setting-off-team-not-cached"),
+        pytest.param(True, True, LiteLLM_TeamTableCachedObj(team_id="team-a", organization_id="org-b"), ("401", "org-b"), id="blocked-key"),
+        pytest.param(False, True, LiteLLM_TeamTableCachedObj(team_id="team-a", organization_id="org-b"), ("401", "org-a"), id="blocked-key-setting-off"),
+    ],
+)
+async def test_a_refusal_before_the_body_uses_the_teams_organization_under_strict_membership(
+    strict: bool, blocked: bool, team: LiteLLM_TeamTableCachedObj | None, expected: tuple[str, str] | None
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import _reject_from_headers_before_reading_body
+    from litellm.proxy.request_auth_context import RequestAuthSlot, capture_request_auth
+    from litellm.proxy.utils import hash_token
+
+    api_key: Final = "sk-key-in-an-exhausted-organization"
+    limiter: Final = RustParallelRequestLimiter(internal_usage_cache=InternalUsageCache(DualCache()))
+    await limiter.async_pre_call_hook(
+        UserAPIKeyAuth(api_key=hash_token(api_key), org_id="org-a", organization_rpm_limit=1),
+        DualCache(),
+        {"model": "gpt-5.6", "messages": []},
+        "acompletion",
+    )
+    user_api_key_cache: Final = UserApiKeyCache()
+    if team is not None:
+        await cache_team_object(
+            team_id=team.team_id, team_table=team, user_api_key_cache=user_api_key_cache, proxy_logging_obj=None
+        )
+    await cache_key_object(
+        hashed_token=hash_token(api_key),
+        user_api_key_obj=UserAPIKeyAuth(
+            token=hash_token(api_key),
+            team_id="team-a",
+            org_id="org-a",
+            organization_rpm_limit=1,
+            blocked=blocked,
+            models=["gpt-5.6"],
+        ),
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=None,
+    )
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.get_proxy_hook.return_value = limiter
+    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+    slot: Final = RequestAuthSlot()
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"strict_organization_membership": strict}),
+        patch("litellm.proxy.proxy_server.prisma_client", prisma_with_empty_config()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", user_api_key_cache),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging_obj),
+        capture_request_auth(slot),
+    ):
+        outcome: Final = await asyncio.gather(
+            _reject_from_headers_before_reading_body(
+                request=_request_whose_body_must_not_be_read(api_key),
+                api_key=f"Bearer {api_key}",
+                custom_litellm_key_header=None,
+                route="/v1/chat/completions",
+            ),
+            return_exceptions=True,
+        )
+
+    refused_as: Final = None if slot.auth is None else (getattr(outcome[0], "code", None), slot.auth.org_id)
+    assert refused_as == expected
+    assert (outcome[0] is None) is (expected is None)
+
+
 class _FailureCallbackRequestRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
