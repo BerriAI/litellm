@@ -11,12 +11,16 @@ If given, generate a unique model_id for the deployment.
 Ensures cooldowns are applied correctly.
 """
 
-from collections.abc import MutableMapping
+import re
+from collections.abc import Mapping, MutableMapping
+from types import MappingProxyType
 from typing import Final, cast  # noqa: TID251  # narrows the untyped request dict for mutation
 
+from pydantic import TypeAdapter
+
 from litellm.exceptions import BadRequestError
-from litellm.litellm_core_utils.credential_accessor import sends_api_key_secret_reference
-from litellm.types.utils import server_owned_wif_litellm_params
+from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, sends_api_key_secret_reference
+from litellm.types.utils import LlmProviders, server_owned_wif_litellm_params
 
 clientside_credential_keys: Final = ["api_key", "api_base", "base_url"]
 
@@ -70,6 +74,7 @@ def _admin_config_fields_to_clear_on_base_override() -> list[str]:
         # ``api_base`` for the same reason as the OCI entries above.
         "nvcf_function_id",
         "use_ssl",
+        "gigachat_access_token",
         # Server-owned federation and OAuth token-exchange fields, restated here from
         # server_owned_wif_litellm_params the same way azure_ad_token above is restated
         # despite also being declared on CredentialLiteLLMParams (hence covered by
@@ -92,6 +97,66 @@ def is_clientside_credential(request_kwargs: dict) -> bool:
     return any(key in request_kwargs for key in clientside_credential_keys)
 
 
+_ENDPOINT_KEYS: Final = ("api_base", "base_url")
+
+
+def is_blank_credential(value: object) -> bool:
+    return value is None or value == ""
+
+
+def is_credential_string(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _named_credential_values(
+    request: Mapping[str, object], configured: tuple[Mapping[str, object], ...]
+) -> Mapping[str, object]:
+    names: Final = (
+        request.get("litellm_credential_name"),
+        *(params.get("litellm_credential_name") for params in configured),
+    )
+    name: Final = next((name for name in names if isinstance(name, str) and not is_blank_credential(name)), None)
+    credential: Final = CredentialAccessor.find_credential(name) if name is not None else None
+    return credential.credential_values if credential is not None else MappingProxyType({})
+
+
+def configures_credential(key: str, request: Mapping[str, object], *configured: Mapping[str, object]) -> bool:
+    sources: Final = (*configured, _named_credential_values(request, configured))
+    return any(_sets(source, key) for source in sources)
+
+
+def _sets(params: Mapping[str, object], key: str) -> bool:
+    names: Final = _ENDPOINT_KEYS if key in _ENDPOINT_KEYS else (key,)
+    return any(params.get(name) is not None for name in names)
+
+
+_ENDPOINT_PINS: Final[TypeAdapter[tuple[str | Mapping[str, str], ...] | None]] = TypeAdapter(
+    tuple[str | Mapping[str, str], ...] | None
+)
+
+
+def _admin_pins_endpoint(litellm_params: Mapping[str, object], endpoint: str) -> bool:
+    pins: Final = _ENDPOINT_PINS.validate_python(litellm_params.get("configurable_clientside_auth_params"))
+    patterns: Final = (pin.get("api_base") for pin in pins or () if isinstance(pin, Mapping))
+    return any(pattern is not None and (re.match(pattern, endpoint) or pattern == endpoint) for pattern in patterns)
+
+
+def _request_chooses_endpoint(litellm_params: Mapping[str, object], key: str, endpoint: object) -> bool:
+    if is_blank_credential(endpoint) or endpoint in (litellm_params.get("api_base"), litellm_params.get("base_url")):
+        return False
+    return not (key == "api_base" and isinstance(endpoint, str) and _admin_pins_endpoint(litellm_params, endpoint))
+
+
+def _sends_pinned_gigachat_token_to_request_endpoint(
+    litellm_params: Mapping[str, object], request_kwargs: Mapping[str, object]
+) -> bool:
+    return (
+        not is_credential_string(request_kwargs.get("gigachat_access_token"))
+        and configures_credential("gigachat_access_token", request_kwargs, litellm_params)
+        and any(_request_chooses_endpoint(litellm_params, key, request_kwargs.get(key)) for key in _ENDPOINT_KEYS)
+    )
+
+
 def get_dynamic_litellm_params(litellm_params: dict, request_kwargs: dict) -> dict:
     """
     Generate a unique model_id for the deployment.
@@ -108,6 +173,15 @@ def get_dynamic_litellm_params(litellm_params: dict, request_kwargs: dict) -> di
         raise BadRequestError(
             message="GitHub App deployments do not accept client-side credential or endpoint overrides.",
             llm_provider="github_copilot",
+            model=None,
+        )
+    if _sends_pinned_gigachat_token_to_request_endpoint(app_params, request_kwargs):
+        raise BadRequestError(
+            message=(
+                "This GigaChat deployment uses its own gigachat_access_token, so a request that sets its own "
+                "api_base or base_url must also send its own gigachat_access_token."
+            ),
+            llm_provider=LlmProviders.GIGACHAT.value,
             model=None,
         )
 
