@@ -55,6 +55,22 @@ def test_deployment_supports_prefill_reads_capability():
     assert deployment_supports_prefill({"litellm_params": {"model": PREFILL_MODEL}, "model_info": "bogus"}) is True
 
 
+@pytest.mark.parametrize(
+    "model,expected",
+    [
+        ("ollama_chat/deepseek-v4-flash", True),
+        ("ollama/deepseek-v4-flash", True),
+        ("ollama_chat/gpt-4o-mini", False),
+        ("ollama_chat/model-with-no-row-anywhere", False),
+        ("ollama_chat/", False),
+    ],
+)
+def test_ollama_deployment_without_its_own_row_takes_the_served_models_prefill_support(model: str, expected: bool):
+    assert litellm.model_cost["deepseek-v4-flash"]["supports_assistant_prefill"] is True
+    assert f"ollama_chat/{model.partition('/')[2]}" not in litellm.model_cost
+    assert deployment_supports_prefill(_deployment(model, "ollama")) is expected, model
+
+
 def test_deployment_model_info_override_wins_over_cost_map():
     # model_info True opts in a model that is not in the cost map
     assert (
