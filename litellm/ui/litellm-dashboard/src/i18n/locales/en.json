@@ -19758,6 +19758,7 @@
     "addModelModes": {
       "chat": "Chat - /chat/completions",
       "responses": "Responses - /v1/responses",
+      "interactions": "Interactions - /v1beta/interactions",
       "completion": "Completion - /completions",
       "embedding": "Embedding - /embeddings",
       "audioSpeech": "Audio Speech - /audio/speech",
@@ -21140,9 +21141,7 @@
       "claudeCode": "Claude Code per user",
       "markerHelp": "Use a name with letters, digits, underscores, or hyphens. Each user connects in Your connections and signs in to their own Claude Code client. No shared key is needed.",
       "granted": "Gateway access enabled",
-      "instructions": "Sign in with claude auth login. Set the base URL and put both headers on separate lines in ANTHROPIC_CUSTOM_HEADERS. Remove API keys, auth tokens, and apiKeyHelper overrides. Copy the connection token now. To replace it, disconnect and reconnect.",
       "issueFailed": "Could not enable Claude Code access.",
-      "done": "Done",
       "claudeConnected": "Linked to Claude Code",
       "claudeConnect": "Run lite credentials connect --claude-code with this credential name in your terminal.",
       "disconnected": "Account disconnected",
@@ -21161,6 +21160,17 @@
       "notConnected": "Not connected",
       "disconnect": "Disconnect",
       "connect": "Connect"
+    },
+    "claudeSubscription": {
+      "connectHelp": "Run this on your computer to sign in with Claude Code and add its models. There is nothing to copy back.",
+      "reconnectHelp": "Run this on your computer to sign in again. The models stay as they are.",
+      "manualHelp": "Or paste a token from claude setup-token below.",
+      "copyCommand": "Copy command",
+      "commandCopied": "Command copied",
+      "copyReconnect": "Copy reconnect command",
+      "copyDisconnect": "Copy disconnect command",
+      "expired": "Expired, reconnect",
+      "expiresBy": "Expires by {{date}}"
     },
     "credentialsTableColumns": {
       "federated": "Workload identity federation",

@@ -518,7 +518,9 @@ class UISettingsResponse(SettingsResponse):
     # A control plane forwards change request calls only to a dataplane that reports this. One that reports it
     # also refuses such a call itself once the switch is off, where an older one hands it to a pass-through.
     change_requests_own_route_only: SkipJsonSchema[bool] = Field(default_factory=bool, exclude_if=_disabled)
-    enable_roles: bool = Field(default=False, description="Beta. Whether `general_settings.enable_roles` is on")
+    enable_custom_roles: bool = Field(
+        default=False, description="Beta. Whether `general_settings.enable_custom_roles` is on"
+    )
     supports_similarity_threshold: bool = Field(
         default=False, description="Whether the active response cache supports similarity thresholds"
     )
@@ -2328,7 +2330,7 @@ async def get_ui_settings(
         source=source,
         enable_change_requests=change_requests_enabled(),
         change_requests_own_route_only=change_requests_enabled(),
-        enable_roles=roles_enabled(),
+        enable_custom_roles=roles_enabled(),
         supports_similarity_threshold=response_cache is not None and response_cache.is_semantic_cache(),
         ui_theme_image_uploads_available=(
             values.get(UI_THEME_IMAGE_UPLOADS_SETTING) is True and theme_assets is not None
