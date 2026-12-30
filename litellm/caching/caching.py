@@ -43,7 +43,7 @@ from litellm.constants import (
 )
 from litellm.integrations.otel.runtime import phase_span
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes, require_attributes
-from litellm.litellm_core_utils.hidden_params import recorded_model_prefix
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, recorded_model_prefix
 from litellm.litellm_core_utils.model_param_helper import (
     ModelParamHelper,
     embeds_thought_signature_in_tool_call_id,
@@ -144,19 +144,35 @@ def _embedding_fields(embedding_response: object) -> _SupportsFieldLookup:
     return vars(embedding_response)
 
 
-def _embedding_cache_row(row: object) -> Mapping[str, object]:
+def _embedding_cache_row(row: object) -> _SupportsFieldLookup:
     fields: Final = _embedding_fields(row)
     vector: Final = fields.get("embedding")
     values: Final = as_object_list(vector)
+    detached: Final = list(values) if values is not None else vector
+    if isinstance(row, Embedding):
+        return row.model_copy(update={"embedding": detached})
+    mapping: Final = as_str_mapping(row)
+    if mapping is not None:
+        return {**mapping, "embedding": detached}
     return {
-        "embedding": list(values) if values is not None else vector,
+        "embedding": detached,
         "index": fields.get("index"),
         "object": fields.get("object"),
     }
 
 
-def _embedding_cache_rows(response: _SupportsEmbeddingData) -> Sequence[Mapping[str, object]]:
-    return [_embedding_cache_row(row) for row in response.data]
+def _embedding_cache_rows(result: _SupportsEmbeddingData) -> Iterable[_SupportsFieldLookup]:
+    return (_embedding_cache_row(row) for row in result.data)
+
+
+def _embedding_cache_snapshot(result: EmbeddingResponse) -> EmbeddingResponse:
+    return EmbeddingResponse(
+        model=result.model,
+        data=list(_embedding_cache_rows(result)),
+        usage=deepcopy(result.usage),
+        item_usage=deepcopy(result.item_usage),
+        hidden_params=dict(get_hidden_params(result) or {}),
+    )
 
 
 def _extra_body_mapping(raw_extra_body: object) -> Mapping[str, object] | None:
@@ -1436,7 +1452,7 @@ class Cache:
         Convert any embedding response into the standardized CachedEmbedding TypedDict format.
         """
         try:
-            data: Final = _embedding_fields(embedding_response)
+            data: Final = _embedding_cache_row(embedding_response)
             cached: Final[_UnvalidatedCachedEmbedding] = {
                 "embedding": data.get("embedding"),
                 "index": data.get("index"),
@@ -1577,25 +1593,23 @@ class Cache:
     def prepare_embedding_cache_write(
         self, result: EmbeddingResponse, request: Mapping[str, object], dynamic_cache_object: BaseCache | None = None
     ) -> Callable[[], Awaitable[None]] | None:
-        """Detach the caller's inputs and vectors before scheduling the background write."""
+        """Detach per-input keys, vectors and usage before scheduling the background write."""
         with self._handle_embedding_cache_errors():
+            if not self.should_use_cache(**request):
+                return None
             kwargs: Final = {**request, "input": deepcopy(request["input"])}
-            snapshot: Final = result.model_copy(update={"data": _embedding_cache_rows(result)})
-            return partial(self._write_embedding_cache_pipeline, snapshot, kwargs, dynamic_cache_object)
+            if has_per_input_extra_body(request):
+                kwargs["extra_body"] = deepcopy(request["extra_body"])
+            return partial(
+                self.async_add_cache_pipeline,
+                _embedding_cache_snapshot(result),
+                dynamic_cache_object=dynamic_cache_object,
+                **kwargs,
+            )
         return None
 
     async def async_add_cache_pipeline(
         self, result: EmbeddingResponse, dynamic_cache_object: BaseCache | None = None, **kwargs: object
-    ) -> None:
-        write: Final = self.prepare_embedding_cache_write(result, kwargs, dynamic_cache_object)
-        if write is not None:
-            await write()
-
-    async def _write_embedding_cache_pipeline(
-        self,
-        result: EmbeddingResponse,
-        kwargs: dict[str, object],  # mutable-ok: per-input writes set the TTL and cache key on this private copy
-        dynamic_cache_object: BaseCache | None,
     ) -> None:
         with self._handle_embedding_cache_errors():
             if self.should_use_cache(**kwargs) is not True:

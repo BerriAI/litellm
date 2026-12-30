@@ -3258,6 +3258,86 @@ async def test_sync_embedding_returns_a_cached_detail_entry_as_is_without_loggin
 
 
 @pytest.mark.asyncio
+async def test_background_embedding_write_respects_a_cache_that_declines_storage(
+    length_embedder: _LengthEmbedder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class ReadOnlyCache(Cache):
+        async def async_add_cache_pipeline(
+            self, result: EmbeddingResponse, dynamic_cache_object: object = None, **kwargs: object
+        ) -> None:
+            return None
+
+    monkeypatch.setattr(litellm, "cache", ReadOnlyCache(type="local"))
+    for _ in range(2):
+        await litellm.aembedding(model=_EMBEDDER_MODEL, input=["aa"])
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    assert len(length_embedder.provider_calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_background_embedding_write_is_not_scheduled_when_caching_is_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.caching.caching import CacheMode
+
+    monkeypatch.setattr(litellm, "cache", Cache(type="local", mode=CacheMode.default_off))
+    handler: Final = LLMCachingHandler(
+        original_function=litellm.aembedding, request_kwargs={}, start_time=datetime(2026, 1, 1)
+    )
+    response: Final = EmbeddingResponse(
+        model=_EMBEDDER_MODEL, data=[Embedding(index=0, embedding=[2.0], object="embedding")]
+    )
+    pending: Final = set(_PENDING_CACHE_WRITES)
+    await handler.async_set_cache(
+        result=response, original_function=litellm.aembedding, kwargs={"model": _EMBEDDER_MODEL, "input": ["aa"]}
+    )
+    scheduled: Final = _PENDING_CACHE_WRITES.difference(pending)
+    await asyncio.gather(*scheduled)
+    assert not scheduled
+
+
+@pytest.mark.asyncio
+async def test_background_embedding_write_keeps_usage_when_the_caller_edits_it(
+    length_embedder: _LengthEmbedder,
+) -> None:
+    response: Final = await litellm.aembedding(model=_EMBEDDER_MODEL, input=["aa"])
+    original: Final = response.usage.prompt_tokens
+    response.usage.prompt_tokens = 999
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    repeated: Final = await litellm.aembedding(model=_EMBEDDER_MODEL, input=["aa"])
+
+    assert repeated.usage.prompt_tokens == original
+    assert len(length_embedder.provider_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_background_embedding_write_keeps_each_inputs_original_options(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    _gemini_echoes_output_dimensionality(respx_mock)
+    extra_body: Final = {"requests": [{"outputDimensionality": 256}]}
+
+    async def embed() -> litellm.EmbeddingResponse:
+        return await litellm.aembedding(
+            model="gemini/gemini-embedding-001", input=["a"], extra_body=extra_body, api_key="k"
+        )
+
+    first: Final = await embed()
+    extra_body["requests"][0]["outputDimensionality"] = 128
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    changed: Final = await embed()
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    assert first.data[0]["embedding"] == [256.0]
+    assert changed.data[0]["embedding"] == [128.0]
+
+
+@pytest.mark.asyncio
 async def test_background_embedding_write_keeps_the_original_inputs_when_the_batch_is_reused(
     length_embedder: _LengthEmbedder,
 ) -> None:
