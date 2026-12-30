@@ -33,12 +33,14 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     is_blank_configurable_credential,
     is_blank_credential,
 )
+from litellm.litellm_core_utils.core_helpers import prompt_management_callback_names
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.custom_logger_registry import CustomLoggerRegistry
 from litellm.litellm_core_utils.get_litellm_params import DATABRICKS_OAUTH_KWARGS_KEYS
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.databricks.common_utils import may_call_databricks
 from litellm.proxy._types import (
     AlertType,
     CallInfo,
@@ -255,7 +257,6 @@ def _config_base_for_health_check(
     return {key: value for key, value in config_params.items() if key not in _CONFIG_CONNECTION_FIELDS}
 
 
-_DATABRICKS_PROVIDERS: Final = frozenset({"databricks", "databricks_agent"})
 _DATABRICKS_CONFIGURED_AUTH_FIELDS: Final = frozenset(
     {*DATABRICKS_OAUTH_KWARGS_KEYS, "api_key", "litellm_credential_name"}
 )
@@ -267,12 +268,9 @@ def _without_configured_databricks_auth(
     """A probe that sends any part of its own Databricks pair is authenticated by that pair alone, as a routed request
     is, so the configured key, pair and stored credential stay out while the stored credential's other values stay.
     A probe that chose its own endpoint gets no configured pair, from the deployment or a stored credential."""
-    resolved_provider: Final = next(
-        (provider for provider in map(_declared_provider, (config_base, request_params)) if provider is not None), None
-    )
     sends_pair: Final = any(not is_blank_credential(request_params.get(key)) for key in DATABRICKS_OAUTH_KWARGS_KEYS)
     chose_endpoint: Final = any(not is_blank_credential(request_params.get(key)) for key in ("api_base", "base_url"))
-    if resolved_provider not in _DATABRICKS_PROVIDERS or not (sends_pair or chose_endpoint):
+    if not _may_probe_databricks(config_base, request_params) or not (sends_pair or chose_endpoint):
         return dict(config_base)
     name: Final = config_base.get("litellm_credential_name")
     stored: Final = CredentialAccessor.get_credential_values(name) if isinstance(name, str) and name else {}
@@ -291,15 +289,21 @@ def _without_a_stored_databricks_pair_at_a_probe_endpoint(
     it, since the stored pair would be sent to that endpoint's token URL."""
     chose_endpoint: Final = any(not is_blank_credential(request_params.get(key)) for key in ("api_base", "base_url"))
     name: Final = probe_params.get("litellm_credential_name")
-    provider: Final = next(
-        (provider for provider in map(_declared_provider, (config_base, probe_params)) if provider is not None), None
-    )
-    if not chose_endpoint or provider not in _DATABRICKS_PROVIDERS or not isinstance(name, str):
+    if not chose_endpoint or not _may_probe_databricks(config_base, probe_params) or not isinstance(name, str):
         return dict(probe_params)
     stored: Final = CredentialAccessor.get_credential_values(name) if name else {}
     if not any(stored.get(key) for key in DATABRICKS_OAUTH_KWARGS_KEYS):
         return dict(probe_params)
     return {key: value for key, value in probe_params.items() if key != "litellm_credential_name"}
+
+
+def _may_probe_databricks(*params: Mapping[str, object]) -> bool:
+    integrations: Final = frozenset(
+        prompt_management_callback_names(
+            litellm._known_custom_logger_compatible_callbacks  # pyright: ignore[reportPrivateUsage]  # the prompt manager lookup reads this same list
+        )
+    )
+    return any(may_call_databricks(_declared_provider(each), each.get("model"), integrations) for each in params)
 
 
 def _declared_provider(params: Mapping[str, object]) -> str | None:

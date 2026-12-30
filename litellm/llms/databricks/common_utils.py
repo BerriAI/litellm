@@ -14,7 +14,7 @@ Authentication priority:
 import hashlib
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from types import MappingProxyType
 from typing import Final, Literal, Protocol
 from urllib.parse import urlsplit, urlunsplit
@@ -84,6 +84,17 @@ DATABRICKS_ENDPOINT_PATHS: Final = MappingProxyType(
         "anthropic_messages": DATABRICKS_ANTHROPIC_MESSAGES_PATH,
     }
 )
+
+
+DATABRICKS_PROVIDERS: Final = frozenset({"databricks", "databricks_agent"})
+
+
+def may_call_databricks(provider: str | None, model: object, prompt_integrations: Collection[str]) -> bool:
+    """Whether a call can reach Databricks: a Databricks provider, or a prompt deployment (``dotprompt/...``,
+    ``langfuse/...``), since its prompt template picks the model it calls whatever model it names."""
+    if provider in DATABRICKS_PROVIDERS:
+        return True
+    return isinstance(model, str) and model.split("/", 1)[0] in prompt_integrations
 
 
 def deployment_oauth_credentials(client_id: object, client_secret: object) -> tuple[str, str] | None:

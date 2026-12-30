@@ -612,6 +612,27 @@ async def test_test_model_connection_never_loads_a_named_stored_pair_at_a_probe_
 
 
 @pytest.mark.asyncio
+async def test_test_model_connection_never_sends_a_stored_pair_from_a_prompt_model_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ = (tmp_path / "brief.prompt").write_text("---\n---\nUser: ping\n")
+    monkeypatch.setattr(litellm, "global_prompt_directory", str(tmp_path))
+    traffic: Final = await _databricks_probe_traffic(
+        {},
+        dict(_DBX_PAIR),
+        {
+            "model": "dotprompt/databricks/dbrx-instruct",
+            "prompt_id": "brief",
+            "litellm_credential_name": "dbx-stored",
+            "api_base": _PROBE_BASE,
+        },
+        monkeypatch,
+    )
+
+    assert not [credential for _, credential in traffic if "configured" in credential]
+
+
+@pytest.mark.asyncio
 async def test_test_model_connection_keeps_the_configured_pair_under_a_blank_probe_pair(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

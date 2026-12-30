@@ -897,10 +897,15 @@ def _proxy_logging_obj() -> litellm_logging.Logging:
 
 
 def _prompt_router(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prompt_params: dict[str, object], **router_kwargs: object
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt_params: dict[str, object],
+    template_model: str | None = None,
+    **router_kwargs: object,
 ) -> Router:
+    model_line: Final = f"model: {template_model}\n" if template_model else ""
     _ = (tmp_path / "brief.prompt").write_text(
-        "---\ninput:\n  schema:\n    question: string\n---\nUser: {{question}}\n"
+        f"---\n{model_line}input:\n  schema:\n    question: string\n---\nUser: {{{{question}}}}\n"
     )
     monkeypatch.setattr(litellm, "global_prompt_directory", str(tmp_path))
     monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
@@ -1119,27 +1124,42 @@ def test_router_chat_completions_use_a_caller_pair_over_a_router_default_api_key
 @responses.activate
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entry", ["multi_deployment_group", "text_completion", "sync_completion"])
-async def test_prompt_deployment_outside_the_prompt_hop_never_sends_its_pair_to_a_caller_api_base(
-    entry: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+@pytest.mark.parametrize(
+    ("named_model", "template_model"),
+    [("dotprompt/databricks/dbrx-instruct", None), ("dotprompt/openai/gpt-4o-mini", "databricks/dbrx-instruct")],
+    ids=["named_databricks_model", "template_databricks_model"],
+)
+@pytest.mark.parametrize(
+    "request_kwargs",
+    [{"api_base": _CALLER_BASE}, {"databricks_client_id": "caller-id"}],
+    ids=["caller_api_base", "caller_client_id_alone"],
+)
+async def test_prompt_deployment_outside_the_prompt_hop_never_sends_its_pair_where_the_caller_chose(
+    entry: str,
+    named_model: str,
+    template_model: str | None,
+    request_kwargs: dict[str, object],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
 ) -> None:
     caller_token: Final = responses.post(_CALLER_TOKEN_URL, json={"access_token": "caller-token", "expires_in": 3600})
-    respx_mock.post(f"{_CALLER_BASE}/chat/completions").respond(json=_CHAT_RESPONSE_A)
-    respx_mock.post(f"{_CALLER_BASE}/completions").respond(json=_CHAT_RESPONSE_A)
+    workspace_token: Final = responses.post(_TOKEN_URL_A, json={"access_token": "token-a", "expires_in": 3600})
+    for base in (_CALLER_BASE, _BASE_A):
+        respx_mock.post(f"{base}/chat/completions").respond(json=_CHAT_RESPONSE_A)
+        respx_mock.post(f"{base}/completions").respond(json=_CHAT_RESPONSE_A)
     prompt_deployment: Final = {
         "model_name": "prompt-model",
-        "litellm_params": {
-            "model": "dotprompt/databricks/dbrx-instruct",
-            "prompt_id": "brief",
-            "api_base": _BASE_A,
-            **_CONFIGURED_PAIR,
-        },
+        "litellm_params": {"model": named_model, "prompt_id": "brief", "api_base": _BASE_A, **_CONFIGURED_PAIR},
     }
-    router: Final = _prompt_router(tmp_path, monkeypatch, dict(prompt_deployment["litellm_params"]))
+    router: Final = _prompt_router(
+        tmp_path, monkeypatch, dict(prompt_deployment["litellm_params"]), template_model=template_model
+    )
     if entry == "multi_deployment_group":
         router.add_deployment(  # pyright: ignore[reportAttributeAccessIssue]  # served by Router.__getattr__
             Deployment.model_validate(prompt_deployment)
         )
-    request: Final = {"model": "prompt-model", "prompt_variables": {"question": "hi"}, "api_base": _CALLER_BASE}
+    request: Final = {"model": "prompt-model", "prompt_variables": {"question": "hi"}, **request_kwargs}
 
     with contextlib.suppress(litellm.APIConnectionError, litellm.BadRequestError):
         if entry == "text_completion":
@@ -1152,6 +1172,9 @@ async def test_prompt_deployment_outside_the_prompt_hop_never_sends_its_pair_to_
             await router.acompletion(messages=[{"role": "user", "content": "hi"}], num_retries=0, **request)
 
     assert caller_token.call_count == 0
+    assert ("caller-id", "configured-secret") not in [
+        _decode_basic_auth(call.request.headers["Authorization"]) for call in workspace_token.calls
+    ]
 
 
 @responses.activate
