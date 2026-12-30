@@ -4,7 +4,7 @@ import inspect
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final, cast  # noqa: TID251  # a duck-typed logger double stands in for Logging
+from typing import TYPE_CHECKING, Final, cast  # noqa: TID251  # a duck-typed logger double stands in for Logging
 
 import httpx
 import pytest
@@ -18,6 +18,9 @@ from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.rust_bridge.host import callbacks_legacy_python as legacy
 from litellm.rust_bridge.host.callbacks_legacy_python import failure_handler, setup
 from litellm.types.utils import ModelResponse, Usage
+
+if TYPE_CHECKING:
+    from litellm.rust_bridge._rust import RustReceipt
 
 _OCR_KWARGS: Final = MappingProxyType(
     {
@@ -609,10 +612,7 @@ def _routed_messages_logger() -> Logging:
     return logger
 
 
-def test_a_route_priced_messages_call_is_logged_as_main_prices_it_and_never_repriced(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    usage: Final = _route_usage()
+def _route_receipt() -> "RustReceipt":
     receipt: Final = price(
         CallFacts(
             by="call",
@@ -627,11 +627,18 @@ def test_a_route_priced_messages_call_is_logged_as_main_prices_it_and_never_repr
             provider_response_model=None,
             hidden_model=None,
         ),
-        priced_usage(usage, web_search=None),
+        priced_usage(_route_usage(), web_search=None),
         requested_model="claude-opus-5-5",
         adjust=AdjustFacts(provider="anthropic", model=None, region=None),
     )
     assert receipt is not None
+    return receipt
+
+
+def test_a_route_priced_messages_call_is_logged_as_main_prices_it_and_never_repriced(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    receipt: Final = _route_receipt()
     priced_by_python: Final = _routed_messages_logger()
     expected_cost: Final = litellm.completion_cost(
         completion_response=ModelResponse(model="claude-opus-5-5", usage=_route_usage()),
@@ -653,3 +660,28 @@ def test_a_route_priced_messages_call_is_logged_as_main_prices_it_and_never_repr
     assert logger.model_call_details["response_cost"] == expected_cost
     assert logger.cost_breakdown == priced_by_python.cost_breakdown
     assert logger.billed_token_rates == priced_by_python.billed_token_rates
+
+
+@pytest.mark.parametrize(
+    ("headers", "streamed", "route_prices"),
+    [
+        pytest.param([("x-litellm-response-cost", "0.7")], False, False, id="stated"),
+        pytest.param([("x-litellm-response-cost", "0")], False, False, id="stated-free"),
+        pytest.param([("x-litellm-response-cost", "None")], False, True, id="not-a-cost"),
+        pytest.param([("x-litellm-response-cost", "-1")], False, True, id="negative"),
+        pytest.param([("request-id", "req_1")], False, True, id="silent"),
+        pytest.param([("x-litellm-response-cost", "0.7")], True, True, id="stream"),
+    ],
+)
+def test_a_message_whose_provider_states_its_cost_is_left_to_python(
+    headers: list[tuple[str, str]], streamed: bool, route_prices: bool
+) -> None:
+    logger: Final = _routed_messages_logger()
+    legacy.record_response(logger, 200, headers, "{}", streamed, None)
+    if streamed:
+        legacy.record_route_cost(logger, None, None, None, None)
+
+    legacy.record_route_cost(logger, _route_receipt(), None, None, None)
+
+    assert (logger.route_priced_cost is not None) is route_prices
+    assert logger.route_prices_call is route_prices

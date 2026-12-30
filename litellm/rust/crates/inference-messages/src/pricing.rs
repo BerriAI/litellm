@@ -522,9 +522,10 @@ impl StreamWatch {
 
     /// Prices the stream's merged usage at its `message_stop`, which a caller may stop reading at, or else where the
     /// stream ends. Python's assembled stream response drops the usage's `service_tier`, so the served tier never reaches
-    /// its price and the request alone decides it
+    /// its price and the request alone decides it. A stream that reported no usage at all is left to the host, since
+    /// Python counts its tokens where this would charge nothing
     fn settle(&mut self) {
-        if !self.delta_last || self.meter.settled_cost().is_some() {
+        if !self.delta_last || self.usage.is_empty() || self.meter.settled_cost().is_some() {
             return;
         }
         if let Some(priced) = self.price_stream_usage(self.usage.clone()) {
@@ -1404,6 +1405,29 @@ mod tests {
             Some(total(&case.expected.unwrap().usage))
         );
         assert_eq!(recording.calls().len(), 1);
+    }
+
+    #[rstest]
+    #[case::no_usage(None, false)]
+    #[case::final_usage(Some(json!({"output_tokens": 100})), true)]
+    #[tokio::test]
+    async fn a_stream_that_reports_no_usage_is_left_to_the_host(
+        #[case] usage: Option<Value>,
+        #[case] settled: bool,
+    ) {
+        let meter = StreamMeter::default();
+        let sse: String = [
+            json!({"type": "message_start", "message": {"id": "msg_1", "model": MODEL}}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": usage}),
+            json!({"type": "message_stop"}),
+        ]
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect();
+
+        read(opus(false), meter.clone(), &sse).await;
+
+        assert_eq!(meter.settled_cost().is_some(), settled);
     }
 
     #[rstest]
