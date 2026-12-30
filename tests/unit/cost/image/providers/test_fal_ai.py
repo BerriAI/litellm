@@ -681,3 +681,47 @@ def test_passthrough_keeps_the_catalog_unit_rate_when_an_operator_reprices_one_e
     assert fal_ai_passthrough_result_cost(
         "synthetic/operator-estimate-app", {FAL_BILLABLE_UNITS_HEADER: "20"}
     ) == pytest.approx(20 * 0.03)
+
+
+@pytest.mark.parametrize(
+    "partial_price",
+    [{"output_cost_per_image_4K": 0.3}, {"output_cost_per_pixel": 1e-8}],
+    ids=["one-resolution", "per-pixel"],
+)
+def test_a_registered_price_that_covers_only_some_requests_keeps_the_catalog_unit_rate(
+    monkeypatch: pytest.MonkeyPatch, partial_price: dict[str, float]
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "fal_ai/synthetic/operator-partial-app", dict(_UNIT_ROW))
+    litellm.register_model(
+        {"fal_ai/synthetic/operator-partial-app": {"litellm_provider": "fal_ai", **partial_price}},
+        persist_across_reloads=False,
+    )
+    cost: Final = cost_calculator(
+        model="fal_ai/synthetic/operator-partial-app",
+        image_response=_image_response_with_headers({FAL_BILLABLE_UNITS_HEADER: "2"}),
+        optional_params={},
+    )
+    assert cost == pytest.approx(2 * 0.03)
+    assert fal_ai_passthrough_bills_from_result("synthetic/operator-partial-app") is True
+    assert fal_ai_passthrough_result_cost(
+        "synthetic/operator-partial-app", {FAL_BILLABLE_UNITS_HEADER: "20"}
+    ) == pytest.approx(20 * 0.03)
+
+
+def test_a_flat_price_registered_for_one_id_leaves_its_unit_billed_siblings_billed_from_the_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost, "fal_ai/synthetic/operator-sibling-app", {**_UNIT_ROW, "output_cost_per_image": 0.06}
+    )
+    monkeypatch.setitem(litellm.model_cost, "fal_ai/synthetic/operator-sibling-app/edit", dict(_UNIT_ROW))
+    litellm.register_model(
+        {"fal_ai/synthetic/operator-sibling-app": {"litellm_provider": "fal_ai", "output_cost_per_image": 0.1}},
+        persist_across_reloads=False,
+    )
+    assert fal_ai_passthrough_cost("synthetic/operator-sibling-app", {}) == 0.1
+    assert fal_ai_passthrough_bills_from_result("synthetic/operator-sibling-app") is False
+    assert fal_ai_passthrough_bills_from_result("synthetic/operator-sibling-app/edit") is True
+    assert fal_ai_passthrough_result_cost(
+        "synthetic/operator-sibling-app", {FAL_BILLABLE_UNITS_HEADER: "20"}
+    ) == pytest.approx(20 * 0.03)

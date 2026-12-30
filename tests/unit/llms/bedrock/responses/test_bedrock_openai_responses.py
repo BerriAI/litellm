@@ -1160,11 +1160,13 @@ def _sent_responses_request(respx_mock: respx.MockRouter, region: str, **request
         json={"id": "resp_test", "object": "response", "created_at": 1, "status": "completed", "output": []}
     )
     litellm.responses(
-        model=f"bedrock/{MODEL}",
-        input="Say hi in one word.",
-        aws_region_name=region,
-        api_key="synthetic-bedrock-token",
-        **request,
+        **{
+            "model": f"bedrock/{MODEL}",
+            "input": "Say hi in one word.",
+            "aws_region_name": region,
+            "api_key": "synthetic-bedrock-token",
+            **request,
+        }
     )
     return json.loads(route.calls.last.request.content)
 
@@ -1234,6 +1236,67 @@ def test_tool_choice_that_still_applies_is_kept_when_web_search_is_dropped(
     assert sent["tool_choice"] == sent_choice
 
 
+@pytest.mark.parametrize("tool_choice", ["auto", "required", "none", {"type": "function", "name": "shell"}])
+def test_tool_choice_is_kept_for_a_function_in_additional_tools_when_the_only_top_level_tool_is_a_dropped_web_search(
+    respx_mock: respx.MockRouter, tool_choice: object
+) -> None:
+    shell: Final = {"type": "function", "name": "shell", "parameters": {"type": "object", "properties": {}}}
+    sent: Final = _sent_responses_request(
+        respx_mock,
+        "eu-west-1",
+        input=[{"type": "additional_tools", "tools": [shell]}, {"role": "user", "content": "List the files."}],
+        tools=[{"type": "web_search"}],
+        tool_choice=tool_choice,
+        drop_params=True,
+    )
+    assert "tools" not in sent
+    assert sent["tool_choice"] == tool_choice
+
+
+def test_tool_choice_naming_the_dropped_web_search_is_not_sent_with_a_function_in_additional_tools(
+    respx_mock: respx.MockRouter,
+) -> None:
+    shell: Final = {"type": "function", "name": "shell", "parameters": {"type": "object", "properties": {}}}
+    sent: Final = _sent_responses_request(
+        respx_mock,
+        "eu-west-1",
+        input=[{"type": "additional_tools", "tools": [shell]}, {"role": "user", "content": "List the files."}],
+        tools=[{"type": "web_search"}],
+        tool_choice={"type": "web_search"},
+        drop_params=True,
+    )
+    assert "tool_choice" not in sent
+
+
+@pytest.mark.parametrize(
+    ("allowed", "sent_choice"),
+    [
+        ([{"type": "web_search"}], None),
+        (
+            [{"type": "web_search"}, {"type": "function", "name": "shell"}],
+            {"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "shell"}]},
+        ),
+        (
+            [{"type": "function", "name": "shell"}],
+            {"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "shell"}]},
+        ),
+    ],
+)
+def test_allowed_tools_choice_loses_the_dropped_web_search_with_a_function_in_additional_tools(
+    respx_mock: respx.MockRouter, allowed: list[dict[str, str]], sent_choice: dict[str, object] | None
+) -> None:
+    shell: Final = {"type": "function", "name": "shell", "parameters": {"type": "object", "properties": {}}}
+    sent: Final = _sent_responses_request(
+        respx_mock,
+        "eu-west-1",
+        input=[{"type": "additional_tools", "tools": [shell]}, {"role": "user", "content": "List the files."}],
+        tools=[{"type": "web_search"}],
+        tool_choice={"type": "allowed_tools", "mode": "required", "tools": allowed},
+        drop_params=True,
+    )
+    assert sent.get("tool_choice") == sent_choice
+
+
 def test_tool_choice_naming_the_dropped_web_search_is_not_sent_with_the_tools_left(
     respx_mock: respx.MockRouter,
 ) -> None:
@@ -1258,3 +1321,70 @@ def test_tools_passed_as_a_tuple_are_filtered_like_a_list(
         respx_mock, region, tools=(shell, {"type": "web_search"}, {"type": "web_search_preview"}), drop_params=True
     )
     assert [tool["type"] for tool in sent["tools"]] == sent_types
+
+
+_REQUESTS_WITH_NO_WEB_SEARCH_TO_DROP: Final = (
+    ({}, None),
+    ({"tools": [{"type": "function", "name": "shell", "parameters": {"type": "object", "properties": {}}}]}, True),
+    ({"tools": [{"type": "web_search"}]}, None),
+    ({"tools": [{"type": "web_search"}]}, False),
+)
+
+
+@pytest.fixture
+def aws_region_lookups(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    lookups: Final[list[str]] = []
+
+    class _SessionWithoutARegion:
+        def __init__(self) -> None:
+            lookups.append("boto3.Session")
+            self.region_name = None
+
+    for name in ("AWS_REGION_NAME", "AWS_REGION", "AWS_BEDROCK_RUNTIME_ENDPOINT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(litellm, "drop_params", None)
+    monkeypatch.setattr("boto3.Session", _SessionWithoutARegion)
+    return lookups
+
+
+@pytest.mark.parametrize(("request_params", "drop_params"), _REQUESTS_WITH_NO_WEB_SEARCH_TO_DROP)
+def test_request_with_no_web_search_to_drop_is_built_without_an_aws_region_lookup(
+    aws_region_lookups: list[str], request_params: dict[str, object], drop_params: bool | None
+) -> None:
+    _cfg().transform_responses_api_request(
+        model=MODEL,
+        input="hi",
+        response_api_optional_request_params=request_params,
+        litellm_params=GenericLiteLLMParams(drop_params=drop_params),
+        headers={},
+    )
+    assert aws_region_lookups == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("request_params", "drop_params"), _REQUESTS_WITH_NO_WEB_SEARCH_TO_DROP)
+async def test_async_request_with_no_web_search_to_drop_is_built_without_an_aws_region_lookup(
+    aws_region_lookups: list[str], request_params: dict[str, object], drop_params: bool | None
+) -> None:
+    await _cfg().async_transform_responses_api_request(
+        model=MODEL,
+        input="hi",
+        response_api_optional_request_params=request_params,
+        litellm_params=GenericLiteLLMParams(drop_params=drop_params),
+        headers={},
+    )
+    assert aws_region_lookups == []
+
+
+def test_web_search_is_still_dropped_in_the_region_the_aws_lookup_finds(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("AWS_REGION_NAME", "AWS_BEDROCK_RUNTIME_ENDPOINT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWS_REGION", "eu-west-1")
+    body: Final = _cfg().transform_responses_api_request(
+        model=MODEL,
+        input="hi",
+        response_api_optional_request_params={"tools": [{"type": "web_search"}]},
+        litellm_params=GenericLiteLLMParams(drop_params=True),
+        headers={},
+    )
+    assert "tools" not in body

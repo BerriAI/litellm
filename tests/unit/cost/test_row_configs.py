@@ -117,6 +117,12 @@ def test_a_price_is_read_from_the_flat_field_and_never_from_the_config_object() 
         ),
         pytest.param(
             "bedrock_provider_config",
+            "supports_converse_tool_max_items_above_10000",
+            True,
+            "bedrock_supports_converse_tool_max_items_above_10000",
+        ),
+        pytest.param(
+            "bedrock_provider_config",
             "supports_converse_ultrafast_service_tier",
             True,
             "bedrock_supports_converse_ultrafast_service_tier",
@@ -126,6 +132,12 @@ def test_a_price_is_read_from_the_flat_field_and_never_from_the_config_object() 
             "supports_converse_unsigned_reasoning_replay",
             True,
             "bedrock_supports_converse_unsigned_reasoning_replay",
+        ),
+        pytest.param(
+            "bedrock_provider_config",
+            "supports_converse_cache_point_after_non_pdf_document",
+            True,
+            "bedrock_supports_converse_cache_point_after_non_pdf_document",
         ),
         pytest.param(
             "vertex_ai_provider_config",
