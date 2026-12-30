@@ -43,7 +43,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import (
     tag_counter,
 )
-from litellm.repositories.chunked_in import find_many_in
+from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE, find_many_in
 from litellm.repositories.daily_activity_buckets import api_key_from_bucket
 from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.table_repositories import (
@@ -672,11 +672,17 @@ async def _stored_tags_used_in_scope(
 ) -> "Sequence[_TagRecord]":
     if not tag_records:
         return []
-    used_rows: Final = await _table(DailyTagSpendRepository(prisma_client)).group_by(
-        by=["tag"],
-        where={**scoped_where, "tag": {"in": [record.tag_name for record in tag_records]}},
-    )
-    used_names: Final = {row["tag"] for row in used_rows}
+    stored_names: Final = [record.tag_name for record in tag_records]
+    daily_tag_spend: Final = _table(DailyTagSpendRepository(prisma_client))
+    used_names: Final = {
+        row["tag"]
+        for start in range(0, len(stored_names), IN_LIST_CHUNK_SIZE)
+        for row in await daily_tag_spend.group_by(
+            by=["tag"],
+            # bounded-ok: one slice of at most IN_LIST_CHUNK_SIZE stored tag names
+            where={**scoped_where, "tag": {"in": stored_names[start : start + IN_LIST_CHUNK_SIZE]}},
+        )
+    }
     return [record for record in tag_records if record.tag_name in used_names]
 
 
