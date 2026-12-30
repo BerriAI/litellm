@@ -2,13 +2,14 @@
 """Fail CI on reads of tables that grow with traffic when nothing bounds the rows they read.
 
 One admin page load or one background flush that reads every row of a growing table pins Postgres.
-Reported under litellm/: a Prisma `find_many` on a growing table with no `take=` and no equality filter
-on a column `litellm/proxy/schema.prisma` keys or indexes first (a `take=` that can be None is no
-bound), and SQL (Python string literals and the
-`.sql` files under litellm/rust) that reads a growing table with neither a `LIMIT` on a non-aggregate
-statement nor an equality on such a column in every `OR` branch of a filter. Expression indexes the schema cannot declare, `LOWER(column)`,
-come from the migrations. Receivers resolve through repositories, helper functions, `self` attributes and
-local names across the scanned files; a receiver that does not resolve is skipped.
+Reported under litellm/: a Prisma `find_many` or `count` on a growing table with no `take=` (one that can
+be None is no bound) and a `group_by`, each with no equality filter on a column `litellm/proxy/schema.prisma`
+declares unique by itself, and SQL (Python string literals and the `.sql` files under litellm/rust) that
+reads a growing table with neither a `LIMIT` on a non-aggregate statement nor an equality on such a column
+in every `OR` branch of a filter. Unique expression indexes the schema cannot declare, `LOWER(column)`, come
+from the migrations. Receivers resolve through repositories, helper functions, `self` attributes, local
+names, and the call sites of a function that takes the table as an argument; a receiver that does not
+resolve is skipped.
 Record a real bound with `# bounded-read-ok: <reason>` on the reported line or alone on the line above,
 or with `-- bounded-read-ok: <reason>` anywhere in a `.sql` file.
 
@@ -52,6 +53,8 @@ GROWING_TABLES: Final = frozenset(
     {
         "LiteLLM_SpendLogs",
         "LiteLLM_SpendLogDelivery",
+        "LiteLLM_SpendLogToolIndex",
+        "LiteLLM_SpendLogGuardrailIndex",
         "LiteLLM_EndUserTable",
         "LiteLLM_VerificationToken",
         "LiteLLM_UserTable",
@@ -59,9 +62,12 @@ GROWING_TABLES: Final = frozenset(
         "LiteLLM_ErrorLogs",
     }
 )
-GROWING_PATTERN: Final = re.compile(r"LiteLLM_Daily\w*Spend")
+GROWING_PATTERN: Final = re.compile(r"LiteLLM_Daily\w+")
 PASS_THROUGH_REPOSITORIES: Final = frozenset({"BaseRepository", "PrismaTableRepository"})
 EQUALITY_OPERATORS: Final = frozenset({"equals", "in"})
+READ_METHODS: Final = frozenset({"find_many", "count", "group_by"})
+TAKE_BOUNDED: Final = frozenset({"find_many", "count"})
+READ_CALL: Final = re.compile(r"\.(?:find_many|count|group_by)\s*\(")
 NON_METHOD_DECORATORS: Final = frozenset({"staticmethod", "classmethod"})
 PARAMETER_DEFAULTS: Final = frozenset({"Query", "Body", "Field", "Param", "Path", "Header", "Form"})
 PARENS: Final = frozenset({"(", ")"})
@@ -81,10 +87,10 @@ SCHEMA_COMMENT: Final = re.compile(r"(?:^|\s)//.*$")
 FIELD: Final = re.compile(r"^\s*(?P<name>\w+)\s+\w")
 FIELD_KEY: Final = re.compile(r"@(?:id|unique)\b")
 FIELD_COLUMN: Final = re.compile(r'@map\(\s*"(?P<column>[^"]+)"')
-BLOCK_KEY: Final = re.compile(r"^\s*@@(?:id|unique|index)\(\s*(?:fields\s*:\s*)?\[\s*(?P<field>\w+)")
+BLOCK_KEY: Final = re.compile(r"^\s*@@(?:id|unique)\(\s*(?:fields\s*:\s*)?\[\s*(?P<field>\w+)\s*\]")
 MODEL_TABLE: Final = re.compile(r'^\s*@@map\(\s*"(?P<table>[^"]+)"', re.MULTILINE)
 MIGRATION_INDEX: Final = re.compile(
-    r'\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?"?(?P<name>\w+)"?\s+'
+    r'\bCREATE\s+(?P<unique>UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?"?(?P<name>\w+)"?\s+'
     r'ON\s+(?:ONLY\s+)?(?:"?public"?\.)?"?(?P<table>\w+)"?\s*(?:USING\s+\w+\s*)?\(\s*'
     r'(?:LOWER\s*\(\s*"?(?P<lowered>\w+)"?\s*\)|[^,)]*)',
     re.IGNORECASE,
@@ -178,7 +184,8 @@ LowerIndexes: TypeAlias = Mapping[str, tuple[str, str] | None]
 def _migration_step(indexes: LowerIndexes, match: re.Match[str]) -> LowerIndexes:
     name: Final = match.group("name").lower()
     lowered: Final = match.groupdict().get("lowered")
-    entry: Final = (match.group("table").lower(), lowered.lower()) if lowered else None
+    unique: Final = match.groupdict().get("unique")
+    entry: Final = (match.group("table").lower(), lowered.lower()) if lowered and unique else None
     return MappingProxyType({**indexes, name: entry})
 
 
@@ -671,9 +678,9 @@ def mro(index: Index, cls: ClassInfo, seen: frozenset[int] = frozenset()) -> tup
     return tuple(dict.fromkeys(chain))
 
 
-def defines_find_many(index: Index, cls: ClassInfo) -> bool:
+def defines_method(index: Index, cls: ClassInfo, method: str) -> bool:
     return any(
-        class_function(owner.node, "find_many") is not None
+        class_function(owner.node, method) is not None
         for owner in mro(index, cls)
         if owner.node.name not in PASS_THROUGH_REPOSITORIES
     )
@@ -799,21 +806,41 @@ def _default_arguments(node: FunctionNode, cls: ClassInfo | None) -> Mapping[str
     return MappingProxyType({} if owner is None or cls is None else {owner: Instance(cls)})
 
 
-def find_many_calls(
-    index: Index, module: Module, node: ast.AST, frames: tuple[Frame, ...], cls: ClassInfo | None
+def calls_matching(
+    index: Index,
+    module: Module,
+    node: ast.AST,
+    frames: tuple[Frame, ...],
+    cls: ClassInfo | None,
+    matches: Callable[[ast.Call], bool],
 ) -> Iterator[tuple[ast.Call, Context]]:
     for child in ast.iter_child_nodes(node):
         match child:
             case ast.FunctionDef() | ast.AsyncFunctionDef():
                 frame = Frame(child, _default_arguments(child, cls))
-                yield from find_many_calls(index, module, child, (*frames, frame), None)
+                yield from calls_matching(index, module, child, (*frames, frame), None, matches)
             case ast.ClassDef():
-                yield from find_many_calls(index, module, child, frames, class_at(module).get(id(child)))
-            case ast.Call(func=ast.Attribute(attr="find_many")):
+                yield from calls_matching(index, module, child, frames, class_at(module).get(id(child)), matches)
+            case ast.Call() if matches(child):
                 yield child, Context(module, frames)
-                yield from find_many_calls(index, module, child, frames, cls)
+                yield from calls_matching(index, module, child, frames, cls, matches)
             case _:
-                yield from find_many_calls(index, module, child, frames, cls)
+                yield from calls_matching(index, module, child, frames, cls, matches)
+
+
+def _is_read_call(call: ast.Call) -> bool:
+    return isinstance(call.func, ast.Attribute) and call.func.attr in READ_METHODS
+
+
+def _calls_function(name: str) -> Callable[[ast.Call], bool]:
+    def matches(call: ast.Call) -> bool:
+        match call.func:
+            case ast.Name(id=called) | ast.Attribute(attr=called):
+                return called == name
+            case _:
+                return False
+
+    return matches
 
 
 def read_table(index: Index, call: ast.Call, context: Context) -> Table | None:
@@ -823,7 +850,7 @@ def read_table(index: Index, call: ast.Call, context: Context) -> Table | None:
     match target:
         case TableValue(accessor=accessor):
             return index.schema.by_accessor.get(accessor)
-        case Instance(cls=cls) if not defines_find_many(index, cls):
+        case Instance(cls=cls) if not defines_method(index, cls, call.func.attr):
             table = class_member(index, target, TABLE_PROPERTY, context)
             return index.schema.by_accessor.get(table.accessor) if isinstance(table, TableValue) else None
         case _:
@@ -982,41 +1009,132 @@ def where_bounds(index: Index, where: ast.expr, table: Table, context: Context) 
             return False
 
 
+def _method(call: ast.Call) -> str:
+    return call.func.attr if isinstance(call.func, ast.Attribute) else ""
+
+
 def bounded_or_opaque(index: Index, call: ast.Call, table: Table, context: Context) -> bool:
     if call.args or any(keyword.arg is None for keyword in call.keywords):
         return True
     keywords: Final = {keyword.arg: keyword.value for keyword in call.keywords}
-    take: Final = keywords.get("take")
+    take: Final = keywords.get("take") if _method(call) in TAKE_BOUNDED else None
     where: Final = keywords.get("where")
     return (take is not None and not may_be_none(take, context)) or (
         where is not None and where_bounds(index, where, table, context)
     )
 
 
+@dataclass(frozen=True, slots=True)
+class CallSite:
+    function: FunctionNode
+    method: bool
+    call: ast.Call
+    context: Context
+
+
+def _receiver_parameter(call: ast.Call, context: Context) -> tuple[Frame, str] | None:
+    if not context.frames or not isinstance(call.func, ast.Attribute) or not isinstance(call.func.value, ast.Name):
+        return None
+    frame: Final = context.frames[-1]
+    name: Final = call.func.value.id
+    rebound: Final = len(scope_bindings(frame.node).get(name, ())) != 1
+    if name not in _parameters(frame.node) or name in frame.arguments or rebound:
+        return None
+    return frame, name
+
+
+def site_argument(site: CallSite, parameter: str) -> ast.expr | None:
+    keyword: Final = next((kw.value for kw in site.call.keywords if kw.arg == parameter), None)
+    if keyword is not None:
+        return keyword
+    positional: Final = tuple(arg.arg for arg in (*site.function.args.posonlyargs, *site.function.args.args))
+    names: Final = positional[1:] if site.method and isinstance(site.call.func, ast.Attribute) else positional
+    passed: Final = tuple(takewhile(lambda arg: not isinstance(arg, ast.Starred), site.call.args))
+    return next((value for name, value in zip(names, passed) if name == parameter), None)
+
+
+def call_sites(index: Index, module: Module, frame: Frame) -> Iterator[CallSite]:
+    for call, context in calls_matching(index, module, module.tree, (), None, _calls_function(frame.node.name)):
+        yield CallSite(frame.node, bool(frame.arguments), call, context)
+
+
+def _site_table(index: Index, site: CallSite, parameter: str) -> Table | None:
+    argument: Final = site_argument(site, parameter)
+    value: Final = None if argument is None else resolve(index, argument, site.context)
+    return index.schema.by_accessor.get(value.accessor) if isinstance(value, TableValue) else None
+
+
+def _at_site(
+    keywords: Mapping[str | None, ast.expr], name: str, context: Context, site: CallSite
+) -> tuple[ast.expr, Context] | None:
+    value: Final = keywords.get(name)
+    if not isinstance(value, ast.Name) or value.id not in _parameters(site.function):
+        return None if value is None else (value, context)
+    passed: Final = site_argument(site, value.id)
+    return None if passed is None else (passed, site.context)
+
+
+def site_bounds(index: Index, call: ast.Call, table: Table, context: Context, site: CallSite) -> bool:
+    if call.args or any(keyword.arg is None for keyword in call.keywords):
+        return True
+    keywords: Final = MappingProxyType({keyword.arg: keyword.value for keyword in call.keywords})
+    take: Final = _at_site(keywords, "take", context, site) if _method(call) in TAKE_BOUNDED else None
+    where: Final = _at_site(keywords, "where", context, site)
+    return (take is not None and not may_be_none(*take)) or (
+        where is not None and where_bounds(index, where[0], table, where[1])
+    )
+
+
+def _passed_tables(index: Index, module: Module, call: ast.Call, context: Context) -> Iterator[Table]:
+    found: Final = _receiver_parameter(call, context)
+    if found is None:
+        return
+    frame, parameter = found
+    for site in call_sites(index, module, frame):
+        table = _site_table(index, site, parameter)
+        if table is not None and table.growing and not site_bounds(index, call, table, context, site):
+            yield table
+
+
+def unbounded_tables(index: Index, module: Module, call: ast.Call, context: Context) -> tuple[Table, ...]:
+    table: Final = read_table(index, call, context)
+    if table is None:
+        return tuple(dict.fromkeys(_passed_tables(index, module, call, context)))
+    if not table.growing or bounded_or_opaque(index, call, table, context):
+        return ()
+    return (table,)
+
+
 def _columns_hint(names: frozenset[str]) -> str:
     return ", ".join(f"`{name}`" for name in sorted(names)) or "none in the schema"
 
 
+def _prisma_message(method: str, table: Table) -> str:
+    paging: Final = "no `take=` and " if method in TAKE_BOUNDED else ""
+    fix: Final = "Page it with `take=`, filter" if method in TAKE_BOUNDED else "Filter"
+    return (
+        f"`{method}` reads `{table.model}`, a table that grows with traffic, with {paging}no equality filter on a "
+        f"field unique by itself ({_columns_hint(table.fields)}), so one call reads every matching row. {fix} on "
+        f"one of those fields, or record the bound with `# bounded-read-ok: <reason>`"
+    )
+
+
 def prisma_findings(index: Index, module: Module, scope_of: Callable[[int], str]) -> Iterator[Finding]:
-    if "find_many" not in module.source:
+    if READ_CALL.search(module.source) is None:
         return
-    for call, context in find_many_calls(index, module, module.tree, (), None):
-        table = read_table(index, call, context)
-        if table is None or not table.growing or bounded_or_opaque(index, call, table, context):
-            continue
+    for call, context in calls_matching(index, module, module.tree, (), None, _is_read_call):
         line = call.func.end_lineno or call.lineno
-        yield Finding(
-            module.path,
-            line,
-            "prisma",
-            f"`find_many` reads `{table.model}`, a table that grows with traffic, with no `take=` and no equality "
-            f"filter on a keyed or leading-index field ({_columns_hint(table.fields)}), so one call reads every "
-            f"matching row. Page it with `take=`, filter on one of those fields, or record the bound with "
-            f"`# bounded-read-ok: <reason>`",
-            scope=scope_of(line),
-            table=table.model,
-            subject="find_many",
-        )
+        method = _method(call)
+        for table in unbounded_tables(index, module, call, context):
+            yield Finding(
+                module.path,
+                line,
+                "prisma",
+                _prisma_message(method, table),
+                scope=scope_of(line),
+                table=table.model,
+                subject=method,
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1168,7 +1286,7 @@ def unbounded_references(schema: Schema, text: str) -> Iterator[Reference]:
 def _raw_sql_message(reference: Reference, marker: str) -> str:
     return (
         f"SQL reads `{reference.table.sql_name}` (after `{reference.keyword}`), a table that grows with traffic, "
-        f"with no `LIMIT` on a non-aggregate statement and no equality on a keyed or leading-index column "
+        f"with no `LIMIT` on a non-aggregate statement and no equality on a column unique by itself "
         f"({_columns_hint(reference.table.columns)}), so it reads every matching row. Page it, filter on one of "
         f"those columns, or record the bound with `{marker} bounded-read-ok: <reason>`"
     )
@@ -1360,7 +1478,7 @@ def scan(paths: Iterable[Path], schema: Schema) -> tuple[Finding, ...]:
     loaded: Final = tuple(
         index.load(path)
         for path, source in sources.items()
-        if "find_many" in source or schema.mentions.search(source) or "bounded-read-ok" in source
+        if READ_CALL.search(source) or schema.mentions.search(source) or "bounded-read-ok" in source
     )
     modules: Final = tuple(module for module in loaded if isinstance(module, Module))
     return tuple(
@@ -1467,6 +1585,11 @@ def main(argv: Iterable[str]) -> int:
         kind: sum(1 for f in findings if f.kind == kind) for kind in ("prisma", "raw-sql", "marker", "unreadable")
     }
     summary: Final = ", ".join(f"{count} {kind}" for kind, count in counts.items() if count)
+    if new and stale:
+        sys.stdout.write(
+            "If you renamed or moved a function that holds a baselined read, move its baseline line to the new "
+            "path or scope instead of changing the read: entries are keyed by path, scope, kind, table, and subject\n"
+        )
     sys.stdout.write(
         f"\n{len(findings)} unbounded read(s) of growing tables ({summary or 'none'}): "
         f"{len(findings) - len(new)} baselined, {len(new)} new, {len(stale)} stale baseline entries.\n"

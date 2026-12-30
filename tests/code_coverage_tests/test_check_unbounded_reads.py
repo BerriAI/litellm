@@ -72,6 +72,22 @@ model LiteLLM_TeamTable {
   team_id    String  @id
   team_alias String?
 }
+
+model LiteLLM_ErrorLogs {
+  error_id   String
+  request_id String
+  @@unique([error_id])
+}
+
+model LiteLLM_SpendLogToolIndex {
+  request_id String @id
+  tool_name  String
+}
+
+model LiteLLM_DailyModelUsage {
+  id    String @id
+  model String
+}
 """
 
 REPOSITORIES = """
@@ -236,6 +252,96 @@ class TestLit10218EndUserList:
         assert _tables(tmp_path, source) == ("LiteLLM_EndUserTable",)
 
 
+class TestOtherReads:
+    @pytest.mark.parametrize(
+        "call",
+        [
+            "count()",
+            'count(where={"is_batch": True})',
+            "count(take=limit)",
+            'group_by(by=["state"])',
+            'group_by(by=["state"], take=10)',
+        ],
+    )
+    def test_an_unbounded_count_or_group_by_is_reported(self, tmp_path, call):
+        source = (
+            "async def read(prisma_client, limit=None):\n"
+            f"    return await prisma_client.db.litellm_spendlogdelivery.{call}\n"
+        )
+        assert _tables(tmp_path, source) == ("LiteLLM_SpendLogDelivery",)
+
+    @pytest.mark.parametrize(
+        "call", ["count(take=1)", 'count(where={"delivery_id": x})', 'group_by(by=["state"], where={"delivery_id": x})']
+    )
+    def test_a_bounded_count_or_group_by_passes(self, tmp_path, call):
+        source = (
+            f"async def read(prisma_client, x):\n    return await prisma_client.db.litellm_spendlogdelivery.{call}\n"
+        )
+        assert _tables(tmp_path, source) == ()
+
+    def test_find_first_reads_one_row(self, tmp_path):
+        source = "async def read(prisma_client):\n    return await prisma_client.db.litellm_spendlogs.find_first()\n"
+        assert _tables(tmp_path, source) == ()
+
+    def test_a_count_on_a_repository_that_defines_count_is_left_to_the_repository(self, tmp_path):
+        source = (
+            "class Counter:\n"
+            "    async def count(self):\n"
+            "        return 0\n\n\n"
+            "async def read():\n"
+            "    return await Counter().count()\n"
+        )
+        assert _tables(tmp_path, source) == ()
+
+    @pytest.mark.parametrize("table", ["litellm_spendlogtoolindex", "litellm_dailymodelusage"])
+    def test_index_and_daily_tables_off_the_old_list_grow(self, tmp_path, table):
+        source = f"async def read(prisma_client):\n    return await prisma_client.db.{table}.find_many()\n"
+        assert len(_tables(tmp_path, source)) == 1
+
+
+class TestTablePassedToAHelper:
+    _HELPER = "async def _fetch(table, where):\n    return await table.find_many(where=where)\n\n\n"
+
+    def test_a_growing_table_passed_with_an_unbounded_filter_is_reported_at_the_read(self, tmp_path):
+        source = self._HELPER + (
+            "async def caller(prisma_client, ids):\n"
+            '    return await _fetch(prisma_client.db.litellm_usertable, {"teams": {"has": ids}})\n'
+        )
+        assert _reported(tmp_path, source) == (("prisma", "LiteLLM_UserTable", 2),)
+
+    def test_a_keyed_filter_passed_by_keyword_bounds_the_read(self, tmp_path):
+        source = self._HELPER + (
+            "async def caller(prisma_client, uid):\n"
+            '    return await _fetch(where={"user_id": uid}, table=prisma_client.db.litellm_usertable)\n'
+        )
+        assert _reported(tmp_path, source) == ()
+
+    def test_a_table_that_does_not_grow_is_ignored(self, tmp_path):
+        source = self._HELPER + (
+            "async def caller(prisma_client):\n    return await _fetch(prisma_client.db.litellm_teamtable, {})\n"
+        )
+        assert _reported(tmp_path, source) == ()
+
+    def test_each_growing_table_passed_is_its_own_finding(self, tmp_path):
+        source = self._HELPER + (
+            "async def caller(prisma_client):\n"
+            "    await _fetch(prisma_client.db.litellm_usertable, {})\n"
+            "    return await _fetch(prisma_client.db.litellm_spendlogs, {})\n"
+        )
+        assert sorted(_tables(tmp_path, source)) == ["LiteLLM_SpendLogs", "LiteLLM_UserTable"]
+
+    def test_a_method_call_skips_the_bound_self_argument(self, tmp_path):
+        source = (
+            "class Job:\n"
+            "    async def _fetch(self, table, take):\n"
+            "        return await table.find_many(take=take)\n\n"
+            "    async def run(self, prisma_client):\n"
+            "        await self._fetch(prisma_client.db.litellm_usertable, 50)\n"
+            "        return await self._fetch(prisma_client.db.litellm_spendlogs, None)\n"
+        )
+        assert _tables(tmp_path, source) == ("LiteLLM_SpendLogs",)
+
+
 class TestWhereFilters:
     @pytest.mark.parametrize(
         "where",
@@ -269,19 +375,25 @@ class TestWhereFilters:
         source = _read(f"return await prisma_client.db.litellm_usertable.find_many(where={where})\n")
         assert _tables(tmp_path, source) == ("LiteLLM_UserTable",)
 
-    def test_only_the_leading_column_of_an_index_bounds(self, tmp_path):
-        leading = _read('return await prisma_client.db.litellm_spendlogs.find_many(where={"api_key": x})\n')
-        trailing = _read('return await prisma_client.db.litellm_spendlogs.find_many(where={"startTime": x})\n')
-        ranged = _read('return await prisma_client.db.litellm_spendlogs.find_many(where={"startTime": {"gte": x}})\n')
-        assert _tables(tmp_path / "leading", leading) == ()
-        assert _tables(tmp_path / "trailing", trailing) == ("LiteLLM_SpendLogs",)
-        assert _tables(tmp_path / "ranged", ranged) == ("LiteLLM_SpendLogs",)
+    @pytest.mark.parametrize(
+        "where",
+        ['{"api_key": x}', '{"startTime": x}', '{"startTime": {"gte": x}}', '{"request_id": {"gte": x}}'],
+    )
+    def test_an_indexed_column_many_rows_share_and_a_range_are_no_bound(self, tmp_path, where):
+        source = _read(f"return await prisma_client.db.litellm_spendlogs.find_many(where={where})\n")
+        assert _tables(tmp_path, source) == ("LiteLLM_SpendLogs",)
 
-    def test_a_block_unique_bounds_by_its_first_column_only(self, tmp_path):
+    def test_a_composite_unique_bounds_by_none_of_its_columns_alone(self, tmp_path):
         first = _read('return await prisma_client.db.litellm_dailyteamspend.find_many(where={"date": x})\n')
         second = _read('return await prisma_client.db.litellm_dailyteamspend.find_many(where={"team_id": x})\n')
-        assert _tables(tmp_path / "first", first) == ()
+        assert _tables(tmp_path / "first", first) == ("LiteLLM_DailyTeamSpend",)
         assert _tables(tmp_path / "second", second) == ("LiteLLM_DailyTeamSpend",)
+
+    def test_a_single_column_block_unique_bounds(self, tmp_path):
+        unique = _read('return await prisma_client.db.litellm_errorlogs.find_many(where={"error_id": x})\n')
+        other = _read('return await prisma_client.db.litellm_errorlogs.find_many(where={"request_id": x})\n')
+        assert _tables(tmp_path / "unique", unique) == ()
+        assert _tables(tmp_path / "other", other) == ("LiteLLM_ErrorLogs",)
 
     def test_a_local_filter_bound_once_is_read(self, tmp_path):
         once = _read(
@@ -448,6 +560,10 @@ class TestRawSql:
             'SELECT * FROM "LiteLLM_SpendLogs" WHERE (request_id = $1 OR team_id = $2) AND team_id <> $3',
             'SELECT * FROM "LiteLLM_SpendLogs" WHERE team_id = $2 OR (request_id = $1 AND api_key = $3)',
             'SELECT * FROM "LiteLLM_SpendLogs" WHERE request_id BETWEEN $1 AND $2',
+            'SELECT * FROM "LiteLLM_SpendLogs" WHERE api_key = $1',
+            'SELECT COUNT(*) FROM "LiteLLM_SpendLogs" WHERE api_key = $1',
+            'SELECT * FROM "LiteLLM_DailyTeamSpend" WHERE date = $1',
+            'SELECT * FROM "LiteLLM_SpendLogToolIndex" t JOIN "LiteLLM_DailyModelUsage" m ON m.model = t.tool_name',
         ],
     )
     def test_unbounded_sql_is_reported(self, tmp_path, sql):
@@ -459,7 +575,7 @@ class TestRawSql:
             'SELECT * FROM "LiteLLM_SpendLogs" WHERE request_id = $1',
             'SELECT * FROM "LiteLLM_SpendLogs" ORDER BY "startTime" DESC LIMIT 50',
             'SELECT * FROM "LiteLLM_SpendLogs" sl WHERE sl.request_id = ANY($1::text[])',
-            'SELECT * FROM "LiteLLM_SpendLogs" AS sl WHERE sl."api_key" IN ($1, $2)',
+            'SELECT * FROM "LiteLLM_SpendLogs" AS sl WHERE sl."request_id" IN ($1, $2)',
             'SELECT * FROM "LiteLLM_SpendLogs" WHERE "LiteLLM_SpendLogs".request_id = $1',
             'SELECT * FROM "LiteLLM_SpendLogs" WHERE team_id IS DISTINCT FROM $1 LIMIT 5',
             'SELECT DISTINCT model FROM (SELECT model FROM "LiteLLM_SpendLogs" ORDER BY "startTime" DESC LIMIT $1) r',
@@ -470,9 +586,10 @@ class TestRawSql:
             'SELECT * FROM "LiteLLM_SpendLogsArchive"',
             'SELECT * FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id = $1 FOR UPDATE',
             'SELECT * FROM "LiteLLM_SpendLogs" WHERE request_id = $1 OR request_id = $2',
-            'SELECT * FROM "LiteLLM_SpendLogs" WHERE ((request_id = $1) OR (api_key = $2 AND team_id = $3))',
-            'SELECT * FROM "LiteLLM_SpendLogs" WHERE (request_id = $1 OR team_id = $2) AND api_key = $3',
-            'SELECT * FROM "LiteLLM_SpendLogs" WHERE team_id = $2 AND (request_id = $1 OR api_key = $3)',
+            'SELECT * FROM "LiteLLM_SpendLogs" WHERE ((request_id = $1) OR (request_id = $2 AND team_id = $3))',
+            'SELECT * FROM "LiteLLM_SpendLogs" WHERE (api_key = $1 OR team_id = $2) AND request_id = $3',
+            'SELECT * FROM "LiteLLM_SpendLogs" WHERE team_id = $2 AND (request_id = $1 OR request_id = $3)',
+            'SELECT * FROM "LiteLLM_ErrorLogs" WHERE error_id = $1',
             'SELECT * FROM "LiteLLM_SpendLogs" WHERE team_id = $2 OR request_id = $1 LIMIT 10',
         ],
     )
@@ -516,7 +633,7 @@ class TestRawSql:
         assert len(_scan(tmp_path / "plain", {"module.py": plain}, lowered)) == 1
 
     def test_migrations_add_a_lower_index_until_one_drops_it(self):
-        created = 'CREATE INDEX IF NOT EXISTS "u_email_lower" ON "LiteLLM_UserTable"(LOWER("user_email"));'
+        created = 'CREATE UNIQUE INDEX IF NOT EXISTS "u_email_lower" ON "LiteLLM_UserTable"(LOWER("user_email"));'
         dropped = 'DROP INDEX IF EXISTS "u_email_lower";'
         plain = 'CREATE INDEX "u_alias" ON "LiteLLM_UserTable"("user_alias");'
         assert checker.lower_indexes((created, plain)) == frozenset({("litellm_usertable", "user_email")})
@@ -524,6 +641,10 @@ class TestRawSql:
         assert checker.lower_indexes((dropped, created)) == frozenset({("litellm_usertable", "user_email")})
         assert checker.lower_indexes((f"{created}\n{dropped}",)) == frozenset()
         assert checker.lower_indexes((f"{dropped}\n{created}",)) == frozenset({("litellm_usertable", "user_email")})
+
+    def test_a_lower_index_rows_share_is_no_bound(self):
+        shared = 'CREATE INDEX IF NOT EXISTS "u_email_lower" ON "LiteLLM_UserTable"(LOWER("user_email"));'
+        assert checker.lower_indexes((shared,)) == frozenset()
 
 
 class TestSqlFiles:
@@ -613,6 +734,22 @@ class TestBaseline:
         assert self._run(tmp_path) == 1
         assert "stale entry" in capsys.readouterr().out
 
+    def test_a_renamed_function_is_told_to_move_its_baseline_line(self, tmp_path, capsys):
+        _write(tmp_path / "src", {"module.py": self._UNBOUNDED})
+        assert self._run(tmp_path, "--update-baseline") == 0
+        _write(tmp_path / "src", {"module.py": self._UNBOUNDED.replace("everything", "renamed")})
+        capsys.readouterr()
+        assert self._run(tmp_path) == 1
+        assert "move its baseline line" in capsys.readouterr().out
+
+    def test_a_new_read_alone_gets_no_rename_hint(self, tmp_path, capsys):
+        _write(tmp_path / "src", {"module.py": self._UNBOUNDED})
+        assert self._run(tmp_path, "--update-baseline") == 0
+        _write(tmp_path / "src", {"other.py": self._UNBOUNDED})
+        capsys.readouterr()
+        assert self._run(tmp_path) == 1
+        assert "move its baseline line" not in capsys.readouterr().out
+
     def test_moving_code_down_keeps_its_key(self, tmp_path):
         _write(tmp_path / "src", {"module.py": self._UNBOUNDED})
         assert self._run(tmp_path, "--update-baseline") == 0
@@ -635,7 +772,7 @@ class TestBaseline:
         _write(tmp_path / "src", {"module.py": lookup})
         _write(
             tmp_path / "no-migrations" / "001_create",
-            {"migration.sql": 'CREATE INDEX "u_lower" ON "LiteLLM_UserTable"(LOWER("user_email"));'},
+            {"migration.sql": 'CREATE UNIQUE INDEX "u_lower" ON "LiteLLM_UserTable"(LOWER("user_email"));'},
         )
         assert self._run(tmp_path) == 0
         _write(tmp_path / "no-migrations" / "002_drop", {"migration.sql": 'DROP INDEX "u_lower";'})
