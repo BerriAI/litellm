@@ -11,6 +11,7 @@ from models import LiteLLMParamsBody
 from pydantic import BaseModel, ConfigDict, Field
 
 type LaunchRoute = Literal["anthropic", "vertex_ai", "azure_ai", "bedrock", "openai", "gemini"]
+type Family = Literal["anthropic", "gemini", "openai"]
 
 LAUNCH_MODELS_PATH: Final = Path(__file__).resolve().parent / "launch_models.json"
 
@@ -26,6 +27,18 @@ class LaunchModels(BaseModel):
             for route in routes:
                 if only is None or route in only:
                     yield model, route
+
+    def family(self, model: str) -> Family:
+        """The API the model's own maker serves it on, read from the first-party route the model is listed on.
+        bedrock counts as Anthropic's, since `deployment_params` sends every bedrock launch to `us.anthropic.`"""
+        routes: Final = frozenset(self.models[model])
+        if routes & {"anthropic", "bedrock"}:
+            return "anthropic"
+        if "gemini" in routes:
+            return "gemini"
+        if "openai" in routes:
+            return "openai"
+        raise ValueError(f"{model} is listed on no first-party route, so its family is unknown: {sorted(routes)}")
 
 
 LAUNCH_MODELS: Final = LaunchModels.model_validate_json(LAUNCH_MODELS_PATH.read_text())
