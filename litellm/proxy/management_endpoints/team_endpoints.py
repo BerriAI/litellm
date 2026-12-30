@@ -134,6 +134,7 @@ from litellm.proxy.auth.auth_utils import (
 )
 from litellm.proxy.auth.customer_hierarchy_auth import validate_required_customer_headers_metadata
 from litellm.proxy.auth.litellm_license import LicenseCheck
+from litellm.proxy.auth.router_settings_fallbacks import reject_unsafe_router_settings_fallbacks
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.cache_invalidation_pubsub import (
     broadcast_evictions,
@@ -2279,6 +2280,13 @@ async def new_team(
             prisma_client=prisma_client,
             llm_router=llm_router,
         )
+        reject_unsafe_router_settings_fallbacks(
+            data.router_settings,
+            actor=user_api_key_dict,
+            team_id=data.team_id,
+            general_settings=_general_settings(),
+            llm_router=llm_router,
+        )
 
         await enforce_all_proxy_mcp_servers_grant_is_admin_only(
             requested_mcp_servers=(data.object_permission.mcp_servers if data.object_permission is not None else None),
@@ -2981,6 +2989,13 @@ async def update_team(
             data.router_settings,
             team_id=data.team_id,
             prisma_client=prisma_client,
+            llm_router=llm_router,
+        )
+        reject_unsafe_router_settings_fallbacks(
+            data.router_settings,
+            actor=user_api_key_dict,
+            team_id=data.team_id,
+            general_settings=_general_settings(),
             llm_router=llm_router,
         )
 

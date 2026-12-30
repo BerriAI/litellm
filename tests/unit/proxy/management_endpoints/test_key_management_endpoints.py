@@ -8358,6 +8358,58 @@ async def test_update_key_negative_max_budget():
     assert request.max_budget == -5.0
 
 
+_CALLER_API_BASE_FALLBACK: Final = {
+    "fallbacks": [{"gpt-4": [{"model": "gpt-4o", "api_base": "http://caller-chosen.invalid/v1"}]}]
+}
+
+
+@pytest.mark.asyncio
+async def test_generate_key_refuses_a_non_admin_fallback_target_that_sets_api_base(monkeypatch):
+    from litellm.proxy.management_endpoints.key_management_endpoints import generate_key_helper_fn
+
+    mock_prisma_client = AsyncMock()
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+
+    with pytest.raises(HTTPException) as refused:
+        await generate_key_helper_fn(
+            request_type="key",
+            router_settings=_CALLER_API_BASE_FALLBACK,
+            actor=UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id="internal-user"),
+            llm_router=None,
+        )
+
+    assert refused.value.status_code == 400
+    assert "api_base" in str(refused.value.detail)
+    mock_prisma_client.insert_data.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user_role", (LitellmUserRoles.INTERNAL_USER, None))
+async def test_key_update_refuses_a_non_admin_fallback_target_that_sets_api_base(user_role):
+    with pytest.raises(HTTPException) as refused:
+        await prepare_key_update_data(
+            UpdateKeyRequest(key="key-hash", router_settings=_CALLER_API_BASE_FALLBACK),
+            LiteLLM_VerificationToken(token="key-hash"),
+            user_api_key_dict=None
+            if user_role is None
+            else UserAPIKeyAuth(user_role=user_role, user_id="internal-user"),
+        )
+
+    assert refused.value.status_code == 400
+    assert "api_base" in str(refused.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_key_update_by_a_proxy_admin_keeps_a_fallback_target_that_sets_api_base():
+    prepared: Final = await prepare_key_update_data(
+        UpdateKeyRequest(key="key-hash", router_settings=_CALLER_API_BASE_FALLBACK),
+        LiteLLM_VerificationToken(token="key-hash"),
+        user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+    )
+
+    assert json.loads(prepared["router_settings"]) == _CALLER_API_BASE_FALLBACK
+
+
 @pytest.mark.asyncio
 async def test_generate_key_with_router_settings(monkeypatch):
     """

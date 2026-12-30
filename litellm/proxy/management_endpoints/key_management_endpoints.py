@@ -103,6 +103,7 @@ from litellm.proxy.auth.auth_utils import (
 )
 from litellm.proxy.auth.customer_hierarchy_auth import validate_required_customer_headers_metadata
 from litellm.proxy.auth.master_key_boot_check import SALT_KEY_ENV_VAR
+from litellm.proxy.auth.router_settings_fallbacks import reject_unsafe_router_settings_fallbacks
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.chat_store import PrismaChatStore
 from litellm.proxy.common_utils.cache_invalidation_pubsub import (
@@ -3692,6 +3693,13 @@ async def prepare_key_update_data(
             prisma_client=prisma_client,
             llm_router=llm_router,
         )
+    reject_unsafe_router_settings_fallbacks(
+        data.router_settings,
+        actor=user_api_key_dict,
+        team_id=data.team_id if "team_id" in data.model_fields_set else existing_key_row.team_id,
+        general_settings=_general_settings(),
+        llm_router=llm_router,
+    )
     excluded_fields: Final = (
         frozenset({LENS_ENABLED_METADATA_KEY, "allowed_ips"})
         if data.allowed_ips is None
@@ -6347,6 +6355,13 @@ async def generate_key_helper_fn(
         router_settings,
         team_id=team_id,
         prisma_client=prisma_client,
+        llm_router=llm_router,
+    )
+    reject_unsafe_router_settings_fallbacks(
+        router_settings,
+        actor=actor,
+        team_id=team_id,
+        general_settings=_general_settings(),
         llm_router=llm_router,
     )
 

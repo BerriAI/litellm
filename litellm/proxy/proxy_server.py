@@ -598,6 +598,7 @@ from litellm.proxy.auth.model_checks import (
     wildcard_row_priced_model,
 )
 from litellm.proxy.auth.password_policy import validate_password_not_breached, validate_password_policy
+from litellm.proxy.auth.router_settings_fallbacks import router_settings_for_caller
 from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401, RUF100  # legacy module exports
     fetch_global_spend_with_event_coordination,
     user_api_key_auth,
@@ -9124,7 +9125,7 @@ class ProxyConfig:
         user_api_key_dict: Optional["UserAPIKeyAuth"],
         prisma_client: PrismaClient | None,
         proxy_logging_obj: Optional["ProxyLogging"] = None,
-    ) -> dict[str, object] | None:
+    ) -> Mapping[str, object] | None:
         """
         Get router_settings in priority order: Key > Team
 
@@ -9143,7 +9144,7 @@ class ProxyConfig:
         if user_api_key_dict is not None:
             key_settings: Final = self._parse_router_settings_value(getattr(user_api_key_dict, "router_settings", None))
             if key_settings is not None:
-                return key_settings
+                return router_settings_for_caller(key_settings, user_api_key_dict, general_settings_view(), llm_router)
 
         # 2. Try team-level router_settings using cached team lookup
         # get_team_object checks in-memory cache / Redis first, only falls
@@ -9159,7 +9160,9 @@ class ProxyConfig:
                 )
                 team_settings: Final = self._parse_router_settings_value(getattr(team_obj, "router_settings", None))
                 if team_settings is not None:
-                    return team_settings
+                    return router_settings_for_caller(
+                        team_settings, user_api_key_dict, general_settings_view(), llm_router
+                    )
             except Exception:
                 # If team lookup fails, no team-level settings available
                 pass
