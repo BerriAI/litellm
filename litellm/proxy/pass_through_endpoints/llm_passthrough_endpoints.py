@@ -88,7 +88,11 @@ from litellm.llms.azure.passthrough.transformation import (
     is_azure_body_model_inference_endpoint,
 )
 from litellm.llms.azure_ai.passthrough.transformation import foundry_relay_admission
-from litellm.llms.base_llm.passthrough.transformation import RelayAdmission, default_relay_admission
+from litellm.llms.base_llm.passthrough.transformation import (
+    RelayAdmission,
+    default_relay_admission,
+    replace_path_segment,
+)
 from litellm.llms.bedrock.passthrough.transformation import is_bedrock_streaming_endpoint
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.llms.deepgram.common_utils import (
@@ -181,6 +185,7 @@ from litellm.proxy.common_utils.token_count_log import (
     logged_provider_token_count,
     rejected_token_count,
 )
+from litellm.proxy.middleware.billable_request_metrics_middleware import mark_model_group_relay
 from litellm.proxy.pass_through_endpoints.injected_stream_usage import (
     stream_usage_relay,
     without_injected_usage_frames,
@@ -967,6 +972,7 @@ async def vllm_proxy_route(
     is_streaming_request: Final = is_passthrough_request_streaming(request_body)
     model_group: Final = _optional_str(request_body.get("model"))
     if is_router_model and llm_router and model_group is not None:
+        _mark_a_relay_that_rewrites_the_path(request, endpoint, model_group)
         is_json_request: Final = is_json_content_type(request.headers.get("content-type", ""))
         relay: Final = stream_usage_relay(
             endpoint=endpoint,
@@ -3079,6 +3085,11 @@ async def _admit_relay_call(
     return admitted_request
 
 
+def _mark_a_relay_that_rewrites_the_path(request: Request, endpoint: str, model_group: str) -> None:
+    if replace_path_segment(endpoint, model_group, "") != endpoint:
+        mark_model_group_relay(request)
+
+
 async def _relay_router_model(
     llm_router: litellm.Router,
     model: str,
@@ -3092,6 +3103,7 @@ async def _relay_router_model(
     from litellm.proxy.litellm_pre_call_utils import passthrough_request_headers
     from litellm.proxy.proxy_server import proxy_logging_obj
 
+    _mark_a_relay_that_rewrites_the_path(request, endpoint, model)
     litellm_call_id: Final = resolve_litellm_call_id(request.headers.get(LITELLM_CALL_ID_HEADER))
     litellm_metadata: Final = get_passthrough_router_request_metadata(user_api_key_dict, request)
     admitted_request: Final = await _admit_relay_call(
@@ -5593,6 +5605,7 @@ async def gigachat_proxy_route(
     # If router model, use dedicated router passthrough handler
     # This uses the same common processing path as non-router models
     if model and is_router_model and llm_router:
+        _mark_a_relay_that_rewrites_the_path(request, endpoint, model)
         return await handle_gigachat_passthrough_router_model(
             model=model,
             endpoint=endpoint,
