@@ -43,6 +43,7 @@ from litellm.proxy.mcp_server import operations as mcp_operations
 from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing
 from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var
 from litellm.proxy.mcp_server.mcp_server_manager import ListedToolsCaller, MCPServerManager
+from litellm.proxy.mcp_server.outbound_credentials.session_token import SESSION_TOKEN_PREFIX
 from litellm.types.mcp import MCPAuth
 from litellm.types.mcp_server.mcp_server_manager import MCPOAuthMetadata, MCPServer, PinnedMCPTool
 
@@ -13099,6 +13100,8 @@ class TestAggregateSignInChallenge:
         discovery_error: bool = False,
         toolset_id: str | None = None,
         connect_page_offers: frozenset[str] | None = None,
+        authorization: str | None = None,
+        registered: Sequence[MCPServer] | None = None,
     ) -> tuple[HTTPException | None, AsyncMock]:
         from litellm.proxy.mcp_server import server as server_module
         from litellm.proxy.mcp_server.mcp_context import mcp_active_toolset_id
@@ -13135,12 +13138,26 @@ class TestAggregateSignInChallenge:
             patch.object(
                 server_module,
                 "extract_mcp_auth_context",
-                AsyncMock(return_value=(caller, None, None if mcp_servers is None else list(mcp_servers), None, None, {})),
+                AsyncMock(
+                    return_value=(
+                        caller,
+                        None,
+                        None if mcp_servers is None else list(mcp_servers),
+                        None,
+                        None if authorization is None else {"Authorization": authorization},
+                        {},
+                    )
+                ),
             ),
             patch.object(server_module, "_SESSION_MANAGERS_INITIALIZED", True),
             patch.object(server_module.session_manager_stateless, "handle_request", AsyncMock()) as stateless,
             patch.object(server_module.session_manager_stateful, "handle_request", AsyncMock()) as stateful,
             patch.object(mcp_operations, "get_usable_mcp_servers", AsyncMock(return_value=list(reachable))),
+            patch.object(
+                mcp_operations.global_mcp_server_manager,
+                "get_registry",
+                return_value={server.server_id: server for server in (reachable if registered is None else registered)},
+            ),
             patch.object(mcp_operations, "_get_allowed_mcp_servers", AsyncMock(return_value=list(reachable))),
             patch.object(
                 mcp_operations.global_mcp_server_manager,
@@ -13212,6 +13229,7 @@ class TestAggregateSignInChallenge:
             "tool_call",
             "only_builtin_servers",
             "connect_page_offers_none",
+            "already_holds_gateway_sign_in",
         ],
     )
     async def test_connect_stays_open_unless_every_server_waits_on_sign_in(self, case):
@@ -13229,6 +13247,7 @@ class TestAggregateSignInChallenge:
             "tool_call": [github],
             "only_builtin_servers": [self._artifacts_server()],
             "connect_page_offers_none": [github, linear],
+            "already_holds_gateway_sign_in": [github],
         }
 
         rejected, dispatch = await self._connect(
@@ -13240,6 +13259,7 @@ class TestAggregateSignInChallenge:
             discovery_error=case == "discovery_failed",
             toolset_id="toolset-1" if case == "toolset_route" else None,
             connect_page_offers=frozenset() if case == "connect_page_offers_none" else None,
+            authorization=f"Bearer {SESSION_TOKEN_PREFIX}qa" if case == "already_holds_gateway_sign_in" else None,
         )
 
         assert rejected is None

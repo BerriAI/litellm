@@ -81,6 +81,7 @@ from litellm.proxy.mcp_server.mcp_debug import (
     MCPAuthDiagnostics,
     MCPDebug,
 )
+from litellm.proxy.mcp_server.outbound_credentials.session_credentials import is_session_bearer_shaped
 from litellm.proxy.mcp_server.oauth_utils import (
     get_passthrough_www_authenticate,
     get_route_relative_request_path,
@@ -2705,22 +2706,33 @@ if MCP_AVAILABLE:
             and MCPServerManager.effective_oauth2_flow(server) != "client_credentials"
         )
 
+    def _may_need_aggregate_sign_in(
+        mcp_servers: Sequence[str] | None,
+        allowed_server_ids: Set[str] | None,
+        oauth2_headers: Mapping[str, str] | None,
+    ) -> bool:
+        """The in-memory half of the aggregate sign-in check: a whole-catalog ``/mcp`` request holding no gateway
+        sign-in yet, on a gateway that registers at least one server signed in through it."""
+        if mcp_servers is not None or allowed_server_ids is not None:
+            return False
+        authorization: Final = (oauth2_headers or {}).get("Authorization")
+        if authorization is not None and is_session_bearer_shaped(authorization):
+            return False
+        return any(
+            server.is_gateway_managed_oauth2 and server.needs_user_oauth_token
+            for server in operations.global_mcp_server_manager.get_registry().values()
+        )
+
     @catalog_operation(lambda: operations.global_mcp_server_manager)
     async def _raise_401_when_every_aggregate_server_needs_sign_in(
         scope: Scope,
-        mcp_servers: Sequence[str] | None,
-        allowed_server_ids: Set[str] | None,
-        user_api_key_auth: UserAPIKeyAuth | None,
+        user_id: str,
+        user_api_key_auth: UserAPIKeyAuth,
         client_ip: str | None,
     ) -> None:
         """Challenge a whole-catalog ``/mcp`` connect only when every server it reaches waits on the caller's
         gateway sign-in and that sign-in's connect page can offer at least one of them, since one usable peer
         keeps the aggregate's absorb-one-failure behavior and a server the page cannot offer would loop."""
-        if mcp_servers is not None or allowed_server_ids is not None:
-            return
-        user_id: Final = user_api_key_auth.user_id if user_api_key_auth is not None else None
-        if not user_id:
-            return
         manager: Final = operations.global_mcp_server_manager
         usable: Final = await operations.get_usable_mcp_servers(
             user_api_key_auth=user_api_key_auth, mcp_servers=None, client_ip=client_ip, preflight_token=False
@@ -2930,11 +2942,16 @@ if MCP_AVAILABLE:
                 allowed_server_ids=toolset_allowed_server_ids,
                 raw_headers=raw_headers,
             )
-            if not targets_disabled_capability and (is_initialize or _is_listing_body(body)):
+            if (
+                not targets_disabled_capability
+                and (is_initialize or _is_listing_body(body))
+                and user_api_key_auth is not None
+                and user_api_key_auth.user_id
+                and _may_need_aggregate_sign_in(mcp_servers, toolset_allowed_server_ids, oauth2_headers)
+            ):
                 await _raise_401_when_every_aggregate_server_needs_sign_in(
                     scope=scope,
-                    mcp_servers=mcp_servers,
-                    allowed_server_ids=toolset_allowed_server_ids,
+                    user_id=user_api_key_auth.user_id,
                     user_api_key_auth=user_api_key_auth,
                     client_ip=_client_ip,
                 )
