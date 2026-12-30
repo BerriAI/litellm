@@ -22,6 +22,12 @@ MCP_TOOL: Final[Mapping[str, JsonValue]] = {
 }
 
 
+def _seconds(row: Mapping[str, JsonValue], column: str) -> float:
+    value: Final = row[column]
+    assert isinstance(value, float), row
+    return value
+
+
 def _sse(frames: tuple[Mapping[str, JsonValue], ...], done: bytes = b"") -> Reply:
     return Reply(
         content_type="text/event-stream",
@@ -146,14 +152,17 @@ def test_a_streamed_mcp_tool_call_logs_the_first_token_the_caller_got_before_the
 
     rows: Final = eventually(
         lambda: read_rows(
-            'SELECT EXTRACT(EPOCH FROM ("completionStartTime" - "startTime"))::float8 AS first_token_seconds '
-            'FROM "LiteLLM_SpendLogs" WHERE api_key=%s AND call_type=%s',
-            (sha256(key.encode()).hexdigest(), call_type),
+            'SELECT call_type, EXTRACT(EPOCH FROM "startTime")::float8 AS started, '
+            'EXTRACT(EPOCH FROM "completionStartTime")::float8 AS first_token '
+            'FROM "LiteLLM_SpendLogs" WHERE api_key=%s AND call_type IN (%s, %s)',
+            (sha256(key.encode()).hexdigest(), call_type, "call_mcp_tool"),
         ),
-        lambda found: len(found) >= 1,
+        lambda found: {row["call_type"] for row in found} == {call_type, "call_mcp_tool"},
         seconds=70,
     )
-    first_token_seconds: Final = tuple(row["first_token_seconds"] for row in rows)
-    assert all(isinstance(seconds, float) and 0 <= seconds < TOOL_SECONDS for seconds in first_token_seconds), (
-        first_token_seconds
-    )
+    tool_started: Final = min(_seconds(row, "started") for row in rows if row["call_type"] == "call_mcp_tool")
+    assert all(
+        _seconds(row, "started") <= _seconds(row, "first_token") < tool_started
+        for row in rows
+        if row["call_type"] == call_type
+    ), rows
