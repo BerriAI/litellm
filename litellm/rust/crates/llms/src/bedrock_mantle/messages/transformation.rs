@@ -100,6 +100,7 @@ const CONTEXT_MANAGEMENT_EDITS: [(&str, &str); 3] = [
 const BEDROCK_ROUTE_REQUEST_SETTINGS: InvokeRequestSettings = InvokeRequestSettings {
     beta_headers_provider: BetaProvider::BedrockMantle,
     filters_caller_betas: false,
+    keeps_task_budgets_beta_with_a_task_budget: false,
     drops_dangerous_tool_use_beta_without_safeguards: false,
     adds_interleaved_beta_for_injected_thinking: true,
     extra_allowed_top_level_fields: &MANTLE_ALLOWED_TOP_LEVEL_FIELDS,
@@ -1574,6 +1575,45 @@ mod tests {
         assert_eq!(
             header(&headers, "anthropic-beta"),
             vec!["dangerous-tool-use-2026-09-03"]
+        );
+    }
+
+    #[rstest]
+    #[case::bedrock_mantle(&BEDROCK_MANTLE_MESSAGES_CONFIG)]
+    #[case::bedrock_mantle_route(&BEDROCK_MANTLE_ROUTE_MESSAGES_CONFIG)]
+    fn a_task_budget_does_not_change_the_betas_mantle_sends(
+        #[case] config: &dyn BaseMessagesConfig,
+    ) {
+        let context = MessagesTransformContext::new(
+            MessagesModelCapabilities {
+                bedrock: crate::base_llm::messages::context::BedrockCapabilities {
+                    supports_output_config: true,
+                    ..crate::base_llm::messages::context::BedrockCapabilities::default()
+                },
+                ..MessagesModelCapabilities::default()
+            },
+            false,
+        );
+        let betas_sent_with = |params: Value| {
+            let request: MessagesRequest =
+                serde_json::from_value(request("claude-test", params)).unwrap();
+            let (_, headers) = config
+                .finalize_request(
+                    request,
+                    headers(&[("anthropic-beta", "task-budgets-2026-03-13")]),
+                    &context,
+                )
+                .unwrap();
+            header(&headers, "anthropic-beta")
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            betas_sent_with(
+                json!({"output_config": {"task_budget": {"type": "tokens", "total": 20000}}})
+            ),
+            betas_sent_with(json!({}))
         );
     }
 
