@@ -4765,13 +4765,15 @@ def test_the_callers_token_limit_replaces_an_openai_config_token_limit(
 
 
 @pytest.mark.usefixtures("provider_config_defaults")
-def test_an_openai_config_default_the_model_rejects_raises_without_drop_params(openai_chat_route: respx.Route):
+@pytest.mark.parametrize("drop_params", [False, True], ids=["without-drop-params", "with-drop-params"])
+def test_an_openai_config_default_other_than_a_token_limit_is_sent_as_set(
+    drop_params: bool, openai_chat_route: respx.Route
+):
     litellm.OpenAIConfig(temperature=0)
 
-    with pytest.raises(litellm.UnsupportedParamsError, match="temperature"):
-        _openai_chat("gpt-5.4-mini", reasoning_effort="low")
+    _openai_chat("gpt-5.4-mini", reasoning_effort="low", drop_params=drop_params)
 
-    assert openai_chat_route.called is False
+    assert _REQUEST_BODY.validate_json(openai_chat_route.calls.last.request.content)["temperature"] == 0
 
 
 @pytest.mark.usefixtures("provider_config_defaults")
@@ -4781,15 +4783,6 @@ def test_the_callers_value_keeps_an_openai_config_default_the_model_rejects_out(
     _openai_chat("gpt-5.4-mini", reasoning_effort="low", temperature=1)
 
     assert _REQUEST_BODY.validate_json(openai_chat_route.calls.last.request.content)["temperature"] == 1
-
-
-@pytest.mark.usefixtures("provider_config_defaults")
-def test_drop_params_drops_an_openai_config_default_the_model_rejects(openai_chat_route: respx.Route):
-    litellm.OpenAIConfig(temperature=0)
-
-    _openai_chat("gpt-5.4-mini", reasoning_effort="low", drop_params=True)
-
-    assert "temperature" not in _REQUEST_BODY.validate_json(openai_chat_route.calls.last.request.content)
 
 
 @pytest.mark.usefixtures("provider_config_defaults")
@@ -4861,40 +4854,6 @@ def test_an_openai_config_default_litellm_does_not_list_for_the_model_is_still_s
     assert _REQUEST_BODY.validate_json(openai_chat_route.calls.last.request.content)[field] == 0.1
 
 
-def _sent_and_warned(
-    field: str, route: respx.Route, caplog: pytest.LogCaptureFixture, **params: object
-) -> tuple[bool, bool]:
-    litellm.utils._warned_dropped_params.clear()
-    caplog.clear()
-    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
-        _openai_chat("gpt-5.4-mini", **params)
-    sent: Final = field in _REQUEST_BODY.validate_json(route.calls.last.request.content)
-    warned: Final = any(
-        "Dropping unsupported params" in record.getMessage() and field in record.getMessage()
-        for record in caplog.records
-    )
-    return sent, warned
-
-
-@pytest.mark.usefixtures("provider_config_defaults")
-@pytest.mark.parametrize("drop_switch", ["request", "global"])
-@pytest.mark.parametrize("field, value", [("stop", ["."]), ("frequency_penalty", 0.1)], ids=["stop", "penalty"])
-def test_drop_params_treats_an_openai_config_default_litellm_does_not_list_like_the_same_call_value(
-    field: str,
-    value: object,
-    drop_switch: str,
-    openai_chat_route: respx.Route,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-):
-    monkeypatch.setattr(litellm, "drop_params", drop_switch == "global")
-    request_drop: Final = {"drop_params": True} if drop_switch == "request" else {}
-    from_call: Final = _sent_and_warned(field, openai_chat_route, caplog, **request_drop, **{field: value})
-    litellm.OpenAIConfig(**{field: value})
-
-    assert _sent_and_warned(field, openai_chat_route, caplog, **request_drop) == from_call == (False, True)
-
-
 @pytest.mark.usefixtures("provider_config_defaults")
 def test_an_openai_compatible_provider_gets_an_openai_config_default_its_params_do_not_list(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
@@ -4913,6 +4872,26 @@ def test_an_openai_compatible_provider_gets_an_openai_config_default_its_params_
     )
 
     assert _REQUEST_BODY.validate_json(nvidia_route.calls.last.request.content)["n"] == 2
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
+def test_a_config_token_limit_a_provider_does_not_list_is_still_sent_under_drop_params(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    nscale_route: Final = respx_mock.post("https://inference.api.nscale.com/v1/chat/completions").respond(
+        json=_OPENAI_CHAT_ANSWER
+    )
+    litellm.OpenAIConfig(max_completion_tokens=40)
+
+    litellm.completion(
+        model="nscale/Qwen/Qwen3.8-27B",
+        messages=[{"role": "user", "content": "hello"}],
+        api_key="fake-key",
+        drop_params=True,
+    )
+
+    assert _REQUEST_BODY.validate_json(nscale_route.calls.last.request.content)["max_completion_tokens"] == 40
 
 
 @pytest.mark.usefixtures("provider_config_defaults")

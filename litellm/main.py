@@ -4895,14 +4895,14 @@ def _with_config_defaults(
     base_model: str | None,
     api_base: str | None,
     allowed_openai_params: object,
-    drops_unsupported: bool,
 ) -> _CallParams:
     config: Final = _chat_config_defaults(chat_handler, azure_detection_model)
     unset: Final = _unset_config_defaults(config, requested_args)
-    mapped: Final = (
-        frozenset(unset)
-        if drops_unsupported or not unset
-        else frozenset(unset).intersection(
+    unset_limits: Final = frozenset(unset.keys() & _TOKEN_LIMIT_ARGS)
+    mapped: Final[frozenset[str]] = (
+        frozenset()
+        if not unset_limits
+        else unset_limits.intersection(
             supported_chat_params(
                 model=model,
                 custom_llm_provider=custom_llm_provider,
@@ -5706,7 +5706,6 @@ def completion(
             base_model=deployment_base_model,
             api_base=api_base,
             allowed_openai_params=allowed_openai_params,
-            drops_unsupported=drop_unsupported_reasoning,
         )
         mapping_special_params: Final = MappingProxyType(dict(provider_params))
 
