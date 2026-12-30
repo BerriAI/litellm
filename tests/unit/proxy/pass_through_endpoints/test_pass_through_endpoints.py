@@ -7340,6 +7340,16 @@ class _TagModeGuardrail(CustomGuardrail):
         return inputs
 
 
+class _RefusingGuardrail(CustomGuardrail):
+    def __init__(self, *, event_hook: Mode | GuardrailEventHooks) -> None:
+        super().__init__(guardrail_name="refusing", event_hook=event_hook, default_on=True)
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> None:
+        raise HTTPException(status_code=400, detail="refused")
+
+
 class _MasksBeforeRefusesDuring(CustomGuardrail):
     def __init__(self, *, event_hook: Mode | GuardrailEventHooks) -> None:
         super().__init__(guardrail_name="two-steps", event_hook=event_hook, default_on=True)
@@ -7458,23 +7468,27 @@ async def test_pass_through_checks_the_prompt_of_a_request_routed_to_during_call
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("event_hook", "status", "forwarded_messages"),
+    ("guardrail", "status", "forwarded_messages"),
     [
-        (GuardrailEventHooks.during_call, 400, []),
-        (GuardrailEventHooks.pre_call, 200, [[{"role": "user", "content": "masked"}]]),
+        (_MasksBeforeRefusesDuring(event_hook=GuardrailEventHooks.during_call), 400, []),
+        (
+            _MasksBeforeRefusesDuring(event_hook=GuardrailEventHooks.pre_call),
+            200,
+            [[{"role": "user", "content": "masked"}]],
+        ),
+        (_RefusingGuardrail(event_hook=GuardrailEventHooks.during_call), 400, []),
     ],
+    ids=["during-call-check", "pre-call-hook", "pre-call-hook-of-a-guardrail-with-no-during-call-check"],
 )
 async def test_pass_through_runs_the_hook_of_the_step_a_request_is_routed_to(
-    event_hook: GuardrailEventHooks,
+    guardrail: CustomGuardrail,
     status: int,
     forwarded_messages: list[list[Mapping[str, object]]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     body: Final = {"model": "claude-haiku-5-5", "messages": [{"role": "user", "content": "hello"}]}
 
-    answered, upstream_bodies = await _send_past_guardrail(
-        _MasksBeforeRefusesDuring(event_hook=event_hook), "curl/8.0", body, monkeypatch
-    )
+    answered, upstream_bodies = await _send_past_guardrail(guardrail, "curl/8.0", body, monkeypatch)
 
     assert answered == status
     assert [upstream_body["messages"] for upstream_body in upstream_bodies] == forwarded_messages
@@ -9154,10 +9168,9 @@ async def test_websocket_passthrough_team_guardrail_follows_the_key_team(key_tea
         (Mode(tags={_UA_TAG: "during_call"}, default="logging_only"), True),
         (Mode(tags={"User-Agent: other-client": "during_call"}, default="logging_only"), False),
         (GuardrailEventHooks.during_call, True),
-        (GuardrailEventHooks.pre_call, False),
     ],
 )
-async def test_websocket_passthrough_runs_the_during_call_check_of_a_session_routed_to_during_call(
+async def test_websocket_passthrough_runs_a_check_routed_to_during_call(
     event_hook: Mode | GuardrailEventHooks, runs: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from starlette.websockets import WebSocketState
@@ -9167,7 +9180,7 @@ async def test_websocket_passthrough_runs_the_during_call_check_of_a_session_rou
     monkeypatch.setattr(
         "litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache())
     )
-    monkeypatch.setattr(litellm, "callbacks", [_MasksBeforeRefusesDuring(event_hook=event_hook)])
+    monkeypatch.setattr(litellm, "callbacks", [_RefusingGuardrail(event_hook=event_hook)])
     connect: Final = MagicMock(return_value=upstream)
     monkeypatch.setattr("litellm.proxy.pass_through_endpoints.pass_through_endpoints.connect", connect)
     websocket: Final = MagicMock()
@@ -9178,7 +9191,7 @@ async def test_websocket_passthrough_runs_the_during_call_check_of_a_session_rou
     websocket.headers = {"user-agent": "claude-cli/2.0"}
     websocket.client_state = WebSocketState.CONNECTED
 
-    with pytest.raises(HTTPException, match="refused during the call") if runs else nullcontext():
+    with pytest.raises(HTTPException, match="refused") if runs else nullcontext():
         await websocket_passthrough_request(
             websocket=websocket,
             target="wss://api.openai.com/v1/realtime?model=gpt-realtime",

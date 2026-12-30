@@ -1244,6 +1244,16 @@ class _ChecksOnlyDuringTheCall(CustomGuardrail):
         return "looks fine"
 
 
+class _ChecksOnlyBeforeTheCall(CustomGuardrail):
+    def __init__(self, event_hook: GuardrailEventHooks | None) -> None:
+        super().__init__(guardrail_name="pre-only", default_on=True, event_hook=event_hook)
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+    ) -> dict:
+        return {**data, "messages": [{"role": "user", "content": "masked"}]}
+
+
 async def _pre_call_step(
     proxy_logging: ProxyLogging, auth: UserAPIKeyAuth, data: Dict[str, Any], *, without_during_call_step: bool
 ) -> Dict[str, Any] | str:
@@ -1266,6 +1276,8 @@ async def _pre_call_step(
         (_ChecksEachStepDifferently(None), False, False, "masked"),
         (_ChecksOnlyDuringTheCall(GuardrailEventHooks.during_call), True, False, "refused by its during-call check"),
         (_ChecksOnlyDuringTheCall(GuardrailEventHooks.pre_call), True, False, "here is my SECRET"),
+        (_ChecksOnlyBeforeTheCall(GuardrailEventHooks.during_call), True, False, "masked"),
+        (_ChecksOnlyBeforeTheCall(GuardrailEventHooks.during_call), False, False, "here is my SECRET"),
         (
             _ChecksEachStepDifferently(
                 GuardrailEventHooks.during_call, stream_scope={"during_call": "non_streaming"}
@@ -1283,6 +1295,8 @@ async def _pre_call_step(
         "every-step-leaves-the-during-call-check-to-its-step",
         "only-a-during-call-hook",
         "only-a-during-call-hook-routed-to-pre-call",
+        "only-a-pre-call-hook-routed-to-during-call",
+        "only-a-pre-call-hook-waits-for-the-during-call-step",
         "during-call-stream-scope-still-applies",
     ],
 )

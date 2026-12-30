@@ -2729,7 +2729,7 @@ class _RoutesRequestsToSteps(Protocol):
     def should_run_guardrail(self, data: Mapping[str, object], event_type: GuardrailEventHooks) -> bool: ...
 
 
-def _runs_during_call_check_before_the_call(
+def _routed_to_a_missing_during_call_step(
     callback: _RoutesRequestsToSteps, data: Mapping[str, object], event_type: GuardrailEventHooks
 ) -> bool:
     return (
@@ -3844,10 +3844,16 @@ class ProxyLogging:
         if event_type is GuardrailEventHooks.pre_call and call_type in MCP_GUARDRAIL_CALL_TYPES:
             event_type = GuardrailEventHooks.pre_mcp_call
 
-        runs_during_call_check: Final = _runs_during_call_check_before_the_call(callback, data, event_type)
+        routed_to_during_call: Final = _routed_to_a_missing_during_call_step(callback, data, event_type)
+        runs_during_call_check: Final = routed_to_during_call and (
+            routes_through_apply_guardrail(callback) or _overrides_moderation_hook(callback)
+        )
+        runs_pre_call_hook: Final = callback.should_run_guardrail(data=data, event_type=event_type) is True or (
+            routed_to_during_call and not runs_during_call_check
+        )
 
         # Check if the guardrail should run for this request
-        if callback.should_run_guardrail(data=data, event_type=event_type) is not True:
+        if not runs_pre_call_hook:
             if runs_during_call_check:
                 await self._run_during_call_guardrail(
                     callback=callback,
@@ -4348,7 +4354,7 @@ class ProxyLogging:
             isinstance(callback, CustomGuardrail)
             and (
                 callback.should_run_guardrail(data=request_data, event_type=event_type)
-                or _runs_during_call_check_before_the_call(callback, request_data, event_type)
+                or _routed_to_a_missing_during_call_step(callback, request_data, event_type)
             )
             for callback in caps.resolved_callbacks
         )
