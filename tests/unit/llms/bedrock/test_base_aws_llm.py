@@ -42,6 +42,7 @@ from litellm.llms.bedrock.web_identity_session_policy import (
     session_policy_document,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.types.llms.bedrock import AwsSessionTag
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 # Global variable for the base_aws_llm.py file path
@@ -2652,18 +2653,21 @@ def test_irsa_same_account_assume_role_sends_session_tags(tmp_path):
     ids=["tags", "no-tags", "empty-tags"],
 )
 def test_web_identity_login_warns_that_session_tags_are_not_sent(
-    aws_session_tags, expected_warnings, caplog, monkeypatch
-):
+    aws_session_tags: list[AwsSessionTag] | None,
+    expected_warnings: int,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """AssumeRoleWithWebIdentity has no Tags parameter, so configured tags are reported instead of dropped silently."""
     monkeypatch.setenv("UNIT_WEB_IDENTITY_TOKEN", "web-identity-jwt")
-    sts = MagicMock()
+    sts: Final = MagicMock()
     sts.assume_role_with_web_identity.return_value = {
         "Credentials": {"AccessKeyId": "ASIAWEBIDENTITY", "SecretAccessKey": "secret", "SessionToken": "token"},
         "PackedPolicySize": 1,
     }
 
     with patch("boto3.client", return_value=sts), caplog.at_level("WARNING", logger="LiteLLM"):
-        credentials = tuple(
+        credentials: Final = tuple(
             BaseAWSLLM().get_credentials(
                 aws_web_identity_token="oidc/env/UNIT_WEB_IDENTITY_TOKEN",
                 aws_role_name=_TAGGED_ROLE_ARN,
@@ -2677,7 +2681,7 @@ def test_web_identity_login_warns_that_session_tags_are_not_sent(
     assert tuple(item.access_key for item in credentials) == ("ASIAWEBIDENTITY", "ASIAWEBIDENTITY")
     assert sts.assume_role_with_web_identity.call_count == 1
     assert "Tags" not in sts.assume_role_with_web_identity.call_args.kwargs
-    unapplied = [
+    unapplied: Final = [
         record.getMessage()
         for record in caplog.records
         if record.levelname == "WARNING" and "aws_session_tags" in record.getMessage()
@@ -2686,10 +2690,12 @@ def test_web_identity_login_warns_that_session_tags_are_not_sent(
     assert all(_TAGGED_ROLE_ARN in message and "'env'" in message and "'team'" in message for message in unapplied)
 
 
-def test_failed_web_identity_login_logs_no_tag_warning(caplog, monkeypatch):
+def test_failed_web_identity_login_logs_no_tag_warning(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The tag warning describes credentials STS issued, so a login STS refuses logs only its own error."""
     monkeypatch.setenv("UNIT_WEB_IDENTITY_TOKEN", "web-identity-jwt")
-    sts = MagicMock()
+    sts: Final = MagicMock()
     sts.exceptions.InvalidIdentityTokenException = type("InvalidIdentityTokenException", (Exception,), {})
     sts.assume_role_with_web_identity.side_effect = ClientError(
         {"Error": {"Code": "ServiceUnavailable", "Message": "sts unavailable"}}, "AssumeRoleWithWebIdentity"
@@ -2718,14 +2724,17 @@ def test_failed_web_identity_login_logs_no_tag_warning(caplog, monkeypatch):
     ids=["bedrock-request", "non-bedrock-caller"],
 )
 def test_web_identity_login_warns_once_that_identity_tags_are_not_sent(
-    litellm_params, expected_warnings, caplog, monkeypatch
-):
+    litellm_params: Mapping[str, object] | None,
+    expected_warnings: int,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """bedrock_session_tag_fields never reach AssumeRoleWithWebIdentity, so a Bedrock web identity deployment reports
     it once per role instead of dropping the caller tags silently."""
     monkeypatch.setattr(litellm, "bedrock_session_tag_fields", ["user_api_key_team_id"])
     monkeypatch.setenv("UNIT_WEB_IDENTITY_TOKEN", "web-identity-jwt")
-    role = f"arn:aws:iam::123456789012:role/identity-tags-{uuid.uuid4().hex}"
-    sts = MagicMock()
+    role: Final = f"arn:aws:iam::123456789012:role/identity-tags-{uuid.uuid4().hex}"
+    sts: Final = MagicMock()
     sts.assume_role_with_web_identity.return_value = {
         "Credentials": {"AccessKeyId": "ASIAWEBIDENTITY", "SecretAccessKey": "secret", "SessionToken": "token"},
         "PackedPolicySize": 1,
@@ -2743,7 +2752,7 @@ def test_web_identity_login_warns_once_that_identity_tags_are_not_sent(
 
     assert sts.assume_role_with_web_identity.call_count == 2
     assert all("Tags" not in call.kwargs for call in sts.assume_role_with_web_identity.call_args_list)
-    unapplied = [
+    unapplied: Final = [
         record.getMessage()
         for record in caplog.records
         if record.levelname == "WARNING" and "bedrock_session_tag_fields" in record.getMessage()
@@ -2752,10 +2761,12 @@ def test_web_identity_login_warns_once_that_identity_tags_are_not_sent(
     assert all(role in message and "user_api_key_team_id" in message for message in unapplied)
 
 
-def test_assume_role_login_sends_tags_without_the_web_identity_warnings(caplog, monkeypatch):
+def test_assume_role_login_sends_tags_without_the_web_identity_warnings(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """AssumeRole carries static and caller tags to STS, so none of the web identity warnings fire for it."""
     monkeypatch.setattr(litellm, "bedrock_session_tag_fields", ["user_api_key_team_id"])
-    sts = MagicMock()
+    sts: Final = MagicMock()
     sts.assume_role.return_value = {
         "Credentials": {
             "AccessKeyId": "ASIAASSUMED",
@@ -2770,7 +2781,7 @@ def test_assume_role_login_sends_tags_without_the_web_identity_warnings(caplog, 
         patch("boto3.client", return_value=sts),
         caplog.at_level("WARNING", logger="LiteLLM"),
     ):
-        credentials = BaseAWSLLM().get_credentials(
+        credentials: Final = BaseAWSLLM().get_credentials(
             aws_role_name=_TAGGED_ROLE_ARN,
             aws_session_name="assume-role-session",
             aws_region_name="us-east-1",
@@ -2783,12 +2794,14 @@ def test_assume_role_login_sends_tags_without_the_web_identity_warnings(caplog, 
     assert [record.getMessage() for record in caplog.records if "are not applied" in record.getMessage()] == []
 
 
-def test_web_identity_token_without_session_name_still_warns_that_identity_tags_are_not_sent(caplog, monkeypatch):
+def test_web_identity_token_without_session_name_still_warns_that_identity_tags_are_not_sent(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """With no session name the login falls back to AssumeRole, yet caller tags are still skipped for a web identity
     deployment, so the warning names the fields that would have become tags and no others."""
     monkeypatch.setattr(litellm, "bedrock_session_tag_fields", ["user_api_key_team_id", "spend_logs_metadata"])
-    role = f"arn:aws:iam::123456789012:role/identity-tags-{uuid.uuid4().hex}"
-    sts = MagicMock()
+    role: Final = f"arn:aws:iam::123456789012:role/identity-tags-{uuid.uuid4().hex}"
+    sts: Final = MagicMock()
     sts.get_caller_identity.return_value = {"Arn": "arn:aws:sts::123456789012:assumed-role/proxy/session"}
     sts.assume_role.return_value = {
         "Credentials": {
@@ -2816,16 +2829,16 @@ def test_web_identity_token_without_session_name_still_warns_that_identity_tags_
     assert role in message and "user_api_key_team_id" in message and "spend_logs_metadata" not in message
 
 
-def test_session_tags_without_a_role_warn_once_that_no_assume_role_carries_them(caplog):
+def test_session_tags_without_a_role_warn_once_that_no_assume_role_carries_them(caplog: pytest.LogCaptureFixture) -> None:
     """Static keys make no STS call, so configured tags are reported once instead of dropped silently."""
-    tags = [{"Key": f"cost-center-{uuid.uuid4().hex[:8]}", "Value": "growth"}]
+    tags: Final[list[AwsSessionTag]] = [{"Key": f"cost-center-{uuid.uuid4().hex[:8]}", "Value": "growth"}]
 
     with (
         patch.dict(os.environ, _os_environ_without_aws_keys(), clear=True),
         patch("boto3.client") as boto3_client,
         caplog.at_level("WARNING", logger="LiteLLM"),
     ):
-        credentials = tuple(
+        credentials: Final = tuple(
             BaseAWSLLM().get_credentials(
                 aws_access_key_id="AKIASTATIC",
                 aws_secret_access_key="static-secret",

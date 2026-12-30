@@ -41,7 +41,9 @@ fn identity<'a>(params: &'a SessionIdentity, field: &str) -> Option<&'a str> {
         })
 }
 
-static UNAPPLIED_TAG_FIELDS_WARNED: LazyLock<Mutex<HashSet<(String, Vec<String>)>>> =
+type WarnedRoleFields = HashSet<(String, Vec<String>)>;
+
+static UNAPPLIED_TAG_FIELDS_WARNED: LazyLock<Mutex<WarnedRoleFields>> =
     LazyLock::new(Mutex::default);
 
 const UNAPPLIED_TAG_FIELDS_WARNED_CAP: usize = 1024;
