@@ -154,6 +154,7 @@ class RouterVectorStoreEmbeddingExecutor:
 class SearchAgain:
     params: VectorStoreSearchOptionalRequestParams
     keep: int
+    answered: Callable[[], None]
 
 
 class BaseVectorStoreConfig:
@@ -340,9 +341,6 @@ class BaseVectorStoreConfig:
         page: VectorStoreSearchResponse,
         sent: VectorStoreSearchOptionalRequestParams,
     ) -> SearchAgain | None:
-        return None
-
-    def search_again_answered(self, response: httpx.Response) -> None:
         return None
 
     def calculate_vector_store_cost(

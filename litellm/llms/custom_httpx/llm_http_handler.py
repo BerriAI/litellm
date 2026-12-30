@@ -830,16 +830,16 @@ def _time_left(timeout: float | httpx.Timeout | None, elapsed: float) -> float |
         return seconds - elapsed
     if isinstance(timeout, httpx.Timeout):
         return httpx.Timeout(
-            connect=_less(timeout.connect, elapsed),
+            connect=timeout.connect,
             read=_less(timeout.read, elapsed),
             write=_less(timeout.write, elapsed),
-            pool=_less(timeout.pool, elapsed),
+            pool=timeout.pool,
         )
     return timeout
 
 
 def _time_spent(left: float | httpx.Timeout | None) -> bool:
-    phases: Final = (left.connect, left.read, left.write, left.pool) if isinstance(left, httpx.Timeout) else (left,)
+    phases: Final = (left.read, left.write) if isinstance(left, httpx.Timeout) else (left,)
     return any(isinstance(seconds, (int, float)) and seconds <= 0 for seconds in phases)
 
 
@@ -892,7 +892,7 @@ def _search_with_follow_up(
     logging_obj.record_recovered_provider_errors(())
     if _fewer_hits(follow_up, page):
         return page
-    provider_config.search_again_answered(follow_up_response)
+    again.answered()
     return _at_most(follow_up, again.keep)
 
 
@@ -919,7 +919,7 @@ async def _asearch_with_follow_up(
     logging_obj.record_recovered_provider_errors(())
     if _fewer_hits(follow_up, page):
         return page
-    provider_config.search_again_answered(follow_up_response)
+    again.answered()
     return _at_most(follow_up, again.keep)
 
 

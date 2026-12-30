@@ -1,6 +1,6 @@
 import re
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
 from itertools import chain, product
 from types import MappingProxyType
@@ -236,6 +236,12 @@ def _may_follow_up(store: str, dropped: frozenset[str]) -> bool:
     return probe is None or time.monotonic() - probe[0] > _PROBE_AGAIN_AFTER_SECONDS
 
 
+def _learn(store: str, probe: tuple[float, frozenset[str]]) -> None:
+    _FILLED_STORES[store] = _FILLED_STORES.get(store, frozenset()) | probe[1]
+    if _PROBES.get(store) is probe:
+        _PROBES.pop(store, None)
+
+
 def _members(aws_filter: object, operator: str) -> Sequence[object] | None:
     mapping: Final = as_str_mapping(aws_filter)
     return None if mapping is None else as_object_list(mapping.get(operator))
@@ -252,7 +258,13 @@ def _excluding(disjunct: object, exclusion: Mapping[str, object]) -> Mapping[str
     return None if _is_logical(disjunct) else {"andAll": [disjunct, exclusion]}
 
 
+def _flattened(disjuncts: Sequence[object]) -> Iterator[object]:
+    for disjunct in disjuncts:
+        yield from _members(disjunct, "orAll") or (disjunct,)
+
+
 def _without_modalities(sent_filter: object, modalities: frozenset[str]) -> Mapping[str, object] | None:
+    # bounded-ok: a Bedrock metadata filter, not SQL, listing at most the three non-text modalities
     exclusion: Final[Mapping[str, object]] = {"notIn": {"key": _MODALITY_KEY, "value": sorted(modalities)}}
     if sent_filter is None:
         return exclusion
@@ -262,7 +274,7 @@ def _without_modalities(sent_filter: object, modalities: frozenset[str]) -> Mapp
     disjuncts: Final = _members(sent_filter, "orAll")
     if disjuncts is None or not any(_is_logical(member) for member in disjuncts):
         return {"andAll": [sent_filter, exclusion]}
-    distributed: Final = tuple(_excluding(member, exclusion) for member in disjuncts)
+    distributed: Final = tuple(_excluding(member, exclusion) for member in _flattened(disjuncts))
     return None if None in distributed else {"orAll": list(distributed)}
 
 
@@ -686,13 +698,6 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
                 headers=response.headers,
             )
 
-    def search_again_answered(self, response: httpx.Response) -> None:
-        store: Final = _store(response.request.url)
-        probe: Final = _PROBES.get(store)
-        if probe is not None:
-            _FILLED_STORES[store] = _FILLED_STORES.get(store, frozenset()) | probe[1]
-            del _PROBES[store]
-
     def search_again(
         self,
         response: httpx.Response,
@@ -718,10 +723,12 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
         store: Final = _store(response.request.url)
         if follow_up_filter is None or not _may_follow_up(store, dropped):
             return None
-        _PROBES[store] = (time.monotonic(), dropped)
+        probe: Final = (time.monotonic(), dropped)
+        _PROBES[store] = probe
         return SearchAgain(
             params={**sent, "max_num_results": wanted, "filters": dict(follow_up_filter)},
             keep=wanted,
+            answered=lambda: _learn(store, probe),
         )
 
     # Vector store creation is not yet implemented
