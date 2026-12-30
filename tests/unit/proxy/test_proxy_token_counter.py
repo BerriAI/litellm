@@ -6532,6 +6532,12 @@ _PROFILE_KEYS: Final = {
     "aws_region_name": "us-east-1",
 }
 _INVALID_MODEL_ID: Final = {"message": "The provided model identifier is invalid."}
+_BEDROCK_HOSTS: Final = (
+    "bedrock.us-east-1.amazonaws.com",
+    "bedrock-runtime.us-east-1.amazonaws.com",
+    "bedrock-mantle.us-east-1.api.aws",
+)
+_UNREACHABLE_CONTROL_PLANE: Final = "https://bedrock-control.private.example"
 
 
 def _profile_arn(label: str) -> str:
@@ -6543,6 +6549,7 @@ class _BedrockWithProfiles:
     def __init__(self, fronted_models: Mapping[str, str], profile_status: int = 200) -> None:
         self.fronted_models: Final = fronted_models
         self.profile_status: Final = profile_status
+        self.lookups: int = 0
         self.count_paths: tuple[str, ...] = ()
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -6557,6 +6564,7 @@ class _BedrockWithProfiles:
         return httpx.Response(400, json=_INVALID_MODEL_ID, request=request)
 
     def _profile(self, request: httpx.Request) -> httpx.Response:
+        self.lookups += 1
         if self.profile_status != 200:
             return httpx.Response(
                 self.profile_status, headers={"x-amzn-errortype": "AccessDeniedException"}, request=request
@@ -6566,36 +6574,42 @@ class _BedrockWithProfiles:
         return httpx.Response(200, json={"models": [{"modelArn": model_arn}]}, request=request)
 
 
+@contextmanager
+def _serving_bedrock(bedrock: _BedrockWithProfiles) -> Iterator[None]:
+    with respx.mock(assert_all_called=False) as aws:
+        for host in _BEDROCK_HOSTS:
+            aws.route(host=host).mock(side_effect=bedrock)
+        aws.route(host=httpx.URL(_UNREACHABLE_CONTROL_PLANE).host).respond(503)
+        yield
+
+
 def _serve_profile_deployments(
     monkeypatch: pytest.MonkeyPatch,
-    bedrock: _BedrockWithProfiles,
     deployments: Mapping[str, tuple[str, Mapping[str, object]]],
+    extra_params: Mapping[str, Mapping[str, object]] = MappingProxyType({}),
 ) -> None:
-    from litellm.llms.custom_httpx.http_handler import HTTPHandler
-
-    counter: Final = BedrockTokenCounter(client=AsyncHTTPHandler(transport=httpx.MockTransport(bedrock)))
     monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
-    monkeypatch.setattr(
-        litellm, "module_level_client", HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(bedrock)))
-    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(
         litellm.proxy.proxy_server,
         "llm_router",
         Router(
             model_list=[
-                {"model_name": name, "litellm_params": {**_PROFILE_KEYS, "model": model}, "model_info": model_info}
+                {
+                    "model_name": name,
+                    "litellm_params": {**_PROFILE_KEYS, **extra_params.get(name, {}), "model": model},
+                    "model_info": model_info,
+                }
                 for name, (model, model_info) in deployments.items()
             ]
         ),
     )
-    monkeypatch.setattr(
-        litellm.proxy.proxy_server, "_get_provider_token_counter", lambda deployment, model: (counter, model, "bedrock")
-    )
 
 
-async def _count_on(model_name: str) -> TokenCountResponse:
+async def _count_on(model_name: str, call_endpoint: bool = True) -> TokenCountResponse:
     return await count_request_tokens(
-        request=TokenCountRequest(model=model_name, messages=[{"role": "user", "content": "hi"}]), call_endpoint=True
+        request=TokenCountRequest(model=model_name, messages=[{"role": "user", "content": "hi"}]),
+        call_endpoint=call_endpoint,
     )
 
 
@@ -6608,20 +6622,20 @@ async def test_application_inference_profile_counts_like_the_same_deployment_wit
     arn: Final = _profile_arn(f"counts-like-base-model {route} {fronted_model}")
     bedrock: Final = _BedrockWithProfiles({arn: fronted_model})
     _serve_profile_deployments(
-        monkeypatch,
-        bedrock,
-        {"profile": (f"{route}{arn}", {}), "based": (f"{route}{arn}", {"base_model": fronted_model})},
+        monkeypatch, {"profile": (f"{route}{arn}", {}), "based": (f"{route}{arn}", {"base_model": fronted_model})}
     )
 
-    profile: Final = await _count_on("profile")
-    profile_paths: Final = bedrock.count_paths
-    based: Final = await _count_on("based")
+    with _serving_bedrock(bedrock):
+        profile: Final = await _count_on("profile")
+        profile_paths: Final = bedrock.count_paths
+        based: Final = await _count_on("based")
 
     assert (profile.total_tokens, profile.count_source, profile_paths) == (
         based.total_tokens,
         based.count_source,
         bedrock.count_paths[len(profile_paths) :],
     )
+    assert profile_paths
     assert not any(arn.rpartition("/")[2] in path for path in profile_paths)
 
 
@@ -6638,12 +6652,54 @@ async def test_arn_deployment_whose_model_is_unknown_answers_a_local_estimate_wi
     monkeypatch: pytest.MonkeyPatch, model: str
 ):
     bedrock: Final = _BedrockWithProfiles({}, profile_status=403)
-    _serve_profile_deployments(monkeypatch, bedrock, {"arn": (model, {})})
+    _serve_profile_deployments(monkeypatch, {"arn": (model, {})})
 
-    counted: Final = await _count_on("arn")
+    with _serving_bedrock(bedrock):
+        counted: Final = await _count_on("arn")
 
     assert (counted.count_source, bedrock.count_paths) == ("local_estimate", ())
     assert counted.total_tokens > 0
+
+
+@pytest.mark.parametrize(
+    "private_params",
+    [
+        {"api_base": "https://bedrock-runtime.us-east-1.amazonaws.com"},
+        {"aws_bedrock_control_plane_endpoint": _UNREACHABLE_CONTROL_PLANE},
+    ],
+    ids=["api_base, no lookup", "control plane answers 503"],
+)
+@pytest.mark.asyncio
+async def test_a_profile_deployment_that_cannot_look_up_its_profile_estimates_even_after_another_deployment_did(
+    monkeypatch: pytest.MonkeyPatch, private_params: Mapping[str, object]
+):
+    arn: Final = _profile_arn(f"never reuses another deployment's lookup {sorted(private_params)}")
+    bedrock: Final = _BedrockWithProfiles({arn: "anthropic.claude-haiku-4-5-20251001-v1:0"})
+    _serve_profile_deployments(
+        monkeypatch,
+        {"profile": (f"bedrock/{arn}", {}), "private": (f"bedrock/{arn}", {})},
+        {"private": private_params},
+    )
+
+    with _serving_bedrock(bedrock):
+        resolved: Final = await _count_on("profile")
+        private: Final = await _count_on("private")
+
+    assert (resolved.count_source, private.count_source) == ("token_count_model", "local_estimate")
+
+
+@pytest.mark.asyncio
+async def test_a_local_only_count_on_an_application_inference_profile_never_waits_on_its_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    arn: Final = _profile_arn("local-only count skips the lookup")
+    bedrock: Final = _BedrockWithProfiles({arn: "anthropic.claude-haiku-4-5-20251001-v1:0"})
+    _serve_profile_deployments(monkeypatch, {"profile": (f"bedrock/{arn}", {})})
+
+    with _serving_bedrock(bedrock):
+        counted: Final = await _count_on("profile", call_endpoint=False)
+
+    assert (counted.count_source, bedrock.lookups, bedrock.count_paths) == ("local_estimate", 0, ())
 
 
 _LOOP_PROGRESS_TIMEOUT_SECONDS: Final = 5

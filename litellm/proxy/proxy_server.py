@@ -17141,9 +17141,9 @@ async def _claude_model_behind_profile(model: str, params: Mapping[str, object])
     if not arn_marker:
         return None
     from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
-    from litellm.llms.bedrock.application_inference_profile import aclaude_model_behind_profile
+    from litellm.llms.bedrock.application_inference_profile import aclaude_model_from_own_profile_lookup
 
-    return await aclaude_model_behind_profile(
+    return await aclaude_model_from_own_profile_lookup(
         f"arn:{arn_rest}",
         {
             key: value
@@ -17153,7 +17153,9 @@ async def _claude_model_behind_profile(model: str, params: Mapping[str, object])
     )
 
 
-async def _token_count_settings_model(deployment: _TokenCountDeployment, request_model: str) -> tuple[str, str | None]:
+async def _token_count_settings_model(
+    deployment: _TokenCountDeployment, request_model: str, counts_on_provider: bool
+) -> tuple[str, str | None]:
     params: Final = deployment.get("litellm_params", {})
     base_model: Final = _deployment_base_model(deployment)
     if base_model is not None:
@@ -17161,7 +17163,7 @@ async def _token_count_settings_model(deployment: _TokenCountDeployment, request
     model: Final = _non_empty_str(params.get("model"))
     if model is None:
         return request_model, None
-    profile_model: Final = await _claude_model_behind_profile(model, params)
+    profile_model: Final = await _claude_model_behind_profile(model, params) if counts_on_provider else None
     if profile_model is not None:
         return profile_model, None
     return model, _non_empty_str(params.get("custom_llm_provider"))
@@ -18119,7 +18121,11 @@ async def _count_request_tokens(
         deployment or count_route.usable_deployment() or {}
     )
     cost_map_row: Final = await asyncify(cost_map_entry)(
-        *(await _token_count_settings_model(deployment_view, request.model))
+        *(
+            await _token_count_settings_model(
+                deployment_view, request.model, counts_on_provider=call_endpoint is True and deployment is not None
+            )
+        )
     )
     settings: Final = await asyncify(resolve_token_count_settings)(
         configured=deployment_view.get("model_info", {}),

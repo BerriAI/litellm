@@ -313,6 +313,10 @@ async def aclaude_model_behind_profile(
             return _claude_only(model_id)
 
 
+async def aclaude_model_from_own_profile_lookup(model: str, aws_params: Mapping[str, object]) -> str | None:
+    return await aclaude_model_behind_profile(model, aws_params, found_models=InMemoryCache(max_size_in_memory=1))
+
+
 def _look_up(
     model: str,
     aws_params: Mapping[str, object],
