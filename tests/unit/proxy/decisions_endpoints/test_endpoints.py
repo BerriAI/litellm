@@ -3864,3 +3864,87 @@ def test_a_callback_that_turns_off_message_logging_gets_redacted_decisions_param
 
     assert _PROMPT_SECRET not in logged["litellm_params"]
     assert _PROMPT_SECRET not in logged["standard_logging_object"]
+
+
+class _ResponseHeaderHookRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.responses: Final[list[object]] = []  # mutable-ok: collects each response the hook was called with
+
+    async def async_post_call_response_headers_hook(
+        self,
+        data: dict[str, object],
+        user_api_key_dict: UserAPIKeyAuth,
+        response: object,
+        request_headers: dict[str, str] | None = None,
+        litellm_call_info: dict[str, object] | None = None,
+    ) -> dict[str, str] | None:
+        self.responses.append(response)
+        return None
+
+
+@pytest.mark.parametrize("keepalive_seconds", (None, 0.05), ids=("no-keepalive", "keepalive"))
+@pytest.mark.parametrize(
+    ("endpoint", "request_body", "upstream_url", "upstream_answer", "call_type"),
+    (
+        ("/v1/systemone", _REQUEST, "https://api.perplexity.ai/v1/decisions", _RESPONSE, "asystemone"),
+        (
+            "/v1/decisions",
+            _OPENAI_FORMAT_REQUEST,
+            "https://api.perplexity.ai/v1/decisions",
+            _SYSTEMONE_ANSWERS_FOR_OPENAI_REQUEST,
+            "adecisions",
+        ),
+        (
+            "/v1beta/decisions",
+            {"model": "decider", "input": [_GOOGLE_INPUT[0], _GOOGLE_INPUT[2]], "questions": _GOOGLE_QUESTIONS},
+            "https://api.perplexity.ai/v1/decisions",
+            _PPLX_GOOGLE_ANSWER,
+            "asystemone",
+        ),
+        (
+            "/v1/extraction",
+            _EXTRACTION_REQUEST,
+            _CLAIRIC_UPSTREAM,
+            {"result": _CLAIRIC_RESULT, "success": True},
+            "aextraction",
+        ),
+    ),
+    ids=("systemone", "decisions", "google-decisions", "extraction"),
+)
+def test_a_route_that_never_streams_answers_a_stream_request_like_any_other(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint: str,
+    request_body: Mapping[str, object],
+    upstream_url: str,
+    upstream_answer: Mapping[str, object],
+    call_type: str,
+    keepalive_seconds: float | None,
+) -> None:
+    spend_rows: Final = _SpendRowRecorder()
+    header_hooks: Final = _ResponseHeaderHookRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [spend_rows, header_hooks, ProxyDBLogger(spend_writer=lambda: spend_rows)])
+    monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", keepalive_seconds)
+    if call_type == "aextraction":
+        _route_invoice_reader_to_clairic(monkeypatch, drop_params=True)
+
+    async def answer_after_a_keepalive_interval(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.3)
+        return httpx.Response(200, json=upstream_answer)
+
+    upstream: Final = respx_mock.post(upstream_url).mock(side_effect=answer_after_a_keepalive_interval)
+
+    plain: Final = client.post(endpoint, json=request_body)
+    streamed: Final = client.post(endpoint, json={**request_body, "stream": True})
+
+    assert plain.status_code == 200, plain.text
+    assert streamed.status_code == 200, streamed.text
+    assert streamed.headers["content-type"] == plain.headers["content-type"]
+    assert streamed.json() == plain.json()
+    assert all("stream" not in json.loads(call.request.content) for call in upstream.calls)
+    assert [row["call_type"] for row in spend_rows.rows] == [call_type, call_type]
+    assert spend_rows.rows[0]["spend"] > 0
+    assert spend_rows.rows[1]["spend"] == spend_rows.rows[0]["spend"]
+    assert len(header_hooks.responses) == 2

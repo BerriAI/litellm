@@ -3473,6 +3473,14 @@ _NEVER_STREAMING_CALL_TYPES: Final = _SPEECH_CALL_TYPES | frozenset(
         CallTypes.aextraction,
         CallTypes.extraction.value,
         CallTypes.aextraction.value,
+        CallTypes.decisions,
+        CallTypes.adecisions,
+        CallTypes.decisions.value,
+        CallTypes.adecisions.value,
+        CallTypes.systemone,
+        CallTypes.asystemone,
+        CallTypes.systemone.value,
+        CallTypes.asystemone.value,
     }
 )
 
@@ -3500,15 +3508,19 @@ def _is_streaming_request(
         - if "stream=True" in kwargs  (litellm chat completion, litellm text completion, litellm messages)
         - if call_type is generate_content_stream or agenerate_content_stream (litellm google genai)
 
-    Speech and extraction are excluded. Extraction never streams, and "stream=True" on speech asks
-    for the audio bytes to be forwarded as they arrive while the return value is still a single
-    response object, so both are logged like any other non-streaming call.
+    Speech, extraction, and decisions are excluded. Extraction and decisions never stream, and
+    "stream=True" on speech asks for the audio bytes to be forwarded as they arrive while the return
+    value is still a single response object, so all of them are logged like any other non-streaming call.
     """
-    if call_type in _NEVER_STREAMING_CALL_TYPES or call_type in _RESULT_DECIDES_STREAMING_CALL_TYPES:
+    if call_type_never_streams(call_type) or call_type in _RESULT_DECIDES_STREAMING_CALL_TYPES:
         return False
     if "stream" in kwargs and kwargs["stream"] is True:
         return True
     return call_type in _STREAMING_CALL_TYPES
+
+
+def call_type_never_streams(call_type: CallTypes | str) -> bool:
+    return call_type in _NEVER_STREAMING_CALL_TYPES
 
 
 _SchemaT = TypeVar("_SchemaT", bound=JsonValue)

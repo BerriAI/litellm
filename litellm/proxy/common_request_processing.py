@@ -459,6 +459,7 @@ from litellm.types.utils import (
     StandardLoggingPayloadErrorInformation,
     Usage,
 )
+from litellm.utils import call_type_never_streams
 
 # Datadog streaming spans are a no-op when ddtrace is not enabled, but the
 # ``with tracer.trace(...)`` context manager still allocates a NullSpan and
@@ -4715,7 +4716,9 @@ class ProxyBaseLLMRequestProcessing:
                     first_chunk_framing=sse_framing.first_chunk,
                 ),
             ),
-            ping_interval_seconds=ttft_keepalive_interval(self.data, llm_router),
+            ping_interval_seconds=(
+                None if call_type_never_streams(route_type) else ttft_keepalive_interval(self.data, llm_router)
+            ),
             on_late_failure=_audit_late_failure,
             late_framing=ANTHROPIC_LATE_SSE_FRAMING if answers_as_anthropic else sse_framing.late,
             on_passthrough_block=on_passthrough_block,
@@ -4843,7 +4846,9 @@ class ProxyBaseLLMRequestProcessing:
 
         _post_call_guardrails_active: Final = self._has_post_call_guardrails()
 
-        streams: Final = self._is_streaming_request(data=self.data, is_streaming_request=is_streaming_request)
+        streams: Final = not call_type_never_streams(route_type) and self._is_streaming_request(
+            data=self.data, is_streaming_request=is_streaming_request
+        )
         if not streams:
             logging_obj.defer_async_logging = True
 
