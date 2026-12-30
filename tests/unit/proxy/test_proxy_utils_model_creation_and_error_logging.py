@@ -4621,6 +4621,69 @@ def test_an_earlier_connect_timeout_is_not_billed_while_a_read_timeout_is(
         assert attempts[0].response_cost == pytest.approx(24 * 0.25)
 
 
+@pytest.mark.parametrize(
+    ("provider", "expected_attempts"),
+    (
+        pytest.param("openai", 0, id="openai-does-not-bill-a-stream-closed-before-output"),
+        pytest.param("anthropic", 1, id="anthropic-bills-a-stream-closed-before-output"),
+    ),
+)
+def test_an_earlier_stream_ttft_timeout_expiry_is_billed_only_where_the_provider_bills_it(
+    monkeypatch, provider: str, expected_attempts: int
+) -> None:
+    from litellm.exceptions import MidStreamFallbackError
+    from litellm.proxy.utils import _billed_earlier_attempts
+    from litellm.router_rust.invoke.walk import log_retry_into
+
+    deployment_id: Final = "dep-ttft-billing"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        deployment_id,
+        {"litellm_provider": provider, "mode": "chat", "input_cost_per_token": 0.25, "output_cost_per_token": 1.0},
+    )
+    expiry: Final = litellm.Timeout(
+        message="No model output within stream_ttft_timeout=1.0s", model=FAILURE_USAGE_MODEL, llm_provider=provider
+    )
+    expiry.stream_ttft_expired = True  # pyright: ignore[reportAttributeAccessIssue]  # the router's own expiry marker
+    retry_kwargs: dict[str, object] = {
+        "model": "primary",
+        "metadata": {"model_info": {"id": deployment_id}, "attempted_retries": 0},
+    }
+    log_retry_into(
+        retry_kwargs,
+        MidStreamFallbackError(
+            message=str(expiry),
+            model=FAILURE_USAGE_MODEL,
+            llm_provider=provider,
+            original_exception=expiry,
+            is_pre_first_chunk=True,
+        ),
+        lambda _model_id: None,
+    )
+    metadata = retry_kwargs["metadata"]
+    assert isinstance(metadata, dict)
+    (record,) = metadata["previous_models"]
+
+    attempts = _billed_earlier_attempts(
+        model_call_details={"model": FAILURE_USAGE_MODEL, "custom_llm_provider": provider},
+        litellm_params={
+            "metadata": {
+                "attempted_retries": 1,
+                "model_info": {"id": "dep-final"},
+                "previous_models": (record,),
+            }
+        },
+        estimated_usage=litellm.Usage(prompt_tokens=24, completion_tokens=0, total_tokens=24),
+        base_model=None,
+        deployment_id="dep-final",
+    )
+
+    assert len(attempts) == expected_attempts
+    if expected_attempts:
+        assert attempts[0].attempted_retries == 0
+        assert attempts[0].response_cost == pytest.approx(24 * 0.25)
+
+
 def _failed_fallback_metadata() -> dict[str, object]:  # mutable-ok: the router's metadata dict
     """What the router leaves when group ``lit45-primary`` timed out twice and its fallback
     ``lit45-fallback`` then timed out twice: the client gets the primary's last error, which the

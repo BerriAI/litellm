@@ -252,7 +252,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.deployment_pricing import pricing_models
 from litellm.litellm_core_utils.duration_parser import get_budget_window_start
 from litellm.litellm_core_utils.env_utils import get_env_float, get_env_int
-from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider, resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.internal_call_metadata import is_background_response
 from litellm.litellm_core_utils.litellm_logging import (
     BilledRoundsDispatch,
@@ -1746,7 +1746,9 @@ def _attempt_identity(record: Mapping[str, object]) -> tuple[str | None, int | N
 
 
 def _timed_out_earlier_records(
-    litellm_params: Mapping[str, object] | None, final_identity: tuple[str | None, int | None]
+    litellm_params: Mapping[str, object] | None,
+    final_identity: tuple[str | None, int | None],
+    model_call_details: Mapping[str, object],
 ) -> tuple[Mapping[str, object], ...]:
     """The provider-billed ``Timeout`` breadcrumbs for calls other than the final attempt, one per provider
     call. A connect timeout never reached the provider and is skipped; a record written before the cause was
@@ -1754,14 +1756,30 @@ def _timed_out_earlier_records(
     by_identity: Final = {
         _attempt_identity(record): record
         for record in _retry_attempt_records(litellm_params)
-        if _record_is_billed_timeout(record)
+        if _record_is_billed_timeout(record, _record_provider(model_call_details, record))
     }
     return tuple(record for identity, record in by_identity.items() if identity != final_identity)
 
 
-def _record_is_billed_timeout(record: Mapping[str, object]) -> bool:
+_PROVIDERS_UNBILLED_FOR_A_STREAM_CLOSED_BEFORE_OUTPUT: Final = frozenset({"openai"})
+
+
+def _record_provider(model_call_details: Mapping[str, object], record: Mapping[str, object]) -> str | None:
+    pricing_details, _ = _record_pricing(model_call_details, record, None)
+    declared: Final = pricing_details.get("custom_llm_provider")
+    if isinstance(declared, str) and declared:
+        return declared
+    model: Final = pricing_details.get("model")
+    return inferred_provider(model) if isinstance(model, str) else None
+
+
+def _record_is_billed_timeout(record: Mapping[str, object], provider: str | None) -> bool:
+    """A ``stream_ttft_timeout`` expiry is the router closing a stream before its first output, which
+    OpenAI does not bill while Anthropic bills the prompt and the tokens generated so far."""
     if record.get("exception_type") != litellm.Timeout.__name__:
         return False
+    if record.get("stream_ttft_expired") is True:
+        return provider not in _PROVIDERS_UNBILLED_FOR_A_STREAM_CLOSED_BEFORE_OUTPUT
     return record.get("exception_cause_type", httpx.ReadTimeout.__name__) == httpx.ReadTimeout.__name__
 
 
@@ -1856,11 +1874,12 @@ def _billed_earlier_attempts(
     accepted by its deployment, so it is billed like the failure row's attempt, at that deployment's
     input rate (else the cost map's rate for the record's own ``base_model`` or model, which a
     fallback hop can make a different model). Only a read timeout reached the provider; a connect
-    timeout never opened the connection and is not billed, like any other failure class."""
+    timeout never opened the connection and is not billed, like any other failure class. A
+    ``stream_ttft_timeout`` expiry is billed only where the provider bills a stream closed before output."""
     final_identity: Final = _final_attempt_identity(litellm_params, deployment_id)
     return tuple(
         _billed_earlier_attempt(model_call_details, record, index, estimated_usage, base_model)
-        for index, record in enumerate(_timed_out_earlier_records(litellm_params, final_identity))
+        for index, record in enumerate(_timed_out_earlier_records(litellm_params, final_identity, model_call_details))
     )
 
 

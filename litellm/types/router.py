@@ -1380,6 +1380,7 @@ class RetryAttemptRecord(TypedDict):
     base_model: ReadOnly[str | None]
     exception_type: ReadOnly[str]
     exception_cause_type: NotRequired[ReadOnly[str | None]]
+    stream_ttft_expired: NotRequired[ReadOnly[bool]]
     exception_string: ReadOnly[str]
     attempted_retries: ReadOnly[int | None]
 

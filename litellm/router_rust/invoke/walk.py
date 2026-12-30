@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Final, NamedTuple, TypeAlias
 
 import httpx
 
-from litellm.exceptions import Timeout, logged_class_name
+from litellm.exceptions import Timeout, is_stream_ttft_expiry, logged_class_name
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, exception_chain
 from litellm.router_rust.invoke.streaming import StreamAttempt, provider_error
 
@@ -113,7 +113,10 @@ def _breadcrumb(
         "base_model": base_model,
         "exception_type": logged_class_name(provider_failure),
         **(
-            {"exception_cause_type": _timeout_cause_type(provider_failure)}
+            {
+                "exception_cause_type": _timeout_cause_type(provider_failure),
+                "stream_ttft_expired": is_stream_ttft_expiry(provider_failure),
+            }
             if isinstance(provider_failure, Timeout)
             else {}
         ),
