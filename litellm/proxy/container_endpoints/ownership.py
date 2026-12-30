@@ -1,6 +1,7 @@
 import json
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from itertools import chain
 from typing import TYPE_CHECKING, Final, Protocol, TypeAlias
 
 from fastapi import HTTPException
@@ -12,6 +13,7 @@ from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mappi
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_provider
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import configuration_update_tool_definitions
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.auth.auth_utils import fallback_target_model_name, iter_request_fallback_targets
 from litellm.proxy.common_utils.resource_ownership import (
     get_primary_resource_owner_scope,
     get_resource_owner_scopes,
@@ -379,16 +381,22 @@ def _tools_no_sandbox_replaces(data: Mapping[str, object]) -> tuple[object, ...]
     )
 
 
-def _container_provider_candidates(model: object, team_id: str | None, llm_router: "Router | None") -> tuple[str, ...]:
+def _model_providers(model: object, team_id: str | None, llm_router: "Router | None") -> tuple[str, ...]:
     if not isinstance(model, str):
-        return (_DEFAULT_CONTAINER_PROVIDER,)
+        return ()
     upstreams: Final = (
         llm_router.registry().resolve(model, kind="upstreams", team_id=team_id) if llm_router is not None else ()
     )
     routed: Final = tuple(provider for _, provider in upstreams if provider)
     declared: Final = declared_provider(model)
-    preferred: Final = routed or ((declared,) if declared else ())
-    return tuple(dict.fromkeys((*preferred, _DEFAULT_CONTAINER_PROVIDER)))
+    return routed or ((declared,) if declared else ())
+
+
+def _container_provider_candidates(
+    models: Iterable[object], team_id: str | None, llm_router: "Router | None"
+) -> tuple[str, ...]:
+    routed: Final = chain.from_iterable(_model_providers(model, team_id, llm_router) for model in models)
+    return tuple(dict.fromkeys((*routed, _DEFAULT_CONTAINER_PROVIDER)))
 
 
 async def _key_may_use_container(
@@ -407,13 +415,19 @@ async def refuse_code_interpreter_containers_the_key_may_not_use(
     llm_router: "Router | None",
     top_level_tools_sandboxed: bool = False,
 ) -> None:
-    top_level_ids: Final = (
-        frozenset[str]() if top_level_tools_sandboxed else _container_ids_in(as_object_list(data.get("tools")) or ())
+    fallback_targets: Final = tuple(iter_request_fallback_targets(data))
+    bodies: Final = (data, *(target for target in fallback_targets if isinstance(target, Mapping)))
+    top_level_tools: Final = (
+        () if top_level_tools_sandboxed else (as_object_list(body.get("tools")) or () for body in bodies)
     )
-    checked_ids: Final = top_level_ids | _container_ids_in(_tools_no_sandbox_replaces(data))
+    checked_ids: Final = _container_ids_in(
+        chain(chain.from_iterable(top_level_tools), chain.from_iterable(map(_tools_no_sandbox_replaces, bodies)))
+    )
     if not checked_ids or is_proxy_admin(user_api_key_dict):
         return
-    providers: Final = _container_provider_candidates(data.get("model"), user_api_key_dict.team_id, llm_router)
+    providers: Final = _container_provider_candidates(
+        (data.get("model"), *map(fallback_target_model_name, fallback_targets)), user_api_key_dict.team_id, llm_router
+    )
     for container_id in sorted(checked_ids):
         if not await _key_may_use_container(container_id, providers, user_api_key_dict):
             raise HTTPException(status_code=403, detail="Forbidden")

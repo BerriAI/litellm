@@ -21087,7 +21087,7 @@ _CONTAINER_PROVIDER_BASE: Final = "https://container-provider.example/v1"
 _FOREIGN_CONTAINER_TOOLS: Final = ({"type": "code_interpreter", "container": "cntr_owned_by_a"},)
 
 
-_CONTAINER_CARRIERS: Final = ("tools", "extra_body.tools", "extra_body.input")
+_CONTAINER_CARRIERS: Final = ("tools", "extra_body.tools", "extra_body.input", "fallbacks")
 
 
 def _carried_container_tools(carrier: str) -> dict[str, object]:
@@ -21096,6 +21096,8 @@ def _carried_container_tools(carrier: str) -> dict[str, object]:
         return {"tools": tools}
     if carrier == "extra_body.tools":
         return {"extra_body": {"tools": tools, "tool_choice": "required"}}
+    if carrier == "fallbacks":
+        return {"fallbacks": [{"model": "container-model", "tools": tools, "tool_choice": "required"}]}
     return {
         "extra_body": {
             "input": [{"type": "configuration_update", "tools": {"add": [{"definition": tool} for tool in tools]}}]
@@ -21105,8 +21107,8 @@ def _carried_container_tools(carrier: str) -> dict[str, object]:
 
 def _container_turn(path: str, model: str = "container-model", carrier: str = "tools") -> dict[str, object]:
     prompt: Final = (
-        {"messages": [{"role": "user", "content": "list /mnt/data"}]}
-        if path.endswith("/chat/completions")
+        {"messages": [{"role": "user", "content": "list /mnt/data"}], "max_tokens": 64}
+        if path.endswith(("/chat/completions", "/messages"))
         else {"input": "list /mnt/data"}
     )
     return {"model": model, **prompt, **_carried_container_tools(carrier)}
@@ -21139,10 +21141,22 @@ def _container_router(provider_model: str = "openai/gpt-5", **router_settings: o
     )
 
 
+_CONTAINER_ROUTE_TYPE: TypeAlias = Literal[
+    "aresponses",
+    "_aresponses_websocket",
+    "acompletion",
+    "acompact_responses",
+    "anthropic_messages",
+    "acreate_interaction",
+    "agenerate_content",
+    "agenerate_content_stream",
+]
+
+
 async def _container_pre_call(
     body: dict[str, object],
     caller: ProxyUserAPIKeyAuth,
-    route_type: Literal["aresponses", "_aresponses_websocket", "acompletion"],
+    route_type: _CONTAINER_ROUTE_TYPE,
     path: str,
     llm_router: litellm.Router | None = None,
 ) -> dict[str, object]:
@@ -21168,11 +21182,16 @@ async def _container_pre_call(
         ("aresponses", "/v1/responses"),
         ("_aresponses_websocket", "/v1/responses"),
         ("acompletion", "/v1/chat/completions"),
+        ("acompact_responses", "/v1/responses/compact"),
+        ("anthropic_messages", "/v1/messages"),
+        ("acreate_interaction", "/v1beta/interactions"),
+        ("agenerate_content", "/v1beta/models/container-model:generateContent"),
+        ("agenerate_content_stream", "/v1beta/models/container-model:streamGenerateContent"),
     ],
 )
 async def test_pre_call_refuses_a_code_interpreter_container_the_key_does_not_own(
     container_owners: ContainerOwners,
-    route_type: Literal["aresponses", "_aresponses_websocket", "acompletion"],
+    route_type: _CONTAINER_ROUTE_TYPE,
     path: str,
     carrier: str,
 ) -> None:
@@ -21184,8 +21203,8 @@ async def test_pre_call_refuses_a_code_interpreter_container_the_key_does_not_ow
     admitted: Final = await _container_pre_call(turn, _CONTAINER_OWNER, route_type, path)
 
     assert (refused.value.status_code, refused.value.detail) == (403, "Forbidden")
-    assert {field: admitted.get(field) for field in ("tools", "extra_body")} == {
-        field: turn.get(field) for field in ("tools", "extra_body")
+    assert {field: admitted.get(field) for field in ("tools", "extra_body", "fallbacks")} == {
+        field: turn.get(field) for field in ("tools", "extra_body", "fallbacks")
     }
 
 
@@ -21273,8 +21292,18 @@ async def test_pre_call_checks_a_raw_container_under_the_provider_the_model_rout
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("carrier", ["tools", "extra_body.tools"])
-@pytest.mark.parametrize("path", ["/v1/responses", "/v1/chat/completions"])
+@pytest.mark.parametrize(
+    ("path", "carrier"),
+    [
+        ("/v1/responses", "tools"),
+        ("/v1/responses", "extra_body.tools"),
+        ("/v1/responses", "fallbacks"),
+        ("/v1/chat/completions", "tools"),
+        ("/v1/chat/completions", "extra_body.tools"),
+        ("/v1/chat/completions", "fallbacks"),
+        ("/v1/messages", "extra_body.tools"),
+    ],
+)
 async def test_a_key_naming_another_users_code_interpreter_container_never_reaches_the_provider(
     monkeypatch: pytest.MonkeyPatch, container_owners: ContainerOwners, path: str, carrier: str
 ) -> None:
@@ -21317,4 +21346,4 @@ async def test_a_key_naming_another_users_code_interpreter_container_never_reach
     assert refused.status_code == 403, refused.text
     assert calls_after_refusal == 0
     assert admitted.status_code == 400, admitted.text
-    assert calls_after_admission == 1
+    assert calls_after_admission >= 1

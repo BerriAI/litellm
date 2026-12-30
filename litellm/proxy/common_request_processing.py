@@ -1542,6 +1542,20 @@ async def refuse_response_vector_stores_the_key_may_not_use(
         await managed_files.check_responses_vector_store_access(data, user_api_key_dict)
 
 
+_ROUTES_THAT_CAN_SEND_A_CODE_INTERPRETER_CONTAINER: Final = frozenset(
+    {
+        "aresponses",
+        "_aresponses_websocket",
+        "acompletion",
+        "acompact_responses",
+        "anthropic_messages",
+        "acreate_interaction",
+        "agenerate_content",
+        "agenerate_content_stream",
+    }
+)
+
+
 def _code_interpreter_tools_sandboxed_on_every_provider() -> bool:
     from litellm.integrations.code_interpreter_interception.handler import CodeInterpreterInterceptionLogger
 
@@ -4149,7 +4163,7 @@ class ProxyBaseLLMRequestProcessing:
                 )
             )
 
-        if route_type in {"aresponses", "_aresponses_websocket", "acompletion"}:
+        if route_type in _ROUTES_THAT_CAN_SEND_A_CODE_INTERPRETER_CONTAINER:
             from litellm.proxy.proxy_server import llm_router as proxy_llm_router
 
             await refuse_code_interpreter_containers_the_key_may_not_use(

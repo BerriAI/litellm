@@ -241,6 +241,94 @@ async def test_sandboxed_top_level_tools_skip_only_the_top_level_containers(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_shape",
+    [
+        {"fallbacks": [{"model": "gpt-4o", "tools": [_code_interpreter(CONTAINER)], "tool_choice": "required"}]},
+        {"fallbacks": [{"model": "gpt-4o", "extra_body": {"tools": [_code_interpreter(CONTAINER)]}}]},
+        {"fallbacks": [{"model": "gpt-4o", **_naming(CONTAINER, "add", model=None)}]},
+        {"fallbacks": [{"model": "gpt-4o", "extra_body": _naming(CONTAINER, "replace", model=None)}]},
+        {"context_window_fallbacks": [{"model": "gpt-4o", "tools": [_code_interpreter(CONTAINER)]}]},
+        {"content_policy_fallbacks": [{"model": "gpt-4o", "tools": [_code_interpreter(CONTAINER)]}]},
+        {"fallbacks": [{"gpt-4o": [{"model": "gpt-4o", "tools": [_code_interpreter(CONTAINER)]}]}]},
+        {"router_settings_override": {"fallbacks": [{"model": "gpt-4o", "tools": [_code_interpreter(CONTAINER)]}]}},
+    ],
+    ids=[
+        "fallback-tools",
+        "fallback-extra-body-tools",
+        "fallback-configuration-update",
+        "fallback-extra-body-configuration-update",
+        "context-window-fallback",
+        "content-policy-fallback",
+        "keyed-fallback",
+        "router-settings-override-fallback",
+    ],
+)
+async def test_a_container_named_in_a_request_fallback_is_checked_like_the_request_itself(
+    container_owners: ContainerOwners, request_shape: Mapping[str, object]
+) -> None:
+    await container_owners.record(CONTAINER, OWNER)
+    turn: Final = {"model": "gpt-4o", "input": "run it", **request_shape}
+
+    assert await _refusal(turn, OTHER) == FORBIDDEN
+    assert await _refusal(turn, OWNER) is None
+
+
+@pytest.mark.asyncio
+async def test_a_sandbox_replaces_a_fallbacks_top_level_tools_but_not_its_extra_body_tools(
+    container_owners: ContainerOwners,
+) -> None:
+    sandboxed: Final = {
+        "model": "gpt-4o",
+        "fallbacks": [{"model": "gpt-4o", "tools": [_code_interpreter(CONTAINER)]}],
+    }
+    unsandboxed: Final = {
+        "model": "gpt-4o",
+        "fallbacks": [{"model": "gpt-4o", "extra_body": {"tools": [_code_interpreter(CONTAINER)]}}],
+    }
+
+    assert await _refusal(sandboxed, OTHER, None, True) is None
+    assert await _refusal(sandboxed, OTHER, None, False) == FORBIDDEN
+    assert await _refusal(unsandboxed, OTHER, None, True) == FORBIDDEN
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fallbacks", "admitted"),
+    [
+        ([], False),
+        (["azure-model"], True),
+        ([{"model": "azure-model", "temperature": 1}], True),
+        ([{"model": "azure/gpt-5"}], True),
+        ([{"openai-model": ["azure-model"]}], True),
+    ],
+    ids=["no-fallback", "named-fallback", "dict-fallback", "declared-fallback", "keyed-fallback"],
+)
+async def test_a_container_is_checked_under_the_providers_of_every_fallback_model(
+    container_owners: ContainerOwners, fallbacks: Sequence[object], admitted: bool
+) -> None:
+    await container_owners.record(CONTAINER, OWNER, "azure")
+    llm_router: Final = Router(
+        model_list=[
+            {"model_name": "openai-model", "litellm_params": {"model": "openai/gpt-5", "api_key": "provider-key"}},
+            {
+                "model_name": "azure-model",
+                "litellm_params": {
+                    "model": "azure/gpt-5",
+                    "api_key": "provider-key",
+                    "api_base": "https://provider.example",
+                    "api_version": "2025-04-01-preview",
+                },
+            },
+        ]
+    )
+    turn: Final = {**_naming(CONTAINER, model="openai-model"), "fallbacks": list(fallbacks)}
+
+    assert await _refusal(turn, OWNER, llm_router) == (None if admitted else FORBIDDEN)
+    assert await _refusal(turn, OTHER, llm_router) == FORBIDDEN
+
+
+@pytest.mark.asyncio
 async def test_the_container_routes_still_admit_only_the_owner_and_an_admin(container_owners: ContainerOwners) -> None:
     await container_owners.record(CONTAINER, OWNER)
 
