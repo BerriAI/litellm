@@ -7,7 +7,7 @@ import re
 import secrets
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -515,6 +515,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     resolve_model_group_alias,
 )
 from litellm.proxy.pricing_currency import (
+    CONVERTED_PRICE_FIELDS,
     PRICING_CURRENCY_FIELD,
     PricingCurrencyRejected,
     ReferenceRateLookup,
@@ -1272,6 +1273,7 @@ _METADATA_SLOTS: Final = ("metadata", "litellm_metadata")
 _FALLBACK_LIST_KEYS: Final = ("fallbacks", "default_fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
 _FallbackFieldDrop: TypeAlias = Callable[[str, object], bool]
 _FallbackTargetStamps: TypeAlias = Callable[[Mapping[str, object]], Mapping[str, object]]
+_FallbackTargetConversion: TypeAlias = Callable[[Mapping[str, object]], Awaitable[Mapping[str, object]]]
 _CALLER_UNSETTABLE_METADATA_FIELDS: Final = ROUTER_RESERVED_METADATA_FIELDS | frozenset(
     {"standard_logging_guardrail_information", "user_api_end_user_max_budget", "headers", "requester_metadata"}
 )
@@ -1414,7 +1416,7 @@ def _user_config_without_proxy_owned_metadata(user_config: object) -> Mapping[st
 _CLIENT_CALLBACK_CONTROL_FIELDS: Final = frozenset({*_request_blocked_callback_params, TRUSTED_CALLBACK_VARS_FIELD})
 _CLIENT_GUARDRAIL_SELECTOR_FIELDS: Final = ("guardrails", "guardrail_config", "policies", "include_guardrail_response")
 _FALLBACK_ENTRY_INHERITED_FIELDS: Final = frozenset(
-    {*_METADATA_SLOTS, *_CLIENT_GUARDRAIL_SELECTOR_FIELDS, "litellm_logging_obj", "litellm_call_id"}
+    {*_METADATA_SLOTS, *_CLIENT_GUARDRAIL_SELECTOR_FIELDS, "cache", "litellm_logging_obj", "litellm_call_id"}
 )
 _CLIENT_TIMEOUT_FIELDS: Final = ("timeout", "request_timeout", "stream_timeout")
 _ROUTER_SETTINGS_OVERRIDE_FIELD: Final = "router_settings_override"
@@ -1447,13 +1449,6 @@ class _ClientControlOptIns:
     def stamps(self, target: Mapping[str, object]) -> Mapping[str, object]:
         from litellm.router_rust.invoke.shaping import is_requested_stream_ttft_timeout
 
-        if self.pricing_override and PRICING_CURRENCY_FIELD in target:
-            raise ProxyException(
-                message=f"{PRICING_CURRENCY_FIELD} is not supported in a fallbacks entry. Send the entry's prices in USD.",
-                type=ProxyErrorTypes.bad_request_error,
-                param=PRICING_CURRENCY_FIELD,
-                code=status.HTTP_400_BAD_REQUEST,
-            )
         return {
             **({"client_side_timeout": True} if _sets_client_timeout(target) else {}),
             **(
@@ -1461,6 +1456,7 @@ class _ClientControlOptIns:
                 if is_requested_stream_ttft_timeout(target.get("stream_ttft_timeout"))
                 else {}
             ),
+            **({"tags": _without_system_tags(target["tags"])} if "tags" in target else {}),
         }
 
 
@@ -1484,6 +1480,60 @@ def _client_fallbacks_without_controls(
         else {}
     )
     return {**_fallback_fields_without_client_controls(body, opt_ins), **override_fields}
+
+
+async def _fallbacks_converted(fallbacks: object, convert: _FallbackTargetConversion, depth: int = 0) -> object:
+    entries: Final = as_object_list(fallbacks)
+    if entries is None:
+        return fallbacks
+    if depth > 2 * litellm.ROUTER_MAX_FALLBACKS:
+        return []
+    return [await _fallback_entry_converted(entry, convert, depth) for entry in entries]
+
+
+async def _fallback_entry_converted(entry: object, convert: _FallbackTargetConversion, depth: int) -> object:
+    fields: Final = as_str_mapping(entry)
+    if fields is None:
+        return entry
+    is_target: Final = isinstance(fields.get("model"), str)
+    nested: Final = {
+        key: await _fallbacks_converted(value, convert, depth + 1)
+        for key, value in fields.items()
+        if as_object_list(value) is not None and (key in _FALLBACK_LIST_KEYS or not is_target)
+    }
+    return {**(await convert(fields) if is_target else fields), **nested}
+
+
+async def _fallback_entry_prices_in_usd(
+    fields: Mapping[str, object], request_currency: object, route: str, rates: ReferenceRateLookup
+) -> Mapping[str, object]:
+    if PRICING_CURRENCY_FIELD not in fields and all(fields.get(field) is None for field in CONVERTED_PRICE_FIELDS):
+        return fields
+    currency: Final = fields.get(PRICING_CURRENCY_FIELD, request_currency)
+    prices: Final = await _usd_request_prices({**fields, PRICING_CURRENCY_FIELD: currency}, route, rates)
+    return {**{key: value for key, value in fields.items() if key != PRICING_CURRENCY_FIELD}, **prices}
+
+
+async def _client_fallbacks_in_usd(
+    body: Mapping[str, object], request_currency: object, route: str, rates: ReferenceRateLookup
+) -> Mapping[str, object]:
+    async def in_usd(fields: Mapping[str, object]) -> Mapping[str, object]:
+        return await _fallback_entry_prices_in_usd(fields, request_currency, route, rates)
+
+    async def converted_fields(source: Mapping[str, object]) -> Mapping[str, object]:
+        return {
+            field: await _fallbacks_converted(source[field], in_usd)
+            for field in _REQUEST_FALLBACK_KEYS
+            if field in source
+        }
+
+    override: Final = as_str_mapping(body.get(_ROUTER_SETTINGS_OVERRIDE_FIELD))
+    override_fields: Final = (
+        {_ROUTER_SETTINGS_OVERRIDE_FIELD: {**override, **await converted_fields(override)}}
+        if override is not None
+        else {}
+    )
+    return {**await converted_fields(body), **override_fields}
 
 
 def get_metadata_variable_name(request: Request, data: Mapping[str, object] | None = None) -> str:
@@ -4310,15 +4360,17 @@ async def add_litellm_data_to_request(
     # would silently skip the field.
     if not _key_or_team_allows_client_pricing_override(user_api_key_dict):
         _strip_client_pricing_overrides(data)
+    _pricing_route: Final = get_request_route_template(request) or get_request_route(request)
+    _request_pricing_currency: Final = _body.get(PRICING_CURRENCY_FIELD)
     if PRICING_CURRENCY_FIELD in data:
         usd_prices: Final = await _usd_request_prices(
-            _REQUEST_FIELDS.validate_python(data),
-            get_request_route_template(request) or get_request_route(request),
-            pricing_rates,
+            _REQUEST_FIELDS.validate_python(data), _pricing_route, pricing_rates
         )
         del data[PRICING_CURRENCY_FIELD]  # rebind-ok: data is an out-param
         for field, price in usd_prices.items():
             data[field] = price  # rebind-ok: data is an out-param
+    if _key_or_team_allows_client_pricing_override(user_api_key_dict):
+        _body.update(await _client_fallbacks_in_usd(_body, _request_pricing_currency, _pricing_route, pricing_rates))
     strip_client_guardrail_information(data)
     _strip_router_reserved_metadata(data)
     sanitized_user_config: Final = _user_config_without_proxy_owned_metadata(

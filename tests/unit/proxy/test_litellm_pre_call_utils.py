@@ -2331,6 +2331,7 @@ _FALLBACK_ENTRY_NEVER_KEPT: Final[dict[str, object]] = {
     "include_guardrail_response": True,
     "client_side_timeout": True,
     "client_side_stream_ttft_timeout": True,
+    "cache": {"no-cache": True},
 }
 
 
@@ -2346,6 +2347,7 @@ async def _pre_call_body(
         proxy_config=MagicMock(),
         general_settings={},
         version="test-version",
+        pricing_rates=_eur_rates(),
     )
 
 
@@ -2465,15 +2467,77 @@ async def test_fallback_entry_user_is_dropped_only_when_the_key_hash_overwrites_
 
 
 @pytest.mark.asyncio
-async def test_fallback_entry_pricing_currency_is_refused_for_a_key_allowed_to_set_prices() -> None:
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        pytest.param(
+            {"fallbacks": [_entry(input_cost_per_token=0.5, pricing_currency="EUR")]},
+            {"fallbacks": [_entry(input_cost_per_token=0.625)]},
+            id="entry-currency",
+        ),
+        pytest.param(
+            {"pricing_currency": "EUR", "input_cost_per_token": 0.5, "fallbacks": [_entry(output_cost_per_token=0.5)]},
+            {"input_cost_per_token": 0.625, "fallbacks": [_entry(output_cost_per_token=0.625)]},
+            id="request-currency",
+        ),
+        pytest.param(
+            {
+                "pricing_currency": "EUR",
+                "input_cost_per_token": 0.5,
+                "fallbacks": [_entry(input_cost_per_token=0.5, pricing_currency="USD")],
+            },
+            {"input_cost_per_token": 0.625, "fallbacks": [_entry(input_cost_per_token=0.5)]},
+            id="entry-usd-over-request-eur",
+        ),
+        pytest.param(
+            {"fallbacks": [_entry(input_cost_per_token=0.5, pricing_currency=None)]},
+            {"fallbacks": [_entry(input_cost_per_token=0.5)]},
+            id="entry-null-currency",
+        ),
+        pytest.param(
+            {
+                "pricing_currency": "EUR",
+                "input_cost_per_token": 0.5,
+                "router_settings_override": {"fallbacks": [_entry(input_cost_per_token=0.5)]},
+            },
+            {
+                "input_cost_per_token": 0.625,
+                "router_settings_override": {"fallbacks": [_entry(input_cost_per_token=0.625)]},
+            },
+            id="router-settings-override",
+        ),
+        pytest.param(
+            {"pricing_currency": "EUR", "input_cost_per_token": 0.5, "fallbacks": ["fallback-a", _entry()]},
+            {"input_cost_per_token": 0.625, "fallbacks": ["fallback-a", _entry()]},
+            id="entries-without-prices",
+        ),
+    ],
+)
+async def test_fallback_entry_prices_are_converted_to_usd_like_the_top_level_for_a_key_allowed_to_set_prices(
+    body: dict[str, object], expected: dict[str, object]
+) -> None:
+    updated: Final = await _pre_call_body(body, key_metadata={"allow_client_pricing_override": True})
+
+    assert {field: updated[field] for field in expected} == expected
+    assert "pricing_currency" not in updated
+
+
+@pytest.mark.asyncio
+async def test_fallback_entry_currency_without_a_price_is_refused_like_the_top_level() -> None:
     with pytest.raises(ProxyException) as refused:
         await _pre_call_body(
-            {"fallbacks": [_entry(input_cost_per_token=0.001, pricing_currency="EUR")]},
-            key_metadata={"allow_client_pricing_override": True},
+            {"fallbacks": [_entry(pricing_currency="EUR")]}, key_metadata={"allow_client_pricing_override": True}
         )
 
     assert refused.value.code == "400"
     assert refused.value.param == "pricing_currency"
+
+
+@pytest.mark.asyncio
+async def test_fallback_entry_tags_lose_system_tags_like_the_top_level() -> None:
+    updated: Final = await _pre_call_body({"fallbacks": [_entry(tags=["litellm:forged", "plain"])]})
+
+    assert updated["fallbacks"] == [_entry(tags=["plain"])]
 
 
 @pytest.mark.asyncio
