@@ -335,7 +335,37 @@ def test_a_guardrail_that_could_not_check_the_prompt_is_an_error_not_a_verdict(s
     entry: Final = _logged(strict.proxy, frame)
     assert entry["status"] == "failure", entry
     assert _hook_log(entry)["verdict"] == "error", entry
+    assert object_value(entry["metadata"])["applied_guardrails"] == _hook_log(entry)["guardrails"], entry
     assert marker not in json.dumps(entry)
+
+
+@pytest.mark.parametrize(
+    ("name", "params"),
+    [
+        (
+            "unreachable",
+            {"guardrail": "generic_guardrail_api", "api_base": "http://127.0.0.1:9", "fail_on_error": False},
+        ),
+        (
+            "tools-only",
+            {
+                "guardrail": "tool_permission",
+                "rules": [{"id": "no-delete", "tool_name": "delete", "decision": "deny"}],
+                "default_action": "allow",
+            },
+        ),
+    ],
+)
+def test_a_guardrail_that_cannot_check_a_prompt_leaves_the_proxy_up_and_fails_the_frame(
+    gateway: Gateway, tmp_path: Path, name: str, params: dict[str, JsonValue]
+) -> None:
+    guardrail: Final = {"guardrail_name": name, "litellm_params": {**params, "mode": "pre_call", "default_on": True}}
+    config: Final = _write_config(tmp_path, {"signing_secret": "os.environ/HOOK_SECRET"}, [guardrail], [])
+    frame: Final = _prompt(_CLEAN)
+    with owned_proxy(gateway, tmp_path, {"HOOK_SECRET": _SECRET}, config=config) as proxy:
+        response: Final = _send(proxy, frame)
+        assert response.status_code == 503 and name in response.text, response.text
+        assert _hook_log(_logged(proxy, frame))["failed"] == [name]
 
 
 @pytest.mark.parametrize(
@@ -430,6 +460,7 @@ def test_the_verdict_is_logged_with_who_asked_and_without_what_they_wrote(strict
         "webhook_id": frame["request_id"],
     }
     assert entry["request_id"] == verdict["reference_id"], entry
+    assert object_value(entry["metadata"])["applied_guardrails"] == _hook_log(entry)["guardrails"], entry
     information: Final = object_value(entry["metadata"])["guardrail_information"]
     assert isinstance(information, list)
     statuses: Final = {

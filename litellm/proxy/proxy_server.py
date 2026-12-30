@@ -8392,7 +8392,10 @@ class ProxyConfig:
                 fail_on_invalid_guardrail=validated_general_settings.fail_startup_on_invalid_guardrail,
             )
         INFERENCE_HOOKS_REGISTRY.set(
-            parse_inference_hooks_settings(typed_general_settings.get("anthropic_inference_hooks"))
+            parse_inference_hooks_settings(
+                typed_general_settings.get("anthropic_inference_hooks"),
+                fail_on_invalid_guardrail=validated_general_settings.fail_startup_on_invalid_guardrail,
+            )
         )
 
         # Policy Engine settings

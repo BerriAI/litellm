@@ -1,3 +1,4 @@
+import copy
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from itertools import chain
@@ -141,7 +142,7 @@ def _anthropic_blocks(block: _Block) -> Iterator[AnthropicBlock]:
                 "type": "tool_use",
                 "id": tool_use_id or "",
                 "name": tool_name or "",
-                "input": arguments if isinstance(arguments, dict) else {},
+                "input": copy.deepcopy(arguments) if isinstance(arguments, dict) else {},
             }
         case _ToolResultBlock(content=content, is_error=is_error, tool_use_id=tool_use_id):
             yield {
@@ -165,7 +166,10 @@ def _anthropic_message(message: _Message) -> dict[str, object]:  # mutable-ok: t
 
 
 def anthropic_request(frame: TranscriptFrame) -> dict[str, object]:  # mutable-ok: the shape of a Messages API request
-    """The frame's transcript as a new Anthropic Messages API request, the shape guardrails already read."""
+    """The frame's transcript as a new Anthropic Messages API request, the shape guardrails already read.
+
+    It shares nothing mutable with the frame, so a guardrail can rewrite it in place.
+    """
     scanned: Final = frame.messages[-1:] if frame.type == "tool_call" else frame.messages
     messages: Final = tuple(map(_anthropic_message, scanned))
     return {"model": frame.model or "", "messages": [message for message in messages if message["content"]]}

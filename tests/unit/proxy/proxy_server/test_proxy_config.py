@@ -5880,18 +5880,23 @@ async def test_load_config_turns_the_inference_hooks_route_on_and_a_config_witho
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("secret", "listed", "reason"),
+    ("secret", "rest", "reason"),
     [
-        ("whsec_c3ludGhldGljLWtleS0x", "    guardrails: [words, wrods]\n", "'wrods' is not a guardrail loaded"),
+        (
+            "whsec_c3ludGhldGljLWtleS0x",
+            "    guardrails: [words, wrods]\n  fail_startup_on_invalid_guardrail: true\n",
+            "'wrods' is not a guardrail loaded",
+        ),
+        ("whsec_c3ludGhldGljLWtleS0x", "    guardrails: [words, wrods]\n", None),
         (None, "", "signing_secret"),
     ],
-    ids=["unknown_guardrail", "secret_missing_from_the_environment"],
+    ids=["unknown_guardrail", "unknown_guardrail_tolerated", "secret_missing_from_the_environment"],
 )
-async def test_load_config_refuses_to_start_when_the_inference_hooks_route_could_not_check_a_prompt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, secret: str | None, listed: str, reason: str
+async def test_load_config_refuses_an_inference_hooks_setting_it_cannot_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, secret: str | None, rest: str, reason: str | None
 ):
     config_file: Final = tmp_path / "inference_hooks.yaml"
-    config_file.write_text(_INFERENCE_HOOKS_YAML + listed)
+    config_file.write_text(_INFERENCE_HOOKS_YAML + rest)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
     monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
@@ -5899,8 +5904,10 @@ async def test_load_config_refuses_to_start_when_the_inference_hooks_route_could
     if secret is not None:
         monkeypatch.setenv("INFERENCE_HOOK_SECRET", secret)
 
-    with pytest.raises(ValueError, match=reason):
+    with pytest.raises(ValueError, match=reason) if reason else nullcontext():
         await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+        settings: Final = INFERENCE_HOOKS_REGISTRY.get()
+        assert settings is not None and settings.guardrails == ("words", "wrods")
 
 
 @pytest.mark.asyncio

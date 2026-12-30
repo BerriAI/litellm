@@ -74,6 +74,10 @@ class InferenceHooksRoute(SwitchedRoute):
 router: Final = APIRouter(route_class=InferenceHooksRoute)
 
 
+def _asked(runs: Sequence[GuardrailRun]) -> tuple[str, ...]:
+    return tuple(run.outcome.guardrail for run in runs if run.was_asked)
+
+
 def _hook_log(
     frame: HookFrame,
     webhook_id: str | None,
@@ -83,7 +87,7 @@ def _hook_log(
 ) -> Mapping[str, object]:
     actor: Final = as_str_mapping(frame.actor) or {}
     source: Final = as_str_mapping(frame.source) or {}
-    asked: Final = tuple(run.outcome.guardrail for run in runs if run.was_asked)
+    asked: Final = _asked(runs)
     return {
         "verdict": verdict,
         "frame_type": frame.type,
@@ -138,6 +142,7 @@ async def _start_log(
         )
         call: Final = _LoggedCall(prepared[0], prepared[1])  # pyright: ignore[reportUnknownArgumentType]  # a bare dict
         log_as_pass_through(call.logging_obj)
+        call.logging_obj.model_call_details["applied_guardrails"] = list(dict.fromkeys(_asked(runs)))
         record_verdict_for_logging(_text_free_guardrail_log(runs), call.data, call.logging_obj)
     except Exception:  # noqa: BLE001  # request checks and custom callbacks raise anything
         verbose_proxy_logger.exception("Anthropic Inference hooks: this verdict is returned but will not be logged")

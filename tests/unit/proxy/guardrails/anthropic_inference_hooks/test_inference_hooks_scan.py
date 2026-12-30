@@ -1,7 +1,8 @@
 import asyncio
 import copy
 import json
-from collections.abc import Callable
+import uuid
+from collections.abc import Callable, Mapping
 from typing import Final, Literal
 
 import httpx
@@ -11,6 +12,7 @@ from pydantic import JsonValue
 
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException, ModifyResponseException
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy.guardrails.anthropic_inference_hooks.scan import (
     Blocked,
     Failed,
@@ -23,7 +25,21 @@ from litellm.proxy.guardrails.anthropic_inference_hooks.scan import (
     select_guardrails,
 )
 from litellm.proxy.guardrails.anthropic_inference_hooks.transcript import TranscriptFrame, parse_frame
+from litellm.proxy.guardrails.guardrail_hooks.crowdstrike_aidr.crowdstrike_aidr import CrowdStrikeAIDRHandler
+from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api.generic_guardrail_api import GenericGuardrailAPI
+from litellm.proxy.guardrails.guardrail_hooks.grayswan.grayswan import GraySwanGuardrail
 from litellm.proxy.guardrails.guardrail_hooks.headroom.headroom import HeadroomGuardrail
+from litellm.proxy.guardrails.guardrail_hooks.model_armor.model_armor import ModelArmorGuardrail
+from litellm.proxy.guardrails.guardrail_hooks.noma.noma_v2 import NomaV2Guardrail
+from litellm.proxy.guardrails.guardrail_hooks.panw_prisma_airs.panw_prisma_airs import PanwPrismaAirsHandler
+from litellm.proxy.guardrails.guardrail_hooks.promptguard.promptguard import PromptGuardGuardrail
+from litellm.proxy.guardrails.guardrail_hooks.realmlabs.realmlabs import APP_ID_PARAM, RealmLabsGuardrail
+from litellm.proxy.guardrails.guardrail_hooks.reco.reco import RecoGuardrail
+from litellm.proxy.guardrails.guardrail_hooks.singulr.singulr import SingulrGuardrail
+from litellm.proxy.guardrails.guardrail_hooks.straiker.straiker import StraikerGuardrail
+from litellm.proxy.guardrails.guardrail_hooks.vigil_guard.vigil_guard import VigilGuardGuardrail
+from litellm.proxy.guardrails.guardrail_hooks.wingback.wingback import WingbackGuardrail
+from litellm.proxy.guardrails.guardrail_hooks.xecguard.xecguard import XecGuardGuardrail
 from litellm.types.guardrails import GuardrailEventHooks, Mode
 from litellm.types.proxy.guardrails.anthropic_inference_hooks import AnthropicInferenceHooksSettings
 from litellm.types.utils import GenericGuardrailAPIInputs
@@ -216,6 +232,13 @@ def test_a_guardrail_that_cannot_check_a_frame_is_reported_and_fails_the_scan() 
     assert [(type(run.outcome), run.outcome.guardrail) for run in runs] == [(Failed, "missing"), (Failed, "hooks-only")]
 
 
+def test_a_listed_guardrail_that_loads_after_startup_is_used_from_then_on() -> None:
+    settings: Final = _settings("late")
+    assert select_guardrails(settings, ()) == (UnknownGuardrail("late"),)
+    late: Final = _Guardrail("late", default_on=False)
+    assert select_guardrails(settings, (late,)) == (late,)
+
+
 def test_every_guardrail_checks_the_original_text() -> None:
     assert _outcomes(_Guardrail("masker", _masking), _Guardrail("blocker", _blocking_on_ana)) == (
         Redacted("masker", ("PERSON",)),
@@ -255,6 +278,130 @@ def test_a_guardrail_set_to_fail_open_still_fails_here_and_keeps_its_own_setting
     (outcome,) = _outcomes(guardrail)
     assert isinstance(outcome, Failed), outcome
     assert guardrail.unreachable_fallback == "fail_open"
+
+
+_BASE: Final = "https://scanner.invalid"
+
+
+async def _access_token() -> tuple[str, str]:
+    return "synthetic-token", "synthetic-project"
+
+
+_BLOCKED: Final = {"action": "BLOCKED", "blocked_reason": "policy"}
+_FAILING_OPEN: Final[Mapping[str, tuple[Callable[[], CustomGuardrail], JsonValue]]] = {
+    "generic": (
+        lambda: GenericGuardrailAPI(guardrail_name="g", api_base=_BASE, fail_on_error=False, num_retries=0),
+        _BLOCKED,
+    ),
+    "reco": (
+        lambda: RecoGuardrail(
+            guardrail_name="g", api_base=_BASE, reco_tenant_id=str(uuid.UUID(int=1)), fail_on_error=False
+        ),
+        _BLOCKED,
+    ),
+    "wingback": (lambda: WingbackGuardrail(guardrail_name="g", api_base=_BASE, fail_on_error=False), _BLOCKED),
+    "realmlabs": (
+        lambda: RealmLabsGuardrail(
+            guardrail_name="g",
+            api_base=_BASE,
+            additional_provider_specific_params={APP_ID_PARAM: "a"},
+            fail_on_error=False,
+        ),
+        _BLOCKED,
+    ),
+    "straiker": (
+        lambda: StraikerGuardrail(guardrail_name="g", api_key="k", api_base=_BASE, max_retries=0, fail_on_error=False),
+        _BLOCKED,
+    ),
+    "crowdstrike": (
+        lambda: CrowdStrikeAIDRHandler(guardrail_name="g", api_key="k", api_base=_BASE, fail_on_error=False),
+        {"result": {"blocked": True}},
+    ),
+    "promptguard": (
+        lambda: PromptGuardGuardrail(guardrail_name="g", api_key="k", api_base=_BASE, block_on_error=False),
+        {"decision": "block"},
+    ),
+    "singulr": (
+        lambda: SingulrGuardrail(
+            guardrail_name="g",
+            singulr_api_key="k",
+            singulr_api_base=_BASE,
+            singulr_application_id="a",
+            singulr_guardrail_id="s",
+            block_on_error=False,
+        ),
+        {"should_block": True},
+    ),
+    "xecguard": (
+        lambda: XecGuardGuardrail(
+            guardrail_name="g", api_key="k", api_base=_BASE, policy_names=["p"], block_on_error=False
+        ),
+        {"decision": "UNSAFE"},
+    ),
+    "panw": (
+        lambda: PanwPrismaAirsHandler(
+            guardrail_name="g", api_key="k", api_base=_BASE, profile_name="p", fallback_on_error="allow"
+        ),
+        {"action": "block", "category": "malicious"},
+    ),
+    "grayswan": (
+        lambda: GraySwanGuardrail(guardrail_name="g", api_key="k", api_base=_BASE, on_flagged_action="block"),
+        {"violation": 1.0},
+    ),
+    "noma": (
+        lambda: NomaV2Guardrail(guardrail_name="g", api_key="k", api_base=_BASE, block_failures=False),
+        _BLOCKED,
+    ),
+    "model_armor": (
+        lambda: ModelArmorGuardrail(
+            guardrail_name="g",
+            template_id="t",
+            project_id="p",
+            api_endpoint=_BASE,
+            access_token_provider=_access_token,
+            fail_on_error=False,
+        ),
+        {
+            "sanitizationResult": {
+                "filterMatchState": "MATCH_FOUND",
+                "invocationResult": "SUCCESS",
+                "filterResults": {
+                    "rai": {"raiFilterResult": {"executionState": "EXECUTION_SUCCESS", "matchState": "MATCH_FOUND"}}
+                },
+            }
+        },
+    ),
+    "vigil": (
+        lambda: VigilGuardGuardrail(guardrail_name="g", api_key="k", api_base=_BASE, unreachable_fallback="fail_open"),
+        {"decision": "BLOCKED"},
+    ),
+}
+
+
+def _served_by(guardrail: CustomGuardrail, service: Callable[[httpx.Request], httpx.Response]) -> CustomGuardrail:
+    handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(service))
+    client: Final = "http_client" if isinstance(guardrail, PanwPrismaAirsHandler) else "async_handler"
+    setattr(guardrail, client, handler)  # noqa: B010  # each class declares its own client attribute
+    return guardrail
+
+
+def _unreachable(_request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("refused")
+
+
+@pytest.mark.parametrize("vendor", _FAILING_OPEN)
+def test_an_outage_is_a_failure_here_whatever_the_guardrail_does_on_the_gateway(vendor: str) -> None:
+    guardrail: Final = _served_by(_FAILING_OPEN[vendor][0](), _unreachable)
+    configured: Final = dict(vars(guardrail))
+    (outcome,) = _outcomes(guardrail)
+    assert isinstance(outcome, Failed), outcome
+    assert vars(guardrail) == configured
+
+
+@pytest.mark.parametrize("vendor", _FAILING_OPEN)
+def test_a_guardrail_set_to_fail_open_still_blocks(vendor: str) -> None:
+    build, reply = _FAILING_OPEN[vendor]
+    assert _outcomes(_served_by(build(), lambda _request: httpx.Response(200, json=reply))) == (Blocked("g"),)
 
 
 @pytest.mark.parametrize(
@@ -340,6 +487,33 @@ def test_a_redaction_inside_tool_call_arguments_is_a_redaction() -> None:
     assert _outcomes(_Guardrail("g", mask_arguments), frame=_frame(call)) == (Redacted("g", ()),)
 
 
+def _recipients(data: dict[str, object]) -> list[str]:
+    messages: Final = data["messages"]
+    assert isinstance(messages, list)
+    return next(block for block in messages[0]["content"] if block["type"] == "tool_use")["input"]["to"]
+
+
+def test_masking_a_nested_tool_argument_in_place_is_a_redaction_no_other_guardrail_sees() -> None:
+    def mask_in_place(
+        _guardrail: _Guardrail, inputs: GenericGuardrailAPIInputs, data: dict[str, object]
+    ) -> GenericGuardrailAPIInputs:
+        _recipients(data)[0] = "[PERSON]"
+        return inputs
+
+    def block_on_ana(
+        _guardrail: _Guardrail, inputs: GenericGuardrailAPIInputs, data: dict[str, object]
+    ) -> GenericGuardrailAPIInputs:
+        if "Ana" in _recipients(data):
+            raise HTTPException(status_code=400, detail="blocked")
+        return inputs
+
+    call: Final = {"type": "tool_use", "id": "toolu_1", "tool_name": "mail", "input": {"to": ["Ana"]}}
+    outcomes: Final = _outcomes(
+        _Guardrail("masker", mask_in_place), _Guardrail("blocker", block_on_ana), frame=_frame(call)
+    )
+    assert outcomes == (Redacted("masker", ()), Blocked("blocker"))
+
+
 def test_a_guardrail_that_skips_tool_results_on_the_gateway_skips_them_here() -> None:
     guardrail: Final = _Guardrail("g", _blocking_on_ana)
     frame: Final = _frame({"type": "text", "text": "hi"}, {"type": "tool_result", "content": "Ana", "is_error": False})
@@ -352,3 +526,17 @@ def test_a_transcript_with_no_text_passes() -> None:
     assert _outcomes(_Guardrail("g", _raising(AssertionError("called"))), frame=_frame({"type": "hologram"})) == (
         Passed("g"),
     )
+
+
+def test_a_guardrail_with_nothing_to_close_is_called_itself() -> None:
+    called: Final[list[CustomGuardrail]] = []
+
+    def recording(
+        guardrail: _Guardrail, inputs: GenericGuardrailAPIInputs, _data: dict[str, object]
+    ) -> GenericGuardrailAPIInputs:
+        called.append(guardrail)
+        return inputs
+
+    guardrail: Final = _Guardrail("g", recording)
+    _outcomes(guardrail)
+    assert called == [guardrail]

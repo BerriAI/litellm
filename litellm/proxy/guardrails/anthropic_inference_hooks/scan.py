@@ -3,6 +3,7 @@ import copy
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain, product
+from types import MappingProxyType
 from typing import Final, Literal, TypeAlias, cast  # noqa: TID251  # the translation is typed for CustomGuardrail only
 
 import litellm
@@ -20,6 +21,9 @@ from litellm.types.utils import GenericGuardrailAPIInputs, StandardLoggingGuardr
 
 _PROMPT_STAGES: Final = (GuardrailEventHooks.pre_call, GuardrailEventHooks.during_call)
 _REPLACEABLE_FIELDS: Final = ("texts", "tool_calls", "structured_messages")
+_CLOSED_SWITCHES: Final[Mapping[str, object]] = MappingProxyType(
+    {"unreachable_fallback": "fail_closed", "fail_on_error": True, "block_on_error": True}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,11 +113,15 @@ def select_guardrails(
 
 def _failing_closed(guardrail: CustomGuardrail) -> CustomGuardrail:
     """``guardrail``, raising when its service is down even where the gateway's own traffic is let through."""
-    if getattr(guardrail, "unreachable_fallback", None) != "fail_open":
+    left_open: Final = tuple(
+        switch for switch, closed in _CLOSED_SWITCHES.items() if getattr(guardrail, switch, closed) != closed
+    )
+    if not left_open:
         return guardrail
-    closed: Final = copy.copy(guardrail)
-    setattr(closed, "unreachable_fallback", "fail_closed")  # noqa: B010  # declared by each guardrail class that has it
-    return closed
+    closing: Final = copy.copy(guardrail)
+    for switch in left_open:
+        setattr(closing, switch, _CLOSED_SWITCHES[switch])
+    return closing
 
 
 class _AskedGuardrail:

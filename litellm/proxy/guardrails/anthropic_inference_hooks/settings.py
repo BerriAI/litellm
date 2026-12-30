@@ -36,18 +36,36 @@ def _described(problem: GuardrailProblem) -> str:
 
 
 def parse_inference_hooks_settings(
-    raw_settings: object, active: Sequence[CustomGuardrail] | None = None
+    raw_settings: object,
+    active: Sequence[CustomGuardrail] | None = None,
+    *,
+    fail_on_invalid_guardrail: bool = False,
 ) -> AnthropicInferenceHooksSettings | None:
-    """Parse ``general_settings.anthropic_inference_hooks``. Raises when a listed guardrail is not loaded, or when a
-    loaded guardrail the route runs has no ``apply_guardrail``. A ``default_on`` guardrail that failed to load is not
-    seen here."""
+    """Parse ``general_settings.anthropic_inference_hooks``. Raises when the setting itself is unusable.
+
+    A listed guardrail that is not loaded, or one the route runs that has no ``apply_guardrail``, is logged, and raises
+    only with ``fail_on_invalid_guardrail``. Without it the route fails the frames that guardrail should have checked.
+    A ``default_on`` guardrail that failed to load is not seen here.
+    """
     if raw_settings is None:
         return None
     settings: Final = AnthropicInferenceHooksSettings.model_validate(raw_settings)
     selected: Final = select_guardrails(settings, active_guardrails() if active is None else active)
     problems: Final = tuple(problem for problem in selected if not isinstance(problem, CustomGuardrail))
+    described: Final = "; ".join(map(_described, problems))
+    if problems and fail_on_invalid_guardrail:
+        raise ValueError(
+            "general_settings.anthropic_inference_hooks has a guardrail that cannot check prompts and "
+            f"general_settings.fail_startup_on_invalid_guardrail is true, so the proxy will not start: {described}"
+        )
     if problems:
-        raise ValueError(f"general_settings.anthropic_inference_hooks: {'; '.join(map(_described, problems))}")
+        verbose_proxy_logger.error(
+            "general_settings.anthropic_inference_hooks has a guardrail that cannot check prompts, so its route answers "
+            "503 to every prompt and tool call that no other guardrail denies, until this is fixed or the guardrail "
+            "loads from the database: %s. Set general_settings.fail_startup_on_invalid_guardrail to true to make the "
+            "proxy refuse to start instead",
+            described,
+        )
     if not selected:
         verbose_proxy_logger.warning(
             "general_settings.anthropic_inference_hooks is set but no guardrail is listed on it or runs by default on "

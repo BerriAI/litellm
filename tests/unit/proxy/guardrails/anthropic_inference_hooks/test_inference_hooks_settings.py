@@ -51,9 +51,10 @@ def test_the_previous_secret_is_accepted_beside_the_current_one() -> None:
         {"signing_secret": _SECRET, "guardrail": ["typo"]},
     ],
 )
-def test_an_unusable_setting_stops_startup(setting: dict[str, object]) -> None:
+@pytest.mark.parametrize("fail_on_invalid_guardrail", [True, False])
+def test_an_unusable_setting_stops_startup(setting: dict[str, object], fail_on_invalid_guardrail: bool) -> None:
     with pytest.raises(ValidationError):
-        parse_inference_hooks_settings(setting, ())
+        parse_inference_hooks_settings(setting, (), fail_on_invalid_guardrail=fail_on_invalid_guardrail)
 
 
 def test_a_rejected_secret_is_not_printed() -> None:
@@ -89,17 +90,40 @@ def test_a_listed_guardrail_that_is_loaded_starts() -> None:
     assert settings is not None and settings.guardrails == ("loaded",)
 
 
-def test_every_listed_guardrail_that_is_not_loaded_is_named() -> None:
-    with pytest.raises(ValueError, match=r"'gone' is not a guardrail.*'missing' is not a guardrail"):
+_HOOKS_ONLY: Final = CustomGuardrail(
+    guardrail_name="hooks-only", event_hook=GuardrailEventHooks.pre_call, default_on=True
+)
+_GUARDRAIL_PROBLEMS: Final = pytest.mark.parametrize(
+    ("listed", "active", "problems"),
+    [
+        (["gone", "loaded", "missing"], (_content_filter("loaded"),), ("'gone' is not", "'missing' is not")),
+        (["hooks-only"], (_HOOKS_ONLY,), ("'hooks-only' (CustomGuardrail) has no apply_guardrail",)),
+        ([], (_HOOKS_ONLY,), ("'hooks-only' (CustomGuardrail) has no apply_guardrail",)),
+    ],
+    ids=["not_loaded", "listed_with_llm_call_hooks_only", "default_on_with_llm_call_hooks_only"],
+)
+
+
+@_GUARDRAIL_PROBLEMS
+def test_a_guardrail_that_cannot_check_a_prompt_is_logged_and_the_proxy_starts(
+    caplog: pytest.LogCaptureFixture, listed: list[str], active: tuple[CustomGuardrail, ...], problems: tuple[str, ...]
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        settings: Final = parse_inference_hooks_settings({"signing_secret": _SECRET, "guardrails": listed}, active)
+    assert settings is not None and list(settings.guardrails) == listed
+    (logged,) = caplog.records
+    assert logged.levelno == logging.ERROR
+    for part in (*problems, "503", "general_settings.fail_startup_on_invalid_guardrail"):
+        assert part in logged.getMessage()
+
+
+@_GUARDRAIL_PROBLEMS
+def test_a_guardrail_that_cannot_check_a_prompt_stops_startup_when_invalid_guardrails_do(
+    listed: list[str], active: tuple[CustomGuardrail, ...], problems: tuple[str, ...]
+) -> None:
+    with pytest.raises(ValueError, match=r"general_settings\.fail_startup_on_invalid_guardrail is true") as raised:
         parse_inference_hooks_settings(
-            {"signing_secret": _SECRET, "guardrails": ["gone", "loaded", "missing"]}, (_content_filter("loaded"),)
+            {"signing_secret": _SECRET, "guardrails": listed}, active, fail_on_invalid_guardrail=True
         )
-
-
-@pytest.mark.parametrize(("listed", "default_on"), [(["hooks-only"], False), ([], True)])
-def test_a_guardrail_that_only_has_llm_call_hooks_stops_startup(listed: list[str], default_on: bool) -> None:
-    hooks_only: Final = CustomGuardrail(
-        guardrail_name="hooks-only", event_hook=GuardrailEventHooks.pre_call, default_on=default_on
-    )
-    with pytest.raises(ValueError, match=r"'hooks-only' .* has no apply_guardrail"):
-        parse_inference_hooks_settings({"signing_secret": _SECRET, "guardrails": listed}, (hooks_only,))
+    for problem in problems:
+        assert problem in str(raised.value)

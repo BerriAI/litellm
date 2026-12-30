@@ -2605,7 +2605,7 @@ async def test_apply_guardrail_execution_error(mocker):
     mocker.patch("litellm.proxy.proxy_server.general_settings", {})
     mocker.patch("litellm.proxy.proxy_server.proxy_config", mocker.Mock())
     mocker.patch("litellm.proxy.proxy_server.version", "test")
-    mocker.patch("litellm.litellm_core_utils.thread_pool_executor.executor")
+    executor: Final = mocker.patch("litellm.litellm_core_utils.thread_pool_executor.executor")
 
     # Create request
     request = ApplyGuardrailRequest(guardrail_name="test-guardrail", text="Test input text with forbidden content")
@@ -2623,6 +2623,7 @@ async def test_apply_guardrail_execution_error(mocker):
 
     # Verify error is properly handled
     assert "Bedrock guardrail failed" in str(exc_info.value.message)
+    executor.submit.assert_called_once()
 
 
 @pytest.mark.asyncio

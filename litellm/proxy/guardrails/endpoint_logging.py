@@ -9,8 +9,8 @@ from litellm.integrations.custom_guardrail import (
     _append_slg_to_litellm_params,  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]  # share the guardrail logging bridge, which takes a bare list
     _sync_guardrail_info_to_logging_obj,  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]  # share the guardrail logging bridge, which takes a bare dict
 )
+from litellm.litellm_core_utils import thread_pool_executor
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
-from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.proxy._types import UserAPIKeyAuth
 
 
@@ -75,7 +75,7 @@ async def log_failure(
         except Exception:
             verbose_proxy_logger.exception("apply_guardrail: async_failure_handler failed")
         try:
-            executor.submit(litellm_logging_obj.failure_handler, error, trace)
+            thread_pool_executor.executor.submit(litellm_logging_obj.failure_handler, error, trace)
         except Exception:
             verbose_proxy_logger.exception("apply_guardrail: failure_handler submit failed")
     try:

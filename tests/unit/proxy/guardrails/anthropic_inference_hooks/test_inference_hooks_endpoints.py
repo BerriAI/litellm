@@ -17,6 +17,7 @@ from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy import proxy_server
+from litellm.proxy._types import ProxyException
 from litellm.proxy.guardrails.anthropic_inference_hooks.endpoints import INFERENCE_HOOKS_ROUTE, router
 from litellm.proxy.guardrails.anthropic_inference_hooks.settings import INFERENCE_HOOKS_REGISTRY
 from litellm.types.guardrails import GuardrailEventHooks
@@ -38,6 +39,8 @@ class _WordGuardrail(CustomGuardrail):
     ) -> GenericGuardrailAPIInputs:
         if any("bluebird" in text for text in inputs["texts"]):
             raise HTTPException(status_code=400, detail="blocked")
+        if any("outage" in text for text in inputs["texts"]):
+            raise httpx.ConnectError("refused")
         return inputs
 
 
@@ -45,6 +48,7 @@ class _VerdictLog(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.verdicts: Final[list[object]] = []
+        self.applied: Final[list[object]] = []
 
     async def async_log_success_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
@@ -52,6 +56,12 @@ class _VerdictLog(CustomLogger):
         payload: Final = kwargs["standard_logging_object"]
         assert isinstance(payload, dict)
         self.verdicts.append(payload["metadata"]["spend_logs_metadata"]["anthropic_inference_hook"])
+        self.applied.append(payload["metadata"]["applied_guardrails"])
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        await self.async_log_success_event(kwargs, response_obj, start_time, end_time)
 
 
 class _RejectsKeylessRequests(CustomLogger):
@@ -61,8 +71,10 @@ class _RejectsKeylessRequests(CustomLogger):
         raise HTTPException(status_code=401, detail="a key is required")
 
 
-def _word_guardrail() -> _WordGuardrail:
-    return _WordGuardrail(guardrail_name="words", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+def _word_guardrail(
+    name: str = "words", mode: GuardrailEventHooks = GuardrailEventHooks.pre_call, *, default_on: bool = True
+) -> _WordGuardrail:
+    return _WordGuardrail(guardrail_name=name, event_hook=mode, default_on=default_on)
 
 
 @pytest.fixture(autouse=True)
@@ -80,6 +92,7 @@ def _route_on(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 def _app() -> FastAPI:
     app: Final = FastAPI()
     app.include_router(router)
+    app.add_exception_handler(ProxyException, proxy_server.openai_exception_handler)
     return app
 
 
@@ -186,3 +199,39 @@ async def test_the_log_names_the_guardrails_that_checked_the_frame(
     assert (await _send("about sparrows")).json() == {"action": "allow"}
     await GLOBAL_LOGGING_WORKER.flush()
     assert [(entry["guardrails"], entry["scanned"]) for entry in log.verdicts] == [(ran, bool(ran))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["about bluebird", "about sparrows", "about an outage"])
+async def test_the_applied_guardrails_of_the_log_are_the_ones_that_checked_the_frame(
+    monkeypatch: pytest.MonkeyPatch, text: str
+) -> None:
+    log: Final = _VerdictLog()
+    settings: Final = AnthropicInferenceHooksSettings(signing_secret=_SECRET, guardrails=("listed",))
+    monkeypatch.setattr(INFERENCE_HOOKS_REGISTRY, "_settings", settings)
+    guardrails: Final = (
+        _word_guardrail(),
+        _word_guardrail(),
+        _word_guardrail("answers-only", GuardrailEventHooks.post_call),
+        _word_guardrail("listed", GuardrailEventHooks.post_call, default_on=False),
+    )
+    monkeypatch.setattr(litellm, "callbacks", [*guardrails, log])
+    await _send(text)
+    await GLOBAL_LOGGING_WORKER.flush()
+    assert log.applied == [["listed", "words"]]
+
+
+@pytest.mark.asyncio
+async def test_a_listed_guardrail_that_is_not_loaded_fails_every_frame_not_blocked_until_it_loads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings: Final = AnthropicInferenceHooksSettings(signing_secret=_SECRET, guardrails=("late",))
+    monkeypatch.setattr(INFERENCE_HOOKS_REGISTRY, "_settings", settings)
+    monkeypatch.setattr(litellm, "callbacks", [_word_guardrail()])
+    clean: Final = await _send("about sparrows")
+    assert clean.status_code == 503 and "'late'" in clean.text and "action" not in clean.json(), clean.text
+    blocked: Final = await _send("about bluebird")
+    assert (blocked.status_code, blocked.json()["action"]) == (200, "deny"), blocked.text
+
+    monkeypatch.setattr(litellm, "callbacks", [_word_guardrail(), _word_guardrail("late", default_on=False)])
+    assert (await _send("about sparrows")).json() == {"action": "allow"}
