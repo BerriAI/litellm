@@ -622,6 +622,7 @@ async def test_text_in_an_extra_web_search_call_field_is_scanned_at_any_depth(de
         "status": "completed",
         "action": {"type": "search", "query": "fruit harvest"},
         "notes": _nested_note(depth, "persimmon orchard"),
+        "other_notes": _nested_note(depth, "plum orchard"),
     }
     blocked_request: Final = _search_request(copy.deepcopy(search_item))
     masked_request: Final = _search_request(copy.deepcopy(search_item))
@@ -635,6 +636,27 @@ async def test_text_in_an_extra_web_search_call_field_is_scanned_at_any_depth(de
     )
 
     assert masked_request["input"][1] == {**search_item, "notes": _nested_note(depth, "[KEYWORD_REDACTED] orchard")}
+
+
+@pytest.mark.asyncio
+async def test_values_that_are_not_text_keep_their_place_in_a_masked_web_search_call() -> None:
+    search_item: Final = {
+        "type": "web_search_call",
+        "id": "ws_1",
+        "status": "completed",
+        "action": {"type": "search", "query": "persimmon harvest"},
+        "rank": 2,
+        "flags": [None, True, "persimmon pie", 0.5, "plum pie"],
+    }
+    data: Final = _search_request(copy.deepcopy(search_item))
+
+    await OpenAIResponsesHandler().process_input_messages(data, _persimmon_content_filter(ContentFilterAction.MASK))
+
+    assert data["input"][1] == {
+        **search_item,
+        "action": {"type": "search", "query": "[KEYWORD_REDACTED] harvest"},
+        "flags": [None, True, "[KEYWORD_REDACTED] pie", 0.5, "plum pie"],
+    }
 
 
 class SearchArgumentsAnsweringGuardrail(CustomGuardrail):
@@ -678,6 +700,33 @@ async def test_a_web_search_call_answer_in_another_shape_is_never_written_back(a
             "id": "ws_1",
             "status": "completed",
             "action": {"type": "search", "query": "persimmon", "queries": ["persimmon"]},
+        }
+    )
+    original: Final = copy.deepcopy(data)
+
+    if strict:
+        with pytest.raises(UnappliableRequestRewrite):
+            await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+    else:
+        await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+    assert data["input"] == original["input"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict", [False, True], ids=["ignored", "rejected-with-tool-call-text-flag"])
+async def test_a_web_search_call_answer_that_is_not_json_past_the_depth_bound_is_never_written_back(
+    strict: bool,
+) -> None:
+    guardrail: Final = SearchArgumentsAnsweringGuardrail('["fruit", "{not json"]', guardrail_name="reshape")
+    guardrail.scan_tool_calls_as_text = strict
+    data: Final = _search_request(
+        {
+            "type": "web_search_call",
+            "id": "ws_1",
+            "status": "completed",
+            "action": {"type": "search", "query": "persimmon"},
+            "notes": _nested_note(60, "plum"),
         }
     )
     original: Final = copy.deepcopy(data)
