@@ -1574,6 +1574,30 @@ def test_map_openai_params_upgrades_legacy_thinking_on_adaptive_only_claude(
     assert mapped.get("output_config") == expected_output_config
 
 
+@pytest.mark.parametrize(
+    ("modify_params", "max_tokens", "expected_thinking"),
+    [
+        pytest.param(True, 1500, {"type": "enabled", "budget_tokens": 1499}, id="modify-params-lowers-the-budget"),
+        pytest.param(True, 1000, None, id="modify-params-drops-thinking-below-the-min-budget"),
+        pytest.param(False, 1500, {"type": "enabled", "budget_tokens": 8000}, id="without-modify-params-forwarded"),
+    ],
+)
+def test_map_openai_params_fits_the_client_thinking_budget_under_max_tokens_on_claude(
+    monkeypatch: pytest.MonkeyPatch, modify_params: bool, max_tokens: int, expected_thinking: object
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", modify_params)
+
+    mapped: Final = DatabricksConfig().map_openai_params(
+        non_default_params={"thinking": {"type": "enabled", "budget_tokens": 8000}, "max_tokens": max_tokens},
+        optional_params={},
+        model="databricks-claude-opus-4-6",
+        drop_params=False,
+    )
+
+    assert mapped.get("thinking") == expected_thinking
+    assert mapped["max_tokens"] == max_tokens
+
+
 def _map_reasoning_effort(model: str, reasoning_effort: str):
     return DatabricksConfig().map_openai_params(
         non_default_params={"reasoning_effort": reasoning_effort},

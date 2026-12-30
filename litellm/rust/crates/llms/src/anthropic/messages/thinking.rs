@@ -794,6 +794,54 @@ pub(crate) fn drop_unsupported_effort(
     }
 }
 
+fn fit_client_budget_to_max_tokens(
+    request: MessagesRequest,
+    context: &ThinkingContext,
+) -> Result<MessagesRequest, Error> {
+    if !context.modify_params {
+        return Ok(request);
+    }
+    let (Some(ThinkingConfig::Enabled(enabled)), Some(Recognized::Known(max_tokens))) =
+        (known_thinking(&request), request.params.max_tokens.as_ref())
+    else {
+        return Ok(request);
+    };
+    let Some(Recognized::Known(budget)) = enabled.budget_tokens else {
+        return Ok(request);
+    };
+    let max_tokens = *max_tokens;
+    let Some(fitted) = fit_budget_to_max_tokens(budget, Some(&Recognized::Known(max_tokens)))?
+    else {
+        tracing::warn!(
+            "Dropping `thinking` for model={} (modify_params=True): max_tokens={max_tokens} is too small to fit the minimum thinking budget of {ANTHROPIC_MIN_THINKING_BUDGET_TOKENS}.",
+            request.model
+        );
+        return Ok(MessagesRequest {
+            params: without_thinking(request.params, context),
+            ..request
+        });
+    };
+    if fitted == Recognized::Known(budget) {
+        return Ok(request);
+    }
+    tracing::warn!(
+        "Lowering thinking.budget_tokens from {budget} to {} for model={} (modify_params=True): Anthropic requires budget_tokens below max_tokens={max_tokens}.",
+        python_str(&fitted),
+        request.model
+    );
+    let thinking = ThinkingConfig::Enabled(EnabledThinking {
+        budget_tokens: Some(fitted),
+        ..enabled.clone()
+    });
+    Ok(MessagesRequest {
+        params: MessagesOptionalParams {
+            thinking: Some(Recognized::Known(thinking)),
+            ..request.params
+        },
+        ..request
+    })
+}
+
 fn drop_incompatible_temperature_for_thinking(
     request: MessagesRequest,
     context: &ThinkingContext,
@@ -835,6 +883,7 @@ pub fn translate_thinking(
     let request = map_disabled_thinking(request, context);
     let request = translate_legacy_thinking_for_adaptive_model(request, context)?;
     let request = translate_adaptive_effort_for_non_adaptive_model(request, context)?;
+    let request = fit_client_budget_to_max_tokens(request, context)?;
     let request = drop_incompatible_temperature_for_thinking(request, context);
     let request = if client_disabled_thinking {
         edits_after_client_disabled_thinking(request, context)
@@ -2245,6 +2294,105 @@ mod tests {
         .unwrap();
         let thinking = serde_json::to_value(translated.params.thinking).unwrap();
         assert_eq!(thinking.get("display").and_then(Value::as_str), kept);
+    }
+
+    #[rstest]
+    #[case::budget_above_max_tokens_is_lowered(
+        haiku_4_5(),
+        json!({"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 8000}}),
+        json!({"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 1499}})
+    )]
+    #[case::budget_equal_to_max_tokens_is_lowered(
+        haiku_4_5(),
+        json!({"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 1500}}),
+        json!({"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 1499}})
+    )]
+    #[case::other_thinking_keys_survive_the_lowered_budget(
+        sonnet_4_6(),
+        json!({"max_tokens": 4096, "thinking": {"type": "enabled", "budget_tokens": 8000, "display": "updates", "block_binding": "strict"}}),
+        json!({"max_tokens": 4096, "thinking": {"type": "enabled", "budget_tokens": 4095, "display": "updates", "block_binding": "strict"}})
+    )]
+    #[case::max_tokens_at_min_budget_drops_thinking(
+        haiku_4_5(),
+        json!({"max_tokens": 1024, "thinking": {"type": "enabled", "budget_tokens": 8000}}),
+        json!({"max_tokens": 1024})
+    )]
+    #[case::max_tokens_below_min_budget_drops_thinking(
+        haiku_4_5(),
+        json!({"max_tokens": 1000, "thinking": {"type": "enabled", "budget_tokens": 8000}}),
+        json!({"max_tokens": 1000})
+    )]
+    #[case::dropped_thinking_keeps_the_temperature(
+        haiku_4_5(),
+        json!({"max_tokens": 1000, "temperature": 0.5, "thinking": {"type": "enabled", "budget_tokens": 8000}}),
+        json!({"max_tokens": 1000, "temperature": 0.5})
+    )]
+    #[case::dropped_thinking_takes_its_clear_thinking_edit(
+        haiku_4_5(),
+        json!({
+            "max_tokens": 1000,
+            "thinking": {"type": "enabled", "budget_tokens": 8000},
+            "context_management": {"edits": [{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}]}
+        }),
+        json!({"max_tokens": 1000, "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}})
+    )]
+    #[case::budget_below_max_tokens_is_kept(
+        haiku_4_5(),
+        json!({"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 1499}}),
+        json!({"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 1499}})
+    )]
+    #[case::non_integer_budget_is_kept(
+        haiku_4_5(),
+        json!({"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": "8000"}}),
+        json!({"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": "8000"}})
+    )]
+    #[case::non_integer_max_tokens_is_kept(
+        haiku_4_5(),
+        json!({"max_tokens": 1500.5, "thinking": {"type": "enabled", "budget_tokens": 8000}}),
+        json!({"max_tokens": 1500.5, "thinking": {"type": "enabled", "budget_tokens": 8000}})
+    )]
+    #[case::adaptive_thinking_is_kept(
+        sonnet_4_6(),
+        json!({"max_tokens": 1000, "thinking": {"type": "adaptive"}}),
+        json!({"max_tokens": 1000, "thinking": {"type": "adaptive"}})
+    )]
+    #[case::legacy_budget_translated_to_adaptive_is_untouched(
+        opus_4_7(),
+        json!({"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 8000}}),
+        json!({"max_tokens": 1500, "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}})
+    )]
+    #[case::legacy_budget_translated_to_adaptive_on_always_on_model_is_untouched(
+        fable_5_1(),
+        json!({"max_tokens": 1000, "thinking": {"type": "enabled", "budget_tokens": 8000}}),
+        json!({"max_tokens": 1000, "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}})
+    )]
+    fn modify_params_fits_the_client_budget_under_max_tokens(
+        #[case] capabilities: MessagesModelCapabilities,
+        #[case] input: Value,
+        #[case] expected: Value,
+    ) {
+        let modifying = ThinkingContext {
+            modify_params: true,
+            ..context(capabilities)
+        };
+        assert_eq!(
+            translate_thinking(request(input), &modifying),
+            Ok(request(expected))
+        );
+    }
+
+    #[rstest]
+    #[case::budget_above_max_tokens(
+        json!({"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 8000}})
+    )]
+    #[case::max_tokens_below_min_budget(
+        json!({"max_tokens": 1000, "thinking": {"type": "enabled", "budget_tokens": 8000}})
+    )]
+    fn without_modify_params_the_client_budget_is_forwarded(
+        haiku_4_5: MessagesModelCapabilities,
+        #[case] input: Value,
+    ) {
+        assert_eq!(translate(haiku_4_5, input.clone()), Ok(request(input)));
     }
 
     #[rstest]

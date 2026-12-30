@@ -12370,6 +12370,86 @@ def test_adaptive_thinking_dropped_when_max_tokens_too_small_converse():
     assert "thinking" not in optional_params
 
 
+def _converse_thinking_with_modify_params(
+    monkeypatch: pytest.MonkeyPatch, modify_params: bool, non_default_params: dict[str, object], model: str
+) -> object:
+    monkeypatch.setattr(litellm, "modify_params", modify_params)
+    config: Final = AmazonConverseConfig()
+    optional_params: Final = config.map_openai_params(
+        non_default_params=non_default_params, optional_params={}, model=model, drop_params=False
+    )
+    request: Final = config._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+    return request.get("additionalModelRequestFields", {}).get("thinking")
+
+
+@pytest.mark.parametrize(
+    ("non_default_params", "expected_thinking"),
+    [
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": 8000}, "max_tokens": 1500},
+            {"type": "enabled", "budget_tokens": 1499},
+            id="budget-above-max-tokens-is-lowered",
+        ),
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": 1500}, "max_completion_tokens": 1500},
+            {"type": "enabled", "budget_tokens": 1499},
+            id="budget-equal-to-max-completion-tokens-is-lowered",
+        ),
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": 8000}, "max_tokens": 1024},
+            None,
+            id="max-tokens-at-min-budget-drops-thinking",
+        ),
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": 1499}, "max_tokens": 1500},
+            {"type": "enabled", "budget_tokens": 1499},
+            id="budget-below-max-tokens-is-kept",
+        ),
+    ],
+)
+def test_modify_params_fits_the_client_thinking_budget_on_converse(
+    monkeypatch: pytest.MonkeyPatch, non_default_params: dict[str, object], expected_thinking: object
+) -> None:
+    thinking: Final = _converse_thinking_with_modify_params(
+        monkeypatch, True, non_default_params, "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+    )
+
+    assert thinking == expected_thinking
+
+
+def test_modify_params_leaves_a_legacy_budget_translated_to_adaptive_alone_on_converse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    thinking: Final = _converse_thinking_with_modify_params(
+        monkeypatch,
+        True,
+        {"thinking": {"type": "enabled", "budget_tokens": 8000}, "max_tokens": 1500},
+        "us.anthropic.claude-opus-4-7",
+    )
+
+    assert thinking == {"type": "adaptive"}
+
+
+@pytest.mark.parametrize("max_tokens", [1500, 1000])
+def test_without_modify_params_a_client_thinking_budget_is_forwarded_on_converse(
+    monkeypatch: pytest.MonkeyPatch, max_tokens: int
+) -> None:
+    thinking: Final = _converse_thinking_with_modify_params(
+        monkeypatch,
+        False,
+        {"thinking": {"type": "enabled", "budget_tokens": 8000}, "max_tokens": max_tokens},
+        "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+    )
+
+    assert thinking == {"type": "enabled", "budget_tokens": 8000}
+
+
 def test_converse_usage_reports_unknown_split_for_signature_only_thinking():
     config = AmazonConverseConfig()
 

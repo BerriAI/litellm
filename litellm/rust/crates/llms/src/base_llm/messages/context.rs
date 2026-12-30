@@ -198,6 +198,8 @@ pub struct ThinkingContext {
     /// a model that always thinks.
     pub warns_dropped_disabled_thinking: bool,
     pub keeps_clear_thinking_edits: bool,
+    /// `litellm.modify_params`, which fits a client's thinking budget under `max_tokens`.
+    pub modify_params: bool,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MessagesTransformContext {
@@ -230,6 +232,7 @@ impl MessagesTransformContext {
                 keeps_display_updates: false,
                 warns_dropped_disabled_thinking: false,
                 keeps_clear_thinking_edits: false,
+                modify_params: false,
             },
             drop_params,
             drops_unsupported_params: false,

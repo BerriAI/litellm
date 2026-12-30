@@ -789,6 +789,11 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
             AnthropicConfig.translate_legacy_thinking_for_adaptive_model(
                 model=model, optional_params=mapped_params, custom_llm_provider="databricks", drop_params=drop_params
             )
+            AnthropicConfig.fit_mapped_client_thinking_to_max_tokens(
+                mapped_params,  # pyright: ignore[reportUnknownArgumentType]  # the OpenAI-like base returns an untyped dict
+                REQUEST_PARAMS.validate_python(request_params),
+                model,
+            )
         if "tools" in mapped_params:
             mapped_params["tools"] = self._map_openai_to_dbrx_tool(
                 model=model, tools=mapped_params["tools"], drop_params=drop_params

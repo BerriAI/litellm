@@ -727,6 +727,43 @@ async fn additional_drop_params_thinking_leaves_the_edit_to_the_effort_translati
 }
 
 #[rstest]
+#[case::modify_params_lowers_the_budget(true, json!({"type": "enabled", "budget_tokens": 1499}))]
+#[case::without_modify_params_the_budget_is_forwarded(
+    false,
+    json!({"type": "enabled", "budget_tokens": 8000})
+)]
+#[tokio::test]
+async fn modify_params_fits_the_client_thinking_budget_under_max_tokens(
+    call: MessagesCall,
+    #[case] modify_params: bool,
+    #[case] expected_thinking: Value,
+) {
+    let upstream = upstream([message_response()]).await;
+
+    run_message(MessagesCall {
+        api_key: Some("sk".into()),
+        api_base: Some(upstream.uri()),
+        shaping: MessagesShaping {
+            settings: MessagesSettings {
+                modify_params,
+                ..MessagesSettings::default()
+            },
+            ..MessagesShaping::default()
+        },
+        ..with_fields(
+            call,
+            json!({"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 8000}}),
+        )
+    })
+    .await;
+
+    assert_eq!(
+        only_request(&upstream).await.json()["thinking"],
+        expected_thinking
+    );
+}
+
+#[rstest]
 #[case::claude_base_model(Some("anthropic/claude-sonnet-4-5"), json!([]))]
 #[case::open_base_model(Some("deepseek/deepseek-v4-pro"), json!([{"type": "thinking", "thinking": "plan", "signature": ""}]))]
 #[case::no_base_model(None, json!([{"type": "thinking", "thinking": "plan", "signature": ""}]))]

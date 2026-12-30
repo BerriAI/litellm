@@ -197,6 +197,42 @@ async def test_modify_params_clamps_a_positional_max_tokens_like_its_keyword_twi
     assert [body["max_tokens"] for body in bodies if isinstance(body, dict)] == [1_000, 1_000]
 
 
+@pytest.mark.parametrize(
+    ("modify_params", "expected_max_tokens", "expected_budget"),
+    [
+        pytest.param(True, 4_096, 4_095, id="modify-params-fits-the-budget-under-the-clamped-max-tokens"),
+        pytest.param(False, 32_000, 8_000, id="without-modify-params-the-request-is-forwarded"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_modify_params_fits_a_client_thinking_budget_under_the_clamped_max_tokens(
+    server: RecordingServer,
+    monkeypatch: pytest.MonkeyPatch,
+    modify_params: bool,
+    expected_max_tokens: int,
+    expected_budget: int,
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", modify_params)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        CLAMP_MODEL,
+        {"litellm_provider": "anthropic", "mode": "chat", "max_input_tokens": 200_000, "max_output_tokens": 4_096},
+    )
+
+    await litellm.anthropic_messages(
+        max_tokens=32_000,
+        messages=list(MESSAGES),
+        model=f"anthropic/{CLAMP_MODEL}",
+        thinking={"type": "enabled", "budget_tokens": 8_000},
+        api_key="test-key",
+        api_base=server.base_url,
+    )
+
+    body, _ = sent(server)
+    assert body["max_tokens"] == expected_max_tokens
+    assert body["thinking"] == {"type": "enabled", "budget_tokens": expected_budget}
+
+
 @pytest.mark.asyncio
 async def test_the_secret_behind_an_admin_oidc_env_api_key_reaches_the_provider(
     server: RecordingServer, monkeypatch: pytest.MonkeyPatch

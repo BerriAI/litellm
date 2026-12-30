@@ -794,6 +794,32 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             else:
                 optional_params.pop("output_config", None)
 
+    def _fit_client_thinking_to_max_tokens(
+        self,
+        model: str,
+        optional_params: dict[str, object],  # mutable-ok: edits optional params in place
+        max_tokens: object,
+    ) -> None:
+        from litellm.llms.anthropic.chat.transformation import (
+            AnthropicConfig,
+            ClientThinkingDropped,
+            ClientThinkingKept,
+            ClientThinkingLowered,
+        )
+
+        fit: Final = AnthropicConfig.fit_client_thinking_to_max_tokens(
+            optional_params.get("thinking"), max_tokens, model
+        )
+        if self._report_reasoning_drops:
+            fit.warn()
+        match fit:
+            case ClientThinkingLowered(thinking=lowered):
+                optional_params["thinking"] = dict(lowered)  # rebind-ok: edits the request params in place
+            case ClientThinkingDropped(max_tokens=limit):
+                self._drop_thinking(optional_params, model, self._resolved_provider, limit)
+            case ClientThinkingKept():
+                pass
+
     @staticmethod
     def _drop_incompatible_temperature_for_thinking(
         model: str, optional_params: dict[str, object], custom_llm_provider: str
@@ -923,6 +949,11 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             optional_params=anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
             max_tokens=max_tokens,
             custom_llm_provider=self._resolved_provider,
+        )
+        self._fit_client_thinking_to_max_tokens(
+            model=model,
+            optional_params=anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
+            max_tokens=max_tokens,  # pyright: ignore[reportUnknownArgumentType]  # max_tokens is popped from the bare request dict
         )
         always_on_thinking_dropped: Final = (
             "thinking_always_on" in self._deployment_thinking_capabilities

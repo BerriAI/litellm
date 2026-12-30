@@ -2001,6 +2001,9 @@ class AmazonConverseConfig(BaseConfig):
                         custom_llm_provider="bedrock",
                         drop_params=drop_params,
                     )
+                    AnthropicConfig.fit_mapped_client_thinking_to_max_tokens(
+                        optional_params, REQUEST_PARAMS.validate_python(request_params), model
+                    )
             elif param == "reasoning_effort" and isinstance(value, str) and drop_reasoning_effort_param:
                 self._warn_native_reasoning_drop(param, value, model, _DEEPSEEK_R1_EFFORT_REASON)
             elif param == "reasoning_effort" and isinstance(value, str) and self._takes_reasoning_effort_block(model):

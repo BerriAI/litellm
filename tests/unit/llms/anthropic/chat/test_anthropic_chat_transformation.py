@@ -3982,6 +3982,129 @@ def test_raw_adaptive_thinking_untouched_for_46_plus_model():
     assert result["thinking"] == {"type": "adaptive"}
 
 
+def _map_with_modify_params(
+    monkeypatch: pytest.MonkeyPatch,
+    modify_params: bool,
+    non_default_params: dict[str, object],
+    model: str = "claude-sonnet-4-6",
+    config: AnthropicConfig | None = None,
+) -> dict[str, object]:
+    monkeypatch.setattr(litellm, "modify_params", modify_params)
+    return (config or AnthropicConfig()).map_openai_params(
+        non_default_params=non_default_params, optional_params={}, model=model, drop_params=False
+    )
+
+
+@pytest.mark.parametrize(
+    ("config", "model"),
+    [
+        pytest.param(AnthropicConfig(), "claude-sonnet-4-6", id="anthropic"),
+        pytest.param(AzureAnthropicConfig(), "claude-sonnet-4-6", id="azure-ai"),
+        pytest.param(VertexAIAnthropicConfig(), "claude-sonnet-4-6", id="vertex-ai"),
+        pytest.param(AmazonAnthropicClaudeConfig(), "us.anthropic.claude-sonnet-4-6", id="bedrock-invoke"),
+    ],
+)
+@pytest.mark.parametrize("max_tokens_param", ["max_tokens", "max_completion_tokens"])
+def test_modify_params_lowers_a_client_thinking_budget_at_or_above_max_tokens(
+    monkeypatch: pytest.MonkeyPatch, config: AnthropicConfig, model: str, max_tokens_param: str
+) -> None:
+    result: Final = _map_with_modify_params(
+        monkeypatch,
+        True,
+        {"thinking": {"type": "enabled", "budget_tokens": 8000, "display": "summarized"}, max_tokens_param: 1500},
+        model=model,
+        config=config,
+    )
+
+    assert result["thinking"] == {"type": "enabled", "budget_tokens": 1499, "display": "summarized"}
+    assert result["max_tokens"] == 1500
+
+
+@pytest.mark.parametrize(
+    ("non_default_params", "expected_thinking", "expected_edits"),
+    [
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": 1500}, "max_tokens": 1500},
+            {"type": "enabled", "budget_tokens": 1499},
+            None,
+            id="budget-equal-to-max-tokens-is-lowered",
+        ),
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": 8000}, "max_tokens": 1000},
+            None,
+            None,
+            id="max-tokens-below-min-budget-drops-thinking",
+        ),
+        pytest.param(
+            {
+                "thinking": {"type": "enabled", "budget_tokens": 8000},
+                "max_tokens": 1024,
+                "context_management": {
+                    "edits": [{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}]
+                },
+            },
+            None,
+            [{"type": "clear_tool_uses_20250919"}],
+            id="dropped-thinking-takes-its-clear-thinking-edit",
+        ),
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": 1499}, "max_tokens": 1500},
+            {"type": "enabled", "budget_tokens": 1499},
+            None,
+            id="budget-below-max-tokens-is-kept",
+        ),
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": 8000}},
+            {"type": "enabled", "budget_tokens": 8000},
+            None,
+            id="no-max-tokens-is-kept",
+        ),
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": 8000.0}, "max_tokens": 1500},
+            {"type": "enabled", "budget_tokens": 8000.0},
+            None,
+            id="non-integer-budget-is-kept",
+        ),
+    ],
+)
+def test_modify_params_fits_the_client_thinking_budget_on_chat_completions(
+    monkeypatch: pytest.MonkeyPatch,
+    non_default_params: dict[str, object],
+    expected_thinking: dict[str, object] | None,
+    expected_edits: list[dict[str, object]] | None,
+) -> None:
+    result: Final = _map_with_modify_params(monkeypatch, True, non_default_params)
+
+    assert result.get("thinking") == expected_thinking
+    context_management: Final = result.get("context_management")
+    assert (context_management["edits"] if isinstance(context_management, dict) else None) == expected_edits
+
+
+def test_modify_params_leaves_a_legacy_budget_translated_to_adaptive_alone(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result: Final = _map_with_modify_params(
+        monkeypatch,
+        True,
+        {"thinking": {"type": "enabled", "budget_tokens": 8000}, "max_tokens": 1500},
+        model="claude-opus-4-7",
+    )
+
+    assert result["thinking"] == {"type": "adaptive"}
+    assert result["output_config"] == {"effort": "high"}
+
+
+@pytest.mark.parametrize("max_tokens", [1500, 1000])
+def test_without_modify_params_a_client_thinking_budget_is_forwarded_on_chat_completions(
+    monkeypatch: pytest.MonkeyPatch, max_tokens: int
+) -> None:
+    result: Final = _map_with_modify_params(
+        monkeypatch, False, {"thinking": {"type": "enabled", "budget_tokens": 8000}, "max_tokens": max_tokens}
+    )
+
+    assert result["thinking"] == {"type": "enabled", "budget_tokens": 8000}
+
+
 @pytest.mark.parametrize(
     "model, expected",
     [

@@ -34,6 +34,7 @@ class ProviderDefaults:
     api_base: object
     azure_key: object
     drop_params: object
+    modify_params: object
     bedrock_request_metadata_fields: object
     bedrock_session_tag_fields: object
     bedrock_session_name_fields: object
@@ -154,6 +155,7 @@ def provider_defaults() -> ProviderDefaults:
         api_base=litellm.api_base,
         azure_key=litellm.azure_key,
         drop_params=litellm.drop_params,
+        modify_params=litellm.modify_params,
         bedrock_request_metadata_fields=litellm.bedrock_request_metadata_fields,
         bedrock_session_tag_fields=litellm.bedrock_session_tag_fields,
         bedrock_session_name_fields=litellm.bedrock_session_name_fields,

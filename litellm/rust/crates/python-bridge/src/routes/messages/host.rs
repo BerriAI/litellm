@@ -367,8 +367,8 @@ fn vertex_label_fields(py: Python<'_>) -> PyResult<Vec<Value>> {
     })
 }
 
-fn global_drop_params(py: Python<'_>) -> PyResult<bool> {
-    Ok(module_global(py, "drop_params")?.is_some_and(|value| value.is(PyBool::new(py, true))))
+fn module_flag_is_true(py: Python<'_>, name: &str) -> PyResult<bool> {
+    Ok(module_global(py, name)?.is_some_and(|value| value.is(PyBool::new(py, true))))
 }
 
 fn anthropic_auth_fields(py: Python<'_>) -> PyResult<&'static [String]> {
@@ -853,7 +853,8 @@ impl MessagesPythonHost {
                 intercepted: self.may_intercept(py)?,
                 unencodable_request_header,
                 module_api_key: azure.as_ref().and_then(|azure| azure.api_key.clone()),
-                global_drop_params: global_drop_params(py)?,
+                global_drop_params: module_flag_is_true(py, "drop_params")?,
+                modify_params: module_flag_is_true(py, "modify_params")?,
                 base_model,
                 ..settings.settings
             },
