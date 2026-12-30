@@ -35,6 +35,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.responses.instructions_length import RESPONSES_INSTRUCTIONS_MAX_LENGTH
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator, _estimate_usage_safely
+from litellm.types.integrations.custom_logger import AgenticLoopPlan, AgenticLoopRequestPatch
 from litellm.types.llms.openai import AllMessageValues, REASONING_EFFORT, ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import ModelResponse, StandardLoggingPayload, TextCompletionResponse
 
@@ -9975,3 +9976,217 @@ def test_bedrock_reasoning_stored_with_a_tool_search_replays_only_to_the_model_t
         item["encrypted_content"] for item in input_items if isinstance(item, dict) and item.get("type") == "reasoning"
     ] == replayed
     assert search_call in input_items
+
+
+class _ServerSideLookupLoop(CustomLogger):
+    """Answers the model's ``lookup_rows`` calls itself, the way a compression guardrail answers its retrieve tool."""
+
+    async def async_should_run_agentic_loop(
+        self,
+        response: object,
+        model: str,
+        messages: Sequence[Mapping[str, object]],
+        tools: Sequence[Mapping[str, object]] | None,
+        stream: bool,
+        custom_llm_provider: str,
+        kwargs: Mapping[str, object],
+    ) -> tuple[bool, dict[str, object]]:
+        output: Final = response.output if isinstance(response, ResponsesAPIResponse) else []
+        calls: Final = [item for item in output if getattr(item, "name", None) == "lookup_rows"]
+        return bool(calls), {"tool_calls": [{"id": call.call_id, "name": call.name} for call in calls]}
+
+    async def async_build_agentic_loop_plan(
+        self,
+        tools: Mapping[str, Sequence[Mapping[str, str]]],
+        model: str,
+        messages: Sequence[Mapping[str, object]],
+        response: object,
+        anthropic_messages_provider_config: object,
+        anthropic_messages_optional_request_params: Mapping[str, object],
+        logging_obj: object,
+        stream: bool,
+        kwargs: Mapping[str, object],
+    ) -> AgenticLoopPlan:
+        answered: Final = itertools.chain.from_iterable(
+            (
+                {"type": "function_call", "call_id": call["id"], "name": call["name"], "arguments": "{}"},
+                {"type": "function_call_output", "call_id": call["id"], "output": "rec-0317 code VC-1"},
+            )
+            for call in tools["tool_calls"]
+        )
+        return AgenticLoopPlan(
+            run_agentic_loop=True,
+            request_patch=AgenticLoopRequestPatch(
+                messages=[*messages, *answered], optional_params=dict(anthropic_messages_optional_request_params)
+            ),
+            bills_every_round=True,
+        )
+
+
+def _lookup_round(call_id: str, input_tokens: int, output_tokens: int, text: str | None = None) -> dict[str, object]:
+    message: Final = (
+        []
+        if text is None
+        else [
+            {
+                "type": "message",
+                "id": f"msg_{call_id}",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": text, "annotations": []}],
+            }
+        ]
+    )
+    return {
+        "id": f"resp_{call_id}",
+        "object": "response",
+        "created_at": 1798650000,
+        "status": "completed",
+        "model": "gpt-6.3-astra",
+        "output": [
+            {"type": "reasoning", "id": f"rs_{call_id}", "summary": []},
+            *message,
+            {
+                "type": "function_call",
+                "id": f"fc_{call_id}",
+                "call_id": call_id,
+                "name": "lookup_rows",
+                "arguments": "{}",
+                "status": "completed",
+            },
+        ],
+        "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens, "total_tokens": input_tokens + output_tokens},
+        "parallel_tool_calls": False,
+        "tool_choice": "auto",
+        "tools": [],
+    }
+
+
+_LOOKUP_REQUEST: Final = MappingProxyType(
+    {
+        "messages": [{"role": "user", "content": "What is the code of rec-0317?"}],
+        "tools": [
+            {
+                "type": "function",
+                "function": {"name": "lookup_rows", "parameters": {"type": "object", "properties": {}}},
+            }
+        ],
+        "reasoning_effort": "high",
+        "max_agentic_loops": 1,
+        "api_key": "sk-test",
+    }
+)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_agentic_rerun_with_nothing_left_raises_a_typed_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_ServerSideLookupLoop()])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post("https://api.openai.com/v1/responses").mock(
+            side_effect=[
+                httpx.Response(200, json=_lookup_round("call_1", 100, 20)),
+                httpx.Response(200, json=_lookup_round("call_2", 150, 30)),
+            ]
+        )
+        with pytest.raises(litellm.UnprocessableEntityError) as refused:
+            await litellm.acompletion(model="openai/responses/gpt-6.3-astra", **_LOOKUP_REQUEST)
+
+    assert upstream.call_count == 2
+    assert isinstance(refused.value, litellm.AgenticLoopRefusedError)
+    assert (refused.value.rail, refused.value.refused_tools) == ("AgenticLoopLimitError", ("lookup_rows",))
+    assert "max_agentic_loops=1" in str(refused.value)
+    assert "Unknown items" not in str(refused.value)
+    assert refused.value.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_a_refused_agentic_rerun_that_still_holds_an_answer_returns_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_ServerSideLookupLoop()])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock(assert_all_called=True) as router:
+        router.post("https://api.openai.com/v1/responses").mock(
+            side_effect=[
+                httpx.Response(200, json=_lookup_round("call_1", 100, 20)),
+                httpx.Response(200, json=_lookup_round("call_2", 150, 30, text="rec-0317 has code VC-1")),
+            ]
+        )
+        answered: Final = await litellm.acompletion(model="openai/responses/gpt-6.3-astra", **_LOOKUP_REQUEST)
+
+    assert isinstance(answered, ModelResponse)
+    assert (answered.choices[0].message.content, answered.choices[0].finish_reason) == ("rec-0317 has code VC-1", "stop")
+    assert answered.choices[0].message.tool_calls is None
+
+
+def _looping_router(fallbacks: list[dict[str, list[str]]]) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "looping",
+                "litellm_params": {
+                    "model": "openai/responses/gpt-6.3-astra",
+                    "api_key": "sk-test",
+                    "api_base": "https://looping.test/v1",
+                    "max_agentic_loops": 1,
+                },
+            },
+            {
+                "model_name": "backup",
+                "litellm_params": {
+                    "model": "openai/responses/gpt-6.3-astra",
+                    "api_key": "sk-test",
+                    "api_base": "https://backup.test/v1",
+                },
+            },
+        ],
+        fallbacks=fallbacks,
+        num_retries=2,
+    )
+
+
+def _looping_rounds() -> list[httpx.Response]:
+    return [
+        httpx.Response(200, json=_lookup_round(f"call_{index}", 100, 20)) for index in range(1, 7)
+    ]
+
+
+_ROUTER_REQUEST: Final = MappingProxyType(
+    {key: value for key, value in _LOOKUP_REQUEST.items() if key not in ("api_key", "max_agentic_loops")}
+)
+
+
+@pytest.mark.asyncio
+async def test_a_router_never_reruns_the_paid_loop_of_a_refused_agentic_rerun(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_ServerSideLookupLoop()])
+    with respx.mock(assert_all_called=False) as router:
+        looping: Final = router.post("https://looping.test/v1/responses").mock(side_effect=_looping_rounds())
+        with pytest.raises(litellm.UnprocessableEntityError):
+            await _looping_router(fallbacks=[]).acompletion(model="looping", **_ROUTER_REQUEST)
+
+    assert looping.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_router_falls_back_on_a_refused_agentic_rerun(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_ServerSideLookupLoop()])
+    backup_answer: Final = _lookup_round("call_backup", 90, 10, text="rec-0317 has code VC-1")
+    with respx.mock(assert_all_called=True) as router:
+        looping: Final = router.post("https://looping.test/v1/responses").mock(side_effect=_looping_rounds())
+        backup: Final = router.post("https://backup.test/v1/responses").mock(
+            return_value=httpx.Response(
+                200,
+                json={**backup_answer, "output": [item for item in backup_answer["output"] if item["type"] == "message"]},
+            )
+        )
+        answered: Final = await _looping_router(fallbacks=[{"looping": ["backup"]}]).acompletion(
+            model="looping", **_ROUTER_REQUEST
+        )
+
+    assert looping.call_count == 2
+    assert backup.call_count == 1
+    assert isinstance(answered, ModelResponse)
+    assert answered.choices[0].message.content == "rec-0317 has code VC-1"

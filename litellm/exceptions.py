@@ -478,6 +478,26 @@ class UnprocessableEntityError(openai.UnprocessableEntityError):
         return _message
 
 
+class AgenticLoopRefusedError(UnprocessableEntityError):
+    def __init__(
+        self, rail: str, reason: str, refused_tools: tuple[str, ...], llm_provider: str | None, model: str | None
+    ) -> None:
+        message: Final = (
+            f"LiteLLM ended the agentic loop before the model answered ({rail}: {reason}). "
+            f"Dropping the unanswered {', '.join(refused_tools) or 'server-side tool'} calls "
+            "left no answer or client tool call to return"
+        )
+        super().__init__(
+            message=message,
+            model=model,
+            llm_provider=llm_provider,
+            response=httpx.Response(status_code=422, request=httpx.Request(method="POST", url="https://litellm.ai")),
+        )
+        self.message = f"litellm.AgenticLoopRefusedError: {message}"
+        self.rail = rail
+        self.refused_tools = refused_tools
+
+
 class Timeout(openai.APITimeoutError):
     request: httpx.Request  # pyright: ignore[reportIncompatibleVariableOverride]  # LiteLLM constructs an HTTPX request
 

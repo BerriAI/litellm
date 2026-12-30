@@ -1,10 +1,12 @@
 import asyncio
 from collections.abc import Awaitable, Iterable, Mapping
+from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType
 from typing import Final
 
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_params
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.utils import (
@@ -73,6 +75,16 @@ def is_refused_item(
     return is_refused_call(message_field(item, id_field), message_field(item, "name"), refused_ids, refused_names)
 
 
+@dataclass(frozen=True, slots=True)
+class AgenticLoopRefusal:
+    rail: str
+    reason: str
+    refused_tools: tuple[str, ...]
+
+
+_REFUSAL_HIDDEN_PARAM: Final = "agentic_loop_refusal"
+
+
 def finalize_refused_responses_turn(response: ResponsesAPIResponse, tool_calls: object) -> ResponsesAPIResponse:
     refused_ids, refused_names = refused_tool_call_identifiers(tool_calls)
     kept: Final = [
@@ -81,6 +93,24 @@ def finalize_refused_responses_turn(response: ResponsesAPIResponse, tool_calls: 
         if not is_refused_item(item, "function_call", "call_id", refused_ids, refused_names)
     ]
     return response.model_copy(update={"output": kept})
+
+
+def with_agentic_loop_refusal(turn: object, rail: Exception, tool_calls: object) -> object:
+    if not isinstance(turn, ResponsesAPIResponse):
+        return turn
+    refusal: Final = AgenticLoopRefusal(
+        rail=type(rail).__name__,
+        reason=str(rail),
+        refused_tools=tuple(sorted(_strings(message_field(call, "name") for call in _claimed_calls(tool_calls)))),
+    )
+    recorded: Final = turn.model_copy()
+    set_hidden_params(recorded, {**(get_hidden_params(turn) or {}), _REFUSAL_HIDDEN_PARAM: refusal})
+    return recorded
+
+
+def recorded_agentic_loop_refusal(response: object) -> AgenticLoopRefusal | None:
+    refusal: Final = (get_hidden_params(response) or {}).get(_REFUSAL_HIDDEN_PARAM)
+    return refusal if isinstance(refusal, AgenticLoopRefusal) else None
 
 
 def _is_refused_chat_tool_call(call: object, refused_ids: frozenset[str], refused_names: frozenset[str]) -> bool:
