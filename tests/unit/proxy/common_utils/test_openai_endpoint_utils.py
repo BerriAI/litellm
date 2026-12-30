@@ -152,9 +152,14 @@ def _probe() -> str:
     return f"probe{uuid.uuid4().hex}"
 
 
-def test_model_info_masks_every_watsonx_credential_field():
-    secret: Final = _probe()
-    stored: Final = {"apikey": secret, "url": "https://us-south.ml.cloud.ibm.com", "project_id": "granite-project"}
+def test_model_info_masks_the_watsonx_secrets_and_keeps_url_and_project_id_readable():
+    apikey, token = _probe(), _probe()
+    stored: Final = {
+        "apikey": apikey,
+        "token": token,
+        "url": "https://us-south.ml.cloud.ibm.com",
+        "project_id": "granite-project",
+    }
 
     sanitized: Final = remove_sensitive_info_from_deployment(
         {
@@ -163,9 +168,31 @@ def test_model_info_masks_every_watsonx_credential_field():
         }
     )
 
-    credentials: Final = sanitized["litellm_params"]["watsonx_credentials"]
-    assert secret not in json.dumps(sanitized)
-    assert credentials == {name: SENSITIVE_DATA_MASKER.mask_value(value) for name, value in stored.items()}
+    assert all(secret not in json.dumps(sanitized) for secret in (apikey, token))
+    assert sanitized["litellm_params"]["watsonx_credentials"] == {
+        **stored,
+        "apikey": SENSITIVE_DATA_MASKER.mask_value(apikey),
+        "token": SENSITIVE_DATA_MASKER.mask_value(token),
+    }
+
+
+def test_model_info_keeps_numeric_router_thresholds_under_a_sensitive_looking_key_unchanged():
+    complexity_router_config: Final = {
+        "tiers": {"SIMPLE": "gpt-5.6-mini", "COMPLEX": "gpt-5.6"},
+        "token_thresholds": {"simple": 20, "complex": 500},
+    }
+
+    sanitized: Final = remove_sensitive_info_from_deployment(
+        {
+            "model_name": "smart-router",
+            "litellm_params": {
+                "model": "auto_router/complexity_router",
+                "complexity_router_config": copy.deepcopy(complexity_router_config),
+            },
+        }
+    )
+
+    assert sanitized["litellm_params"]["complexity_router_config"] == complexity_router_config
 
 
 def test_model_info_masks_an_apikey_header_and_keeps_plain_headers_readable():

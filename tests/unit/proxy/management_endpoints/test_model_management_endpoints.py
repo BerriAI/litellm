@@ -11139,16 +11139,38 @@ class TestTeamMemberAutoRouterWrites:
         assert {name: saved[name] for name in lookalike} == lookalike
 
     @pytest.mark.asyncio
-    async def test_rotating_the_watsonx_apikey_keeps_the_masked_fields_beside_it_stored(self) -> None:
+    async def test_changing_the_watsonx_url_keeps_the_masked_apikey_beside_it_stored(self) -> None:
         stored: Final = _watsonx_credentials(_probe_secret())
         row: Final = self._plain_row(stored)
         shown: Final = self._model_info_view(row)
-        rotated: Final = _probe_secret()
-        sent: Final = {**shown, "watsonx_credentials": {**shown["watsonx_credentials"], "apikey": rotated}}
+        moved: Final = "https://eu-de.ml.cloud.ibm.com"
+        sent: Final = {**shown, "watsonx_credentials": {**shown["watsonx_credentials"], "url": moved}}
 
         saved: Final = await self._admin_saves(row, sent, "patch")
 
-        assert saved["watsonx_credentials"] == {**stored["watsonx_credentials"], "apikey": rotated}
+        assert saved["watsonx_credentials"] == {**stored["watsonx_credentials"], "url": moved}
+
+    @pytest.mark.asyncio
+    async def test_saving_a_complexity_router_model_info_view_with_one_threshold_changed_keeps_both_as_integers(
+        self,
+    ) -> None:
+        stored_config: Final = {"tiers": {"SIMPLE": "allowed"}, "token_thresholds": {"simple": 20, "complex": 500}}
+        row: Final = self._row().model_copy(
+            update={"litellm_params": {**self._row().litellm_params, "complexity_router_config": stored_config}}
+        )
+        shown: Final = self._model_info_view(row)
+        shown_config: Final = shown["complexity_router_config"]
+        sent: Final = {
+            **shown,
+            "complexity_router_config": {
+                **shown_config,
+                "token_thresholds": {**shown_config["token_thresholds"], "simple": 30},
+            },
+        }
+
+        saved: Final = await self._admin_saves(row, sent, "patch")
+
+        assert saved["complexity_router_config"]["token_thresholds"] == {"simple": 30, "complex": 500}
 
     @staticmethod
     def _data_source(endpoint: str, key: str) -> Mapping[str, object]:
