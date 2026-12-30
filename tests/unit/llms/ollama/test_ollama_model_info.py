@@ -2385,6 +2385,28 @@ def test_a_registered_context_window_keeps_the_tool_support_the_server_reports(
 
 
 @pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize(
+    ("declared", "show_status", "max_tokens"),
+    [({"max_output_tokens": 500}, 200, 500), ({"max_input_tokens": 2048}, 500, 2048)],
+    ids=["declared-output-limit", "declared-input-limit-server-down"],
+)
+def test_max_tokens_of_a_registration_follows_its_declared_limits_like_a_cost_map_row(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    declared: Mapping[str, int],
+    show_status: int,
+    max_tokens: int,
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(show_status, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    _register_prices(f"ollama/limit-probe-{show_status}", "ollama", declared)
+
+    model_info: Final = litellm.get_model_info(f"ollama/limit-probe-{show_status}", api_base=_CALL_API_BASE)
+
+    assert model_info["max_tokens"] == max_tokens
+
+
+@pytest.mark.respx(assert_all_called=False)
 def test_a_registration_that_sets_every_server_reported_field_is_used_without_asking_the_server(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:

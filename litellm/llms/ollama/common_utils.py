@@ -411,7 +411,13 @@ class OllamaModelInfo(BaseLLMModelInfo):
             for field, value in registration.items()
             if value is not None and field not in _FIELDS_MODEL_INFO_NEVER_READS_FROM_A_ROW
         }
-        merged: Final = {**dict.fromkeys(_MODEL_INFO_FIELDS), **runtime, **registered, "key": key}
+        limits: Final = {**runtime, **registered}
+        merged: Final = {
+            **dict.fromkeys(_MODEL_INFO_FIELDS),
+            **limits,
+            "key": key,
+            "max_tokens": limits.get("max_output_tokens") or limits.get("max_input_tokens"),
+        }
         return FailedLookup(merged) if isinstance(looked_up, FailedLookup) else merged
 
     def look_up_server_reported_model_info(
