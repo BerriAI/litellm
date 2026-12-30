@@ -4,12 +4,14 @@ use std::sync::Arc;
 
 use encoding_rs::Encoding;
 use indexmap::{IndexMap, IndexSet};
+use litellm_cost::query::Provider;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::bundled::BUNDLED_REGISTRY;
 use crate::error::{Error, Loaded, Rejects, Repr, pointer_child, pointer_for_key};
 use crate::fallback::{CapabilityRules, FallbackGeneralizations, FallbackRule};
+use crate::listing::Listing;
 use crate::model::Model;
 use crate::store::{Rows, Store};
 use crate::view::CatalogView;
@@ -586,10 +588,10 @@ fn read_trusted_row(fields: &Fields) -> RowRead {
 }
 
 fn billed_in_rust(provider: &str, model: &str) -> bool {
-    match provider {
-        "anthropic" | "azure_ai" | "bedrock" | "bedrock_converse" => true,
-        "bedrock_mantle" => model.to_ascii_lowercase().contains("claude"),
-        _ => provider.starts_with("vertex_ai"),
+    match Listing::from(provider).provider {
+        Provider::Anthropic | Provider::AzureAi | Provider::Bedrock | Provider::VertexAi => true,
+        Provider::BedrockMantle => model.to_ascii_lowercase().contains("claude"),
+        _ => false,
     }
 }
 
@@ -617,7 +619,7 @@ fn unserved_latency_optimized_prices(model: &str, fields: &Fields) -> Vec<Error>
     let Some(provider) = fields
         .get("litellm_provider")
         .and_then(Value::as_str)
-        .filter(|provider| !matches!(*provider, "bedrock" | "bedrock_converse"))
+        .filter(|provider| Listing::from(*provider).provider != Provider::Bedrock)
     else {
         return Vec::new();
     };

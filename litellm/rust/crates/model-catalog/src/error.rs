@@ -125,7 +125,7 @@ pub(crate) enum Repr {
     #[strum_discriminants(strum(serialize = "unbilled_price"))]
     UnbilledPrice { provider: String },
     #[error(
-        "only the bedrock and bedrock_converse providers serve latency-optimized calls, so litellm never bills this price for provider {provider}"
+        "only Bedrock's Converse and Invoke routes serve latency-optimized calls, so litellm never bills this price for provider {provider}"
     )]
     #[strum_discriminants(strum(serialize = "unserved_tier"))]
     UnservedTier { provider: String },
