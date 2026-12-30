@@ -673,7 +673,9 @@ class RouteChecks:
         request_data: Mapping[str, object],
     ) -> None:
         RouteChecks._raise_if_passthrough_route_denied(route=route, valid_token=valid_token)
-        if RouteChecks._granted_configured_pass_through(route=route, valid_token=valid_token):
+        if RouteChecks._forwarded_at_its_own_path(route=route, request=request) or (
+            RouteChecks._granted_configured_pass_through(route=route, valid_token=valid_token)
+        ):
             return
         if _user_role == LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value:
             RouteChecks._check_proxy_admin_viewer_access(
@@ -693,6 +695,17 @@ class RouteChecks:
             or bool(forwarded)
             and all(RouteChecks._key_allowed_routes_reach(route=path, valid_token=valid_token) for path in forwarded)
         )
+
+    @staticmethod
+    def _forwarded_at_its_own_path(route: str, request: Request) -> bool:
+        from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass_through_endpoints imports the auth stack
+            InitPassThroughEndpointHelpers,
+        )
+
+        forwarding: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(
+            route=route, method=RouteChecks.get_request_method(request=request)
+        )
+        return forwarding is not None and forwarding["type"] == "exact"
 
     @staticmethod
     def _served_by_pass_through_without_auth_opt_out(route: str, request: Request) -> bool:

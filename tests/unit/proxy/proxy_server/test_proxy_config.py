@@ -8249,7 +8249,6 @@ async def test_ProxyConfig_serve_pass_through_endpoints_keeps_auth_on_a_route_wh
             pc.settings["pass_through_endpoints"],
             path,
             Request(scope={"type": "http", "method": "GET", "path": path, "headers": []}),
-            default_auth=False,
         )
 
     await pc.serve_pass_through_endpoints([private, public])
@@ -8304,7 +8303,6 @@ async def test_get_config_list_returns_pass_through_endpoints_that_save_again_wh
         pc.settings["pass_through_endpoints"],
         "/private",
         Request(scope={"type": "http", "method": "GET", "path": "/private", "headers": []}),
-        default_auth=False,
     )
 
     assert isinstance(shown, list)
@@ -8401,7 +8399,6 @@ async def test_ProxyConfig_serve_pass_through_endpoints_keeps_a_public_method_op
             pc.settings["pass_through_endpoints"],
             "/split",
             Request(scope={"type": "http", "method": method, "path": "/split", "headers": []}),
-            default_auth=False,
         )
         for method in ("GET", "POST", "HEAD")
     ]
@@ -8450,7 +8447,6 @@ async def test_ProxyConfig_serve_pass_through_endpoints_keeps_auth_on_a_method_t
         pc.settings["pass_through_endpoints"],
         "/unlisted",
         Request(scope={"type": "http", "method": "OPTIONS", "path": "/unlisted", "headers": []}),
-        default_auth=False,
     )
 
 

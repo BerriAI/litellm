@@ -2695,9 +2695,7 @@ async def user_api_key_auth_builder(
             route,
             request,
             request_data,
-            pass_through_open=pass_through_request_is_open(
-                pass_through_endpoints or (), route, request, default_auth=True
-            ),
+            pass_through_open=pass_through_request_is_open(pass_through_endpoints or (), route, request),
             from_custom_auth=handed_key,
         )
         plan: Final = RustAuth.plan(auth_request, settings)
@@ -3228,7 +3226,7 @@ async def run_centralized_common_checks(
     if (
         not force_virtual_key_checks
         and pass_through_endpoints is not None
-        and pass_through_request_is_open(pass_through_endpoints, route, request, default_auth=False)
+        and pass_through_request_is_open(pass_through_endpoints, route, request)
     ):
         return
 

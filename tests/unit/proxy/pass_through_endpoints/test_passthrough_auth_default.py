@@ -205,7 +205,7 @@ def registry_cleanup() -> Iterator[None]:
 @pytest.mark.parametrize(("auth", "key_required"), [*_AUTH_SPELLINGS, (_MISSING, True)], ids=[*_ROW_IDS, "missing"])
 def test_runtime_check_reads_every_spelling_of_auth_the_way_registration_does(auth: object, key_required: bool) -> None:
     is_open: Final = pass_through_request_is_open(
-        [_endpoint(auth)], _ROUTE, Request(scope={"type": "http", "method": "GET"}), default_auth=True
+        [_endpoint(auth)], _ROUTE, Request(scope={"type": "http", "method": "GET"})
     )
 
     assert is_open is not key_required
@@ -235,14 +235,11 @@ async def test_a_keyless_request_gets_the_same_answer_for_every_spelling_of_auth
     assert upstream.called is not key_required
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("auth", "grant_required"), [*_AUTH_SPELLINGS, (_MISSING, False)], ids=[*_ROW_IDS, "missing"])
-async def test_a_non_admin_key_needs_a_grant_for_every_spelling_that_requires_auth(
-    registry_cleanup: None, monkeypatch: pytest.MonkeyPatch, auth: object, grant_required: bool
-) -> None:
+async def _dispatched_request(
+    monkeypatch: pytest.MonkeyPatch, endpoint: dict[str, object], route: str = _ROUTE
+) -> Request:
     from litellm.proxy import proxy_server
 
-    endpoint: Final = _endpoint(auth)
     for name, value in {
         "prisma_client": None,
         "user_api_key_cache": DualCache(),
@@ -253,20 +250,47 @@ async def test_a_non_admin_key_needs_a_grant_for_every_spelling_that_requires_au
         "master_key": _MASTER_KEY_STUB,
     }.items():
         monkeypatch.setattr(proxy_server, name, value)
-    await _register_pass_through_endpoint(endpoint=endpoint, app=FastAPI(), premium_user=False, visited_endpoints=set())
-    request: Final = MagicMock()
-    request.method = "GET"
-    request.query_params = {}
+    app: Final = FastAPI()
+    await _register_pass_through_endpoint(endpoint=endpoint, app=app, premium_user=False, visited_endpoints=set())
+    handler: Final = next(
+        api_route.endpoint
+        for api_route in app.routes
+        if isinstance(api_route, APIRoute) and api_route.path_regex.match(route) is not None
+    )
+    return Request(
+        scope={
+            "type": "http",
+            "method": "GET",
+            "path": route,
+            "headers": [],
+            "query_string": b"",
+            "client": ("127.0.0.1", 50000),
+            "endpoint": handler,
+        }
+    )
+
+
+async def _run_checks_as(key: UserAPIKeyAuth, request: Request) -> None:
+    await run_centralized_common_checks(
+        user_api_key_auth_obj=key, request=request, request_data={}, route=request.url.path
+    )
+
+
+def _internal_user_key(**fields: object) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth.model_validate(
+        {"token": "test-token", "user_id": "u1", "user_role": LitellmUserRoles.INTERNAL_USER, **fields}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("auth", "grant_required"), [*_AUTH_SPELLINGS, (_MISSING, False)], ids=[*_ROW_IDS, "missing"])
+async def test_a_non_admin_key_needs_a_grant_for_every_spelling_that_requires_auth(
+    registry_cleanup: None, monkeypatch: pytest.MonkeyPatch, auth: object, grant_required: bool
+) -> None:
+    request: Final = await _dispatched_request(monkeypatch, _endpoint(auth))
 
     async def run_checks() -> None:
-        await run_centralized_common_checks(
-            user_api_key_auth_obj=UserAPIKeyAuth(
-                token="test-token", user_id="u1", user_role=LitellmUserRoles.INTERNAL_USER
-            ),
-            request=request,
-            request_data={},
-            route=_ROUTE,
-        )
+        await _run_checks_as(_internal_user_key(), request)
 
     if grant_required:
         with pytest.raises(HTTPException) as raised:
@@ -274,6 +298,44 @@ async def test_a_non_admin_key_needs_a_grant_for_every_spelling_that_requires_au
         assert raised.value.status_code == 403
     else:
         await run_checks()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("auth", "status"), [(_MISSING, 403), (False, 200)], ids=["auth-missing", "auth-false"])
+@pytest.mark.parametrize(
+    "key_fields",
+    [{"allowed_ips": ["10.255.255.1"]}, {"metadata": {"denied_passthrough_routes": [_ROUTE]}}],
+    ids=["ip-not-allowed", "route-denied"],
+)
+async def test_a_key_the_proxy_refuses_elsewhere_is_refused_on_the_own_path_unless_auth_is_false(
+    registry_cleanup: None, monkeypatch: pytest.MonkeyPatch, auth: object, status: int, key_fields: dict[str, object]
+) -> None:
+    request: Final = await _dispatched_request(monkeypatch, _endpoint(auth))
+
+    try:
+        await _run_checks_as(_internal_user_key(**key_fields), request)
+        answered = 200
+    except HTTPException as refused:
+        answered = refused.status_code
+
+    assert answered == status
+
+
+@pytest.mark.asyncio
+async def test_an_entry_without_auth_still_needs_a_grant_below_its_own_path(
+    registry_cleanup: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sub_route: Final = f"{_ROUTE}/sub"
+    request: Final = await _dispatched_request(
+        monkeypatch, _endpoint(_MISSING) | {"include_subpath": True}, route=sub_route
+    )
+
+    with pytest.raises(ProxyException) as raised:
+        await _run_checks_as(_internal_user_key(), request)
+    granted: Final = _internal_user_key(metadata={"allowed_passthrough_routes": [sub_route]})
+    await _run_checks_as(granted, request)
+
+    assert raised.value.code == "401"
 
 
 @pytest.mark.asyncio
@@ -335,9 +397,7 @@ async def test_entries_sharing_a_path_are_read_per_method(
 def test_a_request_without_a_method_matches_only_an_entry_without_methods(
     entry: dict[str, object], key_required: bool
 ) -> None:
-    is_open: Final = pass_through_request_is_open(
-        [entry], _SPLIT_ROUTE, Request(scope={"type": "http", "headers": []}), default_auth=True
-    )
+    is_open: Final = pass_through_request_is_open([entry], _SPLIT_ROUTE, Request(scope={"type": "http", "headers": []}))
 
     assert is_open is not key_required
 
@@ -393,10 +453,7 @@ async def test_overlapping_entries_with_different_auth_keep_auth_on(
     entries: list[dict[str, object]], method: str, key_required: bool
 ) -> None:
     is_open: Final = pass_through_request_is_open(
-        entries,
-        _SPLIT_ROUTE,
-        Request(scope={"type": "http", "method": method, "path": _SPLIT_ROUTE, "headers": []}),
-        default_auth=True,
+        entries, _SPLIT_ROUTE, Request(scope={"type": "http", "method": method, "path": _SPLIT_ROUTE, "headers": []})
     )
 
     assert is_open is not key_required
@@ -447,7 +504,6 @@ def test_a_head_request_reads_the_entry_for_get(method: str, key_required: bool)
         [open_get, closed_post],
         _SPLIT_ROUTE,
         Request(scope={"type": "http", "method": method, "path": _SPLIT_ROUTE, "headers": []}),
-        default_auth=True,
     )
 
     assert is_open is not key_required
@@ -494,7 +550,6 @@ def test_an_open_head_entry_serves_head_next_to_a_protected_get_entry(monkeypatc
         [_CLOSED_GET, open_head],
         _SPLIT_ROUTE,
         Request(scope={"type": "http", "method": "HEAD", "path": _SPLIT_ROUTE, "headers": []}),
-        default_auth=True,
     )
     monkeypatch.setattr(
         "litellm.proxy.pass_through_endpoints.pass_through_endpoints._registered_pass_through_routes",

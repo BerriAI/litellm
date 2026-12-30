@@ -142,11 +142,9 @@ def pass_through_serving_entries(
     return tuple(endpoint for endpoint in entries if pass_through_entry_serves(endpoint, route, as_get))
 
 
-def pass_through_request_is_open(
-    endpoints: Sequence[object], route: str, request: Request, *, default_auth: bool
-) -> bool:
+def pass_through_request_is_open(endpoints: Sequence[object], route: str, request: Request) -> bool:
     serving: Final = pass_through_serving_entries(endpoints, route, request)
-    return bool(serving) and not any(pass_through_auth_enabled(endpoint, default=default_auth) for endpoint in serving)
+    return bool(serving) and not any(pass_through_auth_enabled(endpoint, default=True) for endpoint in serving)
 
 
 def is_unauthorized_error(exception: BaseException | None) -> bool:
