@@ -1286,15 +1286,22 @@ def encode_tool_call_id_with_signature(tool_call_id: str, thought_signature: str
 _encode_tool_call_id_with_signature = encode_tool_call_id_with_signature
 
 
-def _tool_call_id_prefix(tool_call_id: object) -> str | None:
+def tool_call_id_prefix(tool_call_id: object) -> str | None:
     return tool_call_id.split(THOUGHT_SIGNATURE_SEPARATOR, 1)[0] if isinstance(tool_call_id, str) else None
+
+
+def is_same_tool_call(call_id: object, other_call_id: object) -> bool:
+    prefix: Final = tool_call_id_prefix(call_id)
+    if not prefix or prefix != tool_call_id_prefix(other_call_id):
+        return False
+    return call_id == other_call_id or prefix in (call_id, other_call_id)
 
 
 def answered_tool_call_indexes(tool_call_id: object, tool_calls: Sequence[Mapping[str, object]]) -> Sequence[int]:
     exact_matches: Final = tuple(index for index, call in enumerate(tool_calls) if call.get("id") == tool_call_id)
-    prefix: Final = _tool_call_id_prefix(tool_call_id)
+    prefix: Final = tool_call_id_prefix(tool_call_id)
     prefix_matches: Final = tuple(
-        index for index, call in enumerate(tool_calls) if prefix and _tool_call_id_prefix(call.get("id")) == prefix
+        index for index, call in enumerate(tool_calls) if prefix and tool_call_id_prefix(call.get("id")) == prefix
     )
     return exact_matches or (prefix_matches if len(prefix_matches) == 1 else ())
 

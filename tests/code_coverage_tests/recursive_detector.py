@@ -16,6 +16,8 @@ IGNORE_FUNCTIONS = [
     "with_sanitized_schema_at",  # depth is len(path), a literal tuple of at most two keys at every call site.
     "_with_setting",  # depth is len(path), a literal tuple of at most four keys in zoom_ai's _ZOOM_SETTINGS.
     "check_opaque_inference_controls",  # DEFAULT_MAX_RECURSE_DEPTH bound, rejects unchecked nesting with HTTP 403.
+    "without_altered_provider_state",  # DEFAULT_MAX_RECURSE_DEPTH bound, walks one stored JSON document.
+    "holds_altered_provider_state",  # DEFAULT_MAX_RECURSE_DEPTH bound, walks one stored JSON document.
     "_json_cost",  # bounded at depth 32 and consumed under byte/node limits.
     "_carries_model_access_denial",  # DEFAULT_MAX_RECURSE_DEPTH relay hops, each a strictly shorter string.
     "_without_path",  # depth is len(loc) of a ResponseAPIUsage validation error, at most its three nesting levels.
