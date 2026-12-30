@@ -4972,7 +4972,9 @@ class ProxyBaseLLMRequestProcessing:
                 hidden_params.get("additional_headers", {}) or {},
             )
             client_model_name: Final = _model_name_for_client(
-                self.data, requested_model_from_client, additional_headers
+                self.data,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
+                requested_model_from_client,
+                additional_headers,  # pyright: ignore[reportUnknownArgumentType]  # hidden_params is the untyped response dict
             )
 
             # Post Call Processing
@@ -5322,7 +5324,7 @@ class ProxyBaseLLMRequestProcessing:
                 routed_model=(
                     _routed_model(self.data)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
                     if _model_move(self.data) is None  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
-                    else _served_group(additional_headers)
+                    else _served_group(additional_headers)  # pyright: ignore[reportUnknownArgumentType]  # hidden_params is the untyped response dict
                 ),
             )
 

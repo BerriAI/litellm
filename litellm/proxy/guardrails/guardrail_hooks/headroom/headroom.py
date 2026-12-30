@@ -1152,7 +1152,7 @@ class HeadroomGuardrail(CustomGuardrail):
                 fields: Final = await self._request_field_rewrites(request_data, payload, body)
                 extra_headers: Final = extra_headers_with_beta(request_data.get("extra_headers"), anthropic_beta)
                 applied: Final = applied_request_fields(request_data, fields)
-                fallbacks: Final = (
+                fallbacks: Final[Mapping[str, object]] = (
                     _fallbacks_to_requested(request_data, moved_to, fields)
                     if isinstance(moved_to := fields.get("model"), str)
                     else {}
