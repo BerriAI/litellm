@@ -259,6 +259,7 @@ from .upstream_usage_headers import (
 )
 
 if TYPE_CHECKING:
+    from litellm.proxy.pass_through_endpoints.managed_id_rewriter import BatchOutputResponseOwners
     from litellm.proxy.proxy_server import ProxyConfig
     from litellm.proxy.utils import PrismaClient, ProxyLogging
 
@@ -2564,15 +2565,23 @@ async def pass_through_request(
             if relay_callback_headers:
                 relay_custom_headers.update(relay_callback_headers)
 
+            relayed_bytes: Final = _relay_passthrough_response_bytes(
+                response=response,
+                request_body=_parsed_body or {},
+                url_route=str(url),
+                start_time=start_time,
+                logging_obj=logging_obj,
+                custom_llm_provider=custom_llm_provider,
+                success_handler_kwargs=kwargs,
+            )
+            relayed_batch_output_owners: Final = _batch_output_response_owners(
+                _managed_id_provider, request, url, user_api_key_dict, response.status_code
+            )
             return StreamingResponse(
-                _relay_passthrough_response_bytes(
-                    response=response,
-                    request_body=_parsed_body or {},
-                    url_route=str(url),
-                    start_time=start_time,
-                    logging_obj=logging_obj,
-                    custom_llm_provider=custom_llm_provider,
-                    success_handler_kwargs=kwargs,
+                (
+                    relayed_bytes
+                    if relayed_batch_output_owners is None
+                    else relayed_batch_output_owners.relay(relayed_bytes)
                 ),
                 status_code=response.status_code,
                 headers=HttpPassThroughEndpointHelpers.get_response_headers(
@@ -2700,6 +2709,13 @@ async def pass_through_request(
                     request.url.path,
                     request.method,
                 )
+
+        buffered_batch_output_owners: Final = _batch_output_response_owners(
+            _managed_id_provider, request, url, user_api_key_dict, response.status_code
+        )
+        if buffered_batch_output_owners is not None:
+            await buffered_batch_output_owners.feed(response.content)
+            await buffered_batch_output_owners.finish()
 
         ## LOG SUCCESS
         # Upstream errors are already logged via _log_passthrough_upstream_failure
@@ -4465,6 +4481,35 @@ def _own_streamed_managed_ids(
         provider=managed_id_provider,
         method=request.method,
         route=get_request_route(request),
+        user_api_key_dict=user_api_key_dict,
+        prisma_client=prisma_client,
+    )
+
+
+def _batch_output_response_owners(
+    managed_id_provider: str | None,
+    request: Request,
+    upstream_url: httpx.URL,
+    user_api_key_dict: UserAPIKeyAuth,
+    status_code: int,
+) -> "BatchOutputResponseOwners | None":
+    from litellm.proxy.proxy_server import general_settings_view, prisma_client, proxy_logging_obj
+
+    if managed_id_provider is None or status_code >= 300 or prisma_client is None:
+        return None
+    if (
+        not general_settings_view().get("passthrough_managed_object_ids", False)
+        or proxy_logging_obj.get_proxy_hook("managed_files") is None
+    ):
+        return None
+    from litellm.proxy.auth.auth_utils import get_request_route
+    from litellm.proxy.pass_through_endpoints.managed_id_rewriter import batch_output_response_owners
+
+    return batch_output_response_owners(
+        provider=managed_id_provider,
+        method=request.method,
+        route=get_request_route(request),
+        upstream_path=upstream_url.path,
         user_api_key_dict=user_api_key_dict,
         prisma_client=prisma_client,
     )

@@ -4613,6 +4613,148 @@ async def test_managed_pass_through_still_hides_a_response_issued_to_someone_els
     assert upstream_calls == 0
 
 
+_BATCH_OUTPUT_RESPONSE_IDS: Final = ("resp_batch00000000000000000001", "resp_batch00000000000000000002")
+_BATCH_OUTPUT_RAW_FILE_ID: Final = "file-batchoutput000000000001"
+_SERVED_BATCH_OUTPUT: Final = b"".join(
+    json.dumps(
+        {
+            "id": f"batch_req_{n}",
+            "custom_id": f"task-{n}",
+            "response": {
+                "status_code": 200,
+                "request_id": f"req_{n}",
+                "body": {"id": response_id, "object": "response", "status": "completed"},
+            },
+            "error": None,
+        }
+    ).encode()
+    + b"\n"
+    for n, response_id in enumerate(_BATCH_OUTPUT_RESPONSE_IDS)
+)
+
+
+async def _download_batch_output_through_managed_pass_through(
+    custom_llm_provider: str,
+    request_path: str,
+    target: str,
+    content_type: str,
+    general_settings: Mapping[str, object],
+    output_file_row: SimpleNamespace,
+    database: SimpleNamespace,
+) -> bytes:
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+    from litellm.types.llms.custom_http import httpxSpecialProvider
+
+    def transport_handler(upstream_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=_SERVED_BATCH_OUTPUT, headers={"content-type": content_type})
+
+    real_handler: Final = get_async_httpx_client(
+        llm_provider=httpxSpecialProvider.PassThroughEndpoint,
+        params={"timeout": resolve_pass_through_request_timeout(None)},
+    )
+    cache_dict: Final = litellm.in_memory_llm_clients_cache.cache_dict
+    cache_key: Final = next(key for key, cached in cache_dict.items() if cached is real_handler)
+    cache_dict[cache_key] = SimpleNamespace(client=httpx.AsyncClient(transport=httpx.MockTransport(transport_handler)))
+
+    mock_request: Final = MagicMock(spec=Request)
+    mock_request.method = "GET"
+    mock_request.scope = {"path": request_path}
+    mock_request.url = MagicMock()
+    mock_request.url.path = request_path
+    mock_request.headers = Headers({})
+    mock_request.query_params = QueryParams("")
+    mock_request.body = AsyncMock(return_value=b"")
+
+    mock_proxy_logging: Final = MagicMock()
+    mock_proxy_logging.pre_call_hook = AsyncMock(
+        side_effect=lambda user_api_key_dict, data, call_type, endpoint_type=None: data
+    )
+    mock_proxy_logging.post_call_failure_hook = AsyncMock()
+    mock_proxy_logging.post_call_response_headers_hook = AsyncMock(return_value={})
+    mock_proxy_logging.get_proxy_hook = MagicMock(return_value=_FakeManagedFilesHook(output_file_row))
+
+    try:
+        with (
+            patch("litellm.proxy.proxy_server.proxy_logging_obj", mock_proxy_logging),
+            patch("litellm.proxy.proxy_server.general_settings", dict(general_settings)),
+            patch("litellm.proxy.proxy_server.prisma_client", database),
+        ):
+            response: Final = await pass_through_request(
+                request=mock_request,
+                target=target,
+                custom_headers={},
+                user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+                custom_llm_provider=custom_llm_provider,
+            )
+            assert response.status_code == 200
+            if isinstance(response, StreamingResponse):
+                return b"".join([bytes(chunk) async for chunk in response.body_iterator])
+            return bytes(response.body)
+    finally:
+        cache_dict[cache_key] = real_handler
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "request_path", "target"),
+    [
+        (
+            "openai",
+            "/openai/v1/files/{file_id}/content",
+            "https://api.openai.com/v1/files/{file_id}/content",
+        ),
+        (
+            "azure",
+            "/azure/openai/files/{file_id}/content",
+            "https://example-resource.openai.azure.com/openai/files/{file_id}/content",
+        ),
+    ],
+    ids=["openai", "azure"],
+)
+@pytest.mark.parametrize("content_type", ["application/octet-stream", "application/json"], ids=["relayed", "buffered"])
+@pytest.mark.parametrize("flag_on", [True, False], ids=["flag_on", "flag_off"])
+async def test_managed_pass_through_owns_the_response_ids_in_a_batch_output_file_it_serves(
+    custom_llm_provider, request_path, target, content_type, flag_on
+):
+    from litellm.proxy.pass_through_endpoints.managed_id_codec import new_managed_id
+
+    output_file_id: Final = new_managed_id(custom_llm_provider, _BATCH_OUTPUT_RAW_FILE_ID)
+    output_file_row: Final = SimpleNamespace(
+        unified_file_id=output_file_id, created_by="user-1", team_id="team-1", created_at=datetime(2026, 1, 1)
+    )
+    database: Final = SimpleNamespace(
+        db=SimpleNamespace(
+            litellm_managedfiletable=SimpleNamespace(find_many=AsyncMock(return_value=[output_file_row])),
+            litellm_managedobjecttable=SimpleNamespace(create_many=AsyncMock(return_value=2)),
+        )
+    )
+
+    served: Final = await _download_batch_output_through_managed_pass_through(
+        custom_llm_provider,
+        request_path.format(file_id=output_file_id),
+        target.format(file_id=output_file_id),
+        content_type,
+        {"passthrough_managed_object_ids": True} if flag_on else {},
+        output_file_row,
+        database,
+    )
+
+    assert served == _SERVED_BATCH_OUTPUT
+    create_many: Final = database.db.litellm_managedobjecttable.create_many
+    if not flag_on:
+        create_many.assert_not_awaited()
+        return
+    create_many.assert_awaited_once()
+    assert create_many.await_args.kwargs["skip_duplicates"] is True
+    assert [
+        (row["model_object_id"], row["created_by"], row["team_id"], row["file_purpose"])
+        for row in create_many.await_args.kwargs["data"]
+    ] == [
+        (f"passthrough:{custom_llm_provider}:{response_id}", "user-1", "team-1", "response")
+        for response_id in _BATCH_OUTPUT_RESPONSE_IDS
+    ]
+
+
 @pytest.mark.asyncio
 async def test_pass_through_request_follows_redirect_to_final_response(httpx_transport):
     """

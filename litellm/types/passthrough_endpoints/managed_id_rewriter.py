@@ -83,6 +83,8 @@ class ManagedObjectTable(ManagedTable[ManagedObjectRow], Protocol):
 
     async def count(self, *, where: Mapping[str, object]) -> int: ...
 
+    async def create_many(self, *, data: Sequence[ManagedRowData], skip_duplicates: bool) -> int: ...
+
 
 @runtime_checkable
 class ManagedFileIdReader(Protocol):

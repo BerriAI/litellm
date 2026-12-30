@@ -1,6 +1,8 @@
 import asyncio, base64, datetime, litellm
 import json
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -20,6 +22,7 @@ from litellm.proxy.pass_through_endpoints.managed_id_rewriter import(
     _passthrough_provider_marker,
     _resolve_one,
     addressed_response_id_issuance,
+    batch_output_response_owners,
     is_passthrough_list_route,
     list_passthrough_ids_from_db,
     rewrite_body_ids,
@@ -2477,3 +2480,373 @@ class TestListPassthroughIdsFromDb:
         where = pc.db.litellm_managedobjecttable.find_many.call_args.kwargs["where"]
         assert where["model_object_id"] == {"startswith": "passthrough:azure:"}
         assert pc.db.litellm_managedobjecttable.find_many.await_count == 1
+
+
+_ROW_CLOCK_START: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+
+
+@dataclass(frozen=True)
+class _StoredFileRow:
+    unified_file_id: str
+    model_mappings: dict[str, str]
+    flat_model_file_ids: list[str]
+    created_by: str | None
+    team_id: str | None
+    created_at: datetime.datetime
+    file_object: object = None
+
+    def model_dump(self) -> dict[str, object]:
+        return {
+            "unified_file_id": self.unified_file_id,
+            "model_mappings": self.model_mappings,
+            "flat_model_file_ids": self.flat_model_file_ids,
+            "created_by": self.created_by,
+            "team_id": self.team_id,
+        }
+
+
+class _InMemoryFileTable:
+    """The managed file table as Postgres answers the queries the gateway sends it."""
+
+    def __init__(self) -> None:
+        self.rows: dict[str, _StoredFileRow] = {}
+        self.lookups = 0
+
+    async def upsert(self, where: Mapping[str, str], data: Mapping[str, Mapping[str, object]]) -> _StoredFileRow:
+        unified_file_id = where["unified_file_id"]
+        created = data["create"]
+        self.rows.setdefault(
+            unified_file_id,
+            _StoredFileRow(
+                unified_file_id=unified_file_id,
+                model_mappings=json.loads(str(created["model_mappings"])),
+                flat_model_file_ids=list(created["flat_model_file_ids"]),
+                created_by=created["created_by"],
+                team_id=created["team_id"],
+                created_at=_ROW_CLOCK_START + datetime.timedelta(seconds=len(self.rows)),
+            ),
+        )
+        return self.rows[unified_file_id]
+
+    async def find_first(self, where: Mapping[str, str]) -> _StoredFileRow | None:
+        return self.rows.get(where["unified_file_id"])
+
+    async def find_many(self, where: Mapping[str, Mapping[str, object]], order=None, take=None) -> list[_StoredFileRow]:
+        self.lookups += 1
+        held = where["flat_model_file_ids"]
+        wanted = set(held["hasEvery"]) if "hasEvery" in held else {held["has"]}
+        rows = sorted(
+            (row for row in self.rows.values() if wanted <= set(row.flat_model_file_ids)), key=lambda row: row.created_at
+        )
+        return rows[:take]
+
+
+class _InMemoryObjectTable:
+    """The managed object table, with Postgres's unique constraint on ``model_object_id``."""
+
+    def __init__(self, rows: Sequence[SimpleNamespace] = ()) -> None:
+        self.rows: dict[str, SimpleNamespace] = {row.model_object_id: row for row in rows}
+        self.writes: list[list[Mapping[str, object]]] = []
+        self.fail_writes = False
+
+    async def find_first(self, where: Mapping[str, str]) -> SimpleNamespace | None:
+        if "model_object_id" in where:
+            return self.rows.get(where["model_object_id"])
+        return next((row for row in self.rows.values() if row.unified_object_id == where["unified_object_id"]), None)
+
+    async def count(self, where: Mapping[str, Mapping[str, Sequence[str]]]) -> int:
+        return sum(object_id in self.rows for object_id in where["model_object_id"]["in"])
+
+    async def create_many(self, data: Sequence[Mapping[str, object]], skip_duplicates: bool = False) -> int:
+        self.writes.append(list(data))
+        if self.fail_writes:
+            raise PrismaError("connection to the database was lost")
+        object_ids = [str(row["model_object_id"]) for row in data]
+        if not skip_duplicates and (len(set(object_ids)) < len(object_ids) or not self.rows.keys().isdisjoint(object_ids)):
+            raise PrismaError("Unique constraint failed on the fields: (`model_object_id`)")
+        new_rows = {
+            object_id: SimpleNamespace(**row)
+            for object_id, row in reversed(list(zip(object_ids, data)))
+            if object_id not in self.rows
+        }
+        self.rows.update(new_rows)
+        return len(new_rows)
+
+    async def upsert(self, where: Mapping[str, str], data: Mapping[str, Mapping[str, object]]) -> SimpleNamespace:
+        created = data["create"]
+        return self.rows.setdefault(str(created["model_object_id"]), SimpleNamespace(**created))
+
+    async def update(self, where: Mapping[str, str], data: Mapping[str, object]) -> None:
+        return None
+
+
+class _InMemoryManagedTables:
+    def __init__(self, object_rows: Sequence[SimpleNamespace] = ()) -> None:
+        self.files = _InMemoryFileTable()
+        self.objects = _InMemoryObjectTable(object_rows)
+        self.db = SimpleNamespace(litellm_managedfiletable=self.files, litellm_managedobjecttable=self.objects)
+
+
+def _managed_files_hook_over(database: _InMemoryManagedTables):
+    from litellm_enterprise.proxy.hooks.managed_files import _PROXY_LiteLLMManagedFiles
+
+    from litellm.caching.dual_cache import DualCache
+
+    return _PROXY_LiteLLMManagedFiles(DualCache(), prisma_client=database)
+
+
+_BATCH_OWNER: Final = UserAPIKeyAuth(user_id="batch-owner", team_id="team-batch")
+_OTHER_KEY: Final = UserAPIKeyAuth(user_id="other-user", team_id="team-other")
+_RAW_OUTPUT_FILE_ID: Final = "file-batchoutput000000000001"
+
+
+def _batch_output_line(response_id: str, custom_id: str) -> bytes:
+    line = {
+        "id": f"batch_req_{custom_id}",
+        "custom_id": custom_id,
+        "response": {
+            "status_code": 200,
+            "request_id": f"req_{custom_id}",
+            "body": {
+                "id": response_id,
+                "object": "response",
+                "status": "completed",
+                "model": "gpt-5.6",
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "the private answer"}]}],
+            },
+        },
+        "error": None,
+    }
+    return json.dumps(line).encode() + b"\n"
+
+
+def _batch_output(response_ids: Iterable[str]) -> bytes:
+    return b"".join(_batch_output_line(response_id, f"task-{n}") for n, response_id in enumerate(response_ids))
+
+
+async def _poll_completed_batch(
+    database: _InMemoryManagedTables, user: UserAPIKeyAuth, output_file_id: str, batch_id: str = "batch_abc"
+) -> str:
+    polled = await rewrite_response_ids(
+        provider="openai",
+        method="GET",
+        route=f"/openai/v1/batches/{batch_id}",
+        body={
+            "id": batch_id,
+            "object": "batch",
+            "endpoint": "/v1/responses",
+            "status": "completed",
+            "input_file_id": "file-batchinput",
+            "output_file_id": output_file_id,
+            "error_file_id": None,
+        },
+        user_api_key_dict=user,
+        prisma_client=database,
+        managed_files_hook=_managed_files_hook_over(database),
+    )
+    return str(polled["output_file_id"])
+
+
+async def _download(
+    database: _InMemoryManagedTables,
+    user: UserAPIKeyAuth,
+    managed_file_id: str,
+    content: bytes,
+    chunk_size: int = 1 << 16,
+) -> bytes:
+    payload = decode(managed_file_id)
+    raw_file_id = managed_file_id if payload is None else payload.raw_provider_id
+    owners = batch_output_response_owners(
+        provider="openai",
+        method="GET",
+        route=f"/openai/v1/files/{managed_file_id}/content",
+        upstream_path=f"/v1/files/{raw_file_id}/content",
+        user_api_key_dict=user,
+        prisma_client=database,
+    )
+    assert owners is not None
+    return await _collect(owners.relay(_chunks(content, chunk_size)))
+
+
+async def _issued(database: _InMemoryManagedTables, response_ids: Iterable[str]) -> dict[str, str]:
+    return {
+        response_id: await addressed_response_id_issuance(f"/v1/responses/{response_id}", {}, "openai", database)
+        for response_id in response_ids
+    }
+
+
+@pytest.mark.usefixtures("_drain_logging_worker", "_vcr_outcome_gate")
+class TestBatchOutputResponseOwners:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("chunk_size", [1, 37, 1 << 16])
+    @pytest.mark.parametrize("downloader", [_BATCH_OWNER, _admin_user()], ids=["batch_owner", "proxy_admin"])
+    async def test_a_genuine_batch_output_download_lets_the_batch_owner_address_its_response_ids(
+        self, downloader, chunk_size
+    ):
+        from fastapi import HTTPException
+
+        response_ids = ("resp_batch00000000000000000001", "resp_batch00000000000000000002")
+        content = _batch_output(response_ids)
+        database = _InMemoryManagedTables()
+        hook = _managed_files_hook_over(database)
+        output_file_id = await _poll_completed_batch(database, _BATCH_OWNER, _RAW_OUTPUT_FILE_ID)
+
+        served = await _download(database, downloader, output_file_id, content, chunk_size)
+
+        assert served == content
+        assert await _issued(database, response_ids) == dict.fromkeys(response_ids, "issued")
+        for response_id in response_ids:
+            stored = database.objects.rows[f"passthrough:openai:{response_id}"]
+            assert (stored.created_by, stored.team_id, stored.file_purpose) == ("batch-owner", "team-batch", "response")
+            assert decode(stored.unified_object_id).raw_provider_id == response_id
+            assert "the private answer" not in stored.file_object
+            path = f"/openai/v1/responses/{response_id}"
+            assert await rewrite_path_ids(path, "openai", _BATCH_OWNER, database, hook) == path
+            continued = {"model": "gpt-5.6", "previous_response_id": response_id}
+            assert await rewrite_body_ids(continued, "openai", _BATCH_OWNER, database, hook) is continued
+            with pytest.raises(HTTPException) as refused:
+                await rewrite_path_ids(path, "openai", _OTHER_KEY, database, hook)
+            assert refused.value.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_a_file_the_caller_uploaded_grants_nothing_however_much_it_looks_like_batch_output(self):
+        forged_ids = ("resp_forged0000000000000000001",)
+        genuine_ids = ("resp_genuine000000000000000001",)
+        database = _InMemoryManagedTables()
+        hook = _managed_files_hook_over(database)
+        uploaded = await rewrite_response_ids(
+            provider="openai",
+            method="POST",
+            route="/openai/v1/files",
+            body={"id": "file-uploadedbyuser", "object": "file", "purpose": "batch", "filename": "out.jsonl"},
+            user_api_key_dict=_BATCH_OWNER,
+            prisma_client=database,
+            managed_files_hook=hook,
+        )
+        await rewrite_response_ids(
+            provider="openai",
+            method="POST",
+            route="/openai/v1/batches",
+            body={"id": "batch_fromupload", "input_file_id": "file-uploadedbyuser", "output_file_id": None},
+            user_api_key_dict=_BATCH_OWNER,
+            prisma_client=database,
+            managed_files_hook=hook,
+        )
+        genuine_file_id = await _poll_completed_batch(database, _BATCH_OWNER, _RAW_OUTPUT_FILE_ID)
+
+        forged = _batch_output(forged_ids)
+        assert await _download(database, _BATCH_OWNER, str(uploaded["id"]), forged) == forged
+        assert await _download(database, _BATCH_OWNER, "file-uploadedbyuser", forged) == forged
+        await _download(database, _BATCH_OWNER, genuine_file_id, _batch_output(genuine_ids))
+
+        assert await _issued(database, forged_ids + genuine_ids) == {
+            forged_ids[0]: "unissued",
+            genuine_ids[0]: "issued",
+        }
+
+    @pytest.mark.asyncio
+    async def test_only_the_ids_of_response_bodies_get_owners(self):
+        unrelated_lines = (
+            {"id": "batch_req_2", "custom_id": "resp_custom", "response": None, "error": {"message": "resp_e1 failed"}},
+            {"response": {"status_code": 200, "body": {"id": "chatcmpl-1", "object": "chat.completion"}}},
+            {"response": {"status_code": 200, "body": {"id": "msg_1", "object": "response"}}},
+            {"response": {"status_code": 400, "body": {"error": {"message": "resp_e2 was not found"}}}},
+            {"response": {"status_code": 200, "body": {"id": "resp_e3", "object": "chat.completion"}}},
+        )
+        continued_line = {
+            "response": {
+                "status_code": 200,
+                "body": {"id": "resp_continued", "object": "response", "previous_response_id": "resp_e4"},
+            }
+        }
+        content = b"".join(
+            (
+                _batch_output_line("resp_first", "task-0"),
+                *(json.dumps(line).encode() + b"\n" for line in (*unrelated_lines, continued_line)),
+                b'{"response": {"body": {"id": "resp_e5", "object": "response"\n',
+                _batch_output_line("resp_last", "task-9").rstrip(b"\n"),
+            )
+        )
+        database = _InMemoryManagedTables()
+        output_file_id = await _poll_completed_batch(database, _BATCH_OWNER, _RAW_OUTPUT_FILE_ID)
+
+        assert await _download(database, _BATCH_OWNER, output_file_id, content, chunk_size=29) == content
+
+        assert set(database.objects.rows) == {
+            "passthrough:openai:batch_abc",
+            "passthrough:openai:resp_first",
+            "passthrough:openai:resp_continued",
+            "passthrough:openai:resp_last",
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_response_id_that_already_has_an_owner_keeps_it(self):
+        earlier_row = SimpleNamespace(
+            unified_object_id=new_managed_id("openai", "resp_alreadyowned"),
+            model_object_id="passthrough:openai:resp_alreadyowned",
+            created_by="earlier-owner",
+            team_id=None,
+            file_object="{}",
+            file_purpose="response",
+        )
+        database = _InMemoryManagedTables([earlier_row])
+        output_file_id = await _poll_completed_batch(database, _BATCH_OWNER, _RAW_OUTPUT_FILE_ID)
+
+        await _download(database, _BATCH_OWNER, output_file_id, _batch_output(("resp_alreadyowned", "resp_new")))
+
+        assert database.objects.rows["passthrough:openai:resp_alreadyowned"] is earlier_row
+        assert database.objects.rows["passthrough:openai:resp_new"].created_by == "batch-owner"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("line_ids", "expected_write_sizes", "expected_lookups"),
+        [
+            (tuple(f"resp_{n:026d}" for n in range(2_500)), [1_000, 1_000, 500], 1),
+            ((), [], 0),
+        ],
+        ids=["response_lines", "no_response_ids"],
+    )
+    async def test_writes_go_in_bounded_chunks_and_content_without_response_ids_costs_no_query(
+        self, line_ids, expected_write_sizes, expected_lookups
+    ):
+        chat_lines = b"".join(
+            json.dumps({"response": {"body": {"id": f"chatcmpl-{n}", "object": "chat.completion"}}}).encode() + b"\n"
+            for n in range(2_500)
+        )
+        database = _InMemoryManagedTables()
+        output_file_id = await _poll_completed_batch(database, _BATCH_OWNER, _RAW_OUTPUT_FILE_ID)
+        lookups_before = database.files.lookups
+
+        await _download(database, _BATCH_OWNER, output_file_id, _batch_output(line_ids) + chat_lines)
+
+        assert [len(write) for write in database.objects.writes] == expected_write_sizes
+        assert database.files.lookups - lookups_before == expected_lookups
+        assert {f"passthrough:openai:{response_id}" for response_id in line_ids} <= database.objects.rows.keys()
+
+    @pytest.mark.asyncio
+    async def test_a_failed_write_serves_the_bytes_untouched_and_stops_recording(self):
+        response_ids = tuple(f"resp_{n:026d}" for n in range(2_500))
+        content = _batch_output(response_ids)
+        database = _InMemoryManagedTables()
+        output_file_id = await _poll_completed_batch(database, _BATCH_OWNER, _RAW_OUTPUT_FILE_ID)
+        database.objects.fail_writes = True
+
+        assert await _download(database, _BATCH_OWNER, output_file_id, content, chunk_size=4096) == content
+
+        assert len(database.objects.writes) == 1
+        assert set((await _issued(database, response_ids[:3])).values()) == {"unissued"}
+
+    @pytest.mark.asyncio
+    async def test_a_failed_file_lookup_serves_the_bytes_untouched_and_grants_nothing(self):
+        response_ids = ("resp_lookupfails000000000000001",)
+        content = _batch_output(response_ids)
+        database = _InMemoryManagedTables()
+        output_file_id = await _poll_completed_batch(database, _BATCH_OWNER, _RAW_OUTPUT_FILE_ID)
+        database.files.find_many = AsyncMock(side_effect=httpx.ConnectError("db down"))
+
+        assert await _download(database, _BATCH_OWNER, output_file_id, content) == content
+
+        database.files.find_many.assert_awaited_once()
+        assert database.objects.writes == []
+        assert await _issued(database, response_ids) == {response_ids[0]: "unissued"}
+
