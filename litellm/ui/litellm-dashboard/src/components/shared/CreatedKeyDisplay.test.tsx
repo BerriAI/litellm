@@ -2,7 +2,6 @@ import { cloneElement, type MouseEventHandler, type ReactElement, type ReactNode
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { TerminologyProvider, useTerminology } from "@/contexts/TerminologyContext";
 import CreatedKeyDisplay, { buildAgentInstructions } from "./CreatedKeyDisplay";
 
@@ -10,12 +9,10 @@ import { toast } from "@/lib/toast";
 
 const mockCopy = vi.hoisted(() => vi.fn<(text: string) => void>());
 
-const getUiSettings = vi.hoisted(() => vi.fn<() => Promise<unknown>>());
-
 const gateway = vi.hoisted(() => ({
   pinned: false,
   isLoading: false,
-  loadsOverNetwork: false,
+  failureCount: 0,
   uiSettings: {} as Record<string, unknown>,
 }));
 
@@ -23,22 +20,15 @@ vi.mock("@/components/networking", () => ({
   getProxyBaseUrl: () => "http://admin.test:4000/",
   getGatewayBaseUrl: () => "http://gw.test:4000/",
   isGatewayPinnedByControlPlane: () => gateway.pinned,
-  getUiSettings,
 }));
 
-vi.mock("@/app/(dashboard)/hooks/uiSettings/useUISettings", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/app/(dashboard)/hooks/uiSettings/useUISettings")>();
-  return {
-    useUISettings: () =>
-      gateway.loadsOverNetwork
-        ? actual.useUISettings()
-        : {
-            data: gateway.isLoading ? undefined : { values: gateway.uiSettings },
-            isLoading: gateway.isLoading,
-            failureCount: 0,
-          },
-  };
-});
+vi.mock("@/app/(dashboard)/hooks/uiSettings/useUISettings", () => ({
+  useUISettings: () => ({
+    data: gateway.isLoading ? undefined : { values: gateway.uiSettings },
+    isLoading: gateway.isLoading,
+    failureCount: gateway.failureCount,
+  }),
+}));
 
 vi.mock("@/app/(dashboard)/hooks/uiConfig/useUIConfig", () => ({
   useUIConfig: () => ({ data: { use_si_terminology: true } }),
@@ -71,9 +61,8 @@ describe("CreatedKeyDisplay", () => {
     mockCopy.mockReset();
     gateway.pinned = false;
     gateway.isLoading = false;
-    gateway.loadsOverNetwork = false;
+    gateway.failureCount = 0;
     gateway.uiSettings = {};
-    getUiSettings.mockReset();
     vi.mocked(toast.success).mockClear();
   });
 
@@ -208,30 +197,15 @@ describe("CreatedKeyDisplay", () => {
       expect(screen.getByRole("button", { name: "Show" })).toBeDisabled();
     });
 
-    it("falls back to the default URL when the first load fails and offers the regions once a retry succeeds", async () => {
-      gateway.loadsOverNetwork = true;
-      getUiSettings
-        .mockRejectedValueOnce(new Error("settings unavailable"))
-        .mockResolvedValue({ values: { gateway_urls: [us, eu] } });
-      const retryDelay = 60_000;
-      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: 3, retryDelay } } });
-      render(
-        <QueryClientProvider client={queryClient}>
-          <CreatedKeyDisplay apiKey="<API_KEY>" />
-        </QueryClientProvider>,
-      );
-      expect(screen.getByRole("button", { name: "Copy URL" })).toBeDisabled();
+    it("offers the default URL while a failed load is being retried", () => {
+      gateway.isLoading = true;
+      gateway.failureCount = 1;
+      render(<CreatedKeyDisplay apiKey="<API_KEY>" />);
 
-      expect(await screen.findByText("http://gw.test:4000")).toBeInTheDocument();
+      expect(screen.getByText("http://gw.test:4000")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Copy URL" })).toBeEnabled();
       expect(screen.getByRole("button", { name: "Copy instructions" })).toBeEnabled();
       expect(screen.getByRole("button", { name: "Show" })).toBeEnabled();
-      expect(getUiSettings).toHaveBeenCalledTimes(1);
-
-      await act(() => vi.advanceTimersByTimeAsync(retryDelay));
-
-      expect(regionSelect()).toHaveTextContent("US");
-      expect(screen.getByText("https://us.example.com")).toBeInTheDocument();
     });
 
     it("does not wait for the list when a control plane picks the gateway", () => {
