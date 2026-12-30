@@ -1056,6 +1056,7 @@ class InMemoryGuardrailHandler:
             litellm_params=litellm_params,
             config_file_path=config_file_path,
             llm_router=llm_router,
+            reject_invalid_options=reject_invalid_logging_only_scope,
         )
         try:
             for custom_guardrail_callback in created_callbacks:
@@ -1136,6 +1137,7 @@ class InMemoryGuardrailHandler:
         config_file_path: str | None,
         llm_router: Optional["Router"],
         source: Literal["db", "config"],
+        reject_invalid_options: bool,
     ) -> GuardrailCallbacks:
         initializer: Final[Callable[..., CustomGuardrail | Sequence[CustomGuardrail] | None] | None] = (
             guardrail_initializer_registry.get(guardrail_type)
@@ -1144,9 +1146,12 @@ class InMemoryGuardrailHandler:
             import inspect
 
             sig: Final = inspect.signature(initializer)
+            options: Final = (
+                {"reject_invalid_options": reject_invalid_options} if "reject_invalid_options" in sig.parameters else {}
+            )
             if "llm_router" in sig.parameters:
-                return _as_callback_tuple(initializer(litellm_params, guardrail, llm_router))
-            return _as_callback_tuple(initializer(litellm_params, guardrail))
+                return _as_callback_tuple(initializer(litellm_params, guardrail, llm_router, **options))
+            return _as_callback_tuple(initializer(litellm_params, guardrail, **options))
         if isinstance(guardrail_type, str) and "." in guardrail_type:
             if source == "db":
                 callback: Final = self._make_mounted_callback(guardrail, guardrail_type, litellm_params)
