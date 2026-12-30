@@ -44,6 +44,13 @@ interface RolloutTabSectionProps {
   onRefresh: () => void;
 }
 
+function getRolloutScopeLabelKey(scopeType: AgentPolicyScopeType) {
+  if (scopeType === "org") return "agentPolicies.scope.org" as const;
+  if (scopeType === "team") return "agentPolicies.scope.team" as const;
+  if (scopeType === "user") return "agentPolicies.scope.user" as const;
+  return "agentPolicies.scope.global" as const;
+}
+
 function RolloutTabSection({ accessToken, teams, initialTeamId, reloadNonce, onRefresh }: RolloutTabSectionProps) {
   const { t } = useTranslation();
   const [scopeType, setScopeType] = useState<AgentPolicyScopeType>(initialTeamId ? "team" : "global");
@@ -51,6 +58,7 @@ function RolloutTabSection({ accessToken, teams, initialTeamId, reloadNonce, onR
   const isManualTeam = scopeType === "team" && teams.length === 0;
   const showManualInput = scopeType === "org" || scopeType === "user" || isManualTeam;
   const normalizedScopeId = scopeType === "global" ? "" : scopeId.trim();
+  const selectedTeamLabel = scopeId ? teams.find((team) => team.team_id === scopeId)?.team_alias || scopeId : undefined;
 
   return (
     <div className="space-y-4">
@@ -65,7 +73,7 @@ function RolloutTabSection({ accessToken, teams, initialTeamId, reloadNonce, onR
             }}
           >
             <SelectTrigger className="h-9 w-36">
-              <SelectValue />
+              <SelectValue>{t(getRolloutScopeLabelKey(scopeType))}</SelectValue>
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="global">{t("agentPolicies.scope.global")}</SelectItem>
@@ -81,7 +89,7 @@ function RolloutTabSection({ accessToken, teams, initialTeamId, reloadNonce, onR
             <Label className="text-xs">{t("agentPolicies.scope.team")}</Label>
             <Select value={scopeId} onValueChange={(v) => setScopeId(v ?? "")}>
               <SelectTrigger className="h-9 w-64">
-                <SelectValue placeholder={t("agentPolicies.scope.selectTeam")} />
+                <SelectValue placeholder={t("agentPolicies.scope.selectTeam")}>{selectedTeamLabel}</SelectValue>
               </SelectTrigger>
               <SelectContent>
                 {teams.map((team) => (
