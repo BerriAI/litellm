@@ -1169,6 +1169,21 @@ def _written_routing_params(
     return _merged_litellm_params(incoming, existing, _ROUTING_KEYS)
 
 
+_BACKEND_KEYS: Final = (*_ROUTING_KEYS, "aws_bedrock_runtime_endpoint")
+
+
+def _backend_of(params: Mapping[str, object]) -> tuple[object, ...]:
+    return tuple(None if params.get(key) == "" else params.get(key) for key in _BACKEND_KEYS)
+
+
+def _repoints_backend(
+    incoming: GenericLiteLLMParams | None, remaining: GenericLiteLLMParams, existing: GenericLiteLLMParams
+) -> bool:
+    return _backend_of(_merged_litellm_params(incoming, remaining, _BACKEND_KEYS)) != _backend_of(
+        _decrypted_litellm_params(existing)
+    )
+
+
 def _quota_policy(general_settings: Mapping[str, object], setting: str) -> ModelQuotaPolicy | None:
     try:
         return parse_model_quota_setting(general_settings.get(setting))
@@ -2127,6 +2142,7 @@ async def _patch_model_once(
             prisma_client=prisma_client,
             llm_router=llm_router,
             existing_model_info=db_model.model_info,
+            repoints_backend=_repoints_backend(incoming_params, remaining_params, db_model.litellm_params),
         )
 
         _raise_on_strategy_router_write_violation(
@@ -3157,17 +3173,22 @@ class ModelManagementAuthChecks:
         model_info: ModelInfo | None,
         user_api_key_dict: UserAPIKeyAuth,
         existing_model_info: ModelInfo | None = None,
+        *,
+        repoints_backend: bool = False,
     ) -> frozenset[str] | None:
-        """The group names a non-proxy-admin's write adds, or None when it writes a changed value that is not a list of names."""
+        """The group names a non-proxy-admin's write adds, or None when it writes a changed value that is not a list of names.
+        A write that repoints the model's backend adds every group it keeps, whose grants then reach the new backend."""
         if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
             return frozenset()
         stored: Final = _access_groups_value(existing_model_info)
         requested: Final = _access_groups_value(model_info)
         written: Final = stored if requested is None else requested
         if _DECODED_JSON.dump_json(written) == _DECODED_JSON.dump_json(stored):
-            return frozenset()
+            return _held_access_group_names(written) if repoints_backend else frozenset()
         written_names: Final = _access_group_names(written)
-        return written_names - _listed_access_group_names(stored) if written_names is not None else None
+        if written_names is None:
+            return None
+        return written_names if repoints_backend else written_names - _listed_access_group_names(stored)
 
     @staticmethod
     def can_user_add_access_groups(
@@ -3176,8 +3197,12 @@ class ModelManagementAuthChecks:
         existing_model_info: ModelInfo | None = None,
         llm_router: Router | None = None,
         stored_model_infos: Sequence[object] = (),
+        *,
+        repoints_backend: bool = False,
     ) -> Literal[True]:
-        added: Final = ModelManagementAuthChecks.access_groups_added(model_info, user_api_key_dict, existing_model_info)
+        added: Final = ModelManagementAuthChecks.access_groups_added(
+            model_info, user_api_key_dict, existing_model_info, repoints_backend=repoints_backend
+        )
         team_id: Final = _team_id_of(model_info) or _team_id_of(existing_model_info)
         held: Final = (
             _access_groups_held_outside_team(llm_router, stored_model_infos, team_id)
@@ -3189,6 +3214,8 @@ class ModelManagementAuthChecks:
         raise ProxyException(
             message=(
                 "Only a proxy admin can add a model to an access group that models outside its team are in, "
+                "change the model, custom_llm_provider, api_base, or aws_bedrock_runtime_endpoint "
+                "of a model in such a group, "
                 "or set model_info.access_groups to anything but a list of names. "
                 f"Others can keep or remove groups, and add ones only their team's models use. Your role={user_api_key_dict.user_role}."
             ),
@@ -3204,9 +3231,13 @@ class ModelManagementAuthChecks:
         prisma_client: PrismaClient,
         llm_router: Router | None,
         existing_model_info: ModelInfo | None = None,
+        *,
+        repoints_backend: bool = False,
     ) -> Literal[True]:
         """The saved models are read too, from the writer, so a group a proxy admin added through another pod counts before this pod or a read replica has it."""
-        added: Final = ModelManagementAuthChecks.access_groups_added(model_info, user_api_key_dict, existing_model_info)
+        added: Final = ModelManagementAuthChecks.access_groups_added(
+            model_info, user_api_key_dict, existing_model_info, repoints_backend=repoints_backend
+        )
         all_models: Final[prisma_types.LiteLLM_ProxyModelTableWhereInput] = {}
         rows: Final = await prisma_client.writer_db.litellm_proxymodeltable.find_many(where=all_models) if added else ()
         return ModelManagementAuthChecks.can_user_add_access_groups(
@@ -3215,6 +3246,7 @@ class ModelManagementAuthChecks:
             existing_model_info=existing_model_info,
             llm_router=llm_router,
             stored_model_infos=tuple(row.model_info for row in rows),
+            repoints_backend=repoints_backend,
         )
 
     @staticmethod
