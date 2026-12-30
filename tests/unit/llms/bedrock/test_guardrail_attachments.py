@@ -757,6 +757,34 @@ def test_decisions_top_level_png_and_jpeg_are_sent_to_bedrock(
     assert attachments.unscannable == ()
 
 
+@pytest.mark.parametrize("call_type", [CallTypes.decisions.value, CallTypes.adecisions.value])
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        pytest.param("images", ["https://example.com/cat.png"], id="image-link"),
+        pytest.param("images", [f"data:image/png;base64,{PNG_B64}"], id="png-data-url"),
+        pytest.param("assets", {"img1": {"format": "png", "data_base64": WEBP_B64}}, id="asset-bytes-not-png"),
+        pytest.param("assets", {"img1": {"format": "jpg", "data_base64": JPEG_B64}}, id="jpg-asset"),
+    ],
+)
+def test_openai_format_decisions_never_send_images_or_assets_so_only_the_sent_media_is_checked(
+    call_type: str, field: str, value: object
+) -> None:
+    data = {"input": "check this", "audio": ["data:audio/wav;base64,UklGRg=="], field: value}
+
+    attachments = find_request_attachments(data, call_type, False, False)
+
+    assert attachments.images == ()
+    assert attachments.unscannable == ("audio",)
+
+
+@pytest.mark.parametrize("call_type", [CallTypes.systemone.value, CallTypes.asystemone.value])
+def test_systemone_always_sends_images_so_they_are_checked_without_state(call_type: str) -> None:
+    attachments = find_request_attachments({"images": ["https://example.com/cat.png"]}, call_type, False, False)
+
+    assert attachments.unscannable == ("image (remote URL or file id)",)
+
+
 @pytest.mark.parametrize("call_type", DECISIONS_CALL_TYPES)
 def test_decisions_top_level_media_is_not_checked_when_only_tool_results_are_scanned(call_type: str) -> None:
     data = {

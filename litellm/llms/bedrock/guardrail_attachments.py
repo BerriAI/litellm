@@ -55,8 +55,9 @@ _IMAGE_FORMAT_BY_MIME: Final[Mapping[str, BedrockImageFormat]] = MappingProxyTyp
 )
 _CHAT_CALL_TYPES: Final = frozenset({CallTypes.completion.value, CallTypes.acompletion.value})
 _RESPONSES_CALL_TYPES: Final = frozenset({CallTypes.responses.value, CallTypes.aresponses.value})
+_SYSTEMONE_CALL_TYPES: Final = frozenset({CallTypes.systemone.value, CallTypes.asystemone.value})
 _DECISIONS_CALL_TYPES: Final = frozenset(
-    {CallTypes.decisions.value, CallTypes.adecisions.value, CallTypes.systemone.value, CallTypes.asystemone.value}
+    {CallTypes.decisions.value, CallTypes.adecisions.value, *_SYSTEMONE_CALL_TYPES}
 )
 _OPENAI_IMAGE_TYPES: Final = frozenset({"image_url", "input_image", "computer_screenshot"})
 _OPENAI_UNSCANNABLE_TYPES: Final = frozenset(
@@ -109,14 +110,22 @@ def find_request_attachments(
 def _decisions_media(data: Mapping[str, object], call_type: str) -> tuple[_Image | _Unscannable, ...]:
     if call_type not in _DECISIONS_CALL_TYPES:
         return ()
-    assets: Final = data.get("assets")
     return (
-        *map(_classify_decisions_image, _list_items(data.get("images"))),
-        *map(_classify_decisions_asset, assets.values() if _is_mapping(assets) else ()),
+        *_systemone_images(data, call_type),
         *(_Unscannable("audio") for _ in _list_items(data.get("audio"))),
         *(_Unscannable("video") for _ in _list_items(data.get("videos"))),
         *(_Unscannable("document") for _ in _list_items(data.get("documents"))),
         *_google_untranslated_media(data.get(GOOGLE_REQUEST_KEY)),
+    )
+
+
+def _systemone_images(data: Mapping[str, object], call_type: str) -> tuple[_Image | _Unscannable, ...]:
+    if call_type not in _SYSTEMONE_CALL_TYPES and "state" not in data:
+        return ()
+    assets: Final = data.get("assets")
+    return (
+        *map(_classify_decisions_image, _list_items(data.get("images"))),
+        *map(_classify_decisions_asset, assets.values() if _is_mapping(assets) else ()),
     )
 
 
