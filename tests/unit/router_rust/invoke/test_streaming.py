@@ -1631,6 +1631,53 @@ def test_a_sync_chat_stream_interrupted_before_its_first_output_shuts_down_its_s
         assert body.closed.wait(timeout=2)
 
 
+def test_a_ctrl_c_that_does_not_wake_the_wait_for_a_first_output_still_ends_it_long_before_the_deadline(
+    stream_attempt: StreamAttempt,
+) -> None:
+    upstream, connection = socket.socketpair()
+    with upstream, connection:
+        body: Final = _ConnectionBody(connection)
+        stream: Final = _cached_chat_stream(_openai_sdk_stream(_response_over(body, connection)))
+
+        def interrupt_from_another_thread() -> None:
+            assert body.reading.wait(timeout=30), "the stream's first read never began"
+            time.sleep(0.2)
+            signal.pthread_kill(threading.get_ident(), signal.SIGINT)
+
+        interrupt: Final = threading.Thread(target=interrupt_from_another_thread)
+        interrupt.start()
+        started: Final = time.monotonic()
+
+        with pytest.raises(KeyboardInterrupt):
+            open_attempt_stream_sync(_chat_attempt(stream_attempt), stream, _deadline_in(stream_attempt, 20))
+        waited: Final = time.monotonic() - started
+        interrupt.join()
+
+        assert waited < 10
+        assert body.closed.wait(timeout=2)
+
+
+def test_a_sync_chat_stream_interrupted_as_its_first_output_deadline_passes_shuts_down_its_silent_connection(
+    stream_attempt: StreamAttempt, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def interrupted(_answer: concurrent.futures.Future[object]) -> bool:
+        raise KeyboardInterrupt
+
+    upstream, connection = socket.socketpair()
+    with upstream, connection:
+        body: Final = _ConnectionBody(connection)
+        stream: Final = _cached_chat_stream(_openai_sdk_stream(_response_over(body, connection)))
+        monkeypatch.setattr(concurrent.futures.Future, "cancel", interrupted)
+
+        with pytest.raises(KeyboardInterrupt):
+            open_attempt_stream_sync(_chat_attempt(stream_attempt), stream, _deadline_in(stream_attempt, 0.3))
+        readable, _, _ = select.select([upstream], [], [], 2)
+
+        assert readable, "the connection stays open after a Ctrl+C that arrives as the deadline passes"
+        assert upstream.recv(1) == b""
+        assert body.closed.wait(timeout=2)
+
+
 def _provider_client_over(connection: socket.socket) -> httpx.Client:
     def answer(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
