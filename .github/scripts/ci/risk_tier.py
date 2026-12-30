@@ -28,9 +28,12 @@ SKIP_RE: Final = re.compile(
 )
 RUST_TEST_ATTR_RE: Final = re.compile(r"^\s*#\[(?:\w+::)?test\b")
 RUST_IGNORE_RE: Final = re.compile(r"^\s*#\[ignore\b")
-SKIP_CALL_RE: Final = re.compile(r"\bpytest\.(?:skip|importorskip)\(|\b(?:it|test|describe)\.fixme\(")
+RUST_ASSERT_RE: Final = re.compile(r"\bassert(?:_eq|_ne)?!\(")
+SKIP_CALL_RE: Final = re.compile(
+    r"\bpytest\.(?:skip|importorskip)\(|\b(?:it|test|describe)\.fixme\(|@pytest\.mark\.skipif\(|@unittest\.skip(?:If|Unless)\("
+)
 ASSERT_RE: Final = re.compile(
-    r"^\s*assert\b(?!\s+(?:True|1)\s*(?:#.*)?$)|\bexpect\(|\bself\.assert\w*\(|\bassert_(?:eq|ne)!\("
+    r"^\s*assert\b(?!\s+(?:True|1)\s*(?:[,#].*)?$)|\bexpect\(|\bself\.assert\w*\(|\bassert_(?:eq|ne)!\("
 )
 CONTROL_CHAR_RE: Final = re.compile(r"[\x00-\x1f\x7f]")
 GLOB_TOKEN_RE: Final = re.compile(r"(\*\*/|\*\*|\*|\?)")
@@ -389,7 +392,7 @@ def tests_factor(changes: Sequence[FileChange], rules: Rules) -> Factor:
     silenced: Final = sum(
         max(_net((change,), SKIP_CALL_RE), 0) for change in test_changes if _net((change,), TEST_DEF_RE) <= 0
     )
-    net_asserts: Final = _net(test_changes, ASSERT_RE)
+    net_asserts: Final = _net(test_changes, ASSERT_RE) + _net(inline_rust, RUST_ASSERT_RE)
     production_changed: Final = any(rules.is_production(change) for change in changes)
     if removed > 0:
         named: Final = f": {_listed(removed_names)}" if removed_names else ""
@@ -449,7 +452,16 @@ def rewritten_rows(base_text: str | None, head_text: str | None) -> str | None:
     if base is None or head is None:
         return "not a JSON object on both sides"
     rewritten: Final = sum(1 for key, value in base.items() if key not in head or head[key] != value)
-    return f"{rewritten} existing row(s) changed or removed" if rewritten else None
+    shadowing: Final = sum(1 for key in head if key not in base and key.partition("/")[2] in base)
+    notes: Final = tuple(
+        note
+        for count, note in (
+            (rewritten, f"{rewritten} existing row(s) changed or removed"),
+            (shadowing, f"{shadowing} new provider-prefixed row(s) take over an existing row's price"),
+        )
+        if count
+    )
+    return "; ".join(notes) or None
 
 
 def with_guards(

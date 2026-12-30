@@ -309,6 +309,29 @@ def test_inline_rust_tests_in_src_count(risk_tier, rules, added, deleted, expect
     assert (factor.tier, factor.reason) == expected
 
 
+@pytest.mark.parametrize(
+    "replacement",
+    ["    assert True", '    assert True, "covered elsewhere"', "    assert 1  # placeholder"],
+)
+def test_hollowing_an_assertion_out_is_high_with_or_without_a_message(risk_tier, rules, replacement):
+    diff = _file_diff("tests/unit/test_a.py", added=(replacement,), deleted=("    assert out == expected",))
+    assert _factor(_verdict(risk_tier, rules, diff), "tests").reason == "1 assertion(s) removed"
+
+
+def test_a_conditional_skip_added_to_an_existing_test_is_a_silenced_test(risk_tier, rules):
+    diff = _file_diff(
+        "tests/unit/test_a.py", added=('@pytest.mark.skipif(not os.getenv("OPENAI_API_KEY"), reason="needs a key")',)
+    )
+    factor = _factor(_verdict(risk_tier, rules, diff), "tests")
+    assert (factor.tier, factor.reason) == ("high", "1 skip call(s) added to existing tests")
+
+
+def test_removing_an_assert_eq_from_an_inline_rust_test_is_high(risk_tier, rules):
+    diff = _file_diff("litellm/rust/crates/llms/src/openai.rs", deleted=("        assert_eq!(status, 401);",))
+    factor = _factor(_verdict(risk_tier, rules, diff), "tests")
+    assert (factor.tier, factor.reason) == ("high", "1 assertion(s) removed")
+
+
 def test_removed_unittest_assertion_is_high(risk_tier, rules):
     diff = _file_diff("tests/unit/test_a.py", deleted=("        self.assertEqual(result.status, 200)",))
     factor = _factor(_verdict(risk_tier, rules, diff), "tests")
@@ -476,7 +499,22 @@ def test_docs_only_change_is_low_for_any_internal_author_and_high_from_a_fork(
     [
         ("litellm/proxy/auth/user_api_key_auth.py", "high"),
         ("litellm/proxy/schema.prisma", "high"),
-        ("litellm/proxy/proxy_auth/credentials.py", "medium"),
+        ("litellm/proxy/common_utils/rbac_utils.py", "high"),
+        ("litellm/proxy/common_utils/reset_budget_job.py", "high"),
+        ("litellm/proxy/common_utils/credential_hydration.py", "high"),
+        ("litellm/integrations/custom_guardrail.py", "high"),
+        ("litellm/accounting/worker.py", "high"),
+        ("litellm/rust/crates/gateway/src/callbacks/budget_check.rs", "high"),
+        ("litellm/rust/crates/gateway/src/callbacks/spend_log.rs", "high"),
+        ("litellm/rust/crates/python-bridge/src/redis/store/auth_cache.rs", "high"),
+        ("litellm/scripts/check_test_quality.py", "high"),
+        ("litellm/scripts/ci_cd/cost_map_guard.py", "high"),
+        ("litellm/proxy/proxy_cli.py", "high"),
+        ("litellm/deploy/docker/docker-entrypoint.sh", "high"),
+        (".greptile/config.json", "high"),
+        ("litellm/proxy/common_utils/callback_utils.py", "medium"),
+        ("litellm/integrations/custom_logger.py", "medium"),
+        ("tests/unit/proxy/test_reset_budget_job.py", "low"),
         ("litellm/router.py", "high"),
         ("litellm/router_core.py", "high"),
         ("litellm/router_attempt.py", "high"),
@@ -503,7 +541,7 @@ def test_docs_only_change_is_low_for_any_internal_author_and_high_from_a_fork(
         ("litellm/rust/crates/gateway/src/host/auth/key.rs", "high"),
         ("litellm/rust/crates/gateway/src/middleware/authenticate.rs", "high"),
         ("litellm/rust/crates/gateway/src/middleware/cors.rs", "medium"),
-        ("litellm/llms/base_llm/auth/credentials.py", "medium"),
+        ("litellm/llms/base_llm/chat/transformation.py", "medium"),
         ("litellm/proxy-extras/litellm_proxy_extras/destructive_migrations/20270101000000_drop_x.sql", "high"),
         ("litellm/proxy-extras/litellm_proxy_extras/migration_lock.py", "high"),
         ("litellm/_lazy_imports.py", "high"),
@@ -575,7 +613,8 @@ def test_docs_only_change_is_low_for_any_internal_author_and_high_from_a_fork(
         ("litellm/deploy/helm/litellm/tests/x.yaml", "medium"),
         ("litellm/deploy/helm/litellm/templates/tests/test-connection.yaml", "medium"),
         ("litellm/deploy/docker/tests/nonroot.yaml", "medium"),
-        ("litellm/deploy/docker/entrypoint.sh", "medium"),
+        ("litellm/deploy/docker/entrypoint.sh", "high"),
+        ("litellm/deploy/docker/build_admin_ui.sh", "medium"),
         ("CLAUDE.md", "medium"),
         ("AGENTS.md", "medium"),
         ("litellm/proxy/mcp_server/AGENTS.md", "medium"),
@@ -646,6 +685,16 @@ def test_changed_or_removed_model_map_rows_are_medium(risk_tier, rules, head):
     assert verdict.tier == "medium"
     assert _factor(verdict, "paths").tier == "medium"
     assert _factor(verdict, "paths").reason == f"1 existing row(s) changed or removed in `{MODEL_MAP}`"
+
+
+def test_a_new_provider_prefixed_row_over_an_existing_row_is_medium(risk_tier, rules):
+    base = json.dumps({"gpt-x": {"input_cost_per_token": 1e-6}})
+    head = json.dumps({"gpt-x": {"input_cost_per_token": 1e-6}, "openai/gpt-x": {"input_cost_per_token": 9e-6}})
+    verdict = _guarded_verdict(risk_tier, rules, MODEL_MAP, base, head)
+    assert verdict.tier == "medium"
+    assert _factor(verdict, "paths").reason == (
+        f"1 new provider-prefixed row(s) take over an existing row's price in `{MODEL_MAP}`"
+    )
 
 
 def test_new_model_map_file_or_broken_json_is_never_low(risk_tier, rules):
