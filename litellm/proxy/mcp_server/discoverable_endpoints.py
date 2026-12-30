@@ -3685,6 +3685,8 @@ def _jwt_auth_issuers() -> list[object]:
     raw_issuers: Final = jwtauth.get("issuers") if isinstance(jwtauth, dict) else getattr(jwtauth, "issuers", None)
     for cfg in raw_issuers or []:
         issuer = cfg.get("issuer") if isinstance(cfg, dict) else getattr(cfg, "issuer", None)
+        if isinstance(issuer, str) and "*" in issuer:
+            continue
         if issuer and issuer not in issuers:
             issuers.append(issuer)
     return issuers

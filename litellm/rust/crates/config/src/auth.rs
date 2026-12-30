@@ -192,6 +192,46 @@ pub struct JwtRoutingOverride {
     pub path: RoutingPath,
 }
 
+pub const AWS_STS_WILDCARD_ISSUER: &str = "https://*.tokens.sts.global.api.aws";
+const AWS_STS_ISSUER_PREFIX: &str = "https://";
+const AWS_STS_ISSUER_SUFFIX: &str = ".tokens.sts.global.api.aws";
+
+/// Whether `issuer` is a single-label HTTPS AWS STS outbound identity federation issuer URL.
+pub fn is_aws_sts_issuer_url(issuer: &str) -> bool {
+    let Some(label) = issuer
+        .strip_prefix(AWS_STS_ISSUER_PREFIX)
+        .and_then(|rest| rest.strip_suffix(AWS_STS_ISSUER_SUFFIX))
+    else {
+        return false;
+    };
+    is_valid_dns_label(label)
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    (1..=63).contains(&bytes.len())
+        && bytes
+            .first()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes
+            .last()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// Whether `org_id` matches AWS Organizations ID syntax (`o-[a-z0-9]{10,32}`).
+pub fn is_valid_aws_org_id(org_id: &str) -> bool {
+    let Some(rest) = org_id.strip_prefix("o-") else {
+        return false;
+    };
+    (10..=32).contains(&rest.len())
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct JwtIssuerConfig {
@@ -215,6 +255,27 @@ pub struct JwtIssuerConfig {
     /// Makes the issuer a SPIFFE trust domain, whose tokens must be JWT-SVIDs for workloads in it.
     #[serde(deserialize_with = "trust_domain_name")]
     pub spiffe_trust_domain: Option<TrustDomain>,
+    /// AWS Organization ID required in `claims["https://sts.amazonaws.com/"]["org_id"]`.
+    #[serde(deserialize_with = "aws_org_id_value")]
+    pub aws_org_id: Option<String>,
+}
+
+fn aws_org_id_value<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let Some(org_id) = Option::<String>::deserialize(deserializer)? else {
+        return Err(D::Error::custom(
+            "aws_org_id must not be null. An os.environ/ reference to an unset variable resolves to null, \
+             so set that variable or remove the key",
+        ));
+    };
+    if is_valid_aws_org_id(&org_id) {
+        Ok(Some(org_id))
+    } else {
+        Err(D::Error::custom(format!(
+            "aws_org_id must be an AWS Organization ID matching ^o-[a-z0-9]{{10,32}}$, got {org_id:?}"
+        )))
+    }
 }
 
 /// A trust domain spelled as its bare, lowercase name, so `spiffe://td/path` or `TD` is refused
@@ -254,16 +315,48 @@ fn trustworthy_issuers<'de, D: Deserializer<'de>>(
         ));
     }
     let entries = issuers.as_deref().unwrap_or_default();
-    if let Some(repeated) = entries.iter().find(|spiffe| {
-        spiffe.spiffe_trust_domain.is_some()
+    for entry in entries {
+        if entry.issuer.contains('*') && !entry.is_aws_sts_wildcard() {
+            return Err(D::Error::custom(format!(
+                "Wildcard JWT issuer patterns are only supported for {AWS_STS_WILDCARD_ISSUER}, got {:?}",
+                entry.issuer
+            )));
+        }
+        if entry.is_aws_sts_wildcard() {
+            if entry.aws_org_id.is_none() {
+                return Err(D::Error::custom(format!(
+                    "Wildcard JWT issuer {AWS_STS_WILDCARD_ISSUER} requires aws_org_id"
+                )));
+            }
+            if entry.jwks_url.as_deref().is_some_and(|url| !url.is_empty()) {
+                return Err(D::Error::custom(format!(
+                    "Wildcard JWT issuer {AWS_STS_WILDCARD_ISSUER} cannot set a static jwks_url"
+                )));
+            }
+        }
+        if (entry.is_aws_sts_wildcard() || entry.aws_org_id.is_some())
+            && entry.disable_audience_validation
+        {
+            return Err(D::Error::custom("aws_org_id needs audience validation"));
+        }
+    }
+    if let Some(repeated) = entries.iter().find(|entry| {
+        (entry.spiffe_trust_domain.is_some()
+            || entry.is_aws_sts_wildcard()
+            || entry.aws_org_id.is_some())
             && entries
                 .iter()
-                .filter(|entry| entry.issuer == spiffe.issuer)
+                .filter(|other| other.issuer == entry.issuer)
                 .count()
                 > 1
     }) {
+        let setting = if repeated.spiffe_trust_domain.is_some() {
+            "spiffe_trust_domain"
+        } else {
+            "aws_org_id"
+        };
         return Err(D::Error::custom(format!(
-            "JWT issuer {} sets spiffe_trust_domain and is listed more than once",
+            "JWT issuer {} sets {setting} and is listed more than once",
             repeated.issuer
         )));
     }
@@ -418,6 +511,18 @@ static SPIFFE_KEY_CLAIM: LazyLock<ClaimPath> = LazyLock::new(|| "sub".into());
 /// A SPIFFE issuer admits only workloads whose SPIFFE ID maps to a key unless its own entry says otherwise. It never
 /// inherits the global values, whose defaults admit every workload in the trust domain.
 impl JwtIssuerConfig {
+    pub fn is_aws_sts_wildcard(&self) -> bool {
+        self.issuer == AWS_STS_WILDCARD_ISSUER
+    }
+
+    pub fn matches_token_issuer(&self, token_issuer: &str) -> bool {
+        if self.is_aws_sts_wildcard() {
+            is_aws_sts_issuer_url(token_issuer)
+        } else {
+            self.issuer == token_issuer
+        }
+    }
+
     fn own_virtual_key_claim_field(&self) -> Option<&ClaimPath> {
         self.virtual_key_claim_field.as_ref().or_else(|| {
             self.spiffe_trust_domain
@@ -438,10 +543,24 @@ impl JwtIssuerConfig {
 impl JwtAuthSettings {
     pub fn issuer(&self, issuer: Option<&str>) -> Option<&JwtIssuerConfig> {
         let issuer = issuer?;
-        self.issuers
-            .as_deref()?
+        let issuers = self.issuers.as_deref()?;
+        issuers
+            .iter()
+            .find(|config| config.issuer != AWS_STS_WILDCARD_ISSUER && config.issuer == issuer)
+            .or_else(|| {
+                issuers
+                    .iter()
+                    .find(|config| config.matches_token_issuer(issuer))
+            })
+    }
+
+    pub fn configured_issuer(&self, issuer: Option<&str>) -> Option<&JwtIssuerConfig> {
+        let issuer = issuer?;
+        let issuers = self.issuers.as_deref()?;
+        issuers
             .iter()
             .find(|config| config.issuer == issuer)
+            .or_else(|| self.issuer(Some(issuer)))
     }
 
     pub fn is_virtual_key_mapping_configured(&self) -> bool {
@@ -455,13 +574,13 @@ impl JwtAuthSettings {
     }
 
     pub fn virtual_key_claim_field(&self, issuer: Option<&str>) -> Option<&ClaimPath> {
-        self.issuer(issuer)
+        self.configured_issuer(issuer)
             .and_then(JwtIssuerConfig::own_virtual_key_claim_field)
             .or(self.virtual_key_claim_field.as_ref())
     }
 
     pub fn is_user_identity_claim(&self, claim_field: &str, issuer: Option<&str>) -> bool {
-        let (user_id, user_email) = match self.issuer(issuer) {
+        let (user_id, user_email) = match self.configured_issuer(issuer) {
             None => (
                 self.user_id_jwt_field.as_ref(),
                 self.user_email_jwt_field.as_ref(),
@@ -486,7 +605,7 @@ impl JwtAuthSettings {
         &self,
         issuer: Option<&str>,
     ) -> UnregisteredJwtClientBehavior {
-        self.issuer(issuer)
+        self.configured_issuer(issuer)
             .and_then(JwtIssuerConfig::own_unregistered_jwt_client_behavior)
             .unwrap_or(self.unregistered_jwt_client_behavior)
     }
@@ -497,7 +616,9 @@ mod tests {
     use rstest::rstest;
     use serde_json::json;
 
-    use super::{JwtAuthSettings, JwtIssuerConfig, UnregisteredJwtClientBehavior};
+    use super::{
+        AWS_STS_WILDCARD_ISSUER, JwtAuthSettings, JwtIssuerConfig, UnregisteredJwtClientBehavior,
+    };
 
     fn trust_domain(value: serde_json::Value) -> Result<Option<String>, String> {
         serde_json::from_value::<JwtIssuerConfig>(
@@ -655,5 +776,130 @@ mod tests {
                 .is_some_and(|error| error.to_string().contains("listed more than once")),
             refused
         );
+    }
+
+    #[rstest]
+    #[case::valid_aws_wildcard(
+        json!([{"issuer": "https://*.tokens.sts.global.api.aws", "audience": "litellm", "aws_org_id": "o-abc1234567"}]),
+        true
+    )]
+    #[case::valid_exact_aws_issuer_with_org_id(
+        json!([{"issuer": "https://acct-1.tokens.sts.global.api.aws", "audience": "litellm", "aws_org_id": "o-abc1234567"}]),
+        true
+    )]
+    #[case::arbitrary_wildcard_rejected(
+        json!([{"issuer": "https://*.example.com", "audience": "litellm", "aws_org_id": "o-abc1234567"}]),
+        false
+    )]
+    #[case::aws_wildcard_without_org_id_rejected(
+        json!([{"issuer": "https://*.tokens.sts.global.api.aws", "audience": "litellm"}]),
+        false
+    )]
+    #[case::aws_wildcard_null_org_id_rejected(
+        json!([{"issuer": "https://*.tokens.sts.global.api.aws", "audience": "litellm", "aws_org_id": null}]),
+        false
+    )]
+    #[case::aws_wildcard_static_jwks_url_rejected(
+        json!([{"issuer": "https://*.tokens.sts.global.api.aws", "audience": "litellm", "aws_org_id": "o-abc1234567", "jwks_url": "https://evil.example/jwks"}]),
+        false
+    )]
+    #[case::aws_wildcard_disable_audience_rejected(
+        json!([{"issuer": "https://*.tokens.sts.global.api.aws", "disable_audience_validation": true, "aws_org_id": "o-abc1234567"}]),
+        false
+    )]
+    #[case::invalid_aws_org_id_format_rejected(
+        json!([{"issuer": "https://*.tokens.sts.global.api.aws", "audience": "litellm", "aws_org_id": "not-an-org"}]),
+        false
+    )]
+    #[case::duplicate_aws_wildcard_rejected(
+        json!([
+            {"issuer": "https://*.tokens.sts.global.api.aws", "audience": "litellm", "aws_org_id": "o-abc1234567"},
+            {"issuer": "https://*.tokens.sts.global.api.aws", "audience": "litellm", "aws_org_id": "o-def1234567"}
+        ]),
+        false
+    )]
+    #[case::exact_and_wildcard_coexist(
+        json!([
+            {"issuer": "https://*.tokens.sts.global.api.aws", "audience": "litellm", "aws_org_id": "o-abc1234567"},
+            {"issuer": "https://prod-1.tokens.sts.global.api.aws", "audience": "litellm-prod", "aws_org_id": "o-abc1234567"}
+        ]),
+        true
+    )]
+    fn aws_sts_wildcard_config_validation(#[case] issuers: serde_json::Value, #[case] ok: bool) {
+        let loaded = serde_json::from_value::<JwtAuthSettings>(json!({"issuers": issuers}));
+        assert_eq!(loaded.is_ok(), ok, "result: {loaded:?}");
+    }
+
+    #[rstest]
+    fn exact_issuer_takes_precedence_over_aws_sts_wildcard() {
+        let settings: JwtAuthSettings = serde_json::from_value(json!({
+            "issuers": [
+                {"issuer": "https://*.tokens.sts.global.api.aws", "audience": "litellm-org", "aws_org_id": "o-abc1234567"},
+                {"issuer": "https://prod-1.tokens.sts.global.api.aws", "audience": "litellm-prod", "aws_org_id": "o-abc1234567"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            settings
+                .issuer(Some("https://prod-1.tokens.sts.global.api.aws"))
+                .map(|c| c.issuer.as_str()),
+            Some("https://prod-1.tokens.sts.global.api.aws")
+        );
+        assert_eq!(
+            settings
+                .issuer(Some("https://dev-2.tokens.sts.global.api.aws"))
+                .map(|c| c.issuer.as_str()),
+            Some("https://*.tokens.sts.global.api.aws")
+        );
+        assert!(settings.issuer(Some(AWS_STS_WILDCARD_ISSUER)).is_none());
+    }
+
+    #[rstest]
+    #[case::configured_wildcard(AWS_STS_WILDCARD_ISSUER)]
+    #[case::concrete_account("https://dev-2.tokens.sts.global.api.aws")]
+    fn aws_sts_wildcard_policy_helpers_resolve_configured_and_concrete_issuers(
+        #[case] issuer: &str,
+    ) {
+        let settings: JwtAuthSettings = serde_json::from_value(json!({
+            "issuers": [
+                {
+                    "issuer": AWS_STS_WILDCARD_ISSUER,
+                    "audience": "litellm-org",
+                    "aws_org_id": "o-abc1234567",
+                    "user_id_jwt_field": "sub",
+                    "virtual_key_claim_field": "sub",
+                    "unregistered_jwt_client_behavior": "reject"
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            settings
+                .virtual_key_claim_field(Some(issuer))
+                .map(|field| field.as_str()),
+            Some("sub")
+        );
+        assert!(settings.is_user_identity_claim("sub", Some(issuer)));
+        assert_eq!(
+            settings.unregistered_jwt_client_behavior(Some(issuer)),
+            UnregisteredJwtClientBehavior::Reject
+        );
+    }
+
+    #[rstest]
+    #[case::valid_label("https://a1b2c3d4-e5f6.tokens.sts.global.api.aws", true)]
+    #[case::single_char_label("https://a.tokens.sts.global.api.aws", true)]
+    #[case::multi_label_rejected("https://a.b.tokens.sts.global.api.aws", false)]
+    #[case::userinfo_trick_rejected("https://evil.com@.tokens.sts.global.api.aws", false)]
+    #[case::path_rejected("https://acct.tokens.sts.global.api.aws/extra", false)]
+    #[case::trailing_slash_rejected("https://acct.tokens.sts.global.api.aws/", false)]
+    #[case::port_rejected("https://acct.tokens.sts.global.api.aws:8443", false)]
+    #[case::http_rejected("http://acct.tokens.sts.global.api.aws", false)]
+    #[case::empty_label_rejected("https://.tokens.sts.global.api.aws", false)]
+    #[case::leading_hyphen_rejected("https://-bad.tokens.sts.global.api.aws", false)]
+    #[case::trailing_hyphen_rejected("https://bad-.tokens.sts.global.api.aws", false)]
+    #[case::uppercase_rejected("https://ACCT.tokens.sts.global.api.aws", false)]
+    fn aws_sts_issuer_url_matching(#[case] candidate: &str, #[case] matches: bool) {
+        assert_eq!(super::is_aws_sts_issuer_url(candidate), matches);
     }
 }

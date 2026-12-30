@@ -171,6 +171,14 @@ pub enum TokenError {
         "Issuer (iss) matches no configured SPIFFE issuer, so its SPIFFE ID (sub) cannot be trusted"
     )]
     SpiffeIssuerNotMatched,
+    #[error("audience must be provided for an issuer with aws_org_id")]
+    AwsAudienceRequired,
+    #[error("aws_org_id must be configured for wildcard AWS STS issuer")]
+    AwsOrgIdRequired,
+    #[error("Token is missing the AWS Organization ID claim (https://sts.amazonaws.com/ org_id)")]
+    MissingAwsOrgId,
+    #[error("AWS Organization ID (org_id) doesn't match")]
+    WrongAwsOrgId,
 }
 
 /// Why the selected JWK cannot check the token's signature (`PyJWK` and `prepare_key`).

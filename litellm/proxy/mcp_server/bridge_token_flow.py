@@ -99,7 +99,7 @@ def jwt_issuer_may_be_litellm(token: str) -> bool:
     # An unscoped global validator can accept issuers absent from the configured issuer list.
     if not isinstance(issuer, str) or not issuer or not global_issuer:
         return True
-    return issuer == global_issuer or any(issuer == configured.issuer for configured in litellm_jwtauth.issuers or ())
+    return issuer == global_issuer or litellm_jwtauth.get_issuer_config(issuer) is not None
 
 
 def is_sealed_gateway_bearer(token: str) -> bool:
