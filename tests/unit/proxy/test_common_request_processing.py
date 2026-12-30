@@ -12416,7 +12416,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
         primary: Final = "chat-primary"
         target: Final = {"model": "chat-backup", "litellm_credential_name": "admin-credential", "temperature": 0.3}
         key: Final = self._otel_key().model_copy(
-            update={"team_id": team_id, "router_settings": {"fallbacks": [{primary: [target]}]}}
+            update={"user_role": LitellmUserRoles.PROXY_ADMIN, "team_id": team_id, "router_settings": {"fallbacks": [{primary: [target]}]}}
         )
         rig: Final = self._v3_limiter_rig(
             monkeypatch,
@@ -12595,7 +12595,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
         primary: Final = "chat-primary"
         target: Final = {"model": "chat-backup", "litellm_credential_name": "admin-credential"}
         key: Final = self._otel_key().model_copy(
-            update={
+            update={"user_role": LitellmUserRoles.PROXY_ADMIN, 
                 "team_id": "team-1",
                 "router_settings": {"fallbacks": [{primary: [target]}, {"chat-backup": ["chat-team-only"]}]},
             }
@@ -12660,7 +12660,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
             "organization": "admin-org",
         }
         key: Final = self._otel_key().model_copy(
-            update={"team_id": "team-1", "router_settings": {"fallbacks": [{primary: [target]}]}}
+            update={"user_role": LitellmUserRoles.PROXY_ADMIN, "team_id": "team-1", "router_settings": {"fallbacks": [{primary: [target]}]}}
         )
         rig: Final = self._v3_limiter_rig(
             monkeypatch,
@@ -12716,7 +12716,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
             "headers": {"x-entry-header": "from-entry"},
         }
         key: Final = self._otel_key().model_copy(
-            update={"team_id": "team-1", "router_settings": {"fallbacks": [{primary: [target]}]}}
+            update={"user_role": LitellmUserRoles.PROXY_ADMIN, "team_id": "team-1", "router_settings": {"fallbacks": [{primary: [target]}]}}
         )
         rig: Final = self._v3_limiter_rig(
             monkeypatch,
@@ -12788,7 +12788,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
         primary: Final = "chat-primary"
         target: Final = {"model": "chat-backup", "litellm_credential_name": "admin-credential"}
         key: Final = self._otel_key().model_copy(
-            update={"team_id": "team-1", "router_settings": {"fallbacks": [{primary: [target]}]}}
+            update={"user_role": LitellmUserRoles.PROXY_ADMIN, "team_id": "team-1", "router_settings": {"fallbacks": [{primary: [target]}]}}
         )
         rig: Final = self._team_backup_rig(monkeypatch, key, primary)
 
@@ -12815,7 +12815,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
             "organization": "admin-org",
         }
         key: Final = self._otel_key().model_copy(
-            update={"team_id": "team-1", "router_settings": {"fallbacks": [{primary: [target]}]}}
+            update={"user_role": LitellmUserRoles.PROXY_ADMIN, "team_id": "team-1", "router_settings": {"fallbacks": [{primary: [target]}]}}
         )
         rig: Final = self._team_backup_rig(monkeypatch, key, primary)
         team_host: Final = respx_mock.post(host="team-host.local").mock(return_value=self._chat_answer())
@@ -12852,7 +12852,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
             "extra_headers": {"x-entry-extra": "from-entry"},
         }
         key: Final = self._otel_key().model_copy(
-            update={"team_id": "team-1", "router_settings": {"fallbacks": [{primary: [target]}]}}
+            update={"user_role": LitellmUserRoles.PROXY_ADMIN, "team_id": "team-1", "router_settings": {"fallbacks": [{primary: [target]}]}}
         )
         rig: Final = self._team_backup_rig(monkeypatch, key, primary)
         team_host: Final = respx_mock.post(host="team-host.local").mock(return_value=self._chat_answer())
@@ -12894,7 +12894,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
             "organization": "admin-org",
             "extra_headers": {"x-entry-extra": "from-entry"},
         }
-        key: Final = self._otel_key().model_copy(update={"router_settings": {"fallbacks": [{primary: [target]}]}})
+        key: Final = self._otel_key().model_copy(update={"user_role": LitellmUserRoles.PROXY_ADMIN, "router_settings": {"fallbacks": [{primary: [target]}]}})
         rig: Final = self._v3_limiter_rig(
             monkeypatch,
             key,
@@ -12943,7 +12943,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
         primary: Final = "chat-primary"
         target: Final = {"model": "chat-backup", "litellm_credential_name": "admin-credential"}
         key: Final = self._otel_key().model_copy(
-            update={"team_id": "team-1", "router_settings": {"fallbacks": [{primary: [target]}]}}
+            update={"user_role": LitellmUserRoles.PROXY_ADMIN, "team_id": "team-1", "router_settings": {"fallbacks": [{primary: [target]}]}}
         )
         rig: Final = self._v3_limiter_rig(
             monkeypatch,
