@@ -136,6 +136,7 @@ const ModelHubTable: React.FC<ModelHubTableProps> = ({
   const showDecisionGarden = isDashboardCatalog && (selectedMode === "" || isDecisionMode(selectedMode));
   const [isMakePublicModalVisible, setIsMakePublicModalVisible] = useState(false);
   const [publishesEveryModelGroup, setPublishesEveryModelGroup] = useState(false);
+  const canMakeModelsPublic = publicPage == false && canModify;
   // Agent Hub state
   const [agentHubData, setAgentHubData] = useState<AgentHubData[] | null>(null);
   const [isMakeAgentPublicModalVisible, setIsMakeAgentPublicModalVisible] = useState(false);
@@ -541,7 +542,7 @@ const ModelHubTable: React.FC<ModelHubTableProps> = ({
                       </div>
                     )}
                     {/* Header with Make Public Button */}
-                    {publicPage == false && canModify && publishesEveryModelGroup && (
+                    {canMakeModelsPublic && publishesEveryModelGroup && (
                       <Alert className="mb-4">
                         <Info />
                         <AlertDescription>
@@ -552,7 +553,7 @@ const ModelHubTable: React.FC<ModelHubTableProps> = ({
                         </AlertDescription>
                       </Alert>
                     )}
-                    {publicPage == false && canModify && (
+                    {canMakeModelsPublic && (
                       <div className="flex justify-end mb-4">
                         <Button onClick={() => handleMakePublicPage()} disabled={publishesEveryModelGroup}>
                           {t("aiHub.modelHubTable.models.makePublic")}
