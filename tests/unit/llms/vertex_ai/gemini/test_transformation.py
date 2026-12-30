@@ -478,6 +478,79 @@ async def test_vertex_ai_async_transform_inlines_only_the_urls_gemini_cannot_fet
     assert sorted(async_only_image_fetch.fetched) == sorted([plain_http_png, extensionless_https])
 
 
+@pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
+async def test_async_transform_rejects_a_resolution_the_model_cannot_take_before_downloading(
+    monkeypatch: pytest.MonkeyPatch, async_only_image_fetch: AsyncOnlyImageFetch, custom_llm_provider: str
+) -> None:
+    model: Final = "gemini-3-pro-image"
+    monkeypatch.setitem(litellm.model_cost, f"{custom_llm_provider}/{model}", {"supports_part_media_resolution": False})
+    image_url: Final = f"http://img.example/{uuid.uuid4()}.png"
+
+    with pytest.raises(litellm.BadRequestError, match="takes no per-image media resolution"):
+        await transformation.async_transform_request_body(
+            gemini_api_key=None,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [{"type": "image_url", "image_url": {"url": image_url, "detail": "high"}}],
+                }
+            ],
+            api_base=None,
+            model=model,
+            client=None,
+            timeout=None,
+            extra_headers=None,
+            optional_params={},
+            logging_obj=Mock(),
+            custom_llm_provider=custom_llm_provider,
+            litellm_params={},
+            vertex_project="qa-project",
+            vertex_location="us-central1",
+            vertex_auth_header=None,
+        )
+
+    assert async_only_image_fetch.fetched == []
+
+
+def test_sync_transform_rejects_a_resolution_the_model_cannot_take_before_creating_a_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model: Final = "gemini-3-pro-image"
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {"supports_part_media_resolution": False})
+    client: Final = Mock(spec=HTTPHandler)
+
+    with pytest.raises(litellm.BadRequestError, match="takes no per-image media resolution"):
+        transformation.sync_transform_request_body(
+            gemini_api_key="fake-gemini-key",
+            messages=[
+                {
+                    "role": "system",
+                    "content": [{"type": "text", "text": "Long context " * 600, "cache_control": {"type": "ephemeral"}}],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo=", "detail": "high"}}
+                    ],
+                },
+            ],
+            api_base=None,
+            model=model,
+            client=client,
+            timeout=None,
+            extra_headers=None,
+            optional_params={},
+            logging_obj=Mock(),
+            custom_llm_provider="gemini",
+            litellm_params={},
+            vertex_project=None,
+            vertex_location=None,
+            vertex_auth_header=None,
+        )
+
+    assert client.method_calls == []
+
+
 def _echo_request_parts(request: httpx.Request) -> httpx.Response:
     parts: Final = json.loads(request.content)["contents"][0]["parts"]
     return httpx.Response(
@@ -489,6 +562,84 @@ def _echo_request_parts(request: httpx.Request) -> httpx.Response:
             "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
         },
     )
+
+
+def _echo_every_request_part(request: httpx.Request) -> httpx.Response:
+    parts: Final = list(chain.from_iterable(content["parts"] for content in json.loads(request.content)["contents"]))
+    return httpx.Response(
+        200,
+        json={
+            "candidates": [
+                {"content": {"parts": [{"text": json.dumps(parts)}], "role": "model"}, "finishReason": "STOP"}
+            ],
+            "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+        },
+    )
+
+
+_IMAGE_WITH_DETAIL: Final = {
+    "type": "image_url",
+    "image_url": {"url": "data:image/png;base64,aW1hZ2U=", "detail": "high"},
+}
+_LEADING_SYSTEM_IMAGE_MESSAGES: Final[list[openai.AllMessageValues]] = [
+    {"role": "system", "content": [{"type": "text", "text": "Match this style"}, _IMAGE_WITH_DETAIL]},
+    {"role": "user", "content": "Draw a pelican"},
+]
+
+
+def test_a_leading_system_image_with_detail_reaches_a_model_without_media_resolution_as_text_only() -> None:
+    response: Final = litellm.completion(
+        model="gemini/gemini-3-pro-image",
+        messages=_LEADING_SYSTEM_IMAGE_MESSAGES,
+        api_key="fake-gemini-key",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_echo_request_parts))),
+    )
+
+    assert json.loads(response.choices[0].message.content) == [{"text": "Draw a pelican"}]
+
+
+async def test_async_leading_system_image_with_detail_reaches_a_model_without_media_resolution_as_text_only() -> None:
+    response: Final = await litellm.acompletion(
+        model="gemini/gemini-3-pro-image",
+        messages=_LEADING_SYSTEM_IMAGE_MESSAGES,
+        api_key="fake-gemini-key",
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(_echo_request_parts)),
+    )
+
+    assert json.loads(response.choices[0].message.content) == [{"text": "Draw a pelican"}]
+
+
+def test_a_mid_conversation_system_image_with_detail_reaches_a_model_without_media_resolution_as_text_only() -> None:
+    response: Final = litellm.completion(
+        model="gemini/gemini-3-pro-image",
+        messages=[
+            {"role": "user", "content": "Draw a pelican"},
+            {"role": "assistant", "content": "Here is a pelican"},
+            {"role": "system", "content": [{"type": "text", "text": "Match this style"}, _IMAGE_WITH_DETAIL]},
+            {"role": "user", "content": "Draw it again"},
+        ],
+        api_key="fake-gemini-key",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_echo_every_request_part))),
+    )
+
+    sent_parts: Final = json.loads(response.choices[0].message.content)
+    assert {"text": "Match this style"} in sent_parts
+    assert not any("inline_data" in part for part in sent_parts)
+
+
+def test_a_user_image_with_detail_after_a_mid_conversation_system_message_still_needs_drop_params() -> None:
+    with pytest.raises(litellm.BadRequestError, match="takes no per-image media resolution"):
+        litellm.completion(
+            model="gemini/gemini-3-pro-image",
+            messages=[
+                {"role": "user", "content": "Draw a pelican"},
+                {"role": "assistant", "content": "Here is a pelican"},
+                {"role": "system", "content": "Match this style"},
+                {"role": "user", "content": [{"type": "text", "text": "Draw it again"}, _IMAGE_WITH_DETAIL]},
+            ],
+            api_key="fake-gemini-key",
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_echo_request_parts))),
+        )
 
 
 async def test_gemini_ai_studio_async_completion_sends_a_video_url_part_as_video(

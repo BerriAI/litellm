@@ -1,4 +1,5 @@
 import json
+import os
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from dataclasses import replace
@@ -48,7 +49,7 @@ from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mc
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException, ChatCallTarget
-from litellm.llms.ollama.common_utils import ollama_chat_api_key, with_bearer_authorization
+from litellm.llms.ollama.common_utils import with_bearer_authorization
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.ollama import (
     OllamaChatCompletionMessage,
@@ -63,7 +64,7 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.utils import ModelResponse, ModelResponseStream
 
-from ..common_utils import OllamaError, ollama_think, reject_input_audio
+from ..common_utils import OllamaError, cached_prompt_tokens_details, done_chunk_usage, ollama_think, reject_input_audio
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
@@ -539,6 +540,9 @@ class OllamaChatConfig(BaseConfig):
                     prompt_tokens=prompt_tokens,
                     completion_tokens=completion_tokens,
                     total_tokens=sum_of(prompt_tokens, completion_tokens),
+                    prompt_tokens_details=cached_prompt_tokens_details(
+                        response_fields.get("prompt_eval_cached_count"), prompt_eval_count
+                    ),
                 )
             ),
         )
@@ -562,7 +566,7 @@ class OllamaChatConfig(BaseConfig):
         )
 
     def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
-        api_key: Final = ollama_chat_api_key(target.api_key)
+        api_key: Final = target.api_key or litellm.ollama_key or os.environ.get("OLLAMA_API_KEY") or litellm.api_key
         return replace(
             target,
             api_base=litellm.api_base
@@ -579,11 +583,7 @@ def _done_chunk_usage(chunk: Mapping[str, object]) -> ChatCompletionUsageBlock |
     eval_count: Final = chunk.get("eval_count")
     if chunk.get("done") is not True or not isinstance(prompt_eval_count, int) or not isinstance(eval_count, int):
         return None
-    return ChatCompletionUsageBlock(
-        prompt_tokens=prompt_eval_count,
-        completion_tokens=eval_count,
-        total_tokens=prompt_eval_count + eval_count,
-    )
+    return done_chunk_usage(chunk, prompt_eval_count, eval_count)
 
 
 def _raise_error_sent_in_chunk(chunk: Mapping[str, object]) -> None:

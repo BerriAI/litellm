@@ -44,6 +44,9 @@ _IMAGE_TOOL_RATE_FIELDS: Final = (
     "output_cost_per_token",
 )
 _IMAGE_TOOL_RATE_SECTIONS: Final = ("litellm_params", "model_info")
+_REPORTS_ZERO_WEB_SEARCHES: Final = frozenset(
+    {LlmProviders.BEDROCK.value, "bedrock_converse", LlmProviders.BEDROCK_MANTLE.value}
+)
 
 
 def _first_set(values: Iterable[object]) -> object:
@@ -166,6 +169,7 @@ class StandardBuiltInToolCostTracking:
                 custom_llm_provider=custom_llm_provider,
                 standard_built_in_tools_params=tool_params,
                 deployment_row=deployment_row,
+                calls=StandardBuiltInToolCostTracking._count_file_search_calls(response_object, custom_llm_provider),
             )
             if has_file_search
             else 0.0
@@ -254,17 +258,17 @@ class StandardBuiltInToolCostTracking:
             model_info=model_info,
         )
         return per_call_cost * StandardBuiltInToolCostTracking._billable_web_search_calls(
-            resolved_usage, response_object
+            resolved_usage, response_object, zero_is_reported=resolved_provider in _REPORTS_ZERO_WEB_SEARCHES
         )
 
     @staticmethod
-    def _billable_web_search_calls(usage: Usage | None, response_object: object) -> int:
+    def _billable_web_search_calls(usage: Usage | None, response_object: object, *, zero_is_reported: bool) -> int:
         """
         Providers without their own calculator but whose usage carries server_tool_use.web_search_requests
         (OpenAI-compatible providers that report a per-tool count) are billed that many calls on the per-call path.
         """
         reported: Final = None if usage is None else get_web_search_requests_from_usage(usage)
-        if isinstance(reported, int) and not isinstance(reported, bool) and reported > 0:
+        if isinstance(reported, int) and not isinstance(reported, bool) and reported >= (0 if zero_is_reported else 1):
             return reported
         return StandardBuiltInToolCostTracking._count_web_search_calls(response_object)
 
@@ -484,6 +488,7 @@ class StandardBuiltInToolCostTracking:
         custom_llm_provider: str | None,
         standard_built_in_tools_params: StandardBuiltInToolsParams,
         deployment_row: ModelInfo | None = None,
+        calls: int = 1,
     ) -> float:
         """Handle file search cost calculation."""
         model_info: Final = deployment_row or StandardBuiltInToolCostTracking._safe_get_model_info(
@@ -501,6 +506,17 @@ class StandardBuiltInToolCostTracking:
             model_info=model_info_dict,
             storage_gb=storage_gb,
             days=days,
+            calls=calls,
+        )
+
+    @staticmethod
+    def _count_file_search_calls(response_object: object, custom_llm_provider: str | None) -> int:
+        if not isinstance(response_object, ResponsesAPIResponse) or custom_llm_provider != LlmProviders.OPENAI.value:
+            return 1
+        return sum(
+            _output_item_type(output_item) == "file_search_call"
+            and _output_item_field(output_item, "status") != "searching"
+            for output_item in _response_output_items(response_object)
         )
 
     @staticmethod
@@ -852,6 +868,7 @@ class StandardBuiltInToolCostTracking:
         model_info: dict | None = None,
         storage_gb: float | None = None,
         days: float | None = None,
+        calls: int = 1,
     ) -> float:
         """ "
         OpenAI: $2.50/1k calls
@@ -867,7 +884,7 @@ class StandardBuiltInToolCostTracking:
             if storage_gb and days:
                 return storage_gb * days * model_info["file_search_cost_per_gb_per_day"]
         elif model_info and "file_search_cost_per_1k_calls" in model_info:
-            return model_info["file_search_cost_per_1k_calls"]
+            return calls * model_info["file_search_cost_per_1k_calls"]
 
         # Azure has storage-based pricing for file search
         if provider == "azure":
@@ -879,7 +896,7 @@ class StandardBuiltInToolCostTracking:
             return 0.0
 
         # Default to OpenAI pricing (per-call based)
-        return OPENAI_FILE_SEARCH_COST_PER_1K_CALLS
+        return calls * OPENAI_FILE_SEARCH_COST_PER_1K_CALLS
 
     @staticmethod
     def get_cost_for_vector_store(
@@ -1002,21 +1019,6 @@ class StandardBuiltInToolCostTracking:
                 return sessions * cost_per_session
 
         return 0.0
-
-    @staticmethod
-    def chat_completion_response_includes_annotations(
-        response_object: ModelResponse,
-    ) -> bool:
-        for _choice in response_object.choices:
-            message: Message | None = getattr(_choice, "message", None)
-            if (
-                message is not None
-                and hasattr(message, "annotations")
-                and message.annotations is not None
-                and len(message.annotations) > 0
-            ):
-                return True
-        return False
 
     @staticmethod
     def get_web_search_options(kwargs: Mapping[str, object]) -> WebSearchOptions | None:

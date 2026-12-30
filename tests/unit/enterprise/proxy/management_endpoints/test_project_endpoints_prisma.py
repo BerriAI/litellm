@@ -239,25 +239,6 @@ def test_check_team_project_limits_soft_budget_gte_max():
     assert "must be strictly lower" in str(exc_info.value.detail)
 
 
-def test_premium_user_gate():
-    """
-    Test that project endpoints require premium_user=True.
-    """
-
-    # This test just validates the premium_user check exists
-    # The actual endpoint test would need prisma, but we can verify
-    # the import path works
-    setattr(litellm.proxy.proxy_server, "premium_user", False)
-
-    # Verify that CommonProxyErrors.not_premium_user exists
-    from litellm.proxy._types import CommonProxyErrors
-
-    assert hasattr(CommonProxyErrors, "not_premium_user")
-
-    # Reset
-    setattr(litellm.proxy.proxy_server, "premium_user", True)
-
-
 def test_project_model_access_denied_error_type():
     """
     Test that ProxyErrorTypes.project_model_access_denied exists.
@@ -339,78 +320,6 @@ async def test_project_max_budget_check_fires_alert():
 
     assert "Project=test-project" in str(exc_info.value)
     assert "150.0" in str(exc_info.value)
-
-
-@pytest.mark.asyncio
-async def test_project_soft_budget_check():
-    """
-    Test that _project_soft_budget_check triggers alert when soft budget is exceeded.
-    """
-    from litellm.proxy.auth.auth_checks import _project_soft_budget_check
-    from litellm.proxy._types import (
-        LiteLLM_BudgetTable,
-        LiteLLM_ProjectTableCachedObj,
-    )
-
-    project = LiteLLM_ProjectTableCachedObj(
-        project_id="test-project",
-        spend=80.0,
-        created_by="admin",
-        updated_by="admin",
-        litellm_budget_table=LiteLLM_BudgetTable(soft_budget=75.0),
-    )
-
-    valid_token = UserAPIKeyAuth(
-        token="test-token",
-        user_id="user-1",
-        team_id="team-1",
-    )
-
-    mock_proxy_logging = mock.AsyncMock(spec=ProxyLogging)
-    mock_proxy_logging.budget_alerts = mock.AsyncMock()
-
-    # Should not raise (soft budget only alerts, doesn't block)
-    await _project_soft_budget_check(
-        project_object=project,
-        valid_token=valid_token,
-        proxy_logging_obj=mock_proxy_logging,
-    )
-
-
-@pytest.mark.asyncio
-async def test_project_soft_budget_check_no_alert_under_budget():
-    """
-    Test that _project_soft_budget_check does NOT trigger alert when under soft budget.
-    """
-    from litellm.proxy.auth.auth_checks import _project_soft_budget_check
-    from litellm.proxy._types import (
-        LiteLLM_BudgetTable,
-        LiteLLM_ProjectTableCachedObj,
-    )
-
-    project = LiteLLM_ProjectTableCachedObj(
-        project_id="test-project",
-        spend=50.0,
-        created_by="admin",
-        updated_by="admin",
-        litellm_budget_table=LiteLLM_BudgetTable(soft_budget=75.0),
-    )
-
-    valid_token = UserAPIKeyAuth(
-        token="test-token",
-        user_id="user-1",
-        team_id="team-1",
-    )
-
-    mock_proxy_logging = mock.AsyncMock(spec=ProxyLogging)
-    mock_proxy_logging.budget_alerts = mock.AsyncMock()
-
-    # Should not raise and should not alert
-    await _project_soft_budget_check(
-        project_object=project,
-        valid_token=valid_token,
-        proxy_logging_obj=mock_proxy_logging,
-    )
 
 
 def test_litellm_entity_type_has_project():

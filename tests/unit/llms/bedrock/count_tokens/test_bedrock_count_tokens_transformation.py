@@ -4,6 +4,7 @@ from typing import Final
 
 import pytest
 
+from litellm.exceptions import UnsupportedParamsError
 from litellm.llms.bedrock.count_tokens.transformation import (
     DEFAULT_ANTHROPIC_INVOKE_MODEL_MAX_TOKENS,
     BedrockCountTokensConfig,
@@ -11,6 +12,7 @@ from litellm.llms.bedrock.count_tokens.transformation import (
 from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeMessagesConfig,
 )
+from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 from litellm.types.router import GenericLiteLLMParams
 
 
@@ -325,10 +327,15 @@ def test_count_tokens_endpoint_encodes_model_id(monkeypatch):
             "model": "us.anthropic.claude-opus-4-8",
             "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}, {"content": "hi"}],
         },
+        {
+            "model": "us.anthropic.claude-opus-4-8",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"name": "t", "input_schema": {"type": "object"}, "eager_input_streaming": False}],
+        },
     ],
 )
 def test_count_tokens_request_problem_leaves_bodies_bedrock_can_judge_to_bedrock(request_data):
-    assert BedrockCountTokensConfig().count_tokens_request_problem(request_data) is None
+    assert BedrockCountTokensConfig().count_tokens_request_problem(request_data, request_data["model"]) is None
 
 
 def test_count_tokens_request_problem_names_tool_calls_instead_of_asking_for_content():
@@ -342,7 +349,8 @@ def test_count_tokens_request_problem_names_tool_calls_instead_of_asking_for_con
                     "tool_calls": [{"id": "1", "type": "function", "function": {"name": "t", "arguments": "{}"}}],
                 },
             ],
-        }
+        },
+        "us.amazon.nova-pro-v1:0",
     )
 
     assert problem is not None
@@ -396,6 +404,305 @@ def test_count_tokens_counts_the_thinking_history_bedrock_invoke_sends():
 
     assert counted["messages"] == sent["messages"]
     assert counted["messages"] != messages
+
+
+def test_count_tokens_counts_the_eager_streaming_tool_bedrock_invoke_sends():
+    model: Final = "us.anthropic.claude-sonnet-4-6"
+    messages: Final = [{"role": "user", "content": [{"type": "text", "text": "What is the weather in Paris?"}]}]
+    tools: Final = [
+        {
+            "name": "get_weather",
+            "description": "Get weather",
+            "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}},
+            "eager_input_streaming": True,
+        }
+    ]
+    sent: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=messages,
+        anthropic_messages_optional_request_params={"max_tokens": 1024, "tools": tools},
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    transformed: Final = BedrockCountTokensConfig().transform_anthropic_to_bedrock_count_tokens(
+        {"model": model, "messages": messages, "tools": tools}, model
+    )
+    counted: Final = json.loads(base64.b64decode(transformed["input"]["invokeModel"]["body"]))
+
+    assert counted["tools"] == sent["tools"]
+
+
+def _globally_cached_request() -> dict[str, object]:
+    global_cache: Final = {"type": "ephemeral", "scope": "global"}
+    return {
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi", "cache_control": global_cache}]}],
+        "system": [{"type": "text", "text": "Be brief.", "cache_control": dict(global_cache)}],
+        "tools": [
+            {
+                "name": "get_weather",
+                "input_schema": {"type": "custom", "properties": {"city": {"type": "string"}}},
+                "cache_control": dict(global_cache),
+                "eager_input_streaming": True,
+            },
+            {"input_schema": {"type": "object"}},
+        ],
+    }
+
+
+def test_count_tokens_counts_the_cache_control_and_schema_bedrock_invoke_sends():
+    model: Final = "us.anthropic.claude-sonnet-4-6"
+    inference_request: Final = _globally_cached_request()
+    sent: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=inference_request["messages"],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 1024,
+            "system": inference_request["system"],
+            "tools": inference_request["tools"],
+        },
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    transformed: Final = BedrockCountTokensConfig().transform_anthropic_to_bedrock_count_tokens(
+        {"model": model, **_globally_cached_request()}, model
+    )
+    counted: Final = json.loads(base64.b64decode(transformed["input"]["invokeModel"]["body"]))
+
+    assert (counted["tools"], counted["system"], counted["messages"]) == (sent["tools"], sent["system"], sent["messages"])
+
+
+@pytest.mark.parametrize("content", ["Hi", [{"type": "text", "text": "Hi"}]])
+def test_count_tokens_refuses_the_eager_streaming_value_bedrock_invoke_refuses(content):
+    model: Final = "us.anthropic.claude-sonnet-4-6"
+    messages: Final = [{"role": "user", "content": content}]
+    tools: Final = [{"name": "t", "input_schema": {"type": "object"}, "eager_input_streaming": "yes"}]
+    with pytest.raises(UnsupportedParamsError) as refused:
+        AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+            model=model,
+            messages=messages,
+            anthropic_messages_optional_request_params={"max_tokens": 1024, "tools": tools},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+    problem: Final = BedrockCountTokensConfig().count_tokens_request_problem(
+        {"model": model, "messages": messages, "tools": tools}, model
+    )
+
+    assert problem == refused.value.message
+
+
+def _converse_inference_problem(model: str, tools: list[dict[str, object]]) -> str | None:
+    try:
+        AmazonConverseConfig().transform_request(
+            model=model,
+            messages=[{"role": "user", "content": "Hi"}],
+            optional_params={"tools": tools},
+            litellm_params={},
+            headers={},
+        )
+    except UnsupportedParamsError as error:
+        return error.message
+    return None
+
+
+@pytest.mark.parametrize(
+    ("model", "refused"),
+    [
+        ("us.anthropic.claude-sonnet-4-6", True),
+        ("us.amazon.nova-pro-v1:0", False),
+        ("meta.llama3-3-70b-instruct-v1:0", False),
+    ],
+)
+def test_count_tokens_refuses_a_non_boolean_eager_streaming_only_where_inference_does(model, refused):
+    tools: Final = [
+        {
+            "type": "function",
+            "function": {"name": "t", "parameters": {"type": "object"}},
+            "eager_input_streaming": "yes",
+        }
+    ]
+
+    problem: Final = BedrockCountTokensConfig().count_tokens_request_problem(
+        {"model": model, "messages": [{"role": "user", "content": "Hi"}], "tools": tools}, model
+    )
+
+    assert (problem is not None, problem) == (refused, _converse_inference_problem(model, tools))
+
+
+@pytest.mark.parametrize(
+    ("content", "tools"),
+    [("Hi", None), ("Hi", False), ("Hi", 0), ([{"type": "text", "text": "Hi"}], None)],
+)
+def test_count_tokens_counts_a_body_whose_tools_is_not_a_list_like_one_without_tools(content, tools):
+    model: Final = "us.anthropic.claude-sonnet-4-6"
+    messages: Final = [{"role": "user", "content": content}]
+    config: Final = BedrockCountTokensConfig()
+
+    assert config.transform_anthropic_to_bedrock_count_tokens(
+        {"model": model, "messages": messages, "tools": tools}, model
+    ) == config.transform_anthropic_to_bedrock_count_tokens({"model": model, "messages": messages}, model)
+
+
+@pytest.mark.parametrize("budget_tokens", [1024, 4096])
+def test_count_tokens_asks_for_more_output_than_the_thinking_budget_bedrock_requires(budget_tokens):
+    model: Final = "us.anthropic.claude-sonnet-4-6"
+    transformed: Final = BedrockCountTokensConfig().transform_anthropic_to_bedrock_count_tokens(
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}],
+            "thinking": {"type": "enabled", "budget_tokens": budget_tokens},
+        },
+        model,
+    )
+    counted: Final = json.loads(base64.b64decode(transformed["input"]["invokeModel"]["body"]))
+
+    assert counted["max_tokens"] > counted["thinking"]["budget_tokens"]
+
+
+@pytest.mark.parametrize(
+    "edits",
+    [
+        [{"type": "clear_thinking_20251015", "keep": "all"}, {"type": "clear_tool_uses_20250919"}],
+        [{"type": "clear_thinking_20251015", "keep": "all"}],
+    ],
+)
+def test_count_tokens_counts_the_context_management_bedrock_invoke_sends(edits):
+    model: Final = "us.anthropic.claude-sonnet-4-6"
+    messages: Final = [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}]
+    context_management: Final = {"edits": edits}
+    sent: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=messages,
+        anthropic_messages_optional_request_params={"max_tokens": 4096, "context_management": context_management},
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    transformed: Final = BedrockCountTokensConfig().transform_anthropic_to_bedrock_count_tokens(
+        {"model": model, "messages": messages, "context_management": context_management}, model
+    )
+    counted: Final = json.loads(base64.b64decode(transformed["input"]["invokeModel"]["body"]))
+
+    assert (counted.get("context_management"), counted.get("anthropic_beta")) == (
+        sent.get("context_management"),
+        sent.get("anthropic_beta"),
+    )
+
+
+
+_WEATHER_TOOL: Final = {
+    "name": "get_weather",
+    "description": "Get weather",
+    "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}},
+}
+_JSON_FORMAT: Final = {"format": {"type": "json_schema", "schema": {"type": "object"}}}
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [
+        [
+            {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"},
+            {**_WEATHER_TOOL, "defer_loading": True},
+        ],
+        [{**_WEATHER_TOOL, "eager_input_streaming": True}],
+    ],
+)
+def test_count_tokens_sends_the_anthropic_beta_bedrock_invoke_sends(tools):
+    model: Final = "us.anthropic.claude-sonnet-4-6"
+    messages: Final = [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}]
+    sent: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=messages,
+        anthropic_messages_optional_request_params={"max_tokens": 1024, "tools": tools},
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    transformed: Final = BedrockCountTokensConfig().transform_anthropic_to_bedrock_count_tokens(
+        {"model": model, "messages": messages, "tools": tools}, model
+    )
+    counted: Final = json.loads(base64.b64decode(transformed["input"]["invokeModel"]["body"]))
+
+    assert sent.get("anthropic_beta")
+    assert counted.get("anthropic_beta") == sent["anthropic_beta"]
+
+
+def test_count_tokens_keeps_the_caller_anthropic_beta_ahead_of_the_one_inference_adds():
+    model: Final = "us.anthropic.claude-sonnet-4-6"
+    transformed: Final = BedrockCountTokensConfig().transform_anthropic_to_bedrock_count_tokens(
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}],
+            "tools": [{**_WEATHER_TOOL, "eager_input_streaming": True}],
+            "anthropic_beta": ["context-1m-2025-08-07"],
+        },
+        model,
+    )
+    counted: Final = json.loads(base64.b64decode(transformed["input"]["invokeModel"]["body"]))
+
+    assert counted["anthropic_beta"][0] == "context-1m-2025-08-07"
+    assert len(counted["anthropic_beta"]) == len(set(counted["anthropic_beta"])) > 1
+
+
+
+@pytest.mark.parametrize(
+    "model, messages, tools",
+    [
+        (
+            "us.amazon.nova-pro-v1:0",
+            [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}],
+            [{**_WEATHER_TOOL, "eager_input_streaming": "yes"}],
+        ),
+        (
+            "us.anthropic.claude-sonnet-4-6",
+            [
+                {"role": "user", "content": [{"type": "text", "text": "Hi"}]},
+                {"role": "assistant", "content": [{"text": "Hello"}]},
+            ],
+            [_WEATHER_TOOL],
+        ),
+        (
+            "us.anthropic.claude-sonnet-4-6",
+            [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}],
+            [{**_WEATHER_TOOL, "type": 5}],
+        ),
+    ],
+)
+def test_count_tokens_forwards_a_body_inference_beta_flags_cannot_read(model, messages, tools):
+    transformed: Final = BedrockCountTokensConfig().transform_anthropic_to_bedrock_count_tokens(
+        {"model": model, "messages": messages, "tools": tools}, model
+    )
+    counted: Final = json.loads(base64.b64decode(transformed["input"]["invokeModel"]["body"]))
+
+    assert counted["messages"] == messages
+    assert "anthropic_beta" not in counted
+
+
+@pytest.mark.parametrize(
+    "output_config, expected",
+    [
+        ({"effort": "low"}, None),
+        ({"effort": "low", **_JSON_FORMAT}, _JSON_FORMAT),
+        (_JSON_FORMAT, _JSON_FORMAT),
+    ],
+)
+def test_count_tokens_drops_only_the_output_config_effort_bedrock_count_tokens_refuses(output_config, expected):
+    model: Final = "us.anthropic.claude-sonnet-4-6"
+    transformed: Final = BedrockCountTokensConfig().transform_anthropic_to_bedrock_count_tokens(
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}],
+            "output_config": output_config,
+        },
+        model,
+    )
+    counted: Final = json.loads(base64.b64decode(transformed["input"]["invokeModel"]["body"]))
+
+    assert counted.get("output_config") == expected
 
 
 def test_count_tokens_judges_the_deployment_model_and_not_the_alias_the_caller_named():

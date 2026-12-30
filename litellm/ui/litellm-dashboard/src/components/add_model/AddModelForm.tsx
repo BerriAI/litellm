@@ -24,7 +24,14 @@ import { labelWithHint } from "@/components/shared/form/LabelWithHint";
 import { MountedFormProvider, type MountRegistry, type MountedFormValues } from "../common_components/MountedFormField";
 import { DeploymentMountedField as MountedFormField } from "./deployment-form/DeploymentMountedField";
 import type { Team } from "../key_team_helpers/key_list";
-import { type CredentialItem, type ProviderCreateInfo, credentialCreateCall, modelAvailableCall } from "../networking";
+import {
+  type CredentialItem,
+  type ProviderCreateInfo,
+  getProviderPlugins,
+  getGatewayBaseUrl,
+  credentialCreateCall,
+  modelAvailableCall,
+} from "../networking";
 import CredentialModal from "../model_add/CredentialModal";
 import { federatedProviderOf } from "../model_add/credential_federation";
 import { buildNewCredential, type CredentialSubmission } from "../model_add/credential_form_helpers";
@@ -44,7 +51,7 @@ import { credentialsKeys } from "@/app/(dashboard)/hooks/credentials/useCredenti
 import { extractProxyErrorMessage } from "@/lib/http/client";
 import { toast } from "@/lib/toast";
 import { isProxyAdminRole } from "@/utils/roles";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 
 interface AddModelFormProps {
@@ -167,19 +174,33 @@ const AddModelForm: React.FC<AddModelFormProps> = ({
     fetchModelAccessGroups();
   }, [accessToken]);
 
+  const providerPluginsQuery = {
+    queryKey: ["providerPlugins", getGatewayBaseUrl(), userId],
+    queryFn: () => getProviderPlugins(accessToken ?? ""),
+    enabled: Boolean(accessToken),
+    retry: false,
+  };
+  const { data: plugins } = useQuery(providerPluginsQuery);
+  const plugin = plugins?.find((item) => item.provider === selectedProvider);
   const sortedProviderMetadata: ProviderCreateInfo[] = useMemo(() => {
     if (!providerMetadata) {
       return [];
     }
-    return [...providerMetadata].sort((a, b) => a.provider_display_name.localeCompare(b.provider_display_name));
-  }, [providerMetadata]);
+    return [...providerMetadata, ...(plugins ?? [])].sort((a, b) =>
+      a.provider_display_name.localeCompare(b.provider_display_name),
+    );
+  }, [providerMetadata, plugins]);
 
   const providerOptions: SearchSelectOption[] = useMemo(
     () =>
       sortedProviderMetadata.map((providerInfo) => ({
         label: providerInfo.provider_display_name,
         value: providerInfo.provider,
-        icon: <ProviderLogo provider={providerInfo.provider} className="w-5 h-5" />,
+        icon: providerInfo.logo?.startsWith("data:image/png;base64,") ? (
+          <img src={providerInfo.logo} alt="" className="w-5 h-5" />
+        ) : (
+          <ProviderLogo provider={providerInfo.provider} className="w-5 h-5" />
+        ),
       })),
     [sortedProviderMetadata],
   );
@@ -294,12 +315,20 @@ const AddModelForm: React.FC<AddModelFormProps> = ({
                           />
                         )}
                       </MountedFormField>
+                      <a
+                        href="https://docs.litellm.ai/docs/providers/plugins"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="block w-fit -mt-2 mb-4 text-sm text-primary hover:underline"
+                      >
+                        {t("addModel.addModelForm.browseProviderPlugins")}
+                      </a>
                       <NimModelNameField
                         accessToken={accessToken}
                         canDiscover={canCreateCredential}
                         selectedProvider={selectedProvider}
-                        providerModels={providerModels}
-                        getPlaceholder={getPlaceholder}
+                        providerModels={plugin?.models ?? providerModels}
+                        getPlaceholder={(provider) => plugin?.default_model_placeholder ?? getPlaceholder(provider)}
                       />
                       <DecisionModelNote catalog={decisionCatalog} litellmProvider={pickedLitellmProvider} />
 
@@ -389,6 +418,7 @@ const AddModelForm: React.FC<AddModelFormProps> = ({
                             <div className="grow border-t border-border"></div>
                           </div>
                           <ProviderSpecificFields
+                            pluginFields={plugin?.credential_fields}
                             selectedProvider={selectedProvider}
                             context="model"
                             onAuthTypeChange={setSelectedAuthTypeId}

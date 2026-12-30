@@ -16,6 +16,7 @@ import litellm
 from litellm import LlmProviders
 from litellm.litellm_core_utils.core_helpers import keyword_arguments
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.prompt_templates.common_utils import without_text_offsets
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
@@ -230,7 +231,7 @@ class OpenAILikeChatHandler(OpenAILikeBase):
         self,
         *,
         model: str,
-        messages: list,
+        messages: list[AllMessageValues],
         api_base: str,
         custom_llm_provider: str,
         custom_prompt_dict: dict,
@@ -277,7 +278,7 @@ class OpenAILikeChatHandler(OpenAILikeBase):
 
         data: Final = {
             "model": model,
-            "messages": messages,
+            "messages": messages and list(map(without_text_offsets, messages)),
             **optional_params,
             **extra_body,
         }
