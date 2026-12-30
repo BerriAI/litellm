@@ -1110,6 +1110,44 @@ async fn a_twin_counts_only_while_its_last_charge_may_still_be_waiting_on_the_db
     assert_eq!(seeds.map(|seed| seed.as_f64()), [5.0, 20.0]);
 }
 
+/// A twin whose reset left a known spend is set to it rather than dropped, so it goes on counting
+/// from there, and a Redis that refuses only deletes still takes it while the counter's drop fails.
+#[tokio::test]
+async fn a_twin_reset_sets_the_spend_it_left_even_when_redis_refuses_deletes() {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let raw = connect(&deployment);
+    let pod = store(Some(connect(&deployment)));
+    let counter = team("t");
+    let twin = committed(counter.clone());
+    pod.increment(&counter, Number::Float(20.0)).await.unwrap();
+    pod.increment(&twin, Number::Float(20.0)).await.unwrap();
+
+    deployment
+        .cli_on_every_node(&["ACL", "SETUSER", "default", "-del"])
+        .await
+        .unwrap();
+    let reset = pod
+        .delete_after_reset(&[
+            (twin.clone(), Some(Number::Float(0.5))),
+            (counter.clone(), Some(Number::Float(0.5))),
+        ])
+        .await;
+    deployment
+        .cli_on_every_node(&["ACL", "SETUSER", "default", "+del"])
+        .await
+        .unwrap();
+    pod.increment(&twin, Number::Float(1.0)).await.unwrap();
+
+    assert!(reset.is_err());
+    assert_eq!(
+        raw.send(commands::get::<String>(&twin.key()))
+            .await
+            .unwrap()
+            .map(|stored| stored.parse::<f64>().unwrap()),
+        Some(1.5)
+    );
+}
+
 /// A reset dropped a counter and its twin, and a call in flight across it charged the twin: a seed
 /// inside the reset's fence that read the row from before the reset still comes down, but keeps that
 /// charge.

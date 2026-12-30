@@ -152,17 +152,20 @@ async def drop_committed_spend(
 
 async def drop_deleted_spend(spend_counter_store: SpendCounterStore, counter_keys: Sequence[str]) -> None:
     """A deleted entity's counters and their twins, so one recreated under the same id starts from its own row
-    instead of the spend the deleted one left in Redis for as long as its counters live. Twins go first and every
-    drop is fenced against repairs and sent again if Redis refuses it, as a spend reset is."""
-    await _drop_deleted(spend_counter_store, committed_spend_keys(counter_keys))
-    await _drop_deleted(spend_counter_store, counter_keys)
+    instead of the spend the deleted one left in Redis for as long as its counters live. Twins go first, set to 0
+    rather than dropped, and every write is fenced against repairs and sent again if Redis refuses it, as a spend
+    reset is."""
+    await _drop_deleted(spend_counter_store, committed_spend_keys(counter_keys), spend_left=0.0)
+    await _drop_deleted(spend_counter_store, counter_keys, spend_left=None)
 
 
-async def _drop_deleted(spend_counter_store: SpendCounterStore, counter_keys: Sequence[str]) -> None:
+async def _drop_deleted(
+    spend_counter_store: SpendCounterStore, counter_keys: Sequence[str], spend_left: float | None
+) -> None:
     if not counter_keys:
         return
     try:
-        await spend_counter_store.delete_after_reset(tuple((counter_key, None) for counter_key in counter_keys))
+        await spend_counter_store.delete_after_reset(tuple((counter_key, spend_left) for counter_key in counter_keys))
     except RedisStoreError as e:
         verbose_proxy_logger.warning("spend counter drop after a delete failed: %s", e)
 

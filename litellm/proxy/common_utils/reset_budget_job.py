@@ -195,6 +195,7 @@ class _RowReset(Generic[_RowT]):
 
 
 _LINKED_KEYS_WHERE: Final[Mapping[str, object]] = MappingProxyType({"budget_duration": None, "spend": {"gt": 0}})
+_LINKED_KEY_COUNTERS_WHERE: Final[Mapping[str, object]] = MappingProxyType({"budget_duration": None})
 _SPENT_ROWS_WHERE: Final[Mapping[str, object]] = MappingProxyType({"spend": {"gt": 0}})
 
 
@@ -1068,8 +1069,10 @@ class ResetBudgetJob:
         where: Mapping[str, object],
         log_subject: str,
     ) -> tuple[_RowT, ...]:
-        """Read the rows the cascade will zero, so their counters can be
-        invalidated once the transaction commits."""
+        """Read the rows whose counters the cascade resets once the transaction
+        commits. Keys and orgs are read whatever their stored spend, since one
+        whose charges still wait on the batched DB write stores 0 while its
+        counter and committed twin hold them."""
         try:
             return tuple(
                 await self._with_db_retry(
@@ -1284,12 +1287,12 @@ class ResetBudgetJob:
         )
         keys: Final[tuple[_KeyRow, ...]] = await self._fetch_linked_rows(
             table=VerificationTokenRepository(self.prisma_client).table,
-            where=_budget_link_where(budget_ids, _LINKED_KEYS_WHERE),
+            where=_budget_link_where(budget_ids, _LINKED_KEY_COUNTERS_WHERE),
             log_subject="keys",
         )
         orgs: Final[tuple[_OrgRow, ...]] = await self._fetch_linked_rows(
             table=OrganizationRepository(self.prisma_client).table,
-            where=_budget_link_where(budget_ids, _SPENT_ROWS_WHERE),
+            where=_budget_link_where(budget_ids),
             log_subject="orgs",
         )
         tags: Final[tuple[_TagRow, ...]] = await self._fetch_linked_rows(

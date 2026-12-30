@@ -3260,7 +3260,7 @@ async def test_bulk_user_spend_reset_clears_every_users_spend_counters(
 
     assert response.successful_updates == len(saved_users)
     assert late_repairs == [0.0 for _ in saved_users]
-    assert not any(key.startswith("spend:committed:") for key in spend.redis)
+    assert [spend.redis[f"spend:committed:user:{user.user_id}"] for user in saved_users] == [0.0 for _ in saved_users]
 
 
 @pytest.mark.asyncio

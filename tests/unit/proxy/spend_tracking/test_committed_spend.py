@@ -274,13 +274,15 @@ def test_committed_counters_are_bound_while_redis_holds_the_counters_or_a_promet
 
 
 @pytest.mark.asyncio
-async def test_drop_removes_the_twin_and_leaves_the_enforcement_counter(has_redis: bool):
+async def test_drop_resets_the_twin_to_the_stored_spend_and_leaves_the_enforcement_counter(has_redis: bool):
+    """Redis keeps the twin at the spend the write left, so the charges that follow count from there; memory alone
+    just forgets it."""
     store: Final = _spend_counters(has_redis, {"spend:committed:org:o1": 5.0, "spend:org:o1": 5.0}).store()
     counter_keys: Final = EntitySpendCounterKeys(org="spend:org:o1")
 
-    await drop_committed_spend(store, ("spend:org:o1",), spend_after_reset=0.0)
+    await drop_committed_spend(store, ("spend:org:o1",), spend_after_reset=0.5)
 
-    assert (await read_committed_budget_spend(store, counter_keys)).org is None
+    assert (await read_committed_budget_spend(store, counter_keys)).org == (0.5 if has_redis else None)
     assert (await store.read("spend:org:o1"))[0] == 5.0
 
 
@@ -303,7 +305,7 @@ async def test_a_repair_landing_after_a_delete_cannot_refill_the_deleted_entitys
     late_repair: Final = await store.set_max("spend:team:t1", 7.0)
 
     assert late_repair is None
-    assert spend.redis == {}
+    assert spend.redis == {"spend:committed:team:t1": 0.0}
 
 
 @pytest.mark.asyncio

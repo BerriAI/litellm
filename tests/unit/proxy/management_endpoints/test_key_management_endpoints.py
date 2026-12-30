@@ -6408,6 +6408,7 @@ async def test_delete_verification_tokens_drops_the_deleted_keys_spend_counters_
     assert recreated_seed == 0.0
     assert spend.redis == {
         f"spend:key:{hashed_token}": 0.0,
+        f"spend:committed:key:{hashed_token}": 0.0,
         f"spend:key:{kept_token}": 3.0,
         f"spend:committed:key:{kept_token}": 3.0,
     }
@@ -9637,7 +9638,7 @@ async def test_update_key_spend_updates_counter(monkeypatch):
         assert spend.memory == {f"spend:key:{hashed_key}": 0.0}
         assert spend.commands == [
             f"SET spend:key:{hashed_key} 0.0 60",
-            f"DEL spend:committed:key:{hashed_key}",
+            f"SET spend:committed:key:{hashed_key} 0.0",
         ]
         late_twin_seed = await spend.store().seed(
             f"spend:committed:key:{hashed_key}", 100.0, increment_if_lost=False

@@ -148,9 +148,22 @@ impl CacheInvalidation {
 /// What a message does to this worker's native caches: an eviction drops the auth cache's copy, and
 /// both kinds reach the spend counters, which own the `spend:*` keys and the `spend_db_floor:`
 /// marker a spend reset sets beside each, as Python's subscriber writes both into
-/// `spend_counter_cache`'s memory.
-pub fn apply(invalidation: &Invalidation, auth_cache: &AuthCache, spend_counters: &SpendCounters) {
+/// `spend_counter_cache`'s memory. A `spend_reset:` message is a reset Redis refused another worker,
+/// which this one sends again (see [`SpendCounters::resend_reset`]).
+pub fn apply(
+    invalidation: &Invalidation,
+    auth_cache: &AuthCache,
+    spend_counters: &Arc<SpendCounters>,
+) {
     let cache_key = invalidation.cache_key();
+    if let Ok(counter) = SpendCounter::parse_resend(cache_key) {
+        let cap = match invalidation {
+            Invalidation::Set { value, .. } => Some(*value),
+            Invalidation::Evict(_) => None,
+        };
+        spend_counters.resend_reset(counter, cap);
+        return;
+    }
     let counter = SpendCounter::parse(cache_key).ok();
     let floor = SpendCounter::parse_floor(cache_key).ok();
     let applied = match invalidation {

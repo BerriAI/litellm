@@ -275,7 +275,18 @@ class FakeSpendCounters:
     def delete_after_reset(self, resets: Sequence[tuple[str, float | None]]) -> asyncio.Future[None]:
         if self.redis is not None and not self.fail and "delete" not in self.failing:
             self.fenced.update(resets)
-        return self.delete(tuple(counter for counter, _ in resets))
+        if self.redis is None or self.fail or "delete" in self.failing:
+            return self.delete(tuple(counter for counter, _ in resets))
+        twins_set: Final = {
+            counter: left for counter, left in resets if counter.startswith("spend:committed:") and left is not None
+        }
+        for counter, left in twins_set.items():
+            _check(counter)
+            self.memory.pop(counter, None)
+            self.commands.append(f"SET {counter} {left}")
+        self.redis.update(twins_set)
+        dropped: Final = tuple(counter for counter, _ in resets if counter not in twins_set)
+        return self.delete(dropped) if dropped else _done(None)
 
     def refresh_ttl(self, counter: str) -> asyncio.Future[bool]:
         _check(counter)

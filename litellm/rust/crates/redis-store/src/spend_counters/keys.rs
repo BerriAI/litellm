@@ -21,6 +21,7 @@ pub enum CustomerScope {
 }
 
 const FLOOR_PREFIX: &str = "spend_db_floor:";
+const RESEND_PREFIX: &str = "spend_reset:";
 
 /// One budget's spend counter. `parse` and `key` round-trip Python's `spend:*` keys exactly.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -149,6 +150,19 @@ impl SpendCounter {
     /// row for a few seconds.
     pub fn floor_key(&self) -> String {
         format!("{FLOOR_PREFIX}{}", self.key())
+    }
+
+    /// What a worker broadcasts when Redis refused its spend reset of this counter, so every worker
+    /// that hears it sends the reset again once Redis takes writes.
+    pub fn resend_key(&self) -> String {
+        format!("{RESEND_PREFIX}{}", self.key())
+    }
+
+    /// The counter a `spend_reset:` broadcast asks to reset again.
+    pub fn parse_resend(key: &str) -> Result<Self, NotASpendCounter> {
+        key.strip_prefix(RESEND_PREFIX)
+            .ok_or_else(|| NotASpendCounter(key.to_owned()))
+            .and_then(Self::parse)
     }
 
     /// The counter a `spend_db_floor:` key keeps the row's spend for.

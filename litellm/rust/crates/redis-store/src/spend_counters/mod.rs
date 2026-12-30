@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -20,6 +20,7 @@ pub use self::keys::{NotASpendCounter, SpendCounter};
 pub use self::types::{LostSeed, Reading};
 use crate::{
     Error, Number, Pending, RequestRedis, Send,
+    cache_invalidation::{CacheInvalidation, Invalidation},
     dual_cache::{DualCache, MemorySettings},
     memory::{Clock, system_clock},
     remote::{Remote, RemoteSlot},
@@ -91,6 +92,9 @@ pub struct SpendCounters {
     /// yet, so a retry of an older reset never overwrites a newer one.
     pending_resets: std::sync::Mutex<HashMap<String, u64>>,
     reset_generation: AtomicU64,
+    /// Where a reset Redis refused is broadcast, so another worker sends it again if this one dies
+    /// first.
+    resend_channel: OnceLock<CacheInvalidation>,
     /// `SpendCounterReseed._get_lock`'s per counter locks, striped: a seed in this process holds
     /// its counter's lock from the cold read to the write, and a memory-only increment waits for it.
     seed_locks: Box<[Mutex<()>]>,
@@ -111,6 +115,7 @@ impl SpendCounters {
             committed_ttl_millis: AtomicU64::new(0),
             pending_resets: std::sync::Mutex::new(HashMap::new()),
             reset_generation: AtomicU64::new(0),
+            resend_channel: OnceLock::new(),
             seed_locks: (0..SEED_LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
         }
     }
@@ -137,6 +142,60 @@ impl SpendCounters {
             });
         }
         SeedLocks { held, waited }
+    }
+
+    /// Broadcast every reset Redis refuses on `channel`, whose workers send it again (see
+    /// [`Self::resend_reset`]).
+    pub fn broadcast_refused_resets_on(&self, channel: CacheInvalidation) {
+        drop(self.resend_channel.set(channel));
+    }
+
+    /// A reset another worker broadcast after Redis refused it: sent again from this process as a
+    /// drop behind its fence once Redis takes writes, unless a newer reset of the counter is sent
+    /// from here first.
+    pub fn resend_reset(self: &Arc<Self>, counter: SpendCounter, cap: Option<Number>) {
+        let Some(remote) = self.cache.redis().get() else {
+            return;
+        };
+        let reset = Reset {
+            ttl: self.ttl(&counter, remote.default_ttl),
+            counter,
+            spend: None,
+            cap,
+        };
+        let generation = self.claim_reset(&reset.counter);
+        self.retry_resets(vec![(reset, generation)], self.give_up_after(remote));
+    }
+
+    fn give_up_after(&self, remote: &Remote) -> Duration {
+        remote.default_ttl.max(Duration::from_millis(
+            self.committed_ttl_millis.load(Ordering::Relaxed),
+        ))
+    }
+
+    fn broadcast_refused(&self, resets: &[(Reset, u64)]) {
+        let Some(channel) = self.resend_channel.get() else {
+            return;
+        };
+        for (reset, _) in resets {
+            let cache_key = reset.counter.resend_key();
+            let invalidation = match reset.cap {
+                Some(cap) => Invalidation::Set {
+                    cache_key,
+                    value: cap,
+                    ttl: Some(Number::Int(
+                        i64::try_from(RESET_FENCE_TTL.as_secs()).unwrap_or_default(),
+                    )),
+                },
+                None => Invalidation::Evict(cache_key),
+            };
+            if !channel.publish(&invalidation) {
+                tracing::warn!(
+                    counter = reset.counter.key(),
+                    "broadcasting a refused spend reset was dropped"
+                );
+            }
+        }
     }
 
     /// The least TTL a Redis write gives a [`SpendCounter::Committed`] twin, so it outlives the DB
@@ -543,9 +602,9 @@ impl SpendCounters {
             counter: counter.clone(),
             spend: Some(spend),
             cap: Some(spend),
+            ttl: ttl.unwrap_or_else(|| self.ttl(counter, remote.default_ttl)),
         };
-        let ttl = ttl.unwrap_or_else(|| self.ttl(counter, remote.default_ttl));
-        self.reset(remote, vec![reset], ttl).await
+        self.reset(remote, vec![reset]).await
     }
 
     /// Drop counters from memory, then from Redis in one round trip.
@@ -558,6 +617,9 @@ impl SpendCounters {
     /// first, so a repair or seed that read the spend from before the reset cannot write it back,
     /// and sends a drop Redis refused again in the background (see [`Self::reset`]). A counter
     /// whose reset left a spend this process does not know (`None`) holds every repair off instead.
+    /// A committed twin whose reset left a known spend is set to it rather than dropped, so it goes
+    /// on counting the charges that follow from there, and a Redis that refuses only deletes still
+    /// takes it.
     pub async fn delete_after_reset(
         self: &Arc<Self>,
         counters: &[(SpendCounter, Option<Number>)],
@@ -572,11 +634,14 @@ impl SpendCounters {
             .iter()
             .map(|(counter, left)| Reset {
                 counter: counter.clone(),
-                spend: None,
+                spend: matches!(counter, SpendCounter::Committed(_))
+                    .then_some(*left)
+                    .flatten(),
                 cap: *left,
+                ttl: self.ttl(counter, remote.default_ttl),
             })
             .collect();
-        self.reset(remote, resets, remote.default_ttl).await
+        self.reset(remote, resets).await
     }
 
     /// Sends `resets` to Redis, fences first. A committed twin lives as long as the DB write that
@@ -587,12 +652,7 @@ impl SpendCounters {
     /// rather than writing the spend back, so the next read reseeds it from the row, which holds
     /// any newer reset another process sent meanwhile, and it fences only a counter no newer reset
     /// has fenced.
-    async fn reset(
-        self: &Arc<Self>,
-        remote: &Remote,
-        resets: Vec<Reset>,
-        ttl: Duration,
-    ) -> Result<(), Error> {
+    async fn reset(self: &Arc<Self>, remote: &Remote, resets: Vec<Reset>) -> Result<(), Error> {
         let claimed: Vec<(Reset, u64)> = resets
             .into_iter()
             .map(|reset| {
@@ -600,16 +660,14 @@ impl SpendCounters {
                 (reset, generation)
             })
             .collect();
-        match write_resets(remote, claimed.iter().map(|(reset, _)| reset), ttl).await {
+        match write_resets(remote, claimed.iter().map(|(reset, _)| reset)).await {
             Ok(()) => {
                 self.release_resets(&claimed);
                 Ok(())
             }
             Err(error) => {
-                let give_up_after = remote.default_ttl.max(Duration::from_millis(
-                    self.committed_ttl_millis.load(Ordering::Relaxed),
-                ));
-                self.retry_resets(claimed, give_up_after);
+                self.broadcast_refused(&claimed);
+                self.retry_resets(claimed, self.give_up_after(remote));
                 Err(error)
             }
         }
@@ -776,13 +834,14 @@ fn seed_target(spend: Number, committed: Option<Number>, cap: Option<Number>) ->
         .or(capped)
 }
 
-/// One counter's spend reset: set to `spend`, or dropped so the next read reseeds it from the row,
-/// its fence holding `cap`, the spend the reset left, when known.
+/// One counter's spend reset: set to `spend` for `ttl`, or dropped so the next read reseeds it from
+/// the row, its fence holding `cap`, the spend the reset left, when known.
 #[derive(Clone)]
 struct Reset {
     counter: SpendCounter,
     spend: Option<Number>,
     cap: Option<Number>,
+    ttl: Duration,
 }
 
 /// Each reset's fence, then its write, in one pipeline. A failed fence only logs, since the reset
@@ -790,7 +849,6 @@ struct Reset {
 async fn write_resets<'a>(
     remote: &Remote,
     resets: impl Iterator<Item = &'a Reset> + Clone,
-    ttl: Duration,
 ) -> Result<(), Error> {
     let pipeline = RedisBatch::pipelined(remote.client.clone());
     let fences = fence(&pipeline, remote, resets.clone());
@@ -801,7 +859,7 @@ async fn write_resets<'a>(
                 pipeline.add(commands::set(
                     &reset.counter.stored_key(),
                     spend.to_json(),
-                    ttl,
+                    reset.ttl,
                 ))
             })
         })
