@@ -4778,6 +4778,80 @@ class TestTranslateAnthropicOutputFormatToOpenAI:
         assert self.adapter.translate_anthropic_output_format_to_openai({"type": "text"}) is None
         assert self.adapter.translate_anthropic_output_format_to_openai({"type": "json_schema"}) is None
 
+    @pytest.mark.parametrize(
+        ("output_format", "expected_strict"),
+        [
+            pytest.param(
+                {
+                    "type": "json_schema",
+                    "schema": {"type": "object", "properties": {"meta": {"type": "object"}}},
+                },
+                False,
+                id="free-form-object",
+            ),
+            pytest.param(
+                {
+                    "type": "json_schema",
+                    "schema": {
+                        "type": "object",
+                        "properties": {"labels": {"type": "object", "additionalProperties": {"type": "string"}}},
+                    },
+                },
+                False,
+                id="map-object",
+            ),
+            pytest.param(
+                {
+                    "type": "json_schema",
+                    "schema": {"type": "object", "properties": {"name": {"type": "string"}}},
+                    "strict": False,
+                },
+                False,
+                id="explicit-strict-false",
+            ),
+            pytest.param(
+                {
+                    "type": "json_schema",
+                    "schema": {"type": "object", "properties": {"size": {"enum": ("s", "m")}}},
+                },
+                False,
+                id="non-json-schema",
+            ),
+            pytest.param(
+                {
+                    "type": "json_schema",
+                    "schema": {"type": "object", "properties": {"name": {"type": "string"}}},
+                },
+                True,
+                id="strict-compatible-schema",
+            ),
+        ],
+    )
+    def test_strict_flag_and_schema_match_openai_strict_mode(self, output_format, expected_strict):
+        result = self.adapter.translate_anthropic_output_format_to_openai(output_format)
+        assert result is not None
+        json_schema = result["json_schema"]
+        assert json_schema["strict"] is expected_strict
+        if expected_strict:
+            assert json_schema["schema"]["additionalProperties"] is False
+            assert json_schema["schema"]["required"] == list(output_format["schema"]["properties"])
+        else:
+            assert json_schema["schema"] is output_format["schema"]
+
+    def test_output_config_format_honors_strict_false(self):
+        schema = {"type": "object", "properties": {"name": {"type": "string"}}}
+        request = {
+            "model": "gpt-4o",
+            "max_tokens": 100,
+            "messages": [{"role": "user", "content": "hi"}],
+            "output_config": {"format": {"type": "json_schema", "schema": schema, "strict": False}},
+        }
+        chat, _ = self.adapter.translate_anthropic_to_openai(request)
+        assert chat["response_format"] == {
+            "type": "json_schema",
+            "json_schema": {"name": "structured_output", "schema": schema, "strict": False},
+        }
+
 
 class TestAnthropicStreamWrapperToolArgs:
     """

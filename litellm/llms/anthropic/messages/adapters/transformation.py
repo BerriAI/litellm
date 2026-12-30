@@ -33,6 +33,7 @@ from litellm.llms.anthropic.messages.utils import (
     RESPONSES_API_PROVIDERS,
     ClientEffort,
     deployment_base_model,
+    fits_openai_strict_mode,
     is_between_tool_calls,
     is_reasoning_auto_summary_enabled,
     json_copy_or_original,
@@ -48,6 +49,7 @@ from litellm.llms.anthropic.messages.utils import (
     thinking_off_switch,
     unset_reasoning_effort,
 )
+from litellm.llms.base_llm.base_utils import as_json_object
 from litellm.llms.bedrock.common_utils import (
     bedrock_capability_model,
     get_bedrock_base_model,
@@ -1232,11 +1234,22 @@ class LiteLLMAnthropicMessagesAdapter:
         if not schema:
             return None
 
+        strict_schema: Final = None if output_format_object.get("strict") is False else as_json_object(schema)
+        if strict_schema is None or not fits_openai_strict_mode(strict_schema):
+            return {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "structured_output",
+                    "schema": schema,
+                    "strict": False,
+                },
+            }
+
         return {
             "type": "json_schema",
             "json_schema": {
                 "name": "structured_output",
-                "schema": openai_strict_json_schema(schema),
+                "schema": openai_strict_json_schema(strict_schema),
                 "strict": True,
             },
         }
