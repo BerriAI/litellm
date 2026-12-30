@@ -1,6 +1,11 @@
+import asyncio
+import contextlib
+import json
 import queue
+import selectors
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from collections.abc import Set as AbstractSet
+from datetime import datetime, timedelta, timezone
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
@@ -9,8 +14,11 @@ import httpx2
 import jwt
 import pytest
 import respx
+import time_machine
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import HTTPException
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 from mcp.server.context import ServerRequestContext
 from mcp.types import CallToolResult
 from pydantic import TypeAdapter
@@ -19,7 +27,10 @@ import litellm
 from litellm.caching.dual_cache import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.mcp_client.client import MCPClient
+from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.auth import jwt as proxy_jwt
+from litellm.proxy.auth.core import proxy_settings
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.mcp_server.byok_credential_cache import (
     byok_credential_cache,
@@ -31,6 +42,7 @@ from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager, resolve_openapi_tool_auth
 from litellm.proxy.mcp_server.outbound_credentials.resolver import UpstreamCredentialProvider
 from litellm.proxy.mcp_server.upstream import format_byok_openapi_auth_header, prepare_upstream_client
+from litellm.proxy.proxy_server import ProxyStartupEvent
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.mcp import MCPAuth, MCPTransport, MCPUpstreamProtocol
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
@@ -629,6 +641,7 @@ _NESTED_ROLES: Final = {**_CHECKED, "scopes_jwt_field": "realm_access.roles"}
             _bearer(_token({"https://billing.example.com": {"roles": ["Billing.Read"]}})),
             {**_CHECKED, "scopes_jwt_field": "https://billing.example.com.roles"},
         ),
+        (_bearer(_token({"scp": "Billing.Read"})), {**_CHECKED, "accepted_issuers": []}),
     ],
     ids=[
         "unchecked-opaque",
@@ -650,6 +663,7 @@ _NESTED_ROLES: Final = {**_CHECKED, "scopes_jwt_field": "realm_access.roles"}
         "keycloak-client-roles",
         "metadata-claim",
         "nested-under-dotted-name",
+        "no-issuers-listed",
     ],
 )
 async def test_a_token_meeting_the_server_claims_is_forwarded(
@@ -1959,3 +1973,357 @@ async def test_jwks_outage_raises_http_503(monkeypatch: pytest.MonkeyPatch, _idp
     with pytest.raises(HTTPException) as exc:
         await check_forwarded_token(server, _ACCEPTED)
     assert exc.value.status_code == 503
+
+
+_GLOBAL_KEYS_URL: Final = "https://login.example/keys"
+_OWN: Final = "https://idp-a.example/tenant"
+_OWN_KEYS_URL: Final = "https://idp-a.example/keys"
+_PEER: Final = "https://idp-b.example"
+_PEER_KEYS_URL: Final = "https://idp-b.example/keys"
+_PEER_KEY: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+_UNCHECKABLE: Final = "could not check the token against this server's accepted issuers"
+
+
+def _jwks(key: rsa.RSAPrivateKey) -> Mapping[str, object]:
+    public: Final = jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key(), as_dict=True)
+    return {"keys": [{**public, "kid": "k1"}]}
+
+
+async def _never_answers(request: httpx.Request) -> httpx.Response:
+    """A host that accepts the request and sends nothing, so the request's own read timeout ends it."""
+    await asyncio.sleep(request.extensions["timeout"]["read"])
+    raise httpx.ReadTimeout("no answer", request=request)
+
+
+async def _answers_after_an_hour(request: httpx.Request) -> httpx.Response:
+    """Good keys, long after any read timeout: only the check's own deadline ends this wait."""
+    await asyncio.sleep(3600)
+    return httpx.Response(200, json=_jwks(_OTHER_KEY), request=request)
+
+
+class _VirtualClockLoop(asyncio.SelectorEventLoop):
+    """Moves its clock to the next timer whenever nothing is ready, so timeouts and sleeps take no real time."""
+
+    def __init__(self) -> None:
+        selector: Final = selectors.DefaultSelector()
+        super().__init__(selector)
+        self._now = 0.0
+        ready: Final = selector.select
+
+        def select(timeout: float | None = None) -> list[tuple[selectors.SelectorKey, int]]:
+            events: Final = ready(0)
+            if not events and timeout:
+                self._now += timeout
+            return events
+
+        selector.select = select
+
+    def time(self) -> float:
+        return self._now
+
+
+def _without_waiting(scenario: Awaitable[None]) -> None:
+    loop: Final = _VirtualClockLoop()
+    try:
+        loop.run_until_complete(scenario)
+    finally:
+        loop.close()
+
+
+def _trust_globally(*issuers: Mapping[str, object]) -> None:
+    declared: Final = {"litellm_jwtauth": {"issuers": list(issuers)}} if issuers else {}
+    ProxyStartupEvent.initialize_jwt_auth(declared, None, proxy_server.user_api_key_cache)
+
+
+@pytest.fixture
+def _idps(monkeypatch: pytest.MonkeyPatch) -> Iterator[respx.MockRouter]:
+    monkeypatch.setenv("JWT_PUBLIC_KEY_URL", _GLOBAL_KEYS_URL)
+    monkeypatch.setenv("JWT_ISSUER", _ISSUER)
+    proxy_server.user_api_key_cache.flush_cache()
+    with respx.mock(assert_all_called=False) as idps:
+        for url, key in ((_GLOBAL_KEYS_URL, _SIGNING_KEY), (_OWN_KEYS_URL, _OTHER_KEY), (_PEER_KEYS_URL, _PEER_KEY)):
+            idps.get(url).respond(json=_jwks(key))
+        yield idps
+    _trust_globally()
+    proxy_server.user_api_key_cache.flush_cache()
+
+
+def _listing(*issuers: tuple[str, str | None]) -> Mapping[str, object]:
+    return {
+        "accepted_audiences": [_AUDIENCE],
+        "accepted_issuers": [{"issuer": issuer, "jwks_url": jwks_url} for issuer, jwks_url in issuers],
+    }
+
+
+async def _refusal(credential: str, server_fields: Mapping[str, object]) -> tuple[int, object]:
+    with pytest.raises(MCPUpstreamAuthError) as refused:
+        await _forward(credential, server_fields)
+    public: Final = refused.value.to_http_exception()
+    return public.status_code, (public.headers or {}).get("www-authenticate")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idps")
+async def test_a_token_from_the_servers_own_issuer_is_forwarded(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("JWT_PUBLIC_KEY_URL")
+    monkeypatch.delenv("JWT_ISSUER")
+    credential: Final = _bearer(_token({"iss": _OWN}, _OTHER_KEY))
+
+    assert await _forward(credential, _listing((_OWN, _OWN_KEYS_URL))) == credential
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idps")
+@pytest.mark.parametrize(
+    ("claims", "key", "listed"),
+    [
+        ({"iss": _ISSUER}, _SIGNING_KEY, (_OWN, _OWN_KEYS_URL)),
+        ({"iss": _PEER}, _SIGNING_KEY, (_OWN, _OWN_KEYS_URL)),
+        ({"iss": _ISSUER}, _SIGNING_KEY, (_ISSUER, _OWN_KEYS_URL)),
+    ],
+    ids=["jwt-issuer-env", "jwtauth-issuer", "another-issuers-signature"],
+)
+async def test_an_issuer_the_server_does_not_list_is_refused(
+    claims: Mapping[str, object],
+    key: rsa.RSAPrivateKey,
+    listed: tuple[str, str],
+) -> None:
+    if claims["iss"] == _PEER:
+        _trust_globally({"issuer": _PEER, "jwks_url": _GLOBAL_KEYS_URL, "audience": _AUDIENCE})
+
+    assert await _refusal(_bearer(_token(claims, key)), _listing(listed)) == _INVALID
+
+
+def test_one_issuers_outage_leaves_the_others_working(
+    _idps: respx.MockRouter, caplog: pytest.LogCaptureFixture
+) -> None:
+    _idps.get("https://refused.example/keys").mock(side_effect=httpx.ConnectError)
+    _idps.get("https://down.example/keys").respond(503, text="idp-private-body")
+    _idps.get("https://throttled.example/keys").respond(429, text="idp-private-body")
+    _idps.get("https://missing.example/keys").respond(404, text="idp-private-body")
+    _idps.get("https://page.example/keys").respond(200, text="<html>idp-private-body</html>")
+    _idps.get("https://hanging.example/keys").mock(side_effect=_never_answers)
+    _idps.get("https://undiscoverable.example/.well-known/openid-configuration").respond(json={})
+    broken: Final = ("refused", "down", "throttled", "missing", "page", "hanging")
+    healthy: Final = _bearer(_token({"iss": _OWN}, _OTHER_KEY))
+    issuers: Final = (
+        *((f"https://{name}.example", f"https://{name}.example/keys") for name in broken),
+        ("https://undiscoverable.example", None),
+    )
+    server: Final = _listing((_OWN, _OWN_KEYS_URL), *issuers)
+
+    async def asked(issuer: str) -> int:
+        """Sends ``issuer``'s token, then returns the requests made so far."""
+        with caplog.at_level("WARNING", logger="LiteLLM Proxy"), pytest.raises(HTTPException) as unchecked:
+            await _forward(_bearer(_token({"iss": issuer}, _OTHER_KEY)), server)
+        assert (unchecked.value.status_code, unchecked.value.detail) == (503, _UNCHECKABLE)
+        return _idps.calls.call_count
+
+    async def scenario() -> None:
+        assert await _forward(healthy, server) == healthy
+
+        # A host that answers with something else is asked again, once. The others are not asked while remembered.
+        asked_again: Final = tuple(f"https://{name}.example" for name in ("missing", "page", "undiscoverable"))
+        for issuer, _ in issuers:
+            before: int = _idps.calls.call_count
+            first: int = await asked(issuer)
+            assert first != before
+            assert await asked(issuer) == first + (issuer in asked_again), issuer
+        assert "https://missing.example/keys" in caplog.text
+        assert await _forward(healthy, server) == healthy
+
+    _without_waiting(scenario())
+
+
+@pytest.mark.parametrize("discovered", [False, True], ids=["jwks_url", "discovery"])
+def test_a_hanging_issuer_falls_back_to_its_cached_keys(_idps: respx.MockRouter, discovered: bool) -> None:
+    discovery_url: Final = f"{_OWN}/.well-known/openid-configuration"
+    _idps.get(discovery_url).respond(json={"jwks_uri": _OWN_KEYS_URL})
+    server: Final = _listing((_OWN, None if discovered else _OWN_KEYS_URL))
+    credential: Final = _bearer(_token({"iss": _OWN}, _OTHER_KEY))
+
+    async def scenario() -> None:
+        with time_machine.travel(datetime(2030, 1, 1, tzinfo=timezone.utc), tick=True) as clock:
+            assert await _forward(credential, server) == credential
+            for url in (discovery_url, _OWN_KEYS_URL):
+                _idps.get(url).mock(side_effect=_never_answers)
+            clock.shift(timedelta(seconds=700))  # past the 600 s the keys are fresh for
+
+            assert await _forward(credential, server) == credential
+            asked: Final = _idps.calls.call_count
+            assert await _forward(credential, server) == credential
+            assert _idps.calls.call_count == asked
+
+    _without_waiting(scenario())
+
+
+@pytest.mark.asyncio
+async def test_keys_come_from_discovery_without_a_jwks_url(_idps: respx.MockRouter) -> None:
+    _idps.get(f"{_OWN}/.well-known/openid-configuration").respond(json={"jwks_uri": _OWN_KEYS_URL})
+    _trust_globally({"issuer": _PEER, "jwks_url": _PEER_KEYS_URL, "audience": "api://login"})
+    discovered: Final = _bearer(_token({"iss": _OWN}, _OTHER_KEY))
+    configured: Final = _bearer(_token({"iss": _PEER}, _PEER_KEY))
+
+    assert await _forward(discovered, _listing((_OWN, None))) == discovered
+    assert await _forward(configured, _listing((_PEER, None))) == configured
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idps")
+async def test_a_spiffe_issuer_keeps_its_trust_domain() -> None:
+    _trust_globally(
+        {"issuer": _OWN, "jwks_url": _GLOBAL_KEYS_URL, "audience": _AUDIENCE, "spiffe_trust_domain": "poc.example"},
+    )
+    server: Final = _listing((_OWN, _OWN_KEYS_URL))
+    inside: Final = _bearer(_token({"iss": _OWN, "sub": "spiffe://poc.example/bot"}, _OTHER_KEY))
+    outside: Final = _bearer(_token({"iss": _OWN, "sub": "spiffe://partner.example/bot"}, _OTHER_KEY))
+
+    assert await _forward(inside, server) == inside
+    assert await _refusal(outside, server) == _INVALID
+
+
+_ISSUER_KEYS: Final = {
+    _OWN: (_OWN_KEYS_URL, _OTHER_KEY),
+    _PEER: (_PEER_KEYS_URL, _PEER_KEY),
+    _ISSUER: (_GLOBAL_KEYS_URL, _SIGNING_KEY),
+}
+
+
+@pytest.mark.usefixtures("_idps")
+@settings(max_examples=80, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(
+    listed=st.lists(st.sampled_from(sorted(_ISSUER_KEYS)), min_size=1, unique=True),
+    issuer=st.sampled_from([*sorted(_ISSUER_KEYS), f"{_OWN}/", "https://unknown.example", "", None, 7]),
+    signer=st.sampled_from(sorted(_ISSUER_KEYS)),
+)
+def test_only_listed_issuers_ever_reach_the_upstream(listed: list[str], issuer: object, signer: str) -> None:
+    claims: Final = {"iss": issuer, "aud": _AUDIENCE, "exp": _FUTURE}
+    token: Final = jwt.PyJWS().encode(
+        json.dumps({name: value for name, value in claims.items() if value is not None}).encode(),
+        _ISSUER_KEYS[signer][1],
+        algorithm="RS256",
+        headers={"kid": "k1"},
+    )
+    server: Final = _listing(*((name, _ISSUER_KEYS[name][0]) for name in listed))
+
+    async def forwarded() -> bool:
+        try:
+            return await _forward(_bearer(token), server) == _bearer(token)
+        except MCPUpstreamAuthError:
+            return False
+
+    assert asyncio.run(forwarded()) is (issuer in listed and issuer == signer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idps")
+async def test_a_servers_issuer_is_not_a_login() -> None:
+    token: Final = _token({"iss": _OWN})
+    with contextlib.suppress(MCPUpstreamAuthError):
+        await _forward(_bearer(token), _listing((_OWN, _GLOBAL_KEYS_URL)))
+
+    with pytest.raises(Exception, match="Invalid issuer"):
+        await proxy_jwt.verify(proxy_settings(), token)
+
+
+def test_a_hanging_issuer_does_not_hold_the_list(_idps: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> None:
+    _idps.get("https://hanging.example/keys").mock(side_effect=_answers_after_an_hour)
+    upstream: Final = count_tool_upstream({"n": 1}, queue.SimpleQueue())
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(upstream))
+    for name, keys_url in (("billing", "https://hanging.example/keys"), ("crm", _OWN_KEYS_URL)):
+        fields: Final = {"server_id": name, "name": name, "server_name": name, **_SERVER, **_listing((_OWN, keys_url))}
+        monkeypatch.setitem(manager.registry, name, MCPServer.model_validate(fields))
+    sent: Final = {"Authorization": _bearer(_token({"iss": _OWN}, _OTHER_KEY))}
+
+    async def scenario() -> None:
+        tools: Final = await manager.list_tools(
+            user_api_key_auth=UserAPIKeyAuth(api_key=_CALLER_KEY, user_role=LitellmUserRoles.PROXY_ADMIN),
+            mcp_server_auth_headers={"billing": dict(sent), "crm": dict(sent)},
+        )
+        assert [tool.name for tool in tools] == ["crm-count"]
+
+    _without_waiting(scenario())
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idps")
+async def test_listed_issuers_without_an_audience_refuse_every_call() -> None:
+    server: Final = {"accepted_issuers": [{"issuer": _OWN, "jwks_url": _OWN_KEYS_URL}]}
+
+    assert await _refusal(_bearer(_token({"iss": _OWN}, _OTHER_KEY)), server) == _INVALID
+
+
+@pytest.mark.parametrize(
+    "accepted_issuers",
+    [
+        [{"issuer": "  "}],
+        [{"issuer": " ", "jwks_url": _OWN_KEYS_URL}],
+        [{"issuer": _OWN, "jwks_url": "ftp://idp-a.example/keys"}],
+        [{"issuer": _OWN, "jwks_url": "file:///etc/keys"}],
+        [{"issuer": _OWN, "jwks_url": "https:///keys"}],
+        [{"issuer": _OWN}, {"issuer": _OWN, "jwks_url": _OWN_KEYS_URL}],
+        [{"issuer": _OWN, "audience": _AUDIENCE}],
+    ],
+    ids=["blank", "blank-with-keys", "not-http", "not-http-with-host", "no-host", "twice", "unknown-field"],
+)
+def test_a_malformed_accepted_issuer_is_refused(accepted_issuers: list[Mapping[str, str]]) -> None:
+    fields: Final = {"server_id": "billing", "name": "billing", **_SERVER, "accepted_issuers": accepted_issuers}
+    with pytest.raises(ValueError, match="accepted_issuers"):
+        MCPServer.model_validate(fields)
+
+
+@pytest.mark.parametrize("issuer", ["billing-idp", "urn:billing:idp"])
+def test_an_issuer_that_is_not_a_url_needs_its_jwks_url(issuer: str) -> None:
+    fields: Final = {"server_id": "billing", "name": "billing", **_SERVER}
+    with pytest.raises(ValueError, match="without jwks_url"):
+        MCPServer.model_validate({**fields, "accepted_issuers": [{"issuer": issuer}]})
+
+    listed: Final = {"accepted_issuers": [{"issuer": issuer, "jwks_url": _OWN_KEYS_URL}]}
+    assert MCPServer.model_validate({**fields, **listed}).accepted_issuers[0].issuer == issuer
+
+
+@pytest.mark.parametrize(
+    ("fields", "error"),
+    [
+        ({}, None),
+        ({"accepted_audiences": ["a"]}, None),
+        ({"accepted_scopes": ["s"]}, "scope checks require"),
+        ({"required_scopes": ["s"]}, "scope checks require"),
+        ({"accepted_issuers": [{"issuer": _OWN}]}, "accepted_issuers requires"),
+        ({"accepted_audiences": ["a"], "auth_type": "none"}, None),
+        ({"accepted_audiences": ["a"], "auth_type": "none", "extra_headers": ["X-Key"]}, None),
+        ({"accepted_audiences": ["a"], "auth_type": "none", "extra_headers": ["authorization"]}, "token checks need"),
+        ({"accepted_audiences": ["a"], "auth_type": "none", "oauth_passthrough": True}, "token checks need"),
+        ({"accepted_audiences": ["a"], "auth_type": "oauth2", "delegate_auth_to_upstream": True}, "token checks need"),
+        ({"accepted_audiences": ["a"], "auth_type": "oauth2"}, None),
+        ({"accepted_audiences": ["a"], "auth_type": "none", "delegate_auth_to_upstream": True}, None),
+        ({"accepted_audiences": ["a"], "auth_type": "oauth_delegate", "extra_headers": ["Authorization"]}, None),
+        ({"accepted_audiences": ["a"], "oauth_passthrough": True}, None),
+    ],
+)
+def test_token_checks_need_an_audience_and_a_checked_token(fields: Mapping[str, object], error: str | None) -> None:
+    from litellm.types.mcp_server.mcp_server_manager import token_check_error
+
+    server: Final = MCPServer.model_validate({"server_id": "billing", "name": "billing", **_SERVER, **fields})
+    found: Final = token_check_error(server)
+    assert found is None if error is None else (found or "").startswith(error)
+
+
+@pytest.mark.parametrize(
+    ("fields", "refused"),
+    [
+        ({}, False),
+        ({"auth_type": "none"}, False),
+        ({"accepted_issuers": [{"issuer": _OWN}], "auth_type": "true_passthrough"}, False),
+        ({"accepted_issuers": [{"issuer": _OWN}], "auth_type": "oauth_delegate"}, False),
+        ({"accepted_issuers": [{"issuer": _OWN}], "auth_type": "none"}, True),
+        ({"accepted_issuers": [{"issuer": _OWN}], "auth_type": "oauth2"}, True),
+    ],
+)
+def test_accepted_issuers_need_a_server_that_forwards_the_token(fields: Mapping[str, object], refused: bool) -> None:
+    from litellm.types.mcp_server.mcp_server_manager import unused_issuers_error
+
+    server: Final = MCPServer.model_validate({"server_id": "billing", "name": "billing", **_SERVER, **fields})
+    error: Final = "accepted_issuers needs auth_type true_passthrough or oauth_delegate"
+
+    assert unused_issuers_error(server) == (error if refused else None)

@@ -5,7 +5,7 @@ import { z } from "zod";
 import i18n from "@/i18n/i18n";
 import { backgroundFetchClient, fetchClient } from "@/lib/http/api";
 import { ApiError } from "@/lib/http/client";
-import type { AssignedRole, RoleFields, RoleList } from "@/lib/http/rolesPaths";
+import type { AssignedRole, RoleFields, RoleList } from "@/app/(dashboard)/hooks/roles/types";
 import { toast } from "@/lib/toast";
 
 import { createQueryKeys } from "../common/queryKeysFactory";
@@ -20,7 +20,7 @@ const userRoleKeys = createQueryKeys("userRoles");
 
 const fetchRoles = async (): Promise<RoleList> => {
   const { data } = await backgroundFetchClient.GET("/management/v1/roles");
-  return data ?? { roles: [], permissions: [] };
+  return data ?? { roles: [], templates: [], permissions: [] };
 };
 
 export const useRoles = () => useQuery({ queryKey: roleKeys.lists(), queryFn: fetchRoles });

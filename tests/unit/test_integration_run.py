@@ -1,8 +1,9 @@
+from pathlib import Path
 from typing import Final
 
 import pytest
 
-from tests.integration.run import GROUPS, select, uncollected, worker_settings
+from tests.integration.run import GROUPS, _schema_template, copies_schema_template, select, uncollected, worker_settings
 
 _GROUP: Final = (
     "tests/integration/cost_calculation/test_cost_tracking.py",
@@ -46,3 +47,24 @@ def test_every_group_run_by_several_workers_gives_each_worker_its_own_stack(grou
 @pytest.mark.parametrize("group", tuple(GROUPS))
 def test_a_single_worker_run_keeps_the_supplied_deployment(group: str) -> None:
     assert worker_settings(group, 1) == {}
+
+
+def test_a_schema_template_is_pushed_only_for_a_group_whose_owned_proxies_can_copy_it() -> None:
+    database: Final = {"DATABASE_URL": "postgresql://localhost/integration"}
+    replica: Final = {**database, "INTEGRATION_PROXY_READ_REPLICA_URL": "postgresql://localhost/replica"}
+    assert {
+        "providers": copies_schema_template("providers", database),
+        "sdk": copies_schema_template("sdk", database),
+        "replica": copies_schema_template("providers", replica),
+        "no database": copies_schema_template("providers", {}),
+    } == {"providers": True, "sdk": False, "replica": False, "no database": False}
+
+
+def test_a_run_started_inside_another_run_reuses_its_schema_template_instead_of_pushing_one() -> None:
+    root: Final = Path(__file__).resolve().parents[2]
+    inherited: Final = {
+        "DATABASE_URL": "postgresql://127.0.0.1:1/unreachable",
+        "INTEGRATION_SCHEMA_TEMPLATE": "template_of_the_outer_run",
+    }
+    with _schema_template("database", root, root, inherited) as added:
+        assert added == {}
