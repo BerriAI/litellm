@@ -186,7 +186,8 @@ matching the FastAPI server span); only a genuine error sets `ERROR`.
   is recorded, and a `trace_id` in the request metadata can name it. Trace context the proxy injects upstream
   names the proxy's trace, even when a route forwards or sets a `traceparent`, unless `preserve_trace_context` is
   set, and an MCP call then drops a forwarded `tracestate`. Headers copied as sent still carry the caller's values:
-  `forward_traceparent_to_llm_provider`, A2A `tasks/get`, and A2A `tasks/resubscribe`.
+  `forward_traceparent_to_llm_provider`, an A2A agent served through a model provider (`custom_llm_provider`), A2A
+  `tasks/get`, and A2A `tasks/resubscribe`.
   LiteLLM's own trace id, the spend-log session, and baggage still follow the caller's headers as with the flag
   off. This package does **not** create
   server spans. It renames passthrough server spans, sets `litellm.call_id` on
