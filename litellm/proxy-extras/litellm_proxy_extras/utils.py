@@ -34,6 +34,7 @@ from litellm_proxy_extras.replica_identity import (
     apply_replica_identity_full,
 )
 from litellm_proxy_extras.request_log_indexes import (
+    BACKGROUND_RETRY_SECONDS,
     REQUEST_LOG_INDEXES,
     db_push_schema_arguments,
     ensure_request_log_indexes,
@@ -1663,10 +1664,17 @@ class ProxyExtrasDBManager:
 
     @staticmethod
     def build_request_log_indexes_in_background() -> bool:
-        """`build_request_log_indexes` with no time limit on the size check or the build. Nothing waits
-        on a serving proxy's build, and one cut off at the limit would leave the index unbuilt on every boot."""
+        """`build_request_log_indexes` with no time limit on the size check or the build, trying an index again
+        every `BACKGROUND_RETRY_SECONDS` while another process holds the migration lock or a db push is running.
+        Nothing waits on a serving proxy's build, one cut off at the limit would leave the index unbuilt on every
+        boot, and one that gave up on a lock held by a build a killed pod left running in Postgres would leave the
+        rest unbuilt until the next boot."""
         return ProxyExtrasDBManager.build_request_log_indexes(
-            partial(ensure_request_log_indexes, time_limit_seconds=lambda: NO_MIGRATION_DATA_CHECK_TIMEOUT)
+            partial(
+                ensure_request_log_indexes,
+                time_limit_seconds=lambda: NO_MIGRATION_DATA_CHECK_TIMEOUT,
+                retry_while_busy_seconds=BACKGROUND_RETRY_SECONDS,
+            )
         )
 
     @staticmethod

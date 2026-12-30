@@ -22,6 +22,7 @@ import psycopg
 import pytest
 from litellm_proxy_extras import migration_data_checks, migration_dry_run, request_log_indexes
 from litellm_proxy_extras.migration_lock import (
+    DB_PUSH_LOCK_KEY,
     MIGRATION_LOCK_KEY,
     MIGRATION_SESSION_PREFIX,
     migration_environment,
@@ -2100,6 +2101,72 @@ def test_the_indexes_of_one_run_share_its_time_limit(scratch_database: str, capl
     assert _index_validity(scratch_database, "user_startTime_idx") == {}
     assert _index_validity(scratch_database, "litellm_call_id_idx") == {}
     assert f"Index {CALL_ID_INDEX} on LiteLLM_SpendLogs did not finish" in caplog.text
+
+
+def _sessions_waiting_on_spend_logs(database_url: str) -> int:
+    with psycopg.connect(database_url) as conn:
+        row: Final = conn.execute(
+            "SELECT count(*) FROM pg_locks WHERE relation = to_regclass('\"LiteLLM_SpendLogs\"') AND NOT granted"
+        ).fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def _within(seconds: float, condition: Callable[[], bool]) -> bool:
+    deadline: Final = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
+@requires_db
+def test_a_db_push_that_starts_during_the_size_check_holds_the_build_back(scratch_database: str) -> None:
+    """A db push that read which indexes exist while the size check ran would miss an index the build created
+    after it and drop it with a plain DROP INDEX, so the build looks for a running db push again right before
+    it creates the index."""
+    with (
+        psycopg.connect(scratch_database) as table_lock,
+        psycopg.connect(scratch_database, autocommit=True) as db_push,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        table_lock.execute('LOCK TABLE "LiteLLM_SpendLogs" IN ACCESS EXCLUSIVE MODE')
+        build: Final = pool.submit(ensure_request_log_indexes, scratch_database, "public", (USER_INDEX_DEFINITION,))
+        assert _within(30, lambda: _sessions_waiting_on_spend_logs(scratch_database) > 0)
+        db_push.execute("SELECT pg_advisory_lock_shared(%s)", (DB_PUSH_LOCK_KEY,))
+        table_lock.commit()
+        built: Final = build.result(timeout=60)
+
+    assert built is False
+    assert _index_validity(scratch_database, "user_startTime_idx") == {}
+
+
+@requires_db
+def test_a_background_build_tries_again_once_the_migration_lock_is_free(scratch_database: str) -> None:
+    """A build a killed pod left running in Postgres holds the migration lock until it ends, and nothing waits on
+    a serving proxy's build, so it tries again rather than leaving the index for the next boot."""
+    with (
+        psycopg.connect(scratch_database, autocommit=True) as other_process,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        other_process.execute("SELECT pg_advisory_lock(%s)", (MIGRATION_LOCK_KEY,))
+        build: Final = pool.submit(
+            ensure_request_log_indexes,
+            scratch_database,
+            "public",
+            (USER_INDEX_DEFINITION,),
+            retry_while_busy_seconds=0.5,
+        )
+        gave_up: Final = _within(3, build.done)
+        built_meanwhile: Final = _index_validity(scratch_database, "user_startTime_idx")
+        other_process.execute("SELECT pg_advisory_unlock(%s)", (MIGRATION_LOCK_KEY,))
+        built: Final = build.result(timeout=60)
+
+    assert not gave_up
+    assert built_meanwhile == {}
+    assert built is True
+    assert _index_validity(scratch_database, "user_startTime_idx") == {USER_INDEX: True}
 
 
 @requires_db

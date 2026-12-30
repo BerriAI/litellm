@@ -252,13 +252,13 @@ def held_migration_lock(connection: "psycopg.Connection[tuple[object, ...]]") ->
         row: Final = cursor.execute("SELECT pg_try_advisory_lock(%s) AS acquired", (MIGRATION_LOCK_KEY,)).fetchone()
     acquired: Final = row is not None and row.acquired
     try:
-        yield acquired and _no_db_push_running(connection)
+        yield acquired and no_db_push_running(connection)
     finally:
         if acquired:
             connection.execute("SELECT pg_advisory_unlock(%s)", (MIGRATION_LOCK_KEY,))
 
 
-def _no_db_push_running(connection: "psycopg.Connection[tuple[object, ...]]") -> bool:
+def no_db_push_running(connection: "psycopg.Connection[tuple[object, ...]]") -> bool:
     from psycopg.rows import class_row
 
     with connection.cursor(row_factory=class_row(_LockResult)) as cursor:

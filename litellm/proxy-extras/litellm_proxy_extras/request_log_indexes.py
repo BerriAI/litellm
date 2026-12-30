@@ -33,7 +33,7 @@ from litellm_proxy_extras.migration_data_checks import (
     report,
     set_statement_timeout,
 )
-from litellm_proxy_extras.migration_lock import PSYCOPG_UNAVAILABLE_HINT, held_migration_lock
+from litellm_proxy_extras.migration_lock import PSYCOPG_UNAVAILABLE_HINT, held_migration_lock, no_db_push_running
 
 if TYPE_CHECKING:
     import psycopg
@@ -44,11 +44,16 @@ _Outcome = TypeVar("_Outcome")
 
 class IndexBuild(Enum):
     """How one index build ended: in place, cut off by the migration job's time limit, which a rerun would
-    run into again, or not built for a reason the next index build can get past."""
+    run into again, held back while another process holds the migration lock or a db push is running, or not
+    built for a reason the next index build can get past."""
 
     IN_PLACE = "in_place"
     OUT_OF_TIME = "out_of_time"
+    BUSY = "busy"
     NOT_BUILT = "not_built"
+
+
+BACKGROUND_RETRY_SECONDS: Final = 30.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -304,12 +309,15 @@ def ensure_request_log_indexes(
     indexes: tuple[RequestLogIndex, ...] = REQUEST_LOG_INDEXES,
     connect: "Callable[[str], psycopg.Connection[tuple[object, ...]]]" = _connect,
     time_limit_seconds: Callable[[], float] = migration_data_check_timeout_seconds,
+    retry_while_busy_seconds: float | None = None,
 ) -> bool:
     """Build every listed index that is missing or invalid. Each build step runs under
     the migration coordinator lock, held per statement so a resolver booting on another
     replica gets in between partitions rather than waiting for the whole table. The size
     checks and builds of every index share one `time_limit_seconds` budget, 0 for no limit,
-    so a run missing several indexes still ends within it. Any
+    so a run missing several indexes still ends within it. An index held back while another
+    process holds the migration lock or a db push is running is tried again every
+    `retry_while_busy_seconds`, or left for the next index build when that is None. Any
     failure is logged and left for the next index build. The result says whether every
     index ended up valid or ran out of time, since a rerun would only run out of time again,
     and the statement that builds such an index is logged. True without building when
@@ -332,11 +340,14 @@ def ensure_request_log_indexes(
             connection.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
             limit: Final = time_limit_seconds()
             deadline: Final = _deadline_after(limit)
-            results: Final = tuple(_ensure_index(connection, schema, index, deadline, limit) for index in indexes)
+            results: Final = tuple(
+                _ensure_index_when_free(connection, schema, index, deadline, limit, retry_while_busy_seconds)
+                for index in indexes
+            )
     except psycopg.Error as exc:
         logger.warning("Could not build the request-log indexes, leaving them for the next index build: %s", exc)
         return False
-    if IndexBuild.NOT_BUILT in results:
+    if IndexBuild.NOT_BUILT in results or IndexBuild.BUSY in results:
         logger.warning("Some request-log indexes are not in place yet, leaving them for the next index build")
         return False
     if IndexBuild.OUT_OF_TIME in results:
@@ -346,13 +357,35 @@ def ensure_request_log_indexes(
     return True
 
 
+def _ensure_index_when_free(
+    connection: "psycopg.Connection[tuple[object, ...]]",
+    schema: str,
+    index: RequestLogIndex,
+    deadline: float | None,
+    time_limit_seconds: float,
+    retry_seconds: float | None,
+) -> IndexBuild:
+    attempts: Final = (
+        _ensure_index(connection, schema, index, deadline, time_limit_seconds) for _ in _attempts(retry_seconds)
+    )
+    return next(outcome for outcome in attempts if outcome is not IndexBuild.BUSY or retry_seconds is None)
+
+
+def _attempts(retry_seconds: float | None) -> Iterator[None]:
+    yield None
+    while retry_seconds is not None:
+        time.sleep(retry_seconds)
+        yield None
+
+
 def _under_migration_lock(
     connection: "psycopg.Connection[tuple[object, ...]]", step: Callable[[], _Outcome], held_elsewhere: _Outcome
 ) -> _Outcome:
     with held_migration_lock(connection) as held:
         if not held:
             logger.info(
-                "Another process holds the migration lock, leaving the request-log indexes to the next index build"
+                "Another process holds the migration lock or a db push is running, so this request-log index "
+                "build step waits for a later attempt"
             )
             return held_elsewhere
         return step()
@@ -607,6 +640,8 @@ def _build_leaf_index(
         if blockers:
             logger.warning("Not building index %s on %s. %s", name, table, report(blockers))
             return IndexBuild.NOT_BUILT
+        if not no_db_push_running(connection):
+            return IndexBuild.BUSY
         logger.info("Building index %s on %s concurrently", name, table)
         prefix: Final = sql.SQL("CREATE INDEX CONCURRENTLY IF NOT EXISTS {} ON {} ").format(
             sql.Identifier(name), sql.Identifier(schema, table)
@@ -618,7 +653,7 @@ def _build_leaf_index(
 
     current: Final = _index_state(connection, schema, name)
     if current is None or not current.valid or current.table != table:
-        outcome: Final = _under_migration_lock(connection, build, held_elsewhere=IndexBuild.NOT_BUILT)
+        outcome: Final = _under_migration_lock(connection, build, held_elsewhere=IndexBuild.BUSY)
         if outcome is not IndexBuild.IN_PLACE:
             return outcome
         time.sleep(_LOCK_HANDOVER_SECONDS)
@@ -695,7 +730,7 @@ def build_index_on_partitioned_table(
         ),
         f"creating the parent index {parent_index}",
     ):
-        return IndexBuild.NOT_BUILT
+        return IndexBuild.BUSY
     children: Final = _children_without_the_index(connection, schema, parent_table, parent_index)
     attached: Final = (
         _attach_child_index(connection, schema, parent_index, child, index, deadline) for child in children
@@ -757,5 +792,5 @@ def _attach_child_index(
         return True
 
     if not _with_bounded_lock(connection, attach, f"attaching {child_index}"):
-        return IndexBuild.NOT_BUILT
+        return IndexBuild.BUSY
     return IndexBuild.IN_PLACE
