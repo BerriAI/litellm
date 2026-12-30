@@ -583,6 +583,21 @@ def test_agent_routes_reject_a_template_override_when_client_side_credentials_ar
     assert not upstream.called
 
 
+@pytest.mark.parametrize(("method", "path"), _AGENT_ROUTES)
+def test_agent_routes_keep_the_reason_a_credential_document_api_key_is_refused(
+    proxy_client: TestClient, respx_mock: respx.MockRouter, method: str, path: str
+) -> None:
+    google: Final = respx_mock.route(host="generativelanguage.googleapis.com").mock(
+        return_value=httpx.Response(200, json={})
+    )
+    document: Final = json.dumps({"type": "service_account", "project_id": "agents-probe"})
+
+    response: Final = _send_with_template(proxy_client, method, path, {"api_key": document})
+
+    assert response.status_code == 400, response.text
+    assert "forwarded x-api-key headers as a JSON object" in response.json()["detail"]["error"]
+    assert not google.called
+
 def test_create_agent_route_rejects_a_body_api_base_when_client_side_credentials_are_allowed(
     proxy_client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):

@@ -1187,8 +1187,8 @@ _NOT_ALLOWED_IN_BODY: Final = " is not allowed in request body"
 
 
 def rejection_without_setup_hint(message: str) -> str:
-    head, refused, _ = message.partition(_NOT_ALLOWED_IN_BODY)
-    return f"{head}{refused}" if refused else message
+    head, refused, _ = message.partition(f"{_NOT_ALLOWED_IN_BODY}.")
+    return f"{head}{_NOT_ALLOWED_IN_BODY}" if refused else message
 
 
 def _banned_param_error(param: str) -> ValueError:
