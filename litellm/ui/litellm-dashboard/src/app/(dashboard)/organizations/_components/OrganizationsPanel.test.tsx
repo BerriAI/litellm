@@ -59,11 +59,18 @@ import OrganizationsPanel from "./OrganizationsPanel";
 const onUrlUpdate = vi.fn<(event: UrlUpdateEvent) => void>();
 
 interface RenderPanelOptions {
+  userRole?: string;
+  isViewOnly?: boolean;
   premiumUser?: boolean;
   searchParams?: string;
 }
 
-const renderPanel = ({ premiumUser = true, searchParams = "" }: RenderPanelOptions = {}) => {
+const renderPanel = ({
+  userRole = "Admin",
+  isViewOnly = false,
+  premiumUser = true,
+  searchParams = "",
+}: RenderPanelOptions = {}) => {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -75,7 +82,7 @@ const renderPanel = ({ premiumUser = true, searchParams = "" }: RenderPanelOptio
   const tree = (currentSearchParams: string) => (
     <NuqsTestingAdapter searchParams={currentSearchParams} onUrlUpdate={handleUrlUpdate} hasMemory>
       <QueryClientProvider client={queryClient}>
-        <OrganizationsPanel userRole="Admin" accessToken={null} premiumUser={premiumUser} />
+        <OrganizationsPanel userRole={userRole} isViewOnly={isViewOnly} accessToken={null} premiumUser={premiumUser} />
       </QueryClientProvider>
     </NuqsTestingAdapter>
   );
@@ -122,6 +129,18 @@ describe("OrganizationsPanel", () => {
 
     // A disabled React Query keeps isPending true forever; feeding isLoading avoids a stuck skeleton.
     expect(screen.getByTestId("organizations-table")).toHaveTextContent("isLoading:false");
+  });
+});
+
+describe("OrganizationsPanel - who opens an organization as a proxy admin", () => {
+  it.each([
+    { who: "a proxy admin", userRole: "Admin", isViewOnly: false, isProxyAdmin: true },
+    { who: "a view-only proxy admin", userRole: "Admin", isViewOnly: true, isProxyAdmin: false },
+    { who: "an internal user", userRole: "Internal User", isViewOnly: false, isProxyAdmin: false },
+  ])("$who: $isProxyAdmin", ({ userRole, isViewOnly, isProxyAdmin }) => {
+    renderPanel({ userRole, isViewOnly, searchParams: "?org=org-1" });
+
+    expect(mockOrgInfoView).toHaveBeenLastCalledWith(expect.objectContaining({ is_proxy_admin: isProxyAdmin }));
   });
 });
 

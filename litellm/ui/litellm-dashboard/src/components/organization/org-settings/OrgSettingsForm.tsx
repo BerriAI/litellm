@@ -1,14 +1,11 @@
 "use client";
 
-import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { ParseKeys, TFunction } from "i18next";
 import * as React from "react";
 import { useTranslation } from "react-i18next";
 
-import { organizationKeys } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
 import { ModelSelect } from "@/components/ModelSelect/ModelSelect";
 import MCPServerSelector from "@/components/mcp_server_management/MCPServerSelector";
-import { toast } from "@/lib/toast";
 import type { Organization } from "@/components/networking";
 import { FieldGroup } from "@/components/ui/field";
 import { FormField } from "@/components/shared/form/FormField";
@@ -19,10 +16,11 @@ import { Textarea } from "@/components/ui/textarea";
 import VectorStoreSelector from "@/components/vector_store_management/VectorStoreSelector";
 import { pickDirty } from "@/lib/forms/pickDirty";
 import { useZodForm } from "@/lib/forms/useZodForm";
-import { fetchClient } from "@/lib/http/api";
+import { toast } from "@/lib/toast";
 
-import { buildOrgPatch, orgToForm, type OrgPatchBody } from "./mapper";
-import { buildOrgSettingsSchema } from "./schema";
+import { buildOrgPatch, orgToForm } from "./mapper";
+import { buildOrgEditSchema } from "./schema";
+import { useOrgPatch, type OrgPatchOptions, type PatchOrganization } from "./useOrgPatch";
 
 export const NO_RESET = "never";
 
@@ -36,51 +34,32 @@ const BUDGET_DURATION_OPTIONS: readonly { value: string; labelKey: ParseKeys }[]
 export const budgetDurationItems = (t: TFunction): { value: string; label: string }[] =>
   BUDGET_DURATION_OPTIONS.map((option) => ({ value: option.value, label: t(option.labelKey) }));
 
-const defaultPatchOrganization = async (organizationId: string, body: OrgPatchBody): Promise<unknown> => {
-  const { data } = await fetchClient.PATCH("/v2/organization/{organization_id}", {
-    params: { path: { organization_id: organizationId } },
-    body,
-  });
-  return data;
-};
-
 interface OrgSettingsFormProps {
-  organizationId: string;
   org: Organization;
   accessToken: string;
   onCancel: () => void;
   onSaved: () => void;
-  patchOrganization?: (organizationId: string, body: OrgPatchBody) => Promise<unknown>;
+  patchOrganization?: PatchOrganization;
 }
 
-export const OrgSettingsForm = ({
-  organizationId,
-  org,
-  accessToken,
-  onCancel,
-  onSaved,
-  patchOrganization = defaultPatchOrganization,
-}: OrgSettingsFormProps) => {
+export const OrgSettingsForm = ({ org, accessToken, onCancel, onSaved, patchOrganization }: OrgSettingsFormProps) => {
   const { t } = useTranslation();
-  const queryClient = useQueryClient();
-  const schema = React.useMemo(() => buildOrgSettingsSchema(t), [t]);
+  const schema = React.useMemo(() => buildOrgEditSchema(t), [t]);
   const form = useZodForm(schema, { defaultValues: orgToForm(org) });
   const budgetDurationOptions = budgetDurationItems(t);
   const { isDirty } = form.formState;
 
-  const mutation = useMutation({
-    mutationFn: (body: OrgPatchBody) => patchOrganization(organizationId, body),
-    onSuccess: () => {
-      toast.success(t("organizations.settingsForm.toasts.updated"));
-      queryClient.invalidateQueries({ queryKey: organizationKeys.all });
-      onSaved();
-    },
-    onError: (error: unknown) =>
-      toast.fromError(error instanceof Error ? error.message : t("organizations.settingsForm.toasts.updateFailed")),
-  });
+  const patchOptions: OrgPatchOptions = {
+    org,
+    onSaved,
+    onError: (message) => toast.fromError(message),
+    patchOrganization,
+  };
+  const mutation = useOrgPatch(patchOptions);
 
   const onSubmit = form.handleSubmit((values) => {
-    mutation.mutate(buildOrgPatch(pickDirty(values, form.formState.dirtyFields)));
+    const dirty = pickDirty(values, form.formState.dirtyFields);
+    mutation.mutate((metadata) => buildOrgPatch(dirty, metadata));
   });
 
   return (

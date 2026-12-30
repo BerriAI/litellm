@@ -105,4 +105,35 @@ describe("buildOrgPatch", () => {
   it("omits object_permission entirely when neither permission field is dirty", () => {
     expect(buildOrgPatch({ organization_alias: "acme-2" })).toEqual({ organization_alias: "acme-2" });
   });
+
+  describe("with logging stored on the organization", () => {
+    const s3 = { callback_name: "s3_v2", callback_type: "success", callback_vars: { s3_bucket_name: "org-logs" } };
+
+    it("leaves logging out of the metadata box and keeps it when the box is edited or emptied", () => {
+      const stored = { cost_center: "eng", logging: [s3] };
+
+      expect(JSON.parse(orgToForm({ ...org, metadata: stored }).metadata)).toEqual({ cost_center: "eng" });
+      expect(orgToForm({ ...org, metadata: { logging: [s3] } }).metadata).toBe("");
+      expect(buildOrgPatch({ metadata: '{"cost_center": "ops"}' }, stored)).toEqual({
+        metadata: { cost_center: "ops", logging: [s3] },
+      });
+      expect(buildOrgPatch({ metadata: "" }, stored)).toEqual({ metadata: { logging: [s3] } });
+    });
+
+    it.each([
+      ["another integration", [{ callback_name: "langfuse", callback_type: null, callback_vars: { n: 1 } }]],
+      ["an object", { retention: "30d" }],
+      ["text", "kept elsewhere"],
+      ["an empty list", []],
+      ["null", null],
+    ])("sends stored logging that is not an S3 bucket back exactly as it was: %s", (_name, logging) => {
+      expect(buildOrgPatch({ metadata: '{"cost_center": "ops"}' }, { cost_center: "eng", logging })).toStrictEqual({
+        metadata: { cost_center: "ops", logging },
+      });
+    });
+
+    it("leaves metadata out of a patch that does not edit it", () => {
+      expect(buildOrgPatch({ tpm_limit: "5" }, { logging: [s3] })).toEqual({ tpm_limit: 5 });
+    });
+  });
 });
