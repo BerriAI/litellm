@@ -2556,7 +2556,7 @@ class _OrgMemberTables:
             ),
         )
         self.writer_db = SimpleNamespace(
-            query_first=self._another_user_with_email,
+            query_raw=self._another_user_with_email,
             litellm_usertable=SimpleNamespace(find_unique=self._user_by_id, find_many=self._users_by_email),
             litellm_organizationmembership=SimpleNamespace(
                 create=self._create_membership, find_unique=self._membership, find_many=self._memberships
@@ -2566,11 +2566,11 @@ class _OrgMemberTables:
     async def _organization(self, where: dict[str, str]) -> SimpleNamespace:
         return SimpleNamespace(**where)
 
-    async def _another_user_with_email(self, query: str, email: str, user_id: str) -> dict[str, str] | None:
+    async def _another_user_with_email(self, query: str, email: str, user_id: str) -> tuple[dict[str, str], ...]:
         for user in self.users:
             if user.user_id != user_id and (user.user_email or "").lower() == email.lower():
-                return {"user_id": user.user_id}
-        return None
+                return ({"user_id": user.user_id},)
+        return ()
 
     async def _user_by_id(self, where: dict[str, str]) -> LiteLLM_UserTable | None:
         user_id: Final = where["user_id"]
@@ -3038,6 +3038,13 @@ class _InterruptedMemberAdd(_OrgMemberTables):
         outcome: Final = next(self.outcomes)
         if outcome == "rollback":
             raise ClientNotConnectedError()
+        if outcome in {"user before retry", "user during retry"}:
+            await self.insert_data({"user_id": "u1", "user_email": "other@example.org"}, "user")
+            if outcome == "user before retry":
+                raise ClientNotConnectedError()
+            error: Final = UniqueViolationError({}, message="Unique constraint failed")
+            error.meta = {"target": ["user_id"]}
+            raise error
         if outcome == "missing response":
             raise httpx.RemoteProtocolError("Connection closed before the response")
         if outcome == "write error":
@@ -3123,6 +3130,32 @@ async def test_retry_does_not_create_a_second_account_when_the_email_has_been_ta
     assert error.value.code == "503"
     assert [user.user_id for user in tables.users] == ["other"]
     assert (tables.memberships, tables.budgets) == ((), ())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["user before retry", "user during retry"])
+async def test_user_id_collision_does_not_allow_a_third_write(monkeypatch: pytest.MonkeyPatch, when: str) -> None:
+    outcomes: Final = (when, "success") if when == "user before retry" else ("rollback", when, "success")
+    tables: Final = _InterruptedMemberAdd(*outcomes)
+
+    async def send() -> OrganizationAddMemberResponse:
+        return await _add_org_members(
+            monkeypatch, tables, member={"role": "internal_user", "user_id": "u1"}, max_budget_in_organization=12
+        )
+
+    if when == "user during retry":
+        with pytest.raises(ProxyException) as error:
+            await send()
+        assert error.value.code == "503"
+        assert tables.attempts == 2
+        assert (tables.memberships, tables.budgets) == ((), ())
+
+    response: Final = await send()
+    [user], [membership], [budget] = tables.users, tables.memberships, tables.budgets
+    assert user.user_email == "other@example.org"
+    assert response.updated_users == [user]
+    assert membership.user_id == user.user_id
+    assert budget == (membership.budget_id, 12)
 
 
 @pytest.mark.asyncio
