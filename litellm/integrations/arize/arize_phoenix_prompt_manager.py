@@ -3,11 +3,9 @@ Arize Phoenix prompt manager that integrates with LiteLLM's prompt management sy
 Fetches prompt versions from Arize Phoenix and provides workspace-based access control.
 """
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from typing import Final, Protocol, cast
 
-from jinja2 import DictLoader, select_autoescape
-from jinja2.sandbox import ImmutableSandboxedEnvironment
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.integrations.custom_prompt_management import CustomPromptManagement
@@ -32,15 +30,6 @@ from .arize_phoenix_client import ArizePhoenixClient
 class ArizePhoenixContentPart(TypedDict, total=False):
     type: ReadOnly[str]
     text: ReadOnly[str]
-
-
-class ArizePhoenixTemplateMessage(TypedDict, total=False):
-    role: ReadOnly[str]
-    content: ReadOnly[Sequence[ArizePhoenixContentPart]]
-
-
-class ArizePhoenixTemplateBody(TypedDict, total=False):
-    messages: ReadOnly[Sequence[ArizePhoenixTemplateMessage]]
 
 
 class ArizePhoenixPromptMetadata(TypedDict):
@@ -126,6 +115,9 @@ class ArizePhoenixTemplateManager:
         # proxy host. The sandbox blocks that attribute traversal while
         # leaving normal `{{ var }}` substitution intact. Matches the
         # dotprompt manager's hardening.
+        from jinja2 import DictLoader, select_autoescape
+        from jinja2.sandbox import ImmutableSandboxedEnvironment
+
         self.jinja_env = ImmutableSandboxedEnvironment(
             loader=DictLoader({}),
             autoescape=select_autoescape(["html", "xml"]),

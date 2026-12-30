@@ -66,6 +66,10 @@ def _vector_store_provider(vector_store_config: Mapping[str, object]) -> object:
     return vector_store_config.get("custom_llm_provider", "openai")
 
 
+def _default_chunk_overlap(chunk_size: int) -> int:
+    return DEFAULT_CHUNK_OVERLAP if DEFAULT_CHUNK_OVERLAP < chunk_size else chunk_size // 5
+
+
 class BaseRAGIngestion(ABC):
     """
     Base class for RAG ingestion.
@@ -263,7 +267,7 @@ class BaseRAGIngestion(ABC):
         # Extract RecursiveCharacterTextSplitter args
         splitter_args: Final = self.chunking_strategy or {}
         chunk_size: Final = splitter_args.get("chunk_size", DEFAULT_CHUNK_SIZE)
-        chunk_overlap: Final = splitter_args.get("chunk_overlap", DEFAULT_CHUNK_OVERLAP)
+        chunk_overlap: Final = splitter_args.get("chunk_overlap", _default_chunk_overlap(chunk_size))
         separators: Final = splitter_args.get("separators", None)
 
         text_splitter: Final = (

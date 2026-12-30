@@ -1,11 +1,14 @@
 import itertools
+import re
 import reprlib
 import time
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
+from pydantic import TypeAdapter
 
 import litellm
 from litellm.constants import (
@@ -25,10 +28,19 @@ from litellm.litellm_core_utils.core_helpers import (
     map_finish_reason,
 )
 from litellm.litellm_core_utils.model_cost_table import VersionCached
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    JSON_SCHEMA_KEPT_REF_SIBLINGS,
+    DefsRefTargetNotASchemaError,
+    defs_unpacked,
+)
+from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
+    LITELLM_RESPONSE_ONLY_MESSAGE_FIELDS,
+)
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
-from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
-from litellm.types.llms.cohere import CohereV2ChatResponse
+from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.cohere import CohereV2ChatResponse, CohereV2Usage
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAnnotation,
@@ -37,7 +49,7 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.utils import ModelResponse, Usage
 
-from ..common_utils import CohereError, CohereV2ModelResponseIterator
+from ..common_utils import CohereError, CohereV2ModelResponseIterator, cohere_v2_usage
 from ..common_utils import validate_environment as cohere_validate_environment
 
 if TYPE_CHECKING:
@@ -79,9 +91,138 @@ _SCHEMA_KEYWORDS_COHERE_REJECTS: Final = frozenset(
         "maxProperties",
     }
 )
+_STRICT_TOOL_KEYWORDS_COHERE_REJECTS: Final = (_SCHEMA_KEYWORDS_COHERE_REJECTS - {"not"}) | frozenset(
+    {"definitions", "example", "examples", "deprecated", "readOnly", "writeOnly", "nullable", "$comment"}
+)
+_SCHEMA_KEYWORDS_HOLDING_NAMED_SCHEMAS: Final = frozenset(
+    {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
+)
+_SCHEMA_KEYWORDS_HOLDING_DATA: Final = frozenset({"const", "default", "enum", "example", "examples"})
+_DEFINITION_KEYWORDS: Final = frozenset({"$defs", "definitions"})
+_INLINED_REF_KEYS: Final = JSON_SCHEMA_KEPT_REF_SIBLINGS | {"$ref"}
 _PATTERN_SYNTAX_COHERE_REJECTS: Final = ("(?=", "(?!", "(?<=", "(?<!")
 _COHERE_PROVIDERS: Final = ("cohere_chat", "cohere")
+_VERSIONED_NAME: Final = re.compile(r"(.+)-(?:\d{2}-\d{4}|\d+\.\d+)")
+_COHERE_ASSISTANT_FIELDS: Final = frozenset({"role", "content", "tool_calls", "tool_plan", "citations"})
+_COHERE_TOOL_CALL_FIELDS: Final = frozenset({"id", "type", "function"})
+_COHERE_FUNCTION_FIELDS: Final = frozenset({"name", "arguments"})
+_HISTORY: Final = TypeAdapter(list[object])
 _SCHEMA_DEPTH_CHECKED: Final = 64
+_RESPONSE_FORMAT_SCHEMA_TOO_DEEP: Final = (
+    f"LiteLLM does not check a Cohere response_format schema nested more than {_SCHEMA_DEPTH_CHECKED} levels deep."
+)
+_REQUEST_BODY: Final = TypeAdapter(dict[str, object])
+_NOT_SET: Final = object()
+
+
+def _is_signed(block: object) -> bool:
+    match block:
+        case {"signature": str(signature)}:
+            return bool(signature)
+        case _:
+            return False
+
+
+def _thinking_block_text(block: object) -> str:
+    match block:
+        case {"type": "thinking", "thinking": str(thinking)}:
+            return thinking
+        case _:
+            return ""
+
+
+def _replayed_reasoning(message: Mapping[str, object]) -> str:
+    blocks: Final = as_object_list(message.get("thinking_blocks")) or ()
+    if any(map(_is_signed, blocks)):
+        return ""
+    reasoning_content: Final = message.get("reasoning_content")
+    if isinstance(reasoning_content, str) and reasoning_content:
+        return reasoning_content
+    return "\n".join(text for block in blocks if (text := _thinking_block_text(block)))
+
+
+def _assistant_content_parts(content: object) -> tuple[object, ...]:
+    if isinstance(content, str):
+        return ({"type": "text", "text": content},) if content else ()
+    return tuple(as_object_list(content) or ())
+
+
+def _has_thinking_part(content_parts: tuple[object, ...]) -> bool:
+    return any((as_str_mapping(part) or _NOTHING).get("type") == "thinking" for part in content_parts)
+
+
+def _holds_more_than_thinking(content: object) -> bool:
+    return any(
+        (as_str_mapping(part) or _NOTHING).get("type") != "thinking" for part in _assistant_content_parts(content)
+    )
+
+
+def _cohere_tool_call(tool_call: object) -> object:
+    fields: Final = as_str_mapping(tool_call)
+    if fields is None:
+        return tool_call
+    kept: Final = {key: value for key, value in fields.items() if key in _COHERE_TOOL_CALL_FIELDS}
+    function: Final = as_str_mapping(kept.get("function"))
+    if function is None:
+        return kept
+    return {**kept, "function": {key: value for key, value in function.items() if key in _COHERE_FUNCTION_FIELDS}}
+
+
+def _cohere_assistant_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
+    tool_calls: Final = as_object_list(fields.get("tool_calls"))
+    kept: Final = {key: value for key, value in fields.items() if key in _COHERE_ASSISTANT_FIELDS}
+    if not tool_calls:
+        return kept
+    return {**kept, "tool_calls": [_cohere_tool_call(tool_call) for tool_call in tool_calls]}
+
+
+def _without_reply_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in fields.items() if key not in LITELLM_RESPONSE_ONLY_MESSAGE_FIELDS}
+
+
+def _without_calls_repeated_from(message: object, previous: object) -> object | None:
+    fields: Final = as_str_mapping(message)
+    prior: Final = as_str_mapping(previous)
+    if fields is None or prior is None:
+        return message
+    if fields.get("role") != "assistant" or prior.get("role") != "assistant":
+        return message
+    prior_calls: Final = as_object_list(prior.get("tool_calls")) or ()
+    tool_calls: Final = as_object_list(fields.get("tool_calls")) or ()
+    new_calls: Final = [call for call in tool_calls if call not in prior_calls]
+    if len(new_calls) == len(tool_calls):
+        return message
+    if new_calls:
+        return {**fields, "tool_calls": new_calls}
+    rest: Final = {key: value for key, value in fields.items() if key != "tool_calls"}
+    return rest if _holds_more_than_thinking(rest.get("content")) else None
+
+
+def _with_each_tool_call_once(messages: Sequence[object]) -> Sequence[object]:
+    kept: Final = (
+        _without_calls_repeated_from(message, previous) for message, previous in zip(messages, (None, *messages))
+    )
+    return [message for message in kept if message is not None]
+
+
+def _cohere_history_message(message: object, resends_thinking: bool) -> object:
+    fields: Final = as_str_mapping(message)
+    if fields is None:
+        return message
+    if fields.get("role") != "assistant":
+        return _without_reply_fields(fields)
+    turn: Final = _cohere_assistant_fields(fields)
+    reasoning: Final = _replayed_reasoning(fields) if resends_thinking else ""
+    content_parts: Final = _assistant_content_parts(turn.get("content"))
+    if not reasoning or not (content_parts or turn.get("tool_calls")) or _has_thinking_part(content_parts):
+        return turn
+    return {**turn, "content": [{"type": "thinking", "thinking": reasoning}, *content_parts]}
+
+
+def _response_part_text(content: object, part_type: str) -> str:
+    fields: Final = as_str_mapping(content) or _NOTHING
+    text: Final = fields.get(part_type)
+    return text if fields.get("type") == part_type and isinstance(text, str) else ""
 
 
 def _cohere_model_id(model: str) -> str:
@@ -101,9 +242,193 @@ def _any_model_supports(capability: Callable[..., bool], model_ids: tuple[str, .
     )
 
 
+def _declared_reasoning(model_id: str, provider: str) -> object:
+    try:
+        return litellm.get_model_info(model=model_id, custom_llm_provider=provider).get("supports_reasoning")
+    except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for a model the cost map does not list
+        return None
+
+
+def _alias_of(versioned_name: str) -> str | None:
+    versioned: Final = _VERSIONED_NAME.fullmatch(versioned_name)
+    return None if versioned is None else versioned.group(1)
+
+
+def _versioned_names(aliases: frozenset[str]) -> tuple[str, ...]:
+    return tuple(name for name in litellm.model_cost if _alias_of(name) in aliases)
+
+
+def _declares_no_reasoning(model_ids: tuple[str, ...]) -> bool:
+    return any(
+        _declared_reasoning(model_id, provider) is False
+        for model_id, provider in itertools.product(model_ids, _COHERE_PROVIDERS)
+    )
+
+
+@VersionCached
+def _known_to_reason(model: str, base_model: str | None) -> bool:
+    if _declares_no_reasoning(_cohere_model_ids(model, None)):
+        return False
+    model_ids: Final = _cohere_model_ids(model, base_model)
+    if _any_model_supports(litellm.supports_reasoning, model_ids):
+        return True
+    versions: Final = _versioned_names(frozenset(model_id.rpartition("/")[2] for model_id in model_ids))
+    return bool(versions) and all(_any_model_supports(litellm.supports_reasoning, (version,)) for version in versions)
+
+
+def _carries_reasoning(message: object) -> bool:
+    fields: Final = as_str_mapping(message)
+    return fields is not None and fields.get("role") == "assistant" and bool(_replayed_reasoning(fields))
+
+
+def _function_fields(tool: object) -> Mapping[str, object] | None:
+    return as_str_mapping((as_str_mapping(tool) or _NOTHING).get("function"))
+
+
 def _function_name(tool: object) -> object:
-    function: Final = as_str_mapping((as_str_mapping(tool) or _NOTHING).get("function"))
+    function: Final = _function_fields(tool)
     return None if function is None else function.get("name")
+
+
+def _strict_flag(tool: object) -> object:
+    return (_function_fields(tool) or _NOTHING).get("strict")
+
+
+def _is_strict(tool: object) -> bool:
+    return _strict_flag(tool) is True
+
+
+def _any_tool_strict(tools: Sequence[object]) -> bool:
+    return any(_is_strict(tool) for tool in tools or ())
+
+
+def _strict_flag_rejection(tool: object) -> str | None:
+    flag: Final = _strict_flag(tool)
+    if flag is None or isinstance(flag, bool):
+        return None
+    return f"A tool's strict flag takes true or false, got {reprlib.repr(flag)}."
+
+
+def _strict_tool_schema_rejection(tool: object) -> str | None:
+    parameters: Final = (_function_fields(tool) or _NOTHING).get("parameters")
+    return _schema_rejection(parameters, _strict_tool_schema_node_rejection, _subschemas, None) or _schema_rejection(
+        parameters, _ref_node_rejection, _every_subschema, None
+    )
+
+
+def _sends_strict_tools(tools: Sequence[object], caller_strict_tools: object) -> bool:
+    if caller_strict_tools is _NOT_SET:
+        return _any_tool_strict(tools)
+    return caller_strict_tools is True
+
+
+def _is_root_definition_ref(ref: object, parameters: Mapping[str, object]) -> bool:
+    if not isinstance(ref, str):
+        return False
+    match ref.split("/"):
+        case ["#", keyword, name] if keyword in _DEFINITION_KEYWORDS:
+            return name in (as_str_mapping(parameters.get(keyword)) or _NOTHING)
+        case _:
+            return False
+
+
+def _is_remote_ref(ref: object) -> bool:
+    return isinstance(ref, str) and not ref.startswith("#")
+
+
+def _holds_data(keyword: str) -> bool:
+    return keyword in _SCHEMA_KEYWORDS_HOLDING_DATA or keyword.startswith("x-")
+
+
+def _data_holds_ref(value: object, depth: int = 0) -> bool:
+    if depth > _SCHEMA_DEPTH_CHECKED:
+        return True
+    fields: Final = as_str_mapping(value)
+    if fields is not None:
+        return "$ref" in fields or any(_data_holds_ref(item, depth + 1) for item in fields.values())
+    return any(_data_holds_ref(item, depth + 1) for item in as_object_list(value) or ())
+
+
+def _inlines_exactly(node: Mapping[str, object], depth: int, parameters: Mapping[str, object]) -> bool:
+    if depth > _SCHEMA_DEPTH_CHECKED or (depth > 0 and node.keys() & _DEFINITION_KEYWORDS):
+        return False
+    if any(_data_holds_ref(value) for keyword, value in node.items() if _holds_data(keyword)):
+        return False
+    return (
+        "$ref" not in node
+        or _is_remote_ref(node["$ref"])
+        or (node.keys() <= _INLINED_REF_KEYS and _is_root_definition_ref(node["$ref"], parameters))
+    )
+
+
+def _is_inlinable(parameters: Mapping[str, object]) -> bool:
+    return all(
+        _inlines_exactly(node, depth, parameters) for node, depth in _checked_schema_nodes(parameters, _every_subschema)
+    )
+
+
+def _with_definitions_inlined(tool: object) -> object:
+    fields: Final = as_str_mapping(tool)
+    function: Final = _function_fields(tool)
+    parameters: Final = as_str_mapping((function or _NOTHING).get("parameters"))
+    if fields is None or function is None or parameters is None:
+        return tool
+    if not parameters.keys() & _DEFINITION_KEYWORDS or not _is_inlinable(parameters):
+        return tool
+    try:
+        inlined: Final = defs_unpacked(
+            parameters, keep_ref_siblings=True, keeps_ref=lambda ref, _definitions: _is_remote_ref(ref)
+        )
+    except (ValueError, DefsRefTargetNotASchemaError, RecursionError):
+        return tool
+    return {**fields, "function": {**function, "parameters": inlined}}
+
+
+def _strict_tools_rejection(strict_tools: object) -> str | None:
+    if strict_tools is _NOT_SET or strict_tools is None or isinstance(strict_tools, bool):
+        return None
+    return f"Cohere's strict_tools takes true or false, got {reprlib.repr(strict_tools)}."
+
+
+def _checked_tool_rejection(tool: object, caller_strict_tools: object) -> str | None:
+    reason: Final = _strict_tool_schema_rejection(tool)
+    if reason is None or caller_strict_tools is not _NOT_SET or _is_strict(tool):
+        return reason
+    return f"Cohere applies strict to every tool or to none, so a tool without strict is held to it too. {reason}"
+
+
+def _strict_reasons(
+    tools: Sequence[object], schema_reasons: Sequence[str | None], strict_tools: object, caller_strict_tools: object
+) -> Iterator[tuple[str, str | None]]:
+    yield "strict_tools", _strict_tools_rejection(strict_tools)
+    flagged_tools: Final = tools if caller_strict_tools is _NOT_SET else ()
+    yield from (("strict", _strict_flag_rejection(tool)) for tool in flagged_tools)
+    schema_param: Final = "strict" if caller_strict_tools is _NOT_SET else "strict_tools"
+    yield from ((schema_param, reason) for reason in schema_reasons)
+
+
+def _strict_rejections(
+    tools: Sequence[object], schema_reasons: Sequence[str | None], strict_tools: object, caller_strict_tools: object
+) -> Mapping[str, str]:
+    reasons: Final = tuple(_strict_reasons(tools, schema_reasons, strict_tools, caller_strict_tools))
+    return {param: reason for param, reason in reversed(reasons) if reason is not None}
+
+
+def _without_strict(tool: object) -> object:
+    fields: Final = as_str_mapping(tool)
+    function: Final = _function_fields(tool)
+    if fields is None or function is None or "strict" not in function:
+        return tool
+    return {**fields, "function": {key: value for key, value in function.items() if key != "strict"}}
+
+
+def _cohere_tool_params(tools: object, derives_strict_tools: bool) -> Mapping[str, object]:
+    listed: Final = as_object_list(tools)
+    if listed is None:
+        return _NOTHING
+    sends_strict_tools: Final = derives_strict_tools and _any_tool_strict(listed)
+    strict_tools: Final = {"strict_tools": True} if sends_strict_tools else _NOTHING
+    return {"tools": [_without_strict(tool) for tool in listed], **strict_tools}
 
 
 def _sole_tool_name(tools: object) -> object:
@@ -203,22 +528,34 @@ def _subschemas(schema: Mapping[str, object]) -> Iterator[object]:
     yield schema.get("items")
 
 
+def _keyword_subschemas(keyword: str, value: object) -> Sequence[object]:
+    if _holds_data(keyword):
+        return ()
+    if keyword in _SCHEMA_KEYWORDS_HOLDING_NAMED_SCHEMAS:
+        return tuple((as_str_mapping(value) or _NOTHING).values())
+    return as_object_list(value) or (value,)
+
+
+def _every_subschema(schema: Mapping[str, object]) -> Iterator[object]:
+    for keyword, value in schema.items():
+        yield from _keyword_subschemas(keyword, value)
+
+
+def _ends_with_end_anchor(pattern: str) -> bool:
+    before_dollar: Final = pattern[:-1]
+    escaping_backslashes: Final = len(before_dollar) - len(before_dollar.rstrip("\\"))
+    return pattern.endswith("$") and escaping_backslashes % 2 == 0
+
+
 def _pattern_cohere_rejects(pattern: object) -> bool:
-    if not isinstance(pattern, str):
-        return False
-    anchored: Final = pattern.startswith("^") or (pattern.endswith("$") and not pattern.endswith("\\$"))
-    return anchored or any(syntax in pattern for syntax in _PATTERN_SYNTAX_COHERE_REJECTS)
+    return isinstance(pattern, str) and (
+        pattern.startswith("^")
+        or _ends_with_end_anchor(pattern)
+        or any(syntax in pattern for syntax in _PATTERN_SYNTAX_COHERE_REJECTS)
+    )
 
 
-def _schema_rejection(schema: object, depth: int = 0) -> str | None:
-    fields: Final = as_str_mapping(schema)
-    if fields is None:
-        return None
-    if depth > _SCHEMA_DEPTH_CHECKED:
-        return (
-            "LiteLLM does not check a Cohere response_format schema "
-            f"nested more than {_SCHEMA_DEPTH_CHECKED} levels deep."
-        )
+def _response_format_schema_node_rejection(fields: Mapping[str, object]) -> str | None:
     keyword: Final = next((key for key in fields if key in _SCHEMA_KEYWORDS_COHERE_REJECTS), None)
     if keyword is not None:
         return f"Cohere's response_format schema does not support '{keyword}'."
@@ -226,8 +563,56 @@ def _schema_rejection(schema: object, depth: int = 0) -> str | None:
         return "Cohere's response_format schema does not support a pattern with ^, $, or a lookaround."
     if as_object_list(fields.get("items")) is not None:
         return "Cohere's response_format schema takes a single schema object in 'items', not a list."
-    nested: Final = (_schema_rejection(subschema, depth + 1) for subschema in _subschemas(fields))
-    return next((reason for reason in nested if reason is not None), None)
+    return None
+
+
+def _strict_tool_schema_node_rejection(fields: Mapping[str, object]) -> str | None:
+    keyword: Final = next(
+        (key for key in fields if key in _STRICT_TOOL_KEYWORDS_COHERE_REJECTS or key.startswith("x-")), None
+    )
+    if keyword is not None:
+        return f"Cohere's strict tool schema does not support '{keyword}'."
+    if _pattern_cohere_rejects(fields.get("pattern")):
+        return "Cohere's strict tool schema does not support a pattern with ^, $, or a lookaround."
+    if "object" in (as_object_list(fields.get("type")) or ()):
+        return "Cohere's strict tool schema does not support a type list that holds 'object'."
+    if fields.get("type") == "object" and not fields.get("required"):
+        return "Cohere's strict tool schema needs at least one required field in every object."
+    if fields.get("type") == "object" and "properties" not in fields:
+        return "Cohere's strict tool schema needs 'properties' in every object."
+    return None
+
+
+def _ref_node_rejection(fields: Mapping[str, object]) -> str | None:
+    ref: Final = fields.get("$ref")
+    if not isinstance(ref, str) or _is_remote_ref(ref):
+        return None
+    return "Cohere's strict tool schema does not support a local '$ref' that LiteLLM cannot inline."
+
+
+def _checked_schema_nodes(
+    schema: object, subschemas: Callable[[Mapping[str, object]], Iterator[object]], depth: int = 0
+) -> Iterator[tuple[Mapping[str, object], int]]:
+    fields: Final = as_str_mapping(schema)
+    if fields is None:
+        return
+    yield fields, depth
+    deeper: Final = subschemas(fields) if depth <= _SCHEMA_DEPTH_CHECKED else ()
+    for subschema in deeper:
+        yield from _checked_schema_nodes(subschema, subschemas, depth + 1)
+
+
+def _schema_rejection(
+    schema: object,
+    node_rejection: Callable[[Mapping[str, object]], str | None],
+    subschemas: Callable[[Mapping[str, object]], Iterator[object]],
+    rejection_past_checked_depth: str | None,
+) -> str | None:
+    reasons: Final = (
+        rejection_past_checked_depth if depth > _SCHEMA_DEPTH_CHECKED else node_rejection(fields)
+        for fields, depth in _checked_schema_nodes(schema, subschemas)
+    )
+    return next((reason for reason in reasons if reason is not None), None)
 
 
 def _rejection(
@@ -251,14 +636,22 @@ def _rejection(
         case "response_format" if _beside_tools_on_rejecting_model(optional_params, model_ids):
             return f"Cohere model {model} does not take response_format beside tools or documents."
         case "response_format" if (
-            schema_rejection := _schema_rejection((as_str_mapping(value) or _NOTHING).get("json_schema"))
+            schema_rejection := _schema_rejection(
+                (as_str_mapping(value) or _NOTHING).get("json_schema"),
+                _response_format_schema_node_rejection,
+                _subschemas,
+                _RESPONSE_FORMAT_SCHEMA_TOO_DEEP,
+            )
         ) is not None:
             return schema_rejection
         case _:
             return None
 
 
-def _logged_value(param: str, value: object) -> object:
+def _logged_value(param: str, optional_params: Mapping[str, object]) -> object:
+    if param == "strict":
+        return [_strict_flag(tool) for tool in as_object_list(optional_params.get("tools")) or ()]
+    value: Final = optional_params[param]
     fields: Final = as_str_mapping(value)
     return fields.get("type") if param == "response_format" and fields is not None else value
 
@@ -276,12 +669,25 @@ def _params_cohere_takes(
 ) -> dict[str, object]:
     model_ids: Final = _cohere_model_ids(model, litellm_params.get("base_model"))
     allowed: Final = _allowed_openai_params(litellm_params)
+    strict_tools: Final = optional_params.get("strict_tools", _NOT_SET)
+    caller_strict_tools: Final = strict_tools if isinstance(strict_tools, bool) else _NOT_SET
+    tools: Final = as_object_list(optional_params.get("tools"))
+    inlined_tools: Final = (
+        [_with_definitions_inlined(tool) for tool in tools]
+        if tools is not None and _sends_strict_tools(tools, caller_strict_tools)
+        else None
+    )
+    schema_reasons: Final = tuple(_checked_tool_rejection(tool, caller_strict_tools) for tool in inlined_tools or ())
+    schema_rejected: Final = any(reason is not None for reason in schema_reasons)
     reasons: Final = {
         param: _rejection(param, value, optional_params, model_ids)
         for param, value in optional_params.items()
         if param not in allowed
     }
-    rejected: Final = {param: reason for param, reason in reasons.items() if reason is not None}
+    rejected: Final = {
+        **{param: reason for param, reason in reasons.items() if reason is not None},
+        **_strict_rejections(tools or (), schema_reasons, strict_tools, caller_strict_tools),
+    }
     if rejected and not drops_unsupported_params(litellm_params.get("drop_params")):
         raise UnsupportedParamsError(
             message=(
@@ -292,13 +698,18 @@ def _params_cohere_takes(
         )
     for param, reason in rejected.items():
         warn_dropped_reasoning(
-            param, _logged_value(param, optional_params[param]), model_ids[0], reason, drop_params_gated=True
+            param, _logged_value(param, optional_params), model_ids[0], reason, drop_params_gated=True
         )
-    return {
+    dropped: Final = frozenset((*rejected, "strict_tools")) if strict_tools is None else frozenset(rejected)
+    kept: Final = {
         param: value
         for param, value in optional_params.items()
-        if param not in rejected and not _translated_to_thinking(param, value)
+        if param not in dropped and not _translated_to_thinking(param, value)
     }
+    sends_inlined_tools: Final = inlined_tools is not None and not schema_rejected
+    derives_strict_tools: Final = caller_strict_tools is _NOT_SET and not schema_rejected
+    sent_tools: Final = inlined_tools if sends_inlined_tools else kept.get("tools")
+    return {**kept, **_cohere_tool_params(sent_tools, derives_strict_tools)}
 
 
 class CohereV2ChatConfig(OpenAIGPTConfig):
@@ -445,6 +856,23 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
                 optional_params["seed"] = value
         return {**optional_params, **_cohere_v2_native_params(non_default_params)}
 
+    def with_extra_body_strict_tools(
+        self,
+        optional_params: dict[str, object],  # mutable-ok: returned as is so logging keeps the handler's pops
+    ) -> dict[str, object]:  # mutable-ok: http handler pops extra_body off the returned dict
+        extra_body: Final = as_str_mapping(optional_params.get("extra_body"))
+        if extra_body is None or "strict_tools" not in extra_body:
+            return optional_params
+        return {
+            **optional_params,
+            "strict_tools": extra_body["strict_tools"],
+            "extra_body": {key: value for key, value in extra_body.items() if key != "strict_tools"},
+        }
+
+    def _forwards_litellm_reply_fields(self, custom_llm_provider: str | None, api_base: str | None) -> bool:
+        """Cohere's history transform keeps only the fields Cohere takes, and reads thinking_blocks to resend reasoning."""
+        return True
+
     def transform_request(
         self,
         model: str,
@@ -456,15 +884,22 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
         """
         Cohere v2 chat api is in openai format, so we can use the openai transform request function to transform the request.
         """
-        data: Final = super().transform_request(
-            model,
-            messages,
-            _params_cohere_takes(model, optional_params, litellm_params),
-            litellm_params,
-            headers,
+        data: Final = _REQUEST_BODY.validate_python(
+            super().transform_request(
+                model,
+                messages,
+                _params_cohere_takes(model, optional_params, litellm_params),
+                litellm_params,
+                headers,
+            )
         )
-
-        return data
+        history: Final = _HISTORY.validate_python(data["messages"])
+        base_model: Final = litellm_params.get("base_model")
+        resends_thinking: Final = any(map(_carries_reasoning, history)) and _known_to_reason(
+            model, base_model if isinstance(base_model, str) else None
+        )
+        cohere_history: Final = [_cohere_history_message(message, resends_thinking) for message in history]
+        return {**data, "messages": _with_each_tool_call_once(cohere_history)}
 
     def transform_response(
         self,
@@ -495,6 +930,7 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
             model_response.choices[0].message.content = "".join(
                 [content.get("text", "") for content in cohere_content if content is not None]
             )
+        reasoning_content: Final = "".join(_response_part_text(content, "thinking") for content in cohere_content or ())
 
         ## ADD CITATIONS AS ANNOTATIONS
         annotations: list[ChatCompletionAnnotation] | None = None
@@ -521,27 +957,23 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
                 tool_calls=tool_calls,
                 content=None,
                 annotations=annotations,
+                reasoning_content=reasoning_content or None,
             )
             model_response.choices[0].message = _message
         else:
+            current_message: Final = model_response.choices[0].message
             if annotations:
-                current_message: Final = model_response.choices[0].message
                 current_message.annotations = annotations
-
-        ## CALCULATING USAGE - use cohere `billed_units` for returning usage
-        token_usage: Final = cohere_v2_chat_response["usage"].get("tokens", {})
-        prompt_tokens: Final = token_usage.get("input_tokens", 0)
-        completion_tokens: Final = token_usage.get("output_tokens", 0)
+            if reasoning_content:
+                current_message.reasoning_content = reasoning_content
 
         model_response.choices[0].finish_reason = map_finish_reason(  # rebind-ok: ModelResponse is filled in place
             cohere_v2_chat_response.get("finish_reason", "COMPLETE")
         )
         model_response.created = int(time.time())
         model_response.model = model
-        usage: Final = Usage(
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=prompt_tokens + completion_tokens,
+        usage: Final = cohere_v2_usage(CohereV2Usage.model_validate(cohere_v2_chat_response["usage"])) or Usage(
+            prompt_tokens=0, completion_tokens=0, total_tokens=0
         )
         setattr(model_response, "usage", usage)
         return model_response
@@ -642,3 +1074,20 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
                     annotations.append(annotation)
 
         return annotations
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            model=target.model.replace("v2/", ""),
+            api_key=target.api_key
+            or litellm.cohere_key
+            or get_secret_str("COHERE_API_KEY")
+            or get_secret_str("CO_API_KEY")
+            or litellm.api_key,
+            api_base=target.api_base
+            or litellm.api_base
+            or get_secret_str("COHERE_API_BASE")
+            or "https://api.cohere.com/v2/chat",
+            headers={**(target.headers or litellm.headers or {}), **(target.extra_headers or {})},
+            optional_params=self.with_extra_body_strict_tools(target.optional_params),
+        )

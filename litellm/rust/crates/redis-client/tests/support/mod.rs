@@ -143,6 +143,16 @@ async fn info(deployment: &RedisDeployment, section: &str) -> String {
     }
 }
 
+/// The `redis_version` every node reports to `redis-cli`.
+pub async fn reported_versions(deployment: &RedisDeployment) -> Vec<String> {
+    info(deployment, "server")
+        .await
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("redis_version:"))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// `INFO commandstats` from every node, so a test can count what was actually sent.
 pub async fn command_stats(deployment: &RedisDeployment) -> String {
     info(deployment, "commandstats").await

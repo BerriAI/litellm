@@ -11,7 +11,7 @@ import litellm
 from litellm.litellm_core_utils import fallback_generalizations
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.get_model_cost_map import FALLBACK_GENERALIZATIONS_KEY
-from litellm.litellm_core_utils.model_cost_table import ModelCostVersion, model_cost_version
+from litellm.litellm_core_utils.model_cost_table import ModelCostVersion, model_cost_version, published
 
 _DECODED_JSON: Final = TypeAdapter(object)
 
@@ -30,7 +30,25 @@ class _Held:
 
 
 _CatalogVersion: TypeAlias = tuple[int, int, int]
-_Fingerprint: TypeAlias = tuple[str, str | None, _Held, ModelCostVersion, int, tuple[_Held, ...]]
+_Fingerprint: TypeAlias = tuple[str, str | None, ModelCostVersion, int, tuple[_Held, ...]]
+
+
+class _AnsweredTable:
+    __slots__ = ("table",)
+
+    def __init__(self) -> None:
+        self.table: object = None
+
+
+_ANSWERED_TABLE: Final = _AnsweredTable()
+
+
+def _forget_answers_for_a_replaced_table(table: object) -> None:
+    """Cached answers are kept for the live table only, so a reload frees the table it replaced
+    and a later table at the same address never reads its answers."""
+    if _ANSWERED_TABLE.table is not table:
+        _ANSWERED_TABLE.table = table
+        _capabilities.cache_clear()
 
 
 def _resolved_provider(model: str, custom_llm_provider: str | None) -> tuple[str, str]:
@@ -48,7 +66,9 @@ def _fingerprint(model: str, custom_llm_provider: str | None, resolved_model: st
     addresses never reused."""
     from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 
-    model_cost: Final = as_str_mapping(litellm.model_cost) or {}  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the model map is an untyped dict of rows
+    table: Final = published()
+    _forget_answers_for_a_replaced_table(table)
+    model_cost: Final = as_str_mapping(table) or {}
     keys: Final = dict.fromkeys(
         (
             *AnthropicModelInfo._model_map_lookup_candidates(model),  # pyright: ignore[reportPrivateUsage]  # the keys the capability walk reads
@@ -59,7 +79,6 @@ def _fingerprint(model: str, custom_llm_provider: str | None, resolved_model: st
     return (
         model,
         custom_llm_provider,
-        _Held(model_cost),
         model_cost_version(),
         len(model_cost),
         tuple(_Held(model_cost.get(key)) for key in keys),
@@ -82,6 +101,7 @@ def anthropic_model_capabilities(model: str, custom_llm_provider: str | None) ->
 def _capabilities(fingerprint: _Fingerprint, resolved_model: str, provider: str) -> Mapping[str, object]:
     from litellm.llms.anthropic.chat.transformation import AnthropicConfig
     from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+    from litellm.utils import is_known_non_reasoning_model
 
     model: Final = fingerprint[0]
 
@@ -93,6 +113,7 @@ def _capabilities(fingerprint: _Fingerprint, resolved_model: str, provider: str)
 
     return {
         "supports_reasoning": supports("supports_reasoning"),
+        "known_non_reasoning": is_known_non_reasoning_model(resolved_model, provider),
         "supports_adaptive_thinking": supports("supports_adaptive_thinking"),
         "thinking_always_on": supports("thinking_always_on"),
         "supports_between_tools_thinking": supports("supports_between_tools_thinking"),

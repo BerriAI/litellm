@@ -61,6 +61,8 @@ from litellm.proxy.common_utils.claude_code_marketplace_auth import (
 )
 from litellm.proxy.common_utils.resource_ownership import is_proxy_admin
 from litellm.proxy.deps.repositories import PluginUploadRepositoryDep
+from litellm.proxy.discovery_endpoints.skill_import import read_import_source
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories.plugin_publication import read_plugin_publisher, read_plugin_review
 from litellm.repositories.table_repositories import ClaudeCodePluginRepository
 from litellm.types.proxy.auth.special_headers import SpecialHeaders
@@ -199,6 +201,7 @@ async def _marketplace_caller(request: Request, key: str | None) -> UserAPIKeyAu
 
 @router.post(
     "/claude-code/plugins/upload",
+    openapi_extra=route_category(RouteCategory.FILE_UPLOAD),
     tags=["Claude Code Marketplace"],
     response_model=RegisterPluginResponse,
 )
@@ -353,6 +356,7 @@ async def get_plugin_downloads(
 
 @router.get(
     "/claude-code/marketplace.json",
+    openapi_extra=route_category(RouteCategory.PUBLIC),
     tags=["Claude Code Marketplace"],
 )
 async def get_marketplace(request: Request, key: str | None = None):
@@ -719,27 +723,30 @@ async def list_visible_plugins(enabled_only: bool, user_api_key_dict: UserAPIKey
                 continue
             # Parse manifest to get additional fields
             manifest = json.loads(p.manifest_json) if p.manifest_json else {}
+            validated_manifest = MANIFEST_FIELDS.validate_python(manifest)
+            import_source = read_import_source(validated_manifest)
 
-            review = read_plugin_review(MANIFEST_FIELDS.validate_python(manifest))
+            review = read_plugin_review(validated_manifest)
             plugin_list.append(
                 PluginListItem(
                     id=p.id,
                     created_by=p.created_by,
                     approved_by=review.approved_by if review else None,
-                    published_by=read_plugin_publisher(MANIFEST_FIELDS.validate_python(manifest)),
+                    published_by=read_plugin_publisher(validated_manifest),
                     security_scan_passed=review.security_scan_passed if review else False,
                     name=p.name,
                     version=p.version,
                     description=p.description,
                     source=manifest.get("source", {}),
-                    has_agent_skill_metadata=has_agent_skill_metadata(MANIFEST_FIELDS.validate_python(manifest)),
+                    has_agent_skill_metadata=has_agent_skill_metadata(validated_manifest),
+                    import_source=import_source.model_dump(exclude_none=True) if import_source is not None else None,
                     author=read_plugin_author(manifest.get("author")),
                     homepage=manifest.get("homepage"),
                     keywords=manifest.get("keywords"),
                     category=manifest.get("category"),
                     domain=manifest.get("domain"),
                     namespace=manifest.get("namespace"),
-                    installation_preference=get_installation_preference(MANIFEST_FIELDS.validate_python(manifest)),
+                    installation_preference=get_installation_preference(validated_manifest),
                     enabled=p.enabled,
                     created_at=p.created_at.isoformat() if p.created_at else None,
                     updated_at=p.updated_at.isoformat() if p.updated_at else None,
@@ -813,6 +820,8 @@ async def get_plugin(
             "homepage": manifest.get("homepage"),
             "keywords": manifest.get("keywords"),
             "category": manifest.get("category"),
+            "domain": manifest.get("domain"),
+            "namespace": manifest.get("namespace"),
             "installation_preference": get_installation_preference(manifest),
             "enabled": plugin.enabled,
             "created_at": plugin.created_at.isoformat() if plugin.created_at else None,

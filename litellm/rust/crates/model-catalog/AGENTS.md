@@ -58,6 +58,8 @@ Catalog errors use one opaque `Error` with typed causes and JSON Pointer accesso
 
 `model_info.rs` holds types only. The functions over it land with its first caller
 
+`listing.rs` reads a row's `litellm_provider` apart. `Listing::provider` is the provider that sells the row, as a call names it, whichever of that provider's lists the cost map put the row on (`vertex_ai-anthropic_models`, `bedrock_converse`). Ask it who sells a row instead of comparing or prefix-matching the raw string, and never write a list's spelling outside that file
+
 `resolve/` holds the catalog's general lookups. Each file is a port of named Python functions and says which. Which rows a call bills, and in which order, is completion_cost's rule and lives in litellm-cost's `candidates`, never here
 
 - `names.rs` builds the seven names `get_model_info` tries for a known provider (`Candidates::potential`)
@@ -97,6 +99,9 @@ A new `N`, image size or resolution in an existing key shape parses with no Rust
 
 - A row whose token tiers price input bills the whole call from the tier
   - The flat text token prices the tiers replace are dropped, and `BilledPrices::for_prompt(0)` is the only reader of them, since Python picks no tier for an empty prompt
+  - A suffixed key inside a tier (`_priority`, `_flex`, `_batches`, a band) bills nothing, and only a plain tier price replaces a flat one. Flat reasoning keeps main's rule, so a tier output or reasoning key of any suffix drops it, except an unbanded flat reasoning price while the first tier has no plain input price
+  - Only standard, unbanded flat prices bill beside tiers, flat reasoning aside. A first tier with a plain input price keeps main's reading, so such a row bills as before, except that a tier output set only with a suffix no longer zeroes the flat output. While the first tier has no plain input price the flat input and cache prices stand in the first band, while it prices no output the flat output and reasoning stand, and while no tier has a plain input or cache price the explicit and long-lived cache prices stand too
+  - A row whose tiers build no prompt band (a `range` tier mixed with a `max_results_range` tier, or one tier carrying both) reads as flat
   - A tier's missing cache-read and cache-write rates are that tier's input rate, and its missing reasoning rate is that tier's output rate
   - A token tier starts where the one before it ends, so a ladder written `[0, 128000], [128001, ...]` bills the second tier from token 128001
 - Result tiers are left out, since the search calculator prices them
@@ -111,4 +116,4 @@ A new `N`, image size or resolution in an existing key shape parses with no Rust
 
 `BUNDLED_REGISTRY` embeds the root `model_prices_and_context_window.json`, so the tests over it fail a JSON change with a bad value or a key no type reads
 
-`Catalog::problems` is the one definition of a mergeable cost map. The bundled test asserts it is empty, and the cost map guard workflow runs it on a pull request's JSON through `cargo run --bin check-registry <path>`
+`Catalog::problems` is the one definition of a mergeable cost map. The bundled test asserts it is empty, and the cost map guard workflow runs it on the cost map a pull request would merge into its base branch through `cargo run --bin check-registry <path>`

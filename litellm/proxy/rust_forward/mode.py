@@ -53,6 +53,12 @@ def rust_forward_mode(environ: Mapping[str, str]) -> RustForwardMode:
     return Mode.SUPERVISOR if switch.rust else Mode.DISABLED
 
 
+def served_behind_rust_gateway(environ: Mapping[str, str]) -> bool:
+    """Whether this process is the Python server the Rust gateway forwards to, so the gateway stores spend deliveries
+    this process has to apply."""
+    return environ.get(SUPERVISED_ENV) is not None
+
+
 def _wait_for_eof(fd: int) -> None:
     with contextlib.suppress(OSError):
         while os.read(fd, 4096):

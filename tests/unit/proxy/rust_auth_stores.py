@@ -226,6 +226,7 @@ class FakeAgentIdentityStore:
 class GroupBudget:
     spend: float = 0.0
     max_budget: float | None = None
+    soft_budget: float | None = None
     has_budget_windows: bool = False
 
 
@@ -240,12 +241,12 @@ class FakeModelAccessGroupStore:
             raise self.error
         return list(self.groups)[:limit]
 
-    async def find_budgets(self, names: Sequence[str]) -> list[tuple[str, float, float | None, bool]]:
+    async def find_budgets(self, names: Sequence[str]) -> list[tuple[str, float, float | None, float | None, bool]]:
         self.budget_lookups.append(tuple(names))
         if self.error is not None:
             raise self.error
         return [
-            (name, group.spend, group.max_budget, group.has_budget_windows)
+            (name, group.spend, group.max_budget, group.soft_budget, group.has_budget_windows)
             for name, group in self.groups.items()
             if name in names
         ]
@@ -342,6 +343,7 @@ class FakeUserStore:
         email_verified: bool | None = None,
         links_any_user: bool,
         use_writer: bool = False,
+        read_only: bool = False,
     ) -> str | None:
         self.sign_ins.append(
             (
@@ -351,6 +353,7 @@ class FakeUserStore:
                     "user_email": user_email,
                     "email_verified": email_verified,
                     "links_any_user": links_any_user,
+                    **({"read_only": True} if read_only else {}),
                 },
                 use_writer,
             )
@@ -516,14 +519,18 @@ def _answers_by_alias(
 
 @dataclass
 class FakeTeamStore:
-    """Team rows by id, shaped through ``LiteLLM_TeamTable``."""
+    """Team rows by id, shaped through ``LiteLLM_TeamTable``. ``during_writer_read`` runs inside every writer
+    read before it answers, standing in for a request the event loop runs while that read is in flight."""
 
     rows: dict[str, Mapping[str, object] | BaseModel | Exception] = field(default_factory=dict)
     writer: dict[str, Mapping[str, object] | BaseModel | Exception] | None = None
     lookups: list[tuple[str, bool]] = field(default_factory=list)
+    during_writer_read: Callable[[], Awaitable[None]] | None = None
 
     async def find_with_model_aliases(self, team_id: str, *, use_writer: bool = False) -> str | None:
         self.lookups.append((team_id, use_writer))
+        if use_writer and self.during_writer_read is not None:
+            await self.during_writer_read()
         source = self.writer if use_writer and self.writer is not None else self.rows
         return _answer(source.get(team_id), LiteLLM_TeamTable)
 

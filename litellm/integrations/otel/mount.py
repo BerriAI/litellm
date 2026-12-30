@@ -226,11 +226,9 @@ def instrument_fastapi_app(
         )
         from starlette.middleware.errors import ServerErrorMiddleware
 
+        from litellm.integrations.otel.plumbing.context import claim_server_span
         from litellm.integrations.otel.plumbing.named_trace import ArrivalTimedTracerProvider, forget_named_trace
-        from litellm.integrations.otel.trace_response import (
-            UpstreamFirstTraceResponsePropagator,
-            claim_server_span,
-        )
+        from litellm.integrations.otel.trace_response import UpstreamFirstTraceResponsePropagator
 
         def server_request_hook(span: "Span | None", scope: Mapping[str, object]) -> None:
             forget_named_trace()
@@ -299,7 +297,7 @@ def trace_response_headers(span: "Span | None") -> Mapping[str, str]:
         )
         from opentelemetry.instrumentation.propagators import get_global_response_propagator
 
-        from litellm.integrations.otel.trace_response import claim_server_span
+        from litellm.integrations.otel.plumbing.context import claim_server_span
     except ImportError:
         return MappingProxyType({})
     claim_server_span(span)

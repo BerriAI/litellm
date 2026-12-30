@@ -14,6 +14,7 @@ from litellm.constants import (
 )
 from litellm.proxy.hooks.batch_enqueued_tokens import (
     batch_enqueued_token_overcommits,
+    batch_enqueued_token_pools_raised,
     model_batch_enqueued_token_limits_are_valid,
     parse_model_batch_enqueued_token_limits,
     stored_model_batch_enqueued_token_limits,
@@ -87,6 +88,8 @@ async def reject_batch_allocations_over_pools(
         return
     requested: Final = parse_model_batch_enqueued_token_limits(requested_raw)
     stored: Final = stored_model_batch_enqueued_token_limits(stored_metadata)
+    if not batch_enqueued_token_pools_raised(requested, stored, pools, model_group_of, pool_group_of):
+        return
     overcommits: Final = batch_enqueued_token_overcommits(
         requested, stored, await _other_allocations(db, owner, owner_id), pools, model_group_of, pool_group_of
     )
