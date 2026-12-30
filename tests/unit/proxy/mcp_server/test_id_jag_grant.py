@@ -3,7 +3,9 @@ import logging
 import math
 from base64 import b64encode
 from collections.abc import Mapping, Sequence
+from functools import partial
 from typing import Final
+from unittest.mock import MagicMock
 
 import jwt
 import pytest
@@ -12,6 +14,7 @@ from fastapi import HTTPException
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy._types import IdJagRequestingApp, LiteLLM_JWTAuth, LiteLLMRoutes
 from litellm.proxy.auth import jwt as proxy_jwt
+from litellm.proxy.auth.auth_checks import get_user_object
 from litellm.proxy.auth.core import TEAM_HEADER
 from litellm.proxy.auth.jwt import ID_JAG_TYP, AssertionRejection
 from litellm.proxy.mcp_server.gateway_dcr_flow import (
@@ -40,7 +43,9 @@ from litellm.proxy.mcp_server.id_jag_grant import (
     select_team,
     subject_resolver,
 )
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
+from tests.unit.proxy.rust_auth_stores import RustAuthStores, SignInUserStore
 
 ISSUER = "https://idp.example.com"
 GATEWAY = "https://gateway.example.com"
@@ -509,7 +514,7 @@ class _Reader:
         return list(self.team_ids)
 
 
-async def _known_user(user_id: str, user_email: str | None) -> str | None:
+async def _known_user(user_id: str, user_email: str | None, original_user_id: str | None) -> str | None:
     return user_id if user_id in {"okta-user-1", "u-mapped"} else None
 
 
@@ -600,7 +605,7 @@ async def test_an_assertion_whose_lookup_reaches_another_user_stored_under_an_af
     )
     monkeypatch.setattr(proxy_server, "proxy_config", loaded)
 
-    async def lookup_user(user_id: str, user_email: str | None) -> str | None:
+    async def lookup_user(user_id: str, user_email: str | None, original_user_id: str | None) -> str | None:
         return stored.get(user_id) or (None if user_email is None else stored.get(user_email))
 
     resolve: Final = subject_resolver(
@@ -608,6 +613,55 @@ async def test_an_assertion_whose_lookup_reaches_another_user_stored_under_an_af
     )
 
     assert await resolve(_claims(sub=sub), None) == expected
+
+
+@pytest.mark.parametrize(
+    ("sub", "stored", "granted"),
+    [
+        pytest.param(
+            "jl1_example", {"user_id": "u-jl1", "sso_user_id": "jl1_example"}, "u-jl1", id="sso id linked as sent"
+        ),
+        pytest.param("jl2_example", {"user_id": "jl2"}, "jl2", id="plain row for the mapped id"),
+        pytest.param(
+            "jl3_example",
+            {"user_id": "jl3_example", "sso_user_id": "jl3_example"},
+            SubjectTokenRefusal(error="invalid_grant", description=REJECTED_ASSERTION),
+            id="row stored under the affixed id",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_assertion_with_no_email_reaches_the_user_its_subject_was_linked_to_as_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    sub: str,
+    stored: dict[str, str],
+    granted: str | SubjectTokenRefusal,
+):
+    from litellm.proxy import proxy_server
+
+    loaded: Final = proxy_server.ProxyConfig()
+    loaded._load_yaml_settings_stores({"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}]}})
+    monkeypatch.setattr(proxy_server, "proxy_config", loaded)
+    rust_auth_stores.user = SignInUserStore(rows={stored["user_id"]: stored})
+    get_user: Final = partial(
+        get_user_object,
+        prisma_client=MagicMock(),
+        user_api_key_cache=UserApiKeyCache(),
+        user_id_upsert=False,
+        check_db_only=True,
+    )
+
+    identity: Final = await identity_from_id_jag(
+        _redemption(_assertion(sub=sub), team_id="team-ops"),
+        prerequisites=IdJagPrerequisites(**EVERY_GATE_HOLDS),
+        decode=_Verifier(),
+        resolve_subject=subject_resolver(
+            _Reader(), proxy_user_lookup(get_user), _two_teams, proxy_deactivated_lookup(get_user)
+        ),
+    )
+
+    assert (identity.user_id if isinstance(identity, AssertionIdentity) else identity) == granted
 
 
 @pytest.mark.parametrize(
@@ -788,14 +842,14 @@ async def test_a_scope_claim_naming_no_scope_is_refused_instead_of_buying_the_un
 async def test_a_linked_sso_account_resolves_by_its_provider_subject_without_an_email_claim():
     """An SSO login stores the provider subject as ``sso_user_id`` on a user whose ``user_id`` is
     something else, so the lookup must offer the subject as both, with no email to fall back on."""
-    async def get_user(*, user_id, user_email, sso_user_id):
+    async def get_user(*, user_id, user_email, sso_user_id, original_user_id):
         if sso_user_id == "00u-okta-subject" and user_email is None:
             return LiteLLM_UserTable(user_id="local-user-7", user_email=None)
         return None
 
     lookup = proxy_user_lookup(get_user)
-    assert await lookup("00u-okta-subject", None) == "local-user-7"
-    assert await lookup("nobody", None) is None
+    assert await lookup("00u-okta-subject", None, None) == "local-user-7"
+    assert await lookup("nobody", None, None) is None
 
 
 @pytest.mark.parametrize("email", ["eve@evil.example", None])

@@ -20,7 +20,6 @@ from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from pydantic_core import to_json
 from fastapi import HTTPException, Request, status
 
 import litellm
@@ -65,7 +64,7 @@ from litellm.router_api import RouterRegistry
 from litellm.types.mcp import MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
-from tests.unit.proxy.rust_auth_stores import FakeUserStore, RustAuthStores
+from tests.unit.proxy.rust_auth_stores import RustAuthStores, SignInUserStore
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 from tests.unit.redis.stores.cache_invalidation_double import FakeChannel
 
@@ -2962,42 +2961,6 @@ async def test_get_user_object_cache_miss_reads_the_rust_store_which_reports_its
     assert await _db_service_call_types(db_success_hook) == ()
 
 
-class _SignInUserStore(FakeUserStore):
-    async def resolve(
-        self,
-        user_id: str,
-        *,
-        sso_user_id: str | None = None,
-        user_email: str | None = None,
-        email_verified: bool | None = None,
-        links_any_user: bool,
-        use_writer: bool = False,
-        read_only: bool = False,
-    ) -> str | None:
-        self.sign_ins.append(({"user_id": user_id, "sso_user_id": sso_user_id, "read_only": read_only}, use_writer))
-        rows: Final = self._source(use_writer)
-        stored: Final = tuple(row for row in rows.values() if not isinstance(row, Exception))
-        by_sso: Final = next((row for row in stored if sso_user_id and row.get("sso_user_id") == sso_user_id), None)
-        found: Final = rows.get(user_id) or by_sso
-        if isinstance(found, Mapping):
-            return to_json({"organization_memberships": [], **found}).decode()
-        by_email: Final = next(
-            (
-                row
-                for row in stored
-                if user_email is not None
-                and str(row.get("user_email") or "").casefold() == user_email.casefold()
-                and (sso_user_id is None or row.get("sso_user_id") is None)
-            ),
-            None,
-        )
-        if by_email is None:
-            return None
-        linked: Final = by_email if read_only or sso_user_id is None else {**by_email, "sso_user_id": sso_user_id}
-        rows[str(linked["user_id"])] = linked
-        return to_json({"organization_memberships": [], **linked}).decode()
-
-
 @pytest.fixture
 def strip_suffix_and_prefix_rules(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy import proxy_server
@@ -3038,7 +3001,7 @@ async def test_a_sign_in_refused_for_reaching_a_user_stored_under_an_affixed_id_
 ) -> None:
     person: Final = f"zx{uuid.uuid4().hex[:8]}"
     affixed: Final = _affixed_admin(person, match)
-    rust_auth_stores.user = _SignInUserStore(rows={str(affixed["user_id"]): affixed})
+    rust_auth_stores.user = SignInUserStore(rows={str(affixed["user_id"]): affixed})
     cache: Final = UserApiKeyCache()
 
     with pytest.raises(UserNotFoundError):
@@ -3057,7 +3020,7 @@ async def test_a_sign_in_right_after_a_lookup_found_no_user_is_still_refused_for
 ) -> None:
     person: Final = f"zy{uuid.uuid4().hex[:8]}"
     affixed: Final = _affixed_admin(person, "email")
-    rust_auth_stores.user = _SignInUserStore(rows={str(affixed["user_id"]): affixed})
+    rust_auth_stores.user = SignInUserStore(rows={str(affixed["user_id"]): affixed})
     cache: Final = UserApiKeyCache()
 
     with pytest.raises(UserNotFoundError):
@@ -3084,7 +3047,7 @@ async def test_a_mapped_sign_in_reaches_the_plain_user_its_sso_id_was_linked_to(
         "sso_user_id": f"{person}_example" if linked_as == "sent" else person,
         "user_role": "proxy_admin",
     }
-    rust_auth_stores.user = _SignInUserStore(rows={f"u-{person}": employee})
+    rust_auth_stores.user = SignInUserStore(rows={f"u-{person}": employee})
 
     user, _, effective_user_id = await GrantResolver(MagicMock(), UserApiKeyCache()).resolve_identity(
         UserLookup(

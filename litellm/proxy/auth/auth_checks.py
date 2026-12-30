@@ -3162,9 +3162,16 @@ async def _find_sign_in_user(
 
 
 async def find_sso_user_read_only(
-    prisma_client: PrismaClient, user_id: str, user_email: str | None, email_verified: bool | None
+    prisma_client: PrismaClient,
+    user_id: str,
+    user_email: str | None,
+    email_verified: bool | None,
+    original_user_id: str | None,
 ) -> LiteLLM_UserTable | None:
-    return await _find_sign_in_user(prisma_client, user_id, user_id, user_email, email_verified, use_writer=True)
+    found: Final = await _sign_in_user_read_only(
+        prisma_client, user_id, user_id, user_email, email_verified, original_user_id, use_writer=True
+    )
+    return None if found is None or _reaches_another_affixed_user(found, user_id) else found
 
 
 def _user_id_affixes_set() -> bool:
@@ -3177,6 +3184,10 @@ def _is_affixed_user_id(user_id: str) -> bool:
     from litellm.proxy.proxy_server import proxy_config  # noqa: PLC0415  # proxy_server imports this module
 
     return proxy_config.mapped_user_id(user_id).original_user_id is not None
+
+
+def _reaches_another_affixed_user(matched: LiteLLM_UserTable, user_id: str) -> bool:
+    return matched.user_id != user_id and _is_affixed_user_id(matched.user_id)
 
 
 async def _sign_in_user_read_only(
@@ -3208,7 +3219,7 @@ async def _user_linked_as_sent_unless_refused(
     )
     if matched is None:
         return None
-    if matched.user_id != user_id and _is_affixed_user_id(matched.user_id):
+    if _reaches_another_affixed_user(matched, user_id):
         raise UserNotFoundError(user_id=user_id)
     return matched if original_user_id is not None and matched.sso_user_id == original_user_id else None
 

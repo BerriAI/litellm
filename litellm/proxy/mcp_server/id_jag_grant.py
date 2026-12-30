@@ -282,10 +282,13 @@ class ResolveSubject(Protocol):
 
 
 class LookupUser(Protocol):
-    """Injected ``(user_id, user_email)`` lookup: the stored id of the existing litellm user the
-    claims name, ``None`` when the gateway knows no such user. Raises on a database outage."""
+    """Injected ``(user_id, user_email, original_user_id)`` lookup: the stored id of the existing litellm
+    user the claims name, ``None`` when the gateway knows no such user. ``original_user_id`` is the id the
+    claims sent when ``strip_user_id_affixes`` turned it into ``user_id``. Raises on a database outage."""
 
-    def __call__(self, user_id: str, user_email: str | None, /) -> Awaitable[str | None]: ...
+    def __call__(
+        self, user_id: str, user_email: str | None, original_user_id: str | None, /
+    ) -> Awaitable[str | None]: ...
 
 
 class LookupTeams(Protocol):
@@ -300,17 +303,20 @@ class LookupDeactivated(Protocol):
 
 class GetUser(Protocol):
     def __call__(
-        self, *, user_id: str, user_email: str | None, sso_user_id: str
+        self, *, user_id: str, user_email: str | None, sso_user_id: str, original_user_id: str | None = None
     ) -> Awaitable[LiteLLM_UserTable | None]: ...
 
 
 def proxy_user_lookup(get_user: GetUser) -> LookupUser:
     """``LookupUser`` over the proxy's user table. The assertion's subject is matched as the
     local ``user_id`` and as the ``sso_user_id`` an SSO login linked, the way the JWT and SSO
-    login paths match it, so a linked account needs no email claim."""
+    login paths match it, so a linked account needs no email claim. A subject a strip rule changed
+    also matches the ``sso_user_id`` it was sent as."""
 
-    async def lookup_user(user_id: str, user_email: str | None) -> str | None:
-        user: Final = await get_user(user_id=user_id, user_email=user_email, sso_user_id=user_id)
+    async def lookup_user(user_id: str, user_email: str | None, original_user_id: str | None) -> str | None:
+        user: Final = await get_user(
+            user_id=user_id, user_email=user_email, sso_user_id=user_id, original_user_id=original_user_id
+        )
         return None if user is None else user.user_id
 
     return lookup_user
@@ -355,7 +361,7 @@ def subject_resolver(
                 error="invalid_grant",
                 description="the assertion's subject email is missing or outside the allowed domain",
             )
-        user_id: Final = await lookup_user(claimed.user_id, user_email)
+        user_id: Final = await lookup_user(claimed.user_id, user_email, claimed.original_user_id)
         if user_id is None:
             return None
         if user_id != claimed.user_id and _mapped_subject(user_id).original_user_id is not None:

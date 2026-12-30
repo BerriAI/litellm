@@ -43,6 +43,7 @@ from litellm.proxy.management_endpoints.ui_sso import (
     MicrosoftSSOHandler,
     CliSsoTeamDetail,
     SSOAuthenticationHandler,
+    _admit_cli_sso_user,
     _complete_cli_sso_from_browser_session,
     _complete_cli_sso_callback_session,
     _insert_sso_user_or_find_concurrent_insert,
@@ -66,7 +67,7 @@ from litellm.types.proxy.management_endpoints.ui_sso import (
 )
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy.auth._user_table import UserTable, prisma_over, user_row, user_store_over
-from tests.unit.proxy.rust_auth_stores import FakeUserStore, RustAuthStores
+from tests.unit.proxy.rust_auth_stores import FakeUserStore, RustAuthStores, SignInUserStore
 
 
 @pytest.mark.asyncio
@@ -10472,6 +10473,66 @@ async def test_cli_admitted_first_sign_in_retries_only_if_the_same_subject_won_t
             await _sync_admitted_cli_sso_user(prisma, claims, before, "idp-subject", None, "company-team")
         assert error.value.status_code == 403
         assert (table.row("member").sso_user_id, table.row("member").user_role) == ("other-subject", "proxy_admin")
+
+
+@pytest.mark.parametrize(
+    ("sent_id", "email", "stored", "admitted"),
+    [
+        pytest.param(
+            "cl1_example", None, LiteLLM_UserTable(user_id="cl1", teams=["company-team"]), "cl1", id="mapped id"
+        ),
+        pytest.param(
+            "cl2_example",
+            None,
+            LiteLLM_UserTable(user_id="u-cl2", sso_user_id="cl2_example", teams=["company-team"]),
+            "u-cl2",
+            id="sso id linked as sent",
+        ),
+        pytest.param(
+            "cl3",
+            "cl3@corp.example",
+            LiteLLM_UserTable(
+                user_id="cl3_example", user_email="cl3@corp.example", user_role="proxy_admin", teams=["company-team"]
+            ),
+            403,
+            id="email of a user stored under an affixed id",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_cli_login_needing_default_team_membership_is_admitted_as_the_user_the_strip_rule_maps_to(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    sent_id: str,
+    email: str | None,
+    stored: LiteLLM_UserTable,
+    admitted: str | int,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    loaded: Final = proxy_server.ProxyConfig()
+    loaded._load_yaml_settings_stores(
+        {"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}, {"prefix": "ext-"}]}}
+    )
+    monkeypatch.setattr(proxy_server, "proxy_config", loaded)
+    rust_auth_stores.user = SignInUserStore()
+    prisma: Final = prisma_over(UserTable(stored))
+    prisma.writer_db.litellm_teamtable.find_many = AsyncMock(return_value=[LiteLLM_TeamTable(team_id="company-team")])
+
+    async def admitted_as() -> str | int:
+        try:
+            user, _ = await _admit_cli_sso_user(
+                prisma,
+                CustomOpenID(id=sent_id, email=email, provider="generic", team_ids=[]),
+                sent_id,
+                email,
+                "company-team",
+            )
+        except HTTPException as denied:
+            return denied.status_code
+        return user.user_id
+
+    assert await admitted_as() == admitted
 
 
 @pytest.mark.asyncio

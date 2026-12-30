@@ -51,12 +51,13 @@ from litellm.redis.stores.router_cooldowns import RouterCooldownStore
 from litellm.router_utils.cooldown_cache import CooldownCache
 from litellm.rust_bridge._rust import RustAuth, RustAuthSettings, RustDenial, RustIdentity
 from litellm.types.agents import AgentResponse
+from litellm.types.proxy.agent_identity import NO_PERSON, AgentIdentityFailure
 from litellm.types.integrations.slack_alerting import Litellm_EntityType
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 from tests.unit.caching.redis_batch_double import FakeNatives, fake_send
 from tests.unit.proxy.auth import test_budget_refusal_alert as refusal_tests
-from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
+from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, SignInUserStore, install_rust_auth_stores
 from tests.unit.redis.stores.auth_cache_double import shared_cache
 from tests.unit.redis.stores.test_router_cooldowns import FakeCooldowns
 
@@ -211,6 +212,42 @@ async def test_an_okta_agents_delegated_person_resolves_to_the_user_its_claims_n
     person: Final = await _host(prisma_client=MagicMock(spec=PrismaClient)).okta_person({"sub": "person-1"})
 
     assert person == "person-1"
+
+
+@pytest.mark.parametrize(
+    ("sub", "stored", "person"),
+    [
+        pytest.param(
+            "ok1_example",
+            {"user_id": "u-ok1", "sso_user_id": "ok1_example", "user_role": "internal_user"},
+            "u-ok1",
+            id="sso id linked as sent",
+        ),
+        pytest.param(
+            "ok2_example", {"user_id": "ok2", "user_role": "internal_user"}, "ok2", id="plain row for the mapped id"
+        ),
+        pytest.param(
+            "ok3_example",
+            {"user_id": "ok3_example", "sso_user_id": "ok3_example", "user_role": "internal_user"},
+            NO_PERSON,
+            id="row stored under the affixed id",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_okta_agents_delegated_person_reaches_the_user_its_id_was_linked_to_as_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    sub: str,
+    stored: dict[str, str],
+    person: str | AgentIdentityFailure,
+) -> None:
+    loaded: Final = proxy_server.ProxyConfig()
+    loaded._load_yaml_settings_stores({"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}]}})
+    monkeypatch.setattr(proxy_server, "proxy_config", loaded)
+    rust_auth_stores.user = SignInUserStore(rows={stored["user_id"]: stored})
+
+    assert await _host(prisma_client=MagicMock(spec=PrismaClient)).okta_person({"sub": sub}) == person
 
 
 @pytest.mark.asyncio

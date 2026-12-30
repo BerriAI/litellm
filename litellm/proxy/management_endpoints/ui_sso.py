@@ -2529,15 +2529,23 @@ async def _find_cli_sso_user_for_admission(
     provider_id: Final = claims.get("id")
     email: Final = claims.get("email")
     email_verified: Final = read_email_verified(claims.get("email_verified"))
-    for sso_id in sso_lookup_user_ids(alternate_user_id, provider_id if isinstance(provider_id, str) else None):
+    lookups: Final = tuple(
+        _strip_rule_user_id(sso_id)
+        for sso_id in sso_lookup_user_ids(alternate_user_id, provider_id if isinstance(provider_id, str) else None)
+    )
+    for lookup in lookups:
         try:
             user: LiteLLM_UserTable | None = await find_sso_user_read_only(
-                prisma_client, sso_id, normalize_email(email) if isinstance(email, str) else None, email_verified
+                prisma_client,
+                lookup.user_id,
+                normalize_email(email) if isinstance(email, str) else None,
+                email_verified,
+                lookup.original_user_id,
             )
         except Exception as error:
             raise HTTPException(status_code=503, detail="User membership is temporarily unavailable") from error
         if user is not None:
-            return user, sso_id
+            return user, lookup.user_id
     return None
 
 

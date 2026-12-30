@@ -111,7 +111,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.auth_cache.handle import TeamRoster
 from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
-from litellm.rust_bridge._rust import RustDatabaseFailure
+from litellm.rust_bridge._rust import RustDatabaseFailure, jwt_claims
 from litellm.types.agents import AgentResponse
 from litellm.types.proxy.agent_identity import NO_PERSON, AgentIdentityFailure, ManagedAgentContext
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
@@ -835,6 +835,7 @@ class PythonAuthHost:
         user_id: Final = reading.effective_user_id
         if not user_id:
             return NO_PERSON
+        sent_user_id: Final = jwt_claims(dict(claims), self.litellm_jwtauth).effective_user_id
         forget_missing_user(user_id)
         try:
             resolved: Final = await self.resolve_user_identity(
@@ -844,7 +845,7 @@ class PythonAuthHost:
                 False,
                 None,
                 read_email_verified(claims.get("email_verified")),
-                None,
+                None if sent_user_id == user_id else sent_user_id,
             )
         except (
             *DB_CONNECTION_ERROR_TYPES,
