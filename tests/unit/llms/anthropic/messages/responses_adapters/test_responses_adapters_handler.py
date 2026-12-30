@@ -4738,10 +4738,10 @@ def test_recovered_replay_snapshot_and_logging_tolerate_uncopyable_pydantic_mess
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
-async def test_responses_adapter_bills_a_timed_out_resend_without_rejected_reasoning(
+async def test_responses_adapter_bills_a_timed_out_resend_without_replayed_thinking_blocks(
     reject_then_hold_host: StartRejectThenHoldHost, stream: bool
 ) -> None:
-    host: Final = await reject_then_hold_host(REJECTED_REPLAYED_REASONING)
+    host: Final = await reject_then_hold_host(REJECTED_REPLAYED_REASONING, REJECTED_REPLAYED_REASONING)
 
     with pytest.raises(litellm.Timeout) as raised:
         await litellm.anthropic.messages.acreate(
@@ -4755,7 +4755,7 @@ async def test_responses_adapter_bills_a_timed_out_resend_without_rejected_reaso
             stream=stream,
         )
 
-    assert ["encrypted_content" in json.dumps(body["input"]) for body in host.bodies] == [True, False]
+    assert ["encrypted_content" in json.dumps(body["input"]) for body in host.bodies] == [True, False, False]
     assert _provider_billed_the_failure(raised.value)
 
 
