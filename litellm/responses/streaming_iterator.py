@@ -3146,7 +3146,8 @@ class GuardedResponsesWsFrame:
     Presidio ``pii_tokens`` the walk masked with, which the handler needs to unmask the provider's reply, how
     to bill the turn as its own failed request when the deployment then refuses it, and each managed file the
     frame names that the key may read, mapped to its provider file id per deployment as on HTTP, and the guardrail
-    run markers and policy pipelines the turn's deployment-level guardrail hooks read, as an HTTP request carries them."""
+    run markers, policy pipelines, and applied guardrails of the frame's walk, which the turn's deployment-level
+    guardrail hooks and its spend row read, as an HTTP request carries them."""
 
     frame: str
     guardrail_information: tuple[Mapping[str, object], ...] = ()

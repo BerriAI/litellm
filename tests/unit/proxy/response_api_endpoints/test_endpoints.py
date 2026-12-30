@@ -4862,6 +4862,29 @@ class TestResponsesWSFirstFrameModelAuth:
         assert admitted["litellm_metadata"] == {"guardrails": ["key-required"]}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "selection",
+        [{"guardrails": ["frame-pick"]}, {"metadata": {"guardrails": ["frame-pick"]}}],
+        ids=["top-level", "metadata"],
+    )
+    async def test_frame_guard_hands_each_turn_the_guardrails_its_own_frame_applied(
+        self, selection: dict[str, object]
+    ):
+        from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
+
+        key_required: Final = _FrameGuardrail("key-required")
+        frame_pick: Final = _FrameGuardrail("frame-pick")
+        admitted: Final = {"model": "gpt-4o-mini", "litellm_metadata": {"guardrails": ["key-required"]}}
+
+        with _guardrails_on(key_required, frame_pick) as proxy_logging_obj:
+            guard: Final = _responses_ws_frame_guard(admitted, _key(), proxy_logging_obj, MagicMock())
+            picked: Final = await guard(json.dumps({"type": "response.create", "input": "hi", **selection}))
+            plain: Final = await guard(json.dumps({"type": "response.create", "input": "again"}))
+
+        assert set(picked.guardrail_state["applied_guardrails"]) == {"key-required", "frame-pick"}
+        assert set(plain.guardrail_state["applied_guardrails"]) == {"key-required"}
+
+    @pytest.mark.asyncio
     async def test_frame_guard_forwards_string_metadata_named_like_a_pick_without_running_it(self):
         from litellm.proxy._types import LiteLLM_TeamTable
         from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard

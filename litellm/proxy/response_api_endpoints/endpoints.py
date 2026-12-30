@@ -2464,6 +2464,7 @@ _GUARDRAIL_INFORMATION: Final = TypeAdapter(list[dict[str, object]])
 _PII_TOKENS: Final = TypeAdapter(dict[str, str])
 _GUARDRAIL_INFORMATION_KEY: Final = "standard_logging_guardrail_information"
 _GUARDRAIL_PIPELINES_KEY: Final = "_guardrail_pipelines"
+_APPLIED_GUARDRAILS_KEY: Final = "applied_guardrails"
 _GUARDED_FRAME_FIELDS: Final = ("input", "instructions", "tools", "tool_choice", "extra_body")
 _CLIENT_METADATA_KEYS: Final = ("metadata", "litellm_metadata")
 _CLIENT_GUARDRAIL_SELECTORS: Final = ("guardrails", "guardrail_config", "policies")
@@ -3092,7 +3093,7 @@ def _turn_guardrail_state(data: Mapping[str, object]) -> Mapping[str, object]:
     return MappingProxyType(
         {
             key: values
-            for key in (PRE_CALL_EXECUTED_GUARDRAILS_KEY, _GUARDRAIL_PIPELINES_KEY)
+            for key in (PRE_CALL_EXECUTED_GUARDRAILS_KEY, _GUARDRAIL_PIPELINES_KEY, _APPLIED_GUARDRAILS_KEY)
             if (values := [*chain.from_iterable(_listed(bucket.get(key)) for bucket in buckets)])
         }
     )
