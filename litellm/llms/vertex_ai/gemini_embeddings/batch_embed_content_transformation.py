@@ -580,7 +580,8 @@ def vertex_batch_row_audio_track_extraction_enabled(optional_params: Mapping[str
 
 
 def _embed_content_request_fields(optional_params: Mapping[str, object]) -> Mapping[str, object]:
-    return {**extra_body_fields(optional_params), **_embed_content_config(optional_params)}
+    config: Final = _embed_content_config(optional_params)
+    return {**_extra_body_beside_config(extra_body_fields(optional_params), bool(config)), **config}
 
 
 def _turns_on_audio_track_extraction(config: object) -> bool:

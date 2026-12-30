@@ -1527,6 +1527,11 @@ async def test_gemini_batch_embedding_cache_hits_give_a_videos_extracted_audio_t
             (200, 0),
             id="named-param-off-over-extra-body",
         ),
+        pytest.param(
+            {"audio_track_extraction": False, "extra_body": {"embed_content_config": {"audio_track_extraction": True}}},
+            (200, 0),
+            id="named-param-off-over-a-snake-case-extra-body-config",
+        ),
         pytest.param({"embedContentConfig": {"audioTrackExtraction": True}}, (100, 100), id="top-level-config"),
         pytest.param(
             {"embed_content_config": {"audio_track_extraction": True}}, (100, 100), id="top-level-snake-case-config"
