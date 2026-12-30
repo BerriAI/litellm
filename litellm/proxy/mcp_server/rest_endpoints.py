@@ -89,6 +89,7 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import ProxyLogging
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    read_json_route_body,
     safe_get_request_headers,
 )
 from litellm.types.mcp import MCPAuth
@@ -1495,9 +1496,10 @@ if MCP_AVAILABLE:
         )
 
         reject_disallowed_mcp_client(request.headers, user_api_key_dict)
+        raw_body: Final = await read_json_route_body(request)
         try:
             user_api_key_dict = await acting_user_auth(user_api_key_dict)
-            body: Final = await request.json()
+            body: Final = json.loads(raw_body)
 
             tool_name: Final[str | None] = body.get("name")
             decoded_body: Final = _DECODED_JSON.validate_python(body)
