@@ -19,15 +19,13 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+from litellm.proxy.auth import auth_checks as _auth_checks
 from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module exports
     _cache_access_object,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _cache_key_object,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _cache_team_object,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _get_team_object_from_cache,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     cache_access_object,
-    cache_key_object,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
-    cache_team_object,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
-    get_team_object_from_cache,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.cache_invalidation_pubsub import broadcast_evictions, evict_local, evict_shared
@@ -54,6 +52,10 @@ from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
     from prisma import Json
+
+cache_key_object: Final = _auth_checks.cache_key_object
+cache_team_object: Final = _auth_checks.cache_team_object
+get_team_object_from_cache: Final = _auth_checks.get_team_object_from_cache
 
 router: Final = APIRouter(
     tags=["access group management"],

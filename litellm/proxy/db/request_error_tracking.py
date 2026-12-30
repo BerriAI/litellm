@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 from pydantic import TypeAdapter
 
 from litellm._internal_context import with_service_target
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.constants import (
     MAX_REDIS_BUFFER_DEQUEUE_COUNT,
     REDIS_REQUEST_ERRORS_BUFFER_KEY,
@@ -220,7 +220,7 @@ async def commit_request_errors_to_db(
         except asyncio.CancelledError:
             raise RequestErrorCommitCancelled(_rows_from(chunks, index)) from None
         except Exception:  # noqa: BLE001 -- keep the chunks already written, hand back the rest for retry
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Request error tracking - statement %d of %d failed, %d rows go back for retry",
                 index + 1,
                 len(chunks),
@@ -228,7 +228,7 @@ async def commit_request_errors_to_db(
                 exc_info=True,
             )
             return _rows_from(chunks, index)
-        verbose_proxy_logger.debug("Request error tracking - committed %d aggregated rows in one statement", len(chunk))
+        verbose_db_logger.debug("Request error tracking - committed %d aggregated rows in one statement", len(chunk))
     return _NO_COUNTS
 
 
@@ -287,7 +287,7 @@ class RequestErrorRedisBuffer:
         )
         overflowed: Final = REDIS_TRANSACTION_BUFFER_MAX_LEN > 0 and pre_trim_len > REDIS_TRANSACTION_BUFFER_MAX_LEN
         if overflowed:
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Redis transaction buffer %s exceeded cap of %d; dropped %d oldest entry(s)",
                 REDIS_REQUEST_ERRORS_BUFFER_KEY,
                 REDIS_TRANSACTION_BUFFER_MAX_LEN,
@@ -318,7 +318,7 @@ class RequestErrorRedisBuffer:
                 raise RequestErrorCommitCancelled(fold_counts(_buffered_counts(entries))) from None
             raise
         except Exception:  # noqa: BLE001 -- fold what was already popped; unread entries stay queued in Redis
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Request error tracking - Redis read failed, folding the entries already popped", exc_info=True
             )
         if drained_cleanly:
@@ -343,15 +343,13 @@ class RequestErrorRedisBuffer:
         try:
             await self.push(uncommitted)
         except Exception:  # noqa: BLE001 -- the rows go back to the caller's accumulator instead
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Request error tracking - Redis re-queue failed, keeping %d rows in memory",
                 len(uncommitted),
                 exc_info=True,
             )
             return uncommitted
-        verbose_proxy_logger.warning(
-            "Request error tracking - re-queued %d uncommitted rows to Redis", len(uncommitted)
-        )
+        verbose_db_logger.warning("Request error tracking - re-queued %d uncommitted rows to Redis", len(uncommitted))
         return _NO_COUNTS
 
 
@@ -373,7 +371,7 @@ async def flush_request_errors(
         await redis_buffer.push(snapshot)
     except Exception:  # noqa: BLE001 -- a failed push must not stop the scheduler
         accumulator.restore(snapshot)
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "Request error tracking - failed to buffer %d rows, retrying on the next flush",
             len(snapshot),
             exc_info=True,
@@ -385,7 +383,7 @@ async def flush_request_errors(
         accumulator.restore(cancelled.uncommitted)
         raise
     except Exception:  # noqa: BLE001 -- entries still in Redis are drained by the next flush
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "Request error tracking - leader drain failed, buffered rows stay in Redis for the next flush",
             exc_info=True,
         )
