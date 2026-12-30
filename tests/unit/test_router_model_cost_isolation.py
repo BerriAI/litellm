@@ -4139,20 +4139,20 @@ def test_capability_flags_propagate_from_deployment_model_info_to_shared_key():
 
 
 @pytest.mark.parametrize("override_first", [True, False], ids=["override-first", "override-last"])
-@pytest.mark.parametrize(
-    ("backend_model", "has_shared_window"),
-    [("gemini/gemini-4-argon", True), ("openai/gpt-4o-mini", False)],
-    ids=["row-with-shared-window", "row-without-shared-window"],
-)
+@pytest.mark.parametrize("catalog_window", [1000, None], ids=["row-with-shared-window", "row-without-shared-window"])
 def test_a_shared_context_window_override_stays_on_the_deployment_that_set_it(
-    backend_model: str, has_shared_window: bool, override_first: bool
+    catalog_window: int | None, override_first: bool
 ) -> None:
-    catalog_window: Final = litellm.get_model_info(model=backend_model)["max_context_tokens"]
+    backend_model: Final = "openai/context-window-isolation-check"
+    catalog_row: Final = {
+        "litellm_provider": "openai",
+        "mode": "chat",
+        **({} if catalog_window is None else {"max_context_tokens": catalog_window}),
+    }
     override_id: Final = "context-window-override-deployment"
     plain_id: Final = "context-window-plain-deployment"
     model_keys: Final = {
-        key: copy.deepcopy(litellm.model_cost.get(key))
-        for key in (backend_model, backend_model.partition("/")[2], override_id, plain_id)
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in (backend_model, override_id, plain_id)
     }
     override_deployment: Final = {
         "model_name": "overridden-window",
@@ -4164,6 +4164,8 @@ def test_a_shared_context_window_override_stays_on_the_deployment_that_set_it(
         "litellm_params": {"model": backend_model},
         "model_info": {"id": plain_id},
     }
+    litellm.model_cost[backend_model] = catalog_row
+    publish(litellm.model_cost)
     try:
         Router(
             model_list=[override_deployment, plain_deployment]
@@ -4172,8 +4174,6 @@ def test_a_shared_context_window_override_stays_on_the_deployment_that_set_it(
         )
         litellm.get_model_info.cache_clear()
 
-        assert (catalog_window is not None) is has_shared_window
-        assert catalog_window != 4321
         assert litellm.get_model_info(model=backend_model)["max_context_tokens"] == catalog_window
         assert litellm.get_model_info(model=override_id)["max_context_tokens"] == 4321
     finally:

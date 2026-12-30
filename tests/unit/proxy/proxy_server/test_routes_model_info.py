@@ -482,7 +482,9 @@ def _enriched_model_info(monkeypatch, litellm_params: dict, model_info: dict) ->
 
 
 @pytest.mark.parametrize("override", [{}, {"max_context_tokens": 500000}], ids=["cost-map", "deployment-override"])
-def test_get_proxy_model_info_reports_the_shared_context_window(monkeypatch, local_model_cost_map, override):
+def test_get_proxy_model_info_reports_the_shared_context_window(
+    monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None, override: Mapping[str, int]
+) -> None:
     row: Final = litellm.model_cost["gemini/gemini-4-argon"]
     info: Final = _enriched_model_info(
         monkeypatch, {"model": "gemini/gemini-4-argon"}, {"id": "dep-argon", "db_model": True, **override}
