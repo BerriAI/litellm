@@ -1263,7 +1263,7 @@ def _sets_well_formed_stream_options(extra_body: Mapping[str, object]) -> bool:
     if extra_body["stream_options"] is None:
         return True
     stream_options: Final = as_str_mapping(extra_body["stream_options"])
-    return stream_options is not None and isinstance(stream_options.get("include_usage", False), bool)
+    return stream_options is not None and isinstance(stream_options.get("include_usage"), bool | None)
 
 
 def _asks_for_usage(stream_options: object) -> bool:

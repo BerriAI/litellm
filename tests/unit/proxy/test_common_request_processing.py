@@ -15053,6 +15053,13 @@ class TestApplyStreamUsageTracking:
                 id="extra-body-nulls-stream-options",
             ),
             pytest.param(
+                {},
+                {"stream": True, "extra_body": {"stream_options": {"include_usage": None}}},
+                {"stream_options": {"include_usage": True}},
+                True,
+                id="extra-body-nulls-include-usage",
+            ),
+            pytest.param(
                 {"always_include_stream_usage": True},
                 {"stream": True, "extra_body": {"stream_options": {}}},
                 {"stream_options": {"include_usage": True}},
