@@ -149,9 +149,7 @@ _Listed = TypeVar("_Listed")
 _Row = TypeVar("_Row", bound=Mapping[str, object])
 
 
-def _copilot_wildcard_credential_name(
-    deployment: object, per_user_creds: frozenset[str]
-) -> str | None:
+def _copilot_wildcard_credential_name(deployment: object, per_user_creds: frozenset[str]) -> str | None:
     if not is_str_keyed_mapping(deployment):
         return None
     model_name: Final = deployment.get("model_name")

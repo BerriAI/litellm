@@ -2,7 +2,7 @@
 
 import hashlib
 import os
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -18,6 +18,7 @@ from litellm.exceptions import (
     CallerCredentialAuthenticationError,
     DeploymentCredentialAuthenticationError,
 )
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo
 from litellm.llms.custom_httpx.http_handler import HTTPHandler, get_httpx_client
@@ -58,16 +59,12 @@ _LISTING_CALLER: Final[ContextVar[GithubCopilotListingCaller | None]] = ContextV
 
 
 @contextmanager
-def github_copilot_listing_caller(caller: GithubCopilotListingCaller | None) -> Iterator[None]:
+def github_copilot_listing_caller(caller: GithubCopilotListingCaller | None) -> Generator[None, None, None]:
     token: Final = _LISTING_CALLER.set(caller)
     try:
         yield
     finally:
         _LISTING_CALLER.reset(token)
-
-
-def _mapping_or_none(value: object) -> object:
-    return value if isinstance(value, Mapping) else None
 
 
 class _CopilotModelCapabilities(BaseModel):
@@ -81,7 +78,7 @@ class _CopilotModelEntry(BaseModel):
 
     id: str
     model_picker_enabled: bool | None = None
-    capabilities: Annotated[_CopilotModelCapabilities | None, BeforeValidator(_mapping_or_none)] = None
+    capabilities: Annotated[_CopilotModelCapabilities | None, BeforeValidator(as_str_mapping)] = None
 
 
 def _is_listed_chat_model(entry: _CopilotModelEntry) -> bool:
@@ -101,13 +98,18 @@ def _valid_chat_model_ids(raw_entries: Sequence[object]) -> Iterator[str]:
             yield f"{MODEL_PREFIX}{entry.id}"
 
 
-def _parse_chat_model_ids(payload: object) -> tuple[str, ...]:
-    if not isinstance(payload, Mapping):
-        raise ValueError("expected JSON object")
-    raw_entries: Final[object] = payload.get("data")
-    if not isinstance(raw_entries, Sequence) or isinstance(raw_entries, (str, bytes)):
-        raise ValueError("missing data list")
-    return tuple(dict.fromkeys(_valid_chat_model_ids(raw_entries)))
+class _CopilotModelsPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    data: tuple[object, ...]
+
+
+def _parse_chat_model_ids(payload: object) -> tuple[str, ...] | None:
+    try:
+        entries: Final = _CopilotModelsPayload.model_validate(payload).data
+    except ValidationError:
+        return None
+    return tuple(dict.fromkeys(_valid_chat_model_ids(entries)))
 
 
 def _token_fingerprint(token: str) -> str:
@@ -276,9 +278,7 @@ class GithubCopilotModelInfo(BaseLLMModelInfo):
         ).rstrip("/")
         return _SharedAuth(token=token, explicit_api_base=explicit_api_base, host_key=host_key)
 
-    def discovery_cache_key_suffix(
-        self, *, litellm_params: Mapping[str, object] | None = None
-    ) -> str:
+    def discovery_cache_key_suffix(self, *, litellm_params: Mapping[str, object] | None = None) -> str:
         auth: Final = self._resolve_listing_auth(litellm_params if litellm_params is not None else {})
         match auth:
             case _Unauthenticated(reason=reason):
@@ -405,6 +405,9 @@ class GithubCopilotModelInfo(BaseLLMModelInfo):
         if not response.is_success:
             raise RuntimeError(f"GitHub Copilot /models returned HTTP {response.status_code}")
         try:
-            return list(_parse_chat_model_ids(response.json()))
+            model_ids: Final = _parse_chat_model_ids(response.json())
         except ValueError as e:
             raise RuntimeError(f"GitHub Copilot /models returned invalid payload ({type(e).__name__})") from e
+        if model_ids is None:
+            raise RuntimeError("GitHub Copilot /models returned invalid payload (no data list)")
+        return list(model_ids)

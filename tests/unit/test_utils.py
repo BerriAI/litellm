@@ -9585,6 +9585,35 @@ def test_provider_model_listing_sends_the_token_only_behind_a_deployment_oidc_ap
     assert any(model.endswith("gpt-listed") for model in listed)
 
 
+def test_cached_provider_model_listing_answers_without_resolving_the_deployment_oidc_api_key_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reset_mock_cache: None
+) -> None:
+    token: Final = _allowed_token_file(tmp_path, monkeypatch, "listing-token")
+    deployment: Final = LiteLLM_Params(
+        **litellm.Router(
+            model_list=[
+                {"model_name": "openai/*", "litellm_params": {"model": "openai/*", "api_key": f"oidc/file/{token}"}}
+            ]
+        ).get_model_list(model_name="openai/*")[0]["litellm_params"]
+    )
+
+    with respx.mock(assert_all_called=True) as upstream:
+        catalog: Final = upstream.get("https://api.openai.com/v1/models").respond(
+            200, json={"object": "list", "data": [{"id": "gpt-listed", "object": "model"}]}
+        )
+        first: Final = get_valid_models(
+            check_provider_endpoint=True, custom_llm_provider="openai", litellm_params=deployment
+        )
+        token.unlink()
+        second: Final = get_valid_models(
+            check_provider_endpoint=True, custom_llm_provider="openai", litellm_params=deployment
+        )
+
+    assert second == first
+    assert any(model.endswith("gpt-listed") for model in second)
+    assert catalog.call_count == 1
+
+
 _MOCK_STREAM_ID: Final = "chatcmpl-mock-stream"
 _ChunkSnapshot = tuple[str, tuple[str | None, ...], Usage | None]
 

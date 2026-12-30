@@ -10569,8 +10569,9 @@ def _get_valid_models_from_provider_api(
 ) -> list[str]:
     from litellm.llms.base_llm.auth.provider_oauth import OAuthTokenTimeout
 
-    listing_params: Final = _provider_listing_params(custom_llm_provider, litellm_params, configured_params)
-    cache_key_suffix: Final = provider_config.discovery_cache_key_suffix(litellm_params=listing_params)
+    cache_key_suffix: Final = provider_config.discovery_cache_key_suffix(
+        litellm_params=None if litellm_params is None else litellm_params.model_dump(exclude_none=True)
+    )
 
     with _model_cache.listing_lock(custom_llm_provider, litellm_params, cache_key_suffix=cache_key_suffix):
         try:
@@ -10580,7 +10581,9 @@ def _get_valid_models_from_provider_api(
 
             if cached_result is not None:
                 return cached_result
-            models: Final = provider_config.discover_models(litellm_params=listing_params)
+            models: Final = provider_config.discover_models(
+                litellm_params=_provider_listing_params(custom_llm_provider, litellm_params, configured_params)
+            )
 
             _model_cache.set_cached_model_info(
                 custom_llm_provider, litellm_params, models, cache_key_suffix=cache_key_suffix
