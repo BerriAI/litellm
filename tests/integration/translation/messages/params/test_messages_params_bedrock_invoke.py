@@ -159,7 +159,6 @@ KNOWN_BUGS: Final[Mapping[str, str]] = {
     **{
         param: f"`{param}` {_SILENTLY_DROPPED}"
         for param in (
-            "mcp_servers",
             "cache_control",
             "service_tier",
             "inference_geo",
@@ -167,6 +166,8 @@ KNOWN_BUGS: Final[Mapping[str, str]] = {
             "server_timeout_minutes",
         )
     },
+    "mcp_servers": "`mcp_servers` is stripped while its `mcp_toolset` tool still reaches Bedrock with or without "
+    "drop_params, and Bedrock answers 400 `tool type 'mcp_toolset' is not supported for this model`",
     "tool_choice": "a forced tool_choice reaches Bedrock unchanged with or without drop_params, and Claude Opus 5.5 "
     'answers 400 `tool_choice: type "tool" and "any" are not supported for this model.`. Chat Completions '
     "rejects it before the provider call and downgrades it to auto under drop_params",
