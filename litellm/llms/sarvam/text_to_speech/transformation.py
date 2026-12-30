@@ -79,7 +79,7 @@ class SarvamTextToSpeechConfig(BaseTextToSpeechConfig):
         if voice is not None and not isinstance(voice, str):
             raise BadRequestError(message="Use a Bulbul speaker name for voice", model=model, llm_provider="sarvam")
         language: Final = fields.get("language_code")
-        if not isinstance(language, str) or not language.strip():
+        if language is not None and (not isinstance(language, str) or not language.strip()):
             raise BadRequestError(
                 message="Set language_code on this request or its deployment", model=model, llm_provider="sarvam"
             )

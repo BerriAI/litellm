@@ -13425,7 +13425,7 @@ class BaseLLMHTTPHandler:
             additional_args={
                 "complete_input_dict": {k: v for k, v in request_data.items() if k != "headers"},
                 "api_base": api_base,
-                "headers": headers,
+                "headers": {k: v for k, v in headers.items() if k.lower() != "api-subscription-key"},
             },
         )
 
@@ -13438,6 +13438,7 @@ class BaseLLMHTTPHandler:
                     url=api_base,
                     headers=headers,
                     json=request_data["dict_body"],
+                    follow_redirects=False if custom_llm_provider == "sarvam" else None,
                     timeout=timeout,
                     stream=should_stream,
                 )
@@ -13531,7 +13532,7 @@ class BaseLLMHTTPHandler:
             additional_args={
                 "complete_input_dict": {k: v for k, v in request_data.items() if k != "headers"},
                 "api_base": api_base,
-                "headers": headers,
+                "headers": {k: v for k, v in headers.items() if k.lower() != "api-subscription-key"},
             },
         )
 
@@ -13544,6 +13545,7 @@ class BaseLLMHTTPHandler:
                     url=api_base,
                     headers=headers,
                     json=request_data["dict_body"],
+                    follow_redirects=False if custom_llm_provider == "sarvam" else None,
                     timeout=timeout,
                     stream=should_stream,
                 )

@@ -65,10 +65,10 @@ def test_bulbul_sends_single_text_and_uses_native_defaults(
     }
 
 
-def test_bulbul_requires_a_language_and_rejects_corrupt_audio(respx_mock: MockRouter) -> None:
+def test_bulbul_rejects_blank_language_and_corrupt_audio(respx_mock: MockRouter) -> None:
     route: Final = respx_mock.post("https://api.sarvam.ai/text-to-speech").respond(json={"audios": ["!"]})
     with pytest.raises(litellm.BadRequestError, match="language_code"):
-        litellm.speech(model="sarvam/bulbul:v3", input=_INPUT, api_key="test")
+        litellm.speech(model="sarvam/bulbul:v3", input=_INPUT, language_code=" ", api_key="test")
     with pytest.raises(litellm.BadGatewayError, match="Invalid Sarvam audio response"):
         litellm.speech(model="sarvam/bulbul:v3", input=_INPUT, language_code="hi-IN", api_key="test")
     assert route.call_count == 1
@@ -88,3 +88,35 @@ def test_bulbul_drops_an_unsupported_codec_only_when_requested(respx_mock: MockR
     assert response.content == b"ID3"
     assert route.call_count == 1
     assert json.loads(route.calls.last.request.content)["output_audio_codec"] == "mp3"
+
+
+def test_bulbul_allows_the_provider_to_choose_the_language(respx_mock: MockRouter) -> None:
+    route: Final = respx_mock.post("https://api.sarvam.ai/text-to-speech").respond(json={"audios": ["SUQz"]})
+    result: Final = litellm.speech(model="sarvam/bulbul:v3", input=_INPUT, api_key="<API_KEY>")
+    assert result.content == b"ID3"
+    assert json.loads(route.calls.last.request.content) == {
+        "model": "bulbul:v3",
+        "text": _INPUT,
+        "output_audio_codec": "mp3",
+    }
+
+
+def test_bulbul_requires_an_explicit_key_for_custom_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SARVAM_API_KEY", "<API_KEY>")
+    with pytest.raises(litellm.BadRequestError, match="caller-supplied"):
+        litellm.speech(model="sarvam/bulbul:v3", input=_INPUT, api_base="https://speech.example.test")
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_bulbul_does_not_follow_redirects(
+    respx_mock: MockRouter, use_async: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    target: Final = "https://speech.example.test/new"
+    original: Final = respx_mock.post("https://api.sarvam.ai/text-to-speech").respond(307, headers={"location": target})
+    redirected: Final = respx_mock.post(target).respond(json={"audios": ["SUQz"]})
+    params: Final = {"model": "sarvam/bulbul:v3", "input": _INPUT, "api_key": "<API_KEY>"}
+    with pytest.raises((litellm.APIError, litellm.APIConnectionError, litellm.BadRequestError)):
+        asyncio.run(litellm.aspeech(**params)) if use_async else litellm.speech(**params)
+    assert original.call_count == 1
+    assert not redirected.called

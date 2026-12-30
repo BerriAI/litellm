@@ -8908,11 +8908,15 @@ def speech(
         and text_to_speech_provider_config is not None
     ):
         if custom_llm_provider == "sarvam":
+            from litellm.llms.sarvam import speech_api_base
+
             if stream_audio and not text_to_speech_provider_config.supports_streaming:
                 raise litellm.UnsupportedParamsError(
                     message="Bulbul streaming is unavailable on this endpoint", model=model, llm_provider="sarvam"
                 )
-            litellm_params_dict["api_base"] = caller_api_base
+            litellm_params_dict["api_base"] = speech_api_base(
+                model, caller_api_base, api_key, _PROXY_SERVER_REQUEST_ADAPTER.validate_python(proxy_server_request)
+            )
         elif api_base is not None:
             litellm_params_dict["api_base"] = api_base
         if api_key is not None:
