@@ -15,8 +15,22 @@ from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.llms.anthropic.messages.native.transformation import (
     AnthropicMessagesConfig,
 )
+from litellm.llms.azure_ai.anthropic.messages_transformation import AzureAnthropicMessagesConfig
 from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeMessagesConfig,
+)
+from litellm.llms.bigmodel.messages.transformation import BigModelMessagesConfig
+from litellm.llms.claude_subscription import ClaudeSubscriptionMessagesConfig
+from litellm.llms.dashscope.messages.transformation import DashScopeAnthropicMessagesConfig
+from litellm.llms.databricks.messages.transformation import DatabricksAnthropicMessagesConfig
+from litellm.llms.deepseek.messages.transformation import DeepSeekAnthropicMessagesConfig
+from litellm.llms.edenai.messages.transformation import EdenAIAnthropicMessagesConfig
+from litellm.llms.github_copilot.messages.transformation import GithubCopilotAnthropicMessagesConfig
+from litellm.llms.minimax.messages.transformation import MinimaxMessagesConfig
+from litellm.llms.opencode.messages.transformation import OpenCodeMessagesConfig
+from litellm.llms.tencent.messages.transformation import TencentAnthropicMessagesConfig
+from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.messages.transformation import (
+    VertexAIPartnerModelsAnthropicMessagesConfig,
 )
 from litellm.types.router import GenericLiteLLMParams
 
@@ -685,3 +699,78 @@ def test_modify_params_names_the_lowered_budget_in_one_warning(
         "Lowering thinking.budget_tokens from 8000 to 1499 for model=claude-sonnet-4-6 (modify_params=True): "
         "Anthropic requires budget_tokens below max_tokens=1500.",
     )
+
+
+def _transform_on(
+    monkeypatch: pytest.MonkeyPatch, config: AnthropicMessagesConfig, model: str, max_tokens: int
+) -> dict[str, object]:
+    monkeypatch.setattr(litellm, "modify_params", True)
+    return config.transform_anthropic_messages_request(
+        model=model,
+        messages=[{"role": "user", "content": "Hello"}],
+        anthropic_messages_optional_request_params={
+            "max_tokens": max_tokens,
+            "thinking": {"type": "enabled", "budget_tokens": 8000},
+        },
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+
+@pytest.mark.parametrize("max_tokens", [1000, 1500])
+@pytest.mark.parametrize(
+    ("config", "model"),
+    [
+        pytest.param(MinimaxMessagesConfig, "MiniMax-M3", id="minimax"),
+        pytest.param(DeepSeekAnthropicMessagesConfig, "deepseek-v4-pro", id="deepseek"),
+        pytest.param(DashScopeAnthropicMessagesConfig, "qwen3-max", id="dashscope"),
+        pytest.param(TencentAnthropicMessagesConfig, "hunyuan-t1", id="tencent"),
+        pytest.param(OpenCodeMessagesConfig, "minimax-m2.5", id="opencode"),
+        pytest.param(GithubCopilotAnthropicMessagesConfig, "claude-sonnet-4.5", id="github-copilot"),
+        pytest.param(BigModelMessagesConfig, "glm-5", id="bigmodel"),
+        pytest.param(EdenAIAnthropicMessagesConfig, "anthropic/claude-sonnet-4-5", id="edenai"),
+    ],
+)
+def test_modify_params_leaves_the_thinking_budget_of_a_provider_that_is_no_claude_host_alone(
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    config: type[AnthropicMessagesConfig],
+    model: str,
+    max_tokens: int,
+) -> None:
+    result: Final = _transform_on(monkeypatch, config(), model, max_tokens)
+
+    assert result["thinking"] == {"type": "enabled", "budget_tokens": 8000}
+
+
+@pytest.mark.parametrize(
+    ("max_tokens", "expected_thinking"),
+    [
+        pytest.param(1500, {"type": "enabled", "budget_tokens": 1499}, id="lowered"),
+        pytest.param(1000, None, id="dropped"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("config", "model"),
+    [
+        pytest.param(AnthropicMessagesConfig, "claude-sonnet-4-5", id="anthropic"),
+        pytest.param(ClaudeSubscriptionMessagesConfig, "claude-sonnet-4-5", id="claude-subscription"),
+        pytest.param(AzureAnthropicMessagesConfig, "claude-sonnet-4-5", id="azure-ai"),
+        pytest.param(VertexAIPartnerModelsAnthropicMessagesConfig, "claude-sonnet-4-5", id="vertex-ai"),
+        pytest.param(DatabricksAnthropicMessagesConfig, "databricks-claude-sonnet-4-5", id="databricks"),
+        pytest.param(
+            AmazonAnthropicClaudeMessagesConfig, "us.anthropic.claude-sonnet-4-5-20250929-v1:0", id="bedrock-invoke"
+        ),
+    ],
+)
+def test_modify_params_fits_the_client_thinking_budget_on_every_claude_host(
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    config: type[AnthropicMessagesConfig],
+    model: str,
+    max_tokens: int,
+    expected_thinking: dict[str, object] | None,
+) -> None:
+    result: Final = _transform_on(monkeypatch, config(), model, max_tokens)
+
+    assert result.get("thinking") == expected_thinking

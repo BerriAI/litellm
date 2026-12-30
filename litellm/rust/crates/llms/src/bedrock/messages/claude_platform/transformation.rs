@@ -150,6 +150,10 @@ impl MessagesAuth for BedrockClaudePlatformMessagesConfig {
 }
 
 impl MessagesDialect for BedrockClaudePlatformMessagesConfig {
+    fn enforces_anthropic_thinking_budget(&self) -> bool {
+        true
+    }
+
     fn without_dropped_thinking(
         &self,
         request: MessagesRequest,

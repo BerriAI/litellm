@@ -336,6 +336,10 @@ _OUTPUT_CONFIG_NORMALIZED: Final = "_output_config_normalized"
 _OUTPUT_CONFIG_EFFORT_OUTRANKED: Final = "_output_config_effort_outranked"
 
 
+def _fronts_claude(model: str, base_model: str) -> bool:
+    return base_model.startswith("anthropic") or rejects_budget_thinking(model)
+
+
 def _effort_block_thinking_effort(thinking: object, *, drop_params: bool) -> str | None:
     fields: Final = as_str_mapping(thinking)
     if fields is not None and fields.get("type") == "disabled":
@@ -2001,9 +2005,10 @@ class AmazonConverseConfig(BaseConfig):
                         custom_llm_provider="bedrock",
                         drop_params=drop_params,
                     )
-                    AnthropicConfig.fit_mapped_client_thinking_to_max_tokens(
-                        optional_params, REQUEST_PARAMS.validate_python(request_params), model
-                    )
+                    if _fronts_claude(model, base_model):
+                        AnthropicConfig.fit_mapped_client_thinking_to_max_tokens(
+                            optional_params, REQUEST_PARAMS.validate_python(request_params), model
+                        )
             elif param == "reasoning_effort" and isinstance(value, str) and drop_reasoning_effort_param:
                 self._warn_native_reasoning_drop(param, value, model, _DEEPSEEK_R1_EFFORT_REASON)
             elif param == "reasoning_effort" and isinstance(value, str) and self._takes_reasoning_effort_block(model):
@@ -2188,8 +2193,8 @@ class AmazonConverseConfig(BaseConfig):
                 model=model, custom_llm_provider=self.custom_llm_provider
             ) and AnthropicModelInfo.response_format_tool_can_be_forced(model, "bedrock", request_params)
             schema_description: Final = description if isinstance(description, str) else None
-            instructs_unforced_tool: Final = not tool_is_forced and (
-                BedrockModelInfo.get_base_model(model).startswith("anthropic") or rejects_budget_thinking(model)
+            instructs_unforced_tool: Final = not tool_is_forced and _fronts_claude(
+                model, BedrockModelInfo.get_base_model(model)
             )
             _tool: Final = self._create_json_tool_call_for_response_format(
                 json_schema=json_schema,
@@ -2902,7 +2907,7 @@ class AmazonConverseConfig(BaseConfig):
         thinking_betas: Final = AnthropicModelInfo().thinking_betas(
             additional_request_params.get("thinking"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # additional_request_params is a bare dict
         )
-        fronts_claude: Final = base_model.startswith("anthropic") or rejects_budget_thinking(model)
+        fronts_claude: Final = _fronts_claude(model, base_model)
         missing_thinking_betas: Final = (
             tuple(beta for beta in thinking_betas if beta not in client_beta_list) if fronts_claude else ()
         )

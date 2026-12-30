@@ -111,6 +111,7 @@ from litellm.types.llms.anthropic import (
     ANTHROPIC_BETA_HEADER_VALUES,
     ANTHROPIC_HOSTED_TOOLS,
     ANTHROPIC_TOOL_SEARCH_TOOL_TYPES,
+    CLAUDE_ONLY_ANTHROPIC_FORMAT_PROVIDERS,
     CONTAINER_UPLOAD_CODE_EXECUTION_TYPE,
     FIRST_PARTY_ANTHROPIC_API_PROVIDERS,
     AllAnthropicPassThroughMessageValues,
@@ -2693,7 +2694,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                         custom_llm_provider=self._resolved_provider,
                         drop_params=drop_params,
                     )
-                    AnthropicConfig.fit_mapped_client_thinking_to_max_tokens(optional_params, requested_params, model)
+                    if self._resolved_provider in CLAUDE_ONLY_ANTHROPIC_FORMAT_PROVIDERS:
+                        AnthropicConfig.fit_mapped_client_thinking_to_max_tokens(
+                            optional_params, requested_params, model
+                        )
             elif param == "reasoning_effort":
                 # Accept both string ("low") and dict ({"effort": "low",
                 # "summary": "concise"}). The Responses->Chat parser keeps the

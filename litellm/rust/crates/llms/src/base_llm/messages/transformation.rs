@@ -172,6 +172,11 @@ pub trait MessagesDialect {
     ) -> Result<MessagesRequest, Error> {
         Ok(request)
     }
+    /// The upstream only serves Claude, which refuses a thinking budget outside
+    /// `1024 <= budget_tokens < max_tokens`, so `modify_params` fits a client's budget to it.
+    fn enforces_anthropic_thinking_budget(&self) -> bool {
+        false
+    }
     fn request_body(
         &self,
         request: MessagesRequest,

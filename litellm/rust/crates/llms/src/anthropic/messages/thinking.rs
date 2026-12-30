@@ -798,7 +798,7 @@ fn fit_client_budget_to_max_tokens(
     request: MessagesRequest,
     context: &ThinkingContext,
 ) -> Result<MessagesRequest, Error> {
-    if !context.modify_params {
+    if !context.fits_client_thinking_budget {
         return Ok(request);
     }
     let (Some(ThinkingConfig::Enabled(enabled)), Some(Recognized::Known(max_tokens))) =
@@ -2372,7 +2372,7 @@ mod tests {
         #[case] expected: Value,
     ) {
         let modifying = ThinkingContext {
-            modify_params: true,
+            fits_client_thinking_budget: true,
             ..context(capabilities)
         };
         assert_eq!(

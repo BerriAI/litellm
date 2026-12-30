@@ -142,6 +142,10 @@ impl MessagesAuth for AnthropicMessagesConfig {
 }
 
 impl MessagesDialect for AnthropicMessagesConfig {
+    fn enforces_anthropic_thinking_budget(&self) -> bool {
+        true
+    }
+
     fn without_dropped_thinking(
         &self,
         request: MessagesRequest,
@@ -1954,7 +1958,7 @@ mod tests {
                         keeps_display_updates: false,
                         warns_dropped_disabled_thinking: false,
                         keeps_clear_thinking_edits: false,
-                        modify_params: false,
+                        fits_client_thinking_budget: false,
                     },
                     drop_params: true,
                     drops_unsupported_params: false,

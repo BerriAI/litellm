@@ -12437,6 +12437,25 @@ def test_modify_params_leaves_a_legacy_budget_translated_to_adaptive_alone_on_co
 
 
 @pytest.mark.parametrize("max_tokens", [1500, 1000])
+@pytest.mark.parametrize(
+    "model", ["qwen.qwen3-32b-v1:0", "moonshotai.kimi-k3", "global.amazon.nova-2-lite-v1:0", "zai.glm-5"]
+)
+def test_modify_params_leaves_the_thinking_budget_of_a_converse_model_that_is_no_claude_alone(
+    monkeypatch: pytest.MonkeyPatch, model: str, max_tokens: int
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", True)
+
+    optional_params: Final = AmazonConverseConfig().map_openai_params(
+        non_default_params={"thinking": {"type": "enabled", "budget_tokens": 8000}, "max_tokens": max_tokens},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+
+    assert optional_params["thinking"] == {"type": "enabled", "budget_tokens": 8000}
+
+
+@pytest.mark.parametrize("max_tokens", [1500, 1000])
 def test_without_modify_params_a_client_thinking_budget_is_forwarded_on_converse(
     monkeypatch: pytest.MonkeyPatch, max_tokens: int
 ) -> None:

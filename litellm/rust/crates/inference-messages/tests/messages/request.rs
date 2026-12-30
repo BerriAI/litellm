@@ -727,20 +727,45 @@ async fn additional_drop_params_thinking_leaves_the_edit_to_the_effort_translati
 }
 
 #[rstest]
-#[case::modify_params_lowers_the_budget(true, json!({"type": "enabled", "budget_tokens": 1499}))]
-#[case::without_modify_params_the_budget_is_forwarded(
+#[case::anthropic_lowers_the_budget("anthropic", true, 1500, json!({"type": "enabled", "budget_tokens": 1499}))]
+#[case::azure_ai_lowers_the_budget("azure_ai", true, 1500, json!({"type": "enabled", "budget_tokens": 1499}))]
+#[case::anthropic_drops_thinking_below_the_min_budget("anthropic", true, 1000, Value::Null)]
+#[case::minimax_keeps_the_budget_above_max_tokens(
+    "minimax",
+    true,
+    1500,
+    json!({"type": "enabled", "budget_tokens": 8000})
+)]
+#[case::minimax_keeps_thinking_below_the_min_budget(
+    "minimax",
+    true,
+    1000,
+    json!({"type": "enabled", "budget_tokens": 8000})
+)]
+#[case::deepseek_keeps_thinking_below_the_min_budget(
+    "deepseek",
+    true,
+    1000,
+    json!({"type": "enabled", "budget_tokens": 8000})
+)]
+#[case::anthropic_without_modify_params_forwards_the_budget(
+    "anthropic",
     false,
+    1500,
     json!({"type": "enabled", "budget_tokens": 8000})
 )]
 #[tokio::test]
-async fn modify_params_fits_the_client_thinking_budget_under_max_tokens(
+async fn modify_params_fits_the_client_thinking_budget_only_for_a_claude_host(
     call: MessagesCall,
+    #[case] provider: &str,
     #[case] modify_params: bool,
+    #[case] max_tokens: u64,
     #[case] expected_thinking: Value,
 ) {
     let upstream = upstream([message_response()]).await;
 
     run_message(MessagesCall {
+        custom_llm_provider: Some(provider.into()),
         api_key: Some("sk".into()),
         api_base: Some(upstream.uri()),
         shaping: MessagesShaping {
@@ -752,13 +777,18 @@ async fn modify_params_fits_the_client_thinking_budget_under_max_tokens(
         },
         ..with_fields(
             call,
-            json!({"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 8000}}),
+            json!({"max_tokens": max_tokens, "thinking": {"type": "enabled", "budget_tokens": 8000}}),
         )
     })
     .await;
 
     assert_eq!(
-        only_request(&upstream).await.json()["thinking"],
+        only_request(&upstream)
+            .await
+            .json()
+            .get("thinking")
+            .cloned()
+            .unwrap_or(Value::Null),
         expected_thinking
     );
 }

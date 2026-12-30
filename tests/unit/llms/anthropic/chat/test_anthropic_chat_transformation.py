@@ -52,12 +52,15 @@ from litellm.llms.anthropic.messages.native import handler as python_messages
 from litellm.llms.anthropic.messages.native.transformation import (
     AnthropicMessagesConfig,
 )
+from litellm.llms.anthropic_google_cloud.chat.transformation import AnthropicGoogleCloudConfig
 from litellm.llms.azure_ai.anthropic.transformation import AzureAnthropicConfig
 from litellm.llms.base_llm.base_utils import ResponseFormatSchema, response_format_schema
 from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeConfig,
 )
 from litellm.llms.bedrock.claude_platform.transformation import BedrockClaudePlatformConfig
+from litellm.llms.claude_subscription import ClaudeSubscriptionConfig
+from litellm.llms.opencode.chat.transformation import OpenCodeMessagesChatConfig
 from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation import (
     VertexAIAnthropicConfig,
 )
@@ -4002,6 +4005,9 @@ def _map_with_modify_params(
         pytest.param(AzureAnthropicConfig(), "claude-sonnet-4-6", id="azure-ai"),
         pytest.param(VertexAIAnthropicConfig(), "claude-sonnet-4-6", id="vertex-ai"),
         pytest.param(AmazonAnthropicClaudeConfig(), "us.anthropic.claude-sonnet-4-6", id="bedrock-invoke"),
+        pytest.param(BedrockClaudePlatformConfig(), "claude_platform/claude-sonnet-4-6", id="bedrock-claude-platform"),
+        pytest.param(ClaudeSubscriptionConfig(), "claude-sonnet-4-6", id="claude-subscription"),
+        pytest.param(AnthropicGoogleCloudConfig(), "claude-sonnet-4-6", id="anthropic-google-cloud"),
     ],
 )
 @pytest.mark.parametrize("max_tokens_param", ["max_tokens", "max_completion_tokens"])
@@ -4092,6 +4098,21 @@ def test_modify_params_leaves_a_legacy_budget_translated_to_adaptive_alone(
 
     assert result["thinking"] == {"type": "adaptive"}
     assert result["output_config"] == {"effort": "high"}
+
+
+@pytest.mark.parametrize("max_tokens", [1500, 1000])
+def test_modify_params_leaves_the_thinking_budget_of_opencode_messages_chat_alone(
+    monkeypatch: pytest.MonkeyPatch, max_tokens: int
+) -> None:
+    result: Final = _map_with_modify_params(
+        monkeypatch,
+        True,
+        {"thinking": {"type": "enabled", "budget_tokens": 8000}, "max_tokens": max_tokens},
+        model="minimax-m2.5",
+        config=OpenCodeMessagesChatConfig(),
+    )
+
+    assert result["thinking"] == {"type": "enabled", "budget_tokens": 8000}
 
 
 @pytest.mark.parametrize("max_tokens", [1500, 1000])

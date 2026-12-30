@@ -39,6 +39,7 @@ from litellm.types.llms.anthropic import (
     ANTHROPIC_ADVISOR_TOOL_TYPE,
     ANTHROPIC_BETA_HEADER_VALUES,
     ANTHROPIC_MID_CONVERSATION_TOOL_CHANGES_BETA_HEADER,
+    CLAUDE_ONLY_ANTHROPIC_FORMAT_PROVIDERS,
     AnthropicMessagesRequest,
 )
 from litellm.types.llms.anthropic_messages.anthropic_response import (
@@ -800,6 +801,8 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         optional_params: dict[str, object],  # mutable-ok: edits optional params in place
         max_tokens: object,
     ) -> None:
+        if self._resolved_provider not in CLAUDE_ONLY_ANTHROPIC_FORMAT_PROVIDERS:
+            return
         from litellm.llms.anthropic.chat.transformation import (
             AnthropicConfig,
             ClientThinkingDropped,

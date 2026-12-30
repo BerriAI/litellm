@@ -913,6 +913,14 @@ FIRST_PARTY_ANTHROPIC_API_PROVIDERS: Final = frozenset({"anthropic", "anthropic_
 
 LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS: Final = FIRST_PARTY_ANTHROPIC_API_PROVIDERS | {"azure_ai", "vertex_ai"}
 
+CLAUDE_ONLY_ANTHROPIC_FORMAT_PROVIDERS: Final = FIRST_PARTY_ANTHROPIC_API_PROVIDERS | {
+    "azure_ai",
+    "vertex_ai",
+    "bedrock",
+    "bedrock_mantle",
+    "databricks",
+}
+
 
 class ANTHROPIC_HOSTED_TOOLS(str, Enum):
     WEB_SEARCH = "web_search"

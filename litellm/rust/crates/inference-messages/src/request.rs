@@ -177,7 +177,7 @@ pub(super) async fn provider_call(
         ..litellm_params
     };
     let config = provider.config();
-    let transform_context = transform_context(&shaping);
+    let transform_context = transform_context(&shaping, config);
     // The SDK credential chains `resolve_auth` mirrors (azure-identity, boto3) read the process
     // environment, not the call's secrets.
     let process_env = |key: &str| std::env::var(key).ok();
@@ -527,11 +527,15 @@ fn secret_lookup<'a>(
     }
 }
 
-fn transform_context(shaping: &MessagesShaping) -> MessagesTransformContext {
+fn transform_context(
+    shaping: &MessagesShaping,
+    config: &dyn BaseMessagesConfig,
+) -> MessagesTransformContext {
     let context = MessagesTransformContext::new(shaping.capabilities, shaping.settings.drop_params);
     MessagesTransformContext {
         thinking: ThinkingContext {
-            modify_params: shaping.settings.modify_params,
+            fits_client_thinking_budget: shaping.settings.modify_params
+                && config.enforces_anthropic_thinking_budget(),
             ..context.thinking
         },
         drops_unsupported_params: shaping.settings.drops_unsupported_params,
