@@ -6,8 +6,10 @@ items, so they only appear from the second turn of a session onward — a first-
 smoke test passes and hides the problem entirely.
 """
 
+import base64
 import json
 from functools import partial
+from typing import Final
 
 import pytest
 
@@ -16,6 +18,7 @@ from litellm.llms.base_llm.responses.codex_compat import has_encrypted_agent_mes
 normalize = partial(normalize_codex_input_items, keep_encrypted_agent_messages=True)
 
 USER = {"role": "user", "content": "hi"}
+CIPHERTEXT: Final = base64.urlsafe_b64encode(bytes([0x80, *range(96)])).decode()
 
 
 class TestAgentMessage:
@@ -163,7 +166,7 @@ class TestHasEncryptedAgentMessages:
     def test_detects_encrypted_agent_message(self):
         item = {
             "type": "agent_message",
-            "content": [{"type": "encrypted_content", "encrypted_content": "BASE64=="}],
+            "content": [{"type": "encrypted_content", "encrypted_content": CIPHERTEXT}],
         }
         assert has_encrypted_agent_messages([item, USER]) is True
 
@@ -172,10 +175,22 @@ class TestHasEncryptedAgentMessages:
             "type": "agent_message",
             "content": [
                 {"type": "input_text", "text": "readable part"},
-                {"type": "encrypted_content", "encrypted_content": "CIPHER=="},
+                {"type": "encrypted_content", "encrypted_content": CIPHERTEXT},
             ],
         }
         assert has_encrypted_agent_messages([item]) is True
+
+    @pytest.mark.parametrize(
+        "readable",
+        [
+            "done",
+            "Review the auth change in litellm/proxy/auth and report every route that skips the budget check.",
+            "请检查鉴权问题" * 12,
+        ],
+    )
+    def test_readable_text_in_the_encrypted_slot_is_not_detected(self, readable):
+        item = {"type": "agent_message", "content": [{"type": "encrypted_content", "encrypted_content": readable}]}
+        assert has_encrypted_agent_messages([item]) is False
 
     def test_plaintext_only_agent_message_is_not_detected(self):
         item = {
@@ -188,7 +203,7 @@ class TestHasEncryptedAgentMessages:
         item = {
             "type": "message",
             "role": "user",
-            "content": [{"encrypted_content": "something"}],
+            "content": [{"encrypted_content": CIPHERTEXT}],
         }
         assert has_encrypted_agent_messages([item]) is False
 

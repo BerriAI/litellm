@@ -587,13 +587,16 @@ def test_custom_openai_passthrough_deployment_converts_agent_messages_only_when_
 
 
 def test_openai_like_refuses_an_encrypted_agent_message_it_was_asked_to_convert() -> None:
+    import base64
+
     import litellm
     from litellm.llms.openai_like.responses.transformation import OpenAILikeResponsesConfig
     from litellm.types.router import GenericLiteLLMParams
 
+    ciphertext: Final = base64.urlsafe_b64encode(bytes([0x80, *range(96)])).decode()
     encrypted: Final = {
         "type": "agent_message",
-        "content": [{"type": "encrypted_content", "encrypted_content": "ciphertext"}],
+        "content": [{"type": "encrypted_content", "encrypted_content": ciphertext}],
     }
     with pytest.raises(litellm.BadRequestError, match="encrypted_content"):
         OpenAILikeResponsesConfig().transform_responses_api_request(

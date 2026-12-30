@@ -7,6 +7,7 @@ when extra_body=None was passed through the responses→completion pipeline for
 hosted_vllm (and any OpenAI-compatible provider using add_provider_specific_params_to_optional_params).
 """
 
+import base64
 import json
 from collections.abc import Callable, Mapping
 from typing import ClassVar, Final
@@ -455,6 +456,9 @@ def test_hosted_vllm_responses_forwards_the_input_unchanged_unless_a_system_firs
     assert body["input"] == input_value
 
 
+_CIPHERTEXT: Final = base64.urlsafe_b64encode(bytes([0x80, *range(96)])).decode()
+
+
 class TestConvertAgentMessages:
     _PLAIN_AGENT_MESSAGE: ClassVar[Mapping[str, object]] = {
         "type": "agent_message",
@@ -466,9 +470,13 @@ class TestConvertAgentMessages:
         "type": "agent_message",
         "author": "agent-a",
         "recipient": "agent-b",
-        "content": [{"type": "encrypted_content", "encrypted_content": "BASE64CIPHERTEXT=="}],
+        "content": [{"type": "encrypted_content", "encrypted_content": _CIPHERTEXT}],
     }
-    _USER_MSG: ClassVar[Mapping[str, object]] = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "readable?"}]}
+    _USER_MSG: ClassVar[Mapping[str, object]] = {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "readable?"}],
+    }
 
     def test_plain_agent_message_becomes_assistant_message(self):
         config: Final = HostedVLLMResponsesAPIConfig()
@@ -628,6 +636,55 @@ def test_responses_bridged_to_chat_sends_an_agent_message_as_the_assistants_only
     assert "found it" in json.dumps(sent[0])
 
 
+_CODEX_ENVELOPE: Final = "Message Type: NEW_TASK\nTask name: /root/reviewer\nSender: /root\nPayload:\n"
+_CODEX_UNENCRYPTED_TASK: Final = {
+    "type": "agent_message",
+    "author": "/root",
+    "recipient": "/root/reviewer",
+    "content": [
+        {"type": "input_text", "text": _CODEX_ENVELOPE},
+        {"type": "encrypted_content", "encrypted_content": "Review the auth change"},
+    ],
+}
+
+
+@respx.mock
+@pytest.mark.parametrize(("model", "deployment"), _CHAT_BRIDGED_DEPLOYMENTS)
+def test_responses_bridged_to_chat_converts_codex_text_the_backend_never_encrypted(
+    model: str, deployment: Mapping[str, bool]
+) -> None:
+    route: Final = _chat_completions_route()
+    litellm.responses(
+        model=model,
+        input=[_CODEX_UNENCRYPTED_TASK],
+        api_base="https://test-vllm.example.com/v1",
+        api_key="<API_KEY>",
+        convert_agent_messages=True,
+        **deployment,
+    )
+    (sent,) = _sent_body(route)["messages"]
+    text: Final = sent["content"] if isinstance(sent["content"], str) else sent["content"][0]["text"]
+    assert (sent["role"], text) == ("assistant", f"{_CODEX_ENVELOPE}Review the auth change")
+
+
+@respx.mock
+def test_native_responses_converts_codex_text_the_backend_never_encrypted() -> None:
+    route: Final = _vllm_responses_route("Paris")
+    litellm.responses(
+        model="hosted_vllm/m",
+        input=[_CODEX_UNENCRYPTED_TASK],
+        api_base="https://test-vllm.example.com/v1",
+        convert_agent_messages=True,
+    )
+    assert _sent_body(route)["input"] == [
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": f"{_CODEX_ENVELOPE}Review the auth change"}],
+        }
+    ]
+
+
 @respx.mock
 @pytest.mark.parametrize(("model", "deployment"), _CHAT_BRIDGED_DEPLOYMENTS)
 def test_responses_bridged_to_chat_refuses_an_encrypted_agent_message_before_calling_the_backend(
@@ -640,7 +697,7 @@ def test_responses_bridged_to_chat_refuses_an_encrypted_agent_message_before_cal
             input=[
                 {
                     "type": "agent_message",
-                    "content": [{"type": "encrypted_content", "encrypted_content": "ciphertext"}],
+                    "content": [{"type": "encrypted_content", "encrypted_content": _CIPHERTEXT}],
                 }
             ],
             api_base="https://test-vllm.example.com/v1",

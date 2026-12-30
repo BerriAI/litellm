@@ -29,6 +29,7 @@ do their own logging, so each provider keeps its own wording.
 """
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from typing import Final
 
@@ -42,6 +43,7 @@ from litellm.types.llms.openai import ResponseInputParam
 AGENT_MESSAGE_INPUT_ITEM_TYPE: Final = "agent_message"
 CONTEXT_COMPACTION_INPUT_ITEM_TYPE: Final = "context_compaction"
 LOCAL_SHELL_CALL_INPUT_ITEM_TYPE: Final = "local_shell_call"
+_CIPHERTEXT: Final = re.compile(r"[A-Za-z0-9+/_-]{64,}={0,2}")
 _CODEX_RESPONSES_LITE_METADATA_KEY: Final = "ws_request_header_x_openai_internal_codex_responses_lite"
 
 
@@ -96,6 +98,12 @@ def _carries_encrypted_content(item: "Mapping[str, object]") -> bool:
     return any(_is_encrypted_block(block) for block in as_object_list(item.get("content")) or ())
 
 
+def _is_ciphertext_block(block: object) -> bool:
+    mapping: Final = as_str_mapping(block)
+    payload: Final = mapping.get("encrypted_content") if mapping is not None else None
+    return isinstance(payload, str) and _CIPHERTEXT.fullmatch(payload.strip()) is not None
+
+
 def _normalize_agent_message_item(item: "Mapping[str, object]") -> "_RewrittenAssistantMessageItem | None":
     text: Final = _agent_message_text(item)
     if not text:
@@ -148,15 +156,15 @@ def _normalize_input_item(item: object, keep_encrypted_agent_messages: bool) -> 
 
 
 def has_encrypted_agent_messages(input: "str | ResponseInputParam") -> bool:
-    """Return True when input contains at least one ``agent_message`` item with
-    an ``encrypted_content`` block.  Used to surface a clear error before
-    silently dropping or corrupting encrypted items."""
+    """Whether an ``agent_message`` item carries ciphertext. Codex also puts readable text in the
+    ``encrypted_content`` slot when the backend did not encrypt it, so only one long unbroken base64
+    token counts."""
     if not isinstance(input, list):
         return False
     return any(
         (m := as_str_mapping(item)) is not None
         and m.get("type") == AGENT_MESSAGE_INPUT_ITEM_TYPE
-        and _carries_encrypted_content(m)
+        and any(_is_ciphertext_block(block) for block in as_object_list(m.get("content")) or ())
         for item in input
     )
 
