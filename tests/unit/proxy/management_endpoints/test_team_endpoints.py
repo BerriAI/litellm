@@ -20189,6 +20189,25 @@ async def test_team_admin_metadata_only_write_opens_no_transaction(kind: str, st
 
 
 @pytest.mark.asyncio
+async def test_team_metadata_write_with_a_number_the_database_cannot_read_back_is_refused_and_saves_nothing() -> None:
+    with ExitStack() as stack:
+        prisma: Final = _wire_update_team(stack, {"region": "us", "blocked_ai_tools": ["copilot"]})
+        stack.enter_context(_team_admin_may_edit("metadata"))
+        exc: Final[pytest.ExceptionInfo[ProxyException]]
+        with pytest.raises(ProxyException) as exc:
+            await patch_team(
+                team_id="test_team_id",
+                data=PatchTeamRequest.model_validate({"metadata": {"limit": 10**309}}),
+                http_request=_update_request_stub(),
+                user_api_key_dict=_TEAM_ADMIN_CALLER,
+            )
+
+    assert str(exc.value.code) == "400"
+    prisma.db.litellm_teamtable.update.assert_not_awaited()
+    prisma.db.execute_raw.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_team_metadata_write_refused_by_a_max_budget_conflict_saves_no_metadata() -> None:
     with ExitStack() as stack:
         prisma: Final = _wire_update_team(stack, {"region": "us", "blocked_ai_tools": ["copilot"]})
@@ -21829,6 +21848,9 @@ def _team_with_secrets(prisma: MagicMock, cache: MagicMock, stored: dict[str, ob
     updated_team: Final = MagicMock(team_id="team-1", organization_id=None, litellm_model_table=None)
     updated_team.model_dump.return_value = {"team_id": "team-1", "organization_id": None}
     prisma.db.litellm_teamtable.update = AsyncMock(return_value=updated_team)
+    prisma.db.execute_raw = AsyncMock(return_value=1)
+    prisma.db.batch_ = lambda: QueuedBatch(prisma.db)
+    prisma.writer_db.litellm_teamtable.find_unique = AsyncMock(return_value=updated_team)
 
 
 @pytest.mark.asyncio
@@ -21861,8 +21883,10 @@ async def test_update_team_keeps_the_stored_secret_for_a_masked_value_in_changed
             user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
         )
 
-        written: Final = mock_prisma.db.litellm_teamtable.update.call_args.kwargs["data"]
-        assert written["metadata"]["secret_manager_settings"] == {**_STORED_TEAM_SECRETS, "aws_region_name": "us-gov-east-1"}
+        written: Final = _metadata_after_team_write(
+            mock_prisma.db.litellm_teamtable.update, mock_prisma.db.execute_raw, {}
+        )
+        assert written["secret_manager_settings"] == {**_STORED_TEAM_SECRETS, "aws_region_name": "us-gov-east-1"}
 
 
 @pytest.mark.asyncio
@@ -21896,7 +21920,12 @@ async def test_update_team_saves_a_team_whose_stored_settings_already_hold_the_m
 
         written: Final = mock_prisma.db.litellm_teamtable.update.call_args.kwargs["data"]
         assert written["max_budget"] == 10
-        assert written["metadata"]["secret_manager_settings"] == stored_mask
+        assert (
+            _metadata_after_team_write(mock_prisma.db.litellm_teamtable.update, mock_prisma.db.execute_raw, {})[
+                "secret_manager_settings"
+            ]
+            == stored_mask
+        )
 
 
 @pytest.mark.asyncio

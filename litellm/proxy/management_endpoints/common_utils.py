@@ -6,7 +6,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, NoReturn, Optional, TypeAlias, Union
 
 from fastapi import HTTPException, status
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
 
@@ -98,6 +98,7 @@ _ROLLOVER_AMOUNT: Final[TypeAdapter[float | None]] = TypeAdapter(float | None)
 _ROLLOVER_DURATION: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
 _AI_TOOL_IDS: Final = TypeAdapter(list[str])
 _DEFAULT_INTERNAL_USER_PARAMS: Final = TypeAdapter(dict[str, object])
+_JSON_VALUE: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
 SET_METADATA_KEEPING_STORED_TOOL_BLOCK_SQL: Final = (
     "updated_at = CURRENT_TIMESTAMP, metadata = ("
@@ -266,9 +267,39 @@ def fields_besides_metadata(fields: Mapping[str, object]) -> Mapping[str, object
     return {key: value for key, value in fields.items() if key != "metadata"}
 
 
+def _finite_number(text: str) -> float:
+    number: Final = float(text)
+    if not math.isfinite(number):
+        raise ValueError(f"{text} is outside the range a row can store")
+    return number
+
+
+def _refused_constant(text: str) -> float:
+    raise ValueError(f"{text} is outside the range a row can store")
+
+
+def metadata_numbers_fit_a_row(metadata_text: object) -> bool:
+    if not isinstance(metadata_text, str):
+        return True
+    try:
+        _ = _JSON_VALUE.validate_python(
+            json.loads(
+                metadata_text, parse_int=_finite_number, parse_float=_finite_number, parse_constant=_refused_constant
+            )
+        )
+    except (OverflowError, ValueError):
+        return False
+    return True
+
+
 def metadata_keeping_stored_tool_block_args(metadata: object) -> tuple[str | None, str]:
     sent: Final = metadata_without_blocked_ai_tools(stored_json_value(metadata))
-    return (None if sent is None else json.dumps(sent), BLOCKED_AI_TOOLS_METADATA_KEY)
+    text: Final = None if sent is None else json.dumps(sent)
+    if not metadata_numbers_fit_a_row(text):
+        raise HTTPException(
+            status_code=400, detail={"error": "metadata holds a number outside the range the database can store"}
+        )
+    return (text, BLOCKED_AI_TOOLS_METADATA_KEY)
 
 
 @dataclass(frozen=True, slots=True)

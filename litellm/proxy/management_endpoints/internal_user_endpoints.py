@@ -15,7 +15,6 @@ These are members of a Team on LiteLLM
 import asyncio
 import contextlib
 import json
-import math
 import traceback
 from collections.abc import Awaitable, Mapping, Sequence
 from datetime import datetime, timezone
@@ -84,6 +83,7 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     fields_besides_metadata,
     invalid_blocked_ai_tools,
     metadata_keeping_stored_tool_block_args,
+    metadata_numbers_fit_a_row,
     metadata_sends_blocked_ai_tools,
     new_blocked_ai_tools_admin_only,
     raise_blocked_ai_tools_failure,
@@ -189,6 +189,9 @@ _LOCK_USER_ROLLOVER_SQL: Final = 'SELECT max_budget, rollover_max_budget, budget
 _WRITE_USER_METADATA_KEEPING_TOOL_BLOCK_SQL: Final = (
     f'UPDATE "LiteLLM_UserTable" AS stored SET {SET_METADATA_KEEPING_STORED_TOOL_BLOCK_SQL}'
     " WHERE stored.user_id = $3::text"
+)
+_WRITE_UNCAPPED_USER_METADATA_KEEPING_TOOL_BLOCK_SQL: Final = (
+    f"{_WRITE_USER_METADATA_KEEPING_TOOL_BLOCK_SQL} AND stored.rollover_max_budget IS NULL"
 )
 
 
@@ -1673,31 +1676,6 @@ def _windows_by_user(
     )
 
 
-def _finite_number(text: str) -> float:
-    number: Final = float(text)
-    if not math.isfinite(number):
-        raise ValueError(f"{text} is outside the range a user row can store")
-    return number
-
-
-def _refused_constant(text: str) -> float:
-    raise ValueError(f"{text} is outside the range a user row can store")
-
-
-def _metadata_numbers_fit_a_user_row(metadata_text: object) -> bool:
-    if not isinstance(metadata_text, str):
-        return True
-    try:
-        _ = _JSON_VALUE_ADAPTER.validate_python(
-            json.loads(
-                metadata_text, parse_int=_finite_number, parse_float=_finite_number, parse_constant=_refused_constant
-            )
-        )
-    except (OverflowError, ValueError):
-        return False
-    return True
-
-
 def _tool_blocks_by_user(users: Sequence["prisma_models.LiteLLM_UserTable"]) -> MappingProxyType[str, tuple[str, ...]]:
     blocks: Final = ((user.user_id, blocked_ai_tools(user.metadata)) for user in users)
     return MappingProxyType({user_id: block for user_id, block in blocks if block})
@@ -1925,6 +1903,23 @@ async def _batch_user_update_keeping_stored_block(
     }
 
 
+async def _batch_uncapped_user_update_keeping_stored_block(
+    prisma_client: "PrismaClient", user_id: str, data: Mapping[str, object]
+) -> "prisma_models.LiteLLM_UserTable | None":
+    async with prisma_client.db.batch_() as batch:
+        batch.litellm_usertable.update_many(
+            where={"user_id": user_id, "rollover_max_budget": None},
+            data=fields_besides_metadata(prisma_client.jsonify_object(data)),
+        )
+        batch.execute_raw(
+            _WRITE_UNCAPPED_USER_METADATA_KEEPING_TOOL_BLOCK_SQL,
+            *metadata_keeping_stored_tool_block_args(data["metadata"]),
+            user_id,
+        )
+    row: Final = await UserRepository(prisma_client, use_writer=True).table.find_unique(where={"user_id": user_id})
+    return row if row is not None and row.rollover_max_budget is None else None
+
+
 async def _write_user_update(
     prisma_client: "PrismaClient",
     user_id: str,
@@ -1941,13 +1936,13 @@ async def _write_user_update(
             "Mapping[str, object] | None",
             await prisma_client.update_data(user_id=user_id, data=data, table_name="user"),
         )
-    if (
-        data.keys() & ROLLOVER_BUDGET_FIELDS == {"max_budget"}
-        and "budget_limits" not in data
-        and not keeps_stored_block
-    ):
-        uncapped: Final = await _user_table(prisma_client).update(
-            where={"user_id": user_id, "rollover_max_budget": None}, data=prisma_client.jsonify_object(data)
+    if data.keys() & ROLLOVER_BUDGET_FIELDS == {"max_budget"} and "budget_limits" not in data:
+        uncapped: Final = (
+            await _batch_uncapped_user_update_keeping_stored_block(prisma_client, user_id, data)
+            if keeps_stored_block
+            else await _user_table(prisma_client).update(
+                where={"user_id": user_id, "rollover_max_budget": None}, data=prisma_client.jsonify_object(data)
+            )
         )
         if uncapped is not None:
             return {"user_id": user_id, "data": uncapped}
@@ -2619,7 +2614,7 @@ async def bulk_user_update(
         non_default_values.pop("user_email", None)
         shared_values: Final = MappingProxyType({k: v for k, v in non_default_values.items() if k != "budget_limits"})
         bulk_update_data: Final = _prepare_bulk_all_users_update_data(shared_values)
-        if not _metadata_numbers_fit_a_user_row(bulk_update_data.get("metadata")):
+        if not metadata_numbers_fit_a_row(bulk_update_data.get("metadata")):
             raise HTTPException(
                 status_code=400,
                 detail={"error": "metadata holds a number outside the range a user row can store"},
