@@ -43,6 +43,7 @@ from litellm.litellm_core_utils.hidden_params import get_hidden_params, served_f
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
 from litellm.litellm_core_utils.litellm_logging import UncachedPrice
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.responses.mcp.parked_stream_dispatch import SERVED_FROM_CACHE
 from litellm.responses.mcp.round_billing import billed_for_every_round, summed_cost_breakdown
 from litellm.types.integrations.custom_logger import (
@@ -142,7 +143,7 @@ def _owns_a_gated_chat_loop(callback: CustomLogger) -> bool:
 def _followup_call(request_kwargs: Mapping[str, object]) -> Callable[..., Awaitable[object]]:
     import litellm
 
-    if isinstance(request_kwargs.get("client"), openai.OpenAI):
+    if isinstance(request_kwargs.get("client"), (openai.OpenAI, HTTPHandler)):
         return partial(asyncio.to_thread, litellm.completion)
     return litellm.acompletion
 

@@ -25,6 +25,7 @@ from litellm.integrations.websearch_interception.handler import (
 )
 from litellm.integrations.websearch_interception.tools import get_litellm_web_search_tool_openai
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.tool_permission import ToolPermissionGuardrail
 from litellm.types.guardrails import GuardrailEventHooks
@@ -1164,6 +1165,29 @@ def test_sync_completion_sends_every_round_through_the_callers_openai_client(
         (request.headers["authorization"], request.headers["x-tenant"], request.url.params["tenant"])
         for request in sent
     } == {(f"Bearer {client_key}", "search-team", "search-team")}
+
+
+@_SYNC_FALLBACKS
+def test_sync_completion_sends_every_round_through_the_callers_http_handler(
+    monkeypatch, anthropic_model, perplexity_search, fallbacks
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["anthropic"])])
+    sent_through_client: Final[list[httpx.Request]] = []
+
+    response = litellm.completion(
+        max_agentic_loops=1,
+        model="anthropic/claude-sonnet-5-5",
+        messages=NEWS_QUESTION,
+        tools=[get_litellm_web_search_tool_openai()],
+        client=HTTPHandler(client=httpx.Client(event_hooks={"request": [sent_through_client.append]})),
+        **fallbacks,
+    )
+
+    sent: Final = [call.request.url for call in anthropic_model.calls]
+    assert response.choices[0].message.content == FINAL_ANSWER
+    assert perplexity_search.call_count == 1
+    assert len(sent) > 1
+    assert [request.url for request in sent_through_client] == sent
 
 
 class _WeatherLoopLogger(CustomLogger):
