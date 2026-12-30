@@ -19080,7 +19080,7 @@ export interface paths {
         };
         /**
          * List Tags
-         * @description List all available tags with their budget information.
+         * @description List the available tags with their budget information.
          */
         get: operations["list_tags_tag_list_get"];
         put?: never;
@@ -19176,6 +19176,8 @@ export interface paths {
          *         end_date: End date for the analytics period (YYYY-MM-DD)
          *         tag_filter: Optional filter to specific tag (legacy)
          *         tag_filters: Optional filter to multiple specific tags (takes precedence over tag_filter)
+         *         limit: Number of tags to return, or every tag when omitted. User-Agent tags are kept first when the cap
+         *             cuts tags, then most requests
          *
          *     Returns:
          *         TagSummaryResponse: Summary analytics data by tag
@@ -31807,7 +31809,7 @@ export interface components {
             timeout?: number | null;
             /**
              * Unreachable Fallback
-             * @description Behavior when a guardrail endpoint is unreachable due to network errors. Implemented by guardrail='generic_guardrail_api', 'agent_365', 'akto', 'vigil_guard', 'repelloai', 'headroom', 'compresr', and 'typesafe'. 'fail_closed' raises an error (default). 'fail_open' logs a critical error and allows the request to proceed. Also implemented by guardrail='decision_model'.
+             * @description Behavior when a guardrail endpoint is unreachable due to network errors. Implemented by guardrail='generic_guardrail_api', 'agent_365', 'akto', 'vigil_guard', 'repelloai', 'headroom', 'compresr', 'typesafe', and 'trendai'. 'fail_closed' raises an error (default). 'fail_open' logs a critical error and allows the request to proceed. Also implemented by guardrail='decision_model'.
              * @default fail_closed
              * @enum {string}
              */
@@ -42180,12 +42182,16 @@ export interface components {
             oauth_scope?: string | null;
             /** Oauth Token Url */
             oauth_token_url?: string | null;
+            /** Ocr Add On Cost Per Page */
+            ocr_add_on_cost_per_page?: number | null;
             /** Ocr Cost Per Credit */
             ocr_cost_per_credit?: number | null;
             /** Ocr Cost Per Page */
             ocr_cost_per_page?: number | null;
             /** Ocr Cost Per Page Batches */
             ocr_cost_per_page_batches?: number | null;
+            /** Ocr Query Fields Cost Per Page */
+            ocr_query_fields_cost_per_page?: number | null;
             /** Openai Identity Provider Id */
             openai_identity_provider_id?: string | null;
             /** Openai Identity Token File */
@@ -60905,12 +60911,16 @@ export interface components {
             oauth_scope?: string | null;
             /** Oauth Token Url */
             oauth_token_url?: string | null;
+            /** Ocr Add On Cost Per Page */
+            ocr_add_on_cost_per_page?: number | null;
             /** Ocr Cost Per Credit */
             ocr_cost_per_credit?: number | null;
             /** Ocr Cost Per Page */
             ocr_cost_per_page?: number | null;
             /** Ocr Cost Per Page Batches */
             ocr_cost_per_page_batches?: number | null;
+            /** Ocr Query Fields Cost Per Page */
+            ocr_query_fields_cost_per_page?: number | null;
             /** Openai Identity Provider Id */
             openai_identity_provider_id?: string | null;
             /** Openai Identity Token File */
@@ -62114,6 +62124,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
+                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity. */
+                entity_limit?: number | null;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */
@@ -68690,6 +68702,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
+                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity. */
+                entity_limit?: number | null;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */
@@ -70029,6 +70043,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
+                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity. */
+                entity_limit?: number | null;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */
@@ -82661,6 +82677,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
+                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity. */
+                entity_limit?: number | null;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */
@@ -89613,6 +89631,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
+                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity. */
+                entity_limit?: number | null;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */
@@ -89935,6 +89955,8 @@ export interface operations {
                 start_date?: string | null;
                 /** @description Optional end date (YYYY-MM-DD). Must be given with start_date. */
                 end_date?: string | null;
+                /** @description Number of dynamic tags to return, highest spend first. Omit to return every dynamic tag. Stored tags are always returned. */
+                limit?: number | null;
             };
             header?: never;
             path?: never;
@@ -90040,6 +90062,8 @@ export interface operations {
                 tag_filter?: string | null;
                 /** @description Filter by multiple specific tags (optional, takes precedence over tag_filter) */
                 tag_filters?: string[] | null;
+                /** @description Number of tags to return. Omit to return every tag. User-Agent tags are kept first when the cap cuts tags, then most requests */
+                limit?: number | null;
             };
             header?: never;
             path?: never;
@@ -90311,6 +90335,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
+                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity. */
+                entity_limit?: number | null;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */
@@ -92514,6 +92540,8 @@ export interface operations {
         parameters: {
             query?: {
                 api_key_limit?: number;
+                /** @description Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity. */
+                entity_limit?: number | null;
                 /** @description Include per-entity usage and key counts. */
                 include_entity_breakdown?: boolean;
                 /** @description Newest-first date page. Omit to return the entire range. */

@@ -114,6 +114,9 @@ def _schema_template(
         yield {}
         return
     database: Final = _load("database")
+    if environment.get(database.SCHEMA_TEMPLATE_VARIABLE):
+        yield {}
+        return
     with database.schema_template(root, environment) as name:
         yield {database.SCHEMA_TEMPLATE_VARIABLE: name}
 
