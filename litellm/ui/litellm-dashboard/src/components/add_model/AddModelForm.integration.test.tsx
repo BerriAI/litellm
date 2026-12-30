@@ -874,7 +874,11 @@ describe("AddModelForm", () => {
       const user = userEvent.setup();
       vi.mocked(credentialCreateCall).mockClear();
       const props = await renderAsAdmin(Providers.Anthropic);
-      await chooseSelectOption(user, screen.getByRole("combobox", { name: "Auth Type:" }), "Claude subscription (stored token)");
+      await chooseSelectOption(
+        user,
+        screen.getByRole("combobox", { name: "Auth Type:" }),
+        "Claude subscription (stored token)",
+      );
       await user.click(screen.getByRole("button", { name: "Create credential" }));
       const dialog = within(await screen.findByRole("dialog"));
       expect(dialog.getByPlaceholderText("Select a provider")).toHaveValue(Providers.Anthropic);
