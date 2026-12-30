@@ -12,6 +12,7 @@ import ast
 import asyncio
 import os
 from collections.abc import Iterable, Sequence
+from functools import cached_property
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -82,7 +83,12 @@ class _QdrantCreateResponse(BaseModel):
 def _create_reply_shows_collection_exists(response: httpx.Response) -> bool:
     if response.status_code == 409:
         return True
-    return response.status_code == 200 and _QdrantCreateResponse.model_validate(response.json()).result
+    if response.status_code != 200:
+        return False
+    try:
+        return _QdrantCreateResponse.model_validate(response.json()).result
+    except ValueError:
+        return False
 
 
 class QdrantSemanticCache(BaseCache):
@@ -201,13 +207,16 @@ class QdrantSemanticCache(BaseCache):
         if not exists:
             raise create_error
 
-    @property
+    @cached_property
     def collection_info(self) -> dict[str, object]:
         response: Final = self.sync_client.get(
             url=f"{self.qdrant_api_base}/collections/{self.collection_name}",
             headers=self.headers,
         )
         return _COLLECTION_DETAILS.validate_python(response.json())
+
+    async def disconnect(self) -> None:
+        return None
 
     def _collection_exists(self) -> bool:
         response: Final = self.sync_client.get(

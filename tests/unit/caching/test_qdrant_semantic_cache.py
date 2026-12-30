@@ -1215,6 +1215,51 @@ def test_qdrant_semantic_cache_collection_info_reads_the_collection_details_from
             qdrant_api_base=QDRANT_TEST_BASE,
             similarity_threshold=0.8,
         )
-        qdrant.get(RACE_COLLECTION_URL).mock(return_value=httpx.Response(200, json=details))
+        details_read = qdrant.get(RACE_COLLECTION_URL).mock(return_value=httpx.Response(200, json=details))
 
         assert cache.collection_info == details
+        assert cache.collection_info == details
+        assert details_read.call_count == 1
+
+    cache.collection_info = {"status": "overridden"}
+    assert cache.collection_info == {"status": "overridden"}
+
+
+@pytest.mark.parametrize(
+    "create_reply",
+    [
+        pytest.param(httpx.Response(200, json={"result": False, "status": "ok"}), id="qdrant-reports-no-create"),
+        pytest.param(httpx.Response(200, text="<html>gateway error page</html>"), id="a-proxy-in-front-answers-html"),
+    ],
+)
+def test_qdrant_semantic_cache_treats_an_unsuccessful_200_create_as_a_failed_create(create_reply: httpx.Response):
+    from litellm.caching.qdrant_semantic_cache import QdrantSemanticCache
+
+    with respx.mock() as qdrant:
+        qdrant.get(f"{RACE_COLLECTION_URL}/exists").mock(return_value=_qdrant_reply({"exists": False}))
+        qdrant.put(RACE_COLLECTION_URL).mock(return_value=create_reply)
+
+        with pytest.raises(ValueError, match=r"race_collection: HTTP 200 "):
+            QdrantSemanticCache(
+                collection_name="race_collection",
+                qdrant_api_base=QDRANT_TEST_BASE,
+                similarity_threshold=0.8,
+            )
+
+
+@pytest.mark.asyncio
+async def test_shutting_down_a_qdrant_semantic_cache_completes():
+    from litellm.caching.caching import Cache
+    from litellm.types.caching import LiteLLMCacheType
+
+    with respx.mock() as qdrant:
+        qdrant.get(f"{RACE_COLLECTION_URL}/exists").mock(return_value=_qdrant_reply({"exists": True}))
+        qdrant.put(f"{RACE_COLLECTION_URL}/index").mock(return_value=_qdrant_reply({"status": "acknowledged"}))
+        cache = Cache(
+            type=LiteLLMCacheType.QDRANT_SEMANTIC,
+            qdrant_api_base=QDRANT_TEST_BASE,
+            qdrant_collection_name="race_collection",
+            similarity_threshold=0.8,
+        )
+
+    assert await cache.disconnect() is None
