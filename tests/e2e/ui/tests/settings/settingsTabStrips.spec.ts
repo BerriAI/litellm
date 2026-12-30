@@ -28,9 +28,12 @@ const isClearOfEndFade = async (strip: Locator, tab: Locator): Promise<boolean> 
   const list = await strip.elementHandle();
   return tab.evaluate(
     (element, [bounds, fade]) => {
+      const scroller = bounds as HTMLElement;
       const box = element.getBoundingClientRect();
-      const edges = (bounds as Element).getBoundingClientRect();
-      return box.left >= edges.left - 1 && box.right <= edges.right - (fade as number) + 1;
+      const edges = scroller.getBoundingClientRect();
+      const atScrollEnd = scroller.scrollLeft + scroller.clientWidth >= scroller.scrollWidth - 1;
+      const fadeAtEdge = atScrollEnd && CSS.supports("animation-timeline: scroll()") ? 0 : (fade as number);
+      return box.left >= edges.left - 1 && box.right <= edges.right - fadeAtEdge + 1;
     },
     [list, END_FADE_PX] as const,
   );
