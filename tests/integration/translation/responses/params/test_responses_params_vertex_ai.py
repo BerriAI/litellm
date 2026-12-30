@@ -160,6 +160,8 @@ _NEVER_REACHES_GEMINI: Final = "Gemini never receives it and the caller gets a 2
 KNOWN_BUGS: Final[Mapping[str, str]] = {
     "include": f"`include` is silently ignored, {_NEVER_REACHES_GEMINI}",
     "parallel_tool_calls": f"`parallel_tool_calls=false` is silently ignored, {_NEVER_REACHES_GEMINI}",
+    "conversation": f"an unknown `conversation` is silently ignored and the response is not attached to it, "
+    f"{_NEVER_REACHES_GEMINI}",
     "previous_response_id": "an unknown `previous_response_id` is silently ignored and echoed back in a 200 as if "
     "the conversation had been continued",
     "background": f"`background=true` is silently ignored and the response is returned synchronously, "
