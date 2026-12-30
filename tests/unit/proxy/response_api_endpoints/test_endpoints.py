@@ -6573,7 +6573,7 @@ class TestResponsesWSFirstFrameModelAuth:
         )
 
         request = Request({"type": "http", "method": "POST", "path": "/v1/responses", "headers": []})
-        user_api_key_dict = MagicMock()
+        user_api_key_dict = UserAPIKeyAuth()
         llm_router = MagicMock()
         empty_settings: Final[dict[str, object]] = {}
 
@@ -6699,14 +6699,17 @@ class TestResponsesWSFirstFrameModelAuth:
         router_fallbacks: Sequence[Mapping[str, list[str]]] = (),
         user_api_key_cache: UserApiKeyCache | None = None,
         custom_auth: bool = False,
+        general_settings: Mapping[str, object] = MappingProxyType({}),
+        real_pre_call: bool = False,
     ) -> tuple[MagicMock, AsyncMock]:
+        from litellm.proxy import proxy_server
         from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
 
         ws: Final = MagicMock()
         ws.headers = {}
         ws.query_params = {"model": model} if opening == "query" else {}
         ws.scope = {"headers": [], "client": ("192.0.2.10", 54321)}
-        ws.url = "ws://testserver/v1/responses"
+        ws.url = URL("ws://testserver/v1/responses")
         ws.accept = AsyncMock()
         ws.receive_text = AsyncMock(return_value=json.dumps({"type": "response.create", "model": model, "input": []}))
         ws.send_text = AsyncMock()
@@ -6721,6 +6724,9 @@ class TestResponsesWSFirstFrameModelAuth:
                 else AsyncMock(return_value=(admitted, MagicMock()))
             )
             return processor
+
+        async def keep_request_data(*_args: object, **kwargs: object) -> object:
+            return kwargs["data"]
 
         async def no_turns() -> None:
             return None
@@ -6743,19 +6749,32 @@ class TestResponsesWSFirstFrameModelAuth:
             **key_fields,
         )
         user_api_key_dict.authenticated_by_custom_auth = custom_auth
-        empty_settings: Final[dict[str, object]] = {}
+        proxy_general_settings: Final[dict[str, object]] = dict(general_settings)
 
         with (
             patch("litellm.proxy.proxy_server.master_key", "master-key-for-test"),
             patch("litellm.proxy.proxy_server.user_custom_auth", AsyncMock() if custom_auth else None),
-            patch("litellm.proxy.proxy_server.general_settings", empty_settings),
+            patch("litellm.proxy.proxy_server.general_settings", proxy_general_settings),
             patch("litellm.proxy.proxy_server.llm_model_list", []),
             patch("litellm.proxy.proxy_server.llm_router", router),
             patch("litellm.proxy.proxy_server.prisma_client", None),
             patch("litellm.proxy.proxy_server.user_api_key_cache", user_api_key_cache or UserApiKeyCache()),
-            patch(  # test-quality-ok: the pre-call processor needs a live proxy; the model the socket routes is under test
-                "litellm.proxy.response_api_endpoints.endpoints.ProxyBaseLLMRequestProcessing",
-                side_effect=pre_call_processor,
+            (
+                patch.object(
+                    proxy_server.proxy_logging_obj,
+                    "pre_call_hook",
+                    AsyncMock(side_effect=lambda **kwargs: kwargs["data"]),
+                )
+                if real_pre_call
+                else patch(  # test-quality-ok: the pre-call processor needs a live proxy; the routed model is under test
+                    "litellm.proxy.response_api_endpoints.endpoints.ProxyBaseLLMRequestProcessing",
+                    side_effect=pre_call_processor,
+                )
+            ),
+            (
+                patch("litellm.proxy.common_request_processing.add_litellm_data_to_request", keep_request_data)
+                if real_pre_call
+                else contextlib.nullcontext()
             ),
             patch("litellm.proxy.route_llm_request.route_request", routed),
         ):
@@ -7025,6 +7044,55 @@ class TestResponsesWSFirstFrameModelAuth:
         error_frame: Final = json.loads(refused_ws.send_text.await_args.args[0])
         assert error_frame["status"] == litellm.budget_exceeded_status_code
         assert "ws-target" in error_frame["error"]["message"]
+
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("opening", ["query", "first_frame"])
+    async def test_socket_on_a_key_alias_whose_target_the_router_settings_alias_again_is_served_like_http(
+        self, opening: Literal["query", "first_frame"]
+    ):
+        ws, routed = await self._open_socket_on_router_settings_alias(
+            opening=opening,
+            model="k-alias",
+            key_models=["k-alias", "ws-named", "ws-target"],
+            key_fields={"aliases": {"k-alias": "ws-named"}},
+            real_pre_call=True,
+        )
+
+        ws.close.assert_not_awaited()
+        assert routed.await_args.kwargs["data"]["model"] == "ws-target"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("opening", ["query", "first_frame"])
+    @pytest.mark.parametrize(
+        "general_settings,refused",
+        [
+            ({}, False),
+            ({"custom_auth_run_common_checks": True, "custom_auth_enforce_key_models": False}, False),
+            ({"custom_auth_run_common_checks": True}, True),
+        ],
+        ids=["default-custom-auth", "common-checks-without-key-models", "common-checks-with-key-models"],
+    )
+    async def test_custom_auth_socket_on_an_alias_its_models_leave_out_follows_http_key_model_enforcement(
+        self, opening: Literal["query", "first_frame"], general_settings: dict[str, object], refused: bool
+    ):
+        ws, routed = await self._open_socket_on_router_settings_alias(
+            opening=opening,
+            model="ws-named",
+            key_models=["ws-named"],
+            custom_auth=True,
+            general_settings=general_settings,
+        )
+
+        if refused:
+            routed.assert_not_awaited()
+            ws.close.assert_awaited_once_with(code=1008, reason="Pre-call error")
+            error_frame: Final = json.loads(ws.send_text.await_args.args[0])
+            assert error_frame["status"] == 403
+            assert "ws-target" in error_frame["error"]["message"]
+            return
+        ws.close.assert_not_awaited()
+        assert routed.await_args.kwargs["data"]["model"] == "ws-target"
 
 
 class TestReadWSModelFromFirstFrameErrors:

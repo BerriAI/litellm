@@ -1555,7 +1555,9 @@ async def resolve_per_request_model_group_alias(
 
     Auth already rewrote the body through this map for LLM API routes, so this is
     a fallback for callers that skipped it; the target is authorized in its own
-    right before the rewrite, so a key that may not call it gets the usual 403.
+    right before the rewrite, so a key that may not call it gets the usual 403,
+    under the same rule auth uses for the key's model list (a custom auth caller's
+    list applies only when its common checks and key model enforcement are on).
 
     Returns the target model group, or None when no alias applies.
     """
@@ -1564,14 +1566,16 @@ async def resolve_per_request_model_group_alias(
     target: Final = resolve_model_group_alias(router_settings.get("model_group_alias"), requested_model)
     if target is None or target == requested_model:
         return None
+    from litellm.proxy.auth.user_api_key_auth import key_model_allowlist_applies
     from litellm.proxy.common_utils.http_parsing_utils import ResolvedModelTarget
 
-    await can_key_call_resolved_model(
-        model=ResolvedModelTarget(target),
-        llm_model_list=llm_router.registry().all(),
-        valid_token=user_api_key_dict,
-        llm_router=llm_router,
-    )
+    if key_model_allowlist_applies(user_api_key_dict):
+        await can_key_call_resolved_model(
+            model=ResolvedModelTarget(target),
+            llm_model_list=llm_router.registry().all(),
+            valid_token=user_api_key_dict,
+            llm_router=llm_router,
+        )
     return target
 
 

@@ -2476,6 +2476,7 @@ async def _enforce_responses_ws_first_frame_model_auth(
 ) -> object:
     from litellm.proxy.auth.user_api_key_auth import (
         enforce_key_and_fallback_model_access,
+        key_model_allowlist_applies,
         run_centralized_common_checks,
     )
     from litellm.proxy.proxy_server import (
@@ -2495,14 +2496,15 @@ async def _enforce_responses_ws_first_frame_model_auth(
         return model
     if user_custom_auth is not None and not general_settings.get("custom_auth_run_common_checks", False):
         return model
-    await enforce_key_and_fallback_model_access(
-        valid_token=user_api_key_dict,
-        request_data=request_data,
-        route=route,
-        request=request,
-        llm_model_list=llm_model_list,
-        llm_router=llm_router,
-    )
+    if key_model_allowlist_applies(user_api_key_dict):
+        await enforce_key_and_fallback_model_access(
+            valid_token=user_api_key_dict,
+            request_data=request_data,
+            route=route,
+            request=request,
+            llm_model_list=llm_model_list,
+            llm_router=llm_router,
+        )
     await run_centralized_common_checks(
         user_api_key_auth_obj=user_api_key_dict,
         request=request,
