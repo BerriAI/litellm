@@ -8622,7 +8622,7 @@ def _as_text_blocks(system: str) -> list[dict[str, object]]:
         (("Be brief.", "Be brief.", "Be brief.", "Be brief."), (True, True, True, True)),
         (("Request 1.", "Request 2.", "Request 3.", "Request 4."), (True, False, False, False)),
         (("Request 1.", "Request 2.", "Request 2.", "Request 2."), (True, False, True, True)),
-        (("Mode A.", "Mode B.", "Mode A.", "Mode B."), (True, False, True, True)),
+        (("Mode A.", "Mode B.", "Mode A.", "Mode B."), (True, False, False, False)),
     ],
 )
 def test_bedrock_system_prompt_that_changed_since_the_last_turn_leaves_the_cached_input_prefix(
@@ -8657,7 +8657,7 @@ _LONG_RULES: Final = "Never round a part count. " * 400
     ],
     ids=["long_prompt_with_a_changing_end", "long_prompts_of_two_agents_taking_turns", "prompt_the_chat_outgrows"],
 )
-def test_bedrock_system_prompt_longer_than_the_conversation_or_sent_with_it_before_keeps_its_cached_place_in_input(
+def test_bedrock_system_prompt_longer_than_the_conversation_keeps_its_cached_place_in_input(
     systems: tuple[str, ...], expected_in_input: tuple[bool, ...], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setitem(litellm.model_cost, "bedrock/qa-native", {"supported_endpoints": ["/v1/responses"]})
