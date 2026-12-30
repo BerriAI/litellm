@@ -1,8 +1,10 @@
 import type { TFunction } from "i18next";
 import { z } from "zod";
 import { guardrail_provider_map } from "./guardrail_info_helpers";
+import { llmJudgeUpdate } from "./guardrailInfoMapper";
 import {
   isBlankGuardrailValue,
+  validateLlmJudgeFields,
   validateOptionalParams,
   validateProviderFields,
   type GuardrailProviderParamsMap,
@@ -11,10 +13,16 @@ import {
 interface GuardrailInfoSchemaOptions {
   guardrailProvider: string | null;
   providerParams: GuardrailProviderParamsMap | null;
+  storedParams?: Record<string, unknown>;
   t: TFunction;
 }
 
-export const createGuardrailInfoSchema = ({ guardrailProvider, providerParams, t }: GuardrailInfoSchemaOptions) =>
+export const createGuardrailInfoSchema = ({
+  guardrailProvider,
+  providerParams,
+  storedParams,
+  t,
+}: GuardrailInfoSchemaOptions) =>
   z.looseObject({}).superRefine((values, ctx) => {
     if (isBlankGuardrailValue(values.guardrail_name)) {
       ctx.addIssue({
@@ -22,6 +30,16 @@ export const createGuardrailInfoSchema = ({ guardrailProvider, providerParams, t
         path: ["guardrail_name"],
         message: t("guardrails.info.settings.nameRequired"),
       });
+    }
+
+    if (guardrailProvider === "llm_as_a_judge") {
+      const changed = llmJudgeUpdate(values, storedParams);
+      validateLlmJudgeFields(values, t, ctx, {
+        descriptionRequired: false,
+        judgeModelChecked: "judge_model" in changed,
+        criteriaChecked: "criteria" in changed,
+      });
+      return;
     }
 
     if (!guardrailProvider || guardrailProvider === "tool_permission" || !providerParams) {
