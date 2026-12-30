@@ -171,8 +171,8 @@ def _awaiting_stamp(entry: object) -> bool:
     return is_str_keyed_dict(entry) and "latency_added" in entry and entry["latency_added"] is None
 
 
-def _stamped_runs(logged: Sequence[object], search: bool) -> list[object]:  # mutable-ok: a sync adds each run it keeps
-    return [_unstamped(kept) for kept in logged if _stamped(kept)] if search else []
+def _stamped_runs(logged: Sequence[object]) -> list[object]:  # mutable-ok: a sync adds each run it keeps
+    return [_unstamped(kept) for kept in logged if _stamped(kept)]
 
 
 def log_guardrail_entries(
@@ -184,22 +184,27 @@ def log_guardrail_entries(
     run's ``latency_added`` is that run, and the stamped record is the one kept. ``fresh`` is a record made just now,
     so no copy of it exists yet."""
     already_logged: Final = frozenset(map(id, logged))
-    unlogged: Final = [entry for entry in entries if id(entry) not in already_logged]
-    copy_possible: Final = any(
-        entry is not fresh and _awaiting_stamp(entry) and entry not in logged for entry in unlogged
-    )
-    stamped_runs: Final = _stamped_runs(logged, copy_possible)
-    for entry in unlogged:
-        run = _unstamped(entry)
-        if run is entry:
-            if entry not in stamped_runs and entry not in logged:
-                logged.append(entry)
+    stamped_runs: list[object] | None = None  # mutable-ok: grows per run kept  # rebind-ok: built when first needed
+    for entry in entries:
+        if id(entry) in already_logged:
             continue
-        if run in logged:
-            logged[logged.index(run)] = entry  # rebind-ok: the stamped record takes its copy's place on the logged call
-        elif entry not in logged:
-            logged.append(entry)
-        stamped_runs.append(run)
+        run = _unstamped(entry)
+        if run is not entry:
+            if run in logged:
+                logged[logged.index(run)] = entry  # rebind-ok: the stamped record takes its copy's place
+            elif entry not in logged:
+                logged.append(entry)
+            if stamped_runs is not None:
+                stamped_runs.append(run)
+            continue
+        if entry in logged:
+            continue
+        if entry is not fresh and _awaiting_stamp(entry):
+            if stamped_runs is None:
+                stamped_runs = _stamped_runs(logged)
+            if entry in stamped_runs:
+                continue
+        logged.append(entry)
 
 
 def _trace_field(response: object, field: str) -> Mapping[str, object] | None:
