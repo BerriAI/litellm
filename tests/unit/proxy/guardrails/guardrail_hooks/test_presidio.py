@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
 from itertools import chain
-from typing import Final, Literal
+from typing import Final, Literal, cast
 from unittest.mock import MagicMock, patch
 
 import aiohttp
@@ -46,6 +46,7 @@ from litellm.proxy.guardrails.guardrail_hooks.presidio import (
 )
 from litellm.proxy.guardrails.guardrail_initializers import initialize_presidio
 from litellm.proxy.policy_engine.pipeline_executor import UndeliverableStreamRewrite
+from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import LitellmParams, Mode, PiiAction, PiiEntityType
 from litellm.types.llms.openai import (
     BaseLiteLLMOpenAIResponseObject,
@@ -8111,6 +8112,23 @@ async def test_latest_role_message_only_scans_every_text_when_an_input_list_come
 
     assert sorted(analyzed) == sorted(["hello", "Noted.", f"new card {_CARD_NUMBER}"])
     assert data["messages"][2]["content"] == "new card <CREDIT_CARD>"
+
+
+@pytest.mark.parametrize("latest_only", [False, True])
+@pytest.mark.asyncio
+async def test_apply_guardrail_masks_text_from_a_caller_that_passes_the_proxy_logging_object(latest_only: bool) -> None:
+    async with _latest_only_guardrail(PiiAction.MASK, latest_only=latest_only) as (guardrail, analyzed):
+        result: Final = await guardrail.apply_guardrail(
+            inputs={"texts": [f"my card is {_CARD_NUMBER}"]},
+            request_data={},
+            input_type="request",
+            logging_obj=cast(  # cast-ok: the policy test endpoint passes the proxy's logging object here
+                Logging, ProxyLogging(user_api_key_cache=DualCache())
+            ),
+        )
+
+    assert analyzed == [f"my card is {_CARD_NUMBER}"]
+    assert result["texts"] == ["my card is <CREDIT_CARD>"]
 
 
 @pytest.mark.asyncio

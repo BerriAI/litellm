@@ -304,6 +304,14 @@ def _held_text_chunk(
         yield ModelResponseStream(id=template.id, model=template.model, created=template.created, choices=choices)
 
 
+def _call_type_of(logging_obj: object) -> str | None:
+    """The call type of a request's logging object, or None for a caller that passes something else, such as the
+    proxy's own logging object."""
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    return logging_obj.call_type if isinstance(logging_obj, Logging) else None
+
+
 def _answered_from_cache(request_data: Mapping[str, object]) -> bool:
     from litellm.litellm_core_utils.litellm_logging import Logging
 
@@ -2477,7 +2485,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             self._latest_user_text_indices(
                 inputs,
                 cast("Mapping[str, object] | None", request_data),  # cast-ok: apply_guardrail's request_data is untyped
-                None if logging_obj is None else logging_obj.call_type,
+                _call_type_of(logging_obj),
             )
             if input_type == "request"
             else None
