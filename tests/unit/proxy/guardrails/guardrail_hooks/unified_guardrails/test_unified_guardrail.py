@@ -4045,9 +4045,8 @@ class TestStreamingScanDedup:
             [[citation]] if citations_sent else []
         )
         assert "".join(_delta_text(item) for item in out) == "Looking it up."
-        assert "".join(
-            tool_call.function.arguments for item in out for tool_call in item.choices[0].delta.tool_calls or ()
-        ) == '{"city": "Paris"}'
+        sent_tool_calls: Final = tuple(chain.from_iterable(item.choices[0].delta.tool_calls or () for item in out))
+        assert "".join(tool_call.function.arguments for tool_call in sent_tool_calls) == '{"city": "Paris"}'
 
     @pytest.mark.asyncio
     async def test_chat_tool_turn_chunk_releasing_a_note_as_content_is_scanned_before_the_client_gets_it(self):

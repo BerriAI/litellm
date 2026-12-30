@@ -6362,8 +6362,13 @@ def _phone_masked(text: str) -> str:
     return text.replace(_PHONE, "<PHONE_NUMBER>")
 
 
-def _chat_reply(content: str, logprobs: ChoiceLogprobs | None = None) -> ModelResponse:
-    choice: Final = {"message": {"role": "assistant", "content": content}, "finish_reason": "stop", "index": 0}
+def _chat_reply(content: str, logprobs: ChoiceLogprobs | None = None, note: str | None = None) -> ModelResponse:
+    fields: Final = {"provider_specific_fields": {"commentary": note}} if note else {}
+    choice: Final = {
+        "message": {"role": "assistant", "content": content, **fields},
+        "finish_reason": "stop",
+        "index": 0,
+    }
     return ModelResponse(model="gpt-4o", choices=[choice if logprobs is None else {**choice, "logprobs": logprobs}])
 
 
@@ -6478,8 +6483,13 @@ async def _log_through_a_logging_only_guardrail(
     served_reply: str | None = None,
     prompt_content: object = _PROMPT_WITH_PHONE,
     reply_logprobs: ChoiceLogprobs | None = None,
+    note: str | None = None,
 ) -> tuple[_LoggedSuccess, ModelResponse]:
-    from litellm.litellm_core_utils.served_output_texts import record_served_output_texts, served_output_texts
+    from litellm.litellm_core_utils.served_output_texts import (
+        record_served_output_texts,
+        served_output_commentary,
+        served_output_texts,
+    )
 
     logged: Final[list[_LoggedSuccess]] = []
 
@@ -6495,7 +6505,7 @@ async def _log_through_a_logging_only_guardrail(
             logged.append(_LoggedSuccess(kwargs, response_obj))
 
     callbacks: Final[list[str | Callable[..., object] | CustomLogger]] = [guardrail, RecordingLogger()]
-    client_response: Final = _chat_reply(reply, reply_logprobs)
+    client_response: Final = _chat_reply(reply, reply_logprobs, note)
     logging_obj: Final = LitellmLogging(
         model="gpt-4o",
         messages=[{"role": "user", "content": prompt_content}],
@@ -6508,9 +6518,9 @@ async def _log_through_a_logging_only_guardrail(
         dynamic_async_success_callbacks=callbacks if is_async else None,
     )
     logging_obj.update_environment_variables(litellm_params={"acompletion": is_async}, optional_params={})
+    served: Final = _chat_reply(reply if served_reply is None else served_reply, note=note)
     record_served_output_texts(
-        logging_obj.model_call_details,
-        served_output_texts(_chat_reply(reply if served_reply is None else served_reply)),
+        logging_obj.model_call_details, served_output_texts(served), served_output_commentary(served)
     )
 
     if is_async:
@@ -6619,6 +6629,29 @@ async def test_a_logging_only_guardrail_masks_the_reply_a_post_call_guardrail_al
 
     assert _reply_text(logged.standard_logging_object["response"]) == _phone_masked(served_reply)
     assert _reply_text(client_response) == raw_reply
+
+
+def _reply_and_note_phone_masked(result: object) -> ModelResponse:
+    message: Final = ModelResponse.model_validate(result).choices[0].model_dump()["message"]
+    fields: Final = message.get("provider_specific_fields") or {}
+    return _chat_reply(_phone_masked(message["content"]), note=_phone_masked(str(fields.get("commentary") or "")))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_logging_only_guardrail_that_masks_the_note_logs_the_masked_note(is_async: bool, stream: bool) -> None:
+    note: Final = f"Calling {_PHONE} now"
+    guardrail: Final = _logging_only_guardrail(lambda kwargs, result: (kwargs, _reply_and_note_phone_masked(result)))
+
+    logged, client_response = await _log_through_a_logging_only_guardrail(is_async, stream, guardrail, note=note)
+
+    logged_message: Final = (
+        ModelResponse.model_validate(logged.standard_logging_object["response"]).choices[0].model_dump()["message"]
+    )
+    assert logged_message["provider_specific_fields"]["commentary"] == _phone_masked(note)
+    assert logged_message["content"] == _phone_masked(_REPLY_WITH_PHONE)
+    assert client_response.choices[0].message.provider_specific_fields == {"commentary": note}
 
 
 @pytest.mark.asyncio
