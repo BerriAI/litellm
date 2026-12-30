@@ -639,6 +639,47 @@ def _aliases_of(llm_router: "Router", user_api_key_dict: "UserAPIKeyAuth") -> Ma
     )
 
 
+def _list_the_caller_is_held_to(llm_router: "Router", user_api_key_dict: "UserAPIKeyAuth") -> tuple[str, ...]:
+    from litellm.proxy._types import SpecialModelNames
+    from litellm.proxy.auth.model_checks import get_team_models
+
+    key_allowlist: Final = _key_model_allowlist(llm_router, user_api_key_dict)
+    if key_allowlist:
+        return key_allowlist
+    team_models: Final = tuple(user_api_key_dict.team_models or ())
+    team_allows_every_model: Final = not team_models or bool(
+        frozenset(team_models) & {SpecialModelNames.all_proxy_models.value, "*"}
+    )
+    if team_allows_every_model or user_api_key_dict.access_group_ids:
+        return ()
+    registry: Final = llm_router.registry()
+    return tuple(
+        get_team_models(
+            team_models=list(team_models),
+            proxy_model_list=registry.names(team_id=user_api_key_dict.team_id),
+            model_access_groups=registry.access_groups(),
+            include_model_access_groups=True,
+        )
+    )
+
+
+def _names_the_caller_may_reach(
+    names: Sequence[str], allowlist: Sequence[str], aliases: Mapping[str, str]
+) -> tuple[str, ...]:
+    if not allowlist:
+        return tuple(names)
+    aliases_of: Final = {
+        target: tuple(alias for alias, aliased in aliases.items() if aliased == target) for target in names
+    }
+    return tuple(
+        name
+        for name in names
+        if "*" in name
+        or _key_reaches(name, allowlist)
+        or any(_key_reaches(alias, allowlist) for alias in aliases_of[name])
+    )
+
+
 async def provider_credentials_the_caller_may_use(
     llm_router: Optional["Router"],
     user_api_key_dict: "UserAPIKeyAuth",
@@ -664,9 +705,14 @@ async def provider_credentials_the_caller_may_use(
 
     registry: Final = llm_router.registry()
     team_id: Final = user_api_key_dict.team_id
+    candidate_names: Final = _names_the_caller_may_reach(
+        tuple(dict.fromkeys(registry.names(team_id=team_id))),
+        _list_the_caller_is_held_to(llm_router, user_api_key_dict),
+        aliases,
+    )
     provider_deployments: Final = tuple(
         (model_name, deployment_credentials)
-        for model_name in dict.fromkeys(registry.names(team_id=team_id))
+        for model_name in candidate_names
         if (deployment_credentials := _provider_credentials(registry, model_name, team_id, custom_llm_provider))
         is not None
     )

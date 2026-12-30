@@ -4703,3 +4703,21 @@ async def test_a_key_allowed_openai_through_a_model_alias_reaches_its_vector_sto
 
     assert response.status_code == 200, response.text
     assert _bearer_tokens(upstream_requests) == [_GRANTED_OPENAI_DEPLOYMENT_KEY]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller", "expected"),
+    [
+        pytest.param(UserAPIKeyAuth(api_key="hashed-claude-key", models=["claude-qa"]), "NoGrantedDeployment", id="limited"),
+        pytest.param(UserAPIKeyAuth(api_key="hashed-open-key"), "ProxyProviderCredentials", id="unlimited"),
+    ],
+)
+async def test_with_no_models_configured_only_an_unlimited_key_keeps_the_proxys_provider_key(
+    caller: UserAPIKeyAuth, expected: str
+) -> None:
+    from litellm.proxy.vector_store_endpoints.utils import model_less_vector_store_credentials
+
+    decision: Final = await model_less_vector_store_credentials(None, caller, "openai")
+
+    assert type(decision).__name__ == expected
