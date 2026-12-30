@@ -515,6 +515,17 @@ _CAPITAL_ITEM: Final = {"role": "user", "content": "What is the capital of Franc
         ),
         pytest.param(
             None,
+            "",
+            (_GEOGRAPHY_TUTOR_ITEM, _KEEP_SHORT_ITEM, _HI_ITEM),
+            None,
+            (
+                {"type": "message", "role": "system", "content": "You are a geography tutor.\n\nKeep answers short."},
+                _HI_ITEM,
+            ),
+            id="first-turn-with-an-empty-previous-response-id-keeps-the-system-item",
+        ),
+        pytest.param(
+            None,
             None,
             (_GEOGRAPHY_TUTOR_ITEM, _KEEP_SHORT_ITEM, _HI_ITEM),
             None,

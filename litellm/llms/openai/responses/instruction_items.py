@@ -221,7 +221,7 @@ def system_first_placement(input: str | ResponseInputParam, params: Mapping[str,
     turn sends the text it would fold as one leading system item instead, which the provider stores for later
     turns while it drops `instructions`, and a lone leading system item stays as sent.
     """
-    if params.get("previous_response_id") is not None:
+    if params.get("previous_response_id"):
         return "every_item_in_place" if has_instruction_items(input, 0) else None
     if params.get("instructions"):
         return "instruction_items_into_instructions" if has_instruction_items(input, 0) else None
