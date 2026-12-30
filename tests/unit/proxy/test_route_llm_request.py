@@ -2,12 +2,13 @@ import asyncio
 import contextlib
 import gc
 import json
+import logging
 import threading
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from typing import Final
+from typing import Final, cast
 from unittest.mock import MagicMock
 from uuid import uuid4
 
@@ -19,7 +20,8 @@ from fakeredis import TcpFakeServer
 from fastapi import HTTPException
 
 import litellm
-from litellm.caching.caching import DualCache
+from litellm._logging import verbose_proxy_logger
+from litellm.caching.caching import Cache, DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -2890,6 +2892,61 @@ async def test_missing_vector_store_files_do_not_cool_down_the_team_deployment(
     assert chat_route.calls.last.request.headers["Authorization"] == "Bearer team-openai-key"
 
 
+@pytest.mark.parametrize("blank", [None, ""])
+@pytest.mark.asyncio
+async def test_an_eval_with_a_blank_api_key_runs_on_the_deployments_named_credential(
+    monkeypatch: pytest.MonkeyPatch, blank: str | None
+) -> None:
+    from litellm.types.utils import CredentialItem
+
+    stored_key: Final = "evals-cred-key"
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [CredentialItem(credential_name="evals-cred", credential_values={"api_key": stored_key}, credential_info={})],
+    )
+    monkeypatch.setenv("OPENAI_API_KEY", "proxy-env-key")
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "evals-model",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "litellm_credential_name": "evals-cred"},
+            }
+        ]
+    )
+
+    with respx.mock(assert_all_called=True) as respx_mock:
+        evals_route: Final = respx_mock.post("https://api.openai.com/v1/evals").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": "eval_123",
+                    "object": "eval",
+                    "created_at": 1234567890,
+                    "name": "blank key eval",
+                    "data_source_config": {"type": "custom"},
+                    "testing_criteria": [],
+                },
+            )
+        )
+        await (
+            await route_request(
+                {
+                    "model": "evals-model",
+                    "data_source_config": {"type": "custom", "item_schema": {"type": "object"}},
+                    "testing_criteria": [],
+                    "api_key": blank,
+                },
+                router,
+                None,
+                "acreate_eval",
+            )
+        )
+
+    assert evals_route.calls.last.request.headers["Authorization"] == f"Bearer {stored_key}"
+
+
 _DIRECT_VECTOR_STORE_FILE_ROUTES: Final = (
     "avector_store_file_content",
     "avector_store_file_delete",
@@ -3918,3 +3975,162 @@ async def test_user_config_deployment_with_an_unbalanceable_weight_is_served_whe
     ]
 
     assert await _user_config_answers(deployments, requests=3) == {"unbalanceable"}
+
+
+async def _user_config_answer(
+    model: str, deployments: list[dict[str, object]], request: Mapping[str, object], **router_settings: object
+) -> str | None:
+    answer: Final = await (
+        await route_request(
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": "hi"}],
+                "user_config": {"model_list": deployments, **router_settings},
+                **request,
+            },
+            None,
+            None,
+            "acompletion",
+        )
+    )
+    await _settle_router_accounting()
+    return _answer_text(answer)
+
+
+@pytest.mark.asyncio
+async def test_a_user_config_response_cache_never_stores_another_callers_answer(
+    monkeypatch: pytest.MonkeyPatch, fake_redis_port: int
+) -> None:
+    monkeypatch.setattr(litellm, "cache", None)
+    first_answer: Final = await _user_config_answer(
+        "weighted",
+        [_answering_deployment("first caller")],
+        {},
+        cache_responses=True,
+        redis_host="127.0.0.1",
+        redis_port=fake_redis_port,
+    )
+    other_answer: Final = f"other caller {uuid4().hex}"
+
+    _ = await litellm.acompletion(
+        model="openai/gpt-5.5", messages=[{"role": "user", "content": "hi"}], mock_response=other_answer, caching=True
+    )
+    await _settle_router_accounting()
+
+    store: Final = redis.Redis(host="127.0.0.1", port=fake_redis_port)
+    stored_strings: Final = [store.get(key) or b"" for key in store.keys() if store.type(key) == b"string"]
+    assert first_answer == "first caller"
+    assert not [stored for stored in stored_strings if other_answer.encode() in stored]
+
+
+@pytest.mark.asyncio
+async def test_a_user_config_that_caches_responses_leaves_another_callers_repeat_uncached_without_a_proxy_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "cache", None)
+    _ = await _user_config_answer("weighted", [_answering_deployment("first caller")], {}, cache_responses=True)
+    messages: Final = [{"role": "user", "content": f"other caller {uuid4().hex}"}]
+
+    first: Final = await litellm.acompletion(
+        model="openai/gpt-5.5", messages=messages, mock_response="first answer", caching=True
+    )
+    await _settle_router_accounting()
+    repeat: Final = await litellm.acompletion(
+        model="openai/gpt-5.5", messages=messages, mock_response="second answer", caching=True
+    )
+
+    assert (_answer_text(first), _answer_text(repeat)) == ("first answer", "second answer")
+
+
+@pytest.mark.asyncio
+async def test_a_user_config_that_caches_responses_on_a_proxy_without_a_cache_logs_that_it_has_no_effect(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(litellm, "cache", None)
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
+
+    with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+        _ = await _user_config_answer("weighted", [_answering_deployment("answer")], {}, cache_responses=True)
+
+    assert "user_config cache_responses has no effect" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_user_config_that_caches_responses_answers_a_repeat_from_the_proxy_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+
+    first: Final = await _user_config_answer("weighted", [_answering_deployment("first")], {}, cache_responses=True)
+    repeat: Final = await _user_config_answer("weighted", [_answering_deployment("second")], {}, cache_responses=True)
+
+    assert (first, repeat) == ("first", "first")
+
+
+def _unbalanceable_deployment(**fields: object) -> dict[str, object]:
+    deployment: Final = _answering_deployment("unbalanceable", weight=-1)
+    return {**deployment, "litellm_params": {**cast(dict[str, object], deployment["litellm_params"]), **fields}}
+
+
+@pytest.mark.parametrize(
+    ("model", "peer", "request_fields", "router_settings"),
+    [
+        pytest.param(
+            "weighted",
+            {"tags": ["red"]},
+            {"metadata": {"tags": ["blue"]}},
+            {"enable_tag_filtering": True},
+            id="only it carries the request's tag",
+        ),
+        pytest.param("openai/gpt-5.5-unbalanceable", {}, {}, {}, id="the request names its model"),
+        pytest.param("weighted", {"tag_regex": ["("]}, {}, {}, id="its peer cannot be built"),
+        pytest.param(
+            "weighted",
+            {"mock_response": "litellm.InternalServerError"},
+            {},
+            {"num_retries": 3},
+            id="its peer fails every attempt",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_user_config_deployment_with_an_unbalanceable_weight_is_served_when_its_peer_cannot_take_the_request(
+    model: str, peer: dict[str, object], request_fields: dict[str, object], router_settings: dict[str, object]
+) -> None:
+    valid: Final = _answering_deployment("valid")
+    deployments: Final = [
+        _unbalanceable_deployment(model="openai/gpt-5.5-unbalanceable", tags=["blue"]),
+        {**valid, "litellm_params": {**cast(dict[str, object], valid["litellm_params"]), **peer}},
+    ]
+
+    assert await _user_config_answer(model, deployments, request_fields, **router_settings) == "unbalanceable"
+
+
+@pytest.mark.asyncio
+async def test_user_config_request_naming_the_id_of_a_deployment_with_an_unbalanceable_weight_is_served_by_it() -> None:
+    deployments: Final = [
+        {**_unbalanceable_deployment(), "model_info": {"id": "unbalanceable-id"}},
+        {**_answering_deployment("valid"), "model_info": {"id": "valid-id"}},
+    ]
+
+    assert await _user_config_answer("unbalanceable-id", deployments, {}) == "unbalanceable"
+
+
+@pytest.mark.parametrize(
+    "other_entry",
+    [
+        pytest.param({"model_name": ["a", "b"], "litellm_params": {"model": "openai/gpt-5.5"}}, id="list model name"),
+        pytest.param({"model_name": {"a": 1}, "litellm_params": {"model": "openai/gpt-5.5"}}, id="dict model name"),
+        pytest.param(
+            {"model_name": "other", "litellm_params": {"model": "openai/gpt-5.5", "tag_regex": ["("]}},
+            id="unbuildable entry",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_user_config_with_an_unbalanceable_weight_is_served_next_to_an_entry_the_router_skips(
+    other_entry: dict[str, object],
+) -> None:
+    deployments: Final = [_unbalanceable_deployment(), _answering_deployment("valid"), other_entry]
+
+    assert await _user_config_answer("weighted", deployments, {}) == "valid"

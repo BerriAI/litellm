@@ -46,6 +46,7 @@ import { toast } from "@/lib/toast";
 import { addTeamToMember, emptyAddTeam } from "./add_team_form/mapper";
 import { addTeamSchema } from "./add_team_form/schema";
 import { UserBudgetDetails } from "./UserBudgetDetails";
+import { UserRolesSection } from "./UserRolesSection";
 import DeleteResourceModal from "@/components/common_components/DeleteResourceModal";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import MCPServerPermissions from "@/components/permissions/MCPServerPermissions";
@@ -629,6 +630,8 @@ export default function UserInfoView({
                 )}
               </div>
             </Card>
+
+            <UserRolesSection userId={userId} />
           </div>
         </TabsContent>
 

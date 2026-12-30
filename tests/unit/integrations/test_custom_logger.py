@@ -370,24 +370,6 @@ class TestExcludedFieldsConfigLoading:
         """Clean up after each test."""
         litellm.standard_logging_payload_excluded_fields = None
 
-    def test_config_attribute_exists(self):
-        """Test that the config attribute exists on litellm module."""
-        assert hasattr(litellm, "standard_logging_payload_excluded_fields")
-
-    def test_config_default_is_none(self):
-        """Test that the default value is None."""
-        # Reset to ensure we're testing the default
-        litellm.standard_logging_payload_excluded_fields = None
-        assert litellm.standard_logging_payload_excluded_fields is None
-
-    def test_config_can_be_set_to_list(self):
-        """Test that the config can be set to a list."""
-        litellm.standard_logging_payload_excluded_fields = ["response", "messages"]
-        assert litellm.standard_logging_payload_excluded_fields == [
-            "response",
-            "messages",
-        ]
-
     def test_config_setattr_simulates_proxy_loading(self):
         """Test that setattr works as the proxy would use it."""
         # Simulating how proxy_server.py sets litellm_settings

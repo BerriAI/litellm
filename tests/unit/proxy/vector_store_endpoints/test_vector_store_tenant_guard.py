@@ -398,8 +398,20 @@ def test_rag_payload_scan_ignores_primitive_list_beyond_depth_limit():
     assert _collect_vector_store_ids_from_payload(payload) == set()
 
 
+_OTHER_TEAM_FILE_SEARCH = {"type": "file_search", "vector_store_ids": ["vs_other_team"]}
+
+
 @pytest.mark.asyncio
-async def test_responses_file_search_denies_other_team_vector_store():
+@pytest.mark.parametrize(
+    "request_body",
+    [
+        {"tools": [_OTHER_TEAM_FILE_SEARCH]},
+        {"input": [{"type": "configuration_update", "tools": {"add": [{"definition": _OTHER_TEAM_FILE_SEARCH}]}}]},
+        {"input": [{"type": "configuration_update", "tools": {"replace": [{"definition": _OTHER_TEAM_FILE_SEARCH}]}}]},
+    ],
+    ids=["top-level-tools", "configuration-update-add", "configuration-update-replace"],
+)
+async def test_responses_file_search_denies_other_team_vector_store(request_body):
     from litellm.proxy.common_request_processing import (
         _authorize_response_file_search_vector_stores,
     )
@@ -414,18 +426,90 @@ async def test_responses_file_search_denies_other_team_vector_store():
     with patch.object(litellm, "vector_store_registry", mock_registry):
         with pytest.raises(HTTPException) as exc_info:
             await _authorize_response_file_search_vector_stores(
-                data={
-                    "tools": [
-                        {
-                            "type": "file_search",
-                            "vector_store_ids": ["vs_other_team"],
-                        }
-                    ]
-                },
+                data=request_body,
                 user_api_key_dict=UserAPIKeyAuth(team_id="team-a"),
             )
 
     assert exc_info.value.status_code == 403
+
+
+def _configuration_update_adding(vector_store_ids: list[str]) -> dict[str, object]:
+    file_search = {"type": "file_search", "vector_store_ids": vector_store_ids}
+    return {"input": [{"type": "configuration_update", "tools": {"add": [{"definition": file_search}]}}]}
+
+
+@pytest.mark.asyncio
+async def test_a_hundred_configuration_update_vector_store_ids_are_authorized_in_one_store_round_trip():
+    from litellm.proxy.common_request_processing import (
+        _authorize_response_file_search_vector_stores,
+    )
+
+    vector_store_ids = [f"vs_native_{index:03d}" for index in range(100)]
+    other_teams_store = LiteLLM_ManagedVectorStoresTable(
+        vector_store_id=vector_store_ids[-1],
+        custom_llm_provider="openai",
+        vector_store_name=None,
+        vector_store_description=None,
+        vector_store_metadata=None,
+        created_at=None,
+        updated_at=None,
+        litellm_credential_name=None,
+        litellm_params={},
+        team_id="team-b",
+        user_id=None,
+    )
+    round_trips: list[list[str]] = []
+
+    async def read_stores(*, uuids: list[str], **_: object) -> list[LiteLLM_ManagedVectorStoresTable]:
+        round_trips.append(list(uuids))
+        return [other_teams_store]
+
+    with (
+        patch.object(litellm, "vector_store_registry", None),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.auth.auth_checks.get_managed_vector_store_rows_by_uuids", read_stores),
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        await _authorize_response_file_search_vector_stores(
+            data=_configuration_update_adding(vector_store_ids),
+            user_api_key_dict=UserAPIKeyAuth(team_id="team-a"),
+        )
+
+    assert (exc_info.value.status_code, round_trips) == (403, [vector_store_ids])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_body",
+    [
+        {"tools": [{"type": "file_search", "vector_store_ids": ["vs_\x00abc"]}]},
+        _configuration_update_adding(["vs_\x00abc"]),
+    ],
+    ids=["top-level-tools", "configuration-update-add"],
+)
+async def test_a_nul_byte_vector_store_id_is_a_400_and_never_reaches_the_store_lookup(request_body):
+    from litellm.proxy.common_request_processing import (
+        _authorize_response_file_search_vector_stores,
+    )
+
+    lookup = AsyncMock(return_value=[])
+
+    with (
+        patch.object(litellm, "vector_store_registry", None),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.auth.auth_checks.get_managed_vector_store_rows_by_uuids", lookup),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await _authorize_response_file_search_vector_stores(
+                data=request_body,
+                user_api_key_dict=UserAPIKeyAuth(team_id="team-a"),
+            )
+
+    assert (exc_info.value.status_code, exc_info.value.detail, lookup.await_count) == (
+        400,
+        {"error": "file_search.vector_store_ids must be a list of strings"},
+        0,
+    )
 
 
 @pytest.mark.asyncio
