@@ -158,19 +158,13 @@ class _PerUserAuth:
 
 
 @dataclass(frozen=True, slots=True)
-class _ExplicitKeyAuth:
-    api_key: str = field(repr=False)
-    api_base: str
-
-
-@dataclass(frozen=True, slots=True)
 class _SharedAuth:
     token: str = field(repr=False)
     explicit_api_base: str | None
     host_key: str
 
 
-_ListingAuth: TypeAlias = _Unauthenticated | _AppAuth | _PerUserAuth | _ExplicitKeyAuth | _SharedAuth
+_ListingAuth: TypeAlias = _Unauthenticated | _AppAuth | _PerUserAuth | _SharedAuth
 
 
 def _resolve_per_user_auth(credential_name: str) -> _PerUserAuth | _Unauthenticated:
@@ -270,14 +264,7 @@ class GithubCopilotModelInfo(BaseLLMModelInfo):
         if per_user_credential is not None:
             return _resolve_per_user_auth(per_user_credential)
 
-        explicit_api_key: Final = _str_param(params, "api_key")
         explicit_api_base: Final = _str_param(params, "api_base")
-        if explicit_api_key is not None:
-            return _ExplicitKeyAuth(
-                api_key=explicit_api_key,
-                api_base=self.get_api_base(explicit_api_base).rstrip("/"),
-            )
-
         token: Final = self._get_authenticator().stored_access_token()
         if token is None:
             return _Unauthenticated("shared")
@@ -306,8 +293,6 @@ class GithubCopilotModelInfo(BaseLLMModelInfo):
                     f"per_user\x00{user_id}\x00{credential_name}\x00"
                     f"{endpoints.host}\x00{_token_fingerprint(github_token)}"
                 )
-            case _ExplicitKeyAuth(api_key=api_key, api_base=api_base):
-                return f"explicit\x00{api_base}\x00{_token_fingerprint(api_key)}"
             case _SharedAuth(token=token, host_key=host_key):
                 return f"shared\x00{host_key}\x00{_token_fingerprint(token)}"
 
@@ -369,14 +354,6 @@ class GithubCopilotModelInfo(BaseLLMModelInfo):
                     extra_headers=extra_headers,
                     ssl_verify=ssl_verify,
                     on_auth_rejected=lambda: evict_copilot_user_session(user_id, credential_name, endpoints.host),
-                )
-            case _ExplicitKeyAuth(api_key=api_key, api_base=api_base):
-                return self._fetch_models(
-                    api_base=api_base,
-                    token=api_key,
-                    integration_id=None,
-                    extra_headers=extra_headers,
-                    ssl_verify=ssl_verify,
                 )
             case _SharedAuth(token=token, explicit_api_base=explicit_api_base):
                 resolved_base: Final = (

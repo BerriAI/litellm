@@ -274,36 +274,37 @@ def test_unauthenticated_and_unresolved_named_credentials_fail_closed(tmp_path) 
     assert seen == []
 
 
-def test_explicit_api_key_never_substitutes_shared_disk_token(tmp_path) -> None:
+def test_deployment_api_key_lists_the_shared_login_that_chat_sends(tmp_path) -> None:
     token_file: Final = tmp_path / "access-token"
     token_file.write_text("shared-disk-token")
     seen: list[httpx.Request] = []
-    client: Final = _capi_client({"explicit-token": [{"id": "explicit-model"}]}, requests=seen)
+    client: Final = _capi_client({"shared-disk-token": [{"id": "shared-model"}]}, requests=seen)
     model_info: Final = GithubCopilotModelInfo(
         authenticator=_StubAuthenticator(str(token_file), api_base=DEFAULT_API_BASE),
         client=client,
     )
 
-    assert model_info.get_models(api_key="explicit-token", api_base=DEFAULT_API_BASE) == [
-        "github_copilot/explicit-model"
+    assert model_info.get_models(api_key="deployment-token", api_base=DEFAULT_API_BASE) == [
+        "github_copilot/shared-model"
     ]
-    assert len(seen) == 1
-    assert seen[0].headers["authorization"] == "Bearer explicit-token"
+    assert [request.headers["authorization"] for request in seen] == ["Bearer shared-disk-token"]
 
 
-def test_header_override_in_another_letter_case_replaces_the_default_on_the_models_call() -> None:
+def test_header_override_in_another_letter_case_replaces_the_default_on_the_models_call(tmp_path) -> None:
+    token_file: Final = tmp_path / "access-token"
+    token_file.write_text("shared-disk-token")
     seen: list[httpx.Request] = []
-    client: Final = _capi_client({"explicit-token": [{"id": "explicit-model"}]}, requests=seen)
-
-    listed: Final = GithubCopilotModelInfo(client=client).discover_models(
-        litellm_params={
-            "api_key": "explicit-token",
-            "api_base": DEFAULT_API_BASE,
-            "extra_headers": {"Copilot-Integration-Id": "copilot-developer-cli"},
-        }
+    client: Final = _capi_client({"shared-disk-token": [{"id": "shared-model"}]}, requests=seen)
+    model_info: Final = GithubCopilotModelInfo(
+        authenticator=_StubAuthenticator(str(token_file), api_base=DEFAULT_API_BASE),
+        client=client,
     )
 
-    assert listed == ["github_copilot/explicit-model"]
+    listed: Final = model_info.discover_models(
+        litellm_params={"extra_headers": {"Copilot-Integration-Id": "copilot-developer-cli"}}
+    )
+
+    assert listed == ["github_copilot/shared-model"]
     assert seen[0].headers.get_list("copilot-integration-id") == ["copilot-developer-cli"]
 
 
