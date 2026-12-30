@@ -1377,7 +1377,12 @@ def _managed_files_hook_with_a_file_created_by(created_by: str) -> object:
 
 
 def _rag_query_naming_a_managed_file(
-    client: TestClient, respx_mock: respx.MockRouter, *, file_created_by: str, stream: bool
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    *,
+    file_created_by: str,
+    stream: bool,
+    earlier_messages: Sequence[object] = (),
 ) -> tuple[httpx.Response, respx.Route]:
     search: Final = respx_mock.post(f"{_TEAM_OPENAI_BASE}/vector_stores/provider-native-store/search").respond(
         json=_OPENAI_SEARCH_PAGE
@@ -1391,13 +1396,14 @@ def _rag_query_naming_a_managed_file(
             body={
                 "stream": stream,
                 "messages": [
+                    *earlier_messages,
                     {
                         "role": "user",
                         "content": [
                             {"type": "text", "text": "hello"},
                             {"type": "file", "file": {"file_id": _managed_file_id("file-owned")}},
                         ],
-                    }
+                    },
                 ],
             },
         )
@@ -1405,15 +1411,21 @@ def _rag_query_naming_a_managed_file(
 
 
 @pytest.mark.usefixtures("httpx_transport")
-@pytest.mark.parametrize("stream", [False, True])
-def test_rag_query_refuses_a_managed_file_another_user_created(
-    client_team_a: TestClient, respx_mock: respx.MockRouter, stream: bool
+@pytest.mark.parametrize(
+    ("stream", "earlier_messages"),
+    [(False, ()), (True, ()), (False, ("not a message object",))],
+)
+def test_rag_query_refuses_a_managed_file_another_user_created_with_the_chat_error_body(
+    client_team_a: TestClient, respx_mock: respx.MockRouter, stream: bool, earlier_messages: Sequence[object]
 ) -> None:
     response, search = _rag_query_naming_a_managed_file(
-        client_team_a, respx_mock, file_created_by="another-user", stream=stream
+        client_team_a, respx_mock, file_created_by="another-user", stream=stream, earlier_messages=earlier_messages
     )
 
     assert response.status_code == 403, response.text
+    error: Final = response.json()["error"]
+    assert error["code"] == "403"
+    assert error["message"].startswith("User test_team_user does not have access to the file ")
     assert search.call_count == 0
 
 

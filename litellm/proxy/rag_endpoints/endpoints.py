@@ -35,6 +35,7 @@ from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_au
 from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
     open_sse_before_first_byte,
+    proxy_exception_from_route_error,
     refuse_s3_media_the_key_may_not_read,
     ttft_keepalive_interval,
 )
@@ -478,8 +479,14 @@ async def _refuse_files_the_key_may_not_read(
 ) -> None:
     await refuse_s3_media_the_key_may_not_read(data, user_api_key_dict, general_settings, managed_files_obj)
     messages: Final = _as_list(data.get("messages"))
-    if messages is not None and isinstance(managed_files_obj, _ChatMessageFileAccessChecker):
-        await managed_files_obj.check_chat_messages_file_access(messages, user_api_key_dict)
+    if messages is None or not isinstance(managed_files_obj, _ChatMessageFileAccessChecker):
+        return
+    try:
+        await managed_files_obj.check_chat_messages_file_access(
+            tuple(filter(None, map(_as_string_keyed_mapping, messages))), user_api_key_dict
+        )
+    except HTTPException as error:
+        raise proxy_exception_from_route_error(error) from error
 
 
 async def _with_managed_search_result_ids(
@@ -1296,7 +1303,7 @@ async def rag_query(
         fastapi_response.headers.update(custom_headers_for(response))
         return await _with_managed_search_result_ids(response, managed_files_obj, user_api_key_dict)
 
-    except HTTPException:
+    except (HTTPException, ProxyException):
         raise
     except Exception as e:
         verbose_proxy_logger.exception("RAG Query failed: %s", e)
