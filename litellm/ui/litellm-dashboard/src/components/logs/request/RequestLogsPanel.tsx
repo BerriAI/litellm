@@ -39,6 +39,7 @@ import {
 import { RequestLogsTable } from "./RequestLogsTable";
 import { exportLogsCsv, LOGS_EXPORT_LIMIT } from "./logsCsvExport";
 import { toast } from "@/lib/toast";
+import { shouldRetryUnlessUnavailable } from "@/contexts/ReactQueryProvider";
 
 const PAGE_SIZE = DEFAULT_PAGE_SIZE_OPTIONS[0];
 const matchesLogId = (log: LogEntry, logId: string) => log.request_id === logId || log.litellm_call_id === logId;
@@ -163,9 +164,14 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
     },
     enabled: urlLogId !== null && !(selectedLog !== null && matchesLogId(selectedLog, urlLogId)),
     staleTime: Infinity,
+    retry: shouldRetryUnlessUnavailable,
   };
 
-  const { data: urlLog } = useQuery(urlLogQueryOptions);
+  const { data: urlLog, error: urlLogError } = useQuery(urlLogQueryOptions);
+
+  useEffect(() => {
+    if (urlLogError) toast.fromError(urlLogError);
+  }, [urlLogError]);
 
   const displayLog = useMemo<LogEntry | null>(() => {
     if (urlLogId === null) return null;

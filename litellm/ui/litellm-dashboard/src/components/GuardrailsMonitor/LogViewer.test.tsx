@@ -1,10 +1,12 @@
 import userEvent from "@testing-library/user-event";
 import React from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { renderWithProviders, screen, testQueryClient, waitFor, within } from "../../../tests/test-utils";
 import type { LogEntry as SpendLogEntry } from "@/components/logs/types";
 import { LogViewer } from "./LogViewer";
+import { toast } from "@/lib/toast";
+import { ApiError } from "@/lib/http/client";
 
 vi.mock("@/components/networking", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/components/networking")>();
@@ -93,6 +95,50 @@ describe("GuardrailsMonitor LogViewer drawer", () => {
     await waitFor(() => {
       expect(screen.getByTestId("log-details-drawer")).toHaveAttribute("data-log-id", "provider-other");
     });
+  });
+});
+
+describe("GuardrailsMonitor LogViewer failed lookups", () => {
+  const defaults = testQueryClient.getDefaultOptions();
+  beforeEach(() => {
+    vi.mocked(uiSpendLogsCall).mockReset();
+    testQueryClient.clear();
+    testQueryClient.setDefaultOptions({ ...defaults, queries: { ...defaults.queries, retry: 3, retryDelay: 0 } });
+  });
+  afterEach(() => {
+    testQueryClient.setDefaultOptions(defaults);
+  });
+
+  it("asks once for a clicked log that timed out and tells the user why it could not load", async () => {
+    const fromError = vi.spyOn(toast, "fromError");
+    const timedOut = new ApiError("Spend log lookup by request_id took longer than 30s. Try again", 503, {});
+    vi.mocked(uiSpendLogsCall).mockRejectedValue(timedOut);
+
+    renderWithProviders(
+      <LogViewer logs={[guardrailLog]} accessToken="sk-test" startDate="2026-09-01" endDate="2026-09-02" />,
+    );
+    await userEvent.click(screen.getByText("victim prompt"));
+
+    await waitFor(() => {
+      expect(fromError).toHaveBeenCalledWith(timedOut);
+    });
+    expect(vi.mocked(uiSpendLogsCall)).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks again for a clicked log a one-off network error broke and opens it", async () => {
+    vi.mocked(uiSpendLogsCall)
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValue({ data: [spendLog({ request_id: "provider-victim" })], total: 1 });
+
+    renderWithProviders(
+      <LogViewer logs={[guardrailLog]} accessToken="sk-test" startDate="2026-09-01" endDate="2026-09-02" />,
+    );
+    await userEvent.click(screen.getByText("victim prompt"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("log-details-drawer")).toHaveAttribute("data-log-id", "provider-victim");
+    });
+    expect(vi.mocked(uiSpendLogsCall)).toHaveBeenCalledTimes(2);
   });
 });
 
