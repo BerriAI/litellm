@@ -687,6 +687,10 @@ class TestUploadStreamBody:
                 b'{"custom_id": "r2", "body": {"model": "gemini-2.5-flash", "messages": [{"role": 5, "content": "hi"}]}}',
                 _LINE_2_NOT_CONVERTED,
             ),
+            (
+                b'{"custom_id": "r2", "body": {"model": "gemini-2.5-flash", "messages": [{"role": "developer"}]}}',
+                f"{_LINE_2_NOT_CONVERTED}: Missing required parameter: 'messages[0].content'.",
+            ),
             (b'{"custom_id": "r2", "body": {"a": 1,}}', "Batch input file line 2 is not valid JSON"),
         ],
     )
