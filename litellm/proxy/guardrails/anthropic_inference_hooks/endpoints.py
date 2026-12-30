@@ -48,6 +48,14 @@ from litellm.types.proxy.guardrails.anthropic_inference_hooks import (
 from litellm.types.utils import AUDIT_GUARDRAIL_FIELDS, StandardLoggingGuardrailInformation
 
 INFERENCE_HOOKS_ROUTE: Final = "/guardrails/anthropic_inference_hooks"
+_POLICY_CLAIMS: Final = (
+    "guardrails",
+    "applied_guardrails",
+    "applied_policies",
+    "policy_sources",
+    "_guardrail_pipelines",
+    "_pipeline_managed_guardrails",
+)
 
 
 class InferenceHooksRoute(SwitchedRoute):
@@ -119,6 +127,15 @@ class _LoggedCall:
     logging_obj: Logging
 
 
+def _drop_policy_claims(call: _LoggedCall) -> None:
+    """Take out what the log set-up recorded for guardrail policies, which this route does not run."""
+    logged: Final = as_str_mapping(call.logging_obj.model_call_details.get("litellm_params")) or {}  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # a bare dict
+    for metadata in (call.data.get("metadata"), logged.get("metadata")):
+        if isinstance(metadata, dict):
+            for claim in _POLICY_CLAIMS:
+                metadata.pop(claim, None)  # pyright: ignore[reportUnknownMemberType]  # a bare dict
+
+
 async def _start_log(
     request: Request, caller: UserAPIKeyAuth, hook_log: Mapping[str, object], runs: Sequence[GuardrailRun]
 ) -> _LoggedCall | None:
@@ -145,6 +162,7 @@ async def _start_log(
         )
         call: Final = _LoggedCall(prepared[0], prepared[1])  # pyright: ignore[reportUnknownArgumentType]  # a bare dict
         log_as_pass_through(call.logging_obj)
+        _drop_policy_claims(call)
         call.logging_obj.model_call_details["applied_guardrails"] = list(dict.fromkeys(_asked(runs)))
         record_verdict_for_logging(_text_free_guardrail_log(runs), call.data, call.logging_obj)
     except Exception:  # noqa: BLE001  # request checks and custom callbacks raise anything

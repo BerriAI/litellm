@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import copy
 import hashlib
 import hmac
 import json
@@ -24,6 +25,8 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import ProxyException
 from litellm.proxy.guardrails.anthropic_inference_hooks.endpoints import INFERENCE_HOOKS_ROUTE, router
 from litellm.proxy.guardrails.anthropic_inference_hooks.settings import INFERENCE_HOOKS_REGISTRY
+from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
+from litellm.proxy.policy_engine.policy_registry import get_policy_registry
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.integrations.slack_alerting import AlertType
@@ -60,6 +63,7 @@ class _VerdictLog(CustomLogger):
         super().__init__()
         self.verdicts: Final[list[object]] = []
         self.applied: Final[list[object]] = []
+        self.request_metadata: Final[list[Mapping[str, object]]] = []
 
     async def async_log_success_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
@@ -68,11 +72,25 @@ class _VerdictLog(CustomLogger):
         assert isinstance(payload, dict)
         self.verdicts.append(payload["metadata"]["spend_logs_metadata"]["anthropic_inference_hook"])
         self.applied.append(payload["metadata"]["applied_guardrails"])
+        litellm_params: Final = kwargs["litellm_params"]
+        assert isinstance(litellm_params, dict)
+        self.request_metadata.append(litellm_params["metadata"])
 
     async def async_log_failure_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
         await self.async_log_success_event(kwargs, response_obj, start_time, end_time)
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: object,
+        traceback_str: str | None = None,
+    ) -> None:
+        metadata: Final = request_data["metadata"]
+        assert isinstance(metadata, dict)
+        self.request_metadata.append(metadata)
 
 
 class _RejectsKeylessRequests(CustomLogger):
@@ -80,6 +98,13 @@ class _RejectsKeylessRequests(CustomLogger):
         self, user_api_key_dict: object, cache: object, data: dict[str, object], call_type: str
     ) -> None:
         raise HTTPException(status_code=401, detail="a key is required")
+
+
+class _ReturnsANewRequest(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: object, cache: object, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        return {**data, "metadata": copy.deepcopy(data["metadata"])}
 
 
 def _word_guardrail(
@@ -98,6 +123,23 @@ def _route_on(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(litellm, "_async_success_callback", [])
     monkeypatch.setattr(litellm, "_async_failure_callback", [])
     yield
+
+
+@pytest.fixture
+def _policy_for_every_request() -> Iterator[None]:
+    pipeline: Final = {"mode": "pre_call", "steps": [{"guardrail": "step-only", "on_pass": "allow", "on_fail": "block"}]}
+    get_policy_registry().load_policies(
+        {
+            "company-wide": {"guardrails": {"add": ["words", "policy-only"]}},
+            "company-pipeline": {"guardrails": {"add": ["step-only"]}, "pipeline": pipeline},
+        }
+    )
+    get_attachment_registry().load_attachments(
+        [{"policy": "company-wide", "scope": "*"}, {"policy": "company-pipeline", "scope": "*"}]
+    )
+    yield
+    get_policy_registry().clear()
+    get_attachment_registry().clear()
 
 
 def _app() -> FastAPI:
@@ -311,3 +353,26 @@ async def test_a_guardrail_whose_run_check_fails_fails_every_frame_not_blocked(m
     assert clean.status_code == 503 and "'unlicensed'" in clean.text and "action" not in clean.json(), clean.text
     blocked: Final = await _send("about bluebird")
     assert (blocked.status_code, blocked.json()["action"]) == (200, "deny"), blocked.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_policy_for_every_request")
+@pytest.mark.parametrize("text", ["about bluebird", "about sparrows", "about an outage"])
+@pytest.mark.parametrize("callbacks", [(), (_ReturnsANewRequest(),)], ids=["same_request", "request_replaced"])
+async def test_the_log_claims_no_policy_and_no_guardrail_that_only_a_policy_names(
+    monkeypatch: pytest.MonkeyPatch, text: str, callbacks: tuple[CustomLogger, ...]
+) -> None:
+    log: Final = _VerdictLog()
+    guardrails: Final = (
+        _word_guardrail(),
+        _word_guardrail("policy-only", default_on=False),
+        _word_guardrail("step-only", default_on=False),
+    )
+    monkeypatch.setattr(litellm, "callbacks", [*guardrails, *callbacks, log])
+    await _send(text)
+    await GLOBAL_LOGGING_WORKER.flush()
+    assert log.applied == [["words"]]
+    recorded: Final = str(log.request_metadata)
+    assert "anthropic_inference_hook" in recorded
+    for claimed in ("policy-only", "step-only", "company-wide", "company-pipeline"):
+        assert claimed not in recorded, recorded
