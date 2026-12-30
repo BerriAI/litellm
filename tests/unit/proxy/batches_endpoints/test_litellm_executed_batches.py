@@ -937,15 +937,20 @@ async def test_rows_past_the_batch_tags_rpm_limit_fail_with_the_429_a_direct_cal
 
 
 @pytest.mark.parametrize(
-    ("endpoint", "field"),
-    [(CHAT_ENDPOINT, "litellm_metadata"), ("/v1/responses", "litellm_metadata"), (CHAT_ENDPOINT, "metadata")],
+    ("endpoint", "field", "value"),
+    [
+        (CHAT_ENDPOINT, "litellm_metadata", {"tags": ["row-tag"]}),
+        ("/v1/responses", "litellm_metadata", {"tags": ["row-tag"]}),
+        (CHAT_ENDPOINT, "metadata", {"tags": ["row-tag"]}),
+        (CHAT_ENDPOINT, "metadata", json.dumps({"tags": ["row-tag"]})),
+    ],
 )
 async def test_rows_count_against_the_rpm_limit_of_the_tags_they_set_themselves(
-    monkeypatch: pytest.MonkeyPatch, endpoint: str, field: str
+    monkeypatch: pytest.MonkeyPatch, endpoint: str, field: str, value: object
 ) -> None:
     limiter: Final = tag_limited_limiter(monkeypatch, {"row-tag": TagRateLimit(rpm_limit=1, tpm_limit=None)})
     harness: Final = make_runner(
-        content=rows(3, endpoint, **{field: {"tags": ["row-tag"]}}),
+        content=rows(3, endpoint, **{field: value}),
         concurrency=1,
         charge_tag_rate_limits=charging(limiter),
     )
@@ -1012,15 +1017,29 @@ async def test_concurrent_rows_reserve_their_tokens_like_the_same_concurrent_dir
 ) -> None:
     limits: Final = {"tag-a": TagRateLimit(rpm_limit=None, tpm_limit=100)}
     batch_limiter: Final = tag_limited_limiter(monkeypatch, limits, reservation=True)
+    charge: Final = charging(batch_limiter)
+    every_row_charged: Final = asyncio.Event()
+    charged_rows: Final[list[str]] = []
+
+    async def charge_and_count(
+        tags: Sequence[str], user: UserAPIKeyAuth, request: Mapping[str, object], call_type: str
+    ) -> TagAdmission:
+        try:
+            return await charge(tags, user, request, call_type)
+        finally:
+            charged_rows.append(call_type)
+            if len(charged_rows) == 4:
+                every_row_charged.set()
+
     harness: Final = make_runner(
-        content=rows(4, max_tokens=40), concurrency=4, charge_tag_rate_limits=charging(batch_limiter)
+        content=rows(4, max_tokens=40), concurrency=4, charge_tag_rate_limits=charge_and_count
     )
 
-    async def slow_reply(**_: object) -> ModelResponse:
-        await asyncio.sleep(0.05)
+    async def reply_once_every_row_is_charged(**_: object) -> ModelResponse:
+        await every_row_charged.wait()
         return ModelResponse(model=BATCH_MODEL, usage=Usage(prompt_tokens=40, completion_tokens=20, total_tokens=60))
 
-    harness.router.acompletion.side_effect = slow_reply
+    harness.router.acompletion.side_effect = reply_once_every_row_is_charged
     _, finished = await harness.create_and_finish()
 
     direct_limiter: Final = tag_limited_limiter(monkeypatch, limits, reservation=True)

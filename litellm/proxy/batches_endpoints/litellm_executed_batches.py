@@ -38,6 +38,7 @@ from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import is_request_body_safe
 from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
+from litellm.proxy.common_utils.http_parsing_utils import get_tags_from_request_body
 from litellm.proxy.common_utils.openai_error_payload import openai_shaped_proxy_exception
 from litellm.proxy.litellm_pre_call_utils import (
     ROUTER_RESERVED_METADATA_FIELDS,
@@ -200,15 +201,19 @@ def _row_caller_fields(caller: Mapping[str, object], own: Mapping[str, object]) 
     return {**promoted, **kept}
 
 
+def _sent_tags(slot: Literal["metadata", "litellm_metadata"], value: object) -> tuple[str, ...]:
+    return tuple(tag for tag in get_tags_from_request_body({slot: value}) if not is_system_tag(tag))
+
+
 def _row_request_tags(
     batch_tags: Sequence[str], body: Mapping[str, object], params: Mapping[str, object]
 ) -> tuple[str, ...]:
-    litellm_metadata: Final = as_str_mapping(params.get("litellm_metadata")) or _NO_FIELDS
+    litellm_metadata: Final = params.get("litellm_metadata")
     sent: Final = (
         *_caller_tags(params),
-        *_caller_tags(as_str_mapping(body.get("metadata")) or _NO_FIELDS),
-        *_caller_tags(litellm_metadata),
-        *_caller_tags(litellm_metadata, ROUTING_REQUEST_TAGS_METADATA_KEY),
+        *_sent_tags("metadata", body.get("metadata")),
+        *_sent_tags("litellm_metadata", litellm_metadata),
+        *_caller_tags(as_str_mapping(litellm_metadata) or _NO_FIELDS, ROUTING_REQUEST_TAGS_METADATA_KEY),
     )
     return tuple(dict.fromkeys((*batch_tags, *sent)))
 
@@ -298,12 +303,19 @@ class TagTokenSettlement(Protocol):
     def __call__(self, usage: Usage | None, /) -> Awaitable[None]: ...
 
 
+class TagReservationRelease(Protocol):
+    def __call__(self) -> Awaitable[None]: ...
+
+
 class TagAdmission(Protocol):
     @property
     def request(self) -> Mapping[str, object]: ...
 
     @property
     def settle(self) -> TagTokenSettlement: ...
+
+    @property
+    def release(self) -> TagReservationRelease: ...
 
 
 class TagRateLimitCharge(Protocol):
@@ -806,7 +818,7 @@ class LiteLLMExecutedBatchRunner:
         try:
             response: Final = await self._router_call(run.endpoint)(**admission.request)
         except BaseException:
-            await admission.settle(None)
+            await admission.release()
             raise
         await admission.settle(get_usage_object(response))
         return _dump(response)

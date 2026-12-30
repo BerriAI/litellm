@@ -2720,14 +2720,24 @@ async def _reserve_tag_object_tokens(
 class TagObjectAdmission:
     request: Mapping[str, object]
     settle: Callable[[Usage | None], Awaitable[None]]
+    release: Callable[[], Awaitable[None]]
 
 
 async def _settle_nothing(_usage: Usage | None) -> None:
     return None
 
 
+async def _release_nothing() -> None:
+    return None
+
+
 def untagged_admission(request: Mapping[str, object]) -> TagObjectAdmission:
-    return TagObjectAdmission(request=request, settle=_settle_nothing)
+    return TagObjectAdmission(request=request, settle=_settle_nothing, release=_release_nothing)
+
+
+def _settles_at_reservation(usage: Usage | None, call_type: str, rate_limit_type: str) -> bool:
+    reports_no_tokens: Final = usage is None or (usage.total_tokens == 0 and usage.prompt_tokens == 0)
+    return call_type == CallTypes.aembedding.value and rate_limit_type != "output" and reports_no_tokens
 
 
 def _output_capped(
@@ -2753,8 +2763,9 @@ async def charge_tag_object_limits(
     """Check and count a request the proxy runs outside its pre-call against the rpm and tpm limits set on its
     tags' Tag objects, as a direct call's pre-call does: when token reservation is on, the output cap a small tpm
     limit puts on a request with none and a reservation of its estimated tokens, and the 429 once a limit is used up.
-    The admission's settlement, called once whether the request succeeded or not, charges the tokens it used to
-    each tpm-limited tag and gives back the reservation, as a direct call's success or failure does."""
+    Once the request succeeds, the admission's settlement charges the tokens it used to each tpm-limited tag and
+    gives back the reservation, keeping it for an embedding that reports no tokens, and once it fails, its release
+    gives the reservation back, as a direct call's success and failure do."""
     model: Final = request.get("model")
     tagged: Final = MappingProxyType({"model": model, "metadata": {"tags": list(tags)}})
     checked: Final = await run_scoped(
@@ -2788,7 +2799,14 @@ async def charge_tag_object_limits(
         else ()
     )
 
+    async def release() -> None:
+        with anyio.CancelScope(shield=True):
+            await increment_reservation_aware_tokens(limiter, refunds, user_api_key_dict.parent_otel_span)
+
     async def settle(usage: Usage | None) -> None:
+        rate_limit_type: Final = token_rate_limit_type()
+        if refunds and _settles_at_reservation(usage, call_type, rate_limit_type):
+            return
         with anyio.CancelScope(shield=True):
             _ = await run_scoped(
                 limiter,
@@ -2798,14 +2816,14 @@ async def charge_tag_object_limits(
                 {
                     "kind": "settle_usage",
                     "usage": _settled_usage(usage),
-                    "rate_limit_type": token_rate_limit_type(),
+                    "rate_limit_type": rate_limit_type,
                     "embedding": call_type == CallTypes.aembedding.value,
                 },
                 batched=False,
             )
-            await increment_reservation_aware_tokens(limiter, refunds, user_api_key_dict.parent_otel_span)
+        await release()
 
-    return TagObjectAdmission(request=sent, settle=settle)
+    return TagObjectAdmission(request=sent, settle=settle, release=release)
 
 
 async def _release_request_capacity_when_admitted(

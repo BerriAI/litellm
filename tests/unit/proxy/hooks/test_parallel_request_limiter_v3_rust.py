@@ -5778,6 +5778,34 @@ async def test_a_tag_with_both_limits_admits_as_many_requests_as_its_rpm_limit_u
     assert "Limit type: requests" in str(refused.value.detail)
 
 
+@pytest.mark.parametrize("outcome", ["succeeded reporting no tokens", "failed"])
+@pytest.mark.asyncio
+async def test_an_embedding_keeps_its_reserved_tokens_only_when_it_succeeds_reporting_none(monkeypatch, outcome):
+    monkeypatch.setenv("LITELLM_RATE_LIMIT_WINDOW_SIZE", "60")
+    monkeypatch.setenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", "true")
+    _request_stash.set(None)
+    resolver, _ = _static_tag_limits({"tpm-tag": TagRateLimit(rpm_limit=None, tpm_limit=10_000)})
+    handler = _PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), tag_rate_limit_resolver=resolver
+    )
+
+    admission: Final = await charge_tag_object_limits(
+        handler,
+        UserAPIKeyAuth(api_key=hash_token("sk-batch-embeddings")),
+        ["tpm-tag"],
+        {"model": "text-embedding-3-small", "input": "some text to embed"},
+        CallTypes.aembedding.value,
+    )
+    reserved: Final = _tokens_counted(handler, "tag", "tpm-tag")
+    if outcome == "failed":
+        await admission.release()
+    else:
+        await admission.settle(Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0))
+
+    assert reserved > 0
+    assert _tokens_counted(handler, "tag", "tpm-tag") == (0 if outcome == "failed" else reserved)
+
+
 # --------------------------------------------------------------------------
 # Streaming success logging mirrors x-ratelimit-* remaining values into
 # standard_logging_object.hidden_params.additional_headers so Prometheus /
