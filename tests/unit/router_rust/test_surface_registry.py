@@ -1042,3 +1042,32 @@ def test_an_off_peak_window_the_deployment_prices_bills_cached_tokens_at_no_more
         assert _prompt_cost("off-peak-price", 3000) == pytest.approx(3000 * window_input_rate)
     finally:
         router.retire()
+
+
+@pytest.mark.usefixtures("cache_rates_backend")
+@pytest.mark.parametrize(
+    "own_cache_rate",
+    [_CACHE_RATES_ROW["cache_read_input_token_cost"], 3e-07],
+    ids=["equal-to-the-cost-map-cache-rate", "its-own-number"],
+)
+def test_a_batch_bills_cached_tokens_at_half_the_cache_read_price_the_deployment_sets(own_cache_rate: float) -> None:
+    from litellm.cost.batch.calculator import batch_cost_calculator
+
+    router: Final = Router(
+        model_list=[
+            _priced_deployment(
+                "own-cache-price",
+                {"input_cost_per_token": _OWN_INPUT_RATE, "cache_read_input_token_cost": own_cache_rate},
+            )
+        ]
+    )
+    try:
+        prompt_cost, _ = batch_cost_calculator(
+            _cached_usage(3000),
+            model=_CACHE_RATES_BACKEND,
+            custom_llm_provider="openai",
+            model_info=litellm.model_cost["own-cache-price"],
+        )
+        assert prompt_cost == pytest.approx(_UNCACHED_TOKENS * _OWN_INPUT_RATE / 2 + 2000 * own_cache_rate / 2)
+    finally:
+        router.retire()

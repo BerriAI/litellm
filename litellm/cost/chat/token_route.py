@@ -198,7 +198,7 @@ def token_cost(
         data_residency=request.data_residency,
         vertex_location=request.vertex_location,
         custom_cost_per_token=request.custom_cost_per_token,
-        bedrock_model_info=request.deployment_model_info or request.bedrock_model_info,
+        bedrock_model_info=request.model_info_override or request.bedrock_model_info,
         api_base=api_base,
         api_key=api_key,
         completion_window=request.completion_window,
