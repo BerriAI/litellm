@@ -318,6 +318,21 @@ def test_passthrough_lowercase_resolution_picks_uppercase_keyed_tier(model, reso
     )
 
 
+@pytest.mark.parametrize("model", ["blackforestlabs/flux-3/text-to-image", "blackforestlabs/flux-3/edit-image"])
+@pytest.mark.parametrize("resolution", ["1k", "1.5k", "2k", "4k"])
+def test_flux_3_row_prices_the_lowercase_resolution_older_releases_look_up_verbatim(model, resolution):
+    entry = litellm.model_cost[f"fal_ai/{model}"]
+    expected = {"1k": 0.048, "1.5k": 0.07, "2k": 0.1, "4k": 0.607}[resolution]
+    assert entry.get(f"output_cost_per_image_{resolution}") == expected, (
+        f"older releases read output_cost_per_image_{resolution} without uppercasing it"
+    )
+    assert entry[f"output_cost_per_image_{resolution.upper()}"] == expected
+    assert fal_ai_passthrough_cost(model, {"resolution": resolution}) == expected
+    assert cost_calculator(
+        model=f"fal_ai/{model}", image_response=_image_response(), optional_params={"resolution": resolution}
+    ) == pytest.approx(expected)
+
+
 def test_passthrough_trellis_2_without_resolution_falls_back_to_default_rate():
     assert (
         fal_ai_passthrough_cost("fal-ai/trellis-2", {"image_url": "https://a"})
