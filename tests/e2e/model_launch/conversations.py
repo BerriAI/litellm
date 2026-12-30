@@ -17,6 +17,7 @@ import openai
 from e2e_metadata import step
 from anthropic.types import MessageParam, ToolParam
 from openai.types.chat import ChatCompletionMessage, ChatCompletionMessageParam, ChatCompletionToolParam
+from openai.types.shared_params import Reasoning
 from openai.types.responses import (
     FunctionToolParam,
     Response,
@@ -35,6 +36,14 @@ TOOL_SCHEMA: Final[dict[str, object]] = {
     "properties": {"warehouse": {"type": "string"}},
     "required": ["warehouse"],
 }
+RESPONSES_TOOL: Final[FunctionToolParam] = {
+    "type": "function",
+    "name": TOOL_NAME,
+    "description": TOOL_DESCRIPTION,
+    "parameters": TOOL_SCHEMA,
+    "strict": False,
+}
+RESPONSES_REASONING: Final[Reasoning] = {"effort": "high", "summary": "auto"}
 MAX_REQUESTS_PER_TURN: Final = 6
 MAX_OUTPUT_TOKENS: Final = 16000
 
@@ -65,11 +74,11 @@ class Conversation:
     units: int
 
 
-def _fresh_units() -> int:
+def fresh_units() -> int:
     return 100 + secrets.randbelow(900)
 
 
-def _tool_result(units: int) -> str:
+def tool_result(units: int) -> str:
     return json.dumps({"units": units})
 
 
@@ -84,7 +93,7 @@ class ModelRefused(AssertionError):
     """The model's own safety filter declined the prompt, which says nothing about the history LiteLLM replayed."""
 
 
-def _refused(response: Response) -> bool:
+def refused(response: Response) -> bool:
     filtered: Final = response.incomplete_details is not None and response.incomplete_details.reason == "content_filter"
     messages: Final = tuple(item for item in response.output if isinstance(item, ResponseOutputMessage))
     return filtered or any(_has_refusal(message) for message in messages)
@@ -102,20 +111,13 @@ def _responses_reply(
     *,
     stream: bool,
 ) -> Response:
-    tool: Final[FunctionToolParam] = {
-        "type": "function",
-        "name": TOOL_NAME,
-        "description": TOOL_DESCRIPTION,
-        "parameters": TOOL_SCHEMA,
-        "strict": False,
-    }
     if not stream:
         return client.responses.create(
             model=model,
             input=list(items),
             previous_response_id=previous_response_id,
-            tools=[tool],
-            reasoning={"effort": "high", "summary": "auto"},
+            tools=[RESPONSES_TOOL],
+            reasoning=RESPONSES_REASONING,
             include=["reasoning.encrypted_content"],
             max_output_tokens=MAX_OUTPUT_TOKENS,
             extra_body=NO_PROXY_CACHE,
@@ -125,8 +127,8 @@ def _responses_reply(
             model=model,
             input=list(items),
             previous_response_id=previous_response_id,
-            tools=[tool],
-            reasoning={"effort": "high", "summary": "auto"},
+            tools=[RESPONSES_TOOL],
+            reasoning=RESPONSES_REASONING,
             include=["reasoning.encrypted_content"],
             max_output_tokens=MAX_OUTPUT_TOKENS,
             stream=True,
@@ -140,48 +142,70 @@ def _responses_reply(
     return last.response
 
 
+@dataclass(frozen=True, slots=True)
+class ResponsesTurn:
+    history: tuple[ResponseInputItemParam, ...]
+    response_id: str | None
+    tool_calls: int
+    text: str
+
+
+NO_RESPONSES_TURN: Final = ResponsesTurn(history=(), response_id=None, tool_calls=0, text="")
+
+
+def responses_turn(
+    client: openai.OpenAI,
+    model: str,
+    prompt: str,
+    units: int,
+    before: ResponsesTurn,
+    *,
+    stream: bool,
+    resend_history: bool,
+) -> ResponsesTurn:
+    """Sends one user turn and answers every tool call until the model writes a reply without one."""
+    history = before.history  # rebind-ok: the conversation grows by one request at a time
+    previous = before.response_id  # rebind-ok: each request points at the response before it
+    tool_calls = 0  # rebind-ok: a count kept across the requests of the turn
+    pending: tuple[ResponseInputItemParam, ...] = ({"role": "user", "content": prompt},)  # rebind-ok: tool outputs
+    for _ in range(MAX_REQUESTS_PER_TURN):
+        response = _responses_reply(
+            client,
+            model,
+            (*history, *pending) if resend_history else pending,
+            None if resend_history else previous,
+            stream=stream,
+        )
+        if refused(response):
+            raise ModelRefused(repr(response.output))
+        assert response.status == "completed", f"response did not complete: {response!r}"
+        calls = tuple(item for item in response.output if isinstance(item, ResponseFunctionToolCall))
+        history = (
+            *history,
+            *pending,
+            *(cast(ResponseInputItemParam, item.model_dump(exclude_none=True)) for item in response.output),
+        )
+        previous = response.id
+        tool_calls += len(calls)
+        if not calls:
+            return ResponsesTurn(history, previous, before.tool_calls + tool_calls, response.output_text)
+        pending = tuple(
+            {"type": "function_call_output", "call_id": call.call_id, "output": tool_result(units)} for call in calls
+        )
+    raise ConversationStalled(f"{model} was still calling tools after {MAX_REQUESTS_PER_TURN} requests")
+
+
 @step(
     "Hold a tool-calling conversation with {model} on /v1/responses, stream: {stream}, resend history: {resend_history}"
 )
 def hold_responses_conversation(
     client: openai.OpenAI, model: str, *, stream: bool, resend_history: bool
 ) -> Conversation:
-    history: tuple[ResponseInputItemParam, ...] = ()  # rebind-ok: the conversation grows by one turn per request
-    previous: str | None = None  # rebind-ok: each request points at the response before it
-    units: Final = _fresh_units()
-    tool_calls = 0  # rebind-ok: a count kept across the turns
-    text = ""  # rebind-ok: the last answer replaces the one before it
+    units: Final = fresh_units()
+    turn = NO_RESPONSES_TURN  # rebind-ok: each user turn continues the one before it
     for prompt in USER_TURNS:
-        pending: tuple[ResponseInputItemParam, ...] = ({"role": "user", "content": prompt},)
-        for _ in range(MAX_REQUESTS_PER_TURN):
-            response = _responses_reply(
-                client,
-                model,
-                (*history, *pending) if resend_history else pending,
-                None if resend_history else previous,
-                stream=stream,
-            )
-            if _refused(response):
-                raise ModelRefused(repr(response.output))
-            assert response.status == "completed", f"response did not complete: {response!r}"
-            calls = tuple(item for item in response.output if isinstance(item, ResponseFunctionToolCall))
-            history = (
-                *history,
-                *pending,
-                *(cast(ResponseInputItemParam, item.model_dump(exclude_none=True)) for item in response.output),
-            )
-            previous = response.id
-            text = response.output_text
-            tool_calls += len(calls)
-            if not calls:
-                break
-            pending = tuple(
-                {"type": "function_call_output", "call_id": call.call_id, "output": _tool_result(units)}
-                for call in calls
-            )
-        else:
-            raise ConversationStalled(f"{model} was still calling tools after {MAX_REQUESTS_PER_TURN} requests")
-    return Conversation(tool_calls, text, units)
+        turn = responses_turn(client, model, prompt, units, turn, stream=stream, resend_history=resend_history)
+    return Conversation(turn.tool_calls, turn.text, units)
 
 
 def _chat_reply(
@@ -217,104 +241,140 @@ def _chat_reply(
             raise ModelRefused(str(refusal)) from refusal
 
 
+@dataclass(frozen=True, slots=True)
+class ChatTurn:
+    history: tuple[ChatCompletionMessageParam, ...]
+    tool_calls: int
+    text: str
+
+
+NO_CHAT_TURN: Final = ChatTurn(history=(), tool_calls=0, text="")
+
+
+def chat_turn(
+    client: openai.OpenAI, model: str, prompt: str, units: int, before: ChatTurn, *, stream: bool
+) -> ChatTurn:
+    """Sends one user turn and answers every tool call until the model writes a reply without one."""
+    history: tuple[ChatCompletionMessageParam, ...] = (  # rebind-ok: the conversation grows by one request at a time
+        *before.history,
+        {"role": "user", "content": prompt},
+    )
+    tool_calls = 0  # rebind-ok: a count kept across the requests of the turn
+    for _ in range(MAX_REQUESTS_PER_TURN):
+        message = _chat_reply(client, model, history, stream=stream)
+        calls = tuple(message.tool_calls or ())
+        history = (
+            *history,
+            cast(ChatCompletionMessageParam, message.model_dump(exclude_none=True, exclude={"parsed"})),
+            *(
+                cast(
+                    ChatCompletionMessageParam,
+                    {"role": "tool", "tool_call_id": call.id, "content": tool_result(units)},
+                )
+                for call in calls
+            ),
+        )
+        tool_calls += len(calls)
+        if not calls:
+            return ChatTurn(history, before.tool_calls + tool_calls, message.content or "")
+    raise ConversationStalled(f"{model} was still calling tools after {MAX_REQUESTS_PER_TURN} requests")
+
+
 @step("Hold a tool-calling conversation with {model} on /v1/chat/completions, stream: {stream}")
 def hold_chat_conversation(client: openai.OpenAI, model: str, *, stream: bool) -> Conversation:
-    history: tuple[ChatCompletionMessageParam, ...] = ()  # rebind-ok: the conversation grows by one turn per request
-    units: Final = _fresh_units()
-    tool_calls = 0  # rebind-ok: a count kept across the turns
-    text = ""  # rebind-ok: the last answer replaces the one before it
+    units: Final = fresh_units()
+    turn = NO_CHAT_TURN  # rebind-ok: each user turn continues the one before it
     for prompt in USER_TURNS:
-        history = (*history, {"role": "user", "content": prompt})
-        for _ in range(MAX_REQUESTS_PER_TURN):
-            message = _chat_reply(client, model, history, stream=stream)
-            calls = tuple(message.tool_calls or ())
-            history = (
-                *history,
-                cast(ChatCompletionMessageParam, message.model_dump(exclude_none=True, exclude={"parsed"})),
-                *(
-                    cast(
-                        ChatCompletionMessageParam,
-                        {"role": "tool", "tool_call_id": call.id, "content": _tool_result(units)},
-                    )
-                    for call in calls
-                ),
-            )
-            text = message.content or ""
-            tool_calls += len(calls)
-            if not calls:
-                break
-        else:
-            raise ConversationStalled(f"{model} was still calling tools after {MAX_REQUESTS_PER_TURN} requests")
-    return Conversation(tool_calls, text, units)
+        turn = chat_turn(client, model, prompt, units, turn, stream=stream)
+    return Conversation(turn.tool_calls, turn.text, units)
+
+
+@dataclass(frozen=True, slots=True)
+class MessagesTurn:
+    history: tuple[MessageParam, ...]
+    tool_calls: int
+    text: str
+
+
+NO_MESSAGES_TURN: Final = MessagesTurn(history=(), tool_calls=0, text="")
+
+
+def messages_turn(
+    client: anthropic.Anthropic, model: str, prompt: str, units: int, before: MessagesTurn
+) -> MessagesTurn:
+    """Streams one user turn and answers every tool call until the model writes a reply without one."""
+    tool: Final[ToolParam] = {"name": TOOL_NAME, "description": TOOL_DESCRIPTION, "input_schema": TOOL_SCHEMA}
+    history: tuple[MessageParam, ...] = (  # rebind-ok: the conversation grows by one request at a time
+        *before.history,
+        {"role": "user", "content": prompt},
+    )
+    tool_calls = 0  # rebind-ok: a count kept across the requests of the turn
+    for _ in range(MAX_REQUESTS_PER_TURN):
+        with client.messages.stream(
+            model=model,
+            messages=list(history),
+            tools=[tool],
+            max_tokens=MAX_OUTPUT_TOKENS,
+            thinking={"type": "adaptive"},
+            output_config={"effort": "high"},
+            extra_body=NO_PROXY_CACHE,
+        ) as events:
+            message = events.get_final_message()
+        if message.stop_reason == "refusal":
+            raise ModelRefused(repr(message))
+        calls = tuple(block for block in message.content if block.type == "tool_use")
+        history = (
+            *history,
+            cast(
+                MessageParam,
+                {"role": "assistant", "content": [block.model_dump(exclude_none=True) for block in message.content]},
+            ),
+        )
+        tool_calls += len(calls)
+        if not calls:
+            text = "".join(block.text for block in message.content if block.type == "text")
+            return MessagesTurn(history, before.tool_calls + tool_calls, text)
+        history = (
+            *history,
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": call.id, "content": tool_result(units)} for call in calls
+                ],
+            },
+        )
+    raise ConversationStalled(f"{model} was still calling tools after {MAX_REQUESTS_PER_TURN} requests")
 
 
 @step("Hold a streamed tool-calling conversation with {model} on /v1/messages")
 def hold_messages_conversation(client: anthropic.Anthropic, model: str) -> Conversation:
-    tool: Final[ToolParam] = {"name": TOOL_NAME, "description": TOOL_DESCRIPTION, "input_schema": TOOL_SCHEMA}
-    history: tuple[MessageParam, ...] = ()  # rebind-ok: the conversation grows by one turn per request
-    units: Final = _fresh_units()
-    tool_calls = 0  # rebind-ok: a count kept across the turns
-    text = ""  # rebind-ok: the last answer replaces the one before it
+    units: Final = fresh_units()
+    turn = NO_MESSAGES_TURN  # rebind-ok: each user turn continues the one before it
     for prompt in USER_TURNS:
-        history = (*history, {"role": "user", "content": prompt})
-        for _ in range(MAX_REQUESTS_PER_TURN):
-            with client.messages.stream(
-                model=model,
-                messages=list(history),
-                tools=[tool],
-                max_tokens=MAX_OUTPUT_TOKENS,
-                thinking={"type": "adaptive"},
-                output_config={"effort": "high"},
-                extra_body=NO_PROXY_CACHE,
-            ) as events:
-                message = events.get_final_message()
-            if message.stop_reason == "refusal":
-                raise ModelRefused(repr(message))
-            calls = tuple(block for block in message.content if block.type == "tool_use")
-            history = (
-                *history,
-                cast(
-                    MessageParam,
-                    {
-                        "role": "assistant",
-                        "content": [block.model_dump(exclude_none=True) for block in message.content],
-                    },
-                ),
-            )
-            text = "".join(block.text for block in message.content if block.type == "text")
-            tool_calls += len(calls)
-            if not calls:
-                break
-            history = (
-                *history,
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "tool_result", "tool_use_id": call.id, "content": _tool_result(units)}
-                        for call in calls
-                    ],
-                },
-            )
-        else:
-            raise ConversationStalled(f"{model} was still calling tools after {MAX_REQUESTS_PER_TURN} requests")
-    return Conversation(tool_calls, text, units)
+        turn = messages_turn(client, model, prompt, units, turn)
+    return Conversation(turn.tool_calls, turn.text, units)
 
 
-def _with_tool_call(hold_conversation: Callable[[], Conversation], attempts: int) -> Conversation:
+def retry_model_choice[T](hold: Callable[[], T], accepted: Callable[[T], bool]) -> T:
+    """Holds the conversation again when the model refused or chose not to write the shape a case needs."""
+    return _retry_model_choice(hold, accepted, MODEL_CHOICE_ATTEMPTS)
+
+
+def _retry_model_choice[T](hold: Callable[[], T], accepted: Callable[[T], bool], attempts: int) -> T:
     try:
-        conversation: Final = hold_conversation()
+        held: Final = hold()
     except ModelRefused:
         if attempts == 1:
             raise
     else:
-        if conversation.tool_calls or attempts == 1:
-            return conversation
-    return _with_tool_call(hold_conversation, attempts - 1)
+        if accepted(held) or attempts == 1:
+            return held
+    return _retry_model_choice(hold, accepted, attempts - 1)
 
 
 def assert_agent_finishes(hold_conversation: Callable[[], Conversation]) -> None:
     """A refusal or an answer with no tool call is the model's choice on that run, so only those are tried again."""
-    conversation: Final = _with_tool_call(hold_conversation, MODEL_CHOICE_ATTEMPTS)
+    conversation: Final = retry_model_choice(hold_conversation, lambda held: held.tool_calls > 0)
     assert conversation.tool_calls, (
         f"the model never called the tool in {MODEL_CHOICE_ATTEMPTS} conversations, so no tool turn was replayed: "
         f"{conversation.last_answer!r}"
