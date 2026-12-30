@@ -531,6 +531,14 @@ def _arguments(args: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
     )
 
 
+def _has_embedded_secret(name: str, item: JsonValue) -> bool:
+    return isinstance(item, str) and name.endswith(_MCP_LOCATION) and any(mark in item for mark in "@?#")
+
+
+def _is_number(item: JsonValue) -> bool:
+    return isinstance(item, (int, float)) and not isinstance(item, bool)
+
+
 def _redacted(fields: Mapping[str, JsonValue], mcp: bool = False) -> Mapping[str, JsonValue]:
     def safe(key: str, item: JsonValue) -> JsonValue:
         name: Final = key.lower()
@@ -542,12 +550,9 @@ def _redacted(fields: Mapping[str, JsonValue], mcp: bool = False) -> Mapping[str
             if not isinstance(params, dict):
                 return "[redacted]"
             return {field: params[field] for field in ("model", "litellm_credential_name") if field in params}
-        if mcp and (
-            name in _MCP_SECRET
-            or (isinstance(item, str) and name.endswith(_MCP_LOCATION) and any(mark in item for mark in "@?#"))
-        ):
+        if mcp and (name in _MCP_SECRET or _has_embedded_secret(name, item)):
             return "[redacted]"
-        if not _SECRET.search(key) or item is None or (isinstance(item, (int, float)) and not isinstance(item, bool)):
+        if not _SECRET.search(key) or item is None or _is_number(item):
             return item
         if name in {"api_key", "token"} and isinstance(item, str) and _KEY_ID.fullmatch(item):
             return item
