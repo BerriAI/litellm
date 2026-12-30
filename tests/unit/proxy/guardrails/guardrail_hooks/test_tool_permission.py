@@ -3342,6 +3342,137 @@ class TestToolPermissionGuardrailAnthropicMessages:
             ],
         )
 
+    def _tool_addition(self, definition: dict[str, object]) -> dict[str, object]:
+        return {"type": "tool_addition", "tool": {"type": "tool_definition", "definition": definition}}
+
+    def _tool_change(self, action: str, name: str) -> dict[str, object]:
+        return {"type": action, "tool": {"type": "tool_reference", "name": name}}
+
+    def _request_adding_tools(
+        self, *blocks: dict[str, object], tools: list[dict[str, object]] | None = None, **turn_fields: object
+    ) -> dict[str, object]:
+        return {
+            "model": "claude-opus-5-6",
+            "messages": [
+                {"role": "user", "content": "Use the tools you have."},
+                {"role": "system", "content": list(blocks), **turn_fields},
+            ],
+            **({"tools": tools} if tools is not None else {}),
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("call_type", ["anthropic_messages", "acompletion"])
+    @pytest.mark.parametrize(
+        ("rule", "definition", "detection_message"),
+        [
+            (
+                {"id": "deny", "tool_name": r"^code_execution$", "decision": "deny"},
+                {"name": "get_weather", "input_schema": {"type": "object"}, "allowed_callers": ["code_execution_20250825"]},
+                "Tool 'code_execution' denied by rule 'deny'",
+            ),
+            (
+                {"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"},
+                {"name": "delete_user", "input_schema": {"type": "object"}},
+                "Tool 'delete_user' denied by rule 'deny'",
+            ),
+            (
+                {"id": "deny", "tool_type": r"^bash_\d{8}$", "decision": "deny"},
+                {"type": "bash_20250124", "name": "bash"},
+                "Tool 'bash' denied by rule 'deny'",
+            ),
+        ],
+        ids=["code_execution_caller", "name", "type"],
+    )
+    async def test_pre_call_block_rejects_a_denied_tool_a_tool_addition_block_adds(
+        self,
+        call_type: CallTypesLiteral,
+        rule: dict[str, str],
+        definition: dict[str, object],
+        detection_message: str,
+    ) -> None:
+        guardrail = self._pre_call([rule], "block")
+        data = self._request_adding_tools(self._tool_addition(definition))
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._run_pre_call(guardrail, data, call_type)
+
+        assert excinfo.value.detail["detection_message"] == detection_message
+
+    @pytest.mark.asyncio
+    async def test_pre_call_block_lets_an_allowed_tool_a_tool_addition_block_adds_through(self) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "block")
+        data = self._request_adding_tools(self._tool_addition({"name": "get_time", "input_schema": {"type": "object"}}))
+
+        result = await self._run_pre_call(guardrail, copy.deepcopy(data), "anthropic_messages")
+
+        assert (result["messages"], "tools" in result) == (data["messages"], False)
+
+    @pytest.mark.asyncio
+    async def test_pre_call_rewrite_removes_only_the_denied_tool_from_a_tool_addition_turn(self) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "rewrite")
+        kept = self._tool_addition({"name": "get_time", "input_schema": {"type": "object"}})
+        data = self._request_adding_tools(
+            self._tool_addition({"name": "delete_user", "input_schema": {"type": "object"}}), kept
+        )
+
+        result = await self._run_pre_call(guardrail, data, "anthropic_messages")
+
+        assert result["messages"][1] == {"role": "system", "content": [kept]}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("callers", "kept_callers"),
+        [(["direct", "code_execution_20250825"], ["direct"]), (["code_execution_20250825"], None)],
+        ids=["direct_calls_stay", "code_only_tool_goes"],
+    )
+    async def test_pre_call_rewrite_takes_code_execution_off_a_tool_a_tool_addition_block_adds(
+        self, callers: list[str], kept_callers: list[str] | None
+    ) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^code_execution$", "decision": "deny"}], "rewrite")
+        definition = {"name": "get_weather", "input_schema": {"type": "object"}}
+        data = self._request_adding_tools(self._tool_addition({**definition, "allowed_callers": callers}))
+
+        result = await self._run_pre_call(guardrail, data, "anthropic_messages")
+
+        assert result["messages"][1:] == (
+            [{"role": "system", "content": [self._tool_addition({**definition, "allowed_callers": kept_callers})]}]
+            if kept_callers is not None
+            else []
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["tool_addition", "tool_removal"])
+    async def test_pre_call_rewrite_drops_a_tool_change_naming_a_tool_it_removed(self, action: str) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "rewrite")
+        get_time = {"name": "get_time", "input_schema": {"type": "object"}}
+        data = self._request_adding_tools(
+            self._tool_change(action, "delete_user"),
+            self._tool_change(action, "get_time"),
+            tools=[{"name": "delete_user", "input_schema": {"type": "object"}, "defer_loading": True}, get_time],
+        )
+
+        result = await self._run_pre_call(guardrail, data, "anthropic_messages")
+
+        assert (result["tools"], result["messages"][1]["content"]) == ([get_time], [self._tool_change(action, "get_time")])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("turn_fields", "kept_turns"),
+        [({}, []), ({"output_config": {"effort": "low"}}, [{"role": "system", "content": [], "output_config": {"effort": "low"}}])],
+        ids=["bare_turn_goes", "directive_turn_stays"],
+    )
+    async def test_pre_call_rewrite_keeps_a_tool_addition_turn_only_while_it_still_says_something(
+        self, turn_fields: dict[str, object], kept_turns: list[dict[str, object]]
+    ) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "rewrite")
+        data = self._request_adding_tools(
+            self._tool_addition({"name": "delete_user", "input_schema": {"type": "object"}}), **turn_fields
+        )
+
+        result = await self._run_pre_call(guardrail, data, "anthropic_messages")
+
+        assert result["messages"][1:] == kept_turns
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("tool_type", ["web_search_20260209", "web_fetch_20260209"])
     @pytest.mark.parametrize("call_type", ["acompletion", "anthropic_messages"])

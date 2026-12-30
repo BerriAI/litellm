@@ -38,7 +38,11 @@ from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_calls,
     without_anthropic_server_tool_calls,
 )
-from litellm.llms.base_llm.guardrail_translation.utils import anthropic_tool_names
+from litellm.llms.base_llm.guardrail_translation.utils import (
+    anthropic_inline_tool_definition,
+    anthropic_inline_tool_definitions,
+    anthropic_tool_names,
+)
 from litellm.llms.gemini.google_genai.guardrail_translation.handler import (
     generate_content_sse_function_calls,
     generate_content_sse_with_parts_replaced,
@@ -92,6 +96,8 @@ GUARDRAIL_NAME: Final = "tool_permission"
 _MCP_TOOLSET_TYPE: Final = "mcp_toolset"
 _HOSTED_SERVER_NAME_FIELDS: Final = MappingProxyType({"mcp": "server_label", _MCP_TOOLSET_TYPE: "mcp_server_name"})
 _TOOL_CARRYING_INPUT_TYPES: Final = frozenset({"tool_search_output", ADDITIONAL_TOOLS_INPUT_ITEM_TYPE})
+_TOOL_CHANGE_TYPES: Final = frozenset({"tool_addition", "tool_removal"})
+_BARE_MESSAGE_KEYS: Final = frozenset({"role", "content"})
 _DECLARATION_KEYS: Final = ("functionDeclarations", "function_declarations")
 _NON_TOOL_PART_KEYS: Final = frozenset({*_DECLARATION_KEYS, "cachePoint", "type"})
 _TOOL_CONFIG_KEYS: Final = ("toolConfig", "tool_config")
@@ -619,7 +625,10 @@ def _layer_sent_tools(layer: Mapping[str, object]) -> tuple[object, ...]:
 
 
 def _sent_tools(data: object) -> tuple[object, ...]:
-    return tuple(chain.from_iterable(map(_layer_sent_tools, _request_layers(data))))
+    return (
+        *chain.from_iterable(map(_layer_sent_tools, _request_layers(data))),
+        *anthropic_inline_tool_definitions(data),
+    )
 
 
 def _sent_fields(data: object) -> Mapping[str, object]:
@@ -748,14 +757,15 @@ def _without_references_in_block(block: object, names: frozenset[str]) -> object
             return block
 
 
-def _without_references_in_message(message: object, names: frozenset[str]) -> object:
-    fields: Final = _object_mapping(message)
-    content: Final = _object_list(fields.get("content")) if fields is not None else None
-    if fields is None or content is None:
-        return message
-    if fields.get("role") == "tool":
-        return {**fields, "content": _without_references_to(content, names)}
-    return {**fields, "content": [_without_references_in_block(block, names) for block in content]}
+def _is_tool_change(block: object) -> bool:
+    fields: Final = _object_mapping(block)
+    return fields is not None and fields.get("type") in _TOOL_CHANGE_TYPES
+
+
+def _changed_tool_reference(block: object) -> str | None:
+    fields: Final = _object_mapping(block) if _is_tool_change(block) else None
+    tool: Final = _object_mapping(fields.get("tool")) if fields is not None else None
+    return _non_empty_string(tool.get("name")) if tool is not None and tool.get("type") == "tool_reference" else None
 
 
 def _allowed_tool_entries(tool_choice: Mapping[str, object]) -> Sequence[object] | None:
@@ -1601,7 +1611,10 @@ class ToolPermissionGuardrail(CustomGuardrail):
     def _collect_request_tools(self, data: Mapping[str, object]) -> tuple[_ToolTarget, ...]:
         request: Final = _REQUEST_DATA.validate_python(data)
         layers: Final = _request_layers(request)
-        listed: Final = tuple(chain.from_iterable(map(self._listed_layer_targets, layers)))
+        listed: Final = (
+            *chain.from_iterable(map(self._listed_layer_targets, layers)),
+            *chain.from_iterable(map(self._get_request_tool_targets, anthropic_inline_tool_definitions(request))),
+        )
         listed_names: Final = frozenset(name for name, _ in listed)
         forced: Final = chain.from_iterable(map(self._forced_layer_names, layers))
         replayed: Final = map(_function_tool_name, replayed_tool_search_tools(request))
@@ -1744,6 +1757,50 @@ class ToolPermissionGuardrail(CustomGuardrail):
         emptied: Final = bool(tools) and not kept and fields.get("type") == ADDITIONAL_TOOLS_INPUT_ITEM_TYPE
         return () if emptied else ({**fields, "tools": list(kept)},)
 
+    def _kept_content_block(
+        self,
+        block: object,
+        denied_targets: frozenset[_ToolTarget],
+        denied_names: frozenset[str],
+        removed_names: frozenset[str],
+    ) -> tuple[object, ...]:
+        if not _is_tool_change(block):
+            return (_without_references_in_block(block, removed_names),)
+        if _changed_tool_reference(block) in removed_names:
+            return ()
+        definition: Final = anthropic_inline_tool_definition(block)
+        fields: Final = _object_mapping(block)
+        tool: Final = _object_mapping(fields.get("tool")) if fields is not None else None
+        if definition is None or fields is None or tool is None:
+            return (block,)
+        kept: Final = self._kept_tool_list((definition,), denied_targets, denied_names)
+        if kept == (definition,):
+            return (block,)
+        return tuple({**fields, "tool": {**tool, "definition": kept_definition}} for kept_definition in kept)
+
+    def _kept_message(
+        self,
+        message: object,
+        denied_targets: frozenset[_ToolTarget],
+        denied_names: frozenset[str],
+        removed_names: frozenset[str],
+    ) -> tuple[object, ...]:
+        fields: Final = _object_mapping(message)
+        content: Final = _object_list(fields.get("content")) if fields is not None else None
+        if fields is None or content is None:
+            return (message,)
+        if fields.get("role") == "tool":
+            return ({**fields, "content": _without_references_to(content, removed_names)},)
+        kept_block: Final = partial(
+            self._kept_content_block,
+            denied_targets=denied_targets,
+            denied_names=denied_names,
+            removed_names=removed_names,
+        )
+        kept: Final = list(chain.from_iterable(map(kept_block, content)))
+        emptied: Final = not kept and any(map(_is_tool_change, content)) and fields.keys() <= _BARE_MESSAGE_KEYS
+        return () if emptied else ({**fields, "content": kept},)
+
     def _tool_types_in(self, tools: Sequence[object]) -> frozenset[str]:
         targets: Final = chain.from_iterable(self._get_request_tool_targets(tool) for tool in tools)
         return frozenset(tool_type for _, tool_type in targets if tool_type is not None)
@@ -1784,10 +1841,14 @@ class ToolPermissionGuardrail(CustomGuardrail):
         kept_layers: Final = tuple(
             self._kept_layer(layer, denied_targets, denied_names) for layer in _request_layers(request)
         )
+        inline_tools: Final = anthropic_inline_tool_definitions(request)
 
-        sent_tools: Final = _layer_sent_tools(_sent_fields(request))
+        sent_tools: Final = (*_layer_sent_tools(_sent_fields(request)), *inline_tools)
         kept_sent: Final = reduce(_KeptLayer.overlaid_by, kept_layers)
-        kept_sent_tools: Final = kept_sent.sent_tools()
+        kept_sent_tools: Final = (
+            *kept_sent.sent_tools(),
+            *self._kept_tool_list(inline_tools, denied_targets, denied_names),
+        )
         removed_names: Final = denied_names | (
             self._referable_names_in(sent_tools) - self._referable_names_in(kept_sent_tools)
         )
@@ -1811,9 +1872,15 @@ class ToolPermissionGuardrail(CustomGuardrail):
 
         messages: Final = without_tool_search_items_loading(_REQUEST_DATA.validate_python(data), denied_names)
         if messages is not None:
-            data["messages"] = [  # rebind-ok: rewrite mode edits the request in place
-                _without_references_in_message(message, removed_names) for message in messages
-            ]
+            kept_message: Final = partial(
+                self._kept_message,
+                denied_targets=denied_targets,
+                denied_names=denied_names,
+                removed_names=removed_names,
+            )
+            data["messages"] = list(  # rebind-ok: rewrite mode edits the request in place
+                chain.from_iterable(map(kept_message, messages))
+            )
 
         return data
 
