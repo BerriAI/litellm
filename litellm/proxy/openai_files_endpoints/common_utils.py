@@ -69,6 +69,8 @@ if TYPE_CHECKING:
 FILE_LIST_CONTINUATION_CHUNK_SIZE: Final = 500
 
 BATCH_CREATE_HIDDEN_PARAM: Final = "batch_create"
+BATCH_CREATE_PROVIDER_HIDDEN_PARAM: Final = "batch_create_provider"
+BATCH_CREATE_MODEL_HIDDEN_PARAM: Final = "batch_create_model"
 LITELLM_EXECUTED_BATCH_ID_PREFIX: Final = "litellm_batch_"
 EXPLICIT_CREDENTIAL_KEYS: Final = frozenset({"api_key", "api_base", "litellm_credential_name"})
 
@@ -1364,31 +1366,6 @@ def normalize_mime_type_for_provider(mime_type: str, provider: str | None = None
         normalized = "image/jpeg"
 
     return normalized
-
-
-def is_gemini_supported_mime_type(mime_type: str) -> bool:
-    """
-    Check if a MIME type is supported by Gemini multimodal models.
-
-    Supported categories:
-    - Images: image/png, image/jpeg, image/webp
-    - Video: 3gpp, wmv, webm, mp4, mpg, mpegps, mpeg, quicktime, x-flv
-    - Audio: webm, wav, pcm, opus, mp4, mpga, mpeg, m4a, mp3, flac, aac
-    - Documents: text/plain, application/pdf
-
-    Args:
-        mime_type: MIME type to check
-
-    Returns:
-        bool: True if supported, False otherwise
-    """
-    normalized: Final = normalize_mime_type_for_provider(mime_type, provider="gemini")
-    return normalized in (
-        GEMINI_SUPPORTED_IMAGE_TYPES
-        | GEMINI_SUPPORTED_VIDEO_TYPES
-        | GEMINI_SUPPORTED_AUDIO_TYPES
-        | GEMINI_SUPPORTED_DOCUMENT_TYPES
-    )
 
 
 _DECODED_JSON: Final = TypeAdapter(object)

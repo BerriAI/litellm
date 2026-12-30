@@ -575,7 +575,7 @@ def _mantle_gpt_usage(
     }
 
 
-_MANTLE_GPT_INPUT_TRANSFORMATIONS_MODELS: Final = frozenset({"openai.gpt-6.2-sol", "openai.gpt-6.2-astra"})
+_MANTLE_GPT_INPUT_TRANSFORMATIONS_MODELS: Final = frozenset({"openai.gpt-6.2-sol", "openai.gpt-6.2-astra", "openai.gpt-6.3-astra"})
 
 
 def _mantle_gpt_extra_body(provider_model: str) -> dict[str, JsonValue]:
@@ -869,6 +869,18 @@ _MANTLE_GPT_62_ASTRA_CASES: Final = _mantle_gpt_cases(
     ExactExpected(spend=3.1411072, input_cost=3.0976, output_cost=0.0435072, prompt_tokens=300000, completion_tokens=412),
     ExactExpected(spend=3.8587648, input_cost=3.82976, output_cost=0.0290048, prompt_tokens=272000, completion_tokens=412),
 )
+_MANTLE_GPT_63_ASTRA_CASES: Final = _mantle_gpt_cases(
+    "openai.gpt-6.3-astra",
+    18,
+    ExactExpected(spend=0.00521136, input_cost=0.00014256, output_cost=0.0050688, prompt_tokens=9, completion_tokens=64),
+    _mantle_gpt_usage(9, 128, 20),
+    ExactExpected(spend=0.01028016, input_cost=0.00014256, output_cost=0.0101376, prompt_tokens=9, completion_tokens=128),
+    0,
+    ExactExpected(spend=0.003787344, input_cost=0.002520144, output_cost=0.0012672, prompt_tokens=3144, completion_tokens=16),
+    ExactExpected(spend=9.5529456, input_cost=9.504, output_cost=0.0489456, prompt_tokens=300000, completion_tokens=412),
+    ExactExpected(spend=3.5337456, input_cost=3.4848, output_cost=0.0489456, prompt_tokens=300000, completion_tokens=412),
+    ExactExpected(spend=4.3411104, input_cost=4.30848, output_cost=0.0326304, prompt_tokens=272000, completion_tokens=412),
+)
 _MANTLE_GPT_61_TERRA_CASES: Final = _mantle_gpt_cases(
     "openai.gpt-6.1-terra",
     64,
@@ -976,6 +988,16 @@ _MANTLE_GPT_AUDIT3_CASES: Final = (
         38,
         0,
         ExactExpected(spend=0.03200736, input_cost=0.02933216, output_cost=0.0026752, prompt_tokens=1667, completion_tokens=38, cache_creation_cost=0.029304),
+    ),
+    *_mantle_gpt_audit3_cases(
+        "openai.gpt-6.3-astra",
+        46,
+        34,
+        0,
+        ExactExpected(spend=0.00342144, input_cost=0.00072864, output_cost=0.0026928, prompt_tokens=46, completion_tokens=34),
+        15,
+        0,
+        ExactExpected(spend=0.03418668, input_cost=0.03299868, output_cost=0.001188, prompt_tokens=1667, completion_tokens=15, cache_creation_cost=0.032967),
     ),
     *_mantle_gpt_audit3_cases(
         "openai.gpt-6.1-terra",
@@ -1227,6 +1249,7 @@ _MANTLE_GPT_CASE_SETS: Final = (
     _MANTLE_GPT_56_TERRA_CASES,
     _MANTLE_GPT_62_SOL_CASES,
     _MANTLE_GPT_62_ASTRA_CASES,
+    _MANTLE_GPT_63_ASTRA_CASES,
     _MANTLE_GPT_61_TERRA_CASES,
 )
 
@@ -1237,6 +1260,7 @@ BRIDGE_COST_PARITY: Final[tuple[BridgeCostParityTestCase, ...]] = (
     _mantle_gpt_bridge(_MANTLE_GPT_56_TERRA_CASES[0]),
     _mantle_gpt_bridge(_MANTLE_GPT_62_SOL_CASES[0]),
     _mantle_gpt_bridge(_MANTLE_GPT_62_ASTRA_CASES[0]),
+    _mantle_gpt_bridge(_MANTLE_GPT_63_ASTRA_CASES[0]),
     _mantle_gpt_bridge(_MANTLE_GPT_61_TERRA_CASES[0]),
     BridgeCostParityTestCase(
         native=BEDROCK_MANTLE_CLAUDE_OPUS_5_5_MESSAGES_INPUT_TEXT,
@@ -1267,6 +1291,7 @@ CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     *_MANTLE_GPT_56_TERRA_CASES,
     *_MANTLE_GPT_62_SOL_CASES,
     *_MANTLE_GPT_62_ASTRA_CASES,
+    *_MANTLE_GPT_63_ASTRA_CASES,
     *_MANTLE_GPT_61_TERRA_CASES,
     *_MANTLE_GPT_AUDIT3_CASES,
     BEDROCK_MANTLE_CLAUDE_OPUS_5_5_INPUT_TEXT,
@@ -1293,6 +1318,7 @@ PARITY: Final[tuple[StreamParityTestCase, ...]] = (
     StreamParityTestCase(plain=_MANTLE_GPT_56_TERRA_CASES[0], streamed=_MANTLE_GPT_56_TERRA_CASES[1]),
     StreamParityTestCase(plain=_MANTLE_GPT_62_SOL_CASES[0], streamed=_MANTLE_GPT_62_SOL_CASES[1]),
     StreamParityTestCase(plain=_MANTLE_GPT_62_ASTRA_CASES[0], streamed=_MANTLE_GPT_62_ASTRA_CASES[1]),
+    StreamParityTestCase(plain=_MANTLE_GPT_63_ASTRA_CASES[0], streamed=_MANTLE_GPT_63_ASTRA_CASES[1]),
     StreamParityTestCase(plain=_MANTLE_GPT_61_TERRA_CASES[0], streamed=_MANTLE_GPT_61_TERRA_CASES[1]),
     StreamParityTestCase(
         plain=BEDROCK_MANTLE_CLAUDE_OPUS_5_5_INPUT_TEXT, streamed=BEDROCK_MANTLE_CLAUDE_OPUS_5_5_STREAM

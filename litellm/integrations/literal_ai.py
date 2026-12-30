@@ -159,7 +159,8 @@ class LiteralAILogger(CustomBatchLogger):
     def _schedule_flush(self) -> None:
         """Send a partial batch after flush_interval even when no further sync event arrives."""
         with self._queue_lock:
-            if self._flush_timer is not None:
+            # A timer copied into a forked worker has no thread there, so it counts as absent.
+            if self._flush_timer is not None and self._flush_timer.is_alive():
                 return
             self._flush_timer = threading.Timer(
                 self.flush_interval, LiteralAILogger._send_steps_left_waiting, args=(weakref.ref(self),)
@@ -194,6 +195,8 @@ class LiteralAILogger(CustomBatchLogger):
                 self._retry_waits_for_timer = True
                 self._requeue_steps(steps)
                 return
+            # Uploads work again, so callers resume sending full batches while this thread drains the backlog.
+            self._retry_waits_for_timer = False
         self._retry_waits_for_timer = False
 
     def _upload_steps(self, steps: Sequence[Mapping[str, object]]) -> bool:

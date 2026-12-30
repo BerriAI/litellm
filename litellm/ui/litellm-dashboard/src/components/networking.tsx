@@ -370,6 +370,7 @@ export interface CredentialItem {
     custom_llm_provider?: string;
     description?: string;
     required?: boolean;
+    claude_subscription_expires_at?: string;
   };
 }
 
@@ -445,6 +446,7 @@ export interface LiteLLMWellKnownUiConfig {
   gateway_base_url?: string | null;
   auto_redirect_to_sso: boolean;
   admin_ui_disabled: boolean;
+  agent_discovery_enabled?: boolean;
   sso_configured: boolean;
   hide_default_credentials_hint?: boolean;
   is_control_plane?: boolean;
@@ -1888,10 +1890,12 @@ export const getAllowedIPs = async (accessToken: string) => {
   }
 };
 
+type AllowedIPWriteResponse = { allowed_ips?: string[] | null };
+
 // Function to add an allowed IP
 export const addAllowedIP = async (accessToken: string, ip: string) => {
   try {
-    const data = await apiClient.post(`/add/allowed_ip`, { accessToken, body: { ip: ip } });
+    const data = await apiClient.post<AllowedIPWriteResponse>(`/add/allowed_ip`, { accessToken, body: { ip: ip } });
     return data;
   } catch (error) {
     console.error("Failed to add allowed IP:", error);
@@ -1902,7 +1906,7 @@ export const addAllowedIP = async (accessToken: string, ip: string) => {
 // Function to delete an allowed IP
 export const deleteAllowedIP = async (accessToken: string, ip: string) => {
   try {
-    const data = await apiClient.post(`/delete/allowed_ip`, { accessToken, body: { ip: ip } });
+    const data = await apiClient.post<AllowedIPWriteResponse>(`/delete/allowed_ip`, { accessToken, body: { ip: ip } });
     return data;
   } catch (error) {
     console.error("Failed to delete allowed IP:", error);
@@ -2518,6 +2522,7 @@ export interface UserProviderConnection {
   connected: boolean;
   github_login: string | null;
   connected_at: string | null;
+  auth_type?: string | null;
 }
 
 export interface UserProviderConnectionsResponse {
@@ -2545,6 +2550,13 @@ const userConnectionPath = (credentialName: string): string =>
 
 export const userConnectionsListCall = (accessToken: string): Promise<UserProviderConnectionsResponse> =>
   apiClient.get<UserProviderConnectionsResponse>("/credentials/user_connections", { accessToken });
+
+export interface ClaudeCodeGrant {
+  base_path: string;
+}
+
+export const claudeCodeConnectCall = (accessToken: string, credentialName: string): Promise<ClaudeCodeGrant> =>
+  apiClient.post<ClaudeCodeGrant>(userConnectionPath(credentialName), { accessToken });
 
 export const userConnectionStartCall = (
   accessToken: string,
@@ -2912,29 +2924,14 @@ export const organizationMemberAddCall = async (
   formValues: Member, // Assuming formValues is an object
 ) => {
   try {
-    const url = proxyBaseUrl ? `${proxyBaseUrl}/organization/member_add` : `/organization/member_add`;
-    const response = await fetch(url, {
-      method: "POST",
-      headers: {
-        [globalLitellmHeaderName]: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
+    const data = await apiClient.post(`/organization/member_add`, {
+      accessToken,
+      body: {
         organization_id: organizationId,
         member: formValues, // Include formValues in the request body
-      }),
+      },
     });
-
-    if (!response.ok) {
-      const errorData = await response.text();
-      handleError(errorData);
-      console.error("Error response from the server:", errorData);
-      throw new Error(errorData);
-    }
-
-    const data = await response.json();
     return data;
-    // Handle success - you might want to update some state or UI based on the created key
   } catch (error) {
     console.error("Failed to create organization member:", error);
     throw error;
@@ -5908,32 +5905,7 @@ export const patchAgentCall = async (
     access_group_ids?: string[];
     kill_switch?: components["schemas"]["AgentKillSwitchConfig"] | null;
   },
-) => {
-  try {
-    const url = proxyBaseUrl ? `${proxyBaseUrl}/v1/agents/${agentId}` : `/v1/agents/${agentId}`;
-
-    const response = await fetch(url, {
-      method: "PATCH",
-      headers: {
-        [globalLitellmHeaderName]: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(updateData),
-    });
-
-    if (!response.ok) {
-      const errorData = await response.text();
-      handleError(errorData);
-      throw new Error("Failed to patch agent");
-    }
-
-    const data = await response.json();
-    return data;
-  } catch (error) {
-    console.error("Failed to update guardrail:", error);
-    throw error;
-  }
-};
+) => apiClient.patch(`/v1/agents/${agentId}`, { accessToken, body: updateData });
 
 export const updateGuardrailCall = async (
   accessToken: string,

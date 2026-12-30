@@ -221,8 +221,9 @@ def test_config_update_persists_only_the_general_settings_keys_the_request_set(
     assert persisted == {"alerting_threshold": 600}
 
 
+@pytest.mark.parametrize(("method", "path"), [("POST", "/config/update"), ("PATCH", "/router/settings")])
 def test_config_update_persists_only_the_router_settings_keys_the_request_set(
-    client, auth_as, mock_prisma, monkeypatch
+    client, auth_as, mock_prisma, monkeypatch, method, path
 ):
     from litellm.proxy import proxy_server as ps
     from litellm.proxy._types import LitellmUserRoles
@@ -233,8 +234,8 @@ def test_config_update_persists_only_the_router_settings_keys_the_request_set(
     ps.proxy_config.router_settings.load_yaml({"model_group_alias": {"opus": "claude-opus-5"}})
     try:
         with auth_as(LitellmUserRoles.PROXY_ADMIN):
-            response = client.post(
-                "/config/update", json={"router_settings": {"retry_policy": {"TimeoutErrorRetries": 3}}}
+            response = client.request(
+                method, path, json={"router_settings": {"retry_policy": {"TimeoutErrorRetries": 3}}}
             )
     finally:
         ps.proxy_config.router_settings.load_yaml({})
@@ -242,6 +243,22 @@ def test_config_update_persists_only_the_router_settings_keys_the_request_set(
     assert response.status_code == 200, response.text
     persisted = json.loads(table.upsert.call_args.kwargs["data"]["create"]["param_value"])
     assert persisted == {"retry_policy": {"TimeoutErrorRetries": 3}}
+
+
+@pytest.mark.parametrize("section", ["general_settings", "litellm_settings", "environment_variables", "model_list"])
+def test_router_settings_patch_rejects_other_config_sections(client, auth_as, section):
+    with auth_as():
+        response = client.patch("/router/settings", json={"router_settings": {"num_retries": 1}, section: {}})
+    assert response.status_code == 422, response.text
+    assert section in response.text
+
+
+def test_router_settings_patch_rejects_a_non_admin_with_route_access(client, auth_as):
+    from litellm.proxy._types import LitellmUserRoles
+
+    with auth_as(LitellmUserRoles.INTERNAL_USER, allowed_routes=["/router/settings"]):
+        response = client.patch("/router/settings", json={"router_settings": {"num_retries": 1}})
+    assert response.status_code == 403, response.text
 
 
 def test_config_update_accepts_a_config_owned_success_callback_the_file_spells_in_mixed_case(
@@ -416,6 +433,51 @@ def test_config_field_update_happy_admin(client, auth_as, mock_prisma, monkeypat
         "param_value": {"max_parallel_requests": 5},
         "id": "<VOLATILE>",
     }
+
+
+@pytest.mark.parametrize(
+    "object_type",
+    [
+        "agents",
+        "vector_store_indexes",
+        "search_tools",
+        "anthropic_beta_headers",
+        "sso_settings",
+        "cache_settings",
+        "semantic_filter_settings",
+    ],
+)
+def test_config_field_update_saves_a_supported_db_objects_list_naming_each_type_the_proxy_loads(
+    client: TestClient,
+    auth_as: Callable[..., contextlib.AbstractContextManager],
+    mock_prisma: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    object_type: str,
+) -> None:
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    table: Final = _install_litellm_config(mock_prisma)
+    table.find_first = AsyncMock(return_value=None)
+    table.upsert = AsyncMock(return_value={"param_name": "general_settings", "id": "row-1"})
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response: Final = client.post(
+            "/config/field/update",
+            json={
+                "field_name": "supported_db_objects",
+                "field_value": ["models", object_type],
+                "config_type": "general_settings",
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    saved: Final = json.loads(table.upsert.call_args.kwargs["data"]["create"]["param_value"])
+    assert saved == {"supported_db_objects": ["models", object_type]}
+    monkeypatch.setattr(ps, "general_settings", saved)
+    assert ps.should_load_db_object(object_type=object_type) is True
+    assert ps.should_load_db_object(object_type="guardrails") is False
 
 
 @pytest.mark.parametrize("flag", ["disable_spend_logs", "disable_error_logs"])

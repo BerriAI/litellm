@@ -8,14 +8,18 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 import litellm
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
+from litellm.llms.azure.common_utils import has_explicit_azure_entra_credentials
 from litellm.llms.azure.responses.transformation import AzureOpenAIResponsesAPIConfig
 from litellm.llms.azure_ai.chat.transformation import AzureAIGPT5Config
 from litellm.llms.azure_ai.common_utils import (
     AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY,
     AzureFoundryModelInfo,
+    agent_own_azure_ad_token,
     api_key_header_for_base,
     foundry_project_root,
     get_azure_ai_auth_headers,
+    is_foundry_project_agent,
+    with_foundry_agent_scope,
     with_foundry_project_scope,
     without_api_version,
 )
@@ -256,11 +260,22 @@ class AzureAIResponsesAPIConfig(AzureOpenAIResponsesAPIConfig):
         params: Final = litellm_params or GenericLiteLLMParams()
         api_base: Final = AzureFoundryModelInfo.get_api_base(params.api_base)
         on_project: Final = api_base is not None and bool(foundry_project_root(httpx.URL(api_base)))
-        auth_params: Final = with_foundry_project_scope(params, api_base)
-        auth_headers: Final = get_azure_ai_auth_headers(
-            api_key=AzureFoundryModelInfo.get_api_key(params.api_key, litellm_params=auth_params),
-            litellm_params=auth_params.model_dump(),
-            api_key_header="Authorization" if on_project else api_key_header_for_base(api_base),
+        own_login: Final = is_foundry_project_agent(model) and has_explicit_azure_entra_credentials(params)
+        auth_params: Final = (
+            with_foundry_agent_scope(params) if own_login else with_foundry_project_scope(params, api_base)
+        )
+        api_key: Final = AzureFoundryModelInfo.get_api_key(params.api_key, litellm_params=auth_params)
+        own_token: Final = (
+            agent_own_azure_ad_token(auth_params) if not api_key and is_foundry_project_agent(model) else None
+        )
+        auth_headers: Final = (
+            {"Authorization": f"Bearer {own_token}"}
+            if own_token
+            else get_azure_ai_auth_headers(
+                api_key=api_key,
+                litellm_params=auth_params.model_dump(),
+                api_key_header="Authorization" if on_project else api_key_header_for_base(api_base),
+            )
         )
         return {
             **headers,
