@@ -26,6 +26,8 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
     get_metadata_variable_name_from_kwargs,
     get_or_create_metadata_bucket,
 )
@@ -33,6 +35,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
     get_last_user_message,
 )
+from litellm.llms.anthropic.messages.native.utils import filtered_safeguard_results, redacted_stop_details
 from litellm.llms.base_llm.guardrail_translation.utils import (
     choice_refusal,
     effective_scan_only_tool_results_for_guardrail,
@@ -110,6 +113,63 @@ def _texts_changed_by(texts: Sequence[str], redacted: str) -> frozenset[str]:
     owners: Final = tuple(chain.from_iterable(repeat(text, text.count("\n") + 1) for text in texts))
     changed: Final = _changed_line_indexes(tuple("\n".join(texts).split("\n")), tuple(redacted.split("\n")))
     return frozenset(owners[index] for index in changed)
+
+
+_ANTHROPIC_TOOL_CALL_BLOCK_TYPES: Final = frozenset({"tool_use", "server_tool_use", "mcp_tool_use"})
+
+
+def _anthropic_message_blocks(response: object) -> Sequence[object] | None:
+    """Content blocks of a non-streaming ``/v1/messages`` reply, which reaches this hook as the Messages body."""
+    message: Final = as_str_mapping(response)
+    if message is None or message.get("type") != "message":
+        return None
+    return as_object_list(message.get("content"))
+
+
+def _anthropic_text_blocks(blocks: Sequence[object]) -> tuple[tuple[int, Mapping[str, object], str], ...]:
+    fields_by_index: Final = ((index, as_str_mapping(block)) for index, block in enumerate(blocks))
+    return tuple(
+        (index, fields, text)
+        for index, fields in fields_by_index
+        if fields is not None and fields.get("type") == "text" and isinstance(text := fields.get("text"), str)
+    )
+
+
+def _anthropic_message_text(blocks: Sequence[object]) -> str:
+    return "".join(text for _, _, text in _anthropic_text_blocks(blocks))
+
+
+def _anthropic_blocks_with_text(blocks: Sequence[object], text: str) -> list[object]:  # mutable-ok: a JSON array
+    """``blocks`` with ``text`` on the first text block and every later text block dropped."""
+    (first_index, first_fields, _), *later = _anthropic_text_blocks(blocks)
+    dropped: Final = frozenset(index for index, _, _ in later)
+    return [
+        {**first_fields, "text": text} if index == first_index else block
+        for index, block in enumerate(blocks)
+        if index not in dropped
+    ]
+
+
+def _anthropic_tool_use_ids(blocks: Sequence[object]) -> frozenset[str]:
+    tool_calls: Final = (fields for block in blocks if (fields := as_str_mapping(block)) is not None)
+    return frozenset(
+        tool_use_id
+        for fields in tool_calls
+        if fields.get("type") in _ANTHROPIC_TOOL_CALL_BLOCK_TYPES and isinstance(tool_use_id := fields.get("id"), str)
+    )
+
+
+def _anthropic_tool_call_text(index: int, block: object) -> str | None:
+    fields: Final = as_str_mapping(block)
+    if fields is None or fields.get("type") not in _ANTHROPIC_TOOL_CALL_BLOCK_TYPES:
+        return None
+    return json.dumps(litellm.AnthropicConfig.convert_tool_use_to_openai_format(dict(fields), index))
+
+
+def _anthropic_reply_text(blocks: Sequence[object]) -> str:
+    """Text to scan in a Messages reply: what chat scans for the same turn, its text then its tool calls."""
+    tool_calls: Final = (_anthropic_tool_call_text(index, block) for index, block in enumerate(blocks))
+    return "".join((_anthropic_message_text(blocks), *filter(None, tool_calls)))
 
 
 @runtime_checkable
@@ -999,7 +1059,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
 
             blocked: Final = (
                 self._blocks_unmaskable_response(armor_response)
-                if isinstance(response, ResponsesAPIResponse)
+                if isinstance(response, ResponsesAPIResponse) or _anthropic_message_blocks(response) is not None
                 else self._should_block_content(armor_response, allow_sanitization=self.mask_response_content)
             )
             self._log_post_call_armor_response(data, armor_response, blocked=blocked)
@@ -1023,6 +1083,8 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                         await self._mask_responses_message_text(response, content, sanitized_content, request_data)
                     if isinstance(response, litellm.ModelResponse):
                         self._apply_sanitized_content(response, sanitized_content)
+                    if isinstance(response, dict):
+                        await self._mask_anthropic_message_text(response, content, sanitized_content, request_data)
 
         except ModelArmorAPIError as e:
             self._raise_if_fail_closed(e)
@@ -1099,6 +1161,36 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         if message_sanitized and message_sanitized != message_text:
             await self._responses_handler().spread_text_rewrite(response, message_sanitized)
 
+    async def _mask_anthropic_message_text(
+        self, response: object, scanned: str, sanitized: str, request_data: Mapping[str, object]
+    ) -> None:
+        """Put the redaction on the first text block and drop the rest, as the Responses path spreads it.
+
+        The redaction covers every text block joined, so it cannot be split back across them, and a blanked
+        block would make the client's next turn fail, since Anthropic rejects an empty text block.
+        """
+        message: Final = as_str_mapping(response)
+        blocks: Final = _anthropic_message_blocks(response)
+        if message is None or blocks is None or not isinstance(response, dict):
+            return
+        message_text: Final = _anthropic_message_text(blocks)
+        if not message_text:
+            return
+        message_sanitized: Final = (
+            sanitized if message_text == scanned else await self._rescanned_message_text(message_text, request_data)
+        )
+        if not message_sanitized or message_sanitized == message_text:
+            return
+        response["content"] = _anthropic_blocks_with_text(blocks, message_sanitized)  # rebind-ok: the masked reply
+        if "stop_details" in message:
+            response["stop_details"] = redacted_stop_details(  # rebind-ok: its explanation can quote the masked text
+                message["stop_details"], keep_explanations=False
+            )
+        if message.get("safeguard_results") is not None:
+            response["safeguard_results"] = filtered_safeguard_results(  # rebind-ok: same as stop_details
+                message["safeguard_results"], _anthropic_tool_use_ids(blocks), keep_explanations=False
+            )
+
     def _log_post_call_armor_response(
         self, data: Mapping[str, object], armor_response: _ModelArmorResponse, *, blocked: bool
     ) -> None:
@@ -1167,11 +1259,12 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         return "".join((*texts, *(json.dumps(tool_call) for tool_call in tool_calls)))
 
     def _response_content(self, response: object) -> str:
-        return (
-            self._responses_api_response_text(response)
-            if isinstance(response, ResponsesAPIResponse)
-            else self._extract_content_from_response(response)
-        )
+        if isinstance(response, ResponsesAPIResponse):
+            return self._responses_api_response_text(response)
+        anthropic_blocks: Final = _anthropic_message_blocks(response)
+        if anthropic_blocks is not None:
+            return _anthropic_reply_text(anthropic_blocks)
+        return self._extract_content_from_response(response)
 
     @staticmethod
     def _latest_turn_text(messages: Sequence[AllMessageValues]) -> str:

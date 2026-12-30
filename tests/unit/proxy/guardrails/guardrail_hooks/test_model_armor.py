@@ -7143,3 +7143,147 @@ async def test_streaming_masks_a_responses_body_with_several_parts():
     assert b"4111-1111-1111-1111" not in _delivered_bytes(delivered)
     assert [delivered[0].delta, delivered[1].delta] == ["my card is [REDACTED]", ""]
     assert [part["text"] for part in delivered[-1].response.output[0]["content"]] == ["my card is [REDACTED]", ""]
+
+
+def _messages_guardrail(
+    armor_responses: Sequence[dict[str, object]], mask_response_content: bool = False
+) -> tuple[ModelArmorGuardrail, _FakeArmorHandler]:
+    handler: Final = _FakeArmorHandler(armor_responses)
+    guardrail: Final = ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-test",
+        mask_response_content=mask_response_content,
+        async_handler=handler,
+        access_token_provider=_async_token_provider,
+    )
+    return guardrail, handler
+
+
+def _messages_reply(*content: dict[str, object], **fields: object) -> dict[str, object]:
+    return {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-5-6",
+        "content": list(content),
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 10, "output_tokens": 10},
+        **fields,
+    }
+
+
+def _scanned_texts(handler: _FakeArmorHandler) -> list[str]:
+    return [cast(dict[str, dict[str, str]], call)["modelResponseData"]["text"] for call in handler.calls]
+
+
+_LOOKUP_TOOL_USE: Final = {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"email": "jane@example.com"}}
+
+
+async def _run_messages_post_call(guardrail: ModelArmorGuardrail, reply: dict[str, object]) -> object:
+    return await guardrail.async_post_call_success_hook(
+        data={"model": "claude-sonnet-5-6", "metadata": {"guardrails": ["model-armor-test"]}},
+        user_api_key_dict=UserAPIKeyAuth(),
+        response=reply,  # pyright: ignore[reportArgumentType]  # a /v1/messages reply reaches the hook as its JSON body
+    )
+
+
+@pytest.mark.asyncio
+async def test_post_call_blocks_a_flagged_non_streaming_messages_reply():
+    guardrail, handler = _messages_guardrail([_flagged_armor_response()])
+    reply: Final = _messages_reply({"type": "text", "text": "Contact jane@example.com"})
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _run_messages_post_call(guardrail, reply)
+
+    assert exc_info.value.status_code == 400
+    assert "Response blocked by Model Armor" in str(exc_info.value.detail)
+    assert _scanned_texts(handler) == ["Contact jane@example.com"]
+
+
+@pytest.mark.asyncio
+async def test_post_call_blocks_a_messages_reply_whose_only_output_is_a_tool_call():
+    guardrail, handler = _messages_guardrail([_flagged_armor_response()])
+
+    with pytest.raises(HTTPException):
+        await _run_messages_post_call(guardrail, _messages_reply(_LOOKUP_TOOL_USE, stop_reason="tool_use"))
+
+    assert "jane@example.com" in _scanned_texts(handler)[0]
+    assert "lookup" in _scanned_texts(handler)[0]
+
+
+@pytest.mark.asyncio
+async def test_post_call_passes_a_clean_messages_reply_unchanged_after_scanning_it():
+    guardrail, handler = _messages_guardrail([_clean_armor_response()], mask_response_content=True)
+    reply: Final = _messages_reply({"type": "text", "text": "All good"}, _LOOKUP_TOOL_USE)
+    original: Final = json.loads(json.dumps(reply))
+
+    await _run_messages_post_call(guardrail, reply)
+
+    assert len(handler.calls) == 1
+    assert reply == original
+
+
+@pytest.mark.asyncio
+async def test_post_call_masks_every_text_block_of_a_messages_reply_into_one_non_empty_block():
+    guardrail, handler = _messages_guardrail(
+        [{"sanitizationResult": _armor_redaction("Mail [EMAIL_ADDRESS] or call [PHONE]")}],
+        mask_response_content=True,
+    )
+    thinking: Final = {"type": "thinking", "thinking": "plan", "signature": "sig"}
+    reply: Final = _messages_reply(
+        thinking,
+        {"type": "text", "text": "Mail jane@example.com"},
+        {"type": "text", "text": " or call 415-555-0134", "citations": None},
+        stop_details={"type": "refusal", "category": None, "explanation": "it quotes jane@example.com"},
+        safeguard_results=[{"classifier": "pii", "explanation": "it quotes jane@example.com"}],
+    )
+
+    await _run_messages_post_call(guardrail, reply)
+
+    assert _scanned_texts(handler) == ["Mail jane@example.com or call 415-555-0134"]
+    assert reply["content"] == [thinking, {"type": "text", "text": "Mail [EMAIL_ADDRESS] or call [PHONE]"}]
+    assert "jane@example.com" not in json.dumps(reply)
+    assert cast(dict[str, object], reply["stop_details"])["explanation"] is None
+    assert [dict(result) for result in cast(Sequence[dict[str, object]], reply["safeguard_results"])] == [
+        {"classifier": "pii"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_post_call_masks_messages_text_on_its_own_when_a_tool_call_was_scanned_with_it():
+    guardrail, handler = _messages_guardrail(
+        [
+            {"sanitizationResult": _armor_redaction("Mail [EMAIL_ADDRESS] plus the tool call, rewritten")},
+            {"sanitizationResult": _armor_redaction("Mail [EMAIL_ADDRESS]")},
+        ],
+        mask_response_content=True,
+    )
+    verdict: Final = {"verdict": "allow", "explanation": "it quotes jane@example.com"}
+    reply: Final = _messages_reply(
+        {"type": "text", "text": "Mail jane@example.com"},
+        _LOOKUP_TOOL_USE,
+        safeguard_results=[{"classifier": "pii", "status": {"tool_uses": {"toolu_1": verdict}}}],
+    )
+
+    await _run_messages_post_call(guardrail, reply)
+
+    assert _scanned_texts(handler)[1] == "Mail jane@example.com"
+    assert reply["content"] == [{"type": "text", "text": "Mail [EMAIL_ADDRESS]"}, _LOOKUP_TOOL_USE]
+    assert [dict(result) for result in cast(Sequence[dict[str, object]], reply["safeguard_results"])] == [
+        {"classifier": "pii", "status": {"tool_uses": {"toolu_1": {"verdict": "allow"}}}}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_post_call_blocks_a_messages_reply_it_was_asked_to_mask_but_got_no_rewrite_for():
+    guardrail, _ = _messages_guardrail(
+        [{"sanitizationResult": _armor_match_without_a_rewrite()}], mask_response_content=True
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _run_messages_post_call(guardrail, _messages_reply({"type": "text", "text": "Mail jane@example.com"}))
+
+    assert exc_info.value.status_code == 400
