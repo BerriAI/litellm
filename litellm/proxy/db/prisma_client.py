@@ -156,6 +156,9 @@ if TYPE_CHECKING:
         def litellm_budgettable(self) -> TableActions[prisma_models.LiteLLM_BudgetTable]: ...
 
         @property
+        def litellm_config(self) -> TableActions[prisma_models.LiteLLM_Config]: ...
+
+        @property
         def litellm_invitationlink(self) -> TableActions[prisma_models.LiteLLM_InvitationLink]: ...
 
         @property

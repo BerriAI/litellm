@@ -2288,9 +2288,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     )
     if prisma_client is not None:
         await ProxyStartupEvent.update_default_team_member_budget()
-        await announce_setup_token(
-            ConfigRepository(prisma_client, use_writer=True), UserRepository(prisma_client, use_writer=True)
-        )
+        await announce_setup_token(prisma_client)
 
         ## SYNC UI SETTINGS ##
         await ProxyStartupEvent.sync_ui_settings_to_general_settings()
