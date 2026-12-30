@@ -281,6 +281,7 @@ from litellm.utils import (
     pre_process_non_default_params,
     read_config_args,
     should_run_mock_completion,
+    stream_options_or_refuse,
     supports_httpx_timeout,
     supports_pdf_input,
     validate_and_fix_openai_messages,
@@ -5088,6 +5089,9 @@ def completion(
     stop = validate_openai_optional_params(
         stop=cast(str | list[str] | None, stop)  # cast-ok: the validator checks the caller's untyped stop
     )
+    stream_options = stream_options_or_refuse(  # rebind-ok: completion() reads its arguments back through locals()
+        stream_options, model, drop_policy(kwargs)
+    )
     thinking = validate_and_fix_thinking_param(thinking=thinking)
 
     ######### unpacking kwargs #####################
@@ -5874,6 +5878,7 @@ def completion(
             litellm_params=litellm_params,
             custom_llm_provider=custom_llm_provider,
             model_id=optional_params.get("model_id"),
+            stream_options=stream_options,
         )
         if mock_response is not None or mock_tool_calls or mock_timeout:
             kwargs.pop("mock_timeout", None)  # remove for any fallbacks triggered

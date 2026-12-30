@@ -685,6 +685,78 @@ def test_an_alternating_deployment_that_accepts_a_model_turn_end_keeps_an_empty_
     assert json.loads(route.calls.last.request.read())["messages"][-1] == empty_user_message
 
 
+_MISTRAL_STREAM: Final = (
+    'data: {"id":"c1","object":"chat.completion.chunk","created":0,"model":"mistral-small-latest",'
+    '"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+)
+
+
+def _mistral_stream_router(respx_mock: respx.MockRouter, **litellm_params: object) -> tuple[litellm.Router, respx.Route]:
+    provider: Final = respx_mock.post("https://api.mistral.ai/v1/chat/completions").mock(
+        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_MISTRAL_STREAM)
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "mistral-small",
+                "litellm_params": {
+                    "model": "mistral/mistral-small-latest",
+                    "api_key": "fake-mistral-key",
+                    **litellm_params,
+                },
+            }
+        ],
+        num_retries=2,
+    )
+    return router, provider
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream_options", [5, "yes", [], True])
+async def test_a_router_stream_with_a_non_object_stream_options_raises_400_without_calling_the_provider(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream_options: object
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router, provider = _mistral_stream_router(respx_mock)
+
+    with pytest.raises(litellm.BadRequestError, match="stream_options: Input should be a valid dictionary") as raised:
+        await router.acompletion(
+            model="mistral-small",
+            messages=[{"role": "user", "content": "Hi"}],
+            stream=True,
+            stream_options=stream_options,
+        )
+
+    assert raised.value.status_code == 400
+    assert provider.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream_options", [5, "yes", [], True])
+@pytest.mark.parametrize(
+    "drop_setting", [{"drop_params": True}, {"additional_drop_params": ["stream_options"]}], ids=["all", "named"]
+)
+async def test_a_dropping_deployment_streams_a_non_object_stream_options_request_once(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    stream_options: object,
+    drop_setting: dict[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router, provider = _mistral_stream_router(respx_mock, **drop_setting)
+
+    stream: Final = await router.acompletion(
+        model="mistral-small",
+        messages=[{"role": "user", "content": "Hi"}],
+        stream=True,
+        stream_options=stream_options,
+    )
+    text: Final = "".join([chunk.choices[0].delta.content or "" async for chunk in stream])
+
+    assert text == "Hi"
+    assert provider.call_count == 1
+
+
 _ALLOWED_TOOLS_TOOL_CHOICE: Final = {
     "type": "allowed_tools",
     "allowed_tools": {"mode": "required", "tools": [{"type": "function", "function": {"name": "get_time"}}]},

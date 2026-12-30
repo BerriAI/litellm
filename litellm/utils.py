@@ -162,7 +162,9 @@ from litellm.litellm_core_utils.reasoning_effort_utils import turns_reasoning_of
 from litellm.litellm_core_utils.sensitive_data_masker import redact_credentials_in_payload
 from litellm.litellm_core_utils.tokenizer import strip_special_tokens
 from litellm.litellm_core_utils.tool_fields import (
+    DropPolicy,
     MalformedField,
+    first_validation_error,
     resolve_deployment_tool_fields,
     tools_without_hosted_mcp,
 )
@@ -11233,6 +11235,25 @@ def validate_openai_optional_params(stop: str | list[str] | None = None, **kwarg
             stop = stop[:4]
 
     return stop
+
+
+_STREAM_OPTIONS: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(
+    Mapping[str, object] | None, config=ConfigDict(strict=True)
+)
+
+
+def stream_options_or_refuse(stream_options: object, model: str, policy: DropPolicy) -> Mapping[str, object] | None:
+    try:
+        return _STREAM_OPTIONS.validate_python(stream_options)
+    except ValidationError as e:
+        if policy.drops("stream_options"):
+            return None
+        raise MalformedRequestFieldError(
+            message=first_validation_error(e, prefix=("stream_options",)),
+            model=model,
+            llm_provider="",
+            body={"type": "invalid_request_error", "param": "stream_options"},
+        ) from None
 
 
 @lru_cache(maxsize=1)

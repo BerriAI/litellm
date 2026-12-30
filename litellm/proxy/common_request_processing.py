@@ -1188,6 +1188,15 @@ _STREAM_USAGE_FLAGS: Final = ("_litellm_strip_stream_usage", STREAM_USAGE_INJECT
 _STREAM_USAGE_TRACKED_ROUTES: Final = frozenset({"acompletion", "atext_completion"})
 
 
+def drops_malformed_stream_options(
+    data: Mapping[str, object], route_type: str, policies: Callable[[], tuple[DropPolicy, ...]]
+) -> bool:
+    stream_options: Final = data.get("stream_options")
+    if route_type not in _STREAM_USAGE_TRACKED_ROUTES or stream_options is None or isinstance(stream_options, dict):
+        return False
+    return all(policy.drops("stream_options") for policy in policies())
+
+
 def stream_usage_tracking_updates(
     data: Mapping[str, object],
     general_settings: Mapping[str, object],
@@ -1199,6 +1208,8 @@ def stream_usage_tracking_updates(
         return scrub
     always_include: Final = general_settings.get("always_include_stream_usage")
     stream_options: Final = data.get("stream_options")
+    if stream_options is not None and not isinstance(stream_options, dict):
+        return scrub
     if always_include is True:
         if "stream_options" not in data:
             return {**scrub, "stream_options": {"include_usage": True}, STREAM_USAGE_INJECTED_FIELD: True}
@@ -4153,18 +4164,30 @@ class ProxyBaseLLMRequestProcessing:
         )
 
         ### AUTO STREAM USAGE TRACKING ###
-        self.data.update(
-            stream_usage_tracking_updates(
-                data=self.data,
-                general_settings=general_settings,
-                route_type=route_type,
-                supports_stream_options=lambda: model_deployments_support_stream_options(
-                    model=self.data.get("model"),
-                    llm_router=llm_router,
-                    team_id=user_api_key_dict.team_id,
-                ),
-            )
+        stream_request_fields: Final = _REQUEST_FIELDS.validate_python(self.data)
+        drops_stream_options: Final = drops_malformed_stream_options(
+            stream_request_fields,
+            route_type,
+            lambda: counted_drop_policies(stream_request_fields, llm_router, user_api_key_dict.team_id),
         )
+        tracked_fields: Final = (
+            {name: value for name, value in stream_request_fields.items() if name != "stream_options"}
+            if drops_stream_options
+            else stream_request_fields
+        )
+        stream_usage_updates: Final = stream_usage_tracking_updates(
+            data=tracked_fields,
+            general_settings=general_settings,
+            route_type=route_type,
+            supports_stream_options=lambda: model_deployments_support_stream_options(
+                model=tracked_fields.get("model"),
+                llm_router=llm_router,
+                team_id=user_api_key_dict.team_id,
+            ),
+        )
+        if drops_stream_options:
+            del self.data["stream_options"]
+        self.data.update(stream_usage_updates)
         ### CALL HOOKS ### - modify/reject incoming data before calling the model
 
         ## LOGGING OBJECT ## - initialize logging object for logging success/failure events for call
