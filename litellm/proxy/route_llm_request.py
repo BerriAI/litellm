@@ -149,6 +149,10 @@ async def _route_user_config_request(
     return await _named_endpoint(cached_router, route_type)(**{**data, "litellm_logging_obj": logging_obj})
 
 
+async def route_user_config_request(data: Mapping[str, object], route_type: str) -> object:
+    return await _route_user_config_request(dict(data), route_type)
+
+
 def _request_router(router_config: Mapping[str, object]) -> LitellmRouter:
     """Built with ``cache_responses`` a router installs a process-wide response cache when the proxy has none,
     so a request's router gets the flag after it is built, where it only opts into the proxy's own cache."""
