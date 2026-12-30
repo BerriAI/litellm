@@ -1328,6 +1328,7 @@ class TestBedrockBatchApplicationInferenceProfileRecords:
                 for m in caplog.messages
             )
         ] == [2, 3]
+        assert not any("Be brief." in m for m in caplog.messages)
 
     @staticmethod
     def _json_schema_body(field_count: int) -> Mapping[str, object]:

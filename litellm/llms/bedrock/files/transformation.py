@@ -105,7 +105,8 @@ LIST_FILES_PURPOSE_PARAM: Final = "_s3_list_files_purpose"
 
 LIST_FILES_LOCATION_PARAM: Final = "_s3_list_files_location"
 PROFILE_LINE_KEEPS_OPENAI_SHAPE_WARNING: Final = (
-    "Bedrock batch input file line %s for application inference profile %s keeps the OpenAI record shape, since it %s"
+    "Bedrock batch input file line %s for application inference profile %s keeps the OpenAI record shape, since LiteLLM "
+    "could not convert it for the model behind the profile (%s)"
 )
 PROFILE_RECORD_SHAPE_UNKNOWN_WARNING: Final = (
     "Bedrock batch file for application inference profile %s keeps the OpenAI record shape, since LiteLLM could not "
@@ -1447,7 +1448,7 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
                 PROFILE_LINE_KEEPS_OPENAI_SHAPE_WARNING,
                 batch_input_line.line_number,
                 profile_arn,
-                _conversion_problem(e),
+                type(e).__name__,
             )
             return kept
 
