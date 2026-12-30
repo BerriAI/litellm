@@ -52,8 +52,7 @@ export interface paths {
          * Jwks Json
          * @description JSON Web Key Set endpoint.
          *
-         *     Returns the RSA public key used by MCPJWTSigner to sign outbound MCP tokens.
-         *     MCP servers and gateways use this endpoint to verify liteLLM-issued JWTs.
+         *     Returns the public signing keys used by MCPJWTSigner to sign outbound MCP and A2A tokens.
          *
          *     Returns an empty key set if MCPJWTSigner is not configured.
          */
@@ -32188,7 +32187,7 @@ export interface components {
              * Mode
              * @description The mode to test the model with. If not provided, resolved the way /health does: the deployment's model_info.mode (only while the request tests the deployment's own model), then the mode the provider requires for that model, then the model cost map.
              */
-            mode?: ("chat" | "completion" | "embedding" | "audio_speech" | "audio_transcription" | "image_generation" | "image_edit" | "video_generation" | "batch" | "rerank" | "realtime" | "responses" | "anthropic_messages" | "ocr" | "evaluation" | "decisions" | "extraction") | null;
+            mode?: ("chat" | "completion" | "embedding" | "audio_speech" | "audio_transcription" | "image_generation" | "image_edit" | "video_generation" | "batch" | "rerank" | "realtime" | "responses" | "interactions" | "anthropic_messages" | "ocr" | "evaluation" | "decisions" | "extraction") | null;
             /**
              * Model Info
              * @description Model info for the health check

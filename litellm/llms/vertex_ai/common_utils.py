@@ -33,6 +33,10 @@ from litellm.llms.gemini.common_utils import (
     GEMINI_IMAGE_SIZE_TO_ASPECT_RATIO,
     map_openai_size_to_gemini_image_config,
 )
+from litellm.llms.vertex_ai.json_schema_branch_copies import (
+    declare_branch_required_names,
+    has_branch_only_required_names,
+)
 from litellm.llms.vertex_ai.request_labels import (
     VERTEX_REQUEST_LABELS_MAX,
     resolve_vertex_request_labels,
@@ -362,8 +366,9 @@ class VertexAIError(BaseLLMException):
         message: str,
         headers: dict | httpx.Headers | None = None,
         body: dict[str, object] | None = None,  # mutable-ok: BaseLLMException stores body as a dict
+        response: httpx.Response | None = None,
     ):
-        super().__init__(message=message, status_code=status_code, headers=headers, body=body)
+        super().__init__(message=message, status_code=status_code, headers=headers, body=body, response=response)
 
 
 def redact_vertex_ai_metadata_from_logged_object(obj: object) -> None:
@@ -1542,7 +1547,23 @@ def parameters_json_schema_for(
     return pinned
 
 
-def build_json_schema(parameters: Mapping[str, object], pin_consts: bool = True) -> dict[str, object]:
+def _with_pinned_consts(parameters: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+    pinned: Final = deepcopy(dict(parameters))
+    _pin_scalar_consts(pinned, pins_empty_string=True)
+    return pinned
+
+
+def _pinned_copy(definition: JsonValue) -> JsonValue:
+    if not has_const(definition):
+        return definition
+    pinned: Final = deepcopy(definition)
+    _pin_scalar_consts(pinned, pins_empty_string=True)
+    return pinned
+
+
+def build_json_schema(
+    parameters: Mapping[str, JsonValue], pin_consts: bool = True, copy_branch_names: bool = True
+) -> JsonValue:
     """
     Build a JSON Schema for use with Gemini's responseJsonSchema parameter.
 
@@ -1552,23 +1573,35 @@ def build_json_schema(parameters: Mapping[str, object], pin_consts: bool = True)
     - Does NOT filter fields (allows additionalProperties)
     - Preserves $defs/$ref (Gemini 2.0+ supports JSON Schema references natively)
 
+    Required names defined only in branches are declared on their node, as declare_branch_required_names says.
+
     Parameters:
-        parameters: Mapping - the JSON schema to process, left unchanged
+        parameters: the JSON schema to process, left unchanged
+        pin_consts: whether to send each scalar `const` as a one-value `enum` everywhere in the schema
+        copy_branch_names: whether to declare required names defined only in branches, dropped when their enum
+            values push this schema past Gemini's budget
 
     Returns:
-        dict - the processed schema in standard JSON Schema format
+        a new schema in standard JSON Schema format
     """
     # The OpenAPI-specific fixes (unpack_defs, add_object_type, convert_anyof, etc.)
     # are only required for responseSchema (Gemini 1.5) and can break valid
     # JSON Schema by adding conflicting fields to $ref nodes.
     # See: https://blog.google/technology/developers/gemini-api-structured-outputs/
-    schema: Final = deepcopy(dict(parameters))
-    if pin_consts:
-        _pin_scalar_consts(
-            cast(JsonValue, schema),  # cast-ok: response schemas are JSON request data
-            pins_empty_string=True,
-        )
-    return schema
+    schema: Final = _with_pinned_consts(parameters) if pin_consts else deepcopy(dict(parameters))
+    return with_branch_required_names_declared(schema) if copy_branch_names else schema
+
+
+def with_branch_required_names_declared(parameters: Mapping[str, JsonValue]) -> JsonValue:
+    schema: Final = dict(parameters)
+    if not has_branch_only_required_names(schema):
+        return schema
+    declared: Final = declare_branch_required_names(schema, _pinned_copy)
+    return declared if enums_fit(declared) or not _adds_enum_values(schema, declared) else schema
+
+
+def _adds_enum_values(schema: JsonValue, declared: JsonValue) -> bool:
+    return sum(map(_enum_bytes, _json_nodes(declared))) > sum(map(_enum_bytes, _json_nodes(schema)))
 
 
 _build_json_schema = build_json_schema
