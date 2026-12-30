@@ -360,7 +360,7 @@ FiniteJsonValue = TypeAliasType(
     "list[FiniteJsonValue] | dict[str, FiniteJsonValue] | str | bool | int | Annotated[float, AllowInfNan(False)] | None",
 )
 _JSON: Final = TypeAdapter[JsonValue](FiniteJsonValue)
-_SECRETS: Final = SensitiveDataMasker()
+_SECRETS: Final = SensitiveDataMasker(split_camel_case=True)
 
 
 def _json_container(value: str) -> JsonValue | None:

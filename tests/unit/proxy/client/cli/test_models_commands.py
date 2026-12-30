@@ -798,6 +798,18 @@ def test_models_update_sends_a_secret_named_flag_as_a_boolean_and_other_values_a
     }
 
 
+@pytest.mark.parametrize("name", ["customPassword", "clientSecret", "apiToken"])
+def test_models_add_keeps_a_camel_case_secret_named_param_as_text_so_the_proxy_encrypts_it(mock_client, cli_runner, name):
+    mock_client.return_value.models.new.return_value = {}
+
+    result = cli_runner.invoke(
+        cli, ["models", "add", "gpt-6.1-sol", "-p", "model=openai/gpt-6.1-sol", "-p", f"{name}=123456"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert mock_client.return_value.models.new.call_args.kwargs["model_params"][name] == "123456"
+
+
 def test_models_add_keeps_a_double_quoted_value_as_typed_without_its_quotes(mock_client, cli_runner):
     mock_client.return_value.models.new.return_value = {}
 

@@ -122,7 +122,7 @@ Options:
 Example:
 
 ```bash
-lite models add gpt-6.1-sol -p model=openai/gpt-6.1-sol -p api_key="$OPENAI_API_KEY" -i description="GPT-6.1 Sol model"
+lite models add gpt-6.3-astra -p model=openai/gpt-6.3-astra -p api_key="$OPENAI_API_KEY" -i description="GPT-6.3 Astra model"
 ```
 
 #### Get Model Info
@@ -744,7 +744,7 @@ lite models list
 2. Add a new model with parameters:
 
 ```bash
-lite models add gpt-6.1-sol -p model=openai/gpt-6.1-sol -p api_key="$OPENAI_API_KEY" -p max_tokens=2048
+lite models add gpt-6.3-astra -p model=openai/gpt-6.3-astra -p api_key="$OPENAI_API_KEY" -p max_tokens=2048
 ```
 
 3. Get model information in JSON format:
