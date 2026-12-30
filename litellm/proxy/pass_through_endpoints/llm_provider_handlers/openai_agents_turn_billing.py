@@ -613,7 +613,9 @@ def _billed_turns(claimed: _Claimed, unsettled_reason: str | None = None) -> _Bi
         return None
     return _BilledTurns(
         root=_BilledTurn(turn=root.turn, usage=root.turn.usage, items_path=root.items_path),
-        subagent_items_paths=tuple(claimed_turn.items_path for claimed_turn in claimed.subagent_turns),
+        subagent_items_paths=tuple(
+            claimed_turn.items_path for claimed_turn in claimed.subagent_turns if claimed_turn.settled
+        ),
         unsettled_reason=unsettled_reason,
     )
 

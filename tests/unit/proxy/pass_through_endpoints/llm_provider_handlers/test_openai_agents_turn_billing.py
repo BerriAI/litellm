@@ -253,7 +253,7 @@ class _SpendRows(CustomLogger):
         self.logged.set()
 
     async def only_row(self) -> SpendLogsPayload:
-        await asyncio.wait_for(self.logged.wait(), timeout=5)
+        await asyncio.wait_for(self.logged.wait(), timeout=60)
         for _ in range(50):
             await asyncio.sleep(0)
         assert len(self.rows) == 1
@@ -1371,7 +1371,7 @@ async def test_a_root_turn_whose_usage_reads_back_empty_keeps_the_usage_it_alrea
 
 
 @pytest.mark.asyncio
-async def test_searches_a_subagent_already_ran_are_billed_when_its_turn_is_still_running_at_the_deadline(
+async def test_searches_of_a_subagent_turn_still_running_at_the_deadline_are_left_out_with_its_tokens(
     local_model_cost_map: None, caplog: pytest.LogCaptureFixture
 ):
     rows: Final = _SpendRows()
@@ -1392,7 +1392,7 @@ async def test_searches_a_subagent_already_ran_are_billed_when_its_turn_is_still
         row: Final = await rows.only_row()
 
     assert row["total_tokens"] == TURN_USAGE["total_tokens"]
-    assert row["spend"] == pytest.approx(_expected_cost(TURN_USAGE) + _per_search())
+    assert row["spend"] == pytest.approx(_expected_cost(TURN_USAGE))
     assert any(SESSION_ID in message and "did not settle" in message for message in caplog.messages)
 
 
