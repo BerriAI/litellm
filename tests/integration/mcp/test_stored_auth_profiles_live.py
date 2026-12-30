@@ -22,7 +22,7 @@ from integration._support.auth_profiles import (
     stored_profiles,
     stored_server,
     until,
-    write_additional_auth,
+    write_auth_profiles,
 )
 from integration._support.client import Gateway, Scenario, eventually, gateway_from_environment
 from integration._support.database import write_rows
@@ -183,7 +183,7 @@ async def test_an_emptied_server_never_falls_back_on_an_unreadable_permission(
 ) -> None:
     async with local_pod(monkeypatch) as pod, stored_server(pod) as server:
         if column is not None:
-            write_additional_auth(server, json.dumps(column))
+            write_auth_profiles(server, json.dumps(column))
         manager: Final = MCPServerManager()
         await manager.reload_servers_from_database()
         resolved: Final = await resolve_effective_server(manager.registry[server], None, _unreadable_grants)
@@ -204,10 +204,10 @@ async def test_unreadable_set(gateway: Gateway, other_pod: Gateway, damage: str)
                 [bearer_profile("bad", "not-a-ciphertext")]
                 + [row for row in _rows(tickets.server) if row["id"] == "good"]
             )
-            write_additional_auth(tickets.server, broken)
+            write_auth_profiles(tickets.server, broken)
             expected = {"good": _bearer("good-token"), "bad": (500, None)}
         else:
-            write_additional_auth(tickets.server, '{"not": "a list"}')
+            write_auth_profiles(tickets.server, '{"not": "a list"}')
             expected = {"good": (503, None), "bad": (503, None)}
 
         for name, key in keys.items():
@@ -246,7 +246,7 @@ def _described_then_stdio(gateway: Gateway, scenario: Scenario, tickets: Tickets
             "transport": "stdio",
             "command": "python3",
             "args": ["-V"],
-            "additional_auth": [],
+            "auth_profiles": [],
         },
     )
     assert emptied.status_code == 202, emptied.text
@@ -357,7 +357,7 @@ async def test_a_moved_server_drops_loaded_accounts_it_cannot_reread(
                 await manager.update_server(record.model_copy(update={moved: "https://elsewhere.invalid/mcp"}))
                 assert relay.tripped.is_set(), "the rebuild never read the stored accounts"
                 entry: Final = manager.registry[server]
-                assert entry.auth_profiles_unreadable and entry.additional_auth is None
+                assert entry.auth_profiles_unreadable and entry.auth_profiles is None
 
 
 @pytest.mark.asyncio
@@ -371,7 +371,7 @@ async def test_database_without_the_column(monkeypatch: pytest.MonkeyPatch) -> N
             await manager.reload_servers_from_database()
             loaded: Final = manager.registry[server]
 
-            assert (loaded.additional_auth, loaded.auth_profiles_unreadable) == (None, False)
+            assert (loaded.auth_profiles, loaded.auth_profiles_unreadable) == (None, False)
 
 
 @pytest.mark.parametrize(
