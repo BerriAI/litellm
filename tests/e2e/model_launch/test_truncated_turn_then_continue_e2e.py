@@ -1,7 +1,8 @@
 """Live e2e launch case: two turns cut off by a small output cap, one inside thinking and one later, then a recall.
 
-A turn cut inside thinking ends on a thinking block, which on chat leaves the content empty, and a turn cut later ends
-inside the answer, so the turns after them replay a turn the model never finished. Both caps run in one conversation,
+A turn cut inside thinking ends on a thinking block, which on chat leaves the content empty, and a turn that needs a
+long plain answer and little thought ends inside that answer, so the turns after them replay a turn the model never
+finished. Both caps run in one conversation,
 so the larger cap's request already replays the turn the smaller cap cut."""
 
 from __future__ import annotations
@@ -38,8 +39,8 @@ TURNS: Final = (
     SUITE_TURNS[1],
     Turn(SUITE_TURNS[2].prompt, max_output_tokens=CAP_INSIDE_THINKING),
     Turn(
-        "Do not call any tool. Compare the four cities as warehouse sites in at least twelve sentences, one paragraph "
-        "per city.",
+        "Do not call any tool. Write the numbers from one to three hundred in words, separated by commas, and nothing "
+        "else.",
         max_output_tokens=CAP_INSIDE_ANSWER,
     ),
     SUITE_TURNS[3],

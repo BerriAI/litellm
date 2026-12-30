@@ -15,7 +15,7 @@ from typing import Final, Literal, cast
 
 import anthropic
 import openai
-from anthropic.types import Message, MessageParam, OutputConfigParam, ThinkingConfigParam, ToolParam
+from anthropic.types import Message, MessageParam, OutputConfigParam, ThinkingConfigParam, ToolUnionParam
 from e2e_metadata import step
 from llm_translation.sdk_clients import NO_PROXY_CACHE
 from model_launch.replies import Call, Reply, chat_reply, messages_reply, responses_reply
@@ -459,12 +459,13 @@ ENABLED_THINKING_BUDGET: Final = 4096
 
 @dataclass(frozen=True, slots=True)
 class MessagesClient:
-    """How a /v1/messages client shapes what it sends: its thinking mode, cache breakpoints, stop sequences, and request
-    fields the gateway reads."""
+    """How a /v1/messages client shapes what it sends: its thinking mode, cache breakpoints, stop sequences, the
+    provider's own server tools next to the turn's function tools, and request fields the gateway reads."""
 
     thinking: ThinkingMode = "adaptive"
     cache_control: bool = False
     stop_sequences: tuple[str, ...] = ()
+    server_tools: tuple[ToolUnionParam, ...] = ()
     extra_body: Mapping[str, object] = MappingProxyType({})
 
 
@@ -495,8 +496,11 @@ def _output_config(turn: Turn) -> OutputConfigParam:
     return {"effort": "high", "format": {"type": "json_schema", "schema": schema}}
 
 
-def _messages_tools(turn: Turn) -> list[ToolParam]:
-    return [{"name": tool.name, "description": tool.description, "input_schema": tool.schema()} for tool in turn.tools]
+def _messages_tools(turn: Turn, messages_client: MessagesClient) -> list[ToolUnionParam]:
+    return [
+        *({"name": tool.name, "description": tool.description, "input_schema": tool.schema()} for tool in turn.tools),
+        *messages_client.server_tools,
+    ]
 
 
 APPLIED_GUARDRAILS_HEADER: Final = "x-litellm-applied-guardrails"
@@ -523,7 +527,7 @@ def _message(
     *,
     stream: bool,
 ) -> _Answer:
-    tools: Final = _messages_tools(turn)
+    tools: Final = _messages_tools(turn, messages_client)
     stop_sequences: Final = list(messages_client.stop_sequences)
     if not stream:
         raw: Final = client.messages.with_raw_response.create(
@@ -647,14 +651,15 @@ def hold_shaped(hold: Callable[[], Transcript], shape: Shape) -> Transcript:
 
 
 def called_a_tool(transcript: Transcript) -> str | None:
-    return None if transcript.tool_calls else f"the model never called a tool: {transcript.answer!r}"
+    return None if transcript.tool_calls else f"the model never called the tool: {transcript.answer!r}"
 
 
 def assert_recalls(transcript: Transcript, value: object, *, turn: int = -1) -> None:
     answer: Final = transcript.answer_to(turn)
+    number: Final = range(1, len(transcript.turns) + 1)[turn]
     assert str(value) in answer, (
-        f"turn {turn} should repeat {value}, which only the earlier turns hold, so the model lost a tool result or an "
-        f"earlier turn: {answer!r}"
+        f"turn {number} should repeat {value}, which only the earlier turns hold, so the model lost the tool result or "
+        f"the earlier turns: {answer!r}"
     )
 
 

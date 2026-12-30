@@ -14,7 +14,15 @@ from dataclasses import dataclass
 from itertools import accumulate
 from typing import Final
 
-from anthropic.types import ContentBlock, Message, RedactedThinkingBlock, TextBlock, ThinkingBlock, ToolUseBlock
+from anthropic.types import (
+    ContentBlock,
+    Message,
+    RedactedThinkingBlock,
+    ServerToolUseBlock,
+    TextBlock,
+    ThinkingBlock,
+    ToolUseBlock,
+)
 from openai.types.chat import ChatCompletion
 from openai.types.responses import (
     Response,
@@ -43,7 +51,14 @@ class Call:
     arguments: str
 
 
-type Block = Thinking | Text | Call
+@dataclass(frozen=True, slots=True)
+class ServerCall:
+    """A call the provider or the gateway runs itself, like web search, which the client never answers."""
+
+    name: str
+
+
+type Block = Thinking | Text | Call | ServerCall
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +66,8 @@ class Reply:
     blocks: tuple[Block, ...]
     capped: bool
     cached_input_tokens: int
+    input_tokens: int = 0
+    cache_write_tokens: int = 0
     applied_guardrails: frozenset[str] = frozenset()
     safeguard_reviewed: bool = False
 
@@ -61,6 +78,10 @@ class Reply:
     @property
     def calls(self) -> tuple[Call, ...]:
         return tuple(block for block in self.blocks if isinstance(block, Call))
+
+    @property
+    def server_calls(self) -> tuple[ServerCall, ...]:
+        return tuple(block for block in self.blocks if isinstance(block, ServerCall))
 
     @property
     def thinking(self) -> tuple[Thinking, ...]:
@@ -89,6 +110,8 @@ def _outline(block: Block) -> str:
             return "text" if block.text.strip() else "text(empty)"
         case Call():
             return f"call({block.name})"
+        case ServerCall():
+            return f"server({block.name})"
 
 
 def _until_call(blocks: Sequence[Block]) -> Iterator[Block]:
@@ -157,6 +180,7 @@ def responses_reply(response: Response) -> Reply:
         blocks=tuple(block for item in response.output for block in _response_item_blocks(item)),
         capped=response.status == "incomplete" and details is not None and details.reason == "max_output_tokens",
         cached_input_tokens=usage.input_tokens_details.cached_tokens if usage is not None else 0,
+        input_tokens=usage.input_tokens if usage is not None else 0,
     )
 
 
@@ -188,6 +212,11 @@ def chat_written_order(content: str, thinking_blocks: Sequence[Mapping[str, obje
     )
 
 
+def _cache_writes(extra: Mapping[str, object] | None) -> int:
+    written: Final = extra.get("cache_creation_input_tokens") if extra is not None else None
+    return written if isinstance(written, int) else 0
+
+
 def chat_reply(completion: ChatCompletion) -> Reply:
     choice: Final = completion.choices[0]
     message: Final = choice.message
@@ -204,6 +233,8 @@ def chat_reply(completion: ChatCompletion) -> Reply:
         ),
         capped=choice.finish_reason == "length",
         cached_input_tokens=(details.cached_tokens or 0) if details is not None else 0,
+        input_tokens=usage.prompt_tokens if usage is not None else 0,
+        cache_write_tokens=_cache_writes(usage.model_extra if usage is not None else None),
     )
 
 
@@ -217,6 +248,8 @@ def _message_block(block: ContentBlock) -> tuple[Block, ...]:
             return (Text(block.text),)
         case ToolUseBlock():
             return (Call(block.id, block.name, json.dumps(block.input)),)
+        case ServerToolUseBlock():
+            return (ServerCall(block.name),)
         case _:
             return ()
 
@@ -228,6 +261,10 @@ def messages_reply(
         blocks=tuple(part for block in message.content for part in _message_block(block)),
         capped=message.stop_reason == "max_tokens",
         cached_input_tokens=message.usage.cache_read_input_tokens or 0,
+        input_tokens=message.usage.input_tokens
+        + (message.usage.cache_read_input_tokens or 0)
+        + (message.usage.cache_creation_input_tokens or 0),
+        cache_write_tokens=message.usage.cache_creation_input_tokens or 0,
         applied_guardrails=applied_guardrails,
         safeguard_reviewed=safeguard_reviewed,
     )

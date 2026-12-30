@@ -1,8 +1,8 @@
 """Live e2e launch case: the suite's conversation through each proxy feature that takes a model's turns apart and puts
 them back together.
 
-Another LiteLLM hop, reasoning merged into the content, a stream guardrail, safeguard review and encrypted content
-affinity each rewrite what the model wrote before it reaches the client or the provider again.
+Another LiteLLM hop, reasoning merged into the content, a stream guardrail, web search interception, safeguard review
+and encrypted content affinity each rewrite what the model wrote before it reaches the client or the provider again.
 Each was written against how the models of its day order their thinking, text and tool blocks, so a new model can break
 any of them on a later turn."""
 
@@ -15,8 +15,9 @@ from types import MappingProxyType
 from typing import Final
 
 import pytest
+from anthropic.types import WebSearchTool20250305Param
 from e2e_config import PROXY_BASE_URL, settle_propagation, unique_marker
-from e2e_metadata import Domain, Provider
+from e2e_metadata import Capability, Domain, Provider
 from guardrails.guardrails_client import GuardrailsClient, ToolPermissionParamsBody, ToolPermissionRuleBody
 from lifecycle import ResourceManager
 from llm_translation.sdk_clients import SdkClients
@@ -27,6 +28,7 @@ from model_launch.conversations import (
     MessagesClient,
     Stock,
     Transcript,
+    Turn,
     assert_agent_finishes,
 )
 from model_launch.launch_models import LaunchRoute, deployment_params
@@ -36,6 +38,7 @@ from model_launch.legs import (
     MESSAGES_STREAM,
     RESPONSES,
     RESPONSES_STREAM,
+    KnownBug,
     Launch,
     Leg,
     anthropic_models,
@@ -52,6 +55,23 @@ from proxy_client import ProxyClient
 pytestmark = pytest.mark.e2e
 
 MERGED_REASONING: Final = ChatClient(extra_body=MappingProxyType({"merge_reasoning_content_in_choices": True}))
+WEB_SEARCH_TOOL: Final[WebSearchTool20250305Param] = {
+    "type": "web_search_20250305",
+    "name": "web_search",
+    "max_uses": 3,
+}
+SEARCH_FIRST: Final = (
+    "First search the web for one recent freight or logistics news item about {cities}. Then think about which "
+    "warehouse to check, write one sentence telling me your plan, and keep going after it: think again about whether "
+    "{cities} is the better choice and call get_inventory for it. I can only read your sentence once the get_inventory "
+    "call has been made, so never end the reply on the sentence."
+)
+SEARCH_TURNS: Final = (
+    Turn(SEARCH_FIRST.format(cities="Linz or Graz")),
+    Turn(SEARCH_FIRST.format(cities="Wels or Steyr")),
+    *SUITE_TURNS[2:],
+)
+WEB_SEARCHING: Final = MessagesClient(server_tools=(WEB_SEARCH_TOOL,))
 SAFEGUARDED: Final = MessagesClient(extra_body=MappingProxyType({"safeguards": [{"type": "dangerous_tool_use"}]}))
 TURNS_ON_THE_ORIGIN: Final = 2
 AFFINITY_GROUP: Final = "e2e-model-launch-affinity"
@@ -69,6 +89,18 @@ def _merged_reasoning_routes(model: str, provider_route: LaunchRoute) -> bool:
     return gemini_models(model, provider_route) and provider_route == "gemini"
 
 
+def _intercepted_routes(model: str, provider_route: LaunchRoute) -> bool:
+    return anthropic_models(model, provider_route) and provider_route == "bedrock"
+
+
+WEB_SEARCH_REWRITE: Final = KnownBug(
+    _intercepted_routes,
+    "Release lines from before #62316 fake the intercepted stream from a non-streamed call and rewrite the content in "
+    "front of Claude's thinking, and Claude 5.6 refuses that thinking block on the next turn",
+    ("bound to a different conversation", "Content before this block was rewritten"),
+)
+
+
 def _reviewed_by_the_proxy(model: str, provider_route: LaunchRoute) -> bool:
     return not anthropic_models(model, provider_route)
 
@@ -76,6 +108,11 @@ def _reviewed_by_the_proxy(model: str, provider_route: LaunchRoute) -> bool:
 def _replies(transcript: Transcript) -> Iterator[Reply]:
     for replies in transcript.turns:
         yield from replies
+
+
+def _searched_the_web(transcript: Transcript) -> str | None:
+    searched: Final = any(reply.server_calls for reply in _replies(transcript))
+    return None if searched else "the model never called web_search, so no turn went through the interception"
 
 
 def _register_params(proxy: ProxyClient, resources: ResourceManager, name: str, params: LiteLLMParamsBody) -> str:
@@ -226,6 +263,27 @@ class TestThroughAStreamScanningGuardrail:
         )
         assert not unscanned, (
             f"the {guardrail} guardrail did not run on these replies, so they skipped its scan: {unscanned}"
+        )
+
+
+class TestWithWebSearchInterception:
+    """The proxy runs the native web_search tool itself and splices the search into the model's own stream.
+
+    The stack intercepts web search on bedrock only (`websearch_interception_params.enabled_providers`), and this is
+    the agentic loop the proxy runs between the model's tool call and its follow-up request."""
+
+    @launches(
+        MESSAGES_STREAM,
+        where=_intercepted_routes,
+        capabilities=(Capability.FUNCTION_CALLING, Capability.REASONING, Capability.WEB_SEARCH),
+    )
+    def test_streamed_messages_conversation(
+        self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
+    ) -> None:
+        deployment: Final = launch(proxy, resources, sdk, model, provider_route, WEB_SEARCH_REWRITE)
+        assert_agent_finishes(
+            lambda: deployment.hold(MESSAGES_STREAM, SEARCH_TURNS, Stock.uniform(), messages_client=WEB_SEARCHING),
+            _searched_the_web,
         )
 
 
