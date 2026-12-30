@@ -39,6 +39,10 @@ from litellm.types.utils import ImageObject, ImageResponse
 from litellm.utils import custom_llm_setup
 
 
+async def _passthrough_during_call_hook(*, data: dict[str, object], **_: object) -> dict[str, object]:
+    return data
+
+
 @pytest.mark.asyncio
 async def test_image_generation_prompt_rerouting(monkeypatch):
     """Ensure image prompts are exposed to guardrails and restored afterwards."""
@@ -75,6 +79,7 @@ async def test_image_generation_prompt_rerouting(monkeypatch):
 
     fake_proxy_logger = SimpleNamespace(
         pre_call_hook=fake_pre_call_hook,
+        during_call_hook=_passthrough_during_call_hook,
         update_request_status=fake_update_request_status,
         post_call_failure_hook=fake_post_call_failure_hook,
         post_call_success_hook=fake_post_call_success_hook,
@@ -306,7 +311,11 @@ async def test_a_model_the_router_cannot_serve_answers_an_openai_typed_error(mon
     monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", {})
     monkeypatch.setattr(
         "litellm.proxy.proxy_server.proxy_logging_obj",
-        SimpleNamespace(pre_call_hook=fake_pre_call_hook, post_call_failure_hook=fake_post_call_failure_hook),
+        SimpleNamespace(
+            pre_call_hook=fake_pre_call_hook,
+            during_call_hook=_passthrough_during_call_hook,
+            post_call_failure_hook=fake_post_call_failure_hook,
+        ),
     )
     monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.version", "test-version")
@@ -417,7 +426,11 @@ async def test_failure_log_carries_the_callers_litellm_call_id(
     monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", {})
     monkeypatch.setattr(
         "litellm.proxy.proxy_server.proxy_logging_obj",
-        SimpleNamespace(pre_call_hook=fake_pre_call_hook, post_call_failure_hook=fake_post_call_failure_hook),
+        SimpleNamespace(
+            pre_call_hook=fake_pre_call_hook,
+            during_call_hook=_passthrough_during_call_hook,
+            post_call_failure_hook=fake_post_call_failure_hook,
+        ),
     )
     monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.version", "test-version")
@@ -1830,3 +1843,62 @@ def test_image_prompt_a_hook_splits_into_parts_reaches_the_provider_masked_by_a_
 
     assert response.status_code == 200, response.text
     assert meteorjson.loads(upstream.calls.last.request.content)["prompt"] == "card for {EMAIL}"
+
+
+class _BlockedWordDuringCallGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(
+            guardrail_name="during-block-word", default_on=True, event_hook=GuardrailEventHooks.during_call
+        )
+
+    async def apply_guardrail(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, inputs: Mapping[str, list[str]], **_: object
+    ) -> dict[str, list[str]]:
+        if any("zebracorn" in text for text in inputs["texts"]):
+            raise HTTPException(status_code=400, detail={"error": "during-block-word blocked the prompt"})
+        return {"texts": inputs["texts"]}
+
+
+class _MessagesReadingDuringCallGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="during-custom", default_on=True, event_hook=GuardrailEventHooks.during_call)
+
+    async def async_moderation_hook(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, data: Mapping[str, object], **_: object
+    ) -> None:
+        messages: Final = _MIRRORED_PROMPT.validate_python(data.get("messages", []))
+        if any("zebracorn" in message["content"] for message in messages):
+            raise HTTPException(status_code=400, detail={"error": "during-custom blocked the prompt"})
+
+
+@pytest.mark.parametrize("guardrail", (_BlockedWordDuringCallGuardrail, _MessagesReadingDuringCallGuardrail))
+@pytest.mark.parametrize("stream", (False, True))
+@pytest.mark.parametrize(
+    ("prompt", "answered"), (("a zebracorn standing in a field", False), ("a zebra standing in a field", True))
+)
+def test_a_during_call_guardrail_decides_whether_an_image_generation_is_answered(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    guardrail: type[CustomGuardrail],
+    stream: bool,
+    prompt: str,
+    answered: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [guardrail()])
+    try:
+        with _streaming_image_client(monkeypatch, respx_mock, "generation") as client:
+            if not stream:
+                respx_mock.post("https://openai.test/v1/images/generations").mock(
+                    return_value=httpx.Response(200, json={"created": 1, "data": [{"b64_json": _STREAMED_IMAGE}]})
+                )
+            response: Final = client.post(
+                "/v1/images/generations",
+                json={"model": "image-model", "prompt": prompt, **({"stream": True, "partial_images": 1} if stream else {})},
+            )
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert (response.status_code, _STREAMED_IMAGE in response.text) == (
+        (200, True) if answered else (400, False)
+    ), response.text
+    assert answered or f"{guardrail().guardrail_name} blocked the prompt" in response.text

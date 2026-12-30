@@ -3307,6 +3307,47 @@ async def await_llm_call_cancelling_on_disconnect(
         monitor.cancel()
 
 
+async def await_llm_call_beside_during_call_hook(
+    request: Request,
+    during_call: Coroutine[object, object, object],
+    start_llm_call: Callable[[], Awaitable["asyncio.Task[object]"]],
+    *,
+    watch_disconnect: bool,
+    logging_obj: LiteLLMLoggingObj | None,
+) -> object:
+    during_call_task: Final = asyncio.create_task(during_call)
+    try:
+        llm_call_task: Final = await start_llm_call()
+        try:
+            llm_responses: Final = asyncio.gather(during_call_task, llm_call_task)
+            try:
+                responses: Final = await (
+                    await_llm_call_cancelling_on_disconnect(request, llm_responses)
+                    if watch_disconnect
+                    else llm_responses
+                )
+            except BaseException as error:
+                try:
+                    if (
+                        isinstance(error, asyncio.CancelledError)
+                        and _total_timeout_expired()
+                        and logging_obj is not None
+                    ):
+                        await _cost_a_call_answered_past_its_total_timeout(llm_call_task, logging_obj)
+                finally:
+                    _close_completed_llm_stream_in_background(llm_call_task)
+                raise
+            finally:
+                del llm_responses
+        finally:
+            await _cancel_pending_gather_tasks((during_call_task, llm_call_task))
+            del llm_call_task
+    finally:
+        await _cancel_pending_gather_tasks((during_call_task,))
+        del during_call_task
+    return responses[1]
+
+
 def _timing_values(
     *,
     hidden_params: Mapping[str, object],

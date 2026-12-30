@@ -23,6 +23,7 @@ from litellm.images.streaming import (
     image_stream_requested,
     is_completed_image_event,
 )
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_str_from_messages,
 )
@@ -30,7 +31,7 @@ from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
 from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
-    await_llm_call_cancelling_on_disconnect,
+    await_llm_call_beside_during_call_hook,
     create_response,
     hierarchical_router_settings_updates,
     resolve_litellm_call_id,
@@ -269,24 +270,36 @@ async def image_generation(
             )
             data["litellm_logging_obj"] = logging_obj
 
-        ## ROUTE TO CORRECT ENDPOINT ##
-        llm_call: Final = await route_request(
-            data=data,
-            route_type="aimage_generation",
-            llm_router=llm_router,
-            user_model=user_model,
-            user_api_key_dict=user_api_key_dict,
-        )
-        generated: Final = (
-            await await_llm_call_cancelling_on_disconnect(request, asyncio.ensure_future(llm_call))
-            if streams
-            else await llm_call
+        async def start_llm_call() -> "asyncio.Task[object]":
+            llm_call: Final = await route_request(
+                data=data,
+                route_type="aimage_generation",
+                llm_router=llm_router,
+                user_model=user_model,
+                user_api_key_dict=user_api_key_dict,
+            )
+            return asyncio.ensure_future(llm_call)
+
+        request_fields: Final = _REQUEST_FIELDS.validate_python(data)
+        request_logging_obj: Final = request_fields.get("litellm_logging_obj")
+        guarded_prompt: Final = request_fields.get("prompt")
+        generated: Final = await await_llm_call_beside_during_call_hook(
+            request,
+            proxy_logging_obj.during_call_hook(
+                data={
+                    **request_fields,
+                    **({} if guarded_prompt is None else {"messages": [{"role": "user", "content": guarded_prompt}]}),
+                },
+                user_api_key_dict=user_api_key_dict,
+                call_type="image_generation",
+            ),
+            start_llm_call,
+            watch_disconnect=streams,
+            logging_obj=request_logging_obj if isinstance(request_logging_obj, LiteLLMLoggingObj) else None,
         )
 
         ### ALERTING ###
         asyncio.create_task(proxy_logging_obj.update_request_status(litellm_call_id=litellm_call_id, status="success"))
-
-        request_logging_obj: Final = _REQUEST_FIELDS.validate_python(data).get("litellm_logging_obj")
 
         async def response_headers(served: object, *, streamed: bool) -> dict[str, str]:
             hidden_params: Final = getattr(served, "_hidden_params", {}) or {}

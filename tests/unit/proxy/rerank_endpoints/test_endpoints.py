@@ -21,9 +21,11 @@ import litellm.proxy.proxy_server as proxy_server_mod
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.exceptions import ServiceUnavailableError
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.rerank_endpoints.endpoints import rerank
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import RerankResponse
 
 HIDDEN_PARAMS = {
@@ -73,6 +75,7 @@ async def _call_rerank(
     fastapi_response = Response()
     proxy_logging_obj = MagicMock()
     proxy_logging_obj.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+    proxy_logging_obj.during_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
     proxy_logging_obj.update_request_status = AsyncMock()
 
     async def fake_add_litellm_data_to_request(**kwargs):
@@ -177,6 +180,7 @@ async def _rerank_failure(
     proxy_logging_obj.pre_call_hook = AsyncMock(
         side_effect=failure if raised_before_routing else lambda **kwargs: kwargs["data"]
     )
+    proxy_logging_obj.during_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
     proxy_logging_obj.post_call_failure_hook = AsyncMock()
 
     async def fake_add_litellm_data_to_request(**kwargs: object) -> object:
@@ -355,6 +359,7 @@ async def test_hang_up_with_cancel_on_disconnect_cancels_the_rerank_call_and_ans
 
     proxy_logging_obj: Final = MagicMock()
     proxy_logging_obj.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+    proxy_logging_obj.during_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
     proxy_logging_obj.post_call_failure_hook = AsyncMock()
     monkeypatch.setattr(proxy_server_mod, "general_settings", {"cancel_on_disconnect": cancel_on_disconnect})
     monkeypatch.setattr(proxy_server_mod, "add_litellm_data_to_request", fake_add_litellm_data_to_request)
@@ -483,3 +488,72 @@ def test_a_form_labelled_body_auth_already_read_answers_a_415_naming_the_json_he
         "param": "content-type",
         "code": "415",
     }
+
+
+class _BlockedWordDuringCallGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(
+            guardrail_name="during-block-word", default_on=True, event_hook=GuardrailEventHooks.during_call
+        )
+
+    async def apply_guardrail(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, inputs: Mapping[str, list[str]], **_: object
+    ) -> dict[str, list[str]]:
+        if any("zebracorn" in text for text in inputs["texts"]):
+            raise HTTPException(status_code=400, detail={"error": "during-block-word blocked the query"})
+        return {"texts": inputs["texts"]}
+
+
+@pytest.mark.parametrize(("query", "status_code"), (("where do zebracorn herds live", 400), ("where do zebras live", 200)))
+def test_a_during_call_guardrail_decides_whether_a_rerank_is_answered(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, query: str, status_code: int
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.proxy_server import ProxyConfig
+    from litellm.proxy.rerank_endpoints.endpoints import router as rerank_router
+    from litellm.proxy.utils import ProxyLogging
+
+    respx_mock.post(url__startswith="https://rerank-provider.example").respond(
+        200, json={"id": "rerank-1", "results": [{"index": 0, "relevance_score": 0.9}], "meta": {}}
+    )
+    cache: Final = UserApiKeyCache()
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_BlockedWordDuringCallGuardrail()])
+    monkeypatch.setattr(proxy_server_mod, "general_settings", {})
+    monkeypatch.setattr(
+        proxy_server_mod,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "rerank-model",
+                    "litellm_params": {
+                        "model": "cohere/rerank-v3.5",
+                        "api_base": "https://rerank-provider.example",
+                        "api_key": "provider-key",
+                    },
+                }
+            ],
+            num_retries=0,
+        ),
+    )
+    monkeypatch.setattr(proxy_server_mod, "proxy_config", ProxyConfig())
+    monkeypatch.setattr(proxy_server_mod, "proxy_logging_obj", ProxyLogging(user_api_key_cache=cache))
+    monkeypatch.setattr(proxy_server_mod, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server_mod, "user_model", None)
+    monkeypatch.setattr(proxy_server_mod, "version", "1.2.3")
+    app: Final = FastAPI()
+    app.include_router(rerank_router)
+    app.add_exception_handler(ProxyException, proxy_server_mod.openai_exception_handler)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key="sk-test")
+    try:
+        with TestClient(app, raise_server_exceptions=False) as client:
+            response: Final = client.post(
+                "/v1/rerank", json={"model": "rerank-model", "query": query, "documents": ["a", "b"]}
+            )
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert response.status_code == status_code, response.text
+    assert status_code == 200 or "during-block-word blocked the query" in response.text
