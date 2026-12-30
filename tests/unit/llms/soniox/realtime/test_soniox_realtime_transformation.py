@@ -18,7 +18,7 @@ from litellm.llms.soniox.realtime.transformation import (
     SonioxRealtimeOptions,
 )
 from litellm.types.llms.openai import OpenAIRealtimeEvents
-from litellm.types.realtime import RealtimeResponseTransformInput
+from litellm.types.realtime import RealtimeInputAudioTranscriptionUsage, RealtimeResponseTransformInput
 from litellm.types.utils import LlmProviders
 from litellm.utils import ProviderConfigManager
 
@@ -208,6 +208,16 @@ def test_a_malformed_session_setting_is_left_out_the_rest_applies_and_the_client
     events: Final = _started_events(config)
     assert _types(tuple(events)) == ["session.created", "error"]
     assert malformed in events[1]["error"]["message"]
+
+
+def test_a_null_context_section_counts_as_absent_and_the_rest_of_the_context_is_sent():
+    config: Final = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context={"terms": ["Gaza"]}))
+    context: Final = {"text": "UN briefing", "terms": None, "general": None}
+
+    frames: Final = config.transform_realtime_request(_session_update({"transcription": {"context": context}}), MODEL)
+
+    assert _start_request(frames)["context"] == {"text": "UN briefing", "terms": ["Gaza"]}
+    assert "error" not in _types(tuple(_started_events(config)))
 
 
 def test_drop_params_drops_only_the_malformed_session_transcription_setting_without_an_error():
@@ -906,6 +916,93 @@ def test_an_error_after_audio_was_processed_keeps_the_session_a_billed_success()
 
     assert config.session_refusal() is None
     assert config.unbilled_usage_on_session_close(MODEL) == {"type": "duration", "seconds": 3.0}
+
+
+def _usage_after_five_seconds(
+    transcription: dict[str, object], options: SonioxRealtimeOptions | None = None, *, processed_ms: int = 4000
+) -> tuple[RealtimeInputAudioTranscriptionUsage | None, RealtimeInputAudioTranscriptionUsage | None]:
+    now = [100.0]
+    config = SonioxRealtimeConfig(options=options, clock=lambda: now[0])
+    config.transform_realtime_request(_session_update({"transcription": transcription}), MODEL)
+    config.transform_realtime_response(
+        _response([], total_audio_proc_ms=processed_ms), MODEL, MagicMock(), EMPTY_TRANSFORM_INPUT
+    )
+    now[0] = 105.0
+    return config.unbilled_usage_on_session_close(MODEL), config.unbilled_usage_on_session_close(MODEL)
+
+
+SENTENCE: Final = "The quick brown fox jumps over the lazy dog near the river bank while engineers discuss invoices. "
+
+
+# Text tokens in Soniox's usage log for each context on 2026-12-26, less the 5 it logs for a session without one
+@pytest.mark.parametrize(
+    ("context", "soniox_tokens"),
+    [
+        (SENTENCE, 49),
+        (SENTENCE * 80, 2341),
+        ("今日はとても良い天気ですね。会議は午後三時に始まります。" * 20, 580),
+        ("Сегодня хорошая погода, встреча начнётся в три часа. " * 20, 481),
+        ("THE QUICK BROWN FOX JUMPS OVER " * 10, 270),
+        ("4155550123 " * 20, 220),
+        ("😀🎉🚀" * 50, 620),
+        ({"terms": [f"Term{index}" for index in range(100)]}, 511),
+        ({"general": [{"key": "domain", "value": "Healthcare"}, {"key": "topic", "value": "Diabetes visit"}] * 10}, 215),
+    ],
+    ids=["short", "long", "japanese", "russian", "capitals", "digits", "emoji", "terms", "general"],
+)
+def test_a_client_context_is_billed_once_at_close_near_the_text_tokens_soniox_logs(
+    context: str | dict[str, object], soniox_tokens: int
+):
+    usage, second_close = _usage_after_five_seconds({"context": context})
+
+    assert usage is not None and usage["type"] == "duration"
+    assert usage["seconds"] == 5.0
+    assert usage["input_text_tokens"] == pytest.approx(soniox_tokens, rel=0.15)
+    assert second_close is None
+
+
+def test_a_session_closed_before_soniox_processes_any_audio_does_not_bill_its_context():
+    usage, _ = _usage_after_five_seconds({"prompt": SENTENCE * 80}, processed_ms=0)
+
+    assert usage == {"type": "duration", "seconds": 5.0}, "Soniox charges for context only once it processes audio"
+
+
+def test_deployment_context_and_client_prompt_are_both_billed():
+    deployment_only, _ = _usage_after_five_seconds({}, SonioxRealtimeOptions(context=SENTENCE))
+    both, _ = _usage_after_five_seconds({"prompt": SENTENCE * 3}, SonioxRealtimeOptions(context=SENTENCE))
+
+    assert deployment_only is not None and both is not None
+    assert deployment_only["type"] == both["type"] == "duration"
+    assert both["input_text_tokens"] > 2 * deployment_only["input_text_tokens"] > 0
+
+
+def test_translation_terms_are_billed_only_when_the_session_translates():
+    transcription: Final = {"context": {"translation_terms": [{"source": "Mr. Smith", "target": "Sr. Smith"}] * 20}}
+    translation: Final = {"type": "one_way", "target_language": "es"}
+
+    transcribed, _ = _usage_after_five_seconds(transcription)
+    translated, _ = _usage_after_five_seconds(transcription, SonioxRealtimeOptions(translation=translation))
+
+    assert transcribed == {"type": "duration", "seconds": 5.0}
+    assert translated is not None and translated["type"] == "duration"
+    assert translated["input_text_tokens"] > 100
+
+
+@pytest.mark.parametrize("transcription", [{}, {"prompt": ""}, {"context": " \n"}, {"context": {"text": None}}])
+def test_a_session_whose_context_carries_no_text_is_billed_by_time_alone(transcription: dict[str, object]):
+    usage, _ = _usage_after_five_seconds(transcription)
+
+    assert usage == {"type": "duration", "seconds": 5.0}
+
+
+def test_a_refused_session_does_not_bill_its_context():
+    config = SonioxRealtimeConfig()
+    config.transform_realtime_request(_session_update({"transcription": {"prompt": SENTENCE}}), MODEL)
+    config.transform_realtime_response(
+        json.dumps({"error_code": 401, "error_message": "Soniox error."}), MODEL, MagicMock(), EMPTY_TRANSFORM_INPUT
+    )
+
+    assert config.unbilled_usage_on_session_close(MODEL) is None
 
 
 def test_a_connection_that_never_started_a_stream_bills_nothing():

@@ -1117,6 +1117,31 @@ async def test_ProxyConfig__get_config_from_file_loads_yaml(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_ProxyConfig__get_config_from_file_names_the_file_and_not_its_contents_in_a_yaml_syntax_error(
+    tmp_path: Path,
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text("general_settings:\n  master_key: do-not-echo-this-value: [\n", encoding="utf-8")
+
+    with pytest.raises(yaml.YAMLError) as raised:
+        await ProxyConfig()._get_config_from_file(config_file_path=str(config_file))
+
+    assert str(config_file) in str(raised.value)
+    assert "do-not-echo-this-value" not in str(raised.value)
+
+
+def test_ProxyConfig__load_yaml_file_names_the_file_and_not_its_contents_in_a_yaml_syntax_error(tmp_path: Path) -> None:
+    included: Final = tmp_path / "models.yaml"
+    included.write_text("general_settings:\n  master_key: do-not-echo-this-value: [\n", encoding="utf-8")
+
+    with pytest.raises(Exception, match="Error loading yaml file") as raised:
+        ProxyConfig()._load_yaml_file(str(included))
+
+    assert f'in "{included}"' in str(raised.value)
+    assert "do-not-echo-this-value" not in str(raised.value)
+
+
+@pytest.mark.asyncio
 async def test_ProxyConfig__get_config_from_file_missing_path_raises():
     pc = ProxyConfig()
     with pytest.raises(Exception, match="Config file not found"):
@@ -3711,6 +3736,27 @@ async def test_bucket_config_reload_keeps_a_startup_only_general_setting_in_use_
     (environment_changed,) = _reload_warnings(caplog, "environment_variables")
     assert "['LUNA_REGION']" in environment_changed
     assert "luna-region" not in environment_changed
+
+
+@pytest.mark.parametrize("at_startup", [False, True], ids=["upload turns it on", "upload turns it off"])
+@pytest.mark.asyncio
+async def test_bucket_config_reload_keeps_resource_discovery_as_it_started(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, at_startup: bool
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.agent_discovery.flag import resource_discovery_enabled
+
+    bucket: Final = _FakeBucket({**_LUNA_V1, "general_settings": {"enable_resource_discovery": at_startup}})
+    proxy_config, _ = await _boot_from_bucket(monkeypatch, bucket)
+    bucket.config = {**_LUNA_V1, "general_settings": {"enable_resource_discovery": not at_startup}}
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await proxy_config.reload_bucket_config_models()
+
+    assert proxy_server.general_settings.get("enable_resource_discovery") is at_startup
+    assert resource_discovery_enabled() is at_startup
+    (needing_restart,) = _reload_warnings(caplog, "proxy restart")
+    assert "['general_settings.enable_resource_discovery']" in needing_restart
 
 
 @pytest.mark.asyncio

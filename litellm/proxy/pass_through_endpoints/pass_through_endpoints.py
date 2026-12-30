@@ -23,7 +23,7 @@ from collections.abc import (
     Set as AbstractSet,
 )
 from contextlib import AsyncExitStack, aclosing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import cache, reduce
 from itertools import chain, count, groupby, takewhile
@@ -78,6 +78,7 @@ from litellm.constants import (
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     guardrail_request_data_with_streaming,
+    route_without_during_call_step,
     stamp_request_team_id,
     without_server_streaming_classification,
 )
@@ -193,6 +194,7 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     filter_iap_provider_query,
     get_dynamic_logging_metadata,  # pyright: ignore[reportPrivateUsage]  # shared proxy helper, same import style as _read_request_body above
     guardrail_request_context,
+    key_disabled_callbacks_fields,
     matches_proxy_key_header,
     passthrough_request_headers,
     prepare_custom_guardrail_billing,
@@ -259,6 +261,7 @@ from .upstream_usage_headers import (
 
 if TYPE_CHECKING:
     from litellm.proxy.proxy_server import ProxyConfig
+    from litellm.proxy.utils import ProxyLogging
 
 router: Final = APIRouter()
 
@@ -323,6 +326,7 @@ class _RegisteredPassThroughRoute(TypedDict):
     type: ReadOnly[str]
     methods: ReadOnly[str | bool | list[str] | tuple[str, ...] | Mapping[str, object]]
     auth: ReadOnly[bool]
+    auth_opt_out: NotRequired[ReadOnly[bool]]
     passthrough_params: ReadOnly[Mapping[str, object]]
     # methods a kept last working version leaves to the routes registered by the latest sync
     replaced_methods: NotRequired[ReadOnly[tuple[str, ...]]]
@@ -1196,7 +1200,7 @@ def _build_passthrough_failure_request_payload(
 class TeamCallbackWiring:
     success_callbacks: "list[str | Callable[..., object] | CustomLogger] | None" = None  # mutable-ok: Logging init arg
     failure_callbacks: "list[str | Callable[..., object] | CustomLogger] | None" = None  # mutable-ok: Logging init arg
-    logging_kwargs: dict[str, str | dict[str, str]] | None = None  # mutable-ok: Logging.__init__ arg
+    logging_kwargs: dict[str, object] | None = None  # mutable-ok: Logging.__init__ arg
 
 
 def resolve_team_callback_wiring(
@@ -1236,7 +1240,7 @@ def resolve_team_callback_wiring(
     callback_vars: Final = callback_settings_obj.callback_vars
     success_callbacks: Final = callback_settings_obj.success_callback
     failure_callbacks: Final = callback_settings_obj.failure_callback
-    logging_kwargs: Final = (
+    logging_kwargs: Final[dict[str, object] | None] = (  # mutable-ok: Logging.__init__ arg
         None
         if not callback_vars
         else {
@@ -1251,6 +1255,14 @@ def resolve_team_callback_wiring(
         failure_callbacks=None if failure_callbacks is None else [*failure_callbacks],
         logging_kwargs=logging_kwargs,
     )
+
+
+def _request_callback_wiring(
+    user_api_key_dict: UserAPIKeyAuth, proxy_config: "ProxyConfig", route_description: str
+) -> TeamCallbackWiring:
+    wiring: Final = resolve_team_callback_wiring(user_api_key_dict, proxy_config, route_description)
+    fields: Final = {**(wiring.logging_kwargs or {}), **key_disabled_callbacks_fields(user_api_key_dict)}
+    return replace(wiring, logging_kwargs={"metadata": {}, "model_info": {}, **fields} if fields else None)
 
 
 def _truncate_upstream_error_body(body: str) -> str:
@@ -1601,10 +1613,11 @@ def _client_metadata_to_forward(
     url: str,
     has_pre_call_guardrails: Callable[[Mapping[str, object]], bool],
 ) -> Mapping[str, object] | None:
-    user_id: Final = _anthropic_user_id_to_forward(hooked_body, url, has_pre_call_guardrails)
-    if user_id is not None:
-        return {"user_id": user_id}
-    return _mistral_metadata_to_forward(client_metadata, hooked_body, url, has_pre_call_guardrails)
+    with route_without_during_call_step():
+        user_id: Final = _anthropic_user_id_to_forward(hooked_body, url, has_pre_call_guardrails)
+        if user_id is not None:
+            return {"user_id": user_id}
+        return _mistral_metadata_to_forward(client_metadata, hooked_body, url, has_pre_call_guardrails)
 
 
 def _with_client_metadata(
@@ -1884,6 +1897,18 @@ def _guardrail_context_fields(body: object, context: GuardrailRequestContext) ->
     return {"proxy_server_request": context, **with_headers}
 
 
+async def _run_pre_call_hook(
+    proxy_logging: "ProxyLogging",
+    auth: UserAPIKeyAuth,
+    data: dict[str, object],  # mutable-ok: pre-call hooks rewrite the request dict in place
+    endpoint_type: EndpointType,
+) -> dict[str, object]:  # mutable-ok: the hooked request dict
+    with route_without_during_call_step():
+        return await proxy_logging.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # hook data is an untyped dict
+            user_api_key_dict=auth, data=data, call_type="pass_through_endpoint", endpoint_type=endpoint_type
+        )
+
+
 async def pass_through_request(
     request: Request,
     target: str,
@@ -2047,7 +2072,7 @@ async def pass_through_request(
         # read e.g. ``chat gpt-4o`` instead of ``chat unknown``.
         passthrough_model: Final = (_parsed_body.get("model") if isinstance(_parsed_body, dict) else None) or "unknown"
         start_time: Final = datetime.now()
-        team_callbacks: Final = resolve_team_callback_wiring(
+        team_callbacks: Final = _request_callback_wiring(
             user_api_key_dict=user_api_key_dict,
             proxy_config=proxy_config,
             route_description="pass_through_endpoint",
@@ -2098,11 +2123,11 @@ async def pass_through_request(
         stamp_request_team_id(guardrail_body, user_api_key_dict.team_id)
 
         ### CALL HOOKS ### - modify incoming data / reject request before calling the model
-        _parsed_body = await proxy_logging_obj.pre_call_hook(
-            user_api_key_dict=user_api_key_dict,
-            data=_parsed_body,
-            call_type="pass_through_endpoint",
-            endpoint_type=endpoint_type,
+        _parsed_body = await _run_pre_call_hook(
+            proxy_logging_obj,
+            user_api_key_dict,
+            _parsed_body,  # pyright: ignore[reportUnknownArgumentType]  # hook data is an untyped dict
+            endpoint_type,
         )
         _check_customer_passthrough_model_access(
             request, TypeAdapter(Mapping[str, object]).validate_python(_parsed_body), user_api_key_dict, llm_router
@@ -3935,7 +3960,7 @@ async def websocket_passthrough_request(
     upstream_headers: Final = _with_trace_context(forwarded_headers, parent_span=user_api_key_dict.parent_otel_span)
 
     # Initialize logging object similar to HTTP passthrough
-    team_callbacks: Final = resolve_team_callback_wiring(
+    team_callbacks: Final = _request_callback_wiring(
         user_api_key_dict=user_api_key_dict,
         proxy_config=proxy_config,
         route_description="websocket_passthrough",
@@ -4123,11 +4148,12 @@ async def websocket_passthrough_request(
     )
     stamp_request_team_id(websocket_hook_data, user_api_key_dict.team_id)
     try:
-        await proxy_logging_obj.pre_call_hook(
-            user_api_key_dict=user_api_key_dict,
-            data=websocket_hook_data,
-            call_type="pass_through_endpoint",
-        )
+        with route_without_during_call_step():
+            await proxy_logging_obj.pre_call_hook(
+                user_api_key_dict=user_api_key_dict,
+                data=websocket_hook_data,
+                call_type="pass_through_endpoint",
+            )
     except Exception:
         await proxy_logging_obj.arelease_refused_responses_websocket_slot(user_api_key_dict)
         raise
@@ -4759,6 +4785,7 @@ class InitPassThroughEndpointHelpers:
         *,
         preserve_trace_context: bool = False,
         strip_litellm_params: bool = True,
+        auth_opt_out: bool = False,
     ):
         """Add exact path route for pass-through endpoint"""
         # Default to all methods if none specified (backward compatibility)
@@ -4813,6 +4840,7 @@ class InitPassThroughEndpointHelpers:
             "type": "exact",
             "methods": methods,
             "auth": auth,
+            "auth_opt_out": auth_opt_out,
             "passthrough_params": {
                 "target": target,
                 "custom_headers": custom_headers,
@@ -4848,6 +4876,7 @@ class InitPassThroughEndpointHelpers:
         *,
         preserve_trace_context: bool = False,
         strip_litellm_params: bool = True,
+        auth_opt_out: bool = False,
     ):
         """Add wildcard route for sub-paths"""
         # Default to all methods if none specified (backward compatibility)
@@ -4903,6 +4932,7 @@ class InitPassThroughEndpointHelpers:
             "type": "subpath",
             "methods": methods,
             "auth": auth,
+            "auth_opt_out": auth_opt_out,
             "passthrough_params": {
                 "target": target,
                 "custom_headers": custom_headers,
@@ -5255,10 +5285,9 @@ async def _register_pass_through_endpoint(
     merge_query_params: Final = endpoint_data.get("merge_query_params")
     default_query_params: Final = endpoint_data.get("default_query_params")
     dependencies = None
-    auth_enforced: Final = pass_through_auth_enabled(
-        cast(dict[str, object], endpoint_data),  # cast-ok: raw config dict
-        default=False,
-    )
+    raw_endpoint: Final = cast(dict[str, object], endpoint_data)  # cast-ok: raw config dict
+    auth_enforced: Final = pass_through_auth_enabled(raw_endpoint, default=False)
+    auth_opt_out: Final = not pass_through_auth_enabled(raw_endpoint, default=True)
 
     if auth_enforced:
         # Authentication on a pass-through endpoint used to be enterprise-only.
@@ -5295,6 +5324,7 @@ async def _register_pass_through_endpoint(
         default_query_params=default_query_params,
         config_file_path=config_file_path,
         auth=auth_enforced,
+        auth_opt_out=auth_opt_out,
         timeout=timeout,
     )
 
@@ -5324,6 +5354,7 @@ async def _register_pass_through_endpoint(
             default_query_params=default_query_params,
             config_file_path=config_file_path,
             auth=auth_enforced,
+            auth_opt_out=auth_opt_out,
             timeout=timeout,
         )
         visited_endpoints.add(f"{endpoint_id}:subpath:{path}:{methods_str}")
@@ -5839,6 +5870,7 @@ async def update_pass_through_endpoints(
             methods=updated_endpoint.methods,
             default_query_params=updated_endpoint.default_query_params,
             auth=updated_endpoint.auth,
+            auth_opt_out=not updated_endpoint.auth,
             timeout=updated_endpoint.timeout,
             preserve_trace_context=updated_endpoint.preserve_trace_context,
             strip_litellm_params=updated_endpoint.strip_litellm_params,
@@ -5858,6 +5890,7 @@ async def update_pass_through_endpoints(
             methods=updated_endpoint.methods,
             default_query_params=updated_endpoint.default_query_params,
             auth=updated_endpoint.auth,
+            auth_opt_out=not updated_endpoint.auth,
             timeout=updated_endpoint.timeout,
             preserve_trace_context=updated_endpoint.preserve_trace_context,
             strip_litellm_params=updated_endpoint.strip_litellm_params,
@@ -5940,6 +5973,7 @@ async def create_pass_through_endpoints(
             methods=created_endpoint.methods,
             default_query_params=created_endpoint.default_query_params,
             auth=created_endpoint.auth,
+            auth_opt_out=not created_endpoint.auth,
             timeout=created_endpoint.timeout,
             preserve_trace_context=created_endpoint.preserve_trace_context,
             strip_litellm_params=created_endpoint.strip_litellm_params,
@@ -5959,6 +5993,7 @@ async def create_pass_through_endpoints(
             methods=created_endpoint.methods,
             default_query_params=created_endpoint.default_query_params,
             auth=created_endpoint.auth,
+            auth_opt_out=not created_endpoint.auth,
             timeout=created_endpoint.timeout,
             preserve_trace_context=created_endpoint.preserve_trace_context,
             strip_litellm_params=created_endpoint.strip_litellm_params,
