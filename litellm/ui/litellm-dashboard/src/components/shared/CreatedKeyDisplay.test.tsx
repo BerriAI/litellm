@@ -27,6 +27,7 @@ vi.mock("@/app/(dashboard)/hooks/uiSettings/useUISettings", () => ({
     data: gateway.isLoading ? undefined : { values: gateway.uiSettings },
     isLoading: gateway.isLoading,
     failureCount: gateway.failureCount,
+    isFetched: !gateway.isLoading,
   }),
 }));
 

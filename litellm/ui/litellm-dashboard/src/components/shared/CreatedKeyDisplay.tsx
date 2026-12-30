@@ -54,10 +54,11 @@ const CreatedKeyDisplay: React.FC<CreatedKeyDisplayProps> = ({ apiKey }) => {
   const [showInstructions, setShowInstructions] = useState(false);
   const [pickedGateway, setPickedGateway] = useState<GatewayUrl | null>(null);
   const regionSelectId = useId();
-  const { data: uiSettings, isLoading, failureCount } = useUISettings();
+  const { data: uiSettings, isLoading, isFetched, failureCount } = useUISettings();
   const defaultBaseUrl = getGatewayBaseUrl().replace(/\/+$/, "");
   const isPinned = isGatewayPinnedByControlPlane();
-  const isGatewayPending = isLoading && failureCount === 0 && !isPinned;
+  const isFirstAttempt = !isFetched && failureCount === 0;
+  const isGatewayPending = isLoading && isFirstAttempt && !isPinned;
   const gatewayUrls = isPinned ? [] : parseGatewayUrls(uiSettings?.values);
   const selectedIndex = selectedGatewayUrlIndex(gatewayUrls, pickedGateway, defaultBaseUrl);
   const baseUrl = gatewayUrls[selectedIndex]?.url ?? defaultBaseUrl;
