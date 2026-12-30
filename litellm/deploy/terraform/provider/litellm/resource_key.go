@@ -83,14 +83,15 @@ func resourceKey() *schema.Resource {
 				Description:      "List of MCP server IDs this key is allowed to access (stored under object_permission.mcp_servers). Omit to keep the current list on update, or set to [] to clear it.",
 			},
 			"mcp_auth_profiles": {
-				Type:         schema.TypeMap,
-				Optional:     true,
-				ForceNew:     true,
-				Elem:         &schema.Schema{Type: schema.TypeString},
-				RequiredWith: []string{"mcp_servers"},
+				Type:             schema.TypeMap,
+				Optional:         true,
+				ForceNew:         true,
+				Elem:             &schema.Schema{Type: schema.TypeString},
+				RequiredWith:     []string{"mcp_servers"},
+				DiffSuppressFunc: suppressUnconfiguredMCPAuthProfiles,
 				Description: "Map of MCP server ID to named authentication account ID (stored under object_permission.mcp_auth_profiles). " +
 					"Every server ID in this map must also be listed in mcp_servers. Requires a proxy admin key. " +
-					"Changing this attribute forces a new key because the proxy only accepts mcp_auth_profiles on key creation.",
+					"Omit to preserve grants configured outside Terraform; changing an explicit value forces a new key because the proxy only accepts mcp_auth_profiles on key creation.",
 			},
 			"lens_enabled": {
 				Type: schema.TypeString, Optional: true, Computed: true,
@@ -628,6 +629,10 @@ func suppressUnconfiguredAllowedIPs(k, old, new string, d *schema.ResourceData) 
 
 func suppressUnconfiguredMCPServers(k, old, new string, d *schema.ResourceData) bool {
 	return suppressUnconfiguredListAttr("mcp_servers", new, d)
+}
+
+func suppressUnconfiguredMCPAuthProfiles(k, old, new string, d *schema.ResourceData) bool {
+	return suppressUnconfiguredListAttr("mcp_auth_profiles", new, d)
 }
 
 var errKeyGone = errors.New("no longer exists")

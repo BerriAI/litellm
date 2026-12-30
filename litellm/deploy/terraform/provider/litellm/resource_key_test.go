@@ -2364,6 +2364,70 @@ func TestKeyMCPServersAndAuthProfiles(t *testing.T) {
 		}
 	})
 
+	t.Run("omitted_mcp_auth_profiles_does_not_force_new_while_explicit_change_does", func(t *testing.T) {
+		res := resourceKey()
+		newPrior := func(rawConfig cty.Value) *terraform.InstanceState {
+			return &terraform.InstanceState{
+				ID: "tok-mcp-auth-profiles",
+				Attributes: map[string]string{
+					"id":                      "tok-mcp-auth-profiles",
+					"mcp_servers.#":           "1",
+					"mcp_servers.0":           "srv-1",
+					"mcp_auth_profiles.%":     "1",
+					"mcp_auth_profiles.srv-1": "readonly",
+				},
+				RawConfig: rawConfig,
+			}
+		}
+
+		omittedPrior := newPrior(cty.ObjectVal(map[string]cty.Value{
+			"mcp_servers":       cty.NullVal(cty.List(cty.String)),
+			"mcp_auth_profiles": cty.NullVal(cty.Map(cty.String)),
+		}))
+		omittedDiff, err := res.Diff(context.Background(), omittedPrior, terraform.NewResourceConfigRaw(map[string]interface{}{}), nil)
+		if err != nil {
+			t.Fatalf("diff with omitted mcp_auth_profiles failed: %v", err)
+		}
+		if omittedDiff != nil && omittedDiff.RequiresNew() {
+			t.Fatalf("omitting mcp_auth_profiles must not force key replacement, got diff: %+v", omittedDiff.Attributes)
+		}
+		for k := range omittedDiff.Attributes {
+			if strings.HasPrefix(k, "mcp_auth_profiles") {
+				t.Fatalf("omitting mcp_auth_profiles produced unexpected diff on %q: %+v", k, omittedDiff.Attributes[k])
+			}
+		}
+
+		changedPrior := newPrior(cty.ObjectVal(map[string]cty.Value{
+			"mcp_servers":       cty.ListVal([]cty.Value{cty.StringVal("srv-1")}),
+			"mcp_auth_profiles": cty.MapVal(map[string]cty.Value{"srv-1": cty.StringVal("writer")}),
+		}))
+		changedDiff, err := res.Diff(context.Background(), changedPrior, terraform.NewResourceConfigRaw(map[string]interface{}{
+			"mcp_servers":       []interface{}{"srv-1"},
+			"mcp_auth_profiles": map[string]interface{}{"srv-1": "writer"},
+		}), nil)
+		if err != nil {
+			t.Fatalf("diff with changed mcp_auth_profiles failed: %v", err)
+		}
+		if changedDiff == nil || !changedDiff.RequiresNew() {
+			t.Fatalf("explicitly changing mcp_auth_profiles should force key replacement, got diff: %+v", changedDiff)
+		}
+
+		clearedPrior := newPrior(cty.ObjectVal(map[string]cty.Value{
+			"mcp_servers":       cty.ListVal([]cty.Value{cty.StringVal("srv-1")}),
+			"mcp_auth_profiles": cty.MapValEmpty(cty.String),
+		}))
+		clearedDiff, err := res.Diff(context.Background(), clearedPrior, terraform.NewResourceConfigRaw(map[string]interface{}{
+			"mcp_servers":       []interface{}{"srv-1"},
+			"mcp_auth_profiles": map[string]interface{}{},
+		}), nil)
+		if err != nil {
+			t.Fatalf("diff with explicit empty mcp_auth_profiles failed: %v", err)
+		}
+		if clearedDiff == nil || !clearedDiff.RequiresNew() {
+			t.Fatalf("explicitly setting mcp_auth_profiles = {} should force key replacement, got diff: %+v", clearedDiff)
+		}
+	})
+
 	t.Run("mcp_servers_valid_without_mcp_auth_profiles_and_profiles_require_servers", func(t *testing.T) {
 		res := resourceKey()
 		if diags := res.Validate(terraform.NewResourceConfigRaw(map[string]interface{}{
