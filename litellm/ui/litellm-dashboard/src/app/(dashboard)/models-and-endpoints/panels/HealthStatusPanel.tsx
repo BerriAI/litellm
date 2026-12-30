@@ -39,6 +39,14 @@ export default function HealthStatusPanel() {
     return transformModelData(healthModelDataResponse, getProviderFromModel);
   }, [healthModelDataResponse, getProviderFromModel]);
 
+  const healthModelIdsOnPage = useMemo<string[]>(
+    () =>
+      healthModelDataResponse?.data
+        ?.map((model: any) => model.model_info?.id)
+        .filter((id: string | undefined): id is string => Boolean(id)) ?? [],
+    [healthModelDataResponse?.data],
+  );
+
   const fetchAllModelIds = async (): Promise<string[]> => {
     if (!accessToken || !userId || !userRole) return [];
     const deployments = await fetchAllModelDeployments(accessToken, userId, userRole, {
@@ -52,6 +60,7 @@ export default function HealthStatusPanel() {
     <HealthCheckComponent
       accessToken={accessToken}
       modelData={processedHealthModelData}
+      pageModelIds={healthModelIdsOnPage}
       fetchAllModelIds={fetchAllModelIds}
       getDisplayModelName={getDisplayModelName}
       setSelectedModelId={openModel}

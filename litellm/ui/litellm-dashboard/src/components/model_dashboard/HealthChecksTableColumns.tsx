@@ -19,10 +19,6 @@ export interface HealthStatus {
   lastCheck: string;
   lastSuccess?: string;
   loading: boolean;
-  inFullRun?: boolean;
-  canRerun?: boolean;
-  checkId?: symbol;
-  asOf?: number;
   error?: string;
   fullError?: string;
   successResponse?: unknown;
