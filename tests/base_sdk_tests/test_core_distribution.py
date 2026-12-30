@@ -1,6 +1,7 @@
 import email
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -428,6 +429,34 @@ print(litellm._version.version)
 """
     command: Final = [sys.executable, "-ISB", "-c", probe, str(tmp_path), str(target)]
     assert subprocess.check_output(command, text=True).strip() == release
+
+
+@pytest.mark.parametrize("incomplete", ["litellm", "litellm_runtime"])
+def test_a_missing_wheel_release_cannot_be_replaced_by_matching_metadata(
+    wheel_pair: tuple[Path, str, str], tmp_path: Path, incomplete: str
+) -> None:
+    target, _, release = wheel_pair
+    shutil.copytree(target / incomplete, tmp_path / incomplete, ignore=shutil.ignore_patterns("_release.py"))
+    if incomplete == "litellm_runtime":
+        (record,) = target.parent.glob("litellm_runtime-*.dist-info")
+        shutil.copytree(record, tmp_path / record.name)
+    probe: Final = """
+import sys
+sys.path[:0] = sys.argv[1:]
+try:
+    import litellm
+except ImportError as error:
+    assert "litellm_runtime._rust" not in sys.modules
+    print(error)
+else:
+    raise AssertionError("An incomplete wheel loaded the native runtime")
+"""
+    command: Final = [sys.executable, "-ISB", "-c", probe, str(tmp_path), str(target)]
+    message: Final = subprocess.check_output(command, text=True).strip()
+    if incomplete == "litellm":
+        assert "litellm._release" in message
+    else:
+        assert f"python -m pip install --force-reinstall litellm-runtime==={release}" in message
 
 
 def test_editable_sdk_pins_its_own_runtime_version(tmp_path: Path) -> None:

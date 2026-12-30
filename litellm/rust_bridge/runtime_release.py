@@ -1,11 +1,9 @@
 from dataclasses import dataclass
-from importlib.metadata import PackageNotFoundError, version
-from typing import Final, TypeAlias
+from typing import TypeAlias
 
 from typing_extensions import assert_never
 
-from litellm._version import UNKNOWN, WHEEL_VERSION
-from litellm._version import version as sdk_version
+from litellm._version import UNKNOWN, MetadataRelease, Release, WheelRelease
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,30 +26,26 @@ class OtherRelease:
     runtime: str
 
 
-Verdict: TypeAlias = SameRelease | UnknownSdkRelease | NoRuntime | OtherRelease
+@dataclass(frozen=True, slots=True)
+class UnverifiedRuntime:
+    pass
 
 
-def _installed_runtime() -> str | None:
-    try:
-        return version("litellm-runtime")
-    except PackageNotFoundError:
-        return None
+Verdict: TypeAlias = SameRelease | UnknownSdkRelease | NoRuntime | UnverifiedRuntime | OtherRelease
 
 
-def check_runtime(runtime_wheel: str | None) -> ImportError | None:
-    use_metadata: Final = WHEEL_VERSION is None and runtime_wheel is None
-    runtime: Final = _installed_runtime() if use_metadata else runtime_wheel
-    return refusal(sdk_version, judge(sdk_version, runtime))
-
-
-def judge(sdk: str, runtime: str | None) -> Verdict:
-    if runtime is None:
-        return NoRuntime()
-    if sdk == UNKNOWN:
-        return UnknownSdkRelease()
-    if runtime == sdk:
-        return SameRelease()
-    return OtherRelease(runtime)
+def judge(sdk: Release | None, runtime: Release | None) -> Verdict:
+    match sdk, runtime:
+        case _, None:
+            return NoRuntime()
+        case None, _:
+            return UnknownSdkRelease()
+        case WheelRelease(), MetadataRelease():
+            return UnverifiedRuntime()
+        case _ if sdk.version == runtime.version:
+            return SameRelease()
+        case _:
+            return OtherRelease(runtime.version)
 
 
 def repair(sdk: str) -> str:
@@ -64,6 +58,11 @@ def refusal(sdk: str, verdict: Verdict) -> ImportError | None:
             return None
         case NoRuntime():
             return ImportError(f"Missing LiteLLM runtime. Run '{repair(sdk)}'.")
+        case UnverifiedRuntime():
+            return ImportError(
+                "litellm-runtime has no embedded version. "
+                f"Run 'python -m pip install --force-reinstall litellm-runtime==={sdk}'."
+            )
         case OtherRelease(runtime):
             return ImportError(f"Incompatible litellm-runtime {runtime}. Run '{repair(sdk)}'.")
         case _:

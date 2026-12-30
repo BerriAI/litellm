@@ -3,35 +3,42 @@ from typing import Final
 import pytest
 from packaging.requirements import Requirement
 
-from litellm._version import UNKNOWN
+from litellm._version import UNKNOWN, MetadataRelease, Release, WheelRelease
 from litellm.rust_bridge.runtime_release import (
     NoRuntime,
     OtherRelease,
     SameRelease,
     UnknownSdkRelease,
+    UnverifiedRuntime,
     Verdict,
     judge,
     refusal,
 )
 
 SDK: Final = "1.115.1"
+WHEEL: Final = WheelRelease(SDK)
+EDITABLE: Final = MetadataRelease(SDK)
 
 
 @pytest.mark.parametrize(
     ("sdk", "runtime", "verdict"),
     [
-        pytest.param(SDK, SDK, SameRelease(), id="same release"),
-        pytest.param(SDK, "1.115.0", OtherRelease("1.115.0"), id="older runtime"),
-        pytest.param(SDK, "1.116.0", OtherRelease("1.116.0"), id="newer runtime"),
-        pytest.param(SDK, f"{SDK}+local.1", OtherRelease(f"{SDK}+local.1"), id="local build of the same version"),
-        pytest.param(SDK, f"{SDK}rc1", OtherRelease(f"{SDK}rc1"), id="prerelease of the same version"),
-        pytest.param(SDK, None, NoRuntime(), id="no runtime"),
-        pytest.param(UNKNOWN, None, NoRuntime(), id="no runtime and an unknown SDK version"),
-        pytest.param(UNKNOWN, "1.115.0", UnknownSdkRelease(), id="unknown SDK version"),
+        pytest.param(WHEEL, WHEEL, SameRelease(), id="matching wheels"),
+        pytest.param(WHEEL, EDITABLE, UnverifiedRuntime(), id="metadata alone cannot verify a runtime"),
+        pytest.param(EDITABLE, WHEEL, SameRelease(), id="editable SDK with runtime wheel"),
+        pytest.param(EDITABLE, EDITABLE, SameRelease(), id="both editable"),
+        pytest.param(WHEEL, WheelRelease("1.115.0"), OtherRelease("1.115.0"), id="older runtime"),
+        pytest.param(WHEEL, WheelRelease("1.116.0"), OtherRelease("1.116.0"), id="newer runtime"),
+        pytest.param(WHEEL, WheelRelease(f"{SDK}+local.1"), OtherRelease(f"{SDK}+local.1"), id="local build"),
+        pytest.param(WHEEL, WheelRelease(f"{SDK}rc1"), OtherRelease(f"{SDK}rc1"), id="prerelease"),
+        pytest.param(WHEEL, None, NoRuntime(), id="no runtime"),
+        pytest.param(None, None, NoRuntime(), id="no runtime and an unknown SDK version"),
+        pytest.param(None, WheelRelease("1.115.0"), UnknownSdkRelease(), id="source SDK with runtime wheel"),
+        pytest.param(None, EDITABLE, UnknownSdkRelease(), id="source SDK with editable runtime"),
     ],
 )
 def test_the_sdk_accepts_only_the_runtime_released_at_its_own_version(
-    sdk: str, runtime: str | None, verdict: Verdict
+    sdk: Release | None, runtime: Release | None, verdict: Verdict
 ) -> None:
     assert judge(sdk, runtime) == verdict
 

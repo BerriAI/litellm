@@ -75,6 +75,7 @@ def map_wheel(wheel: Path, *, source: Path | None = None) -> None:
             for info in archive.infolist()
             if not info.is_dir()
             and info != records[0]
+            and info.filename != "litellm/_release.py"
             and not info.filename.endswith(SOURCE_ALIAS)
             and (source is None or not info.filename.startswith(f"{PACKAGE_DIR}/"))
         )
