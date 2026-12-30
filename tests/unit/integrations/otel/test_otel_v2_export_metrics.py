@@ -4,6 +4,7 @@ import contextvars
 import gc
 import threading
 import tracemalloc
+import weakref
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Final
@@ -16,7 +17,7 @@ from opentelemetry.metrics._internal import _ProxyMeterProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor, TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter, SpanExportResult
+from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor, SpanExporter, SpanExportResult
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
 from opentelemetry.trace import NoOpTracer, SpanContext, TraceFlags
@@ -612,6 +613,91 @@ def test_a_batch_processor_that_was_shut_down_and_collected_leaves_nothing_behin
             tracemalloc.stop()
 
     assert after_many == after_a_few
+
+
+def test_a_discarded_batch_processor_is_freed_at_once_without_the_cycle_collector(counted: Counted):
+    """A proxy with many key or team destinations discards processors far faster than a full collection runs."""
+    collector_was_on: Final = gc.isenabled()
+    gc.disable()
+    try:
+        processor = counted_processor(
+            _ScriptedExporter(SpanExportResult.SUCCESS), False, counted.recorder, ARIZE_TENANT
+        )
+        discarded: Final = weakref.ref(processor)
+        processor.on_end(
+            ReadableSpan(
+                "exported", context=SpanContext(7, 1, is_remote=False, trace_flags=TraceFlags(TraceFlags.SAMPLED))
+            )
+        )
+        processor.shutdown()
+        del processor
+
+        assert discarded() is None
+    finally:
+        if collector_was_on:
+            gc.enable()
+    assert counted.prometheus(EXPORTED, **ARIZE_LABELS) == 1
+    assert counted.prometheus(DROPPED, **ARIZE_LABELS, reason="queue_full") == 0
+
+
+class _RecordsHowItIsShutDown(SpanExporter):
+    def __init__(self) -> None:
+        self.shutdowns: Final[list[str]] = []
+
+    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
+        return SpanExportResult.SUCCESS
+
+    def _shut_down_with(self, timeout_millis: float | None) -> None:
+        within_the_processors: Final = timeout_millis is not None and 0 <= timeout_millis <= 30000
+        self.shutdowns.append("with a deadline" if within_the_processors else f"with {timeout_millis}")
+
+
+class _RequiresADeadline(_RecordsHowItIsShutDown):
+    def shutdown(self, timeout_millis: float) -> None:
+        self._shut_down_with(timeout_millis)
+
+
+class _TakesADeadline(_RecordsHowItIsShutDown):
+    def shutdown(self, timeout_millis: float | None = None) -> None:
+        self._shut_down_with(timeout_millis)
+
+
+class _TakesNoDeadline(_RecordsHowItIsShutDown):
+    def shutdown(self) -> None:
+        self._shut_down_with(None)
+
+
+class _TakesAnyKeyword(_RecordsHowItIsShutDown):
+    def shutdown(self, **keywords: float) -> None:
+        self._shut_down_with(keywords.get("timeout_millis"))
+
+
+def _how_it_shut_down(processor: SpanProcessor, exporter: _RecordsHowItIsShutDown) -> list[str]:
+    try:
+        processor.shutdown()
+    except TypeError:
+        return ["refused, for want of a deadline"]
+    return exporter.shutdowns
+
+
+@pytest.mark.parametrize("simple", [False, True], ids=["batch", "simple"])
+@pytest.mark.parametrize(
+    "exporter_type",
+    [_RequiresADeadline, _TakesADeadline, _TakesNoDeadline, _TakesAnyKeyword],
+    ids=["requires-a-deadline", "takes-a-deadline", "takes-no-deadline", "takes-any-keyword"],
+)
+def test_a_counted_exporter_is_shut_down_exactly_as_the_sdk_shuts_it_down_uncounted(
+    counted: Counted, exporter_type: type[_RecordsHowItIsShutDown], simple: bool
+):
+    uncounted: Final = exporter_type()
+    destination: Final = exporter_type()
+    by_the_sdk: Final = _how_it_shut_down(
+        SimpleSpanProcessor(uncounted) if simple else BatchSpanProcessor(uncounted), uncounted
+    )
+
+    assert _how_it_shut_down(counted_processor(destination, simple, counted.recorder, ARIZE_TENANT), destination) == (
+        by_the_sdk
+    )
 
 
 SPAN_EXPORT_COUNTERS: Final = frozenset(

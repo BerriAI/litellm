@@ -9,6 +9,7 @@ with a per-instance component name and the exporter's host, so each key or team 
 series, they carry no backend name, and they never reach ``/metrics``.
 """
 
+import inspect
 import os
 import threading
 import weakref
@@ -202,11 +203,31 @@ class _CountingExporter(SpanExporter):
             self._recorder.export_failed(self._target, len(spans))
         return result
 
-    def shutdown(self) -> None:
-        self._inner.shutdown()
+    def shutdown(self, timeout_millis: float | None = None) -> None:
+        """A batch processor hands its remaining shutdown time to an exporter whose ``shutdown`` names
+        ``timeout_millis``, and calls any other with no argument, as a simple processor always does. The
+        destination exporter is asked the same question, so it is called exactly as it would be unwrapped."""
+        shut_down: Final[Callable[..., None]] = self._inner.shutdown
+        if timeout_millis is not None and "timeout_millis" in inspect.getfullargspec(shut_down).args:
+            shut_down(timeout_millis=timeout_millis)
+        else:
+            shut_down()
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         return self._inner.force_flush(timeout_millis)
+
+
+def _while_alive(
+    method: "weakref.WeakMethod[Callable[[Sequence[ReadableSpan]], None]]",
+) -> Callable[[Sequence[ReadableSpan]], None]:
+    """Call a processor's method without owning the processor, which owns the exporter that makes the call."""
+
+    def call(spans: Sequence[ReadableSpan]) -> None:
+        alive: Final = method()
+        if alive is not None:
+            alive(spans)
+
+    return call
 
 
 _LIVE_BATCH_PROCESSORS: Final["weakref.WeakSet[_CountedBatchProcessor]"] = weakref.WeakSet()
@@ -241,7 +262,9 @@ class _CountedBatchProcessor(BatchSpanProcessor):
         self._being_queued: Final[set[int]] = set()  # mutable-ok: only the spans an on_end is handing to the queue
         self._shut_down = False
         self._destination_exporter: Final = exporter
-        super().__init__(_CountingExporter(exporter, recorder, target, self._handed_to_exporter))
+        super().__init__(
+            _CountingExporter(exporter, recorder, target, _while_alive(weakref.WeakMethod(self._handed_to_exporter)))
+        )
         _LIVE_BATCH_PROCESSORS.add(self)
 
     @property
