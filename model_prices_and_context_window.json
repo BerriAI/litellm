@@ -20371,7 +20371,7 @@
         ],
         "deprecation_date": "2027-02-26",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
-        "successor_model": "gpt-live-transcribe",
+        "successor_model": "gpt-transcribe",
         "input_cost_per_second": 0.0001,
         "source": "https://developers.openai.com/api/docs/pricing"
     },
@@ -46046,7 +46046,7 @@
         ],
         "deprecation_date": "2027-02-26",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
-        "successor_model": "gpt-live-transcribe",
+        "successor_model": "gpt-transcribe",
         "input_cost_per_second": 5e-05,
         "source": "https://developers.openai.com/api/docs/pricing"
     },
@@ -46182,7 +46182,7 @@
         ],
         "deprecation_date": "2027-02-26",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
-        "successor_model": "gpt-live-transcribe",
+        "successor_model": "gpt-transcribe",
         "input_cost_per_second": 0.0001,
         "source": "https://developers.openai.com/api/docs/pricing"
     },
@@ -71705,7 +71705,7 @@
         ],
         "deprecation_date": "2027-02-26",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
-        "successor_model": "gpt-live-transcribe",
+        "successor_model": "gpt-transcribe",
         "source": "https://developers.openai.com/api/docs/pricing"
     },
     "xai/grok-4.20-multi-agent-beta-0309": {
@@ -76386,7 +76386,7 @@
     "gpt-4o-mini-transcribe-2025-12-15": {
         "deprecation_date": "2027-02-26",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
-        "successor_model": "gpt-live-transcribe",
+        "successor_model": "gpt-transcribe",
         "input_cost_per_audio_token": 3e-06,
         "input_cost_per_second": 5e-05,
         "input_cost_per_token": 1.25e-06,

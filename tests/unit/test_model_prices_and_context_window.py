@@ -1666,6 +1666,23 @@ def test_azure_realtime_specialized_models_follow_openai_modes(prices: dict, mod
     assert set(openai.get("supported_endpoints", ())) <= set(azure.get("supported_endpoints", ()))
 
 
+def test_openai_transcription_successors_serve_the_endpoints_of_the_model_they_replace(prices: CostMap) -> None:
+    successors: Final = {
+        name: str(entry["successor_model"])
+        for name, entry in prices.items()
+        if entry.get("litellm_provider") == "openai"
+        and entry.get("mode") == "audio_transcription"
+        and "successor_model" in entry
+    }
+    unserved_endpoints: Final = {
+        name: sorted(set(prices[name]["supported_endpoints"]) - set(prices[successor]["supported_endpoints"]))
+        for name, successor in successors.items()
+    }
+
+    assert successors
+    assert unserved_endpoints == dict.fromkeys(successors, [])
+
+
 def test_elevenlabs_rows_list_realtime_only_for_speech_to_text(prices: dict) -> None:
     realtime_modes: Final = {
         name: entry["mode"]
