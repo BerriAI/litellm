@@ -16,7 +16,7 @@ import httpx
 import openai
 from integration._support.client import Gateway, Scenario, eventually
 from integration._support.database import read_rows
-from integration._support.responses_vendor import same_response
+from integration._support.responses_vendor import raw_item_id, response_owner, same_response, sealed_item
 from integration._support.wire import Reply, Request, Wire
 from integration._support.worker_readiness import wait_for_worker_readiness
 from openai.types.responses import CompactedResponse, ResponseInputParam
@@ -311,6 +311,10 @@ def assert_compacted(compacted: CompactedResponse, model: str, text: str) -> Non
     assert compacted.id != compacted_id(text) and same_response(compacted.id, compacted_id(text)), (
         compacted.model_dump_json()
     )
+    held_item_ids: Final = tuple(str(item.id) for item in compacted.output)
+    assert tuple(raw_item_id(item_id) for item_id in held_item_ids) == (f"rs_{compacted_id(text)}",), held_item_ids
+    sealed: Final = sealed_item(held_item_ids[0])
+    assert sealed is None or (sealed.user_id, sealed.team_id) == response_owner(compacted.id), sealed
     assert compacted.model_dump(mode="json", exclude_none=True) == {
         "id": compacted.id,
         "created_at": 1,
@@ -318,7 +322,7 @@ def assert_compacted(compacted: CompactedResponse, model: str, text: str) -> Non
         "object": "response.compaction",
         "output": [
             {
-                "id": f"rs_{compacted_id(text)}",
+                "id": held_item_ids[0],
                 "type": "reasoning",
                 "summary": [{"type": "summary_text", "text": "Compacted state"}],
                 "encrypted_content": COMPACT_STATE,

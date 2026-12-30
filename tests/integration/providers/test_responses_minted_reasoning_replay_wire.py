@@ -611,7 +611,8 @@ def test_unauthenticated_replay_never_reaches_the_vendor_and_other_keys_keep_wor
     history: Final = rv.agents_sdk_history(marker, rv.minted_item(marker))
     with wire_server(rv.ResponsesVendor().respond) as wire, gateway.scenario() as scenario:
         model: Final = _OPENAI.register(scenario, wire)
-        other: Final = scenario.key(models=[model])
+        claude: Final = scenario.model(model=f"anthropic/{_CLAUDE}", api_base=wire.url, api_key=cc.ANTHROPIC_API_KEY)
+        other: Final = scenario.key(models=[model, claude])
         anonymous: Final = _raw(gateway, "/v1/responses", {"model": model, "input": history}, key=None)
         assert anonymous.status_code == 401, anonymous.text
         forged: Final = _raw(gateway, "/v1/responses", {"model": model, "input": history}, key="sk-not-a-key")
@@ -627,9 +628,29 @@ def test_unauthenticated_replay_never_reaches_the_vendor_and_other_keys_keep_wor
         )
         assert failing.status_code == 404, failing.text
         assert "rs_" + "f" * 32 in failing.text, failing.text
-        healthy: Final = _raw(gateway, "/v1/responses", {"model": model, "input": history}, key=other)
+        unissued: Final = _raw(gateway, "/v1/responses", {"model": model, "input": history}, key=other)
+        assert unissued.status_code == 403, unissued.text
+        assert "allow_unmanaged_response_ids" in unissued.text, unissued.text
+        question: Final[dict[str, JsonValue]] = {"role": "user", "content": f"Pick a city marker-{marker}"}
+        produced: Final = _completed_payload(
+            _raw(gateway, "/v1/responses", {"model": claude, "input": [question]}, key=other)
+        )
+        reasoning, message = _ITEMS.validate_python(produced["output"])
+        assert rv.sealed_item(str(reasoning["id"])) is not None, reasoning
+        assert rv.MINTED_ID.match(rv.raw_item_id(str(reasoning["id"]))), reasoning
+        follow_up: Final[dict[str, JsonValue]] = {"role": "user", "content": f"Now answer marker-{marker}"}
+        healthy: Final = _raw(
+            gateway, "/v1/responses", {"model": model, "input": [question, reasoning, message, follow_up]}, key=other
+        )
         assert healthy.status_code == 200, healthy.text
-        assert [request.target for request in wire.drain()] == ["/responses", "/responses"]
+        received: Final = wire.drain()
+        assert [request.target for request in received] == ["/responses", "/v1/messages", "/responses"]
+        _assert_vendor_body(
+            _JSON_OBJECT.validate_json(received[-1].body),
+            _GPT,
+            [question, {**message, "id": rv.raw_item_id(str(message["id"]))}, follow_up],
+            False,
+        )
 
 
 def _chat_history(marker: str, reasoning_items: Sequence[Mapping[str, JsonValue]]) -> list[dict[str, JsonValue]]:
