@@ -9982,16 +9982,34 @@ async def test_fire_mcp_tool_call_logging_iserror_logs_failure():
 
 
 @pytest.mark.asyncio
-async def test_a_tool_error_result_without_a_call_id_is_logged_under_the_tool_calls_traced_id():
+async def test_a_tool_error_result_without_a_call_id_is_logged_under_the_tool_calls_traced_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.mcp_server.server import (
         _fire_mcp_tool_call_logging,
     )
+    from litellm.proxy.utils import ProxyLogging
 
-    logging_obj = _mock_mcp_logging_obj()
+    logged: Final[list[tuple[object, object, object]]] = []
+
+    class _RecordingLogger(CustomLogger):
+        async def async_post_call_failure_hook(
+            self,
+            request_data: dict[str, object],
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> None:
+            logged.append((request_data.get("name"), request_data.get("arguments"), request_data.get("litellm_call_id")))
+
+    logging_obj: Final = _mock_mcp_logging_obj()
     logging_obj.litellm_call_id = "traced-tool-call"
-    proxy_logging_mock = _mock_mcp_proxy_logging()
+    monkeypatch.setattr(litellm, "callbacks", [_RecordingLogger()])
 
-    with patch("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging_mock):
+    with patch("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache())):
         await _fire_mcp_tool_call_logging(
             logging_obj=logging_obj,
             result=_call_tool_result(True, "upstream exploded"),
@@ -10001,8 +10019,7 @@ async def test_a_tool_error_result_without_a_call_id_is_logged_under_the_tool_ca
             request_data=MappingProxyType({"name": "lookup", "arguments": {}}),
         )
 
-    request_data = proxy_logging_mock.post_call_failure_hook.await_args.kwargs["request_data"]
-    assert request_data == {"name": "lookup", "arguments": {}, "litellm_call_id": "traced-tool-call"}
+    assert logged == [("lookup", {}, "traced-tool-call")]
 
 
 @pytest.mark.asyncio

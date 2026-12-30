@@ -4,7 +4,6 @@ import time
 from collections.abc import Iterator
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -596,7 +595,7 @@ async def test_hanging_alert_names_the_key_and_team_that_sent_the_request(alerti
 
 @pytest.mark.asyncio
 async def test_a_failed_request_registered_without_a_call_id_never_alerts_as_hanging(alerting_proxy: AlertingProxy):
-    registered_at: Final = datetime.now().timestamp()
+    registered_at: Final = START
     alerting_proxy.clock.now = registered_at
     request_data: Final[dict[str, object]] = {"model": "realtime-badkey"}
     await alerting_proxy.checker.add_request_to_hanging_request_check(request_data=request_data)
@@ -619,7 +618,7 @@ async def test_a_failed_request_registered_without_a_call_id_never_alerts_as_han
 async def test_a_pass_through_call_refused_for_an_unknown_guardrail_never_alerts_as_hanging(
     alerting_proxy: AlertingProxy, body_call_id: dict[str, str]
 ):
-    registered_at: Final = datetime.now().timestamp()
+    registered_at: Final = START
     alerting_proxy.clock.now = registered_at
     request: Final = MagicMock(spec=Request)
     request.method = "POST"

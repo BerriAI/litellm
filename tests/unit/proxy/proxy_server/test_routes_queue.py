@@ -566,13 +566,29 @@ def test_a_queued_call_with_an_unreadable_body_logs_its_failure_under_the_call_i
     client: TestClient,
     auth_as: Callable[..., AbstractContextManager[None]],
     patched_queue: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+
+    logged_call_ids: Final[SimpleQueue[object]] = SimpleQueue()
+
+    class _RecordingLogger(CustomLogger):
+        async def async_post_call_failure_hook(
+            self,
+            request_data: dict[str, object],
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> None:
+            logged_call_ids.put(request_data.get("litellm_call_id"))
+
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+    monkeypatch.setattr(litellm, "callbacks", [_RecordingLogger()])
     with auth_as():
         response: Final = client.post(
             "/queue/chat/completions", content=b"{not json", headers={"x-litellm-call-id": "queue-call-3"}
         )
-    logged: Final = proxy_server.proxy_logging_obj.post_call_failure_hook.await_args.kwargs["request_data"]
-    assert (response.headers["x-litellm-call-id"], logged["litellm_call_id"]) == ("queue-call-3", "queue-call-3")
+    assert (response.headers["x-litellm-call-id"], logged_call_ids.get_nowait()) == ("queue-call-3", "queue-call-3")
 
 
 @pytest.mark.parametrize("stream", [True, False])
