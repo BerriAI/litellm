@@ -6,6 +6,8 @@ import base64
 import json
 import time
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from functools import partial, reduce
+from itertools import accumulate, chain, repeat, takewhile
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -100,6 +102,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attribution import (
     request_tags_from_metadata,
 )
+from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE, find_many_in
 from litellm.repositories.managed_file_repository import ManagedFileRepository
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.openai import (  # pyright: ignore[reportAttributeAccessIssue]
@@ -261,6 +264,104 @@ def _gemini_assistant_image_file_ids(value: object) -> Iterator[str]:
     for image in images:
         if (url := _gemini_assistant_image_file_id(image)) is not None:
             yield url
+
+
+_MAX_IMAGE_EDIT_FILE_IDS: Final = 64
+_PROXY_ADDED_REQUEST_FIELDS: Final = frozenset(
+    {"metadata", "litellm_metadata", "proxy_server_request", "secret_fields"}
+)
+
+
+def _child_values(value: object) -> Sequence[object]:
+    fields: Final = as_str_mapping(value)
+    if fields is not None:
+        return tuple(fields.values())
+    return as_object_list(value) or ()
+
+
+def _next_body_level(level: tuple[object, ...], _: None) -> tuple[object, ...]:
+    return tuple(chain.from_iterable(map(_child_values, level)))
+
+
+def _body_levels(request_body: Mapping[str, object]) -> tuple[tuple[object, ...], ...]:
+    caller_fields: Final = tuple(value for key, value in request_body.items() if key not in _PROXY_ADDED_REQUEST_FIELDS)
+    return tuple(takewhile(bool, accumulate(repeat(None), _next_body_level, initial=caller_fields)))
+
+
+def _own_file_id(value: object) -> str | None:
+    fields: Final = as_str_mapping(value)
+    file_id: Final = fields.get("file_id") if fields is not None else None
+    return file_id if isinstance(file_id, str) and file_id else None
+
+
+def _nested_file_ids(request_body: Mapping[str, object]) -> tuple[str, ...]:
+    nodes: Final = chain.from_iterable(_body_levels(request_body))
+    return tuple(dict.fromkeys(filter(None, map(_own_file_id, nodes))))
+
+
+def _swapped_file_id(node: object, provider_file_ids: Mapping[str, str]) -> str | None:
+    file_id: Final = _own_file_id(node)
+    return provider_file_ids.get(file_id) if file_id is not None else None
+
+
+def _with_rebuilt_children(
+    node: object, rebuilt_below: Mapping[int, object], provider_file_ids: Mapping[str, str]
+) -> object:
+    fields: Final = as_str_mapping(node)
+    if fields is None:
+        return [rebuilt_below.get(id(item), item) for item in as_object_list(node) or ()]
+    children: Final = {key: rebuilt_below.get(id(child), child) for key, child in fields.items()}
+    provider_file_id: Final = _swapped_file_id(node, provider_file_ids)
+    return children if provider_file_id is None else {**children, "file_id": provider_file_id}
+
+
+def _changes_below(node: object, rebuilt_below: Mapping[int, object], provider_file_ids: Mapping[str, str]) -> bool:
+    return _swapped_file_id(node, provider_file_ids) is not None or any(
+        id(child) in rebuilt_below for child in _child_values(node)
+    )
+
+
+def _rebuilt_level(
+    rebuilt_below: Mapping[int, object], level: tuple[object, ...], provider_file_ids: Mapping[str, str]
+) -> Mapping[int, object]:
+    return MappingProxyType(
+        {
+            id(node): _with_rebuilt_children(node, rebuilt_below, provider_file_ids)
+            for node in level
+            if _changes_below(node, rebuilt_below, provider_file_ids)
+        }
+    )
+
+
+def _deployment_model_id(kwargs: Mapping[str, object]) -> str | None:
+    top_level_id: Final = (as_str_mapping(kwargs.get("model_info")) or {}).get("id")
+    metadata: Final = as_str_mapping(kwargs.get("litellm_metadata")) or {}
+    model_id: Final = (
+        (as_str_mapping(metadata.get("model_info")) or {}).get("id") if top_level_id is None else top_level_id
+    )
+    return model_id if isinstance(model_id, str) else None
+
+
+def _with_deployment_file_ids(kwargs: dict[str, object]) -> dict[str, object]:
+    model_id: Final = _deployment_model_id(kwargs)
+    if model_id is None:
+        return kwargs
+    model_file_id_mapping: Final = _MODEL_FILE_ID_MAPPINGS.validate_python(kwargs.get("model_file_id_mapping") or {})
+    provider_file_ids: Final = {
+        file_id: file_id_by_model[model_id]
+        for file_id, file_id_by_model in model_file_id_mapping.items()
+        if model_id in file_id_by_model
+    }
+    if not provider_file_ids:
+        return kwargs
+    no_rebuilds: Final[Mapping[int, object]] = MappingProxyType({})
+    rebuilt_fields: Final = reduce(
+        partial(_rebuilt_level, provider_file_ids=provider_file_ids), reversed(_body_levels(kwargs)), no_rebuilds
+    )
+    return {
+        key: value if key in _PROXY_ADDED_REQUEST_FIELDS else rebuilt_fields.get(id(value), value)
+        for key, value in kwargs.items()
+    }
 
 
 def _is_object_iterable(value: object) -> TypeIs[Iterable[object]]:
@@ -586,6 +687,7 @@ def _storage_metadata_of(file_object: OpenAIFileObject | None) -> Mapping[str, s
 
 _MANAGED_RESPONSE_READ_CALL_TYPES: Final = frozenset({"aget_responses", "acancel_responses"})
 _REQUEST_FIELDS: Final = TypeAdapter(dict[str, object])
+_MODEL_FILE_ID_MAPPINGS: Final = TypeAdapter(dict[str, dict[str, str]])
 
 
 def _addresses_a_proxy_issued_response(data: Mapping[str, object]) -> bool:
@@ -1009,6 +1111,50 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                 status_code=403,
                 detail=f"User {user_api_key_dict.user_id} does not have access to the file {file_id}",
             )
+
+    async def provider_file_ids_denied_to(
+        self, file_ids: Sequence[str], user_api_key_dict: UserAPIKeyAuth
+    ) -> Sequence[str]:
+        """The provider-format file ids, out of ``file_ids``, that another caller owns. Ids with no ownership row
+        are not denied, the same as ``enforce_provider_file_access``."""
+        if self.prisma_client is None or not file_ids:
+            return ()
+        spellings_by_id: Final = MappingProxyType(
+            {file_id: frozenset(provider_file_id_spellings(file_id)) for file_id in dict.fromkeys(file_ids)}
+        )
+        spellings: Final = sorted(frozenset(chain.from_iterable(spellings_by_id.values())))
+        table: Final = _managed_file_table(self.prisma_client)
+        managed_files: Final = (
+            *await find_many_in(table, "unified_file_id", spellings),
+            *chain.from_iterable(
+                [
+                    await table.find_many(
+                        where={"flat_model_file_ids": {"hasSome": spellings[start : start + IN_LIST_CHUNK_SIZE]}}
+                    )
+                    for start in range(0, len(spellings), IN_LIST_CHUNK_SIZE)
+                ]
+            ),
+        )
+        denied_files: Final = tuple(
+            managed_file
+            for managed_file in managed_files
+            if not can_access_resource(
+                user_api_key_dict=user_api_key_dict,
+                created_by=managed_file.created_by,
+                resource_team_id=managed_file.team_id,
+            )
+        )
+        denied_spellings: Final = frozenset(
+            chain(
+                (managed_file.unified_file_id for managed_file in denied_files),
+                chain.from_iterable(managed_file.flat_model_file_ids for managed_file in denied_files),
+            )
+        )
+        return tuple(
+            file_id
+            for file_id, own_spellings in spellings_by_id.items()
+            if not own_spellings.isdisjoint(denied_spellings)
+        )
 
     async def store_batch_output_file_ownership(
         self, response: LiteLLMBatch, litellm_parent_otel_span: Optional[Span]
@@ -1533,7 +1679,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             if (parsed_file_object := _parse_managed_file_object(row.file_object, row.unified_file_id)) is not None
         ]
 
-    async def check_managed_file_id_access(self, data: Dict, user_api_key_dict: UserAPIKeyAuth) -> bool:
+    async def check_managed_file_id_access(self, data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth) -> bool:
         retrieve_file_id = cast(Optional[str], data.get("file_id"))
         potential_file_id = _is_base64_encoded_unified_file_id(retrieve_file_id) if retrieve_file_id else False
         if potential_file_id and retrieve_file_id:
@@ -1547,6 +1693,25 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         if retrieve_file_id:
             await self.enforce_provider_file_access(retrieve_file_id, user_api_key_dict)
         return False
+
+    async def check_image_edit_file_ids_access(
+        self, file_ids: Sequence[str], user_api_key_dict: UserAPIKeyAuth
+    ) -> None:
+        if len(file_ids) > _MAX_IMAGE_EDIT_FILE_IDS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"An image edit can reference at most {_MAX_IMAGE_EDIT_FILE_IDS} distinct files, got {len(file_ids)}",
+            )
+        unified_file_ids: Final = tuple(filter(_is_base64_encoded_unified_file_id, file_ids))
+        for unified_file_id in unified_file_ids:
+            await self.check_managed_file_id_access({"file_id": unified_file_id}, user_api_key_dict)
+        provider_file_ids: Final = tuple(file_id for file_id in file_ids if file_id not in unified_file_ids)
+        denied: Final = await self.provider_file_ids_denied_to(provider_file_ids, user_api_key_dict)
+        if denied:
+            raise HTTPException(
+                status_code=403,
+                detail=f"User {user_api_key_dict.user_id} does not have access to the file {denied[0]}",
+            )
 
     async def check_file_ids_access(
         self,
@@ -1658,6 +1823,17 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                 if model_id:
                     data["model"] = model_id
                     data["file_id"] = self.get_output_file_id_from_unified_file_id(potential_file_id)
+        elif call_type == CallTypes.aimage_edit.value or call_type == CallTypes.image_edit.value:
+            image_edit_request: Final = _REQUEST_FIELDS.validate_python(data)
+            image_edit_file_ids: Final = _nested_file_ids(image_edit_request)
+            await self.check_image_edit_file_ids_access(image_edit_file_ids, user_api_key_dict)
+            if image_edit_file_ids:
+                return {
+                    **image_edit_request,
+                    "model_file_id_mapping": await self.get_model_file_id_mapping(
+                        image_edit_file_ids, user_api_key_dict.parent_otel_span
+                    ),
+                }
         elif call_type == CallTypes.acreate_batch.value:
             input_file_id = cast(Optional[str], data.get("input_file_id"))
             if input_file_id:
@@ -1757,6 +1933,8 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         """
         Allow modifying the request just before it's sent to the deployment.
         """
+        if call_type is CallTypes.aimage_edit or call_type is CallTypes.image_edit:
+            return _with_deployment_file_ids(kwargs)
         accessor_key: Optional[str] = None
         if call_type and call_type == CallTypes.acreate_batch:
             accessor_key = "input_file_id"
@@ -1977,7 +2155,9 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                     ),
                 )
 
-    async def get_model_file_id_mapping(self, file_ids: List[str], litellm_parent_otel_span: Span) -> dict:
+    async def get_model_file_id_mapping(
+        self, file_ids: Sequence[str], litellm_parent_otel_span: Span | None
+    ) -> dict[str, dict[str, str]]:
         """
         Get model-specific file IDs for a list of proxy file IDs.
         Returns a dictionary mapping litellm_proxy/ file_id -> model_id -> model_file_id
