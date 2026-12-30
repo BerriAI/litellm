@@ -63,6 +63,7 @@ from litellm.constants import (
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_INHERITED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
+    SIGNED_IN_WITHOUT_KEY_METADATA_KEY,
     TYPESAFE_DANGER_ZONE_HEADER_PREFIX,
     UI_SESSION_TOKEN_TEAM_ID,
     USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
@@ -3130,8 +3131,13 @@ class LiteLLMProxyRequestSetup:
             data[_metadata_variable_name] = {  # rebind-ok: sanitize the legacy request metadata before trusted stamping
                 key: value for key, value in incoming_metadata.items() if key not in protected_keys
             }
-        data[_metadata_variable_name].update(user_api_key_logged_metadata)
-        data[_metadata_variable_name]["user_api_key"] = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
+        data[_metadata_variable_name].update(
+            {
+                **user_api_key_logged_metadata,
+                "user_api_key": LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
+                SIGNED_IN_WITHOUT_KEY_METADATA_KEY: _signed_in_without_a_key(user_api_key_dict),
+            }
+        )
 
         # Key-owned agent_id for spend attribution; keep existing (e.g. from header) if key has none
         _key_agent_id: Final = getattr(user_api_key_dict, "agent_id", None)

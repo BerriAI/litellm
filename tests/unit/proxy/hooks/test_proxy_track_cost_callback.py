@@ -52,7 +52,7 @@ from litellm.proxy.hooks.proxy_track_cost_callback import (
     run_spend_event,
 )
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import InitPassThroughEndpointHelpers
-from litellm.proxy.litellm_pre_call_utils import prepare_custom_guardrail_billing
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, prepare_custom_guardrail_billing
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _carry_guardrail_logging_info
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
 from litellm.proxy.spend_tracking.spend_event import SpendEventDecodeError, build_spend_event, decode_spend_event
@@ -4758,6 +4758,89 @@ async def test_sidecar_writes_the_same_spend_row_and_counters_as_the_in_process_
     assert in_process_counters["budget_reservation"]["reserved_cost"] == 0.5
     assert in_process_counters["model_access_groups"] == ("premium",)
     assert sidecar_tools == in_process_tools == ("get_weather",)
+
+
+def _kwargs_stamped_for(caller: UserAPIKeyAuth) -> dict:
+    base: Final = _offload_kwargs()
+    stamped: Final = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+        data={"metadata": {"model_group": "gpt-4o", "model_info": {"id": "deployment-1"}}},
+        user_api_key_dict=caller,
+        _metadata_variable_name="metadata",
+    )
+    logged: Final = base["standard_logging_object"]
+    return {
+        **base,
+        "litellm_params": {**base["litellm_params"], "metadata": stamped["metadata"]},
+        "standard_logging_object": {**logged, "metadata": {"usage_object": logged["metadata"]["usage_object"]}},
+    }
+
+
+async def _log_success(kwargs: dict, via_sidecar: bool) -> None:
+    start_time: Final = datetime(2026, 1, 1, 0, 0, 0)
+    end_time: Final = datetime(2026, 1, 1, 0, 0, 2)
+    if not via_sidecar:
+        await ProxyDBLogger().async_log_success_event(kwargs, _offload_response(), start_time, end_time)
+        return
+    line: Final = build_spend_event(kwargs, _offload_response(), start_time, end_time, store_bodies=False)
+    assert isinstance(line, bytes)
+    await run_spend_event(line)
+
+
+def _caller_signed_in_by(sign_in: str) -> UserAPIKeyAuth:
+    if sign_in == "jwt":
+        return UserAPIKeyAuth(api_key=None, jwt_claims={"sub": "svc-unmapped", "client_id": "svc-unmapped"})
+    caller: Final = UserAPIKeyAuth(api_key=None)
+    if sign_in == "custom_auth":
+        caller.authenticated_by_custom_auth = True
+    if sign_in == "trusted_header":
+        caller.via_trusted_header = True
+    return caller
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("via_sidecar", [False, True], ids=["in_process", "sidecar"])
+@pytest.mark.parametrize("sign_in", ["jwt", "custom_auth", "trusted_header"])
+async def test_a_signed_in_caller_with_no_key_user_or_team_gets_a_success_spend_row(
+    sign_in: str, via_sidecar: bool
+) -> None:
+    kwargs: Final = _kwargs_stamped_for(_caller_signed_in_by(sign_in))
+
+    row, counted, _ = await _spend_row_written_by(lambda: _log_success(kwargs, via_sidecar))
+
+    assert row["spend"] == 0.0125
+    assert row["total_tokens"] == 9000
+    assert row["model_id"] == "deployment-1"
+    assert counted["token"] is None
+    assert counted["user_id"] is None
+    assert counted["team_id"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("via_sidecar", [False, True], ids=["in_process", "sidecar"])
+async def test_a_success_from_a_caller_who_never_signed_in_and_has_no_key_writes_no_spend_row(
+    via_sidecar: bool,
+) -> None:
+    written: Final[list[Mapping[str, object]]] = []  # mutable-ok: records each spend row the writer is handed
+
+    async def record(**row: object) -> bool:
+        written.append(row)
+        return True
+
+    with (
+        patch(  # test-quality-ok: the callback imports this from proxy_server inside its body, so there is no injection seam
+            "litellm.proxy.proxy_server.proxy_logging_obj"
+        ) as mock_proxy_logging,
+        patch(  # test-quality-ok: same function-body import, no injection seam
+            "litellm.proxy.proxy_server.increment_spend_counters", new_callable=AsyncMock
+        ),
+        patch(  # test-quality-ok: same function-body import, no injection seam
+            "litellm.proxy.proxy_server.update_cache", new_callable=AsyncMock
+        ),
+    ):
+        mock_proxy_logging.db_spend_update_writer.update_database = record
+        await _log_success(_kwargs_stamped_for(UserAPIKeyAuth(api_key=None)), via_sidecar)
+
+    assert written == []
 
 
 @pytest.mark.asyncio

@@ -119,6 +119,8 @@ pub struct Charged {
     pub budget_reset_at: Option<String>,
     /// The key's `metadata` without its callback settings, `user_api_key_auth_metadata`.
     pub metadata: Option<Map<String, Value>>,
+    /// The caller signed in with a JWT rather than a key, `user_api_key_signed_in_without_key`.
+    pub signed_in_without_key: bool,
 }
 
 /// One call as it stands.

@@ -119,6 +119,9 @@ pub struct Identity {
     pub agent_id: Option<String>,
     /// The app the request was authenticated as, which alone makes a request tracked.
     pub app_id: Option<String>,
+    /// The proxy signed the caller in with a JWT, custom auth or a trusted header rather than a
+    /// key, which alone makes a request tracked.
+    pub signed_in_without_key: bool,
 }
 
 fn counter_keys<'de, D: Deserializer<'de>>(

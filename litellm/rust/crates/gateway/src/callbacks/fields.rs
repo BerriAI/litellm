@@ -124,6 +124,7 @@ pub(super) fn to_charged(identity: &Authenticated<RustRows>) -> Charged {
         max_budget: budget.and_then(|budget| budget.max),
         budget_reset_at,
         metadata,
+        signed_in_without_key: matches!(credential, Credential::Jwt { .. }),
     }
 }
 
@@ -1014,11 +1015,19 @@ mod tests {
             ..Charged::default()
         }
     )]
+    #[case::a_jwt_that_names_nobody(
+        jwt(Holder::Nobody),
+        Charged {
+            signed_in_without_key: true,
+            ..Charged::default()
+        }
+    )]
     #[case::a_jwt_that_names_a_user(
         jwt(Holder::User(jwt_user("u1"))),
         Charged {
             key_hash: Some("jwt-session-u1".to_owned()),
             user_id: Some("u1".to_owned()),
+            signed_in_without_key: true,
             ..Charged::default()
         }
     )]
@@ -1027,6 +1036,7 @@ mod tests {
         Charged {
             key_hash: Some("jwt-session-jane.doe@example.com".to_owned()),
             user_id: Some("jane.doe@example.com".to_owned()),
+            signed_in_without_key: true,
             ..Charged::default()
         }
     )]
@@ -1034,6 +1044,7 @@ mod tests {
         jwt(Holder::User(jwt_user(""))),
         Charged {
             user_id: Some(String::new()),
+            signed_in_without_key: true,
             ..Charged::default()
         }
     )]
@@ -1044,6 +1055,7 @@ mod tests {
                 id: "t1".to_owned(),
                 alias: Some("team one".to_owned()),
             }),
+            signed_in_without_key: true,
             ..Charged::default()
         }
     )]
@@ -1060,6 +1072,7 @@ mod tests {
                 id: "t1".to_owned(),
                 alias: Some("team one".to_owned()),
             }),
+            signed_in_without_key: true,
             ..Charged::default()
         }
     )]

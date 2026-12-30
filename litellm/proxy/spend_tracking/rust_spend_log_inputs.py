@@ -24,6 +24,7 @@ from litellm.proxy.hooks.proxy_track_cost_callback import (
     _is_unbilled_in_progress_interaction,  # pyright: ignore[reportPrivateUsage]  # the cost callback's interaction checks
     _is_unbilled_interaction_response,  # pyright: ignore[reportPrivateUsage]  # the cost callback's interaction checks
     _tracked_app_id,  # pyright: ignore[reportPrivateUsage]  # the cost callback's app attribution
+    caller_signed_in_without_key,
     failure_row_served_model_id,
     failure_spend_rows,
     failure_spend_start_time,
@@ -185,6 +186,7 @@ def spend_log_success_input(args: HookArgs) -> SpendLogCall | None:
             "key_alias": _text(metadata.get("user_api_key_alias")),
             "agent_id": _text(metadata.get("billing_agent_id") or metadata.get("agent_id")),
             "app_id": _tracked_app_id(metadata),
+            "signed_in_without_key": caller_signed_in_without_key(metadata),
         },
         "call_type": _text(kwargs.get("call_type")),
         "response": {
