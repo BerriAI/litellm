@@ -194,6 +194,11 @@ def fully_decoded_url_path(path: str) -> str | None:
     return decoded if unquote(decoded) == decoded else None
 
 
+def endpoint_url_path(endpoint: str) -> str:
+    path: Final = httpx.URL(endpoint).path
+    return path if path.startswith("/") else "/" + path
+
+
 def _strip_trailing_slashes_keeping_the_scheme(api_base: str) -> str:
     stripped: Final = api_base.rstrip("/")
     parts: Final = urlsplit(stripped)

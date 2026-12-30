@@ -3,12 +3,13 @@ import json
 from collections.abc import AsyncIterator, Iterable
 from unittest.mock import AsyncMock, MagicMock
 from functools import reduce
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import pytest
 from fastapi import HTTPException
 
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import BaseOpenAIPassThroughHandler
 from litellm.proxy.pass_through_endpoints.managed_id_codec import(
     decode,
     encode,
@@ -712,6 +713,24 @@ class TestRewriteResponseIds:
         payload = decode(managed_id)
         assert payload is not None
         assert payload.raw_provider_id == "resp_abc"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("route", ["/azure/openai/Batches", "/azure/openai/v1/BATCHES", "/azure/batches"])
+    async def test_azure_batch_create_on_another_spelling_of_the_route_mints_id(self, route):
+        result = await rewrite_response_ids(
+            provider="azure",
+            method="POST",
+            route=route,
+            body={"id": "batch_abc", "object": "batch"},
+            user_api_key_dict=_user_passthrough_managed(),
+            prisma_client=_prisma_client_passthrough_managed(),
+            managed_files_hook=_managed_files_hook(),
+        )
+        managed_id = result["id"]
+        assert isinstance(managed_id, str)
+        payload = decode(managed_id)
+        assert payload is not None
+        assert payload.raw_provider_id == "batch_abc"
 
     @pytest.mark.asyncio
     async def test_azure_response_create_mints_id(self):
@@ -1918,6 +1937,43 @@ class TestListPassthroughIdsFromDb:
     )
     def test_is_passthrough_list_route_sees_through_another_spelling_of_the_list_path(self, provider, route):
         assert is_passthrough_list_route(provider, "GET", route) is True
+
+    @pytest.mark.parametrize(
+        ("provider", "route", "base_target_url"),
+        [
+            ("openai", "/openai_passthrough/https://example.com/v1/files", "https://api.openai.com"),
+            ("openai", "/openai/x:/v1/batches", "https://api.openai.com"),
+            ("openai", "/openai_passthrough///example.com/v1/files", "https://api.openai.com"),
+            ("azure", "/azure/https://example.com/openai/files", "https://example-resource.openai.azure.com"),
+        ],
+    )
+    def test_is_passthrough_list_route_matches_a_url_shaped_endpoint_forwarded_to_the_list_path(
+        self, provider, route, base_target_url
+    ):
+        endpoint = route.split("/", 2)[2]
+        upstream_path = urlsplit(
+            BaseOpenAIPassThroughHandler.target_url(endpoint, base_target_url, litellm.LlmProviders(provider))
+        ).path
+        assert upstream_path in ("/v1/files", "/v1/batches", "/openai/files")
+        assert is_passthrough_list_route(provider, "GET", route) is True
+
+    @pytest.mark.parametrize(
+        ("provider", "route"),
+        [
+            ("azure", "/azure/openai/Batches"),
+            ("azure", "/azure/openai/v1/BATCHES"),
+            ("azure", "/azure/openai/FILES"),
+            ("azure", "/azure/files"),
+            ("azure", "/azure/batches"),
+        ],
+    )
+    def test_is_passthrough_list_route_matches_an_azure_list_path_azure_serves(self, provider, route):
+        assert is_passthrough_list_route(provider, "GET", route) is True
+
+    @pytest.mark.parametrize("dropped", ["v1/files?{junk}", "v1/{junk}/../files"])
+    def test_is_passthrough_list_route_ignores_an_over_encoded_part_the_upstream_url_drops(self, dropped):
+        junk = reduce(lambda segment, _: quote(segment, safe=""), range(9), "%66")
+        assert is_passthrough_list_route("openai", "GET", "/openai/" + dropped.format(junk=junk)) is True
 
     def test_is_passthrough_list_route_refuses_a_route_that_never_finishes_decoding(self):
         over_encoded = reduce(lambda segment, _: quote(segment, safe=""), range(9), "%66iles")

@@ -47,7 +47,11 @@ from fastapi import HTTPException
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
-from litellm.litellm_core_utils.url_utils import OVER_ENCODED_URL_PATH_DETAIL, fully_decoded_url_path
+from litellm.litellm_core_utils.url_utils import (
+    OVER_ENCODED_URL_PATH_DETAIL,
+    endpoint_url_path,
+    fully_decoded_url_path,
+)
 from litellm.llms.base_llm.managed_resources.isolation import (
     build_owner_filter,
     can_access_resource,
@@ -266,13 +270,13 @@ def _managed_id_matches_provider(unified_id: str, provider: str) -> bool:
     return payload is not None and payload.provider == provider
 
 
-# Strip /openai or /openai_passthrough prefix to produce canonical /v1/... path.
-# Strips provider-specific passthrough prefixes before the /v1/... path:
-#   /openai_passthrough/v1/files  -> /v1/files
-#   /openai/v1/files              -> /v1/files
-#   /azure/openai/files           -> /files  (_canonical_path then prepends /v1/)
-#   /azure_ai/openai/files        -> /files
-_PASSTHROUGH_PREFIX_RE: Final = re.compile(r"^/(?:azure(?:_ai)?/)?openai(?:_passthrough)?(?=/|$)")
+# The gateway route prefix ahead of the endpoint the pass-through handler forwards:
+#   /openai_passthrough/v1/files  -> v1/files
+#   /azure/openai/files           -> openai/files
+_GATEWAY_ROUTE_PREFIX_RE: Final = re.compile(r"^/(?:openai_passthrough|openai|azure_ai|azure)(?:/|$)")
+# Azure's API path starts with /openai/ where OpenAI's starts with /v1/:
+#   /openai/files                 -> /files  (_canonical_path then prepends /v1/)
+_AZURE_OPENAI_SEGMENT_RE: Final = re.compile(r"^/openai(?=/|$)")
 
 
 def _canonical_path(route: str) -> str:
@@ -285,12 +289,13 @@ def _canonical_path(route: str) -> str:
       /azure/openai/files            -> /v1/files   (Azure omits /v1/)
       /azure/openai/batches/batch_x  -> /v1/batches/batch_x
     """
-    decoded: Final = fully_decoded_url_path(route)
+    endpoint_path: Final = endpoint_url_path(_GATEWAY_ROUTE_PREFIX_RE.sub("", route, count=1))
+    decoded: Final = fully_decoded_url_path(posixpath.normpath("/" + endpoint_path.lstrip("/")))
     if decoded is None:
         raise HTTPException(status_code=400, detail=OVER_ENCODED_URL_PATH_DETAIL)
     path_only: Final = re.split("[?#]", decoded, maxsplit=1)[0].replace("\\", "/")
-    normalized: Final = posixpath.normpath("/" + path_only.lstrip("/"))
-    stripped: Final = _PASSTHROUGH_PREFIX_RE.sub("", normalized) or "/"
+    normalized: Final = posixpath.normpath("/" + path_only.lstrip("/")).lower()
+    stripped: Final = _AZURE_OPENAI_SEGMENT_RE.sub("", normalized) or "/"
     # Azure API paths don't include /v1/ — add it so they match the map keys.
     return stripped if stripped.startswith("/v1/") or stripped == "/" else "/v1" + stripped
 
@@ -1240,6 +1245,8 @@ async def rewrite_path_ids(
     Walk URL path segments and resolve any passthrough managed IDs to raw
     provider IDs.  Returns *path* unchanged when no managed IDs are found.
     """
+    if fully_decoded_url_path(path) is None:
+        raise HTTPException(status_code=400, detail=OVER_ENCODED_URL_PATH_DETAIL)
     budget: Final = _RawIdGuardBudget()
     segments: Final = path.split("/")
     new_segments: Final[list[str]] = []

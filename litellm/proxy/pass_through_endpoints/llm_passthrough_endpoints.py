@@ -76,7 +76,11 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
-from litellm.litellm_core_utils.url_utils import OVER_ENCODED_URL_PATH_DETAIL, fully_decoded_url_path
+from litellm.litellm_core_utils.url_utils import (
+    OVER_ENCODED_URL_PATH_DETAIL,
+    endpoint_url_path,
+    fully_decoded_url_path,
+)
 from litellm.llms.anthropic.common_utils import (
     AnthropicModelInfo,
     anthropic_pass_through_api_base,
@@ -4787,10 +4791,9 @@ class BaseOpenAIPassThroughHandler:
 
     @staticmethod
     def target_url(endpoint: str, base_target_url: str, custom_llm_provider: litellm.LlmProviders) -> str:
-        encoded_endpoint: Final = httpx.URL(endpoint).path
         return _join_url_paths(
             base_url=httpx.URL(base_target_url),
-            path=encoded_endpoint if encoded_endpoint.startswith("/") else "/" + encoded_endpoint,
+            path=endpoint_url_path(endpoint),
             custom_llm_provider=custom_llm_provider,
         )
 
