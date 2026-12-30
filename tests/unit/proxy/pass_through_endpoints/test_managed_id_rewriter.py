@@ -696,17 +696,22 @@ class TestRewriteResponseIds:
         assert decode(result["id"]).raw_provider_id == "resp_abc"  # type: ignore[union-attr]
 
     @pytest.mark.asyncio
-    async def test_response_create_on_a_percent_encoded_route_mints_id(self):
+    @pytest.mark.parametrize("route", ["/openai/v1/%72esponses", "/openai/v1/responses?", "/openai/v1/x/../responses"])
+    async def test_response_create_on_another_spelling_of_the_route_mints_id(self, route):
         result = await rewrite_response_ids(
             provider="openai",
             method="POST",
-            route="/openai/v1/%72esponses",
+            route=route,
             body={"id": "resp_abc", "object": "response"},
             user_api_key_dict=_user_passthrough_managed(),
             prisma_client=_prisma_client_passthrough_managed(),
             managed_files_hook=_managed_files_hook(),
         )
-        assert decode(result["id"]).raw_provider_id == "resp_abc"  # type: ignore[union-attr]
+        managed_id = result["id"]
+        assert isinstance(managed_id, str)
+        payload = decode(managed_id)
+        assert payload is not None
+        assert payload.raw_provider_id == "resp_abc"
 
     @pytest.mark.asyncio
     async def test_azure_response_create_mints_id(self):
@@ -1902,9 +1907,16 @@ class TestListPassthroughIdsFromDb:
             ("openai", "/openai/v1/%62atches"),
             ("openai", "/openai_passthrough/v1/%2566iles"),
             ("azure", "/azure/openai/%66iles"),
+            ("openai", "/openai/v1/files?"),
+            ("openai", "/openai_passthrough/v1/batches#"),
+            ("azure", "/azure/openai/files%3F"),
+            ("openai", "/openai/v1/files/."),
+            ("openai", "/openai/v1/batches/x/../"),
+            ("openai", "/openai//v1/files"),
+            ("openai", "/openai/v1%5Cfiles"),
         ],
     )
-    def test_is_passthrough_list_route_sees_through_a_percent_encoded_resource_segment(self, provider, route):
+    def test_is_passthrough_list_route_sees_through_another_spelling_of_the_list_path(self, provider, route):
         assert is_passthrough_list_route(provider, "GET", route) is True
 
     def test_is_passthrough_list_route_refuses_a_route_that_never_finishes_decoding(self):

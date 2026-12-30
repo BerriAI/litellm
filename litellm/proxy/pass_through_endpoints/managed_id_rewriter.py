@@ -31,6 +31,7 @@ untouched (deliberate opt-out for raw OpenAI IDs).
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from typing import (
@@ -287,7 +288,9 @@ def _canonical_path(route: str) -> str:
     decoded: Final = fully_decoded_url_path(route)
     if decoded is None:
         raise HTTPException(status_code=400, detail=OVER_ENCODED_URL_PATH_DETAIL)
-    stripped: Final = _PASSTHROUGH_PREFIX_RE.sub("", decoded) or "/"
+    path_only: Final = re.split("[?#]", decoded, maxsplit=1)[0].replace("\\", "/")
+    normalized: Final = posixpath.normpath("/" + path_only.lstrip("/"))
+    stripped: Final = _PASSTHROUGH_PREFIX_RE.sub("", normalized) or "/"
     # Azure API paths don't include /v1/ — add it so they match the map keys.
     return stripped if stripped.startswith("/v1/") or stripped == "/" else "/v1" + stripped
 
