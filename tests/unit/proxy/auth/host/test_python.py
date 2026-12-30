@@ -814,11 +814,13 @@ async def test_a_jwt_user_over_its_model_budget_is_refused_and_one_within_it_car
     assert (projected.user_id, projected.user_model_max_budget) == ("u1", _MODEL_BUDGET)
 
 
-_TEAM_MODEL_ALIASES: Final = {"team-alias": "gpt-a", "gpt-b": "gpt-c", "gpt-d": "gpt-free"}
+_TEAM_MODEL_ALIASES: Final = {"team-alias": "gpt-a", "gpt-b": "gpt-c", "gpt-d": "gpt-free", "router-hop": "gpt-a"}
 _TEAM_ALIASED_ROW: Final = {
     "team_id": "team-a",
     "litellm_model_table": {"model_aliases": _TEAM_MODEL_ALIASES, "created_by": "admin", "updated_by": "admin"},
-    "router_settings": {"model_group_alias": {"router-alias": "gpt-a", "router-chain": "team-alias"}},
+    "router_settings": {
+        "model_group_alias": {"router-alias": "gpt-a", "router-chain": "team-alias", "router-hop": "gpt-free"}
+    },
 }
 
 
@@ -942,6 +944,19 @@ async def test_a_jwt_user_over_its_budget_on_a_model_a_team_alias_reroutes_is_ju
 
     with pytest.raises(litellm.BudgetExceededError, match=f"model={body_model}") if refused else nullcontext():
         await host.jwt_user_model_budget(user, "u1", "team-a")
+
+
+@pytest.mark.asyncio
+async def test_a_key_body_auth_already_rewrote_through_a_router_alias_is_not_rewritten_again_by_the_free_model_skip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host: Final = await _host_with_user_over_its_gpt_a_budget(monkeypatch, "router-hop", aliases_resolved=True)
+    key: Final = UserAPIKeyAuth(token="k1", user_id="u1", team_id="team-a", team_model_aliases=_TEAM_MODEL_ALIASES)
+    owner: Final = LiteLLM_UserTable(user_id="u1", user_role="internal_user", model_max_budget=_MODEL_BUDGET)
+
+    assert await host.key_skips_budget_checks(key) is False
+    with pytest.raises(litellm.BudgetExceededError, match="model=gpt-a"):
+        await host.key_budgets(key, owner, True)
 
 
 @pytest.mark.asyncio

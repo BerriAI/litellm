@@ -457,7 +457,10 @@ async def user_budget_served_model(
         return await _persistent_chat_budget_model(request_data, llm_router, caller)
     if not isinstance(model, str) or not _serves_body_model(model, request_data, request):
         return model
-    return await _served_through_caller_aliases(model, llm_router, caller)
+    rewritten_by_auth: Final = request.scope.get(MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY) is True
+    return await _served_through_caller_aliases(
+        model, llm_router, caller, apply_router_alias_first=not rewritten_by_auth
+    )
 
 
 def user_budget_model_names(
@@ -479,14 +482,17 @@ def _serves_body_model(model: str, request_data: Mapping[str, object], request: 
     )
 
 
-async def _served_through_caller_aliases(model: str, llm_router: litellm.Router, caller: UserAPIKeyAuth) -> str:
+async def _served_through_caller_aliases(
+    model: str, llm_router: litellm.Router, caller: UserAPIKeyAuth, *, apply_router_alias_first: bool = False
+) -> str:
     from litellm.proxy.proxy_server import prisma_client, proxy_config, proxy_logging_obj
 
     settings: Final = await proxy_config.get_hierarchical_router_settings(
         user_api_key_dict=caller, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
     )
     group_alias: Final[object] = settings.get("model_group_alias") if isinstance(settings, Mapping) else None
-    return request_served_model(resolve_model_group_alias(group_alias, model) or model, caller, group_alias, llm_router)
+    staged: Final = (resolve_model_group_alias(group_alias, model) or model) if apply_router_alias_first else model
+    return request_served_model(staged, caller, group_alias, llm_router)
 
 
 @dataclass(frozen=True, slots=True)
