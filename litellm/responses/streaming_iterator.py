@@ -1500,10 +1500,9 @@ class BaseResponsesAPIStreamingIterator:
         if dropped == 0:
             return
         verbose_logger.warning(
-            "%s sent %d events after %s, which ends a Responses stream, so they were not relayed",
+            "%s sent %d events after the terminal event of a Responses stream, so they were not relayed",
             self.custom_llm_provider or "The provider",
             dropped,
-            getattr(self.completed_response, "type", "the terminal event"),
         )
 
     def _raise_if_ended_without_terminal_event(self) -> None:
