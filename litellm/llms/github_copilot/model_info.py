@@ -32,6 +32,7 @@ from .common_utils import (
     DEFAULT_GITHUB_COPILOT_API_BASE,
     get_copilot_default_headers,
     pin_session_authorization,
+    with_caller_headers,
 )
 from .github_host import GithubHostEndpoints, normalized_github_host, shared_login_github_host
 from .per_user_auth import (
@@ -402,7 +403,7 @@ class GithubCopilotModelInfo(BaseLLMModelInfo):
         ssl_verify: bool | str | None,
         on_auth_rejected: Callable[[], None] | None = None,
     ) -> list[str]:  # mutable-ok: BaseLLMModelInfo.discover_models returns a list
-        headers: Final = {**get_copilot_default_headers(token), **extra_headers}
+        headers: Final = with_caller_headers(get_copilot_default_headers(token), extra_headers)
         pin_session_authorization(headers, token, integration_id)
         response: Final = self._http_client(ssl_verify).get(
             url=f"{api_base.rstrip('/')}/models",

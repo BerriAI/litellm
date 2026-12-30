@@ -291,6 +291,22 @@ def test_explicit_api_key_never_substitutes_shared_disk_token(tmp_path) -> None:
     assert seen[0].headers["authorization"] == "Bearer explicit-token"
 
 
+def test_header_override_in_another_letter_case_replaces_the_default_on_the_models_call() -> None:
+    seen: list[httpx.Request] = []
+    client: Final = _capi_client({"explicit-token": [{"id": "explicit-model"}]}, requests=seen)
+
+    listed: Final = GithubCopilotModelInfo(client=client).discover_models(
+        litellm_params={
+            "api_key": "explicit-token",
+            "api_base": DEFAULT_API_BASE,
+            "extra_headers": {"Copilot-Integration-Id": "copilot-developer-cli"},
+        }
+    )
+
+    assert listed == ["github_copilot/explicit-model"]
+    assert seen[0].headers.get_list("copilot-integration-id") == ["copilot-developer-cli"]
+
+
 def test_shared_mode_omits_without_token_and_caches_before_api_base_lookup(tmp_path) -> None:
     seen: list[httpx.Request] = []
     client: Final = _capi_client(
