@@ -145,10 +145,14 @@ class TestGetLitellmParamsKwargsExtraction:
             aws_region_name="us-east-1",
             timeout=30,
             rpm=100,
+            weighted_tpm=1000,
+            output_token_weight=5,
         )
         assert result["aws_region_name"] == "us-east-1"
         assert result["timeout"] == 30
         assert result["rpm"] == 100
+        assert result["weighted_tpm"] == 1000
+        assert result["output_token_weight"] == 5
 
     def test_s3_endpoint_kwargs_are_extracted_when_provided(self):
         result = get_litellm_params(

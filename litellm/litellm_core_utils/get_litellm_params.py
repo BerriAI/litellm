@@ -87,6 +87,8 @@ OPTIONAL_KWARGS_KEYS: Final = (
             "rpm",
             "itpm",
             "otpm",
+            "weighted_tpm",
+            "output_token_weight",
             "tpd",
             "rpd",
             "daily_reset_time",

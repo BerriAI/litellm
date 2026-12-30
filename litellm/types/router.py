@@ -672,6 +672,8 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     rpm: int | None = None
     itpm: int | None = None
     otpm: int | None = None
+    weighted_tpm: int | None = None
+    output_token_weight: float | None = None
     tpd: int | None = None
     rpd: int | None = None
     daily_reset_time: str | None = None
@@ -906,6 +908,8 @@ class LiteLLMParamsTypedDict(TypedDict, total=False):
     rpm: int | None
     itpm: int | None
     otpm: int | None
+    weighted_tpm: ReadOnly[int | None]
+    output_token_weight: ReadOnly[float | None]
     tpd: ReadOnly[int | None]
     rpd: ReadOnly[int | None]
     daily_reset_time: ReadOnly[str | None]
@@ -1173,6 +1177,7 @@ class ModelGroupInfo(LiteLLMBaseModel):
     rpm: int | None = None
     itpm: int | None = None
     otpm: int | None = None
+    weighted_tpm: int | None = None
     supports_parallel_function_calling: bool = Field(default=False)
     supports_vision: bool = Field(default=False)
     supports_web_search: bool = Field(default=False)

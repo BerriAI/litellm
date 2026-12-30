@@ -42289,6 +42289,8 @@ export interface components {
             output_cost_per_video_per_second?: number | null;
             /** Output Cost Per Video Token */
             output_cost_per_video_token?: number | null;
+            /** Output Token Weight */
+            output_token_weight?: number | null;
             /** Output Vector Size */
             output_vector_size?: number | null;
             /** Provider Affinity Header */
@@ -42421,6 +42423,8 @@ export interface components {
             vertex_project?: string | null;
             /** Watsonx Region Name */
             watsonx_region_name?: string | null;
+            /** Weighted Tpm */
+            weighted_tpm?: number | null;
             /** Workspace Id */
             workspace_id?: string | null;
         } & {
@@ -45734,6 +45738,8 @@ export interface components {
             supports_web_search: boolean;
             /** Tpm */
             tpm?: number | null;
+            /** Weighted Tpm */
+            weighted_tpm?: number | null;
         };
         /** ModelInfoDelete */
         ModelInfoDelete: {
@@ -60980,6 +60986,8 @@ export interface components {
             output_cost_per_video_per_second?: number | null;
             /** Output Cost Per Video Token */
             output_cost_per_video_token?: number | null;
+            /** Output Token Weight */
+            output_token_weight?: number | null;
             /** Output Vector Size */
             output_vector_size?: number | null;
             /** Provider Affinity Header */
@@ -61112,6 +61120,8 @@ export interface components {
             vertex_project?: string | null;
             /** Watsonx Region Name */
             watsonx_region_name?: string | null;
+            /** Weighted Tpm */
+            weighted_tpm?: number | null;
             /** Workspace Id */
             workspace_id?: string | null;
         } & {

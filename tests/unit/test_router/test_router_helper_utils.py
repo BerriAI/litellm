@@ -1506,6 +1506,59 @@ async def test_get_remaining_model_group_usage_merges_io_and_tpm_headers():
     assert headers["x-ratelimit-remaining-requests"] == 100
 
 
+def _weighted_group(used: tuple[int, int]) -> Router:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "weighted",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake", "weighted_tpm": 600},
+                "model_info": {"id": "weighted-1"},
+            },
+            {
+                "model_name": "weighted",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "fake"},
+                "model_info": {"id": "weighted-2", "weighted_tpm": 400},
+            },
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
+    usage: Final = router._core._usage  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # the store the router counts io tokens in
+    minute: Final = datetime.now(timezone.utc).strftime("%H-%M")
+    for (deployment_id, model), tokens in zip(
+        (("weighted-1", "openai/gpt-4o-mini"), ("weighted-2", "openai/gpt-4o")), used, strict=True
+    ):
+        usage.set_local(UsageCounter("global_router", deployment_id, model, minute, "wtpm"), tokens)
+    return router
+
+
+_WEIGHTED_HEADERS: Final = (
+    "x-ratelimit-limit-weighted-tokens",
+    "x-ratelimit-remaining-weighted-tokens",
+    "x-ratelimit-reset-weighted-tokens",
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("router_minute_pinned")
+@pytest.mark.parametrize(("used", "remaining"), [((30, 70), 900), ((0, 1200), 0)], ids=["within", "past-the-limit"])
+async def test_a_groups_weighted_token_headers_sum_its_deployments(used: tuple[int, int], remaining: int) -> None:
+    headers: Final = await _weighted_group(used).get_remaining_model_group_usage("weighted")
+
+    assert tuple(headers) == _WEIGHTED_HEADERS
+    assert (headers[_WEIGHTED_HEADERS[0]], headers[_WEIGHTED_HEADERS[1]]) == (1000, remaining)
+    assert headers[_WEIGHTED_HEADERS[2]] == 30
+
+
+@pytest.mark.usefixtures("router_minute_pinned")
+def test_a_sync_response_carries_the_weighted_token_headers() -> None:
+    response: Final = _weighted_group((30, 70)).completion(
+        model="weighted", messages=[{"role": "user", "content": "ping"}], max_tokens=5, mock_response="pong"
+    )
+
+    headers: Final = response._hidden_params["additional_headers"]
+    assert (headers[_WEIGHTED_HEADERS[0]], headers[_WEIGHTED_HEADERS[1]]) == (1000, 900)
+
+
 class _HeaderlessResponse(BaseModel):
     _hidden_params: dict = {}
 

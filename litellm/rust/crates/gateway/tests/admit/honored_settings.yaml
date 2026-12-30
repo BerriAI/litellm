@@ -11,6 +11,7 @@ config:
         rpd: 10000
         daily_reset_time: "09:00"
         tpm_counts_cached_tokens: true
+        output_token_weight: 5
         weight: 2
         timeout: 30
       model_info:

@@ -354,12 +354,13 @@ class _Db:
 async def test_startup_names_each_config_entry_key_and_team_that_sets_something_on_a_latest_alias(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    router = _router(("flash-latest", ALIAS, {"rpm": 2}), ("flash-pinned", VERSIONED, {"rpm": 5}))
+    router = _router(("flash-latest", ALIAS, {"rpm": 2, "weighted_tpm": 9}), ("flash-pinned", VERSIONED, {"rpm": 5}))
     with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
         await warn_of_settings_on_latest_aliases(router, _Db())
     warned = [record.getMessage() for record in caplog.records]
     assert [
-        (("model_list entry flash-latest sets rpm" in w), ("Key ops" in w), ("Team team-1" in w)) for w in warned
+        (("model_list entry flash-latest sets rpm, weighted_tpm" in w), ("Key ops" in w), ("Team team-1" in w))
+        for w in warned
     ] == [
         (True, False, False),
         (False, True, False),

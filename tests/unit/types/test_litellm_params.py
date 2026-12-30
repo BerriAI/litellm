@@ -176,6 +176,8 @@ OPTION_NAMES: Final = (
     "tpm_counts_cached_tokens",
     "itpm",
     "otpm",
+    "weighted_tpm",
+    "output_token_weight",
     "default_api_key_rpm_limit",
     "default_api_key_tpm_limit",
     "max_parallel_requests",

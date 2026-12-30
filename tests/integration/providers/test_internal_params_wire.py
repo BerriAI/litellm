@@ -354,6 +354,8 @@ WALK_SEEDS: Final[Mapping[str, object]] = MappingProxyType(
         "tpm": 7,
         "itpm": 7,
         "otpm": 7,
+        "weighted_tpm": 7,
+        "output_token_weight": 2.0,
         "rpd": 7,
         "tpd": 7,
         "daily_reset_time": "00:00",

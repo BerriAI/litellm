@@ -21,6 +21,9 @@ pub enum Kind {
     /// Output tokens per minute.
     #[strum(serialize = "otpm")]
     Otpm,
+    /// Input, cache writes, and weighted output tokens per minute.
+    #[strum(serialize = "wtpm")]
+    Wtpm,
     /// Tokens per UTC day, whose window is `YYYY-MM-DD`.
     #[strum(serialize = "tpd")]
     Tpd,

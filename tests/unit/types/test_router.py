@@ -226,6 +226,11 @@ def test_aws_session_tags_reject_shapes_sts_would_refuse(aws_session_tags):
         LiteLLM_Params(model="bedrock/anthropic.claude-opus-5", aws_session_tags=aws_session_tags)
 
 
+def test_a_non_numeric_output_token_weight_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="output_token_weight"):
+        LiteLLM_Params(model="bedrock/anthropic.claude-opus-5", weighted_tpm=100, output_token_weight="ten")
+
+
 def test_provider_affinity_header_is_normalized():
     params = LiteLLM_Params(
         model="openai/gpt-4o-mini",
