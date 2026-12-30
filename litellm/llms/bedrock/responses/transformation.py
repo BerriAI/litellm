@@ -323,8 +323,9 @@ _seen_requests: Final[OrderedDict[bytes, Mapping[bytes, bool]]] = OrderedDict() 
 _seen_requests_lock: Final = threading.Lock()
 
 
-def _digest(value: object) -> bytes:
-    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).digest()
+def _digest_and_size(value: object) -> tuple[bytes, int]:
+    text: Final = json.dumps(value, sort_keys=True, default=str).encode()
+    return hashlib.sha256(text).digest(), len(text)
 
 
 def _system_prompt_changed_since_last_turn(messages: Sequence[Mapping[str, object]]) -> bool:
@@ -332,11 +333,12 @@ def _system_prompt_changed_since_last_turn(messages: Sequence[Mapping[str, objec
 
     Bedrock Runtime caches ``input`` as a prefix and never caches ``instructions``, so a stable system prompt
     is cached only at the start of ``input``, where one that changes every call stops the history after it
-    from being read. The earlier request is the longest one this process has seen whose conversation is the
-    start of this one. Chats with different stable prompts can share such a start, so every prompt a start was
-    sent with is remembered and only a prompt it never had counts as a change. Many chats open with the same
-    first message, so a start with no assistant reply counts only while it has had a single prompt, and a
-    second prompt marks it as shared. The same request transformed again gets the same answer.
+    from being read. Only one of the two can be cached, so a changed prompt leaves ``input`` only when the
+    conversation after it is the longer one. The earlier request is the longest one this process has seen whose
+    conversation is the start of this one. Chats with different stable prompts can share such a start, so every
+    prompt a start was sent with is remembered and only a prompt it never had counts as a change. Many chats
+    open with the same first message, so a start with no assistant reply counts only while it has had a single
+    prompt, and a second prompt marks it as shared. The same request transformed again gets the same answer.
     """
     leading_system_count: Final = next(
         (index for index, message in enumerate(messages) if message.get("role") != "system"),
@@ -348,15 +350,11 @@ def _system_prompt_changed_since_last_turn(messages: Sequence[Mapping[str, objec
     first_reply: Final = next(
         (index for index, turn in enumerate(turns) if turn.get("role") == "assistant"), len(turns)
     )
-    system_prompt: Final = _digest(
+    system_prompt, system_size = _digest_and_size(
         [_content_without_cache_marks(message.get("content")) for message in messages[:leading_system_count]]
     )
-    prefixes: Final = tuple(
-        accumulate(
-            (_digest(_turn_without_cache_marks(turn)) for turn in turns),
-            lambda so_far, turn: _digest_pair(so_far, turn),
-        )
-    )
+    turn_digests, turn_sizes = zip(*(_digest_and_size(_turn_without_cache_marks(turn)) for turn in turns), strict=True)
+    prefixes: Final = tuple(accumulate(turn_digests, lambda so_far, turn: _digest_pair(so_far, turn)))
     request: Final = prefixes[-1]
     with _seen_requests_lock:
         seen: Final = _seen_requests.pop(request, None) or {}
@@ -365,7 +363,9 @@ def _system_prompt_changed_since_last_turn(messages: Sequence[Mapping[str, objec
         )
         changed: Final = seen.get(
             system_prompt,
-            earlier is not None and _is_new_to(prefixes[earlier], system_prompt, has_reply=earlier >= first_reply),
+            earlier is not None
+            and _is_new_to(prefixes[earlier], system_prompt, has_reply=earlier >= first_reply)
+            and sum(turn_sizes) > system_size,
         )
         _seen_requests[request] = _with_prompt(seen, system_prompt, changed)
         if len(_seen_requests) > _TRACKED_REQUESTS:
