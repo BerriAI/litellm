@@ -273,7 +273,7 @@ def update_logging(
         optional_params=optional_params,
         litellm_params=litellm_params,
         custom_llm_provider=custom_llm_provider,
-        model_id=invoked_model_id if isinstance(invoked_model_id, str) and invoked_model_id else None,
+        **({"model_id": invoked_model_id} if isinstance(invoked_model_id, str) and invoked_model_id else {}),
     )
 
 

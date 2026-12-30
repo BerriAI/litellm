@@ -2334,6 +2334,7 @@ class Logging(LiteLLMLoggingBaseClass):
         so callers don't need to manually plumb them into litellm_params.
         """
         base_litellm_params: Final[dict[str, object]] = {}
+        self.model_call_details.pop("model_id", None)
 
         # The proxy creates the logger before routing. Use this attempt's resolved
         # credential type, clearing any subscription marker on an API-key retry.
