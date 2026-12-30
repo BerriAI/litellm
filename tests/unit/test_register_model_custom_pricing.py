@@ -3510,17 +3510,36 @@ def test_litellm_proxy_call_sending_a_rate_beside_an_uplift_bills_its_rate_over_
 
 
 @pytest.mark.parametrize(
-    "deployment_rates",
+    ("deployment_rates", "deployment_price_wins", "expected_cost"),
     [
-        pytest.param({}, id="unpriced_deployment"),
-        pytest.param({"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}, id="priced_deployment"),
+        pytest.param({}, False, {"completion": _UPSTREAM_STATED_COST, "embedding": _UPSTREAM_STATED_COST}, id="unpriced"),
+        pytest.param({}, True, {"completion": _UPSTREAM_STATED_COST, "embedding": _UPSTREAM_STATED_COST}, id="unpriced_flag"),
+        pytest.param(
+            {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
+            False,
+            {"completion": _UPSTREAM_STATED_COST, "embedding": _UPSTREAM_STATED_COST},
+            id="priced",
+        ),
+        pytest.param(
+            {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
+            True,
+            {"completion": 14 * 0.001 + 1 * 0.002, "embedding": 1 * 0.001},
+            id="priced_flag",
+        ),
     ],
 )
 @pytest.mark.parametrize("not_a_rate", _NOT_A_RATE)
 @pytest.mark.parametrize("call", ["completion", "embedding"])
 def test_router_call_sending_only_a_price_adjuster_bills_the_upstreams_stated_cost(
-    respx_mock: respx.MockRouter, call: str, not_a_rate: Mapping[str, float], deployment_rates: Mapping[str, float]
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    call: str,
+    not_a_rate: Mapping[str, float],
+    deployment_rates: Mapping[str, float],
+    deployment_price_wins: bool,
+    expected_cost: Mapping[str, float],
 ) -> None:
+    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_returned_cost", deployment_price_wins)
     _mock_upstream_proxy(respx_mock, call, _UPSTREAM_STATED_COST)
     backend: Final = "litellm_proxy/upstream-chat" if call == "completion" else "litellm_proxy/upstream-embed"
     router: Final = litellm.Router(
@@ -3543,7 +3562,7 @@ def test_router_call_sending_only_a_price_adjuster_bills_the_upstreams_stated_co
         else router.embedding(model="upstream", input=["hi"], **not_a_rate)
     )
 
-    assert _billed(response) == pytest.approx(_UPSTREAM_STATED_COST)
+    assert _billed(response) == pytest.approx(expected_cost[call])
 
 
 def test_mapped_model_sending_only_an_uplift_bills_the_cost_map_rates_with_that_uplift() -> None:

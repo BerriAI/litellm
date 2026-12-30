@@ -30,8 +30,8 @@ def provider_stated_cost_is_overridden(
     """A price passed for this one request always beats the total the provider stated, even one equal to the Router
     deployment's price. A deployment's custom price beats it only with
     ``litellm.custom_pricing_overrides_provider_returned_cost`` on. A custom price on a call no Router deployment served
-    was passed for that request, so it beats the total only when it names a rate, and an image or video call keeps its
-    deployment's price."""
+    was passed for that request. Either beats the total only when it names a rate, since an uplift or vector size alone
+    prices nothing, and an image or video call keeps its deployment's price."""
     # Read on every call: the proxy sets it on the package after this module is imported.
     from litellm import custom_pricing_overrides_provider_returned_cost
 
@@ -46,7 +46,7 @@ def provider_stated_cost_is_overridden(
                 custom_pricing_sets_a_rate
                 if router_model_id is None
                 else (
-                    custom_pricing_overrides_provider_returned_cost is True
+                    (custom_pricing_overrides_provider_returned_cost is True and custom_pricing_sets_a_rate)
                     or call_type in IMAGE_CALL_TYPES
                     or call_type in VIDEO_CALL_TYPES
                 )
