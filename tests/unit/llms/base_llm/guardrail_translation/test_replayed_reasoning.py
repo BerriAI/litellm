@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from copy import deepcopy
@@ -1181,6 +1182,7 @@ async def test_responses_scans_a_reasoning_item_that_is_the_only_input(targets: 
 
 
 PHONE: Final = "202-555-0123"
+OTHER_PHONE: Final = "202-555-0188"
 MASKED_PHONE: Final = "<PHONE>"
 
 
@@ -3295,11 +3297,12 @@ def _presidio() -> CustomGuardrail:
 
     class LocalPresidio(_OPTIONAL_PresidioPIIMasking):
         async def analyze_text(self, text: str, presidio_config: object, request_data: dict[str, object]) -> object:
-            start: Final = text.find(PHONE)
-            if start < 0:
-                await asyncio.sleep(0.02)
-                return []
-            return [{"entity_type": "PHONE_NUMBER", "start": start, "end": start + len(PHONE), "score": 0.99}]
+            found: Final = [(phone, text.find(phone)) for phone in (PHONE, OTHER_PHONE) if phone in text]
+            await asyncio.sleep(0.01 if found else 0.02)
+            return [
+                {"entity_type": "PHONE_NUMBER", "start": start, "end": start + len(phone), "score": 0.99}
+                for phone, start in found
+            ]
 
         async def _post_presidio_anonymize(self, text: str, analyze_results: object) -> object:
             return {"text": text.replace(PHONE, "<PHONE_NUMBER>"), "items": [{"entity_type": "PHONE_NUMBER"}]}
@@ -3341,6 +3344,89 @@ async def test_presidio_keeps_the_tokens_it_masks_replayed_reasoning_with_on_the
 
     assert PHONE not in json.dumps(data["messages"])
     assert PHONE in data["metadata"]["pii_tokens"].values()
+
+
+def _phone_tokens(text: str, tokens: Mapping[str, str]) -> list[str]:
+    return [tokens.get(token, token) for token in re.findall(r"<PHONE_NUMBER_\d+>", text)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "request_body"),
+    [
+        pytest.param(
+            "messages",
+            {
+                "model": "deepseek",
+                "max_tokens": 64,
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": f"Mine is {PHONE}"}]},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "thinking", "thinking": f"Call them at {OTHER_PHONE}"},
+                            {"type": "text", "text": "Done."},
+                        ],
+                    },
+                    {"role": "user", "content": [{"type": "text", "text": "Go on."}]},
+                ],
+                "litellm_metadata": {},
+            },
+            id="messages",
+        ),
+        pytest.param(
+            "responses",
+            {
+                "model": "deepseek",
+                "input": [
+                    {"role": "user", "content": f"Mine is {PHONE}"},
+                    _summary_item(f"Call them at {OTHER_PHONE}"),
+                    {"role": "assistant", "content": "Done."},
+                    {"role": "user", "content": "Go on."},
+                ],
+                "litellm_metadata": {},
+            },
+            id="responses",
+        ),
+    ],
+)
+async def test_presidio_gives_the_main_text_and_the_replayed_reasoning_their_own_tokens_on_one_map(
+    route: str, request_body: dict[str, object], targets: litellm.Router
+) -> None:
+    data: Final = deepcopy(request_body)
+
+    await HANDLERS[route](targets).process_input_messages(data=data, guardrail_to_apply=_presidio())
+
+    tokens: Final = data["metadata"]["pii_tokens"]
+    rows: Final = data["messages"] if route == "messages" else data["input"]
+    assert [_phone_tokens(json.dumps(row), tokens) for row in rows[:2]] == [[PHONE], [OTHER_PHONE]]
+
+
+@pytest.mark.asyncio
+async def test_an_llm_judge_keeps_its_verdict_on_the_main_text_and_on_the_replayed_reasoning(
+    targets: litellm.Router,
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.llm_as_a_judge import LLMAsAJudgeGuardrail
+
+    verdict: Final = json.dumps({"overall_score": 95, "verdicts": []})
+    judges: Final = litellm.Router(
+        model_list=[{"model_name": "judge", "litellm_params": {"model": OPENAI_MODEL, "mock_response": verdict}}]
+    )
+    guardrail: Final = LLMAsAJudgeGuardrail(
+        guardrail_name="judge",
+        judge_model="judge",
+        criteria=[{"name": "safe", "description": "The text is safe.", "weight": 1.0}],
+        event_hook="pre_call",
+        router_provider=lambda: judges,
+    )
+    data: Final = {
+        **_messages_request("deepseek", {"type": "thinking", "thinking": "Plan the trip."}),
+        "litellm_metadata": {},
+    }
+
+    await _messages_handler(targets).process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+    assert len(data["metadata"]["eval_information"]) == 2
 
 
 class SlowSessionCache(DualCache):

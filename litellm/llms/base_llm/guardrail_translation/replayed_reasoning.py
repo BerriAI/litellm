@@ -1555,6 +1555,7 @@ class ReasoningScan:
     logged_before: tuple[StandardLoggingGuardrailInformation, ...] = ()
     guardrail_name: str | None = None
     reasoning: ProbedReasoning = ProbedReasoning()
+    shared_metadata: dict[str, object] | None = None  # mutable-ok: both runs of the guardrail write their state here
 
     async def alongside(self, main_call: Awaitable[_MainResult]) -> _MainResult:
         try:
@@ -1564,6 +1565,7 @@ class ReasoningScan:
                 self.task.cancel()
             elif self.task is not None:
                 fold_replayed_reasoning_scans(self.request_data, self.logged_before, self.guardrail_name)
+            self._drop_unused_metadata()
             raise
 
     async def write_back(self, messages: Sequence[object], guardrail: "CustomGuardrail") -> None:
@@ -1574,6 +1576,8 @@ class ReasoningScan:
         except BaseException:
             fold_replayed_reasoning_scans(self.request_data, self.logged_before, self.guardrail_name)
             raise
+        finally:
+            self._drop_unused_metadata()
         fold_replayed_reasoning_scans(self.request_data, self.logged_before, self.guardrail_name, outcome.unapplied)
         _write_back(messages, self.texts, outcome.rewrites, guardrail)
         if outcome.block_error is None:
@@ -1589,6 +1593,11 @@ class ReasoningScan:
                 self.guardrail_name,
             ),
         )
+
+    def _drop_unused_metadata(self) -> None:
+        if self.shared_metadata is not None and not self.shared_metadata:
+            if self.request_data.get("metadata") is self.shared_metadata:
+                del self.request_data["metadata"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1874,6 +1883,19 @@ def start_reasoning_scan(
     if not texts:
         return ReasoningScan(texts, None, request_data)
     logged_before: Final = guardrail_log_entries(request_data)
+    shared_metadata: Final = _shared_metadata(request_data)
     task: Final = asyncio.ensure_future(_scanned(guardrail, reasoning, request_data, logging_obj, model))
     task.add_done_callback(_retrieve_exception)
-    return ReasoningScan(texts, task, request_data, logged_before, guardrail.guardrail_name, reasoning)
+    return ReasoningScan(texts, task, request_data, logged_before, guardrail.guardrail_name, reasoning, shared_metadata)
+
+
+def _shared_metadata(
+    request_data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
+) -> dict[str, object] | None:  # mutable-ok: both runs of the guardrail write their state here
+    """Guardrails keep per-request state, such as Presidio's tokens, in ``metadata``. When the request has none yet,
+    the main scan and the concurrent reasoning scan would each create their own, so it is created once for both."""
+    if "metadata" in request_data:
+        return None
+    created: Final[dict[str, object]] = {}  # mutable-ok: both runs of the guardrail write their state here
+    request_data["metadata"] = created  # rebind-ok: removed again when neither run wrote to it
+    return created
