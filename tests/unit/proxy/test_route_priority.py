@@ -11,6 +11,8 @@ from starlette.routing import BaseRoute, Match, Route
 
 from litellm.proxy.route_priority import (
     HOT_ROUTE_PATHS,
+    ahead_of_builtin_claim,
+    builtin_routes_ahead_of_their_claim,
     configured_pass_through_routes_first,
     hot_routes_first,
     shadowed_by_builtin_claim,
@@ -56,6 +58,10 @@ def _configured(path: str, name: str) -> Route:
 
 def _builtin(path: str, name: str) -> Route:
     return Route(path, _endpoint(name), methods=["GET"])
+
+
+def _ahead_of_claim(path: str, name: str) -> Route:
+    return Route(path, ahead_of_builtin_claim(_endpoint(name)), methods=["GET"])
 
 
 def _hot_router() -> APIRouter:
@@ -270,3 +276,47 @@ def test_shadowed_by_builtin_claim_is_false_for_an_unrelated_prefix():
     builtin: Final = _builtin("/typesafe/{endpoint:path}", "builtin")
 
     assert shadowed_by_builtin_claim("/other/{subpath:path}", (builtin,)) is False
+
+
+def test_a_marked_builtin_under_a_builtin_prefix_claim_is_matched_ahead_of_it() -> None:
+    claim: Final = _builtin("/zeta/{endpoint:path}", "claim")
+    marked: Final = _ahead_of_claim("/zeta/v1/sessions", "marked")
+
+    for reorder in (builtin_routes_ahead_of_their_claim, configured_pass_through_routes_first):
+        reordered = reorder([claim, marked], [claim, marked])
+        assert _dispatch(reordered, "GET", "/zeta/v1/sessions") is marked.endpoint, reorder.__name__
+        assert _dispatch(reordered, "GET", "/zeta/v1/other") is claim.endpoint, reorder.__name__
+
+
+def test_an_unmarked_builtin_under_a_builtin_prefix_claim_still_loses_to_it() -> None:
+    claim: Final = _builtin("/zeta/{endpoint:path}", "claim")
+    unmarked: Final = _builtin("/zeta/v1/calls", "unmarked")
+
+    reordered: Final = configured_pass_through_routes_first([claim, unmarked], [claim, unmarked])
+
+    assert _dispatch(reordered, "GET", "/zeta/v1/calls") is claim.endpoint
+
+
+@pytest.mark.parametrize("configured_path", ("/zeta/{subpath:path}", "/zeta/v1/sessions"))
+def test_a_configured_pass_through_still_beats_a_marked_builtin_under_the_claim(configured_path: str) -> None:
+    claim: Final = _builtin("/zeta/{endpoint:path}", "claim")
+    marked: Final = _ahead_of_claim("/zeta/v1/sessions", "marked")
+    configured: Final = _configured(configured_path, "configured")
+
+    reordered: Final = configured_pass_through_routes_first([claim, marked, configured], [claim, marked])
+
+    assert _dispatch(reordered, "GET", "/zeta/v1/sessions") is configured.endpoint
+
+
+def test_a_configured_catch_all_does_not_jump_an_eager_route_ahead_of_the_claim() -> None:
+    early_marked: Final = _ahead_of_claim("/zeta/v1/early", "early_marked")
+    eager: Final = Route("/zeta/v1/native", _endpoint("eager"), methods=["GET"])
+    claim: Final = _builtin("/zeta/{endpoint:path}", "claim")
+    configured: Final = _configured("/zeta/{subpath:path}", "configured")
+
+    reordered: Final = configured_pass_through_routes_first(
+        [early_marked, eager, claim, configured], [early_marked, claim]
+    )
+
+    assert _dispatch(reordered, "GET", "/zeta/v1/native") is eager.endpoint
+    assert _dispatch(reordered, "GET", "/zeta/v1/anything") is configured.endpoint

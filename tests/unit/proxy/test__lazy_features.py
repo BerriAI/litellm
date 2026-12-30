@@ -1,5 +1,6 @@
+import asyncio
 import sys
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from types import ModuleType
@@ -9,13 +10,16 @@ import pytest
 from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
+from starlette.routing import Match
 
 from litellm.proxy._lazy_features import (
     LAZY_FEATURES,
     LazyFeature,
     LazyFeatureMiddleware,
     attach_lazy_features,
+    lazy_owned_routes,
     lazy_tag_to_prefix,
+    load_lazy_features,
     loaded_lazy_modules,
     reserve_lazy_slot,
 )
@@ -500,3 +504,75 @@ def test_realtime_and_mcp_features_keep_every_route_once_in_either_load_order(
     assert response.json() == {"route": "mcp_proxy"}
     route_ids: Final = tuple(id(route) for route in app.routes)
     assert len(route_ids) == len(frozenset(route_ids))
+
+
+def _proxy_route_table_before_any_feature_loads() -> FastAPI:
+    from litellm.proxy.proxy_server import app as proxy_app
+
+    owned: Final = lazy_owned_routes(proxy_app)
+    app: Final = FastAPI(routes=[route for route in proxy_app.router.routes if id(route) not in owned])
+    app.state.lazy_slots = proxy_app.state.lazy_slots
+    app.state.lazy_features = LAZY_FEATURES
+    return app
+
+
+def _served_by(app: FastAPI, method: str, path: str) -> str:
+    scope: Final = (
+        {"type": "websocket", "path": path, "root_path": "", "headers": [], "query_string": b""}
+        if method == "WEBSOCKET"
+        else {"type": "http", "method": method, "path": path, "root_path": "", "headers": [], "query_string": b""}
+    )
+    route: Final = next(route for route in app.router.routes if route.matches(scope)[0] is Match.FULL)
+    return str(getattr(getattr(route, "endpoint", None), "__name__", ""))
+
+
+@pytest.mark.parametrize("builtin_routes_first", ("false", "true"))
+@pytest.mark.parametrize(
+    "load_order", (("llm_passthrough", "live_sessions"), ("live_sessions", "llm_passthrough")), ids=("pt_first", "live_first")
+)
+def test_live_routes_under_openai_are_served_by_the_live_handlers_not_the_openai_pass_through(
+    monkeypatch: pytest.MonkeyPatch, load_order: tuple[str, str], builtin_routes_first: str
+) -> None:
+    monkeypatch.setenv("LITELLM_BUILTIN_PASS_THROUGH_ROUTES_FIRST", builtin_routes_first)
+    app: Final = _proxy_route_table_before_any_feature_loads()
+
+    for name in load_order:
+        asyncio.run(load_lazy_features(app, frozenset((name,))))
+
+    assert _served_by(app, "POST", "/openai/v1/live/sessions") == "create_live_session"
+    assert _served_by(app, "WEBSOCKET", "/openai/v1/live/sessions/abc/attach") == "attach_live_session"
+    assert _served_by(app, "POST", "/v1/live/sessions") == "create_live_session"
+    assert _served_by(app, "POST", "/openai/v1/models") == "openai_proxy_route"
+
+
+def _configured_pass_through() -> Callable[[], Awaitable[None]]:
+    async def configured() -> None: ...
+
+    setattr(configured, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
+    return configured
+
+
+def test_a_configured_openai_catch_all_read_at_startup_still_serves_the_live_create(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("LITELLM_BUILTIN_PASS_THROUGH_ROUTES_FIRST", raising=False)
+    app: Final = _proxy_route_table_before_any_feature_loads()
+    app.add_api_route("/openai/{subpath:path}", _configured_pass_through(), methods=["POST"])
+
+    asyncio.run(load_lazy_features(app, frozenset(("llm_passthrough", "live_sessions"))))
+
+    assert _served_by(app, "POST", "/openai/v1/live/sessions") == "configured"
+
+
+def test_a_configured_pass_through_added_at_the_live_create_path_after_it_loaded_still_serves_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import SafeRouteAdder
+
+    monkeypatch.delenv("LITELLM_BUILTIN_PASS_THROUGH_ROUTES_FIRST", raising=False)
+    app: Final = _proxy_route_table_before_any_feature_loads()
+    asyncio.run(load_lazy_features(app, frozenset(("llm_passthrough", "live_sessions"))))
+
+    SafeRouteAdder.add_api_route_if_not_exists(app, "/openai/v1/live/sessions", _configured_pass_through(), ["POST"])
+
+    assert _served_by(app, "POST", "/openai/v1/live/sessions") == "configured"
