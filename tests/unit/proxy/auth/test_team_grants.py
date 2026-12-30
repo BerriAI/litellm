@@ -19,9 +19,15 @@ from litellm.proxy.auth.team_grants import (
     in_team_organization,
     team_grants,
     team_model_aliases,
+    with_organization_fields,
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
+from tests.unit.proxy.rust_auth_stores import (
+    FakeOrganizationStore,
+    FakeTeamStore,
+    RustAuthStores,
+    install_rust_auth_stores,
+)
 
 TEAM_ID = "team-grants"
 USER_ID = "user-in-team"
@@ -231,3 +237,46 @@ async def test_a_key_read_without_its_team_loads_the_team_to_take_its_organizati
     assert _organization_fields(loaded) == (
         _in_organization_without_its_fields("teams-org") if follows else _organization_fields(key)
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("strict", "key", "expected_alias"),
+    [
+        pytest.param(True, UserAPIKeyAuth(team_id=TEAM_ID, org_id="org"), "Loaded", id="loaded"),
+        pytest.param(False, UserAPIKeyAuth(team_id=TEAM_ID, org_id="org"), None, id="setting-off"),
+        pytest.param(True, UserAPIKeyAuth(org_id="org"), None, id="no-team"),
+        pytest.param(True, UserAPIKeyAuth(team_id="litellm-dashboard", org_id="org"), None, id="dashboard-login-key"),
+        pytest.param(True, UserAPIKeyAuth(team_id=TEAM_ID), None, id="no-organization"),
+        pytest.param(True, UserAPIKeyAuth(team_id=TEAM_ID, org_id="unreadable"), None, id="unreadable-organization"),
+        pytest.param(
+            True,
+            UserAPIKeyAuth(team_id=TEAM_ID, org_id="org", organization_alias="Its own"),
+            "Its own",
+            id="already-there",
+        ),
+    ],
+)
+async def test_a_team_key_is_given_its_organizations_fields_under_strict_membership(
+    monkeypatch: pytest.MonkeyPatch, strict: bool, key: UserAPIKeyAuth, expected_alias: str | None
+) -> None:
+    organization: Final = {
+        "organization_id": "org",
+        "organization_alias": "Loaded",
+        "budget_id": "b",
+        "models": [],
+        "created_by": "a",
+        "updated_by": "a",
+    }
+    unreadable: Final = ConnectionError("could not reach database server")
+    install_rust_auth_stores(
+        monkeypatch,
+        RustAuthStores(organization=FakeOrganizationStore(rows={"org": organization, "unreadable": unreadable})),
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", strict)
+
+    filled: Final = await with_organization_fields(key)
+
+    assert (filled.org_id, filled.organization_alias) == (key.org_id, expected_alias)

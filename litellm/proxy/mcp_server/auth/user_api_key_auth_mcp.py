@@ -51,7 +51,7 @@ from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_age
 from litellm.proxy.auth.core import team_header
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.auth.oauth2_check import OAuth2TokenValidationError
-from litellm.proxy.auth.team_grants import in_loaded_team_organization
+from litellm.proxy.auth.team_grants import in_team_organization_or_raise
 from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401  # legacy module exports
     _get_bearer_token_or_received_api_key,  # pyright: ignore[reportPrivateUsage]  # shared x-litellm-api-key parser lives with user_api_key_auth
     _run_centralized_common_checks,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -1922,7 +1922,11 @@ class MCPRequestHandler:
         await MCPRequestHandler._reject_if_admitted_owner_scim_deactivated(key_object)
         key_object.api_key = key_hash
         key_object.via_virtual_key = True
-        return await in_loaded_team_organization(key_object, check_db_only=check_db_only)
+        try:
+            return await in_team_organization_or_raise(key_object, check_db_only=check_db_only)
+        except Exception as e:  # noqa: BLE001  # an unreadable team is a retryable 503, like an unreadable key
+            MCPRequestHandler._raise_503_if_db_unavailable(e)
+            raise
 
     @staticmethod
     def _raise_503_if_db_unavailable(e: Exception) -> None:

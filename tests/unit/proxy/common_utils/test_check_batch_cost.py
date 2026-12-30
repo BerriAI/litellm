@@ -2724,6 +2724,53 @@ class TestBatchCostAttribution:
         assert metadata["user_api_key_org_id"] == "org-team"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("strict", "recorded", "teams", "expected"),
+        [
+            pytest.param(True, None, None, None, id="team-with-no-organization"),
+            pytest.param(True, None, "org-team", "org-team", id="team-in-another-organization"),
+            pytest.param(True, "org-at-creation", "org-team", "org-at-creation", id="recorded-on-the-job"),
+            pytest.param(False, None, None, "org-key", id="setting-off"),
+        ],
+    )
+    async def test_a_team_keys_job_is_not_billed_to_the_organization_the_key_stores_under_strict_membership(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        strict: bool,
+        recorded: str | None,
+        teams: str | None,
+        expected: str | None,
+    ) -> None:
+        from types import SimpleNamespace
+
+        from litellm.proxy import proxy_server
+
+        monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", strict)
+        instance = self._instance(
+            key_row=SimpleNamespace(key_alias="prod-key", organization_id="org-key"),
+            team_row=SimpleNamespace(team_alias="Team Alpha", organization_id=teams),
+        )
+
+        metadata = await instance.batch_metadata(self._job(org_id=recorded), "batch-1")
+
+        assert metadata.get("user_api_key_org_id") == expected
+
+    @pytest.mark.asyncio
+    async def test_a_job_with_no_team_is_billed_to_its_keys_organization_under_strict_membership(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+
+        from litellm.proxy import proxy_server
+
+        monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", True)
+        instance = self._instance(key_row=SimpleNamespace(key_alias="prod-key", organization_id="org-key"))
+
+        metadata = await instance.batch_metadata(self._job(team_id=None), "batch-1")
+
+        assert metadata["user_api_key_org_id"] == "org-key"
+
+    @pytest.mark.asyncio
     async def test_key_lookup_failure_still_bills_the_team_org(self):
         """A key-table error while resolving a legacy row's org must not drop the team's
         organization: the two lookups fail independently, so org spend still lands."""

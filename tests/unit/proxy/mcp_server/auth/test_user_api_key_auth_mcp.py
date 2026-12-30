@@ -8134,6 +8134,39 @@ class TestMCPDcrBridgeDelegateAdmission:
         assert (admitted.org_id, admitted.organization_rpm_limit) == expected
         assert (admitted.api_key, admitted.via_virtual_key) == (key_hash, True)
 
+    @pytest.mark.parametrize(
+        ("team_row", "expected_status"),
+        [
+            pytest.param(ConnectionError("could not reach database server"), 503, id="unreadable-team"),
+            pytest.param(None, 404, id="team-gone"),
+        ],
+    )
+    async def test_a_reload_under_strict_membership_does_not_fall_back_to_the_stored_organization(
+        self, monkeypatch: pytest.MonkeyPatch, team_row: Exception | None, expected_status: int
+    ) -> None:
+        from litellm.proxy import proxy_server
+        from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+        from tests.unit.proxy.rust_auth_stores import (
+            FakeKeyStore,
+            FakeTeamStore,
+            RustAuthStores,
+            install_rust_auth_stores,
+        )
+
+        key_hash = "team-key-hash"
+        team_id = f"team-answering-{expected_status}"
+        row = {"token": key_hash, "team_id": team_id, "org_id": "key-org"}
+        teams = FakeTeamStore(rows={} if team_row is None else {team_id: team_row})
+        install_rust_auth_stores(monkeypatch, RustAuthStores(key=FakeKeyStore(rows={key_hash: row}), team=teams))
+        monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+        monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+        monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", True)
+
+        with pytest.raises(HTTPException) as refusal:
+            await MCPRequestHandler._reload_admitted_key(key_hash)
+
+        assert refusal.value.status_code == expected_status
+
     async def test_reload_admitted_key_returns_admin_for_master_key_hash(self):
         """An envelope sealed under the master key has no DB row to reload; the reload resolves it
         to the PROXY_ADMIN auth context (api_key is the alias, never the hash) rather than failing.

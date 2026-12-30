@@ -2462,6 +2462,86 @@ async def test_a_realtime_token_restores_the_owner_limits_the_caller_was_authent
     assert "user_max_parallel_requests" not in restored.model_dump(), "the owner cap stays out of the stored key"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("strict", "team_now_in", "expected"),
+    [
+        pytest.param(True, "org-new", ("org-new", None, None), id="team-moved"),
+        pytest.param(True, None, (None, None, None), id="team-left-its-organization"),
+        pytest.param(True, "org-old", ("org-old", 5, {"bucket": "old"}), id="team-stayed"),
+        pytest.param(False, "org-new", ("org-old", 5, {"bucket": "old"}), id="setting-off"),
+    ],
+)
+@pytest.mark.parametrize("stored_organization", ["org-old", "org-pinned"])
+async def test_a_realtime_call_is_in_its_team_keys_current_organization_under_strict_membership(
+    monkeypatch: pytest.MonkeyPatch,
+    strict: bool,
+    team_now_in: str | None,
+    expected: tuple[str | None, int | None, dict[str, str] | None],
+    stored_organization: str,
+) -> None:
+    from litellm.models.team import LiteLLM_TeamTableCachedObj
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.realtime_endpoints.endpoints import _caller_auth_for_token, _caller_auth_from_token
+    from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
+
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", strict)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    team: Final = LiteLLM_TeamTableCachedObj(team_id="team-a", organization_id=team_now_in)
+    install_rust_auth_stores(monkeypatch, RustAuthStores(team=FakeTeamStore(rows={"team-a": team})))
+    stored: Final = UserAPIKeyAuth(token="caller-key-hash", team_id="team-a", org_id=stored_organization)
+    _stored_keys(monkeypatch, {"caller-key-hash": stored})
+    caller: Final = stored.model_copy(
+        update={"org_id": "org-old", "organization_rpm_limit": 5, "organization_metadata": {"bucket": "old"}}
+    )
+    payload: Final = {"key": "caller-key-hash", "caller_auth": _caller_auth_for_token(caller, stored)}
+
+    restored: Final = await _caller_auth_from_token(payload, None, None, Request({"type": "http"}))
+
+    assert restored is not None
+    assert (restored.org_id, restored.organization_rpm_limit, restored.organization_metadata) == expected
+
+
+@pytest.mark.asyncio
+async def test_a_realtime_call_drops_the_old_limits_when_the_key_already_reads_as_moved_under_strict_membership(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.models.team import LiteLLM_TeamTableCachedObj
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.realtime_endpoints.endpoints import _caller_auth_for_token, _caller_auth_from_token
+    from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
+
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", True)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    team: Final = LiteLLM_TeamTableCachedObj(team_id="team-a", organization_id="org-new")
+    install_rust_auth_stores(monkeypatch, RustAuthStores(team=FakeTeamStore(rows={"team-a": team})))
+    when_minted: Final = UserAPIKeyAuth(token="caller-key-hash", team_id="team-a", org_id="org-old")
+    _stored_keys(monkeypatch, {"caller-key-hash": when_minted.model_copy(update={"org_id": "org-new"})})
+    caller: Final = when_minted.model_copy(update={"organization_rpm_limit": 5})
+    payload: Final = {"key": "caller-key-hash", "caller_auth": _caller_auth_for_token(caller, when_minted)}
+
+    restored: Final = await _caller_auth_from_token(payload, None, None, Request({"type": "http"}))
+
+    assert restored is not None
+    assert (restored.org_id, restored.organization_rpm_limit) == ("org-new", None)
+
+
+def test_a_realtime_token_names_no_organization_for_a_key_with_no_team_under_strict_membership(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.realtime_endpoints.endpoints import _caller_auth_for_token
+
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", True)
+    stored: Final = UserAPIKeyAuth(token="caller-key-hash", org_id="org-own")
+
+    assert _caller_auth_for_token(stored.model_copy(update={"end_user_id": "customer-7"}), stored) == {
+        "end_user_id": "customer-7"
+    }
+
+
 def test_a_realtime_token_carries_no_owner_cap_for_a_caller_without_one() -> None:
     from litellm.proxy.realtime_endpoints.endpoints import _caller_auth_for_token
 

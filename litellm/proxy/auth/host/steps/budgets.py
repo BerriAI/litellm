@@ -41,6 +41,7 @@ from litellm.proxy.auth.auth_checks import (
 )
 from litellm.proxy.auth.host.facts import with_owner
 from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.auth.team_grants import in_loaded_team_organization
 from litellm.proxy.auth.user_api_key_auth import (
     budget_served_model,
     check_key_model_budget_with_fallback,
@@ -165,7 +166,7 @@ class BudgetChecks:
             team_id=team_id,
             team_alias=token.team_alias,
             team_metadata=token.team_metadata,
-            organization_id=token.org_id,
+            organization_id=(await in_loaded_team_organization(token)).org_id,
             user_id=user_id,
             user_email=owner.user_email if owner is not None else None,
             proxy_logging_obj=self.proxy_logging_obj,

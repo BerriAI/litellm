@@ -3663,16 +3663,20 @@ async def _check_key_semantic_cache_update(
 
 
 async def _team_organization_update(
-    values: Mapping[str, object], existing_key_row: LiteLLM_VerificationToken, prisma_client: PrismaClient | None
+    values: Mapping[str, object],
+    existing_key_row: LiteLLM_VerificationToken,
+    prisma_client: PrismaClient | None,
+    loaded_team: LiteLLM_TeamTableCachedObj | None = None,
 ) -> Mapping[str, str | None]:
     """With ``strict_organization_membership`` on, a key in a team is stored with its team's organization."""
-    if prisma_client is None or not strict_org_membership_enabled():
-        return MappingProxyType({})
     team_id: Final = values.get("team_id", existing_key_row.team_id)
-    sets_organization: Final = "organization_id" in values or team_id != existing_key_row.team_id
-    if not isinstance(team_id, str) or not sets_organization:
+    if prisma_client is None or not isinstance(team_id, str) or not strict_org_membership_enabled():
         return MappingProxyType({})
-    team: Final = await TeamRepository(prisma_client).find_with_model_aliases(team_id, use_writer=True)
+    team: Final = (
+        loaded_team
+        if loaded_team is not None and loaded_team.team_id == team_id
+        else await TeamRepository(prisma_client).find_with_model_aliases(team_id, use_writer=True)
+    )
     return MappingProxyType({} if team is None else {"organization_id": team.organization_id})
 
 
@@ -3683,6 +3687,7 @@ async def prepare_key_update_data(
     prisma_client: PrismaClient | None = None,
     llm_router: Router | None = None,
     user_api_key_dict: UserAPIKeyAuth | None = None,
+    loaded_team: LiteLLM_TeamTableCachedObj | None = None,
 ):
     if user_api_key_dict is not None:
         if data.allowed_ips is not None:
@@ -3751,7 +3756,7 @@ async def prepare_key_update_data(
     data_json.pop("grace_period", None)  # Request-only param, not a DB column
     data_json.pop("send_invite_email", None)
     data_json.pop("new_master_key", None)
-    data_json.update(await _team_organization_update(data_json, existing_key_row, prisma_client))
+    data_json.update(await _team_organization_update(data_json, existing_key_row, prisma_client, loaded_team))
     if _resends_stored_routes(data, existing_key_row):
         data_json.pop("allowed_routes", None)
     if _resends_stored_permissions(data, existing_key_row):
@@ -4014,7 +4019,7 @@ async def _process_single_key_update(
 
     from litellm.proxy.proxy_server import premium_user
 
-    await _validate_update_key_data(
+    checked_team: Final = await _validate_update_key_data(
         data=update_key_request,
         existing_key_row=existing_key_row,
         user_api_key_dict=user_api_key_dict,
@@ -4045,6 +4050,7 @@ async def _process_single_key_update(
         prisma_client=prisma_client,
         llm_router=llm_router,
         user_api_key_dict=user_api_key_dict,
+        loaded_team=checked_team,
     )
 
     await _enforce_custom_key_policy(
@@ -4377,8 +4383,8 @@ async def _validate_update_key_data(
     premium_user: bool,
     prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache,
-) -> None:
-    """Validate permissions and constraints for key update."""
+) -> LiteLLM_TeamTableCachedObj | None:
+    """Validate permissions and constraints for key update. Returns the team it checked them against."""
     checked_prisma_client: Final = _require_prisma_client(prisma_client)
 
     # Reject NaN/±inf spend before it can reach the DB / spend counter.
@@ -4615,9 +4621,10 @@ async def _validate_update_key_data(
         )
 
     # Check org key limits only when throughput-related fields or organization_id change
+    _leaves_its_team: Final = "team_id" in data.model_fields_set and not data.team_id
     _org_id_to_check: Final = (
         team_obj.organization_id
-        if team_obj is not None and strict_org_membership_enabled()
+        if team_obj is not None and not _leaves_its_team and strict_org_membership_enabled()
         else data.organization_id or _existing_org_id
     )
     _throughput_fields_changed: Final = (
@@ -4677,6 +4684,7 @@ async def _validate_update_key_data(
         )
         if normalized_object_permission is not None:
             data.object_permission = LiteLLM_ObjectPermissionBase(**normalized_object_permission)
+    return team_obj
 
 
 FLEET_KEY_PAGE_SIZE: Final = 500
@@ -4920,7 +4928,7 @@ async def update_key_fn(
         if fleet_key_id is None:
             data.key = key
 
-        await _validate_update_key_data(
+        checked_team: Final = await _validate_update_key_data(
             data=data,
             existing_key_row=existing_key_row,
             user_api_key_dict=user_api_key_dict,
@@ -4940,6 +4948,7 @@ async def update_key_fn(
             prisma_client=prisma_client,
             llm_router=llm_router,
             user_api_key_dict=user_api_key_dict,
+            loaded_team=checked_team,
         )
 
         # Only validate key_alias format if it's actually being changed
@@ -7437,6 +7446,10 @@ async def _execute_virtual_key_regeneration(
         if new_key_alias != key_in_db.key_alias:
             _validate_key_alias_format(key_alias=new_key_alias)
         verbose_proxy_logger.debug("non_default_values: %s", non_default_values)
+    else:
+        non_default_values = dict(  # rebind-ok: the branch above fills the same name when there is a body
+            await _team_organization_update({}, key_in_db, prisma_client)
+        )
     await _enforce_custom_key_policy(
         hook=_custom_key_policy_hook(proxy_server),
         build_policy_request=lambda: _update_policy_request(

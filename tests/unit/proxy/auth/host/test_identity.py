@@ -20,7 +20,12 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.rust_bridge._rust import RustDenial, RustIdentity, RustKeyContext, RustTeamGrant
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
-from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
+from tests.unit.proxy.rust_auth_stores import (
+    FakeOrganizationStore,
+    FakeTeamStore,
+    RustAuthStores,
+    install_rust_auth_stores,
+)
 
 
 class _Outcome:
@@ -426,6 +431,67 @@ async def test_under_strict_membership_a_virtual_key_is_in_its_loaded_teams_orga
     token: Final = await project_outcome(RustIdentity.VirtualKey(context=_context(key, team=grant)))
 
     assert (token.org_id, token.organization_rpm_limit) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("strict", "expected"), [(True, "team-org"), (False, "key-org")])
+async def test_a_jwt_mapped_to_a_team_key_is_in_the_teams_organization_under_strict_membership(
+    monkeypatch: pytest.MonkeyPatch,
+    project_outcome: Callable[[RustIdentity], Awaitable[UserAPIKeyAuth]],
+    strict: bool,
+    expected: str,
+) -> None:
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", strict)
+    team: Final = LiteLLM_TeamTableCachedObj(team_id="t", organization_id="team-org")
+    key: Final = UserAPIKeyAuth(token="hashed", team_id="t", org_id="key-org")
+
+    token: Final = await project_outcome(
+        RustIdentity.MappedJwtKey(
+            claims={"sub": "u"},
+            end_user_id=None,
+            user_email=None,
+            context=_context(key, team=RustTeamGrant.Loaded(team=team)),
+        )
+    )
+
+    assert (token.org_id, token.jwt_claims) == (expected, {"sub": "u"})
+
+
+@pytest.mark.asyncio
+async def test_under_strict_membership_a_virtual_key_carries_the_fields_of_its_teams_organization(
+    monkeypatch: pytest.MonkeyPatch, project_outcome: Callable[[RustIdentity], Awaitable[UserAPIKeyAuth]]
+) -> None:
+    organization: Final = {
+        "organization_id": "team-org",
+        "organization_alias": "Teams",
+        "budget_id": "b",
+        "models": [],
+        "created_by": "a",
+        "updated_by": "a",
+        "metadata": {"bucket": "teams"},
+        "litellm_budget_table": {"max_budget": 9.0, "tpm_limit": 8, "rpm_limit": 7},
+    }
+    install_rust_auth_stores(
+        monkeypatch, RustAuthStores(organization=FakeOrganizationStore(rows={"team-org": organization}))
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", True)
+    team: Final = LiteLLM_TeamTableCachedObj(team_id="t", organization_id="team-org")
+    key: Final = UserAPIKeyAuth(token="hashed", team_id="t", org_id="key-org", organization_alias="Keys")
+
+    token: Final = await project_outcome(
+        RustIdentity.VirtualKey(context=_context(key, team=RustTeamGrant.Loaded(team=team)))
+    )
+
+    assert (
+        token.org_id,
+        token.organization_alias,
+        token.organization_metadata,
+        token.organization_max_budget,
+        token.organization_tpm_limit,
+        token.organization_rpm_limit,
+    ) == ("team-org", "Teams", {"bucket": "teams"}, 9.0, 8, 7)
 
 
 @pytest.mark.asyncio

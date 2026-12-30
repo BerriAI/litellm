@@ -14,6 +14,7 @@ Endpoints for /organization operations
 #### ORGANIZATION MANAGEMENT ####
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from datetime import timedelta
 from functools import partial
 from types import MappingProxyType
 from typing import (
@@ -29,11 +30,12 @@ from typing import (
 import fastapi
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
-from pydantic import ConfigDict, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
+from litellm.constants import TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.models.budget import CUSTOMER_ONLY_BUDGET_FIELDS
@@ -1138,20 +1140,30 @@ async def delete_organization(
     team_ids_in_deleted_orgs: Final = tuple(team.team_id for team in teams_in_deleted_orgs)
     raise_if_teams_hold_ptu_shares(team_ids_in_deleted_orgs, llm_router)
 
+    strict: Final = strict_org_membership_enabled()
     deleted_orgs: Final[list[PrismaOrganizationTable]] = []
     for organization_id in data.organization_ids:
-        async with prisma_client.tx() as transaction:
-            _ = await transaction.query_raw(_LOCK_ORG_TEAMS_SQL, organization_id)
-            _ = await transaction.litellm_teamtable.delete_many(where={"organization_id": organization_id})
+        if strict:
+            await _delete_organization_teams_with_their_keys(
+                organization_id=organization_id,
+                prisma_client=prisma_client,
+                user_api_key_cache=user_api_key_cache,
+                proxy_logging_obj=proxy_logging_obj,
+            )
+        else:
+            async with prisma_client.tx() as transaction:
+                _ = await transaction.query_raw(_LOCK_ORG_TEAMS_SQL, organization_id)
+                _ = await transaction.litellm_teamtable.delete_many(where={"organization_id": organization_id})
         async with prisma_client.tx() as transaction:
             _ = await transaction.query_raw(_LOCK_ORG_MEMBERS_SQL, organization_id)
             _ = await transaction.litellm_organizationmembership.delete_many(where={"organization_id": organization_id})
-        await _delete_organization_keys(
-            organization_id=organization_id,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            proxy_logging_obj=proxy_logging_obj,
-        )
+        if not strict:
+            await _delete_organization_keys(
+                organization_id=organization_id,
+                prisma_client=prisma_client,
+                user_api_key_cache=user_api_key_cache,
+                proxy_logging_obj=proxy_logging_obj,
+            )
         # delete the organization
         deleted_org = await _table(OrganizationRepository(prisma_client)).delete(
             where={"organization_id": organization_id},
@@ -1187,10 +1199,72 @@ _LOCK_ORG_KEYS_SQL: Final = (
     'SELECT 1 AS locked FROM "LiteLLM_VerificationToken" WHERE organization_id = $1 '
     'ORDER BY token COLLATE "C" FOR UPDATE'
 )
-_DELETE_ORG_KEYS_OF_NO_REMAINING_TEAM_SQL: Final = (
-    'DELETE FROM "LiteLLM_VerificationToken" k WHERE k.organization_id = $1 '
-    'AND NOT EXISTS (SELECT 1 FROM "LiteLLM_TeamTable" t WHERE t.team_id = k.team_id)'
+_DELETE_ORG_TEAMS_SQL: Final = 'DELETE FROM "LiteLLM_TeamTable" WHERE organization_id = $1 RETURNING team_id'
+_LOCK_KEYS_OF_ORG_AND_ITS_DELETED_TEAMS_SQL: Final = """
+SELECT k.token, EXISTS (SELECT 1 FROM "LiteLLM_TeamTable" t WHERE t.team_id = k.team_id) AS has_team
+FROM "LiteLLM_VerificationToken" k
+WHERE k.organization_id = $1 OR k.team_id = ANY($2::text[])
+ORDER BY k.token COLLATE "C"
+FOR UPDATE OF k
+"""
+_DELETE_KEYS_SQL: Final = 'DELETE FROM "LiteLLM_VerificationToken" WHERE token = ANY($1::text[])'
+_CLEAR_KEYS_ORGANIZATION_SQL: Final = (
+    'UPDATE "LiteLLM_VerificationToken" SET organization_id = NULL WHERE token = ANY($1::text[])'
 )
+
+
+class _DeletedTeam(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    team_id: str
+
+
+class _LockedKey(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    token: str
+    has_team: bool
+
+
+_DELETED_TEAMS: Final = TypeAdapter(tuple[_DeletedTeam, ...])
+_LOCKED_KEYS: Final = TypeAdapter(tuple[_LockedKey, ...])
+
+
+async def _delete_organization_teams_with_their_keys(
+    organization_id: str,
+    prisma_client: PrismaClient,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging | None,
+) -> None:
+    """Delete an organization's teams, every key of those teams, and the keys with no team that store it.
+
+    A key of another organization's team that stores this one is kept without it, since its team decides where it
+    belongs. One transaction, so no key is left with a team that is gone."""
+    async with prisma_client.tx(timeout=timedelta(seconds=TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS)) as transaction:
+        _ = await transaction.query_raw(_LOCK_ORG_TEAMS_SQL, organization_id)
+        deleted_teams: Final = _DELETED_TEAMS.validate_python(
+            await transaction.query_raw(_DELETE_ORG_TEAMS_SQL, organization_id)
+        )
+        locked_keys: Final = _LOCKED_KEYS.validate_python(
+            await transaction.query_raw(
+                _LOCK_KEYS_OF_ORG_AND_ITS_DELETED_TEAMS_SQL, organization_id, [team.team_id for team in deleted_teams]
+            )
+        )
+        deleted_tokens: Final = tuple(key.token for key in locked_keys if not key.has_team)
+        jwt_mapping_cache_keys: Final = await get_jwt_key_mapping_cache_keys_for_tokens(
+            hashed_tokens=deleted_tokens,
+            prisma_client=prisma_client,
+        )
+        _ = await transaction.execute_raw(_DELETE_KEYS_SQL, list(deleted_tokens))
+        _ = await transaction.execute_raw(
+            _CLEAR_KEYS_ORGANIZATION_SQL, [key.token for key in locked_keys if key.has_team]
+        )
+    await delete_cache_key_objects(
+        hashed_tokens=tuple(key.token for key in locked_keys),
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+    await evict_and_broadcast(cache_keys=jwt_mapping_cache_keys, user_api_key_cache=user_api_key_cache)
 
 
 async def _delete_organization_keys(
@@ -1208,10 +1282,7 @@ async def _delete_organization_keys(
     )
     async with prisma_client.tx() as transaction:
         _ = await transaction.query_raw(_LOCK_ORG_KEYS_SQL, organization_id)
-        if strict_org_membership_enabled():
-            _ = await transaction.execute_raw(_DELETE_ORG_KEYS_OF_NO_REMAINING_TEAM_SQL, organization_id)
-        else:
-            _ = await transaction.litellm_verificationtoken.delete_many(where={"organization_id": organization_id})
+        _ = await transaction.litellm_verificationtoken.delete_many(where={"organization_id": organization_id})
     await delete_cache_key_objects(
         hashed_tokens=hashed_tokens_to_delete,
         user_api_key_cache=user_api_key_cache,

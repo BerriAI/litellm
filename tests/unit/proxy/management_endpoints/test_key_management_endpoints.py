@@ -26947,8 +26947,8 @@ _KEY_IN_TEAM_A: Final = LiteLLM_VerificationToken(token="hashed", team_id="team-
         ),
         pytest.param(True, {"team_id": None, "organization_id": "org-c"}, _KEY_IN_TEAM_A, "org-c", id="team-removed"),
         pytest.param(True, {"team_id": "gone", "organization_id": "org-c"}, _KEY_IN_TEAM_A, "org-c", id="team-gone"),
-        pytest.param(True, {"team_id": "team-a"}, _KEY_IN_TEAM_A, "untouched", id="same-team"),
-        pytest.param(True, {"max_budget": 5.0}, _KEY_IN_TEAM_A, "untouched", id="unrelated-field"),
+        pytest.param(True, {"team_id": "team-a"}, _KEY_IN_TEAM_A, "org-a", id="same-team"),
+        pytest.param(True, {"max_budget": 5.0}, _KEY_IN_TEAM_A, "org-a", id="unrelated-field"),
         pytest.param(False, {"organization_id": "org-c"}, _KEY_IN_TEAM_A, "org-c", id="setting-off"),
         pytest.param(False, {"team_id": "team-b"}, _KEY_IN_TEAM_A, "untouched", id="setting-off-another-team"),
     ],
@@ -26970,6 +26970,31 @@ async def test_a_key_in_a_team_is_stored_with_its_teams_organization_under_stric
     assert prepared.get("organization_id", "untouched") == expected
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sent", "expected", "reads"),
+    [
+        pytest.param({"max_budget": 5.0}, "org-loaded", 0, id="team-already-loaded"),
+        pytest.param({"team_id": "team-b"}, "org-b", 1, id="another-team-loaded"),
+    ],
+)
+async def test_an_update_reads_no_team_it_was_already_given_under_strict_membership(
+    monkeypatch: pytest.MonkeyPatch, sent: Mapping[str, str | float], expected: str, reads: int
+) -> None:
+    teams: Final = _teams_in_organizations()
+    install_rust_auth_stores(monkeypatch, RustAuthStores(team=teams))
+    monkeypatch.setitem(litellm.proxy.proxy_server.general_settings, "strict_organization_membership", True)
+
+    prepared: Final = await prepare_key_update_data(
+        UpdateKeyRequest(key="sk-1", **sent),
+        _KEY_IN_TEAM_A,
+        prisma_client=MagicMock(),
+        loaded_team=LiteLLM_TeamTableCachedObj(team_id="team-a", organization_id="org-loaded"),
+    )
+
+    assert (prepared["organization_id"], len(teams.lookups)) == (expected, reads)
+
+
 def _teams_in_organizations() -> FakeTeamStore:
     return FakeTeamStore(
         writer={
@@ -26986,11 +27011,12 @@ def _teams_in_organizations() -> FakeTeamStore:
     [
         pytest.param(True, {"organization_id": "org-c"}, True, id="another-organization-sent"),
         pytest.param(True, {}, True, id="another-organization-stored"),
+        pytest.param(True, {"team_id": None, "organization_id": "org-c"}, False, id="leaving-the-team"),
         pytest.param(False, {"organization_id": "org-c"}, False, id="setting-off"),
     ],
 )
 async def test_guaranteed_throughput_of_a_team_key_is_checked_against_the_organization_it_is_stored_with(
-    monkeypatch: pytest.MonkeyPatch, strict: bool, sent: Mapping[str, str], refused: bool
+    monkeypatch: pytest.MonkeyPatch, strict: bool, sent: Mapping[str, str | None], refused: bool
 ) -> None:
     install_rust_auth_stores(monkeypatch, RustAuthStores(team=_teams_in_organizations()))
     monkeypatch.setitem(litellm.proxy.proxy_server.general_settings, "strict_organization_membership", strict)

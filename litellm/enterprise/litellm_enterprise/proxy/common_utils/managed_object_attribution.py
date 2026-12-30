@@ -431,7 +431,11 @@ def _response_creator_metadata(job: ManagedObjectRow, rows: _CreatorRows) -> Map
 
 
 def _creator_organization_id(job: ManagedObjectRow, rows: _CreatorRows) -> str | None:
-    return getattr(job, "org_id", None) or _organization_id(rows.key) or _organization_id(rows.team)
+    from litellm.proxy.management_endpoints.common_utils import strict_org_membership_enabled
+
+    team_decides: Final = rows.team is not None and strict_org_membership_enabled()
+    key_organization_id: Final = None if team_decides else _organization_id(rows.key)
+    return getattr(job, "org_id", None) or key_organization_id or _organization_id(rows.team)
 
 
 def _model_budgets_by_id(rows_by_id: Iterable[tuple[object, object]]) -> Mapping[str, object]:

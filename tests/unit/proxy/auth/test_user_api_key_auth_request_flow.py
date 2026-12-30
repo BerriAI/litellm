@@ -578,6 +578,48 @@ async def test_a_custom_auth_caller_refused_by_the_post_custom_auth_checks_is_st
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("strict", "expected"), [(True, "team-org"), (False, "key-org")])
+async def test_a_key_refused_by_its_own_checks_is_recorded_under_its_teams_organization_under_strict_membership(
+    monkeypatch: pytest.MonkeyPatch, strict: bool, expected: str
+) -> None:
+    from litellm.proxy.request_auth_context import RequestAuthSlot, capture_request_auth
+    from litellm.proxy.utils import hash_token
+
+    api_key: Final = "sk-expired-key-of-a-team"
+    row: Final = {
+        "token": hash_token(api_key),
+        "team_id": "t",
+        "org_id": "key-org",
+        "expires": datetime(2020, 1, 1, tzinfo=timezone.utc),
+    }
+    team: Final = LiteLLM_TeamTableCachedObj(team_id="t", organization_id="team-org")
+    install_rust_auth_stores(
+        monkeypatch,
+        RustAuthStores(key=FakeKeyStore(rows={hash_token(api_key): row}), team=FakeTeamStore(rows={"t": team})),
+    )
+    server: Final = litellm.proxy.proxy_server
+    logging_obj: Final = MagicMock(post_call_failure_hook=AsyncMock(return_value=None))
+    monkeypatch.setattr(server, "general_settings", {"strict_organization_membership": strict})
+    monkeypatch.setattr(server, "master_key", "sk-master")
+    monkeypatch.setattr(server, "prisma_client", prisma_with_empty_config())
+    monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(server, "proxy_logging_obj", logging_obj)
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []},
+        receive=AsyncMock(return_value={"type": "http.request", "more_body": False, "body": b'{"model": "gpt-5.6"}'}),
+    )
+    slot: Final = RequestAuthSlot()
+
+    with capture_request_auth(slot), pytest.raises(ProxyException) as refused:
+        await user_api_key_auth(request=request, api_key=f"Bearer {api_key}")
+
+    assert refused.value.type == ProxyErrorTypes.expired_key
+    assert slot.auth is not None
+    assert slot.auth.org_id == expected
+    assert logging_obj.post_call_failure_hook.await_args.kwargs["user_api_key_dict"].org_id == expected
+
+
+@pytest.mark.asyncio
 async def test_custom_auth_honors_key_level_model_access_restriction_allowed_with_opt_in(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -13431,9 +13473,11 @@ async def test_early_rate_limit_check_still_refuses_other_limits_when_the_team_i
         pytest.param(False, False, "team-a", None, ("429", "org-a"), id="setting-off-team-not-cached"),
         pytest.param(True, True, "team-a", "org-b", ("401", "org-b"), id="blocked-key"),
         pytest.param(False, True, "team-a", "org-b", ("401", "org-a"), id="blocked-key-setting-off"),
+        pytest.param(True, True, "team-not-cached", None, ("401", "org-c"), id="blocked-key-team-not-cached"),
     ],
 )
 async def test_a_refusal_before_the_body_uses_the_teams_organization_under_strict_membership(
+    monkeypatch: pytest.MonkeyPatch,
     strict: bool,
     blocked: bool,
     team_id: str | None,
@@ -13453,6 +13497,10 @@ async def test_a_refusal_before_the_body_uses_the_teams_organization_under_stric
         "acompletion",
     )
     user_api_key_cache: Final = UserApiKeyCache()
+    uncached_team: Final = LiteLLM_TeamTableCachedObj(team_id="team-not-cached", organization_id="org-c")
+    install_rust_auth_stores(
+        monkeypatch, RustAuthStores(team=FakeTeamStore(rows={"team-not-cached": uncached_team}))
+    )
     if team_id is not None and teams_organization is not None:
         await cache_team_object(
             team_id=team_id,

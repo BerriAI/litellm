@@ -180,7 +180,7 @@ from litellm.proxy.auth.oauth2_proxy_hook import handle_oauth2_proxy_request
 from litellm.proxy.auth.resolvers import CredentialRef, Principal
 from litellm.proxy.auth.resolvers.store import IdentityStore
 from litellm.proxy.auth.route_checks import RouteChecks
-from litellm.proxy.auth.team_grants import in_team_organization
+from litellm.proxy.auth.team_grants import in_loaded_team_organization, in_team_organization
 from litellm.proxy.auth.trusted_proxy_utils import get_trusted_proxy_cidrs
 from litellm.proxy.common_utils.cache_coordinator import EventDrivenCacheCoordinator
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
@@ -2367,7 +2367,7 @@ async def _reject_from_headers_before_reading_body(
         return
     hashed_token: Final = hash_token(bearer_token)
     try:
-        stored_key: Final = IdentityStore.key_from_principal(
+        cached_key: Final = IdentityStore.key_from_principal(
             await IdentityStore(prisma_client, user_api_key_cache, check_cache_only=True).resolve(
                 hashed_token=hashed_token
             )
@@ -2375,10 +2375,10 @@ async def _reject_from_headers_before_reading_body(
     except Exception:  # noqa: BLE001  # any cache miss defers to the full auth path below
         return
     parent_otel_span: Final[Span | None] = getattr(request.state, "parent_otel_span", None)
-    cached_key: Final = await _in_cached_team_organization(stored_key, user_api_key_cache, parent_otel_span)
     if cached_key.blocked is True:
-        record_request_caller(cached_key.model_copy(update={"via_virtual_key": True}))
-        request_data: Final = dict(await _preflight_failure_request_data(request, route, cached_key))
+        blocked_key: Final = await in_loaded_team_organization(cached_key)
+        record_request_caller(blocked_key.model_copy(update={"via_virtual_key": True}))
+        request_data: Final = dict(await _preflight_failure_request_data(request, route, blocked_key))
         blocked: Final = ProxyException(
             message="Authentication Error, Key is blocked. Update via `/key/unblock` if you're an admin.",
             type=ProxyErrorTypes.auth_error,
@@ -2393,7 +2393,7 @@ async def _reject_from_headers_before_reading_body(
             route=route,
             parent_otel_span=parent_otel_span,
             api_key=bearer_token,
-            resolved_identity=cached_key,
+            resolved_identity=blocked_key,
             dispatched_call_type=str(request_data["call_type"]) if request_data["call_type"] is not None else None,
         )
         return
@@ -2404,19 +2404,21 @@ async def _reject_from_headers_before_reading_body(
         return
     team_fields: Final = await _cached_team_fields_for_key(cached_key, user_api_key_cache, parent_otel_span)
     team_limits: Final = {"team_rpm_limit": None, "team_tpm_limit": None} if team_fields is None else team_fields
-    rate_limited: Final = cached_key.model_copy(
-        update={
+    request_fields: Final[Mapping[str, object]] = MappingProxyType(
+        {
             **team_limits,
             "api_key": cached_key.api_key or hashed_token,
             "parent_otel_span": parent_otel_span,
             "request_route": normalize_request_route(route),
         }
     )
+    checked_key: Final = await _in_cached_team_organization(cached_key, user_api_key_cache, parent_otel_span)
     try:
-        await raise_if_over_limit_before_body(limiter, rate_limited)
+        await raise_if_over_limit_before_body(limiter, checked_key.model_copy(update=request_fields))
     except HTTPException as rejection:
         from litellm.proxy.litellm_pre_call_utils import logging_safe_request_headers
 
+        rate_limited: Final = (await in_loaded_team_organization(cached_key)).model_copy(update=request_fields)
         record_request_caller(rate_limited.model_copy(update={"via_virtual_key": True}))
         proxy_server_request: Final = MappingProxyType(
             {
@@ -2753,7 +2755,9 @@ async def user_api_key_auth_builder(
                     pass_through_endpoints,
                 )
         if outcome.is_denied:
-            denied_key = outcome.denied_key  # rebind-ok: see above
+            denied_key = (  # rebind-ok: see above
+                None if outcome.denied_key is None else await in_loaded_team_organization(outcome.denied_key)
+            )
             record_request_caller(
                 None if denied_key is None else denied_key.model_copy(update={"via_virtual_key": True})
             )

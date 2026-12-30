@@ -21,7 +21,7 @@ from litellm.proxy.auth.host.facts import (
     with_team,
 )
 from litellm.proxy.auth.jwt import auth_from_result, jwt_result
-from litellm.proxy.auth.team_grants import in_loaded_team_organization, in_team_organization
+from litellm.proxy.auth.team_grants import in_loaded_team_organization, in_team_organization, with_organization_fields
 from litellm.rust_bridge._rust import (
     RustAuthOutcome,
     RustIdentity,
@@ -170,11 +170,12 @@ async def _master_key(host: PythonAuthHost, master_hash: str, end_user: EndUserR
     return _cached_admin(host, admin, end_user)
 
 
-async def _virtual_key(host: PythonAuthHost, token: UserAPIKeyAuth, context: RustKeyContext) -> UserAPIKeyAuth:
+async def _virtual_key(host: PythonAuthHost, key: UserAPIKeyAuth, context: RustKeyContext) -> UserAPIKeyAuth:
     from litellm.proxy.auth.user_api_key_auth import (  # noqa: PLC0415  # user_api_key_auth imports this module
         return_user_api_key_auth_obj,
     )
 
+    token: Final = await with_organization_fields(key)
     if token.token is None:
         raise RuntimeError("rust auth accepted a key with no token")
     end_user: Final = context.end_user.end_user

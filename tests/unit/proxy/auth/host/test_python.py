@@ -21,10 +21,12 @@ from litellm_enterprise.enterprise_callbacks.send_emails.smtp_email import SMTPE
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.redis_batch import request_redis_batch_scope
 from litellm.llms.custom_httpx.httpx_handler import HTTPHandler
+from litellm.models.budget import LiteLLM_BudgetTable
 from litellm.models.team import LiteLLM_TeamTableCachedObj, Member
+from litellm.models.team_membership import LiteLLM_TeamMembership
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy import proxy_server
-from litellm.proxy._types import LiteLLM_JWTAuth, LiteLLM_TeamTable
+from litellm.proxy._types import CallInfo, LiteLLM_JWTAuth, LiteLLM_TeamTable
 from litellm.proxy.auth import core
 from litellm.proxy.auth import denial as auth_denial
 from litellm.proxy.auth import jwt as proxy_jwt
@@ -254,6 +256,53 @@ async def test_a_newer_cached_team_moves_the_key_to_its_organization_under_stric
 
     assert (token.org_id, token.organization_max_budget) == expected
     assert token.team_max_budget == 5.0
+
+
+class _RecordedAlerts:
+    def __init__(self) -> None:
+        self.organizations: Final[list[str | None]] = []
+
+    async def budget_alerts(self, type: str, user_info: CallInfo) -> None:
+        self.organizations.append(user_info.organization_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("strict", "expected"), [(True, "team-org"), (False, "key-org")])
+async def test_the_alert_of_a_refused_team_member_names_the_teams_organization_under_strict_membership(
+    monkeypatch: pytest.MonkeyPatch, strict: bool, expected: str
+) -> None:
+    cache: Final = UserApiKeyCache()
+    team: Final = LiteLLM_TeamTableCachedObj(team_id="t", organization_id="team-org")
+    membership: Final = LiteLLM_TeamMembership(
+        user_id="u", team_id="t", spend=5.0, litellm_budget_table=LiteLLM_BudgetTable(max_budget=1.0)
+    )
+    await cache.async_set_cache(
+        AuthObject.team_membership(team_id="t", user_id="u"), membership, model_type=LiteLLM_TeamMembership
+    )
+    install_rust_auth_stores(monkeypatch, RustAuthStores(team=FakeTeamStore(rows={"t": team})))
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", strict)
+    alerts: Final = _RecordedAlerts()
+    host: Final = replace(
+        _host(cache=cache),
+        prisma_client=SimpleNamespace(),  # pyright: ignore[reportArgumentType]  # the membership is cached
+        proxy_logging_obj=alerts,  # pyright: ignore[reportArgumentType]  # only the alert is sent
+    )
+    key: Final = UserAPIKeyAuth(
+        token="hashed",
+        user_id="u",
+        team_id="t",
+        org_id="key-org",
+        team_member_spend=5.0,
+        team_metadata={"team_member_max_budget_alert_emails": {"100": ["finance@example.com"]}},
+    )
+
+    with pytest.raises(litellm.BudgetExceededError):
+        await host.team_member_budget(key, None)
+    await asyncio.sleep(0)
+
+    assert alerts.organizations == [expected]
 
 
 def _host_whose_team_read_fails(monkeypatch: pytest.MonkeyPatch, error: Exception) -> PythonAuthHost:

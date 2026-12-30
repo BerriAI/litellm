@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import can_key_call_resolved_model, get_key_object
 from litellm.proxy.auth.auth_utils import bearer_credential, enforce_request_key_ip_allowlist
+from litellm.proxy.auth.team_grants import in_loaded_team_organization
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
@@ -42,6 +43,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     relayable_raised_headers,
 )
 from litellm.proxy.hooks.parallel_request_limiter_v3 import pass_parallel_slot_to_realtime_session
+from litellm.proxy.management_endpoints.common_utils import strict_org_membership_enabled
 from litellm.proxy.realtime_endpoints.sideband import (
     join_sideband,
     realtime_call_id,
@@ -362,7 +364,10 @@ async def _stored_key(key_hash: str | None) -> UserAPIKeyAuth | None:
 def _caller_auth_for_token(
     user_api_key_dict: UserAPIKeyAuth, stored_key: UserAPIKeyAuth | None = None
 ) -> Mapping[str, object]:
-    """What the token must carry to rebuild the caller: all of it, or only what differs from the stored key."""
+    """What the token must carry to rebuild the caller: all of it, or only what differs from the stored key.
+
+    Under strict organization membership a team key's token also names the organization it was made in, so a call
+    after the team moved drops that organization's limits with it."""
     if stored_key is None:
         user_parallel: Final = user_api_key_dict.user_max_parallel_requests
         return {
@@ -370,7 +375,11 @@ def _caller_auth_for_token(
             **({} if user_parallel is None else {"user_max_parallel_requests": user_parallel}),
         }
     stored: Final = _carried_fields(stored_key)
-    return {name: value for name, value in _carried_fields(user_api_key_dict).items() if stored.get(name) != value}
+    names_organization: Final = user_api_key_dict.team_id is not None and strict_org_membership_enabled()
+    return {
+        **{name: value for name, value in _carried_fields(user_api_key_dict).items() if stored.get(name) != value},
+        **({"org_id": user_api_key_dict.org_id} if names_organization else {}),
+    }
 
 
 def _carried_fields(key: UserAPIKeyAuth) -> Mapping[str, object]:
@@ -399,12 +408,14 @@ async def _caller_auth_from_token(
         if stored_key is None or not _is_usable(stored_key):
             return None
         enforce_request_key_ip_allowlist(stored_key.allowed_ips, request)
-        return UserAPIKeyAuth.model_validate(
-            {
-                **_carried_fields(stored_key),
-                **(caller_auth or {}),
-                "api_key": key,
-            }
+        return await in_loaded_team_organization(
+            UserAPIKeyAuth.model_validate(
+                {
+                    **_carried_fields(stored_key),
+                    **(caller_auth or {}),
+                    "api_key": key,
+                }
+            )
         )
     if caller_auth is None:
         return UserAPIKeyAuth(user_id=user_id, team_id=team_id)
