@@ -102,7 +102,7 @@ from litellm.integrations.otel.plumbing.providers import (
     resolve_meter_provider,
 )
 from litellm.integrations.otel.plumbing.routing import TenantTracerCache
-from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
+from litellm.litellm_core_utils.core_helpers import as_object_list, get_metadata_variable_name_from_kwargs
 from litellm.litellm_core_utils.dot_notation_indexing import get_nested_value
 from litellm.proxy.request_auth_context import REQUEST_AUTH
 from litellm.types.utils import captures_span_content
@@ -428,6 +428,16 @@ class OpenTelemetryV2(CustomLogger):
         start_time: datetime | float | None,
         end_time: datetime | float | None,
     ) -> None:
+        from litellm.integrations.custom_guardrail import release_held_reasoning_spans
+
+        release_held_reasoning_spans(
+            as_object_list(
+                (as_str_mapping(kwargs.get("standard_logging_object")) or MappingProxyType({})).get(
+                    "guardrail_information"
+                )
+            )
+            or ()
+        )
         if self._emit_mcp_tool_call(kwargs, start_time, end_time):
             return
         if self._emit_mcp_list_tools(kwargs, start_time, end_time):
@@ -1048,6 +1058,9 @@ class OpenTelemetryV2(CustomLogger):
         gateway published for this specific message. Without that, a failed tool
         call aimed its error at the ``initialize`` request's finished span and the
         SDK dropped it, leaving the POST that actually failed unmarked."""
+        from litellm.integrations.custom_guardrail import guardrail_log_entries, release_held_reasoning_spans
+
+        release_held_reasoning_spans(guardrail_log_entries(request_data))
         if REQUEST_AUTH.get() is not None and self is _registered_v2_logger():
             self.stamp_server_span_metadata(request_data)
         span: Final = mcp_message_transport_span() or request_root_span() or user_api_key_dict.parent_otel_span

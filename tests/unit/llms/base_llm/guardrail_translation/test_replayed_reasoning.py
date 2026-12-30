@@ -3732,31 +3732,7 @@ def _guardrail_requests(status: str) -> float:
     )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("model", "post_call", "logged", "spent", "counted"),
-    [
-        pytest.param("claude-healthy", (), ["success"], [], "success", id="the-primary-serves"),
-        pytest.param(
-            "claude-healthy",
-            (PostCallBlocker,),
-            [],
-            [["success"]],
-            "success",
-            id="the-primary-serves-and-a-post-call-guardrail-blocks-the-response",
-        ),
-        pytest.param("claude", (), [], [["guardrail_intervened"]], "intervened", id="the-fallback-attempt-is-refused"),
-    ],
-)
-async def test_a_block_held_for_the_fallbacks_logs_one_entry_and_counts_once_as_what_happened(
-    model: str,
-    post_call: tuple[Callable[[], CustomGuardrail], ...],
-    logged: list[str],
-    spent: list[list[str]],
-    counted: str,
-    prometheus: CustomLogger,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def _through_the_proxy(model: str, callbacks: list[object], monkeypatch: pytest.MonkeyPatch) -> None:
     from fastapi import Request, Response
 
     from litellm.proxy import proxy_server
@@ -3766,13 +3742,8 @@ async def test_a_block_held_for_the_fallbacks_logs_one_entry_and_counts_once_as_
     from litellm.proxy.utils import ProxyLogging
 
     router: Final = _hop_router("deepseek")
-    capture: Final = OutcomeCapture()
     monkeypatch.setattr(proxy_server, "llm_router", router)
-    monkeypatch.setattr(
-        litellm,
-        "callbacks",
-        [PreCallTimedCanaryGuardrail(), *(guardrail() for guardrail in post_call), capture, prometheus],
-    )
+    monkeypatch.setattr(litellm, "callbacks", callbacks)
     processing: Final = ProxyBaseLLMRequestProcessing(data=_chat_request(model, deepcopy(REASONING_CONTENT)))
     user: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="user-1")
     proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
@@ -3800,6 +3771,40 @@ async def test_a_block_held_for_the_fallbacks_logs_one_entry_and_counts_once_as_
             await processing.handle_llm_api_exception(error, user, proxy_logging)
     await asyncio.sleep(0.2)
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "post_call", "logged", "spent", "counted"),
+    [
+        pytest.param("claude-healthy", (), ["success"], [], "success", id="the-primary-serves"),
+        pytest.param(
+            "claude-healthy",
+            (PostCallBlocker,),
+            [],
+            [["success"]],
+            "success",
+            id="the-primary-serves-and-a-post-call-guardrail-blocks-the-response",
+        ),
+        pytest.param("claude", (), [], [["guardrail_intervened"]], "intervened", id="the-fallback-attempt-is-refused"),
+    ],
+)
+async def test_a_block_held_for_the_fallbacks_logs_one_entry_and_counts_once_as_what_happened(
+    model: str,
+    post_call: tuple[Callable[[], CustomGuardrail], ...],
+    logged: list[str],
+    spent: list[list[str]],
+    counted: str,
+    prometheus: CustomLogger,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    capture: Final = OutcomeCapture()
+
+    await _through_the_proxy(
+        model,
+        [PreCallTimedCanaryGuardrail(), *(guardrail() for guardrail in post_call), capture, prometheus],
+        monkeypatch,
+    )
+
     assert (capture.logged, capture.spent) == (logged, spent)
     assert (
         _guardrail_requests(counted),
@@ -3808,3 +3813,43 @@ async def test_a_block_held_for_the_fallbacks_logs_one_entry_and_counts_once_as_
         1.0,
         0.0,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "post_call", "spans"),
+    [
+        pytest.param("claude-healthy", (), [False], id="the-primary-serves-and-the-block-stays-held"),
+        pytest.param(
+            "claude-healthy",
+            (PostCallBlocker,),
+            [False],
+            id="the-primary-serves-and-a-post-call-guardrail-blocks-the-response",
+        ),
+        pytest.param("claude", (), [True], id="the-fallback-attempt-is-refused"),
+        pytest.param("deepseek", (), [True], id="the-primary-sends-the-blocked-reasoning"),
+    ],
+)
+async def test_a_guardrails_replayed_reasoning_scan_emits_one_span_that_errors_only_when_its_block_applies(
+    model: str,
+    post_call: tuple[Callable[[], CustomGuardrail], ...],
+    spans: list[bool],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opentelemetry.trace import StatusCode
+
+    from litellm.proxy import proxy_server
+
+    exporter: Final = _span_exporter(monkeypatch)
+
+    await _through_the_proxy(
+        model,
+        [PreCallTimedCanaryGuardrail(), *(guardrail() for guardrail in post_call), proxy_server.open_telemetry_logger],
+        monkeypatch,
+    )
+
+    assert [
+        span.status.status_code == StatusCode.ERROR
+        for span in exporter.get_finished_spans()
+        if span.name == "execute_guardrail timed-canary replayed_reasoning"
+    ] == spans
