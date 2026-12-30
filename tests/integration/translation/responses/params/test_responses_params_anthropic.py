@@ -15,6 +15,7 @@ from integration.translation.responses.params.harness import (
     assert_param_contract,
 )
 from integration.translation.responses.params.param_values import RESPONSES_PARAMS
+from integration.translation.runner import assert_translation
 from pydantic import JsonValue
 
 from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams
@@ -231,6 +232,40 @@ def test_responses_params_anthropic(
             drop_params_on=forwarded,
         ),
         drop_params,
+        gateway,
+        provider,
+    )
+
+
+@pytest.mark.parametrize("drop_params", DROP_PARAMS_SETTINGS, ids=lambda value: f"drop_params-{value}")
+def test_json_schema_text_format_without_verbosity_reaches_anthropic(
+    drop_params: bool | None, gateway: Gateway, provider: SharedProvider
+) -> None:
+    text_format: Final = RESPONSES_PARAMS["text"]["text"]["format"]
+    assert_translation(
+        replace(
+            CLAUDE_OPUS_5_5_TEST_CASE,
+            scenario=f"text-format-only-drop_params-{drop_params}",
+            litellm_request={
+                **CLAUDE_OPUS_5_5_TEST_CASE.litellm_request,
+                "text": {"format": text_format},
+                **({} if drop_params is None else {"drop_params": drop_params}),
+            },
+            expected_provider_request={
+                **CLAUDE_OPUS_5_5_TEST_CASE.expected_provider_request,
+                "output_format": {"type": "json_schema", "schema": _GREETING_SCHEMA},
+            },
+            expected_provider_headers={
+                **CLAUDE_OPUS_5_5_TEST_CASE.expected_provider_headers,
+                "anthropic-beta": "structured-outputs-2025-11-13",
+            },
+            expected_litellm_response={
+                **CLAUDE_OPUS_5_5_TEST_CASE.expected_litellm_response,
+                "text": {
+                    "format": {"name": "greeting", "schema": _GREETING_SCHEMA, "type": "json_schema", "strict": True}
+                },
+            },
+        ),
         gateway,
         provider,
     )
