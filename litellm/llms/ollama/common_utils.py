@@ -99,12 +99,6 @@ def _holds_a_loaded_value(row: object) -> bool:
     )
 
 
-def _is_loaded_row(key: str, row: object) -> bool:
-    return _holds_a_loaded_value(row) and (
-        not isinstance(row, AliasedCostEntry) or GetModelCostMap.loaded_model_cost_map_key(key) is not None
-    )
-
-
 _SERVER_REPORTED_FIELDS: Final = (
     "max_tokens",
     "max_input_tokens",
@@ -351,12 +345,17 @@ class OllamaModelInfo(BaseLLMModelInfo):
         return len(OllamaModelInfo._static_rows(model)) > 0
 
     @staticmethod
+    def has_loaded_price_row(model: str) -> bool:
+        """Whether the catalog as loaded, before any router or ``register_model`` write, has an Ollama row for the
+        model."""
+        loaded: Final = GetModelCostMap.loaded_model_cost_map()
+        return any(_is_row_of(loaded.get(key)) for key in _KEYS_NAMING(model))
+
+    @staticmethod
     def is_in_loaded_cost_map(model: str) -> bool:
         """Whether the loaded cost map has a row for the model. A row that holds only what a router or
         ``register_model`` wrote does not count."""
-        table: Final = published()
-        rows: Final = ((key, table.get(key)) for key in _KEYS_NAMING(model))
-        return any(_is_row_of(row) and _is_loaded_row(key, row) for key, row in rows)
+        return any(_holds_a_loaded_value(row) for row in OllamaModelInfo._static_rows(model))
 
     def look_up_server_reported_model_info(
         self, model: str, api_base: str | None, api_key: str | None
