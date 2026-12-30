@@ -399,16 +399,15 @@ async def test_gnani_tts_stops_picking_a_deployment_whose_upstream_never_connect
             dict(_gnani_deployment(api_key="gnani-unreachable-key", cooldown_time=300)),
             dict(_gnani_deployment(api_key="gnani-working-key")),
         ],
-        allowed_fails=1,
+        allowed_fails=0,
         cooldown_time=0.1,
     )
-    failed_connects = 0
-    while failed_connects < 2:
+    while True:
         call = _only_call((await _serve(f"model={ALIAS}", llm_router))[1])
         if call.custom_headers["X-API-Key-ID"] == "gnani-unreachable-key":
-            assert call.on_upstream_connect_failure is not None
-            _ = call.on_upstream_connect_failure(ConnectionRefusedError(111, "Connect call failed"))
-            failed_connects += 1
+            break
+    assert call.on_upstream_connect_failure is not None
+    _ = call.on_upstream_connect_failure(ConnectionRefusedError(111, "Connect call failed"))
     await asyncio.sleep(0.5)
 
     relays: Final = [(await _serve(f"model={ALIAS}", llm_router))[1] for _ in range(16)]
