@@ -8,11 +8,11 @@ use std::{
 };
 
 use litellm_router_core::{
-    Attempt, AttemptError, AttemptFailure, CallbackFiltered, Deployment, Error, FailureKind,
-    FailureReport, Health, HealthState, HostStep, InMemoryRouterCache, LimitCounter, LimitKind, Op,
-    OutcomeCallbacks, Outcomes, PreRoute, PreRouted, RaisedBy, Router, RouterCache, RouterConfig,
-    RouterDynamicConfig, RouterEvent, RouterHost, RouterRequest, RouterResponse, RoutingContext,
-    SeededRandomness, SelectStage, Served, SuccessReport, UsageCounts, UsageWindow,
+    Attempt, AttemptError, AttemptFailure, CallbackFiltered, Cooled, Deployment, Error, FailedPod,
+    FailureKind, FailureReport, Health, HealthState, HostStep, InMemoryRouterCache, LimitCounter,
+    LimitKind, Op, OutcomeCallbacks, Outcomes, PreRoute, PreRouted, RaisedBy, Router, RouterCache,
+    RouterConfig, RouterDynamicConfig, RouterEvent, RouterHost, RouterRequest, RouterResponse,
+    RoutingContext, SeededRandomness, SelectStage, Served, SuccessReport, UsageCounts, UsageWindow,
     call::{NoResponse, StreamOrigin},
     fallback::Fallbacks,
     health::CooldownValue,
@@ -417,7 +417,7 @@ impl Hosted {
         id: &str,
         failure: &AttemptError,
         report: FailureReport,
-    ) -> Result<Option<Duration>, Error> {
+    ) -> Result<Option<Cooled>, Error> {
         self.router
             .report_failure(self.host.cache(), id, failure, report)
             .await
@@ -468,9 +468,18 @@ fn pre_call_checked(config: RouterConfig) -> RouterConfig {
 }
 
 fn router(config: RouterConfig, dynamic: serde_json::Value, host: Arc<ScriptedHost>) -> Hosted {
+    seeded_router(config, dynamic, 7, host)
+}
+
+fn seeded_router(
+    config: RouterConfig,
+    dynamic: serde_json::Value,
+    seed: u64,
+    host: Arc<ScriptedHost>,
+) -> Hosted {
     let dynamic: RouterDynamicConfig = serde_json::from_value(dynamic).unwrap();
     let router = Router::builder(config, dynamic)
-        .randomness(Arc::new(SeededRandomness::new(7)))
+        .randomness(Arc::new(SeededRandomness::new(seed)))
         .build()
         .unwrap();
     Hosted { router, host }
@@ -1216,6 +1225,150 @@ async fn a_rate_limit_cools_the_deployment_down(config: RouterConfig) {
         (error.attempt().map(|failure| failure.kind), cooled.len()),
         (Some(FailureKind::RateLimit), 1)
     );
+}
+
+const POD: &str = "kubernetes_pod:vllm:8000:10.0.0.3";
+
+fn pod_failure(status: u16) -> AttemptError {
+    let kind = if status == 429 {
+        FailureKind::RateLimit
+    } else {
+        FailureKind::ServiceUnavailable
+    };
+    let mut failure = AttemptError::new(kind, Some(status));
+    failure.pod = Some(Arc::new(FailedPod {
+        id: POD.into(),
+        siblings: ["kubernetes_pod:vllm:8000:10.0.0.4".to_owned()].into(),
+    }));
+    failure
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_pod_rate_limit_cools_the_pod_and_keeps_the_deployment_up(config: RouterConfig) {
+    let host = Arc::new(ScriptedHost::failing("primary", vec![pod_failure(429)]));
+    let router = router(config, json!({}), host.clone());
+    router
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap_err();
+    let cooling: Vec<String> = router
+        .health()
+        .active_cooldowns(&["a1".to_owned(), "a2".to_owned(), POD.to_owned()])
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let pod_cooldowns: Vec<String> = host
+        .events
+        .lock()
+        .iter()
+        .filter_map(|event| match event {
+            RouterEvent::PodCooldownSet { pod, .. } => Some(pod.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        (cooling, event_count(&host, "CooldownSet"), pod_cooldowns),
+        (vec![POD.to_owned()], 0, vec![POD.to_owned()])
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_pod_out_of_rotation_sends_the_retry_to_another_deployment_of_the_group(
+    config: RouterConfig,
+    #[values(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)] seed: u64,
+) {
+    let selected = picks_with_seed(&config, &[pod_failure(429)], seed).await;
+    assert!(
+        selected.len() == 2 && selected[0] != selected[1],
+        "picked {selected:?}"
+    );
+}
+
+async fn picks_with_seed(
+    config: &RouterConfig,
+    failures: &[AttemptError],
+    seed: u64,
+) -> Vec<String> {
+    let host = Arc::new(ScriptedHost::failing("primary", failures.to_vec()));
+    let router = seeded_router(
+        config.clone(),
+        json!({"num_retries": 2}),
+        seed,
+        host.clone(),
+    );
+    router
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap();
+    host.selected()
+}
+
+const SEED_THAT_REPICKS_THE_FIRST_DEPLOYMENT: u64 = 0;
+const SEED_THAT_RETURNS_TO_THE_FIRST_DEPLOYMENT_THIRD: u64 = 2;
+
+#[rstest]
+#[case::cooldowns_off(429, true)]
+#[case::a_failure_below_the_pods_threshold(503, false)]
+#[tokio::test]
+async fn a_pod_left_in_rotation_leaves_its_deployment_to_the_retry(
+    mut config: RouterConfig,
+    #[case] status: u16,
+    #[case] cooldowns_off: bool,
+) {
+    config.disable_cooldowns = cooldowns_off;
+    let picked = picks_with_seed(
+        &config,
+        &[pod_failure(status)],
+        SEED_THAT_REPICKS_THE_FIRST_DEPLOYMENT,
+    )
+    .await;
+    assert!(picked.len() == 2 && picked[0] == picked[1], "{picked:?}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_deployment_benched_for_its_pod_comes_back_once_the_others_failed(config: RouterConfig) {
+    let picked = picks_with_seed(
+        &config,
+        &[pod_failure(429), server_error()],
+        SEED_THAT_RETURNS_TO_THE_FIRST_DEPLOYMENT_THIRD,
+    )
+    .await;
+    assert!(picked.len() == 3 && picked[2] == picked[0], "{picked:?}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_endpoint_refusal_after_a_pod_failure_still_retries_the_pods_deployment(
+    config: RouterConfig,
+) {
+    let mut unsupported = AttemptError::new(FailureKind::Declined, Some(400));
+    unsupported.classes = ["UnsupportedEndpointError".into(), "BadRequestError".into()].into();
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![pod_failure(429), unsupported],
+    ));
+    let router = router(config, json!({"num_retries": 2}), host.clone());
+    router
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap();
+    assert_eq!(host.selected().len(), 3);
+}
+
+#[tokio::test]
+async fn a_pod_failure_of_a_lone_deployment_retries_that_deployment() {
+    let host = Arc::new(ScriptedHost::failing("primary", vec![pod_failure(429)]));
+    let router = router(lone(plain()), json!({"num_retries": 2}), host.clone());
+    router
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap();
+    assert_eq!(host.selected(), ["p1", "p1"]);
 }
 
 /// `model_list` and `settings`, with a group no request in these tests names.
@@ -3368,6 +3521,55 @@ fn stream_request() -> RouterRequest {
         num_retries: Some(3),
         ..request()
     }
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_stream_pod_out_of_rotation_sends_its_retry_to_another_deployment_of_the_group(
+    config: RouterConfig,
+    #[values(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)] seed: u64,
+) {
+    let host = Arc::new(ScriptedHost::default());
+    let router = seeded_router(config, json!({}), seed, host.clone());
+    router
+        .health()
+        .add_cooldown(POD, &pod_failure(429), Duration::from_secs(60))
+        .await
+        .unwrap();
+    router
+        .retry_stream(
+            Op::from("acompletion"),
+            stream_request(),
+            origin(json!({"deployment_id": "a1"})),
+            pod_failure(429),
+        )
+        .await
+        .unwrap();
+    assert_eq!(host.selected(), ["a2"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_pod_failure_of_a_stream_retry_sends_the_next_retry_to_another_deployment(
+    config: RouterConfig,
+    #[values(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)] seed: u64,
+) {
+    let host = Arc::new(ScriptedHost::failing("primary", vec![pod_failure(429)]));
+    let router = seeded_router(config, json!({}), seed, host.clone());
+    router
+        .retry_stream(
+            Op::from("acompletion"),
+            stream_request(),
+            stream_origin(),
+            server_error(),
+        )
+        .await
+        .unwrap();
+    let selected = host.selected();
+    assert!(
+        selected.len() == 2 && selected[0] != selected[1],
+        "picked {selected:?}"
+    );
 }
 
 #[rstest]

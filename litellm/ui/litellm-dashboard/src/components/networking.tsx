@@ -370,6 +370,7 @@ export interface CredentialItem {
     custom_llm_provider?: string;
     description?: string;
     required?: boolean;
+    claude_subscription_expires_at?: string;
   };
 }
 
@@ -2521,6 +2522,7 @@ export interface UserProviderConnection {
   connected: boolean;
   github_login: string | null;
   connected_at: string | null;
+  auth_type?: string | null;
 }
 
 export interface UserProviderConnectionsResponse {
@@ -2548,6 +2550,14 @@ const userConnectionPath = (credentialName: string): string =>
 
 export const userConnectionsListCall = (accessToken: string): Promise<UserProviderConnectionsResponse> =>
   apiClient.get<UserProviderConnectionsResponse>("/credentials/user_connections", { accessToken });
+
+export interface ClaudeCodeGrant {
+  connection_token: string;
+  base_path: string;
+}
+
+export const claudeCodeConnectCall = (accessToken: string, credentialName: string): Promise<ClaudeCodeGrant> =>
+  apiClient.post<ClaudeCodeGrant>(userConnectionPath(credentialName), { accessToken });
 
 export const userConnectionStartCall = (
   accessToken: string,
@@ -2915,29 +2925,14 @@ export const organizationMemberAddCall = async (
   formValues: Member, // Assuming formValues is an object
 ) => {
   try {
-    const url = proxyBaseUrl ? `${proxyBaseUrl}/organization/member_add` : `/organization/member_add`;
-    const response = await fetch(url, {
-      method: "POST",
-      headers: {
-        [globalLitellmHeaderName]: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
+    const data = await apiClient.post(`/organization/member_add`, {
+      accessToken,
+      body: {
         organization_id: organizationId,
         member: formValues, // Include formValues in the request body
-      }),
+      },
     });
-
-    if (!response.ok) {
-      const errorData = await response.text();
-      handleError(errorData);
-      console.error("Error response from the server:", errorData);
-      throw new Error(errorData);
-    }
-
-    const data = await response.json();
     return data;
-    // Handle success - you might want to update some state or UI based on the created key
   } catch (error) {
     console.error("Failed to create organization member:", error);
     throw error;

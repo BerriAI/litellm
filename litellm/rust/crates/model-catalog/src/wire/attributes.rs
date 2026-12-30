@@ -58,7 +58,9 @@ attributes! {
     /// What depends on the Anthropic API serving the model.
     anthropic_provider_config: AnthropicProviderCostMapConfig,
     audio_transcription_config: String,
+    bedrock_converse_min_max_tokens: u64 as NumericCount,
     bedrock_converse_reasoning_signer: String,
+    bedrock_converse_supports_sampling_params: bool,
     bedrock_converse_supports_strict_tools: bool,
     bedrock_invoke_takes_openai_chat_body: bool,
     /// Highest reasoning effort the Bedrock output_config accepts for this model.
@@ -126,6 +128,8 @@ attributes! {
     openai_chat_model_config: OpenaiChatModelCostMapConfig,
     /// What depends on the OpenAI API serving the model.
     openai_provider_config: OpenaiProviderCostMapConfig,
+    /// Whether OpenCode takes a replayed reasoning turn as thinking content parts for this model.
+    opencode_supports_thinking_content_parts: bool,
     /// Databricks units, not USD.
     output_dbu_cost_per_token: Dbu,
     /// Embedding dimension for embedding models.
@@ -714,6 +718,8 @@ mod tests {
     #[case::routes_to_successor_not_a_flag("routes_to_successor", json!("yes"), false)]
     #[case::web_search_tool_cost_per_query("web_search_tool_cost_per_query", json!({"search_context_size_medium": 0.01}), true)]
     #[case::web_search_tool_cost_per_query_unknown_size("web_search_tool_cost_per_query", json!({"search_context_size_huge": 0.01}), false)]
+    #[case::converse_min_max_tokens("bedrock_converse_min_max_tokens", json!(16), true)]
+    #[case::converse_min_max_tokens_not_a_count("bedrock_converse_min_max_tokens", json!("16"), false)]
     #[case::reasoning_signer("bedrock_converse_reasoning_signer", json!("oai"), true)]
     #[case::reasoning_signer_not_a_name("bedrock_converse_reasoning_signer", json!(["oai"]), false)]
     #[case::invoke_chat_body("bedrock_invoke_takes_openai_chat_body", json!(true), true)]
@@ -733,6 +739,8 @@ mod tests {
     #[case::gemini_global_media_resolution("gemini_supports_global_media_resolution", json!(true), true)]
     #[case::elevenlabs_realtime_dialogue("elevenlabs_supports_realtime_dialogue", json!(true), true)]
     #[case::elevenlabs_realtime_dialogue_not_a_flag("elevenlabs_supports_realtime_dialogue", json!("yes"), false)]
+    #[case::opencode_thinking_content_parts("opencode_supports_thinking_content_parts", json!(true), true)]
+    #[case::opencode_thinking_content_parts_not_a_flag("opencode_supports_thinking_content_parts", json!("yes"), false)]
     #[case::mistral_expressiveness("mistral_supports_expressiveness", json!(false), true)]
     #[case::mistral_phoneme_hints_not_a_flag("mistral_supports_phoneme_hints", json!("yes"), false)]
     #[case::gemini_max_image_size("gemini_max_image_size", json!("8K"), true)]

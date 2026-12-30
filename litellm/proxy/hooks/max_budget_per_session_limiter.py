@@ -193,9 +193,10 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
         After a successful LLM call, increment the session spend by the response cost.
         """
         try:
-            litellm_params: Final = kwargs.get("litellm_params") or {}
-            metadata: Final = litellm_params.get("metadata") or {}
-            session_id: Final = _charged_session(metadata)
+            callback_fields: Final = _CALLBACK_FIELDS.validate_python(kwargs)
+            litellm_params: Final = as_str_mapping(callback_fields.get("litellm_params")) or {}
+            metadata: Final = as_str_mapping(litellm_params.get("metadata")) or {}
+            session_id: Final = self._get_session_id(litellm_params, str(callback_fields.get("call_type")))
             if session_id is None:
                 return
 
@@ -216,7 +217,6 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
             if max_budget is None:
                 return
 
-            callback_fields: Final = _CALLBACK_FIELDS.validate_python(kwargs)
             response_cost: Final = cost_left_after_failed_attempts(
                 callback_fields, finite_cost(charged_poll_cost(callback_fields)) or 0.0
             )
@@ -253,7 +253,7 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
         await self.async_log_success_event(kwargs, response_obj, start_time, end_time)  # pyright: ignore[reportUnknownMemberType]  # the success hook keeps CustomLogger's unannotated signature
 
     def _get_session_id(self, data: Mapping[str, object], call_type: str) -> str | None:
-        """Extract the session_id the call will be charged to: pass-through lets metadata win, other routes litellm_metadata."""
+        """Extract the session_id a call is checked and charged under: pass-through lets metadata win, other routes litellm_metadata."""
         metadata: Final = as_str_mapping(data.get("metadata")) or {}
         litellm_metadata: Final = as_str_mapping(data.get("litellm_metadata")) or {}
         return _charged_session(

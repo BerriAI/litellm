@@ -31,6 +31,7 @@ from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 from litellm.proxy.hooks.max_budget_per_session_limiter import (
     PROXY_MaxBudgetPerSessionHandler,
 )
+from litellm.proxy.litellm_pre_call_utils import get_metadata_variable_name
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import HttpPassThroughEndpointHelpers
 from litellm.proxy.utils import InternalUsageCache
 from litellm.types.agents import AgentResponse
@@ -745,3 +746,56 @@ async def test_a_nested_requester_session_does_not_hide_the_session_pass_through
 
     assert exc_info.value.status_code == 429
     assert "charged-session" in str(exc_info.value.detail)
+
+
+def _logged_call(data: Mapping[str, object], call_type: str) -> dict[str, object]:
+    logging_obj: Final = LitellmLogging(
+        model="bedrock-claude",
+        messages=[],
+        stream=False,
+        call_type=call_type,
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-1",
+        function_id="function-1",
+    )
+    logging_obj.update_from_kwargs(kwargs=dict(data), model="bedrock-claude")
+    return {**logging_obj.model_call_details, "call_type": call_type, "response_cost": 1.5}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "call_type"),
+    [
+        ("/openai/deployments/bedrock-claude/chat/completions", "acompletion"),
+        ("/engines/bedrock-claude/chat/completions", "acompletion"),
+        ("/engines/bedrock-claude/completions", "atext_completion"),
+        ("/openai/deployments/bedrock-embed/embeddings", "aembedding"),
+    ],
+)
+async def test_a_chat_style_call_that_names_two_sessions_is_refused_once_the_charged_one_is_over_budget(
+    path: str, call_type: str
+):
+    request: Final = Request({"type": "http", "method": "POST", "path": path, "headers": [], "query_string": b""})
+    header_bucket: Final = get_metadata_variable_name(request)
+    body_bucket: Final = "metadata" if header_bucket == "litellm_metadata" else "litellm_metadata"
+    sessions: Final = {
+        header_bucket: {"session_id": "session-from-header"},
+        body_bucket: {"session_id": "session-from-body"},
+    }
+    asked: Final = {**sessions, "metadata": {**sessions["metadata"], "agent_id": "agent-budget-123"}}
+    handler: Final = PROXY_MaxBudgetPerSessionHandler(internal_usage_cache=InternalUsageCache(DualCache()))
+
+    global_agent_registry.register_agent(_make_mock_agent(max_budget_per_session=1.0))
+    try:
+        await handler.async_log_success_event(_logged_call(asked, call_type), None, None, None)
+        with pytest.raises(HTTPException) as exc_info:
+            await handler.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", agent_id="agent-budget-123"),
+                cache=DualCache(),
+                data=asked,
+                call_type=call_type,
+            )
+    finally:
+        global_agent_registry.deregister_agent(agent_name="budget-agent")
+
+    assert exc_info.value.status_code == 429

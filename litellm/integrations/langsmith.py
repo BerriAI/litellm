@@ -172,6 +172,7 @@ class LangsmithLogger(CustomBatchLogger):
         self._exit_deadline: float | None = None
         self._flush_task: asyncio.Task[None] | None = self._start_periodic_flush_task()
         self._follow_up_flush: asyncio.Task[None] | None = None
+        self._batch_completing_flush: asyncio.Task[None] | None = None
         self._runs_in_upload = 0
         self._runs_sent_early = 0
 
@@ -743,8 +744,12 @@ class LangsmithLogger(CustomBatchLogger):
             del self.log_queue[: max(0, len(self.log_queue) - self.max_queue_size)]
 
     async def _flush_when_due(self) -> None:
-        if len(self.log_queue) + self._runs_sent_early >= self.batch_size:
+        if len(self.log_queue) >= self.batch_size:
             await self.flush_queue()
+        elif len(self.log_queue) + self._runs_sent_early >= self.batch_size:
+            # A slow upload already holds the flush lock, so this logging call returns while the rest of the batch uploads
+            if self._batch_completing_flush is None or self._batch_completing_flush.done():
+                self._batch_completing_flush = asyncio.create_task(self.flush_queue())
         elif (self._follow_up_flush is None or self._follow_up_flush.done()) and len(
             self.log_queue
         ) + self._runs_in_upload >= self.batch_size:
