@@ -547,9 +547,20 @@ class AzureBlobStorageLogger(CustomBatchLogger):
                 )
 
     async def _retried(self, item: AzureStorageLogQueueItem, now: float) -> AzureStorageLogQueueItem | None:
+        """A flush may have held a newer log of the file while this retry ran, in place of the retried one. The
+        newer log is then the one to replace the empty file this retry left"""
         kept: Final = await self._upload_or_keep(item, now)
         still_held: Final = () if kept is None or kept.retry_at < now else (kept,)
-        self._held[:] = chain.from_iterable(still_held if held is item else (held,) for held in self._held)
+        replaced: Final = kept is not None and not any(held is item for held in self._held)
+        left: Final = (self._file_path_of(item), kept.created_etag) if kept is not None and replaced else None
+        self._held[:] = chain.from_iterable(
+            still_held
+            if held is item
+            else (replace(held, created_etag=left[1]),)
+            if left is not None and self._file_path_of(held) == left[0]
+            else (held,)
+            for held in self._held
+        )
         return kept
 
     def _file_path_of(self, item: AzureStorageLogQueueItem) -> str:

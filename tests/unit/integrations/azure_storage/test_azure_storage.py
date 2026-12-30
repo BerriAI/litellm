@@ -1807,6 +1807,33 @@ async def test_newer_log_held_untried_replaces_the_empty_file_the_older_log_of_i
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("data_lake", ["entra"], indirect=True)
+async def test_newer_log_held_while_the_older_logs_retry_fails_replaces_the_empty_file_that_retry_left(data_lake):
+    logger: Final = AzureBlobStorageLogger(clock=lambda: 1_000.0)
+    logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
+    older, newer = _two_logs_of_one_file()
+    data_lake.append_fails_once.extend(["call-1.json"] * 2)
+    logger.log_queue.append(older)
+    await logger.flush_queue()
+
+    async def a_failing_flush_holds_the_newer_log_untried() -> None:
+        del data_lake.slow["call-1.json"]
+        data_lake.busy_once.extend(["chatcmpl-1.json", "chatcmpl-2.json", "chatcmpl-3.json"])
+        logger.log_queue.extend(
+            [*(_queued_log(*event) for event in _chat_events("chatcmpl-1", "chatcmpl-2", "chatcmpl-3")), newer]
+        )
+        await logger.flush_queue()
+
+    data_lake.slow["call-1.json"] = a_failing_flush_holds_the_newer_log_untried
+    await logger.retry_held_logs()
+    await logger.retry_held_logs()
+
+    assert json.loads(next(content for path, content in data_lake.files.items() if "call-1" in path))["status"] == (
+        "success"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data_lake", ["entra"], indirect=True)
 async def test_entra_flush_sends_logs_with_no_condition_after_a_log_it_only_skipped(data_lake):
     """A log whose file a retry is writing right now is skipped, which is not a failed upload"""
     logger: Final = _logger_holding_a_token()
