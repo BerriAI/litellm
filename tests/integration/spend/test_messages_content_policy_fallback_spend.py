@@ -5,12 +5,15 @@ from itertools import count
 from typing import Final
 
 import pytest
-from integration._support.client import Gateway, eventually
+from integration._support.client import Gateway, eventually, gateway_from_environment
 from integration._support.database import read_rows
 from integration._support.mcp import mcp_peer, register_mcp
+from integration._support.process import graceful_stop_seconds, owned_proxy_process
 from integration._support.wire import Reply, Request, wire_server
+from integration.providers._cache_control_marks_support import owned_config
 from pydantic import JsonValue
 
+_FIXED_MARGIN: Final = 0.5
 _BLOCKED: Final[dict[str, JsonValue]] = {
     "candidates": [{"finishReason": "SAFETY", "index": 0}],
     "usageMetadata": {"promptTokenCount": 9, "totalTokenCount": 9},
@@ -311,3 +314,68 @@ def test_a_refusal_after_mcp_tool_rounds_bills_every_round_plus_the_answer(
         assert round_cost > 0
         assert (row["prompt_tokens"], row["completion_tokens"]) == (11 * rounds + 12, 2 * rounds + 7)
         assert float(str(row["spend"])) == pytest.approx(round_cost * rounds + answer)
+
+
+@pytest.fixture(scope="module")
+def fixed_margin_gateway(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    directory: Final = tmp_path_factory.mktemp("fixed-margin")
+    config: Final = owned_config(
+        directory, (), litellm_settings={"cost_margin_config": {"edenai": {"fixed_amount": _FIXED_MARGIN}}}
+    )
+    with (
+        gateway_from_environment() as gateway,
+        owned_proxy_process(gateway, directory, {}, config=config) as owned,
+    ):
+        yield owned.gateway
+
+
+@pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
+@pytest.mark.parametrize("tool_rounds", (0, 1))
+def test_a_rescued_refusal_with_a_stated_cost_pays_the_providers_fixed_margin_once(
+    fixed_margin_gateway: Gateway, tool_rounds: int
+) -> None:
+    with wire_server(_refuses_or_answers) as wire, mcp_peer() as peer, fixed_margin_gateway.scenario() as scenario:
+        alias: Final = "math" + uuid.uuid4().hex[:8]
+        register_mcp(scenario, peer, alias)
+        refusing: Final = scenario.model(
+            model="edenai/anthropic/claude-haiku-5-5",
+            api_base=f"{wire.url}/after-{tool_rounds}-tools/refusing/edenai",
+            api_key="synthetic-refusing-key",
+        )
+        rescuer: Final = scenario.model(
+            model="deepseek/deepseek-chat",
+            api_base=wire.url,
+            api_key="synthetic-deepseek-key",
+            input_cost_per_token=0,
+            output_cost_per_token=0,
+        )
+        tool: Final[dict[str, JsonValue]] = {
+            "type": "mcp",
+            "server_label": "litellm",
+            "server_url": f"litellm_proxy/mcp/{alias}",
+            "require_approval": "never",
+        }
+        rescued: Final = fixed_margin_gateway.request(
+            "POST",
+            "/v1/messages",
+            {
+                "model": refusing,
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "add 2 and 3"}],
+                "content_policy_fallbacks": [{refusing: [rescuer]}],
+                **({"tools": [tool]} if tool_rounds else {}),
+            },
+        )
+        assert rescued.status_code == 200, rescued.text
+        assert "Waves fold light." in rescued.text
+        assert str(peer.drain()).count("tools/call") == tool_rounds
+
+        rows: Final = eventually(
+            lambda: fixed_margin_gateway.rows(
+                'SELECT spend FROM "LiteLLM_SpendLogs" WHERE model_group = %s', (rescuer,)
+            ),
+            lambda values: len(values) >= 1,
+            seconds=70,
+        )
+        stated_costs: Final = 0.03 * (tool_rounds + 1)
+        assert float(str(rows[0]["spend"])) == pytest.approx(stated_costs + _FIXED_MARGIN)
