@@ -8,6 +8,7 @@ from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -2624,9 +2625,16 @@ class _OrgMemberTables:
                 {"user_id": user_id, "organization_id": "org-1", "user_role": "internal_user"}
             )
 
-    async def _membership(self, where: dict[str, dict[str, str]]) -> LiteLLM_OrganizationMembershipTable | None:
-        user_id: Final = where["user_id_organization_id"]["user_id"]
-        return next((membership for membership in self.memberships if membership.user_id == user_id), None)
+    async def _membership(
+        self, where: dict[str, dict[str, str]], include: dict[str, bool] | None = None
+    ) -> LiteLLM_OrganizationMembershipTable | None:
+        key: Final = where["user_id_organization_id"]
+        for row in self.memberships:
+            if row.user_id == key["user_id"] and row.organization_id == key["organization_id"]:
+                if include and include.get("user"):
+                    return row.model_copy(update={"user": await self._user_by_id({"user_id": row.user_id})})
+                return row
+        return None
 
     async def insert_data(self, data: dict[str, object], table_name: str) -> LiteLLM_UserTable:
         user: Final = LiteLLM_UserTable.model_validate(data)
@@ -2634,7 +2642,7 @@ class _OrgMemberTables:
         return user
 
     async def _create_budget(self, data: dict[str, object]) -> str:
-        budget_id: Final = f"budget-{len(self.budgets) + 1}"
+        budget_id: Final = str(data.get("budget_id", f"budget-{len(self.budgets) + 1}"))
         self.budgets = (*self.budgets, (budget_id, cast(float, data["max_budget"])))
         self.budget_authors = (*self.budget_authors, (data["created_by"], data["updated_by"]))
         return budget_id
@@ -3000,6 +3008,128 @@ async def test_a_database_outage_is_a_503_and_not_an_existing_member(
         )
 
     assert (exc_info.value.type, exc_info.value.code) == (ProxyErrorTypes.no_db_connection, "503")
+
+
+class _InterruptedMemberAdd(_OrgMemberTables):
+    def __init__(self, *outcomes: str) -> None:
+        super().__init__(users=())
+        self.outcomes = iter(outcomes)
+        self.attempts = 0
+        self.late_commit = "late commit" in outcomes
+
+    async def _membership(
+        self, where: dict[str, dict[str, str]], include: dict[str, bool] | None = None
+    ) -> LiteLLM_OrganizationMembershipTable | None:
+        if self.late_commit and self.attempts == 1:
+            return None
+        return await super()._membership(where, include)
+
+    async def _create_membership_with_budget(
+        self, data: dict[str, dict[str, dict[str, object]]]
+    ) -> LiteLLM_OrganizationMembershipTable:
+        self.attempts += 1
+        outcome: Final = next(self.outcomes)
+        if outcome == "rollback":
+            raise ClientNotConnectedError()
+        if outcome == "missing response":
+            raise httpx.RemoteProtocolError("Connection closed before the response")
+        if outcome == "write error":
+            raise httpx.WriteError("Connection closed during the write")
+        if outcome == "write timeout":
+            raise httpx.WriteTimeout("Write timed out")
+        if outcome == "same email":
+            await self.insert_data({"user_id": "other", "user_email": "new@example.com"}, "user")
+            raise ClientNotConnectedError()
+        if outcome == "another member add":
+            other: Final = {**data["litellm_budget_table"]["create"], "budget_id": "other", "max_budget": 11}
+            await super()._create_membership_with_budget({**data, "litellm_budget_table": {"create": other}})
+            raise ClientNotConnectedError()
+        saved: Final = await super()._create_membership_with_budget(data)
+        if outcome in {"lost reply", "late commit"}:
+            raise httpx.RemoteProtocolError("Connection closed before the response")
+        if outcome == "timeout":
+            raise TimeoutError()
+        return saved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcomes",
+    [
+        ("rollback", "success"),
+        ("write error", "success"),
+        ("write timeout", "success"),
+        ("lost reply",),
+        ("timeout",),
+        ("rollback", "lost reply"),
+        ("rollback", "timeout"),
+        ("late commit", "success"),
+    ],
+)
+async def test_an_interrupted_budgeted_add_returns_the_single_saved_member(
+    monkeypatch: pytest.MonkeyPatch, outcomes: tuple[str, ...]
+) -> None:
+    tables: Final = _InterruptedMemberAdd(*outcomes)
+    response: Final = await _add_org_members(
+        monkeypatch,
+        tables,
+        member={"role": "internal_user", "user_email": "new@example.com"},
+        max_budget_in_organization=0,
+    )
+
+    [user], [membership], [budget] = tables.users, tables.memberships, tables.budgets
+    assert tables.attempts == len(outcomes)
+    assert response.updated_users == [user]
+    assert response.updated_organization_memberships == [membership]
+    assert membership.user_id == user.user_id
+    assert budget == (membership.budget_id, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcomes", [("another member add",), ("rollback", "another member add")])
+async def test_a_competing_add_after_disconnect_is_still_a_duplicate(
+    monkeypatch: pytest.MonkeyPatch, outcomes: tuple[str, ...]
+) -> None:
+    tables: Final = _InterruptedMemberAdd(*outcomes)
+    with pytest.raises(ProxyException) as error:
+        await _add_org_members(
+            monkeypatch, tables, member={"role": "internal_user", "user_id": "u1"}, max_budget_in_organization=7
+        )
+
+    _assert_already_in_organization(error.value)
+    assert tables.budgets == (("other", 11),)
+    assert [row.budget_id for row in tables.memberships] == ["other"]
+
+
+@pytest.mark.asyncio
+async def test_retry_does_not_create_a_second_account_when_the_email_has_been_taken(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tables: Final = _InterruptedMemberAdd("same email", "success")
+    with pytest.raises(ProxyException) as error:
+        await _add_org_members(
+            monkeypatch,
+            tables,
+            member={"role": "internal_user", "user_email": "new@example.com"},
+            max_budget_in_organization=7,
+        )
+    assert error.value.code == "503"
+    assert [user.user_id for user in tables.users] == ["other"]
+    assert (tables.memberships, tables.budgets) == ((), ())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["rollback", "missing response"])
+async def test_repeated_disconnects_stop_after_one_retry(monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    tables: Final = _InterruptedMemberAdd(failure, failure, "success")
+    with pytest.raises(ProxyException) as error:
+        await _add_org_members(
+            monkeypatch, tables, member={"role": "internal_user", "user_id": "u1"}, max_budget_in_organization=7
+        )
+
+    assert error.value.code == "503"
+    assert tables.attempts == 2
+    assert (tables.users, tables.memberships, tables.budgets) == ((), (), ())
 
 
 @pytest.mark.asyncio
