@@ -3488,34 +3488,9 @@ async def test_bridged_messages_turn_cut_off_by_the_token_limit_keeps_the_argume
     ]
 
 
-def _sync_responses_client_rejecting(rejects, error):
-    requests: Final[list[httpx.Request]] = []
-
-    def handle(request):
-        requests.append(request)
-        if rejects(json.loads(request.content)):
-            return httpx.Response(400, json={"error": {"type": "invalid_request_error", "param": None, **error}})
-        return httpx.Response(200, json={**RESPONSES_TOOL_CALL_JSON, "model": "global.openai.gpt-6-sol"})
-
-    return requests, HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handle)))
-
-
-@pytest.mark.parametrize(
-    ("rejects", "error", "params"),
-    [
-        (lambda body: "service_tier" in body, _unsupported_tier("flex"), {"service_tier": "flex", "drop_params": True}),
-        (
-            lambda body: any(tool.get("strict") for tool in body["tools"]),
-            _INVALID_STRICT_SCHEMA,
-            {"tools": [STRICT_WEATHER_TOOL]},
-        ),
-    ],
-    ids=["service_tier_the_model_lacks", "schema_strict_mode_refuses"],
-)
-def test_sync_bridged_tools_with_reasoning_are_sent_again_without_the_rejected_param(
-    local_cost_map, fake_aws_env, rejects, error, params
-):
-    requests, client = _sync_responses_client_rejecting(rejects, error)
+@pytest.mark.parametrize("params", [{"service_tier": "flex", "drop_params": True}, {"tools": [STRICT_WEATHER_TOOL]}])
+def test_sync_tools_with_reasoning_stay_on_converse_where_no_param_is_rejected(local_cost_map, fake_aws_env, params):
+    requests, client = _recording_client(json=CONVERSE_JSON)
 
     response = litellm.completion(
         model="bedrock/global.openai.gpt-6-sol",
@@ -3525,25 +3500,5 @@ def test_sync_bridged_tools_with_reasoning_are_sent_again_without_the_rejected_p
         **{"tools": [GET_WEATHER_TOOL], **params},
     )
 
-    assert response.choices[0].message.tool_calls[0].function.arguments == '{"city": "Paris"}'
-    assert [rejects(json.loads(request.content)) for request in requests] == [True, False]
-
-
-def test_sync_bridged_tools_with_reasoning_keep_a_rejected_service_tier_without_drop_params(
-    local_cost_map, fake_aws_env
-):
-    requests, client = _sync_responses_client_rejecting(
-        lambda body: "service_tier" in body, _unsupported_tier("flex")
-    )
-
-    with pytest.raises(litellm.BadRequestError, match="'flex' is not supported"):
-        litellm.completion(
-            model="bedrock/global.openai.gpt-6-sol",
-            messages=[{"role": "user", "content": "weather in Paris"}],
-            reasoning_effort="low",
-            tools=[GET_WEATHER_TOOL],
-            service_tier="flex",
-            client=client,
-        )
-
-    assert len(requests) == 1
+    assert response.choices[0].message.content == "ok"
+    assert [request.url.path for request in requests] == ["/model/global.openai.gpt-6-sol/converse"]
