@@ -116,12 +116,10 @@ def _cells(rates: Mapping[str, object]) -> tuple[_Cell, ...]:
 
 def _quotes(rates: Mapping[str, object], provider: str | None, cells: tuple[_Cell, ...]) -> Mapping[_Cell, RustQuote]:
     prices: Final = RustPrices(rates, provider)
-    return {
-        (band, tier): prices.quote(
-            _band_floor(band) + 1, call_context(tier.removeprefix("_") or None, None, None, None)
-        )
-        for band, tier in cells
+    contexts: Final = {
+        tier: call_context(tier.removeprefix("_") or None, None, None, None) for tier in {tier for _, tier in cells}
     }
+    return {(band, tier): prices.quote(_band_floor(band) + 1, contexts[tier]) for band, tier in cells}
 
 
 def _quoted_rate(quote: RustQuote, cache_read: str) -> float:
@@ -311,11 +309,10 @@ def _capped_tier(tier: Mapping[str, object], own: Mapping[str, object], flat_inp
 
 
 def _set_by(own: Mapping[str, object], field: str) -> bool:
-    """Whether ``own`` sets ``field``, or its real-time price when ``field`` is a batch rate, since the batch rate of a
-    price the deployment sets is that price's batch rate, whichever row it was read from"""
-    return own.get(field) is not None or (
-        field.endswith(_BATCH_SUFFIX) and own.get(field.removesuffix(_BATCH_SUFFIX)) is not None
-    )
+    """Whether ``own`` sets ``field``, or its real-time price when ``field`` is a batch or Decisions rate, since that
+    rate of a price the deployment sets is the price's own, whichever row it was read from"""
+    real_time: Final = field.removesuffix(_BATCH_SUFFIX).removesuffix(_DECISIONS_SUFFIX)
+    return own.get(field) is not None or (real_time != field and own.get(real_time) is not None)
 
 
 def _capped_field(

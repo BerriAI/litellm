@@ -946,9 +946,9 @@ def test_a_router_call_with_its_own_input_price_bills_cached_tokens_at_no_more_t
     ("deployment_prices", "request_input_rate", "cached_rate"),
     [
         ({"input_cost_per_token": 8e-07, "cache_read_input_token_cost": 3e-07}, 5e-08, 3e-07),
-        ({"input_cost_per_token": _OWN_INPUT_RATE}, 8e-07, _CACHE_RATES_ROW["cache_read_input_token_cost"]),
+        ({"input_cost_per_token": _OWN_INPUT_RATE}, 8e-07, _OWN_INPUT_RATE),
     ],
-    ids=["deployment-cache-read-price", "request-input-price-above-the-cost-map-cache-rate"],
+    ids=["deployment-cache-read-price", "request-input-price-above-the-deployment-price"],
 )
 def test_a_router_call_with_its_own_input_price_keeps_a_cache_read_price_it_does_not_undercut(
     deployment_prices: Mapping[str, float], request_input_rate: float, cached_rate: float
@@ -1069,5 +1069,38 @@ def test_a_batch_bills_cached_tokens_at_half_the_cache_read_price_the_deployment
             model_info=litellm.model_cost["own-cache-price"],
         )
         assert prompt_cost == pytest.approx(_UNCACHED_TOKENS * _OWN_INPUT_RATE / 2 + 2000 * own_cache_rate / 2)
+    finally:
+        router.retire()
+
+
+def test_a_decisions_call_on_a_deployment_with_its_own_cache_read_price_bills_cached_tokens_as_before(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    decisions_cache_rate: Final = 4e-07
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **litellm.model_cost,
+            _CACHE_RATES_BACKEND: {**_CACHE_RATES_ROW, "cache_read_input_token_cost_decisions": decisions_cache_rate},
+        },
+    )
+    router: Final = Router(
+        model_list=[
+            _priced_deployment(
+                "own-cache-decisions", {"input_cost_per_token": _OWN_INPUT_RATE, "cache_read_input_token_cost": 3e-07}
+            )
+        ]
+    )
+    try:
+        decisions_cost: Final = litellm.completion_cost(
+            completion_response=litellm.ModelResponse(model="a-model-with-cache-rates", usage=_cached_usage(3000)),
+            model=_CACHE_RATES_BACKEND,
+            custom_llm_provider="openai",
+            custom_pricing=True,
+            router_model_id="own-cache-decisions",
+            call_type="decisions",
+        )
+        assert decisions_cost == pytest.approx(_UNCACHED_TOKENS * _OWN_INPUT_RATE + 2000 * decisions_cache_rate)
     finally:
         router.retire()

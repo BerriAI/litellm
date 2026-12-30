@@ -16,6 +16,7 @@ from litellm.types.utils import CustomPricingLiteLLMParams, ModelInfo
 _STR_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO: Final = TypeAdapter(ModelInfo)
 _CAPPING_INPUTS: Final = TypeAdapter(tuple[Mapping[str, object], Mapping[str, object], str | None])
+_CAPPED_STRUCTURES: Final = frozenset({"tiered_pricing", "off_peak_pricing"})
 _REQUEST_SET_PRICES: Final = "_request_set_prices"
 # Custom pricing fields that adjust or describe a price without being one: sent alone they price nothing.
 _NOT_A_RATE: Final = frozenset(
@@ -117,13 +118,12 @@ def per_call_model_info(
     }
     row: Final = _catalog_row(model, custom_llm_provider) or unmapped
     own: Final = {**_without_mark(deployment or {}), **sent}
-    deployment_set: Final = _without_inherited_cache_reads(registered, own, row) if registered else None
     catalog: Final = (
         {
-            **without_cache_thresholds_the_entry_replaces(row, deployment_set),
-            **{key: value for key, value in deployment_set.items() if value is not None},
+            **without_cache_thresholds_the_entry_replaces(row, registered),
+            **{key: value for key, value in registered.items() if value is not None},
         }
-        if deployment_set
+        if registered
         else row
     )
     priced: Final = {
@@ -140,33 +140,23 @@ def _capped_cache_reads(
     priced: Mapping[str, object], own: Mapping[str, object], provider: str | None
 ) -> Mapping[str, object]:
     """``cache_reads_capped_at_fresh_rates`` for one call, reused across calls that carry the same prices, since each
-    capping quotes the row in the Rust biller once per prompt band and service tier"""
+    capping quotes the row in the Rust biller once per prompt band and service tier. Only the prices capping can change
+    come from the reused entry, so a value JSON cannot hold, such as a database model's ``created_at``, stays as it was"""
     try:
-        key: Final = json.dumps([priced, own, provider], sort_keys=True, allow_nan=False)
-    except (TypeError, ValueError):
+        key: Final = json.dumps([priced, own, provider], sort_keys=True, default=repr)
+        capped: Final = _STR_MAPPING.validate_json(_capped_cache_reads_for_key(key))
+    except ValueError:
         return cache_reads_capped_at_fresh_rates(priced, own, provider)
-    return _STR_MAPPING.validate_json(_capped_cache_reads_for_key(key))
+    return {
+        **priced,
+        **{field: value for field, value in capped.items() if field in _CAPPED_STRUCTURES or is_cache_read_rate(field)},
+    }
 
 
 @functools.lru_cache(maxsize=256)
 def _capped_cache_reads_for_key(key: str) -> str:
     priced, own, provider = _CAPPING_INPUTS.validate_json(key)
     return json.dumps(cache_reads_capped_at_fresh_rates(priced, own, provider))
-
-
-def _without_inherited_cache_reads(
-    registered: Mapping[str, object], own: Mapping[str, object], row: Mapping[str, object]
-) -> Mapping[str, object]:
-    """The registered deployment entry without the cache read rates neither the deployment nor the call sets, which
-    registration capped at the deployment's own fresh rates, so the cost map row's rates come back and are capped
-    at the call's instead. Kept when the row prices no cache read, since it then has nothing to restore"""
-    if row.get("cache_read_input_token_cost") is None:
-        return registered
-    return {
-        field: value
-        for field, value in registered.items()
-        if not is_cache_read_rate(field) or own.get(field) is not None
-    }
 
 
 _FLAT_TOKEN_RATE_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")
