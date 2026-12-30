@@ -7175,7 +7175,7 @@ def _messages_reply(*content: dict[str, object], **fields: object) -> dict[str, 
     }
 
 
-def _scanned_texts(handler: _FakeArmorHandler) -> list[str]:
+def _texts_sent_to_armor(handler: _FakeArmorHandler) -> list[str]:
     return [cast(dict[str, dict[str, str]], call)["modelResponseData"]["text"] for call in handler.calls]
 
 
@@ -7200,7 +7200,7 @@ async def test_post_call_blocks_a_flagged_non_streaming_messages_reply():
 
     assert exc_info.value.status_code == 400
     assert "Response blocked by Model Armor" in str(exc_info.value.detail)
-    assert _scanned_texts(handler) == ["Contact jane@example.com"]
+    assert _texts_sent_to_armor(handler) == ["Contact jane@example.com"]
 
 
 @pytest.mark.asyncio
@@ -7210,8 +7210,8 @@ async def test_post_call_blocks_a_messages_reply_whose_only_output_is_a_tool_cal
     with pytest.raises(HTTPException):
         await _run_messages_post_call(guardrail, _messages_reply(_LOOKUP_TOOL_USE, stop_reason="tool_use"))
 
-    assert "jane@example.com" in _scanned_texts(handler)[0]
-    assert "lookup" in _scanned_texts(handler)[0]
+    assert "jane@example.com" in _texts_sent_to_armor(handler)[0]
+    assert "lookup" in _texts_sent_to_armor(handler)[0]
 
 
 @pytest.mark.asyncio
@@ -7243,7 +7243,7 @@ async def test_post_call_masks_every_text_block_of_a_messages_reply_into_one_non
 
     await _run_messages_post_call(guardrail, reply)
 
-    assert _scanned_texts(handler) == ["Mail jane@example.com or call 415-555-0134"]
+    assert _texts_sent_to_armor(handler) == ["Mail jane@example.com or call 415-555-0134"]
     assert reply["content"] == [thinking, {"type": "text", "text": "Mail [EMAIL_ADDRESS] or call [PHONE]"}]
     assert "jane@example.com" not in json.dumps(reply)
     assert cast(dict[str, object], reply["stop_details"])["explanation"] is None
@@ -7270,7 +7270,7 @@ async def test_post_call_masks_messages_text_on_its_own_when_a_tool_call_was_sca
 
     await _run_messages_post_call(guardrail, reply)
 
-    assert _scanned_texts(handler)[1] == "Mail jane@example.com"
+    assert _texts_sent_to_armor(handler)[1] == "Mail jane@example.com"
     assert reply["content"] == [{"type": "text", "text": "Mail [EMAIL_ADDRESS]"}, _LOOKUP_TOOL_USE]
     assert [dict(result) for result in cast(Sequence[dict[str, object]], reply["safeguard_results"])] == [
         {"classifier": "pii", "status": {"tool_uses": {"toolu_1": {"verdict": "allow"}}}}
