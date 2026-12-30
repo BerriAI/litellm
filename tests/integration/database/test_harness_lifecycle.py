@@ -952,6 +952,8 @@ def test_a_nested_run_reuses_the_schema_template_its_enclosing_run_already_pushe
                 "-P",
                 "tests/integration/run.py",
                 "database",
+                "--workers",
+                "1",
                 "--results",
                 str(tmp_path),
                 str(probe.relative_to(root)),
