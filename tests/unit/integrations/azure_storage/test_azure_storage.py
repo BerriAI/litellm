@@ -1622,30 +1622,46 @@ async def test_failed_log_stays_held_when_the_clock_is_set_back_during_its_retry
 
 
 @pytest.mark.asyncio
-async def test_new_log_waits_while_a_retry_is_writing_its_file_and_is_then_the_one_stored(data_lake):
-    """A retry and a flush run side by side. Two uploads of one file at the same time could end with either log, so
-    the newer log is held until the retry of the older one is done"""
+@pytest.mark.parametrize("another_worker_stores_a_newer_log", [False, True])
+async def test_new_log_is_uploaded_by_its_flush_while_a_retry_of_an_older_log_of_its_file_is_in_flight(
+    data_lake, another_worker_stores_a_newer_log: bool
+):
+    """A retry and a flush run side by side. The flush stops the retry and uploads its log at once, as it did
+    before there were retries. A log sent later instead would write over a log another worker stored in between"""
     logger: Final = _logger_holding_a_token()
-    older, newer = _two_logs_of_one_file()
+    other_worker: Final = _logger_holding_a_token()
+    oldest, middle, newest = (
+        _queued_log(*_success_event({**_logged_request(object_key=None, payload_id="call-1"), "status": status}))
+        for status in ("failure", "success", "newest")
+    )
     retry_goes_on: Final = asyncio.Event()
+
+    async def only_the_retry_is_slow() -> None:
+        del data_lake.slow["call-1.json"]
+        _ = await retry_goes_on.wait()
+
     data_lake.busy_once.append("call-1.json")
-    logger.log_queue.append(older)
+    logger.log_queue.append(oldest)
     await logger.flush_queue()
-    data_lake.slow["call-1.json"] = retry_goes_on.wait
+    data_lake.slow["call-1.json"] = only_the_retry_is_slow
     retry: Final = asyncio.create_task(logger.retry_held_logs())
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
-    logger.log_queue.append(newer)
+    while "call-1.json" in data_lake.slow:
+        await asyncio.sleep(0)
+    logger.log_queue.append(middle)
 
     await asyncio.wait_for(logger.flush_queue(), timeout=5)
-    held_while_the_retry_was_writing: Final = [item.payload["status"] for item in logger._held]
-    data_lake.slow.clear()
+    stored_by_the_flush: Final = [json.loads(content)["status"] for content in data_lake.files.values()]
+    if another_worker_stores_a_newer_log:
+        other_worker.log_queue.append(newest)
+        await other_worker.flush_queue()
     retry_goes_on.set()
     await retry
     await logger.retry_held_logs()
 
-    assert held_while_the_retry_was_writing == ["success"]
-    assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
+    assert stored_by_the_flush == ["success"]
+    assert [json.loads(content)["status"] for content in data_lake.files.values()] == [
+        "newest" if another_worker_stores_a_newer_log else "success"
+    ]
     assert _waiting(logger) == []
 
 
@@ -1850,59 +1866,6 @@ async def test_subclass_whose_file_path_fails_for_one_log_still_uploads_the_logs
     await _log_and_flush(logger, _chat_events("chatcmpl-1", "chatcmpl-2", "chatcmpl-3"))
 
     assert _file_names(sorted(data_lake.files)) == ["chatcmpl-1.json", "chatcmpl-3.json"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("another_worker_stores_a_newer_log", [False, True])
-async def test_log_skipped_while_a_retry_writes_its_file_only_replaces_what_that_retry_stored(
-    data_lake, another_worker_stores_a_newer_log: bool
-):
-    """The skipped log is sent later than its flush, so with no condition it would write over a newer log that
-    another worker stored in the meantime"""
-    worker: Final = AzureBlobStorageLogger(clock=lambda: 1_000.0)
-    worker.azure_auth_token, worker.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
-    other_worker: Final = _logger_holding_a_token()
-    oldest, middle, newest = (
-        _queued_log(*_success_event({**_logged_request(object_key=None, payload_id="call-1"), "status": status}))
-        for status in ("failure", "success", "newest")
-    )
-    data_lake.busy_once.append("call-1.json")
-    worker.log_queue.append(oldest)
-    await worker.flush_queue()
-
-    async def a_flush_meets_the_file_being_written() -> None:
-        del data_lake.slow["call-1.json"]
-        worker.log_queue.append(middle)
-        await worker.flush_queue()
-
-    data_lake.slow["call-1.json"] = a_flush_meets_the_file_being_written
-    await worker.retry_held_logs()
-    if another_worker_stores_a_newer_log:
-        other_worker.log_queue.append(newest)
-        await other_worker.flush_queue()
-    await worker.retry_held_logs()
-
-    assert [json.loads(content)["status"] for content in data_lake.files.values()] == [
-        "newest" if another_worker_stores_a_newer_log else "success"
-    ]
-    assert _waiting(worker) == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("data_lake", ["entra"], indirect=True)
-async def test_entra_flush_sends_logs_with_no_condition_after_a_log_it_only_skipped(data_lake):
-    """A log whose file a retry is writing right now is skipped, which is not a failed upload"""
-    logger: Final = _logger_holding_a_token()
-    older, newer = _two_logs_of_one_file()
-    logger.log_queue.append(older)
-    await _flush(logger)
-    skipped: Final = _queued_log(*_chat_events("chatcmpl-1")[0])
-    logger._files_being_written.add(logger._file_path_of(skipped))
-    logger.log_queue.extend([skipped, newer])
-
-    await logger.flush_queue()
-
-    assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
 
 
 @pytest.mark.asyncio
