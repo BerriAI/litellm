@@ -39,6 +39,7 @@ class ListingFailure(str, Enum):
     REJECTED = "rejected"
     BAD_BODY = "bad_body"
     EMPTY = "empty"
+    UNNAMED = "unnamed"
     OTHER = "other"
 
 
@@ -120,7 +121,10 @@ def fetch_model_listing(
         return PiSyncError(f"Unexpected /v1/models response from the proxy: {e}", kind=ListingFailure.BAD_BODY)
     models: Final = tuple(dict.fromkeys(model for model in listing.data if model.id != ALL_PROXY_MODELS))
     if not models:
-        return PiSyncError("The proxy returned no models for your key.", kind=ListingFailure.EMPTY)
+        return PiSyncError(
+            "The proxy returned no models for your key.",
+            kind=ListingFailure.UNNAMED if listing.data else ListingFailure.EMPTY,
+        )
     return models
 
 

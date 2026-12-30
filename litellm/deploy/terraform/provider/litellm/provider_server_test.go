@@ -85,15 +85,14 @@ func TestModelAccessGroupsWithoutRefreshAfterUpgrade(t *testing.T) {
 		wantReads   int
 		wantPatch   []string
 	}{
-		"omitted keeps the model's groups":         {status: 200, reply: found(`, "access_groups": ["g1"]`), config: omitted, wantState: g1, wantPlanned: g1, wantReads: 1},
-		"omitted on a model without groups":        {status: 200, reply: found(""), config: omitted, wantState: none, wantPlanned: none, wantReads: 1},
-		"empty list removes the model's groups":    {status: 200, reply: found(`, "access_groups": ["g1"]`), config: none, wantState: g1, wantPlanned: none, wantReads: 1, wantPatch: []string{}},
-		"new list replaces the model's groups":     {status: 200, reply: found(`, "access_groups": ["g1"]`), config: g2, wantState: g1, wantPlanned: g2, wantReads: 1, wantPatch: []string{"g2"}},
-		"saved null is read again":                 {savedGroups: `, "access_groups": null`, status: 200, reply: found(`, "access_groups": ["g1"]`), config: omitted, wantState: g1, wantPlanned: g1, wantReads: 1},
-		"saved groups are not read again":          {savedGroups: `, "access_groups": ["g2"]`, status: 200, reply: found(`, "access_groups": ["g1"]`), config: omitted, wantState: g2, wantPlanned: g2},
-		"saved empty list is not read again":       {savedGroups: `, "access_groups": []`, status: 200, reply: found(`, "access_groups": ["g1"]`), config: omitted, wantState: none, wantPlanned: none},
-		"unreadable groups are planned as unknown": {status: 500, reply: `{}`, config: omitted, wantState: omitted, wantPlanned: cty.UnknownVal(groupsType), wantReads: 1},
-		"missing model is planned as unknown":      {status: 200, reply: `{"data": []}`, config: omitted, wantState: omitted, wantPlanned: cty.UnknownVal(groupsType), wantReads: 1},
+		"omitted keeps the model's groups":      {status: 200, reply: found(`, "access_groups": ["g1"]`), config: omitted, wantState: g1, wantPlanned: g1, wantReads: 1},
+		"omitted on a model without groups":     {status: 200, reply: found(""), config: omitted, wantState: none, wantPlanned: none, wantReads: 1},
+		"empty list removes the model's groups": {status: 200, reply: found(`, "access_groups": ["g1"]`), config: none, wantState: g1, wantPlanned: none, wantReads: 1, wantPatch: []string{}},
+		"new list replaces the model's groups":  {status: 200, reply: found(`, "access_groups": ["g1"]`), config: g2, wantState: g1, wantPlanned: g2, wantReads: 1, wantPatch: []string{"g2"}},
+		"saved null is read again":              {savedGroups: `, "access_groups": null`, status: 200, reply: found(`, "access_groups": ["g1"]`), config: omitted, wantState: g1, wantPlanned: g1, wantReads: 1},
+		"saved groups are not read again":       {savedGroups: `, "access_groups": ["g2"]`, status: 200, reply: found(`, "access_groups": ["g1"]`), config: omitted, wantState: g2, wantPlanned: g2},
+		"saved empty list is not read again":    {savedGroups: `, "access_groups": []`, status: 200, reply: found(`, "access_groups": ["g1"]`), config: omitted, wantState: none, wantPlanned: none},
+		"missing model is planned as unknown":   {status: 200, reply: `{"data": []}`, config: omitted, wantState: omitted, wantPlanned: cty.UnknownVal(groupsType), wantReads: 1},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -173,6 +172,62 @@ func TestModelAccessGroupsWithoutRefreshAfterUpgrade(t *testing.T) {
 			failOnDiagnostics(t, "apply", err, apply.Diagnostics)
 			if patched == nil || strings.Join(patched, ",") != strings.Join(tc.wantPatch, ",") {
 				t.Errorf("sent access_groups %#v, want %#v", patched, tc.wantPatch)
+			}
+		})
+	}
+}
+
+func TestUnreadableModelAccessGroupsStopTheRun(t *testing.T) {
+	replies := map[string]struct {
+		status int
+		reply  string
+	}{
+		"server error":  {status: 500, reply: `{}`},
+		"not permitted": {status: 403, reply: `{"error": {"message": "not allowed"}}`},
+		"broken reply":  {status: 200, reply: `{"data": [`},
+	}
+	for name, tc := range replies {
+		t.Run(name, func(t *testing.T) {
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.reply)
+			}))
+			defer proxy.Close()
+			ctx := context.Background()
+			server := configuredProviderServer(t, proxy.URL)
+			modelType := resourceLiteLLMModel().CoreConfigSchema().ImpliedType()
+			upgrade, err := server.UpgradeResourceState(ctx, &tfprotov5.UpgradeResourceStateRequest{
+				TypeName: "litellm_model",
+				RawState: &tfprotov5.RawState{JSON: []byte(`{"id": "model-123", "model_name": "sonnet", "custom_llm_provider": "anthropic", "base_model": "claude-sonnet-4-5"}`)},
+			})
+			failOnDiagnostics(t, "upgrade of a model that may not be planned, such as one a removed block forgets", err, upgrade.Diagnostics)
+			state := decodeDynamicValue(t, upgrade.UpgradedState, modelType)
+
+			config := nullObject(modelType, map[string]cty.Value{
+				"model_name":          cty.StringVal("sonnet"),
+				"custom_llm_provider": cty.StringVal("anthropic"),
+				"base_model":          cty.StringVal("claude-sonnet-4-5"),
+			})
+			plan, err := server.PlanResourceChange(ctx, &tfprotov5.PlanResourceChangeRequest{
+				TypeName:         "litellm_model",
+				PriorState:       upgrade.UpgradedState,
+				ProposedNewState: dynamicValue(t, state),
+				Config:           dynamicValue(t, config),
+			})
+			if err != nil {
+				t.Fatalf("plan returned %v, want an error diagnostic", err)
+			}
+			if plan.PlannedState != nil {
+				t.Errorf("returned a plan Terraform would use without the model's groups")
+			}
+			failed := false
+			for _, d := range plan.Diagnostics {
+				if d.Severity == tfprotov5.DiagnosticSeverityError && strings.Contains(d.Detail, "model-123") {
+					failed = true
+				}
+			}
+			if !failed {
+				t.Errorf("diagnostics %#v, want an error naming the model", plan.Diagnostics)
 			}
 		})
 	}

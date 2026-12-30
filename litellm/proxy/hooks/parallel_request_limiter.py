@@ -439,8 +439,8 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                 counter_key=key_model_counter,
                 current=cache_objects["request_count_api_key_model"],
                 max_parallel_requests=sys.maxsize,
-                tpm_limit=model_limits.tpm_limit or sys.maxsize,
-                rpm_limit=model_limits.rpm_limit or sys.maxsize,
+                tpm_limit=_limit_or_unlimited(model_limits.tpm_limit),
+                rpm_limit=_limit_or_unlimited(model_limits.rpm_limit),
             )
             if model_limits is not None
             else None,
