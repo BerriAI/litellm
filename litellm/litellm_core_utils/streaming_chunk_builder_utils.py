@@ -37,6 +37,7 @@ from litellm.litellm_core_utils.hidden_params import (
 )
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import partition_annotations
 from litellm.litellm_core_utils.model_cost_table import published
+from litellm.litellm_core_utils.per_call_pricing import custom_pricing_sets_a_rate
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_content_from_model_response,  # pyright: ignore[reportUnknownVariableType]  # response param accepts an untyped dict
 )
@@ -1709,6 +1710,7 @@ def _custom_price_beats_provider_cost(response: ModelResponse, logging_obj: Opti
     router_model_id: Final = logging_obj.get_router_model_id()
     return provider_stated_cost_is_overridden(
         custom_pricing=custom_pricing,
+        custom_pricing_sets_a_rate=custom_pricing_sets_a_rate(getattr(logging_obj, "litellm_params", None)),
         custom_cost_per_token=logging_obj.custom_cost_per_token if custom_pricing else None,
         custom_cost_per_second=logging_obj.custom_cost_per_second if custom_pricing else None,
         requested_model_info_override=logging_obj.custom_model_info

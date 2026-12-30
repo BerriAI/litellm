@@ -19,7 +19,9 @@ from collections.abc import Callable, Mapping
 from decimal import Decimal
 from typing import Final, NoReturn
 
+import httpx
 import pytest
+import respx
 import time_machine
 
 import litellm
@@ -3380,3 +3382,187 @@ def test_a_router_deployment_registers_a_datetime_in_its_model_info(monkeypatch:
     assert litellm.model_cost["lit-datetime-deployment"]["created_at"] == created_at
     assert litellm.model_cost["lit-datetime-deployment"]["input_cost_per_token"] == 1e-06
     del router
+
+
+_UPSTREAM_PROXY: Final = "http://upstream-litellm-proxy.test"
+_UPSTREAM_STATED_COST: Final = 0.000264
+_NOT_A_RATE: Final = (
+    pytest.param({"output_vector_size": 3}, id="output_vector_size"),
+    pytest.param({"regional_processing_uplift_multiplier_eu": 1.1}, id="regional_processing_uplift_eu"),
+    pytest.param({"regional_processing_uplift_multiplier_us": 1.1}, id="regional_processing_uplift_us"),
+    pytest.param({"fedramp_uplift_multiplier": 1.1}, id="fedramp_uplift"),
+    pytest.param({"regional_endpoint_uplift_multiplier": 1.1}, id="regional_endpoint_uplift"),
+    pytest.param({"background_completion_window_discount_multiplier_2h": 0.75}, id="background_discount_2h"),
+    pytest.param({"background_completion_window_discount_multiplier_8h": 0.5}, id="background_discount_8h"),
+)
+_UPSTREAM_BODIES: Final[Mapping[str, tuple[str, Mapping[str, object]]]] = {
+    "completion": (
+        "/chat/completions",
+        {
+            "id": "chatcmpl-upstream",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "upstream-chat",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 14, "completion_tokens": 1, "total_tokens": 15},
+        },
+    ),
+    "embedding": (
+        "/embeddings",
+        {
+            "object": "list",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+            "model": "upstream-embed",
+            "usage": {"prompt_tokens": 1, "total_tokens": 1},
+        },
+    ),
+    "responses": (
+        "/responses",
+        {
+            "id": "resp_upstream",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "model": "upstream-chat",
+            "output": [
+                {
+                    "type": "message",
+                    "id": "msg_1",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+                }
+            ],
+            "usage": {"input_tokens": 14, "output_tokens": 1, "total_tokens": 15},
+        },
+    ),
+    "decisions": (
+        "/v1/decisions",
+        {
+            "model": "upstream-decide",
+            "answers": [{"type": "predicate", "name": "is_defect", "probability": 0.97}],
+            "usage": {"input_tokens": 158, "output_tokens": 0, "total_tokens": 158},
+        },
+    ),
+}
+
+
+def _mock_upstream_proxy(respx_mock: respx.MockRouter, call: str, stated_cost: float | None) -> None:
+    path, body = _UPSTREAM_BODIES[call]
+    headers: Final = {} if stated_cost is None else {"x-litellm-response-cost": str(stated_cost)}
+    respx_mock.post(f"{_UPSTREAM_PROXY}{path}").mock(return_value=httpx.Response(200, json=body, headers=headers))
+
+
+def _call_litellm_proxy(call: str, pricing: Mapping[str, object]) -> object:
+    target: Final = {"api_base": _UPSTREAM_PROXY, "api_key": "<API_KEY>", **pricing}
+    match call:
+        case "completion":
+            return litellm.completion(
+                model="litellm_proxy/upstream-chat", messages=[{"role": "user", "content": "hi"}], **target
+            )
+        case "embedding":
+            return litellm.embedding(model="litellm_proxy/upstream-embed", input=["hi"], **target)
+        case "responses":
+            return litellm.responses(model="litellm_proxy/upstream-chat", input="hi", **target)
+        case _:
+            return litellm.decisions(
+                model="litellm_proxy/upstream-decide",
+                input="The package arrived broken.",
+                questions=[{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+                **target,
+            )
+
+
+def _billed(response: object) -> object:
+    hidden_params: Final = getattr(response, "_hidden_params")
+    assert isinstance(hidden_params, Mapping)
+    return hidden_params.get("response_cost")
+
+
+@pytest.mark.parametrize("not_a_rate", _NOT_A_RATE)
+@pytest.mark.parametrize("stated_cost", [_UPSTREAM_STATED_COST, None], ids=["upstream_states_cost", "no_stated_cost"])
+@pytest.mark.parametrize("call", ["completion", "embedding", "responses", "decisions"])
+def test_litellm_proxy_call_sending_only_a_price_adjuster_bills_like_one_sending_no_price(
+    respx_mock: respx.MockRouter, call: str, stated_cost: float | None, not_a_rate: Mapping[str, float]
+) -> None:
+    _mock_upstream_proxy(respx_mock, call, stated_cost)
+
+    unpriced: Final = _call_litellm_proxy(call, {})
+    adjusted: Final = _call_litellm_proxy(call, not_a_rate)
+
+    assert _billed(adjusted) == _billed(unpriced)
+    if stated_cost is not None:
+        assert _billed(adjusted) == pytest.approx(stated_cost)
+
+
+@pytest.mark.parametrize("call", ["completion", "embedding", "responses"])
+def test_litellm_proxy_call_sending_a_rate_beside_an_uplift_bills_its_rate_over_the_stated_cost(
+    respx_mock: respx.MockRouter, call: str
+) -> None:
+    _mock_upstream_proxy(respx_mock, call, _UPSTREAM_STATED_COST)
+
+    response: Final = _call_litellm_proxy(
+        call, {"input_cost_per_token": 1e-3, "output_cost_per_token": 0.0, "regional_processing_uplift_multiplier_eu": 1.1}
+    )
+
+    prompt_tokens: Final = {"completion": 14, "embedding": 1, "responses": 14}[call]
+    assert _billed(response) == pytest.approx(prompt_tokens * 1e-3)
+
+
+@pytest.mark.parametrize(
+    "deployment_rates",
+    [
+        pytest.param({}, id="unpriced_deployment"),
+        pytest.param({"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}, id="priced_deployment"),
+    ],
+)
+@pytest.mark.parametrize("not_a_rate", _NOT_A_RATE)
+@pytest.mark.parametrize("call", ["completion", "embedding"])
+def test_router_call_sending_only_a_price_adjuster_bills_the_upstreams_stated_cost(
+    respx_mock: respx.MockRouter, call: str, not_a_rate: Mapping[str, float], deployment_rates: Mapping[str, float]
+) -> None:
+    _mock_upstream_proxy(respx_mock, call, _UPSTREAM_STATED_COST)
+    backend: Final = "litellm_proxy/upstream-chat" if call == "completion" else "litellm_proxy/upstream-embed"
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "upstream",
+                "litellm_params": {
+                    "model": backend,
+                    "api_base": _UPSTREAM_PROXY,
+                    "api_key": "<API_KEY>",
+                    **deployment_rates,
+                },
+            }
+        ]
+    )
+
+    response: Final = (
+        router.completion(model="upstream", messages=[{"role": "user", "content": "hi"}], **not_a_rate)
+        if call == "completion"
+        else router.embedding(model="upstream", input=["hi"], **not_a_rate)
+    )
+
+    assert _billed(response) == pytest.approx(_UPSTREAM_STATED_COST)
+
+
+def test_mapped_model_sending_only_an_uplift_bills_the_cost_map_rates_with_that_uplift() -> None:
+    def billed(**pricing: float) -> object:
+        return _billed(
+            litellm.completion(
+                model="openai/gpt-5.4-mini",
+                api_base="https://eu.api.openai.com/v1",
+                api_key="<API_KEY>",
+                messages=[{"role": "user", "content": "hi"}],
+                mock_response=ModelResponse(
+                    model="gpt-5.4-mini", usage=Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100)
+                ),
+                **pricing,
+            )
+        )
+
+    unadjusted: Final = billed(regional_processing_uplift_multiplier_eu=1.0)
+    adjusted: Final = billed(regional_processing_uplift_multiplier_eu=1.5)
+
+    assert isinstance(unadjusted, float) and unadjusted > 0
+    assert adjusted == pytest.approx(unadjusted * 1.5)

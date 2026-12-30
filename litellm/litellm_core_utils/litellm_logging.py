@@ -214,7 +214,7 @@ from litellm.litellm_core_utils.logging_utils import (
     truncate_base64_in_messages_async,
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
-from litellm.litellm_core_utils.per_call_pricing import without_request_price_mark
+from litellm.litellm_core_utils.per_call_pricing import custom_pricing_sets_a_rate, without_request_price_mark
 from litellm.litellm_core_utils.provider_error_fields import relayed_provider_specific_fields
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
@@ -3701,6 +3701,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 and reported_cost >= 0
                 and not provider_stated_cost_is_overridden(
                     custom_pricing=custom_pricing,
+                    custom_pricing_sets_a_rate=custom_pricing_sets_a_rate(getattr(self, "litellm_params", None)),
                     custom_cost_per_token=self.custom_cost_per_token if custom_pricing else None,
                     custom_cost_per_second=self.custom_cost_per_second if custom_pricing else None,
                     requested_model_info_override=self.custom_model_info

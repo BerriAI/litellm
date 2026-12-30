@@ -20,6 +20,7 @@ from litellm.cost.shared.model_resolution import (
 from litellm.cost.shared.response_costs import provider_stated_cost_is_overridden
 from litellm.litellm_core_utils.litellm_logging import router_pricing_provider, use_custom_pricing_for_model
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import ModelServer, deployment_server
+from litellm.litellm_core_utils.per_call_pricing import custom_pricing_sets_a_rate
 from litellm.litellm_core_utils.ptu_pricing import declares_ptu, is_ptu_cost_attribution_enabled, ptu_terms
 from litellm.proxy.auth.model_checks import catalog_entry
 from litellm.router_rust.surface.registry import cost_map_backend_model
@@ -272,6 +273,7 @@ def runtime_pricing(
         request_dependent=not custom_pricing and base_model is None,
         provider_cost_beats_custom_price=not provider_stated_cost_is_overridden(
             custom_pricing=custom_pricing,
+            custom_pricing_sets_a_rate=custom_pricing_sets_a_rate(request_params),
             custom_cost_per_token=None,
             custom_cost_per_second=None,
             requested_model_info_override=None,

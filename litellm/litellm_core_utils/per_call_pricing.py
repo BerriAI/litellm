@@ -1,6 +1,6 @@
 """The price entry for a single call that sets its own custom pricing, built without writing ``litellm.model_cost``."""
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Final, Literal
 
 from pydantic import TypeAdapter
@@ -8,7 +8,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm.cost.shared.rate_keys import without_cache_thresholds_the_entry_replaces
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.types.utils import CustomPricingLiteLLMParams, ModelInfo
+from litellm.types.utils import DEPLOYMENT_SCOPED_PRICING_FIELDS, CustomPricingLiteLLMParams, ModelInfo
 
 _STR_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO: Final = TypeAdapter(ModelInfo)
@@ -26,6 +26,7 @@ _NOT_A_RATE: Final = frozenset(
     }
 )
 _RATE_FIELDS: Final = tuple(field for field in CustomPricingLiteLLMParams.model_fields if field not in _NOT_A_RATE)
+_MODEL_INFO_RATE_FIELDS: Final = (*_RATE_FIELDS, *DEPLOYMENT_SCOPED_PRICING_FIELDS)
 
 
 def model_info_with_request_prices(
@@ -48,6 +49,35 @@ def request_set_prices(kwargs: Mapping[str, object]) -> bool:
         and model_info.get(_REQUEST_SET_PRICES) is True
         and _router_deployment_model_info(kwargs) is not None
     )
+
+
+def custom_pricing_sets_a_rate(litellm_params: object) -> bool:
+    """Whether a call's custom pricing names a price, in its params or the ``model_info`` its metadata carries. An
+    uplift or vector size only adjusts a price, so alone it leaves the provider's stated total in force."""
+    params: Final = as_str_mapping(litellm_params) or {}
+    return _names_a_rate(params, _RATE_FIELDS) or any(
+        _names_a_rate(model_info, _MODEL_INFO_RATE_FIELDS) for model_info in _metadata_model_infos(params)
+    )
+
+
+def per_call_prices_beat_provider_total(kwargs: Mapping[str, object]) -> bool:
+    """Whether the call's per-call price entry beats the provider's total: on a Router call when its own request sent
+    a price, and on any other call when its pricing names one."""
+    if _router_deployment_model_info(kwargs) is None:
+        return custom_pricing_sets_a_rate(kwargs)
+    return request_set_prices(kwargs)
+
+
+def _names_a_rate(fields: Mapping[str, object], rate_fields: tuple[str, ...]) -> bool:
+    return any(fields.get(field) is not None for field in rate_fields)
+
+
+def _metadata_model_infos(fields: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+    model_infos: Final = (
+        as_str_mapping((as_str_mapping(fields.get(key)) or {}).get("model_info"))
+        for key in ("litellm_metadata", "metadata")
+    )
+    return (model_info for model_info in model_infos if model_info is not None)
 
 
 def without_request_price_mark(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
@@ -99,6 +129,9 @@ def per_call_model_info(
     }
     if not custom:
         return None
+    row: Final = _catalog_row(model, custom_llm_provider)
+    if row is None and not _names_a_rate(custom, _RATE_FIELDS) and not _names_a_rate(registered or {}, _RATE_FIELDS):
+        return None
     unmapped: Final[Mapping[str, object]] = {
         "key": model,
         "max_tokens": None,
@@ -110,14 +143,14 @@ def per_call_model_info(
         "mode": mode,
         "supported_openai_params": None,
     }
-    row: Final = _catalog_row(model, custom_llm_provider) or unmapped
+    priced_row: Final = row or unmapped
     catalog: Final = (
         {
-            **without_cache_thresholds_the_entry_replaces(row, registered),
+            **without_cache_thresholds_the_entry_replaces(priced_row, registered),
             **{key: value for key, value in registered.items() if value is not None},
         }
         if registered
-        else row
+        else priced_row
     )
     return _MODEL_INFO.validate_python(
         {

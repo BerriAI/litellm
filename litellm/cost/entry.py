@@ -89,6 +89,7 @@ from litellm.litellm_core_utils.core_helpers import (
     claude_subscription_usage,
 )
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
+from litellm.litellm_core_utils.per_call_pricing import custom_pricing_sets_a_rate
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
 from litellm.types.extraction import ExtractionResponse
@@ -435,6 +436,8 @@ def completion_cost(
     # A request price is a set of rates, so it still runs through the route below. It only stops the provider's total.
     provider_cost_is_overridden: Final = provider_stated_cost_is_overridden(
         custom_pricing=custom_pricing,
+        custom_pricing_sets_a_rate=litellm_logging_obj is None
+        or custom_pricing_sets_a_rate(attribute_or_none(litellm_logging_obj, "litellm_params")),
         custom_cost_per_token=custom_cost_per_token,
         custom_cost_per_second=custom_cost_per_second,
         requested_model_info_override=requested_model_info_override
