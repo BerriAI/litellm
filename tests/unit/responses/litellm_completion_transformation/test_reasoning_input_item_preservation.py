@@ -1754,12 +1754,12 @@ _SCRIPT_WRITTEN_THEN_RUN: Final = (
 @pytest.mark.parametrize(
     ("request_fields", "sent_container"),
     [
-        pytest.param(MappingProxyType({}), "container_calc", id="the-container-the-turn-ran-in"),
+        pytest.param(MappingProxyType({}), None, id="a-new-container"),
         pytest.param(MappingProxyType({"container": "container_own"}), "container_own", id="the-request-container"),
     ],
 )
-async def test_a_follow_up_to_a_claude_code_turn_runs_in_the_container_that_wrote_its_files(
-    request_fields: Mapping[str, object], sent_container: str
+async def test_a_follow_up_to_a_finished_code_turn_gets_a_new_container_unless_the_request_names_one(
+    request_fields: Mapping[str, object], sent_container: str | None
 ) -> None:
     server: Final = _ScriptedClaudeTurn(_SCRIPT_WRITTEN_THEN_RUN)
 
@@ -1769,6 +1769,11 @@ async def test_a_follow_up_to_a_claude_code_turn_runs_in_the_container_that_wrot
 
 
 _DEPLOYMENT_A: Final = MappingProxyType({"litellm_metadata": {"model_info": {"id": "claude-deployment-a"}}})
+_SCRIPT_WRITTEN_THEN_A_RUN_BESIDE_THE_LOOKUP: Final = (
+    *_SCRIPT_WRITTEN_THEN_RUN[:-1],
+    _bash("again", "python3 /tmp/calc.py"),
+    _SCRIPT_WRITTEN_THEN_RUN[-1],
+)
 
 
 @pytest.mark.asyncio
@@ -1802,7 +1807,7 @@ _DEPLOYMENT_A: Final = MappingProxyType({"litellm_metadata": {"model_info": {"id
 async def test_a_follow_up_names_a_container_only_to_the_deployment_that_issued_it(
     follow_up_deployment: Mapping[str, object], sent_container: str | None
 ) -> None:
-    server: Final = _ScriptedClaudeTurn(_SCRIPT_WRITTEN_THEN_RUN)
+    server: Final = _ScriptedClaudeTurn(_SCRIPT_WRITTEN_THEN_A_RUN_BESIDE_THE_LOOKUP)
     request: Final = {
         "model": "anthropic/claude-opus-5-6",
         "api_key": "anthropic-test-key",
@@ -1908,7 +1913,7 @@ async def test_a_code_call_claude_wrote_beside_a_client_call_goes_back_unrun_and
         "role": "assistant",
         "content": list(_RESULT_OF_THE_EARLIER_CODE_CALL),
     }
-    assert server.request_bodies[2].get("container") == "container_calc"
+    assert [server.request_bodies[1].get("container"), server.request_bodies[2].get("container")] == [None, None]
 
 
 _CODE_RUN_BETWEEN_TEXTS_BEFORE_THINKING: Final = (

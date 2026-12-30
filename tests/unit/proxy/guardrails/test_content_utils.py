@@ -1276,7 +1276,8 @@ def test_inspection_reads_the_code_steps_a_reasoning_item_carries_to_claude():
     assert f"{_CODE_STEP_MARKER}\n" in list(iter_message_text(data))
     assert build_inspection_messages(data) == [
         {"role": "user", "content": "Read /tmp/note.txt with code."},
-        {"role": "tool", "content": f"cat /tmp/note.txt\n{_CODE_STEP_MARKER}\n"},
+        {"role": "tool", "content": "cat /tmp/note.txt"},
+        {"role": "tool", "content": f"{_CODE_STEP_MARKER}\n"},
         {"role": "user", "content": "What did it say?"},
     ]
 

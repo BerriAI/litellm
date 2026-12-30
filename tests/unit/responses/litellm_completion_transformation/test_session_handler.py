@@ -4292,7 +4292,7 @@ _SCRIPT_WRITTEN_THEN_RUN: Final = (
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
-async def test_a_previous_response_id_turn_runs_in_the_container_that_wrote_its_files(
+async def test_a_previous_response_id_turn_after_finished_code_runs_gets_a_new_container(
     stream: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     logged_turns: Final = _LoggedTurns()
@@ -4317,10 +4317,15 @@ async def test_a_previous_response_id_turn_runs_in_the_container_that_wrote_its_
             )
         )
 
-    assert server.request_bodies[1].get("container") == "container_calc"
+    assert server.request_bodies[1].get("container") is None
 
 
 _DEPLOYMENT_A: Final = MappingProxyType({"litellm_metadata": {"model_info": {"id": "claude-deployment-a"}}})
+_SCRIPT_WRITTEN_THEN_A_RUN_BESIDE_THE_LOOKUP: Final = (
+    *_SCRIPT_WRITTEN_THEN_RUN[:-1],
+    _claude_bash("again", "python3 /tmp/calc.py"),
+    _SCRIPT_WRITTEN_THEN_RUN[-1],
+)
 
 
 @pytest.mark.asyncio
@@ -4355,7 +4360,7 @@ async def test_a_previous_response_id_turn_names_a_container_only_to_the_deploym
 ) -> None:
     logged_turns: Final = _LoggedTurns()
     monkeypatch.setattr(litellm, "callbacks", [logged_turns])
-    server: Final = _ScriptedClaudeConversation(_SCRIPT_WRITTEN_THEN_RUN)
+    server: Final = _ScriptedClaudeConversation(_SCRIPT_WRITTEN_THEN_A_RUN_BESIDE_THE_LOOKUP)
     transport: Final = _scripted_transport(server, False)
     first: Final = await _completed(
         await litellm.aresponses(

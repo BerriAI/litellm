@@ -122,6 +122,7 @@ from litellm.responses.litellm_completion_transformation.session_handler import 
 )
 from litellm.responses.utils import ResponsesAPIRequestUtils, held_by_a_provider
 from litellm.types.llms.anthropic import (
+    ANTHROPIC_CODE_EXECUTION_TOOL_NAMES,
     ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX,
     AnthropicToolSearchToolRegex,
     claude_hosted_web_tool_call,
@@ -196,7 +197,12 @@ from .code_execution_containers import (
     containers_of_code_runs,
     offers_code_execution,
 )
-from .code_execution_steps import WrittenPiece, code_execution_blocks, turn_in_written_order
+from .code_execution_steps import (
+    WrittenPiece,
+    code_execution_blocks,
+    is_code_execution_result,
+    turn_in_written_order,
+)
 from .compaction_items import (
     carries_only_compaction,
     compaction_output_item,
@@ -939,6 +945,34 @@ def _server_tool_use_of_call(call: ChatCompletionAssistantToolCall) -> Mapping[s
 def _blocks_sent_in(message: object) -> Iterator[Mapping[str, object]]:
     yield from map(_server_tool_use_of_call, anthropic_server_tool_call_params(message))
     yield from filter(None, map(as_str_mapping, as_object_list(message_field(message, "content")) or ()))
+
+
+def _is_code_call(block: Mapping[str, object]) -> bool:
+    return block.get("type") == "server_tool_use" and block.get("name") in ANTHROPIC_CODE_EXECUTION_TOOL_NAMES
+
+
+def _code_results_sent_in(message: object) -> Iterator[Mapping[str, object]]:
+    fields: Final = as_str_mapping(message_field(message, "provider_specific_fields")) or {}
+    yield from filter(None, map(as_str_mapping, as_object_list(fields.get("tool_results")) or ()))
+    yield from filter(None, map(as_str_mapping, as_object_list(message_field(message, "content")) or ()))
+
+
+def awaits_a_code_run(messages: Sequence[object]) -> bool:
+    """
+    Whether a code call the messages send back to Claude has no result yet.
+    Claude runs such a call in the container it was written for, so only then
+    does a follow-up name that container; once every run finished, it gets a
+    new one, since the old one may be gone by the time the conversation resumes.
+    """
+    calls: Final = frozenset(
+        block.get("id") for block in chain.from_iterable(map(_blocks_sent_in, messages)) if _is_code_call(block)
+    )
+    results: Final = frozenset(
+        result.get("tool_use_id")
+        for result in chain.from_iterable(map(_code_results_sent_in, messages))
+        if is_code_execution_result(result)
+    )
+    return bool(calls - results)
 
 
 def _bash_command_sent(block: Mapping[str, object]) -> tuple[str, str] | None:
@@ -2317,7 +2351,7 @@ class LiteLLMCompletionResponsesConfig:
                     custom_llm_provider,
                     request_kwargs,
                 )
-                if builds_anthropic_request
+                if builds_anthropic_request and awaits_a_code_run(converted_messages)
                 else None
             ),
             # litellm specific params
@@ -2696,7 +2730,7 @@ class LiteLLMCompletionResponsesConfig:
                 provider,
                 request_kwargs,
             )
-            if builds_anthropic_request
+            if builds_anthropic_request and awaits_a_code_run(combined_messages)
             else None
         )
         chain_session: Final = chat_completion_session.get("litellm_session_id")

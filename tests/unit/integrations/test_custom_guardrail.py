@@ -4852,9 +4852,10 @@ def test_responses_guardrail_messages_read_the_code_steps_claude_is_sent_back() 
     assert [(message["role"], message.get("tool_call_id")) for message in messages] == [
         ("user", None),
         ("tool", "srvtoolu_note"),
+        ("tool", "srvtoolu_note"),
         ("user", None),
     ]
-    assert messages[1]["content"] == [
-        {"type": "text", "text": "cat /tmp/note.txt"},
-        {"type": "text", "text": "ZEBRA-4471\n"},
+    assert [messages[1]["content"], messages[2]["content"]] == [
+        [{"type": "text", "text": "cat /tmp/note.txt"}],
+        [{"type": "text", "text": "ZEBRA-4471\n"}],
     ]

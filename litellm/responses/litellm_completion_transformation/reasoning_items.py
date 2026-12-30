@@ -191,14 +191,18 @@ def code_step_groups(encrypted_content: object) -> CodeStepGroups:
 
 
 def code_step_rows(encrypted_content: object) -> tuple[ChatCompletionToolMessage, ...]:
-    """A ``tool`` row per code execution step, holding the texts the step carries to Claude."""
+    """
+    A ``tool`` row per text a code execution step carries to Claude, named by
+    the step, in the order Claude wrote them. One text a row, since a guardrail
+    that rewrites a row hands it back as one text.
+    """
     return tuple(
         ChatCompletionToolMessage(
             role="tool",
-            tool_call_id=step_id,
-            content=[ChatCompletionTextObject(type="text", text=text.text) for text in texts],
+            tool_call_id=text.step_id,
+            content=[ChatCompletionTextObject(type="text", text=text.text)],
         )
-        for step_id, texts in code_step_groups(encrypted_content)
+        for text in code_step_texts(encrypted_content)
     )
 
 

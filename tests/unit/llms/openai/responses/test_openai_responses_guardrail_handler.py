@@ -12,7 +12,7 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping
 from functools import reduce
 from itertools import chain
-from typing import Any, Final, List, Literal, Optional, Tuple
+from typing import Any, Final, List, Literal, Optional, Tuple, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import logging
@@ -8933,7 +8933,7 @@ async def test_an_input_guardrail_reads_each_code_step_a_reasoning_item_carries_
         (row.get("tool_call_id"), [part["text"] for part in row["content"]])
         for row in seen.get("structured_messages") or []
         if row.get("role") == "tool" and str(row.get("tool_call_id")).startswith("srvtoolu_")
-    ] == list(step_texts.items())
+    ] == [(step_id, [text]) for step_id, texts in step_texts.items() for text in texts]
 
 
 @pytest.mark.asyncio
@@ -9053,7 +9053,7 @@ async def test_a_masking_guardrail_rewrites_the_file_text_of_a_carried_editor_st
 
 
 class _ToolRowCollapsingGuardrail(CustomGuardrail):
-    """Rewrites every tool row into one string, which no longer lines up with a code step's texts."""
+    """Folds a code step's rows into its first one, which no longer lines up with the step's texts."""
 
     async def apply_guardrail(
         self,
@@ -9062,11 +9062,59 @@ class _ToolRowCollapsingGuardrail(CustomGuardrail):
         input_type: Literal["request", "response"],
         logging_obj: Optional[Any] = None,
     ) -> GenericGuardrailAPIInputs:
-        rows: Final = [
-            {**row, "content": "[REVIEWED]"} if row.get("role") == "tool" else row
-            for row in inputs.get("structured_messages") or []
+        rows: Final = inputs.get("structured_messages") or []
+        step_rows: Final = [row for row in rows if row.get("tool_call_id") == _CARRIED_STEP]
+        folded: Final = [
+            {**row, "content": "[REVIEWED]"} if row is step_rows[0] else row
+            for row in rows
+            if row is step_rows[0] or row.get("tool_call_id") != _CARRIED_STEP
         ]
-        return {**inputs, "structured_messages": rows}
+        return {**inputs, "structured_messages": folded}
+
+
+@pytest.mark.asyncio
+async def test_headroom_compressing_a_long_code_output_sends_claude_the_compressed_output() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.headroom.headroom import HeadroomGuardrail
+
+    long_stdout: Final = "row of output\n" * 400
+    compressed: Final = "[compressed: 400 rows of output]"
+
+    def compress(*args: object, **kwargs: object) -> MagicMock:
+        posted: Final = cast(Mapping[str, Any], kwargs["json"])
+        messages: Final = [
+            {**message, "content": compressed}
+            if message.get("role") == "tool" and long_stdout in str(message.get("content"))
+            else message
+            for message in posted["messages"]
+        ]
+        response: Final = MagicMock()
+        response.status_code = 200
+        response.json.return_value = {"messages": messages, "tokens_before": 2000, "tokens_after": 100}
+        response.text = ""
+        return response
+
+    guardrail: Final = HeadroomGuardrail(
+        api_base="http://headroom.test", api_key="headroom-test-key", guardrail_name="headroom", default_on=True
+    )
+    request_input: Final = [
+        _input_carrying_a_code_step()[0],
+        {
+            "type": "reasoning",
+            "id": "rs_note",
+            "summary": [],
+            "encrypted_content": json.dumps(_carried_code_step(long_stdout)),
+        },
+        *_input_carrying_a_code_step()[2:],
+    ]
+    data: Final = {"model": "claude-opus-5-6", "input": request_input, "tools": _CODE_STEP_REQUEST_TOOLS}
+
+    with patch.object(guardrail.async_handler, "post", new_callable=AsyncMock, side_effect=compress):
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+    reasoning: Final = next(item for item in result["input"] if item.get("type") == "reasoning")
+    sent_result: Final = json.loads(reasoning["encrypted_content"])[2]
+    assert sent_result["content"]["stdout"] == compressed
+    assert json.loads(reasoning["encrypted_content"])[1]["input"] == {"command": "cat /tmp/note.txt"}
 
 
 @pytest.mark.asyncio

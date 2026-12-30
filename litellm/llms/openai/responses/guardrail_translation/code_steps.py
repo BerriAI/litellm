@@ -53,14 +53,18 @@ def code_step_row_rewrites(
     """
     groups: Final = dict(chain.from_iterable(map(code_step_groups, input_items)))
     rows: Final = tuple(
-        (texts, message_slot_texts(message))
+        (str(stream_item_field(message, "tool_call_id")), message_slot_texts(message))
         for message in messages
         if _is_code_step_row(message, frozenset(groups))
-        and (texts := groups.get(str(stream_item_field(message, "tool_call_id")))) is not None
     )
-    if any(len(texts) != len(returned) for texts, returned in rows):
+    returned: Final = {step_id: _step_slots(rows, step_id) for step_id in dict.fromkeys(step_id for step_id, _ in rows)}
+    if any(len(groups[step_id]) != len(slots) for step_id, slots in returned.items()):
         return None
-    return tuple(chain.from_iterable(_rewritten_texts(texts, returned) for texts, returned in rows))
+    return tuple(chain.from_iterable(_rewritten_texts(groups[step_id], slots) for step_id, slots in returned.items()))
+
+
+def _step_slots(rows: Sequence[tuple[str, tuple[str, ...]]], step_id: str) -> tuple[str, ...]:
+    return tuple(chain.from_iterable(slots for row_step_id, slots in rows if row_step_id == step_id))
 
 
 def _rewritten_texts(texts: Sequence[CodeStepText], returned: Sequence[str]) -> tuple[CodeStepText, ...]:
