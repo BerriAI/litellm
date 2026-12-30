@@ -115,6 +115,7 @@ from litellm.llms.anthropic.messages.utils import (
     MessagesKeyHashStamp,
     prompt_cache_key_from_user_id,
 )
+from litellm.llms.sap.credentials import reject_credential_document_naming_server_files
 from litellm.proxy._types import (
     STORED_CALLBACK_ENTRY,
     AddTeamCallback,
@@ -844,7 +845,7 @@ def _invalid_metadata_type_error(field: str, value: object) -> ProxyException:
     )
 
 
-def _normalized_metadata_object(field: str, value: object) -> Mapping[str, object]:
+def normalized_metadata_object(field: str, value: object) -> Mapping[str, object]:
     """Return ``value`` as a metadata object or raise a 400 like OpenAI does.
 
     A JSON string that parses to an object is accepted because multipart/form-data
@@ -949,7 +950,7 @@ def _metadata_object_or_error(field: str, value: object) -> Mapping[str, object]
     if value is None:
         return {}
     try:
-        return dict(_normalized_metadata_object(field, value))
+        return dict(normalized_metadata_object(field, value))
     except ProxyException as invalid_type:
         return invalid_type
 
@@ -1079,6 +1080,14 @@ def client_pricing_fields_stripped_for(user_api_key_dict: UserAPIKeyAuth) -> fro
         frozenset()
         if _key_or_team_allows_client_pricing_override(user_api_key_dict)
         else _CLIENT_PRICING_CONTROL_FIELDS
+    )
+
+
+def client_pricing_metadata_fields_stripped_for(user_api_key_dict: UserAPIKeyAuth) -> frozenset[str]:
+    return (
+        frozenset()
+        if _key_or_team_allows_client_pricing_override(user_api_key_dict)
+        else _CLIENT_PRICING_METADATA_FIELDS
     )
 
 
@@ -2391,7 +2400,7 @@ def _carries_a_caller_header(headers: object) -> bool:
     return any(name.lower() not in _HEADERS_THAT_CANNOT_CHANGE_PROVIDER_AUTH for name in _request_fields(headers))
 
 
-def _caller_credential_fields(data: Mapping[str, object]) -> tuple[str, ...]:
+def caller_credential_fields(data: Mapping[str, object]) -> tuple[str, ...]:
     """Names of the request fields through which the caller can change how the provider authenticates the call:
     ``api_key``, ``organization``, and ``headers``, ``extra_headers`` or a ``provider_specific_header`` entry's
     ``extra_headers`` that carry any header besides the key and user details the proxy adds under
@@ -3696,6 +3705,7 @@ def refresh_proxy_server_request_body_snapshot(
 def _reject_unopted_credential_document(api_key: str, general_settings: Mapping[str, object] | None) -> None:
     try:
         reject_unopted_credential_document(api_key, general_settings or {})
+        reject_credential_document_naming_server_files(api_key)
     except ValueError as e:
         raise ProxyException(
             message=f"Authentication Error, {e}", type=ProxyErrorTypes.auth_error, param=None, code=401
@@ -3847,7 +3857,7 @@ async def add_litellm_data_to_request(
         if data.get(_metadata_field) is not None
     }
     _normalized_metadata_by_field: Final = {
-        _metadata_field: _normalized_metadata_object(_metadata_field, _raw_metadata)
+        _metadata_field: normalized_metadata_object(_metadata_field, _raw_metadata)
         for _metadata_field, _raw_metadata in _raw_metadata_by_field.items()
     }
     data.update(_normalized_metadata_by_field)
@@ -4017,7 +4027,7 @@ async def add_litellm_data_to_request(
 
     ## Forward any LLM API Provider specific headers in extra_headers
     used_client_oauth_token: Final = add_provider_specific_headers_to_request(data=data, headers=_headers)
-    caller_fields: Final = _caller_credential_fields(_REQUEST_FIELDS.validate_python(data))
+    caller_fields: Final = caller_credential_fields(_REQUEST_FIELDS.validate_python(data))
     data["proxy_server_request"]["caller_credential_fields"] = caller_fields  # rebind-ok: data is an out-param
     data["proxy_server_request"]["caller_aws_fields"] = caller_aws_field_paths(  # rebind-ok: data is an out-param
         _REQUEST_FIELDS.validate_python(data)
@@ -5501,12 +5511,42 @@ def _add_guardrails_from_policies_in_metadata(
     )
 
 
+def _guardrail_entry_names(entry: object) -> tuple[str, ...]:
+    if isinstance(entry, str):
+        return (entry,)
+    if isinstance(entry, dict):
+        keys: Final = cast("dict[object, object]", entry)  # cast-ok: keys are narrowed to str below
+        return tuple(key for key in keys if isinstance(key, str))
+    return ()
+
+
+def _guardrail_names(bucket: object) -> frozenset[str]:
+    if not isinstance(bucket, Mapping):
+        return frozenset()
+    guardrails: Final = cast("Mapping[str, object]", bucket).get("guardrails")  # cast-ok: request buckets are str-keyed
+    if not isinstance(guardrails, list):
+        return frozenset()
+    entries: Final = cast("list[object]", guardrails)  # cast-ok: entries are narrowed one by one
+    return frozenset(itertools.chain.from_iterable(_guardrail_entry_names(entry) for entry in entries))
+
+
+def _directly_enabled_guardrail_names(data: Mapping[str, object]) -> frozenset[str]:
+    """Guardrails the key, team, project, or request enabled by name, as the request buckets list them right now."""
+    return (
+        _guardrail_names(data) | _guardrail_names(data.get("metadata")) | _guardrail_names(data.get("litellm_metadata"))
+    )
+
+
 def add_guardrails_from_auth_metadata(
     user_api_key_dict: UserAPIKeyAuth,
     data: dict[str, object],  # mutable-ok: writes guardrails into the live request dict, same contract as helpers
     metadata_variable_name: str,
-) -> None:
-    """Resolve key, team, and project guardrails, direct and via policies, onto the request metadata."""
+) -> frozenset[str]:
+    """
+    Resolve key, team, and project guardrails, direct and via policies, onto the request metadata.
+
+    Returns the guardrails enabled by name, read before the key, team, and project policies add theirs.
+    """
     add_guardrails_from_key_or_team_metadata(
         key_metadata=user_api_key_dict.metadata,
         team_metadata=user_api_key_dict.team_metadata,
@@ -5514,6 +5554,7 @@ def add_guardrails_from_auth_metadata(
         data=data,
         metadata_variable_name=metadata_variable_name,
     )
+    directly_enabled: Final = _directly_enabled_guardrail_names(data)
     _add_guardrails_from_policies_in_metadata(
         key_metadata=user_api_key_dict.metadata,
         team_metadata=user_api_key_dict.team_metadata,
@@ -5521,6 +5562,7 @@ def add_guardrails_from_auth_metadata(
         data=data,
         metadata_variable_name=metadata_variable_name,
     )
+    return directly_enabled
 
 
 async def move_guardrails_to_metadata(
@@ -5559,7 +5601,7 @@ async def move_guardrails_to_metadata(
             data.pop("policies", None)
             return
 
-    add_guardrails_from_auth_metadata(
+    directly_enabled_guardrails: Final = add_guardrails_from_auth_metadata(
         user_api_key_dict=user_api_key_dict,
         data=data,  # pyright: ignore[reportUnknownArgumentType]  # request data retains a legacy dynamic shape
         metadata_variable_name=_metadata_variable_name,
@@ -5572,6 +5614,7 @@ async def move_guardrails_to_metadata(
         data=data,
         metadata_variable_name=_metadata_variable_name,
         user_api_key_dict=user_api_key_dict,
+        directly_enabled_guardrails=directly_enabled_guardrails,
     )
 
     #########################################################################################
@@ -5620,9 +5663,13 @@ def _match_and_track_policies(
     request_body_policies: Sequence[str],
     policies_override: dict[str, "Policy"] | None = None,
     attachment_registry_override: "AttachmentRegistry | None" = None,
+    directly_enabled_guardrails: frozenset[str] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """
     Match policies via attachments and request body, track them in metadata.
+
+    `directly_enabled_guardrails` is the set read before key, team, and project policies added theirs. Without
+    it the request buckets are read as they are, for callers that resolve no such policies first.
 
     Returns:
         Tuple of (applied_policy_names, policy_reasons)
@@ -5640,7 +5687,16 @@ def _match_and_track_policies(
         attachment_registry_override if attachment_registry_override is not None else get_attachment_registry()
     )
     matches_with_reasons: Final = attachment_registry.get_attached_policies_with_reasons(
-        context, PolicyMatcher.policy_applies(context, policies_override), PolicyMatcher.policy_hooks(policies_override)
+        context,
+        PolicyMatcher.policy_applies(context, policies_override),
+        PolicyMatcher.policy_hooks(policies_override),
+        PolicyMatcher.pipeline_steps_any_of(
+            _guardrail_names(data) | directly_enabled_guardrails
+            if directly_enabled_guardrails is not None
+            else _directly_enabled_guardrail_names(data),
+            context,
+            policies_override,
+        ),
     )
     matching_policy_names: Final = [m["policy_name"] for m in matches_with_reasons]
     policy_reasons: Final = {m["policy_name"]: m["matched_via"] for m in matches_with_reasons}
@@ -5766,6 +5822,7 @@ async def add_guardrails_from_policy_engine(
     data: dict[str, object],  # mutable-ok: pops the request's policies and records the resolved guardrails in place
     metadata_variable_name: str,
     user_api_key_dict: UserAPIKeyAuth,
+    directly_enabled_guardrails: frozenset[str] | None = None,
 ) -> None:
     """
     Add guardrails from the policy engine based on request context.
@@ -5784,6 +5841,8 @@ async def add_guardrails_from_policy_engine(
         data: The request data to update
         metadata_variable_name: The name of the metadata field in data
         user_api_key_dict: The user's API key authentication info
+        directly_enabled_guardrails: Guardrails enabled by name, read before key, team, and project policies
+            added theirs. Without it the request buckets are read as they are
     """
     from litellm._logging import verbose_proxy_logger
     from litellm.proxy.policy_engine.policy_registry import get_policy_registry
@@ -5847,6 +5906,7 @@ async def add_guardrails_from_policy_engine(
         context,
         request_body_policies,
         policies_override=merged_policies if request_body_version_ids else None,
+        directly_enabled_guardrails=directly_enabled_guardrails,
     )
 
     # Resolve and apply guardrails. Use applied_policy_names so request-body policies
