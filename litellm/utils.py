@@ -113,6 +113,7 @@ from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     bind_budget_reservation_to_callbacks,
     callable_of,
+    coerce_token_limit,
     has_attributes,
     iter_items,
     json_contains,
@@ -276,6 +277,8 @@ from litellm.types.llms.openai import (
 from litellm.types.utils import (
     ABOVE_THRESHOLD_COST_KEY_PATTERN,
     API_KEY_UPSTREAM_PARAMS,
+    DEPLOYMENT_SCOPED_RATE_LIMIT_FIELDS,
+    DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS,
     OPENAI_RESPONSE_HEADERS,
     AdminApiKeySecretReference,
     CallTypes,
@@ -2658,6 +2661,8 @@ def clamp_max_tokens(
                     provider if isinstance(provider, str) else None,
                     sent_bearer_credential(call_headers(kwargs), kwargs.get("api_key")),
                 ),
+                deployment_model_info=deployment_model_info(kwargs),
+                custom_llm_provider=provider if isinstance(provider, str) else None,
             )
         except Exception as e:
             print_verbose(f"Error while checking max token limit: {e}")
@@ -4621,6 +4626,94 @@ def _convert_stringified_numbers(value: object):
     return value
 
 
+_DEPLOYMENT_LIMIT_FIELDS: Final = DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS | DEPLOYMENT_SCOPED_RATE_LIMIT_FIELDS
+
+
+def numeric_limits(model_info: Mapping[str, object]) -> Mapping[str, object]:
+    """``model_info`` with each token and rate limit read the way registration stores it: a numeric string
+    becomes its number."""
+    return {
+        key: _convert_stringified_numbers(value) if key in _DEPLOYMENT_LIMIT_FIELDS else value
+        for key, value in model_info.items()
+    }
+
+
+def own_token_limit(model_info: Mapping[str, object] | None, field: str) -> int | None:
+    """A deployment's own ``field`` read as a positive whole number of tokens, else ``None``."""
+    limit: Final = None if model_info is None else coerce_token_limit(numeric_limits(model_info).get(field))
+    return limit if limit is not None and limit > 0 else None
+
+
+def derived_max_tokens(model_info: Mapping[str, object]) -> object:
+    """``max_tokens`` as ``get_model_info`` derives it: the output limit, else the input limit."""
+    limits: Final = numeric_limits(model_info)
+    return limits.get("max_output_tokens") or limits.get("max_input_tokens")
+
+
+def catalog_backend_names(model: str, custom_llm_provider: str | None) -> tuple[str, ...]:
+    """Every name the catalog may list a deployment's backend model under. The provider is the declared one, or
+    the model name's known provider prefix: resolving it would reach provider auth."""
+    backend_key: Final = model if custom_llm_provider is None else f"{custom_llm_provider}/{model}"
+    model_prefix: Final = model.partition("/")[0]
+    catalog_provider: Final = (
+        custom_llm_provider
+        if custom_llm_provider is not None
+        else model_prefix
+        if model_prefix in LlmProvidersSet
+        else None
+    )
+    provider_names: Final = (
+        (model,) if catalog_provider is None else potential_model_names_in_lookup_order(model, catalog_provider)
+    )
+    return (backend_key, backend_key.replace("responses/", ""), *provider_names)
+
+
+def _get_max_tokens_fallback_names(model: str) -> tuple[str, ...]:
+    """The name ``get_max_tokens`` reads after ``model`` itself, which it reaches only when ``litellm.model_cost``
+    has no row for ``model`` that states an output limit field, and never for the Hugging Face hub."""
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
+    row: Final = as_str_mapping(published_model_cost().get(model))
+    if row is not None and ("max_output_tokens" in row or row.get("litellm_provider") in ("coreweave", "wandb")):
+        return ()
+    try:
+        resolved_model, resolved_provider = resolve_model_and_provider_for_metadata(model=model)
+    except Exception:  # noqa: BLE001  # get_llm_provider raises a bare Exception for a model it cannot place
+        return ()
+    return () if resolved_provider == "huggingface" else (resolved_model,)
+
+
+def own_token_limit_applies(model: str, custom_llm_provider: str | None, field: str) -> bool:
+    """Whether a deployment's own ``field`` is the limit for its calls to ``model``: the catalog, without what
+    routers register, sets no ``field`` under the names the catalog lookup tries for it, nor, for the output limit,
+    under the name ``get_max_tokens`` falls back to."""
+    catalog: Final = catalog_with_runtime_registrations()
+    named_provider: Final = (
+        None if custom_llm_provider is not None and model.startswith(f"{custom_llm_provider}/") else custom_llm_provider
+    )
+    names: Final = (
+        *catalog_backend_names(model, named_provider),
+        *(_get_max_tokens_fallback_names(model) if field == "max_output_tokens" else ()),
+    )
+    return not any((catalog.get(name) or {}).get(field) is not None for name in names)
+
+
+def shows_own_output_limit_as_max_tokens(
+    own_model_info: Mapping[str, object], model: object, custom_llm_provider: object
+) -> bool:
+    """Whether ``/model/info`` shows a deployment's own ``max_output_tokens`` as its ``max_tokens``: it sets no
+    ``max_tokens`` of its own, and its own output limit is the one its calls are clamped to."""
+    if (
+        numeric_limits(own_model_info).get("max_tokens") is not None
+        or own_token_limit(own_model_info, "max_output_tokens") is None
+        or not isinstance(model, str)
+    ):
+        return False
+    return own_token_limit_applies(
+        model, custom_llm_provider if isinstance(custom_llm_provider, str) else None, "max_output_tokens"
+    )
+
+
 _TOKEN_COST_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")
 _DERIVED_NATIVE_OUTPUT_FIELDS: Final = frozenset(
     {"supports_native_structured_output", "supports_bedrock_native_structured_output_by_default"}
@@ -6579,6 +6672,7 @@ def _map_params_with_provider_config(
             drop_params=drop_params,
             reasoning_effort_rounding=_reasoning_effort_rounding(model_info),
             declared_reasoning_efforts=_deployment_reasoning_effort_levels(model_info),
+            own_max_output_tokens=own_token_limit(model_info, "max_output_tokens"),
         )
     if isinstance(provider_config, litellm.OpenAIConfig):
         return provider_config.map_openai_params(

@@ -1326,7 +1326,11 @@ from litellm.types.utils import (
     SelectTokenizerResponse,
     StandardLoggingPayload,
 )
-from litellm.utils import add_custom_logger_callback_to_specific_event
+from litellm.utils import (
+    add_custom_logger_callback_to_specific_event,
+    derived_max_tokens,
+    shows_own_output_limit_as_max_tokens,
+)
 
 try:
     from litellm._version import version
@@ -19357,7 +19361,7 @@ def _enrich_model_info_with_litellm_data(
             ),
         }
     )
-    merged_model_info: Final = {
+    filled_model_info: Final = {
         **stamped_model_info,
         **{
             k: None if unpriced and k in ("input_cost_per_token", "output_cost_per_token") else v
@@ -19365,6 +19369,15 @@ def _enrich_model_info_with_litellm_data(
             if k not in stamped_model_info or (stamped_model_info[k] is None and k in discovered_model_info)
         },
     }
+    backend_params: Final = _model_info_mapping(model.get("litellm_params") or _EMPTY_MAPPING)
+    shows_own_output_limit: Final = shows_own_output_limit_as_max_tokens(
+        model_info, backend_params.get("model"), backend_params.get("custom_llm_provider")
+    )
+    merged_model_info: Final = (
+        {**filled_model_info, "max_tokens": derived_max_tokens(filled_model_info)}
+        if shows_own_output_limit
+        else filled_model_info
+    )
     native_output_info: Final = {
         **merged_model_info,
         "supports_bedrock_native_structured_output_by_default": litellm_model_info.get(
