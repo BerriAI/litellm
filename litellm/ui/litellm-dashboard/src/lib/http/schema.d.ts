@@ -52,8 +52,7 @@ export interface paths {
          * Jwks Json
          * @description JSON Web Key Set endpoint.
          *
-         *     Returns the RSA public key used by MCPJWTSigner to sign outbound MCP tokens.
-         *     MCP servers and gateways use this endpoint to verify liteLLM-issued JWTs.
+         *     Returns the public signing keys used by MCPJWTSigner to sign outbound MCP and A2A tokens.
          *
          *     Returns an empty key set if MCPJWTSigner is not configured.
          */
@@ -4380,7 +4379,7 @@ export interface paths {
         put?: never;
         /**
          * Connect Claude Code
-         * @description Issue a new personal gateway grant. Sign in separately in the official Claude Code client.
+         * @description Turn on the calling user's own access to this route. Sign in separately in the official Claude Code client.
          */
         post: operations["connect_claude_code_credentials__credential_name__user_connection_post"];
         /**
@@ -31818,7 +31817,7 @@ export interface components {
             timeout?: number | null;
             /**
              * Unreachable Fallback
-             * @description Behavior when a guardrail endpoint is unreachable due to network errors. Implemented by guardrail='generic_guardrail_api', 'agent_365', 'akto', 'vigil_guard', 'repelloai', 'headroom', 'compresr', and 'typesafe'. 'fail_closed' raises an error (default). 'fail_open' logs a critical error and allows the request to proceed. Also implemented by guardrail='decision_model'.
+             * @description Behavior when a guardrail endpoint is unreachable due to network errors. Implemented by guardrail='generic_guardrail_api', 'agent_365', 'akto', 'vigil_guard', 'repelloai', 'headroom', 'compresr', 'typesafe', and 'trendai'. 'fail_closed' raises an error (default). 'fail_open' logs a critical error and allows the request to proceed. Also implemented by guardrail='decision_model'.
              * @default fail_closed
              * @enum {string}
              */
@@ -32210,7 +32209,7 @@ export interface components {
              * Mode
              * @description The mode to test the model with. If not provided, resolved the way /health does: the deployment's model_info.mode (only while the request tests the deployment's own model), then the mode the provider requires for that model, then the model cost map.
              */
-            mode?: ("chat" | "completion" | "embedding" | "audio_speech" | "audio_transcription" | "image_generation" | "image_edit" | "video_generation" | "batch" | "rerank" | "realtime" | "responses" | "anthropic_messages" | "ocr" | "evaluation" | "decisions" | "extraction") | null;
+            mode?: ("chat" | "completion" | "embedding" | "audio_speech" | "audio_transcription" | "image_generation" | "image_edit" | "video_generation" | "batch" | "rerank" | "realtime" | "responses" | "interactions" | "anthropic_messages" | "ocr" | "evaluation" | "decisions" | "extraction") | null;
             /**
              * Model Info
              * @description Model info for the health check
@@ -34421,8 +34420,6 @@ export interface components {
         ClaudeCodeGrant: {
             /** Base Path */
             base_path: string;
-            /** Connection Token */
-            connection_token: string;
         };
         /**
          * Click
@@ -42215,12 +42212,16 @@ export interface components {
             oauth_scope?: string | null;
             /** Oauth Token Url */
             oauth_token_url?: string | null;
+            /** Ocr Add On Cost Per Page */
+            ocr_add_on_cost_per_page?: number | null;
             /** Ocr Cost Per Credit */
             ocr_cost_per_credit?: number | null;
             /** Ocr Cost Per Page */
             ocr_cost_per_page?: number | null;
             /** Ocr Cost Per Page Batches */
             ocr_cost_per_page_batches?: number | null;
+            /** Ocr Query Fields Cost Per Page */
+            ocr_query_fields_cost_per_page?: number | null;
             /** Openai Identity Provider Id */
             openai_identity_provider_id?: string | null;
             /** Openai Identity Token File */
@@ -60961,12 +60962,16 @@ export interface components {
             oauth_scope?: string | null;
             /** Oauth Token Url */
             oauth_token_url?: string | null;
+            /** Ocr Add On Cost Per Page */
+            ocr_add_on_cost_per_page?: number | null;
             /** Ocr Cost Per Credit */
             ocr_cost_per_credit?: number | null;
             /** Ocr Cost Per Page */
             ocr_cost_per_page?: number | null;
             /** Ocr Cost Per Page Batches */
             ocr_cost_per_page_batches?: number | null;
+            /** Ocr Query Fields Cost Per Page */
+            ocr_query_fields_cost_per_page?: number | null;
             /** Openai Identity Provider Id */
             openai_identity_provider_id?: string | null;
             /** Openai Identity Token File */

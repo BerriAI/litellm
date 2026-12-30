@@ -1004,6 +1004,10 @@ def validate_model_cost_values(model_data, exceptions=None):
         "output_cost_per_image_1.5K",
         "output_cost_per_image_2K",
         "output_cost_per_image_4K",
+        "output_cost_per_image_1k",
+        "output_cost_per_image_1.5k",
+        "output_cost_per_image_2k",
+        "output_cost_per_image_4k",
         "output_cost_per_billable_unit",
         "cost_per_additional_result",
         "input_cost_per_pixel",
@@ -1283,6 +1287,8 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "annotation_cost_per_page_batches": {"type": "number"},
             "ocr_cost_per_page": {"type": "number"},
             "ocr_cost_per_page_batches": {"type": "number"},
+            "ocr_add_on_cost_per_page": {"type": "number"},
+            "ocr_query_fields_cost_per_page": {"type": "number"},
             "ocr_cost_per_credit": {"type": "number"},
             "code_interpreter_cost_per_session": {"type": "number"},
             "inference_geo": {"type": "string"},
@@ -1329,6 +1335,10 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "output_cost_per_image_1.5K": {"type": "number"},
             "output_cost_per_image_2K": {"type": "number"},
             "output_cost_per_image_4K": {"type": "number"},
+            "output_cost_per_image_1k": {"type": "number"},
+            "output_cost_per_image_1.5k": {"type": "number"},
+            "output_cost_per_image_2k": {"type": "number"},
+            "output_cost_per_image_4k": {"type": "number"},
             "output_cost_per_billable_unit": {"type": "number"},
             "output_cost_per_image_token": {"type": "number"},
             "output_cost_per_image_token_batches": {"type": "number"},
@@ -1418,6 +1428,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_prompt_cache_breakpoint": {"type": "boolean"},
             "supports_bedrock_converse_cache_point": {"type": "boolean"},
             "supports_bedrock_tool_cache_point": {"type": "boolean"},
+            "bedrock_supports_prompt_cache_ttl": {"type": "boolean"},
             "supports_openai_prompt_cache_breakpoint": {"type": "boolean"},
             "supports_thinking_cache_preservation": {"type": "boolean"},
             "supports_thinking_block_binding": {"type": "boolean"},
@@ -1436,6 +1447,8 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "token_count_tool_framing": {"type": "integer"},
             "token_count_responses_framing": {"type": "integer"},
             "token_count_responses_tool_framing": {"type": "integer"},
+            "token_count_user_turn_framing": {"type": "integer"},
+            "token_count_tool_call_framing": {"type": "integer"},
             "token_count_thinking_framing": {"type": "integer"},
             "token_count_non_thinking_framing": {"type": "integer"},
             "token_count_thinking_on_by_default": {"type": "boolean"},
@@ -1454,6 +1467,8 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_bedrock_runtime_chat_completions_response_format": {"type": "boolean"},
             "supports_bedrock_runtime_chat_completions_inline_reasoning": {"type": "boolean"},
             "supports_bedrock_converse_tool_result_images": {"type": "boolean"},
+            "bedrock_converse_reasoning_signer": {"type": "string", "enum": ["oai", "amazon", "xai"]},
+            "bedrock_supports_converse_cache_point_after_non_pdf_document": {"type": "boolean"},
             "bedrock_supports_converse_tool_max_items_above_10000": {"type": "boolean"},
             "bedrock_supports_converse_ultrafast_service_tier": {"type": "boolean"},
             "bedrock_supports_converse_unsigned_reasoning_replay": {"type": "boolean"},
@@ -1711,6 +1726,22 @@ def test_aaamodel_prices_and_context_window_json_is_valid():
 def test_cost_map_schema_requires_boolean_between_tools_capability(value: object, valid: bool) -> None:
     row: Final = {"supports_between_tools_thinking": value}
     assert Draft7Validator(_COST_MAP_ROW_SCHEMA).is_valid({"synthetic-thinking-model": row}) is valid
+
+
+@pytest.mark.parametrize(
+    ("extra_fields", "valid"),
+    [
+        pytest.param({"bedrock_supports_prompt_cache_ttl": True}, True, id="flag-on"),
+        pytest.param({"bedrock_supports_prompt_cache_ttl": False}, True, id="flag-off"),
+        pytest.param({"bedrock_supports_prompt_cache_ttl": "true"}, False, id="flag-not-a-bool"),
+        pytest.param({"bedrock_supports_prompt_cache_ttl_typo": True}, False, id="unknown-key"),
+    ],
+)
+def test_cost_map_schema_accepts_a_boolean_bedrock_prompt_cache_ttl_flag(
+    extra_fields: Mapping[str, object], valid: bool
+) -> None:
+    row: Final = {"litellm_provider": "bedrock", "mode": "chat", **extra_fields}
+    assert Draft7Validator(_COST_MAP_ROW_SCHEMA).is_valid({"anthropic.claude-ttl-probe-9": row}) is valid
 
 
 def test_cost_map_schema_accepts_vertex_modality_and_context_tiers() -> None:

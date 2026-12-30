@@ -77,7 +77,7 @@ class CodexFallbackModel(LiteLLMBaseModel):
 
     slug: str
     display_name: str
-    description: NoneType = None
+    description: str | None = None
     default_reasoning_level: str | None = Field(default=None, exclude_if=_unset)
     supported_reasoning_levels: tuple[CodexFallbackReasoningLevel, ...] = ()
     shell_type: Literal["unified_exec"] = "unified_exec"
@@ -223,6 +223,7 @@ def codex_fallback_entry(
     priority: int,
     capabilities: CodexCapabilities,
     instructions: str,
+    description: str | None = None,
     service_tiers: tuple[CodexServiceTier, ...] = (),
     supports_search_tool: bool = False,
     reasoning_efforts: Sequence[str] = (),
@@ -239,6 +240,7 @@ def codex_fallback_entry(
     return CodexFallbackModel(
         slug=slug,
         display_name=display_name,
+        description=description,
         default_reasoning_level=default_level,
         supported_reasoning_levels=levels,
         priority=priority,
