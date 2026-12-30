@@ -2077,6 +2077,32 @@ def test_a_build_cancelled_at_the_time_limit_leaves_no_index_for_writes_to_maint
 
 
 @requires_db
+def test_the_indexes_of_one_run_share_its_time_limit(scratch_database: str, caplog: pytest.LogCaptureFixture) -> None:
+    """The migration job runs under the Helm chart's deadline, so a run missing several large indexes must not
+    give each of them a full time limit of its own and run past that deadline with a build cut off partway."""
+    time_limit_seconds: Final = 3.0
+    with psycopg.connect(scratch_database, autocommit=True) as connection:
+        connection.execute(f'DROP INDEX "{CALL_ID_INDEX}"')
+    with psycopg.connect(scratch_database) as open_write:
+        _insert_spend_log(open_write, "held-open", "2026-08-15")
+        committer: Final = threading.Timer(time_limit_seconds * 4, open_write.commit)
+        committer.start()
+        with caplog.at_level("INFO", logger="litellm_proxy_extras"):
+            finished: Final = ensure_request_log_indexes(
+                scratch_database,
+                "public",
+                (USER_INDEX_DEFINITION, CALL_ID_INDEX_DEFINITION),
+                time_limit_seconds=lambda: time_limit_seconds,
+            )
+        committer.join()
+
+    assert finished is True
+    assert _index_validity(scratch_database, "user_startTime_idx") == {}
+    assert _index_validity(scratch_database, "litellm_call_id_idx") == {}
+    assert f"Index {CALL_ID_INDEX} on LiteLLM_SpendLogs did not finish" in caplog.text
+
+
+@requires_db
 def test_partition_builds_cut_off_at_the_time_limit_keep_the_finished_partitions_for_the_next_run(
     partitioned_database: str, caplog: pytest.LogCaptureFixture
 ) -> None:

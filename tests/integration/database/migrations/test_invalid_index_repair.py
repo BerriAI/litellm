@@ -8,6 +8,7 @@ from typing import Final
 
 import pytest
 from litellm_proxy_extras.migration_lock import MIGRATION_LOCK_KEY
+from litellm_proxy_extras.request_log_indexes import REQUEST_LOG_INDEXES
 from litellm_proxy_extras.utils import INDEX_REPAIR_ADVISORY_LOCK_KEY, ProxyExtrasDBManager, _InvalidIndex
 
 psycopg = pytest.importorskip("psycopg")
@@ -113,6 +114,23 @@ def test_repair_rebuilds_invalid_litellm_indexes_and_leaves_lookalike_tables_alo
     assert ProxyExtrasDBManager.repair_invalid_indexes() is True
 
     assert _index_validity(scratch_schema) == {HEALTH_INDEX: True, LOOKALIKE_INDEX: False}
+
+
+@requires_db
+def test_repair_leaves_an_invalid_request_log_index_to_the_request_log_index_build(scratch_schema: str) -> None:
+    """The request-log index build drops and rebuilds that index concurrently within the migration job's time
+    limit, where a REINDEX at startup would run with no limit before the proxy or the job gets any further."""
+    user_index: Final = next(index for index in REQUEST_LOG_INDEXES if index.name.endswith("_user_startTime_idx"))
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(f'CREATE TABLE "{scratch_schema}"."{user_index.table}" ("user" TEXT, "startTime" TIMESTAMP)')
+    columns: Final = ", ".join(f'"{column}"' for column in user_index.columns)
+    _leave_invalid_index(scratch_schema, user_index.table, user_index.name, columns)
+    _leave_invalid_index(scratch_schema, HEALTH_TABLE, HEALTH_INDEX, HEALTH_INDEX_COLUMNS)
+    assert _index_validity(scratch_schema) == {user_index.name: False, HEALTH_INDEX: False}
+
+    assert ProxyExtrasDBManager.repair_invalid_indexes() is True
+
+    assert _index_validity(scratch_schema) == {user_index.name: False, HEALTH_INDEX: True}
 
 
 @requires_db

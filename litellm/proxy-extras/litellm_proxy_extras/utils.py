@@ -34,6 +34,7 @@ from litellm_proxy_extras.replica_identity import (
     apply_replica_identity_full,
 )
 from litellm_proxy_extras.request_log_indexes import (
+    REQUEST_LOG_INDEXES,
     db_push_schema_arguments,
     ensure_request_log_indexes,
     filter_request_log_index_diff,
@@ -73,7 +74,7 @@ _MIGRATION_LOCK_TIMEOUT_MARKER = "canceling statement due to lock timeout"
 INDEX_REPAIR_ADVISORY_LOCK_KEY: Final = int.from_bytes(b"litellm", "big")
 _TRANSIENT_INDEX_SUFFIX_RE: Final = re.compile(r"_cc(?:new|old)\d*$")
 _INVALID_LITELLM_INDEXES_SQL: Final = (
-    "SELECT n.nspname, c.relname, pg_size_pretty(pg_table_size(t.oid)) "
+    "SELECT n.nspname, c.relname, pg_size_pretty(pg_table_size(t.oid)), t.relname "
     "FROM pg_index i "
     "JOIN pg_class c ON c.oid = i.indexrelid "
     "JOIN pg_class t ON t.oid = i.indrelid "
@@ -92,6 +93,14 @@ class _InvalidIndex:
     schema: str
     name: str
     table_size: str
+    table: str
+
+    @property
+    def left_to_the_request_log_build(self) -> bool:
+        """A request-log index, on its table or one of its partitions. The request-log index build drops and
+        rebuilds an invalid one concurrently within the migration job's time limit, where a REINDEX here would
+        run with no limit before the proxy or the job gets any further."""
+        return any(self.name in (index.name, index.partition_index_name(self.table)) for index in REQUEST_LOG_INDEXES)
 
 
 MAX_MIGRATE_DEPLOY_ATTEMPTS = 4
@@ -872,7 +881,8 @@ class ProxyExtrasDBManager:
         conn: "psycopg.Connection[tuple[str, str, str]]", schema: str
     ) -> tuple[_InvalidIndex, ...]:
         rows: Final = conn.execute(_INVALID_LITELLM_INDEXES_SQL, (schema, "LiteLLM\\_%")).fetchall()
-        return tuple(_InvalidIndex(*row) for row in rows)
+        found: Final = (_InvalidIndex(*row) for row in rows)
+        return tuple(index for index in found if not index.left_to_the_request_log_build)
 
     @staticmethod
     def _index_repair(index: _InvalidIndex) -> tuple["psycopg.sql.Composed", str]:
@@ -1663,9 +1673,9 @@ class ProxyExtrasDBManager:
     @contextmanager
     def db_push_arguments(schema_path: Path) -> Iterator[tuple[str, ...]]:
         """The extra `prisma db push` arguments that leave the request-log indexes to the
-        concurrent index build, so db push never builds one with a blocking CREATE INDEX. The
-        migration coordinator lock is held until db push ends, so no index build starts after
-        the schema copy is made, which db push would then drop with a plain DROP INDEX."""
+        concurrent index build, so db push never builds one with a blocking CREATE INDEX. db push
+        is marked as running until it ends, so no index build starts after the schema copy is
+        made, which db push would then drop with a plain DROP INDEX."""
         writer: Final = ProxyExtrasDBManager._request_log_index_writer()
         if writer is None:
             yield ()

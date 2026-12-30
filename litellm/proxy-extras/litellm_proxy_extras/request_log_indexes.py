@@ -307,8 +307,9 @@ def ensure_request_log_indexes(
 ) -> bool:
     """Build every listed index that is missing or invalid. Each build step runs under
     the migration coordinator lock, held per statement so a resolver booting on another
-    replica gets in between partitions rather than waiting for the whole table. Each index
-    gets `time_limit_seconds` for its size check and build together, 0 for no limit. Any
+    replica gets in between partitions rather than waiting for the whole table. The size
+    checks and builds of every index share one `time_limit_seconds` budget, 0 for no limit,
+    so a run missing several indexes still ends within it. Any
     failure is logged and left for the next index build. The result says whether every
     index ended up valid or ran out of time, since a rerun would only run out of time again,
     and the statement that builds such an index is logged. True without building when
@@ -330,7 +331,8 @@ def ensure_request_log_indexes(
             connection.execute("SET statement_timeout = 0")
             connection.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
             limit: Final = time_limit_seconds()
-            results: Final = tuple(_ensure_index(connection, schema, index, limit) for index in indexes)
+            deadline: Final = _deadline_after(limit)
+            results: Final = tuple(_ensure_index(connection, schema, index, deadline, limit) for index in indexes)
     except psycopg.Error as exc:
         logger.warning("Could not build the request-log indexes, leaving them for the next index build: %s", exc)
         return False
@@ -386,6 +388,7 @@ def _ensure_index(
     connection: "psycopg.Connection[tuple[object, ...]]",
     schema: str,
     index: RequestLogIndex,
+    deadline: float | None,
     time_limit_seconds: float,
 ) -> IndexBuild:
     from psycopg.rows import class_row
@@ -395,7 +398,6 @@ def _ensure_index(
     if table is None:
         logger.info("Table %s does not exist yet, skipping index %s", index.table, index.name)
         return IndexBuild.IN_PLACE
-    deadline: Final = _deadline_after(time_limit_seconds)
     built: Final = (
         build_index_on_partitioned_table(connection, schema, index, deadline=deadline)
         if table.partitioned
@@ -433,9 +435,11 @@ def _report_out_of_time(
 
     if partitioned:
         logger.warning(
-            "Index %s on the partitions of %s did not finish within %g s, so this run leaves the rest for later "
-            "instead of failing. Each run picks up where the last one stopped, and a serving proxy that runs "
-            "its own migrations finishes it with no time limit. Raise %s to let this job build more of it",
+            "Index %s on the partitions of %s did not finish within the %g s this run has for its request-log "
+            "indexes, so it leaves the rest for later instead of failing. Each run picks up where the last one "
+            "stopped. A proxy that runs its own migrations finishes it in the background, but one started with "
+            "DISABLE_SCHEMA_UPDATE, as the Helm chart's are, never does. Raise %s and the migration job's "
+            "deadline to let this job build more of it",
             index.name,
             index.table,
             time_limit_seconds,
@@ -446,7 +450,8 @@ def _report_out_of_time(
         sql.Identifier(index.name), sql.Identifier(schema, index.table)
     )
     logger.warning(
-        "Index %s on %s did not finish within %g s, so this run leaves it for later instead of failing. Queries "
+        "Index %s on %s did not finish within the %g s this run has for its request-log indexes, so it leaves "
+        "it for later instead of failing. Queries "
         "that need it stay slow until it exists. Build it without blocking writes with: %s; or raise %s, and the "
         "migration job's deadline, so the job builds it",
         index.name,
