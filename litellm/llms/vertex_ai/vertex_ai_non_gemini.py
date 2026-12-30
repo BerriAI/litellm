@@ -11,6 +11,7 @@ import litellm
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.bedrock.common_utils import ModelResponseIterator
+from litellm.llms.vertex_ai.common_utils import validate_vertex_location
 from litellm.llms.vertex_ai.credentials_source import (
     VertexCredentialsJson,
     VertexCredentialsSource,
@@ -170,6 +171,9 @@ def completion(
         else:
             creds, _ = google.auth.default(quota_project_id=vertex_project)
         sdk_credentials: Final = cast(Credentials, creds)
+
+        if not _is_publisher_model(model) and vertex_location is not None:
+            validate_vertex_location(vertex_location if isinstance(vertex_location, str) else "")
 
         if _vertex_llm_model_object is None and _is_publisher_model(model):
             print_verbose(
