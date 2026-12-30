@@ -305,3 +305,18 @@ def test_a_stored_credential_name_follows_the_request_body_rule_for_proxy_admins
     assert _refusal({"fallbacks": [{"primary": [with_api_base]}]}, proxy_admin=True) is not None
     assert _screened(settings, _router(), proxy_admin=True) == settings
     assert _screened(settings, _router()) == {"fallbacks": [{"primary": [OPENAI_ONLY]}]}
+
+
+def test_a_direct_target_keeps_a_list_param_that_looks_like_a_url() -> None:
+    settings: Final = {"fallbacks": [{"model": "openai-fallback", "stop": ["https://"]}]}
+
+    assert _screened(settings, _router()) == settings
+    assert _refusal(settings) is None
+
+
+def test_a_target_list_after_a_model_field_is_no_chain_the_router_reads() -> None:
+    unsafe: Final = {"model": "openai-fallback", "api_base": CALLER_HOST}
+
+    kept: Final = _screened({"fallbacks": [{"model": "openai-fallback", "primary": [unsafe]}]}, _router())
+
+    assert get_fallback_model_group(kept["fallbacks"], "primary") == (None, None)  # pyright: ignore[reportArgumentType]  # saved settings are untyped JSON

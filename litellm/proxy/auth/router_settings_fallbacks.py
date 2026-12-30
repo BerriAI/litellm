@@ -125,8 +125,9 @@ def _screen_mapping(
 ) -> _Kept | _Dropped:
     if in_target_list and isinstance(entry.get("model"), str):
         return _judged_target(entry, judge)
-    nested: Final = {key: _screen_list(value, judge, depth + 1, targets=True) for key, value in entry.items()}
-    rebuilt: Final = {key: kept.value for key, kept in nested.items()}
+    chain_keys: Final = tuple(entry) if _is_target_map(entry) else tuple(entry)[:1]
+    nested: Final = {key: _screen_list(entry[key], judge, depth + 1, targets=True) for key in chain_keys}
+    rebuilt: Final = {key: nested[key].value if key in nested else value for key, value in entry.items()}
     nested_refused: Final = tuple(chain.from_iterable(kept.refused for kept in nested.values()))
     if _is_target_map(entry):
         chains: Final = {key: value for key, value in rebuilt.items() if value or not entry[key]}
@@ -175,10 +176,9 @@ def _named_refusals(settings: Mapping[str, object], judge: FallbackTargetJudge) 
 
 
 def _settings_mapping(value: object) -> Mapping[str, object]:
-    if isinstance(value, BaseModel):
-        return _settings_mapping(value.model_dump(exclude_none=True))
+    plain: Final = value.model_dump(exclude_none=True) if isinstance(value, BaseModel) else value
     try:
-        return _TARGET.validate_json(value) if isinstance(value, str) else _TARGET.validate_python(value)
+        return _TARGET.validate_json(plain) if isinstance(plain, str) else _TARGET.validate_python(plain)
     except ValidationError:
         return {}
 
