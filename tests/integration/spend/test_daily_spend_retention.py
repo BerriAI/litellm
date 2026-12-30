@@ -1,7 +1,7 @@
 import asyncio
 import os
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
@@ -12,6 +12,8 @@ from psycopg import sql
 from pydantic import JsonValue
 
 from litellm.constants import PTU_SENTINEL_API_KEY, SPEND_LOG_CLEANUP_JOB_NAME
+from litellm.proxy.db.db_transaction_queue.spend_log_cleanup import SpendLogCleanup
+from tests.integration._support.agent_database import migrated_database
 from tests.integration._support.client import Gateway, eventually, list_value, object_value, string_value
 from tests.integration._support.database import read_rows
 from tests.integration._support.prisma_clients import connected_proxy_prisma
@@ -136,6 +138,55 @@ def _listed_retention_value(gateway: Gateway) -> JsonValue:
         gateway.request("GET", "/config/list", params={"config_type": "general_settings"}).content
     )
     return next((entry["field_value"] for entry in listed if entry["field_name"] == RETENTION_SETTING), "not listed")
+
+
+@pytest.fixture(scope="module")
+def retention_database() -> Iterator[str]:
+    with migrated_database() as database_url:
+        yield database_url
+
+
+def _retention_boundary() -> str:
+    rows: Final = read_rows(
+        'SELECT param_value FROM "LiteLLM_Config" WHERE param_name = %s', ("daily_spend_rollups_pruned_before",)
+    )
+    return string_value(rows[0]["param_value"])
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [None, "null", '"broken"', '"yesterday"', '"2026-02-30"', '"99991231"', '"20000101"'],
+    ids=("sql-null", "json-null", "text", "relative", "invalid-date", "compact-late", "compact-early"),
+)
+async def test_rollups_are_pruned_only_with_a_valid_persistent_boundary(
+    stored: str | None, retention_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker: Final = f"integration-retention-{uuid.uuid4().hex}"
+    seeded: Final = (_day(200), _day(0))
+    monkeypatch.setenv("DATABASE_URL", retention_database)
+    monkeypatch.delenv("DIRECT_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL_READ_REPLICA", raising=False)
+    _seed_rollups(marker, seeded)
+    with psycopg.connect(retention_database, autocommit=True) as connection:
+        connection.execute(
+            'INSERT INTO "LiteLLM_Config" (param_name, param_value) VALUES (%s, %s::jsonb) '
+            "ON CONFLICT (param_name) DO UPDATE SET param_value = EXCLUDED.param_value",
+            ("daily_spend_rollups_pruned_before", stored),
+        )
+    async with connected_proxy_prisma() as prisma:
+        earliest: Final = _day(30)
+        outcome: Final = await SpendLogCleanup({RETENTION_SETTING: "30d"}).cleanup_old_spend_logs(prisma)
+        if stored not in (None, "null"):
+            assert outcome == "aborted"
+            assert _remaining_days(marker) == _rollups_hold(seeded, customer=seeded)
+            return
+
+        assert outcome == "completed"
+        assert _remaining_days(marker) == _rollups_hold((seeded[1],), customer=seeded)
+        recorded: Final = _retention_boundary()
+        assert earliest <= recorded <= _day(30)
+        assert await SpendLogCleanup({RETENTION_SETTING: "90d"}).cleanup_old_spend_logs(prisma) == "completed"
+        assert _retention_boundary() == recorded
 
 
 def test_daily_spend_retention_alone_prunes_days_before_the_horizon_from_every_rollup_but_the_customer_one(

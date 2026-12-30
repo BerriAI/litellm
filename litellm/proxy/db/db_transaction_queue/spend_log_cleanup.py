@@ -5,7 +5,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Final, Literal, TypeAlias
 
 from pydantic import ConfigDict, TypeAdapter
@@ -401,9 +401,11 @@ _PRUNED_BEFORE_ROWS: Final = TypeAdapter(tuple[_PrunedBeforeRow, ...])
 DAILY_SPEND_ROLLUPS_PRUNED_BEFORE_PARAM: Final = "daily_spend_rollups_pruned_before"
 _PRUNED_BEFORE_SQL: Final = """SELECT param_value #>> '{}' AS day FROM "LiteLLM_Config" WHERE param_name = $1"""
 _RECORD_PRUNED_BEFORE_SQL: Final = """
-    INSERT INTO "LiteLLM_Config" (param_name, param_value) VALUES ($1, to_jsonb($2::text))
+    INSERT INTO "LiteLLM_Config" AS stored (param_name, param_value) VALUES ($1, to_jsonb($2::text))
     ON CONFLICT (param_name) DO UPDATE SET param_value = EXCLUDED.param_value
-    WHERE "LiteLLM_Config".param_value #>> '{}' < EXCLUDED.param_value #>> '{}'
+    WHERE stored.param_value #>> '{}' IS NULL
+       OR (stored.param_value #>> '{}' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+           AND (stored.param_value #>> '{}')::date < $2::text::date)
     """
 
 
@@ -1471,9 +1473,17 @@ class SpendLogCleanup:
                 bounded_tx(prisma_client, timeout_ms) as tx,
             ):
                 await tx.execute_raw(trusted_sql(f"SET LOCAL statement_timeout = {timeout_ms}"))
-                await tx.execute_raw(
+                written: Final = await tx.execute_raw(
                     trusted_sql(_RECORD_PRUNED_BEFORE_SQL), DAILY_SPEND_ROLLUPS_PRUNED_BEFORE_PARAM, cutoff_day
                 )
+                if written == 0:
+                    rows: Final = _PRUNED_BEFORE_ROWS.validate_python(
+                        await tx.query_raw(trusted_sql(_PRUNED_BEFORE_SQL), DAILY_SPEND_ROLLUPS_PRUNED_BEFORE_PARAM)
+                    )
+                    day: Final = rows[0].day if rows else None
+                    if day is None or day < cutoff_day or date.fromisoformat(day).isoformat() != day:
+                        verbose_db_logger.warning("Daily spend retention boundary is invalid, skipping cleanup")
+                        return "aborted"
         except Exception as e:  # noqa: BLE001  # an unrecorded day skips this group, it must not fail the other groups
             if self._clock() >= deadline:
                 return "budget_exhausted"
