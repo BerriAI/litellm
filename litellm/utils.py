@@ -7387,13 +7387,6 @@ LITELLM_ONLY_PARAMS: Final = frozenset(("cache_control_injection_points",))
 VECTOR_STORE_ROUTING_PARAMS: Final = frozenset(("vector_store_id", "vector_store_ids"))
 
 
-AZURE_CREDENTIAL_PARAMS: Final = frozenset(("azure_ad_token",))
-
-
-def azure_credential_params_withheld_from(custom_llm_provider: str) -> frozenset[str]:
-    return frozenset() if custom_llm_provider in ("azure", "azure_ai") else AZURE_CREDENTIAL_PARAMS
-
-
 def vector_store_params_withheld_from(custom_llm_provider: str) -> frozenset[str]:
     if custom_llm_provider == "litellm_proxy":
         return frozenset()
@@ -7437,9 +7430,7 @@ def add_provider_specific_params_to_optional_params(
             withheld_params: Final = (
                 frozenset[str]()
                 if custom_llm_provider == "litellm_proxy"
-                else LITELLM_ONLY_PARAMS
-                | vector_store_params_withheld
-                | azure_credential_params_withheld_from(custom_llm_provider)
+                else LITELLM_ONLY_PARAMS | vector_store_params_withheld
             )
             for k in passed_params:
                 if k not in openai_params and k not in withheld_params and passed_params[k] is not None:
