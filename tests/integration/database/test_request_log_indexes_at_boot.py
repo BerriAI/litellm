@@ -3,7 +3,9 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable, Mapping
+import time
+from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date
 from itertools import product
@@ -562,3 +564,64 @@ def test_a_db_push_deployment_that_cannot_build_the_spend_logs_indexes_yet_leave
             job: Final = deploy(database_url, gateway)
         assert job.returncode != 0, job.stdout + job.stderr
         assert not set(SPEND_LOGS_INDEXES) & set(index_oids(database_url)), job.stdout + job.stderr
+
+
+def access_exclusive_waits_on_spend_logs(database_url: str) -> int:
+    with psycopg.connect(database_url) as connection:
+        row: Final = connection.execute(
+            "SELECT count(*) FROM pg_locks WHERE relation = '\"LiteLLM_SpendLogs\"'::regclass "
+            "AND mode = 'AccessExclusiveLock' AND NOT granted"
+        ).fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def ticks_until_done(job: "Future[subprocess.CompletedProcess[str]]", seconds: float) -> Iterator[None]:
+    deadline: Final = time.monotonic() + seconds
+    while not job.done() and time.monotonic() < deadline:
+        yield None
+        time.sleep(0.2)
+
+
+@DB_PUSH_DEPLOYMENTS
+def test_a_db_push_deployment_leaves_another_replicas_unfinished_index_build_alone(
+    gateway: Gateway, tmp_path: Path, deploy: Callable[[str, Gateway], subprocess.CompletedProcess[str]]
+) -> None:
+    """Another replica's CREATE INDEX CONCURRENTLY shows as an invalid index until it finishes. A db push whose
+    schema left that index out would drop it with a plain DROP INDEX, which queues behind the build and stalls
+    every spend log read and write queued behind it."""
+    index: Final = next(
+        index for index in REQUEST_LOG_INDEXES if index.table == "LiteLLM_SpendLogs" and index.predicate is None
+    )
+    create: Final = sql.SQL("CREATE INDEX CONCURRENTLY {} ON {} ({})").format(
+        sql.Identifier(index.name),
+        sql.Identifier(index.table),
+        sql.SQL(", ").join(sql.Identifier(column) for column in index.columns),
+    )
+    with scratch_database() as database_url:
+        earlier: Final = db_push(database_url, schema_without_the_spend_logs_request_log_indexes(tmp_path / "earlier"))
+        assert earlier.returncode == 0, earlier.stdout + earlier.stderr
+        with (
+            psycopg.connect(database_url) as writer,
+            psycopg.connect(database_url, autocommit=True) as other_replica,
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            writer.execute(
+                'INSERT INTO "LiteLLM_SpendLogs" ("request_id", "call_type", "startTime", "endTime", "litellm_call_id") '
+                "VALUES ('open-write', 'acompletion', now(), now(), 'open-write')"
+            )
+            other_replica.execute("SELECT pg_advisory_lock(%s)", (MIGRATION_LOCK_KEY,))
+            build: Final = pool.submit(other_replica.execute, create)
+            building: Final = eventually(lambda: index_oids(database_url), lambda oids: index.name in oids, seconds=30)
+            assert parent_index_validity(database_url)[index.name] is False
+            job: Final = pool.submit(deploy, database_url, gateway)
+            waits: Final = (
+                access_exclusive_waits_on_spend_logs(database_url) for _ in ticks_until_done(job, MIGRATION_JOB_SECONDS)
+            )
+            stalled: Final = next((count for count in waits if count), 0)
+            writer.commit()
+            build.result(timeout=BUILD_SECONDS)
+            finished: Final = job.result(timeout=MIGRATION_JOB_SECONDS)
+        assert stalled == 0, finished.stdout + finished.stderr
+        assert index_oids(database_url)[index.name] == building[index.name], finished.stdout + finished.stderr
+        assert parent_index_validity(database_url)[index.name] is True

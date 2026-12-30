@@ -245,24 +245,25 @@ def _declared_index_name(model: str, line: str) -> str | None:
     return "_".join((model, *_PRISMA_FIELD.findall(match["fields"]), "idx"))
 
 
-def valid_request_log_indexes(
+def request_log_indexes_on_their_tables(
     database_url: str,
     schema: str,
     indexes: tuple[RequestLogIndex, ...] = REQUEST_LOG_INDEXES,
     connect: "Callable[[str], psycopg.Connection[tuple[object, ...]]]" = _connect,
 ) -> frozenset[str] | None:
-    """The names of `indexes` the database already has as valid indexes, None when it cannot be read."""
+    """The names of `indexes` the database already has on their own tables, valid or still being built,
+    None when it cannot be read."""
     try:
         import psycopg
     except ImportError:
         return None
     try:
         with connect(database_url) as connection:
-            states: Final = tuple((index.name, _index_state(connection, schema, index.name)) for index in indexes)
+            states: Final = tuple((index, _index_state(connection, schema, index.name)) for index in indexes)
     except psycopg.Error as exc:
         logger.warning("Could not read which request-log indexes are in place: %s", exc)
         return None
-    return frozenset(name for name, state in states if state is not None and state.valid)
+    return frozenset(index.name for index, state in states if state is not None and state.table == index.table)
 
 
 @contextmanager
@@ -275,12 +276,14 @@ def db_push_schema_arguments(
 ) -> Iterator[tuple[str, ...]]:
     """Extra `prisma db push` arguments that keep it from building a request-log index. db push
     creates a missing declared index with a plain CREATE INDEX that blocks writes to its table for
-    the whole build, so it gets a copy of the schema without the ones that are not valid yet, and
-    the concurrent index build owns them as it does under migrate deploy. No arguments when they
-    are all in place or the database cannot be read."""
-    valid: Final = valid_request_log_indexes(database_url, schema, indexes, connect)
+    the whole build, so it gets a copy of the schema without the ones the database does not have
+    yet, and the concurrent index build owns them as it does under migrate deploy. One the database
+    has keeps its declaration even while another replica is still building it, since db push drops
+    an undeclared index with a plain DROP INDEX that waits behind that build and stalls every read
+    and write of the table. No arguments when they are all there or the database cannot be read."""
+    present: Final = request_log_indexes_on_their_tables(database_url, schema, indexes, connect)
     declared: Final = schema_path.read_text()
-    left_out: Final = frozenset() if valid is None else frozenset(index.name for index in indexes) - valid
+    left_out: Final = frozenset() if present is None else frozenset(index.name for index in indexes) - present
     pushed: Final = schema_without_indexes(declared, left_out)
     if pushed == declared:
         yield ()
