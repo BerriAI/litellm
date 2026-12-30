@@ -599,7 +599,7 @@ def test_models_add_sends_params_the_proxy_stores_with_their_json_type(mock_clie
     }
 
 
-@pytest.mark.parametrize("upstream", [(), ("-p", "model="), ("-p", 'model=""')])
+@pytest.mark.parametrize("upstream", [(), ("-p", "model="), ("-p", 'model=""'), ("-p", "model= ")])
 def test_models_add_refuses_a_model_without_its_upstream_model(mock_client, cli_runner, upstream):
     result = cli_runner.invoke(
         cli, ["models", "add", "gpt-6.1-sol", *upstream, "-p", "api_key=test-key", "-p", "max_tokens=2048"]
@@ -704,6 +704,18 @@ def test_models_commands_refuse_a_bare_null(mock_client, cli_runner, command, se
     assert result.exit_code == 2, result.output
     assert f"--param {name}=null is not supported" in result.output
     getattr(mock_client.return_value.models, sender).assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("name", "offers_text"),
+    [("max_tokens", False), ("input_cost_per_token", False), ("tags", False), ("user", True), ("custom_meta", True)],
+)
+def test_models_update_suggests_the_text_null_only_for_params_that_take_text(mock_client, cli_runner, name, offers_text):
+    result = cli_runner.invoke(cli, ["models", "update", "model-123", "-p", f"{name}=null"])
+
+    assert result.exit_code == 2, result.output
+    assert (f"-p {name}='\"null\"'" in result.output) is offers_text
+    mock_client.return_value.models.update.assert_not_called()
 
 
 def test_models_add_sends_a_quoted_null_as_text(mock_client, cli_runner):

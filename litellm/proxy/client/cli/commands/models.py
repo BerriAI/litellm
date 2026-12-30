@@ -398,14 +398,28 @@ def _undeclared_value(value: str) -> JsonValue:
         return value
 
 
+def _takes_text_value(name: str) -> bool:
+    if name in _ROUTER_TEXT_PARAMS:
+        return True
+    from litellm.types.router import updateLiteLLMParams
+
+    declared: Final = updateLiteLLMParams.model_fields.get(name)
+    if declared is not None:
+        return _admits_text(declared.annotation)
+    return _admits_text(_chat_params().get(name, str))
+
+
+def _null_refusal(name: str) -> str:
+    refusal: Final = f"--param {name}=null is not supported, so leave it out"
+    return f"{refusal}, or send the text null with -p {name}='\"null\"'" if _takes_text_value(name) else refusal
+
+
 def _typed_param_value(name: str, value: str) -> JsonValue:
     """The proxy converts the params it declares and stores the rest as sent, so those need their type here"""
     if len(value) > 1 and value.startswith('"') and value.endswith('"'):
         return value[1:-1]
     if value.strip() == "null":
-        raise click.UsageError(
-            f"--param {name}=null is not supported, so leave it out, or send the text null with -p {name}='\"null\"'"
-        )
+        raise click.UsageError(_null_refusal(name))
     if name in _ROUTER_TEXT_PARAMS:
         return value
     from litellm.types.router import updateLiteLLMParams
@@ -448,7 +462,8 @@ def _typed_params(param: tuple[str, ...]) -> Mapping[str, JsonValue]:
 def add_model(ctx: click.Context, model_name: str, param: tuple[str, ...], info: tuple[str, ...]) -> None:
     """Add a new model to the proxy"""
     model_params: Final = _typed_params(param)
-    if not model_params.get("model"):
+    upstream: Final = model_params.get("model")
+    if not isinstance(upstream, str) or not upstream.strip():
         raise click.UsageError(
             f"--param model=<provider>/<model> is required, the upstream model {model_name} routes to, "
             f"like -p model=<provider>/{model_name}"
