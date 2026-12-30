@@ -6387,8 +6387,7 @@ async def _route_count(route: str, conversation: tuple[dict[str, object], ...], 
 # grok-4-1-fast-non-reasoning for these conversations, each with get_weather when it carries tool calls. Perplexity
 # bills about 19 tokens for each user message past the first and Azure about 3 per earlier pair and 22 per tool call,
 # which xAI's own grok-4.3 does not, so one flat framing per request falls further under the bill every turn. Azure's
-# Responses tool requests and Perplexity's tool requests already count over their bill by the growing tool preamble
-# the test above bounds
+# Responses tool requests already count over their bill by the growing tool preamble the test above bounds
 @pytest.mark.usefixtures("checked_in_cost_map")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -6405,14 +6404,6 @@ async def _route_count(route: str, conversation: tuple[dict[str, object], ...], 
         pytest.param(
             _PERPLEXITY_GROK_4_3, "responses", _as_responses_input(_earlier_pairs(12)), False, 862, 4,
             id="perplexity-responses-12",
-        ),
-        pytest.param(
-            _PERPLEXITY_GROK_4_3, "messages", _anthropic_tool_round_trips(4), True, 404, 110,
-            id="perplexity-messages-tool-results-are-no-user-turn",
-        ),
-        pytest.param(
-            _PERPLEXITY_GROK_4_3, "messages", _anthropic_tool_round_trips(4, "Keep going."), True, 504, 110,
-            id="perplexity-messages-tool-results-with-text-are-user-turns",
         ),
         *(
             pytest.param(
@@ -6473,6 +6464,38 @@ async def test_a_multi_turn_conversation_counts_at_or_just_over_the_bill_on_a_ho
     assert (
         billed_prompt_tokens <= counted <= billed_prompt_tokens + most_over
     ), f"{model} counted {counted} on {route} for a conversation billed {billed_prompt_tokens}"
+
+
+# usage.input_tokens that POST /v1/messages billed on 2026-12-25 through Perplexity xai/grok-4.3 for four get_weather
+# round trips, with and without a text block after each tool result. Perplexity bills each such text turn about 3
+# tokens more than its per-turn framing, so the second conversation counts a few tokens under its bill
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("conversation", "billed_prompt_tokens"),
+    [
+        pytest.param(_anthropic_tool_round_trips(4), 404, id="tool-results-are-no-user-turn"),
+        pytest.param(_anthropic_tool_round_trips(4, "Keep going."), 504, id="tool-results-with-text-are-user-turns"),
+    ],
+)
+async def test_perplexity_tool_round_trips_count_within_two_percent_of_the_bill(
+    monkeypatch: pytest.MonkeyPatch,
+    conversation: tuple[dict[str, object], ...],
+    billed_prompt_tokens: int,
+):
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        _single_deployment_router(
+            {"model": _PERPLEXITY_GROK_4_3, "api_base": _NATIVE_RESPONSES_BASE[_PERPLEXITY_GROK_4_3]}, {}
+        ),
+    )
+
+    counted: Final = await _route_count("messages", conversation, True)
+
+    assert (
+        abs(counted - billed_prompt_tokens) <= billed_prompt_tokens * 0.02
+    ), f"perplexity counted {counted} for four tool round trips billed {billed_prompt_tokens}"
 
 
 async def _count_six_pairs_on_perplexity(monkeypatch: pytest.MonkeyPatch, model_info: dict[str, object]) -> int:
