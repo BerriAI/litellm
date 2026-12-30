@@ -152,17 +152,19 @@ async def test_star_judges_an_alias_by_the_group_its_requests_reach(monkeypatch:
 async def test_star_leaves_out_a_group_only_a_team_can_still_reach(monkeypatch: pytest.MonkeyPatch):
     names: Final = await _hub_names(monkeypatch, ["*"])
 
+    assert NAMED in names
     assert not {PAUSED_BESIDE_A_TEAM_COPY, ALIAS_TO_PAUSED_BESIDE_A_TEAM_COPY} & set(names), names
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("router")
 async def test_a_list_item_that_is_not_a_name_is_skipped_beside_star(monkeypatch: pytest.MonkeyPatch):
+    every_name: Final = await _hub_names(monkeypatch, ["*"])
     monkeypatch.setattr(litellm, "public_model_groups", ["*", None, 123])
 
     rows: Final = await published_hub_rows()
     assert isinstance(rows, tuple), rows
-    assert NAMED in {row.info.model_group for row in rows}, rows
+    assert tuple(row.info.model_group for row in rows) == every_name
     response: Final = await proxy_server.model_group_info(user_api_key_dict=UserAPIKeyAuth(models=[NAMED]))
     assert [(row.model_group, row.is_public_model_group) for row in response["data"]] == [(NAMED, True)]
 

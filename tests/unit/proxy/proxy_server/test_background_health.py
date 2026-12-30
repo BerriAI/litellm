@@ -866,7 +866,7 @@ async def _every_deployment_healthy(
     return [{"model": "m", "model_id": _MODEL_INFO.validate_python(m["model_info"])["id"]} for m in model_list], [], {}
 
 
-def _one_cycle_with(monkeypatch: pytest.MonkeyPatch, router: object, public_model_groups: list[str]) -> None:
+def _one_cycle_with(monkeypatch: pytest.MonkeyPatch, router: object, public_model_groups: object) -> None:
     import litellm
 
     monkeypatch.setattr(proxy_server, "health_check_interval", 60)
@@ -946,10 +946,15 @@ async def test_run_background_health_check_saves_eligible_public_wildcard_childr
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("public_model_groups", "checked"),
-    [(["*"], ["explicit"]), (["*", "openai/gpt-5.5"], ["explicit", "openai/gpt-5.5"])],
+    [
+        (["*"], ["explicit"]),
+        (["*", "openai/gpt-5.5"], ["explicit", "openai/gpt-5.5"]),
+        (["*", None, 123, "openai/gpt-5.5"], ["explicit", "openai/gpt-5.5"]),
+        (True, ["explicit"]),
+    ],
 )
 async def test_run_background_health_check_checks_only_explicitly_published_wildcard_children(
-    monkeypatch: pytest.MonkeyPatch, public_model_groups: list[str], checked: list[str]
+    monkeypatch: pytest.MonkeyPatch, public_model_groups: object, checked: list[str]
 ):
     from litellm import Router
 

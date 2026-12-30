@@ -4686,6 +4686,12 @@ async def _adaptive_router_flusher_loop():
             verbose_proxy_logger.exception("adaptive_router flusher iteration failed")
 
 
+def _names_to_health_check(public_names: Iterable[object]) -> Iterator[str]:
+    for name in public_names:
+        if isinstance(name, str) and name != EVERY_MODEL_GROUP:
+            yield name
+
+
 def _public_wildcard_children(
     public_names: Iterable[str] | None,
     router: Router | None,
@@ -4695,9 +4701,7 @@ def _public_wildcard_children(
     """Background-check entries for public models only a wildcard serves, and their ids; none without a DB to save to."""
     if router is None or not has_db or not public_names:
         return (), frozenset()
-    children: Final = public_wildcard_children(
-        (name for name in public_names if name != EVERY_MODEL_GROUP), router, model_groups
-    )
+    children: Final = public_wildcard_children(_names_to_health_check(public_names), router, model_groups)
     return children, deployment_ids(children)
 
 
