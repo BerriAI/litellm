@@ -214,6 +214,19 @@ def _created_automation(response_body: object) -> _CreatedAutomation | None:
     return created
 
 
+def _succeeded(httpx_response: httpx.Response, method: str) -> bool:
+    return httpx_response.is_success and httpx_response.request.method == method
+
+
+def deleted_agents_automation_call(
+    url_route: str, custom_llm_provider: object, httpx_response: httpx.Response
+) -> str | None:
+    if custom_llm_provider != "openai":
+        return None
+    automation_id: Final = deleted_agents_automation("DELETE", url_route)
+    return automation_id if automation_id is not None and _succeeded(httpx_response, "DELETE") else None
+
+
 def deleted_agents_automation(method: str, target_url: str) -> str | None:
     from .openai_passthrough_logging_handler import is_openai_compatible_url
 
@@ -246,11 +259,9 @@ def invoked_agents_automation(
 
     if custom_llm_provider != "openai" or not is_openai_compatible_url(url_route):
         return None
-    if not httpx_response.is_success or httpx_response.request.method != "POST":
-        return None
     match tuple(segment for segment in posixpath.normpath(httpx.URL(url_route).path).split("/") if segment):
         case (*_, "agents", "automations", automation_id, "invocations") if _URL_SAFE_ID.fullmatch(automation_id):
-            return _started_run(automation_id, response_body)
+            return _started_run(automation_id, response_body) if _succeeded(httpx_response, "POST") else None
         case _:
             return None
 
@@ -272,11 +283,11 @@ def created_agents_automation(
 
     if custom_llm_provider != "openai" or not is_openai_compatible_url(url_route):
         return None
-    if not httpx_response.is_success or httpx_response.request.method != "POST":
-        return None
     prefix: Final = _automations_prefix(url_route)
-    created: Final = None if prefix is None else _created_automation(response_body)
-    if prefix is None or created is None:
+    if prefix is None or not _succeeded(httpx_response, "POST"):
+        return None
+    created: Final = _created_automation(response_body)
+    if created is None:
         return None
     parsed_url: Final = urlparse(url_route)
     agent: Final = None if created.target is None else created.target.agent
@@ -295,8 +306,6 @@ def changed_agents_automation(
 
     if custom_llm_provider != "openai" or not is_openai_compatible_url(url_route):
         return None
-    if not httpx_response.is_success or httpx_response.request.method != "POST":
-        return None
     match tuple(segment for segment in posixpath.normpath(httpx.URL(url_route).path).split("/") if segment):
         case (*prefix, "agents", "automations", automation_id) | (
             *prefix,
@@ -305,7 +314,7 @@ def changed_agents_automation(
             automation_id,
             "resume",
         ):
-            changed: Final = _created_automation(response_body)
+            changed: Final = _created_automation(response_body) if _succeeded(httpx_response, "POST") else None
         case _:
             return None
     if changed is None or changed.id != automation_id:

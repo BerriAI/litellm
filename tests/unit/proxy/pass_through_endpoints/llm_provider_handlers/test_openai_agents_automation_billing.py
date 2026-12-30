@@ -2,7 +2,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from typing import Final, TypeAlias
+from typing import Final, TypeAlias, cast
 
 import httpx
 import pytest
@@ -1932,3 +1932,33 @@ async def test_a_run_now_during_a_sweep_keeps_the_automation_due_though_the_swee
 
     assert list(await proxy.billed()) == ["ainv_new_1"]
     assert creators.rows[AUTOMATION_ID].poll_lease_expires_at == SWEEP_NOW_LEASE
+
+
+class _WebSocketResult:
+    pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("url_route", "custom_llm_provider"),
+    [
+        pytest.param(f"{UPSTREAM}/realtime", "openai", id="openai_realtime"),
+        pytest.param("wss://us-central1-aiplatform.googleapis.com/ws/live", "vertex_ai", id="vertex_live"),
+    ],
+)
+async def test_a_websocket_pass_through_result_is_never_read_as_an_automation_call(
+    local_model_cost_map: None, url_route: str, custom_llm_provider: str
+):
+    proxy: Final = _proxy(_AgentsApi({}))
+
+    await proxy.logging.record_agents_automation_call(
+        httpx_response=cast(httpx.Response, _WebSocketResult()),
+        response_body={},
+        logging_obj=_create_logging_obj({}, CREATE_CALL_ID, CREATE_TIME),
+        url_route=url_route,
+        start_time=CREATE_TIME,
+        custom_llm_provider=custom_llm_provider,
+    )
+
+    assert proxy.creators.rows == {}
+    assert proxy.runs.rows == {}

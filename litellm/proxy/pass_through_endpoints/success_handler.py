@@ -111,6 +111,7 @@ from .llm_provider_handlers.openai_agents_automation_billing import (
     changed_agents_automation,
     created_agents_automation,
     deleted_agents_automation,
+    deleted_agents_automation_call,
     invoked_agents_automation,
 )
 from .llm_provider_handlers.openai_agents_automation_store import (
@@ -489,9 +490,7 @@ class PassThroughEndpointLogging:
         start_time: datetime,
         custom_llm_provider: str | None,
     ) -> None:
-        deleted: Final = (
-            deleted_agents_automation(httpx_response.request.method, url_route) if httpx_response.is_success else None
-        )
+        deleted: Final = deleted_agents_automation_call(url_route, custom_llm_provider, httpx_response)
         if deleted is not None:
             await self.agents_automation_creators.retire(deleted)
             return
