@@ -1,6 +1,6 @@
 import json
 import traceback
-from typing import Callable, Optional
+from typing import Callable, Final, Optional
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
@@ -679,8 +679,8 @@ def test_azure_image_generation_with_api_key_keeps_api_key_header(
 def test_azure_image_generation_sends_the_entra_token_only_as_the_bearer_header(
     respx_mock: respx.MockRouter, no_ambient_azure_credentials: None
 ) -> None:
-    api_base = "https://my-resource.openai.azure.com"
-    route = _mock_image_generation_route(respx_mock, api_base, "gpt-image-2")
+    api_base: Final = "https://my-resource.openai.azure.com"
+    route: Final = _mock_image_generation_route(respx_mock, api_base, "gpt-image-2")
 
     litellm.image_generation(
         model="azure/gpt-image-2",
@@ -690,7 +690,7 @@ def test_azure_image_generation_sends_the_entra_token_only_as_the_bearer_header(
         azure_ad_token="test-entra-token",
     )
 
-    request = route.calls.last.request
+    request: Final = route.calls.last.request
     assert request.headers["Authorization"] == "Bearer test-entra-token"
     assert json.loads(request.content) == {"prompt": "a cat"}
 

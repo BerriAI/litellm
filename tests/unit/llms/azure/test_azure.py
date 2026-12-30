@@ -878,3 +878,47 @@ async def test_azure_router_speech_with_num_retries_zero_retries_only_when_the_c
         await router.aspeech(model="narrator", input="hi", voice="alloy", **call_params)
 
     assert route.call_count == expected_requests
+
+
+_ENTRA_SETTINGS: Final = {
+    "azure_ad_token": "test-entra-token",
+    "client_secret": "test-entra-secret",
+    "azure_password": "test-entra-password",
+    "tenant_id": "test-tenant",
+    "client_id": "test-client",
+    "azure_username": "test-user",
+    "azure_scope": "https://cognitiveservices.azure.com/.default",
+}
+
+
+def test_azure_chat_keeps_entra_settings_in_extra_body_out_of_the_request_body(
+    respx_mock: respx.MockRouter, no_ambient_azure_credentials: None
+) -> None:
+    route: Final = respx_mock.post(host="entra-extra-body.openai.azure.com").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-chat",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+    litellm.completion(
+        model="azure/gpt-chat",
+        messages=[{"role": "user", "content": "hi"}],
+        api_base="https://entra-extra-body.openai.azure.com",
+        api_version="2025-04-01-preview",
+        azure_ad_token="test-entra-token",
+        extra_body={**_ENTRA_SETTINGS, "user_tier": "gold"},
+    )
+
+    request: Final = route.calls.last.request
+    sent: Final = json.loads(request.content)
+    assert request.headers["Authorization"] == "Bearer test-entra-token"
+    assert sent.keys().isdisjoint(_ENTRA_SETTINGS)
+    assert sent["user_tier"] == "gold"

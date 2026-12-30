@@ -26,6 +26,7 @@ from litellm.types.llms.openai import *
 from litellm.types.responses.main import *
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
+from litellm.utils import header_auth_params
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
@@ -129,6 +130,18 @@ class AzureOpenAIResponsesAPIConfig(OpenAIResponsesAPIConfig):
 
     def starts_background_runs(self, model: str, api_base: str | None) -> bool:
         return True
+
+    def transform_extra_body(
+        self,
+        extra_body: Mapping[str, object],
+        request: Mapping[str, object],
+        model: str,
+        litellm_params: GenericLiteLLMParams,
+    ) -> Mapping[str, object]:
+        dropped: Final = header_auth_params(self.custom_llm_provider.value)
+        return super().transform_extra_body(
+            {key: value for key, value in extra_body.items() if key not in dropped}, request, model, litellm_params
+        )
 
     @staticmethod
     def _is_gpt_5_model(model: str) -> bool:

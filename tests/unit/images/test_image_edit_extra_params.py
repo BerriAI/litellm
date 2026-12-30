@@ -485,14 +485,18 @@ class _PreCallLogger(CustomLogger):
         self.optional_params = _JSON_OBJECT.validate_python(kwargs["optional_params"])
 
 
-_ENTRA_CREDENTIALS: Final = {
+_ENTRA_SETTINGS: Final = {
     "azure_ad_token": "test-entra-token",
     "client_secret": "test-entra-secret",
     "azure_password": "test-entra-password",
+    "tenant_id": "test-tenant",
+    "client_id": "test-client",
+    "azure_username": "test-user",
+    "azure_scope": "https://cognitiveservices.azure.com/.default",
 }
 
 
-@pytest.mark.parametrize("extra_body", [None, {**_ENTRA_CREDENTIALS, "quality_level": "high"}])
+@pytest.mark.parametrize("extra_body", [None, {**_ENTRA_SETTINGS, "quality_level": "high"}])
 def test_image_edit_sends_azure_entra_credentials_only_as_the_bearer_header(
     monkeypatch: pytest.MonkeyPatch, no_ambient_azure_credentials: None, extra_body: dict[str, object] | None
 ) -> None:
@@ -542,7 +546,7 @@ async def test_aimage_edit_keeps_azure_entra_credentials_out_of_a_json_body(
         api_version="2025-04-01-preview",
         azure_ad_token="test-entra-token",
         client=client,
-        extra_body=dict(_ENTRA_CREDENTIALS),
+        extra_body=dict(_ENTRA_SETTINGS),
     )
 
     assert captured["authorization"] == "Bearer test-entra-token"
