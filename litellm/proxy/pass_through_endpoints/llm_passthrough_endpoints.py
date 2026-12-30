@@ -4310,6 +4310,21 @@ async def openai_passthrough_credential(base_target_url: str) -> str | None:
     return await get_workload_identity_bearer_token_for_api_base(base_target_url)
 
 
+_LIVE_SESSIONS_CREATE_PATH: Final = "/v1/live/sessions"
+
+
+def _creates_live_session(method: str, target_url: str) -> bool:
+    return method == "POST" and urlsplit(target_url).path.rstrip("/").endswith(_LIVE_SESSIONS_CREATE_PATH)
+
+
+async def _live_sideband_credential(base_target_url: str) -> str | None:
+    try:
+        return await openai_passthrough_credential(base_target_url)
+    except (openai.OpenAIError, httpx.HTTPError, LiteLLMOpenAIError):
+        verbose_proxy_logger.exception("OpenAI credential exchange failed for a Live session's metering sideband")
+        return None
+
+
 @router.api_route(
     "/openai/{endpoint:path}",
     methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
@@ -4347,7 +4362,7 @@ async def openai_proxy_route(
     if openai_api_key is None:
         raise Exception("Required 'OPENAI_API_KEY' in environment to make pass-through calls to OpenAI.")
 
-    return await BaseOpenAIPassThroughHandler.base_openai_pass_through_handler(
+    response: Final = await BaseOpenAIPassThroughHandler.base_openai_pass_through_handler(
         endpoint=endpoint,
         request=request,
         fastapi_response=fastapi_response,
@@ -4355,6 +4370,26 @@ async def openai_proxy_route(
         base_target_url=base_target_url,
         api_key=openai_api_key,
         custom_llm_provider=litellm.LlmProviders.OPENAI,
+    )
+    sessions_url: Final = BaseOpenAIPassThroughHandler.target_url(
+        endpoint, base_target_url, litellm.LlmProviders.OPENAI
+    )
+    if not _creates_live_session(request.method, sessions_url) or not isinstance(response, Response):
+        return response
+    from litellm.proxy.realtime_endpoints.live_endpoints import (
+        PassThroughLiveUpstream,
+        metered_passthrough_live_session,
+    )
+
+    return await metered_passthrough_live_session(
+        response,
+        request,
+        user_api_key_dict,
+        PassThroughLiveUpstream(
+            sessions_url=sessions_url,
+            api_base=base_target_url,
+            credential=partial(_live_sideband_credential, base_target_url),
+        ),
     )
 
 
