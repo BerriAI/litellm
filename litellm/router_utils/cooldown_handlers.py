@@ -38,7 +38,11 @@ from litellm.exceptions import (
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
-from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider, inferred_provider
+from litellm.litellm_core_utils.get_llm_provider_logic import (
+    get_llm_provider,
+    inferred_provider,
+    text_completion_provider,
+)
 from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.router_deprecated import renamed_router_param
@@ -151,7 +155,6 @@ _IMAGE_GENERATION_CALL_TYPES: Final = frozenset({"image_generation", "aimage_gen
 _PROVIDER_SPECIFIC_HEADER_CALL_TYPES: Final = (
     _CHAT_CALL_TYPES | _RESPONSES_CALL_TYPES | _TEXT_COMPLETION_CALL_TYPES | _NATIVE_MESSAGES_CALL_TYPES
 )
-_TEXT_COMPLETION_PROVIDERS_WITHOUT_PROVIDER_SPECIFIC_HEADERS: Final = frozenset({"openai"})
 _OPENAI_HEADER_CALL_TYPES: Final = (
     _PROVIDER_SPECIFIC_HEADER_CALL_TYPES | _EMBEDDING_CALL_TYPES | _IMAGE_GENERATION_CALL_TYPES
 )
@@ -1144,7 +1147,11 @@ def is_caller_credential_failure(
     call_type: Final = model_call_details.get("call_type")
     routed_headers: Final = (
         _caller_credential_headers(
-            call_params, provider or "", call_type, _call_extra_header_names(call_params, deployment)
+            call_params,
+            provider or "",
+            deployment.litellm_params.model,
+            call_type,
+            _call_extra_header_names(call_params, deployment),
         )
         if _blamed(_AUTH_REJECTED, status)
         else ()
@@ -1163,14 +1170,15 @@ def is_caller_credential_failure(
     configured_by_precedence: Final = _configured_by_precedence(deployment, router_defaults)
     return any(
         call_params.get(field.name) != _configured_value(configured_by_precedence, field) for field in sent
-    ) or not _configured_credential_headers(configured_by_precedence, provider or "", call_type).issuperset(
-        sent_headers
-    )
+    ) or not _configured_credential_headers(
+        configured_by_precedence, provider or "", deployment.litellm_params.model, call_type
+    ).issuperset(sent_headers)
 
 
 def _caller_credential_headers(
     call_params: Mapping[str, object],
     provider: str,
+    model: str,
     call_type: object,
     deployment_header_names: frozenset[str],
 ) -> tuple[tuple[str, str], ...]:
@@ -1192,7 +1200,7 @@ def _caller_credential_headers(
     scoped: Final = tuple(
         _spelled_credential_headers(entry.get("extra_headers"))
         for entry in _applied_provider_specific_entries(
-            call_params.get("provider_specific_header"), provider, call_type
+            call_params.get("provider_specific_header"), provider, model, call_type
         )
     )
     on_the_wire: Final = functools.reduce(
@@ -1204,26 +1212,29 @@ def _caller_credential_headers(
 
 
 def _applied_provider_specific_entries(
-    value: object, provider: str, call_type: object
+    value: object, provider: str, model: str, call_type: object
 ) -> tuple[Mapping[str, object], ...]:
-    """The ``provider_specific_header`` entries the provider call sends on this route."""
-    if call_type not in _PROVIDER_SPECIFIC_HEADER_CALL_TYPES or (
-        call_type in _TEXT_COMPLETION_CALL_TYPES
-        and provider in _TEXT_COMPLETION_PROVIDERS_WITHOUT_PROVIDER_SPECIFIC_HEADERS
-    ):
+    """The ``provider_specific_header`` entries the provider call sends on this route, matched against the provider
+    it runs under, which on text completions can be ``text-completion-openai`` for an ``openai`` deployment."""
+    if call_type not in _PROVIDER_SPECIFIC_HEADER_CALL_TYPES:
         return ()
+    runs_under: Final = (
+        text_completion_provider(model.removeprefix(f"{provider}/"), provider)
+        if call_type in _TEXT_COMPLETION_CALL_TYPES
+        else provider
+    )
     native_messages: Final = call_type in _NATIVE_MESSAGES_CALL_TYPES and provider in _NATIVE_MESSAGES_PROVIDERS
     return tuple(
-        entry for entry in _provider_specific_entries(value) if provider in _entry_providers(entry, native_messages)
+        entry for entry in _provider_specific_entries(value) if runs_under in _entry_providers(entry, native_messages)
     )
 
 
 def _configured_credential_headers(
-    sources: Sequence[Mapping[str, object]], provider: str, call_type: object
+    sources: Sequence[Mapping[str, object]], provider: str, model: str, call_type: object
 ) -> frozenset[tuple[str, str]]:
     explicit: Final = itertools.chain.from_iterable(headers.items() for headers in _credential_header_mappings(sources))
     scoped_entries: Final = itertools.chain.from_iterable(
-        _applied_provider_specific_entries(source.get("provider_specific_header"), provider, call_type)
+        _applied_provider_specific_entries(source.get("provider_specific_header"), provider, model, call_type)
         for source in sources
     )
     scoped: Final = itertools.chain.from_iterable(

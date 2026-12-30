@@ -18547,3 +18547,42 @@ def test_sync_moderation_with_an_explicit_provider_never_sends_the_openai_key(on
 
     assert only_the_openai_key_is_set not in route.calls.last.request.headers["authorization"]
     assert json.loads(route.calls.last.request.content)["model"] == "some-model"
+
+
+_TEXT_COMPLETION_ROUTE_BASE: Final = "https://text-completion-route.example/v1"
+
+
+@pytest.mark.parametrize("chat_model", [True, False], ids=["openai_chat_model", "openai_completion_model"])
+def test_text_completion_sends_an_openai_model_without_a_chat_endpoint_to_native_completions(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, chat_model: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    model: Final = min(litellm.open_ai_chat_completion_models) if chat_model else "self-hosted-completion-model"
+    route: Final = (
+        respx_mock.post(f"{_TEXT_COMPLETION_ROUTE_BASE}/chat/completions").respond(
+            json={
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "created": 1,
+                "model": model,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+            }
+        )
+        if chat_model
+        else respx_mock.post(f"{_TEXT_COMPLETION_ROUTE_BASE}/completions").respond(
+            json={
+                "id": "cmpl-test",
+                "object": "text_completion",
+                "created": 1,
+                "model": model,
+                "choices": [{"index": 0, "text": "OK", "logprobs": None, "finish_reason": "stop"}],
+            }
+        )
+    )
+
+    response: Final = litellm.text_completion(
+        model=f"openai/{model}", prompt="hello", api_base=_TEXT_COMPLETION_ROUTE_BASE, api_key="test-key"
+    )
+
+    assert response.choices[0].text == "OK"
+    assert route.call_count == 1

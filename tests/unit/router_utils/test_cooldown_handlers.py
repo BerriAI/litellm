@@ -5064,19 +5064,37 @@ def test_a_provider_specific_header_counts_only_on_routes_that_send_it(
 
 
 @pytest.mark.parametrize(
-    ("model", "caller_failure"),
+    ("model", "entry_providers", "caller_failure"),
     [
-        pytest.param("openai/gpt-6.2-sol", False, id="openai_text_completions_never_send_the_entry"),
-        pytest.param("text-completion-openai/gpt-6.2-sol", True, id="text_completion_openai_sends_the_entry"),
+        pytest.param(None, "openai", True, id="openai_chat_model_runs_under_openai"),
+        pytest.param("openai/self-hosted-completion-model", "openai", False, id="openai_completion_model_skips_it"),
+        pytest.param(
+            "openai/self-hosted-completion-model",
+            "text-completion-openai",
+            True,
+            id="openai_completion_model_runs_under_text_completion_openai",
+        ),
+        pytest.param(
+            "text-completion-openai/self-hosted-completion-model",
+            "text-completion-openai",
+            True,
+            id="text_completion_openai_deployment",
+        ),
     ],
 )
-def test_a_provider_specific_header_counts_on_text_completions_only_where_the_provider_sends_it(
-    model: str, caller_failure: bool
+def test_a_provider_specific_header_counts_on_text_completions_for_the_provider_the_call_runs_under(
+    model: str | None, entry_providers: str, caller_failure: bool
 ) -> None:
-    deployment: Final = Deployment(model_name="shared-model", litellm_params={"model": model, "api_key": "configured-key"})
+    deployment: Final = Deployment(
+        model_name="shared-model",
+        litellm_params={
+            "model": model or f"openai/{min(litellm.open_ai_chat_completion_models)}",
+            "api_key": "configured-key",
+        },
+    )
     sent: Final = {
         "provider_specific_header": {
-            "custom_llm_provider": "openai,text-completion-openai",
+            "custom_llm_provider": entry_providers,
             "extra_headers": {"Authorization": "Bearer caller-value"},
         }
     }
