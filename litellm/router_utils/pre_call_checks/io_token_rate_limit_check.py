@@ -14,9 +14,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import functools
 import hashlib
 import hmac
 import json
+import os
 import secrets
 import threading
 import time
@@ -84,7 +86,7 @@ class _SettledReservations:
 _SETTLE_WINDOW_SECONDS: Final = RoutingArgsTTL * 2
 _SETTLED_RESERVATIONS: Final = _SettledReservations(window=_SETTLE_WINDOW_SECONDS)
 
-_RESERVATION_SIGNING_KEY: Final = secrets.token_bytes(32)
+_RESERVATION_SIGNING_SECRET: Final = secrets.token_bytes(32)
 _SIGNED_RESERVATION_FIELDS: Final = (
     ITPM_RESERVED_KEY,
     OTPM_RESERVED_KEY,
@@ -521,7 +523,13 @@ def _reservation_mac(stamp: str, fields: Mapping[str, object]) -> str:
     signed: Final = json.dumps(
         [stamp, *(fields.get(field) for field in _SIGNED_RESERVATION_FIELDS)], sort_keys=True, default=str
     )
-    return hmac.new(_RESERVATION_SIGNING_KEY, signed.encode(), hashlib.sha256).hexdigest()
+    return hmac.new(_signing_key(os.getpid()), signed.encode(), hashlib.sha256).hexdigest()
+
+
+@functools.cache
+def _signing_key(pid: int) -> bytes:
+    """Forked workers inherit the secret but not each other's settled ids, so every process signs with its own key."""
+    return hmac.new(_RESERVATION_SIGNING_SECRET, str(pid).encode(), hashlib.sha256).digest()
 
 
 def _issued_at(stash: Mapping[str, object]) -> float | None:

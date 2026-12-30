@@ -4,6 +4,7 @@ Tests for separate ITPM/OTPM deployment rate limits (enforce_model_rate_limits).
 
 import asyncio
 import contextvars
+import os
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import asdict
@@ -2522,3 +2523,20 @@ async def test_a_reservation_past_its_settle_window_still_charges_usage_above_it
     assert usage.get_local(itpm_key) == 20
     assert usage.get_local(otpm_key) == 10
     assert sum(value or 0 for value in charged) == 25 - 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("pid_offset", "left_reserved"), [(0, 0), (1, 500)])
+async def test_a_reservation_another_worker_process_signed_refunds_nothing(
+    monkeypatch: pytest.MonkeyPatch, pid_offset: int, left_reserved: int
+) -> None:
+    usage: Final = _memory_usage()
+    counter: Final = _io("io-other-worker-id", "bedrock_mantle/test", "itpm", "00-00")
+    usage.increment_local(CounterIncrement(counter, 500, 60))
+    signing_pid: Final = os.getpid()
+    copied: Final = _router_stash(500, counter)
+    monkeypatch.setattr(os, "getpid", lambda: signing_pid + pid_offset)
+
+    refund_stale_reservation_before_retry(usage, {"litellm_params": {"metadata": copied}})
+
+    assert usage.get_local(counter) == left_reserved
