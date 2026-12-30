@@ -81,6 +81,24 @@ def test_the_release_on_disk_is_the_record_whose_files_are_in_the_folder(
     assert release_on_disk(_folder(tmp_path, "sdk", "litellm", on_disk, *recorded), "litellm") == release
 
 
+def test_the_release_on_disk_is_found_when_older_records_list_each_of_its_files(tmp_path: Path) -> None:
+    folder: Final = tmp_path / "sdk"
+    files: Final = {"1.115.0": ("a0", "b0"), "1.116.0": ("a1", "b0"), "1.117.0": ("a1", "b1")}
+    for release, (a, b) in files.items():
+        record = folder / f"litellm-{release}.dist-info"
+        record.mkdir(parents=True)
+        (record / "METADATA").write_text(f"Metadata-Version: 2.4\nName: litellm\nVersion: {release}\n")
+        (record / "RECORD").write_text(
+            f"litellm/a.py,sha256={_sha256(a)},2\nlitellm/b.py,sha256={_sha256(b)},2\n"
+            f"litellm-{release}.dist-info/METADATA,sha256={_sha256(release)},1\n"
+        )
+    (folder / "litellm").mkdir()
+    (folder / "litellm" / "a.py").write_text("a1")
+    (folder / "litellm" / "b.py").write_text("b0")
+
+    assert release_on_disk(folder / "litellm", "litellm") == "1.116.0"
+
+
 @pytest.mark.parametrize(
     ("sdk_recorded", "runtime_on_disk", "runtime_recorded", "verdict"),
     [
