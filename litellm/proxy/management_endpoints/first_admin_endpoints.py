@@ -2,7 +2,8 @@
 
 While no proxy admin exists, startup prints a one-time setup token to stderr. The token is kept encrypted with the
 salt key in `LiteLLM_Config`, so every worker and pod prints the same one, and it stops working once it is used or
-an admin exists. Startup and the claim hold the same database lock, so one claim creates one admin.
+an admin exists. The claim waits for a database lock that startup only tries, so one claim creates one admin and a
+held lock never stops a pod from starting.
 """
 
 import base64
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
 SETUP_TOKEN_PARAM: Final = "first_admin_setup_token"
 FIRST_ADMIN_ROUTE: Final = "/setup/first_admin"
 _LOCK_TIMEOUT: Final = timedelta(seconds=30)
+_TRY_LOCK_SQL: Final = "SELECT pg_try_advisory_xact_lock(hashtext($1)) AS locked"
 
 router: Final = APIRouter()
 
@@ -105,8 +107,11 @@ async def _stored_token(transaction: "PrismaTransaction") -> str | None:
 
 async def _waiting_token(client: "PrismaClient") -> str | None:
     async with client.db.tx(timeout=_LOCK_TIMEOUT, max_wait=_LOCK_TIMEOUT) as transaction:
-        await transaction.query_raw(CONFIG_PARAM_LOCK_SQL, SETUP_TOKEN_PARAM)
+        lock: Final = await transaction.query_raw(_TRY_LOCK_SQL, SETUP_TOKEN_PARAM)
+        if lock[0]["locked"] is not True:
+            return None
         if await _proxy_admin_exists(transaction):
+            await transaction.litellm_config.delete_many(where={"param_name": SETUP_TOKEN_PARAM})
             return None
         kept: Final = await _stored_token(transaction)
         if kept is not None:

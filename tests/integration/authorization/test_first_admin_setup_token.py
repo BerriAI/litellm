@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Final
 
 import httpx
+import psycopg
 import yaml
 from pydantic import JsonValue, TypeAdapter
 
@@ -115,6 +116,41 @@ def test_claiming_an_existing_cached_user_makes_its_new_key_an_admin_key_at_once
     assert as_user == 200
     assert claimed.status_code == 200
     assert created == 200
+
+
+def test_a_held_setup_lock_never_blocks_startup_and_an_admin_retires_the_printed_token(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    admin_id: Final = f"integration-other-admin-{uuid.uuid4().hex}"
+    with scratch_database() as database_url:
+        with _proxy_without_master_key(gateway, tmp_path, database_url, workers=1) as (_, first_boot):
+            pass
+        write_rows(
+            'INSERT INTO "LiteLLM_UserTable" (user_id, user_role) VALUES (%s, %s)',
+            (admin_id, "proxy_admin"),
+            database_url=database_url,
+        )
+        with psycopg.connect(database_url, autocommit=True) as holder:
+            holder.execute("SELECT pg_advisory_lock(hashtext(%s))", ("first_admin_setup_token",))
+            with _proxy_without_master_key(gateway, tmp_path, database_url, workers=1) as (_, while_locked):
+                pass
+        with _proxy_without_master_key(gateway, tmp_path, database_url, workers=1) as (_, with_admin):
+            pass
+        write_rows(
+            'UPDATE "LiteLLM_UserTable" SET user_role = %s WHERE user_id = %s',
+            ("internal_user", admin_id),
+            database_url=database_url,
+        )
+        with _proxy_without_master_key(gateway, tmp_path, database_url, workers=1) as (proxy, after_demotion):
+            (printed_before_the_admin,) = first_boot
+            reused: Final = _claim(proxy, printed_before_the_admin).status_code
+
+    assert len(first_boot) == 1
+    assert while_locked == frozenset()
+    assert with_admin == frozenset()
+    assert len(after_demotion) == 1
+    assert after_demotion != first_boot
+    assert reused == 401
 
 
 def test_the_setup_route_is_not_found_on_a_proxy_with_a_master_key(gateway: Gateway) -> None:
