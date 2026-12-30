@@ -68,7 +68,12 @@ from litellm.integrations.otel.plumbing.context import (  # noqa: E402
     set_request_destinations,
     set_request_root_span,
 )
-from litellm.proxy.request_auth_context import REQUEST_AUTH  # noqa: E402
+from litellm.proxy.request_auth_context import (  # noqa: E402
+    REQUEST_AUTH,
+    RequestAuthSlot,
+    capture_request_auth,
+    set_request_auth,
+)
 from litellm.types.utils import AUTOROUTER_CLASSIFIER_CALL_ORIGIN  # noqa: E402
 
 # --------------------------------------------------------------------------- #
@@ -1621,7 +1626,8 @@ def test_async_post_call_failure_hook_skips_a_transport_that_already_answered():
     assert "error.type" not in by_id[answered.get_span_context().span_id].attributes
 
 
-def test_record_error_attributes_on_span_decorates_without_ending():
+@pytest.mark.parametrize("passed_auth", (True, False))
+def test_record_error_attributes_on_span_decorates_without_ending(passed_auth):
     """PATH A: a failure that dies before any LLM-call span (malformed body,
     validation) is stamped onto the instrumentor-owned SERVER span. The method must
     not end the span, and must pin error.code to the real response status (not the
@@ -1631,9 +1637,14 @@ def test_record_error_attributes_on_span_decorates_without_ending():
     into a JSONResponse), so nothing else marks the span as failed; the status and
     the exception event have to come from here or the trace shows the error message
     on an otherwise successful-looking request."""
+    from litellm.proxy._types import UserAPIKeyAuth
+
     logger, exporter = _logger()
     server = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
-    logger.record_error_attributes_on_span(server, _proxy_exc("Invalid JSON body", 400), 422)
+    with capture_request_auth(RequestAuthSlot()):
+        if passed_auth:
+            set_request_auth(UserAPIKeyAuth())
+        logger.record_error_attributes_on_span(server, _proxy_exc("Invalid JSON body", 400), 422)
     assert server.is_recording()
     server.end()
     (span,) = exporter.get_finished_spans()
@@ -1663,6 +1674,36 @@ def test_record_error_attributes_on_span_does_not_duplicate_an_already_stamped_e
     assert [e.name for e in span.events] == ["exception"]
     assert span.attributes["litellm.provider.error.code"] == "400"
     assert span.status.status_code is StatusCode.ERROR
+
+
+@pytest.mark.parametrize(
+    ("passed_auth", "llm_provider", "kept"), ((True, "openai", True), (False, "openai", False), (True, None, False))
+)
+def test_record_error_attributes_on_span_keeps_only_a_provider_error_the_hook_stamped(passed_auth, llm_provider, kept):
+    """LIT-12414: the exception handler sees the ``ProxyException`` built around the
+    provider's error, and used to overwrite the class the failure hook had stamped."""
+    from litellm.exceptions import RateLimitError
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    logger, exporter = _logger()
+    server = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    auth = UserAPIKeyAuth()
+    original = RateLimitError(message="slow down", llm_provider=llm_provider, model="gpt-5.4-nano")
+    with capture_request_auth(RequestAuthSlot()):
+        if passed_auth:
+            set_request_auth(auth)
+        asyncio.run(
+            logger.async_post_call_failure_hook(request_data={}, original_exception=original, user_api_key_dict=auth)
+        )
+        logger.record_error_attributes_on_span(server, _proxy_exc("wrapped", 503), 503)
+    server.end()
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["error.type"] == ("RateLimitError" if kept else "ProxyException")
+    assert span.attributes["error.message"] == (original.message if kept else "wrapped")
+    assert span.attributes["litellm.provider.error.code"] == "503"
+    assert span.status.status_code is StatusCode.ERROR
+    assert [e.attributes["exception.type"] for e in span.events] == ["RateLimitError"]
 
 
 def test_record_error_attributes_on_span_ignores_below_400_and_missing_span():

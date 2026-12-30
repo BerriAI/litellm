@@ -61,7 +61,7 @@ from litellm.integrations.otel.model.payloads import (
     is_mcp_list_tools,
     is_mcp_tool_call,
 )
-from litellm.integrations.otel.model.semconv import Error
+from litellm.integrations.otel.model.semconv import Error, LiteLLMError
 from litellm.integrations.otel.model.spans import SpanRole, span_role_for_service
 from litellm.integrations.otel.model.utils import as_str_mapping, to_ns
 from litellm.integrations.otel.plumbing.context import (
@@ -1015,18 +1015,22 @@ class OpenTelemetryV2(CustomLogger):
         error message. The instrumentor still owns the span's lifecycle, so this
         never ends it. The exception event is recorded only when nothing stamped
         this span already — ``async_post_call_failure_hook`` and the ``auth`` phase
-        span record their own, and a second event would duplicate it — while the
-        attributes are always restamped so ``error.code`` stays pinned to the real
-        response status."""
+        span record their own, and a second event would duplicate it. When the hook
+        stamped a provider's error on an authenticated request, the exception here is
+        only the ``ProxyException`` around it, so the stamp stays and just
+        ``error.code`` is repinned to the real response status."""
         if span is None or not is_recordable_span(span):
             return
-        already_stamped: Final = Error.TYPE in (getattr(span, "attributes", None) or ())
+        stamped: Final = getattr(span, "attributes", None) or ()
+        if LiteLLMError.LLM_PROVIDER in stamped and REQUEST_AUTH.get() is not None:
+            span.set_attribute(LiteLLMError.CODE, str(status_code))
+            return
         stamp_error(
             span,
             _span_error_from_exception(
                 exception, status_code=status_code, capture_content=self._capture_span_content()
             ),
-            record_event=not already_stamped,
+            record_event=Error.TYPE not in stamped,
         )
 
     async def async_post_call_failure_hook(
