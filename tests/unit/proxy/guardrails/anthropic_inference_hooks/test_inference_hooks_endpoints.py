@@ -286,7 +286,12 @@ async def test_an_alert_that_cannot_be_stopped_is_logged_and_does_not_replace_th
     callbacks: tuple[CustomLogger, ...],
 ) -> None:
     alerts: Final = ProxyLogging(user_api_key_cache=DualCache())
-    monkeypatch.setattr(alerts, "update_request_status", AsyncMock(side_effect=RuntimeError("status store is down")))
+    threshold_from_the_environment: Final = "300"  # text, which the status update cannot add its buffer to
+    alerts.update_values(
+        alerting=["slack"],
+        alerting_threshold=threshold_from_the_environment,
+        alert_types=[AlertType.llm_requests_hanging],
+    )
     monkeypatch.setattr(proxy_server, "proxy_logging_obj", alerts)
     monkeypatch.setattr(litellm, "callbacks", [_word_guardrail(), *callbacks])
 
