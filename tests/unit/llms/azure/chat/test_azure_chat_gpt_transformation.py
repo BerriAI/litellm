@@ -30,6 +30,7 @@ from litellm.types.llms.openai import AllMessageValues
 from litellm.utils import get_optional_params
 from litellm.litellm_core_utils.model_cost_table import publish
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
+from tests.thinking_after_text import FIRST, SECOND, TURN, assistant_turn_sent_upstream
 
 _MAPPED_PARAMS: Final = TypeAdapter(dict[str, object])
 _SUPPORTED_PARAMS: Final = TypeAdapter(list[str])
@@ -1140,3 +1141,9 @@ def test_azure_gateway_path_naming_gpt5_keeps_another_models_max_tokens() -> Non
         api_version="2024-10-21",
     )
     assert params == {"temperature": 0.2, "max_tokens": 10}
+
+
+def test_azure_gets_replayed_thinking_blocks_without_text_offset() -> None:
+    sent: Final = assistant_turn_sent_upstream("azure/claude", api_version="2024-10-21")
+
+    assert sent == {**TURN, "thinking_blocks": [FIRST, SECOND]}

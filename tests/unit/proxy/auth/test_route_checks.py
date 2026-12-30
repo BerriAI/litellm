@@ -1,12 +1,13 @@
 import os
-from collections.abc import Mapping
+from collections import deque
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock, patch
 from urllib.parse import urlencode
 
 import pytest
-from fastapi import HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request
 from starlette.routing import compile_path
 
 from litellm.llms.base_llm.managed_resources.utils import encode_unified_id
@@ -24,6 +25,11 @@ from litellm.proxy.auth.auth_checks_organization import user_is_org_admin
 from litellm.proxy.auth.login_utils import PASSWORD_RESET_ALLOWED_ROUTES
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import router as llm_passthrough_router
+from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+    InitPassThroughEndpointHelpers,
+    _register_pass_through_endpoint,
+)
+from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
 
 DAILY_ACTIVITY_ROUTE_PAIRS: Final[tuple[tuple[str, str], ...]] = (
     ("/user/daily/activity", "/user/daily/activity/aggregated"),
@@ -2758,6 +2764,7 @@ def test_logs_drawer_detail_route_in_every_route_group(route_group_name):
 
     allowed_routes = getattr(LiteLLMRoutes, route_group_name).value
     assert RouteChecks.check_route_access(route="/spend/logs/ui/req-34099", allowed_routes=allowed_routes)
+    assert RouteChecks.check_route_access(route="/spend/logs/ui/resp/3fef/e14e", allowed_routes=allowed_routes)
 
 
 def test_logs_drawer_detail_route_allowed_for_scoped_virtual_key():
@@ -3252,6 +3259,106 @@ def test_route_in_additional_public_routes_exact_match():
         assert route_in_additonal_public_routes("/status") is True
         # Non-matching routes should fail
         assert route_in_additonal_public_routes("/other") is False
+
+
+@pytest.mark.parametrize(
+    "malformed_public_routes",
+    ["/models*", "/spend/calculate", ["/api/users", 5], {"/api/users": True}],
+    ids=["wildcard_string", "plain_string", "list_with_non_string_entry", "mapping"],
+)
+@pytest.mark.parametrize("route", ["/api/users", "/spend", "/v1/chat/completions", "/models"])
+def test_route_in_additional_public_routes_malformed_value_grants_nothing(
+    malformed_public_routes: object, route: str
+) -> None:
+    from litellm.proxy.auth.auth_utils import route_in_additonal_public_routes
+
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"public_routes": malformed_public_routes}),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+    ):
+        assert route_in_additonal_public_routes(route) is False
+
+
+def test_route_in_additional_public_routes_warns_once_about_a_malformed_value(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from litellm.proxy.auth.auth_utils import route_in_additonal_public_routes
+
+    malformed: Final = "/only-in-the-warning-test*"
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"public_routes": malformed}),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        caplog.at_level("WARNING", logger="LiteLLM Proxy"),
+    ):
+        for route in ("/models", "/api/users", "/models"):
+            route_in_additonal_public_routes(route)
+
+    warnings: Final = [record for record in caplog.records if repr(malformed) in record.getMessage()]
+    assert len(warnings) == 1
+    assert "must be a list of route strings" in warnings[0].getMessage()
+
+
+@pytest.mark.parametrize("general_settings", [{}, {"public_routes": None}, {"public_routes": ["/models*"]}])
+def test_route_in_additional_public_routes_logs_nothing_for_an_unset_or_valid_value(
+    general_settings: dict[str, object], caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm.proxy.auth.auth_utils import route_in_additonal_public_routes
+
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", general_settings),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        caplog.at_level("WARNING", logger="LiteLLM Proxy"),
+    ):
+        route_in_additonal_public_routes("/api/users")
+
+    assert not [record for record in caplog.records if "public_routes" in record.getMessage()]
+
+
+def _yield_models_route() -> Iterator[str]:
+    yield "/models*"
+
+
+PUBLIC_ROUTES_SHAPES: Final[tuple[tuple[str, Callable[[], object], bool], ...]] = (
+    ("list", lambda: ["/models*"], True),
+    ("tuple", lambda: ("/models*",), True),
+    ("set", lambda: {"/models*"}, True),
+    ("deque", lambda: deque(["/models*"]), True),
+    ("list_of_bytes", lambda: [b"/models*"], True),
+    ("string", lambda: "/models*", False),
+    ("bytes", lambda: b"/models*", False),
+    ("mapping", lambda: {"/models*": True}, False),
+    ("dict_keys", lambda: {"/models*": True}.keys(), False),
+    ("dict_values", lambda: {"key": "/models*"}.values(), False),
+    ("generator", _yield_models_route, False),
+    ("iterator", lambda: iter(["/models*"]), False),
+    ("list_of_bytearray", lambda: [bytearray(b"/models*")], False),
+    ("list_with_number", lambda: ["/models*", 5], False),
+    ("list_with_none", lambda: ["/models*", None], False),
+    ("nested_list", lambda: [["/models*"]], False),
+)
+
+
+@pytest.mark.parametrize(
+    ("make_public_routes", "public"),
+    [(make, public) for _, make, public in PUBLIC_ROUTES_SHAPES],
+    ids=[name for name, _, _ in PUBLIC_ROUTES_SHAPES],
+)
+def test_route_in_additional_public_routes_reads_each_shape_like_the_rust_plan(
+    make_public_routes: Callable[[], object], public: bool
+) -> None:
+    from litellm.proxy.auth import core
+    from litellm.proxy.auth.auth_utils import route_in_additonal_public_routes
+    from litellm.rust_bridge._rust import RustAuth, RustAuthSettings
+
+    settings: Final = RustAuthSettings(
+        {"public_routes": make_public_routes()}, None, core.HostFacts(master_key=None, premium=True, has_db=True)
+    )
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"public_routes": make_public_routes()}),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+    ):
+        assert route_in_additonal_public_routes("/models") is public
+    assert RustAuth.is_public_route("/models", settings) is public
 
 
 def test_internal_user_can_access_key_reset_spend_route():
@@ -5500,6 +5607,7 @@ def _internal_user_check(route: str, method: str, role: LitellmUserRoles = Litel
         ("GET", "/credentials/user_connections"),
         ("POST", "/credentials/x/user_connection/start"),
         ("POST", "/credentials/x/user_connection/poll"),
+        ("POST", "/credentials/x/user_connection/claude_code"),
         ("DELETE", "/credentials/x/user_connection"),
         ("DELETE", "/credentials/a/b/user_connection"),
     ],
@@ -5515,6 +5623,7 @@ def test_internal_user_credential_connection_routes_allowed(method: str, route: 
         ("GET", "/credentials/by_name/x/user_connection"),
         ("PATCH", "/credentials/x/user_connection/start"),
         ("GET", "/credentials/x/user_connection/poll"),
+        ("GET", "/credentials/x/user_connection/claude_code"),
         ("DELETE", "/credentials/user_connections"),
         ("PATCH", "/credentials/user_connections"),
     ],
@@ -5532,6 +5641,7 @@ def test_internal_user_credential_connection_route_collisions_denied(method: str
         ("GET", "/credentials/user_connections"),
         ("POST", "/credentials/x/user_connection/start"),
         ("POST", "/credentials/x/user_connection/poll"),
+        ("POST", "/credentials/x/user_connection/claude_code"),
         ("DELETE", "/credentials/x/user_connection"),
     ],
 )
@@ -5543,6 +5653,7 @@ def test_view_only_user_denied_credential_connection_routes(method: str, route: 
 _SELF_SCOPED_CREDENTIAL_WRITES = (
     ("POST", "/credentials/x/user_connection/start"),
     ("POST", "/credentials/x/user_connection/poll"),
+    ("POST", "/credentials/x/user_connection/claude_code"),
     ("DELETE", "/credentials/x/user_connection"),
     ("POST", "/v1/mcp/server/oauth/srv-1/register"),
     ("POST", "/v1/mcp/server/srv-1/oauth-user-credential"),
@@ -5597,6 +5708,7 @@ def test_user_connection_route_registration_order_wins_over_generic_credential_r
     for method, path, expected in (
         ("DELETE", "/credentials/foo/user_connection", credential_endpoints.delete_user_connection),
         ("POST", "/credentials/foo/user_connection/start", credential_endpoints.start_user_connection),
+        ("POST", "/credentials/foo/user_connection/claude_code", credential_endpoints.claude_code_connection),
     ):
         scope = {"type": "http", "method": method, "path": path}
         match = next(
@@ -5800,3 +5912,342 @@ def test_an_internal_viewer_learns_nothing_about_a_change_it_cannot_decide(
     with pytest.raises(ProxyException) as refused:
         check()
     assert (refused.value.code, refused.value.param) == ("404", "change_request")
+
+
+@pytest.mark.parametrize(
+    ("allowed", "reachable"), [("llm_api_routes", False), ("agent_routes", False), ("management_routes", True)]
+)
+@pytest.mark.parametrize("route", ["inventory", "stop", "sources", "sources/123", "sources/123/sync"])
+def test_only_management_keys_reach_agent_discovery(route: str, allowed: str, reachable: bool) -> None:
+    valid_token: Final = UserAPIKeyAuth(user_id="admin", allowed_routes=[allowed])
+    path: Final = "/v1/agents/discovery/" + route
+    if reachable:
+        assert RouteChecks.is_virtual_key_allowed_to_call_route(path, valid_token, _mock_request("POST"))
+        return
+    with pytest.raises(HTTPException) as refused:
+        RouteChecks.is_virtual_key_allowed_to_call_route(path, valid_token, _mock_request("POST"))
+    assert refused.value.status_code == 403
+
+
+_LLM_ROUTES_UNDER_CONFIGURED_PASS_THROUGHS: Final = (
+    "/v1/live/sessions",
+    "/v1/live/sessions/sess_1/attach",
+    "/v1/containers/cntr_abc",
+)
+
+
+def _configured_pass_throughs(auth: bool) -> Mapping[str, Mapping[str, object]]:
+    return {
+        f"{endpoint_id}:subpath:{prefix}:DELETE,GET,PATCH,POST,PUT": {
+            "endpoint_id": endpoint_id,
+            "path": prefix,
+            "type": "subpath",
+            "auth": auth,
+        }
+        for endpoint_id, prefix in (("live-upstream", "/v1/live"), ("containers-upstream", "/v1/containers"))
+    }
+
+
+def _request_served_by(endpoint: object, route: str, method: str = "POST") -> Request:
+    return Request(
+        {"type": "http", "method": method, "path": route, "headers": [], "query_string": b"", "endpoint": endpoint}
+    )
+
+
+def _served_by_configured_pass_through(route: str, method: str = "POST") -> Request:
+    def configured_pass_through() -> None: ...
+
+    setattr(configured_pass_through, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
+    return _request_served_by(configured_pass_through, route, method)
+
+
+def _served_by_builtin_handler(route: str) -> Request:
+    def builtin_handler() -> None: ...
+
+    return _request_served_by(builtin_handler, route)
+
+
+def _outcome_for_internal_user_key(
+    route: str,
+    request: Request,
+    valid_token: UserAPIKeyAuth,
+    auth: bool,
+    role: LitellmUserRoles = LitellmUserRoles.INTERNAL_USER,
+) -> str:
+    with (
+        patch(
+            "litellm.proxy.pass_through_endpoints.pass_through_endpoints._registered_pass_through_routes",
+            _configured_pass_throughs(auth),
+        ),
+        patch("litellm.proxy.utils.get_server_root_path", return_value="/"),
+    ):
+        try:
+            RouteChecks.non_proxy_admin_allowed_routes_check(
+                user_obj=None,
+                _user_role=role.value,
+                route=route,
+                request=request,
+                valid_token=valid_token,
+                request_data={},
+            )
+        except ProxyException as refused:
+            return f"{refused.code}: {refused.message}"
+        except HTTPException as refused:
+            return f"{refused.status_code}: {refused.detail}"
+    return "allowed"
+
+
+def _internal_user_key(metadata: Mapping[str, object] | None = None) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(user_id="internal_user", user_role=LitellmUserRoles.INTERNAL_USER, metadata=metadata or {})
+
+
+_GRANTED_KEY_METADATA: Final = {"allowed_passthrough_routes": ["/v1/live", "/v1/containers"]}
+
+
+@pytest.mark.parametrize("route", _LLM_ROUTES_UNDER_CONFIGURED_PASS_THROUGHS)
+def test_no_auth_pass_through_serving_an_llm_route_path_is_admin_only_for_an_ordinary_key(route: str):
+    assert RouteChecks.is_llm_api_route(route=route)
+
+    outcome: Final = _outcome_for_internal_user_key(
+        route, _served_by_configured_pass_through(route), _internal_user_key(), auth=False
+    )
+
+    assert outcome.startswith("401: Authentication Error, Only proxy admin")
+
+
+@pytest.mark.parametrize("route", _LLM_ROUTES_UNDER_CONFIGURED_PASS_THROUGHS)
+def test_builtin_handler_keeps_serving_an_llm_route_to_an_ordinary_key(route: str):
+    assert RouteChecks.is_llm_api_route(route=route)
+
+    outcome: Final = _outcome_for_internal_user_key(
+        route, _served_by_builtin_handler(route), _internal_user_key(), auth=False
+    )
+
+    assert outcome == "allowed"
+
+
+@pytest.mark.parametrize("route", _LLM_ROUTES_UNDER_CONFIGURED_PASS_THROUGHS)
+def test_no_auth_pass_through_admits_a_key_granted_the_path(route: str):
+    outcome: Final = _outcome_for_internal_user_key(
+        route, _served_by_configured_pass_through(route), _internal_user_key(_GRANTED_KEY_METADATA), auth=False
+    )
+
+    assert outcome == "allowed"
+
+
+@pytest.mark.parametrize("route", _LLM_ROUTES_UNDER_CONFIGURED_PASS_THROUGHS)
+def test_auth_pass_through_serving_an_llm_route_path_still_requires_its_own_grant(route: str):
+    ungranted: Final = _outcome_for_internal_user_key(
+        route, _served_by_configured_pass_through(route), _internal_user_key(), auth=True
+    )
+    granted: Final = _outcome_for_internal_user_key(
+        route, _served_by_configured_pass_through(route), _internal_user_key(_GRANTED_KEY_METADATA), auth=True
+    )
+
+    assert ungranted.startswith("403: Key/team not allowed to access passthrough route")
+    assert granted == "allowed"
+
+
+_NON_LLM_SUBPATH_OF_CONFIGURED_PASS_THROUGH: Final = "/v1/live/qa_other"
+
+
+@pytest.mark.parametrize("method", ("GET", "POST"))
+@pytest.mark.parametrize("route", _LLM_ROUTES_UNDER_CONFIGURED_PASS_THROUGHS)
+def test_admin_viewer_gets_the_same_answer_on_every_subpath_of_a_no_auth_pass_through(route: str, method: str):
+    assert not RouteChecks.is_llm_api_route(route=_NON_LLM_SUBPATH_OF_CONFIGURED_PASS_THROUGH)
+    viewer: Final = UserAPIKeyAuth(user_id="viewer", user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
+
+    def status_on(path: str) -> str:
+        outcome: Final = _outcome_for_internal_user_key(
+            path,
+            _served_by_configured_pass_through(path, method),
+            viewer,
+            auth=False,
+            role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
+        )
+        return outcome.split(":", 1)[0]
+
+    assert status_on(route) == status_on(_NON_LLM_SUBPATH_OF_CONFIGURED_PASS_THROUGH)
+
+
+_BUILTIN_ALLOWANCE_ROUTES_UNDER_CONFIGURED_PASS_THROUGHS: Final = (
+    "/v1/mcp/custom",
+    "/mcp-rest/custom/x",
+    "/lens/x",
+    "/v1/models/abc",
+)
+
+
+@pytest.mark.parametrize("route", _BUILTIN_ALLOWANCE_ROUTES_UNDER_CONFIGURED_PASS_THROUGHS)
+def test_built_in_route_allowances_do_not_open_a_path_a_configured_pass_through_serves(route: str):
+    served_by_pass_through: Final = _outcome_for_internal_user_key(
+        route, _served_by_configured_pass_through(route), _internal_user_key(), auth=False
+    )
+    served_by_builtin: Final = _outcome_for_internal_user_key(
+        route, _served_by_builtin_handler(route), _internal_user_key(), auth=False
+    )
+
+    assert served_by_pass_through.startswith("401: Authentication Error, Only proxy admin")
+    assert served_by_builtin == "allowed"
+
+
+@pytest.mark.parametrize("route", _LLM_ROUTES_UNDER_CONFIGURED_PASS_THROUGHS)
+def test_a_key_whose_allowed_routes_reach_a_configured_pass_through_path_is_admitted(route: str):
+    key: Final = UserAPIKeyAuth(
+        user_id="internal_user",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        allowed_routes=["/v1/live", "/v1/containers/*"],
+    )
+
+    outcome: Final = _outcome_for_internal_user_key(route, _served_by_configured_pass_through(route), key, auth=False)
+
+    assert outcome == "allowed"
+
+
+def test_a_jwt_team_granted_the_path_in_team_allowed_routes_is_admitted():
+    jwt_team_token: Final = UserAPIKeyAuth(
+        user_id="internal_user",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        team_id="team-a",
+        jwt_claims={"sub": "internal_user"},
+    )
+    route: Final = "/v1/live/sessions"
+
+    with patch(
+        "litellm.proxy.proxy_server.litellm_jwtauth",
+        LiteLLM_JWTAuth(team_allowed_routes=["openai_routes", "/v1/live/*"]),
+    ):
+        granted: Final = _outcome_for_internal_user_key(
+            route, _served_by_configured_pass_through(route), jwt_team_token, auth=False
+        )
+    with patch("litellm.proxy.proxy_server.litellm_jwtauth", LiteLLM_JWTAuth(team_allowed_routes=["openai_routes"])):
+        route_groups_only: Final = _outcome_for_internal_user_key(
+            route, _served_by_configured_pass_through(route), jwt_team_token, auth=False
+        )
+
+    assert granted == "allowed"
+    assert route_groups_only.startswith("401: Authentication Error, Only proxy admin")
+
+
+def test_an_admin_viewer_granted_the_path_may_write_while_an_ungranted_viewer_may_not():
+    route: Final = "/v1/live/sessions"
+
+    def viewer_outcome(metadata: Mapping[str, object]) -> str:
+        return _outcome_for_internal_user_key(
+            route,
+            _served_by_configured_pass_through(route),
+            UserAPIKeyAuth(user_id="viewer", user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, metadata=metadata),
+            auth=False,
+            role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
+        )
+
+    assert viewer_outcome({"allowed_passthrough_routes": ["/v1/live"]}) == "allowed"
+    assert viewer_outcome({}).startswith("403")
+
+
+def test_a_denied_passthrough_route_wins_over_a_grant_on_a_configured_pass_through():
+    route: Final = "/v1/live/sessions"
+    key: Final = _internal_user_key(
+        {"allowed_passthrough_routes": ["/v1/live"], "denied_passthrough_routes": ["/v1/live/sessions"]}
+    )
+
+    outcome: Final = _outcome_for_internal_user_key(route, _served_by_configured_pass_through(route), key, auth=False)
+
+    assert outcome.startswith("403")
+    assert "denied_passthrough_routes" in outcome
+
+
+def test_key_allowed_routes_are_matched_against_the_path_the_pass_through_forwards():
+    route: Final = "/v1/live/public/../admin"
+    key: Final = UserAPIKeyAuth(
+        user_id="internal_user", user_role=LitellmUserRoles.INTERNAL_USER, allowed_routes=["/v1/live/public"]
+    )
+
+    outcome: Final = _outcome_for_internal_user_key(route, _served_by_configured_pass_through(route), key, auth=False)
+
+    assert outcome.startswith("401: Authentication Error, Only proxy admin")
+
+
+def _route_check_outcome_on_the_live_registry(route: str, request: Request, valid_token: UserAPIKeyAuth) -> str:
+    with patch("litellm.proxy.utils.get_server_root_path", return_value="/"):
+        try:
+            RouteChecks.non_proxy_admin_allowed_routes_check(
+                user_obj=None,
+                _user_role=LitellmUserRoles.INTERNAL_USER.value,
+                route=route,
+                request=request,
+                valid_token=valid_token,
+                request_data={},
+            )
+        except ProxyException as refused:
+            return str(refused.code)
+    return "allowed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("auth_setting", "expected"), ((False, "allowed"), (None, "401")), ids=("auth-false", "unset"))
+async def test_an_explicit_auth_false_pass_through_keeps_its_answer_while_an_unset_one_is_admin_only(
+    auth_setting: bool | None, expected: str
+):
+    endpoint_id: Final = "opt-out-check"
+    raw: Final[dict[str, object]] = {
+        "id": endpoint_id,
+        "path": "/v1/live",
+        "target": "http://127.0.0.1:9/live",
+        "include_subpath": True,
+    }
+    endpoint: Final = raw if auth_setting is None else {**raw, "auth": auth_setting}
+    route: Final = "/v1/live/sessions"
+    await _register_pass_through_endpoint(endpoint=endpoint, app=FastAPI(), premium_user=False, visited_endpoints=set())
+    try:
+        outcome: Final = _route_check_outcome_on_the_live_registry(
+            route, _served_by_configured_pass_through(route), _internal_user_key()
+        )
+    finally:
+        InitPassThroughEndpointHelpers.remove_endpoint_routes(endpoint_id=endpoint_id)
+
+    assert outcome == expected
+
+
+_NARROW_AUTH_FALSE_ENTRY: Final[dict[str, object]] = {
+    "id": "overlap-narrow",
+    "path": "/v1/live",
+    "target": "http://127.0.0.1:9/live",
+    "include_subpath": True,
+    "auth": False,
+}
+_BROAD_AUTH_UNSET_ENTRY: Final[dict[str, object]] = {
+    "id": "overlap-broad",
+    "path": "/v1",
+    "target": "http://127.0.0.1:9/v1",
+    "include_subpath": True,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("listed", "expected"),
+    (
+        ((_NARROW_AUTH_FALSE_ENTRY, _BROAD_AUTH_UNSET_ENTRY), "allowed"),
+        ((_BROAD_AUTH_UNSET_ENTRY, _NARROW_AUTH_FALSE_ENTRY), "401"),
+    ),
+    ids=("auth-false-entry-forwards", "auth-unset-entry-forwards"),
+)
+async def test_the_pass_through_entry_that_forwards_decides_when_entries_overlap(
+    listed: tuple[dict[str, object], ...], expected: str
+):
+    route: Final = "/v1/live/sessions"
+    for endpoint in listed:
+        await _register_pass_through_endpoint(
+            endpoint=dict(endpoint), app=FastAPI(), premium_user=False, visited_endpoints=set()
+        )
+    try:
+        outcome: Final = _route_check_outcome_on_the_live_registry(
+            route, _served_by_configured_pass_through(route), _internal_user_key()
+        )
+    finally:
+        for endpoint in listed:
+            InitPassThroughEndpointHelpers.remove_endpoint_routes(endpoint_id=str(endpoint["id"]))
+
+    assert outcome == expected
+

@@ -115,6 +115,7 @@ pub struct LimiterState {
 struct Lending {
     borrowers: usize,
     release_deferred: bool,
+    owner_released: bool,
 }
 
 impl LimiterState {
@@ -126,19 +127,26 @@ impl LimiterState {
         self.lending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Counts one more call running on this request's slot, when it holds one.
+    /// Counts one more call running on this request's slot, while the request itself still holds it.
     pub fn lend_slot(&self) -> bool {
         let mut lending = self.lending();
-        let held = self.stash().parallel_slot.is_some();
-        if held {
+        let lendable = !lending.owner_released && self.stash().parallel_slot.is_some();
+        if lendable {
             lending.borrowers += 1;
         }
-        held
+        lendable
     }
 
-    /// Whether the slot stays held because a borrower is still running on it.
+    /// Lets a slot this request just took be lent again.
+    pub(crate) fn reopens_lending(&self) {
+        self.lending().owner_released = false;
+    }
+
+    /// Whether the slot stays held because a borrower is still running on it. The request is letting go of
+    /// its slot either way, so no new borrower joins it from here on.
     pub(crate) fn defers_release_to_borrowers(&self) -> bool {
         let mut lending = self.lending();
+        lending.owner_released = true;
         let deferred = lending.borrowers > 0 && self.stash().parallel_slot.is_some();
         lending.release_deferred |= deferred;
         deferred
@@ -215,6 +223,29 @@ mod tests {
             (lent, due_on_return, state.defers_release_to_borrowers()),
             (true, false, false)
         );
+    }
+
+    #[rstest]
+    #[case::while_a_borrower_still_runs(true)]
+    #[case::with_no_borrower(false)]
+    fn a_slot_its_owner_let_go_of_takes_no_new_borrowers(#[case] borrowed: bool) {
+        let state = state_holding_a_slot();
+        let lent_while_owned = borrowed && state.lend_slot();
+        let deferred = state.defers_release_to_borrowers();
+
+        assert_eq!(
+            (lent_while_owned, deferred, state.lend_slot()),
+            (borrowed, borrowed, false)
+        );
+    }
+
+    #[rstest]
+    fn a_slot_taken_after_the_last_one_was_let_go_is_lent_again() {
+        let state = state_holding_a_slot();
+        let deferred = state.defers_release_to_borrowers();
+        state.reopens_lending();
+
+        assert_eq!((deferred, state.lend_slot()), (false, true));
     }
 
     #[test]

@@ -1,8 +1,12 @@
 import { useQueryClient } from "@tanstack/react-query";
+import { History, Inbox } from "lucide-react";
+import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
+import { DataTable } from "@/components/shared/DataTable";
+import { formatCellDate } from "@/components/shared/table_cells";
 import { Button } from "@/components/ui/button";
-import { displayTimestamp } from "@/i18n/displayDate";
 import { ChangeError } from "./ChangeFeedback";
+import { type ChangeRow, getChangeColumns } from "./ChangeListColumns";
 import {
   type ChangeStatus,
   changeListKey,
@@ -29,37 +33,77 @@ export function ChangeList({ admin, userId, status, resourceId, focusId, onSelec
   const people = usePeople({ admin, userId }, authors);
   const newest = rows[0]?.kind === "delete" ? null : rows[0]?.version ?? null;
   const startOver = () => void client.resetQueries({ queryKey: changeListKey });
-  const title = (row: (typeof rows)[number]) => {
+  const columns = useMemo(() => getChangeColumns(t), [t]);
+  const titles = (row: (typeof rows)[number]) => {
     const kind = t(`kind.${row.kind}`);
-    if (resourceId && row.version !== null) return `${t("version", { version: row.version })} · ${kind}`;
+    if (resourceId && row.version !== null) return { title: t("version", { version: row.version }), subtitle: kind };
     const name = row.agent_name ?? (row.kind === "proposal_create" ? null : t("deletedAgent"));
-    return name === null ? kind : `${name} · ${kind}`;
+    return name === null ? { title: kind } : { title: name, subtitle: kind };
   };
-  if (page.isPending) return <p role="status">{t("loading")}</p>;
+  const data = rows.map(
+    (row): ChangeRow => ({
+      id: row.id,
+      ...titles(row),
+      state: stateKey(row, resourceId ? newest : undefined),
+      author: people.author(row.created_by),
+      createdAt: row.created_at,
+      focused: focusId === row.id,
+      open: () => onSelect(row.id, newest),
+    }),
+  );
+  const rowLabel = (row: ChangeRow) =>
+    [row.title, row.subtitle, t(row.state), row.author, formatCellDate(new Date(row.createdAt), "date")]
+      .filter(Boolean)
+      .join(" ");
   return (
     <div className="grid min-w-0 gap-2">
-      {!rows.length && !page.isError && <p role="status">{resourceId ? t("emptyHistory") : t("emptyQueue")}</p>}
-      {rows.map((row) => (
-        <button
-          type="button"
-          key={row.id}
-          className="grid min-w-0 gap-1 rounded-md border p-3 text-left break-all outline-none hover:bg-muted focus-visible:ring-3 focus-visible:ring-ring/50"
-          autoFocus={focusId === row.id}
-          onClick={() => onSelect(row.id, newest)}
-        >
-          <span className="font-medium">{title(row)}</span>
-          <span className="text-xs text-muted-foreground">
-            {t(stateKey(row, resourceId ? newest : undefined))} ·{" "}
-            {t("author", { author: people.author(row.created_by), time: displayTimestamp(new Date(row.created_at)) })}
-          </span>
-        </button>
-      ))}
+      {(rows.length > 0 || !page.isError) && (
+        <DataTable
+          data={data}
+          columns={columns}
+          getRowId={(row) => row.id}
+          onRowClick={(row) => row.open()}
+          getRowLabel={rowLabel}
+          isLoading={page.isPending}
+          loadingMessage=""
+          skeletonRowCount={4}
+          noDataMessage={<EmptyState history={Boolean(resourceId)} />}
+          size="compact"
+        />
+      )}
+      {page.isPending && (
+        <span role="status" className="sr-only">
+          {t("loading")}
+        </span>
+      )}
       {page.isError && <ChangeError failure={loadFailure(page.error)} action={{ label: "reload", run: startOver }} />}
       {page.hasNextPage && !page.isError && (
-        <Button variant="outline" disabled={page.isFetching} onClick={() => void page.fetchNextPage()}>
+        <Button
+          variant="outline"
+          size="sm"
+          className="justify-self-center"
+          disabled={page.isFetching}
+          onClick={() => void page.fetchNextPage()}
+        >
           {page.isFetching ? t("loading") : t("more")}
         </Button>
       )}
+    </div>
+  );
+}
+
+function EmptyState({ history }: { history: boolean }) {
+  const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
+  const Icon = history ? History : Inbox;
+  return (
+    <div className="flex flex-col items-center gap-1 py-6">
+      <div className="mb-1 flex size-10 items-center justify-center rounded-lg bg-muted">
+        <Icon className="size-5 text-muted-foreground" />
+      </div>
+      <div role="status" className="text-sm font-medium text-foreground">
+        {history ? t("emptyHistory") : t("emptyQueue")}
+      </div>
+      <div className="text-sm text-muted-foreground">{history ? t("emptyHistoryHint") : t("emptyHint")}</div>
     </div>
   );
 }

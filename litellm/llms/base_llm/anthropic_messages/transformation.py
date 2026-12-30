@@ -146,6 +146,9 @@ class BaseAnthropicMessagesConfig(ABC):
     def model_specific_anthropic_betas(self, model: str, litellm_params: GenericLiteLLMParams) -> frozenset[str]:
         return frozenset()
 
+    def request_specific_anthropic_betas(self, optional_params: Mapping[str, object]) -> frozenset[str]:
+        return frozenset()
+
     def supports_safeguards(self) -> bool:
         return True
 
@@ -270,7 +273,11 @@ class BaseAnthropicMessagesConfig(ABC):
         strips_an_invalid_thinking_block: Final = (
             is_anthropic_thinking_strip_error(error_text)
             and body is not None
-            and strips_invalid_thinking_block_from_anthropic_messages_request(body, error_text)
+            and strips_invalid_thinking_block_from_anthropic_messages_request(
+                body,
+                error_text,
+                every_block=stripped_thinking_after(earlier.response.text for earlier in earlier_errors),
+            )
         )
         unbound_by_the_strip: Final = body is not None and is_binding_mismatch_after_a_thinking_strip(
             error_text, (earlier.response.text for earlier in earlier_errors)

@@ -1209,6 +1209,7 @@ TEAM_ADVISOR_ROUTER_MODELS: Final = (
         "model_info": {"team_id": "team-b", "team_public_model_name": "both-wild/*"},
     },
     {"model_name": "advisor-*", "litellm_params": {"model": "openai/*"}},
+    {"model_name": "shadowed-*", "litellm_params": {"model": "anthropic/claude-sonnet-5"}},
     {"model_name": "shadowed-advisor", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
     {
         "model_name": "model_name_team-a_3",
@@ -1246,6 +1247,7 @@ TEAM_ADVISOR_ROUTER_MODELS: Final = (
         ("team-a", "shadowed-advisor", "claude-opus-4-8"),
         ("team-b", "shadowed-advisor", "claude-opus-4-8"),
         ("team-a", "model_name_team-b_1", "model_name_team-b_1"),
+        ("team-a", "shadowed-by-wildcard-only", "claude-sonnet-5"),
     ],
 )
 def test_an_advisor_tool_reaches_anthropic_with_the_model_the_callers_team_serves_under_that_name(

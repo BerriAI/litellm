@@ -5,11 +5,13 @@ from typing import Final, TypeAlias
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
+from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_values
 from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
 from litellm.llms.anthropic.chat.transformation import REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT
 from litellm.llms.anthropic.common_utils import (
     AnthropicModelInfo,
     adaptive_thinking_from_legacy,
+    validated_object_list,
     validated_object_mapping,
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -171,16 +173,37 @@ def _with_adaptive_thinking(params: Mapping[str, object], ctx: CompletionDispatc
     effort_display: Final = (
         {"display": "summarized"} if effort is not None and ctx.request_params.get("thinking") is None else {}
     )
-    caller_thinking: Final = validated_object_mapping(ctx.request_params.get("thinking"))
-    caller_adaptive: Final = (
-        caller_thinking if caller_thinking is not None and caller_thinking.get("type") == "adaptive" else None
-    )
+    legacy: Final = {**thinking, **_caller_adaptive_fields(ctx)}
     return {
         **params,
-        "thinking": caller_adaptive
-        or {**effort_display, **adaptive_thinking_from_legacy(thinking, ctx.custom_llm_provider, drop_params)},
+        "thinking": {**effort_display, **adaptive_thinking_from_legacy(legacy, ctx.custom_llm_provider, drop_params)},
         **({"output_config": {"effort": effort, **output_config}} if effort is not None else {}),
     }
+
+
+def _caller_adaptive_fields(ctx: CompletionDispatchContext) -> Mapping[str, object]:
+    thinking: Final = as_str_mapping(ctx.request_params.get("thinking"))
+    if thinking is None or thinking.get("type") != "adaptive":
+        return {}
+    request_kwargs: Final = validated_object_mapping(
+        ctx.kwargs  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # kwargs is a bare dict
+    )
+    dropped: Final = validated_object_list((request_kwargs or {}).get("additional_drop_params")) or ()
+    carried: Final = {
+        **({"display": thinking["display"]} if "display" in thinking else {}),
+        **({"block_binding": thinking["block_binding"]} if _is_block_binding(thinking.get("block_binding")) else {}),
+    }
+    kept: Final = delete_nested_values({"thinking": carried}, (path for path in dropped if isinstance(path, str)))
+    return as_str_mapping(kept.get("thinking")) or {}
+
+
+def _is_block_binding(value: object) -> bool:
+    binding: Final = as_str_mapping(value)
+    return (
+        binding is not None
+        and set(binding) == {"prefix_mismatch_behavior"}
+        and binding["prefix_mismatch_behavior"] in ("error", "drop_block")
+    )
 
 
 def _caller_budget_effort(ctx: CompletionDispatchContext, drop_params: bool) -> str | None:

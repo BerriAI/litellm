@@ -416,21 +416,42 @@ async def test_each_async_batch_is_signed_after_the_previous_reply_so_slow_batch
     assert _verified_sigv4_scope(second) == "eu-west-1/sagemaker"
 
 
-_TIMED_REPLY_SECONDS: Final = 1.0
+_TIMED_REPLY_SECONDS: Final = 1000.0
 _TIMEOUT_FOR_BOTH_BATCHES: Final = _TIMED_REPLY_SECONDS * 4
 _TIMEOUT_FOR_ONE_BATCH: Final = _TIMED_REPLY_SECONDS / 2
+
+
+class _SkippableClock:
+    """The real monotonic clock plus whatever a test skipped, so a reply can take 1000 seconds without the test waiting."""
+
+    def __init__(self) -> None:
+        self._real: Final = time.monotonic
+        self._skipped = 0.0
+
+    def monotonic(self) -> float:
+        return self._real() + self._skipped
+
+    def skip(self, seconds: float) -> None:
+        self._skipped += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _SkippableClock:
+    skippable: Final = _SkippableClock()
+    monkeypatch.setattr(time, "monotonic", skippable.monotonic)
+    return skippable
 
 
 def _read_timeout(request: httpx.Request) -> float:
     return request.extensions["timeout"]["read"]
 
 
-def _sync_rerank_of_33_slow_documents(timeout: float, captured: list[httpx.Request]) -> None:
+def _sync_rerank_of_33_slow_documents(timeout: float, captured: list[httpx.Request], clock: _SkippableClock) -> None:
     documents: Final = _batched_documents()[:33]
     score: Final = _scoring_endpoint(captured, documents)
 
     def score_slowly(request: httpx.Request) -> httpx.Response:
-        time.sleep(_TIMED_REPLY_SECONDS)
+        clock.skip(_TIMED_REPLY_SECONDS)
         return score(request)
 
     litellm.rerank(
@@ -445,12 +466,14 @@ def _sync_rerank_of_33_slow_documents(timeout: float, captured: list[httpx.Reque
     )
 
 
-async def _async_rerank_of_33_slow_documents(timeout: float, captured: list[httpx.Request]) -> None:
+async def _async_rerank_of_33_slow_documents(
+    timeout: float, captured: list[httpx.Request], clock: _SkippableClock
+) -> None:
     documents: Final = _batched_documents()[:33]
     score: Final = _scoring_endpoint(captured, documents)
 
     async def score_slowly(request: httpx.Request) -> httpx.Response:
-        await asyncio.sleep(_TIMED_REPLY_SECONDS)
+        clock.skip(_TIMED_REPLY_SECONDS)
         return score(request)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(score_slowly)) as async_client:
@@ -466,30 +489,32 @@ async def _async_rerank_of_33_slow_documents(timeout: float, captured: list[http
         )
 
 
-def test_each_sync_batch_gets_only_the_time_left_of_the_timeout() -> None:
+def test_each_sync_batch_gets_only_the_time_left_of_the_timeout(clock: _SkippableClock) -> None:
     captured: Final[list[httpx.Request]] = []
 
-    _sync_rerank_of_33_slow_documents(_TIMEOUT_FOR_BOTH_BATCHES, captured)
+    _sync_rerank_of_33_slow_documents(_TIMEOUT_FOR_BOTH_BATCHES, captured, clock)
 
     first, second = captured
     assert _read_timeout(first) <= _TIMEOUT_FOR_BOTH_BATCHES
     assert _read_timeout(second) <= _TIMEOUT_FOR_BOTH_BATCHES - _TIMED_REPLY_SECONDS
 
 
-def test_a_sync_rerank_whose_timeout_runs_out_between_batches_answers_timeout_without_sending_the_rest() -> None:
+def test_a_sync_rerank_whose_timeout_runs_out_between_batches_answers_timeout_without_sending_the_rest(
+    clock: _SkippableClock,
+) -> None:
     captured: Final[list[httpx.Request]] = []
 
     with pytest.raises(litellm.Timeout):
-        _sync_rerank_of_33_slow_documents(_TIMEOUT_FOR_ONE_BATCH, captured)
+        _sync_rerank_of_33_slow_documents(_TIMEOUT_FOR_ONE_BATCH, captured, clock)
 
     assert len(captured) == 1
 
 
 @pytest.mark.asyncio
-async def test_each_async_batch_gets_only_the_time_left_of_the_timeout() -> None:
+async def test_each_async_batch_gets_only_the_time_left_of_the_timeout(clock: _SkippableClock) -> None:
     captured: Final[list[httpx.Request]] = []
 
-    await _async_rerank_of_33_slow_documents(_TIMEOUT_FOR_BOTH_BATCHES, captured)
+    await _async_rerank_of_33_slow_documents(_TIMEOUT_FOR_BOTH_BATCHES, captured, clock)
 
     first, second = captured
     assert _read_timeout(first) <= _TIMEOUT_FOR_BOTH_BATCHES
@@ -497,13 +522,13 @@ async def test_each_async_batch_gets_only_the_time_left_of_the_timeout() -> None
 
 
 @pytest.mark.asyncio
-async def test_an_async_rerank_whose_timeout_runs_out_between_batches_answers_timeout_without_sending_the_rest() -> (
-    None
-):
+async def test_an_async_rerank_whose_timeout_runs_out_between_batches_answers_timeout_without_sending_the_rest(
+    clock: _SkippableClock,
+) -> None:
     captured: Final[list[httpx.Request]] = []
 
     with pytest.raises(litellm.Timeout):
-        await _async_rerank_of_33_slow_documents(_TIMEOUT_FOR_ONE_BATCH, captured)
+        await _async_rerank_of_33_slow_documents(_TIMEOUT_FOR_ONE_BATCH, captured, clock)
 
     assert len(captured) == 1
 
