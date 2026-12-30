@@ -3590,8 +3590,9 @@ async def get_current_spend(
     # (fallback is 0), so they always re-check, bounded by the cache. Strict mode
     # (fail_closed_budget_enforcement) always re-checks against the authoritative
     # source too, so a counter that is stale-low at the same time as the caller's
-    # cached spend cannot slip through; the 5s cache keeps that bounded.
-    needs_recorded_floor: Final = window_start is not None or recheck_recorded_spend
+    # cached spend cannot slip through; the 5s cache keeps that bounded. Leaving out an
+    # own hold re-checks as well, since a counter lost and reseeded no longer has it.
+    needs_recorded_floor: Final = window_start is not None or recheck_recorded_spend or own_hold > 0
     if fallback_spend > spent or needs_recorded_floor or _fail_closed_budget_enforcement():
         authoritative: Final = await _authoritative_floor_spend(
             counter_key=counter_key,
