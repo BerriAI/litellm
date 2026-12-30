@@ -9,6 +9,7 @@ with a per-instance component name and the exporter's host, so each key or team 
 series, they carry no backend name, and they never reach ``/metrics``.
 """
 
+import os
 import threading
 import weakref
 from collections import deque
@@ -20,7 +21,6 @@ from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
 from opentelemetry import metrics
 from opentelemetry.metrics import Counter as OtelCounter
 from opentelemetry.metrics import Meter
-from opentelemetry.sdk.metrics import MeterProvider as SDKMeterProvider
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor, SpanExporter, SpanExportResult
 
@@ -99,10 +99,19 @@ def prometheus_export_counters(registry: "CollectorRegistry | None" = None) -> _
     )
 
 
+_OTEL_METER_EXPORTS_THE_COUNTERS: Final = threading.Event()
+
+
+def otel_meter_exports_span_export_counters() -> None:
+    """OTel v2 calls this once it has published a meter provider it built, whose reader exports the counters."""
+    _OTEL_METER_EXPORTS_THE_COUNTERS.set()
+
+
 def span_export_counters_on_the_otel_meter() -> frozenset[str]:
-    """The prometheus names of the counters an OTel SDK meter provider already exports under their OTel names.
-    A push of the prometheus registry over OTLP leaves these out, or a backend would receive every span twice."""
-    if isinstance(metrics.get_meter_provider(), SDKMeterProvider):
+    """The prometheus names of the counters OTel v2's own meter provider already exports under their OTel names.
+    A push of the prometheus registry over OTLP leaves these out, or a backend would receive every span twice.
+    A meter provider the operator installed is not assumed to export them, so they stay in the push."""
+    if _OTEL_METER_EXPORTS_THE_COUNTERS.is_set():
         return frozenset({_PROMETHEUS_EXPORTED, _PROMETHEUS_FAILURES, _PROMETHEUS_DROPPED})
     return frozenset()
 
@@ -200,6 +209,12 @@ class _CountingExporter(SpanExporter):
         return self._inner.force_flush(timeout_millis)
 
 
+def _call_if_alive(method: "weakref.WeakMethod[Callable[[], None]]") -> None:
+    alive: Final = method()
+    if alive is not None:
+        alive()
+
+
 class _CountedBatchProcessor(BatchSpanProcessor):
     """A batch processor that counts its exports and the spans its queue dropped.
 
@@ -216,26 +231,57 @@ class _CountedBatchProcessor(BatchSpanProcessor):
         self._loss_target: Final = target
         self._awaiting_export: Final[dict[int, _LossFinalizer]] = {}  # mutable-ok: only the spans in the queue
         self._lost_spans: Final[deque[int]] = deque()  # mutable-ok: finalizers append, the next call drains
+        self._being_queued: Final[set[int]] = set()  # mutable-ok: only the spans an on_end is handing to the queue
         self._shut_down = False
         self._destination_exporter: Final = exporter
         super().__init__(_CountingExporter(exporter, recorder, target, self._handed_to_exporter))
+        if hasattr(os, "register_at_fork"):
+            forget_inherited: Final = weakref.WeakMethod(self._forget_inherited)
+            os.register_at_fork(after_in_child=lambda: _call_if_alive(forget_inherited))
 
     @property
     def span_exporter(self) -> SpanExporter:
         return self._destination_exporter
 
     def on_end(self, span: ReadableSpan) -> None:
-        if not self._shut_down and span.context is not None and span.context.trace_flags.sampled:
+        awaited: Final = not self._shut_down and span.context is not None and span.context.trace_flags.sampled
+        if awaited:
+            self._being_queued.add(id(span))
             loss: Final = weakref.finalize(span, self._note_lost, id(span))
             loss.atexit = False
             self._awaiting_export[id(span)] = loss
-        super().on_end(span)
+        try:
+            super().on_end(span)
+        finally:
+            self._being_queued.discard(id(span))
+        if awaited and self._shut_down:
+            unqueued: Final = self._awaiting_export.pop(id(span), None)
+            if unqueued is not None:
+                unqueued.detach()
         self._record_lost()
 
     def shutdown(self) -> None:
+        """Every span still awaiting export once the queue has drained never reached the exporter, whether the
+        queue discarded it or the drain timed out, so it is counted now: no later call would record it."""
         self._shut_down = True
         super().shutdown()
-        self._record_lost()
+        self._record_lost(self._forget_awaiting())
+
+    def _forget_inherited(self) -> None:
+        """A forked child holds copies of the parent's queued spans, which the parent exports, not the child."""
+        self._being_queued.clear()
+        self._forget_awaiting()
+        self._lost_spans.clear()
+
+    def _forget_awaiting(self) -> int:
+        """Stop watching every span awaiting export, and return how many had not been noted lost yet. A span an
+        ``on_end`` is still handing to the queue is left to that call, which knows whether the queue took it."""
+        awaiting: Final = tuple(
+            self._awaiting_export.pop(key, None)
+            for key in tuple(self._awaiting_export)
+            if key not in self._being_queued
+        )
+        return sum(1 for loss in awaiting if loss is not None and loss.detach() is not None)
 
     def force_flush(self, timeout_millis: int | None = None) -> bool:
         flushed: Final = super().force_flush(timeout_millis)
@@ -259,8 +305,8 @@ class _CountedBatchProcessor(BatchSpanProcessor):
         except IndexError:
             return None
 
-    def _record_lost(self) -> None:
-        lost: Final = sum(1 for _ in iter(self._next_lost, None))
+    def _record_lost(self, never_exported: int = 0) -> None:
+        lost: Final = never_exported + sum(1 for _ in iter(self._next_lost, None))
         if lost:
             self._loss_recorder.dropped(self._loss_target, "queue_full", lost)
 

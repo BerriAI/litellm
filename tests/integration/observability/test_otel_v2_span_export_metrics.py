@@ -206,8 +206,8 @@ class Rig:
     def langfuse_key(self) -> str:
         team: Final = self.scenario.team()
         variables: Final[dict[str, JsonValue]] = {
-            "langfuse_public_key": "pk-lf-export-metrics",
-            "langfuse_secret_key": "sk-lf-export-metrics",
+            "langfuse_public_key": "<LANGFUSE_PUBLIC_KEY>",
+            "langfuse_secret_key": "<LANGFUSE_SECRET_KEY>",
             "langfuse_host": self.langfuse_host,
         }
         self.proxy.post(f"/team/{team}/callback", {"callback_name": "langfuse_otel", "callback_vars": variables})

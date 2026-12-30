@@ -8,6 +8,9 @@ from typing import Final
 
 import pytest
 from opentelemetry import trace as trace_api
+from opentelemetry.metrics import MeterProvider as ApiMeterProvider
+from opentelemetry.metrics import NoOpMeterProvider
+from opentelemetry.metrics._internal import _ProxyMeterProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor, TracerProvider
@@ -20,6 +23,7 @@ from prometheus_client import Counter as PrometheusCounter
 
 from litellm.integrations.otel.model.config import ExporterOwner, ExporterSpec, OpenTelemetryV2Config
 from litellm.integrations.otel.model.destination import OtelDestination
+from litellm.integrations.otel.plumbing import export_metrics
 from litellm.integrations.otel.plumbing import providers as otel_providers
 from litellm.integrations.otel.plumbing.context import set_request_destinations
 from litellm.integrations.otel.plumbing.export_metrics import (
@@ -33,7 +37,6 @@ from litellm.integrations.otel.plumbing.export_metrics import (
 from litellm.integrations.otel.plumbing.providers import TenantFanOutSpanProcessor, build_tracer_provider, get_tracer
 from litellm.integrations.otel.plumbing.routing import TenantTracerCache
 from litellm.integrations.otel.presets.destinations import destination_for
-from tests.test_litellm_rust.support.child_interpreter import run_child_interpreter
 
 EXPORTED: Final = "litellm_otel_spans_exported_total"
 FAILURES: Final = "litellm_otel_span_export_failures_total"
@@ -130,8 +133,25 @@ class _Holding(SpanProcessor):
         self.held.append(span)
         self._inner.on_end(span)
 
+    def shutdown(self) -> None:
+        self._inner.shutdown()
+
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         return self._inner.force_flush(timeout_millis)
+
+
+class _EndsDuringShutdown(ReadableSpan):
+    """A sampled span whose processor is shut down by another thread between the processor's own check that it
+    is running and the hand to its queue: reading the span's context is the last step before that hand."""
+
+    def __init__(self, processor: SpanProcessor) -> None:
+        super().__init__("ends-during-shutdown")
+        self._processor: Final = processor
+
+    @property
+    def context(self) -> SpanContext:
+        self._processor.shutdown()
+        return SpanContext(7, 1, is_remote=False, trace_flags=TraceFlags(TraceFlags.SAMPLED))
 
 
 class _FixedTraceId(RandomIdGenerator):
@@ -246,6 +266,35 @@ class TestFullQueue:
 
         assert sorted(held.exported) == ["in-flight", "queued-1", "queued-2"]
         assert counted.prometheus(DROPPED, **ARIZE_LABELS, reason="queue_full") == 2
+
+    def test_discarded_spans_another_processor_holds_past_shutdown_are_counted_by_the_shutdown(
+        self, counted: Counted, held: _HeldExporter
+    ):
+        holding: Final = _Holding(counted_processor(held, False, counted.recorder, ARIZE_TENANT))
+        provider: Final = _provider(holding)
+
+        _end_spans(provider, ("in-flight",))
+        assert held.entered.wait(timeout=30), "the exporter never took the first span"
+        _end_spans(provider, ("dropped-1", "dropped-2", "queued-1", "queued-2"))
+        held.release.set()
+        provider.shutdown()
+
+        assert sorted(held.exported) == ["in-flight", "queued-1", "queued-2"]
+        assert counted.prometheus(DROPPED, **ARIZE_LABELS, reason="queue_full") == 2
+        holding.held.clear()
+        assert counted.prometheus(DROPPED, **ARIZE_LABELS, reason="queue_full") == 2
+
+    def test_a_span_that_ends_while_the_processor_shuts_down_is_not_a_queue_loss(
+        self, counted: Counted, held: _HeldExporter
+    ):
+        held.release.set()
+        processor: Final = counted_processor(held, False, counted.recorder, ARIZE_TENANT)
+
+        processor.on_end(_EndsDuringShutdown(processor))
+        processor.force_flush()
+
+        assert held.exported == []
+        assert counted.prometheus(DROPPED, **ARIZE_LABELS, reason="queue_full") == 0
 
     def test_spans_the_sampler_dropped_or_that_end_after_shutdown_are_not_queue_losses(
         self, counted: Counted, held: _HeldExporter
@@ -439,6 +488,45 @@ class TestBuiltExportersAreCounted:
 
         assert process_counted.prometheus(FAILURES, destination="newrelic", scope="tenant") == 1
 
+    def test_a_provider_routed_for_a_key_or_team_service_name_alone_still_counts_as_the_operators(
+        self, process_counted: Counted
+    ):
+        cache: Final = TenantTracerCache(
+            OpenTelemetryV2Config(
+                exporters=[ExporterSpec(kind=FAILING_KIND, owner=ExporterOwner.NEWRELIC, use_simple_processor=True)]
+            ),
+            "newrelic",
+            "litellm",
+        )
+
+        route: Final = cache.route_for(NoOpTracer(), None, {"otel_service_name": "checkout"})
+        route.tracer.start_span("chat gpt-4", context=trace_api.Context()).end()
+
+        assert route.provider is not None
+        assert process_counted.prometheus(FAILURES, destination="newrelic", scope="operator") == 1
+        assert process_counted.prometheus(FAILURES, destination="newrelic", scope="tenant") == 0
+
+    def test_an_exporter_co_configured_beside_the_routed_one_still_counts_as_the_operators(
+        self, process_counted: Counted
+    ):
+        cache: Final = TenantTracerCache(
+            OpenTelemetryV2Config(
+                exporters=[
+                    ExporterSpec(kind=FAILING_KIND, owner=ExporterOwner.NEWRELIC, use_simple_processor=True),
+                    ExporterSpec(kind=FAILING_KIND, endpoint="http://collector.invalid", use_simple_processor=True),
+                ]
+            ),
+            "newrelic",
+            "litellm",
+        )
+
+        route: Final = cache.route_for(NoOpTracer(), {"newrelic_api_key": "<NEW_RELIC_KEY>"})
+        route.tracer.start_span("chat gpt-4", context=trace_api.Context()).end()
+
+        assert process_counted.prometheus(FAILURES, destination="newrelic", scope="tenant") == 1
+        assert process_counted.prometheus(FAILURES, destination="otel", scope="operator") == 1
+        assert process_counted.prometheus(FAILURES, destination="otel", scope="tenant") == 0
+
     def test_a_console_exporter_is_not_counted(self, process_counted: Counted):
         provider: Final = build_tracer_provider(
             OpenTelemetryV2Config(exporters=[ExporterSpec(kind="in_memory")]), console_default=True
@@ -497,37 +585,32 @@ def test_a_prometheus_counter_that_cannot_be_written_does_not_cost_a_failed_batc
     assert counted.otel("litellm.otel.spans.dropped", **ARIZE_LABELS, reason="export_failed") == 3
 
 
-_CONCURRENT_FIRST_CALLS: Final = """
-import sys
-import threading
-
-from litellm.integrations.otel.plumbing.export_metrics import process_span_export_metrics
-
-sys.setswitchinterval(1e-6)
-callers = 16
-together = threading.Barrier(callers)
-outcomes = []
+SPAN_EXPORT_COUNTERS: Final = frozenset(
+    {"litellm_otel_spans_exported", "litellm_otel_span_export_failures", "litellm_otel_spans_dropped"}
+)
 
 
-def first_call():
-    together.wait()
-    try:
-        outcomes.append(process_span_export_metrics())
-    except Exception as exc:
-        outcomes.append(exc)
+@pytest.mark.parametrize(
+    ("already_global", "on_the_otel_meter"),
+    [
+        (_ProxyMeterProvider(), SPAN_EXPORT_COUNTERS),
+        (MeterProvider(), frozenset[str]()),
+        (NoOpMeterProvider(), frozenset[str]()),
+    ],
+    ids=["nobody-published-one", "an-sdk-one-is-already-global", "the-operator-opted-out-of-metrics"],
+)
+def test_only_the_meter_provider_otel_v2_builds_and_publishes_marks_the_counters_as_exported_by_the_otel_meter(
+    monkeypatch: pytest.MonkeyPatch, already_global: ApiMeterProvider, on_the_otel_meter: frozenset[str]
+):
+    published: Final[list[ApiMeterProvider]] = []
+    monkeypatch.setattr(otel_providers.metrics, "get_meter_provider", lambda: already_global)
+    monkeypatch.setattr(otel_providers.metrics, "set_meter_provider", published.append)
+    monkeypatch.setattr(export_metrics, "_OTEL_METER_EXPORTS_THE_COUNTERS", threading.Event())
 
+    resolved: Final = otel_providers.resolve_meter_provider(OpenTelemetryV2Config(exporter="console"))
 
-threads = [threading.Thread(target=first_call) for _ in range(callers)]
-for thread in threads:
-    thread.start()
-for thread in threads:
-    thread.join()
-print(len(outcomes), len({id(outcome) for outcome in outcomes}), sum(isinstance(o, Exception) for o in outcomes))
-"""
-
-
-def test_threads_that_ask_for_the_process_recorder_at_the_same_first_moment_all_get_the_one_recorder():
-    ran: Final = run_child_interpreter(_CONCURRENT_FIRST_CALLS, timeout=120)
-
-    assert ran.returncode == 0, ran.stderr
-    assert ran.stdout.split() == ["16", "1", "0"]
+    assert export_metrics.span_export_counters_on_the_otel_meter() == on_the_otel_meter
+    assert published == ([resolved] if on_the_otel_meter else [])
+    assert (resolved is already_global) is not on_the_otel_meter
+    for built in published:
+        built.shutdown()

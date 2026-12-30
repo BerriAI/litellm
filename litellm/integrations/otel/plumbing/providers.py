@@ -92,6 +92,7 @@ from litellm.integrations.otel.plumbing.export_metrics import (
     ExportTarget,
     SpanExportRecorder,
     counted_processor,
+    otel_meter_exports_span_export_counters,
     process_span_export_metrics,
 )
 from litellm.integrations.otel.plumbing.metric_reader import periodic_metric_reader
@@ -1952,6 +1953,7 @@ def resolve_meter_provider(
 
     provider: Final = build_meter_provider(config)
     metrics.set_meter_provider(provider)
+    otel_meter_exports_span_export_counters()
     return provider
 
 
@@ -1973,14 +1975,15 @@ def _spec_processor(
     strip_message_content: bool,
     strip_destination_langfuse_attributes: bool,
     langfuse_mapped: bool,
-    export_scope: ExportScope | None,
+    export_scope: "ExportScope | Callable[[ExporterSpec], ExportScope] | None",
 ) -> SpanProcessor:
+    scope: Final = export_scope(spec) if callable(export_scope) else export_scope
     batching: Final = _processor_for(
         _exporter_from_spec(spec),
         (spec.use_simple_processor if spec.use_simple_processor is not None else use_simple_processor),
         counted_as=(
-            ExportTarget(spec.owner.value if spec.owner is not None else _GENERIC_DESTINATION, export_scope)
-            if export_scope is not None and _exports_to_the_wire(spec)
+            ExportTarget(spec.owner.value if spec.owner is not None else _GENERIC_DESTINATION, scope)
+            if scope is not None and _exports_to_the_wire(spec)
             else None
         ),
     )
@@ -2032,7 +2035,7 @@ def build_tracer_provider(
     tenant_overrides: bool = False,
     strip_message_content: bool = False,
     console_default: bool = False,
-    export_scope: ExportScope | None = "operator",
+    export_scope: "ExportScope | Callable[[ExporterSpec], ExportScope] | None" = "operator",
 ) -> TracerProvider:
     """Build the shared :class:`TracerProvider`.
 
@@ -2063,8 +2066,9 @@ def build_tracer_provider(
     vendor preset or the proxy's background global logger was never asked to print.
 
     ``export_scope`` labels the span export counters of every exporter that sends to
-    a destination: ``tenant`` for a provider built for a key's or team's own account,
-    and ``None`` for a provider outside OTel v2, whose exports are not counted.
+    a destination: ``tenant`` for an exporter that sends to a key's or team's own account,
+    chosen per exporter when a callable is given, and ``None`` for a provider outside
+    OTel v2, whose exports are not counted.
     """
     excluded_db_systems: Final[frozenset[str]] = (
         config.excluded_services
