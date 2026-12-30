@@ -5554,6 +5554,44 @@ async def test_a_reload_with_the_saved_list_unchanged_restores_the_auth_view_a_s
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("saved_id", "open_to_a_caller_with_no_key"), [("another-route", False), ("config-route", True)])
+async def test_a_saved_open_pass_through_at_a_config_routes_path_opens_it_only_when_it_is_a_copy_of_that_route(
+    monkeypatch: pytest.MonkeyPatch, saved_id: str, open_to_a_caller_with_no_key: bool
+) -> None:
+    from fastapi import FastAPI
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _registered_pass_through_routes
+
+    config_route: Final = {"id": "config-route", "path": "/team/models", "target": "https://config.example", "auth": True}
+    stored: Final = SimpleNamespace(
+        param_name="general_settings",
+        param_value={
+            "pass_through_endpoints": [
+                {**config_route, "id": saved_id, "target": "https://saved.example", "auth": False}
+            ]
+        },
+    )
+    prisma: Final = MagicMock()
+    prisma.writer_db.litellm_config.find_first = AsyncMock(return_value=stored)
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", False)
+    monkeypatch.setattr(proxy_server, "app", FastAPI())
+    monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", [config_route])
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    proxy_config: Final = ProxyConfig()
+    saved_registry: Final = dict(_registered_pass_through_routes)
+
+    try:
+        await proxy_config.reload_pass_through_endpoints_from_db()
+
+        assert _open_to_a_caller_with_no_key(proxy_config, "/team/models") is open_to_a_caller_with_no_key
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("supported_db_objects", "served"), [(["models"], False), (["pass_through_endpoints"], True)])
 async def test_ProxyConfig_reload_pass_through_endpoints_from_db_honors_supported_db_objects(
     monkeypatch: pytest.MonkeyPatch, supported_db_objects: list[str], served: bool
