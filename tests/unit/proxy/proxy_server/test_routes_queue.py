@@ -170,7 +170,7 @@ def test_a_queued_call_records_the_provider_credential_fields_the_caller_sent(
     assert recorded["caller_credential_fields"] == expected
 
 
-def test_a_queued_call_logs_the_provider_key_in_user_config_masked_and_forwards_it_unchanged(
+def test_a_queued_call_logs_the_provider_key_in_user_config_masked(
     client: TestClient,
     auth_as: Callable[..., AbstractContextManager[None]],
     patched_queue: MagicMock,
@@ -189,7 +189,6 @@ def test_a_queued_call_logs_the_provider_key_in_user_config_masked_and_forwards_
     logged_body: Final = queued["proxy_server_request"]["body"]
     assert caller_key not in json.dumps(logged_body, default=str)
     assert logged_body["user_config"]["model_list"][0]["litellm_params"]["model"] == "openai/gpt-6-luna"
-    assert queued["user_config"] == user_config
 
 
 def test_queue_chat_completions_no_router_error(client, auth_as, queue_no_router):

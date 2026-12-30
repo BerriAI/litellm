@@ -1171,7 +1171,8 @@ async def test_logged_body_masks_the_provider_keys_in_user_config_while_routing_
     from litellm.proxy.proxy_server import ProxyConfig
 
     secrets: Final = {
-        name: f"caller-{name}-{uuid.uuid4().hex}" for name in ("deployment", "defaults", "search", "url_query")
+        name: f"caller-{name}-{uuid.uuid4().hex}"
+        for name in ("deployment", "defaults", "search", "url_query", "url_token", "url_password")
     }
     user_config: Final = {
         "model_list": [
@@ -1182,11 +1183,20 @@ async def test_logged_body_masks_the_provider_keys_in_user_config_while_routing_
                     "api_key": secrets["deployment"],
                     "api_base": "https://api.openai.com/v1",
                 },
-            }
+                "model_info": {"access_groups": ["beta-users"]},
+            },
+            {
+                "model_name": "my-gateway",
+                "litellm_params": {
+                    "model": "openai/gpt-6-luna",
+                    "api_base": f"https://caller:{secrets['url_password']}@gw.example/v1?access_token={secrets['url_token']}",
+                },
+            },
         ],
         "default_litellm_params": {
             "api_key": secrets["defaults"],
-            "api_base": f"https://generativelanguage.example/v1?key={secrets['url_query']}",
+            "api_base": f"https://generativelanguage.example/v1?monkey=banana&key={secrets['url_query']}&region=us",
+            "prompt_cache_key": "session-7",
         },
         "search_tools": [
             {"search_tool_name": "web", "litellm_params": {"search_provider": "tavily", "api_key": secrets["search"]}}
@@ -1224,6 +1234,11 @@ async def test_logged_body_masks_the_provider_keys_in_user_config_while_routing_
     assert logged_deployment["model"] == "openai/gpt-6-luna"
     assert logged_deployment["api_base"] == "https://api.openai.com/v1"
     assert logged_deployment["api_key"], "a masked credential must stay non-blank so logs still show one was sent"
+    assert logged["user_config"]["model_list"][0]["model_info"]["access_groups"] == ["beta-users"]
+    logged_defaults: Final = logged["user_config"]["default_litellm_params"]
+    assert logged_defaults["prompt_cache_key"] == "session-7"
+    assert logged_defaults["api_base"].startswith("https://generativelanguage.example/v1?monkey=banana&key=")
+    assert logged_defaults["api_base"].endswith("&region=us")
     assert logged["prompt_cache_key"] == "session-1"
     assert enriched["user_config"] == user_config
 

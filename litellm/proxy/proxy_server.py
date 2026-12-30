@@ -884,12 +884,12 @@ from litellm.proxy.litellm_pre_call_utils import (
     add_litellm_data_to_request,
     caller_credential_fields,
     drop_client_set_user_api_key_fields,
-    logged_request_body,
     parse_litellm_settings_drop_params,
     request_routing_metadata,
     request_served_model,
     sanitize_for_log,
     should_auto_drop_params_for_agentic_cli,
+    with_masked_user_config,
 )
 from litellm.proxy.logging_endpoints.callback_logs_endpoints import (
     rust_control_plane_router,
@@ -21863,7 +21863,7 @@ async def async_queue_request(
             "url": str(request.url),
             "method": request.method,
             "headers": safe_get_request_headers(request).copy(),
-            "body": logged_request_body(data),
+            "body": with_masked_user_config(data),
             "caller_credential_fields": caller_credential_fields(data),
         }
 

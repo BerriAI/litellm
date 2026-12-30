@@ -104,10 +104,9 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
 )
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
 from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call, redacts_no_log_request
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
-from litellm.litellm_core_utils.sensitive_data_masker import mask_credentials_in_payload
+from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker, mask_credentials_in_payload
 from litellm.litellm_core_utils.url_utils import (
     is_url_destination_allowed_by_host,
     provider_url_destination_candidates,
@@ -3634,25 +3633,58 @@ class LiteLLMProxyRequestSetup:
         )
 
 
-def logged_request_body(body: Mapping[str, object]) -> Mapping[str, object]:
+_USER_CONFIG_LOG_MASKER: Final = SensitiveDataMasker(
+    non_sensitive_overrides=frozenset({"cost", "url", "endpoint", "type", "name", "limit", "cache", "groups", "params"})
+)
+_URL_FIELDS: Final = frozenset({"api_base", "base_url"})
+
+
+def with_masked_user_config(body: Mapping[str, object]) -> Mapping[str, object]:
     return {key: _logged_user_config(value) if key == "user_config" else value for key, value in body.items()}
 
 
 def _logged_user_config(user_config: object) -> object:
-    return _masked_api_base_query_keys(mask_credentials_in_payload(user_config))
+    return _with_masked_url_credentials(mask_credentials_in_payload(user_config, _USER_CONFIG_LOG_MASKER))
 
 
-def _masked_api_base_query_keys(node: object) -> object:
+def _with_masked_url_credentials(node: object) -> object:
     mapping: Final = as_str_mapping(node)
     if mapping is not None:
         return {
-            key: mask_api_base_credentials(value)
-            if key == "api_base" and isinstance(value, str)
-            else _masked_api_base_query_keys(value)
+            key: _masked_url_credentials(value)
+            if key in _URL_FIELDS and isinstance(value, str)
+            else _with_masked_url_credentials(value)
             for key, value in mapping.items()
         }
     items: Final = as_object_list(node)
-    return node if items is None else [_masked_api_base_query_keys(item) for item in items]
+    return node if items is None else [_with_masked_url_credentials(item) for item in items]
+
+
+def _masked_url_credentials(url: str) -> str:
+    try:
+        parts: Final = urlsplit(url)
+        password: Final = parts.password
+    except ValueError:
+        return _USER_CONFIG_LOG_MASKER.mask_value(url)
+    params: Final = parse_qsl(parts.query, keep_blank_values=True)
+    if password is None and not any(_USER_CONFIG_LOG_MASKER.is_sensitive_key(name) for name, _ in params):
+        return url
+    query: Final = urlencode(
+        [
+            (
+                name,
+                _USER_CONFIG_LOG_MASKER.mask_value(value) if _USER_CONFIG_LOG_MASKER.is_sensitive_key(name) else value,
+            )
+            for name, value in params
+        ],
+        safe="*",
+    )
+    netloc: Final = (
+        parts.netloc
+        if password is None
+        else parts.netloc.replace(f":{password}@", f":{_USER_CONFIG_LOG_MASKER.mask_value(password)}@", 1)
+    )
+    return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
 
 
 def refresh_proxy_server_request_body_snapshot(
@@ -3701,7 +3733,7 @@ def refresh_proxy_server_request_body_snapshot(
         | _CALLBACK_CREDENTIAL_KEYS
     )
     body: Final = {
-        **logged_request_body(
+        **with_masked_user_config(
             {k: v for k, v in without_server_streaming_classification(data).items() if k not in _body_snapshot_exclude}
         ),
         **({"no-log": True} if is_redacted_no_log_call(data) else {}),
