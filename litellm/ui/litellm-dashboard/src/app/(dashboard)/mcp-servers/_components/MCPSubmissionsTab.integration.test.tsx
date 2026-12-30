@@ -300,7 +300,7 @@ describe("MCPSubmissionsTab with roles", () => {
     { submitted: { auth_type: "oauth2_token_exchange" }, approvable: false },
     { submitted: { auth_type: "oauth2_id_jag" }, approvable: false },
     { submitted: { auth_type: "oauth2", oauth2_flow: "client_credentials" }, approvable: false },
-    { submitted: { transport: "openapi" }, approvable: false },
+    { submitted: { spec_path: "https://tools.example/openapi.json" }, approvable: false },
     { submitted: { auth_type: "bearer_token" }, approvable: true },
   ])("offers a reviewer Approve on $submitted: $approvable", async ({ submitted, approvable }) => {
     vi.mocked(fetchMCPSubmissions).mockResolvedValue({

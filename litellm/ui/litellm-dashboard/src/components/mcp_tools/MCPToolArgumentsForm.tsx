@@ -115,17 +115,44 @@ const labelFor = (key: string, prop: InputSchemaProperty, required: boolean): Re
 const isPlainObject = (value: unknown): value is Record<string, any> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-function buildArrayItems(items?: InputSchemaProperty | InputSchemaProperty[]): any[] {
+interface SeedTracker {
+  missesRequiredValue: boolean;
+}
+
+function buildArrayItems(items?: InputSchemaProperty | InputSchemaProperty[], tracker?: SeedTracker): any[] {
   if (!items) return [];
   if (Array.isArray(items)) {
-    const seeded = items.map((item) => buildDefaultValue(item));
-    return seeded.includes(undefined) ? [] : seeded;
+    const itemTracker: SeedTracker = { missesRequiredValue: false };
+    const seeded = items.map((item) => buildDefaultValue(item, undefined, itemTracker));
+    if (seeded.includes(undefined)) return [];
+    if (tracker && itemTracker.missesRequiredValue) tracker.missesRequiredValue = true;
+    return seeded;
   }
-  const itemDefault = buildDefaultValue(items);
+  const itemDefault = buildDefaultValue(items, undefined, tracker);
   return itemDefault !== undefined ? [itemDefault] : [];
 }
 
-function buildDefaultValue(prop?: InputSchemaProperty, overrideDefault?: any): any {
+function buildArrayDefault(prop: InputSchemaProperty, effectiveDefault: unknown, tracker?: SeedTracker): unknown {
+  if (Array.isArray(effectiveDefault)) {
+    const itemSchema = prop.items;
+    if (!itemSchema) return effectiveDefault;
+    if (effectiveDefault.length === 0) {
+      const sample = buildArrayItems(itemSchema, tracker);
+      return sample.length ? sample : effectiveDefault;
+    }
+    if (Array.isArray(itemSchema)) {
+      return effectiveDefault.map((value, index) => {
+        const schema = itemSchema[index] ?? itemSchema[itemSchema.length - 1];
+        return buildDefaultValue(schema, value, tracker);
+      });
+    }
+    return effectiveDefault.map((value) => buildDefaultValue(itemSchema, value, tracker));
+  }
+  if (effectiveDefault !== undefined) return effectiveDefault;
+  return buildArrayItems(prop.items, tracker);
+}
+
+function buildDefaultValue(prop?: InputSchemaProperty, overrideDefault?: any, tracker?: SeedTracker): any {
   if (!prop) return undefined;
   const effectiveDefault = overrideDefault !== undefined ? overrideDefault : prop.default;
 
@@ -133,45 +160,34 @@ function buildDefaultValue(prop?: InputSchemaProperty, overrideDefault?: any): a
     const base = isPlainObject(effectiveDefault) ? { ...effectiveDefault } : {};
     if (prop.properties) {
       Object.entries(prop.properties).forEach(([childKey, childProp]) => {
-        const childDefault = buildDefaultValue(childProp, base[childKey]);
+        const childDefault = buildDefaultValue(childProp, base[childKey], tracker);
         if (childDefault !== undefined) base[childKey] = childDefault;
+        else if (tracker && prop.required?.includes(childKey)) tracker.missesRequiredValue = true;
       });
     }
     return base;
   }
 
   if (prop.type === "array") {
-    if (Array.isArray(effectiveDefault)) {
-      const itemSchema = prop.items;
-      if (!itemSchema) return effectiveDefault;
-      if (effectiveDefault.length === 0) {
-        const sample = buildArrayItems(itemSchema);
-        return sample.length ? sample : effectiveDefault;
-      }
-      if (Array.isArray(itemSchema)) {
-        return effectiveDefault.map((value, index) => {
-          const schema = itemSchema[index] ?? itemSchema[itemSchema.length - 1];
-          return buildDefaultValue(schema, value);
-        });
-      }
-      return effectiveDefault.map((value) => buildDefaultValue(itemSchema, value));
-    }
-    if (effectiveDefault !== undefined) return effectiveDefault;
-    return buildArrayItems(prop.items);
+    const seeded = buildArrayDefault(prop, effectiveDefault, tracker);
+    if (tracker && Array.isArray(seeded) && seeded.length < (prop.minItems ?? 0)) tracker.missesRequiredValue = true;
+    return seeded;
   }
 
   if (effectiveDefault !== undefined) return effectiveDefault;
   return prop.type === "integer" || prop.type === "number" || prop.type === "boolean" ? undefined : "";
 }
 
-const getInitialValueForField = (prop: InputSchemaProperty): any => {
+const getInitialValueForField = (prop: InputSchemaProperty, required: boolean): any => {
   if (prop.type === "string" && prop.enum && prop.default === undefined) return null;
   if (prop.default === undefined) {
     if (prop.type === "boolean") return null;
     if (prop.type === "integer" || prop.type === "number") return "";
   }
-  const defaultValue = buildDefaultValue(prop);
+  const tracker: SeedTracker = { missesRequiredValue: false };
+  const defaultValue = buildDefaultValue(prop, undefined, tracker);
   if (prop.type === "object" || prop.type === "array") {
+    if (!required && tracker.missesRequiredValue) return "";
     const fallback = prop.type === "array" ? [] : {};
     return JSON.stringify(defaultValue ?? fallback, null, 2);
   }
@@ -276,7 +292,11 @@ const MCPToolArgumentsForm = forwardRef<MCPToolArgumentsFormRef, MCPToolArgument
     }, [schema]);
 
     const defaultValues = useMemo<ToolFormValues>(
-      () => ({ args: Object.values(actualSchema.properties ?? {}).map(getInitialValueForField) }),
+      () => ({
+        args: Object.entries(actualSchema.properties ?? {}).map(([key, prop]) =>
+          getInitialValueForField(prop, actualSchema.required?.includes(key) ?? false),
+        ),
+      }),
       [actualSchema],
     );
 

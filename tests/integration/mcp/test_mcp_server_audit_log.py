@@ -11,6 +11,7 @@ from integration._support.client import JSON_OBJECT, Gateway, eventually, string
 from integration._support.database import read_rows
 from integration._support.mcp import McpPeer, forget_mcp, mcp_peer
 from integration._support.process import graceful_stop_seconds, owned_proxy_process
+from integration._support.roles import roles_on
 from pydantic import JsonValue
 
 OWNED_PROXY_TIMEOUT: Final = int(2 * graceful_stop_seconds() + 120)
@@ -57,8 +58,8 @@ def test_each_server_change_writes_one_entry_without_stored_secrets(gateway: Gat
             {
                 "DATABASE_URL": os.environ["DATABASE_URL"],
                 "LITELLM_STORE_AUDIT_LOGS": "true",
-                "LITELLM_ENABLE_ROLES": "true",
             },
+            config=roles_on(tmp_path),
             remove_environment=("DATABASE_URL_READ_REPLICA",),
         ) as owned,
         mcp_peer() as peer,

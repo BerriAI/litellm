@@ -81,6 +81,9 @@ def make_router(
         context_window_fallbacks=[{"auto": ["large"]}] if context_fallback else [])
 
 
+PIXEL: Final = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+
+
 def exchange(surface: Surface, phase: str) -> list[dict[str, object]]:
     identifier: Final = f"{phase}-call"
     result: Final = f"{phase} result"
@@ -233,6 +236,79 @@ async def test_all_surfaces_compact_and_keep_selected_answerer(
         assert answer_body["input"][0] == original["input"][0]
         assert answer_body["instructions"] == original["instructions"] and answer_body["tools"] == original["tools"]
     assert payload == original
+
+
+@pytest.mark.parametrize(
+    ("surface", "replayed"),
+    [
+        ("responses", {"type": "message", "role": "assistant", "id": "msg_replayed", "status": "completed",
+            "content": [{"type": "output_text", "text": "Recorded as HAZEL-9"}]}),
+        ("chat", {"role": "assistant", "content": [{"type": "text", "text": "Recorded as HAZEL-9"}]}),
+    ],
+)
+async def test_compaction_accepts_assistant_history_sent_as_content_parts(
+    wire: tuple[respx.Route, respx.Route], surface: Surface, replayed: Mapping[str, object],
+) -> None:
+    payload: Final = history(surface)
+    key: Final = "input" if surface == "responses" else "messages"
+    sent: Final = {**payload, key: [
+        replayed if item == {"role": "assistant", "content": "Recorded"} else item for item in payload[key]
+    ]}
+    assert replayed in sent[key]
+    compactor, answer = wire
+    response: Final = await invoke(make_router(settings={"enable_context_window_escalation": True}), surface, sent)
+    assert compactor.call_count == answer.call_count == 1
+    assert "Recorded as HAZEL-9" in str(json.loads(compactor.calls[0].request.content)["messages"])
+    assert "MAPLE-47" in str(response)
+
+
+async def test_fitting_responses_history_with_assistant_content_parts_is_answered_without_compaction(
+    wire: tuple[respx.Route, respx.Route],
+) -> None:
+    compactor, answer = wire
+    response: Final = await invoke(
+        make_router(window=32000, settings={"enable_context_window_escalation": True}),
+        "responses",
+        {"input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Answer with the project code"}]},
+            {"type": "message", "role": "assistant", "id": "msg_replayed", "status": "completed", "content": [
+                {"type": "output_text", "text": "MAPLE-47"},
+            ]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Answer again"}]},
+        ]},
+    )
+    assert (compactor.call_count, answer.call_count) == (0, 1)
+    assert "MAPLE-47" in str(response)
+
+
+async def test_responses_compaction_keeps_cache_markers_out_of_the_compactor_request(
+    wire: tuple[respx.Route, respx.Route],
+) -> None:
+    payload: Final = history("responses")
+    marked: Final = {"type": "message", "role": "user", "content": [
+        {"type": "input_text", "text": "Project code MAPLE-47. Background detail. " * 30, "cache_control": {"type": "ephemeral"}}
+        for _ in range(5)
+    ]}
+    tool_output: Final = {"type": "function_call_output", "call_id": "prefix-call", "output": [
+        {"type": "input_text", "text": "prefix result"},
+        {"type": "input_image", "image_url": f"data:image/png;base64,{PIXEL}", "cache_control": {"type": "ephemeral"}},
+    ]}
+    sent: Final = {**payload, "input": [
+        marked if item.get("role") == "user" and str(item.get("content")).startswith("Project code")
+        else tool_output if item.get("call_id") == "prefix-call" and item.get("type") == "function_call_output"
+        else item
+        for item in payload["input"]
+    ]}
+    assert marked in sent["input"]
+    assert tool_output in sent["input"]
+    compactor, answer = wire
+    response: Final = await invoke(make_router(settings={"enable_context_window_escalation": True}), "responses", sent)
+    assert compactor.call_count == answer.call_count == 1
+    summarized: Final = compactor.calls[0].request.content.decode()
+    assert "Background detail" in summarized
+    assert PIXEL in summarized
+    assert "cache_control" not in summarized
+    assert "MAPLE-47" in str(response)
 
 
 async def _compaction_child(
@@ -655,4 +731,57 @@ def _python_messages(monkeypatch: pytest.MonkeyPatch) -> None:
             for rule in catalog.RULES
             if not (rule.route is catalog.Route.MESSAGES and rule.rollout is Rollout.RUST_REQUIRED)
         ),
+    )
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("declared_window", [None, 512])
+async def test_tier_served_by_a_wildcard_deployment_uses_only_its_declared_limits_when_its_model_has_no_cost_map_row(
+    respx_mock: respx.MockRouter, declared_window: int | None,
+) -> None:
+    compactor: Final = respx_mock.post("https://compact.test/v1/messages").mock(return_value=native_reply())
+    answer: Final = respx_mock.route(method="POST", host="answer.test").mock(
+        side_effect=partial(answer_reply, expected_model="unmapped-q4")
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "auto",
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_config": {
+                        "tiers": {tier: "openai/unmapped-q4" for tier in ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")},
+                        **(
+                            {}
+                            if declared_window is None
+                            else {"context_compaction": {"model": "large", "max_tokens": 512}}
+                        ),
+                        "enable_context_window_escalation": False,
+                        "max_tokens_from_tier_model": False,
+                    },
+                },
+            },
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_base": "https://answer.test/v1", "api_key": "answer-test"},
+                "model_info": {"max_input_tokens": declared_window, "max_output_tokens": 64},
+            },
+            {
+                "model_name": "large",
+                "litellm_params": {
+                    "model": "anthropic/summary-fixture", "api_base": "https://compact.test", "api_key": "compact-test",
+                },
+                "model_info": {"max_input_tokens": 32000, "max_output_tokens": 4096},
+            },
+        ],
+        num_retries=0,
+    )
+    assert "openai/unmapped-q4" not in litellm.model_cost
+
+    response: Final = await router.acompletion(model="auto", max_tokens=64, num_retries=0, **history("chat"))
+
+    assert response.choices[0].message.content == "MAPLE-47"
+    sent: Final = answer.calls[0].request.content.decode()
+    assert (compactor.call_count, answer.call_count, "Background detail" in sent) == (
+        (0, 1, True) if declared_window is None else (1, 1, False)
     )

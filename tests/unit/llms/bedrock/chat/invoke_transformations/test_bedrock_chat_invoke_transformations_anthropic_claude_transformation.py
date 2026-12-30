@@ -1,9 +1,11 @@
-import asyncio, base64, importlib
+import asyncio
+import base64
 import copy
+import importlib
 import json
 import uuid
-from types import MappingProxyType, SimpleNamespace
 from collections.abc import Callable, Mapping
+from types import MappingProxyType, SimpleNamespace
 from typing import Final
 from unittest.mock import MagicMock, patch
 
@@ -350,40 +352,6 @@ def test_output_format_with_no_schema():
     assert last_user_message["content"] == "Hello"
 
 
-def test_opus_4_5_model_detection():
-    """
-    Test that the _is_claude_opus_4_5 method correctly identifies Opus 4.5 models
-    with various naming conventions.
-    """
-    from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
-        AmazonAnthropicClaudeMessagesConfig,
-    )
-
-    config = AmazonAnthropicClaudeMessagesConfig()
-
-    # Test various Opus 4.5 naming patterns
-    opus_4_5_models = [
-        "anthropic.claude-opus-4-5-20250514-v1:0",
-        "anthropic.claude-opus-4.5-20250514-v1:0",
-        "anthropic.claude-opus_4_5-20250514-v1:0",
-        "anthropic.claude-opus_4.5-20250514-v1:0",
-        "us.anthropic.claude-opus-4-5-20250514-v1:0",
-        "ANTHROPIC.CLAUDE-OPUS-4-5-20250514-V1:0",  # Case insensitive
-    ]
-
-    for model in opus_4_5_models:
-        assert config._is_claude_opus_4_5(model), f"Should detect {model} as Opus 4.5"
-
-    # Test non-Opus 4.5 models
-    non_opus_4_5_models = [
-        "anthropic.claude-sonnet-4-5-20250929-v1:0",
-        "anthropic.claude-opus-4-20250514-v1:0",  # Opus 4, not 4.5
-        "anthropic.claude-opus-4-1-20250514-v1:0",  # Opus 4.1, not 4.5
-        "anthropic.claude-haiku-4-5-20251001-v1:0",
-    ]
-
-    for model in non_opus_4_5_models:
-        assert not config._is_claude_opus_4_5(model), f"Should not detect {model} as Opus 4.5"
 
 
 # def test_structured_outputs_beta_header_filtered_for_bedrock_invoke():
@@ -474,6 +442,28 @@ def test_output_config_forwarded_for_bedrock_chat_invoke_request():
 
     assert result.get("output_config") == {"effort": "high"}
     assert result["max_tokens"] == 100
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_bedrock_chat_invoke_custom_name_keeps_an_effort_level_its_base_model_supports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    base_model: Final = next(
+        name
+        for name, row in litellm.model_cost.items()
+        if name.startswith("claude-") and row.get("supports_xhigh_reasoning_effort") is True
+    )
+
+    result: Final = AmazonAnthropicClaudeConfig().transform_request(
+        model="anthropic.house-opus",
+        messages=[{"role": "user", "content": "test"}],
+        optional_params={"max_tokens": 100, "output_config": {"effort": "xhigh"}},
+        litellm_params={"base_model": base_model},
+        headers={},
+    )
+
+    assert result.get("output_config") == {"effort": "xhigh"}
 
 
 def test_output_config_format_converted_for_bedrock_chat_invoke_request():
@@ -2573,3 +2563,171 @@ def test_bedrock_invoke_claude_extra_body_answers_400_for_guarded_keys_without_d
 
     with pytest.raises(litellm.BadRequestError, match="extra_body can't set messages, model, system, tools"):
         _bedrock_invoke_claude_with_extra_body(_GUARDED_EXTRA_BODY, drop_params=False)
+
+
+_HOUR_CACHE: Final = MappingProxyType({"type": "ephemeral", "ttl": "1h"})
+_FIVE_MINUTE_CACHE: Final = MappingProxyType({"type": "ephemeral", "ttl": "5m"})
+_UNTIMED_CACHE: Final = MappingProxyType({"type": "ephemeral"})
+_CLAUDE_CHAT_ROUTES: Final = (
+    "bedrock/invoke/us.anthropic.claude-ttl-probe-9",
+    "bedrock_mantle/anthropic.claude-ttl-probe-9",
+)
+_CHAT_TTL_FLAG_CASES: Final = (
+    pytest.param(None, True, id="flag-absent"),
+    pytest.param({"bedrock_supports_prompt_cache_ttl": True}, True, id="flag-on"),
+    pytest.param({"bedrock_supports_prompt_cache_ttl": False}, False, id="flag-off"),
+)
+
+
+def _sent_claude_bodies(call: Callable[[HTTPHandler], object]) -> tuple[Mapping[str, object], ...]:
+    bodies: Final[list[Mapping[str, object]]] = []  # mutable-ok: the mock transport records each sent body
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "anthropic.claude-ttl-probe-9",
+                "content": [{"type": "text", "text": "Hello"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond)))
+    try:
+        call(client)
+    finally:
+        client.close()
+    return tuple(bodies)
+
+
+_FAKE_AWS_AND_MANTLE_CREDENTIALS: Final = MappingProxyType(
+    {
+        "api_key": "fake-mantle-key",
+        "aws_access_key_id": "AKIAEXAMPLE",
+        "aws_secret_access_key": "fake-secret",
+        "aws_region_name": "us-east-1",
+    }
+)
+
+
+@pytest.mark.parametrize("model", _CLAUDE_CHAT_ROUTES)
+@pytest.mark.parametrize(("model_info", "ttls_kept"), _CHAT_TTL_FLAG_CASES)
+def test_bedrock_claude_chat_drops_cache_ttls_only_where_the_deployment_opts_out(
+    model: str, model_info: Mapping[str, object] | None, ttls_kept: bool
+) -> None:
+    messages: Final = [
+        {"role": "system", "content": [{"type": "text", "text": "You are terse.", "cache_control": dict(_HOUR_CACHE)}]},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Hello", "cache_control": dict(_FIVE_MINUTE_CACHE)},
+                {
+                    "type": "document",
+                    "source": {"type": "text", "media_type": "text/plain", "data": "Notes"},
+                    "cache_control": dict(_HOUR_CACHE),
+                },
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "toolu_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "toolu_1",
+            "cache_control": dict(_HOUR_CACHE),
+            "content": [{"type": "text", "text": "Sunny", "cache_control": dict(_HOUR_CACHE)}],
+        },
+    ]
+    tools: Final = [
+        {
+            "type": "function",
+            "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}},
+            "cache_control": dict(_HOUR_CACHE),
+        }
+    ]
+    as_sent: Final = copy.deepcopy((messages, tools))
+
+    [body] = _sent_claude_bodies(
+        lambda client: litellm.completion(
+            model=model,
+            messages=messages,
+            tools=tools,
+            client=client,
+            max_tokens=8,
+            **_FAKE_AWS_AND_MANTLE_CREDENTIALS,
+            **({} if model_info is None else {"model_info": dict(model_info)}),
+        )
+    )
+
+    [tool_result] = body["messages"][2]["content"]
+    sent_cache_controls: Final = (
+        body["tools"][0]["cache_control"],
+        body["system"][0]["cache_control"],
+        body["messages"][0]["content"][0]["cache_control"],
+        body["messages"][0]["content"][1]["cache_control"],
+        tool_result["cache_control"],
+        tool_result["content"][0]["cache_control"],
+    )
+    assert sent_cache_controls == (
+        (_HOUR_CACHE, _HOUR_CACHE, _FIVE_MINUTE_CACHE, _HOUR_CACHE, _HOUR_CACHE, _HOUR_CACHE)
+        if ttls_kept
+        else (_UNTIMED_CACHE,) * 6
+    )
+    assert (messages, tools) == as_sent
+
+
+@pytest.mark.parametrize("model", _CLAUDE_CHAT_ROUTES)
+@pytest.mark.parametrize(("model_info", "ttls_kept"), _CHAT_TTL_FLAG_CASES)
+def test_bedrock_claude_responses_bridged_to_chat_drops_cache_ttls_only_where_the_deployment_opts_out(
+    model: str, model_info: Mapping[str, object] | None, ttls_kept: bool
+) -> None:
+    [body] = _sent_claude_bodies(
+        lambda client: litellm.responses(
+            model=model,
+            input=[
+                {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Hello", "cache_control": dict(_HOUR_CACHE)}],
+                }
+            ],
+            client=client,
+            max_output_tokens=16,
+            **_FAKE_AWS_AND_MANTLE_CREDENTIALS,
+            **({} if model_info is None else {"model_info": dict(model_info)}),
+        )
+    )
+
+    assert body["messages"][0]["content"][0]["cache_control"] == (_HOUR_CACHE if ttls_kept else _UNTIMED_CACHE)
+
+
+@pytest.mark.parametrize("model", _CLAUDE_CHAT_ROUTES)
+@pytest.mark.parametrize(("model_info", "ttls_kept"), _CHAT_TTL_FLAG_CASES)
+@pytest.mark.parametrize("sent_in", ["request", "extra_body"])
+def test_bedrock_claude_chat_drops_a_top_level_cache_ttl_only_where_the_deployment_opts_out(
+    model: str, model_info: Mapping[str, object] | None, ttls_kept: bool, sent_in: str
+) -> None:
+    cache_control: Final = {"cache_control": dict(_HOUR_CACHE)}
+    request: Final = cache_control if sent_in == "request" else {"extra_body": cache_control}
+    as_sent: Final = copy.deepcopy(request)
+
+    [body] = _sent_claude_bodies(
+        lambda client: litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "Hello"}],
+            client=client,
+            max_tokens=8,
+            **request,
+            **_FAKE_AWS_AND_MANTLE_CREDENTIALS,
+            **({} if model_info is None else {"model_info": dict(model_info)}),
+        )
+    )
+
+    assert body["cache_control"] == (_HOUR_CACHE if ttls_kept else _UNTIMED_CACHE)
+    assert request == as_sent

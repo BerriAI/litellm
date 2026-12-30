@@ -9,8 +9,8 @@ from urllib.parse import urlsplit
 
 from pydantic import TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils.untyped import as_fields, is_list, is_mapping
 from litellm.proxy.management.roles.permissions import Needs, NeedsPermissions, NeedsProxyAdmin, Permission
-from litellm.proxy.management.roles.untyped import as_fields, is_list, is_mapping
 from litellm.types.guardrails import LitellmParams, SupportedGuardrailIntegrations
 
 _SHOWN_PARAMS: Final = frozenset({"guardrail", "mode", "default_on"})
@@ -281,7 +281,8 @@ def decide_needs(
     )
     if own or (approving and needs_an_admin):
         return NeedsProxyAdmin()
-    return NeedsPermissions(frozenset({Permission.GUARDRAIL_APPROVE}))
+    # Deciding takes the time the submission was last changed, which only reading it gives.
+    return NeedsPermissions(frozenset({Permission.GUARDRAIL_SUBMISSION_READ, Permission.GUARDRAIL_SUBMISSION_APPROVE}))
 
 
 def _set_unseen(params: Mapping[str, object]) -> frozenset[str]:
