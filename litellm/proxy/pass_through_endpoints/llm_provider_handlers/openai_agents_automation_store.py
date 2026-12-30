@@ -323,6 +323,28 @@ def _payers_json(earlier_payers: Sequence[EarlierPayer]) -> object:
 
 
 _Result = TypeVar("_Result")
+_STILL_RUNNING: Final[set[object]] = set()  # mutable-ok: asyncio holds tasks weakly, and a query outlives its wait
+
+
+def _settled(running: "asyncio.Future[_Result]") -> None:
+    _STILL_RUNNING.discard(running)
+    if not running.cancelled():
+        _ = running.exception()
+
+
+def _running(query: Awaitable[_Result]) -> "asyncio.Future[_Result]":
+    running: Final = asyncio.ensure_future(query)
+    _STILL_RUNNING.add(running)
+    running.add_done_callback(_settled)
+    return running
+
+
+async def _bounded(query: Awaitable[_Result], timeout_seconds: float) -> _Result:
+    running: Final = _running(query)
+    finished, _ = await asyncio.wait((running,), timeout=timeout_seconds)
+    if not finished:
+        raise TimeoutError(f"the database did not answer within {timeout_seconds}s, so the query finishes unwatched")
+    return running.result()
 
 
 @dataclass(frozen=True, slots=True)
@@ -562,7 +584,7 @@ class PrismaAgentsAutomationCreatorStore:
             table: Final = self.table()
             if table is None:
                 return when_unavailable
-            return await asyncio.wait_for(query(table), timeout=self.timeout_seconds)
+            return await _bounded(query(table), self.timeout_seconds)
         except Exception as e:  # noqa: BLE001  # a creator store failure leaves the sweep for a later pass
             verbose_proxy_logger.warning("OpenAI Agents passthrough: could not %s: %s", action, e)
             return when_unavailable
@@ -706,22 +728,24 @@ class PrismaAgentsAutomationRunStore:
 
     async def claim(self, automation_id: str, invocation_id: str) -> ClaimOutcome:
         claimed_at: Final = self.now()
-        inserted: Final = await self._query(
+        inserted: Final = await self._claiming(
             lambda table: table.create_many(
                 [_ClaimedRunRow(invocation_id=invocation_id, automation_id=automation_id, claimed_at=claimed_at)],
                 skip_duplicates=True,
             ),
+            invocation_id,
             f"claim run {invocation_id} of automation {automation_id}",
         )
         if isinstance(inserted, _RunTableUnavailable):
             return CLAIM_UNRECORDED
         if inserted > 0:
             return CLAIMED
-        taken: Final = await self._query(
+        taken: Final = await self._claiming(
             lambda table: table.update_many(
                 data=_ClaimedAt(claimed_at=claimed_at),
                 where=_UnclaimedRun(invocation_id=invocation_id, claimed_at=None),
             ),
+            invocation_id,
             f"claim tracked run {invocation_id} of automation {automation_id}",
         )
         if isinstance(taken, _RunTableUnavailable):
@@ -751,6 +775,39 @@ class PrismaAgentsAutomationRunStore:
             "delete automation run records past their retention",
         )
 
+    async def _claiming(
+        self, claim: Callable[[AgentsAutomationRunTable], Awaitable[int]], invocation_id: str, action: str
+    ) -> int | _RunTableUnavailable:
+        table: Final = self.table()
+        if table is None:
+            return _RUN_TABLE_UNAVAILABLE
+        running: Final = _running(claim(table))
+        try:
+            finished, _ = await asyncio.wait((running,), timeout=self.timeout_seconds)
+        except asyncio.CancelledError:
+            running.add_done_callback(self._release_if_claimed(invocation_id))
+            raise
+        if not finished:
+            verbose_proxy_logger.warning(
+                "OpenAI Agents passthrough: could not %s within %ss, so it is released if it lands later",
+                action,
+                self.timeout_seconds,
+            )
+            running.add_done_callback(self._release_if_claimed(invocation_id))
+            return _RUN_TABLE_UNAVAILABLE
+        try:
+            return running.result()
+        except Exception as e:  # noqa: BLE001  # a failed claim comes back as a value so the sweep retries the run
+            verbose_proxy_logger.warning("OpenAI Agents passthrough: could not %s: %s", action, e)
+            return _RUN_TABLE_UNAVAILABLE
+
+    def _release_if_claimed(self, invocation_id: str) -> Callable[["asyncio.Future[int]"], None]:
+        def release_late_claim(landed: "asyncio.Future[int]") -> None:
+            if not landed.cancelled() and landed.exception() is None and landed.result() > 0:
+                _ = _running(self.release(invocation_id))
+
+        return release_late_claim
+
     async def _query(
         self, query: Callable[[AgentsAutomationRunTable], Awaitable[_Result]], action: str
     ) -> _Result | _RunTableUnavailable:
@@ -758,7 +815,7 @@ class PrismaAgentsAutomationRunStore:
             table: Final = self.table()
             if table is None:
                 return _RUN_TABLE_UNAVAILABLE
-            return await asyncio.wait_for(query(table), timeout=self.timeout_seconds)
+            return await _bounded(query(table), self.timeout_seconds)
         except Exception as e:  # noqa: BLE001  # a failed claim comes back as a value so the sweep retries the run
             verbose_proxy_logger.warning("OpenAI Agents passthrough: could not %s: %s", action, e)
             return _RUN_TABLE_UNAVAILABLE
@@ -956,7 +1013,7 @@ class PrismaAgentsAutomationWatchStore:
             table: Final = self.table()
             if table is None:
                 return when_unavailable
-            return await asyncio.wait_for(query(table), timeout=self.timeout_seconds)
+            return await _bounded(query(table), self.timeout_seconds)
         except Exception as e:  # noqa: BLE001  # a watch store failure leaves the turn for the in-memory record
             verbose_proxy_logger.warning("OpenAI Agents passthrough: could not %s: %s", action, e)
             return when_unavailable
@@ -1021,9 +1078,7 @@ class KeyLookup:
         if keys is None:
             return None
         try:
-            row: Final = await asyncio.wait_for(
-                keys.find_unique(where=_KeyByToken(token=key_hash)), timeout=self.timeout_seconds
-            )
+            row: Final = await _bounded(keys.find_unique(where=_KeyByToken(token=key_hash)), self.timeout_seconds)
         except Exception as e:  # noqa: BLE001  # without the id a regenerated key is followed by its rotation record
             verbose_proxy_logger.warning("OpenAI Agents passthrough: could not read the id of a creating key: %s", e)
             return None
@@ -1041,18 +1096,14 @@ class KeyLookup:
         keys: Final = self.keys()
         if key_id is None or keys is None:
             return None
-        row: Final = await asyncio.wait_for(
-            keys.find_unique(where=_KeyById(key_id=key_id)), timeout=self.timeout_seconds
-        )
+        row: Final = await _bounded(keys.find_unique(where=_KeyById(key_id=key_id)), self.timeout_seconds)
         return None if row is None else row.token
 
     async def _rotated(self, key_hash: str, hops_left: int) -> str:
         rotations: Final = self.rotations()
         if rotations is None or hops_left == 0:
             return key_hash
-        rotation: Final = await asyncio.wait_for(
-            rotations.find_unique(where=_RotatedKey(token=key_hash)), timeout=self.timeout_seconds
-        )
+        rotation: Final = await _bounded(rotations.find_unique(where=_RotatedKey(token=key_hash)), self.timeout_seconds)
         if rotation is None:
             return key_hash
         return await self._rotated(rotation.active_token_id, hops_left - 1)

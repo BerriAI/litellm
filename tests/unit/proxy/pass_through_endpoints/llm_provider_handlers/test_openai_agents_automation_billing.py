@@ -541,6 +541,7 @@ def _proxy(
     database: bool = True,
     delete_billing_timeout_seconds: float = 30,
     record_wait_seconds: float = 30,
+    store_timeout_seconds: float = 5,
 ) -> _Proxy:
     clock: Final = _Clock()
     released_slots: Final[list[str]] = []
@@ -570,10 +571,10 @@ def _proxy(
             log_dispatch=rows.log,
             agents_turn_biller=biller,
             agents_automation_creators=PrismaAgentsAutomationCreatorStore(
-                table=lambda: creator_table if database else None, timeout_seconds=5
+                table=lambda: creator_table if database else None, timeout_seconds=store_timeout_seconds
             ),
             agents_automation_runs=PrismaAgentsAutomationRunStore(
-                table=lambda: run_table, timeout_seconds=5, now=lambda: SWEEP_TIME
+                table=lambda: run_table, timeout_seconds=store_timeout_seconds, now=lambda: SWEEP_TIME
             ),
             agents_automation_watches=PrismaAgentsAutomationWatchStore(table=lambda: watch_table, timeout_seconds=5),
             agents_api_get=api.get,
@@ -2038,6 +2039,63 @@ async def test_a_hanging_database_holds_an_automation_create_only_up_to_its_cap_
     creators.answer.set()
 
     await _until(lambda: AUTOMATION_ID in creators.rows)
+
+
+class _SlowRunTable(_RunTable):
+    def __init__(self, slow_field: str) -> None:
+        super().__init__()
+        self.slow_field: Final = slow_field
+        self.answer: Final = asyncio.Event()
+
+    async def create_many(self, data: Sequence[Mapping[str, object]], *, skip_duplicates: bool) -> int:
+        if not self.answer.is_set() and any(row.get(self.slow_field) is not None for row in data):
+            await self.answer.wait()
+        return await super().create_many(data, skip_duplicates=skip_duplicates)
+
+
+@pytest.mark.asyncio
+async def test_a_run_now_whose_record_answers_after_the_database_limit_still_bills_the_key_that_sent_it(
+    local_model_cost_map: None,
+):
+    runs: Final = _SlowRunTable("invoked_by")
+    proxy: Final = _proxy(_AgentsApi(_manual_run_replies("ainv_manual_1")), runs=runs, store_timeout_seconds=0.05)
+    await _create_automation(proxy)
+    await _relay(
+        proxy,
+        f"{AUTOMATIONS_URL}/{AUTOMATION_ID}/invocations",
+        {},
+        _invocation("ainv_manual_1", None, status="queued", manual=True),
+        key_hash=OTHER_KEY_HASH,
+        team_id=OTHER_TEAM_ID,
+    )
+    runs.answer.set()
+    await _until(lambda: "ainv_manual_1" in runs.rows)
+
+    await proxy.sweep().sweep()
+    billed: Final = await proxy.billed()
+
+    assert billed["ainv_manual_1"]["api_key"] == OTHER_KEY_HASH
+
+
+@pytest.mark.asyncio
+async def test_a_run_claim_that_lands_after_the_database_limit_is_released_and_billed_once_by_the_next_sweep(
+    local_model_cost_map: None,
+):
+    runs: Final = _SlowRunTable("claimed_at")
+    proxy: Final = _proxy(
+        _AgentsApi(_new_session_run_replies((_invocation("ainv_new_1", NEW_SESSION_ID),))),
+        runs=runs,
+        store_timeout_seconds=0.05,
+    )
+    await _create_automation(proxy)
+
+    await proxy.sweep().sweep()
+    assert await proxy.billed() == {}
+    runs.answer.set()
+    await _until(lambda: "ainv_new_1" in runs.rows and runs.rows["ainv_new_1"].claimed_at is None)
+    await proxy.sweep(at=SWEEP_TIME + timedelta(minutes=2)).sweep()
+
+    assert list(await proxy.billed()) == ["ainv_new_1"]
 
 
 class _FailingFirstUpdateCreatorTable(_CreatorTable):
