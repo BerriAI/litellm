@@ -16,7 +16,13 @@ from litellm.integrations.braintrust_mock_client import (
     should_use_braintrust_mock,
 )
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.core_helpers import json_contains, require_attributes, require_get, set_item
+from litellm.litellm_core_utils.core_helpers import (
+    api_call_start_time_of_first_token,
+    json_contains,
+    require_attributes,
+    require_get,
+    set_item,
+)
 from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.llms.custom_httpx.http_handler import (
     HTTPHandler,
@@ -340,7 +346,7 @@ class BraintrustLogger(CustomLogger):
                     "end": end_time.timestamp(),
                 }
 
-                api_call_start_time: Final = kwargs.get("api_call_start_time")
+                api_call_start_time: Final = api_call_start_time_of_first_token(kwargs)
                 completion_start_time: Final = kwargs.get("completion_start_time")
 
                 if api_call_start_time is not None and completion_start_time is not None:

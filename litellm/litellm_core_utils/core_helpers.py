@@ -7,6 +7,7 @@ import math
 import re
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from http import HTTPStatus
 from types import MappingProxyType
 from typing import (
@@ -138,6 +139,31 @@ def safe_divide_seconds(seconds: float, denominator: float, default: float | Non
 
 
 _LAX_BOOL: Final = TypeAdapter(bool)
+
+
+def api_call_start_time_of_first_token(kwargs: Mapping[str, object]) -> datetime | float | str | None:
+    started: Final = kwargs.get(
+        "api_call_start_time" if "first_token_api_call_start_time" not in kwargs else "first_token_api_call_start_time"
+    )
+    return started if isinstance(started, (datetime, float, str)) else None
+
+
+def completion_start_time_of_last_provider_call(kwargs: Mapping[str, object]) -> datetime | float | str | None:
+    started: Final = kwargs.get("last_provider_call_completion_start_time") or kwargs.get("completion_start_time")
+    return started if isinstance(started, (datetime, float, str)) else None
+
+
+def start_of_generation_time(kwargs: Mapping[str, object]) -> datetime | float | str | None:
+    """The instant that, subtracted from the request's end, leaves the time its provider calls spent streaming output.
+
+    After a tool round that is the first chunk of the last provider call, moved back by how long the earlier
+    calls streamed. Any other request streams from its first chunk."""
+    last_call_started: Final = kwargs.get("last_provider_call_completion_start_time")
+    earlier_calls_streamed_for: Final = kwargs.get("earlier_provider_calls_generation_seconds")
+    if isinstance(last_call_started, datetime) and isinstance(earlier_calls_streamed_for, float):
+        return last_call_started - timedelta(seconds=earlier_calls_streamed_for)
+    first_chunk: Final = kwargs.get("completion_start_time")
+    return first_chunk if isinstance(first_chunk, (datetime, float, str)) else None
 
 
 def as_str_mapping(value: object) -> Mapping[str, object] | None:

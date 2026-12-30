@@ -1,4 +1,5 @@
 import asyncio
+import datetime as datetime_module
 import gc
 import json
 import queue
@@ -8,7 +9,7 @@ import types
 import warnings
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
-from datetime import datetime
+from datetime import datetime, timedelta, timezone, tzinfo
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -24,9 +25,15 @@ from starlette.types import Message
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.otel.model.metadata import time_to_first_chunk_seconds
+from litellm.litellm_core_utils.core_helpers import (
+    completion_start_time_of_last_provider_call,
+    start_of_generation_time,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing
+from litellm.litellm_core_utils import litellm_logging, streaming_handler
 from litellm.responses.mcp import chat_completions_handler
 from litellm.responses.mcp.chat_completions_handler import (
     acompletion_with_mcp,
@@ -2059,6 +2066,7 @@ async def test_stream_auto_execute_rejected_by_the_proxy_during_the_follow_up_bi
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
     from fastapi import HTTPException
+
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
     from litellm.proxy.utils import ProxyLogging
 
@@ -3360,3 +3368,64 @@ async def test_auto_execute_runs_a_tool_call_finished_before_the_cut(
 
     call_tool.assert_awaited_once()
     assert len(respx_mock.calls) == 2
+
+
+class _AnyDatetimeIsAnInstance(type(datetime)):
+    def __instancecheck__(cls, instance: object) -> bool:
+        return isinstance(instance, datetime)
+
+
+def _datetime_that_ticks_on_every_read() -> type[datetime]:
+    read_at: Final = [datetime(2026, 1, 1, tzinfo=timezone.utc)]
+
+    class _DatetimeThatTicksOnEveryRead(datetime, metaclass=_AnyDatetimeIsAnInstance):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            read_at[0] += timedelta(seconds=1)
+            return read_at[0].astimezone(tz) if tz is not None else read_at[0].astimezone().replace(tzinfo=None)
+
+    return _DatetimeThatTicksOnEveryRead
+
+
+class _DatetimeModuleWithClock:
+    def __init__(self, clock: type[datetime]) -> None:
+        self.datetime: Final = clock
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(datetime_module, name)
+
+
+@pytest.mark.asyncio
+async def test_stream_auto_execute_measures_time_to_first_token_from_the_provider_call_of_round_one(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _serve_chat_rounds(respx_mock, monkeypatch, (_streamed(_CHAT_ROUND_ONE), _streamed(_CHAT_ROUND_TWO)))
+    clock: Final = _datetime_that_ticks_on_every_read()
+    for reads_the_module_clock in (litellm_logging, streaming_handler):
+        monkeypatch.setattr(reads_the_module_clock, "datetime", _DatetimeModuleWithClock(clock))
+    monkeypatch.setattr(chat_completions_handler, "datetime", clock)
+    recorder: Final = _ChatRoundRecorder()
+    logging_obj: Final = _chat_rounds_logging_obj(recorder, "mcp-chat-stream-first-token-time", stream=True)
+
+    with _echo_tool_served():
+        stream: Final = await _open_chat_echo_stream(logging_obj)
+        await anext(aiter(stream))
+        first_token_at: Final = logging_obj.completion_start_time
+        await _read_all(stream)
+    await recorder.settled(logged=1)
+
+    assert first_token_at is not None
+    assert recorder.logged[0]["completionStartTime"] == first_token_at.timestamp(), (
+        "the follow-up round restamped the first token time"
+    )
+    time_to_first_token: Final = time_to_first_chunk_seconds(logging_obj.model_call_details)
+    assert time_to_first_token is not None
+    assert time_to_first_token > 0, "the first token time was measured from the follow-up round's provider call"
+    follow_up_first_token_at: Final = completion_start_time_of_last_provider_call(logging_obj.model_call_details)
+    assert isinstance(follow_up_first_token_at, datetime)
+    assert follow_up_first_token_at > first_token_at, "output speed was measured across the tool call"
+    generation_started_at: Final = start_of_generation_time(logging_obj.model_call_details)
+    assert isinstance(generation_started_at, datetime)
+    assert first_token_at < generation_started_at < follow_up_first_token_at, (
+        "output speed must count the time round one streamed and skip the tool call"
+    )

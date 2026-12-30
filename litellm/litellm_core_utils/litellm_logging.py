@@ -169,6 +169,7 @@ from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     claude_subscription_covers_cost,
     claude_subscription_usage,
+    completion_start_time_of_last_provider_call,
     decoded_json_object,
     finite_cost,
     get_metadata_variable_name_from_kwargs,
@@ -4759,6 +4760,7 @@ class Logging(LiteLLMLoggingBaseClass):
     def update_completion_start_time(self, completion_start_time: datetime.datetime) -> None:
         self.completion_start_time = completion_start_time
         self.model_call_details["completion_start_time"] = self.completion_start_time
+        self.model_call_details["first_token_api_call_start_time"] = self.model_call_details.get("api_call_start_time")
 
     _update_completion_start_time = update_completion_start_time
 
@@ -4766,13 +4768,26 @@ class Logging(LiteLLMLoggingBaseClass):
         """Stamp when the request's chat stream produced its first token. A later stream of the same request,
         such as the round after a tool call or a fallback that continues a cut stream, leaves it in place."""
         if self._first_streamed_token_recorded:
+            self.model_call_details["last_provider_call_completion_start_time"] = arrived_at
             return
         self.update_completion_start_time(completion_start_time=arrived_at)
         self._first_streamed_token_recorded = True
 
+    def record_stream_finished_before_another_provider_call(self, finished_at: datetime.datetime) -> None:
+        streaming_since: Final = completion_start_time_of_last_provider_call(self.model_call_details)
+        if not isinstance(streaming_since, datetime.datetime):
+            return
+        streamed_before: Final = self.model_call_details.get("earlier_provider_calls_generation_seconds")
+        self.model_call_details["earlier_provider_calls_generation_seconds"] = (
+            streamed_before if isinstance(streamed_before, float) else 0.0
+        ) + max(finished_at.timestamp() - streaming_since.timestamp(), 0.0)
+
     def clear_completion_start_time(self) -> None:
         self.completion_start_time = None
         self.model_call_details["completion_start_time"] = None
+        self.model_call_details.pop("first_token_api_call_start_time", None)
+        self.model_call_details.pop("last_provider_call_completion_start_time", None)
+        self.model_call_details.pop("earlier_provider_calls_generation_seconds", None)
         self._first_streamed_token_recorded = False
 
     def normalize_endpoint_logging_result(self, result: object) -> object:
@@ -5196,6 +5211,8 @@ class Logging(LiteLLMLoggingBaseClass):
             ):
                 self.completion_start_time = end_time
                 self.model_call_details["completion_start_time"] = self.completion_start_time
+                self.model_call_details.pop("first_token_api_call_start_time", None)
+                self.model_call_details.pop("last_provider_call_completion_start_time", None)
 
             self.model_call_details["log_event_type"] = "successful_api_call"
             self.model_call_details["end_time"] = end_time

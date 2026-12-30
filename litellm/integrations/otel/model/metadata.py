@@ -352,7 +352,7 @@ class LLMCallEvent:
             operation=operation,
             provisional_span_name=f"{operation.value} {model}".strip(),
             time_to_first_chunk_seconds=time_to_first_chunk_seconds(kwargs),
-            completion_start_seconds=_epoch_seconds(kwargs.get("completion_start_time")),
+            completion_start_seconds=_completion_start_seconds(kwargs),
             trace=trace,
             session_id=caller_session_id(kwargs, trace),
             caller_user_id=caller_user_id_in_call(kwargs),
@@ -457,6 +457,19 @@ def caller_session_id(kwargs: Mapping[str, object], trace: TraceControls) -> str
     return (None if echoes_trace_id else explicit) or trace.session_id or None
 
 
+def _completion_start_seconds(kwargs: Mapping[str, object]) -> float | None:
+    """The request's first chunk, or the first one a provider streamed when a cached round answered before the
+    provider call the span starts at."""
+    first_chunk: Final = _epoch_seconds(kwargs.get("completion_start_time"))
+    provider_call_start: Final = _epoch_seconds(kwargs.get("api_call_start_time"))
+    if first_chunk is None or provider_call_start is None:
+        return first_chunk
+    first_chunk_came_from_cache: Final = kwargs.get("first_token_api_call_start_time", ...) is None
+    if first_chunk_came_from_cache and first_chunk < provider_call_start:
+        return _epoch_seconds(core_helpers.completion_start_time_of_last_provider_call(kwargs))
+    return first_chunk
+
+
 def time_to_first_chunk_seconds(kwargs: Mapping[str, object]) -> float | None:
     """Seconds from the upstream request being issued (``api_call_start_time``)
     to the first streamed chunk (``completion_start_time``); ``None`` for
@@ -465,7 +478,7 @@ def time_to_first_chunk_seconds(kwargs: Mapping[str, object]) -> float | None:
     optional_params: Final = cast(Mapping[str, object], kwargs.get("optional_params") or {})
     if not optional_params.get("stream"):
         return None
-    api_call_start: Final = _epoch_seconds(kwargs.get("api_call_start_time"))
+    api_call_start: Final = _epoch_seconds(core_helpers.api_call_start_time_of_first_token(kwargs))
     completion_start: Final = _epoch_seconds(kwargs.get("completion_start_time"))
     if api_call_start is None or completion_start is None:
         return None
