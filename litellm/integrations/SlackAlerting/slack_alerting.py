@@ -45,7 +45,13 @@ from litellm.integrations.SlackAlerting.budget_alert_types import (
 from litellm.integrations.SlackAlerting.hanging_request_check import (
     AlertingHangingRequestCheck,
 )
-from litellm.litellm_core_utils.core_helpers import attribute_or_none, float_of, require_attributes, subscript
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    attribute_or_none,
+    float_of,
+    require_attributes,
+    subscript,
+)
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
 from litellm.litellm_core_utils.exception_mapping_utils import (
     add_key_name_and_team_to_alert,
@@ -229,6 +235,7 @@ class SlackAlerting(CustomBatchLogger):
         self.is_running = False
         self.alerting_args = SlackAlertingArgs.model_validate(alerting_args)
         self.default_webhook_url = default_webhook_url
+        self.llm_router: Router | None = None
         self.model_deprecations_enabled: Final = model_deprecations_enabled
         self.flush_lock = asyncio.Lock()
         self.periodic_started = False
@@ -338,9 +345,21 @@ class SlackAlerting(CustomBatchLogger):
         # return list of all values AlertType enum
         return list(AlertType)
 
+    def _configured_api_base(self, litellm_params: object) -> str | None:
+        request_params: Final = as_str_mapping(litellm_params)
+        request_metadata: Final = as_str_mapping(request_params.get("metadata")) if request_params else None
+        model_info: Final = as_str_mapping(request_metadata.get("model_info")) if request_metadata else None
+        deployment_id: Final = model_info.get("id") if model_info else None
+        if self.llm_router is None or not isinstance(deployment_id, str):
+            return None
+        deployment: Final = self.llm_router.registry().deployment(deployment_id)
+        if deployment is None:
+            return None
+        return litellm.get_api_base(model=deployment.litellm_params.model, optional_params=deployment.litellm_params)
+
     def _response_taking_too_long_callback_helper(
         self,
-        kwargs,  # kwargs to completion
+        kwargs: Mapping[str, object],  # kwargs to completion
         start_time: datetime.datetime,
         end_time: datetime.datetime,  # start/end time
     ):
@@ -349,8 +368,10 @@ class SlackAlerting(CustomBatchLogger):
             # Convert the timedelta to float (in seconds)
             time_difference_float: Final = time_difference.total_seconds()
             litellm_params: Final = kwargs.get("litellm_params", {})
-            model: Final = kwargs.get("model", "")
-            api_base: Final = litellm.get_api_base(model=model, optional_params=litellm_params)
+            model: Final = str(kwargs.get("model") or "")
+            api_base: Final = self._configured_api_base(litellm_params) or litellm.get_api_base(
+                model=model, optional_params=litellm_params
+            )
             messages = kwargs.get("messages", None)
             # if messages does not exist fallback to "input"
             if messages is None:

@@ -14,6 +14,7 @@ import unittest
 from datetime import datetime, timedelta
 
 
+from litellm import Router
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.proxy._types import AlertType
 from litellm.types.integrations.slack_alerting import AlertTypeConfig
@@ -60,12 +61,27 @@ class TestDigestMode(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_slow_response_digest_keeps_deployments_differing_only_by_credentials_apart(self):
         url_password = "pass" + "word-" + "x" * 8
+        router = Router(
+            model_list=[
+                {
+                    "model_name": "gateway",
+                    "litellm_params": {
+                        "model": "openai/gpt-5.6",
+                        "api_base": f"https://{team}:{url_password}@gateway.test/v1",
+                        "api_key": "test-key",
+                    },
+                    "model_info": {"id": team},
+                }
+                for team in ("team-a", "team-b")
+            ]
+        )
         slack_alerting = SlackAlerting(
             alerting=["slack"],
             alert_types=[AlertType.llm_too_slow],
             alerting_threshold=1,
             alert_type_config={"llm_too_slow": {"digest": True, "digest_interval": 0}},
         )
+        slack_alerting.update_values(llm_router=router)
         slack_alerting.periodic_started = True
         started = datetime(2026, 1, 1)
         for team in ("team-a", "team-b", "team-a"):
@@ -73,7 +89,10 @@ class TestDigestMode(unittest.IsolatedAsyncioTestCase):
                 {
                     "model": "openai/gpt-5.6",
                     "messages": "hi",
-                    "litellm_params": {"api_base": f"https://{team}:{url_password}@gateway.test/v1"},
+                    "litellm_params": {
+                        "api_base": "https://*****@gateway.test/v1",
+                        "metadata": {"model_info": {"id": team}},
+                    },
                 },
                 None,
                 started,
