@@ -108484,6 +108484,19 @@
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true
     },
+    "nebius/deepseek-ai/DeepSeek-V4.1-Flash-1214": {
+        "max_input_tokens": 1048576,
+        "input_cost_per_token": 3e-07,
+        "cache_read_input_token_cost": 6e-09,
+        "output_cost_per_token": 1.2e-06,
+        "litellm_provider": "nebius",
+        "mode": "chat",
+        "supports_vision": true,
+        "supports_reasoning": true,
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "source": "https://tokenfactory.nebius.com/api/public/models_info"
+    },
     "nebius/deepseek-ai/DeepSeek-V4.1-Flash-1017": {
         "max_input_tokens": 1048576,
         "input_cost_per_token": 3e-07,
