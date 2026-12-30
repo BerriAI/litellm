@@ -1683,6 +1683,23 @@ def test_openai_transcription_successors_serve_the_endpoints_of_the_model_they_r
     assert unserved_endpoints == dict.fromkeys(successors, [])
 
 
+def test_bedrock_openai_rows_that_advertise_web_search_price_each_search(prices: CostMap) -> None:
+    web_search_rows: Final = {
+        name: entry
+        for name, entry in prices.items()
+        if name.startswith(("us.openai.", "global.openai.", "bedrock_mantle/openai."))
+        and entry.get("supports_web_search") is True
+    }
+    unpriced: Final = sorted(
+        name
+        for name, entry in web_search_rows.items()
+        if not all(price > 0 for price in entry.get("search_context_cost_per_query", {"unpriced": 0}).values())
+    )
+
+    assert web_search_rows
+    assert unpriced == [], "a search on these rows is logged at zero cost"
+
+
 def test_elevenlabs_rows_list_realtime_only_for_speech_to_text(prices: dict) -> None:
     realtime_modes: Final = {
         name: entry["mode"]

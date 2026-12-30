@@ -78016,6 +78016,11 @@
             "supports_converse_tool_result_images": false,
             "supports_openai_prompt_cache_breakpoint": true,
             "supports_runtime_chat_completions_response_format": true
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
         }
     },
     "global.openai.gpt-5.6-sol": {
@@ -78066,6 +78071,11 @@
             "supports_converse_tool_result_images": false,
             "supports_openai_prompt_cache_breakpoint": true,
             "supports_runtime_chat_completions_response_format": true
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
         }
     },
     "us.openai.gpt-daybreak-blue-5.6-sol": {
@@ -78114,7 +78124,13 @@
             "supports_converse_reasoning_effort_block": true,
             "supports_converse_tool_result_images": false,
             "supports_runtime_chat_completions_response_format": true
-        }
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
+        },
+        "supports_web_search": true
     },
     "global.openai.gpt-daybreak-blue-5.6-sol": {
         "bedrock_converse_min_max_tokens": 16,
@@ -78162,7 +78178,13 @@
             "supports_converse_reasoning_effort_block": true,
             "supports_converse_tool_result_images": false,
             "supports_runtime_chat_completions_response_format": true
-        }
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
+        },
+        "supports_web_search": true
     },
     "bedrock_mantle/openai.gpt-daybreak-blue-6-sol": {
         "input_cost_per_token": 2.2e-06,
@@ -78197,7 +78219,13 @@
         "supports_tool_choice": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_vision": true,
-        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-6-sol.html"
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-6-sol.html",
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
+        },
+        "supports_web_search": true
     },
     "us.openai.gpt-daybreak-blue-6-sol": {
         "bedrock_converse_min_max_tokens": 16,
@@ -78245,7 +78273,13 @@
             "supports_converse_reasoning_effort_block": true,
             "supports_converse_tool_result_images": false,
             "supports_runtime_chat_completions_response_format": true
-        }
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
+        },
+        "supports_web_search": true
     },
     "global.openai.gpt-daybreak-blue-6-sol": {
         "bedrock_converse_min_max_tokens": 16,
@@ -78293,7 +78327,13 @@
             "supports_converse_reasoning_effort_block": true,
             "supports_converse_tool_result_images": false,
             "supports_runtime_chat_completions_response_format": true
-        }
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
+        },
+        "supports_web_search": true
     },
     "bedrock_mantle/openai.gpt-daybreak-blue-6-luna": {
         "input_cost_per_token": 1.1e-07,
@@ -78328,7 +78368,13 @@
         "supports_tool_choice": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_vision": true,
-        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-6-luna.html"
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-6-luna.html",
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
+        },
+        "supports_web_search": true
     },
     "us.openai.gpt-daybreak-blue-6-luna": {
         "bedrock_converse_min_max_tokens": 16,
@@ -78376,7 +78422,13 @@
             "supports_converse_reasoning_effort_block": true,
             "supports_converse_tool_result_images": false,
             "supports_runtime_chat_completions_response_format": true
-        }
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
+        },
+        "supports_web_search": true
     },
     "global.openai.gpt-daybreak-blue-6-luna": {
         "bedrock_converse_min_max_tokens": 16,
@@ -78424,7 +78476,13 @@
             "supports_converse_reasoning_effort_block": true,
             "supports_converse_tool_result_images": false,
             "supports_runtime_chat_completions_response_format": true
-        }
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
+        },
+        "supports_web_search": true
     },
     "us.openai.gpt-5.6-cyber": {
         "bedrock_converse_min_max_tokens": 16,
@@ -78467,6 +78525,11 @@
             "supports_converse_tool_result_images": false,
             "supports_openai_prompt_cache_breakpoint": true,
             "supports_runtime_chat_completions_response_format": true
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
         }
     },
     "global.openai.gpt-5.6-cyber": {
@@ -78510,6 +78573,11 @@
             "supports_converse_tool_result_images": false,
             "supports_openai_prompt_cache_breakpoint": true,
             "supports_runtime_chat_completions_response_format": true
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
         }
     },
     "us.openai.gpt-5.6-terra": {
@@ -78560,6 +78628,11 @@
             "supports_converse_tool_result_images": false,
             "supports_openai_prompt_cache_breakpoint": true,
             "supports_runtime_chat_completions_response_format": true
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
         }
     },
     "us-gov.openai.gpt-5.6-terra": {
@@ -78660,6 +78733,11 @@
             "supports_converse_tool_result_images": false,
             "supports_openai_prompt_cache_breakpoint": true,
             "supports_runtime_chat_completions_response_format": true
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
         }
     },
     "us.openai.gpt-5.6-luna": {
@@ -78710,6 +78788,11 @@
             "supports_converse_tool_result_images": false,
             "supports_openai_prompt_cache_breakpoint": true,
             "supports_runtime_chat_completions_response_format": true
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
         }
     },
     "us-gov.openai.gpt-5.6-luna": {
@@ -78803,6 +78886,11 @@
         "bedrock_provider_config": {
             "supports_chat_completions_minimal_reasoning_effort": true,
             "supports_converse_tool_result_images": false
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
         }
     },
     "us-gov.openai.gpt-5.4": {
@@ -78884,6 +78972,11 @@
         "bedrock_provider_config": {
             "supports_chat_completions_minimal_reasoning_effort": true,
             "supports_converse_tool_result_images": false
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
         }
     },
     "us.openai.gpt-5.5": {
@@ -78927,6 +79020,11 @@
         "bedrock_provider_config": {
             "supports_chat_completions_minimal_reasoning_effort": true,
             "supports_converse_tool_result_images": false
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
         }
     },
     "global.openai.gpt-5.5": {
@@ -78970,6 +79068,11 @@
         "bedrock_provider_config": {
             "supports_chat_completions_minimal_reasoning_effort": true,
             "supports_converse_tool_result_images": false
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
         }
     },
     "global.openai.gpt-5.6-luna": {
@@ -79020,6 +79123,11 @@
             "supports_converse_tool_result_images": false,
             "supports_openai_prompt_cache_breakpoint": true,
             "supports_runtime_chat_completions_response_format": true
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
         }
     },
     "bedrock_mantle/openai.gpt-6-astra": {
@@ -79214,6 +79322,11 @@
             "supports_converse_tool_result_images": false,
             "supports_openai_prompt_cache_breakpoint": true,
             "supports_runtime_chat_completions_response_format": true
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
         }
     },
     "us.openai.gpt-6-sol": {
@@ -79266,6 +79379,11 @@
             "supports_converse_tool_result_images": false,
             "supports_openai_prompt_cache_breakpoint": true,
             "supports_runtime_chat_completions_response_format": true
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
         }
     },
     "us.openai.gpt-6-luna": {
@@ -79318,6 +79436,11 @@
             "supports_converse_tool_result_images": false,
             "supports_openai_prompt_cache_breakpoint": true,
             "supports_runtime_chat_completions_response_format": true
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
         }
     },
     "global.openai.gpt-6-astra": {
@@ -79378,6 +79501,11 @@
             "supports_converse_tool_result_images": false,
             "supports_openai_prompt_cache_breakpoint": true,
             "supports_runtime_chat_completions_response_format": true
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
         }
     },
     "bedrock/gpt-astra-latest": {
@@ -79478,6 +79606,11 @@
             "supports_converse_tool_result_images": false,
             "supports_openai_prompt_cache_breakpoint": true,
             "supports_runtime_chat_completions_response_format": true
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
         }
     },
     "openai.gpt-6-luna": {
@@ -79575,6 +79708,11 @@
             "supports_converse_tool_result_images": false,
             "supports_openai_prompt_cache_breakpoint": true,
             "supports_runtime_chat_completions_response_format": true
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
         }
     },
     "bedrock/gpt-luna-latest": {
@@ -101081,6 +101219,11 @@
             "supports_converse_tool_result_images": false,
             "supports_openai_prompt_cache_breakpoint": true,
             "supports_runtime_chat_completions_response_format": true
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
         }
     },
     "bedrock/gpt-sol-latest": {
@@ -101195,6 +101338,11 @@
             "supports_converse_tool_result_images": false,
             "supports_openai_prompt_cache_breakpoint": true,
             "supports_runtime_chat_completions_response_format": true
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
         }
     },
     "vertex_ai/gemini-3.8-flash-tts": {
@@ -104997,6 +105145,11 @@
             "supports_converse_tool_result_images": false,
             "supports_openai_prompt_cache_breakpoint": true,
             "supports_runtime_chat_completions_response_format": true
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
         }
     },
     "bedrock/gpt-terra-latest": {
@@ -105052,6 +105205,11 @@
             "supports_converse_tool_result_images": false,
             "supports_openai_prompt_cache_breakpoint": true,
             "supports_runtime_chat_completions_response_format": true
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
         }
     },
     "baseten/decision-models/baseten-elephant-9b-latest": {
@@ -105558,7 +105716,13 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
-        "use_openai_responses_path": true
+        "use_openai_responses_path": true,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
+        },
+        "supports_web_search": true
     },
     "bedrock_mantle/openai.gpt-6.2-astra": {
         "cache_creation_input_token_cost": 1.1e-05,
@@ -105618,7 +105782,13 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
-        "use_openai_responses_path": true
+        "use_openai_responses_path": true,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
+        },
+        "supports_web_search": true
     },
     "clf_ai_gateway/glm-5.3": {
         "metadata": {
@@ -130175,7 +130345,13 @@
             "supports_converse_tool_result_images": false,
             "supports_openai_prompt_cache_breakpoint": true,
             "supports_runtime_chat_completions_response_format": true
-        }
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
+        },
+        "supports_web_search": true
     },
     "global.openai.gpt-6.2-sol": {
         "bedrock_converse_min_max_tokens": 16,
@@ -130226,7 +130402,13 @@
             "supports_converse_tool_result_images": false,
             "supports_openai_prompt_cache_breakpoint": true,
             "supports_runtime_chat_completions_response_format": true
-        }
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
+        },
+        "supports_web_search": true
     },
     "us.openai.gpt-6.2-astra": {
         "bedrock_converse_min_max_tokens": 16,
@@ -130299,7 +130481,13 @@
             "supports_converse_tool_result_images": false,
             "supports_openai_prompt_cache_breakpoint": true,
             "supports_runtime_chat_completions_response_format": true
-        }
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
+        },
+        "supports_web_search": true
     },
     "us.openai.gpt-6.2-sol": {
         "bedrock_converse_min_max_tokens": 16,
@@ -130350,7 +130538,13 @@
             "supports_converse_tool_result_images": false,
             "supports_openai_prompt_cache_breakpoint": true,
             "supports_runtime_chat_completions_response_format": true
-        }
+        },
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
+        },
+        "supports_web_search": true
     },
     "openai.gpt-6.2-astra": {
         "bedrock_converse_min_max_tokens": 16,
@@ -154649,7 +154843,13 @@
         "supports_sampling_params": false,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
+        },
+        "supports_web_search": true
     },
     "us.openai.gpt-6.3-astra": {
         "bedrock_converse_min_max_tokens": 16,
@@ -154700,7 +154900,13 @@
         "supports_sampling_params": false,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
+        },
+        "supports_web_search": true
     },
     "chatgpt/gpt-6.3-astra": {
         "litellm_provider": "chatgpt",
@@ -155182,7 +155388,13 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
-        "use_openai_responses_path": true
+        "use_openai_responses_path": true,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.012,
+            "search_context_size_low": 0.012,
+            "search_context_size_medium": 0.012
+        },
+        "supports_web_search": true
     },
     "runwayml/kling_4_5": {
         "litellm_provider": "runwayml",
