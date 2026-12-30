@@ -823,7 +823,7 @@ def test_a_worst_case_runtime_arn_pattern_input_is_classified_in_linear_time(
         _assert_answered(answered.value, model)
         assert len(wire.drain()) == 1
         with ThreadPoolExecutor(max_workers=2) as pool:
-            pending: Final = pool.submit(timed, lambda: _decide(gateway, model, api_base=worst))
+            pending: Final = pool.submit(timed, lambda: _decide(gateway, model, api_base=worst, api_key="caller-key"))
             liveliness: Final = timed(lambda: gateway.request("GET", "/health/liveliness"))
             decided: Final = pending.result()
         record_property("decide_seconds", f"{decided.seconds:.6f}")
