@@ -51,6 +51,7 @@ from litellm.proxy.auth.auth_checks import (
 from litellm.proxy.auth.auth_utils import is_authentication_failure
 from litellm.proxy.auth.customer_spend import settle_customer_spend
 from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.auth.team_grants import in_loaded_team_organization
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.db_spend_update_writer import (
     ACCOUNTING_LEDGER_KWARG,
@@ -1519,7 +1520,7 @@ class _ProxyDBLogger(CustomLogger):
         # Step 1: If key fields are missing, look up the full key object
         if resolve_missing_key_identity and not is_jwt_session and metadata.get("user_api_key_alias") is None:
             try:
-                key_obj: Final = await get_key_object(
+                stored_key: Final = await get_key_object(
                     hashed_token=api_key_hash,
                     prisma_client=prisma_client,
                     user_api_key_cache=user_api_key_cache,
@@ -1531,6 +1532,7 @@ class _ProxyDBLogger(CustomLogger):
                         else user_api_key_cache.default_in_memory_ttl,
                     ),
                 )
+                key_obj: Final = await in_loaded_team_organization(stored_key)
                 if metadata.get("user_api_key_alias") is None:
                     metadata["user_api_key_alias"] = key_obj.key_alias
                 if metadata.get("user_api_key_user_id") is None:

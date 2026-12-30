@@ -14,6 +14,7 @@ from typing_extensions import assert_never
 
 from litellm._logging import verbose_logger
 from litellm.proxy.auth.auth_utils import enforce_request_key_ip_allowlist
+from litellm.proxy.auth.team_grants import in_loaded_team_organization
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (  # noqa: F401  # legacy module exports
     _V2_GCM_PREFIX,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     V2_GCM_PREFIX,  # pyright: ignore[reportPrivateUsage]  # reuse the encrypted credential's format discriminator
@@ -477,7 +478,7 @@ async def resolve_mcp_request_auth(
         return mapped
     resolved: Final = await _resolve_active_litellm_key(request)
     if isinstance(resolved, _ResolvedKey):
-        return resolved.key
+        return await in_loaded_team_organization(resolved.key)
     if report_outages and resolved != "no_active_key":
         raise HTTPException(503, "Gateway credential lookup is unavailable.")
     return None
@@ -539,7 +540,9 @@ async def _resolve_jwt_auth(
         if litellm_jwtauth.is_virtual_key_mapping_configured():
             mapped: Final = await proxy_jwt.resolve_mapping(settings, token)
             if isinstance(mapped, UserAPIKeyAuth):
-                return None if await _key_owner_scim_deactivated(mapped) or not _key_is_active(mapped) else mapped
+                if await _key_owner_scim_deactivated(mapped) or not _key_is_active(mapped):
+                    return None
+                return await in_loaded_team_organization(mapped)
             if mapped != proxy_jwt.RustJwtMapping.Unmapped:
                 return None
         if write_route is None:
