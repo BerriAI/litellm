@@ -368,22 +368,12 @@ def test_a_short_request_is_sent_whole_when_a_large_tool_result_fills_the_target
 
 
 @pytest.mark.parametrize(
-    ("limit_from", "room_past_the_kept_rows", "request_whole"),
-    [
-        ("overflow limit", 100, True),
-        ("overflow limit", -100, False),
-        ("trigger", 100, True),
-        ("trigger", -100, False),
-    ],
-    ids=[
-        "fits under the overflow limit",
-        "would pass the overflow limit",
-        "fits under the trigger with no overflow limit",
-        "would pass the trigger with no overflow limit",
-    ],
+    ("room_past_the_kept_rows", "request_whole"),
+    [(100, True), (-100, False)],
+    ids=["fits under the overflow limit", "would pass the overflow limit"],
 )
 def test_a_request_is_kept_whole_only_while_it_fits_beside_the_rows_already_kept(
-    limit_from: str, room_past_the_kept_rows: int, request_whole: bool
+    room_past_the_kept_rows: int, request_whole: bool
 ) -> None:
     latest_result: Final = {"role": "user", "content": [{**_SEARCH_RESULT, "content": _document("new listing")}]}
     messages: Final = (
@@ -394,19 +384,46 @@ def test_a_request_is_kept_whole_only_while_it_fits_beside_the_rows_already_kept
         latest_result,
     )
     limit: Final = token_counter(model="gpt-4o", messages=[dict(m) for m in messages[2:]]) + room_past_the_kept_rows
-    by_overflow_limit: Final = limit_from == "overflow limit"
 
     sent: Final = compress(
         messages,
         model="gpt-4o",
         call_type=CallTypes.anthropic_messages,
-        compression_trigger=_tokens(_REQUEST) if by_overflow_limit else limit,
+        compression_trigger=_tokens(_REQUEST),
         compression_target=_tokens(_REQUEST),
-        stub_attachments_past_tokens=limit if by_overflow_limit else None,
+        stub_attachments_past_tokens=limit,
     )["messages"]
 
     assert (sent[2]["content"] == _REQUEST) is request_whole
     assert sent[4] == latest_result
+
+
+@pytest.mark.parametrize(
+    ("model", "request_whole"),
+    [("gpt-4o", True), ("my-unmapped-house-model", False)],
+    ids=["half the model's window", "the trigger for a model the cost map lacks"],
+)
+def test_without_an_overflow_limit_the_request_is_capped_by_the_models_window(model: str, request_whole: bool) -> None:
+    request: Final = "\n".join(("Fix the billing invoice ledger.", _document("requirement", 40)))
+    messages: Final = (
+        {"role": "user", "content": _document("old notes", 300)},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": request},
+        _SEARCH_CALL,
+        {"role": "user", "content": [{**_SEARCH_RESULT, "content": _document("new listing")}]},
+    )
+    trigger: Final = _tokens(_document("new listing")) * 4 // 5
+
+    sent: Final = compress(
+        messages,
+        model=model,
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=trigger,
+        compression_target=trigger,
+    )["messages"]
+
+    assert (sent[2]["content"] == request) is request_whole
+    assert sent[0]["content"] != messages[0]["content"]
 
 
 def test_tool_calls_sent_with_stubbed_results_count_against_the_request_limit() -> None:

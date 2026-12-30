@@ -26,8 +26,8 @@ from litellm.compression.message_stubbing import (
 from litellm.compression.retrieval_tool import build_retrieval_tool
 from litellm.compression.scoring.bm25 import bm25_score_messages
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
-from litellm.litellm_core_utils.harness_context import human_text
-from litellm.litellm_core_utils.token_counter import token_counter
+from litellm.litellm_core_utils.harness_context import SYSTEM_REMINDER_MARKERS, MarkerPairs, human_text
+from litellm.litellm_core_utils.token_counter import max_input_tokens, token_counter
 from litellm.types.compression import CompressedResult
 from litellm.types.utils import CallTypes
 
@@ -307,30 +307,40 @@ def get_protected_indices(messages: Sequence[Mapping[str, object]]) -> tuple[int
 
 
 _ALWAYS_KEPT_REQUEST_SHARE_OF_LIMIT: Final = 0.02
+# The local token count reads up to 40% below Claude 5.x's own tokenizer, so a request whose local count passes
+# half the window can already be over it.
+COUNTED_SHARE_OF_CONTEXT_WINDOW: Final = 0.5
 
 
 def _holds_tool_result(content: object) -> bool:
     return any((as_str_mapping(part) or {}).get("type") == "tool_result" for part in as_object_list(content) or ())
 
 
-def _request_index(messages: Sequence[Mapping[str, object]]) -> int | None:
-    """The newest user turn holding text its user typed, past the tool results and harness reminders beside it."""
+def _request_index(messages: Sequence[Mapping[str, object]], harness_markers: MarkerPairs) -> int | None:
+    """The newest user turn holding text its user typed, past the tool results and harness text beside it."""
     return next(
         (
             index
             for index in reversed(range(len(messages)))
-            if messages[index].get("role") == "user" and human_text(messages[index].get("content"))
+            if messages[index].get("role") == "user" and human_text(messages[index].get("content"), harness_markers)
         ),
         None,
     )
 
 
-def _ranking_query(messages: Sequence[Mapping[str, object]], request: int | None) -> str:
+def _ranking_query(messages: Sequence[Mapping[str, object]], request: int | None, harness_markers: MarkerPairs) -> str:
     if request is not None:
-        return human_text(messages[request].get("content"))
+        return human_text(messages[request].get("content"), harness_markers)
     return next(
         (_content_to_text(msg.get("content", "")) for msg in reversed(messages) if msg.get("role") == "user"), ""
     )
+
+
+def _request_limit(model: str, stub_attachments_past_tokens: int | None, compression_trigger: int) -> int:
+    if stub_attachments_past_tokens is not None:
+        return stub_attachments_past_tokens
+    context_window: Final = max_input_tokens(model)
+    return compression_trigger if context_window is None else int(context_window * COUNTED_SHARE_OF_CONTEXT_WINDOW)
 
 
 def _request_kept_whole(
@@ -914,6 +924,7 @@ def compress(
     stub_attachments_past_tokens: int | None = None,
     drops_left_out_tool_exchanges: bool = False,
     reads_request_past_tool_results: bool = True,
+    harness_markers: MarkerPairs = SYSTEM_REMINDER_MARKERS,
 ) -> CompressedResult:
     """
     Compress a list of messages by replacing low-relevance content with stubs.
@@ -954,8 +965,9 @@ def compress(
             stubbed too, as is a left-out tool result holding one, though only their text can
             be read back. Below it they are sent whole. It also caps the user's request once a
             tool result follows it: the request stays whole while it and everything else sent
-            whole fit under it, or while it is under 2% of it. Without it ``compression_trigger``
-            is that cap.
+            whole fit under it, or while it is under 2% of it. Without it the cap is half the
+            model's context window from the cost map, or ``compression_trigger`` for a model the
+            cost map lacks.
         drops_left_out_tool_exchanges: Compress the way this function did before it kept
             left-out tool calls, for a route with no live proof of the newer behavior. A
             left-out tool exchange is dropped whole, attachments and server tool turns get
@@ -964,6 +976,9 @@ def compress(
             ranking history against it and keeping it whole while tool results follow it. A
             route with no live proof of that passes False, so history is ranked against the
             last user message and only that message is kept whole, as before.
+        harness_markers: The marker pairs around text a coding agent adds to a user turn
+            that its user never typed, such as ``<system-reminder>`` blocks, which are never
+            taken for the request.
 
     Returns:
         A ``CompressedResult`` dict containing compressed messages, token
@@ -1023,6 +1038,7 @@ def compress(
                 stub_attachments_past_tokens=stub_attachments_past_tokens,
                 drops_left_out_tool_exchanges=drops_left_out_tool_exchanges,
                 reads_request_past_tool_results=reads_request_past_tool_results,
+                harness_markers=harness_markers,
             )
 
         return _compress_around_replayed_thinking(
@@ -1037,8 +1053,10 @@ def compress(
         )
 
     # Extract query for relevance scoring
-    request_index: Final = _request_index(original_messages) if reads_request_past_tool_results else None
-    query: Final = _ranking_query(original_messages, request_index)
+    request_index: Final = (
+        _request_index(original_messages, harness_markers) if reads_request_past_tool_results else None
+    )
+    query: Final = _ranking_query(original_messages, request_index, harness_markers)
 
     # Score each message
     bm25_scores: Final = bm25_score_messages(query, normalized_messages)
@@ -1129,7 +1147,7 @@ def compress(
             kept_indices,
             model,
             sent_beside_kept_rows=sum(left_out for _whole, left_out in tool_exchange_costs),
-            limit=compression_trigger if stub_attachments_past_tokens is None else stub_attachments_past_tokens,
+            limit=_request_limit(model, stub_attachments_past_tokens, compression_trigger),
         )
     )
     kept_indices, truncated_overrides = _select_kept_indices_for_budget(
