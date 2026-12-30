@@ -29,7 +29,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import lru_cache, reduce
-from itertools import accumulate, chain, count, groupby, pairwise, product
+from itertools import accumulate, chain, count, groupby, pairwise
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional, Protocol, TypeAlias, cast
 
@@ -135,7 +135,6 @@ _PRESIDIO_ANONYMIZE_ADAPTER: Final[TypeAdapter[_PresidioAnonymizeResponse | None
 _DECODED_JSON: Final = TypeAdapter(object)
 _TRANSLATED_RESPONSE: Final = TypeAdapter(object)
 _GUARDRAIL_EXTRA_BODY: Final = TypeAdapter(dict[str, object])
-_GUARDRAIL_ENTRIES: Final = TypeAdapter(tuple[object, ...])
 
 
 class _JsonResponse(Protocol):
@@ -707,32 +706,11 @@ def _resolve_overlapping_spans(analyze_results: Sequence[_DetectionFields]) -> t
 
 _NUMBERED_TOKEN: Final = re.compile(r"<(.+)_\d+>")
 
-_CALLER_SETTABLE_ANALYZE_FIELDS: Final = frozenset({"language", "correlation_id", "context", "return_decision_process"})
-_STORED_GUARDRAIL_METADATA: Final = tuple(
-    product(("metadata", "litellm_metadata"), ("user_api_key_metadata", "user_api_key_team_metadata"))
-)
+_CALLER_SETTABLE_ANALYZE_FIELDS: Final = frozenset({"correlation_id", "context", "return_decision_process"})
 
 
 def _mapping_or_empty(value: object) -> Mapping[str, object]:
     return _GUARDRAIL_EXTRA_BODY.validate_python(value) if isinstance(value, dict) else {}
-
-
-def _entries_or_empty(value: object) -> tuple[object, ...]:
-    return _GUARDRAIL_ENTRIES.validate_python(value) if isinstance(value, list) else ()
-
-
-def _stored_extra_bodies(request_data: Mapping[str, object], guardrail_name: str) -> tuple[object, ...]:
-    stored_entries: Final = chain.from_iterable(
-        _entries_or_empty(_mapping_or_empty(_mapping_or_empty(request_data.get(bucket)).get(stored)).get("guardrails"))
-        for bucket, stored in _STORED_GUARDRAIL_METADATA
-    )
-    return tuple(
-        _mapping_or_empty(_mapping_or_empty(entry).get(guardrail_name)).get("extra_body") for entry in stored_entries
-    )
-
-
-def _drops_params(request_data: Mapping[str, object]) -> bool:
-    return request_data.get("drop_params") is True or litellm.drop_params is True
 
 
 @lru_cache(maxsize=256)
@@ -745,25 +723,12 @@ def _warn_once_ignored_extra_body(guardrail_name: str | None, ignored: tuple[str
     )
 
 
-def _caller_analyze_fields(
-    guardrail_name: str | None, extra_body: object, request_data: Mapping[str, object]
-) -> Mapping[str, object]:
+def _caller_analyze_fields(guardrail_name: str | None, extra_body: object) -> Mapping[str, object]:
     fields: Final = _mapping_or_empty(extra_body)
-    refused: Final = tuple(sorted(key for key in fields if key not in _CALLER_SETTABLE_ANALYZE_FIELDS))
+    ignored: Final = tuple(sorted(key for key in fields if key not in _CALLER_SETTABLE_ANALYZE_FIELDS))
     malformed: Final = extra_body is not None and not isinstance(extra_body, dict)
-    if not refused and not malformed:
-        return fields
-    if not _drops_params(request_data) and extra_body not in _stored_extra_bodies(request_data, guardrail_name or ""):
-        raise GuardrailRaisedException(
-            guardrail_name=guardrail_name,
-            message=(
-                "extra_body must be a JSON object"
-                if malformed
-                else f"extra_body keys {list(refused)} are not accepted, only {sorted(_CALLER_SETTABLE_ANALYZE_FIELDS)}"
-            ),
-            status_code=400,
-        )
-    _warn_once_ignored_extra_body(guardrail_name, refused or ("a value that is not a JSON object",))
+    if ignored or malformed:
+        _warn_once_ignored_extra_body(guardrail_name, ignored or ("a value that is not a JSON object",))
     return {key: value for key, value in fields.items() if key in _CALLER_SETTABLE_ANALYZE_FIELDS}
 
 
@@ -979,7 +944,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         extra_body: Final = _DECODED_JSON.validate_python(
             self.get_guardrail_dynamic_request_body_params(request_data=request_data)
         )
-        caller_fields: Final = _caller_analyze_fields(self.guardrail_name, extra_body, request_data)
+        caller_fields: Final = _caller_analyze_fields(self.guardrail_name, extra_body)
         return cast(PresidioAnalyzeRequest, {**analyze_payload, **caller_fields})
 
     async def analyze_text(
