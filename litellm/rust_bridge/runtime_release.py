@@ -1,6 +1,7 @@
 from dataclasses import dataclass
-from typing import TypeAlias
+from typing import Final, TypeAlias
 
+from packaging.version import InvalidVersion, Version
 from typing_extensions import assert_never
 
 from litellm._version import UNKNOWN
@@ -44,6 +45,13 @@ def judge(sdk: str, runtime: str | None) -> Verdict:
     return OtherRelease(runtime)
 
 
+def _newest(releases: frozenset[str]) -> str | None:
+    try:
+        return max(releases, key=Version, default=None)
+    except InvalidVersion:
+        return None
+
+
 def judge_again(
     refused: NoRuntime | OtherRelease, *, importable: bool, sdk_beside: frozenset[str], runtime_beside: frozenset[str]
 ) -> Verdict:
@@ -51,7 +59,8 @@ def judge_again(
         case NoRuntime():
             return UnknownRuntimeRelease() if importable else refused
         case OtherRelease():
-            return SameRelease() if sdk_beside & runtime_beside else refused
+            newest_sdk: Final = _newest(sdk_beside)
+            return SameRelease() if newest_sdk is not None and newest_sdk == _newest(runtime_beside) else refused
         case _:
             assert_never(refused)
 

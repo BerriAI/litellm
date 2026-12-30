@@ -67,6 +67,30 @@ def test_the_sdk_accepts_only_the_runtime_released_at_its_own_version(
             OtherRelease("1.110.0"),
             id="other release with no leftover metadata",
         ),
+        pytest.param(
+            OtherRelease("1.110.0"),
+            True,
+            frozenset({"1.110.0", SDK}),
+            frozenset({"1.110.0"}),
+            OtherRelease("1.110.0"),
+            id="SDK upgraded without its runtime, with the older SDK metadata left behind",
+        ),
+        pytest.param(
+            OtherRelease(f"{SDK}+local.1"),
+            True,
+            frozenset({SDK}),
+            frozenset({SDK, f"{SDK}+local.1"}),
+            OtherRelease(f"{SDK}+local.1"),
+            id="local build of the same version beside the release",
+        ),
+        pytest.param(
+            OtherRelease("not a version"),
+            True,
+            frozenset({SDK}),
+            frozenset({SDK, "not a version"}),
+            OtherRelease("not a version"),
+            id="unreadable version beside the release",
+        ),
     ],
 )
 def test_a_refused_runtime_still_loads_when_the_metadata_is_gone_or_an_upgrade_left_older_metadata_behind(

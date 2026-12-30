@@ -71,7 +71,7 @@
   - The SDK loads only the runtime whose version string equals its own. An older runtime, a newer one, a prerelease, and a local build of the same version are all refused, with the command that installs the right one
   - An SDK with no installed version, such as a source tree on the path, has nothing to compare and loads the installed runtime
   - A runtime that imports but has no metadata, such as packages copied into a vendor directory without their `.dist-info`, has nothing to compare either and loads
-  - `pip install --target --upgrade` leaves the older `.dist-info` beside the new one, and metadata can report either. When the first versions found differ, the runtime still loads if the SDK and runtime metadata in those same directories share a release
+  - `pip install --target --upgrade` leaves the older `.dist-info` beside the new one, and metadata can report either. When the first versions found differ, the runtime still loads if the newest SDK release and the newest runtime release in those same directories are equal. An SDK upgraded without its runtime stays refused
   - `__init__.py` asks before it loads the extension, and `import litellm` imports this package, so a missing or refused runtime fails `import litellm` with that error
 - Import it with `from litellm.rust_bridge import _rust` and use the attributes `_rust.pyi` declares
 - Never add a `None` branch, `getattr` default or stand-in class for a missing extension. A missing runtime is the import error above, never a Python fallback
