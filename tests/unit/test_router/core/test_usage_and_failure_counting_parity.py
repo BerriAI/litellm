@@ -364,21 +364,23 @@ def test_a_sync_target_whose_stream_breaks_is_counted_past_a_logged_401(
     assert core.health().failures_this_minute("b") == 1
 
 
+@pytest.mark.parametrize("provider", ["openai", "sambanova"])
 async def test_a_keyless_request_leaves_a_retry_target_that_takes_caller_keys_up(
-    make_core: MakeCore, host: SharedLoggingHost, monkeypatch: pytest.MonkeyPatch
+    provider: str, make_core: MakeCore, host: SharedLoggingHost, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("SAMBANOVA_API_KEY", raising=False)
     takes_caller_keys: Final = {"api_key": None, "configurable_clientside_auth_params": ["api_key"]}
     core: Final = make_core(
         model_list=[
-            deployment("g", "a", order=1, **takes_caller_keys),
-            deployment("g", "b", order=2, **takes_caller_keys),
+            deployment("g", "a", f"{provider}/a", order=1, **takes_caller_keys),
+            deployment("g", "b", f"{provider}/b", order=2, **takes_caller_keys),
         ],
         num_retries=2,
         cooldown_time=60,
     )
     host.answer("*", fresh(auth_error))
-    host.unstamped_models = frozenset({"openai/a", "openai/b"})
+    host.unstamped_models = frozenset({f"{provider}/a", f"{provider}/b"})
 
     result: Final = await attempt(core, "g", litellm_logging_obj=request_logging())
 

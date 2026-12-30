@@ -8,6 +8,7 @@ Router cooldown handlers
 
 import asyncio
 import math
+import os
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -35,7 +36,7 @@ from litellm.exceptions import (
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
-from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider, inferred_provider
 from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.router_deprecated import renamed_router_param
@@ -1012,14 +1013,20 @@ def is_missing_caller_api_key_failure(
 
 
 def _has_shared_provider_key(deployment: Deployment) -> bool:
-    """Whether a keyless call to the deployment still authenticates with a key the process holds for everyone."""
-    provider: Final = deployment.litellm_params.custom_llm_provider or inferred_provider(
-        deployment.litellm_params.model
-    )
-    if litellm.api_key or (provider is not None and getattr(litellm, f"{provider}_key", None)):
+    """Whether a keyless call to the deployment still authenticates with a key the process holds for everyone:
+    a global litellm key, the provider's ``<PROVIDER>_API_KEY`` variable, or the key the provider lookup resolves."""
+    model: Final = deployment.litellm_params.model
+    provider: Final = deployment.litellm_params.custom_llm_provider or inferred_provider(model)
+    if litellm.api_key:
         return True
-    environment: Final = litellm.validate_environment(model=deployment.litellm_params.model)  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # an untyped dict
-    return environment.get("keys_in_environment") is True  # pyright: ignore[reportUnknownMemberType]  # see above
+    if provider is None:
+        return False
+    if getattr(litellm, f"{provider}_key", None) or os.environ.get(f"{provider.upper()}_API_KEY"):
+        return True
+    try:
+        return bool(get_llm_provider(model=model, custom_llm_provider=provider)[2])
+    except Exception:  # noqa: BLE001  # a model the lookup cannot place resolves no key
+        return False
 
 
 def is_caller_credential_failure(
