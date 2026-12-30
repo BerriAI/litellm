@@ -25,6 +25,7 @@ from litellm.constants import (
     LITELLM_EXECUTED_BATCH_CONCURRENCY,
     LITELLM_TRACE_CONTROL_METADATA_FIELDS,
     LOGGING_INTEGRATION_ID_METADATA_KEYS,
+    POST_CALL_GUARDRAILS_RUN_BY_CALLER_KEY,
     ROUTING_REQUEST_TAGS_METADATA_KEY,
 )
 from litellm.exceptions import GuardrailRaisedException, ModifyResponseException
@@ -53,7 +54,11 @@ from litellm.proxy.litellm_pre_call_utils import (
 )
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
-from litellm.proxy.utils import PrismaClient, ProxyLogging
+from litellm.proxy.utils import (
+    PrismaClient,
+    ProxyLogging,
+    check_and_merge_model_level_guardrails,  # pyright: ignore[reportUnknownVariableType]  # it takes an untyped request dict
+)
 from litellm.repositories.managed_batch_repository import ManagedBatchRepository
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest, OpenAIFileObject, OpenAIFilesPurpose
@@ -785,7 +790,7 @@ class LiteLLMExecutedBatchRunner:
         )
         response: Final = await self._router_call(run.endpoint)(**params)
         guarded: Final = await self.proxy_logging_obj.post_call_guardrail_hook(
-            data=await _guardrail_request(params, run.endpoint, run.row_auth),
+            data=await _guardrail_request(params, run.endpoint, run.row_auth, self.llm_router),
             response=response,  # pyright: ignore[reportArgumentType]  # an endpoint's reply model, TextCompletionResponse included, which LLMResponseTypes omits
             user_api_key_dict=run.row_auth,
         )
@@ -828,6 +833,7 @@ class LiteLLMExecutedBatchRunner:
             "tags": list(run.request_tags),
             "inherited_tags": LiteLLMProxyRequestSetup.get_inherited_tags(run.row_auth),
             "batch_id": run.unified_batch_id,
+            POST_CALL_GUARDRAILS_RUN_BY_CALLER_KEY: True,
             **({} if run.cache_partition is None else {EXACT_CACHE_PARTITION_METADATA_KEY: run.cache_partition}),
         }
 
@@ -873,13 +879,23 @@ class LiteLLMExecutedBatchRunner:
 
 
 async def _guardrail_request(
-    params: Mapping[str, object], endpoint: BatchEndpoint, row_auth: UserAPIKeyAuth
+    params: Mapping[str, object], endpoint: BatchEndpoint, row_auth: UserAPIKeyAuth, llm_router: "Router"
 ) -> dict[str, object]:  # mutable-ok: the post-call guardrail hook records what ran into the request
     slot: Final = metadata_variable_name_for_route(endpoint)
-    proxy_metadata: Final = as_str_mapping(params.get(slot)) or {}
-    request: Final[dict[str, object]] = {**params, slot: dict(proxy_metadata)}  # mutable-ok: guardrails move in
+    request: Final[dict[str, object]] = {  # mutable-ok: guardrails move in
+        **{key: value for key, value in params.items() if value is not None or key != "metadata"},
+        **{
+            bucket: dict(fields)
+            for bucket in ("metadata", "litellm_metadata")
+            if (fields := as_str_mapping(params.get(bucket)))
+        },
+        slot: dict(as_str_mapping(params.get(slot)) or {}),
+    }
     await move_guardrails_to_metadata(request, slot, row_auth)
-    return request
+    merged: Final[dict[str, object]] = check_and_merge_model_level_guardrails(  # pyright: ignore[reportUnknownVariableType]  # it returns the untyped request dict  # mutable-ok: the hook writes into it
+        data=request, llm_router=llm_router, trust_client_model_info=False
+    )
+    return merged
 
 
 def _record_batch_created(model: str, provider: str, user_api_key_dict: UserAPIKeyAuth) -> None:

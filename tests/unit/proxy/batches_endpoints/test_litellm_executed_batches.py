@@ -1880,6 +1880,92 @@ async def test_a_post_call_guardrail_a_row_names_blocks_only_that_rows_answer_fr
     assert_blocked_by_the_guardrail(error_line_response(harness, "row-1"))
 
 
+class CountingOwnHookGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name=GUARDRAIL_NAME, event_hook=GuardrailEventHooks.post_call, default_on=False)
+        self.checked_answers: tuple[object, ...] = ()
+
+    async def async_post_call_success_hook(
+        self, data: dict[str, object], user_api_key_dict: UserAPIKeyAuth, response: object
+    ) -> object:
+        self.checked_answers = (*self.checked_answers, response)
+        return response
+
+
+def mock_router(answer: str, **litellm_params: object) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": BATCH_MODEL,
+                "litellm_params": {"model": "openai/gpt-5.6", "mock_response": answer, **litellm_params},
+            }
+        ]
+    )
+
+
+async def test_a_guardrail_with_its_own_post_call_hook_checks_a_row_answer_once(
+    registered_callbacks: list[object],
+) -> None:
+    guardrail: Final = CountingOwnHookGuardrail()
+    registered_callbacks.append(guardrail)
+    rows: Final = jsonl(chat_row("row-1", "hi 1", guardrails=[GUARDRAIL_NAME]))
+    harness: Final = make_runner(content=rows, llm_router=mock_router(CLEAN_ANSWER))
+    _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert len(guardrail.checked_answers) == 1
+
+
+async def test_the_provider_call_of_a_row_a_named_guardrail_blocks_still_reaches_success_logging(
+    registered_callbacks: list[object],
+) -> None:
+    success_log: Final = SuccessLog()
+    registered_callbacks.extend((content_filter(default_on=False), success_log))
+    rows: Final = jsonl(chat_row("row-1", "hi 1", guardrails=[GUARDRAIL_NAME]))
+    harness: Final = make_runner(content=rows, llm_router=mock_router(BLOCKED_ANSWER))
+    _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
+    assert_blocked_by_the_guardrail(error_line_response(harness, "row-1"))
+    logged: Final = await asyncio.wait_for(success_log.logged.get(), timeout=10)
+    assert logged["litellm_params"]["metadata"]["batch_id"] == finished.id
+
+
+async def test_a_responses_row_with_null_metadata_passes_its_deployments_post_call_guardrail(
+    registered_callbacks: list[object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    router: Final = mock_router(CLEAN_ANSWER, guardrails=[GUARDRAIL_NAME])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    registered_callbacks.append(content_filter(default_on=False))
+    row: Final = {
+        "custom_id": "row-1",
+        "method": "POST",
+        "url": "/v1/responses",
+        "body": {"model": "row-model", "input": "hi", "metadata": None},
+    }
+    harness: Final = make_runner(content=jsonl(row), llm_router=router)
+    _, finished = await harness.create_and_finish("/v1/responses")
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+
+
+async def test_a_post_call_guardrail_on_the_deployment_blocks_a_chat_rows_answer(
+    registered_callbacks: list[object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    router: Final = mock_router(BLOCKED_ANSWER, guardrails=[GUARDRAIL_NAME])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    registered_callbacks.append(content_filter(default_on=False))
+    harness: Final = make_runner(content=jsonl(chat_row("row-1", "hi 1")), llm_router=router)
+    _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
+    assert_blocked_by_the_guardrail(error_line_response(harness, "row-1"))
+
+
 async def test_a_post_call_guardrail_on_the_key_blocks_the_rows_answer(
     registered_callbacks: list[object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
