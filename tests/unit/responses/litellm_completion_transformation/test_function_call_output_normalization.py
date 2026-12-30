@@ -96,6 +96,33 @@ def test_media_normalization_preserves_formats_references_and_metadata(kind: str
     assert parts == original
 
 
+@pytest.mark.parametrize("kind", ["direct", "function_call_output", "custom_tool_call_output"])
+@pytest.mark.parametrize(
+    ("audio", "expected_file"),
+    [
+        ({"file_id": "file-audio"}, {"file_id": "file-audio"}),
+        (
+            {"file_id": "gs://bucket/clip.mp3", "format": {"type": "audio/mpeg"}},
+            {"file_id": "gs://bucket/clip.mp3", "format": "audio/mpeg"},
+        ),
+        (
+            {"file_id": "file-pcm", "format": {"type": "audio/pcm", "sample_rate": 16000}},
+            {"file_id": "file-pcm", "format": "audio/pcm"},
+        ),
+    ],
+)
+def test_uploaded_audio_reference_reaches_chat_completions_as_a_file(
+    kind: str, audio: dict[str, object], expected_file: dict[str, str]
+) -> None:
+    parts: Final = [{"type": "input_text", "text": "Recording attached"}, {"type": "input_audio", **audio}]
+    original: Final = deepcopy(parts)
+    assert _normalize_media_content(kind, parts) == [
+        {"type": "text", "text": "Recording attached"},
+        {"type": "file", "file": expected_file},
+    ]
+    assert parts == original
+
+
 @pytest.mark.parametrize(
     ("output", "expected"),
     [

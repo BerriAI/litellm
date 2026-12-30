@@ -703,6 +703,39 @@ def test_responses_web_search_and_file_search_costs_are_additive(local_model_cos
     assert tool_cost(web_search, file_search) == pytest.approx(web_cost + file_cost)
 
 
+def _file_search_tool_cost(model: str, provider: str, statuses: list[str]) -> float:
+    output: Final[list[dict[str, object]]] = [
+        {"type": "file_search_call", "id": f"fs_{index}", "status": status, "queries": ["test"]}
+        for index, status in enumerate(statuses)
+    ]
+    return StandardBuiltInToolCostTracking.get_cost_for_built_in_tools(
+        model=model,
+        response_object=_openai_responses_response(model, output),
+        custom_llm_provider=provider,
+        standard_built_in_tools_params=StandardBuiltInToolsParams(file_search=FileSearchTool(type="file_search")),
+    )
+
+
+@pytest.mark.parametrize("model", ["gpt-4.1-mini", "gpt-4o-search-preview"])
+def test_responses_file_search_cost_scales_with_file_search_calls_that_ran(
+    local_model_cost_map: None, model: str
+) -> None:
+    one_call: Final = _file_search_tool_cost(model, "openai", ["completed"])
+    assert one_call > 0
+    assert _file_search_tool_cost(model, "openai", ["completed"] * 4) == pytest.approx(4 * one_call)
+    assert _file_search_tool_cost(model, "openai", ["completed", "completed", "searching"]) == pytest.approx(
+        2 * one_call
+    )
+    assert _file_search_tool_cost(model, "openai", ["completed", "incomplete"]) == pytest.approx(2 * one_call)
+    assert _file_search_tool_cost(model, "openai", ["incomplete"]) == pytest.approx(one_call)
+
+
+def test_responses_file_search_cost_stays_one_fee_for_other_providers(local_model_cost_map: None) -> None:
+    assert _file_search_tool_cost("grok-4", "xai", ["completed"] * 4) == pytest.approx(
+        _file_search_tool_cost("grok-4", "xai", ["completed"])
+    )
+
+
 def test_responses_incomplete_image_generation_call_not_billed(local_model_cost_map):
     """A failed image_generation_call produced no billable image, so it must cost $0."""
     response = _openai_responses_response(

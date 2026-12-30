@@ -456,6 +456,49 @@ async def test_an_ocr_fallback_tries_a_group_with_no_mode_when_another_group_lab
     assert host.deployments_called() == ["ocr", "shared-ocr"]
 
 
+@pytest.mark.parametrize(
+    "fallbacks",
+    [
+        ({"document-ocr": ["ocr2"]},),
+        ({"document-ocr": ["any-chat-model"]}, {"any-chat-model": ["ocr2"]}),
+    ],
+    ids=["named-by-the-primary", "named-by-a-chat-groups-own-fallbacks"],
+)
+async def test_an_ocr_fallback_named_by_deployment_id_is_tried_beside_a_chat_catch_all(
+    make_core: MakeCore, host: EndpointHost, fallbacks: tuple[dict[str, list[str]], ...]
+):
+    _fails(host, "ocr")
+    _fails(host, "catch-all")
+    core: Final = make_core(
+        model_list=[*_ocr_model_list(), deployment("*", "catch-all", model_info={"mode": "chat"})],
+        fallbacks=[*fallbacks],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called()[-1] == "ocr2"
+
+
+async def test_an_ocr_fallback_skips_a_chat_group_whose_name_is_also_an_ocr_deployments_id(
+    make_core: MakeCore, host: EndpointHost
+):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[
+            *_ocr_model_list(),
+            deployment("shared-name", "shared-chat", model_info={"mode": "chat"}),
+            deployment("other-ocr", "shared-name", model_info={"mode": "ocr"}),
+        ],
+        fallbacks=[{"document-ocr": ["shared-name", "ocr-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "ocr2"]
+
+
 async def test_an_ocr_fallback_tries_the_callers_team_model_that_shares_a_chat_groups_name(
     make_core: MakeCore, host: EndpointHost
 ):

@@ -150,7 +150,7 @@ def _has_credential(server_id: str, profile: MCPAuthProfile) -> bool:
 
 
 def has_auth_profiles(server: MCPServer) -> bool:
-    return server.additional_auth is not None or server.auth_profiles_unreadable
+    return server.auth_profiles is not None or server.auth_profiles_unreadable
 
 
 def takes_profiles(transport: object, *, spec_path: object, is_byok: object, auth_type: object) -> bool:
@@ -173,7 +173,7 @@ def select_auth_profile(server: MCPServer, carriers: Sequence[ProfileGrants]) ->
         return UnsupportedProfileHost(server.server_id, granted)
     if server.auth_profiles_unreadable:
         return UnreadableProfiles(server.server_id, granted)
-    matches: Final = tuple(p for p in server.additional_auth or () if profile_id_key(p.id) == profile_id_key(granted))
+    matches: Final = tuple(p for p in server.auth_profiles or () if profile_id_key(p.id) == profile_id_key(granted))
     match matches:
         case ():
             return MissingProfile(server.server_id, granted)
