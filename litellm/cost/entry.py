@@ -65,6 +65,7 @@ from litellm.cost.shared.reported_cost import split_reported_cost_by_cost_map_ra
 from litellm.cost.shared.response_costs import (
     breakdown_total,
     provider_stated_cost_is_overridden,
+    provider_states_its_own_speech_cost,
     without_provider_stated_cost,
 )
 from litellm.cost.shared.response_usage import (
@@ -116,7 +117,9 @@ if TYPE_CHECKING:
 
 
 def _states_its_own_speech_cost(custom_llm_provider: str | None, model: str | None) -> bool:
-    return custom_llm_provider == "opencode" or (custom_llm_provider is None and (model or "").startswith("opencode/"))
+    return provider_states_its_own_speech_cost(custom_llm_provider) or (
+        custom_llm_provider is None and (model or "").startswith("opencode/")
+    )
 
 
 def _header_stated_cost(

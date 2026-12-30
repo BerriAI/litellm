@@ -757,8 +757,8 @@ class TestUnmappedModelBudgetEnforcement:
 
         assert is_model_cost_zero(model="proxied", llm_router=router) is True
 
-    @pytest.mark.parametrize("mode", ["image_generation", "video_generation"])
-    def test_zero_priced_proxy_image_or_video_deployment_keeps_its_own_price_and_stays_free(self, mode: str):
+    @pytest.mark.parametrize("mode", ["image_generation", "video_generation", "audio_speech"])
+    def test_zero_priced_proxy_media_deployment_judged_without_a_route_stays_free(self, mode: str):
         router = Router(model_list=[_explicitly_free("proxied", model="litellm_proxy/media-real", mode=mode)])
 
         assert is_model_cost_zero(model="proxied", llm_router=router) is True
