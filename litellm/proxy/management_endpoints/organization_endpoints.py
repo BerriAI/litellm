@@ -1,3 +1,4 @@
+import asyncio
 import math
 
 """
@@ -352,7 +353,7 @@ _STR_OBJECT_DICT_ADAPTER: Final = TypeAdapter(dict[str, object], config=ConfigDi
 _BUDGET_SETTABLE_FIELDS: Final = (
     frozenset(LiteLLM_BudgetTable.model_fields.keys()) - {"budget_id"} - CUSTOMER_ONLY_BUDGET_FIELDS
 )
-_MEMBER_ADD_WAIT: Final = timedelta(seconds=29.5)  # for a connection or a lock, just under the database client's 30s
+_MEMBER_ADD_WAIT: Final = timedelta(seconds=29.5)  # for a connection and then a lock, under the database client's 30s
 _MEMBER_ADD_TIMEOUT: Final = timedelta(seconds=60)
 _ORG_COLUMN_FIELDS: Final = frozenset({"organization_alias", "models"})
 _ORG_METADATA_FIELDS: Final = tuple(
@@ -1564,8 +1565,10 @@ async def _save_member(
         return await _save_user_and_membership(member, organization_id, existing_user, prisma_client)
 
     budget_id: Final = str(uuid.uuid4())
+    clock: Final = asyncio.get_running_loop().time
+    gives_up_at: Final = clock() + _MEMBER_ADD_WAIT.total_seconds()
     async with prisma_client.tx(max_wait=_MEMBER_ADD_WAIT, timeout=_MEMBER_ADD_TIMEOUT) as tx:
-        await tx.execute_raw(lock_timeout_sql(int(_MEMBER_ADD_WAIT / timedelta(milliseconds=1))))
+        await tx.execute_raw(lock_timeout_sql(max(1_000, int((gives_up_at - clock()) * 1_000))))
         await new_budget(
             budget_obj=BudgetNewRequest(budget_id=budget_id, max_budget=member_budget.max_budget),
             user_api_key_dict=member_budget.created_by,
