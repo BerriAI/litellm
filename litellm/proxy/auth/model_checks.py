@@ -194,12 +194,9 @@ def _catch_all_listing_provider(name_pattern: str, litellm_params: LiteLLM_Param
 def _id_a_catch_all_routes_to(served_model_id: str, provider: str, litellm_params: LiteLLM_Params | None) -> str:
     provider_id_prefix: Final = f"{provider}/"
     bare_model_id: Final = served_model_id.removeprefix(provider_id_prefix)
-    if (
-        provider not in LLM_PROVIDER_PREFIXES
-        or litellm_params is None
-        or litellm_params.model != "*"
-        or litellm_params.custom_llm_provider
-    ):
+    if provider not in LLM_PROVIDER_PREFIXES or litellm_params is None:
+        return bare_model_id
+    if litellm_params.model != "*" or litellm_params.custom_llm_provider:
         return bare_model_id
     return bare_model_id if inferred_provider(bare_model_id) == provider else f"{provider_id_prefix}{bare_model_id}"
 
