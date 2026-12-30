@@ -395,7 +395,7 @@ _PROXY_REQUESTER_METADATA: Final = {"metadata": {"requester_metadata": {"env": "
         ({"requester_metadata": {"env": "dev", "team": "t1"}}, {"env": "dev", "team": "t1"}),
         ({"requester_metadata": None}, {"env": "prod"}),
         ({"requester_metadata": {}}, {"env": "prod"}),
-        ({"requester_metadata": "x"}, {"env": "prod"}),
+        ({"requester_metadata": "x"}, "x"),
         ({}, {"env": "prod"}),
     ],
 )
@@ -557,6 +557,26 @@ async def test_a_default_tags_that_is_not_a_list_yields_to_the_request_tags(
     )
     await core.acompletion(model="g", messages=MESSAGES, metadata=dict(request_metadata))  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
     assert _metadata(host.calls[0].kwargs)["tags"] == sent_tags
+
+
+@pytest.mark.parametrize(
+    ("key", "request_value"),
+    [
+        ("tags", ["key-tag"]),
+        ("guardrails", ["key-guard"]),
+        ("requester_ip_address", "10.0.0.1"),
+        ("user_agent", "OpenAI/Python 2.0"),
+        ("agent_id", "agent-1"),
+    ],
+)
+async def test_an_object_default_does_not_replace_a_value_the_request_set(
+    make_core: MakeCore, host: ScriptedHost, key: str, request_value: object
+) -> None:
+    core: Final = make_core(
+        model_list=[deployment("g", "d1")], default_litellm_params={"metadata": {key: {"k": "v"}}}
+    )
+    await core.acompletion(model="g", messages=MESSAGES, metadata={key: request_value})  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert _metadata(host.calls[0].kwargs)[key] == request_value
 
 
 @pytest.mark.parametrize(

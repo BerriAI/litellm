@@ -124,11 +124,9 @@ def _request_value_over_default(default: object, requested: object) -> object:
     if requested is None:
         return default
     default_mapping: Final = as_str_mapping(default)
-    if default_mapping is None:
-        return requested
     requested_mapping: Final = as_str_mapping(requested)
-    if requested_mapping is None:
-        return default
+    if default_mapping is None or requested_mapping is None:
+        return requested
     return {**default_mapping, **requested_mapping}
 
 
