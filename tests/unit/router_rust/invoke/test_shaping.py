@@ -4,7 +4,7 @@ from typing import Final
 import pytest
 
 import litellm
-from litellm.exceptions import BadRequestError
+from litellm.exceptions import BadRequestError, NotFoundError
 from litellm.models.credentials import CredentialItem
 from litellm.router_python_host import Endpoint
 from litellm.utils import with_named_credential
@@ -311,3 +311,33 @@ async def test_a_null_request_api_key_keeps_the_deployments_own_when_listing_bat
 
     (listed,) = host.listed
     assert listed["api_key"] == _CONFIGURED
+
+
+_GATEWAY_QUERY_VALUE: Final = "gateway-query-value-7f3a"
+_KEYED_API_BASE: Final = f"https://gateway.example/v1?key={_GATEWAY_QUERY_VALUE}"
+
+
+@pytest.mark.parametrize(
+    ("deployment_params", "request_params"),
+    [
+        ({"api_base": _KEYED_API_BASE}, {}),
+        ({}, {"api_base": _KEYED_API_BASE, "api_key": "caller-provider-key"}),
+    ],
+    ids=["deployment_api_base", "caller_api_base"],
+)
+@pytest.mark.asyncio
+async def test_a_failed_call_logs_the_api_base_key_masked_while_the_provider_call_keeps_it(
+    deployment_params: Mapping[str, object], request_params: Mapping[str, object]
+) -> None:
+    host: Final = ScriptedHost()
+    host.answer("openai/a", NotFoundError(message="not found", model="a", llm_provider="openai"))
+    core: Final = rust_core(host, model_list=[_deployment(**deployment_params)], num_retries=0)
+    logged_metadata: Final[dict[str, object]] = {}  # mutable-ok: the request's own metadata, which the proxy logs
+
+    with pytest.raises(NotFoundError):
+        await complete(core, metadata=logged_metadata, **request_params)
+
+    (call,) = host.calls_to("acompletion")
+    assert call.kwargs["api_base"] == _KEYED_API_BASE
+    assert logged_metadata["api_base"] == "https://gateway.example/v1?key=*****7f3a"
+    assert _GATEWAY_QUERY_VALUE not in str(metadata_of(call.kwargs))

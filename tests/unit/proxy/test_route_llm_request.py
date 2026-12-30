@@ -3070,6 +3070,48 @@ async def test_a_model_less_file_call_logs_the_team_deployment_it_used(
     assert (logged["model_id"], logged["model_group"], logged["model"]) == ("team-a-openai/*", "openai/*", "openai/*")
 
 
+class _LoggedMetadataRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final = asyncio.Event()
+        self.metadata: Final[list[object]] = []
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.metadata.append((kwargs.get("litellm_params") or {}).get("litellm_metadata"))
+        self.logged.set()
+
+
+@pytest.mark.asyncio
+async def test_a_model_less_file_call_logs_the_team_deployments_api_base_key_masked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _LoggedMetadataRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    query_value: Final = "team-gateway-query-value-91c2"
+    keyed_api_base: Final = f"{_TEAM_OPENAI_BASE}?key={query_value}"
+
+    with respx.mock(assert_all_called=True) as respx_mock:
+        route: Final = respx_mock.get(url__startswith=keyed_api_base).mock(
+            return_value=httpx.Response(200, json=_VECTOR_STORE_FILE)
+        )
+        await (
+            await route_request(
+                dict(_model_less_vector_store_file_request("avector_store_file_retrieve")),
+                _team_a_router(("openai/*", {**_TEAM_OPENAI_PARAMS, "api_base": keyed_api_base})),
+                None,
+                "avector_store_file_retrieve",
+                user_api_key_dict=_TEAM_A_MEMBER,
+            )
+        )
+        await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+
+    logged: Final = recorder.metadata[-1]
+    assert query_value in str(route.calls.last.request.url)
+    assert isinstance(logged, dict), logged
+    assert logged["api_base"] == f"{_TEAM_OPENAI_BASE}?key=*****91c2"
+
+
 @pytest.mark.parametrize("newer_first", [True, False])
 @pytest.mark.asyncio
 async def test_a_model_less_file_call_uses_the_team_openai_deployment_ingest_uploads_through(
