@@ -613,14 +613,15 @@ def hold_shaped(hold: Callable[[], Transcript], shape: Shape) -> Transcript:
 
 
 def called_a_tool(transcript: Transcript) -> str | None:
-    return None if transcript.tool_calls else f"the model never called a tool: {transcript.answer!r}"
+    return None if transcript.tool_calls else f"the model never called the tool: {transcript.answer!r}"
 
 
 def assert_recalls(transcript: Transcript, value: object, *, turn: int = -1) -> None:
     answer: Final = transcript.answer_to(turn)
+    number: Final = range(1, len(transcript.turns) + 1)[turn]
     assert str(value) in answer, (
-        f"turn {turn} should repeat {value}, which only the earlier turns hold, so the model lost a tool result or an "
-        f"earlier turn: {answer!r}"
+        f"turn {number} should repeat {value}, which only the earlier turns hold, so the model lost the tool result or "
+        f"the earlier turns: {answer!r}"
     )
 
 
