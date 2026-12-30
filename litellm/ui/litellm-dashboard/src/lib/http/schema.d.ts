@@ -31795,7 +31795,7 @@ export interface components {
             timeout?: number | null;
             /**
              * Unreachable Fallback
-             * @description Behavior when a guardrail endpoint is unreachable due to network errors. Implemented by guardrail='generic_guardrail_api', 'agent_365', 'akto', 'vigil_guard', 'repelloai', 'headroom', 'compresr', and 'typesafe'. 'fail_closed' raises an error (default). 'fail_open' logs a critical error and allows the request to proceed. Also implemented by guardrail='decision_model'.
+             * @description Behavior when a guardrail endpoint is unreachable due to network errors. Implemented by guardrail='generic_guardrail_api', 'agent_365', 'akto', 'vigil_guard', 'repelloai', 'headroom', 'compresr', 'typesafe', and 'trendai'. 'fail_closed' raises an error (default). 'fail_open' logs a critical error and allows the request to proceed. Also implemented by guardrail='decision_model'.
              * @default fail_closed
              * @enum {string}
              */
@@ -42168,12 +42168,16 @@ export interface components {
             oauth_scope?: string | null;
             /** Oauth Token Url */
             oauth_token_url?: string | null;
+            /** Ocr Add On Cost Per Page */
+            ocr_add_on_cost_per_page?: number | null;
             /** Ocr Cost Per Credit */
             ocr_cost_per_credit?: number | null;
             /** Ocr Cost Per Page */
             ocr_cost_per_page?: number | null;
             /** Ocr Cost Per Page Batches */
             ocr_cost_per_page_batches?: number | null;
+            /** Ocr Query Fields Cost Per Page */
+            ocr_query_fields_cost_per_page?: number | null;
             /** Openai Identity Provider Id */
             openai_identity_provider_id?: string | null;
             /** Openai Identity Token File */
@@ -60859,12 +60863,16 @@ export interface components {
             oauth_scope?: string | null;
             /** Oauth Token Url */
             oauth_token_url?: string | null;
+            /** Ocr Add On Cost Per Page */
+            ocr_add_on_cost_per_page?: number | null;
             /** Ocr Cost Per Credit */
             ocr_cost_per_credit?: number | null;
             /** Ocr Cost Per Page */
             ocr_cost_per_page?: number | null;
             /** Ocr Cost Per Page Batches */
             ocr_cost_per_page_batches?: number | null;
+            /** Ocr Query Fields Cost Per Page */
+            ocr_query_fields_cost_per_page?: number | null;
             /** Openai Identity Provider Id */
             openai_identity_provider_id?: string | null;
             /** Openai Identity Token File */
