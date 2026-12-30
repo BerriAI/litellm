@@ -41,7 +41,7 @@ from litellm.constants import (
     SEMANTIC_CACHE_POLICY_KEY,
 )
 from litellm.integrations.otel.runtime import phase_span
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes, require_attributes
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes, require_attributes
 from litellm.litellm_core_utils.hidden_params import recorded_model_prefix
 from litellm.litellm_core_utils.model_param_helper import (
     ModelParamHelper,
@@ -299,6 +299,16 @@ def _level_holds_large_str(level: tuple[object, ...], visited: frozenset[int], d
         *chain.from_iterable(cast(list[Iterable[object]], sequences)),  # cast-ok: exact lists and tuples
     )
     return _level_holds_large_str(children, visited.union(fresh), depth + 1)
+
+
+def _input_key_field(value: object) -> str:
+    """Retire both sides of a legacy key shared by a list and its literal text."""
+    items: Final = as_object_list(value)
+    if items and isinstance(items[0], (str, int, list)):
+        return "input_list"
+    if isinstance(value, str) and value.startswith("[") and value.endswith("]"):
+        return "input_text"
+    return "input"
 
 
 def _format_fragments(value: object) -> Iterator[str]:
@@ -1001,7 +1011,7 @@ class Cache:
     def _cache_key_fragments(self, kwargs: dict[str, object]) -> Iterator[str]:
         is_semantic_cache: Final = self._is_semantic_cache()
         for param, param_value in self._keyed_param_values(kwargs, is_semantic_cache):
-            yield f"{param}: "
+            yield f"{_input_key_field(param_value) if param == 'input' else param}: "
             yield from _format_fragments(param_value)
         if is_semantic_cache:
             yield self._get_semantic_cache_tenant_scope(kwargs)
