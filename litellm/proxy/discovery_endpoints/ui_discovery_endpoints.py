@@ -1,5 +1,6 @@
 #### Analytics Endpoints #####
 import os
+from functools import cache
 from typing import Final
 
 from fastapi import APIRouter, Request, Response
@@ -20,8 +21,8 @@ router: Final = APIRouter()
 SSO_FALLBACK_COOKIE: Final = "litellm_sso_fallback"
 
 
-def _configured_gateway_base_url() -> str | None:
-    configured: Final = os.getenv("LITELLM_GATEWAY_URL", "")
+@cache
+def _gateway_base_url(configured: str) -> str | None:
     if "," in configured:
         verbose_proxy_logger.warning(
             "Ignoring LITELLM_GATEWAY_URL because it holds more than one URL. Set a single URL, and add regional URLs "
@@ -59,7 +60,7 @@ async def get_ui_config(request: Request, response: Response) -> UiDiscoveryEndp
     return UiDiscoveryEndpoints(
         server_root_path=get_server_root_path(),
         proxy_base_url=get_proxy_base_url(),
-        gateway_base_url=_configured_gateway_base_url(),
+        gateway_base_url=_gateway_base_url(os.getenv("LITELLM_GATEWAY_URL", "")),
         auto_redirect_to_sso=sso_configured
         and (iap_request or auto_redirect_ui_login_to_sso)
         and request.cookies.get(SSO_FALLBACK_COOKIE) != "1",
