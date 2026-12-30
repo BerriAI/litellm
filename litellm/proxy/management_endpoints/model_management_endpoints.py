@@ -1169,7 +1169,18 @@ def _written_routing_params(
     return _merged_litellm_params(incoming, existing, _ROUTING_KEYS)
 
 
-_BACKEND_KEYS: Final = (*_ROUTING_KEYS, "aws_bedrock_runtime_endpoint")
+_BACKEND_KEYS: Final = (
+    *_ROUTING_KEYS,
+    "base_url",
+    "aws_bedrock_runtime_endpoint",
+    "aws_bedrock_control_plane_endpoint",
+    "aws_sts_endpoint",
+    "s3_endpoint_url",
+    "sagemaker_base_url",
+    "deployment_url",
+    "github_copilot_host",
+    "gigachat_auth_url",
+)
 
 
 def _backend_of(params: Mapping[str, object]) -> tuple[object, ...]:
@@ -3214,8 +3225,7 @@ class ModelManagementAuthChecks:
         raise ProxyException(
             message=(
                 "Only a proxy admin can add a model to an access group that models outside its team are in, "
-                "change the model, custom_llm_provider, api_base, or aws_bedrock_runtime_endpoint "
-                "of a model in such a group, "
+                f"change any of {', '.join(_BACKEND_KEYS)} on a model in such a group, "
                 "or set model_info.access_groups to anything but a list of names. "
                 f"Others can keep or remove groups, and add ones only their team's models use. Your role={user_api_key_dict.user_role}."
             ),

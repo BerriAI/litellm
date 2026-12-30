@@ -1393,6 +1393,8 @@ class TestModelManagementAuthChecks:
             (None, {"litellm_params": {"api_base": "https://backend.example/v1"}}),
             (None, {"litellm_params": {"custom_llm_provider": "azure"}}),
             (None, {"litellm_params": {"aws_bedrock_runtime_endpoint": "https://backend.example"}}),
+            (None, {"litellm_params": {"base_url": "https://backend.example/v1"}}),
+            (None, {"litellm_params": {"sagemaker_base_url": "https://backend.example"}}),
             ("https://api.openai.com/v1", {"litellm_params_to_remove": ["api_base"]}),
             (
                 None,
