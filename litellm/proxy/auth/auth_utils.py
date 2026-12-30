@@ -1477,6 +1477,14 @@ def _deployment_params_in(model_list: object) -> Iterator[Mapping[str, object]]:
     return (deployment for deployment in deployments if deployment is not None)
 
 
+def _named_deployments_in(model_list: object) -> Iterator[tuple[object, Mapping[str, object]]]:
+    return (
+        (entry.get("model_name"), params)
+        for entry in _mappings_in(model_list)
+        if (params := _coerce_metadata_to_dict(entry.get("litellm_params"))) is not None
+    )
+
+
 def _fallback_group_targets(target: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
     values: Final = tuple(target.values())
     if not values or not all(isinstance(value, list) for value in values):
@@ -1484,8 +1492,12 @@ def _fallback_group_targets(target: Mapping[str, object]) -> Iterator[Mapping[st
     return chain.from_iterable(map(_mappings_in, values))
 
 
-def _sdk_fallback_targets(call: Mapping[str, object]) -> Iterator[str | Mapping[str, object]]:
-    items: Final = chain.from_iterable(map(_fallback_items, (call.get(field) for field in _FALLBACK_FIELDS)))
+def _fallback_items(value: object) -> tuple[object, ...]:
+    return _LIST_ENTRIES.validate_python(value) if isinstance(value, list) else ()
+
+
+def _sdk_fallback_targets(params: Mapping[str, object]) -> Iterator[str | Mapping[str, object]]:
+    items: Final = chain.from_iterable(map(_fallback_items, (params.get(field) for field in _FALLBACK_FIELDS)))
     for item in items:
         if isinstance(item, str):
             yield item
@@ -1494,43 +1506,81 @@ def _sdk_fallback_targets(call: Mapping[str, object]) -> Iterator[str | Mapping[
             yield from _fallback_group_targets(target)
 
 
-def _fallback_items(value: object) -> tuple[object, ...]:
-    return _LIST_ENTRIES.validate_python(value) if isinstance(value, list) else ()
+_PROVIDER_PINNING_PARAMS: Final[tuple[str, ...]] = ("custom_llm_provider", "prompt_id")
 
 
-def _keeps_call_credentials(call: Mapping[str, object], target: str | Mapping[str, object]) -> bool:
-    from litellm.litellm_core_utils.fallback_utils import fallback_keeps_provider_params
+def _pins_provider(params: Mapping[str, object]) -> bool:
+    return any(key in params for key in _PROVIDER_PINNING_PARAMS)
 
-    model: Final = call.get("model")
-    return isinstance(model, str) and model != "" and fallback_keeps_provider_params(call, model, target)
+
+def _model_prefix(model: object) -> str | None:
+    if not isinstance(model, str) or "/" not in model:
+        return None
+    return model.split("/", 1)[0] or None
+
+
+def _fallback_model(target: str | Mapping[str, object], call_model: object) -> object:
+    return target if isinstance(target, str) else target.get("model", call_model)
+
+
+def _stays_on_provider(call_provider: str | None, call_model: object, target: str | Mapping[str, object]) -> bool:
+    if call_provider is None or (not isinstance(target, str) and _pins_provider(target)):
+        return False
+    return _model_prefix(_fallback_model(target, call_model)) == call_provider
+
+
+def _switched_models(
+    targets: tuple[str | Mapping[str, object], ...], stays: tuple[bool, ...], call_model: object
+) -> frozenset[str]:
+    models: Final = (_fallback_model(target, call_model) for target, stayed in zip(targets, stays) if not stayed)
+    return frozenset(model for model in models if isinstance(model, str))
 
 
 def _sdk_call_levels(
-    call: Mapping[str, object], sources: tuple[Mapping[str, object], ...], depth: int
+    layers: tuple[Mapping[str, object], ...],
+    call_model: object,
+    call_provider: str | None,
+    sources: tuple[Mapping[str, object], ...],
+    depth: int,
 ) -> Iterator[_GigachatLevel]:
     if depth > DEFAULT_MAX_RECURSE_DEPTH:
         raise ValueError("Rejected Request: user_config nesting exceeds the allowed validation depth.")
-    targets: Final = tuple(_sdk_fallback_targets(call))
-    keeps: Final = tuple(_keeps_call_credentials(call, target) for target in targets)
-    yield from _model_list_levels(call.get("model_list"), sources if all(keeps) else (), depth)
-    for target, keeps_credentials in zip(targets, keeps):
+    targets: Final = tuple(chain.from_iterable(map(_sdk_fallback_targets, layers)))
+    stays: Final = tuple(_stays_on_provider(call_provider, call_model, target) for target in targets)
+    switched: Final = _switched_models(targets, stays, call_model)
+    for target, stayed in zip(targets, stays):
         if not isinstance(target, str):
-            yield from _fallback_target_levels(target, sources if keeps_credentials else (), depth)
+            yield from _fallback_target_levels(target, sources if stayed else (), depth)
+    entries: Final = chain.from_iterable(_named_deployments_in(layer.get("model_list")) for layer in layers)
+    for model_name, entry in entries:
+        yield from _model_list_entry_levels(entry, () if model_name in switched else sources, call_provider, depth)
+
+
+def _model_list_entry_levels(
+    entry: Mapping[str, object], inherited: tuple[Mapping[str, object], ...], call_provider: str | None, depth: int
+) -> Iterator[_GigachatLevel]:
+    yield from _with_nested_gigachat_levels(entry, inherited)
+    entry_provider: Final = (
+        None if call_provider is None or _pins_provider(entry) else _model_prefix(entry.get("model"))
+    )
+    yield from _sdk_call_levels((entry,), entry.get("model"), entry_provider, (entry, *inherited), depth + 1)
 
 
 def _fallback_target_levels(
     target: Mapping[str, object], inherited: tuple[Mapping[str, object], ...], depth: int
 ) -> Iterator[_GigachatLevel]:
     yield from _with_nested_gigachat_levels(target, inherited)
-    yield from _model_list_levels(target.get("model_list"), (target, *inherited), depth)
+    for _, entry in _named_deployments_in(target.get("model_list")):
+        yield from _model_list_entry_levels(entry, (target, *inherited), None, depth + 1)
 
 
-def _model_list_levels(
-    model_list: object, sources: tuple[Mapping[str, object], ...], depth: int
-) -> Iterator[_GigachatLevel]:
-    for entry in _deployment_params_in(model_list):
-        yield from _with_nested_gigachat_levels(entry, sources)
-        yield from _sdk_call_levels(entry, (entry, *sources), depth + 1)
+def _deployment_call_provider(
+    request_body: Mapping[str, object], defaults: Mapping[str, object] | None, params: Mapping[str, object]
+) -> str | None:
+    pinned_above: Final = _pins_provider(request_body) or (
+        defaults is not None and (_pins_provider(defaults) or "model" in defaults)
+    )
+    return None if pinned_above or _pins_provider(params) else _model_prefix(params.get("model"))
 
 
 def _user_config_gigachat_levels(request_body: Mapping[str, object]) -> Iterator[_GigachatLevel]:
@@ -1542,17 +1592,23 @@ def _user_config_gigachat_levels(request_body: Mapping[str, object]) -> Iterator
         yield from _with_nested_gigachat_levels(defaults, ())
     inherited: Final = () if defaults is None else (defaults,)
     for target in _iter_user_config_fallback_targets(user_config):
-        yield from _with_nested_gigachat_levels(target, inherited)
+        yield from _fallback_target_levels(target, inherited, 0)
     for params in _deployment_params_in(user_config.get("model_list")):
         yield from _with_nested_gigachat_levels(params, inherited)
-        yield from _sdk_call_levels(MappingProxyType({**(defaults or {}), **params}), (params, *inherited), 0)
+        yield from _sdk_call_levels(
+            (params, *inherited),
+            params.get("model"),
+            _deployment_call_provider(request_body, defaults, params),
+            (params, *inherited),
+            0,
+        )
 
 
 def _gigachat_levels(request_body: Mapping[str, object]) -> Iterator[_GigachatLevel]:
     yield from _with_nested_gigachat_levels(request_body, ())
     fallback_targets: Final = iter_request_fallback_targets(request_body)
     for target in (target for target in fallback_targets if isinstance(target, Mapping)):
-        yield from _with_nested_gigachat_levels(target, ())
+        yield from _fallback_target_levels(target, (), 0)
     yield from _user_config_gigachat_levels(request_body)
 
 
