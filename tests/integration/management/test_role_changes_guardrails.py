@@ -15,6 +15,7 @@ from integration._support.client import Gateway, Scenario, eventually
 from integration._support.database import read_rows, write_rows
 from integration._support.process import OwnedState, owned_proxy
 from integration._support.sign_in import signed_in
+from integration._support.roles import roles_on
 
 ASSIGN: Final = 'INSERT INTO "LiteLLM_RoleAssignment" (user_id, role_id, assigned_by) VALUES (%s, %s, %s)'
 UNASSIGN: Final = 'DELETE FROM "LiteLLM_RoleAssignment" WHERE user_id = %s'
@@ -30,7 +31,6 @@ WAITING: Final = (
     "SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' "
     "AND strpos(query, 'LiteLLM_GuardrailsTable') > 0"
 )
-ROLES_ON: Final = {"LITELLM_ENABLE_ROLES": "true"}
 ADMIN_ONLY: Final = {"detail": {"error": "Only a proxy admin can do this. No role includes it."}}
 FILTER: Final = {"guardrail": "litellm_content_filter", "mode": "pre_call"}
 
@@ -39,10 +39,18 @@ FILTER: Final = {"guardrail": "litellm_content_filter", "mode": "pre_call"}
 def two_proxies(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gateway, ...]]:
     with (
         owned_proxy(
-            session_gateway, tmp_path_factory.mktemp("first"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
+            session_gateway,
+            tmp_path_factory.mktemp("first"),
+            {},
+            config=roles_on(tmp_path_factory.mktemp("config")),
+            state=OwnedState.SHARED_WITH_WORKER,
         ) as first,
         owned_proxy(
-            session_gateway, tmp_path_factory.mktemp("second"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
+            session_gateway,
+            tmp_path_factory.mktemp("second"),
+            {},
+            config=roles_on(tmp_path_factory.mktemp("config")),
+            state=OwnedState.SHARED_WITH_WORKER,
         ) as second,
     ):
         yield first, second
@@ -55,7 +63,9 @@ def every_team_proxy(session_gateway: Gateway, tmp_path_factory: pytest.TempPath
     settings: Final = {**shipped.get("general_settings", {}), "team_guardrails_apply_to_all_teams": True}
     config: Final = directory / "config.yaml"
     config.write_text(yaml.safe_dump({**shipped, "general_settings": settings}))
-    with owned_proxy(session_gateway, directory, ROLES_ON, config=config, state=OwnedState.SHARED_WITH_WORKER) as owned:
+    with owned_proxy(
+        session_gateway, directory, {}, config=roles_on(directory, config), state=OwnedState.SHARED_WITH_WORKER
+    ) as owned:
         yield owned
 
 
@@ -162,7 +172,13 @@ def test_no_other_permission_opens_a_write_and_a_removed_role_stops_on_the_other
     guardrail_id: Final = _create(scenario, first).json()["guardrail_id"]
     team_id: Final = scenario.team()
     submission_id: Final = _submit(scenario, first, team_id, scenario.key(team_id=team_id))
-    others: Final = ("guardrail.read", "guardrail.test", "mcp.server.read", "mcp.submission.decide")
+    others: Final = (
+        "guardrail.read",
+        "guardrail.test",
+        "guardrail.submission.read",
+        "mcp.server.read",
+        "mcp.submission.approve",
+    )
     _, key = _person(scenario, first, *others)
     refused: Final = _attempts(second, key, guardrail_id, submission_id)
     assert all(status in (401, 403, 422) for status in refused), refused
@@ -182,7 +198,8 @@ def test_the_same_persons_ordinary_key_gets_nothing_from_a_role(
     guardrail_id: Final = _create(scenario, first).json()["guardrail_id"]
     team_id: Final = scenario.team()
     submission_id: Final = _submit(scenario, first, team_id, scenario.key(team_id=team_id))
-    writes: Final = ("guardrail.create", "guardrail.update", "guardrail.delete", "guardrail.approve")
+    review: Final = ("guardrail.submission.read", "guardrail.submission.approve")
+    writes: Final = ("guardrail.create", "guardrail.update", "guardrail.delete", *review)
     user_id, signed = _person(scenario, first, *writes)
     ordinary: Final = scenario.key(user_id=user_id)
 
@@ -260,7 +277,7 @@ def test_of_an_approval_and_a_rejection_made_at_once_one_is_refused(
     scenario: Scenario, two_proxies: tuple[Gateway, ...]
 ) -> None:
     first, _ = two_proxies
-    _, key = _person(scenario, first, "guardrail.approve", "guardrail.read")
+    _, key = _person(scenario, first, "guardrail.submission.approve", "guardrail.submission.read")
     team_id: Final = scenario.team()
     submitter_id, submitter = _person(scenario, first)
     _add_member(first, {"team_id": team_id, "member": {"role": "user", "user_id": submitter_id}})
@@ -287,9 +304,9 @@ def test_a_reviewer_decides_other_peoples_submissions_as_they_saw_them(
 ) -> None:
     first, second = two_proxies
     team_id: Final = scenario.team()
-    member_id, member = _person(scenario, first, "guardrail.approve", "guardrail.read")
+    member_id, member = _person(scenario, first, "guardrail.submission.approve", "guardrail.submission.read")
     _add_member(first, {"team_id": team_id, "member": {"role": "user", "user_id": member_id}})
-    submitter_id, submitter = _person(scenario, first, "guardrail.approve", "guardrail.read")
+    submitter_id, submitter = _person(scenario, first, "guardrail.submission.approve", "guardrail.submission.read")
     _add_member(first, {"team_id": team_id, "member": {"role": "user", "user_id": submitter_id}})
     guardrail_id: Final = _submit(scenario, first, team_id, submitter)
     seen: Final = {"expected_updated_at": _seen_at(first, None, guardrail_id)}
@@ -300,7 +317,7 @@ def test_a_reviewer_decides_other_peoples_submissions_as_they_saw_them(
     for own in (submitter, member):
         for decision in ("approve", "reject"):
             assert decide(own, decision, seen).status_code == 403
-    _, outsider = _person(scenario, first, "guardrail.approve", "guardrail.read")
+    _, outsider = _person(scenario, first, "guardrail.submission.approve", "guardrail.submission.read")
     assert decide(outsider, "approve", None).status_code == 409
     assert decide(outsider, "approve", {"expected_updated_at": "2020-01-01T00:00:00Z"}).status_code == 409
     assert _row(guardrail_id)["status"] == "pending_review"
@@ -371,7 +388,7 @@ def test_a_role_cannot_approve_a_submission_with_a_setting_it_is_not_shown(
     scenario: Scenario, two_proxies: tuple[Gateway, ...]
 ) -> None:
     first, second = two_proxies
-    _, key = _person(scenario, first, "guardrail.approve", "guardrail.read")
+    _, key = _person(scenario, first, "guardrail.submission.approve", "guardrail.submission.read")
     team_id: Final = scenario.team()
     submitter_id, submitter = _person(scenario, first)
     _add_member(first, {"team_id": team_id, "member": {"role": "user", "user_id": submitter_id}})
@@ -411,7 +428,7 @@ def test_with_team_guardrails_run_for_every_team_only_a_proxy_admin_approves(
     submitter_id, submitter = _person(scenario, every_team_proxy)
     _add_member(every_team_proxy, {"team_id": team_id, "member": {"role": "user", "user_id": submitter_id}})
     guardrail_id: Final = _submit(scenario, every_team_proxy, team_id, submitter)
-    _, reviewer = _person(scenario, every_team_proxy, "guardrail.approve", "guardrail.read")
+    _, reviewer = _person(scenario, every_team_proxy, "guardrail.submission.approve", "guardrail.submission.read")
     seen: Final = {"expected_updated_at": _seen_at(every_team_proxy, reviewer, guardrail_id)}
     path: Final = f"/guardrails/submissions/{guardrail_id}"
 
