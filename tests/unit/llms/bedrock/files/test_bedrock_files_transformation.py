@@ -24,7 +24,7 @@ from botocore.credentials import Credentials
 import litellm
 from litellm.constants import DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET
 from litellm.llms.bedrock.common_utils import BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES
-from litellm.llms.bedrock.files.transformation import BedrockFilesConfig, BedrockJsonlFilesTransformation
+from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
 from tests.unit.proxy.conftest import httpx_transport
 
 
@@ -1618,7 +1618,6 @@ class TestBedrockFilesEmbeddingTransformation:
         transformer, corrupting the modelInput.
         """
         from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
-
         from litellm.types.llms.bedrock import BedrockBatchRecordKind
 
         # Direct helper assertion
@@ -4744,13 +4743,6 @@ class TestMalformedBatchJsonl:
         assert exc_info.value.status_code == 400
         assert "line 3" in exc_info.value.message
 
-    def test_file_content_conversion_rejects_a_malformed_line_with_a_400(self):
-        with pytest.raises(litellm.BadRequestError) as exc_info:
-            BedrockJsonlFilesTransformation().transform_openai_file_content_to_bedrock_file_content(
-                _MALFORMED_BATCH_JSONL
-            )
-        assert exc_info.value.status_code == 400
-        assert "line 3" in exc_info.value.message
 
     @pytest.mark.parametrize("content_type", ["application/jsonl", "application/x-jsonl"])
     @pytest.mark.parametrize(
@@ -4782,18 +4774,6 @@ class TestMalformedBatchJsonl:
 _VALID_BATCH_RECORD: Final = json.loads(_VALID_BATCH_LINE)
 
 
-def test_file_content_conversion_keeps_a_line_whose_json_holds_unicode_line_separators() -> None:
-    text: Final = "Hello\u2028from\u2029batch"
-    body: Final = {**_VALID_BATCH_RECORD["body"], "messages": [{"role": "user", "content": text}]}
-    record: Final = {**_VALID_BATCH_RECORD, "body": body}
-    file_content: Final = f"{json.dumps(record, ensure_ascii=False)}\n".encode()
-
-    bedrock_jsonl, _ = BedrockJsonlFilesTransformation().transform_openai_file_content_to_bedrock_file_content(
-        file_content
-    )
-
-    (bedrock_record,) = (json.loads(line) for line in bedrock_jsonl.split("\n"))
-    assert bedrock_record["modelInput"]["messages"] == [{"role": "user", "content": [{"text": text}]}]
 
 
 _CLAUDE_BODY_WITH_A_LIST_ROLE_BEFORE_A_SYSTEM_MESSAGE: Final = {

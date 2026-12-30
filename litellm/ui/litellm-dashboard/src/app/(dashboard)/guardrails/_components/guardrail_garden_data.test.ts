@@ -52,6 +52,7 @@ const EXPECTED_PARTNER_LOGO_FILES: Record<string, string> = {
   reco: "reco.png",
   crowdstrike_aidr: "crowdstrike.png",
   realmlabs: "realmlabs.svg",
+  trendai: "trendai.svg",
 };
 
 describe("CrowdStrike AIDR preset", () => {

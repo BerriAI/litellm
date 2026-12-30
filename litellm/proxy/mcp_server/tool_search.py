@@ -41,6 +41,7 @@ from litellm.proxy.mcp_server.result_conversion import WireCompat, complete_call
 from litellm.types.mcp import MCPToolSearchSettings
 
 if TYPE_CHECKING:
+    from fastapi import HTTPException
     from mcp.types import CallToolResult, Tool
 
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -874,6 +875,21 @@ async def handle_mcp_proxy_tool(
     )
 
 
+def _arguments_not_an_object_error() -> HTTPException:
+    from fastapi import HTTPException
+
+    return HTTPException(
+        status_code=400,
+        detail={"error": "invalid_parameter", "message": "arguments must be an object"},
+    )
+
+
+def non_object_tool_arguments_error(tool_arguments: object) -> HTTPException | None:
+    if not tool_arguments or isinstance(tool_arguments, Mapping):
+        return None
+    return _arguments_not_an_object_error()
+
+
 async def handle_mcp_tool_call(
     tool_name: str,
     arguments: Mapping[str, object],
@@ -917,6 +933,10 @@ async def handle_mcp_tool_call(
 
         raise HTTPException(status_code=403, detail="User not allowed to call this tool.")
 
+    try:
+        dict(arguments)
+    except (TypeError, ValueError) as e:
+        raise _arguments_not_an_object_error() from e
     result: Final = await execute_mcp_tool(
         name=tool_name,
         arguments=arguments,

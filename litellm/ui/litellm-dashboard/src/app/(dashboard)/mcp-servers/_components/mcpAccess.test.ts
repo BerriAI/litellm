@@ -21,7 +21,9 @@ const NOTHING = {
   canAddServer: false,
   canReadSubmissions: false,
   canDecideSubmissions: false,
-  canWriteToolsets: false,
+  canCreateToolsets: false,
+  canUpdateToolsets: false,
+  canDeleteToolsets: false,
   canViewActivity: false,
 };
 
@@ -38,8 +40,10 @@ describe("mcpPageAccess", () => {
     ["mcp.server.read", "canReadServers"],
     ["mcp.server.create", "canAddServer"],
     ["mcp.submission.read", "canReadSubmissions"],
-    ["mcp.submission.decide", "canDecideSubmissions"],
-    ["mcp.toolset.write", "canWriteToolsets"],
+    ["mcp.submission.approve", "canDecideSubmissions"],
+    ["mcp.toolset.create", "canCreateToolsets"],
+    ["mcp.toolset.update", "canUpdateToolsets"],
+    ["mcp.toolset.delete", "canDeleteToolsets"],
     ["mcp.logs.read", "canViewActivity"],
   ])("lets %s open only %s", (permission, action) => {
     expect(mcpPageAccess("Internal User", [permission], { rolesEnabled: true })).toEqual({
@@ -63,7 +67,11 @@ describe("mcpPageAccess", () => {
     expect(viewer.canReadServers).toBe(true);
     expect(viewer.canAddServer).toBe(true);
     expect(groupsForNewServer(viewer).has("proxy_admin")).toBe(false);
-    expect(viewer.canWriteToolsets).toBe(false);
+    expect([viewer.canCreateToolsets, viewer.canUpdateToolsets, viewer.canDeleteToolsets]).toEqual([
+      false,
+      false,
+      false,
+    ]);
   });
 
   it("ignores a permission from a newer release", () => {
@@ -123,7 +131,9 @@ describe("groupsForNewServer", () => {
 });
 
 describe("canChooseAuthType", () => {
-  it.each(["oauth2_token_exchange", "oauth2_id_jag", "aws_sigv4"])("keeps %s for a proxy admin", (authType) => {
+  const refused = ["oauth2_token_exchange", "oauth2_id_jag", "aws_sigv4", "true_passthrough", "oauth_delegate"];
+
+  it.each(refused)("keeps %s for a proxy admin", (authType) => {
     expect(canChooseAuthType(authType, EVERY_GROUP)).toBe(true);
     expect(canChooseAuthType(authType, new Set(["connection"]))).toBe(false);
   });

@@ -30,6 +30,7 @@ from litellm.constants import MAX_FILE_LIST_LIMIT, UNPOLLED_BATCH_STATUSES
 from litellm.cost.shared.guardrail_cost import guardrail_share_of_spend
 from litellm.litellm_core_utils import file_id_codec
 from litellm.litellm_core_utils.batch_utils import BATCH_COST_REQUEST_ID_SUFFIX, batch_cost_is_final
+from litellm.litellm_core_utils.clientside_credential_handler import is_blank_credential
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
@@ -1172,7 +1173,11 @@ def prepare_data_with_credentials(
     """
     request_fields: Final = _REQUEST_FIELDS.validate_python(data) if keep_request_buckets else _NO_REQUEST_FIELDS
     request_buckets: Final = MappingProxyType(
-        {key: request_fields[key] for key in REQUEST_S3_BUCKET_PARAMS if key in request_fields}
+        {
+            key: request_fields[key]
+            for key in REQUEST_S3_BUCKET_PARAMS
+            if key in request_fields and not is_blank_credential(request_fields[key])
+        }
     )
     data.update({**credentials, **request_buckets})
     data.pop("custom_llm_provider", None)
@@ -1366,31 +1371,6 @@ def normalize_mime_type_for_provider(mime_type: str, provider: str | None = None
         normalized = "image/jpeg"
 
     return normalized
-
-
-def is_gemini_supported_mime_type(mime_type: str) -> bool:
-    """
-    Check if a MIME type is supported by Gemini multimodal models.
-
-    Supported categories:
-    - Images: image/png, image/jpeg, image/webp
-    - Video: 3gpp, wmv, webm, mp4, mpg, mpegps, mpeg, quicktime, x-flv
-    - Audio: webm, wav, pcm, opus, mp4, mpga, mpeg, m4a, mp3, flac, aac
-    - Documents: text/plain, application/pdf
-
-    Args:
-        mime_type: MIME type to check
-
-    Returns:
-        bool: True if supported, False otherwise
-    """
-    normalized: Final = normalize_mime_type_for_provider(mime_type, provider="gemini")
-    return normalized in (
-        GEMINI_SUPPORTED_IMAGE_TYPES
-        | GEMINI_SUPPORTED_VIDEO_TYPES
-        | GEMINI_SUPPORTED_AUDIO_TYPES
-        | GEMINI_SUPPORTED_DOCUMENT_TYPES
-    )
 
 
 _DECODED_JSON: Final = TypeAdapter(object)

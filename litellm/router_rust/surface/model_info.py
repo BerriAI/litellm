@@ -37,7 +37,13 @@ from typing_extensions import overload
 import litellm
 from litellm._logging import verbose_router_logger
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
-from litellm.cost.shared.model_resolution import provider_base_model_key, raw_cost_map_entry, unpriced_bedrock_arn
+from litellm.cost.shared.model_resolution import (
+    cost_map_entry_prices_anything,
+    provider_base_model_key,
+    raw_cost_map_entry,
+    unpriced_bedrock_arn,
+)
+from litellm.cost.shared.rate_keys import without_cache_thresholds_the_entry_replaces
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     apply_quality_router_decision_headers,
     apply_remaining_usage_headers,
@@ -240,6 +246,16 @@ def _priced_under_its_provider(
 def _without_unreadable_mode(entry: object) -> object:
     mapping: Final = as_str_mapping(entry)
     return entry if mapping is None or not _has_unreadable_mode(mapping) else without(mapping, "mode")
+
+
+def _without_cache_thresholds_the_entry_replaces(info: object, own_entry: object) -> object:
+    merged: Final = as_str_mapping(info)
+    entry: Final = as_str_mapping(own_entry)
+    # The cost calculator bills from the backend model's row when the entry sets no token or per-unit rate it can
+    # price a call with, so the long-context cache rates it will charge stay in the info a budget is checked against.
+    if merged is None or entry is None or not cost_map_entry_prices_anything(entry):
+        return info
+    return without_cache_thresholds_the_entry_replaces(merged, entry)
 
 
 def _with_unreadable_mode_unset(row: object) -> object:
@@ -783,7 +799,18 @@ class HostModelInfo:
             ignore_unreadable_mode=ignore_unreadable_mode,
         )
         done: Final = _drive_model_info(call, answer)
-        return wire.from_wire(done["info"])  # pyright: ignore[reportReturnType]  # the merged map, as the core builds it
+        own_entry: Final = (
+            None if self._serves_a_model_pattern(model_id) else self._host.dynamic().model_cost.get(model_id)
+        )
+        return _without_cache_thresholds_the_entry_replaces(  # pyright: ignore[reportReturnType]  # the merged map, as the core builds it
+            wire.from_wire(done["info"]), own_entry
+        )
+
+    def _serves_a_model_pattern(self, model_id: str) -> bool:
+        entry: Final = as_str_mapping(self._core_get_model_info(model_id))
+        params: Final = as_str_mapping(entry.get("litellm_params")) if entry is not None else None
+        model: Final = params.get("model") if params is not None else None
+        return isinstance(model, str) and "*" in model
 
     def _routed_wildcard_model(self, deployment_id: object, team_id: object, received_model_name: str) -> str | None:
         team_router: Final = self._core_team_pattern_routers.get(team_id) if isinstance(team_id, str) else None
@@ -1064,14 +1091,17 @@ class HostModelInfo:
         model_name can route to (see _routable_deployments) sets in its own
         model_info, in model_list order, None for a deployment that sets none
         or a value that is not an integer. A wildcard-expanded name with no
-        deployment of its own takes the unpaused wildcard routes that serve it.
+        deployment of its own, or a model_group_alias of one, takes the
+        unpaused wildcard routes that serve it.
 
         Returns an empty tuple for unknown names.
         """
         named: Final = self._routable_deployments(model_name, team_id)
         deployments: Final = named or tuple(
             deployment
-            for deployment in self._core_wildcard_route_deployments(model_name, team_id)
+            for deployment in self._core_wildcard_route_deployments(
+                self._core_routable_model_group(model_name), team_id
+            )
             if _configured_model_info(deployment).get("blocked") is not True
         )
         return tuple(_operator_codex_priority(deployment) for deployment in deployments)

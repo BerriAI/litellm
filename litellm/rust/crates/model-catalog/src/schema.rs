@@ -84,14 +84,16 @@ struct RegistryDocument {
 pub(crate) const FLAT_KEY_PATTERN: &str = concat!(
     r"^(",
     r"input_cost_per_((audio_|image_|video_)?token|character|image|pixel|query|request|second|text_message|audio_per_second|video_per_second(_above_\d+s_interval)?)",
-    r"|output_cost_per_((audio_|image_|video_|reasoning_)?token|character|image(_\d+(\.\d+)?K?)?|pixel|second(_\d+[pk])?|video|video_per_second|billable_unit)",
+    r"|output_cost_per_((audio_|image_|video_|reasoning_)?token|character|image(_\d+(\.\d+)?[Kk]?)?|pixel|second(_\d+[pk])?|video|video_per_second|billable_unit)",
     r"|cache_read_input_(audio_|image_|video_)?token_cost",
     r"|explicit_cache_read_input_token_cost",
     r"|cache_creation_input_(audio_|image_|video_)?token_cost(_above_1hr|_above_12hr)?",
     r"|annotation_cost_per_page|citation_cost_per_token|code_interpreter_cost_per_session",
     r"|google_maps_grounding_cost_per_query|ocr_cost_per_credit|ocr_cost_per_page|cost_per_second",
+    r"|ocr_add_on_cost_per_page|ocr_query_fields_cost_per_page",
     r"|browser_open_cost_per_request|cost_per_additional_result",
     r")(_above_\d+k?_tokens)?(_(priority|flex|ultrafast|balanced|batches|decisions))?$",
+    r"|^(input|output)_cost_per_token_latency_optimized$",
 );
 
 /// A leap day in a year that has none passes the pattern, and that entry is never applied.
@@ -293,6 +295,10 @@ mod tests {
     #[case::no_date(serde_json::json!({"input_cost_per_token": 1e-6}), false)]
     #[case::not_a_price(serde_json::json!({"effective_at": "2026-12-01T00:00:00Z", "max_tokens": 5}), false)]
     #[case::negative_price(serde_json::json!({"effective_at": "2026-12-01T00:00:00Z", "input_cost_per_token": -1}), false)]
+    #[case::a_latency_optimized_price(
+        serde_json::json!({"effective_at": "2026-12-01T00:00:00Z", "input_cost_per_token_latency_optimized": 1e-6}),
+        true
+    )]
     fn the_schema_checks_a_scheduled_entry(#[case] entry: serde_json::Value, #[case] valid: bool) {
         let validator = jsonschema::validator_for(model_entry_json_schema().as_value()).unwrap();
         let row = serde_json::json!({"litellm_provider": "openai", "scheduled_pricing": [entry]});
@@ -306,8 +312,14 @@ mod tests {
         "cache_creation_input_token_cost_above_1hr_above_200k_tokens"
     )]
     #[case::image_label("output_cost_per_image_0.5K")]
+    #[case::lowercase_image_label("output_cost_per_image_2k")]
     #[case::resolution_tier("output_cost_per_second_4k_flex")]
+    #[case::latency_optimized_tier("output_cost_per_token_latency_optimized")]
+    #[case::latency_optimized_cache_write("cache_creation_input_token_cost_latency_optimized")]
+    #[case::latency_optimized_band("input_cost_per_token_above_200k_tokens_latency_optimized")]
     #[case::feature_batch("annotation_cost_per_page_batches")]
+    #[case::ocr_add_on("ocr_add_on_cost_per_page")]
+    #[case::ocr_query_fields("ocr_query_fields_cost_per_page")]
     #[case::video_interval("input_cost_per_video_per_second_above_8s_interval")]
     #[case::explicit_cache_read("explicit_cache_read_input_token_cost")]
     #[case::billable_unit("output_cost_per_billable_unit")]

@@ -102,9 +102,7 @@ class WebSearchTransformation:
             the API request is made. This means by the time this method is called,
             streaming requests have already been converted to non-streaming.
         """
-        if stream:
-            # This should not happen in practice since we convert streaming to non-streaming
-            # in async_log_pre_api_call, but keep this check for safety
+        if stream and not (response_format == "anthropic" and isinstance(response, dict)):
             verbose_logger.warning("WebSearchInterception: Unexpected streaming response, skipping interception")
             return False, []
 
