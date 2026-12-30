@@ -1325,6 +1325,16 @@ def test_per_clip_price_is_found_when_the_provider_is_set_apart_from_the_model(
     assert hc_module.bills_media_on_probe(deployment) is billed
 
 
+@pytest.mark.parametrize(("flag", "checked"), [(False, True), (0, False), ("", False), ("false", False), (None, False)])
+def test_only_a_real_false_opts_a_media_deployment_back_into_checks(flag: object, checked: bool) -> None:
+    deployment: Final = {
+        "litellm_params": {"model": "gemini/gemini-3-pro-image"},
+        "model_info": {"id": "image", "mode": "image_generation", "disable_background_health_check": flag},
+    }
+
+    assert hc_module._health_check_eligible([deployment], skip_disabled=False) == ((deployment,) if checked else ())
+
+
 def test_the_skip_follows_a_cost_map_row_that_changes_after_a_check(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
     deployment: Final = {"litellm_params": {"model": "openai/health-skip-repriced"}, "model_info": {"id": "repriced"}}

@@ -1,7 +1,7 @@
 # This file runs a health check for the LLM, used on litellm/proxy
 
 import asyncio
-import json
+import hashlib
 import logging
 import random
 import sys
@@ -33,6 +33,7 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.health_check_helpers import (
+    bills_per_generated_clip,
     cost_map_entry,
     default_health_check_mode,
     interactions_health_check_mode,
@@ -353,7 +354,7 @@ async def run_with_timeout(
 
 
 _BILLED_MEDIA_GENERATION_MODES: Final = frozenset({"image_generation", "image_edit", "video_generation"})
-_BILLED_MEDIA_RULE_CACHE_SIZE: Final = 4096
+_BILLED_MEDIA_RULE_CACHE_SIZE: Final = 65536
 BILLED_MEDIA_NOT_CHECKED_WARNING: Final = (
     "Not checked, because this health check would generate media the provider may bill. "
     "Set model_info.disable_background_health_check: false to check this model on every interval, "
@@ -389,15 +390,11 @@ def _fallback_probe_mode(probe_params: Mapping[str, object]) -> str | None:
     )
 
 
-def _bills_per_generated_clip(entry: Mapping[str, object]) -> bool:
-    return bool(entry.get("output_cost_per_image")) and not entry.get("output_cost_per_token")
-
-
 def _priced_per_generated_clip(probe_params: Mapping[str, object]) -> bool:
     model: Final = _STR.validate_python(probe_params.get("model"))
     provider: Final = probe_params.get("custom_llm_provider")
     names: Final = (model, f"{provider}/{model}") if isinstance(provider, str) else (model,)
-    return any(_bills_per_generated_clip(cost_map_entry(name)) for name in names)
+    return any(bills_per_generated_clip(cost_map_entry(name)) for name in names)
 
 
 def _offline_probe_params(
@@ -425,13 +422,13 @@ def _probe_generates_billed_media(model_info: Mapping[str, object], litellm_para
 
 @dataclass(frozen=True, slots=True)
 class _ProbeTarget:
-    fingerprint: str
-    model_info: Mapping[str, object] = field(compare=False, hash=False)
-    litellm_params: Mapping[str, object] = field(compare=False, hash=False)
+    digest: str
+    model_info: object = field(compare=False, hash=False)
+    litellm_params: object = field(compare=False, hash=False)
 
 
 def _target_generates_billed_media(target: _ProbeTarget) -> bool:
-    return _probe_generates_billed_media(target.model_info, target.litellm_params)
+    return _probe_generates_billed_media(_str_key_mapping(target.model_info), _str_key_mapping(target.litellm_params))
 
 
 _cached_target_generates_billed_media: Final = VersionCached(
@@ -439,12 +436,9 @@ _cached_target_generates_billed_media: Final = VersionCached(
 )
 
 
-def _deployment_generates_billed_media(model_info: Mapping[str, object], litellm_params: Mapping[str, object]) -> bool:
-    try:
-        fingerprint: Final = json.dumps([model_info, litellm_params], sort_keys=True, default=repr)
-    except (TypeError, ValueError):
-        return _probe_generates_billed_media(model_info, litellm_params)
-    return _cached_target_generates_billed_media(_ProbeTarget(fingerprint, model_info, litellm_params))
+def _deployment_generates_billed_media(model_info: object, litellm_params: object) -> bool:
+    digest: Final = hashlib.blake2b(repr((model_info, litellm_params)).encode(), digest_size=16).hexdigest()
+    return _cached_target_generates_billed_media(_ProbeTarget(digest, model_info, litellm_params))
 
 
 def _disable_background_flag(deployment: Mapping[str, object]) -> object:
@@ -453,13 +447,10 @@ def _disable_background_flag(deployment: Mapping[str, object]) -> object:
 
 
 def bills_media_on_probe(deployment: Mapping[str, object]) -> bool:
-    explicit: Final = _disable_background_flag(deployment)
-    if explicit is not None and not explicit:
+    if _disable_background_flag(deployment) is False:
         return False
     try:
-        return _deployment_generates_billed_media(
-            _str_key_mapping(deployment.get("model_info")), _str_key_mapping(deployment.get("litellm_params"))
-        )
+        return _deployment_generates_billed_media(deployment.get("model_info"), deployment.get("litellm_params"))
     except Exception:
         logger.debug("Could not work out the health check for %s", _deployment_id(deployment))
         return False

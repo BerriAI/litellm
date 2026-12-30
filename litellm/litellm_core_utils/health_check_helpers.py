@@ -114,6 +114,14 @@ def cost_map_entry(model: str) -> Mapping[str, object]:
     return as_str_mapping(published().get(model)) or MappingProxyType({})
 
 
+def bills_per_generated_clip(entry: Mapping[str, object]) -> bool:
+    return bool(entry.get("output_cost_per_image")) and not entry.get("output_cost_per_token")
+
+
+def _priced_per_generated_clip(model: str, custom_llm_provider: str) -> bool:
+    return any(bills_per_generated_clip(cost_map_entry(name)) for name in (model, f"{custom_llm_provider}/{model}"))
+
+
 def _cost_map_mode(model: str) -> str | None:
     from litellm.litellm_core_utils.health_check_utils import OPTIONAL_STR
 
@@ -199,6 +207,7 @@ def wildcard_health_check_models(wildcard: str, custom_llm_provider: str) -> tup
     ranked_model_ids: Final = tuple(
         (ranked_model.model.removeprefix(provider_prefix), ranked_model)
         for ranked_model in rank_chat_models_from_llm_provider(custom_llm_provider)
+        if not _priced_per_generated_clip(ranked_model.model, custom_llm_provider)
     )
     served_model_ids: Final = sorted(
         (ranked for ranked in ranked_model_ids if model_regex.fullmatch(ranked[0])),
