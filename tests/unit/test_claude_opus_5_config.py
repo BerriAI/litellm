@@ -91,6 +91,29 @@ def test_opus_5_5_present_in_bundled_backup(model_name):
     assert backup[model_name] == root[model_name]
 
 
+@pytest.mark.parametrize("model", ["vertex_ai/claude-opus-5-5", "vertex_ai/claude-opus-5-5@default"])
+def test_vertex_opus_5_5_batch_bills_half_the_online_rate(local_model_cost_map, model):
+    """Vertex bills Claude batch at 50% of the online token rates (Cloud Billing Catalog
+    SKUs "Claude Opus 5 5 Offline Batch Input/Output Tokens", checked 2026-12-30)."""
+    import litellm
+    from litellm.cost.batch.calculator import batch_cost_calculator
+    from litellm.types.utils import Usage
+
+    row = litellm.get_model_info(model=model, custom_llm_provider="vertex_ai")
+
+    prompt_cost, completion_cost = batch_cost_calculator(
+        usage=Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100),
+        model=model,
+        custom_llm_provider="vertex_ai",
+        vertex_location="global",
+    )
+
+    assert (prompt_cost, completion_cost) == (
+        pytest.approx(1000 * row["input_cost_per_token"] * 0.5),
+        pytest.approx(100 * row["output_cost_per_token"] * 0.5),
+    )
+
+
 @pytest.mark.parametrize(
     ("model", "provider"),
     [
