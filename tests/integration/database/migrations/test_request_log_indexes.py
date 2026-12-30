@@ -1981,6 +1981,35 @@ def test_a_partition_whose_hand_build_failed_is_not_attached_and_the_next_index_
 
 
 @requires_db
+def test_a_partition_whose_hand_built_index_was_never_attached_is_attached_by_the_next_index_build(
+    scratch_database: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A finished child index only needs its ATTACH, which reads no rows, so a partition over the cap whose hand
+    build finished but whose ATTACH never ran is attached by the next index build instead of logged again."""
+    _seed_spend_logs(scratch_database, partitioned=True)
+    with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+        assert ensure_request_log_indexes(scratch_database, "public", (replace(ERROR_INDEX_DEFINITION, max_bytes=1),))
+    unattached_partition: Final = next(iter(PARTITIONS))
+    unattached_index: Final = f"{unattached_partition}_{ERROR_INDEX_SUFFIX}"
+    logged: Final = next(message for message in caplog.messages if "Not building index" in message)
+    with psycopg.connect(scratch_database, autocommit=True) as conn:
+        for statement in logged.split("finds it in place:\n", 1)[1].splitlines():
+            if not (statement.startswith("DO") and f'"{unattached_index}"' in statement):
+                conn.execute(statement.encode())
+    before: Final = _index_validity(scratch_database, ERROR_INDEX_SUFFIX)
+    assert (before[ERROR_INDEX], before[unattached_index]) == (False, True)
+    assert _table_bytes_of(scratch_database, unattached_partition) > 1
+    caplog.clear()
+
+    with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+        assert ensure_request_log_indexes(scratch_database, "public", (replace(ERROR_INDEX_DEFINITION, max_bytes=1),))
+
+    assert "Not building index" not in caplog.text
+    assert _index_validity(scratch_database, ERROR_INDEX_SUFFIX)[ERROR_INDEX] is True
+    assert unattached_partition in {table for table, _ in _attached_children(scratch_database, ERROR_INDEX)}
+
+
+@requires_db
 def test_an_index_with_another_definition_is_not_taken_for_the_managed_one(scratch_database: str) -> None:
     with psycopg.connect(scratch_database, autocommit=True) as conn:
         conn.execute(sql.SQL("DROP INDEX {}").format(sql.Identifier(API_KEY_INDEX)))
