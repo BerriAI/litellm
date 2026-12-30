@@ -22,7 +22,7 @@ export function PageTabsList({ className, ...props }: ComponentProps<typeof Tabs
     <TabsList
       variant="line"
       className={cn(
-        "no-scrollbar scroll-fade-e h-9 w-full shrink-0 justify-start gap-6 overflow-x-auto border-b border-border p-0",
+        "no-scrollbar scroll-fade-e h-9 w-full shrink-0 justify-start gap-6 overflow-x-auto border-b border-border p-0 pe-10",
         className,
       )}
       {...props}
@@ -49,10 +49,14 @@ export function PageTabsBar({ actions, className, ...props }: PageTabsBarProps) 
   );
 }
 
-export function PageTabsTrigger({ className, ...props }: ComponentProps<typeof TabsTrigger>) {
+export function PageTabsTrigger({ className, onClick, ...props }: ComponentProps<typeof TabsTrigger>) {
   return (
     <TabsTrigger
-      className={cn("flex-none px-0 font-normal group-data-horizontal/tabs:after:bottom-0", className)}
+      className={cn("flex-none scroll-mx-10 px-0 font-normal group-data-horizontal/tabs:after:bottom-0", className)}
+      onClick={(event) => {
+        event.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" });
+        onClick?.(event);
+      }}
       {...props}
     />
   );
