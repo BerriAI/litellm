@@ -229,6 +229,7 @@ class _Db:
         self.litellm_deletedverificationtoken = _Rows("deletedverificationtoken", ledger)
         self.litellm_budgettable = _Rows("budgettable", ledger, budgets)
         self.litellm_auditlog = _Rows("auditlog", ledger)
+        self.organization_roles: dict[tuple[str, str], str] = {}
 
     async def query_raw(self, sql: str, *args: object) -> list[dict[str, object]]:
         assert """|| '{"scim_active": false}'::jsonb""" in sql
@@ -252,6 +253,7 @@ class _Tx:
         self.litellm_verificationtoken = db.litellm_verificationtoken
         self.litellm_deletedverificationtoken = db.litellm_deletedverificationtoken
         self.litellm_budgettable = db.litellm_budgettable
+        self.organization_roles = db.organization_roles
         self.ledger = ledger
 
     async def query_raw(self, sql: str, *args: object) -> list[dict[str, object]]:
@@ -266,17 +268,32 @@ class _Tx:
         if "pg_advisory_xact_lock" in sql:
             assert args == (TEAM,)
             return [{"locked": False}]
-        assert 'ORDER BY user_id COLLATE "C" FOR UPDATE' in sql
+        strict = proxy_server.general_settings.get("strict_organization_membership") is True
+        assert sql.endswith(f'ORDER BY user_id COLLATE "C" FOR {"NO KEY " if strict else ""}UPDATE')
         user_ids = _STRINGS.validate_python(args[0])
         self.ledger.locked_users.append(user_ids)
         return [{"user_id": user_id} for user_id in user_ids if user_id in self.litellm_usertable.rows]
 
     async def execute_raw(self, sql: str, *args: object) -> int:
         self.ledger.statements.append("execute_raw")
+        if 'INSERT INTO "LiteLLM_OrganizationMembership"' in sql:
+            return self._add_organization_memberships(str(args[0]), _STRINGS.validate_python(args[1]), str(args[2]))
         assert "array_remove(teams, $1)" in sql
         user_ids = _STRINGS.validate_python(args[1])
         self.litellm_usertable.detach(str(args[0]), user_ids)
         return len(user_ids)
+
+    def _add_organization_memberships(self, team_id: str, user_ids: Sequence[str], role: str) -> int:
+        organization_id = self.litellm_teamtable.rows[team_id].organization_id
+        missing = [
+            (user_id, organization_id)
+            for user_id in user_ids
+            if organization_id is not None
+            and user_id in self.litellm_usertable.rows
+            and (user_id, organization_id) not in self.organization_roles
+        ]
+        self.organization_roles.update(dict.fromkeys(missing, role))
+        return len(missing)
 
 
 class _FakePrisma:
@@ -293,9 +310,7 @@ class _FakePrisma:
     ) -> None:
         """``db`` is the routed client, which a read replica may serve; ``writer_db`` is the writer."""
         self.ledger = _Ledger()
-        self.writer_db = _Db(
-            self.ledger, users, teams, memberships, tokens, budgets, team_deleted_before_update
-        )
+        self.writer_db = _Db(self.ledger, users, teams, memberships, tokens, budgets, team_deleted_before_update)
         self.db = (
             _Db(self.ledger, users, replica_teams, memberships, tokens, budgets)
             if replica_teams is not None
@@ -962,6 +977,49 @@ async def test_the_statement_count_does_not_grow_with_the_member_count(
         assert _tokens(prisma) == ({f"key-{u}" for u in old} if keeps_old else set())
         counts[size] = len(prisma.ledger.statements)
     assert counts[500] == counts[5]
+
+
+def _organization_push() -> _FakePrisma:
+    """An organization's team that lists ``kept`` and ``drifted``. The user row of ``drifted`` lost the team."""
+    prisma = _FakePrisma(
+        users=[_user("kept", TEAM), _user("drifted"), _user("new"), _user("org-admin")],
+        teams=[_team(_member("kept"), _member("drifted")).model_copy(update={"organization_id": "org-1"})],
+        memberships=[(TEAM, "kept"), (TEAM, "drifted")],
+    )
+    prisma.writer_db.organization_roles[("org-admin", "org-1")] = "org_admin"
+    return prisma
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict", [True, False])
+async def test_strict_membership_makes_each_member_the_sync_puts_on_the_team_an_organization_member(
+    monkeypatch: pytest.MonkeyPatch, strict: bool
+):
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", strict)
+    prisma = _organization_push()
+
+    outcome = await _sync(prisma, _replace_with(["kept", "drifted", "new", "org-admin"]))
+
+    assert isinstance(outcome, RosterSync)
+    assert (outcome.added, outcome.restored) == ({"new", "org-admin"}, {"drifted"})
+    assert prisma.writer_db.organization_roles == {
+        ("org-admin", "org-1"): "org_admin",
+        **({("new", "org-1"): "internal_user", ("drifted", "org-1"): "internal_user"} if strict else {}),
+    }
+    assert prisma.ledger.statements.count("execute_raw") == (1 if strict else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plan", [_add(["new", "ghost"]), _add(["kept"])], ids=["unknown-member", "nothing-to-do"])
+async def test_strict_membership_leaves_the_organization_alone_when_the_sync_puts_nobody_on_the_team(
+    monkeypatch: pytest.MonkeyPatch, plan: RosterPlan
+):
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", True)
+    prisma = _organization_push()
+
+    await _sync(prisma, plan)
+
+    assert prisma.writer_db.organization_roles == {("org-admin", "org-1"): "org_admin"}
 
 
 def test_team_defaults_preserve_fields_outside_sso_model_without_mutating_configuration(

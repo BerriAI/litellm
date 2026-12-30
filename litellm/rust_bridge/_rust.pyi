@@ -2475,6 +2475,7 @@ class RustTeamMembershipRepository:
         *,
         budget_id: str | None = None,
         own_budget: tuple[Sequence[str], str | None, float | None, str, str] | None = None,
+        organization_role: str | None = None,
     ) -> Future[tuple[Literal["added", "already_member", "team_missing", "user_missing"], str | None, str | None]]: ...
 
 @final

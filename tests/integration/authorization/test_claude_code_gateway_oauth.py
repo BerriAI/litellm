@@ -68,7 +68,13 @@ class _AccessToken(BaseModel):
     user_alias: str | None
 
 
-def _owned_config(path: Path, default_team_id: str | None = None, *, auto_enroll: bool = False) -> Path:
+def _owned_config(
+    path: Path,
+    default_team_id: str | None = None,
+    *,
+    auto_enroll: bool = False,
+    strict_organization_membership: bool = False,
+) -> Path:
     config: Final = _JSON_OBJECT.validate_python(
         yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
     )
@@ -80,6 +86,7 @@ def _owned_config(path: Path, default_team_id: str | None = None, *, auto_enroll
                 "general_settings": {
                     **general_settings,
                     "enable_claude_code_gateway": True,
+                    **({"strict_organization_membership": True} if strict_organization_membership else {}),
                     **(
                         {
                             "claude_code_gateway": {
@@ -164,11 +171,21 @@ def identity_provider() -> Iterator[Wire]:
 
 
 def _enabled_gateway(
-    identity_provider: Wire, directory: Path, default_team_id: str | None = None, *, auto_enroll: bool = False
+    identity_provider: Wire,
+    directory: Path,
+    default_team_id: str | None = None,
+    *,
+    auto_enroll: bool = False,
+    strict_organization_membership: bool = False,
 ) -> Iterator[Gateway]:
     assert os.environ.get("LITELLM_LICENSE"), "LITELLM_LICENSE is required for the generic SSO integration test"
     with gateway_from_environment() as base_gateway:
-        config: Final = _owned_config(directory / "gateway-oauth.yaml", default_team_id, auto_enroll=auto_enroll)
+        config: Final = _owned_config(
+            directory / "gateway-oauth.yaml",
+            default_team_id,
+            auto_enroll=auto_enroll,
+            strict_organization_membership=strict_organization_membership,
+        )
         overrides: Final = {
             "GENERIC_CLIENT_ID": _CLIENT_ID,
             "GENERIC_CLIENT_SECRET": _CLIENT_SECRET,
@@ -981,3 +998,51 @@ def test_gateway_login_lists_and_defaults_to_the_first_team_on_the_user_record_a
         identity_provider.drain()
 
         assert (token.user_id, token.team_id) == (user_id, first_team)
+
+
+@pytest.fixture(scope="module", params=[True, False], ids=["strict", "flag-off"])
+def enrolling_gateway(
+    identity_provider: Wire, tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest
+) -> Iterator[tuple[Gateway, str, bool]]:
+    strict: Final = request.param is True
+    team_id: Final = f"integration-{uuid.uuid4().hex}"
+    directory: Final = tmp_path_factory.mktemp("claude-code-gateway-org-team")
+    for gateway in _enabled_gateway(
+        identity_provider, directory, team_id, auto_enroll=True, strict_organization_membership=strict
+    ):
+        yield gateway, team_id, strict
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("existing_role", [None, "org_admin"], ids=["not-in-the-organization", "org-admin"])
+def test_enrolling_into_an_organizations_team_adds_the_organization_membership_only_with_strict_membership_on(
+    enrolling_gateway: tuple[Gateway, str, bool], identity_provider: Wire, existing_role: str | None
+) -> None:
+    gateway, team, strict = enrolling_gateway
+    with gateway.scenario() as scenario:
+        organization: Final = scenario.organization()
+        scenario.team(team_id=team, organization_id=organization)
+        scenario.user(user_id=_USER_ID, user_email=_USER_EMAIL, user_role="internal_user")
+        if existing_role is not None:
+            gateway.post(
+                "/organization/member_add",
+                {"organization_id": organization, "member": {"role": existing_role, "user_id": _USER_ID}},
+            )
+
+        start: Final = gateway.client.post("/claude_code_gateway/oauth/device_authorization")
+        assert start.status_code == 200, start.text
+        authorization: Final = _DeviceAuthorization.model_validate_json(start.content)
+        browser: Final = gateway.client.get(authorization.verification_uri, follow_redirects=False)
+        idp: Final = gateway.client.get(browser.headers["location"], follow_redirects=False)
+        callback: Final = gateway.client.get(idp.headers["location"], follow_redirects=False)
+        identity_provider.drain()
+
+        assert callback.status_code == 200, callback.text
+        assert gateway.rows('SELECT teams FROM "LiteLLM_UserTable" WHERE user_id = %s', (_USER_ID,)) == [
+            {"teams": [team]}
+        ]
+        expected_role: Final = existing_role or ("internal_user" if strict else None)
+        assert gateway.rows(
+            'SELECT user_role FROM "LiteLLM_OrganizationMembership" WHERE user_id = %s AND organization_id = %s',
+            (_USER_ID, organization),
+        ) == ([] if expected_role is None else [{"user_role": expected_role}])

@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi import HTTPException
 
+from litellm.proxy import proxy_server
 from litellm.proxy.auth.auth_checks import get_team_object
 from litellm.proxy.auth.host.steps.team_member_add import add_team_member
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -232,3 +233,17 @@ async def test_an_add_whose_team_or_user_was_deleted_meanwhile_is_refused_naming
         404,
         {"error": f"{gone} was deleted while this member add was running"},
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("strict", "role"), [(True, "internal_user"), (False, None)])
+async def test_strict_membership_adds_the_user_to_the_teams_organization_in_the_member_add(
+    rust_auth_stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch, strict: bool, role: str | None
+) -> None:
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", strict)
+    rust_auth_stores.team.rows["team-a"] = {**TEAM, "organization_id": "org-1"}
+
+    await _add()
+
+    assert rust_auth_stores.team_membership.adds == [("new", "team-a", None)]
+    assert rust_auth_stores.team_membership.organization_roles == [role]

@@ -80,6 +80,9 @@ async def add_team_member(
     user_id: str,
     team_id: str,
 ) -> None:
+    from litellm.proxy.management_endpoints.common_utils import (  # noqa: PLC0415  # common utils import auth
+        strict_org_membership_enabled,
+    )
     from litellm.proxy.management_endpoints.team_endpoints import (  # noqa: PLC0415  # team endpoints import auth
         emit_team_members_metric,
         evict_created_membership_caches,
@@ -116,7 +119,11 @@ async def add_team_member(
         tx=budgets,
     )
     added: Final = await TeamMembershipRepository(prisma_client).add_member(
-        user_id, team_id, budget_id=budget_id, own_budget=budgets.litellm_budgettable.planned
+        user_id,
+        team_id,
+        budget_id=budget_id,
+        own_budget=budgets.litellm_budgettable.planned,
+        organization_role=LitellmUserRoles.INTERNAL_USER.value if strict_org_membership_enabled() else None,
     )
     if not isinstance(added, MemberAdded):
         if added == "already_member":

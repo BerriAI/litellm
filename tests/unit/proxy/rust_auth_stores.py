@@ -553,6 +553,7 @@ class FakeTeamMembershipStore:
     adds: list[tuple[str, str, str | None]] = field(default_factory=list)
     add_outcome: Literal["added", "already_member", "team_missing", "user_missing"] = "added"
     add_error: Exception | None = None
+    organization_roles: list[str | None] = field(default_factory=list)
     own_budgets: dict[str, tuple[Sequence[str], str | None, float | None, str, str]] = field(default_factory=dict)
     roster_email: str | None = None
     roster_before: Sequence[Mapping[str, object]] = ()
@@ -569,8 +570,10 @@ class FakeTeamMembershipStore:
         *,
         budget_id: str | None = None,
         own_budget: tuple[Sequence[str], str | None, float | None, str, str] | None = None,
+        organization_role: str | None = None,
     ) -> tuple[Literal["added", "already_member", "team_missing", "user_missing"], str | None, str | None]:
         self.adds.append((user_id, team_id, budget_id))
+        self.organization_roles.append(organization_role)
         if self.add_error is not None:
             raise self.add_error
         if self.add_outcome != "added":

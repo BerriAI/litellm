@@ -49,8 +49,9 @@ impl RustTeamMembershipRepository {
 
     /// `(outcome, membership, roster)`. The outcome is `added`, `already_member`, `team_missing` or
     /// `user_missing`, and only `added` carries the membership and the team's roster as now stored.
-    /// `own_budget` is inserted under `budget_id` in the same transaction.
-    #[pyo3(signature = (user_id, team_id, *, budget_id=None, own_budget=None))]
+    /// `own_budget` is inserted under `budget_id`, and the user joins the team's organization as
+    /// `organization_role`, in the same transaction.
+    #[pyo3(signature = (user_id, team_id, *, budget_id=None, own_budget=None, organization_role=None))]
     fn add_member<'py>(
         &self,
         py: Python<'py>,
@@ -58,6 +59,7 @@ impl RustTeamMembershipRepository {
         team_id: String,
         budget_id: Option<String>,
         own_budget: Option<OwnBudget>,
+        organization_role: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let repository = Arc::clone(&self.0);
         let new_budget = own_budget
@@ -87,7 +89,7 @@ impl RustTeamMembershipRepository {
                     (None, None) => MemberBudget::None,
                 };
                 let added = repository
-                    .add_member(&user_id, &team_id, budget)
+                    .add_member(&user_id, &team_id, budget, organization_role.as_deref())
                     .await
                     .map_err(map_error)?;
                 Ok(match added {
