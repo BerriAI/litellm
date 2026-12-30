@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useState } from "react";
+import React, { useCallback, useRef, useState } from "react";
 import { CircleHelp, Info, Plug } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/shared/Alert";
 import { type FieldPath, useWatch } from "react-hook-form";
@@ -146,6 +146,7 @@ const AddPassThroughEndpoint: React.FC<AddFallbacksProps> = ({
   const { t } = useTranslation();
   const [isModalVisible, setIsModalVisible] = useState(false);
   const [guardrails, setGuardrails] = useState<GuardrailSettings>({});
+  const submitSessionRef = useRef(0);
   const form = useZodForm(passThroughFormSchema, {
     defaultValues: emptyFormValues,
     mode: "onTouched",
@@ -158,6 +159,7 @@ const AddPassThroughEndpoint: React.FC<AddFallbacksProps> = ({
   const selectedMethods = useWatch({ control: form.control, name: "methods" }) ?? [];
 
   const handleCancel = () => {
+    submitSessionRef.current += 1;
     form.reset(emptyFormValues);
     setGuardrails({});
     setIsModalVisible(false);
@@ -165,6 +167,7 @@ const AddPassThroughEndpoint: React.FC<AddFallbacksProps> = ({
 
   const addPassThrough = useCallback(
     async (values: PassThroughFormValues) => {
+      const sessionId = submitSessionRef.current;
       form.clearErrors("root.serverError");
       try {
         const formValues: CreatePassThroughEndpointRequest = {
@@ -188,10 +191,15 @@ const AddPassThroughEndpoint: React.FC<AddFallbacksProps> = ({
         setPassThroughItems((prev) => [...prev, createdEndpoint]);
 
         toast.success(t("addPassThrough.toasts.created"));
-        form.reset(emptyFormValues);
-        setGuardrails({});
-        setIsModalVisible(false);
+        if (submitSessionRef.current === sessionId) {
+          form.reset(emptyFormValues);
+          setGuardrails({});
+          setIsModalVisible(false);
+        }
       } catch (error) {
+        if (submitSessionRef.current !== sessionId) {
+          return;
+        }
         applyServerErrors(error, form, {
           fieldMap: PASS_THROUGH_SERVER_FIELD_MAP,
           fallbackMessage: t("addPassThrough.toasts.createFailed", { error: "" }).replace(/[:：]\s*$/, ""),
