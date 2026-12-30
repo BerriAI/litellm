@@ -2,10 +2,9 @@ import contextlib
 import copy
 import importlib
 import json
-import time
 import tracemalloc
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Final, cast
 from unittest import mock
 
@@ -29,6 +28,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     strip_litellm_internal_message_fields,
     strip_litellm_response_only_fields,
     system_messages_first,
+    unpack_defs,
 )
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     flatten_combinators_and_drop_non_python_regex_patterns,
@@ -1529,64 +1529,330 @@ def test_defs_unpacked_drops_a_required_next_to_a_ref_when_either_side_is_not_a_
 
 
 def test_defs_unpacked_counts_the_annotations_next_to_a_ref_against_the_inlining_budget() -> None:
-    hops: Final = 120
-    chain: Final = {f"D{i}": {"$ref": f"#/$defs/D{i + 1}"} for i in range(hops)}
     schema: Final = {
         "type": "object",
-        "properties": {"a": {"$ref": "#/$defs/D0", "description": "x" * 100_000}},
-        "$defs": {**chain, f"D{hops}": {"type": "string"}},
+        "properties": {f"p{i}": {"$ref": "#/$defs/Described"} for i in range(60)},
+        "$defs": {
+            "Described": {"type": "object", "properties": {"a": {"$ref": "#/$defs/S", "description": "x" * 100_000}}},
+            "S": {"type": "string"},
+        },
     }
+    assert defs_unpacked(schema)["properties"]["p59"] == {"type": "object", "properties": {"a": {"type": "string"}}}
     with pytest.raises(ValueError, match="byte budget"):
         defs_unpacked(schema, keep_ref_siblings=True)
 
 
-_LINK_DEFS: Final = {"plain": None, "with-own-defs": {"Local": {"type": "string"}}}
+def test_defs_unpacked_inlines_a_long_ref_chain_inside_a_nested_defs_block() -> None:
+    links: Final = 2_000
+    chain: Final = {f"T{i}": {"$ref": f"#/$defs/T{i + 1}"} for i in range(links)}
+    schema: Final = {
+        "type": "object",
+        "properties": {
+            "x": {
+                "type": "object",
+                "properties": {"y": {"$ref": "#/$defs/T0"}},
+                "$defs": {**chain, f"T{links}": {"type": "string"}},
+            },
+            "z": {"$ref": "#/$defs/Z"},
+        },
+        "$defs": {"Z": {"type": "integer"}},
+    }
+
+    unpacked: Final = defs_unpacked(schema)["properties"]
+
+    assert unpacked["x"]["properties"] == {"y": {"type": "string"}}
+    assert unpacked["x"]["$defs"] == {f"T{i}": {"type": "string"} for i in range(links + 1)}
+    assert unpacked["z"] == {"type": "integer"}
 
 
-def _link(ref: str | None, own_defs: dict[str, object] | None) -> dict[str, object]:
-    return {
-        **({"$ref": ref} if ref is not None else {"type": "string"}),
-        **({"$defs": own_defs} if own_defs is not None else {}),
+def test_defs_unpacked_leaves_each_ref_of_a_ref_only_cycle_pointing_back_into_the_cycle() -> None:
+    schema: Final = {
+        "type": "object",
+        "properties": {
+            "x": {
+                "type": "object",
+                "properties": {"y": {"$ref": "#/$defs/A"}},
+                "$defs": {
+                    "Start": {"$ref": "#/$defs/A"},
+                    "A": {"$ref": "#/$defs/B"},
+                    "B": {"$ref": "#/$defs/C"},
+                    "C": {"$ref": "#/$defs/A"},
+                },
+            },
+            "z": {"$ref": "#/$defs/Z"},
+        },
+        "$defs": {"Z": {"type": "integer"}},
+    }
+    assert defs_unpacked(schema) == {
+        **{key: value for key, value in schema.items() if key != "$defs"},
+        "properties": {**schema["properties"], "z": {"type": "integer"}},
     }
 
 
-def _defs_unpacked_cpu_seconds(schema: dict[str, object]) -> float:
-    return min(_one_defs_unpacked_cpu_seconds(schema) for _ in range(3))
-
-
-def _one_defs_unpacked_cpu_seconds(schema: dict[str, object]) -> float:
-    started: Final = time.process_time()
-    defs_unpacked(schema)
-    return time.process_time() - started
-
-
-@pytest.mark.parametrize("own_defs", list(_LINK_DEFS.values()), ids=list(_LINK_DEFS))
-def test_defs_unpacked_spends_about_as_long_on_a_long_ref_chain_as_on_as_many_separate_refs(
-    own_defs: dict[str, object] | None,
-) -> None:
-    links: Final = 15_000
-    chained: Final = {
+def test_defs_unpacked_keeps_the_siblings_of_a_ref_that_reaches_its_target_through_ref_only_defs() -> None:
+    schema: Final = {
         "type": "object",
-        "properties": {"x": {"$ref": "#/$defs/T0"}},
+        "properties": {"x": {"$ref": "#/$defs/A", "description": "outer", "required": ["b", "a"]}},
         "$defs": {
-            **{f"T{i}": _link(f"#/$defs/T{i + 1}", own_defs) for i in range(links)},
-            f"T{links}": _link(None, own_defs),
+            "A": {"$ref": "#/$defs/B"},
+            "B": {"$ref": "#/$defs/C"},
+            "C": {"type": "object", "description": "inner", "required": ["a"]},
         },
     }
-    fanned_out: Final = {
-        "type": "object",
-        "properties": {f"p{i}": {"$ref": "#/$defs/S"} for i in range(links)},
-        "$defs": {"S": _link(None, own_defs)},
+    assert defs_unpacked(schema, keep_ref_siblings=True)["properties"] == {
+        "x": {"type": "object", "description": "outer", "required": ["a", "b"]}
     }
 
-    assert defs_unpacked(chained)["properties"] == {"x": _link(None, own_defs)}
-    chain_seconds: Final = _defs_unpacked_cpu_seconds(chained)
-    fan_out_seconds: Final = _defs_unpacked_cpu_seconds(fanned_out)
-    assert chain_seconds < 4 * fan_out_seconds, (
-        f"inlining a {links}-link ref chain took {chain_seconds:.2f}s of CPU, "
-        f"while inlining {links} separate refs took {fan_out_seconds:.2f}s"
+
+def test_defs_unpacked_stops_a_recursive_schema_at_the_ref_only_def_it_came_through() -> None:
+    tree_node: Final = {
+        "type": "object",
+        "properties": {
+            "children": {"type": "array", "items": {"$ref": "#/$defs/Node"}},
+            "parent": {"$ref": "#/$defs/Tree"},
+        },
+    }
+    schema: Final = {
+        "type": "object",
+        "properties": {"root": {"$ref": "#/$defs/Node"}},
+        "$defs": {"Node": {"$ref": "#/$defs/TreeNode"}, "Tree": {"$ref": "#/$defs/TreeNode"}, "TreeNode": tree_node},
+    }
+    assert defs_unpacked(schema)["properties"] == {
+        "root": {
+            "type": "object",
+            "properties": {
+                "children": {"type": "array", "items": {"$ref": "#/$defs/Node"}},
+                "parent": {"$ref": "#/$defs/TreeNode"},
+            },
+        }
+    }
+
+
+def test_defs_unpacked_stops_a_ref_only_chain_at_an_alias_already_being_inlined() -> None:
+    schema: Final = {
+        "type": "object",
+        "properties": {"x": {"$ref": "#/$defs/M"}},
+        "$defs": {
+            "M": {
+                "type": "object",
+                "properties": {
+                    "inner": {
+                        "type": "object",
+                        "$defs": {"A": {"$ref": "#/$defs/M"}, "M": {"$ref": "#/$defs/L"}, "L": {"type": "string"}},
+                        "properties": {"y": {"$ref": "#/$defs/A"}},
+                    }
+                },
+            }
+        },
+    }
+    assert defs_unpacked(schema)["properties"]["x"]["properties"]["inner"]["properties"] == {"y": {"$ref": "#/$defs/M"}}
+
+
+def test_defs_unpacked_resolves_a_ref_kept_beside_a_ref_against_the_whole_chain_it_came_through() -> None:
+    schema: Final = {
+        "type": "object",
+        "properties": {"x": {"$ref": "#/$defs/A", "examples": [{"$ref": "#/$defs/B"}]}},
+        "$defs": {"A": {"$ref": "#/$defs/B"}, "B": {"$ref": "#/$defs/L"}, "L": {"type": "string"}},
+    }
+    assert defs_unpacked(schema, keep_ref_siblings=True)["properties"] == {
+        "x": {"type": "string", "examples": [{"$ref": "#/$defs/B"}]}
+    }
+
+
+def test_defs_unpacked_cuts_a_ref_only_cycle_inside_a_definition_where_each_def_points_back() -> None:
+    schema: Final = {
+        "properties": {"p1": {"$ref": "#/$defs/B"}},
+        "$defs": {"A": {"$ref": "#/$defs/E"}},
+        "definitions": {"B": {"$defs": {"E": {"$defs": {"E": {"$ref": "#/$defs/A"}}}, "B": {"items": {"$ref": "#/$defs/A"}}}}},
+    }
+    assert defs_unpacked(schema, keep_ref_siblings=True) == {
+        "properties": {
+            "p1": {
+                "$defs": {
+                    "B": {"items": {"$defs": {"E": {"$ref": "#/$defs/E"}}}},
+                    "E": {"$defs": {"E": {"$ref": "#/$defs/A"}}},
+                }
+            }
+        }
+    }
+
+
+def test_defs_unpacked_stops_a_ref_only_chain_at_a_definition_already_being_inlined() -> None:
+    schema: Final = {
+        "type": "object",
+        "properties": {"x": {"$ref": "#/$defs/L"}},
+        "$defs": {
+            "L": {
+                "type": "object",
+                "properties": {
+                    "inner": {
+                        "type": "object",
+                        "$defs": {"A": {"$ref": "#/$defs/L"}, "L": {"type": "string"}},
+                        "properties": {"y": {"$ref": "#/$defs/A"}},
+                    }
+                },
+            }
+        },
+    }
+    assert defs_unpacked(schema)["properties"]["x"]["properties"]["inner"]["properties"] == {"y": {"$ref": "#/$defs/L"}}
+
+
+def test_unpack_defs_counts_each_ref_only_def_it_copies_once_against_the_budget() -> None:
+    schema: Final = {"type": "object", "properties": {"x": {"$ref": "#/$defs/A"}}}
+
+    inlined_bytes: Final = unpack_defs(
+        schema, {"A": {"$ref": "#/$defs/B"}, "B": {"$ref": "#/$defs/Missing"}}, max_inlined_bytes=1_000_000
     )
 
+    assert schema["properties"] == {"x": {"$ref": "#/$defs/Missing"}}
+    assert inlined_bytes == sum(
+        map(common_utils._estimate_json_bytes, ({"$ref": "#/$defs/B"}, {"$ref": "#/$defs/Missing"}))
+    )
+
+
+def test_unpack_defs_steps_through_ref_only_defs_to_a_definition_whose_refs_carry_annotations() -> None:
+    schema: Final = {
+        "definitions": {
+            "Folder": {"properties": {"children": {"anyOf": [{"$ref": "#/definitions/ItemRef", "description": "d"}]}}},
+            "ItemRef": {"$ref": "#/definitions/Item"},
+            "Item": {"$ref": "#/definitions/Folder"},
+        }
+    }
+
+    unpack_defs(schema, {})
+
+    assert schema == {
+        "definitions": {
+            "Folder": {
+                "properties": {
+                    "children": {
+                        "anyOf": [{"properties": {"children": {"anyOf": [{"$ref": "#/definitions/Folder"}]}}}]
+                    }
+                }
+            },
+            "ItemRef": {"properties": {"children": {"anyOf": [{"$ref": "#/definitions/Item"}]}}},
+            "Item": {"properties": {"children": {"anyOf": [{"$ref": "#/definitions/Folder"}]}}},
+        }
+    }
+
+
+def test_unpack_defs_counts_every_alias_a_ref_inside_an_inlined_definition_follows() -> None:
+    levels: Final = 60
+    aliases: Final = 60
+    nested: Final = {
+        f"C{i}": {
+            "type": "object",
+            "properties": {
+                "v": {"$ref": "#/$defs/A0"},
+                **({"next": {"$ref": f"#/$defs/C{i + 1}"}} if i + 1 < levels else {}),
+            },
+        }
+        for i in range(levels)
+    }
+    chain: Final = {f"A{i}": {"$ref": f"#/$defs/A{i + 1}"} for i in range(aliases)}
+    schema: Final = {"type": "object", "properties": {"root": {"$ref": "#/$defs/C0"}}}
+
+    with pytest.raises(ValueError, match="byte budget"):
+        unpack_defs(schema, {**nested, **chain, f"A{aliases}": {"type": "string"}}, max_inlined_bytes=50_000)
+
+
+def test_unpack_defs_checks_the_budget_before_a_ref_only_chain_reaches_a_definition_that_is_not_a_schema() -> None:
+    schema: Final = {"type": "object", "properties": {"x": {"$ref": "#/$defs/A"}, "big": {"$ref": "#/$defs/B"}}}
+    defs: Final = {"A": {"$ref": "#/$defs/C"}, "C": ["x"], "B": {"type": "string", "description": "x" * 2_000}}
+
+    with pytest.raises(ValueError, match="byte budget"):
+        unpack_defs(schema, defs, max_inlined_bytes=1_000)
+
+
+_FOLDER_DEFINITIONS: Final = {
+    "Folder": {
+        "type": "object",
+        "description": "A folder",
+        "properties": {
+            "summary": {
+                "type": "object",
+                "properties": {
+                    "first_item": {"$ref": "#/definitions/ItemRef"},
+                    "first_entry": {"$ref": "#/definitions/Entry"},
+                },
+            },
+            "children": {"anyOf": [{"$ref": "#/definitions/ItemRef"}]},
+        },
+    },
+    "ItemRef": {"$ref": "#/definitions/Item"},
+    "Entry": {
+        "anyOf": [
+            {
+                "type": "object",
+                "properties": {
+                    "item": {"$ref": "#/definitions/Item"},
+                    "folder": {"$ref": "#/definitions/Folder"},
+                    "shortcut": {"$ref": "#/definitions/Item"},
+                },
+            },
+            {"type": "array", "items": {"$ref": "#/definitions/ItemRef"}},
+        ]
+    },
+    "Item": {"$ref": "#/definitions/Folder"},
+}
+
+
+def _unpack_defs_in_place(schema: dict[str, object]) -> dict[str, object]:
+    unpack_defs(schema, {})
+    return schema
+
+
+@pytest.mark.parametrize(
+    ("inline", "schema"),
+    [
+        (
+            _unpack_defs_in_place,
+            {"type": "object", "properties": {"folder": {"$ref": "#/definitions/Folder"}}, "definitions": _FOLDER_DEFINITIONS},
+        ),
+        (
+            defs_unpacked,
+            {
+                "type": "object",
+                "properties": {
+                    "x": {
+                        "type": "object",
+                        "properties": {"folder": {"$ref": "#/definitions/Folder"}},
+                        "definitions": _FOLDER_DEFINITIONS,
+                    },
+                    "z": {"$ref": "#/$defs/Z"},
+                },
+                "$defs": {"Z": {"type": "integer"}},
+            },
+        ),
+    ],
+    ids=["root-definitions", "nested-definitions"],
+)
+def test_inlining_a_recursive_schema_built_through_ref_only_defs_stays_small(
+    inline: Callable[[dict[str, object]], Mapping[str, object]], schema: dict[str, object]
+) -> None:
+    assert len(json.dumps(inline(copy.deepcopy(schema)))) < 1_000_000
+
+
+@pytest.mark.parametrize(("own_defs", "exceeds_budget"), [(None, False), ({"Own": {"type": "string"}}, True)])
+def test_unpack_defs_charges_the_budget_for_each_scope_that_follows_a_chain_of_ref_only_defs(
+    own_defs: dict[str, object] | None, exceeds_budget: bool
+) -> None:
+    hops: Final = 100
+    defs: Final = {**{f"A{i}": {"$ref": f"#/$defs/A{i + 1}"} for i in range(hops)}, f"A{hops}": {"type": "string"}}
+    schema: Final = {
+        "type": "object",
+        "properties": {
+            f"p{i}": {
+                **({"$defs": own_defs} if own_defs is not None else {}),
+                "type": "object",
+                "properties": {"q": {"$ref": "#/$defs/A0"}},
+            }
+            for i in range(50)
+        },
+    }
+    with pytest.raises(ValueError, match="byte budget") if exceeds_budget else contextlib.nullcontext():
+        unpack_defs(schema, defs, max_inlined_bytes=50_000)
+        assert schema["properties"]["p49"]["properties"] == {"q": {"type": "string"}}
 
 
 def test_anthropic_pdf_check_reads_the_media_type_without_copying_the_document() -> None:

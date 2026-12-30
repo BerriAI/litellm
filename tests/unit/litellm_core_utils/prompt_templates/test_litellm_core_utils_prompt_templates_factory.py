@@ -3780,6 +3780,23 @@ def test_bedrock_tools_pt_follows_a_chain_of_root_refs_for_claude() -> None:
     assert sent == _ADDRESS_SCHEMA
 
 
+def test_bedrock_tools_pt_cuts_a_ref_only_cycle_in_a_root_ref_schema_for_claude_at_the_ref_that_closes_it() -> None:
+    parameters: Final = {
+        "$ref": "#/$defs/A",
+        "$defs": {"A": {"properties": {"f0": {"definitions": {"A": {"$ref": "#/definitions/C"}}}}}},
+        "definitions": {"B": {"$ref": "#/definitions/A"}, "C": {"$ref": "#/properties/B"}},
+    }
+    tools: Final = [{"type": "function", "function": {"name": "f", "parameters": parameters}}]
+
+    sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
+
+    assert sent == {
+        "type": "object",
+        "properties": {"f0": {"definitions": {"A": {"$ref": "#/properties/B"}}}},
+        "required": [],
+    }
+
+
 @pytest.mark.parametrize("hops", [32, 40])
 def test_bedrock_tools_pt_keeps_the_arguments_of_a_root_ref_chain_past_the_hop_limit_for_claude(hops: int) -> None:
     aliases: Final = {f"Alias{i}": {"$ref": f"#/$defs/Alias{i + 1}"} for i in range(hops)}
