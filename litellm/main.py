@@ -5072,6 +5072,7 @@ def completion(
         model=model,
         request_kwargs=_REQUEST_KWARGS_ADAPTER.validate_python(kwargs),
     )
+    caller_messages: Final = messages
     tools = validate_and_fix_openai_tools(
         tools=cast(list[object] | None, tools)  # cast-ok: the validator rebuilds the caller's sequence as a list
     )
@@ -5958,7 +5959,7 @@ def completion(
             _after_sync_chat_agentic_loop,
             acompletion=acompletion,
             model=model,
-            messages=messages,
+            messages=caller_messages,
             optional_params=args,
             kwargs=kwargs,
             logging_obj=logging,
