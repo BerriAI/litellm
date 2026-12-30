@@ -10,7 +10,7 @@ import asyncio
 import datetime
 import json
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterable, Callable, Iterable
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import respx
+from pydantic import BaseModel
 
 import litellm
 
@@ -40,6 +41,7 @@ from .conftest import (
     FINAL_ANSWER,
     OPENAI_RESPONSES_URL,
     _openai_responses_reply,
+    _searching_model,
     offered_tool_names,
     request_bodies,
 )
@@ -766,94 +768,157 @@ async def test_streamed_responses_turn_echoes_the_allowed_tools_choice_the_provi
     ]
 
 
+_HANDLED_ON: Final = {"completion": "sync", "responses": "sync", "aresponses": "async"}
+
+
 class _LoggedSpend(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
-        self.logged: list[tuple[str, int, int, float]] = []  # mutable-ok: test recorder of success-callback events
+        self.logged: list[tuple[str, str, int, int, float]] = []  # mutable-ok: test recorder of success-callback events
 
-    def _record(self, kwargs: dict[str, object]) -> None:
+    def _record(self, handler: str, kwargs: dict[str, object]) -> None:
         payload: Final = kwargs.get("standard_logging_object")
-        if isinstance(payload, dict) and payload.get("call_type") in _BILLED_CALL_TYPES:
+        if isinstance(payload, dict) and payload.get("call_type") in _HANDLED_ON:
             self.logged.append(
-                (payload["call_type"], payload["prompt_tokens"], payload["completion_tokens"], payload["response_cost"])
+                (
+                    handler,
+                    payload["call_type"],
+                    payload["prompt_tokens"],
+                    payload["completion_tokens"],
+                    payload["response_cost"],
+                )
             )
 
     def log_success_event(
         self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
-        self._record(kwargs)
+        self._record("sync", kwargs)
 
     async def async_log_success_event(
         self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
-        self._record(kwargs)
+        self._record("async", kwargs)
+
+    def rows_for(self, call_type: str) -> list[tuple[int, int, float]]:
+        return [row[2:] for row in self.logged if row[:2] == (_HANDLED_ON[call_type], call_type)]
 
 
-_BILLED_CALL_TYPES: Final = frozenset({"completion", "responses", "aresponses"})
 _PROMPT: Final = "What's the latest AI news?"
+_ROUND_INPUT_TOKENS: Final = 200_000
+_ROUND_OUTPUT_TOKENS: Final = 1_000
 
 
-def _sync_bridged_completion() -> object:
-    return litellm.completion(
-        model="openai/gpt-5.6",
-        messages=[{"role": "user", "content": _PROMPT}],
-        tools=[get_litellm_web_search_tool_openai()],
-        api_key="test-openai-key-sync-bridged-billing",
-    )
+def _large_round_reply(body: dict[str, object], call_number: int, searches: bool, answer: str) -> dict[str, object]:
+    return {
+        **_openai_responses_reply(body, call_number, searches, answer),
+        "usage": {
+            "input_tokens": _ROUND_INPUT_TOKENS,
+            "output_tokens": _ROUND_OUTPUT_TOKENS,
+            "total_tokens": _ROUND_INPUT_TOKENS + _ROUND_OUTPUT_TOKENS,
+        },
+    }
 
 
-def _sync_responses() -> object:
-    return litellm.responses(
-        model="openai/gpt-5.6",
-        input=_PROMPT,
-        tools=[get_litellm_web_search_tool_responses()],
-        api_key="test-openai-key-sync-responses-billing",
-    )
+@pytest.fixture
+def large_round_model(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, fresh_http_clients: None
+) -> respx.Route:
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    return respx_mock.post(OPENAI_RESPONSES_URL).mock(side_effect=_searching_model(_large_round_reply))
 
 
-def _async_responses() -> object:
-    return asyncio.run(
-        litellm.aresponses(
+def _drained(response: object) -> object:
+    return list(response) if isinstance(response, Iterable) and not isinstance(response, BaseModel) else response
+
+
+def _sync_bridged_completion(stream: bool) -> object:
+    return _drained(
+        litellm.completion(
             model="openai/gpt-5.6",
-            input=_PROMPT,
-            tools=[get_litellm_web_search_tool_responses()],
-            api_key="test-openai-key-async-responses-billing",
+            messages=[{"role": "user", "content": _PROMPT}],
+            tools=[get_litellm_web_search_tool_openai()],
+            api_key="test-openai-key-sync-bridged-billing",
+            stream=stream,
         )
     )
 
 
-def _logged_once(spend: _LoggedSpend) -> tuple[str, int, int, float]:
+def _sync_responses(stream: bool) -> object:
+    return _drained(
+        litellm.responses(
+            model="openai/gpt-5.6",
+            input=_PROMPT,
+            tools=[get_litellm_web_search_tool_responses()],
+            api_key="test-openai-key-sync-responses-billing",
+            stream=stream,
+        )
+    )
+
+
+async def _async_responses_drained(stream: bool) -> object:
+    response: Final = await litellm.aresponses(
+        model="openai/gpt-5.6",
+        input=_PROMPT,
+        tools=[get_litellm_web_search_tool_responses()],
+        api_key="test-openai-key-async-responses-billing",
+        stream=stream,
+    )
+    return [event async for event in response] if isinstance(response, AsyncIterable) else response
+
+
+def _async_responses(stream: bool) -> object:
+    return asyncio.run(_async_responses_drained(stream))
+
+
+def _settled_rows(spend: _LoggedSpend, call_type: str) -> list[tuple[int, int, float]]:
     give_up_at: Final = time.monotonic() + 10
-    while not spend.logged and time.monotonic() < give_up_at:
-        time.sleep(0.05)
-    assert len(spend.logged) == 1, spend.logged
-    return spend.logged[0]
+    seen: list[tuple[int, int, float]] = []  # mutable-ok: rows seen on the previous poll
+    while time.monotonic() < give_up_at:
+        rows = spend.rows_for(call_type)  # rebind-ok: polled until the logging threads stop adding rows
+        if rows and rows == seen:
+            return rows
+        seen = rows  # rebind-ok: polled until the logging threads stop adding rows
+        time.sleep(0.5)
+    return seen
 
 
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
 @pytest.mark.parametrize(
     ("call", "call_type"),
     [(_sync_bridged_completion, "completion"), (_sync_responses, "responses"), (_async_responses, "aresponses")],
     ids=["sync completion bridged to responses", "sync responses", "async responses"],
 )
 def test_intercepted_search_turn_bills_every_model_round_it_served(
-    call: Callable[[], object],
+    call: Callable[[bool], object],
     call_type: str,
+    stream: bool,
     monkeypatch: pytest.MonkeyPatch,
-    openai_responses_model: respx.Route,
+    large_round_model: respx.Route,
     perplexity_search: respx.Route,
 ) -> None:
     spend: Final = _LoggedSpend()
     monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"]), spend])
 
-    call()
+    call(stream)
 
-    served: Final = [route_call.response.json()["usage"] for route_call in openai_responses_model.calls]
-    served_input: Final = sum(usage["input_tokens"] for usage in served)
-    served_output: Final = sum(usage["output_tokens"] for usage in served)
-    input_cost, output_cost = litellm.cost_per_token(
-        model="gpt-5.6", custom_llm_provider="openai", prompt_tokens=served_input, completion_tokens=served_output
-    )
+    served: Final = [route_call.response.json()["usage"] for route_call in large_round_model.calls]
+    priced_rounds: Final = [
+        sum(
+            litellm.cost_per_token(
+                model="gpt-5.6",
+                custom_llm_provider="openai",
+                prompt_tokens=usage["input_tokens"],
+                completion_tokens=usage["output_tokens"],
+            )
+        )
+        for usage in served
+    ]
     assert len(served) > 1
-    logged_call_type, logged_input, logged_output, logged_cost = _logged_once(spend)
-    assert (logged_call_type, logged_input, logged_output) == (call_type, served_input, served_output)
-    assert logged_cost == pytest.approx(input_cost + output_cost)
+    assert _settled_rows(spend, call_type) == [
+        (
+            sum(usage["input_tokens"] for usage in served),
+            sum(usage["output_tokens"] for usage in served),
+            pytest.approx(sum(priced_rounds)),
+        )
+    ]
