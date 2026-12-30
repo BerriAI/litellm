@@ -73,6 +73,10 @@ FORWARDED_DESPITE_DROP_PARAMS: Final = {
     "yet `drop_params=True` forwards it instead of dropping it",
 }
 
+SILENTLY_DROPPED: Final = {
+    "conversation": "LiteLLM drops `conversation` before the Azure request, so the response is not attached to it",
+}
+
 
 def test_param_table_covers_every_responses_api_param() -> None:
     assert (
@@ -91,6 +95,8 @@ def test_responses_params_azure_gpt_6_1_sol(
     gateway: Gateway,
     provider: SharedProvider,
 ) -> None:
+    if param in SILENTLY_DROPPED:
+        pytest.skip(f"BUG: {SILENTLY_DROPPED[param]}")
     if not drop_params and param in REFUSED_DESPITE_AZURE_SUPPORT:
         pytest.skip(f"BUG: {REFUSED_DESPITE_AZURE_SUPPORT[param]}")
     if drop_params and param in FORWARDED_DESPITE_DROP_PARAMS:
