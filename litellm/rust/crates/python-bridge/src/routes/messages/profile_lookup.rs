@@ -1,9 +1,14 @@
-//! The Messages route hook that starts a Bedrock application inference profile lookup while the call's
-//! arguments are prepared, and prices the call as the profile's model once the provider answers.
+//! The Messages route hook that starts a Bedrock application inference profile lookup once the call has
+//! passed the SDK preflight, right before the provider request, and prices the call as the profile's
+//! model once the provider answers.
 
 use std::sync::PoisonError;
 
-use litellm_host::{hooks::CallHooks, lifecycle::ExecutionEvent};
+use litellm_host::{
+    hooks::CallHooks,
+    interceptors::{RequestContext, WireRequest},
+    lifecycle::ExecutionEvent,
+};
 use litellm_host_python::{
     Error, HookStep, PythonCallEvent, PythonOwned, PythonRuntime, effective_py_args,
 };
@@ -21,6 +26,7 @@ pub(super) struct ProfileLookup {
     base: Option<Py<PyDict>>,
     arguments: Option<Py<PyDict>>,
     looked_up: Option<Py<PyDict>>,
+    wire: Option<Box<WireRequest>>,
     hooked: HookedRequest,
 }
 
@@ -30,6 +36,7 @@ impl ProfileLookup {
             base: Some(base.clone().unbind()),
             arguments: None,
             looked_up: None,
+            wire: None,
             hooked,
         }
     }
@@ -47,9 +54,9 @@ impl ProfileLookup {
         &mut self,
         _: Python<'_>,
         result: PyResult<Py<PyAny>>,
-    ) -> PyResult<HookStep<Self, Py<PyDict>>> {
+    ) -> PyResult<HookStep<Self, Box<WireRequest>>> {
         result?;
-        self.arguments
+        self.wire
             .take()
             .map(HookStep::Ready)
             .ok_or_else(|| Error::MissingState.into())
@@ -57,14 +64,19 @@ impl ProfileLookup {
 }
 
 impl CallHooks<PythonRuntime> for ProfileLookup {
-    fn prepare_arguments(
+    fn arguments_prepared(&mut self, py: Python<'_>, arguments: &Py<PyDict>) -> PyResult<()> {
+        self.arguments = Some(arguments.clone_ref(py));
+        Ok(())
+    }
+
+    fn before_provider_request(
         &mut self,
         py: Python<'_>,
-        arguments: Py<PyDict>,
-        _: f64,
-    ) -> PyResult<HookStep<Self, Py<PyDict>>> {
-        let Some(base) = &self.base else {
-            return Ok(HookStep::Ready(arguments));
+        wire: Box<WireRequest>,
+        _: &RequestContext,
+    ) -> PyResult<HookStep<Self, Box<WireRequest>>> {
+        let (Some(base), Some(arguments)) = (self.base.take(), self.arguments.take()) else {
+            return Ok(HookStep::Ready(wire));
         };
         let request = effective_py_args(base.bind(py), arguments.bind(py))?;
         let lookup = py
@@ -72,10 +84,10 @@ impl CallHooks<PythonRuntime> for ProfileLookup {
             .getattr("profile_lookup")?
             .call1((&request,))?;
         if lookup.is_none() {
-            return Ok(HookStep::Ready(arguments));
+            return Ok(HookStep::Ready(wire));
         }
         self.looked_up = Some(request.unbind());
-        self.arguments = Some(arguments);
+        self.wire = Some(wire);
         Ok(HookStep::Await(lookup.unbind(), Self::resume))
     }
 
@@ -100,6 +112,7 @@ impl PythonOwned for ProfileLookup {
         self.base = None;
         self.arguments = None;
         self.looked_up = None;
+        self.wire = None;
     }
 
     fn traverse(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {

@@ -28,7 +28,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils import model_cost_table
 from litellm.llms.bedrock.base_aws_llm import AwsAuthError
 from litellm.llms.bedrock import application_inference_profile
-from litellm.llms.bedrock.application_inference_profile import PROFILE_LOOKUP_WORKERS
+from litellm.llms.bedrock.application_inference_profile import PROFILE_LOOKUP_POOL, PROFILE_LOOKUP_WORKERS
 from litellm.llms.bedrock.chat.inference_profile_pricing import request_profile_pricing
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.bedrock_mantle.common_utils import BedrockMantleAuthError
@@ -515,6 +515,39 @@ async def test_bedrock_invoke_profile_arn_without_base_model_costs_what_its_mode
     assert math.isclose(again, by_model_id)
     assert lookups == [f"/inference-profiles/{quote(arn, safe='')}"]
     assert_served_natively(server, count=3)
+
+
+async def _lookup_pool_drained() -> None:
+    every_worker: Final = threading.Barrier(PROFILE_LOOKUP_WORKERS + 1)
+    for _ in range(PROFILE_LOOKUP_WORKERS):
+        PROFILE_LOOKUP_POOL.submit(lambda: every_worker.wait(_HANG_GUARD_SECONDS))
+    await asyncio.to_thread(every_worker.wait, _HANG_GUARD_SECONDS)
+
+
+@pytest.mark.asyncio
+async def test_bedrock_invoke_profile_arn_call_the_sdk_budget_refuses_never_looks_up_its_profile(
+    server: RecordingServer,
+) -> None:
+    arn: Final = _fresh_profile_arn()
+
+    with (
+        recording_service() as control_plane,
+        rebound(litellm, "max_budget", 1.0),
+        rebound(litellm, "_current_cost", 2.0),
+    ):
+        control_plane.expected_requests = None
+        control_plane.default_response = _profile_running(_PROFILE_MODEL)
+        with pytest.raises(litellm.BudgetExceededError):
+            await _rust(
+                server,
+                model=f"bedrock/invoke/anthropic/{arn}",
+                aws_bedrock_control_plane_endpoint=control_plane.base_url,
+            )
+        await _lookup_pool_drained()
+        lookups: Final = [sent.path for sent in control_plane.requests]
+
+    assert lookups == []
+    assert server.requests == []
 
 
 _MOVED_PROFILE_MODEL: Final = "anthropic.claude-opus-4-5-20251101-v1:0"
