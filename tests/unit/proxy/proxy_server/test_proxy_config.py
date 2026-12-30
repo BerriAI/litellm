@@ -420,6 +420,41 @@ async def test_a_rebuild_whose_new_values_match_another_entry_leaves_that_entry_
     assert loaded_groups == {"group-a": ["azure-chat"], "group-b": ["azure-chat"]}
 
 
+def _served_limits(registry: RouterRegistry, limit: str) -> list[object]:
+    deployments: Final = (registry.deployment(model_id) for model_id in registry.names(kind="ids"))
+    return sorted(getattr(deployment.litellm_params, limit) for deployment in deployments if deployment)
+
+
+@pytest.mark.parametrize("limit", ["rpm", "tpm"])
+@pytest.mark.asyncio
+async def test_a_rebuild_whose_new_values_match_another_entry_leaves_that_entry_its_own_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        + "".join(
+            "  - model_name: azure-chat\n"
+            "    litellm_params:\n"
+            "      model: azure/gpt-chat\n"
+            "      api_base: https://azure.invalid\n"
+            f"      api_version: {api_version}\n"
+            f"    {limit}: {value}\n"
+            for api_version, value in (("os.environ/AZURE_API_VERSION", 10), ('"2024-06-01"', 1000))
+        )
+    )
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    registry: Final = router.registry()
+    loaded_limits: Final = _served_limits(registry, limit)
+
+    monkeypatch.setenv("AZURE_API_VERSION", "2024-06-01")
+    await proxy_config._delete_deployment(db_models=[])
+
+    assert loaded_limits == [10, 1000]
+    assert _served_limits(registry, limit) == loaded_limits
+
+
 @pytest.mark.parametrize(
     "second_variable", ["QA_KEPT_VERSION", "QA_CHANGED_VERSION"], ids=["different-variables", "identical-entries"]
 )

@@ -6341,7 +6341,7 @@ def _serves_another_entry(router: Router, rebuilt: Deployment, served_id: str) -
     if rebuilt_id is None or rebuilt_id == served_id:
         return False
     existing: Final = router.registry().deployment(rebuilt_id)
-    return existing is not None and existing.model_info != rebuilt.model_info
+    return existing is not None and (existing.model_info != rebuilt.model_info or not _router_serves(router, rebuilt))
 
 
 def _config_model_key(model: object) -> str | None:
