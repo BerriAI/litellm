@@ -1984,6 +1984,29 @@ async def _logs_flushed() -> None:
     await GLOBAL_LOGGING_WORKER.flush()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entrypoint", ["sdk_async", "sdk_sync", "router_async", "router_sync"])
+async def test_custom_native_stream_hook_gets_the_stream_timeout(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch, entrypoint: str
+) -> None:
+    handler: Final = NativeStreamContentLLM()
+    _use_custom_handler(monkeypatch, handler)
+    limits: Final = {"timeout": 60.0, "stream_timeout": 1.5}
+    contents: Final = [{"role": "user", "parts": [{"text": "ping"}]}]
+    router: Final = _limits_router({"model": "native_image_test/native-model", **limits}, {})
+
+    match entrypoint:
+        case "sdk_async" | "sdk_sync":
+            request: Final = {"model": "native_image_test/native-model", "contents": contents, **limits}
+            await _read_frames(await _open_custom_stream(entrypoint == "sdk_async", request))
+        case "router_async":
+            await _read_frames(await router.agenerate_content_stream(model="chat-group", contents=contents))
+        case "router_sync":
+            await _read_frames(router.generate_content_stream(model="chat-group", contents=contents))
+
+    assert handler.requests[-1]["timeout"] == 1.5
+
+
 @pytest.mark.parametrize("hook", ["generator", "async-generator", "async-def-returning-an-iterator"])
 @pytest.mark.asyncio
 async def test_custom_native_stream_hook_gets_the_gemini_request_and_streams_its_chunks_as_gemini_sse(
