@@ -30,7 +30,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reaso
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.types.llms.openai import ChatCompletionUsageBlock
-from litellm.types.utils import ModelResponse, ModelResponseStream, PromptTokensDetailsWrapper
+from litellm.types.utils import ModelInfoBase, ModelResponse, ModelResponseStream, PromptTokensDetailsWrapper
 
 _PROVIDER_FIELDS: Final = TypeAdapter(dict[str, object])
 _THINK_ON_EFFORTS: Final = frozenset({"low", "medium", "high"})
@@ -98,6 +98,11 @@ def _holds_a_loaded_value(row: object) -> bool:
     )
 
 
+_FIELDS_MODEL_INFO_NEVER_READS_FROM_A_ROW: Final = frozenset({"supported_openai_params", "supports_sampling_params"})
+_MODEL_INFO_FIELDS: Final = (
+    frozenset(ModelInfoBase.__required_keys__ | ModelInfoBase.__optional_keys__)
+    - _FIELDS_MODEL_INFO_NEVER_READS_FROM_A_ROW
+)
 _SERVER_REPORTED_FIELDS: Final = (
     "max_tokens",
     "max_input_tokens",
@@ -346,6 +351,10 @@ class OllamaModelInfo(BaseLLMModelInfo):
         return len(OllamaModelInfo._static_rows(model)) > 0
 
     @staticmethod
+    def names_an_ollama_row(model: str) -> bool:
+        return OllamaModelInfo._is_static_ollama_model(model)
+
+    @staticmethod
     def is_in_loaded_cost_map(model: str) -> bool:
         """Whether the loaded cost map has a row for the model. A row that holds only what a router or
         ``register_model`` wrote does not count."""
@@ -366,14 +375,14 @@ class OllamaModelInfo(BaseLLMModelInfo):
         )
         return own if own or not unmapped else None
 
-    def _registration_to_complete(self, model: str) -> tuple[str, Mapping[str, object]] | None:
-        from litellm.utils import (
-            catalog_with_runtime_registrations,
-            lists_any,
-            live_model_cost_rows,
-            runtime_registration,
-        )
+    def completes_a_registration(self, model: str) -> bool:
+        return self._registration_to_complete(model) is not None
 
+    def _registration_to_complete(self, model: str) -> tuple[str, Mapping[str, object]] | None:
+        from litellm.utils import catalog_with_runtime_registrations, live_model_cost_rows, runtime_registration
+
+        if self.is_in_loaded_cost_map(model):
+            return None
         live: Final = live_model_cost_rows()
         registered: Final = catalog_with_runtime_registrations()
         keys: Final = tuple(
@@ -382,7 +391,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
         registrations: Final = self._own_registrations(
             tuple((key, runtime_registration(key, live if key in live else registered)) for key in keys)
         )
-        if not registrations or lists_any(keys):
+        if not registrations:
             return None
         written_by_register_model: Final = tuple((key, row) for key, row in registrations if key in registered)
         if not written_by_register_model:
@@ -397,8 +406,12 @@ class OllamaModelInfo(BaseLLMModelInfo):
         registration: Mapping[str, object],
     ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
         runtime: Final = looked_up.value if isinstance(looked_up, FailedLookup) else looked_up
-        registered: Final = {field: value for field, value in registration.items() if value is not None}
-        merged: Final = {**runtime, **registered, "key": key}
+        registered: Final = {
+            field: value
+            for field, value in registration.items()
+            if value is not None and field not in _FIELDS_MODEL_INFO_NEVER_READS_FROM_A_ROW
+        }
+        merged: Final = {**dict.fromkeys(_MODEL_INFO_FIELDS), **runtime, **registered, "key": key}
         return FailedLookup(merged) if isinstance(looked_up, FailedLookup) else merged
 
     def look_up_server_reported_model_info(
