@@ -36,9 +36,9 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_chat_uses_native_structured_output,
     bedrock_cleaned_output_schema,
     bedrock_native_output_retry_requested,
+    bedrock_runtime_user_profile_fields,
     bedrock_supports_per_turn_effort,
     bedrock_supports_tool_search,
-    bedrock_user_profile_fields,
     deployment_model_info,
     get_anthropic_beta_from_headers,
     normalize_bedrock_opus_output_config_effort,
@@ -286,7 +286,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
                 provider="bedrock_invoke",
                 supports_per_turn_effort=bedrock_supports_per_turn_effort(model, litellm_params),
             ),
-            **bedrock_user_profile_fields(headers),
+            **bedrock_runtime_user_profile_fields(headers, model, litellm_params),
         }
 
     def transform_extra_body(

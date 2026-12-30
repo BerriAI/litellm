@@ -1616,7 +1616,7 @@ async def test_anthropic_user_profile_id_prefers_the_admin_mapping_over_the_clie
     updated: Final = await _request_data_added_by_the_proxy(
         {},
         request_headers,
-        {},
+        {"forward_anthropic_user_profile_id": True},
         UserAPIKeyAuth(api_key="hashed-key", user_id="test-user", metadata=key_metadata, team_metadata=team_metadata),
     )
 
@@ -1711,6 +1711,45 @@ async def test_malformed_stored_team_profile_is_skipped() -> None:
         provider_specific_header=updated.get("provider_specific_header"), custom_llm_provider="anthropic"
     )
     assert forwarded.get(USER_PROFILE_ID_HEADER) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("general_settings", "key_metadata", "sent", "expected"),
+    [
+        ({}, {}, {}, None),
+        ({"forward_anthropic_user_profile_id": True}, {}, {}, "uprof_client"),
+        ({}, {"anthropic_user_profile_id": "uprof_key"}, {}, "uprof_key"),
+        ({"forward_anthropic_user_profile_id": True}, {"anthropic_user_profile_id": "uprof_key"}, {}, "uprof_key"),
+        ({}, {}, {"api_key": "caller-anthropic-key"}, "uprof_client"),
+    ],
+    ids=[
+        "client_id_dropped_by_default",
+        "client_id_forwarded_when_the_admin_opts_in",
+        "key_pin_applies_without_the_setting",
+        "key_pin_beats_the_client_id_with_the_setting",
+        "callers_own_key_keeps_its_id",
+    ],
+)
+async def test_a_client_profile_id_reaches_claude_only_when_the_admin_opts_in_or_the_caller_owns_the_credential(
+    general_settings: dict[str, object],
+    key_metadata: dict[str, str],
+    sent: dict[str, object],
+    expected: str | None,
+) -> None:
+    updated: Final = await _request_data_added_by_the_proxy(
+        sent,
+        {USER_PROFILE_ID_HEADER: "uprof_client"},
+        general_settings,
+        UserAPIKeyAuth(api_key="hashed-key", user_id="test-user", metadata=key_metadata),
+    )
+
+    forwarded: Final = ProviderSpecificHeaderUtils.get_provider_specific_headers(
+        model=_flagged_claude_row_on("anthropic"),
+        provider_specific_header=updated.get("provider_specific_header"),
+        custom_llm_provider="anthropic",
+    )
+    assert forwarded.get(USER_PROFILE_ID_HEADER) == expected
 
 
 @pytest.mark.asyncio
@@ -1870,19 +1909,12 @@ async def test_caller_credentials_keep_body_profiles_without_changing_shared_cre
         {"additionalModelRequestFields": {"user_profile_id": "uprof_client"}},
         {"extra_body": {"user_profile_id": "uprof_client"}},
         {"extra_body": {"additionalModelRequestFields": {"user_profile_id": "uprof_client"}}},
-        {
-            "provider_specific_header": {
-                "custom_llm_provider": "bedrock_mantle,openai",
-                "extra_headers": {USER_PROFILE_ID_HEADER: "uprof_client"},
-            }
-        },
     ],
     ids=[
         "top-level",
         "additional-model-request-fields",
         "extra-body",
         "extra-body-additional-model-request-fields",
-        "provider-specific-header",
     ],
 )
 @pytest.mark.parametrize("credential", [{"api_key": "caller-bedrock-key"}, _CALLER_AWS_KEYS, {}])
@@ -1900,153 +1932,11 @@ async def test_a_caller_credential_keeps_the_profile_id_it_sent_in_a_body_field(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("user_api_key_dict", "caller_providers", "custom_llm_provider", "model", "expected"),
-    [
-        (_PINNED_KEY, "anthropic,openai", "openai", "gpt-5.5", {"x-trace": "t1", "Authorization": "Bearer caller-token"}),
-        (_PINNED_KEY, "openai", "openai", "gpt-5.5", {"x-trace": "t1", "Authorization": "Bearer caller-token"}),
-        (
-            _PINNED_KEY,
-            "vertex_ai,openai",
-            "vertex_ai",
-            "gemini-3-pro",
-            {"x-trace": "t1", "Authorization": "Bearer caller-token", "anthropic-beta": "beta-1"},
-        ),
-        (
-            _PINNED_KEY,
-            "vertex_ai,openai",
-            "vertex_ai",
-            "claude-sonnet-5-5",
-            {"x-trace": "t1", "anthropic-beta": "beta-1", USER_PROFILE_ID_HEADER: "uprof_key"},
-        ),
-        (
-            _PINNED_KEY,
-            "anthropic,openai",
-            "anthropic",
-            "claude-sonnet-5-5",
-            {"x-trace": "t1", "anthropic-beta": "beta-1", USER_PROFILE_ID_HEADER: "uprof_key"},
-        ),
-        (
-            UserAPIKeyAuth(api_key="hashed-key", user_id="test-user"),
-            "anthropic,openai",
-            "anthropic",
-            "claude-sonnet-5-5",
-            {
-                "x-trace": "t1",
-                "Authorization": "Bearer caller-token",
-                USER_PROFILE_ID_HEADER: "uprof_client",
-                "anthropic-beta": "beta-1",
-            },
-        ),
-    ],
-    ids=[
-        "pinned-key-other-provider",
-        "pinned-key-other-provider-only",
-        "pinned-key-vertex-other-model",
-        "pinned-key-vertex-claude",
-        "pinned-key-claude",
-        "unpinned-key",
-    ],
-)
-async def test_a_callers_own_provider_specific_headers_reach_the_provider_beside_the_proxys(
-    user_api_key_dict: UserAPIKeyAuth,
-    caller_providers: str,
-    custom_llm_provider: str,
-    model: str,
-    expected: dict[str, str],
-) -> None:
-    caller_header: Final = {
-        "custom_llm_provider": caller_providers,
-        "extra_headers": {
-            "x-trace": "t1",
-            "Authorization": "Bearer caller-token",
-            "Anthropic-User-Profile-Id": "uprof_client",
-        },
-    }
-    updated: Final = await _request_data_added_by_the_proxy(
-        {"provider_specific_header": caller_header}, {"anthropic-beta": "beta-1"}, {}, user_api_key_dict
-    )
-    forwarded: Final = ProviderSpecificHeaderUtils.get_provider_specific_headers(
-        model=model,
-        provider_specific_header=updated.get("provider_specific_header"),
-        custom_llm_provider=custom_llm_provider,
-    )
-    assert forwarded == expected
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "malformed",
-    [
-        {"custom_llm_provider": "anthropic", "extra_headers": {USER_PROFILE_ID_HEADER: 5}},
-        {"custom_llm_provider": "anthropic"},
-        {"custom_llm_provider": ["anthropic"], "extra_headers": {USER_PROFILE_ID_HEADER: "uprof_client"}},
-        "anthropic",
-    ],
-    ids=["non-string-header-value", "no-extra-headers", "non-string-provider", "not-an-object"],
-)
-async def test_a_malformed_caller_provider_specific_header_is_dropped_and_the_rest_still_reach_the_provider(
-    malformed: object,
-) -> None:
-    updated: Final = await _request_data_added_by_the_proxy(
-        {
-            "provider_specific_header": [
-                malformed,
-                {"custom_llm_provider": "anthropic", "extra_headers": {"x-trace": "t1"}},
-            ]
-        },
-        {"anthropic-beta": "beta-1"},
-        {},
-        _PINNED_KEY,
-    )
-    forwarded: Final = ProviderSpecificHeaderUtils.get_provider_specific_headers(
-        model="claude-sonnet-5-5",
-        provider_specific_header=updated.get("provider_specific_header"),
-        custom_llm_provider="anthropic",
-    )
-    assert forwarded == {"x-trace": "t1", "anthropic-beta": "beta-1", USER_PROFILE_ID_HEADER: "uprof_key"}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "request_headers", [{}, {"anthropic-beta": "beta-1"}], ids=["caller-entry-only", "beside-proxy-entries"]
-)
-async def test_the_router_isolates_the_deployment_on_a_callers_conditional_authorization(
-    request_headers: dict[str, str],
-) -> None:
-    from litellm.router_rust.invoke.shaping import forwarded_caller_authorization
-
-    updated: Final = await _request_data_added_by_the_proxy(
-        {
-            "extra_headers": {"x-trace": "1"},
-            "provider_specific_header": {
-                "custom_llm_provider": "anthropic",
-                "extra_headers": {"Authorization": "Bearer caller-token"},
-                "configured_credential_headers": ["x-trace"],
-            },
-        },
-        request_headers,
-        {},
-    )
-    sent: Final = ProviderSpecificHeaderUtils.get_provider_specific_headers(
-        updated.get("provider_specific_header"),
-        "anthropic",
-        native_anthropic_messages=True,
-        model="claude-sonnet-5-5",
-        configured_headers=updated["extra_headers"],
-    )
-    isolated_on: Final = forwarded_caller_authorization(
-        updated, {"litellm_params": {"custom_llm_provider": "anthropic", "model": "claude-sonnet-5-5"}}
-    )
-    assert sent.get("Authorization") == isolated_on == "Bearer caller-token"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
     "model_info,sent",
-    [({"base_model": "claude-sonnet-5-5"}, (None, "uprof_key")), ({}, ("Bearer caller-token", None))],
+    [({"base_model": "claude-sonnet-5-5"}, (None, "uprof_key")), ({}, (None, None))],
     ids=["base_model_flagged", "no_base_model"],
 )
-async def test_a_routed_unlisted_claude_takes_the_pin_over_a_callers_authorization_when_its_base_model_is_flagged(
+async def test_a_pinned_keys_provider_specific_header_authorization_never_reaches_a_routed_unlisted_claude(
     model_info: dict[str, str], sent: tuple[str | None, str | None]
 ) -> None:
     import httpx
@@ -11896,34 +11786,6 @@ def test_a_caller_anthropic_oauth_token_keeps_its_own_profile_id_only_where_the_
     assert forwarded.get("anthropic-user-profile-id") == expected
 
 
-@pytest.mark.parametrize(
-    "scoped_authorization,sent",
-    [
-        (f"Bearer {SK_ANT}oat01-caller", "uprof_caller"),
-        ("Bearer caller-gateway-token", "uprof_deployment"),
-    ],
-    ids=["scoped_oauth_token_keeps_the_callers_id", "scoped_non_oauth_header_yields_to_the_deployment"],
-)
-def test_a_caller_oauth_token_in_provider_specific_header_keeps_the_callers_profile_id_on_an_unpinned_key(
-    scoped_authorization: str, sent: str
-) -> None:
-    data: Final[dict[str, object]] = {  # mutable-ok: the function under test writes into it
-        "provider_specific_header": {
-            "custom_llm_provider": "anthropic",
-            "extra_headers": {"authorization": scoped_authorization, "anthropic-user-profile-id": "uprof_caller"},
-        }
-    }
-    add_provider_specific_headers_to_request(data=data, headers={})
-
-    forwarded: Final = ProviderSpecificHeaderUtils.get_provider_specific_headers(
-        model="claude-sonnet-5-5",
-        provider_specific_header=data["provider_specific_header"],
-        custom_llm_provider="anthropic",
-        configured_headers={"anthropic-user-profile-id": "uprof_deployment"},
-    )
-    assert {**{"anthropic-user-profile-id": "uprof_deployment"}, **forwarded}["anthropic-user-profile-id"] == sent
-
-
 @pytest.mark.parametrize("authorization_header_name", ["authorization", "Authorization"])
 @pytest.mark.parametrize("caller_profile", [None, "", "uprof_caller"])
 def test_a_raw_oauth_looking_header_is_forwarded_as_before_and_keeps_the_pin(
@@ -11984,7 +11846,10 @@ def test_anthropic_user_profile_id_stays_off_non_claude_models_on_claude_provide
 def test_a_deployment_profile_id_beats_the_client_header_but_not_the_admin_pin(pin: str | None, sent: str) -> None:
     data: Final[dict[str, object]] = {}  # mutable-ok: the function under test writes into it
     add_provider_specific_headers_to_request(
-        data=data, headers={"anthropic-user-profile-id": "uprof_client"}, user_profile_id=pin
+        data=data,
+        headers={"anthropic-user-profile-id": "uprof_client"},
+        user_profile_id=pin,
+        forwards_client_user_profile_id=True,
     )
     deployment_headers: Final = {"Anthropic-User-Profile-Id": "uprof_deployment"}
 
@@ -12052,7 +11917,7 @@ def test_a_completion_sends_the_client_profile_id_to_claude_models_unless_the_de
     upstream: Final = respx_mock.route(host="profile-test.services.ai.azure.com").respond(json=dict(reply))
     proxy_request_data: Final[dict[str, object]] = {}  # mutable-ok: the function under test writes into it
     add_provider_specific_headers_to_request(
-        data=proxy_request_data, headers={"anthropic-user-profile-id": "uprof_client"}
+        data=proxy_request_data, headers={"anthropic-user-profile-id": "uprof_client"}, forwards_client_user_profile_id=True
     )
 
     litellm.completion(
@@ -12066,49 +11931,6 @@ def test_a_completion_sends_the_client_profile_id_to_claude_models_unless_the_de
 
     assert upstream.call_count == 1
     assert upstream.calls[0].request.headers.get_list("anthropic-user-profile-id") == ([sent] if sent else [])
-
-
-@pytest.mark.parametrize(
-    "deployment_headers,sent",
-    [({"anthropic-user-profile-id": "uprof_deployment"}, "uprof_deployment"), ({}, "uprof_client")],
-    ids=["deployment_id_beats_client_id", "client_id_alone"],
-)
-@pytest.mark.parametrize(
-    "request_headers",
-    [{}, {"anthropic-user-profile-id": "uprof_client"}],
-    ids=["provider_specific_header_only", "provider_specific_header_and_request_header"],
-)
-def test_a_client_profile_id_in_provider_specific_header_yields_to_the_deployment_and_is_sent_once(
-    monkeypatch: pytest.MonkeyPatch,
-    respx_mock: respx.MockRouter,
-    deployment_headers: Mapping[str, str],
-    sent: str,
-    request_headers: dict[str, str],
-) -> None:
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    litellm.in_memory_llm_clients_cache.flush_cache()
-    upstream: Final = respx_mock.route(host="profile-test.services.ai.azure.com").respond(
-        json=dict(_ANTHROPIC_MESSAGE_REPLY)
-    )
-    proxy_request_data: Final[dict[str, object]] = {  # mutable-ok: the function under test writes into it
-        "provider_specific_header": {
-            "custom_llm_provider": "azure_ai",
-            "extra_headers": {"Anthropic-User-Profile-Id": "uprof_client"},
-        }
-    }
-    add_provider_specific_headers_to_request(data=proxy_request_data, headers=request_headers)
-
-    litellm.completion(
-        model="azure_ai/claude-sonnet-5-5",
-        messages=[{"role": "user", "content": "Say OK"}],
-        api_base=f"{_FOUNDRY_BASE}/anthropic",
-        api_key="foundry-key",
-        extra_headers=dict(deployment_headers),
-        **proxy_request_data,
-    )
-
-    assert upstream.call_count == 1
-    assert upstream.calls[0].request.headers.get_list("anthropic-user-profile-id") == [sent]
 
 
 @pytest.mark.asyncio
@@ -12230,65 +12052,6 @@ async def test_a_caller_api_key_skips_the_pin_only_when_anthropic_receives_it(
     assert len(received) == 1
     credentials: Final = {name: received[0].headers.get_list(name) for name in ("x-api-key", "authorization")}
     assert credentials == {"x-api-key": [], "authorization": [], sent_credential[0]: [sent_credential[1]]}
-    assert received[0].headers.get_list("anthropic-user-profile-id") == [sent_profile]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("route", ["messages", "chat"])
-@pytest.mark.parametrize(
-    "deployment_header_name,sent_credential,sent_profile",
-    [
-        ("authorization", f"Bearer {SK_ANT}oat01-caller", "uprof_client"),
-        ("Authorization", f"Bearer {SK_ANT}oat01-deployment", "uprof_key"),
-    ],
-    ids=["caller_token_replaces_the_deployment_token", "deployment_token_wins_the_merge"],
-)
-async def test_the_pin_follows_the_oauth_token_that_survives_a_caller_scoped_authorization(
-    route: str, deployment_header_name: str, sent_credential: str, sent_profile: str
-) -> None:
-    import httpx
-
-    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-
-    caller_token: Final = f"{SK_ANT}oat01-caller"
-    updated: Final = await _request_data_added_by_the_proxy(
-        {
-            "api_key": caller_token,
-            "provider_specific_header": {
-                "custom_llm_provider": "anthropic",
-                "extra_headers": {"authorization": f"Bearer {caller_token}"},
-            },
-        },
-        {USER_PROFILE_ID_HEADER: "uprof_client"},
-        {},
-        _PINNED_KEY,
-    )
-    received: Final[list[httpx.Request]] = []  # mutable-ok: the fake Anthropic endpoint records what the proxy sent
-
-    def anthropic_answers(request: httpx.Request) -> httpx.Response:
-        received.append(request)
-        return httpx.Response(status_code=200, json=dict(_ANTHROPIC_MESSAGE_REPLY), request=request)
-
-    upstream: Final = AsyncHTTPHandler(transport=httpx.MockTransport(anthropic_answers))
-    call: Final[dict[str, object]] = {
-        "model": "anthropic/claude-sonnet-5-5",
-        "messages": [{"role": "user", "content": "Say OK"}],
-        "max_tokens": 8,
-        "api_key": caller_token,
-        "extra_headers": {deployment_header_name: f"Bearer {SK_ANT}oat01-deployment"},
-        "client": upstream,
-        "provider_specific_header": updated["provider_specific_header"],
-    }
-    try:
-        if route == "chat":
-            await litellm.acompletion(**call)
-        else:
-            await litellm.anthropic.messages.acreate(**call)
-    finally:
-        await upstream.close()
-
-    assert len(received) == 1
-    assert received[0].headers.get_list("authorization") == [sent_credential]
     assert received[0].headers.get_list("anthropic-user-profile-id") == [sent_profile]
 
 
@@ -12553,19 +12316,8 @@ async def test_foundry_chat_keeps_the_pin_when_a_configured_credential_can_authe
 )
 @pytest.mark.parametrize(
     "sent,request_headers",
-    [
-        ({}, {USER_PROFILE_ID_HEADER: "uprof_client"}),
-        (
-            {
-                "provider_specific_header": {
-                    "custom_llm_provider": "azure_ai",
-                    "extra_headers": {"Anthropic-User-Profile-Id": "uprof_client"},
-                }
-            },
-            {},
-        ),
-    ],
-    ids=["profile_header", "mixed_case_provider_specific_header"],
+    [({}, {USER_PROFILE_ID_HEADER: "uprof_client"})],
+    ids=["profile_header"],
 )
 async def test_foundry_messages_keeps_the_pin_when_a_configured_api_key_authenticates(
     deployment_headers: dict[str, str],

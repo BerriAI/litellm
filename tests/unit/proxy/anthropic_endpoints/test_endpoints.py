@@ -1448,6 +1448,7 @@ def test_count_tokens_sends_the_user_profile_id_inference_would_send(
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(litellm, "anthropic_key", None)
     monkeypatch.setattr(litellm, "api_key", None)
+    monkeypatch.setitem(proxy_server.general_settings, "forward_anthropic_user_profile_id", True)
     expected_profile: Final = (
         key_metadata.get("anthropic_user_profile_id")
         if configured_api_key and "authorization" in client_headers
@@ -1463,6 +1464,24 @@ def test_count_tokens_sends_the_user_profile_id_inference_would_send(
             for name, value in {**_ANTHROPIC_CLAUDE, "model": "anthropic/claude-sonnet-5-5"}.items()
             if configured_api_key or "authorization" not in client_headers or name != "api_key"
         },
+    )
+
+    assert response.json() == {"input_tokens": 77, "litellm_count_source": "provider"}, response.text
+
+
+def test_count_tokens_drops_a_client_profile_id_on_the_proxys_credential_unless_the_admin_opts_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_BASE", "ANTHROPIC_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(litellm, "anthropic_key", None)
+    monkeypatch.setattr(litellm, "api_key", None)
+    response: Final = _count_on_claude(
+        monkeypatch,
+        _count_api_expecting(None),
+        {"anthropic-user-profile-id": "uprof_client"},
+        caller=UserAPIKeyAuth(metadata={}),
+        claude={**_ANTHROPIC_CLAUDE, "model": "anthropic/claude-sonnet-5-5"},
     )
 
     assert response.json() == {"input_tokens": 77, "litellm_count_source": "provider"}, response.text

@@ -7938,6 +7938,7 @@ async def test_a_mantle_count_rejecting_the_forwarded_user_profile_id_answers_wi
     region_hints: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setitem(litellm.proxy.proxy_server.general_settings, "forward_anthropic_user_profile_id", True)
     response, sent = await _count_on_a_bridged_provider_count_api(
         {"messages": [{"role": "user", "content": "Read the README"}]},
         monkeypatch,
@@ -9732,6 +9733,7 @@ def test_count_routes_send_the_claude_count_api_the_user_profile_id_inference_wo
         )
 
     _route_to_one_deployment({**litellm_params, "extra_headers": deployment_headers}, monkeypatch)
+    monkeypatch.setitem(litellm.proxy.proxy_server.general_settings, "forward_anthropic_user_profile_id", True)
     monkeypatch.setitem(
         app.dependency_overrides,
         user_api_key_auth,

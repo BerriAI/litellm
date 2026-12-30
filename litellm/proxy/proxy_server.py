@@ -887,6 +887,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     anthropic_user_profile_id,
     anthropic_user_profile_id_in_headers,
     drop_client_set_user_api_key_fields,
+    forwards_client_anthropic_user_profile_id,
     parse_litellm_settings_drop_params,
     pinned_anthropic_user_profile_id,
     request_routing_metadata,
@@ -16486,7 +16487,7 @@ def _count_user_profile_id(
     return (
         pinned_user_profile_id
         or anthropic_user_profile_id_in_headers(deployment_litellm_params)
-        or client_user_profile_id
+        or (client_user_profile_id if forwards_client_anthropic_user_profile_id(general_settings) else None)
     )
 
 
@@ -23434,6 +23435,7 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "always_include_stream_usage": "Boolean",
         "return_raw_model_name": "Boolean",
         "forward_client_headers_to_llm_api": "Boolean",
+        "forward_anthropic_user_profile_id": "Boolean",
         "customer_budget_response_headers": "Boolean",
         "mcp_required_fields": "List",
         "mcp_disabled_capabilities": "List",

@@ -3416,6 +3416,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         None,
         description="If True, forwards client headers (e.g. Authorization) to the LLM API. Required for Claude Code with Max subscription.",
     )
+    forward_anthropic_user_profile_id: bool | None = Field(
+        None,
+        description="If True, a client's anthropic-user-profile-id header reaches Claude on requests the proxy's own credentials authenticate. Off by default, since Anthropic's docs say to take the id from the gateway's record of the end customer and never from a value the client sends. A key or team metadata.anthropic_user_profile_id pin applies either way, and a caller's own provider credentials keep the caller's id.",
+    )
     skill_scanner: SkillScannerConfig | None = Field(
         None, description="Opt-in external scanner for manual admin review of skill submissions"
     )

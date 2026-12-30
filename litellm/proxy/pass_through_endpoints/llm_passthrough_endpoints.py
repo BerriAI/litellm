@@ -183,7 +183,11 @@ from litellm.proxy.common_utils.token_count_log import (
     logged_provider_token_count,
     rejected_token_count,
 )
-from litellm.proxy.litellm_pre_call_utils import anthropic_user_profile_id, pinned_anthropic_user_profile_id
+from litellm.proxy.litellm_pre_call_utils import (
+    anthropic_user_profile_id,
+    forwards_client_anthropic_user_profile_id,
+    pinned_anthropic_user_profile_id,
+)
 from litellm.proxy.pass_through_endpoints.injected_stream_usage import (
     stream_usage_relay,
     without_injected_usage_frames,
@@ -3827,13 +3831,16 @@ def _pinned_profile_header(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, st
 def _vertex_upstream_headers(
     dropped_anthropic_betas: frozenset[str],
     pinned_profile: Mapping[str, str],
-    keeps_profile_header: bool,
+    keeps_client_profile_header: bool,
     headers: Mapping[str, str],
 ) -> Mapping[str, str]:
     without_betas: Final = _without_dropped_anthropic_betas(dropped_anthropic_betas, headers)
-    if keeps_profile_header:
-        return override_headers(without_betas, pinned_profile)
-    return {name: value for name, value in without_betas.items() if name.lower() != ANTHROPIC_USER_PROFILE_ID_HEADER}
+    client_headers: Final = (
+        without_betas
+        if keeps_client_profile_header
+        else {name: value for name, value in without_betas.items() if name.lower() != ANTHROPIC_USER_PROFILE_ID_HEADER}
+    )
+    return override_headers(client_headers, pinned_profile)
 
 
 def _targets_vertex_claude(path: str) -> bool:
@@ -4100,8 +4107,13 @@ async def _relay_vertex_call(
         upstream_headers_filter=partial(
             _vertex_upstream_headers,
             _vertex_dropped_anthropic_betas(general_settings, request.headers),
-            {} if headers_passed_through else _pinned_profile_header(user_api_key_dict),
-            headers_passed_through or _targets_vertex_claude(updated_url.path),
+            {}
+            if headers_passed_through or not _targets_vertex_claude(updated_url.path)
+            else _pinned_profile_header(user_api_key_dict),
+            headers_passed_through
+            or (
+                _targets_vertex_claude(updated_url.path) and forwards_client_anthropic_user_profile_id(general_settings)
+            ),
         ),
         upstream_request_filter=partial(
             _with_vertex_request_labels, _vertex_label_placement(request.method, updated_url.path)

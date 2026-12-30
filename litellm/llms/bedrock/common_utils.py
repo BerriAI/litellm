@@ -1912,6 +1912,21 @@ def bedrock_user_profile_fields(headers: Mapping[str, object]) -> Mapping[str, s
     return MappingProxyType({"user_profile_id": profile_id} if isinstance(profile_id, str) and profile_id else {})
 
 
+def bedrock_runtime_user_profile_fields(
+    headers: Mapping[str, object], model: str, litellm_params: Mapping[str, object]
+) -> Mapping[str, str]:
+    from litellm.litellm_core_utils.get_provider_specific_headers import (
+        deployment_base_model,
+        takes_anthropic_user_profile_id,
+    )
+
+    fields: Final = bedrock_user_profile_fields(headers)
+    if not fields:
+        return fields
+    base_model: Final = deployment_base_model(litellm_params, litellm_params.get("model_info"))
+    return fields if takes_anthropic_user_profile_id(model, "bedrock", base_model) else MappingProxyType({})
+
+
 def get_bedrock_base_model(model: str) -> str:
     """
     Get the base model from the given model name.

@@ -28,7 +28,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
 from starlette.datastructures import Headers
 from starlette.requests import HTTPConnection
-from typing_extensions import NotRequired, ReadOnly, TypedDict
+from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger, verbose_proxy_logger
@@ -531,6 +531,7 @@ from litellm.types.llms.anthropic import (
     ANTHROPIC_OAUTH_TOKEN_PREFIX,
     ANTHROPIC_USER_PROFILE_ID_HEADER,
     ANTHROPIC_USER_PROFILE_ID_METADATA_KEY,
+    FORWARD_ANTHROPIC_USER_PROFILE_ID_SETTING,
 )
 from litellm.types.router import (
     BaggageMappedTagsStamp,
@@ -1069,6 +1070,10 @@ def _warn_on_unusable_profile_pins(user_api_key_dict: UserAPIKeyAuth) -> None:
             user_api_key_dict.key_alias,
             user_api_key_dict.team_id,
         )
+
+
+def forwards_client_anthropic_user_profile_id(general_settings: Mapping[str, object] | None) -> bool:
+    return general_settings is not None and general_settings.get(FORWARD_ANTHROPIC_USER_PROFILE_ID_SETTING) is True
 
 
 def anthropic_user_profile_id(
@@ -4108,6 +4113,7 @@ async def add_litellm_data_to_request(
         headers=_headers,
         user_profile_id=pinned_anthropic_user_profile_id(user_api_key_dict),
         caller_user_profile_id=caller_body_profile,
+        forwards_client_user_profile_id=forwards_client_anthropic_user_profile_id(general_settings),
     )
     caller_fields: Final = _caller_credential_fields(_REQUEST_FIELDS.validate_python(data))
     data["proxy_server_request"]["caller_credential_fields"] = caller_fields  # rebind-ok: data is an out-param
@@ -6020,101 +6026,6 @@ def _caller_anthropic_user_profile_id(params: Mapping[str, object]) -> str | Non
     )
 
 
-_PROVIDER_SPECIFIC_HEADER: Final = TypeAdapter(ProviderSpecificHeader)
-
-
-class _CallerProviderSpecificHeader(TypedDict):
-    custom_llm_provider: ReadOnly[str]
-    extra_headers: ReadOnly[Mapping[str, str]]
-    native_anthropic_messages_only: NotRequired[ReadOnly[bool]]
-
-
-_CALLER_PROVIDER_SPECIFIC_HEADER: Final = TypeAdapter(_CallerProviderSpecificHeader)
-
-
-def _caller_provider_specific_header(entry: object) -> ProviderSpecificHeader | None:
-    try:
-        return _PROVIDER_SPECIFIC_HEADER.validate_python(_CALLER_PROVIDER_SPECIFIC_HEADER.validate_python(entry))
-    except PydanticValidationError:
-        return None
-
-
-def _caller_profile_and_other_headers(
-    header: ProviderSpecificHeader,
-) -> tuple[Mapping[str, str], Mapping[str, str], tuple[str, ...]]:
-    return (
-        {
-            ANTHROPIC_USER_PROFILE_ID_HEADER: value
-            for name, value in header["extra_headers"].items()
-            if name.lower() == ANTHROPIC_USER_PROFILE_ID_HEADER
-        },
-        {
-            name: value
-            for name, value in header["extra_headers"].items()
-            if name.lower() != ANTHROPIC_USER_PROFILE_ID_HEADER
-        },
-        tuple(provider.strip() for provider in header["custom_llm_provider"].split(",")),
-    )
-
-
-def _scoped_caller_entries(
-    header: ProviderSpecificHeader, variants: tuple[tuple[str, Mapping[str, str], Mapping[str, bool]], ...]
-) -> tuple[ProviderSpecificHeader, ...]:
-    return tuple(
-        _PROVIDER_SPECIFIC_HEADER.validate_python(
-            {**header, "custom_llm_provider": scope, "extra_headers": extra_headers, **flags}
-        )
-        for scope, extra_headers, flags in variants
-        if scope and extra_headers
-    )
-
-
-def _caller_entries_beside_a_pin(
-    header: ProviderSpecificHeader, pinned_providers: frozenset[str]
-) -> tuple[ProviderSpecificHeader, ...]:
-    profile, headers, providers = _caller_profile_and_other_headers(header)
-    credentials: Final = {name: value for name, value in headers.items() if _is_credential_header(name)}
-    unpinned_profile_providers: Final = ANTHROPIC_USER_PROFILE_ID_PROVIDERS - pinned_providers
-    return _scoped_caller_entries(
-        header,
-        (
-            (
-                header["custom_llm_provider"],
-                {name: value for name, value in headers.items() if name not in credentials},
-                {},
-            ),
-            (",".join(provider for provider in providers if provider not in pinned_providers), credentials, {}),
-            (
-                ",".join(provider for provider in providers if provider in pinned_providers),
-                credentials,
-                {"non_user_profile_id_models_only": True},
-            ),
-            (",".join(provider for provider in providers if provider in unpinned_profile_providers), profile, {}),
-        ),
-    )
-
-
-def _caller_entries_without_a_pin(
-    header: ProviderSpecificHeader, caller_credential_providers: frozenset[str]
-) -> tuple[ProviderSpecificHeader, ...]:
-    profile, headers, providers = _caller_profile_and_other_headers(header)
-    authenticating: Final = caller_credential_providers | (
-        ANTHROPIC_OAUTH_FORWARD_PROVIDERS if _anthropic_bearer_oauth_credentials(headers) else frozenset[str]()
-    )
-    return _scoped_caller_entries(
-        header,
-        (
-            (header["custom_llm_provider"], headers, {}),
-            (
-                ",".join(provider for provider in providers if provider not in authenticating),
-                profile,
-                {"yields_to_configured": True},
-            ),
-            (",".join(provider for provider in providers if provider in authenticating), profile, {}),
-        ),
-    )
-
-
 def _user_profile_id_header(
     providers: frozenset[str], user_profile_id: str | None, yields_to_configured: bool = False
 ) -> ProviderSpecificHeader:
@@ -6195,6 +6106,7 @@ def add_provider_specific_headers_to_request(
     headers: Mapping[str, str],
     user_profile_id: str | None = None,
     caller_user_profile_id: str | None = None,
+    forwards_client_user_profile_id: bool = False,
 ) -> bool:
     from litellm.llms.anthropic.common_utils import is_anthropic_oauth_key
     from litellm.llms.chatgpt.common_utils import select_chatgpt_client_credential_headers
@@ -6230,6 +6142,7 @@ def add_provider_specific_headers_to_request(
     caller_api_key_providers: Final = _providers_on_caller_credentials(request_fields)
     caller_credential_providers: Final = caller_oauth_providers | caller_api_key_providers
     caller_profile: Final = headers.get(ANTHROPIC_USER_PROFILE_ID_HEADER, caller_user_profile_id)
+    client_profile: Final = headers.get(ANTHROPIC_USER_PROFILE_ID_HEADER) if forwards_client_user_profile_id else None
 
     typesafe_danger_zone_headers: Final = {
         header: value
@@ -6253,7 +6166,7 @@ def add_provider_specific_headers_to_request(
             ),
             _user_profile_id_header(
                 ANTHROPIC_USER_PROFILE_ID_PROVIDERS - caller_credential_providers,
-                user_profile_id or headers.get(ANTHROPIC_USER_PROFILE_ID_HEADER),
+                user_profile_id or client_profile,
                 yields_to_configured=user_profile_id is None,
             ),
             _user_profile_id_header(caller_api_key_providers - caller_oauth_providers, caller_profile),
@@ -6280,7 +6193,7 @@ def add_provider_specific_headers_to_request(
             ),
             _profile_by_which_oauth_token_is_sent(
                 caller_oauth_providers,
-                user_profile_id or headers.get(ANTHROPIC_USER_PROFILE_ID_HEADER),
+                user_profile_id or client_profile,
                 caller_bearer_oauth_credentials,
                 sends_the_callers_token=False,
                 yields_to_configured=user_profile_id is None,
@@ -6306,25 +6219,8 @@ def add_provider_specific_headers_to_request(
         if scoped_header["extra_headers"]
     ]
 
-    caller_entries: Final = tuple(
-        itertools.chain.from_iterable(
-            _caller_entries_beside_a_pin(entry, ANTHROPIC_USER_PROFILE_ID_PROVIDERS - caller_credential_providers)
-            if user_profile_id
-            else _caller_entries_without_a_pin(entry, caller_credential_providers)
-            for entry in map(
-                _caller_provider_specific_header,
-                _request_entries(
-                    cast(  # cast-ok: widening an untyped dict value to object is always sound, it is validated next
-                        object, data.get("provider_specific_header")
-                    )
-                ),
-            )
-            if entry is not None
-        )
-    )
-    entries: Final = [*caller_entries, *scoped_headers]
-    if entries:
-        data["provider_specific_header"] = entries[0] if len(entries) == 1 else entries
+    if scoped_headers:
+        data["provider_specific_header"] = scoped_headers[0] if len(scoped_headers) == 1 else scoped_headers
     return any(
         anthropic_oauth_token_from_header(value) is not None for value in anthropic_oauth_credential_headers.values()
     )

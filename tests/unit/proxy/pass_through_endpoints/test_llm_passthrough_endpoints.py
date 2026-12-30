@@ -993,7 +993,7 @@ _VERTEX_CLAUDE_COUNT_TOKENS_PATH: Final = (
 @pytest.mark.parametrize(
     ("metadata", "model_path", "caller_headers", "profile_header", "sent_profile_id"),
     [
-        pytest.param({}, _VERTEX_DEPLOYMENT_PATH, {}, "anthropic-user-profile-id", "uprof_caller", id="no-pin"),
+        pytest.param({}, _VERTEX_DEPLOYMENT_PATH, {}, "anthropic-user-profile-id", None, id="no-pin"),
         pytest.param(
             _VERTEX_PINNED_PROFILE,
             _VERTEX_DEPLOYMENT_PATH,
@@ -1060,6 +1060,36 @@ def test_vertex_pass_through_sends_the_pinned_user_profile_id_or_the_callers(
         f"/vertex_ai/{model_path}",
         json=_VERTEX_CLAUDE_BODY,
         headers={"x-litellm-api-key": "sk-caller", profile_header: "uprof_caller", **caller_headers},
+    )
+
+    assert (response.status_code, response.json()) == (200, _VERTEX_CLAUDE_REPLY)
+    assert upstream.calls.last.request.headers.get("anthropic-user-profile-id") == sent_profile_id
+
+
+@pytest.mark.parametrize(("forwards", "sent_profile_id"), [(False, None), (True, "uprof_caller")], ids=["off", "on"])
+def test_vertex_pass_through_forwards_the_callers_profile_id_only_when_the_admin_opts_in(
+    vertex_proxy: TestClient,
+    respx_mock: "respx.MockRouter",
+    monkeypatch: pytest.MonkeyPatch,
+    forwards: bool,
+    sent_profile_id: str | None,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    async def authenticate(request: object, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key)
+
+    monkeypatch.setattr(proxy_server, "user_custom_auth", authenticate)
+    monkeypatch.setitem(proxy_server.general_settings, "forward_anthropic_user_profile_id", forwards)
+    upstream: Final = respx_mock.post(f"https://aiplatform.googleapis.com/{_VERTEX_DEPLOYMENT_PATH}").mock(
+        return_value=httpx.Response(200, json=_VERTEX_CLAUDE_REPLY)
+    )
+
+    response: Final = vertex_proxy.post(
+        f"/vertex_ai/{_VERTEX_DEPLOYMENT_PATH}",
+        json=_VERTEX_CLAUDE_BODY,
+        headers={"x-litellm-api-key": "sk-caller", "anthropic-user-profile-id": "uprof_caller"},
     )
 
     assert (response.status_code, response.json()) == (200, _VERTEX_CLAUDE_REPLY)

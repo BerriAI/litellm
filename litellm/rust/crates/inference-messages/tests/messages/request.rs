@@ -1850,12 +1850,15 @@ async fn the_provider_prefix_is_stripped_exactly_once(
 }
 
 #[rstest]
-#[case::bedrock_invoke("bedrock")]
-#[case::bedrock_mantle("bedrock_mantle")]
+#[case::bedrock_invoke_model_that_takes_it("bedrock", true, Some("uprof_caller"))]
+#[case::bedrock_invoke_model_that_rejects_it("bedrock", false, None)]
+#[case::bedrock_mantle("bedrock_mantle", true, Some("uprof_caller"))]
 #[tokio::test]
 async fn a_user_profile_header_reaches_bedrock_as_the_body_field(
     call: MessagesCall,
     #[case] provider: &str,
+    #[case] takes_profile_id: bool,
+    #[case] sent: Option<&str>,
 ) {
     let upstream = upstream([message_response()]).await;
 
@@ -1864,12 +1867,25 @@ async fn a_user_profile_header_reaches_bedrock_as_the_body_field(
         api_key: Some("sk".into()),
         api_base: Some(upstream.uri()),
         extra_headers: headers([("Anthropic-User-Profile-Id", "uprof_caller")]),
+        shaping: MessagesShaping {
+            capabilities: MessagesModelCapabilities {
+                supports_anthropic_user_profile_id: takes_profile_id,
+                ..call.shaping.capabilities
+            },
+            ..call.shaping
+        },
         ..call
     })
     .await;
 
     let request = only_request(&upstream).await;
-    assert_eq!(request.json()["user_profile_id"], "uprof_caller");
+    assert_eq!(
+        request
+            .json()
+            .get("user_profile_id")
+            .and_then(Value::as_str),
+        sent
+    );
     assert!(
         request
             .header_values("anthropic-user-profile-id")

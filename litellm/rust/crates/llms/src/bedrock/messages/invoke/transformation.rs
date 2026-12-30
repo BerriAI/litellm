@@ -390,6 +390,12 @@ impl MessagesDialect for BedrockInvokeMessagesConfig {
             &request::BEDROCK_INVOKE_REQUEST_SETTINGS,
         )?;
         let (profile_id, headers) = request::take_user_profile_id(headers);
+        let profile_id = profile_id.filter(|_| {
+            context
+                .thinking
+                .capabilities
+                .supports_anthropic_user_profile_id
+        });
         let extra = request::with_user_profile_id_field(request.params.extra, profile_id);
         Ok((
             MessagesRequest {
@@ -922,9 +928,10 @@ mod tests {
     #[case::mixed_case(&[("Anthropic-User-Profile-Id", "uprof_caller")], Some("uprof_caller"))]
     #[case::empty(&[("anthropic-user-profile-id", "")], None)]
     #[case::absent(&[], None)]
-    fn the_user_profile_header_becomes_the_invoke_body_field(
+    fn the_user_profile_header_becomes_the_invoke_body_field_on_models_that_take_it(
         #[case] profile: &[(&str, &str)],
         #[case] expected: Option<&str>,
+        #[values(true, false)] takes_profile_id: bool,
     ) {
         let forwarded = profile
             .iter()
@@ -937,7 +944,13 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}],
         }))
         .unwrap();
-        let context = MessagesTransformContext::new(MessagesModelCapabilities::default(), false);
+        let context = MessagesTransformContext::new(
+            MessagesModelCapabilities {
+                supports_anthropic_user_profile_id: takes_profile_id,
+                ..MessagesModelCapabilities::default()
+            },
+            false,
+        );
 
         let (request, headers) = BedrockInvokeMessagesConfig
             .finalize_request(request, forwarded, &context)
@@ -946,7 +959,7 @@ mod tests {
 
         assert_eq!(
             body.get("user_profile_id").and_then(Value::as_str),
-            expected
+            expected.filter(|_| takes_profile_id)
         );
         assert_eq!(headers, vec![("x-other".to_string(), "keep".to_string())]);
     }

@@ -111,8 +111,8 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_model_supports_regex_lookaround,
     bedrock_native_output_format,
     bedrock_native_output_retry_requested,
+    bedrock_runtime_user_profile_fields,
     bedrock_supports_tool_search,
-    bedrock_user_profile_fields,
     deployment_model_info,
     resolve_bedrock_service_tier,
 )
@@ -3152,7 +3152,7 @@ class AmazonConverseConfig(BaseConfig):
         }
         additional_model_request_fields: Final = {
             **additional_request_params,
-            **bedrock_user_profile_fields(headers or {}),
+            **bedrock_runtime_user_profile_fields(headers or {}, model, litellm_params or {}),
         }
         if additional_model_request_fields:
             data["additionalModelRequestFields"] = additional_model_request_fields
