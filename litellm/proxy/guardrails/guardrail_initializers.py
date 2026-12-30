@@ -228,6 +228,9 @@ def initialize_hide_secrets(litellm_params: LitellmParams, guardrail: Guardrail)
 
     _secret_detection_object: Final = _ENTERPRISE_SecretDetection(
         detect_secrets_config=litellm_params.detect_secrets_config,
+        scan_timeout_seconds=litellm_params.scan_timeout_seconds,
+        scan_timeout_fallback=litellm_params.scan_timeout_fallback,
+        clean_scan_cache=litellm_params.clean_scan_cache,
         event_hook=litellm_params.mode,
         guardrail_name=guardrail.get("guardrail_name", ""),
         default_on=litellm_params.default_on,

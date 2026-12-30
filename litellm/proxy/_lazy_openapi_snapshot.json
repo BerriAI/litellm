@@ -7302,6 +7302,26 @@
               }
             },
             {
+              "description": "Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity.",
+              "in": "query",
+              "name": "entity_limit",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "maximum": 5000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity.",
+                "title": "Entity Limit"
+              }
+            },
+            {
               "description": "Include per-entity usage and key counts.",
               "in": "query",
               "name": "include_entity_breakdown",
@@ -21782,6 +21802,17 @@
               ],
               "description": "Threshold configuration for Lakera guardrail categories"
             },
+            "clean_scan_cache": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/HideSecretsCleanScanCache"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "For guardrail='hide-secrets': Redis that shares the sha256 digests of texts that scanned clean across workers and pods. Unset keeps the cache per worker"
+            },
             "credentials": {
               "anyOf": [
                 {
@@ -22235,6 +22266,29 @@
               ],
               "description": "When True, this pre_call guardrail always evaluates the request as it was before any guardrail in this hook ran, regardless of its position in the guardrails list -- so the YAML order of guardrails can never change whether this one blocks. Use only for block-only guardrails: any data this guardrail returns is discarded, same contract as run_in_parallel, since an earlier guardrail's masking must not be undone by this one.",
               "title": "Scan Raw Request"
+            },
+            "scan_timeout_fallback": {
+              "default": "fail_closed",
+              "description": "For guardrail='hide-secrets': what happens when a scan passes scan_timeout_seconds. 'fail_closed' (default) refuses the request with a 503. 'fail_open' logs a critical error and forwards it unredacted",
+              "enum": [
+                "fail_closed",
+                "fail_open"
+              ],
+              "title": "Scan Timeout Fallback",
+              "type": "string"
+            },
+            "scan_timeout_seconds": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "For guardrail='hide-secrets': longest a request's secret scan may take, in seconds. Unset means no limit",
+              "title": "Scan Timeout Seconds"
             },
             "scan_tool_calls_as_text": {
               "anyOf": [
@@ -23395,6 +23449,67 @@
           "title": "HTTPValidationError",
           "type": "object"
         },
+        "HideSecretsCleanScanCache": {
+          "additionalProperties": true,
+          "description": "Redis connection for the clean-scan digests Hide Secrets shares across workers and pods. Fields past the\nones listed (``url``, ``ssl``, sentinel or cluster settings) go to the Redis client as they do for\n``coordination_redis``, and ``os.environ/`` references resolve at startup.",
+          "properties": {
+            "host": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Redis host",
+              "title": "Host"
+            },
+            "password": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Redis password",
+              "title": "Password"
+            },
+            "port": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Redis port",
+              "title": "Port"
+            },
+            "socket_timeout": {
+              "default": 1.0,
+              "description": "Seconds to wait on Redis before the guardrail treats the lookup as a miss and scans",
+              "exclusiveMinimum": 0.0,
+              "title": "Socket Timeout",
+              "type": "number"
+            },
+            "ttl_seconds": {
+              "default": 86400,
+              "description": "How long a clean-scan digest stays shared in Redis, in seconds (default one day)",
+              "exclusiveMinimum": 0.0,
+              "title": "Ttl Seconds",
+              "type": "integer"
+            }
+          },
+          "title": "HideSecretsCleanScanCache",
+          "type": "object"
+        },
         "JsonValue": {},
         "LakeraCategoryThresholds": {
           "additionalProperties": true,
@@ -24005,6 +24120,17 @@
               "exclusiveMinimum": 0.0,
               "title": "Chunk Budget Chars",
               "type": "integer"
+            },
+            "clean_scan_cache": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/HideSecretsCleanScanCache"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "For guardrail='hide-secrets': Redis that shares the sha256 digests of texts that scanned clean across workers and pods. Unset keeps the cache per worker"
             },
             "client_id": {
               "anyOf": [
@@ -25340,6 +25466,29 @@
               ],
               "description": "When True, this pre_call guardrail always evaluates the request as it was before any guardrail in this hook ran, regardless of its position in the guardrails list -- so the YAML order of guardrails can never change whether this one blocks. Use only for block-only guardrails: any data this guardrail returns is discarded, same contract as run_in_parallel, since an earlier guardrail's masking must not be undone by this one.",
               "title": "Scan Raw Request"
+            },
+            "scan_timeout_fallback": {
+              "default": "fail_closed",
+              "description": "For guardrail='hide-secrets': what happens when a scan passes scan_timeout_seconds. 'fail_closed' (default) refuses the request with a 503. 'fail_open' logs a critical error and forwards it unredacted",
+              "enum": [
+                "fail_closed",
+                "fail_open"
+              ],
+              "title": "Scan Timeout Fallback",
+              "type": "string"
+            },
+            "scan_timeout_seconds": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "For guardrail='hide-secrets': longest a request's secret scan may take, in seconds. Unset means no limit",
+              "title": "Scan Timeout Seconds"
             },
             "scan_tool_calls_as_text": {
               "anyOf": [

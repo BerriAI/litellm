@@ -27,6 +27,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import cache, partial
 from types import MappingProxyType, ModuleType
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, Optional, TypeVar
@@ -50,7 +51,10 @@ from litellm.proxy.guardrails._content_utils import (
     walk_user_text,
 )
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.proxy.guardrails.guardrail_hooks.hide_secrets import HideSecretsCleanScanCache
 from litellm.types.utils import GenericGuardrailAPIInputs
+
+from .secret_detection_shared_cache import SharedCleanScans, build_shared_clean_scans, clean_scan_key_prefix
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -65,15 +69,60 @@ _masked_entity_count: ContextVar[Optional[dict[str, int]]] = ContextVar(
     "hide_secrets_masked_entity_count", default=None
 )
 
+# Set when a scan ran past scan_timeout_seconds under fail_open, so the run is logged as unscanned.
+_scan_timed_out: ContextVar[bool] = ContextVar("hide_secrets_scan_timed_out", default=False)
+
 # detect-secrets keeps its plugin and filter settings in a process-wide
 # singleton that transient_settings rewrites per scan, so scans cannot run
 # concurrently. One worker thread keeps that serialization while moving the
 # CPU-bound scan off the event loop, where it used to stall health checks.
 _scan_lock: Final = threading.Lock()
 _scan_executor: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hide-secrets-scan")
-_DEFAULT_SCAN_TIMEOUT_SECONDS: Final = 30.0
 
 _T = TypeVar("_T")
+
+_Findings = tuple[Mapping[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _CollectScanInputs:
+    texts: list[str]  # mutable-ok: walk_user_text hands out each text it would scan only through its callbacks
+
+
+@dataclass(frozen=True, slots=True)
+class _UseScanResults:
+    findings: Mapping[bytes, _Findings]
+
+
+# A request is redacted in three steps: a walk on the event loop collects the texts it would scan, the scan
+# thread scans the ones no worker has scanned clean yet, and a second walk on the loop rewrites the request from
+# those results. The thread never touches the request, so a scan that runs out of time leaves it as it came.
+_scan_plan: ContextVar[_CollectScanInputs | _UseScanResults | None] = ContextVar("hide_secrets_scan_plan", default=None)
+
+
+@contextlib.contextmanager
+def _planned(plan: _CollectScanInputs | _UseScanResults) -> Generator[None, None, None]:
+    token: Final = _scan_plan.set(plan)
+    try:
+        yield
+    finally:
+        _scan_plan.reset(token)
+
+
+def _digest(text: str) -> bytes:
+    return hashlib.sha256(text.encode()).digest()
+
+
+@dataclass(frozen=True, slots=True)
+class _ScanBudget:
+    stop: threading.Event
+    deadline: float | None
+
+    def remaining(self) -> float | None:
+        return None if self.deadline is None else max(0.0, self.deadline - time.monotonic())
+
+    def abandoned(self) -> bool:
+        return self.stop.is_set() or (self.deadline is not None and time.monotonic() >= self.deadline)
 
 _custom_plugins_path = "file://" + os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "secrets_plugins"
@@ -849,81 +898,150 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
     def __init__(
         self,
         detect_secrets_config: Optional[Mapping[str, object]] = None,
-        scan_timeout_seconds: float = _DEFAULT_SCAN_TIMEOUT_SECONDS,
+        scan_timeout_seconds: float | None = None,
+        scan_timeout_fallback: Literal["fail_closed", "fail_open"] = "fail_closed",
+        clean_scan_cache: HideSecretsCleanScanCache | SharedCleanScans | None = None,
         **kwargs,
     ):
-        if scan_timeout_seconds <= 0:
+        if scan_timeout_seconds is not None and scan_timeout_seconds <= 0:
             raise ValueError("scan_timeout_seconds must be positive")
         self.user_defined_detect_secrets_config = detect_secrets_config
-        self._scan_timeout_seconds = scan_timeout_seconds
+        self._scan_timeout_seconds: Final = scan_timeout_seconds
+        self._scan_timeout_fallback: Final = scan_timeout_fallback
         self._detect_secrets_config: Final = _resolve_detect_secrets_config(
             detect_secrets_config
         )
         with contextlib.suppress(ModuleNotFoundError):  # without detect-secrets installed each scan raises this
             _build_plugin_lookup()
         self._clean_scans: OrderedDict[bytes, None] = OrderedDict()
+        self._clean_scans_lock: Final = threading.Lock()
+        self._shared_clean_scans: Final = (
+            build_shared_clean_scans(clean_scan_cache)
+            if isinstance(clean_scan_cache, HideSecretsCleanScanCache)
+            else clean_scan_cache
+        )
+        self._clean_scan_key_prefix: Final = (
+            "" if clean_scan_cache is None else clean_scan_key_prefix(self._detect_secrets_config)
+        )
         super().__init__(**kwargs)
 
-    async def _run_scan_off_loop(self, work: Callable[[], _T]) -> _T:
-        """Run one request's redaction in the scan thread, failing closed on timeout.
+    def _is_clean(self, digest: bytes) -> bool:
+        with self._clean_scans_lock:
+            if digest not in self._clean_scans:
+                return False
+            self._clean_scans.move_to_end(digest)
+            return True
 
-        A scan that runs past the deadline cannot be interrupted, so the
-        request is refused instead of forwarded unscanned, and work that is
-        still queued when its deadline passes is skipped rather than run. A
-        cancelled request still finishes redacting before the cancellation
-        surfaces, because the request is logged either way.
-        """
-        deadline: Final = time.monotonic() + self._scan_timeout_seconds
-
-        def run() -> _T:
-            if time.monotonic() >= deadline:
-                raise TimeoutError("hide secrets scan deadline passed while queued")
-            return work()
-
-        context: Final = contextvars.copy_context()
-        scan: Final = asyncio.get_running_loop().run_in_executor(_scan_executor, context.run, run)
-        try:
-            return await asyncio.wait_for(asyncio.shield(scan), timeout=self._scan_timeout_seconds)
-        except TimeoutError:
-            raise GuardrailRaisedException(
-                guardrail_name=self.guardrail_name or GUARDRAIL_NAME,
-                message=(
-                    f"Hide secrets scan did not finish within {self._scan_timeout_seconds:g} seconds, "
-                    "so the request was refused rather than forwarded unscanned."
-                ),
-                status_code=503,
-            ) from None
-        except asyncio.CancelledError:
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(
-                    asyncio.shield(scan), timeout=max(0.0, deadline - time.monotonic())
-                )
-            raise
+    def _remember_clean(self, digests: Iterable[bytes]) -> None:
+        with self._clean_scans_lock:
+            for digest in digests:
+                self._clean_scans[digest] = None
+            while len(self._clean_scans) > _CLEAN_SCAN_CACHE_SIZE:
+                self._clean_scans.popitem(last=False)
 
     def scan_message_for_secrets(self, message_content: str) -> list[dict[str, str]]:
+        plan: Final = _scan_plan.get()
+        if isinstance(plan, _CollectScanInputs):
+            plan.texts.append(message_content)
+            return []
+        digest: Final = _digest(message_content)
+        if isinstance(plan, _UseScanResults) and digest in plan.findings:
+            return [dict(secret) for secret in plan.findings[digest]]
+        return [dict(secret) for secret in self._scan(message_content, digest)]
+
+    def _scan(self, text: str, digest: bytes) -> _Findings:
         from detect_secrets.settings import transient_settings
 
-        with _scan_lock:
-            digest: Final = hashlib.sha256(message_content.encode()).digest()
-            if digest in self._clean_scans:
-                self._clean_scans.move_to_end(digest)
-                return []
-            with transient_settings(self._detect_secrets_config):
-                _register_plugin_classes()
-                found: Final = _scan_lines(
-                    (*message_content.splitlines(), *_quoted_assignments(message_content))
-                )
+        if self._is_clean(digest):
+            return ()
+        with _scan_lock, transient_settings(self._detect_secrets_config):
+            _register_plugin_classes()
+            found: Final = _scan_lines((*text.splitlines(), *_quoted_assignments(text)))
+        if not found:
+            self._remember_clean((digest,))
+        return tuple(
+            {"type": secret_type, "value": value}
+            for value, secret_type in sorted(found, key=lambda pair: (-len(pair[0]), pair[1], pair[0]))
+        )
 
-            if not found:
-                self._clean_scans[digest] = None
-                if len(self._clean_scans) > _CLEAN_SCAN_CACHE_SIZE:
-                    self._clean_scans.popitem(last=False)
-            return [
-                {"type": secret_type, "value": value}
-                for value, secret_type in sorted(
-                    found, key=lambda pair: (-len(pair[0]), pair[1], pair[0])
-                )
-            ]
+    def _scan_texts(self, texts: Mapping[bytes, str], budget: _ScanBudget) -> Mapping[bytes, _Findings] | None:
+        """Scan each text in the scan thread, stopping before the next one once the request gave up on it."""
+        scanned: Final = tuple(
+            (digest, self._scan(text, digest))
+            for digest, text in itertools.takewhile(lambda _: not budget.abandoned(), texts.items())
+        )
+        return MappingProxyType(dict(scanned)) if len(scanned) == len(texts) else None
+
+    def _on_scan_timeout(self) -> None:
+        if self._scan_timeout_fallback == "fail_open":
+            verbose_proxy_logger.critical(
+                "Hide secrets scan did not finish within %gs and scan_timeout_fallback is fail_open, "
+                "so the request was forwarded without redaction. guardrail_name=%s",
+                self._scan_timeout_seconds,
+                self.guardrail_name,
+            )
+            _scan_timed_out.set(True)
+            return
+        raise GuardrailRaisedException(
+            guardrail_name=self.guardrail_name or GUARDRAIL_NAME,
+            message=(
+                f"Hide secrets scan did not finish within {self._scan_timeout_seconds:g} seconds, "
+                "so the request was refused rather than forwarded unscanned."
+            ),
+            status_code=503,
+        )
+
+    async def _redact(self, redact: Callable[[], _T]) -> _T | None:
+        """Run ``redact`` with every scan it needs done in the scan thread. Returns None when the scan ran out
+        of time under fail_open, leaving what ``redact`` rewrites as it came. In parallel mode the scan stays
+        inline, so guardrails running beside this one cannot read the request before it is redacted."""
+        if self.run_in_parallel:
+            return redact()
+        budget: Final = _ScanBudget(
+            stop=threading.Event(),
+            deadline=None if self._scan_timeout_seconds is None else time.monotonic() + self._scan_timeout_seconds,
+        )
+        collected: Final = _CollectScanInputs(texts=[])
+        with _planned(collected):
+            _ = redact()
+        texts: Final = MappingProxyType({_digest(text): text for text in collected.texts})
+        unknown: Final = tuple(digest for digest in texts if not self._is_clean(digest))
+        shared: Final = (
+            frozenset[bytes]()
+            if self._shared_clean_scans is None
+            else await self._shared_clean_scans.clean(self._clean_scan_key_prefix, unknown)
+        )
+        self._remember_clean(shared)
+        to_scan: Final = MappingProxyType({digest: texts[digest] for digest in unknown if digest not in shared})
+        if not to_scan:
+            return self._finish(redact, texts, MappingProxyType({}))
+        scan: Final = asyncio.get_running_loop().run_in_executor(
+            _scan_executor, contextvars.copy_context().run, partial(self._scan_texts, to_scan, budget)
+        )
+        try:
+            scanned: Final = await asyncio.wait_for(asyncio.shield(scan), timeout=budget.remaining())
+        except asyncio.TimeoutError:
+            budget.stop.set()
+            return self._on_scan_timeout()
+        except asyncio.CancelledError:
+            # A cancelled request is still logged, so it finishes redacting before the cancellation surfaces.
+            with contextlib.suppress(asyncio.TimeoutError):
+                late: Final = await asyncio.wait_for(asyncio.shield(scan), timeout=budget.remaining())
+                if late is not None:
+                    _ = self._finish(redact, texts, late)
+            budget.stop.set()
+            raise
+        if scanned is None:
+            return self._on_scan_timeout()
+        return self._finish(redact, texts, scanned)
+
+    def _finish(self, redact: Callable[[], _T], texts: Mapping[bytes, str], scanned: Mapping[bytes, _Findings]) -> _T:
+        if self._shared_clean_scans is not None:
+            self._shared_clean_scans.share(
+                self._clean_scan_key_prefix, (digest for digest, findings in scanned.items() if not findings)
+            )
+        with _planned(_UseScanResults(findings={**dict.fromkeys(texts, ()), **scanned})):
+            return redact()
 
     def redact_text(self, text: str, source: str = "message") -> str:
         """Replace every detected secret in ``text`` with ``[REDACTED]`` and
@@ -1006,8 +1124,9 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         if not texts or not any(texts):
             return inputs
         _masked_entity_count.set({})
-        redacted: Final = await self._run_scan_off_loop(lambda: [self.redact_text(text) for text in texts])
-        return {**inputs, "texts": redacted}
+        _scan_timed_out.set(False)
+        redacted: Final = await self._redact(lambda: [self.redact_text(text) for text in texts])
+        return inputs if redacted is None else {**inputs, "texts": redacted}
 
     def _redact_request(self, data: dict[str, object], *, skip_tool_message: bool) -> int:
         return walk_user_text(
@@ -1048,22 +1167,18 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         call_type: str,  # "completion", "embeddings", "image_generation", "moderation"
     ):
         _masked_entity_count.set(None)
+        _scan_timed_out.set(False)
         if await self.should_run_check(user_api_key_dict) is False:
             return
 
         _masked_entity_count.set({})
 
-        # Covers multimodal list content + Responses-API input. In parallel
-        # mode the scan stays inline, so guardrails running beside this one
-        # cannot read the request before it is redacted.
-        redact: Final = partial(
-            self._redact_request,
-            data,
-            skip_tool_message=effective_skip_tool_message_for_guardrail(self),
+        # Covers multimodal list content + Responses-API input.
+        inspected: Final = await self._redact(
+            partial(self._redact_request, data, skip_tool_message=effective_skip_tool_message_for_guardrail(self))
         )
-        inspected = redact() if self.run_in_parallel else await self._run_scan_off_loop(redact)
 
-        if inspected == 0:
+        if not inspected:
             # Image-only, empty-text, and unsupported payloads inspected
             # nothing, so recording "allow" would count a run that never
             # looked at any content.
@@ -1090,18 +1205,27 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         """
         counts = _masked_entity_count.get()
         _masked_entity_count.set(None)
-        if counts is None or self.guardrail_name is None:
+        timed_out: Final = _scan_timed_out.get()
+        _scan_timed_out.set(False)
+        if (counts is None and not timed_out) or self.guardrail_name is None:
             return response
         self.add_standard_logging_guardrail_information_to_request_data(
-            guardrail_json_response="mask" if counts else "allow",
+            guardrail_json_response=(
+                f"scan passed scan_timeout_seconds={self._scan_timeout_seconds:g}, "
+                "request forwarded without redaction (scan_timeout_fallback: fail_open)"
+                if timed_out
+                else "mask"
+                if counts
+                else "allow"
+            ),
             request_data=request_data,
-            guardrail_status="success",
+            guardrail_status="guardrail_failed_to_respond" if timed_out else "success",
             duration=duration,
             start_time=start_time,
             end_time=end_time,
             event_type=event_type,
             guardrail_provider=GUARDRAIL_PROVIDER,
-            masked_entity_count=counts,
+            masked_entity_count=None if timed_out else counts,
         )
         return response
 
