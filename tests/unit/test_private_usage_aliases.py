@@ -2731,6 +2731,13 @@ PROXY_ALIAS_CASES: Final = (
     (
         "litellm.proxy.auth.user_api_key_auth",
         "",
+        "_lookup_end_user_and_apply_budget",
+        "lookup_end_user_and_apply_budget",
+        False,
+    ),
+    (
+        "litellm.proxy.auth.user_api_key_auth",
+        "",
         "_run_centralized_common_checks",
         "run_centralized_common_checks",
         False,

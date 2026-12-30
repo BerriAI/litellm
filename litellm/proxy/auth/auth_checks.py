@@ -2019,6 +2019,10 @@ def get_key_end_user_budget_id(key_metadata: Mapping[str, object] | None) -> str
     return budget_id if isinstance(budget_id, str) and budget_id != "" else None
 
 
+def token_end_user_budget_id(token: UserAPIKeyAuth) -> str | None:
+    return get_key_end_user_budget_id(token.metadata)
+
+
 @with_service_target(AUTH_OBJECTS_TARGET)
 async def get_default_end_user_budget(
     prisma_client: PrismaClient | None,
@@ -2169,7 +2173,7 @@ def resolve_effective_team_member_budget(
 
 
 async def resolve_default_end_user_budget(
-    prisma_client: PrismaClient,
+    prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache,
     key_end_user_budget_id: str | None,
     parent_otel_span: Span | None = None,
@@ -2269,20 +2273,26 @@ async def check_end_user_budget(
     if end_user_budget is None:
         return
 
+    await check_end_user_spend(end_user_obj.user_id, end_user_budget, end_user_obj.spend or 0.0)
+
+
+async def check_end_user_spend(
+    end_user_id: str, max_budget: float, fallback_spend: float, held_by_request: float = 0.0
+) -> None:
     from litellm.proxy.proxy_server import get_current_spend
 
     end_user_spend: Final = await get_current_spend(
-        counter_key=end_user_counter(end_user_obj.user_id),
-        fallback_spend=end_user_obj.spend or 0.0,
-        max_budget=end_user_budget,
+        counter_key=end_user_counter(end_user_id),
+        fallback_spend=fallback_spend,
+        max_budget=max_budget,
         fallback_authoritative=True,
     )
     native: Final = _native_budget_decision(
         {
             "check": "end_user",
-            "spend": end_user_spend,
-            "max_budget": end_user_budget,
-            "end_user_id": end_user_obj.user_id,
+            "spend": max(end_user_spend - held_by_request, 0.0),
+            "max_budget": max_budget,
+            "end_user_id": end_user_id,
         }
     )
     if native.refused:
