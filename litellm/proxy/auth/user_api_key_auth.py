@@ -152,7 +152,6 @@ from litellm.proxy.auth.auth_utils import (
     request_fallback_model_names,
     request_fields_for_body_check,
     route_in_additonal_public_routes,
-    routed_fallback_model_names,
 )
 from litellm.proxy.auth.customer_hierarchy_auth import (
     CustomerBudgetExceededError,
@@ -4601,7 +4600,6 @@ async def enforce_key_and_fallback_model_access(
             for target in iter_request_fallback_targets(request_data)
             if (name := fallback_target_model_name(target)) is not None
         )
-        routed_names: Final = routed_fallback_model_names(request_data)
 
         for _name in dict.fromkeys(fallback_names):  # dedupe, preserve order
             await can_key_call_model(
@@ -4611,8 +4609,6 @@ async def enforce_key_and_fallback_model_access(
                 llm_router=llm_router,
                 team_aliases_grant_access=team_aliases_grant_access,
             )
-            if _name not in routed_names:
-                continue
             await is_valid_fallback_model(
                 model=_name,
                 llm_router=llm_router,

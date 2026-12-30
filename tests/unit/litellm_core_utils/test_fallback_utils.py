@@ -1916,3 +1916,30 @@ async def test_acompletion_context_window_fallback_keeps_the_requests_provider_a
     assert response.choices[0].message.content == "fallback answer"
     assert small.call_count == 1
     assert [call.request.headers.get("api-key") for call in large.calls] == ["caller-key"]
+
+
+@pytest.mark.timeout(30, method="thread")
+@pytest.mark.asyncio
+async def test_acompletion_context_window_fallback_bills_the_target_at_its_own_price(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder: Final = _ContextWindowFallbackRecorder()
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "num_retries", None)
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    _ = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=(*_overflow_then_answer(), *_overflow_then_answer())
+    )
+
+    for custom_prices in ({"input_cost_per_token": 1.0, "output_cost_per_token": 1.0}, {}):
+        _ = await python_acompletion(
+            model=SMALL_CONTEXT_MODEL,
+            messages=[{"role": "user", "content": "hello"}],
+            api_key="test-key",
+            context_window_fallback_dict={SMALL_CONTEXT_MODEL: LARGE_CONTEXT_MODEL},
+            **custom_prices,
+        )
+        await _flush_success_logs()
+
+    priced_with_the_requested_models_prices, priced_without = recorder.billed
+    assert priced_with_the_requested_models_prices == priced_without

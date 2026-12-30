@@ -94,7 +94,6 @@ class TestSwaggerChatCompletions:
             "guardrails",
             "caching",
             "num_retries",
-            "context_window_fallback_dict",
             "fallbacks",
         ]
 
@@ -271,7 +270,6 @@ class TestSwaggerChatCompletions:
             "guardrails",
             "caching",
             "num_retries",
-            "context_window_fallback_dict",
             "fallbacks",
         ]
         for field in litellm_fields:

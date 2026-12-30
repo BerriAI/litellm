@@ -1370,23 +1370,9 @@ def _iter_user_config_litellm_params(user_config: object) -> Iterator[Mapping[st
             yield params
 
 
-def _sdk_context_window_fallback_targets(source: object) -> Iterator[str]:
-    fields: Final = as_str_mapping(source)
-    targets: Final = None if fields is None else as_str_mapping(fields.get("context_window_fallback_dict"))
-    if targets is not None:
-        yield from (target for target in targets.values() if isinstance(target, str))
-
-
-def iter_routed_fallback_targets(request_body: Mapping[str, object]) -> Iterator[str | Mapping[str, object]]:
+def iter_request_fallback_targets(request_body: Mapping[str, object]) -> Iterator[str | Mapping[str, object]]:
     for value in _iter_fallback_field_values(request_body):
         yield from _iter_fallback_targets(value, 0)
-
-
-def iter_request_fallback_targets(request_body: Mapping[str, object]) -> Iterator[str | Mapping[str, object]]:
-    for target in iter_routed_fallback_targets(request_body):
-        yield target
-        yield from _sdk_context_window_fallback_targets(target)
-    yield from _sdk_context_window_fallback_targets(request_body)
 
 
 def fallback_target_model_name(target: object) -> str | None:
@@ -1447,21 +1433,6 @@ def request_fallback_model_names(request_body: Mapping[str, object]) -> tuple[st
             for target in iter_request_fallback_targets(request_body)
             if (name := fallback_target_model_name(target)) is not None
         )
-    )
-
-
-def sdk_fallback_model_names(request_body: Mapping[str, object]) -> tuple[str, ...]:
-    nested: Final = chain.from_iterable(
-        _sdk_context_window_fallback_targets(target) for target in iter_routed_fallback_targets(request_body)
-    )
-    return tuple(dict.fromkeys((*nested, *_sdk_context_window_fallback_targets(request_body))))
-
-
-def routed_fallback_model_names(request_body: Mapping[str, object]) -> frozenset[str]:
-    return frozenset(
-        name
-        for target in iter_routed_fallback_targets(request_body)
-        if (name := fallback_target_model_name(target)) is not None
     )
 
 

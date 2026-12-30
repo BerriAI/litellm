@@ -312,7 +312,8 @@ def _context_window_fallback(
 ) -> tuple[_FallbackPlan, _FallbackAttempt]:
     positional: Final[Mapping[str, object]] = inspect.signature(call).bind_partial(*args).arguments
     plan: Final = _fallback_plan({**positional, **without(request_kwargs, "context_window_fallback_dict")})
-    request: Final = filter_internal_params(_REQUEST_KWARGS.validate_python(safe_deep_copy(dict(plan.base_kwargs))))
+    inherited: Final = without(plan.base_kwargs, *_MODEL_BOUND_PARAMS)
+    request: Final = filter_internal_params(_REQUEST_KWARGS.validate_python(safe_deep_copy(inherited)))
     return plan, _FallbackAttempt(
         model=target,
         kwargs={**request, "model": target, "litellm_logging_obj": plan.logging_obj, FALLBACK_ATTEMPT_KWARG: True},

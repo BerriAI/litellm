@@ -214,7 +214,6 @@ from .auth_utils import (
     mark_authentication_failure,
     request_dispatched_to_pass_through_endpoint,
     request_fallback_model_names,
-    sdk_fallback_model_names,
 )
 
 if TYPE_CHECKING:
@@ -1387,12 +1386,6 @@ async def common_checks(
         request=request,
         team_id=valid_token.team_id if valid_token is not None else None,
     )
-    sdk_fallback_models: Final = sdk_fallback_model_names(_typed_request_body(request_body))
-    checked_models: Final = (
-        list(dict.fromkeys(((_model,) if isinstance(_model, str) else tuple(_model or ())) + sdk_fallback_models))
-        if sdk_fallback_models
-        else _model
-    )
 
     skip_all_budget_checks: Final = (
         skip_budget_checks
@@ -1506,11 +1499,11 @@ async def common_checks(
         raise Exception(f"Team={team_object.team_id} is blocked. Update via `/team/unblock` if you're an admin.")
 
     # 2. If team can call model (or key's access_group_ids grant it)
-    if checked_models and team_object:
+    if _model and team_object:
         with tracer.trace("litellm.proxy.auth.common_checks.can_team_access_model"):
             try:
                 await can_team_access_model(
-                    model=checked_models,
+                    model=_model,
                     team_object=team_object,
                     llm_router=llm_router,
                     team_model_aliases=(valid_token.team_model_aliases if valid_token else None),
@@ -1520,7 +1513,7 @@ async def common_checks(
                 if team_denial.type != ProxyErrorTypes.team_model_access_denied:
                     raise
                 if not await key_access_group_grants_model(
-                    model=checked_models,
+                    model=_model,
                     valid_token=valid_token,
                     team_object=team_object,
                     llm_router=llm_router,
@@ -1529,10 +1522,10 @@ async def common_checks(
                     raise
 
     # 2.2. If team member has per-member model scope, enforce it
-    if checked_models and team_object and valid_token and valid_token.user_id:
+    if _model and team_object and valid_token and valid_token.user_id:
         with tracer.trace("litellm.proxy.auth.common_checks.check_team_member_model_access"):
             await check_team_member_model_access(
-                model=checked_models,
+                model=_model,
                 team_object=team_object,
                 valid_token=valid_token,
                 llm_router=llm_router,
@@ -1651,14 +1644,14 @@ async def common_checks(
 
     ## 2.1 If user can call model (if personal key)
     if (
-        checked_models
+        _model
         and team_object is None
         and user_object is not None
         and not (_is_dashboard_session(valid_token) and personal_key_team_model_access_applies(valid_token))
     ):
         with tracer.trace("litellm.proxy.auth.common_checks.can_user_call_model"):
             await can_user_call_model(
-                model=checked_models,
+                model=_model,
                 llm_router=llm_router,
                 user_object=user_object,
                 key_model_aliases=key_model_aliases_for_auth_check(valid_token),
@@ -1700,7 +1693,7 @@ async def common_checks(
     with tracer.trace("litellm.proxy.auth.common_checks.run_project_checks"):
         await _run_project_checks(
             project_object=project_object,
-            _model=checked_models,
+            _model=_model,
             llm_router=llm_router,
             skip_budget_checks=skip_all_budget_checks,
             valid_token=valid_token,
