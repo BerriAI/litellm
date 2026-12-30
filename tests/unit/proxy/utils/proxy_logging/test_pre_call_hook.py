@@ -1247,3 +1247,28 @@ async def test_pre_call_step_runs_a_guardrail_with_only_a_during_call_hook_where
         await proxy_logging.pre_call_hook(
             user_api_key_dict=make_user_api_key_auth(), data=_secret_request(), call_type="pass_through_endpoint"
         )
+
+
+class _AllowingDuringCallOnlyGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="allows", default_on=True, event_hook=GuardrailEventHooks.during_call)
+
+    async def async_moderation_hook(
+        self, data: dict, user_api_key_dict: UserAPIKeyAuth, call_type: CallTypesLiteral
+    ) -> str:
+        return "looks fine"
+
+
+@pytest.mark.asyncio
+async def test_a_passing_during_call_check_before_the_call_forwards_the_request_unchanged(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [_AllowingDuringCallOnlyGuardrail()])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+
+    with route_without_during_call_step():
+        out = await proxy_logging.pre_call_hook(
+            user_api_key_dict=make_user_api_key_auth(), data=_secret_request(), call_type="pass_through_endpoint"
+        )
+
+    assert out["messages"] == _secret_request()["messages"]
