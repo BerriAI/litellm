@@ -470,11 +470,10 @@ class TestEnterpriseCallbackControls:
     @pytest.mark.parametrize(
         ("listed", "stopped"),
         [
-            pytest.param("otel", {"otel"}, id="otel"),
+            pytest.param("otel", {"otel", "logfire"}, id="otel-and-the-unnamed-logfire-logger"),
             pytest.param("opentelemetry", {"otel", "signoz", "langtrace", "logfire"}, id="opentelemetry-legacy"),
             pytest.param("signoz", {"signoz"}, id="signoz"),
             pytest.param("langtrace", {"langtrace"}, id="langtrace"),
-            pytest.param("logfire", {"logfire"}, id="logfire"),
             pytest.param("arize", {"arize"}, id="arize"),
             pytest.param("arize_phoenix", {"arize_phoenix"}, id="arize_phoenix"),
             pytest.param("langfuse_otel", {"langfuse_otel"}, id="langfuse_otel"),

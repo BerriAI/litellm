@@ -8566,7 +8566,7 @@ def build_custom_logger_compatible_class(
             # Use exact type check to avoid matching ArizePhoenixLogger (subclass)
             if type(callback) is OpenTelemetry:
                 return callback
-        _otel_logger = OpenTelemetry(config=otel_config, callback_name="logfire")
+        _otel_logger = OpenTelemetry(config=otel_config)
         _in_memory_loggers.append(_otel_logger)
         return _otel_logger
     elif logging_integration == "dynamic_rate_limiter":

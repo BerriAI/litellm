@@ -1918,7 +1918,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         if self._metric_attr_filter_resolved:
             return
         attributes = self.config.attributes
-        if attributes is None and self.callback_name in (None, "otel", "logfire"):
+        if attributes is None and self.callback_name in (None, "otel"):
             otel_settings: Final = (litellm.callback_settings or {}).get("otel") or {}
             raw: Final[object] = otel_settings.get("attributes") if isinstance(otel_settings, dict) else None
             if raw is not None:
