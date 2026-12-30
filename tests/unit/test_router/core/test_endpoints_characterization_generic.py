@@ -1521,6 +1521,89 @@ async def test_asearch_keeps_the_tools_own_credential_name_over_the_requests(
     assert host.calls[0].kwargs["litellm_credential_name"] == "tool-cred"
 
 
+@pytest.mark.parametrize("blank", [None, ""])
+async def test_asearch_keeps_the_tools_own_aws_keys_over_blank_request_keys(
+    make_core: MakeCore, host: EndpointHost, blank: str | None
+):
+    tools: Final = [
+        {
+            "search_tool_name": "s",
+            "litellm_params": {
+                "search_provider": "agentcore",
+                "aws_access_key_id": "tool-key",
+                "aws_secret_access_key": "tool-secret",
+            },
+        }
+    ]
+    core: Final = make_core(model_list=[deployment("g", "d1")], search_tools=tools)
+    await core.asearch(model="s", query="q", aws_access_key_id=blank, aws_secret_access_key=blank)
+    sent: Final = host.calls[0].kwargs
+    assert (sent["aws_access_key_id"], sent["aws_secret_access_key"]) == ("tool-key", "tool-secret")
+
+
+@pytest.mark.parametrize("blank", [None, ""])
+async def test_asearch_never_mixes_the_tools_session_token_into_a_callers_own_key_pair(
+    make_core: MakeCore, host: EndpointHost, blank: str | None
+):
+    tools: Final = [
+        {
+            "search_tool_name": "s",
+            "litellm_params": {
+                "search_provider": "agentcore",
+                "aws_access_key_id": "tool-key",
+                "aws_secret_access_key": "tool-secret",
+                "aws_session_token": "tool-token",
+            },
+        }
+    ]
+    core: Final = make_core(model_list=[deployment("g", "d1")], search_tools=tools)
+    await core.asearch(
+        model="s",
+        query="q",
+        aws_access_key_id="caller-key",
+        aws_secret_access_key="caller-secret",
+        aws_session_token=blank,
+    )
+    sent: Final = host.calls[0].kwargs
+    assert (sent["aws_access_key_id"], sent["aws_secret_access_key"]) == ("caller-key", "caller-secret")
+    assert sent.get("aws_session_token") == blank
+
+
+@pytest.mark.parametrize("blank", [None, ""])
+async def test_asearch_keeps_the_tools_session_token_when_a_proxy_callers_key_pair_is_not_opted_in(
+    make_core: MakeCore, host: EndpointHost, monkeypatch: pytest.MonkeyPatch, blank: str | None
+):
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    tools: Final = [
+        {
+            "search_tool_name": "s",
+            "litellm_params": {
+                "search_provider": "agentcore",
+                "aws_access_key_id": "tool-key",
+                "aws_secret_access_key": "tool-secret",
+                "aws_session_token": "tool-token",
+            },
+        }
+    ]
+    core: Final = make_core(model_list=[deployment("g", "d1")], search_tools=tools)
+    await core.asearch(
+        model="s",
+        query="q",
+        aws_access_key_id="caller-key",
+        aws_secret_access_key="caller-secret",
+        aws_session_token=blank,
+        metadata={"user_api_key_auth": UserAPIKeyAuth(api_key="<API_KEY>")},
+    )
+    sent: Final = host.calls[0].kwargs
+    assert (sent["aws_access_key_id"], sent["aws_secret_access_key"], sent["aws_session_token"]) == (
+        "tool-key",
+        "tool-secret",
+        "tool-token",
+    )
+
+
 async def test_asearch_with_an_unknown_tool_raises_value_error(make_core: MakeCore, host: EndpointHost):
     core: Final = make_core(model_list=[deployment("g", "d1")], search_tools=SEARCH_TOOLS, num_retries=0)
     with pytest.raises(ValueError, match=re.escape("Search tool 'g' not found in router.search_tools")):
