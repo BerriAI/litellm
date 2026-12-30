@@ -969,6 +969,35 @@ def test_is_statement_timeout_error(error: Exception, expected: bool) -> None:
 
 
 @pytest.mark.parametrize(
+    ("meta_error", "message"),
+    [
+        (
+            "Unable to start a transaction in the given time.",
+            "Service Unavailable, the authentication database is temporarily unreachable. Please retry shortly.",
+        ),
+        (
+            "Transaction already closed: A commit cannot be executed on an expired transaction.",
+            "Service Unavailable, the authentication database query engine reported EngineRequestError, "
+            "which is not a transient outage and will not clear by retrying. The proxy deployment needs attention.",
+        ),
+    ],
+    ids=["transaction-could-not-start", "transaction-misused"],
+)
+def test_a_transaction_that_could_not_start_keeps_the_retry_wording(meta_error: str, message: str) -> None:
+    from prisma.http import Response
+
+    body: Final = (
+        f'{{"is_panic":false,"message":"Transaction API error: {meta_error}",'
+        f'"meta":{{"error":"{meta_error}"}},"error_code":"P2028"}}'
+    )
+    error: Final = EngineRequestError(Response(httpx.Response(504)), body)
+
+    assert PrismaDBExceptionHandler.database_unavailable_message(error) == message
+    assert PrismaDBExceptionHandler.is_permanent_database_fault(error) is True
+    assert PrismaDBExceptionHandler.is_database_connection_error(error) is False
+
+
+@pytest.mark.parametrize(
     ("body", "retryable"),
     [
         ('{"error_code":"P1017","message":"Server has closed the connection."}', True),

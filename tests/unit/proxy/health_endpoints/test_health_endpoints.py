@@ -2,6 +2,7 @@ import asyncio
 import copy
 import itertools
 import json
+import logging
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 import contextlib
@@ -3565,6 +3566,31 @@ async def test_health_readiness_returns_503_when_only_the_rust_pool_is_unreachab
 
 
 @pytest.mark.asyncio
+async def test_the_unreachable_pool_warning_follows_the_database_facility_level(
+    _rust_pool_ping: AsyncMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm._logging import verbose_db_logger
+
+    _rust_pool_ping.side_effect = RustDatabaseFailure("connection refused")
+    caplog.set_level(logging.WARNING)
+
+    def unreachable_pool_warnings() -> list[str]:
+        return [record.name for record in caplog.records if "pool is unreachable" in record.getMessage()]
+
+    _forget_db_health_cache()
+    verbose_db_logger.setLevel(logging.ERROR)
+    try:
+        await _db_health_readiness_check(_database(_connected_prisma(), _rust_pool_ping))
+    finally:
+        verbose_db_logger.setLevel(logging.NOTSET)
+    assert unreachable_pool_warnings() == []
+
+    _forget_db_health_cache()
+    await _db_health_readiness_check(_database(_connected_prisma(), _rust_pool_ping))
+    assert unreachable_pool_warnings() == ["LiteLLM Proxy"]
+
+
+@pytest.mark.asyncio
 async def test_db_health_stays_disconnected_when_the_rust_pool_ping_outlasts_its_timeout(
     _rust_pool_ping: AsyncMock,
 ) -> None:
@@ -5428,6 +5454,14 @@ class TestConfigBaseForHealthCheck:
     @pytest.mark.parametrize("param", ["vertex_project", "vertex_location", "vertex_ai_project", "vertex_ai_location"])
     def test_request_naming_a_vertex_target_still_inherits_config_credentials(self, param: str) -> None:
         base = self._base(self.CONFIG, {"model": "openai/gpt-4o", param: "us-central1"}, selected_by_id=False)
+        assert base["vertex_credentials"] == "configured-creds"
+        assert base["api_key"] == "sk-configured"
+
+    @pytest.mark.parametrize(
+        "param", ["aws_access_key_id", "aws_secret_access_key", "aws_session_token", "aws_region_name"]
+    )
+    def test_request_naming_an_aws_key_or_region_still_inherits_config_credentials(self, param: str) -> None:
+        base: Final = self._base(self.CONFIG, {"model": "openai/gpt-4o", param: "us-west-2"}, selected_by_id=False)
         assert base["vertex_credentials"] == "configured-creds"
         assert base["api_key"] == "sk-configured"
 

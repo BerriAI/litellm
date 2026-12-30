@@ -40,7 +40,9 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.chat_completion_agentic_loop import replay_billed_for_every_round
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
-from litellm.llms.base_llm.sandbox.transformation import CodeExecutionResult
+from litellm.llms.base_llm.sandbox.transformation import CodeExecutionResult, ContainerHandle
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.e2b.sandbox.transformation import E2BSandboxConfig
 from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.utils import hash_token
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
@@ -2098,6 +2100,66 @@ async def test_eleven_keys_on_one_worker_keep_at_most_ten_live_session_sandboxes
     assert len(sandbox.create_calls) == worker_ceiling + 1
     assert len(sandbox.delete_calls) == 1
     assert await open_session("hash-key-0") != oldest
+
+
+class _E2BService:
+    """An in-memory e2b API: sandboxes keep files and answer 404 once their lifetime ends."""
+
+    def __init__(self) -> None:
+        self.now: float = 1_000.0
+        self.expires_at: dict[str, float] = {}
+        self.deleted: list[str] = []
+
+    def respond(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            self.deleted.append(request.url.path.rsplit("/", 1)[-1])
+            return httpx.Response(204)
+        if request.url.host == "api.e2b.app":
+            sandbox_id: Final = f"sbx{len(self.expires_at) + 1}"
+            self.expires_at[sandbox_id] = self.now + json.loads(request.content)["timeout"]
+            return httpx.Response(201, json={"sandboxID": sandbox_id, "envdAccessToken": "envd"})
+        running_id: Final = request.url.host.split(".")[0].split("-", 1)[1]
+        if running_id in self.deleted or self.now >= self.expires_at[running_id]:
+            return httpx.Response(404, json={"message": "sandbox not found"})
+        return httpx.Response(200, content=json.dumps({"type": "stdout", "text": running_id}).encode())
+
+
+class _E2BOverTransport:
+    def __init__(self, service: _E2BService) -> None:
+        self.client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(service.respond))
+        self.config: Final = E2BSandboxConfig()
+
+    async def acreate_sandbox(self, **kwargs: object):
+        return await self.config.acreate_sandbox(api_key="e2b_key", client=self.client)
+
+    async def arun_code(self, *, container: ContainerHandle, code: str, **kwargs: object) -> CodeExecutionResult:
+        return await self.config.arun_code(container=container, code=code, client=self.client)
+
+    async def adelete_sandbox(self, *, container: ContainerHandle, **kwargs: object) -> bool:
+        return await self.config.adelete_sandbox(container=container, client=self.client)
+
+
+@pytest.mark.asyncio
+async def test_a_full_worker_replaces_other_keys_expired_sandboxes_before_a_keys_live_one(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    service: Final = _E2BService()
+    monkeypatch.setattr(time, "time", lambda: service.now)
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=_E2BOverTransport(service))
+
+    others: Final = tuple(
+        [
+            await _responses_session_container(logger, UserAPIKeyAuth(api_key=f"hash-other-{index}"), "session")
+            for index in range(9)
+        ]
+    )
+    service.now += 301
+    sessions: Final = tuple(f"a-session-{index}" for index in range(4))
+    first_turn: Final = tuple([await _responses_session_container(logger, _KEY_A, session) for session in sessions])
+    second_turn: Final = tuple([await _responses_session_container(logger, _KEY_A, session) for session in sessions])
+
+    assert second_turn == first_turn
+    assert tuple(service.deleted) == others[:3]
 
 
 @pytest.mark.asyncio
