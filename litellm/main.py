@@ -8627,7 +8627,7 @@ def speech(
             optional_params=optional_params,
             voice=voice,
             drop_params=False,
-            kwargs=kwargs,
+            kwargs={**kwargs, "stream": stream_audio} if custom_llm_provider == "gnani" else kwargs,
         )
 
     logging_obj: Final[LiteLLMLoggingObj] = cast(LiteLLMLoggingObj, kwargs.get("litellm_logging_obj"))
