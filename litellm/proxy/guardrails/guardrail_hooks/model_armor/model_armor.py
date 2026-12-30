@@ -33,6 +33,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_or_create_metadata_bucket,
 )
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    convert_content_list_to_str,
     current_turn_tool_output_fields,
     get_last_user_message,
 )
@@ -1154,6 +1155,15 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             else self._extract_content_from_response(response)
         )
 
+    @staticmethod
+    def _latest_turn_text(messages: Sequence[AllMessageValues]) -> str:
+        roles: Final = tuple(message["role"] for message in messages)
+        if roles[-1] in ("user", "tool", "function"):
+            return get_last_user_message(list(messages)) or ""
+        latest_user: Final = max((index for index, role in enumerate(roles) if role == "user"), default=0)
+        turn_start: Final = next((index + 1 for index in range(latest_user - 1, -1, -1) if roles[index] != "user"), 0)
+        return "\n".join(filter(None, map(convert_content_list_to_str, messages[turn_start:])))
+
     def _contents_to_scan(
         self,
         inputs: GenericGuardrailAPIInputs,
@@ -1241,7 +1251,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         messages: Final = inputs.get("structured_messages")
         if not messages:
             return ("\n".join(texts),)
-        prompt: Final = get_last_user_message(messages)
+        prompt: Final = self._latest_turn_text(messages)
         tool_fields: Final = (
             () if effective_skip_tool_message_for_guardrail(self) else current_turn_tool_output_fields(messages)
         )

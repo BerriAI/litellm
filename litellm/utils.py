@@ -582,6 +582,7 @@ from .exceptions import (
 if TYPE_CHECKING:
     from litellm import MockException
     from litellm.litellm_core_utils.reasoning_effort_strength import ReasoningEffortRounding
+    from litellm.llms.claude_subscription_preference import SubscriptionWithApiKey
 
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
@@ -2668,6 +2669,53 @@ _SYNC_RETRIES_NEED_TENACITY: Final = (
 )
 
 
+_LoggedCall = TypeVar("_LoggedCall", bound=Callable[..., object])
+
+
+# A Claude subscription only answers Messages, so files, batches and skills keep the deployment api key.
+_SPENDS_CLAUDE_SUBSCRIPTION: Final = frozenset(
+    {
+        "completion",
+        "acompletion",
+        "text_completion",
+        "atext_completion",
+        "responses",
+        "aresponses",
+        "anthropic_messages",
+    }
+)
+
+
+def _subscription_plan(
+    operation: str, args: tuple[object, ...], kwargs: Mapping[str, object]
+) -> SubscriptionWithApiKey | None:
+    if operation not in _SPENDS_CLAUDE_SUBSCRIPTION or not kwargs.get("litellm_credential_name"):
+        return None
+    from litellm.llms.claude_subscription_preference import subscription_with_api_key
+
+    return subscription_with_api_key(kwargs, args[0] if args else kwargs.get("model"))
+
+
+def _subscription_first(call: _LoggedCall) -> _LoggedCall:
+    def spend(*args: object, **kwargs: object) -> object:  # kwargs-ok: forwards the public call shape
+        # `client` copies the public entry point's name onto this wrapper
+        plan: Final = _subscription_plan(spend.__name__, args, kwargs)
+        return call(*args, **kwargs) if plan is None else plan.run(lambda request: call(*args, **request))
+
+    return cast("_LoggedCall", spend)  # cast-ok: same signature as the wrapped call
+
+
+def _async_subscription_first(call: _LoggedCall) -> _LoggedCall:
+    run: Final = cast("Callable[..., Awaitable[object]]", call)  # cast-ok: only decorates coroutine functions
+
+    async def spend(*args: object, **kwargs: object) -> object:  # kwargs-ok: forwards the public call shape
+        # `client` copies the public entry point's name onto this wrapper
+        plan: Final = _subscription_plan(spend.__name__, args, kwargs)
+        return await (run(*args, **kwargs) if plan is None else plan.arun(lambda request: run(*args, **request)))
+
+    return cast("_LoggedCall", spend)  # cast-ok: same signature as the wrapped call
+
+
 def client(original_function):
     from litellm.litellm_core_utils.core_helpers import max_retries_per_request_hit
 
@@ -2675,6 +2723,7 @@ def client(original_function):
     rules_obj: Final = Rules()
 
     @wraps(original_function)
+    @_subscription_first
     def wrapper(*args, **kwargs):
         # DO NOT MOVE THIS. It always needs to run first
         # Check if this is an async function. If so only execute the async function
@@ -2959,6 +3008,7 @@ def client(original_function):
             raise e
 
     @wraps(original_function)
+    @_async_subscription_first
     async def wrapper_async(*args, **kwargs):
         print_args_passed_to_litellm(original_function, args, kwargs)
         start_time: Final = datetime.datetime.now()
@@ -5568,6 +5618,7 @@ def get_optional_params_transcription(
         passed_params=passed_params,
         custom_llm_provider=custom_llm_provider,
         openai_params=list(default_params) if custom_llm_provider == "bedrock" else transcription_params,
+        use_json_provider_transport=provider_config is None or not provider_config.has_native_transcription_endpoint,
         additional_drop_params=kwargs.get("additional_drop_params", None),
     )
     extra_body: Final = optional_params.get("extra_body")
@@ -6723,6 +6774,7 @@ def get_optional_params(
     base_model: str | None = None,
     model_info: Mapping[str, object] | None = None,
     _litellm_reasoning_drop_logger: WarningLogger = verbose_logger,
+    _litellm_responses_api_bridge_allowed: bool = True,
     *,
     best_effort: object = None,
     api_base: str | None = None,
@@ -6740,6 +6792,7 @@ def get_optional_params(
     passed_params.pop("base_model", None)
     passed_params.pop("model_info", None)
     passed_params.pop("_litellm_reasoning_drop_logger", None)
+    passed_params.pop("_litellm_responses_api_bridge_allowed")
     provider_config: Final = _chat_provider_config(model, custom_llm_provider, base_model)
     non_default_params: Final = pre_process_non_default_params(
         passed_params=passed_params,
@@ -6803,7 +6856,12 @@ def get_optional_params(
                 )
 
     bedrock_route: Final = (
-        _bedrock_route_for_request(model, passed_params, additional_drop_params, model_info)
+        _bedrock_route_for_request(
+            model,
+            {**passed_params, "_litellm_responses_api_bridge_allowed": _litellm_responses_api_bridge_allowed},
+            additional_drop_params,
+            model_info,
+        )
         if custom_llm_provider == "bedrock"
         else None
     )
@@ -7381,6 +7439,8 @@ def add_provider_specific_params_to_optional_params(
     custom_llm_provider: str,
     openai_params: list[str],
     additional_drop_params: Sequence[object] | None = None,
+    *,
+    use_json_provider_transport: bool = True,
 ) -> dict:
     """
     Add provider specific params to optional_params
@@ -7393,7 +7453,7 @@ def add_provider_specific_params_to_optional_params(
         "text-completion-openai",
         "bigmodel",
         *litellm.openai_compatible_providers,
-    ] or JSONProviderRegistry.exists(custom_llm_provider)
+    ] or (use_json_provider_transport and JSONProviderRegistry.exists(custom_llm_provider))
     vector_store_params_withheld: Final = vector_store_params_withheld_from(custom_llm_provider)
     if calls_through_openai_sdk:
         # for openai, azure we should pass the extra/passed params within `extra_body` https://github.com/openai/openai-python/blob/ac33853ba10d13ac149b1fa3ca6dba7d613065c9/src/openai/resources/models.py#L46
@@ -11983,6 +12043,10 @@ class ProviderConfigManager:
             )
 
             return ElevenLabsAudioTranscriptionConfig()
+        elif litellm.LlmProviders.GRADIUM == provider:
+            from litellm.llms.gradium.audio_transcription.transformation import GradiumAudioTranscriptionConfig
+
+            return GradiumAudioTranscriptionConfig()
         elif litellm.LlmProviders.XAI == provider:
             from litellm.llms.xai.audio_transcription.transformation import XAIAudioTranscriptionConfig
 
@@ -12825,6 +12889,12 @@ class ProviderConfigManager:
             ),
             None,
         )
+
+    @staticmethod
+    def get_custom_provider_decisions_config(model: str, provider: str | None) -> BaseDecisionsConfig | None:
+        """The Decisions config the `CustomLLM` registered for `provider` serves `model` with, if it has one."""
+        handler: Final = ProviderConfigManager.get_custom_llm_handler(provider)
+        return None if handler is None else handler.decisions_config(model)
 
     @staticmethod
     def get_custom_provider_video_config(provider: str) -> BaseVideoConfig | None:

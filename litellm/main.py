@@ -40,7 +40,7 @@ from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, Union, cast, get_args
 
-from litellm._internal_context import is_resent_failure
+from litellm._internal_context import is_resent_failure, resent_on
 from litellm._logging import redact_string
 from litellm._uuid import uuid
 
@@ -157,6 +157,10 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     messages_have_user_turn,
     messages_without_pdf_file_parts,
 )
+from litellm.litellm_core_utils.prompt_templates.tool_call_json_repair import (
+    members_received_whole,
+    parse_tool_call_arguments,
+)
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
 from litellm.litellm_core_utils.reasoning_effort_capability import (
     RequestedReasoningEffort,
@@ -186,14 +190,19 @@ from litellm.llms.bedrock.common_utils import (
     BedrockModelInfo,
     NativeOutputFallback,
     bedrock_price_region,
+    bedrock_request_bridges_to_responses,
+    bedrock_responses_bridge_call_params,
+    bedrock_responses_bridge_carries_every_content_part,
     bedrock_route_for_request,
     bedrock_served_endpoint,
     bedrock_strict_tools_fallback,
     deployment_model_info,
     for_bedrock_json_tool_retry,
+    is_bedrock_responses_project_access_denial,
     is_bedrock_service_tier_rejection,
     requests_native_output,
     without_bedrock_route_prefix,
+    without_param_bedrock_responses_rejected,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, http2_enabled
 from litellm.llms.openai.chat.gpt_reasoning_transformation import (
@@ -543,7 +552,7 @@ def _supplemental_provider_params(kwargs: Mapping[str, object], model: str) -> _
 
 
 PROVIDERS_WITHOUT_DOCUMENT_INPUT: Final = frozenset({"ollama", "ollama_chat"})
-PROVIDERS_DROPPING_UNDECLARED_PDF_INPUT: Final = frozenset({"azure_ai"})
+PROVIDERS_DROPPING_UNDECLARED_PDF_INPUT: Final = frozenset({"azure_ai", "fireworks_ai"})
 
 
 def _cost_map_pdf_input_support(model: str, custom_llm_provider: str) -> bool | None:
@@ -1110,7 +1119,11 @@ async def acompletion(
                 response = _model_response_from_cached_dict(init_response)
             response = init_response
         elif asyncio.iscoroutine(init_response):
-            response = await _resolve_dispatched_chat_response(init_response)
+            response = await _resolved_or_resent_on_converse(
+                init_response,
+                model,
+                lambda: loop.run_in_executor(None, partial(ctx.run, partial(func, _skip_responses_api_bridge=True))),
+            )
         else:
             response = init_response
 
@@ -1175,6 +1188,30 @@ async def acompletion(
             completion_kwargs={**completion_kwargs, **prompt_overrides},
             extra_kwargs=kwargs,
         )
+
+
+async def _resolved_or_resent_on_converse(
+    pending: Coroutine[object, object, ModelResponse | CustomStreamWrapper],
+    model: str,
+    dispatch_without_responses_bridge: Callable[
+        [],
+        Awaitable[Coroutine[object, object, ModelResponse | CustomStreamWrapper] | ModelResponse | CustomStreamWrapper],
+    ],
+) -> ModelResponse | CustomStreamWrapper:
+    """A Bedrock principal scoped to the model and inference profile is denied on the Responses API's project
+    resource, which Converse never authorizes, so that one denial is sent again on Converse instead of failing a
+    request Converse serves."""
+    try:
+        with resent_on(is_bedrock_responses_project_access_denial):
+            return await _resolve_dispatched_chat_response(pending)
+    except Exception as error:
+        if not is_bedrock_responses_project_access_denial(error):
+            raise
+    verbose_logger.warning("Bedrock denied %s on its Responses API project resource. Retrying on Converse.", model)
+    resent: Final = await dispatch_without_responses_bridge()
+    if isinstance(resent, (ModelResponse, CustomStreamWrapper)):
+        return resent
+    return await _resolve_dispatched_chat_response(resent)
 
 
 async def _resolve_dispatched_chat_response(
@@ -4842,6 +4879,151 @@ def _completion_route(model: str, custom_llm_provider: str | None, text_completi
     )
 
 
+def _bridges_bedrock_to_responses(
+    custom_llm_provider: str,
+    model: str,
+    request_params: Mapping[str, object],
+    additional_drop_params: object,
+    model_info: Mapping[str, object] | None,
+) -> bool:
+    if custom_llm_provider != "bedrock":
+        return False
+    return bedrock_request_bridges_to_responses(
+        custom_llm_provider,
+        model,
+        request_params,
+        _ADDITIONAL_DROP_PARAMS_ADAPTER.validate_python(additional_drop_params or ()),
+        model_info,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _ResponsesBridgeParams:
+    optional_params: Mapping[str, object]
+    litellm_params: Mapping[str, object]
+    bridges_bedrock: bool
+
+
+def _is_cut_off(tool_call: object) -> bool:
+    if not isinstance(tool_call, ChatCompletionMessageToolCall):
+        return False
+    try:
+        parse_tool_call_arguments(tool_call.function.arguments, tool_name=tool_call.function.name)
+    except ValueError:
+        return True
+    return False
+
+
+def _with_whole_arguments_of_cut_off_tool_calls(answer: _DispatchedAnswer) -> _DispatchedAnswer:
+    """Converse answered a tool call the output token limit cut off with the arguments that arrived whole, while
+    bedrock-runtime's Responses API returns the cut-off JSON, which the /v1/messages adapter cannot parse."""
+    if not isinstance(answer, ModelResponse) or not any(
+        choice.finish_reason == "length" and any(map(_is_cut_off, choice.message.tool_calls or ()))
+        for choice in answer.choices
+    ):
+        return answer
+    repaired: Final = answer.model_copy(deep=True)
+    for choice in repaired.choices:
+        for tool_call in choice.message.tool_calls or ():
+            if (
+                choice.finish_reason == "length"
+                and isinstance(tool_call, ChatCompletionMessageToolCall)
+                and _is_cut_off(tool_call)
+            ):
+                tool_call.function.arguments = json.dumps(members_received_whole(tool_call.function.arguments))
+    return repaired
+
+
+async def _resent_without_param_bedrock_responses_rejected(
+    pending: Awaitable[_DispatchedAnswer],
+    bridge: Callable[[Mapping[str, object]], Awaitable[_DispatchedAnswer] | _DispatchedAnswer],
+    optional_params: Mapping[str, object],
+    model: str,
+    drop_params: bool,
+) -> _DispatchedAnswer:
+    def without_rejected_param(error: Exception) -> Mapping[str, object] | None:
+        return without_param_bedrock_responses_rejected(error, optional_params, drop_params=drop_params)
+
+    try:
+        with resent_on(lambda error: without_rejected_param(error) is not None):
+            return _with_whole_arguments_of_cut_off_tool_calls(await pending)
+    except Exception as error:
+        narrowed: Final = without_rejected_param(error)
+        if narrowed is None:
+            raise
+        verbose_logger.warning(
+            "Bedrock's Responses API rejected %s for %s. Retrying without it.",
+            "service_tier" if narrowed.keys() != optional_params.keys() else "the strict tool schemas",
+            model,
+        )
+    resent: Final = bridge(narrowed)
+    if not isinstance(resent, Awaitable):
+        return resent
+    return await _resent_without_param_bedrock_responses_rejected(resent, bridge, narrowed, model, drop_params)
+
+
+def _responses_bridge_request_params(
+    *,
+    serves_responses_api: bool,
+    may_bridge_to_responses_api: bool,
+    request_params: Mapping[str, object],
+    optional_params: Mapping[str, object],
+    litellm_params: Mapping[str, object],
+    resolved_reasoning_effort: RequestedReasoningEffort,
+    tool_choice: str | Mapping[str, object] | None,
+    chat_params: Mapping[str, object],
+    model: str,
+    base_model: str | None,
+    custom_llm_provider: str,
+    api_base: str | None,
+    reached_api_base: str | None,
+    deployment_model_info: Mapping[str, object] | None,
+    drop_params: bool,
+    streams_upstream: bool | None,
+    routing_kwargs: Mapping[str, object],
+) -> _ResponsesBridgeParams | None:
+    bridges_bedrock: Final = _bridges_bedrock_to_responses(
+        custom_llm_provider, model, request_params, routing_kwargs.get("additional_drop_params"), deployment_model_info
+    )
+    if not may_bridge_to_responses_api or not (serves_responses_api or bridges_bedrock):
+        return None
+    bridge_optional_params, bridge_litellm_params = (
+        bedrock_responses_bridge_call_params(
+            AmazonConverseConfig.without_extra_body_fields(
+                optional_params,
+                frozenset(
+                    _ADDITIONAL_DROP_PARAMS_ADAPTER.validate_python(routing_kwargs.get("additional_drop_params") or ())
+                ),
+            ),
+            litellm_params,
+            api_base,
+        )
+        if bridges_bedrock
+        else (optional_params, litellm_params)
+    )
+    stripped_optional_params, rs_val = strip_reasoning_summary_aliases_from_optional_params(bridge_optional_params)
+    return _ResponsesBridgeParams(
+        optional_params=_responses_bridge_optional_params(
+            stripped_optional_params,
+            rs_val,
+            resolved_reasoning_effort,
+            tool_choice=tool_choice,
+            chat_params=chat_params,
+            streams_upstream=streams_upstream,
+            routing_kwargs=routing_kwargs,
+            custom_llm_provider=custom_llm_provider,
+            model=model,
+            base_model=base_model,
+            api_base=api_base,
+            reached_api_base=reached_api_base,
+            deployment_model_info=deployment_model_info,
+            drop_params=drop_params,
+        ),
+        litellm_params=bridge_litellm_params,
+        bridges_bedrock=bridges_bedrock,
+    )
+
+
 @tracer.wrap()
 @client
 def completion(
@@ -5511,6 +5693,13 @@ def completion(
             )
             else requested_param_args
         )
+        bedrock_responses_bridge_allowed: Final = all(
+            (
+                acompletion is True,
+                not skip_responses_api_bridge,
+                custom_llm_provider != "bedrock" or bedrock_responses_bridge_carries_every_content_part(messages),
+            )
+        )
         provider_reasoning_effort: Final = reasoning_effort_with_summary_alias(
             resolved_reasoning_effort,
             provider_params,
@@ -5533,6 +5722,7 @@ def completion(
                 _litellm_reasoning_drop_logger=reasoning_drop_logger,
                 api_base=api_base,
                 **mapping_special_params,
+                _litellm_responses_api_bridge_allowed=bedrock_responses_bridge_allowed,
             )
 
         validated_model_info: Final = (
@@ -5810,6 +6000,16 @@ def completion(
                     drop_params=drop_unsupported_reasoning,
                 )
 
+        request_params: Final = MappingProxyType(
+            _OPTIONAL_PARAMS_ADAPTER.validate_python(
+                {
+                    **optional_param_args,
+                    **provider_params,
+                    "_litellm_responses_api_bridge_allowed": bedrock_responses_bridge_allowed,
+                }
+            )
+        )
+
         # Use base_model (the true underlying model) for Azure model-type
         # detection when the deployment name differs from the model name.
         _azure_detection_model: Final = base_model or model
@@ -5817,50 +6017,72 @@ def completion(
         replay_as_stream: Final = (
             partial(_replayed_stream, logging_obj=logging, stream_options=stream_options) if replays_stream else None
         )
-        if responses_api_model_info.get("mode") == "responses" and may_bridge_to_responses_api:
+        responses_bridge_params: Final = _responses_bridge_request_params(
+            serves_responses_api=responses_api_model_info.get("mode") == "responses",
+            may_bridge_to_responses_api=may_bridge_to_responses_api,
+            request_params=request_params,
+            optional_params=optional_params,
+            litellm_params=litellm_params,
+            resolved_reasoning_effort=resolved_reasoning_effort,
+            tool_choice=tool_choice,
+            chat_params=optional_param_args,
+            model=model,
+            base_model=deployment_base_model,
+            custom_llm_provider=custom_llm_provider,
+            api_base=api_base,
+            reached_api_base=reached_api_base,
+            deployment_model_info=typed_deployment_model_info,
+            drop_params=drop_unsupported_reasoning,
+            streams_upstream=dispatch_stream,
+            routing_kwargs=routing_kwargs,
+        )
+        if responses_bridge_params is not None:
             from litellm.completion_extras import responses_api_bridge
 
-            optional_params, rs_val = strip_reasoning_summary_aliases_from_optional_params(optional_params)
-            bridge_optional_params: Final = _responses_bridge_optional_params(
-                optional_params,
-                rs_val,
-                resolved_reasoning_effort,
-                tool_choice=tool_choice,
-                chat_params=optional_param_args,
-                streams_upstream=dispatch_stream,
-                routing_kwargs=routing_kwargs,
-                custom_llm_provider=custom_llm_provider,
-                model=model,
-                base_model=deployment_base_model,
-                api_base=api_base,
-                reached_api_base=reached_api_base,
-                deployment_model_info=typed_deployment_model_info,
-                drop_params=drop_unsupported_reasoning,
-            )
             reasoning_drop_warnings.log_unless_effort_sent(
-                responses_api_bridge.transformation_handler.sent_reasoning_effort(bridge_optional_params)
+                responses_api_bridge.transformation_handler.sent_reasoning_effort(
+                    responses_bridge_params.optional_params
+                )
             )
-            bridged: Final = cast(  # cast-ok: the bridge answers with a response, a stream, or a coroutine of either
-                "Awaitable[_DispatchedAnswer] | _DispatchedAnswer",
-                responses_api_bridge.completion(
-                    model=model,
-                    messages=messages,
-                    headers=headers,
-                    model_response=model_response,
-                    api_key=api_key,
-                    api_base=api_base,
-                    acompletion=acompletion,
-                    logging_obj=logging,
-                    optional_params=bridge_optional_params,
-                    litellm_params=litellm_params,
-                    timeout=timeout,
-                    client=client,  # pass AsyncOpenAI, OpenAI client
-                    custom_llm_provider=custom_llm_provider,
-                    encoding=_get_encoding(),
-                    stream=dispatch_stream,
-                    cache=kwargs.get("cache"),
-                    _headroom_request_context=kwargs.get("_headroom_request_context"),
-                ),
+            bridge_litellm_params: Final = responses_bridge_params.litellm_params
+
+            def bridge(
+                bridge_optional_params: Mapping[str, object],
+            ) -> Awaitable[_DispatchedAnswer] | _DispatchedAnswer:
+                return cast(  # cast-ok: the bridge answers with a response, a stream, or a coroutine of either
+                    "Awaitable[_DispatchedAnswer] | _DispatchedAnswer",
+                    responses_api_bridge.completion(
+                        model=model,
+                        messages=messages,
+                        headers=headers,
+                        model_response=model_response,
+                        api_key=api_key,
+                        api_base=api_base,
+                        acompletion=acompletion,
+                        logging_obj=logging,
+                        optional_params=bridge_optional_params,
+                        litellm_params=bridge_litellm_params,
+                        timeout=timeout,
+                        client=client,  # pass AsyncOpenAI, OpenAI client
+                        custom_llm_provider=custom_llm_provider,
+                        encoding=_get_encoding(),
+                        stream=dispatch_stream,
+                        cache=kwargs.get("cache"),
+                        _headroom_request_context=kwargs.get("_headroom_request_context"),
+                    ),
+                )
+
+            first_attempt: Final = bridge(responses_bridge_params.optional_params)
+            bridged: Final = (
+                _resent_without_param_bedrock_responses_rejected(
+                    first_attempt,
+                    bridge,
+                    responses_bridge_params.optional_params,
+                    model,
+                    drops_unsupported_params(bridge_litellm_params.get("drop_params")),
+                )
+                if responses_bridge_params.bridges_bedrock and isinstance(first_attempt, Awaitable)
+                else first_attempt
             )
             return _replayed_as_stream(  # pyright: ignore[reportReturnType]  # bridge returns a coroutine on the acompletion path; awaited by the async caller
                 bridged, replay_as_stream
@@ -5911,9 +6133,7 @@ def completion(
             optional_params_for_model_info=optional_params_for_model_info,
             organization=organization,
             provider_config=provider_config,
-            request_params=MappingProxyType(
-                _OPTIONAL_PARAMS_ADAPTER.validate_python({**optional_param_args, **provider_params})
-            ),
+            request_params=request_params,
             shared_session=shared_session,
             stream=dispatch_stream,
             temperature=temperature,
@@ -7310,7 +7530,12 @@ def embedding(
                 optional_params=optional_params,
                 client=client,
                 aembedding=aembedding,
-                litellm_params={"ssl_verify": kwargs.get("ssl_verify", None)},
+                litellm_params={
+                    "ssl_verify": kwargs.get("ssl_verify", None),
+                    "gigachat_access_token": kwargs.get("gigachat_access_token"),
+                    "gigachat_scope": kwargs.get("gigachat_scope"),
+                    "gigachat_auth_url": kwargs.get("gigachat_auth_url"),
+                },
             )
         elif custom_llm_provider == "perplexity":
             response = base_llm_http_handler.embedding(
@@ -9080,6 +9305,7 @@ async def ahealth_check(
             "rerank": "arerank",
             "realtime": "arealtime",
             "responses": "aresponses",
+            "interactions": "acreate_interaction",
             "anthropic_messages": "anthropic_messages",
             "ocr": "aocr",
             "decisions": "asystemone",
