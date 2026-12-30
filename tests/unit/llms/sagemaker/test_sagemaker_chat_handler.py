@@ -165,6 +165,27 @@ async def test_completion_sagemaker_messages_api(sync_mode):
         pytest.fail(f"Error occurred: {e}")
 
 
+@pytest.mark.parametrize(
+    ("environment", "expected_region"),
+    [
+        ({"AWS_REGION_NAME": "us-east-1", "AWS_REGION": ""}, "us-east-1"),
+        ({"AWS_REGION_NAME": "", "AWS_REGION": ""}, "us-west-2"),
+    ],
+    ids=["blank_aws_region_is_skipped", "blank_regions_use_the_default"],
+)
+def test_load_credentials_skips_blank_region_env_vars(
+    monkeypatch: pytest.MonkeyPatch, environment: dict[str, str], expected_region: str
+) -> None:
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+    _, aws_region_name = SagemakerChatHandler()._load_credentials(
+        {"aws_access_key_id": "AKIASMCHATCALLERKEY", "aws_secret_access_key": "caller-secret"}
+    )
+
+    assert aws_region_name == expected_region
+
+
 def test_missing_botocore_keeps_dependency_identity():
     import pytest
 
