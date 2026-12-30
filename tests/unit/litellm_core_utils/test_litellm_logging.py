@@ -3512,6 +3512,69 @@ class TestRetrieveBatchCostPassesModelIdentity:
         assert recorder.logged.get_nowait()["response_cost"] == 0.75
 
     @pytest.mark.asyncio
+    async def test_a_stalled_callback_of_a_batch_logged_after_its_deadline_is_cut_at_the_callback_time_limit(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.litellm_core_utils import litellm_logging as logging_module
+        from litellm.responses.streaming_iterator import drain_logging_tasks
+
+        _use_vertex_batch_test_env(monkeypatch, {"VERTEXAI_LOCATION": "us-central1"})
+        recorder: Final = _BatchSpendRecorderThatStalls("stalled-callback-batch")
+        monkeypatch.setattr(litellm, "_async_success_callback", [recorder])
+        monkeypatch.setattr(logging_module, "LOGGING_WORKER_MAX_TIME_PER_COROUTINE", 0.05)
+        price: Final = _BatchPricedOnceItsOutputDownloads("stalled-callback-batch")
+        monkeypatch.setattr(logging_module, "handle_completed_batch", price)
+        success_callback: Final = asyncio.ensure_future(
+            _batch_read_logging("stalled-callback-call", {"vertex_project": "proj-1"}).async_success_handler(
+                result=_finished_batch("stalled-callback-batch")
+            )
+        )
+        await price.pricing_started.wait()
+        success_callback.cancel()
+        await asyncio.wait((success_callback,))
+        price.output_downloaded.set()
+        await asyncio.wait_for(recorder.stalled.wait(), timeout=5)
+
+        await asyncio.wait_for(drain_logging_tasks(10), timeout=2)
+
+        assert recorder.logged.empty()
+
+    @pytest.mark.asyncio
+    async def test_a_batch_logged_after_its_deadline_holds_a_batch_work_slot_while_its_callbacks_run(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.litellm_core_utils import litellm_logging as logging_module
+
+        _use_vertex_batch_test_env(monkeypatch, {"VERTEXAI_LOCATION": "us-central1"})
+        recorder: Final = _BatchSpendRecorderThatStalls("stalled-log-batch")
+        monkeypatch.setattr(litellm, "_async_success_callback", [recorder])
+        monkeypatch.setattr(logging_module, "LOGGING_WORKER_CONCURRENCY", 1)
+        monkeypatch.setattr(logging_module, "LOGGING_WORKER_MAX_TIME_PER_COROUTINE", 0.2)
+        price: Final = _BatchPricedOnceItsOutputDownloads("stalled-log-batch")
+        monkeypatch.setattr(logging_module, "handle_completed_batch", price)
+        first_read: Final = asyncio.ensure_future(
+            _batch_read_logging("stalled-log-call", {"vertex_project": "proj-1"}).async_success_handler(
+                result=_finished_batch("stalled-log-batch")
+            )
+        )
+        await price.pricing_started.wait()
+        first_read.cancel()
+        await asyncio.wait((first_read,))
+        price.output_downloaded.set()
+        await asyncio.wait_for(recorder.stalled.wait(), timeout=5)
+        next_read: Final = asyncio.ensure_future(
+            _batch_read_logging("next-batch-call", {"vertex_project": "proj-1"}).async_success_handler(
+                result=_finished_batch("next-batch")
+            )
+        )
+        for _ in range(5):
+            await asyncio.sleep(0)
+        priced_while_the_first_log_stalls: Final = price.calls
+        await asyncio.wait_for(next_read, timeout=5)
+
+        assert (priced_while_the_first_log_stalls, price.calls) == (1, 2)
+
+    @pytest.mark.asyncio
     async def test_a_vertex_batch_of_two_models_retrieved_without_a_model_is_billed_under_its_first_output_model(
         self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
     ) -> None:
@@ -3758,6 +3821,46 @@ class _BatchSpendRecorderSlowToRecord(_BatchSpendRecorder):
     ) -> None:
         await asyncio.sleep(0.05)
         await super().async_log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+class _BatchSpendRecorderThatStalls(_BatchSpendRecorder):
+    def __init__(self, stalled_batch_id: str) -> None:
+        super().__init__()
+        self.stalled_batch_id: str = stalled_batch_id
+        self.stalled: asyncio.Event = asyncio.Event()
+
+    async def async_log_success_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime.datetime,
+        end_time: datetime.datetime,
+    ) -> None:
+        if getattr(response_obj, "id", None) == self.stalled_batch_id:
+            self.stalled.set()
+            await asyncio.Event().wait()
+        await super().async_log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+class _BatchPricedOnceItsOutputDownloads:
+    def __init__(self, slow_batch_id: str) -> None:
+        self.slow_batch_id: str = slow_batch_id
+        self.pricing_started: asyncio.Event = asyncio.Event()
+        self.output_downloaded: asyncio.Event = asyncio.Event()
+        self.calls: int = 0
+
+    async def __call__(self, **kwargs: object) -> BatchCostUsageResult:
+        self.calls += 1
+        if cast(LiteLLMBatch, kwargs["batch"]).id == self.slow_batch_id:
+            self.pricing_started.set()
+            await self.output_downloaded.wait()
+        return BatchCostUsageResult(
+            cost=0.5,
+            usage=Usage(prompt_tokens=7, completion_tokens=1, total_tokens=8),
+            models=["fake-regional-batch-model"],
+            successful_requests=1,
+            failed_requests=0,
+        )
 
 
 class _BatchSpendRecorderSlowToPrepareItsFirstLog(_BatchSpendRecorder):

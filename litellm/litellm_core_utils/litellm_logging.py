@@ -822,17 +822,20 @@ class BatchPricing:
     started_here: bool
 
 
+def _batch_work_slots() -> asyncio.Semaphore:
+    return _batch_pricing_slots.setdefault(asyncio.get_running_loop(), asyncio.Semaphore(LOGGING_WORKER_CONCURRENCY))
+
+
 async def admit_batch_pricing(key: str, price: Callable[[], Awaitable[BatchCostUsageResult]]) -> BatchPricing:
     """A finished batch's output never changes, so each process prices it once instead of downloading the whole
     output file again on every read, and a read that arrives while it is being priced shares that pricing. A new
-    pricing first waits, inside the read's logging deadline, for one of the slots capping how many outputs download
-    at once, so a read that times out while waiting leaves no download behind."""
+    pricing first waits, inside the read's logging deadline, for one of the slots capping how many batch outputs are
+    downloaded or logged after their deadline at once, so a read that times out while waiting leaves no download
+    behind."""
     known: Final = _known_batch_pricing(key)
     if known is not None:
         return BatchPricing(priced=known, started_here=False)
-    slots: Final = _batch_pricing_slots.setdefault(
-        asyncio.get_running_loop(), asyncio.Semaphore(LOGGING_WORKER_CONCURRENCY)
-    )
+    slots: Final = _batch_work_slots()
     await slots.acquire()
     known_after_waiting: Final = _known_batch_pricing(key)
     if known_after_waiting is not None:
@@ -5478,7 +5481,11 @@ class Logging(LiteLLMLoggingBaseClass):
         if _batch_pricing_failed(pricing):
             return
         self._batch_pricing_waited_on = pricing
-        await self.async_success_handler(result=result, start_time=start_time, end_time=end_time)
+        async with _batch_work_slots():
+            await asyncio.wait_for(
+                self.async_success_handler(result=result, start_time=start_time, end_time=end_time),
+                timeout=LOGGING_WORKER_MAX_TIME_PER_COROUTINE,
+            )
 
     def _litellm_metadata_flag_is_set(self, key: str) -> bool:
         litellm_metadata: Final = (self.litellm_params or {}).get("litellm_metadata")
