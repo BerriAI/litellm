@@ -1124,6 +1124,7 @@ _REDACTED_REQUEST_FIELDS: Final = (
     "instructions",
     "query_image",
     "images",
+    "inputs",
     "retried_request_body",
     *RETRIEVAL_QUERY_PARAMS,
 )

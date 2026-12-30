@@ -7302,6 +7302,26 @@
               }
             },
             {
+              "description": "Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity.",
+              "in": "query",
+              "name": "entity_limit",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "maximum": 5000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity.",
+                "title": "Entity Limit"
+              }
+            },
+            {
               "description": "Include per-entity usage and key counts.",
               "in": "query",
               "name": "include_entity_breakdown",
@@ -22388,7 +22408,7 @@
             },
             "unreachable_fallback": {
               "default": "fail_closed",
-              "description": "Behavior when a guardrail endpoint is unreachable due to network errors. Implemented by guardrail='generic_guardrail_api', 'agent_365', 'akto', 'vigil_guard', 'repelloai', 'headroom', 'compresr', and 'typesafe'. 'fail_closed' raises an error (default). 'fail_open' logs a critical error and allows the request to proceed. Also implemented by guardrail='decision_model'.",
+              "description": "Behavior when a guardrail endpoint is unreachable due to network errors. Implemented by guardrail='generic_guardrail_api', 'agent_365', 'akto', 'vigil_guard', 'repelloai', 'headroom', 'compresr', 'typesafe', and 'trendai'. 'fail_closed' raises an error (default). 'fail_open' logs a critical error and allows the request to proceed. Also implemented by guardrail='decision_model'.",
               "enum": [
                 "fail_closed",
                 "fail_open"
@@ -47509,7 +47529,7 @@
     "paths": {
       "/.well-known/jwks.json": {
         "get": {
-          "description": "JSON Web Key Set endpoint.\n\nReturns the RSA public key used by MCPJWTSigner to sign outbound MCP tokens.\nMCP servers and gateways use this endpoint to verify liteLLM-issued JWTs.\n\nReturns an empty key set if MCPJWTSigner is not configured.",
+          "description": "JSON Web Key Set endpoint.\n\nReturns the public signing keys used by MCPJWTSigner to sign outbound MCP and A2A tokens.\n\nReturns an empty key set if MCPJWTSigner is not configured.",
           "operationId": "jwks_json__well_known_jwks_json_get",
           "responses": {
             "200": {

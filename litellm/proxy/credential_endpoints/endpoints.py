@@ -56,6 +56,7 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.auth_utils import reject_non_admin_server_file_key
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.credential_hydration import (
     decrypted_credential,
@@ -440,6 +441,7 @@ async def create_credential(
             raise HTTPException(400, "Personal Claude Code connections cannot inherit a deployment.")
         _reject_non_admin_wif_fields(server_owned_wif_fields_written(copilot_values), user_api_key_dict)
         _reject_non_admin_environment_references(copilot_values, user_api_key_dict)
+        reject_non_admin_server_file_key(copilot_values, user_api_key_dict)
         normalized_values: Final = _without_keys(copilot_values, blank_app_fields(copilot_values))
         validate_claude_marker(credential_name, normalized_values, credential_info)
         _validate_github_app_values(normalized_values)
@@ -1238,6 +1240,8 @@ async def update_credential(
             unmasked_values: Final = _without_masked_read_backs(requested_values, _stored_objects(decrypted_values))
             _reject_non_admin_environment_references(decrypted_values, user_api_key_dict)
             _reject_non_admin_environment_references(unmasked_values, user_api_key_dict)
+            reject_non_admin_server_file_key(decrypted_values, user_api_key_dict)
+            reject_non_admin_server_file_key(unmasked_values, user_api_key_dict)
             cleared_app_fields: Final = blank_app_fields(unmasked_values)
             incoming_values: Final = _without_keys(unmasked_values, cleared_app_fields)
             patch: Final = CredentialItem(

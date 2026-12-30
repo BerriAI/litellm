@@ -4249,6 +4249,7 @@ class ResponsesWebSocketStreaming:
 _RESPONSE_CREATE_PARAMS: Final[frozenset[str]] = (
     get_openai_response_types().ResponsesAPIRequestParams.__required_keys__
     | get_openai_response_types().ResponsesAPIRequestParams.__optional_keys__
+    | {"drop_params"}
 )
 
 _MANAGED_WS_SKIP_KWARGS: Final[frozenset[str]] = frozenset(
@@ -4951,7 +4952,9 @@ class ManagedResponsesWebSocketHandler:
                 **guarded.guardrail_state,
             }
         self._update_proxy_request(call_kwargs, requested_model or self.model_group or model)
-        call_kwargs.update(self.extra_kwargs)
+        call_kwargs.update(
+            {key: value for key, value in self.extra_kwargs.items() if key != "drop_params" or key not in call_kwargs}
+        )
         verdict: Final = await _admit_frame_turn(
             turn_admission, self.token_limits, self._served_histories, turn_message, self.deployment_request_params
         )
