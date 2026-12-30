@@ -33,11 +33,10 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
     replayed_tool_search_tool_names,
 )
 from litellm.integrations.custom_guardrail import (
-    MCP_TOOL_NAMES_KEY,
     CustomGuardrail,
     log_guardrail_information,
+    mcp_tool_call_names,
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy.guardrails.tool_name_extraction import extract_request_tool_names
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import GenericGuardrailAPIInputs
@@ -47,7 +46,6 @@ if TYPE_CHECKING:
 
 GUARDRAIL_NAME: Final = "tool_policy"
 _REQUEST_DATA: Final = TypeAdapter(object)
-_MCP_TOOL_NAMES: Final = TypeAdapter(tuple[str, ...])
 
 
 class _CustomGuardrailOptions(TypedDict, total=False, extra_items=object):
@@ -93,12 +91,6 @@ def _get_request_object_permission_ids(
                 str(team_op).strip() if team_op else None,
             )
     return None, None
-
-
-def _mcp_tool_names(request: object) -> tuple[str, ...]:
-    data: Final = as_str_mapping(request)
-    names: Final = data.get(MCP_TOOL_NAMES_KEY) if data is not None else None
-    return () if names is None else _MCP_TOOL_NAMES.validate_python(names)
 
 
 def _get_request_route_from_data(request_data: dict) -> str | None:
@@ -150,7 +142,7 @@ class ToolPolicyGuardrail(CustomGuardrail):
         super().__init__(**kwargs)
 
     def _runs_on_event(self, data: object, event_type: GuardrailEventHooks) -> bool:
-        if event_type is GuardrailEventHooks.pre_mcp_call and not _mcp_tool_names(data):
+        if event_type is GuardrailEventHooks.pre_mcp_call and not mcp_tool_call_names():
             return False
         return super()._runs_on_event(data, event_type)
 
@@ -177,7 +169,7 @@ class ToolPolicyGuardrail(CustomGuardrail):
                         *(extract_request_tool_names(route, request_data) if route else ()),
                         *replayed_tool_search_tool_names(request),
                         *nested_tool_member_names(request),
-                        *_mcp_tool_names(request),
+                        *mcp_tool_call_names(),
                     )
                 )
             )

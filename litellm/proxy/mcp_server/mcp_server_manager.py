@@ -74,7 +74,7 @@ from litellm.constants import (
     MCP_UPSTREAM_SESSION_SHUTDOWN_TIMEOUT_SECONDS,
 )
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
-from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY, MCP_TOOL_NAMES_KEY
+from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY, checking_mcp_tool_call
 from litellm.litellm_core_utils.core_helpers import as_object_list, decoded_json_object
 from litellm.litellm_core_utils.url_utils import SSRFError, async_get_configured_url, async_safe_get, validate_url
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
@@ -7463,16 +7463,16 @@ class MCPServerManager:
             ),
             "litellm_logging_obj": litellm_logging_obj,
             MCP_SERVER_GUARDRAILS_KEY: list(server.guardrails or ()),
-            MCP_TOOL_NAMES_KEY: tool_policy_names(name, server),
         }
 
         try:
             # Use standard pre_call_hook
-            modified_data: Final = await proxy_logging_obj.pre_call_hook(
-                user_api_key_dict=checked_auth,
-                data=synthetic_llm_data,
-                call_type=CallTypes.call_mcp_tool.value,
-            )
+            with checking_mcp_tool_call(tool_policy_names(name, server)):
+                modified_data: Final = await proxy_logging_obj.pre_call_hook(
+                    user_api_key_dict=checked_auth,
+                    data=synthetic_llm_data,
+                    call_type=CallTypes.call_mcp_tool.value,
+                )
             await proxy_logging_obj.enforce_mcp_server_rate_limits(checked_auth, server)
             if modified_data:
                 # Convert response back to MCP format and apply modifications

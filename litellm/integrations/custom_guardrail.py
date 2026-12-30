@@ -88,8 +88,6 @@ GUARDRAIL_SESSIONS_TARGET: Final = "guardrail_sessions"
 
 MCP_SERVER_GUARDRAILS_KEY: Final = "mcp_server_guardrails"
 
-MCP_TOOL_NAMES_KEY: Final = "mcp_tool_names"
-
 MCP_TOOL_CALL_EVENTS: Final = frozenset(
     {GuardrailEventHooks.pre_mcp_call, GuardrailEventHooks.during_mcp_call, GuardrailEventHooks.post_mcp_call}
 )
@@ -445,6 +443,24 @@ def route_without_during_call_step() -> Generator[None]:
         yield
     finally:
         _ROUTE_HAS_NO_DURING_CALL_STEP.reset(token)
+
+
+_MCP_TOOL_CALL_NAMES: Final[contextvars.ContextVar[tuple[str, ...]]] = contextvars.ContextVar(
+    "guardrail_mcp_tool_call_names", default=()
+)
+
+
+@contextlib.contextmanager
+def checking_mcp_tool_call(names: tuple[str, ...]) -> Generator[None]:
+    token: Final = _MCP_TOOL_CALL_NAMES.set(names)
+    try:
+        yield
+    finally:
+        _MCP_TOOL_CALL_NAMES.reset(token)
+
+
+def mcp_tool_call_names() -> tuple[str, ...]:
+    return _MCP_TOOL_CALL_NAMES.get()
 
 
 _RunsByTag: TypeAlias = Callable[[Mapping[str, object], Mode, GuardrailEventHooks], bool | None]

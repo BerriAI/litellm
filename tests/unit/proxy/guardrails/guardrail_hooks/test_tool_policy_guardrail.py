@@ -12,7 +12,7 @@ import pytest
 from fastapi import HTTPException
 
 
-from litellm.integrations.custom_guardrail import MCP_TOOL_NAMES_KEY
+from litellm.integrations.custom_guardrail import checking_mcp_tool_call
 from litellm.proxy.db import tool_registry_writer
 from litellm.proxy.guardrails.guardrail_hooks.tool_policy.tool_policy_guardrail import (
     ToolPolicyGuardrail,
@@ -362,12 +362,7 @@ _MCP_SERVER: Final = MCPServer(
 )
 
 
-def _mcp_tool_call(tool_name: str) -> dict[str, object]:
-    return {
-        "mcp_tool_name": tool_name,
-        "mcp_arguments": {"query": "policy"},
-        MCP_TOOL_NAMES_KEY: tool_policy_names(tool_name, _MCP_SERVER),
-    }
+_MCP_TOOL_CALL: Final = {"mcp_tool_name": "lookup", "mcp_arguments": {"query": "policy"}}
 
 
 def _mcp_tool_policy_guardrail() -> ToolPolicyGuardrail:
@@ -381,7 +376,8 @@ def _mcp_tool_policy_guardrail() -> ToolPolicyGuardrail:
 def test_tool_policy_configured_for_mcp_calls_runs_on_the_call_but_not_on_the_tool_listing_scan() -> None:
     guardrail: Final = _mcp_tool_policy_guardrail()
     listing_scan: Final = {"mcp_tool_name": "lookup", "mcp_arguments": {}}
-    assert guardrail.should_run_guardrail(_mcp_tool_call("lookup"), GuardrailEventHooks.pre_mcp_call) is True
+    with checking_mcp_tool_call(tool_policy_names("lookup", _MCP_SERVER)):
+        assert guardrail.should_run_guardrail(dict(_MCP_TOOL_CALL), GuardrailEventHooks.pre_mcp_call) is True
     assert guardrail.should_run_guardrail(listing_scan, GuardrailEventHooks.pre_mcp_call) is False
 
 
@@ -391,9 +387,9 @@ async def test_mcp_tool_call_is_refused_by_a_blocked_policy_on_any_name_the_tool
     policy_name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await _install_tool_policies(monkeypatch, {policy_name: "blocked", "lookup_other": "blocked"})
-    with pytest.raises(HTTPException) as exc_info:
+    with pytest.raises(HTTPException) as exc_info, checking_mcp_tool_call(tool_policy_names("lookup", _MCP_SERVER)):
         await MCPGuardrailTranslationHandler().process_input_messages(
-            data=_mcp_tool_call("lookup"), guardrail_to_apply=_mcp_tool_policy_guardrail()
+            data=dict(_MCP_TOOL_CALL), guardrail_to_apply=_mcp_tool_policy_guardrail()
         )
     assert exc_info.value.status_code == 400
     assert exc_info.value.detail["blocked_tools"] == [policy_name]
@@ -402,10 +398,27 @@ async def test_mcp_tool_call_is_refused_by_a_blocked_policy_on_any_name_the_tool
 @pytest.mark.asyncio
 async def test_mcp_tool_call_with_no_blocked_name_reaches_the_server(monkeypatch: pytest.MonkeyPatch) -> None:
     await _install_tool_policies(monkeypatch, {"other_service/lookup": "blocked", "lookups-search": "blocked"})
-    data: Final = _mcp_tool_call("lookup")
-    assert (
-        await MCPGuardrailTranslationHandler().process_input_messages(
-            data=data, guardrail_to_apply=_mcp_tool_policy_guardrail()
+    data: Final = dict(_MCP_TOOL_CALL)
+    with checking_mcp_tool_call(tool_policy_names("lookup", _MCP_SERVER)):
+        assert (
+            await MCPGuardrailTranslationHandler().process_input_messages(
+                data=data, guardrail_to_apply=_mcp_tool_policy_guardrail()
+            )
+            is data
         )
-        is data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client_value", [5, "abc", ["lookup"], {"lookup": 1}], ids=["int", "str", "list", "dict"])
+async def test_a_client_supplied_mcp_tool_names_field_changes_nothing_on_an_llm_request(
+    client_value: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _install_tool_policies(monkeypatch, {"lookup": "blocked"})
+    request_data: Final = {"mcp_tool_names": client_value, "mcp_tool_name": "lookup"}
+    inputs: Final = _tool_request_inputs(["get_weather"])
+    assert (
+        await _mcp_tool_policy_guardrail().apply_guardrail(
+            inputs=inputs, request_data=request_data, input_type="request"
+        )
+        == inputs
     )
