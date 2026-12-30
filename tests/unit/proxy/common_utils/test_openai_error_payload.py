@@ -12,8 +12,8 @@ from prisma._async_http import Response
 from prisma.engine.utils import handle_response_errors
 
 import litellm
+from litellm.litellm_core_utils.routing_common_utils import format_fallback_outcome_message
 from litellm.proxy._types import ProxyErrorTypes, ProxyException
-from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.common_utils.openai_error_payload import (
     error_status_code,
     litellm_call_id_headers,
@@ -21,9 +21,13 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_error_type,
     proxy_exception_for,
     relayed_provider_specific_fields,
+    route_failure_proxy_exception,
+    status_typed_proxy_exception,
+    under_caller_headers,
     with_litellm_call_id,
 )
-from litellm.types.router import RouterErrors
+from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
+from litellm.types.router import RouterErrors, RouterRateLimitError
 
 
 @pytest.mark.parametrize(
@@ -237,6 +241,21 @@ def test_a_proxy_error_keeps_the_call_id_it_was_raised_with():
     assert with_litellm_call_id(ProxyException(message="nope", type="None", param=None, code=400), None).headers == {}
 
 
+def test_a_proxy_error_raised_with_a_differently_cased_call_id_still_answers_the_logged_one() -> None:
+    raised: Final = ProxyException(
+        message="nope", type="None", param=None, code=400, headers={"X-Litellm-Call-Id": "hook-call-id"}
+    )
+
+    assert with_litellm_call_id(raised, "logged-call-id").headers.get("x-litellm-call-id") == "logged-call-id"
+
+
+def test_a_callers_header_replaces_a_raised_one_whose_name_differs_only_in_case() -> None:
+    assert under_caller_headers({"retry-after": "9", "X-Trace": "raised"}, {"Retry-After": "3"}) == {
+        "X-Trace": "raised",
+        "Retry-After": "3",
+    }
+
+
 @pytest.mark.parametrize(
     "raised_status, expected_type",
     [
@@ -290,12 +309,73 @@ def test_an_http_exceptions_detail_survives_the_wrapping() -> None:
     assert "Invalid budget_duration" in wrapped.message
 
 
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        status_typed_proxy_exception,
+        functools.partial(proxy_exception_for, default_status_code=500),
+        functools.partial(route_failure_proxy_exception, message="busy, retry later", default_status_code=500),
+    ],
+)
+def test_an_http_exceptions_safe_headers_survive_the_wrapping_without_touching_the_raised_ones(
+    wrap: Callable[[HTTPException], ProxyException],
+) -> None:
+    raised_headers: Final = {
+        "Retry-After": "3",
+        "Content-Length": "1",
+        "Access-Control-Allow-Origin": "*",
+        "Authorization": "<GUARDRAIL_CREDENTIAL>",
+        "X-Busy-Reason": "queue full \u2192 retry",
+        "X-Split": "1\r\nSet-Cookie: session=stolen",
+        "X Spaced": "1",
+        "X-Retry-At": "Wed, 21 Oct 2026 07:28:00 GMT",
+        "X-Busy-Note": "caf\xe9\tfull",
+        "X-Padded": " 3",
+        "X-Trailing-Tab": "3\t",
+    }
+    raised: Final = HTTPException(status_code=429, detail="busy, retry later", headers=dict(raised_headers))
+
+    answered: Final = with_litellm_call_id(wrap(raised), "call-1")
+
+    assert answered.headers == {
+        "Retry-After": "3",
+        "X-Retry-At": "Wed, 21 Oct 2026 07:28:00 GMT",
+        "X-Busy-Note": "caf\xe9\tfull",
+        "X-Padded": "3",
+        "X-Trailing-Tab": "3",
+        "x-litellm-call-id": "call-1",
+    }, answered.headers
+    assert raised.headers == raised_headers, raised.headers
+
+
+def test_a_header_the_route_sets_replaces_a_raised_one_spelled_in_another_case() -> None:
+    raised: Final = HTTPException(
+        status_code=429, detail="busy", headers={"Retry-After": "3", "X-Litellm-Call-Id": "raised"}
+    )
+
+    answered: Final = route_failure_proxy_exception(
+        raised, message="busy", default_status_code=500, headers={"x-litellm-call-id": "call-1"}
+    )
+
+    assert answered.headers == {"Retry-After": "3", "x-litellm-call-id": "call-1"}
+
+
 def test_a_carried_type_survives_the_wrapping() -> None:
     class _Carrier(Exception):
         type: str = "context_window_exceeded"
         status_code: int = 400
 
     assert proxy_exception_for(_Carrier("boom"), default_status_code=500).type == "context_window_exceeded"
+
+
+def test_a_context_window_overflow_keeps_its_overflow_code_when_a_stream_wraps_it() -> None:
+    overflow: Final = litellm.ContextWindowExceededError(
+        message="prompt is too long: 1350057 tokens > 1000000 maximum", model="claude", llm_provider="anthropic"
+    )
+
+    answered: Final = route_failure_proxy_exception(overflow, message=overflow.message, default_status_code=500)
+
+    assert (answered.code, answered.to_dict()["code"]) == ("400", "context_length_exceeded")
 
 
 @pytest.mark.parametrize("exc", [HTTPException(status_code=404, detail="nope"), ValueError("boom")])
@@ -519,6 +599,84 @@ def test_a_router_rejection_is_labelled_by_the_status_it_answers_with(
     wrapped: Final = proxy_exception_for(ValueError(router_rejection), default_status_code=400)
 
     assert (wrapped.code, wrapped.type) == expected
+
+
+def test_ordered_failover_diagnostics_do_not_override_the_upstream_status() -> None:
+    first: Final = "No deployments available for the first upstream"
+    terminal: Final = "Invalid request at the second upstream"
+    upstream: Final = litellm.BadRequestError(message=terminal, llm_provider="openai", model="gpt-5.4-mini")
+    message: Final = (
+        f"{first}\n\nLiteLLM: model group 'ordered' failed with the error above. "
+        f"Deployment at order 2 in model group 'ordered' also failed: {terminal}"
+    )
+
+    wrapped: Final = route_failure_proxy_exception(upstream, message, default_status_code=500)
+
+    assert (wrapped.code, wrapped.type, wrapped.message) == ("400", "invalid_request_error", message)
+
+
+_COOLED_BACKUP: Final = str(
+    RouterRateLimitError(model="backup", cooldown_time=5, enable_pre_call_checks=False, cooldown_list=["backup-1"])
+)
+_BACKUP_ORDER_FAILOVER: Final = (
+    f"{_COOLED_BACKUP}\n\nLiteLLM: model group 'backup' failed with the error above. "
+    "Deployment at order 2 in model group 'backup' also failed: Invalid request at the backup upstream"
+)
+_BACKUP_OVER_TPM: Final = str(
+    litellm.RateLimitError(
+        message=f"{RouterErrors.no_deployments_available.value}. Passed model=backup. Deployments={{}}",
+        llm_provider="",
+        model="backup",
+    )
+)
+_BACKUP_UPSTREAM_SAYS_NO_DEPLOYMENT: Final = str(
+    litellm.BadRequestError(
+        message="OpenAIException - No deployments available for the first upstream", llm_provider="openai", model="m"
+    )
+)
+
+
+@pytest.mark.parametrize(
+    ("primary", "fallback_failure", "expected_status"),
+    [
+        (
+            litellm.InternalServerError(message="primary failed", llm_provider="openai", model="m"),
+            _COOLED_BACKUP,
+            "429",
+        ),
+        (litellm.BadRequestError(message="primary rejected", llm_provider="openai", model="m"), _COOLED_BACKUP, "429"),
+        (
+            litellm.InternalServerError(message="primary failed", llm_provider="openai", model="m"),
+            _BACKUP_ORDER_FAILOVER,
+            "500",
+        ),
+        (
+            litellm.InternalServerError(message="primary failed", llm_provider="openai", model="m"),
+            _BACKUP_OVER_TPM,
+            "429",
+        ),
+        (
+            litellm.InternalServerError(message="primary failed", llm_provider="openai", model="m"),
+            _BACKUP_UPSTREAM_SAYS_NO_DEPLOYMENT,
+            "500",
+        ),
+    ],
+    ids=[
+        "primary-500-backup-cooled",
+        "primary-400-backup-cooled",
+        "backup-reached-a-deployment",
+        "backup-over-tpm",
+        "backup-upstream-text-names-no-deployment",
+    ],
+)
+def test_a_fallback_group_with_no_deployment_left_answers_429(
+    primary: litellm.InternalServerError | litellm.BadRequestError, fallback_failure: str, expected_status: str
+) -> None:
+    message: Final = f"{primary.message}{format_fallback_outcome_message('primary', ['backup'], fallback_failure)}"
+
+    wrapped: Final = route_failure_proxy_exception(primary, message, default_status_code=500)
+
+    assert (wrapped.code, wrapped.message) == (expected_status, message)
 
 
 @pytest.mark.parametrize(

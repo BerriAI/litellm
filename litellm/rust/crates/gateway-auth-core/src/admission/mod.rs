@@ -12,7 +12,7 @@ use crate::{
 };
 
 /// The key's temporary budget, the model it resolves to, its budgets and the proxy budget alert.
-pub(crate) async fn key<H: AuthHost>(
+pub(crate) async fn admit_key<H: AuthHost>(
     host: &H,
     principal: KeyPrincipal<H::Rows>,
     request: &KeyRequest<'_>,
@@ -20,12 +20,16 @@ pub(crate) async fn key<H: AuthHost>(
 ) -> Result<KeyPrincipal<H::Rows>, Refused<H::Rows>> {
     let key = host.with_temp_budget(principal.key).await?;
     models::normalize(host, &key.row).await?;
-    let owner = principal.affiliation.holder.user().and_then(Named::stored);
-    budgets::key(host, &key.row, owner, request)
+    let owner = principal
+        .affiliation
+        .holder
+        .user()
+        .and_then(Named::as_stored);
+    budgets::enforce_key_budgets(host, &key.row, owner, request)
         .await
         .map_err(|error| Refused::new(error, Some(&key.row)))?;
     if settings.proxy_budget && settings.has_db {
-        host.proxy_budget_alert(&key.row).await?;
+        host.send_proxy_budget_alert(&key.row).await?;
     }
     Ok(KeyPrincipal { key, ..principal })
 }

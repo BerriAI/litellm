@@ -9,7 +9,7 @@ hosted_vllm (and any OpenAI-compatible provider using add_provider_specific_para
 
 import json
 from collections.abc import Callable, Mapping
-from typing import Final
+from typing import ClassVar, Final
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -456,19 +456,19 @@ def test_hosted_vllm_responses_forwards_the_input_unchanged_unless_a_system_firs
 
 
 class TestConvertAgentMessages:
-    _PLAIN_AGENT_MESSAGE = {
+    _PLAIN_AGENT_MESSAGE: ClassVar[Mapping[str, object]] = {
         "type": "agent_message",
         "author": "security-discovery-agent",
         "recipient": "security-review-agent",
         "content": [{"type": "input_text", "text": "发现问题，请继续分析。"}],
     }
-    _ENCRYPTED_AGENT_MESSAGE = {
+    _ENCRYPTED_AGENT_MESSAGE: ClassVar[Mapping[str, object]] = {
         "type": "agent_message",
         "author": "agent-a",
         "recipient": "agent-b",
         "content": [{"type": "encrypted_content", "encrypted_content": "BASE64CIPHERTEXT=="}],
     }
-    _USER_MSG = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "readable?"}]}
+    _USER_MSG: ClassVar[Mapping[str, object]] = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "readable?"}]}
 
     def test_plain_agent_message_becomes_assistant_message(self):
         config: Final = HostedVLLMResponsesAPIConfig()
@@ -567,3 +567,29 @@ class TestConvertAgentMessages:
         assert isinstance(sent_input, list)
         assert len(sent_input) == 1
         assert sent_input[0] == self._USER_MSG
+
+
+@respx.mock
+@pytest.mark.parametrize("provider", ["hosted_vllm", "custom_openai"])
+def test_convert_agent_messages_is_not_sent_to_the_backend_on_chat_completions(provider: str) -> None:
+    route: Final = respx.post("https://test-vllm.example.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "m",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    litellm.completion(
+        model=f"{provider}/m",
+        messages=[{"role": "user", "content": "hi"}],
+        api_base="https://test-vllm.example.com/v1",
+        api_key="<API_KEY>",
+        convert_agent_messages=True,
+    )
+    assert "convert_agent_messages" not in _sent_body(route)

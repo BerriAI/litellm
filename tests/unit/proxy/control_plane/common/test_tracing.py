@@ -17,6 +17,7 @@ from opentelemetry.semconv.attributes.error_attributes import ERROR_TYPE
 from opentelemetry.trace import Span, SpanKind, StatusCode, format_trace_id, use_span
 from opentelemetry.trace.span import SpanContext
 
+from litellm.proxy.control_plane.auth.rbac import EDITOR_ROLE
 from litellm.proxy.control_plane.common.tracing import (
     ClientSpan,
     build_provider,
@@ -90,9 +91,13 @@ def test_a_virtual_key_in_the_forwarded_path_never_reaches_the_span() -> None:
     exporter: Final = InMemorySpanExporter()
     url: Final = "https://eu.test/key/sk-live-123/reset_spend"
     client, _, minter = rig({url: [response(200, {})]}, build_provider(_settings(), exporter))
-    client.get("/api/v1/dataplanes/eu/proxy/key/sk-live-123/reset_spend", headers=minter.headers("eu"))
+    client.post(
+        "/api/v1/dataplanes/eu/proxy/key/sk-live-123/reset_spend",
+        json={},
+        headers=minter.headers("eu", role=EDITOR_ROLE),
+    )
     (dataplane_call,) = _by_kind(exporter.get_finished_spans(), SpanKind.CLIENT)
-    assert dataplane_call.name == "GET /key/sk-[redacted]/reset_spend"
+    assert dataplane_call.name == "POST /key/sk-[redacted]/reset_spend"
     assert _attr(dataplane_call, "url.path") == "/key/sk-[redacted]/reset_spend"
     assert "sk-live-123" not in repr(dataplane_call.attributes)
 
@@ -168,9 +173,10 @@ def test_double_encoded_key_is_redacted_on_the_real_server_span() -> None:
     exporter: Final = InMemorySpanExporter()
     target: Final = "https://eu.test/key/sk-live-123/reset_spend"
     client, _, minter = rig({target: [response(200, {})]}, build_provider(_settings(), exporter))
-    reply: Final = client.get(
+    reply: Final = client.post(
         "/api/v1/dataplanes/eu/proxy/key/%2573k-live-123/reset_spend",
-        headers=minter.headers("eu"),
+        json={},
+        headers=minter.headers("eu", role=EDITOR_ROLE),
     )
     assert reply.status_code == 200, reply.text
     (server,) = _by_kind(exporter.get_finished_spans(), SpanKind.SERVER)

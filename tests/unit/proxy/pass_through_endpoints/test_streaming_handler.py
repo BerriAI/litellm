@@ -603,3 +603,87 @@ async def test_a_streamed_background_create_that_ran_to_completion_records_no_cr
 
     assert creators.rows == {}
     assert not fetch.request.done()
+
+
+FAL_QUEUE_URL: Final = "https://queue.fal.run"
+FAL_UNIT_PRICED_MODEL: Final = "synthetic/stream-flag-3d/text-to-3d"
+FAL_FLAT_PRICED_MODEL: Final = "synthetic/stream-flag-image"
+FAL_FLAT_PRICE: Final = 0.07
+FAL_REQUEST_ID: Final = "fal-stream-flag-job"
+
+
+@pytest.fixture
+def fal_ai_stream_flag_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("FAL_AI_QUEUE_API_BASE", raising=False)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"fal_ai/{FAL_UNIT_PRICED_MODEL}",
+        {"litellm_provider": "fal_ai", "mode": "image_generation", "output_cost_per_billable_unit": 0.03},
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"fal_ai/{FAL_FLAT_PRICED_MODEL}",
+        {"litellm_provider": "fal_ai", "mode": "image_generation", "output_cost_per_image": FAL_FLAT_PRICE},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fal_ai_stream_flag_models")
+async def test_a_fal_submit_relayed_as_a_stream_records_its_creator_and_polls_it():
+    creators: Final = _CreatorRows()
+    fetch: Final = _FirstPoll()
+    passthrough_logging: Final = PassThroughEndpointLogging(
+        background_response_creators=PrismaBackgroundResponseCreatorStore(table=lambda: creators, timeout_seconds=5),
+        fal_ai_job_poller_=BackgroundResponsePoller(
+            fetch=fetch,
+            schedule=PollSchedule(initial_interval_seconds=0.001, max_interval_seconds=0.001, timeout_seconds=5.0),
+            database_configured=lambda: True,
+        ),
+    )
+    submit_body: Final = {"prompt": "a red cube", "stream": True}
+    submit: Final = httpx.Request(
+        "POST", f"{FAL_QUEUE_URL}/{FAL_UNIT_PRICED_MODEL}", headers={"authorization": "Key upstream"}, json=submit_body
+    )
+    queued: Final = json.dumps({"status": "IN_QUEUE", "request_id": FAL_REQUEST_ID}).encode()
+
+    relayed: Final = [
+        chunk
+        async for chunk in PassThroughStreamingHandler.chunk_processor(
+            response=httpx.Response(200, request=submit, stream=_UpstreamStream((queued[:9], queued[9:]))),
+            request_body=submit_body,
+            litellm_logging_obj=_background_create_logging_obj("fal_ai"),
+            endpoint_type=EndpointType.GENERIC,
+            start_time=datetime(2025, 1, 1),
+            passthrough_success_handler_obj=passthrough_logging,
+            url_route=str(submit.url),
+            route_streaming_logging=_no_stream_end_logging,
+        )
+    ]
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    polled: Final = await asyncio.wait_for(fetch.request, timeout=5)
+    assert b"".join(relayed) == queued
+    assert set(creators.rows) == {FAL_REQUEST_ID}
+    assert polled.url == httpx.URL(f"{FAL_QUEUE_URL}/synthetic/stream-flag-3d/requests/{FAL_REQUEST_ID}")
+    assert ("authorization", "Key upstream") in polled.headers
+
+
+@pytest.mark.usefixtures("fal_ai_stream_flag_models")
+def test_a_flat_priced_fal_submit_relayed_as_a_stream_is_billed_its_request_price():
+    logging_obj: Final = _background_create_logging_obj("fal_ai")
+
+    _, kwargs = PassThroughStreamingHandler._build_passthrough_logging_result(
+        litellm_logging_obj=logging_obj,
+        passthrough_success_handler_obj=PassThroughEndpointLogging(),
+        url_route=f"{FAL_QUEUE_URL}/{FAL_FLAT_PRICED_MODEL}",
+        request_body={"prompt": "a red cube", "stream": True, "num_images": 2},
+        endpoint_type=EndpointType.GENERIC,
+        start_time=datetime(2025, 1, 1),
+        raw_bytes=[json.dumps({"status": "IN_QUEUE", "request_id": FAL_REQUEST_ID}).encode()],
+        end_time=datetime(2025, 1, 1),
+        model=None,
+    )
+
+    assert kwargs["response_cost"] == pytest.approx(2 * FAL_FLAT_PRICE)
+    assert kwargs["model"] == FAL_FLAT_PRICED_MODEL
+    assert kwargs["custom_llm_provider"] == "fal_ai"

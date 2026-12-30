@@ -2,6 +2,7 @@ import asyncio
 import copy
 import json
 import time
+from collections.abc import AsyncIterator
 from typing import Final
 from unittest.mock import MagicMock, patch
 
@@ -230,6 +231,93 @@ def test_hosted_vllm_stream_leaves_out_the_null_prompt_fields_vllm_sends_when_th
     assert tuple(chunk.model_dump(include=PROMPT_FIELDS) for chunk in chunks) == ({}, {}, {})
 
 
+VLLM_REQUEST_METRICS: Final = {"tokens_per_second": 188.22, "time_to_first_token_ms": 40.09, "queue_time_ms": 0.19}
+
+
+def _vllm_metrics_sse_lines(metrics: object) -> tuple[str, ...]:
+    return (
+        _vllm_chunk({"index": 0, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": None}),
+        _vllm_chunk({"index": 0, "delta": {}, "finish_reason": "stop"}),
+        "data: "
+        + json.dumps(
+            {
+                "id": "chatcmpl-1",
+                "object": "chat.completion.chunk",
+                "model": "m",
+                "choices": [],
+                "metrics": metrics,
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+            }
+        ),
+        "data: [DONE]",
+    )
+
+
+async def _async_lines(lines: tuple[str, ...]) -> AsyncIterator[str]:
+    for line in lines:
+        yield line
+
+
+async def _collected_hosted_vllm_stream_with_request_metrics(
+    sync_stream: bool, metrics: object, include_usage: bool
+) -> list[litellm.ModelResponseStream]:
+    lines: Final = _vllm_metrics_sse_lines(metrics)
+    logging_obj: Final = Logging(
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="completion",
+        start_time=time.time(),
+        litellm_call_id="call-1",
+        function_id="fn-1",
+    )
+    stream: Final = CustomStreamWrapper(
+        completion_stream=HostedVLLMChatConfig().get_model_response_iterator(
+            streaming_response=iter(lines) if sync_stream else _async_lines(lines),
+            sync_stream=sync_stream,
+            json_mode=False,
+        ),
+        model="m",
+        custom_llm_provider="hosted_vllm",
+        logging_obj=logging_obj,
+        stream_options={"include_usage": include_usage},
+    )
+    return list(stream) if sync_stream else [chunk async for chunk in stream]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+async def test_hosted_vllm_stream_keeps_the_request_metrics_on_the_final_usage_chunk_and_in_the_built_response(
+    sync_stream: bool,
+):
+    chunks: Final = await _collected_hosted_vllm_stream_with_request_metrics(
+        sync_stream, VLLM_REQUEST_METRICS, include_usage=True
+    )
+    built: Final = litellm.stream_chunk_builder(chunks=chunks)
+
+    assert chunks[-1].usage is not None
+    assert [chunk.model_dump().get("metrics") for chunk in chunks] == [None] * (len(chunks) - 1) + [
+        VLLM_REQUEST_METRICS
+    ]
+    assert built is not None
+    assert built.model_dump().get("metrics") == VLLM_REQUEST_METRICS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "metrics, include_usage",
+    [(None, True), (VLLM_REQUEST_METRICS, False)],
+    ids=["null-metrics", "usage-not-requested"],
+)
+async def test_hosted_vllm_stream_sends_no_request_metrics_without_a_usage_chunk_or_a_value(
+    sync_stream: bool, metrics: object, include_usage: bool
+):
+    chunks: Final = await _collected_hosted_vllm_stream_with_request_metrics(sync_stream, metrics, include_usage)
+
+    assert [chunk.model_dump().get("metrics") for chunk in chunks] == [None] * len(chunks)
+
+
 def test_hosted_vllm_reasoning_content_kept_and_thinking_blocks_removed():
     """
     Test that reasoning_content on assistant messages is forwarded to vLLM
@@ -271,6 +359,26 @@ def test_hosted_vllm_reasoning_content_kept_and_thinking_blocks_removed():
     assert assistant_msg["content"] == "Here is my answer."
     assert "thinking_blocks" not in assistant_msg
     assert assistant_msg["reasoning_content"] == "Let me reason about this..."
+
+
+def test_hosted_vllm_sends_empty_content_for_an_assistant_turn_with_only_signed_thinking_blocks() -> None:
+    transformed = HostedVLLMChatConfig().transform_request(
+        model="hosted_vllm/llama-3.1-70b-instruct",
+        messages=[
+            {"role": "user", "content": "Hello"},
+            {
+                "role": "assistant",
+                "content": None,
+                "thinking_blocks": [{"type": "thinking", "thinking": "", "signature": "abc123"}],
+            },
+            {"role": "user", "content": "Follow up question"},
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert transformed["messages"][1] == {"role": "assistant", "content": ""}, transformed["messages"]
 
 
 @pytest.mark.parametrize(

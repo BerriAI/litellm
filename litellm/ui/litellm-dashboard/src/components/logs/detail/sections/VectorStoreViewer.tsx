@@ -1,4 +1,5 @@
-import { displayTimestamp } from "@/i18n/displayDate";
+import { formatFullTimestamp } from "@/components/shared/table_cells/date_cell";
+import { useRequestLogTimeZone } from "../../request/RequestLogTimeZone";
 import React, { useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { Trans, useTranslation } from "react-i18next";
@@ -35,6 +36,7 @@ interface VectorStoreViewerProps {
 
 export function VectorStoreViewer({ data }: VectorStoreViewerProps) {
   const { t, i18n: locale } = useTranslation();
+  const zone = useRequestLogTimeZone();
   const [open, setOpen] = useState(true);
   const [expandedResults, setExpandedResults] = useState<Record<string, boolean>>({});
 
@@ -44,7 +46,7 @@ export function VectorStoreViewer({ data }: VectorStoreViewerProps) {
 
   const formatTime = (timestamp: number): string => {
     const date = new Date(timestamp * 1000);
-    return displayTimestamp(date, locale.language);
+    return formatFullTimestamp(date, zone, locale.language);
   };
 
   const calculateDuration = (start: number, end: number): string => {

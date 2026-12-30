@@ -12,6 +12,7 @@ from typing import Final
 import httpx
 import pytest
 import yaml
+from integration._support.budget import case_timeout_seconds
 from integration._support.client import (
     Gateway,
     eventually,
@@ -334,7 +335,7 @@ def test_without_excluded_services_the_tenant_still_gets_redis_and_postgres_span
         assert {"redis", "postgresql"} <= systems, f"datastore spans missing at tenant: {systems}"
 
 
-@pytest.mark.timeout(180)
+@pytest.mark.timeout(case_timeout_seconds())
 def test_team_excluded_services_replaces_global_and_keeps_operator_db_spans(
     gateway: Gateway,
     audit_sinks: SpanSinks,
@@ -368,7 +369,7 @@ def test_team_excluded_services_replaces_global_and_keeps_operator_db_spans(
             assert _db_systems(tenant_spans) == set(), _db_systems(tenant_spans)
 
 
-@pytest.mark.timeout(180)
+@pytest.mark.timeout(case_timeout_seconds())
 def test_team_excluded_services_none_overrides_global(
     gateway: Gateway,
     audit_sinks: SpanSinks,
@@ -392,7 +393,7 @@ def test_team_excluded_services_none_overrides_global(
             assert {"redis", "postgresql"} <= _db_systems(tenant_trace_spans), _db_systems(tenant_trace_spans)
 
 
-@pytest.mark.timeout(180)
+@pytest.mark.timeout(case_timeout_seconds())
 def test_team_excluded_services_unset_inherits_global(
     gateway: Gateway,
     audit_sinks: SpanSinks,

@@ -70,7 +70,7 @@ ROUTES: Final[Mapping[str, Callable[[str], object]]] = MappingProxyType(
             **FAKE_AWS,
         ),
         "bedrock-image-generation": lambda api_base: litellm.image_generation(
-            model="bedrock/amazon.nova-canvas-v1:0", prompt="a cat", api_base=api_base, timeout=5, **FAKE_AWS
+            model="bedrock/stability.stable-image-core-v1:1", prompt="a cat", api_base=api_base, timeout=5, **FAKE_AWS
         ),
         "gemini-interaction-get": lambda api_base: litellm.interactions.get(
             interaction_id="interaction-1", api_base=api_base, api_key=FAKE_KEY

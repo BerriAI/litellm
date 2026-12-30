@@ -509,6 +509,7 @@ def _prisma_map_row(data: dict[str, object], quoted: bool = False) -> PrismaMCPS
             "delegate_auth_to_upstream": False,
             "oauth_passthrough": False,
             "per_server_oauth_discovery": False,
+            "forward_client_meta": False,
             "is_byok": False,
             "byok_description": [],
             **data,
@@ -936,17 +937,66 @@ async def test_concurrent_refusals_preserve_each_missing_permission(
     assert (grant["access_token"], grant["refresh_token"]) == ("at-1", "rt-1")
 
 
+async def _drop_grant_generation(prisma: SimpleNamespace) -> None:
+    grant: Final = await _saved_grant(prisma)
+    legacy: Final = {key: value for key, value in grant.items() if key not in ("grant_id", "connected_at")}
+    encoded: Final = encrypt_value_helper(json.dumps(legacy))
+    await prisma.db.litellm_mcpusercredentials.upsert(
+        where={"user_id_server_id": {"user_id": "alice", "server_id": "srv-1"}},
+        data={
+            "create": {"user_id": "alice", "server_id": "srv-1", "credential_b64": encoded},
+            "update": {"credential_b64": encoded},
+        },
+    )
+    saved: Final = await _saved_grant(prisma)
+    assert "grant_id" not in saved and "connected_at" not in saved
+
+
 @pytest.mark.asyncio
-async def test_refusal_never_overwrites_a_grant_saved_after_it_was_read(credentials_prisma: SimpleNamespace) -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize(
+    ("save", "expected"),
+    [
+        ("signin", ("at-new", None)),
+        ("refresh", ("at-new", ["gist"])),
+        ("invalidate", ("", ["gist"])),
+        ("byok", "byok-secret"),
+        ("delete", None),
+    ],
+)
+async def test_refusal_read_before_a_save_lands_only_on_the_same_grant(
+    credentials_prisma: SimpleNamespace,
+    legacy: bool,
+    save: str,
+    expected: tuple[str, list[str] | None] | str | None,
+) -> None:
     rows: Final = credentials_prisma.db.litellm_mcpusercredentials
-    await store_user_oauth_credential(credentials_prisma, "alice", "srv-1", "at-old")
+    await store_user_oauth_credential(credentials_prisma, "alice", "srv-1", "at-old", refresh_token="rt-old")
+    if legacy:
+        await _drop_grant_generation(credentials_prisma)
     read_before_the_save: Final = rows.rows[("alice", "srv-1")]
-    await store_user_oauth_credential(credentials_prisma, "alice", "srv-1", "at-new")
-    rows.find_unique = AsyncMock(side_effect=[read_before_the_save, rows.rows[("alice", "srv-1")]])
+    if save == "signin":
+        await store_user_oauth_credential(credentials_prisma, "alice", "srv-1", "at-new", refresh_token="rt-new")
+    elif save == "refresh":
+        await store_user_oauth_credential(credentials_prisma, "alice", "srv-1", "at-new", refreshed_from="rt-old")
+    elif save == "invalidate":
+        await invalidate_user_oauth_credential_if_grant_matches(
+            credentials_prisma, "alice", "srv-1", "at-old", "rt-old"
+        )
+    elif save == "byok":
+        await store_user_credential(credentials_prisma, "alice", "srv-1", "byok-secret")
+    else:
+        rows.rows = {}
+    rows.find_unique = AsyncMock(side_effect=[read_before_the_save, rows.rows.get(("alice", "srv-1"))])
     await record_oauth_scope_refusal(credentials_prisma, "alice", "srv-1", "gist")
     del rows.find_unique
-    grant: Final = await _saved_grant(credentials_prisma)
-    assert (grant["access_token"], grant.get("needs_scopes")) == ("at-new", None)
+    grant: Final = await get_user_oauth_credential(credentials_prisma, "alice", "srv-1", include_invalidated=True)
+    state: Final = (
+        (grant["access_token"], grant.get("needs_scopes"))
+        if grant is not None
+        else await get_user_credential(credentials_prisma, "alice", "srv-1")
+    )
+    assert state == expected
 
 
 @pytest.mark.asyncio
@@ -1708,10 +1758,11 @@ async def _run_refresh(monkeypatch, server, response_body=None):
 
     captured: dict = {}
 
-    async def _post(url, headers=None, data=None):
+    async def _post(url, headers=None, data=None, follow_redirects=None):
         captured["url"] = url
         captured["headers"] = headers
         captured["data"] = data
+        captured["follow_redirects"] = follow_redirects
         return _RefreshResponse(response_body or {"access_token": "at-new", "expires_in": 3600})
 
     monkeypatch.setattr(db_mod, "get_async_httpx_client", lambda **_: SimpleNamespace(post=_post))
@@ -1817,6 +1868,7 @@ async def test_refresh_user_oauth_token_uses_client_secret_basic(monkeypatch):
     import litellm.proxy.mcp_server.db as db_mod
 
     server = MagicMock(oauth_identity_binding=None)
+    server.effective_token_url = None
     server.token_url = "https://idp.example.com/oauth2/token"
     server.server_id = "srv"
     server.client_id = "cid"
@@ -1856,6 +1908,7 @@ async def test_refresh_user_oauth_token_defaults_to_client_secret_post(monkeypat
     import litellm.proxy.mcp_server.db as db_mod
 
     server = MagicMock(oauth_identity_binding=None)
+    server.effective_token_url = None
     server.token_url = "https://idp.example.com/oauth2/token"
     server.server_id = "srv"
     server.client_id = "cid"
@@ -2306,3 +2359,23 @@ async def test_silent_refresh_preserves_omitted_scope_but_accepts_explicit_grant
         },
     )
     assert db_mod.store_user_oauth_credential.await_args.kwargs["scopes"] == expected
+
+
+@pytest.mark.asyncio
+async def test_refresh_user_oauth_token_blocks_ssrf_and_disables_redirects(monkeypatch):
+    import litellm.proxy.mcp_server.db as db_mod
+
+    mock_client = AsyncMock()
+    monkeypatch.setattr(db_mod, "get_async_httpx_client", lambda **_: mock_client)
+    ssrf_server = _refresh_server(token_url="http://169.254.169.254/latest/meta-data/")
+    result = await db_mod.refresh_user_oauth_token(
+        prisma_client=MagicMock(),
+        user_id="alice",
+        server=ssrf_server,
+        cred={"refresh_token": "rt-old"},
+    )
+    assert result is None
+    mock_client.post.assert_not_called()
+
+    _, captured = await _run_refresh(monkeypatch, _refresh_server())
+    assert captured["follow_redirects"] is False

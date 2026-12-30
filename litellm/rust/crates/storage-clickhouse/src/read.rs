@@ -30,9 +30,9 @@ pub enum Parameter {
 }
 
 impl Parameter {
-    fn encoded(&self) -> String {
+    fn encode(&self) -> String {
         match self {
-            Self::Text(value) => escaped(value),
+            Self::Text(value) => escape(value),
             Self::Integer(value) => value.to_string(),
             Self::Unsigned(value) => value.to_string(),
             Self::Float(value) => value.to_string(),
@@ -40,7 +40,7 @@ impl Parameter {
                 "[{}]",
                 values
                     .iter()
-                    .map(|value| format!("'{}'", escaped(value).replace('\'', "\\'")))
+                    .map(|value| format!("'{}'", escape(value).replace('\'', "\\'")))
                     .collect::<Vec<_>>()
                     .join(",")
             ),
@@ -48,7 +48,7 @@ impl Parameter {
     }
 }
 
-fn escaped(value: &str) -> String {
+fn escape(value: &str) -> String {
     value
         .replace('\\', "\\\\")
         .replace('\t', "\\t")
@@ -109,7 +109,7 @@ async fn execute_read_with_limits(
     url.query_pairs_mut().extend_pairs(
         parameters
             .iter()
-            .map(|(name, value)| (format!("param_{name}"), value.encoded())),
+            .map(|(name, value)| (format!("param_{name}"), value.encode())),
     );
 
     let request = client

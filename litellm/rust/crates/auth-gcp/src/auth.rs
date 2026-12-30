@@ -60,8 +60,8 @@ impl VertexAuth {
             (false, None) => {
                 let provider = self.load_provider(config, env_lookup).await?;
                 let (token, project_id) = match project_id {
-                    Some(project_id) => (provider.token().await?, project_id),
-                    None => tokio::try_join!(provider.token(), provider.project_id())?,
+                    Some(project_id) => (provider.fetch_token().await?, project_id),
+                    None => tokio::try_join!(provider.fetch_token(), provider.fetch_project_id())?,
                 };
                 return Ok(VertexEnvironment {
                     headers: apply_credential(
@@ -79,7 +79,7 @@ impl VertexAuth {
             None => {
                 self.load_provider(config, env_lookup)
                     .await?
-                    .project_id()
+                    .fetch_project_id()
                     .await?
             }
         };
@@ -128,7 +128,7 @@ mod tests {
     }
 
     impl GcpTokenSource for FakeProvider {
-        fn project_id(&self) -> GcpAuthFuture<'_, String> {
+        fn fetch_project_id(&self) -> GcpAuthFuture<'_, String> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
                 self.project.map(str::to_owned).ok_or(
@@ -141,7 +141,7 @@ mod tests {
             })
         }
 
-        fn token(&self) -> GcpAuthFuture<'_, SecretValue> {
+        fn fetch_token(&self) -> GcpAuthFuture<'_, SecretValue> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Ok(SecretValue::new("adc-token")) })
         }

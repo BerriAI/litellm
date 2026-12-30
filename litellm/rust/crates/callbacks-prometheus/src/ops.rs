@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::{
     attempt::Moment,
-    emit::{Emitter, Labels, failed, py_float},
+    emit::{Emitter, Labels, callback_error, py_float},
     labels::{LabelContext, LabelValues, Settings, label_strings, sanitize_label_value},
     store::{Op, Store, StoreError},
     wire::{is_py_number, is_truthy, or_empty, py_str, py_type_name},
@@ -108,6 +108,9 @@ pub enum OpName {
     /// `guardrail`.
     #[strum(serialize = "guardrail")]
     Guardrail,
+    /// `guardrail_action`.
+    #[strum(serialize = "guardrail_action")]
+    GuardrailAction,
     /// `managed_batch_created`.
     #[strum(serialize = "managed_batch_created")]
     ManagedBatchCreated,
@@ -172,7 +175,9 @@ fn is_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error>
 }
 
 /// A fact the op reads only when it is given, kept apart from a given `None`.
-fn given<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+fn deserialize_given<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
     Value::deserialize(deserializer).map(Some)
 }
 
@@ -234,6 +239,24 @@ pub struct Guardrail {
     pub hook_type: Value,
     /// How long the guardrail ran.
     pub latency_seconds: Value,
+}
+
+/// `record_guardrail_action_metrics`: one guardrail action outcome.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct GuardrailAction {
+    /// The `guardrail_name` label.
+    pub guardrail_name: Value,
+    /// The `action` label (`masked`, `blocked`, `passed`, `flagged`, `intervened`, `error`).
+    pub action: Value,
+    /// Opt-in `pattern_name` label (matched pattern or entity name, omitted when disabled).
+    pub pattern_name: Option<Value>,
+    /// The `team_alias` label.
+    pub team_alias: Value,
+    /// Opt-in `api_key_alias` label (omitted when disabled).
+    pub api_key_alias: Option<Value>,
+    /// The `hook_type` label.
+    pub hook_type: Value,
 }
 
 /// A managed batch or file created, and who created it.
@@ -433,13 +456,13 @@ pub struct TeamMembers {
 #[serde(default)]
 pub struct Counts {
     /// How many users there are.
-    #[serde(deserialize_with = "given")]
+    #[serde(deserialize_with = "deserialize_given")]
     pub total_users: Option<Value>,
     /// How many users are active.
-    #[serde(deserialize_with = "given")]
+    #[serde(deserialize_with = "deserialize_given")]
     pub active_users: Option<Value>,
     /// How many teams there are.
-    #[serde(deserialize_with = "given")]
+    #[serde(deserialize_with = "deserialize_given")]
     pub teams: Option<Value>,
 }
 
@@ -467,6 +490,8 @@ pub enum OpFacts {
     CooledDown(CooledDown),
     /// The `guardrail` op.
     Guardrail(Guardrail),
+    /// The `guardrail_action` op.
+    GuardrailAction(GuardrailAction),
     /// The `managed_batch_created` op.
     ManagedBatchCreated(ManagedCreated),
     /// The `managed_file_created` op.
@@ -513,6 +538,7 @@ impl OpFacts {
             Self::DeploymentFailure(_) => OpName::DeploymentFailure,
             Self::CooledDown(_) => OpName::CooledDown,
             Self::Guardrail(_) => OpName::Guardrail,
+            Self::GuardrailAction(_) => OpName::GuardrailAction,
             Self::ManagedBatchCreated(_) => OpName::ManagedBatchCreated,
             Self::ManagedFileCreated(_) => OpName::ManagedFileCreated,
             Self::ManagedFileSize(_) => OpName::ManagedFileSize,
@@ -541,6 +567,7 @@ impl OpFacts {
             OpName::DeploymentFailure => Self::DeploymentFailure(Deserialize::deserialize(facts)?),
             OpName::CooledDown => Self::CooledDown(Deserialize::deserialize(facts)?),
             OpName::Guardrail => Self::Guardrail(Deserialize::deserialize(facts)?),
+            OpName::GuardrailAction => Self::GuardrailAction(Deserialize::deserialize(facts)?),
             OpName::ManagedBatchCreated => {
                 Self::ManagedBatchCreated(Deserialize::deserialize(facts)?)
             }
@@ -583,7 +610,7 @@ fn number(value: &Value) -> Result<f64, OpError> {
 }
 
 /// A fact added to a histogram with `+=`, which takes only a number or a `bool`.
-fn observed(value: &Value) -> Result<f64, OpError> {
+fn observation_value(value: &Value) -> Result<f64, OpError> {
     match value {
         Value::Bool(_) => number(value),
         _ if is_py_number(value) => number(value),
@@ -717,7 +744,7 @@ impl Ops<'_> {
     fn context(&self, values: &LabelValues) -> Result<LabelContext, OpError> {
         values
             .checked_context(self.settings)
-            .map_err(|message| failed(message).into())
+            .map_err(|message| callback_error(message).into())
     }
 
     fn deployment_state(&self, facts: &DeploymentState) -> OpResult {
@@ -800,6 +827,37 @@ impl Ops<'_> {
         Ok(())
     }
 
+    fn guardrail_action(&self, facts: &GuardrailAction) -> OpResult {
+        let Some(id) = self.store.family("litellm_guardrail_actions_total") else {
+            return Ok(());
+        };
+        let registered = self.store.labelnames(id);
+        let mut pairs: Vec<(&str, Value)> = Vec::with_capacity(registered.len());
+        pairs.push(("guardrail_name", facts.guardrail_name.clone()));
+        pairs.push(("action", facts.action.clone()));
+        if registered.iter().any(|name| name == "pattern_name") {
+            pairs.push((
+                "pattern_name",
+                facts
+                    .pattern_name
+                    .clone()
+                    .unwrap_or_else(|| Value::String(String::new())),
+            ));
+        }
+        pairs.push(("team_alias", facts.team_alias.clone()));
+        if registered.iter().any(|name| name == "api_key_alias") {
+            pairs.push((
+                "api_key_alias",
+                facts
+                    .api_key_alias
+                    .clone()
+                    .unwrap_or_else(|| Value::String(String::new())),
+            ));
+        }
+        pairs.push(("hook_type", facts.hook_type.clone()));
+        self.record_named("litellm_guardrail_actions_total", &pairs, Op::Inc(1.0))
+    }
+
     fn managed_created(&self, metric: &str, facts: &ManagedCreated) -> OpResult {
         self.record_named(
             metric,
@@ -841,7 +899,7 @@ impl Ops<'_> {
                 ("model", or_empty(&facts.model)),
                 ("api_provider", or_empty(&facts.api_provider)),
             ],
-            || Ok(Op::Observe(observed(&facts.duration_seconds)?)),
+            || Ok(Op::Observe(observation_value(&facts.duration_seconds)?)),
         )
     }
 
@@ -1111,6 +1169,7 @@ impl Ops<'_> {
             OpFacts::DeploymentFailure(facts) => self.deployment_failure(facts),
             OpFacts::CooledDown(facts) => self.cooled_down(facts),
             OpFacts::Guardrail(facts) => self.guardrail(facts),
+            OpFacts::GuardrailAction(facts) => self.guardrail_action(facts),
             OpFacts::ManagedBatchCreated(facts) => {
                 self.managed_created("litellm_managed_batch_created_total", facts)
             }
@@ -1261,6 +1320,44 @@ mod tests {
         assert_eq!(
             counted(&store, "litellm_deployment_failure_responses"),
             vec![(vec!["team-1".to_owned()], 1.0)]
+        );
+    }
+
+    #[rstest]
+    #[case::default_labels_only(None, None)]
+    #[case::populated_opt_in_labels(Some(json!("aws_access_key")), Some(json!("prod-key")))]
+    fn a_guardrail_action_op_increments_with_default_labels(
+        #[case] pattern_name: Option<Value>,
+        #[case] api_key_alias: Option<Value>,
+    ) {
+        let store = crate::families::default_store(
+            SeriesLimits::default(),
+            Box::new(ManualClock::default()),
+            None,
+            false,
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        let op = OpFacts::GuardrailAction(GuardrailAction {
+            guardrail_name: json!("secret-redaction"),
+            action: json!("masked"),
+            pattern_name,
+            team_alias: json!("platform-eng"),
+            api_key_alias,
+            hook_type: json!("pre_call"),
+        });
+        assert_eq!(op.name(), OpName::GuardrailAction);
+        assert_eq!(record(&store, &Settings::default(), &op), Ok(()));
+        assert_eq!(
+            counted(&store, "litellm_guardrail_actions_total"),
+            vec![(
+                vec![
+                    "secret-redaction".to_owned(),
+                    "masked".to_owned(),
+                    "platform-eng".to_owned(),
+                    "pre_call".to_owned(),
+                ],
+                1.0,
+            )]
         );
     }
 

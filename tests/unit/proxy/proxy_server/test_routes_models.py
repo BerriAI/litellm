@@ -26,6 +26,7 @@ from fastapi.testclient import TestClient
 import litellm
 from litellm import Router
 from litellm.proxy import proxy_server
+from litellm.proxy.auth.model_checks import AvailableModels
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy import utils as proxy_utils
 from litellm.proxy.utils import create_model_info_response
@@ -62,7 +63,9 @@ def patched_models(monkeypatch):
     router.get_configured_display_name = MagicMock(return_value=None)
     router.get_configured_service_tiers = MagicMock(return_value=())
     router.get_configured_max_input_tokens = MagicMock(return_value=())
+    router.get_configured_codex_priorities = MagicMock(return_value=())
     router.get_routable_deployment_model_info = MagicMock(return_value=())
+    router.get_routable_supported_endpoints = MagicMock(return_value=())
     router.get_model_group_info = MagicMock(return_value=None)
     router.get_search_tool_support = MagicMock(return_value=())
     route_entry_points_to_stubs(router)
@@ -70,13 +73,13 @@ def patched_models(monkeypatch):
     monkeypatch.setattr(proxy_server, "llm_router", router)
     monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
 
-    async def _fake_get_available_models_for_user(**kwargs):
-        return ["gpt-4", "claude-sonnet"]
+    async def _fake_get_available_model_listing_for_user(**kwargs):
+        return AvailableModels(("gpt-4", "claude-sonnet"))
 
     monkeypatch.setattr(
         proxy_utils,
-        "get_available_models_for_user",
-        _fake_get_available_models_for_user,
+        "get_available_model_listing_for_user",
+        _fake_get_available_model_listing_for_user,
     )
 
     def _fake_create_model_info_response(model_id, provider="openai", **kwargs):
@@ -295,13 +298,13 @@ def test_anthropic_display_name_resolved_via_internal_team_key(client, auth_as, 
         side_effect=lambda model_name: "Team GPT" if model_name == internal_name else None
     )
 
-    async def _fake_get_available_models_for_user(**kwargs):
-        return [internal_name]
+    async def _fake_get_available_model_listing_for_user(**kwargs):
+        return AvailableModels((internal_name,))
 
     monkeypatch.setattr(
         proxy_utils,
-        "get_available_models_for_user",
-        _fake_get_available_models_for_user,
+        "get_available_model_listing_for_user",
+        _fake_get_available_model_listing_for_user,
     )
     monkeypatch.setattr(model_checks, "get_complete_model_list", lambda **kwargs: [internal_name])
 
@@ -452,13 +455,13 @@ def test_anthropic_format_returns_public_team_model_name(client, auth_as, patche
     )
     patched_models.get_model_names = MagicMock(return_value=[internal_name])
 
-    async def _fake_get_available_models_for_user(**kwargs):
-        return [internal_name]
+    async def _fake_get_available_model_listing_for_user(**kwargs):
+        return AvailableModels((internal_name,))
 
     monkeypatch.setattr(
         proxy_utils,
-        "get_available_models_for_user",
-        _fake_get_available_models_for_user,
+        "get_available_model_listing_for_user",
+        _fake_get_available_model_listing_for_user,
     )
     monkeypatch.setattr(model_checks, "get_complete_model_list", lambda **kwargs: [internal_name])
 
@@ -563,6 +566,44 @@ def test_codex_format_wins_over_the_anthropic_header(client, auth_as, patched_mo
     assert list(response.json()) == ["models"]
 
 
+@pytest.fixture
+def router_with_codex_priorities(monkeypatch: pytest.MonkeyPatch) -> Router:
+    router: Final = Router(
+        model_list=[
+            {"model_name": "gpt-4", "litellm_params": {"model": "openai/gpt-4"}},
+            {
+                "model_name": "claude-sonnet",
+                "litellm_params": {"model": "anthropic/claude-sonnet-4-5"},
+                "model_info": {"codex_priority": 0},
+            },
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", router.model_list)
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    return router
+
+
+@pytest.mark.usefixtures("router_with_codex_priorities")
+@pytest.mark.parametrize("path", ["/v1/models", "/models"])
+def test_codex_priority_reorders_only_the_codex_shape(client: TestClient, auth_as: _AuthAs, path: str) -> None:
+    """``model_info.codex_priority`` puts a model first in the Codex catalog and leaves the OpenAI
+    and Anthropic shapes in listing order."""
+    with auth_as():
+        codex_response: Final = client.get(path, params={"client_version": "0.159.3"})
+        openai_response: Final = client.get(path)
+        anthropic_response: Final = client.get(path, headers={"anthropic-version": "2023-06-01"})
+
+    assert [(m["slug"], m["priority"]) for m in codex_response.json()["models"]] == [
+        ("claude-sonnet", 0),
+        ("gpt-4", 1),
+    ]
+    assert [m["id"] for m in openai_response.json()["data"]] == ["gpt-4", "claude-sonnet"]
+    assert [m["id"] for m in anthropic_response.json()["data"]] == ["gpt-4", "claude-sonnet"]
+
+
 @pytest.mark.parametrize("path", ["/v1/models", "/models"])
 def test_codex_format_carries_configured_service_tiers(client, auth_as, patched_models, path):
     """A deployment's ``model_info.service_tiers`` becomes the entry's ``service_tiers``, which Codex
@@ -612,6 +653,36 @@ def test_codex_reasoning_levels_are_the_ones_the_requesting_codex_parses(client,
     ] * 2
 
 
+def test_codex_defaults_an_unmapped_claude_5_and_later_group_to_a_level_it_can_send(
+    client: TestClient, auth_as: _AuthAs, monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None
+) -> None:
+    """Codex sends the catalog's default level on every turn, and Opus 5.5 refuses the
+    thinking.type.disabled that ``none`` maps to, so an unmapped Claude 5+ group must not default to it."""
+    model: Final = "anthropic/claude-newfamily-7"
+    assert model.split("/", 1)[1] not in litellm.model_cost
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "new-claude", "litellm_params": {"model": model, "api_key": "sk-ant-test"}}]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", router.model_list)
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+
+    with auth_as():
+        response: Final = client.get("/v1/models", params={"client_version": "0.166.0"})
+
+    (entry,) = response.json()["models"]
+    assert entry["default_reasoning_level"] == "medium"
+    assert [level["effort"] for level in entry["supported_reasoning_levels"]] == [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+    ]
+
+
 @pytest.mark.parametrize("params", [{}, {"scope": "expand"}])
 def test_codex_service_tiers_are_read_for_the_key_team(client, auth_as, patched_models, params):
     """A tier and the upstream model that picks Codex's stock entry are read off the deployments the
@@ -658,10 +729,10 @@ def test_codex_service_tiers_resolved_via_internal_team_key(client, auth_as, pat
         side_effect=lambda model_name, team_id=None: (["ultrafast"],) if model_name == internal_name else ()
     )
 
-    async def _fake_get_available_models_for_user(**kwargs):
-        return [internal_name]
+    async def _fake_get_available_model_listing_for_user(**kwargs):
+        return AvailableModels((internal_name,))
 
-    monkeypatch.setattr(proxy_utils, "get_available_models_for_user", _fake_get_available_models_for_user)
+    monkeypatch.setattr(proxy_utils, "get_available_model_listing_for_user", _fake_get_available_model_listing_for_user)
     monkeypatch.setattr(model_checks, "get_complete_model_list", lambda **kwargs: [internal_name])
 
     with auth_as():

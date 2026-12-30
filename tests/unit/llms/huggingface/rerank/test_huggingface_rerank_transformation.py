@@ -1,3 +1,5 @@
+import contextlib
+
 """
 Tests for HuggingFace rerank functionality.
 Based on the test patterns from other rerank providers and the current HuggingFace implementation.
@@ -51,7 +53,7 @@ def test_basic_rerank_huggingface(mock_sync_post, mock_async_post, sync_mode):
         mock_sync_post.return_value = mock_response
 
         response = litellm.rerank(
-            model="huggingface/BAAI/bge-reranker-base",
+            model="huggingface/cross-encoder/ms-marco-MiniLM-L6-v2",
             query="hello",
             documents=["hello", "world"],
             top_n=2,
@@ -72,7 +74,7 @@ def test_basic_rerank_huggingface(mock_sync_post, mock_async_post, sync_mode):
 
         response = asyncio.run(
             litellm.arerank(
-                model="huggingface/BAAI/bge-reranker-base",
+                model="huggingface/cross-encoder/ms-marco-MiniLM-L6-v2",
                 query="hello",
                 documents=["hello", "world"],
                 top_n=2,
@@ -107,7 +109,7 @@ def test_huggingface_rerank_custom_api_base(mock_sync_post, mock_async_post, syn
         mock_sync_post.return_value = mock_response
 
         response = litellm.rerank(
-            model="huggingface/BAAI/bge-reranker-base",
+            model="huggingface/cross-encoder/ms-marco-MiniLM-L6-v2",
             query="hello",
             documents=["hello", "world"],
             top_n=2,
@@ -133,7 +135,7 @@ def test_huggingface_rerank_custom_api_base(mock_sync_post, mock_async_post, syn
 
         response = asyncio.run(
             litellm.arerank(
-                model="huggingface/BAAI/bge-reranker-base",
+                model="huggingface/cross-encoder/ms-marco-MiniLM-L6-v2",
                 query="hello",
                 documents=["hello", "world"],
                 top_n=2,
@@ -167,7 +169,7 @@ def test_huggingface_rerank_with_env_vars(mock_post, monkeypatch):
     mock_post.return_value = mock_response
 
     response = litellm.rerank(
-        model="huggingface/BAAI/bge-reranker-base",
+        model="huggingface/cross-encoder/ms-marco-MiniLM-L6-v2",
         query="hello",
         documents=["hello", "world"],
         top_n=2,
@@ -202,7 +204,7 @@ def test_huggingface_rerank_return_documents(mock_post):
     mock_post.return_value = mock_response
 
     response = litellm.rerank(
-        model="huggingface/BAAI/bge-reranker-base",
+        model="huggingface/cross-encoder/ms-marco-MiniLM-L6-v2",
         query="hello",
         documents=["hello", "world"],
         top_n=2,
@@ -212,7 +214,7 @@ def test_huggingface_rerank_return_documents(mock_post):
 
     mock_post.assert_called_once()
     request_data = json.loads(mock_post.call_args.kwargs["data"])
-    assert request_data.get("return_text") is True
+    assert request_data["parameters"]["return_text"] is True
 
     assert response.results is not None
     assert len(response.results) == 2
@@ -229,7 +231,7 @@ def test_huggingface_rerank_config() -> None:
     config: Final = HuggingFaceRerankConfig()
 
     # Test complete URL generation
-    assert config.get_complete_url(None, "test") == "https://api-inference.huggingface.co/rerank"
+    assert config.get_complete_url(None, "org/test") == "https://router.huggingface.co/hf-inference/models/org/test"
 
     # Test custom API base
     custom_url = config.get_complete_url("https://custom.huggingface.co", "test")
@@ -274,7 +276,10 @@ def test_request_transformation() -> None:
     optional_params: Final = OptionalRerankParams(query="hello", texts=["hello", "world"], top_n=2, return_text=True)
 
     request_body: Final = config.transform_rerank_request(
-        model="test", optional_rerank_params=optional_params, headers={}
+        model="test",
+        optional_rerank_params=optional_params,
+        headers={},
+        litellm_params={"api_base": "https://tei.example.com"},
     )
 
     expected_request: Final = {
@@ -368,7 +373,7 @@ def test_huggingface_rerank_request_payload(mock_post: MagicMock) -> None:
     mock_post.return_value = mock_response
 
     response: Final = litellm.rerank(
-        model="huggingface/BAAI/bge-reranker-base",
+        model="huggingface/cross-encoder/ms-marco-MiniLM-L6-v2",
         query="hello",
         documents=["hello", "world"],
         api_key="test_api_key",
@@ -380,7 +385,7 @@ def test_huggingface_rerank_request_payload(mock_post: MagicMock) -> None:
 
     # Verify URL
     call_url: Final = mock_post.call_args.kwargs["url"]
-    assert call_url == "https://api-inference.huggingface.co/rerank"
+    assert call_url == "https://router.huggingface.co/hf-inference/models/cross-encoder/ms-marco-MiniLM-L6-v2"
 
     # Verify headers
     headers: Final = mock_post.call_args.kwargs["headers"]
@@ -390,47 +395,340 @@ def test_huggingface_rerank_request_payload(mock_post: MagicMock) -> None:
     # Verify request body
     request_data: Final = json.loads(mock_post.call_args.kwargs["data"])
     expected_request: Final = {
-        "query": "hello",
-        "texts": ["hello", "world"],
-        "raw_scores": False,
-        "return_text": True,
-        "truncation_direction": "Right",
-        "top_n": 2,
+        "inputs": {"query": "hello", "texts": ["hello", "world"]},
+        "parameters": {"return_text": True, "top_n": 2},
     }
 
     assert request_data == expected_request
 
     assert response.results is not None
-    assert len(response.results) == 2
+    assert [result["document"] for result in response.results] == [{"text": "hello"}, {"text": "world"}]
 
 
-def test_huggingface_rerank_forwards_truncate_options() -> None:
-    expected_request: Final = {
-        "query": "hello",
-        "texts": ["hello", "world"],
-        "raw_scores": False,
-        "return_text": False,
-        "truncation_direction": "Left",
-        "truncate": True,
-    }
+@pytest.mark.parametrize(
+    ("configured_by", "expected_url", "expected_request"),
+    [
+        (
+            None,
+            "https://router.huggingface.co/hf-inference/models/cross-encoder/ms-marco-MiniLM-L6-v2",
+            {
+                "inputs": {"query": "hello", "texts": ["hello", "world"]},
+                "parameters": {"return_text": False, "truncate": True, "truncation_direction": "Left"},
+            },
+        ),
+        *(
+            (
+                configured_by,
+                "https://tei.example.com/rerank",
+                {
+                    "query": "hello",
+                    "texts": ["hello", "world"],
+                    "raw_scores": False,
+                    "return_text": False,
+                    "truncation_direction": "Left",
+                    "truncate": True,
+                },
+            )
+            for configured_by in ("api_base", "HF_API_BASE", "HUGGINGFACE_API_BASE")
+        ),
+    ],
+)
+def test_huggingface_rerank_forwards_truncate_options(
+    monkeypatch: pytest.MonkeyPatch,
+    configured_by: str | None,
+    expected_url: str,
+    expected_request: dict[str, object],
+) -> None:
+    monkeypatch.delenv("HF_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_BASE", raising=False)
+    if configured_by is not None and configured_by != "api_base":
+        monkeypatch.setenv(configured_by, "https://tei.example.com")
 
     def respond(request: httpx.Request) -> httpx.Response:
-        assert request.url == "https://api-inference.huggingface.co/rerank"
+        assert request.url == expected_url
         assert request.headers["Authorization"] == "Bearer test_api_key"
         assert json.loads(request.content) == expected_request
         return httpx.Response(200, json=[{"index": 0, "score": 0.9}])
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
         response: Final = litellm.rerank(
-            model="huggingface/BAAI/bge-reranker-base",
+            model="huggingface/cross-encoder/ms-marco-MiniLM-L6-v2",
             query="hello",
             documents=["hello", "world"],
             api_key="test_api_key",
             return_documents=False,
             truncate=True,
             truncation_direction="Left",
+            api_base="https://tei.example.com" if configured_by == "api_base" else None,
             client=HTTPHandler(client=http_client),
         )
 
     assert response.results is not None
     assert response.results[0]["relevance_score"] == 0.9
+
+
+def test_huggingface_rerank_without_api_base_applies_top_n(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HF_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_BASE", raising=False)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[{"index": 1, "score": 0.9}, {"index": 0, "score": 0.1}])
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
+        response: Final = litellm.rerank(
+            model="huggingface/cross-encoder/ms-marco-MiniLM-L6-v2",
+            query="hello",
+            documents=["world", "hello"],
+            api_key="test_api_key",
+            top_n=1,
+            client=HTTPHandler(client=http_client),
+        )
+
+    assert response.results == [{"index": 1, "relevance_score": 0.9, "document": {"text": "hello"}}]
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_paths"),
+    [
+        ("BAAI/../other-org/other-model", []),
+        ("BAAI//model", []),
+        ("BAAI/model?x=1", ["/hf-inference/models/BAAI/model%3Fx%3D1"]),
+        ("BAAI/model#frag", ["/hf-inference/models/BAAI/model%23frag"]),
+    ],
+)
+def test_huggingface_rerank_without_api_base_keeps_the_model_inside_its_path(
+    monkeypatch: pytest.MonkeyPatch, model: str, expected_paths: list[str]
+) -> None:
+    monkeypatch.delenv("HF_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_BASE", raising=False)
+    requested_paths: Final[list[str]] = []  # mutable-ok: records what the transport saw
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requested_paths.append(request.url.raw_path.decode())
+        return httpx.Response(200, json=[{"index": 0, "score": 0.9}])
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client, contextlib.suppress(Exception):
+        litellm.rerank(
+            model=f"huggingface/{model}",
+            query="hello",
+            documents=["hello"],
+            api_key="test_api_key",
+            client=HTTPHandler(client=http_client),
+        )
+
+    assert requested_paths == expected_paths
+
+
+@pytest.mark.parametrize("top_n", [1.5, "abc", -1, 0])
+def test_huggingface_rerank_with_api_base_returns_the_endpoint_ranking_for_any_top_n(
+    monkeypatch: pytest.MonkeyPatch, top_n: object
+) -> None:
+    monkeypatch.delenv("HF_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_BASE", raising=False)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[{"index": 1, "score": 0.9}, {"index": 0, "score": 0.1}])
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
+        response: Final = litellm.rerank(
+            model="huggingface/cross-encoder/ms-marco-MiniLM-L6-v2",
+            query="hello",
+            documents=["world", "hello"],
+            api_key="test_api_key",
+            api_base="https://tei.example.com",
+            top_n=top_n,
+            return_documents=False,
+            client=HTTPHandler(client=http_client),
+        )
+
+    assert response.results == [{"index": 1, "relevance_score": 0.9}, {"index": 0, "relevance_score": 0.1}]
+
+
+@pytest.mark.parametrize(
+    ("model", "documents", "top_n"),
+    [
+        ("cross-encoder/ms-marco-MiniLM-L6-v2", ["hello"], 1.5),
+        ("cross-encoder/ms-marco-MiniLM-L6-v2", ["hello"], "abc"),
+        ("cross-encoder/ms-marco-MiniLM-L6-v2", ["hello"], -1),
+        ("cross-encoder/ms-marco-MiniLM-L6-v2", ["hello"], 0),
+        ("cross-encoder/ms-marco-MiniLM-L6-v2", [{"title": "no text"}], None),
+        ("cross-encoder/ms-marco-MiniLM-L6-v2", ["hello", ""], None),
+        ("BAAI/../other-org/other-model", ["hello"], None),
+    ],
+)
+def test_huggingface_rerank_without_api_base_rejects_a_bad_request_before_sending_it(
+    monkeypatch: pytest.MonkeyPatch, model: str, documents: list[str | dict[str, object]], top_n: object
+) -> None:
+    monkeypatch.delenv("HF_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_BASE", raising=False)
+    requested_paths: Final[list[str]] = []  # mutable-ok: records what the transport saw
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requested_paths.append(request.url.raw_path.decode())
+        return httpx.Response(200, json=[{"index": 0, "score": 0.9}])
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client, pytest.raises(litellm.BadRequestError):
+        litellm.rerank(
+            model=f"huggingface/{model}",
+            query="hello",
+            documents=documents,
+            api_key="test_api_key",
+            top_n=top_n,
+            client=HTTPHandler(client=http_client),
+        )
+
+    assert requested_paths == []
+
+
+def test_huggingface_rerank_without_api_base_sends_the_text_of_object_documents(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("HF_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_BASE", raising=False)
+    sent_inputs: Final[list[object]] = []  # mutable-ok: records what the transport saw
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent_inputs.append(json.loads(request.content)["inputs"])
+        return httpx.Response(200, json=[{"index": 1, "score": 0.9}, {"index": 0, "score": 0.1}])
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
+        response: Final = litellm.rerank(
+            model="huggingface/cross-encoder/ms-marco-MiniLM-L6-v2",
+            query="hello",
+            documents=[{"text": "world"}, "hello"],
+            api_key="test_api_key",
+            client=HTTPHandler(client=http_client),
+        )
+
+    assert sent_inputs == [{"query": "hello", "texts": ["world", "hello"]}]
+    assert response.results == [
+        {"index": 1, "relevance_score": 0.9, "document": {"text": "hello"}},
+        {"index": 0, "relevance_score": 0.1, "document": {"text": "world"}},
+    ]
+
+
+def test_huggingface_rerank_authenticates_with_hf_token_when_no_other_key_is_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("HF_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_KEY", raising=False)
+    monkeypatch.setattr(litellm, "huggingface_key", None)
+    monkeypatch.setenv("HF_TOKEN", "token-from-hf-token")
+    sent_authorization: Final[list[str | None]] = []  # mutable-ok: records what the transport saw
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent_authorization.append(request.headers.get("authorization"))
+        return httpx.Response(200, json=[{"index": 0, "score": 0.9}])
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
+        litellm.rerank(
+            model="huggingface/cross-encoder/ms-marco-MiniLM-L6-v2",
+            query="hello",
+            documents=["hello"],
+            client=HTTPHandler(client=http_client),
+        )
+
+    assert sent_authorization == ["Bearer token-from-hf-token"]
+
+
+@pytest.mark.parametrize("api_base_source", ["api_base", "HF_API_BASE", "HUGGINGFACE_API_BASE"])
+def test_huggingface_rerank_keeps_hf_token_away_from_a_configured_api_base(
+    monkeypatch: pytest.MonkeyPatch, api_base_source: str
+) -> None:
+    monkeypatch.delenv("HF_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_KEY", raising=False)
+    monkeypatch.setattr(litellm, "huggingface_key", None)
+    monkeypatch.setenv("HF_TOKEN", "token-from-hf-token")
+    if api_base_source != "api_base":
+        monkeypatch.setenv(api_base_source, "http://my-tei.internal")
+    sent_authorization: Final[list[str | None]] = []  # mutable-ok: records what the transport saw
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent_authorization.append(request.headers.get("authorization"))
+        return httpx.Response(200, json=[{"index": 0, "score": 0.9}])
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
+        litellm.rerank(
+            model="huggingface/cross-encoder/ms-marco-MiniLM-L6-v2",
+            query="hello",
+            documents=["hello"],
+            api_base="http://my-tei.internal" if api_base_source == "api_base" else None,
+            client=HTTPHandler(client=http_client),
+        )
+
+    assert sent_authorization == [None]
+
+
+def test_huggingface_rerank_sends_hf_token_wherever_the_request_goes_to_hugging_face(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("HF_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_KEY", raising=False)
+    monkeypatch.setattr(litellm, "huggingface_key", None)
+    monkeypatch.setattr(litellm, "api_base", "http://unrelated-global-base.internal")
+    monkeypatch.setenv("HF_TOKEN", "token-from-hf-token")
+    sent: Final[list[tuple[str, str | None]]] = []  # mutable-ok: records what the transport saw
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append((request.url.host, request.headers.get("authorization")))
+        return httpx.Response(200, json=[{"index": 0, "score": 0.9}])
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
+        litellm.rerank(
+            model="huggingface/cross-encoder/ms-marco-MiniLM-L6-v2",
+            query="hello",
+            documents=["hello"],
+            client=HTTPHandler(client=http_client),
+        )
+
+    assert sent == [("router.huggingface.co", "Bearer token-from-hf-token")]
+
+
+def test_huggingface_rerank_says_to_pass_an_api_base_when_hugging_face_serves_the_model_for_another_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("HF_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_BASE", raising=False)
+    provider_error: Final = "Input keys ['query', 'texts'] not supported for task `text-classification`."
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": provider_error})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
+        with pytest.raises(litellm.BadRequestError) as raised:
+            litellm.rerank(
+                model="huggingface/BAAI/bge-reranker-base",
+                query="hello",
+                documents=["hello"],
+                client=HTTPHandler(client=http_client),
+                num_retries=0,
+            )
+
+    assert "text-classification" in str(raised.value)
+    assert "Pass an api_base" in str(raised.value)
+
+
+def test_huggingface_rerank_leaves_other_provider_errors_as_the_provider_wrote_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("HF_API_BASE", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_BASE", raising=False)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": "Model not supported by provider hf-inference"})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
+        with pytest.raises(litellm.BadRequestError) as raised:
+            litellm.rerank(
+                model="huggingface/unknown/model",
+                query="hello",
+                documents=["hello"],
+                client=HTTPHandler(client=http_client),
+                num_retries=0,
+            )
+
+    assert "Model not supported by provider hf-inference" in str(raised.value)
+    assert "Pass an api_base" not in str(raised.value)

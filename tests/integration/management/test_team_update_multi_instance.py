@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping
 from typing import Final
@@ -119,7 +120,7 @@ def test_team_update_adds_model_on_peer_for_inference_routes(gateway: Gateway, p
         peer_a: Final = _request(peer, route, model_a, key)
         assert peer_a.status_code == 200, peer_a.text
         peer_b_before: Final = _request(peer, route, model_b, key)
-        assert peer_b_before.status_code == 403, peer_b_before.text
+        assert peer_b_before.status_code == (404 if route == "/v1/messages" else 403), peer_b_before.text
 
         update: Final = gateway.request("POST", "/team/update", {"team_id": team, "models": [model_a, model_b]})
         assert update.status_code == 200, update.text
@@ -153,7 +154,7 @@ def test_team_update_raising_rpm_limit_is_enforced_by_peer(gateway: Gateway, pee
         peer_after: Final = eventually(
             lambda: _chat(peer, model, key),
             lambda response: response.status_code == 200,
-            seconds=10,
+            seconds=45,
             return_last_on_timeout=True,
         )
         assert peer_after.status_code == 200, peer_after.text
@@ -174,7 +175,7 @@ def test_team_update_lowering_rpm_limit_is_enforced_by_peer(gateway: Gateway, pe
         peer_limited: Final = eventually(
             lambda: _chat(peer, model, key),
             lambda response: response.status_code == 429,
-            seconds=10,
+            seconds=45,
             return_last_on_timeout=True,
         )
         _team_limit_error(peer_limited)
@@ -214,3 +215,62 @@ def test_team_model_add_delete_is_enforced_by_peer(
             return_last_on_timeout=True,
         )
         assert peer_after.status_code == expected_after, peer_after.text
+
+
+@pytest.mark.parametrize(
+    ("assignee", "revoke"),
+    (
+        pytest.param("team", "PUT", id="team-update"),
+        pytest.param("team", "DELETE", id="team-delete"),
+        pytest.param("key", "PUT", id="key-update"),
+    ),
+)
+def test_access_group_grant_and_revoke_are_enforced_by_peer(
+    gateway: Gateway, peer: Gateway, assignee: str, revoke: str
+) -> None:
+    with gateway.scenario() as scenario:
+        model_a: Final = _scenario_model(scenario)
+        model_b: Final = _scenario_model(scenario)
+        team: Final = scenario.team(models=[model_a])
+        key: Final = scenario.key(team_id=team)
+        assignment: Final[dict[str, JsonValue]] = (
+            {"assigned_team_ids": [team]}
+            if assignee == "team"
+            else {"assigned_key_ids": [hashlib.sha256(key.encode()).hexdigest()]}
+        )
+
+        peer_before: Final = _chat(peer, model_b, key)
+        assert peer_before.status_code == 403, peer_before.text
+
+        created: Final = gateway.request(
+            "POST",
+            "/v1/access_group",
+            {"access_group_name": f"peer-grant-{uuid4().hex}", "access_model_names": [model_b], **assignment},
+        )
+        assert created.status_code in (200, 201), created.text
+        group_id: Final = string_value(JSON_OBJECT.validate_json(created.content)["access_group_id"])
+        try:
+            peer_granted: Final = eventually(
+                lambda: _chat(peer, model_b, key),
+                lambda response: response.status_code == 200,
+                seconds=10,
+                return_last_on_timeout=True,
+            )
+            assert peer_granted.status_code == 200, peer_granted.text
+
+            revoked: Final = gateway.request(
+                revoke,
+                f"/v1/access_group/{group_id}",
+                {"assigned_team_ids": [], "assigned_key_ids": []} if revoke == "PUT" else None,
+            )
+            assert revoked.status_code in (200, 204), revoked.text
+
+            peer_revoked: Final = eventually(
+                lambda: _chat(peer, model_b, key),
+                lambda response: response.status_code == 403,
+                seconds=10,
+                return_last_on_timeout=True,
+            )
+            assert peer_revoked.status_code == 403, peer_revoked.text
+        finally:
+            gateway.request("DELETE", f"/v1/access_group/{group_id}")

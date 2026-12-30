@@ -199,7 +199,7 @@ impl Policy for AzureIdentityRetry {
             };
             match step {
                 Next::Wait(delay) => azure_core::sleep::sleep(delay).await,
-                Next::Rejected(failure) => return failed(&target, outcome?, failure).await,
+                Next::Rejected(failure) => return response_error(&target, outcome?, failure).await,
                 Next::Settle => return settle(&target, outcome).await,
             }
         }
@@ -219,7 +219,7 @@ impl Target {
         }
     }
 
-    fn failed(&self, error: azure_core::Error) -> azure_core::Error {
+    fn wrap_transport_error(&self, error: azure_core::Error) -> azure_core::Error {
         azure_core::Error::new(
             error.kind().clone(),
             EntraTokenFailure::Transport {
@@ -234,14 +234,16 @@ impl Target {
 async fn settle(target: &Target, outcome: PolicyResult) -> PolicyResult {
     match outcome {
         Ok(response) if u16::from(response.status()) >= 400 => {
-            failed(target, response, EntraTokenFailure::Response).await
+            response_error(target, response, EntraTokenFailure::Response).await
         }
-        Err(error) if transport_retry(error.kind()).is_some() => Err(target.failed(error)),
+        Err(error) if transport_retry(error.kind()).is_some() => {
+            Err(target.wrap_transport_error(error))
+        }
         outcome => outcome,
     }
 }
 
-async fn failed(
+async fn response_error(
     target: &Target,
     response: AsyncRawResponse,
     failure: fn(TokenResponse) -> EntraTokenFailure,
@@ -249,7 +251,7 @@ async fn failed(
     let status = response.status();
     let response = TokenResponse::read(response)
         .await
-        .map_err(|error| target.failed(error))?;
+        .map_err(|error| target.wrap_transport_error(error))?;
     Err(azure_core::Error::new(
         ErrorKind::HttpResponse {
             status,

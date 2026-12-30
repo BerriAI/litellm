@@ -206,22 +206,6 @@ describe("MakeMCPPublicForm", () => {
     expect(mockProps.onSuccess).toHaveBeenCalled();
   });
 
-  it("keeps legacy listings separate from explicitly published selections", () => {
-    render(
-      <MakeMCPPublicForm
-        {...mockProps}
-        mcpHubData={[
-          { ...mockProps.mcpHubData[0], mcp_info: { is_public: true, is_public_explicit: false } },
-          { ...mockProps.mcpHubData[1], mcp_info: { is_public: true, is_public_explicit: true } },
-        ]}
-      />,
-    );
-
-    expect(screen.getAllByRole("checkbox")[1]).not.toBeChecked();
-    expect(screen.getAllByRole("checkbox")[2]).toBeChecked();
-    expect(screen.getByText("Listed by legacy mode")).toBeInTheDocument();
-  });
-
   it.each([
     { mode: "all missing, stale true", info: { is_public: true }, mixed: false },
     { mode: "all missing, stale false", info: { is_public: false }, mixed: false },
@@ -279,15 +263,11 @@ describe("MakeMCPPublicForm", () => {
     await user.click(screen.getByText("Configure in YAML"));
     await user.click(screen.getByRole("button", { name: "Copy code" }));
 
-    expect(await navigator.clipboard.readText()).toBe(
-      'litellm_settings:\n  public_mcp_hub_strict_whitelist: true\n  public_mcp_servers:\n    - "server-2"',
-    );
+    expect(await navigator.clipboard.readText()).toBe('litellm_settings:\n  public_mcp_servers:\n    - "server-2"');
 
     await user.click(screen.getByRole("checkbox", { name: "Publish Test Server 2" }));
     await user.click(screen.getByRole("button", { name: "Copy code" }));
-    expect(await navigator.clipboard.readText()).toBe(
-      "litellm_settings:\n  public_mcp_hub_strict_whitelist: true\n  public_mcp_servers: []",
-    );
+    expect(await navigator.clipboard.readText()).toBe("litellm_settings:\n  public_mcp_servers: []");
   });
 
   it("allows clearing publication IDs when the loaded server catalog is empty", async () => {

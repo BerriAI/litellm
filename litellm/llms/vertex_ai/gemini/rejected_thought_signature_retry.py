@@ -1,15 +1,17 @@
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from typing import Final, TypeVar
+from typing import TYPE_CHECKING, Final, TypeVar
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
 
-from litellm import verbose_logger
 from litellm.litellm_core_utils.prompt_templates.factory import get_dummy_thought_signature
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.types.llms.vertex_ai import ContentType, PartType, RequestBody
 
-from ..context_caching.rejected_cache_retry import status_and_message
+from ..context_caching.rejected_cache_retry import record_recovered_provider_error, status_and_message
+
+if TYPE_CHECKING:
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 
 Body = TypeVar("Body", bound=Mapping[str, object])
 Sent = TypeVar("Sent")
@@ -107,12 +109,23 @@ def _inline_history_sync(body: Body, uncached: Callable[[], Body] | None) -> Bod
     return inline if _foreign_signature_count(inline) > _foreign_signature_count(body) else None
 
 
-def _resend_body(signed: Body, placeholders: Callable[[Body], Body | None]) -> Body | None:
+def _resend_body(
+    signed: Body,
+    placeholders: Callable[[Body], Body | None],
+    *,
+    error: httpx.HTTPStatusError | BaseLLMException,
+    trigger: str,
+    logging_obj: "LiteLLMLoggingObj | None",
+    model: str | None,
+) -> Body | None:
     resend_body: Final = placeholders(signed)
     if resend_body is not None:
-        verbose_logger.warning(
-            "Gemini rejected a replayed thought signature, resending with the skip_thought_signature_validator"
-            " placeholder in place of the replayed signatures"
+        record_recovered_provider_error(
+            error=error,
+            trigger=trigger,
+            retried_request_body=resend_body,
+            logging_obj=logging_obj,
+            model=model,
         )
     return resend_body
 
@@ -121,34 +134,57 @@ async def build_with_accepted_thought_signatures_async(
     build: Callable[[], Awaitable[Body]],
     placeholders: Callable[[Body], Body | None],
     uncached: Callable[[], Awaitable[Body]] | None,
-) -> Body:
+    logging_obj: "LiteLLMLoggingObj | None" = None,
+    model: str | None = None,
+) -> tuple[Body, Body]:
     """Vertex validates the signatures in a cache's contents when it creates the cache, so a rejected one there
-    sends the history inline with the placeholder instead."""
+    sends the history inline with the placeholder instead. Returns ``(logged_body, send_body)`` so pre-call
+    logging preserves the caller's original request when inline fallback rewrites signatures."""
     try:
-        return await build()
+        built: Final = await build()
     except BaseLLMException as error:
         if uncached is None or not _is_rejected_signature(error):
             raise
-        inline_body: Final = _resend_body(await uncached(), placeholders)
+        original_inline: Final = await uncached()
+        inline_body: Final = _resend_body(
+            original_inline,
+            placeholders,
+            error=error,
+            trigger="thought_signature_inline_fallback",
+            logging_obj=logging_obj,
+            model=model,
+        )
         if inline_body is None:
             raise
-    return inline_body
+        return original_inline, inline_body
+    return built, built
 
 
 def build_with_accepted_thought_signatures_sync(
     build: Callable[[], Body],
     placeholders: Callable[[Body], Body | None],
     uncached: Callable[[], Body] | None,
-) -> Body:
+    logging_obj: "LiteLLMLoggingObj | None" = None,
+    model: str | None = None,
+) -> tuple[Body, Body]:
     try:
-        return build()
+        built: Final = build()
     except BaseLLMException as error:
         if uncached is None or not _is_rejected_signature(error):
             raise
-        inline_body: Final = _resend_body(uncached(), placeholders)
+        original_inline: Final = uncached()
+        inline_body: Final = _resend_body(
+            original_inline,
+            placeholders,
+            error=error,
+            trigger="thought_signature_inline_fallback",
+            logging_obj=logging_obj,
+            model=model,
+        )
         if inline_body is None:
             raise
-    return inline_body
+        return original_inline, inline_body
+    return built, built
 
 
 async def _post_inline_async(
@@ -156,14 +192,25 @@ async def _post_inline_async(
     placeholders: Callable[[Body], Body | None],
     uncached: Callable[[], Awaitable[Body]] | None,
     post: Callable[[Body], Awaitable[Sent]],
-    log_request: Callable[[Body], None],
     rejection: httpx.HTTPStatusError | BaseLLMException,
+    logging_obj: "LiteLLMLoggingObj | None",
+    model: str | None,
 ) -> tuple[Body, Sent]:
     inline: Final = await _inline_history_async(body, uncached)
-    resend_body: Final = None if inline is None else _resend_body(inline, placeholders)
+    resend_body: Final = (
+        None
+        if inline is None
+        else _resend_body(
+            inline,
+            placeholders,
+            error=rejection,
+            trigger="thought_signature_inline_fallback",
+            logging_obj=logging_obj,
+            model=model,
+        )
+    )
     if resend_body is None:
         raise rejection
-    log_request(resend_body)
     return resend_body, await post(resend_body)
 
 
@@ -172,14 +219,25 @@ def _post_inline_sync(
     placeholders: Callable[[Body], Body | None],
     uncached: Callable[[], Body] | None,
     post: Callable[[Body], Sent],
-    log_request: Callable[[Body], None],
     rejection: httpx.HTTPStatusError | BaseLLMException,
+    logging_obj: "LiteLLMLoggingObj | None",
+    model: str | None,
 ) -> tuple[Body, Sent]:
     inline: Final = _inline_history_sync(body, uncached)
-    resend_body: Final = None if inline is None else _resend_body(inline, placeholders)
+    resend_body: Final = (
+        None
+        if inline is None
+        else _resend_body(
+            inline,
+            placeholders,
+            error=rejection,
+            trigger="thought_signature_inline_fallback",
+            logging_obj=logging_obj,
+            model=model,
+        )
+    )
     if resend_body is None:
         raise rejection
-    log_request(resend_body)
     return resend_body, post(resend_body)
 
 
@@ -188,7 +246,8 @@ async def post_with_accepted_thought_signatures_async(
     placeholders: Callable[[Body], Body | None],
     uncached: Callable[[], Awaitable[Body]] | None,
     post: Callable[[Body], Awaitable[Sent]],
-    log_request: Callable[[Body], None],
+    logging_obj: "LiteLLMLoggingObj | None" = None,
+    model: str | None = None,
 ) -> tuple[Body, Sent]:
     """Innermost retry around the raw post, so a cache rebuild (which re-transforms the messages and brings
     the rejected signatures back) is itself wrapped by it. The resend keeps the cache and swaps the signatures
@@ -199,16 +258,22 @@ async def post_with_accepted_thought_signatures_async(
     except (httpx.HTTPStatusError, BaseLLMException) as error:
         if not _is_rejected_signature(error):
             raise
-        resend_body: Final = _resend_body(body, placeholders)
+        resend_body: Final = _resend_body(
+            body,
+            placeholders,
+            error=error,
+            trigger="thought_signature_placeholder",
+            logging_obj=logging_obj,
+            model=model,
+        )
         if resend_body is None:
-            return await _post_inline_async(body, placeholders, uncached, post, log_request, error)
-    log_request(resend_body)
+            return await _post_inline_async(body, placeholders, uncached, post, error, logging_obj, model)
     try:
         return resend_body, await post(resend_body)
     except (httpx.HTTPStatusError, BaseLLMException) as error:
         if not _is_rejected_signature(error):
             raise
-        return await _post_inline_async(body, placeholders, uncached, post, log_request, error)
+        return await _post_inline_async(body, placeholders, uncached, post, error, logging_obj, model)
 
 
 def post_with_accepted_thought_signatures_sync(
@@ -216,20 +281,27 @@ def post_with_accepted_thought_signatures_sync(
     placeholders: Callable[[Body], Body | None],
     uncached: Callable[[], Body] | None,
     post: Callable[[Body], Sent],
-    log_request: Callable[[Body], None],
+    logging_obj: "LiteLLMLoggingObj | None" = None,
+    model: str | None = None,
 ) -> tuple[Body, Sent]:
     try:
         return body, post(body)
     except (httpx.HTTPStatusError, BaseLLMException) as error:
         if not _is_rejected_signature(error):
             raise
-        resend_body: Final = _resend_body(body, placeholders)
+        resend_body: Final = _resend_body(
+            body,
+            placeholders,
+            error=error,
+            trigger="thought_signature_placeholder",
+            logging_obj=logging_obj,
+            model=model,
+        )
         if resend_body is None:
-            return _post_inline_sync(body, placeholders, uncached, post, log_request, error)
-    log_request(resend_body)
+            return _post_inline_sync(body, placeholders, uncached, post, error, logging_obj, model)
     try:
         return resend_body, post(resend_body)
     except (httpx.HTTPStatusError, BaseLLMException) as error:
         if not _is_rejected_signature(error):
             raise
-        return _post_inline_sync(body, placeholders, uncached, post, log_request, error)
+        return _post_inline_sync(body, placeholders, uncached, post, error, logging_obj, model)

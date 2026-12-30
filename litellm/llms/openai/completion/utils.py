@@ -1,12 +1,11 @@
 import inspect
 from collections.abc import Mapping, Sequence
+from functools import cache
 from typing import (
     Any,  # noqa: TID251  # the SDK call only takes a splatted dict whose values are Any
     Final,
     cast,
 )
-
-from openai.resources.completions import Completions
 
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
@@ -17,19 +16,25 @@ from litellm.types.llms.openai import (
     OpenAITextCompletionUserMessage,
 )
 
-_CREATE_KEYWORDS: Final = frozenset(inspect.signature(Completions.create).parameters)
+
+@cache
+def _create_keywords() -> frozenset[str]:
+    from openai.resources.completions import Completions
+
+    return frozenset(inspect.signature(Completions.create).parameters)
 
 
 def as_create_arguments(
     request: Mapping[str, object],
 ) -> dict[str, Any]:  # mutable-ok: splatted into the SDK call, whose typed keywords only accept Any from a dict
     """Request fields `completions.create()` has no keyword for go in `extra_body`, so the provider still gets them."""
-    body_only: Final = {key: value for key, value in request.items() if key not in _CREATE_KEYWORDS}
+    create_keywords: Final = _create_keywords()
+    body_only: Final = {key: value for key, value in request.items() if key not in create_keywords}
     if not body_only:
         return dict(request)
     extra_body: Final = request.get("extra_body")
     return {
-        **{key: value for key, value in request.items() if key in _CREATE_KEYWORDS},
+        **{key: value for key, value in request.items() if key in create_keywords},
         "extra_body": {**body_only, **(extra_body if isinstance(extra_body, Mapping) else {})},
     }
 

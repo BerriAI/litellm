@@ -1,5 +1,6 @@
 import json
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -24,7 +25,10 @@ def _run(root: Path, *argv: str) -> subprocess.CompletedProcess[str]:
 
 def _fake_litellm(tmp_path: Path, script: str) -> Path:
     path: Final = tmp_path / "fake-litellm"
-    path.write_text(f"#!{sys.executable}\n" + textwrap.dedent(script))
+    quoted_python: Final = shlex.quote(sys.executable).replace("\\", "'\\\\'")
+    path.write_text(
+        f"#!/bin/sh\n'''exec' {quoted_python} \"$0\" \"$@\"\n' '''\n" + textwrap.dedent(script)
+    )
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return path
 

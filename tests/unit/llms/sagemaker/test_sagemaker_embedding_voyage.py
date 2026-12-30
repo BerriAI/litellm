@@ -247,14 +247,17 @@ class TestVoyageEmbeddingConfig:
         assert params == ["encoding_format", "dimensions"]
 
     def test_map_openai_params_encoding_format(self):
-        """Test mapping of encoding_format parameter"""
-        result = self.config.map_openai_params(
-            non_default_params={"encoding_format": "float"},
-            optional_params={},
-            model="voyage-3-5-embedding",
-            drop_params=False,
-        )
-        assert result == {"encoding_format": "float"}
+        """Voyage only accepts base64, so OpenAI's "float" is left out and base64 is forwarded"""
+        mapped: Final = {
+            encoding_format: self.config.map_openai_params(
+                non_default_params={"encoding_format": encoding_format},
+                optional_params={},
+                model="voyage-3-5-embedding",
+                drop_params=False,
+            )
+            for encoding_format in ("float", "base64")
+        }
+        assert mapped == {"float": {}, "base64": {"encoding_format": "base64"}}
 
     def test_map_openai_params_dimensions(self):
         """Test mapping of dimensions parameter to output_dimension"""
@@ -432,8 +435,7 @@ class TestSagemakerEmbeddingIntegration:
             assert call_args[1]["input"] == ["Hello", "World"]
             # Check that the parameters are in the optional_params
             optional_params = call_args[1].get("optional_params", {})
-            assert optional_params.get("encoding_format") == "float"
-            assert optional_params.get("output_dimension") == 1024  # dimensions is mapped to output_dimension
+            assert optional_params == {"encoding_format": "float", "output_dimension": 1024}, optional_params
 
     def test_hf_embedding_request_format(self):
         """Test that HF models use correct request format"""
@@ -478,7 +480,7 @@ class TestSagemakerEmbeddingIntegration:
             model="voyage-3-5-embedding",
             drop_params=False,
         )
-        assert result == {"encoding_format": "float", "output_dimension": 512}
+        assert result == {"output_dimension": 512}
 
     def test_parameter_validation_hf(self):
         """Test parameter validation for HF models"""

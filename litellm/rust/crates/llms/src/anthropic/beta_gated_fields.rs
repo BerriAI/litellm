@@ -33,6 +33,7 @@ enum GatedField {
     ClearAt,
     ToolChanges,
     OutputConfig,
+    OutputConfigWithoutPerTurnEffort,
     BlockBinding,
     DisplayUpdates,
 }
@@ -44,6 +45,9 @@ impl GatedField {
             Self::ClearAt => "messages[].system.clear_at",
             Self::ToolChanges => "messages[].system.content[].tool_addition|tool_removal",
             Self::OutputConfig => "messages[].system.output_config",
+            Self::OutputConfigWithoutPerTurnEffort => {
+                "messages[].system.output_config (the model lacks supports_per_turn_effort)"
+            }
             Self::BlockBinding => "thinking.block_binding",
             Self::DisplayUpdates => "thinking.display=updates",
         }
@@ -51,7 +55,7 @@ impl GatedField {
 
     fn betas(self) -> &'static [AnthropicBeta] {
         match self {
-            Self::Emptied => &[],
+            Self::Emptied | Self::OutputConfigWithoutPerTurnEffort => &[],
             Self::ClearAt => &[AnthropicBeta::MidConversationSystemClearAt20260821],
             Self::ToolChanges => &[
                 AnthropicBeta::InlineTools20260915,
@@ -66,11 +70,11 @@ impl GatedField {
         }
     }
 
-    fn gated(self, active: &BetaSet) -> bool {
+    fn is_gated(self, active: &BetaSet) -> bool {
         !self.betas().iter().any(|beta| active.contains(beta))
     }
 
-    fn described(self) -> String {
+    fn description(self) -> String {
         match self.betas() {
             [] => self.name().to_owned(),
             betas => format!(
@@ -90,18 +94,20 @@ impl GatedField {
 /// every `role: "system"` message loses the fields no beta in `active` unlocks, and one left with
 /// neither content nor `output_config` is dropped. The messages stay as sent when nothing is
 /// gated, or when dropping an emptied turn would leave the conversation ending on an assistant
-/// turn.
+/// turn. A beta only says the provider takes its name, so `output_config` also goes when the
+/// model itself does not take per-turn effort.
 pub fn strip_beta_gated_system_messages(
     messages: Vec<Recognized<Message>>,
     active: &BetaSet,
     drops_unsupported_params: bool,
+    supports_per_turn_effort: bool,
     model: &str,
     provider: impl Display,
 ) -> Vec<Recognized<Message>> {
     if !drops_unsupported_params {
         return messages;
     }
-    let (messages, gated) = stripped_system_messages(messages, active);
+    let (messages, gated) = stripped_system_messages(messages, active, supports_per_turn_effort);
     log_beta_gated_strips(&gated, model, provider);
     messages
 }
@@ -113,13 +119,15 @@ pub fn strip_beta_gated_request(
     request: MessagesRequest,
     active: &BetaSet,
     drops_unsupported_params: bool,
+    supports_per_turn_effort: bool,
     provider: impl Display,
 ) -> MessagesRequest {
     if !drops_unsupported_params {
         return request;
     }
     let (thinking, thinking_gated) = stripped_thinking(request.params.thinking, active);
-    let (messages, messages_gated) = stripped_system_messages(request.messages, active);
+    let (messages, messages_gated) =
+        stripped_system_messages(request.messages, active, supports_per_turn_effort);
     log_beta_gated_strips(
         &thinking_gated.union(&messages_gated).copied().collect(),
         &request.model,
@@ -140,11 +148,11 @@ fn log_beta_gated_strips(gated: &BTreeSet<GatedField>, model: &str, provider: im
         return;
     }
     tracing::warn!(
-        "Dropped {} for model={model} provider={provider} because drop_params is on and the provider would reject them on this request, either since this provider leg does not send that anthropic-beta (see anthropic_beta_headers_config.json) or since the model turns mid-conversation system messages into user messages.",
+        "Dropped {} for model={model} provider={provider} because drop_params is on and the provider would reject them on this request, since this provider leg does not send that anthropic-beta (see anthropic_beta_headers_config.json), since the model turns mid-conversation system messages into user messages, or since the model is not flagged supports_per_turn_effort (set it in the deployment's model_info if this model does take output_config on a message).",
         gated
             .iter()
             .copied()
-            .map(GatedField::described)
+            .map(GatedField::description)
             .collect::<Vec<_>>()
             .join(", ")
     );
@@ -160,9 +168,9 @@ fn stripped_thinking(
         return (thinking, BTreeSet::new());
     };
     let binding_gated =
-        fields.contains_key(BLOCK_BINDING) && GatedField::BlockBinding.gated(active);
+        fields.contains_key(BLOCK_BINDING) && GatedField::BlockBinding.is_gated(active);
     let display_gated = fields.get(DISPLAY).and_then(Value::as_str) == Some(DISPLAY_UPDATES)
-        && GatedField::DisplayUpdates.gated(active);
+        && GatedField::DisplayUpdates.is_gated(active);
     if !binding_gated && !display_gated {
         return (thinking, BTreeSet::new());
     }
@@ -187,19 +195,21 @@ fn stripped_thinking(
 fn stripped_system_messages(
     messages: Vec<Recognized<Message>>,
     active: &BetaSet,
+    supports_per_turn_effort: bool,
 ) -> (Vec<Recognized<Message>>, BTreeSet<GatedField>) {
     let stripped: Vec<(Option<Recognized<Message>>, Vec<GatedField>)> = messages
         .iter()
         .cloned()
         .map(|message| match message {
             Recognized::Known(message) if is_system_role_message(&message) => {
-                let (kept, gated) = strip_system_message(message, active);
+                let (kept, gated) = strip_system_message(message, active, supports_per_turn_effort);
                 (kept.map(Recognized::Known), gated)
             }
             Recognized::Unrecognized(Value::Object(fields))
                 if fields.get("role").and_then(Value::as_str) == Some(SYSTEM_ROLE) =>
             {
-                let (kept, gated) = strip_unrecognized_system_message(fields, active);
+                let (kept, gated) =
+                    strip_unrecognized_system_message(fields, active, supports_per_turn_effort);
                 (
                     kept.map(|fields| Recognized::Unrecognized(Value::Object(fields))),
                     gated,
@@ -225,15 +235,26 @@ fn stripped_system_messages(
     (kept, gated)
 }
 
-fn strip_system_message(message: Message, active: &BetaSet) -> (Option<Message>, Vec<GatedField>) {
-    let clear_at_gated = message.extra.contains_key(CLEAR_AT) && GatedField::ClearAt.gated(active);
+fn strip_system_message(
+    message: Message,
+    active: &BetaSet,
+    supports_per_turn_effort: bool,
+) -> (Option<Message>, Vec<GatedField>) {
+    let clear_at_gated =
+        message.extra.contains_key(CLEAR_AT) && GatedField::ClearAt.is_gated(active);
+    let has_output_config = message.extra.contains_key(OUTPUT_CONFIG);
+    let output_config_beta_gated = has_output_config && GatedField::OutputConfig.is_gated(active);
     let output_config_gated =
-        message.extra.contains_key(OUTPUT_CONFIG) && GatedField::OutputConfig.gated(active);
-    let tool_changes_gated =
-        message.blocks().iter().any(is_tool_change_block) && GatedField::ToolChanges.gated(active);
+        has_output_config && (output_config_beta_gated || !supports_per_turn_effort);
+    let tool_changes_gated = message.blocks().iter().any(is_tool_change_block)
+        && GatedField::ToolChanges.is_gated(active);
     let gated: Vec<GatedField> = [
         (clear_at_gated, GatedField::ClearAt),
-        (output_config_gated, GatedField::OutputConfig),
+        (output_config_beta_gated, GatedField::OutputConfig),
+        (
+            output_config_gated && !output_config_beta_gated,
+            GatedField::OutputConfigWithoutPerTurnEffort,
+        ),
         (tool_changes_gated, GatedField::ToolChanges),
     ]
     .into_iter()
@@ -285,17 +306,24 @@ fn strip_system_message(message: Message, active: &BetaSet) -> (Option<Message>,
 fn strip_unrecognized_system_message(
     fields: Map<String, Value>,
     active: &BetaSet,
+    supports_per_turn_effort: bool,
 ) -> (Option<Map<String, Value>>, Vec<GatedField>) {
-    let clear_at_gated = fields.contains_key(CLEAR_AT) && GatedField::ClearAt.gated(active);
+    let clear_at_gated = fields.contains_key(CLEAR_AT) && GatedField::ClearAt.is_gated(active);
+    let has_output_config = fields.contains_key(OUTPUT_CONFIG);
+    let output_config_beta_gated = has_output_config && GatedField::OutputConfig.is_gated(active);
     let output_config_gated =
-        fields.contains_key(OUTPUT_CONFIG) && GatedField::OutputConfig.gated(active);
+        has_output_config && (output_config_beta_gated || !supports_per_turn_effort);
     let tool_changes_gated = matches!(
         fields.get(CONTENT),
         Some(Value::Array(blocks)) if blocks.iter().any(is_raw_tool_change_block)
-    ) && GatedField::ToolChanges.gated(active);
+    ) && GatedField::ToolChanges.is_gated(active);
     let gated: Vec<GatedField> = [
         (clear_at_gated, GatedField::ClearAt),
-        (output_config_gated, GatedField::OutputConfig),
+        (output_config_beta_gated, GatedField::OutputConfig),
+        (
+            output_config_gated && !output_config_beta_gated,
+            GatedField::OutputConfigWithoutPerTurnEffort,
+        ),
         (tool_changes_gated, GatedField::ToolChanges),
     ]
     .into_iter()
@@ -374,6 +402,7 @@ mod tests {
             messages,
             active,
             drops_unsupported_params,
+            true,
             "test-model",
             BetaProvider::AzureAi,
         )
@@ -588,6 +617,7 @@ mod tests {
             thinking_request(thinking, json!({"role": "user", "content": "more"})),
             &betas(active),
             true,
+            true,
             "test",
         );
         assert_eq!(
@@ -604,6 +634,7 @@ mod tests {
                 json!({"role": "system", "content": "note", "clear_at": {"type": "turns"}}),
             ),
             &BetaSet::default(),
+            true,
             true,
             "test",
         );
@@ -626,7 +657,7 @@ mod tests {
             json!({"role": "system", "content": "note", "clear_at": {"type": "turns"}}),
         );
         assert_eq!(
-            strip_beta_gated_request(sent.clone(), &BetaSet::default(), false, "test"),
+            strip_beta_gated_request(sent.clone(), &BetaSet::default(), false, true, "test"),
             sent
         );
     }
@@ -637,5 +668,109 @@ mod tests {
             {"role": "user", "content": [tool_addition()], "clear_at": {"type": "turns", "value": 1}}
         ]));
         assert_eq!(strip(sent.clone(), &BetaSet::default(), true), sent);
+    }
+
+    const OUTPUT_CONFIG_BETAS: &str =
+        "per-turn-control-2026-07-01,mid-conversation-output-config-2026-07-01";
+
+    fn strip_for_model(
+        system: Value,
+        supports_per_turn_effort: bool,
+        drops_unsupported_params: bool,
+    ) -> Vec<Recognized<Message>> {
+        strip_beta_gated_system_messages(
+            messages(conversation(system)),
+            &betas(OUTPUT_CONFIG_BETAS),
+            drops_unsupported_params,
+            supports_per_turn_effort,
+            "test-model",
+            BetaProvider::Bedrock,
+        )
+    }
+
+    #[rstest]
+    #[case::turn_with_text(
+        json!({"role": "system", "content": "note", "output_config": {"effort": "low"}}),
+        json!({"role": "system", "content": "note"})
+    )]
+    #[case::turn_with_text_blocks(
+        json!({"role": "system", "content": [{"type": "text", "text": "note"}], "output_config": {"effort": "low"}}),
+        json!({"role": "system", "content": [{"type": "text", "text": "note"}]})
+    )]
+    #[case::unparsed_turn(
+        json!({"role": "system", "content": [{"type": "text", "text": 5}], "output_config": {"effort": "low"}}),
+        json!({"role": "system", "content": [{"type": "text", "text": 5}]})
+    )]
+    fn a_model_without_per_turn_effort_loses_output_config_even_with_its_betas(
+        #[case] system: Value,
+        #[case] expected: Value,
+    ) {
+        assert_eq!(
+            strip_for_model(system, false, true),
+            messages(conversation(expected))
+        );
+    }
+
+    #[rstest]
+    #[case::empty_blocks(json!({"role": "system", "content": [], "output_config": {"effort": "low"}}))]
+    #[case::empty_text(json!({"role": "system", "content": "", "output_config": {"effort": "low"}}))]
+    #[case::no_content(json!({"role": "system", "output_config": {"effort": "low"}}))]
+    fn a_turn_that_only_set_effort_is_dropped_for_a_model_without_per_turn_effort(
+        #[case] system: Value,
+    ) {
+        assert_eq!(
+            strip_for_model(system, false, true),
+            messages(json!([
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": "go on"}
+            ]))
+        );
+    }
+
+    #[rstest]
+    #[case::model_with_per_turn_effort(true, true)]
+    #[case::drop_params_off(false, false)]
+    fn output_config_is_kept(
+        #[case] supports_per_turn_effort: bool,
+        #[case] drops_unsupported_params: bool,
+    ) {
+        let system = json!({"role": "system", "content": [], "output_config": {"effort": "low"}});
+        assert_eq!(
+            strip_for_model(
+                system.clone(),
+                supports_per_turn_effort,
+                drops_unsupported_params
+            ),
+            messages(conversation(system))
+        );
+    }
+
+    #[rstest]
+    fn top_level_output_config_survives_the_per_turn_strip() {
+        let request: MessagesRequest = serde_json::from_value(json!({
+            "model": "m",
+            "max_tokens": 16,
+            "output_config": {"effort": "high"},
+            "messages": conversation(
+                json!({"role": "system", "content": [], "output_config": {"effort": "low"}})
+            ),
+        }))
+        .unwrap();
+        let stripped = serde_json::to_value(strip_beta_gated_request(
+            request,
+            &betas(OUTPUT_CONFIG_BETAS),
+            true,
+            false,
+            "test",
+        ))
+        .unwrap();
+        assert_eq!(
+            (
+                &stripped["output_config"],
+                stripped["messages"].as_array().map(Vec::len)
+            ),
+            (&json!({"effort": "high"}), Some(3))
+        );
     }
 }

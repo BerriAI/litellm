@@ -98,8 +98,8 @@ spec:
                 secretKeyRef:
                   name: {{ required "migrationJob.controlPlane.databaseSecret.name is required in control-plane mode" .Values.migrationJob.controlPlane.databaseSecret.name | quote }}
                   key: {{ required "migrationJob.controlPlane.databaseSecret.key is required in control-plane mode" .Values.migrationJob.controlPlane.databaseSecret.key | quote }}
-            {{- with .Values.migrationJob.extraEnv }}
-            {{- toYaml . | nindent 12 }}
+            {{- with include "litellm.extraEnv" .Values.migrationJob }}
+            {{- . | nindent 12 }}
             {{- end }}
             {{- else }}
             {{- include "litellm.serverEnv" (dict "root" $ "component" .Values.migrationJob) | nindent 12 }}

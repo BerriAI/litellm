@@ -60,6 +60,11 @@ fn declared_flags<'py>(
     }
 }
 
+/// The deployment's own `model_info` verdict on taking `output_config` on a message.
+pub(super) fn declared_per_turn_effort(model_info: Option<Bound<'_, PyAny>>) -> Option<bool> {
+    declared_flags(model_info)("supports_per_turn_effort")
+}
+
 pub(super) fn bedrock_capabilities(
     py: Python<'_>,
     model: &str,

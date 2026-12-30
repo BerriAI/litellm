@@ -23,6 +23,7 @@ import {
 } from "@/components/networking";
 import { toast } from "@/lib/toast";
 import { extractErrorMessage } from "@/utils/errorUtils";
+import { OAuthClientMissingError } from "@/components/mcp_tools/types";
 import { generateCodeChallenge, generateCodeVerifier } from "@/utils/pkce";
 import { getSecureItem, setSecureItem } from "@/utils/secureStorage";
 import { buildCallbackUrl, clearStorage } from "./mcpOAuthUtils";
@@ -115,7 +116,8 @@ export const useUserMcpOAuthFlow = ({
           });
           clientId = reg?.client_id;
           clientSecret = reg?.client_secret;
-        } catch (_) {
+        } catch (err) {
+          if (err instanceof OAuthClientMissingError) throw err;
           // Registration is optional; proceed without client_id
         }
       }
@@ -227,12 +229,14 @@ export const useUserMcpOAuthFlow = ({
 
       // Persist the token for this user via the backend.
       // accessToken comes from props — it is never stored in sessionStorage.
-      await storeMCPOAuthUserCredential(accessToken, flowState.serverId, {
-        access_token: token.access_token,
-        refresh_token: token.refresh_token,
-        expires_in: token.expires_in,
-        scopes: grantedScopes(token.scope, flowState.scopes),
-      });
+      if (token.litellm_credential_stored !== true) {
+        await storeMCPOAuthUserCredential(accessToken, flowState.serverId, {
+          access_token: token.access_token,
+          refresh_token: token.refresh_token,
+          expires_in: token.expires_in,
+          scopes: grantedScopes(token.scope, flowState.scopes),
+        });
+      }
 
       setStatus("success");
       setError(null);

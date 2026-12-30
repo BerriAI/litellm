@@ -41,13 +41,16 @@ fn caller_session_id(params: &LitellmParams) -> Option<String> {
         .filter_map(|body| as_text(get_or_none(body, "session_id")))
         .filter(|session| !session.is_empty())
         .collect();
-    let minted: Vec<String> = bodies
+    let marked: Vec<&&Value> = bodies
         .iter()
         .filter(|body| truthy(get_or_none(body, SESSION_ID_GENERATED_METADATA_KEY)))
+        .collect();
+    let minted: Vec<String> = marked
+        .iter()
         .filter_map(|body| as_text(get_or_none(body, "session_id")))
         .filter(|session| !session.is_empty())
         .collect();
-    if !minted.is_empty() {
+    if !marked.is_empty() {
         return from_body
             .into_iter()
             .find(|session| !minted.contains(session));
@@ -147,7 +150,7 @@ pub(crate) fn azure_spillover(input: &RowInput) -> Value {
     let additional = input
         .payload
         .as_ref()
-        .map(|payload| payload.hidden("additional_headers"))
+        .map(|payload| payload.hidden_param("additional_headers"))
         .filter(|headers| matches!(headers, Value::Dict(_)));
     for (headers, prefix) in [
         (input.kwargs.response_headers.as_ref(), ""),
