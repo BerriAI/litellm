@@ -14193,8 +14193,9 @@ async def test_a_bedrock_mantle_claude_count_mantle_cannot_answer_falls_back_to_
 
 @pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model_info", [None, {"token_count_framing": 7}], ids=["no-framing", "configured-framing"])
 async def test_a_bedrock_mantle_claude_count_answers_the_400_mantle_gives_the_user_profile_id_it_sent(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, model_info: Mapping[str, JsonValue] | None
 ) -> None:
     response, sent = await _count_on_one_bedrock_deployment(
         monkeypatch,
@@ -14206,6 +14207,7 @@ async def test_a_bedrock_mantle_claude_count_answers_the_400_mantle_gives_the_us
         },
         {"messages": [_PARIS_WEATHER_TURN]},
         {"type": "error", "error": {"type": "invalid_request_error", "message": "user_profile_id: must be well-formed"}},
+        model_info=model_info,
         peer_status=400,
     )
 

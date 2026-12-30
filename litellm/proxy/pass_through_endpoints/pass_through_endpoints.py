@@ -1462,6 +1462,7 @@ def _with_pinned_profile_id_where_taken_or_sent(
     pinned_profile_id: str | None,
     caller_credentials: Mapping[str, str],
     custom_llm_provider: str | None,
+    configured_route: bool,
     headers: Mapping[str, str],
     body: Mapping[str, object] | None,
 ) -> UpstreamRequest:
@@ -1483,6 +1484,10 @@ def _with_pinned_profile_id_where_taken_or_sent(
     takes_profile_id: Final = isinstance(model, str) and supports_anthropic_user_profile_id(model, custom_llm_provider)
     if not (sends_profile_id or takes_profile_id):
         return headers, body
+    if configured_route and not (takes_profile_id or sends_mantle_profile_id):
+        return {
+            name: value for name, value in headers.items() if name.lower() != ANTHROPIC_USER_PROFILE_ID_HEADER
+        }, body
     return (
         override_headers(headers, {ANTHROPIC_USER_PROFILE_ID_HEADER: pinned_profile_id}),
         {**body, _BODY_PROFILE_ID_FIELD: pinned_profile_id} if body is not None and sends_mantle_profile_id else body,
@@ -1528,6 +1533,7 @@ def _profile_pin_for_generic_routes(
         pinned_anthropic_user_profile_id(user_api_key_dict),
         caller_credentials,
         custom_llm_provider,
+        configured_route,
     )
 
 

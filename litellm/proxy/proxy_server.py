@@ -16978,9 +16978,10 @@ async def _provider_token_count(
         or (estimates_on_any_failure and not failure.rejected_before_provider_call)
         or (pinned_count_model is not None and failure.denied_in_region)
     )
-    estimate_stands_in: Final = local_estimate_allowed and (
-        (framing_can_stand_in and settings.frames_counts)
-        or (falls_back_to_estimate and not (sends_user_profile_id and failure.status_code == 400))
+    estimate_stands_in: Final = (
+        local_estimate_allowed
+        and not (sends_user_profile_id and failure.status_code == 400)
+        and ((framing_can_stand_in and settings.frames_counts) or falls_back_to_estimate)
     )
     if not estimate_stands_in:
         raise failure.to_proxy_exception()

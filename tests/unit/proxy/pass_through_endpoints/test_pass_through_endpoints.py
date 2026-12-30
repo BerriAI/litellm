@@ -7641,7 +7641,7 @@ _PROXY_MASTER_KEY: Final = "sk-proxy-master"
             "uprof_caller",
             id="forwarded-caller-oauth-keeps-its-id",
         ),
-        pytest.param(_PINNED_KEY_METADATA, _SERVER_ANTHROPIC_KEY, {}, False, None, id="pin-adds-nothing"),
+        pytest.param(_PINNED_KEY_METADATA, _SERVER_ANTHROPIC_KEY, {}, False, "uprof_key", id="pin-without-a-caller-id"),
         pytest.param(
             {},
             _SERVER_ANTHROPIC_KEY,
@@ -7652,6 +7652,9 @@ _PROXY_MASTER_KEY: Final = "sk-proxy-master"
         ),
     ],
 )
+@pytest.mark.parametrize(
+    "model", ["claude-haiku-5-5", "gpt-5.5", None], ids=["claude-body", "other-model-body", "no-model-body"]
+)
 async def test_pass_through_request_replaces_a_sent_profile_id_with_the_pin(
     monkeypatch: pytest.MonkeyPatch,
     key_metadata: dict[str, str],
@@ -7659,6 +7662,7 @@ async def test_pass_through_request_replaces_a_sent_profile_id_with_the_pin(
     inbound_headers: dict[str, str],
     forward_headers: bool,
     sent_profile_id: str | None,
+    model: str | None,
 ) -> None:
     monkeypatch.setattr("litellm.proxy.proxy_server.master_key", _PROXY_MASTER_KEY)
     captured: Final[dict[str, httpx.Headers]] = {}  # mutable-ok: the mock transport records the upstream headers
@@ -7667,10 +7671,11 @@ async def test_pass_through_request_replaces_a_sent_profile_id_with_the_pin(
         captured["headers"] = upstream_request.headers
         return httpx.Response(200, json={"ok": True}, request=upstream_request)
 
+    body: Final = {} if model is None else {"model": model}
     fake_client, cleanup = _inject_fake_passthrough_client(httpx.MockTransport(transport_handler), timeout=None)
     try:
         with ExitStack() as stack:
-            _enter_relay_logging_mocks(stack, {})
+            _enter_relay_logging_mocks(stack, body)
             request: Final = _configured_route_request(method="POST", headers=inbound_headers)
             response: Final = await pass_through_request(
                 request=request,
@@ -7678,15 +7683,15 @@ async def test_pass_through_request_replaces_a_sent_profile_id_with_the_pin(
                 custom_headers=dict(route_headers),
                 user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", metadata=key_metadata),
                 forward_headers=forward_headers,
+                custom_body=body,
             )
     finally:
         cleanup()
         await fake_client.aclose()
 
-    assert (response.status_code, captured["headers"].get_list("anthropic-user-profile-id")) == (
-        200,
-        [] if sent_profile_id is None else [sent_profile_id],
-    )
+    pin_reaches_an_unknown_target: Final = sent_profile_id == "uprof_key" and model != "claude-haiku-5-5"
+    expected: Final = [] if sent_profile_id is None or pin_reaches_an_unknown_target else [sent_profile_id]
+    assert (response.status_code, captured["headers"].get_list("anthropic-user-profile-id")) == (200, expected)
 
 
 @pytest.mark.asyncio
