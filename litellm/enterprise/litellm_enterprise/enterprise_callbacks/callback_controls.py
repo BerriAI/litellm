@@ -24,6 +24,20 @@ def _is_listed(callback_name: str, disabled_callbacks: List[str]) -> bool:
     return any(name in disabled_callbacks for name in {callback_name, *_DISABLE_ALIASES.get(callback_name, ())})
 
 
+def _is_another_callback_on_the_generic_api_class(callback: CustomLogger | CustomLoggerV2) -> bool:
+    """Whether ``callback`` is a ``GenericAPILogger`` built for sumologic, rubrik or a ``callback_settings`` entry
+    rather than for the ``generic_api`` callback, which the UI calls ``custom_callback_api``."""
+    from litellm.integrations.generic_api.generic_api_callback import GenericAPILogger
+    from litellm.litellm_core_utils.logging_callback_manager import _generic_api_logger_cache
+
+    if not isinstance(callback, GenericAPILogger):
+        return False
+    built_for: Final = callback.callback_name or next(
+        (name for name, logger in tuple(_generic_api_logger_cache.items()) if logger is callback), "generic_api"
+    )
+    return built_for not in ("generic_api", "custom_callback_api")
+
+
 def _names_answered_to(callback: CustomLogger | CustomLoggerV2) -> frozenset[str]:
     from litellm.integrations.opentelemetry import OpenTelemetry
     from litellm.litellm_core_utils.custom_logger_registry import CustomLoggerRegistry
@@ -31,7 +45,12 @@ def _names_answered_to(callback: CustomLogger | CustomLoggerV2) -> frozenset[str
     registered: Final = CustomLoggerRegistry.get_callback_str_from_class_type(type(callback))
     unnamed: Final = "otel" if type(callback) is OpenTelemetry else None
     configured: Final = (callback.callback_name or unnamed) if isinstance(callback, OpenTelemetry) else None
-    return frozenset(name.lower() for name in (registered, configured) if name)
+    aliases: Final = (
+        frozenset[str]()
+        if _is_another_callback_on_the_generic_api_class(callback)
+        else _DISABLE_ALIASES.get(registered or "", frozenset[str]())
+    )
+    return frozenset(name.lower() for name in (registered, configured, *aliases) if name)
 
 
 class EnterpriseCallbackControls:
@@ -67,7 +86,7 @@ class EnterpriseCallbackControls:
                             return True
                     elif isinstance(callback, CustomLogger | CustomLoggerV2):
                         names: Final = _names_answered_to(callback)
-                        if any(_is_listed(name, disabled_callbacks) for name in names):
+                        if not names.isdisjoint(disabled_callbacks):
                             verbose_logger.debug(f"Not logging to {sorted(names)} because it is disabled via {X_LITELLM_DISABLE_CALLBACKS}")
                             return True
                 return False

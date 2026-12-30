@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 import uuid
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -158,6 +159,81 @@ def test_concurrent_success_and_failure_join_callbacks_and_rows_without_credenti
                     assert rows[0]["prompt_tokens"] == event["prompt_tokens"]
                 else:
                     assert event["prompt_tokens"] == event["completion_tokens"] == rows[0]["completion_tokens"] == 0
+
+
+def test_disabling_custom_callback_api_stops_the_generic_api_callback_and_no_other_generic_api_logger(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    assert os.environ.get("LITELLM_LICENSE"), (
+        "LITELLM_LICENSE must be set: disabling callbacks is an enterprise feature"
+    )
+    marker: Final = "customcallback" + uuid.uuid4().hex
+
+    def upstream(request: Request) -> Reply:
+        return Reply(
+            body=json.dumps(
+                {
+                    "id": marker,
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "gpt-4o-mini",
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                    ],
+                    "usage": {"prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 15},
+                }
+            ).encode()
+        )
+
+    with (
+        wire_server(upstream) as provider,
+        wire_server(lambda _request: Reply()) as generic,
+        wire_server(lambda _request: Reply()) as sumologic,
+        wire_server(lambda _request: Reply()) as webhook,
+    ):
+        config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+        config["litellm_settings"].update(
+            {"callbacks": ["generic_api", "sumologic", "audit_webhook"], "DEFAULT_FLUSH_INTERVAL_SECONDS": 1}
+        )
+        config["callback_settings"] = {
+            "audit_webhook": {"callback_type": "generic_api", "endpoint": webhook.url, "headers": {"x-sink": "audit"}}
+        }
+        path: Final = tmp_path / "callbacks.yaml"
+        path.write_text(yaml.safe_dump(config))
+        with (
+            owned_proxy(
+                gateway,
+                tmp_path,
+                {"GENERIC_LOGGER_ENDPOINT": generic.url, "SUMOLOGIC_WEBHOOK_URL": sumologic.url},
+                config=path,
+            ) as candidate,
+            candidate.scenario() as scenario,
+        ):
+            model: Final = scenario.model(api_base=provider.url + "/v1")
+            sinks: Final = {"generic": generic, "sumologic": sumologic, "webhook": webhook}
+            received: Final[dict[str, list[bytes]]] = {name: [] for name in sinks}  # mutable-ok: drain() consumes
+
+            def delivered(tag: str) -> frozenset[str]:
+                for name, sink in sinks.items():
+                    received[name].extend(batch.body for batch in sink.drain())
+                return frozenset(name for name, bodies in received.items() if any(tag.encode() in b for b in bodies))
+
+            def chat(tag: str, disabled: tuple[str, ...]) -> None:
+                response: Final = candidate.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    {"model": model, "messages": [{"role": "user", "content": tag}], "cache": {"no-cache": True}},
+                    key=scenario.key(metadata={"litellm_disabled_callbacks": list(disabled)}),
+                )
+                assert response.status_code == 200, response.text
+
+            chat(marker + "-ui-name", ("custom_callback_api",))
+            eventually(
+                lambda: delivered(marker + "-ui-name"), lambda names: names >= {"sumologic", "webhook"}, seconds=30
+            )
+            chat(marker + "-control", ("s3",))
+            eventually(lambda: delivered(marker + "-control"), lambda names: names == frozenset(sinks), seconds=30)
+            assert delivered(marker + "-ui-name") == {"sumologic", "webhook"}
 
 
 def test_audio_part_reaches_the_provider_whole_and_the_callback_as_a_size_placeholder(

@@ -1,3 +1,4 @@
+import asyncio
 import unittest.mock as mock
 from collections.abc import Iterator
 from typing import Final, cast
@@ -5,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+import litellm
 from litellm_enterprise.enterprise_callbacks.callback_controls import (
     EnterpriseCallbackControls,
 )
@@ -19,7 +21,8 @@ from litellm.integrations.otel.logger import OpenTelemetryV2
 from litellm.integrations.otel.model.config import OpenTelemetryV2Config, is_otel_v2_enabled
 from litellm.integrations.s3_v2 import S3Logger
 from litellm.integrations.sqs import SQSLogger
-from litellm.litellm_core_utils import litellm_logging
+from litellm.litellm_core_utils import litellm_logging, logging_callback_manager
+from litellm.litellm_core_utils.logging_callback_manager import LoggingCallbackManager
 from litellm.types.utils import StandardCallbackDynamicParams
 
 _V1_LOGGER_ENVIRONMENT: Final = {
@@ -45,7 +48,6 @@ _V1_LOGGERS: Final = (
     "arize_phoenix",
     "langfuse_otel",
     "weave_otel",
-    "generic_api",
 )
 
 
@@ -479,8 +481,6 @@ class TestEnterpriseCallbackControls:
             pytest.param("langfuse_otel", {"langfuse_otel"}, id="langfuse_otel"),
             pytest.param("Langfuse_OTEL", {"langfuse_otel"}, id="mixed-case"),
             pytest.param("weave_otel", {"weave_otel"}, id="weave_otel"),
-            pytest.param("custom_callback_api", {"generic_api"}, id="ui-custom-callback-api"),
-            pytest.param("generic_api", {"generic_api"}, id="generic_api"),
             pytest.param("langfuse", set(), id="langfuse-is-another-logger"),
         ],
     )
@@ -489,8 +489,6 @@ class TestEnterpriseCallbackControls:
         self, monkeypatch: pytest.MonkeyPatch, listed: str, stopped: set[str]
     ) -> None:
         def built(name: str) -> CustomLogger:
-            if name == "generic_api":
-                return GenericAPILogger.__new__(GenericAPILogger)
             monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
             logger: Final = litellm_logging._init_custom_logger_compatible_class(name, None, None)
             assert isinstance(logger, CustomLogger), name
@@ -504,6 +502,44 @@ class TestEnterpriseCallbackControls:
         }
 
         assert observed == stopped
+
+    @pytest.mark.parametrize(
+        ("listed", "stopped"),
+        [
+            ("custom_callback_api", {"generic_api"}),
+            ("generic_api", {"generic_api", "sumologic", "audit_webhook"}),
+            ("sumologic", set()),
+        ],
+    )
+    def test_custom_callback_api_stops_the_generic_api_callback_alone(
+        self, monkeypatch: pytest.MonkeyPatch, mock_premium_user: None, listed: str, stopped: set[str]
+    ) -> None:
+        monkeypatch.setattr(logging_callback_manager, "_generic_api_logger_cache", {})
+        monkeypatch.setenv("SUMOLOGIC_WEBHOOK_URL", "http://sumologic.local")
+        monkeypatch.setattr(
+            litellm,
+            "callback_settings",
+            {"audit_webhook": {"callback_type": "generic_api", "endpoint": "http://audit.local", "headers": {}}},
+        )
+
+        async def loggers() -> dict[str, object]:
+            return {
+                "generic_api": GenericAPILogger(endpoint="http://generic.local"),
+                **{
+                    name: LoggingCallbackManager.add_custom_callback_generic_api_str(name)
+                    for name in ("sumologic", "audit_webhook")
+                },
+            }
+
+        params: Final = StandardCallbackDynamicParams(litellm_disabled_callbacks=["s3", listed])
+        built: Final = asyncio.run(loggers())
+        assert all(isinstance(logger, GenericAPILogger) for logger in built.values())
+
+        assert {
+            name
+            for name, logger in built.items()
+            if EnterpriseCallbackControls.is_callback_disabled_dynamically(logger, {}, params)
+        } == stopped
 
     @pytest.mark.parametrize("listed", ["langfuse_otel", "otel", "opentelemetry"])
     def test_a_v2_logger_still_runs_so_it_can_close_the_span_its_other_exporters_get(
