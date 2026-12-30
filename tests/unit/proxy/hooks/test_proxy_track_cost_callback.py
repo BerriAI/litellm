@@ -4761,7 +4761,7 @@ async def test_sidecar_writes_the_same_spend_row_and_counters_as_the_in_process_
     assert sidecar_tools == in_process_tools == ("get_weather",)
 
 
-def _kwargs_stamped_for(caller: UserAPIKeyAuth) -> dict:
+def _kwargs_stamped_for(caller: UserAPIKeyAuth) -> dict[str, object]:
     base: Final = _offload_kwargs()
     stamped: Final = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
         data={"metadata": {"model_group": "gpt-4o", "model_info": {"id": "deployment-1"}}},
@@ -4776,7 +4776,7 @@ def _kwargs_stamped_for(caller: UserAPIKeyAuth) -> dict:
     }
 
 
-async def _log_success(kwargs: dict, via_sidecar: bool) -> None:
+async def _log_success(kwargs: dict[str, object], via_sidecar: bool) -> None:
     start_time: Final = datetime(2026, 1, 1, 0, 0, 0)
     end_time: Final = datetime(2026, 1, 1, 0, 0, 2)
     if not via_sidecar:
