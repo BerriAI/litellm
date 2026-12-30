@@ -120,6 +120,51 @@ def test_v1_models_keeps_a_sibling_override_off_a_plain_deployment_of_the_same_m
         assert _limits(listed_override) == (4321, 987)
 
 
+def _registered_model_info(gateway: Gateway, path: str, model: str) -> dict[str, JsonValue]:
+    entries: Final = gateway.get(path)["data"]
+    assert isinstance(entries, list)
+    return next(
+        object_value(object_value(entry)["model_info"])
+        for entry in entries
+        if object_value(entry)["model_name"] == model
+    )
+
+
+@pytest.mark.parametrize("path", ("/model/info", "/v1/model/info"))
+def test_model_info_reports_the_shared_context_window_of_the_cost_map_or_the_deployment(
+    gateway: Gateway, path: str
+) -> None:
+    with gateway.scenario() as scenario:
+        overridden: Final = scenario.model(model="gemini/gemini-4-argon", model_info={"max_context_tokens": 4321})
+        plain: Final = scenario.model(model="gemini/gemini-4-argon")
+        split_window: Final = scenario.model(model="openai/gpt-4o-mini")
+
+        plain_info: Final = _registered_model_info(gateway, path, plain)
+        catalog_window: Final = get_model_info("gemini/gemini-4-argon").get("max_context_tokens")
+        assert isinstance(plain_info.get("max_context_tokens"), int), plain_info
+        assert plain_info["max_context_tokens"] == catalog_window
+        assert catalog_window != 4321
+        assert _registered_model_info(gateway, path, overridden)["max_context_tokens"] == 4321
+
+        split_window_info: Final = _registered_model_info(gateway, path, split_window)
+        assert "max_context_tokens" in split_window_info, split_window_info
+        assert split_window_info["max_context_tokens"] is None
+
+
+@pytest.mark.parametrize("path", ("/model/info", "/v1/model/info"))
+def test_model_info_keeps_a_context_window_override_off_a_sibling_whose_cost_map_row_has_none(
+    gateway: Gateway, path: str
+) -> None:
+    catalog_window: Final = get_model_info("openai/gpt-4o-mini").get("max_context_tokens")
+    assert catalog_window is None
+    with gateway.scenario() as scenario:
+        overridden: Final = scenario.model(model="openai/gpt-4o-mini", model_info={"max_context_tokens": 4321})
+        plain: Final = scenario.model(model="openai/gpt-4o-mini")
+
+        assert _registered_model_info(gateway, path, overridden)["max_context_tokens"] == 4321
+        assert _registered_model_info(gateway, path, plain).get("max_context_tokens") == catalog_window
+
+
 def test_v1_models_carries_deployment_model_info_limits_for_an_unknown_model(gateway: Gateway) -> None:
     unknown: Final = f"openai/custom-{uuid.uuid4().hex}"
     with gateway.scenario() as scenario:

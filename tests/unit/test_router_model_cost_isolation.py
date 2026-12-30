@@ -4139,6 +4139,49 @@ def test_capability_flags_propagate_from_deployment_model_info_to_shared_key():
 
 
 @pytest.mark.parametrize("override_first", [True, False], ids=["override-first", "override-last"])
+@pytest.mark.parametrize(
+    ("backend_model", "has_shared_window"),
+    [("gemini/gemini-4-argon", True), ("openai/gpt-4o-mini", False)],
+    ids=["row-with-shared-window", "row-without-shared-window"],
+)
+def test_a_shared_context_window_override_stays_on_the_deployment_that_set_it(
+    backend_model: str, has_shared_window: bool, override_first: bool
+) -> None:
+    catalog_window: Final = litellm.get_model_info(model=backend_model)["max_context_tokens"]
+    override_id: Final = "context-window-override-deployment"
+    plain_id: Final = "context-window-plain-deployment"
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (backend_model, backend_model.partition("/")[2], override_id, plain_id)
+    }
+    override_deployment: Final = {
+        "model_name": "overridden-window",
+        "litellm_params": {"model": backend_model},
+        "model_info": {"id": override_id, "max_context_tokens": 4321},
+    }
+    plain_deployment: Final = {
+        "model_name": "plain-window",
+        "litellm_params": {"model": backend_model},
+        "model_info": {"id": plain_id},
+    }
+    try:
+        Router(
+            model_list=[override_deployment, plain_deployment]
+            if override_first
+            else [plain_deployment, override_deployment]
+        )
+        litellm.get_model_info.cache_clear()
+
+        assert (catalog_window is not None) is has_shared_window
+        assert catalog_window != 4321
+        assert litellm.get_model_info(model=backend_model)["max_context_tokens"] == catalog_window
+        assert litellm.get_model_info(model=override_id)["max_context_tokens"] == 4321
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+@pytest.mark.parametrize("override_first", [True, False], ids=["override-first", "override-last"])
 def test_token_limits_stay_on_the_deployment_that_set_them(override_first: bool) -> None:
     backend_model: Final = "openai/gpt-4o-mini"
     shared_keys: Final = ("gpt-4o-mini", backend_model)
