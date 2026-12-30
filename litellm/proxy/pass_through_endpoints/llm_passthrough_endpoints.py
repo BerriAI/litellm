@@ -1968,6 +1968,12 @@ def _is_bedrock_count_tokens_deployment(deployment: Mapping[str, object], provid
         return False
 
 
+def _routing_filter_refusal_status(error: Exception) -> int:
+    if isinstance(error, openai.APIStatusError):
+        return error.status_code
+    return int(proxy_exception_status_code(str(error), "400"))
+
+
 def is_bedrock_native_count_tokens_body(request_body: Mapping[str, object]) -> bool:
     return isinstance(request_body.get("input"), dict)
 
@@ -2039,18 +2045,23 @@ async def _bedrock_count_tokens(
                 litellm_call_id,
                 model,
             )
-        deployment: Final = (
-            None
-            if routed_deployment is None
-            else await route.usable_deployment_where(
-                partial(
-                    _is_bedrock_count_tokens_deployment,
-                    providers=_BEDROCK_RUNTIME_COUNT_TOKENS_PROVIDERS
-                    if native_count
-                    else _BEDROCK_COUNT_TOKENS_PROVIDERS,
+        providers: Final = _BEDROCK_RUNTIME_COUNT_TOKENS_PROVIDERS if native_count else _BEDROCK_COUNT_TOKENS_PROVIDERS
+        try:
+            deployment: Final = (
+                None
+                if routed_deployment is None
+                else await route.usable_deployment_where(
+                    partial(_is_bedrock_count_tokens_deployment, providers=providers)
                 )
             )
-        )
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise rejected_token_count(
+                HTTPException(status_code=_routing_filter_refusal_status(e), detail={"error": str(e)}),
+                litellm_call_id,
+                model,
+            ) from e
         if routed_deployment is not None and deployment is None:
             raise rejected_token_count(
                 HTTPException(

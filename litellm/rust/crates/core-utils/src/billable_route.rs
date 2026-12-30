@@ -170,9 +170,8 @@ fn a2a_route(path: &str) -> Option<&'static str> {
     .then_some("/a2a")
 }
 
-/// A token count runs no inference, so `{prefix}/.../count-tokens`, a `:countTokens` action and
-/// `{prefix}/.../responses/input_tokens` never count, as `/v1/messages/count_tokens` never did and
-/// as the proxy's `is_unbilled_route` exempts them from budgets.
+/// A token count runs no inference, so a path ending in `count-tokens`, `count_tokens`,
+/// `:countTokens` or `/responses/input_tokens` never counts, as `/v1/messages/count_tokens` never did.
 fn is_token_count(path: &str) -> bool {
     let segment = path.rsplit('/').next().unwrap_or(path);
     let (operation, action) = segment.split_once(':').unwrap_or((segment, ""));
@@ -271,7 +270,8 @@ mod tests {
     )]
     #[case::gemini_native_count_tokens("/v1beta/models/gemini-pro:countTokens", None)]
     #[case::messages_count_tokens("/v1/messages/count_tokens", None)]
-    #[case::openai_passthrough_input_tokens("/openai/v1/responses/input_tokens", None)]
+    #[case::openai_prefix_input_tokens("/openai/v1/responses/input_tokens", None)]
+    #[case::openrouter_passthrough_input_tokens("/openrouter/v1/responses/input_tokens", None)]
     #[case::responses_still_count("/openai/v1/responses", Some((Category::Llm, "/responses")))]
     #[case::bedrock_model_named_like_a_count(
         "/bedrock/model/count-tokens-model/invoke",

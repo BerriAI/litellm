@@ -9747,6 +9747,80 @@ class _ExcludeDeployment(CustomLogger):
         return [deployment for deployment in healthy_deployments if deployment_model_id(deployment) != self.excluded_id]
 
 
+def _is_bedrock_deployment(deployment: Mapping[str, object]) -> bool:
+    match deployment.get("litellm_params"):
+        case {"model": str(model)}:
+            return model.startswith("bedrock/")
+        case _:
+            return False
+
+
+class _RaiseOnBedrockCandidates(CustomLogger):
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self.error: Final = error
+
+    async def async_filter_deployments(
+        self,
+        model: str,
+        healthy_deployments: list[dict[str, object]],  # mutable-ok: CustomLogger deployment-list contract
+        messages: object,
+        request_kwargs: dict[str, object] | None = None,  # mutable-ok: CustomLogger takes the request dict
+        parent_otel_span: object = None,
+    ) -> list[dict[str, object]]:  # mutable-ok: CustomLogger deployment-list contract
+        if all(map(_is_bedrock_deployment, healthy_deployments)):
+            raise self.error
+        return healthy_deployments
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("callback_error", "status_code"),
+    (
+        (litellm.RateLimitError(message="over the limit", llm_provider="bedrock", model=_BEDROCK_COUNT_MODEL), 429),
+        (ValueError("No deployments available - crossed budget"), 429),
+        (RuntimeError("the routing callback failed"), 400),
+    ),
+    ids=("rate-limit-error", "budget-limiter", "unexpected-error"),
+)
+async def test_bedrock_native_count_tokens_answers_a_routing_callback_refusal_with_its_status(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    token_count_log_lines: Callable[[], tuple[dict[str, object], ...]],
+    callback_error: Exception,
+    status_code: int,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_RaiseOnBedrockCandidates(callback_error)])
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _bedrock_native_count(
+            monkeypatch,
+            respx_mock,
+            httpx.Response(200, json={"inputTokens": 12}),
+            Response(),
+            request_body={"input": _AWS_SDK_CONVERSE_INPUT},
+            model_list=(
+                _ordered(
+                    _bedrock_count_deployment(
+                        _BEDROCK_COUNT_ALIAS, "anthropic/claude-sonnet-4-6", {"id": "anthropic-api-deployment"}
+                    ),
+                    1,
+                ),
+                _ordered(
+                    _bedrock_count_deployment(
+                        _BEDROCK_COUNT_ALIAS, _BEDROCK_COUNT_MODEL, {"id": "count-log-bedrock-deployment"}
+                    ),
+                    2,
+                ),
+            ),
+        )
+
+    assert exc_info.value.status_code == status_code
+    assert len(respx_mock.calls) == 0
+    assert [line["status_code"] for line in token_count_log_lines()] == [status_code]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("bedrock_siblings", "counted_on"),
