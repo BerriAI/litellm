@@ -29,7 +29,7 @@ from litellm.proxy._types import (
     UpdateUserRequest,
     UserAPIKeyAuth,
 )
-from litellm.proxy.auth.auth_utils import is_sso_provider_fully_configured
+from litellm.proxy.auth.auth_utils import async_is_sso_provider_fully_configured, is_sso_provider_fully_configured
 from litellm.proxy.auth.login_throttle import LoginAttempt, LoginThrottle
 from litellm.proxy.auth.password_policy import is_breach_check_enabled, is_password_breached
 from litellm.proxy.common_utils.fips import fips_mode_active
@@ -176,13 +176,15 @@ def _admin_credentials_match(
 
 
 def _invalid_credentials_message(general_settings: Mapping[str, object]) -> str:
-    """One rejection message for unknown usernames and wrong passwords alike, so neither can be enumerated."""
-    if is_env_credential_login_enabled(general_settings):
-        return INVALID_UI_CREDENTIALS_MESSAGE
-    return INVALID_USER_PASSWORD_MESSAGE
+    """Use the same message for unknown users and wrong passwords after the SSO gate."""
+    if general_settings.get("disable_env_credential_login") is True:
+        return INVALID_USER_PASSWORD_MESSAGE
+    return INVALID_UI_CREDENTIALS_MESSAGE
 
 
-def is_env_credential_login_enabled(general_settings: Mapping[str, object]) -> bool:
+def is_env_credential_login_enabled(
+    general_settings: Mapping[str, object], *, allow_secret_manager: bool = True
+) -> bool:
     """Whether a login with UI_USERNAME/UI_PASSWORD (or the master-key fallback) can succeed.
 
     Two settings can turn it off: `disable_env_credential_login` unconditionally, and
@@ -193,9 +195,20 @@ def is_env_credential_login_enabled(general_settings: Mapping[str, object]) -> b
     """
     if general_settings.get("disable_env_credential_login") is True:
         return False
-    if general_settings.get("disable_password_login_when_sso_enabled") is True and is_sso_provider_fully_configured():
+    if general_settings.get("disable_password_login_when_sso_enabled") is True and is_sso_provider_fully_configured(
+        allow_secret_manager=allow_secret_manager
+    ):
         return False
     return True
+
+
+async def async_is_env_credential_login_enabled(general_settings: Mapping[str, object]) -> bool:
+    if general_settings.get("disable_env_credential_login") is True:
+        return False
+    return not (
+        general_settings.get("disable_password_login_when_sso_enabled") is True
+        and await async_is_sso_provider_fully_configured()
+    )
 
 
 class LoginResult:
@@ -272,7 +285,22 @@ async def authenticate_user(
     client id is present, so an incomplete SSO setup can never disable the
     only working login path.
     """
-    if general_settings.get("disable_password_login_when_sso_enabled") is True and is_sso_provider_fully_configured():
+    if master_key is None:
+        raise ProxyException(
+            message="Master Key not set for Proxy. Please set Master Key to use Admin UI. Set `LITELLM_MASTER_KEY` in .env or set general_settings:master_key in config.yaml.  https://docs.litellm.ai/docs/proxy/virtual_keys. If set, use `--detailed_debug` to debug issue.",
+            type=ProxyErrorTypes.auth_error,
+            param="master_key",
+            code=500,
+        )
+
+    attempt: Final = await throttle.attempt(username)
+    # Readiness may need the remote secret manager. Count SSO rejections so a
+    # blocked login is refused before it can make that request again.
+    if (
+        general_settings.get("disable_password_login_when_sso_enabled") is True
+        and await async_is_sso_provider_fully_configured()
+    ):
+        await attempt.failed()
         raise ProxyException(
             message=(
                 "Username/password login is disabled because SSO is configured "
@@ -283,15 +311,6 @@ async def authenticate_user(
             code=403,
         )
 
-    if master_key is None:
-        raise ProxyException(
-            message="Master Key not set for Proxy. Please set Master Key to use Admin UI. Set `LITELLM_MASTER_KEY` in .env or set general_settings:master_key in config.yaml.  https://docs.litellm.ai/docs/proxy/virtual_keys. If set, use `--detailed_debug` to debug issue.",
-            type=ProxyErrorTypes.auth_error,
-            param="master_key",
-            code=500,
-        )
-
-    attempt: Final = await throttle.attempt(username)
     return await _sign_in(username, password, master_key, prisma_client, attempt, general_settings)
 
 
@@ -529,7 +548,9 @@ def create_ui_token_object(
     Returns:
         ReturnedUITokenObject: Token object ready for JWT encoding
     """
-    disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation()
+    disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation(
+        login_result.user_role
+    )
 
     return ReturnedUITokenObject(
         user_id=login_result.user_id,

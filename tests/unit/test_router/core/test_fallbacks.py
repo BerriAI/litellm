@@ -1,5 +1,6 @@
 """Cross-group fallbacks of a router core: where the chain comes from, how it is walked, and what is raised."""
 
+import logging
 from collections.abc import Callable, Mapping
 from functools import partial
 from typing import Final
@@ -22,6 +23,7 @@ from litellm.router_api import ChangeSet
 from litellm.router_core import RouterCore
 from litellm.types.utils import Usage
 from tests.unit.test_router.core.construction_precall_helpers import windowed
+from tests.unit.test_router.core.retries_health_helpers import attempt_sync
 from tests.unit.test_router.core.scripted_host import (
     ScriptedHost,
     agentic_followup_failure,
@@ -33,7 +35,7 @@ from tests.unit.test_router.core.scripted_host import (
     server_error,
     timeout,
 )
-from tests.unit.test_router.core.streaming_helpers import request_logging
+from tests.unit.test_router.core.streaming_helpers import chat_stream, collect_texts_sync, request_logging
 
 MakeCore = Callable[..., RouterCore]
 
@@ -1308,3 +1310,92 @@ def test_sync_completion_falls_back_like_async(make_core: MakeCore, host: Script
 
     assert host.deployments_called("completion") == ["a", "b"]
     assert headers(response)["x-litellm-attempted-fallbacks"] == 1
+
+
+@pytest.mark.parametrize(
+    ("budget", "model_list", "deployments_called", "outcome_type"),
+    [
+        (5, [deployment("a", "a"), deployment("b", "b")], ["a"], litellm.RateLimitError),
+        (5, [deployment("a", "a"), deployment("b", "b", stream=True)], ["a"], litellm.RateLimitError),
+        (5, [deployment("a", "a", stream=True), deployment("b", "b")], ["a"], litellm.RateLimitError),
+        (100, [deployment("a", "a"), deployment("b", "b")], ["a", "b"], litellm.ModelResponse),
+    ],
+    ids=[
+        "fallback_past_the_budget",
+        "streaming_fallback_past_the_budget",
+        "fallback_past_the_budget_after_a_streaming_attempt",
+        "fallback_within_the_budget",
+    ],
+)
+def test_a_sync_fallback_starts_only_while_the_total_timeout_has_time_left(
+    make_core: MakeCore,
+    host: ScriptedHost,
+    budget: float,
+    model_list: list[Mapping[str, object]],
+    deployments_called: list[str],
+    outcome_type: type,
+) -> None:
+    core = build(make_core, model_list=model_list, fallbacks=[{"a": ["b"]}])
+
+    def rate_limited_after_ten_seconds(**_: object) -> litellm.RateLimitError:
+        host.sleep_sync(10)
+        return rate_limit()
+
+    host.answer("openai/a", rate_limited_after_ten_seconds)
+
+    outcome: Final = attempt_sync(core, model="a", total_timeout=budget)
+
+    assert host.deployments_called("completion") == deployments_called
+    assert isinstance(outcome, outcome_type)
+
+
+def stream_failing_before_content(make_core: MakeCore, host: ScriptedHost) -> RouterCore:
+    host.answer("openai/a", chat_stream(error=rate_limit(), leading_role_chunk=True, sync=True))
+    host.answer("openai/b", chat_stream("from b", model="b", sync=True))
+    return build(make_core, model_list=[deployment("a", "a", stream=True), deployment("b", "b")], fallbacks=[{"a": ["b"]}])
+
+
+def test_a_sync_stream_failing_before_content_starts_no_fallback_past_the_total_timeout(
+    make_core: MakeCore, host: ScriptedHost, caplog: pytest.LogCaptureFixture
+) -> None:
+    core: Final = stream_failing_before_content(make_core, host)
+    stream: Final = core.completion(model="a", messages=MESSAGES, total_timeout=5)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    host.sleep_sync(10)
+
+    with caplog.at_level(logging.ERROR, logger="LiteLLM Router"), pytest.raises(litellm.RateLimitError):
+        collect_texts_sync(stream)
+    assert host.deployments_called("completion") == ["a"]
+    assert [record for record in caplog.records if "Fallback also failed" in record.getMessage()] == []
+
+
+def test_a_sync_stream_whose_fallback_fails_as_the_total_timeout_runs_out_still_logs_that_the_fallback_failed(
+    make_core: MakeCore, host: ScriptedHost, caplog: pytest.LogCaptureFixture
+) -> None:
+    def fails_as_the_budget_runs_out(**_: object) -> BaseException:
+        host.sleep_sync(3)
+        return server_error()
+
+    host.answer("openai/a", chat_stream(error=rate_limit(), leading_role_chunk=True, sync=True))
+    host.answer("openai/b", fails_as_the_budget_runs_out)
+    core: Final = build(
+        make_core, model_list=[deployment("a", "a", stream=True), deployment("b", "b")], fallbacks=[{"a": ["b"]}]
+    )
+    stream: Final = core.completion(model="a", messages=MESSAGES, total_timeout=5)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    host.sleep_sync(2)
+
+    with caplog.at_level(logging.ERROR, logger="LiteLLM Router"), pytest.raises(litellm.RateLimitError):
+        collect_texts_sync(stream)
+    assert host.deployments_called("completion") == ["a", "b"]
+    assert [record for record in caplog.records if "Fallback also failed" in record.getMessage()] != []
+
+
+def test_a_sync_stream_failing_before_content_falls_back_within_what_is_left_of_the_total_timeout(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = stream_failing_before_content(make_core, host)
+    stream: Final = core.completion(model="a", messages=MESSAGES, total_timeout=5)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    host.sleep_sync(2)
+
+    assert collect_texts_sync(stream) == "from b"
+    assert host.deployments_called("completion") == ["a", "b"]
+    assert host.calls_to("completion")[1].kwargs["timeout"] == 3

@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 
 from litellm.integrations.otel.mappers.utils import drop_none
 from litellm.integrations.otel.model.semconv import PASSTHROUGH_OPERATION_KEY, GenAIOperation
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 
 if TYPE_CHECKING:
@@ -209,7 +210,7 @@ class OTELGenAISemconvMixin:
                 self.safe_set_attribute(span=span, key=semconv_key, value=value)
 
     def _build_inference_details_attrs(
-        self, kwargs: dict, response_obj: dict, provider: str | None
+        self, kwargs: dict, choices: Iterable[object], provider: str | None
     ) -> dict[str, str | None]:
         """Build the attribute payload for the inference-details event.
 
@@ -225,8 +226,10 @@ class OTELGenAISemconvMixin:
         if not self._capture_in_event():
             return attrs
 
-        input_messages: Final = self._transform_messages_to_otel_semantic_conventions(kwargs.get("messages") or [])
-        output_messages: Final = self._transform_choices_to_otel_semantic_conventions(response_obj.get("choices", []))
+        input_messages: Final = self._transform_messages_to_otel_semantic_conventions(
+            logged_request_messages(kwargs.get("messages") or [])  # pyright: ignore[reportUnknownArgumentType]  # kwargs is an untyped dict
+        )
+        output_messages: Final = self._transform_choices_to_otel_semantic_conventions(choices)
         if input_messages:
             attrs["gen_ai.input.messages"] = safe_dumps(input_messages)
         if output_messages:
@@ -236,7 +239,7 @@ class OTELGenAISemconvMixin:
     def _emit_inference_details_event(
         self,
         kwargs: dict[str, object],
-        response_obj: dict[str, object],
+        choices: Iterable[object],
         provider: str | None,
         otel_logger,
         parent_ctx: "SpanContext",
@@ -255,6 +258,6 @@ class OTELGenAISemconvMixin:
             severity_number=SeverityNumber.INFO,
             severity_text="INFO",
             body=None,
-            attributes=drop_none(self._build_inference_details_attrs(kwargs, response_obj, provider)),
+            attributes=drop_none(self._build_inference_details_attrs(kwargs, choices, provider)),
         )
         otel_logger.emit(log_record)

@@ -5,10 +5,21 @@ from ipaddress import ip_network
 from types import MappingProxyType
 from typing import Any, Final, Literal  # noqa: TID251  # allowed_routes and metadata stay Any for existing callers
 
-from pydantic import Field, PositiveInt, StrictBool, TypeAdapter, ValidationError, field_validator, model_validator
+from pydantic import (
+    Field,
+    PositiveInt,
+    StrictBool,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from typing_extensions import TypeIs  # noqa: TID251  # narrows the raw payload a before-validator receives
 
-from litellm.types.proxy.management_endpoints.request_base import GenerateRequestBase
+from litellm.types.proxy.management_endpoints.request_base import (
+    GenerateRequestBase,
+    PermissionWithAccounts,
+)
 from litellm.types.router import ContentPolicyFallbackRules, UpdateRouterConfig
 from litellm.types.utils import LiteLLMPydanticObjectBase
 
@@ -98,6 +109,13 @@ class LiteLLMKeyType(str, enum.Enum):
 
 
 class GenerateKeyRequest(KeyRequestBase):
+    @field_validator("object_permission", mode="before", json_schema_input_type=PermissionWithAccounts | None)
+    @classmethod
+    def parse_new_key_permission(cls, value: object) -> object:
+        if _is_mapping(value) and "mcp_auth_profiles" in value:
+            return PermissionWithAccounts.model_validate(value)
+        return value
+
     tpm_limit: int | None = Field(default=None, ge=0)
     rpm_limit: int | None = Field(default=None, ge=0)
     soft_budget: float | None = None
@@ -127,6 +145,7 @@ def _is_mapping(value: object) -> TypeIs[Mapping[object, object]]:  # guard-ok: 
 
 
 class UpdateKeyRequest(KeyRequestBase):
+    fleet_key_id: str | None = Field(default=None, min_length=1, exclude=True)
     tpm_limit: int | None = Field(default=None, ge=0)
     rpm_limit: int | None = Field(default=None, ge=0)
     # Note: the defaults of all Params here MUST BE NONE
@@ -177,12 +196,17 @@ class UpdateKeyRequest(KeyRequestBase):
 
     @model_validator(mode="after")
     def validate_key_identifier(self) -> "UpdateKeyRequest":
-        if self.key is None and self.key_alias is None:
-            raise ValueError("either key or key_alias must be provided")
+        if self.key is None and self.key_alias is None and self.fleet_key_id is None:
+            raise ValueError("one of key, key_alias, or fleet_key_id must be provided")
         return self
 
 
 class RegenerateKeyRequest(GenerateKeyRequest):
+    @field_validator("object_permission", mode="before")
+    @classmethod
+    def parse_new_key_permission(cls, value: object) -> object:
+        return value
+
     # This needs to be different from UpdateKeyRequest, because "key" is optional for this
     key: str | None = None
     new_key: str | None = None

@@ -18,7 +18,7 @@ from pydantic import JsonValue
 
 from tests.integration._support.client import JSON_OBJECT, Gateway, gateway_from_environment, object_value, string_value
 from tests.integration._support.database import read_rows, write_rows
-from tests.integration._support.process import OWNED_STATE_VARIABLE, OwnedState, owned_proxy
+from tests.integration._support.process import OWNED_STATE_VARIABLE, OwnedProxy, OwnedState, owned_proxy_process
 from tests.integration._support.wire import Reply, Request, wire_server
 
 pytestmark: Final = [pytest.mark.timeout(300), pytest.mark.shares_worker_state]
@@ -71,14 +71,14 @@ def _group(subject: str) -> str:
 
 
 @contextmanager
-def _sso_gateway(
+def _sso_proxy(
     directory: Path,
     litellm_settings: Mapping[str, JsonValue],
     general_settings: Mapping[str, JsonValue] | None = None,
     db_sso_settings: Mapping[str, JsonValue] | None = None,
     *,
     claims: Mapping[str, Mapping[str, JsonValue]] | None = None,
-) -> Iterator[Gateway]:
+) -> Iterator[OwnedProxy]:
     config: Final = directory / "sso_proxy_config.yaml"
     config.write_text(
         yaml.safe_dump(
@@ -102,20 +102,37 @@ def _sso_gateway(
             "GENERIC_USERINFO_ENDPOINT": f"{idp.url}/userinfo",
             "OAUTHLIB_INSECURE_TRANSPORT": "1",
         }
-        with owned_proxy(rig, directory, environment, config=config, remove_environment=("PROXY_BASE_URL",)) as gw:
+        with owned_proxy_process(
+            rig, directory, environment, config=config, remove_environment=("PROXY_BASE_URL",)
+        ) as owned:
             if db_sso_settings is None:
-                yield gw
+                yield owned
                 return
             with contextlib.ExitStack() as cleanups:
                 cleanups.callback(
                     write_rows,
                     'DELETE FROM "LiteLLM_SSOConfig" WHERE id = %s',
                     ("sso_config",),
-                    database_url=gw.database_url,
+                    database_url=owned.gateway.database_url,
                 )
-                stored: Final = _store_sso_settings(gw, {**_generic_sso_settings(environment), **db_sso_settings})
+                stored: Final = _store_sso_settings(
+                    owned.gateway, {**_generic_sso_settings(environment), **db_sso_settings}
+                )
                 assert stored.status_code == 200, stored.text
-                yield gw
+                yield owned
+
+
+@contextmanager
+def _sso_gateway(
+    directory: Path,
+    litellm_settings: Mapping[str, JsonValue],
+    general_settings: Mapping[str, JsonValue] | None = None,
+    db_sso_settings: Mapping[str, JsonValue] | None = None,
+    *,
+    claims: Mapping[str, Mapping[str, JsonValue]] | None = None,
+) -> Iterator[Gateway]:
+    with _sso_proxy(directory, litellm_settings, general_settings, db_sso_settings, claims=claims) as owned:
+        yield owned.gateway
 
 
 def _generic_sso_settings(environment: Mapping[str, str]) -> Mapping[str, JsonValue]:
@@ -347,3 +364,28 @@ def test_sso_sign_in_with_db_team_mappings_creates_the_team_id_jwt_field_team_an
         )
         user: Final = gateway.rows('SELECT teams FROM "LiteLLM_UserTable" WHERE user_id = %s', (subject,))
         assert (teams, user) == ([{"team_id": team_id}], [{"teams": [team_id]}])
+
+
+def test_sso_sign_in_warns_about_a_claimed_team_that_does_not_exist(tmp_path: Path) -> None:
+    subject: Final = f"sso-claimed-teams-{uuid.uuid4().hex[:12]}"
+    existing_team: Final = f"team-exists-{subject}"
+    missing_team: Final = f"team-missing-{subject}"
+    claims: Final[Mapping[str, Mapping[str, JsonValue]]] = {subject: {"litellm_teams": [missing_team, existing_team]}}
+    team_claim: Final = {"ui_access_mode": {"sso_group_jwt_field": "litellm_teams"}}
+    with _sso_proxy(tmp_path, {}, team_claim, claims=claims) as owned, contextlib.ExitStack() as cleanups:
+        gateway: Final = owned.gateway
+        cleanups.callback(gateway.request, "POST", "/team/delete", {"team_ids": [existing_team]})
+        cleanups.callback(_delete_user, gateway, subject)
+        created: Final = gateway.request("POST", "/team/new", {"team_id": existing_team})
+        assert created.status_code == 200, created.text
+
+        _dashboard_session(gateway, subject)
+
+        assert gateway.rows('SELECT teams FROM "LiteLLM_UserTable" WHERE user_id = %s', (subject,)) == [
+            {"teams": [existing_team]}
+        ]
+        warnings: Final = tuple(
+            line for line in owned.log.read_text(errors="replace").splitlines() if "WARNING" in line and subject in line
+        )
+        assert len(warnings) == 1, warnings
+        assert missing_team in warnings[0] and existing_team not in warnings[0], warnings[0]

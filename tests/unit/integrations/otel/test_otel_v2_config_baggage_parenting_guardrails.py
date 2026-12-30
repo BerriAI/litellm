@@ -29,7 +29,9 @@ from litellm.integrations.otel.model.baggage import (  # noqa: E402
     BAGGAGE_PROMOTED_KEYS,
     DEFAULT_BAGGAGE_METADATA_KEYS,
 )
-from litellm.integrations.otel.model.config import excluded_db_systems_from  # noqa: E402
+from litellm.integrations.otel.model.config import (  # noqa: E402
+    excluded_db_systems_from,
+)
 from litellm.integrations.otel.model.payloads import GuardrailSpanData  # noqa: E402
 from litellm.integrations.otel.model.spans import (  # noqa: E402
     LITELLM_PROXY_REQUEST_SPAN_NAME,
@@ -109,6 +111,24 @@ def test_excluded_services_normalize_to_db_system_names(given, expected):
 def test_excluded_services_from_env_csv(monkeypatch):
     monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES", "redis, postgres")
     assert OpenTelemetryV2Config().excluded_services == frozenset({"redis", "postgresql"})
+
+
+def test_exclusion_scope_reads_only_the_namespaced_env_and_logs_invalid_values(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES", "redis")
+    monkeypatch.delenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", raising=False)
+    monkeypatch.setenv("excluded_services_scope", "all")
+    assert OpenTelemetryV2Config().excluded_services_scope == "tenant"
+
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", " Operator ")
+    assert OpenTelemetryV2Config().excluded_services_scope == "operator"
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", "tenant,operator")
+    with caplog.at_level(logging.ERROR, logger="LiteLLM"):
+        config: Final = OpenTelemetryV2Config()
+    assert config.excluded_services_scope == "tenant"
+    assert "Invalid excluded_services_scope 'tenant,operator'; using tenant" in caplog.text
+    assert config.excluded_services == frozenset({"redis"})
 
 
 @pytest.mark.parametrize("name", ["EXCLUDED_SERVICES", "excluded_services", "Excluded_Services"])
@@ -423,3 +443,64 @@ def test_metric_metadata_keys_of_the_wrong_shape_keep_the_logger_running(caplog:
     with caplog.at_level(logging.ERROR, logger="LiteLLM"):
         logger: Final = OpenTelemetryV2(metric_metadata_keys=None)
     assert logger.config.metric_metadata_keys == ()
+
+
+# --------------------------------------------------------------------------- #
+#  Server span metadata keys
+# --------------------------------------------------------------------------- #
+
+
+def test_server_span_metadata_keys_default_to_empty():
+    assert OpenTelemetryV2Config().server_span_metadata_keys == ()
+
+
+def test_server_span_metadata_keys_from_env_csv(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(
+        "LITELLM_OTEL_SERVER_SPAN_METADATA_KEYS", "spend_logs_metadata.decision, spend_logs_metadata.detail.rule"
+    )
+    assert OpenTelemetryV2Config().server_span_metadata_keys == (
+        "spend_logs_metadata.decision",
+        "spend_logs_metadata.detail.rule",
+    )
+
+
+def test_server_span_metadata_keys_from_config_yaml_kwargs():
+    logger: Final = OpenTelemetryV2(server_span_metadata_keys=["spend_logs_metadata.decision"])
+    assert logger.config.server_span_metadata_keys == ("spend_logs_metadata.decision",)
+
+
+@pytest.mark.parametrize(
+    "value,expected,logged",
+    [
+        (None, (), None),
+        (123, (), "use a list of spend_logs_metadata.<key> entries"),
+        ({"spend_logs_metadata.decision": True}, (), "use a list of spend_logs_metadata.<key> entries"),
+        ([123, "spend_logs_metadata.decision"], ("spend_logs_metadata.decision",), "each entry must be a string"),
+        (
+            ["decision", "metadata.decision", "spend_logs_metadata.", "spend_logs_metadata.decision"],
+            ("spend_logs_metadata.decision",),
+            "ignored: use spend_logs_metadata.<key>",
+        ),
+        (
+            ["spend_logs_metadata.decision", "spend_logs_metadata.rule", "spend_logs_metadata.decision"],
+            ("spend_logs_metadata.decision", "spend_logs_metadata.rule"),
+            None,
+        ),
+    ],
+)
+def test_server_span_metadata_keys_of_the_wrong_shape_are_dropped_and_logged(
+    value: object, expected: tuple[str, ...], logged: str | None, caplog: pytest.LogCaptureFixture
+):
+    with caplog.at_level(logging.ERROR, logger="LiteLLM"):
+        config: Final = OpenTelemetryV2Config(server_span_metadata_keys=value)
+    assert config.server_span_metadata_keys == expected
+    messages: Final = [record.message for record in caplog.records if "server_span_metadata_keys" in record.message]
+    assert (logged is None and messages == []) or (
+        logged is not None and len(messages) == 1 and logged in messages[0]
+    ), messages
+
+
+@pytest.mark.parametrize("value", [None, 123, "", ["decision"]])
+def test_server_span_metadata_keys_of_the_wrong_shape_keep_the_logger_running(value: object):
+    logger: Final = OpenTelemetryV2(server_span_metadata_keys=value)
+    assert logger.config.server_span_metadata_keys == ()

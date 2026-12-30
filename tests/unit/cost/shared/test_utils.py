@@ -662,7 +662,7 @@ def test_completion_cost_follows_a_model_re_registered_with_new_prices(local_mod
 
 
 def test_generic_cost_per_token_prices_each_model_info_row_by_its_own_rates(local_model_cost_map: None) -> None:
-    from litellm.cost.shared.utils import generic_cost_per_token
+    from litellm.cost.shared.token_cost import generic_cost_per_token
 
     def costs(row: dict[str, object]) -> tuple[float, float]:
         return generic_cost_per_token(
@@ -677,7 +677,7 @@ def test_generic_cost_per_token_prices_each_model_info_row_by_its_own_rates(loca
 
 
 def test_generic_cost_per_token_bills_a_scheduled_price_switch_on_the_same_row(local_model_cost_map: None) -> None:
-    from litellm.cost.shared.utils import generic_cost_per_token
+    from litellm.cost.shared.token_cost import generic_cost_per_token
 
     litellm.register_model(
         {

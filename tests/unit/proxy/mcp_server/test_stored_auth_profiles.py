@@ -11,7 +11,9 @@ from litellm.proxy.mcp_server.stored_auth_profiles import (
     ProfileEncryptionFailed,
     decrypt_auth_profiles,
     encrypt_auth_profiles,
+    with_stored_auth_profiles,
 )
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 _OAUTH: Final = {
     "id": "Build",
@@ -163,6 +165,15 @@ def test_a_credential_that_is_not_valid_text_is_refused_as_invalid() -> None:
     )
 
 
+@pytest.mark.parametrize("token_url", ["/oauth/token", "https://issuer.test/token#frag"])
+def test_an_invalid_oauth_token_url_is_refused_before_persisting(token_url: str) -> None:
+    submitted: Final = {**_OAUTH, "token_url": token_url}
+    assert encrypt_auth_profiles("tickets", [submitted], None, signing_key=_KEY) == InvalidAuthProfiles(
+        "Profile 'Build' of MCP server 'tickets' has an invalid token_url; "
+        "expected an http:// or https:// URL without embedded credentials or a fragment"
+    )
+
+
 def test_a_signing_key_that_is_not_valid_text_is_a_provider_failure_not_a_bad_credential() -> None:
     assert encrypt_auth_profiles("tickets", [_STATIC], None, signing_key="key\udc80") == ProfileEncryptionFailed()
 
@@ -208,7 +219,7 @@ def test_rows_that_do_not_parse_after_encryption_are_refused() -> None:
     assert encrypt_auth_profiles(
         "tickets", [_STATIC], None, signing_key=_KEY, encrypt=encrypt_to_a_number
     ) == InvalidAuthProfiles(
-        "additional_auth[0].authentication_token of MCP server 'tickets' is invalid: Input should be a valid string"
+        "auth_profiles[0].authentication_token of MCP server 'tickets' is invalid: Input should be a valid string"
     )
 
 
@@ -239,7 +250,7 @@ def test_a_stored_set_that_cannot_be_read_inherits_nothing_but_does_not_block_a_
     assert encrypt_auth_profiles("tickets", [], stored, signing_key=_KEY) == ()
 
 
-_NOT_A_LIST: Final = "additional_auth of MCP server 'tickets' must be a list"
+_NOT_A_LIST: Final = "auth_profiles of MCP server 'tickets' must be a list"
 
 
 @pytest.mark.parametrize(
@@ -249,7 +260,7 @@ _NOT_A_LIST: Final = "additional_auth of MCP server 'tickets' must be a list"
         (None, _NOT_A_LIST),
         (
             [{"id": "Read", "auth_type": "future_type"}],
-            "additional_auth[0] of MCP server 'tickets' is invalid: Unknown auth type",
+            "auth_profiles[0] of MCP server 'tickets' is invalid: Unknown auth type",
         ),
     ),
 )
@@ -289,5 +300,13 @@ def test_a_column_with_no_profiles_decrypts_to_no_profiles() -> None:
 
 def test_a_malformed_stored_set_refuses_the_read() -> None:
     assert decrypt_auth_profiles("tickets", False, signing_key=_KEY) == InvalidAuthProfiles(
-        "additional_auth of MCP server 'tickets' must be a list"
+        "auth_profiles of MCP server 'tickets' must be a list"
     )
+
+
+def test_an_entry_whose_accounts_were_never_read_is_unreadable_until_a_read_succeeds() -> None:
+    server: Final = MCPServer(server_id="tickets", name="tickets", transport="http")
+    unread: Final = with_stored_auth_profiles(server, None, None)
+    assert (unread.auth_profiles, unread.auth_profiles_unreadable) == (None, True)
+    read: Final = with_stored_auth_profiles(unread, {}, unread)
+    assert (read.auth_profiles, read.auth_profiles_unreadable) == (None, False)

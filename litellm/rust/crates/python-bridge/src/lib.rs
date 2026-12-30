@@ -62,7 +62,10 @@ mod _rust {
         auth_route_matches_denied, auth_route_matches_prefix, auth_route_matches_wildcard,
     };
     #[pymodule_export]
-    use crate::billable_route::{billable_route_passthrough_prefixes, classify_billable_route};
+    use crate::billable_route::{
+        billable_route_management_call_prefix, billable_route_passthrough_prefixes,
+        classify_billable_route,
+    };
     #[pymodule_export]
     use crate::budgets::PyBudgets;
     #[pymodule_export]
@@ -75,11 +78,11 @@ mod _rust {
         claude_code_read_back,
     };
     #[pymodule_export]
-    use crate::cost::billable_service_tier;
-    #[pymodule_export]
     use crate::cost::{
         AdjustedCost, RateCard, RustCallContext, RustPriced, RustPrices, RustQuote, RustTokenUsage,
     };
+    #[pymodule_export]
+    use crate::cost::{billable_service_tier, cost_per_second};
     #[pymodule_export]
     use crate::db::{DatabaseEndpoint, RustDatabase, RustDatabaseFailure};
     #[pymodule_export]
@@ -96,7 +99,8 @@ mod _rust {
     use crate::diagnostics::_panic_for_test;
     #[pymodule_export]
     use crate::diagnostics::{
-        gil_stats, process_state_started, reserve_process_for_forking, rust_log_lines_delivered,
+        fips_build, gil_stats, process_state_started, reserve_process_for_forking,
+        rust_log_lines_delivered,
     };
     #[pymodule_export]
     use crate::errors::{
@@ -145,6 +149,8 @@ mod _rust {
     use crate::redis::store::sensitive_route_pins::PySensitiveRoutePins;
     #[pymodule_export]
     use crate::redis::store::spend_counters::{PySpendCounters, PySpendRead};
+    #[pymodule_export]
+    use crate::redis::store::transaction_buffer::PyTransactionBuffer;
     #[pymodule_export]
     use crate::redis::store::{
         RedisStoreError, RustPending, router_cooldowns::RustRouterCooldowns,
@@ -280,6 +286,7 @@ mod tests {
                 "RedisStoreError",
                 "SpendCounters",
                 "SpendRead",
+                "TransactionBuffer",
                 "LocalSizes",
                 "redis_breaker_states",
                 "ClickHouseSpendConfig",
@@ -336,12 +343,14 @@ mod tests {
                 "AttemptShape",
                 "SelectorKey",
                 "NameServing",
+                "fips_build",
                 "gil_stats",
                 "rust_log_lines_delivered",
                 "process_state_started",
                 "reserve_process_for_forking",
                 "unsupported_tls_settings",
                 "Budgets",
+                "billable_route_management_call_prefix",
                 "billable_route_passthrough_prefixes",
                 "billable_service_tier",
                 "classify_billable_route",
@@ -349,6 +358,7 @@ mod tests {
                 "claude_code_looks_listed",
                 "claude_code_picker_accepts",
                 "claude_code_read_back",
+                "cost_per_second",
                 "budget_check_decision",
                 "ModelCapacity",
                 "ModelCapacityState",

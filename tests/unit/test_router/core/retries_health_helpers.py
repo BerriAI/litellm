@@ -35,6 +35,13 @@ def http_response(status: int, headers: Mapping[str, str] | None = None) -> http
     return httpx.Response(status, headers=dict(headers or {}), request=_REQUEST)
 
 
+def provider_status_error(status: int) -> ErrorBuilder:
+    """What a pass-through route raises for the provider's error response: the status is on the response alone."""
+    return lambda: httpx.HTTPStatusError(
+        f"status {status}", request=http_response(status).request, response=http_response(status)
+    )
+
+
 def not_found() -> litellm.NotFoundError:
     return litellm.NotFoundError(message="no such model", llm_provider="openai", model="gpt-4o")
 

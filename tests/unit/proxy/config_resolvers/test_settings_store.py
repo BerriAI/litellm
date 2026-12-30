@@ -502,3 +502,12 @@ def test_settings_store_managed_db_keys_leave_other_rows_and_unrestricted_stores
     assert restricted.unmanaged_db_keys() == ()
     assert dict(unrestricted) == {"enforce_user_param": True}
     assert unrestricted.unmanaged_db_keys() == ()
+
+
+def test_yaml_best_effort_owns_drop_params_over_the_database() -> None:
+    store: Final = SettingsStore("litellm_settings")
+    store.load_yaml({"best_effort": False})
+    store.apply_db_row("litellm_settings", {"drop_params": True})
+
+    assert store["drop_params"] is False
+    assert store.owned_by_config("drop_params")

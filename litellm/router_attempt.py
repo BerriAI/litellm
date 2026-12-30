@@ -13,6 +13,7 @@ from types import MappingProxyType
 from typing import Final
 
 from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_name
+from litellm.litellm_core_utils.core_helpers import apply_best_effort_alias
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 from litellm.litellm_core_utils.routing_common_utils import without_router_only_kwargs
@@ -76,6 +77,7 @@ def request_from_call(op: str, args: tuple[object, ...], kwargs: Mapping[str, ob
     if len(args) > len(names):
         raise TypeError(f"{op}() takes {len(names)} positional arguments but {len(args)} were given")
     request: Final = dict(kwargs)
+    apply_best_effort_alias(request)
     for name, value in zip(names, args, strict=False):
         if name in request:
             raise TypeError(f"{op}() got multiple values for argument {name!r}")

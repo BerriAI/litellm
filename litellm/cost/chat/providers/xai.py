@@ -9,7 +9,7 @@ import math
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
 
-from litellm.cost.shared.utils import generic_cost_per_token
+from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.types.utils import PromptTokensDetailsWrapper, Usage
 
 if TYPE_CHECKING:
@@ -52,7 +52,7 @@ def _cost_reported_by_xai(usage: "Usage") -> float | None:
 def _split_reported_cost(model: str, usage: Usage, reported_cost: float) -> tuple[float, float]:
     """xAI reports one total, so attribute it to input and output in the ratio our own token math gives."""
     try:
-        priced_input, priced_output = _token_math_cost_per_token(model, usage)
+        priced_input, priced_output = _token_math_cost_per_token(model, usage, None)
     except Exception:  # noqa: BLE001  # generic_cost_per_token raises bare Exception for unmapped models
         return 0.0, reported_cost
     priced_total: Final = priced_input + priced_output
@@ -62,7 +62,7 @@ def _split_reported_cost(model: str, usage: Usage, reported_cost: float) -> tupl
     return input_cost, reported_cost - input_cost
 
 
-def cost_per_token(model: str, usage: Usage) -> tuple[float, float]:
+def cost_per_token(model: str, usage: Usage, row: "ModelInfo | None" = None) -> tuple[float, float]:
     """
     Calculates the cost per token for a given XAI model, prompt tokens, and completion tokens.
     Uses the generic cost calculator for all pricing logic, with XAI-specific reasoning token handling.
@@ -70,6 +70,7 @@ def cost_per_token(model: str, usage: Usage) -> tuple[float, float]:
     Input:
         - model: str, the model name without provider prefix
         - usage: LiteLLM Usage block, containing XAI-specific usage information
+        - row: the prices to bill instead of the model's cost map row
 
     Returns:
         Tuple[float, float] - prompt_cost_in_usd, completion_cost_in_usd
@@ -77,10 +78,10 @@ def cost_per_token(model: str, usage: Usage) -> tuple[float, float]:
     reported_cost: Final = _cost_reported_by_xai(usage)
     if reported_cost is not None:
         return _split_reported_cost(model, usage, reported_cost)
-    return _token_math_cost_per_token(model, usage)
+    return _token_math_cost_per_token(model, usage, row)
 
 
-def _token_math_cost_per_token(model: str, usage: Usage) -> tuple[float, float]:
+def _token_math_cost_per_token(model: str, usage: Usage, row: "ModelInfo | None") -> tuple[float, float]:
     # XAI-specific completion cost: completion is billed as visible + reasoning
     # tokens. Detect when the transformation layer already folded them so we
     # don't double-count; fall back to raw xAI shape for callers that bypass
@@ -105,7 +106,9 @@ def _token_math_cost_per_token(model: str, usage: Usage) -> tuple[float, float]:
         completion_tokens_details=None,
     )
 
-    prompt_cost, completion_cost = generic_cost_per_token(model=model, usage=modified_usage, custom_llm_provider="xai")
+    prompt_cost, completion_cost = generic_cost_per_token(
+        model=model, usage=modified_usage, custom_llm_provider="xai", model_info=row
+    )
 
     return prompt_cost, completion_cost
 

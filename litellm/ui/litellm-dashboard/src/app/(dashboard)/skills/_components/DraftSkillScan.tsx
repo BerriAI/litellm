@@ -15,14 +15,29 @@ export default function DraftSkillScan({
   accessToken: string;
 }) {
   const { t } = useTranslation();
-  const [mode, file, url, path, ref, skill] = form.watch(["mode", "archiveFile", "url", "path", "ref", "skill"]);
+  const [mode, file, url, path, ref, skill, gitHost, accessTokenValue] = form.watch([
+    "mode",
+    "archiveFile",
+    "url",
+    "path",
+    "ref",
+    "skill",
+    "gitHost",
+    "accessToken",
+  ]);
   const scan = useMutation({ mutationFn: (source: File | string) => scanDraftSkill(accessToken, source), gcTime: 0 });
   if (mode === "metadata") return null;
   if (mode === "register" || mode === "replace") {
     return <p className="text-sm text-muted-foreground">{t("skills.scanning.referenceHint")}</p>;
   }
-  const imported = mode === "import" ? parseSkillImportSource(url, path, ref, skill) : null;
-  const selection = imported && !requiresBrowserRefConfirmation(imported.preview, ref) ? imported.selection : null;
+  const imported = mode === "import" ? parseSkillImportSource(url, path, ref, { skill, gitHost }) : null;
+  const selection =
+    imported && !requiresBrowserRefConfirmation(imported.preview, ref)
+      ? {
+          ...imported.selection,
+          ...(accessTokenValue.trim() ? { access_token: accessTokenValue.trim() } : {}),
+        }
+      : null;
   const source = mode === "upload" ? file : selection && JSON.stringify(selection);
   const current = Boolean(source) && scan.variables === source;
   const running = current && scan.isPending;

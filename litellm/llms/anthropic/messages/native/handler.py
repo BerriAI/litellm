@@ -7,6 +7,7 @@
 
 import asyncio
 import contextvars
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -38,8 +39,10 @@ from litellm.litellm_core_utils.bridged_audio_output import (
     bridged_audio_output_request,
     raise_audio_output_refusal,
 )
+from litellm.litellm_core_utils.call_kwargs import optional_str
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.exception_mapping_utils import exception_type
+from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.reasoning_effort_capability import (
     RequestedReasoningEffort,
@@ -91,7 +94,11 @@ from ..safeguards import (
     proxy_serves_safeguards,
     with_safeguard_results,
 )
-from ..utils import RESPONSES_API_PROVIDERS, messages_with_valid_roles
+from ..utils import (
+    RESPONSES_API_PROVIDERS,
+    current_messages_key_hash_stamp,
+    messages_with_valid_roles,
+)
 from .interceptors import get_messages_interceptors
 from .utils import (
     AnthropicMessagesRequestUtils,
@@ -112,12 +119,18 @@ _DROP_PATHS: Final = TypeAdapter(list[object])
 _FORWARDED_KWARGS: Final = TypeAdapter(dict[str, object])
 
 
+_STAMPED_IDENTITY_DROP_PATH: Final = re.compile(r"\.*metadata(?:\.+user_id)?\.*")
+
+
 def additional_drop_paths(kwargs: Mapping[str, object]) -> tuple[str, ...]:
     try:
         configured: Final = _DROP_PATHS.validate_python(kwargs.get("additional_drop_params"))
     except ValidationError:
         return ()
-    return tuple(path for path in configured if isinstance(path, str))
+    paths: Final = tuple(path for path in configured if isinstance(path, str))
+    if current_messages_key_hash_stamp() is None:
+        return paths
+    return tuple(path for path in paths if _STAMPED_IDENTITY_DROP_PATH.fullmatch(path) is None)
 
 
 def _bridges_to_responses_api(model: str, custom_llm_provider: str, deployment_model_info: object) -> bool:
@@ -297,9 +310,7 @@ def _deployment_passes_through_anthropic_messages(model_info: object) -> bool:
     declared per deployment in config.yaml and plumbed here as ``kwargs["model_info"]``
     by the router.
     """
-    if not isinstance(model_info, dict):
-        return False
-    supported_endpoints: Final = model_info.get("supported_endpoints")
+    supported_endpoints: Final = (as_str_mapping(model_info) or {}).get("supported_endpoints")
     return isinstance(supported_endpoints, (list, tuple)) and "/v1/messages" in supported_endpoints
 
 
@@ -308,7 +319,7 @@ def _with_output_config(params: Mapping[str, object], output_config: RequestedRe
     return rest if output_config is None else {**rest, "output_config": output_config}
 
 
-def _with_deployment_output_effort(
+def with_deployment_output_effort(
     params: Mapping[str, object],
     *,
     model: str,
@@ -348,20 +359,23 @@ def _with_deployment_output_effort(
 
 
 def _deployment_supports_cache_control_ttl(model_info: object) -> bool:
-    return isinstance(model_info, dict) and model_info.get("cache_control_ttl") is True
+    return (as_str_mapping(model_info) or {}).get("cache_control_ttl") is True
+
+
+_DEPLOYMENT_THINKING_CAPABILITIES: Final = (
+    "thinking_always_on",
+    "supports_between_tools_thinking",
+    "supports_adaptive_thinking",
+)
 
 
 def _deployment_thinking_capabilities(model_info: object) -> frozenset[str]:
-    match model_info:
-        case {"thinking_always_on": True, "supports_between_tools_thinking": True}:
-            return frozenset({"thinking_always_on", "supports_between_tools_thinking"})
-        case {"thinking_always_on": True}:
-            return frozenset({"thinking_always_on"})
-        case _:
-            return frozenset()
+    flags: Final = as_str_mapping(model_info) or {}
+    declared: Final = frozenset(flag for flag in _DEPLOYMENT_THINKING_CAPABILITIES if flags.get(flag) is True)
+    return declared if "thinking_always_on" in declared else declared - {"supports_between_tools_thinking"}
 
 
-def _native_messages_config(
+def native_messages_config(
     model: str, custom_llm_provider: str | None, model_info: object, api_base: str | None
 ) -> BaseAnthropicMessagesConfig | None:
     native_config: Final = provider_messages_config(model, custom_llm_provider, api_base)
@@ -393,7 +407,7 @@ async def proxy_classifies_tool_uses(model: str, custom_llm_provider: str | None
     return await _proxy_classifies(
         model,
         kwargs.get("safeguards"),
-        _native_messages_config(
+        native_messages_config(
             model, custom_llm_provider, kwargs.get("model_info"), api_base if isinstance(api_base, str) else None
         ),
     )
@@ -844,6 +858,8 @@ def anthropic_messages_handler(
         # This is set in the async wrapper above when stream=True is converted to stream=False
         if kwargs.get("_websearch_interception_converted_stream", False):
             litellm_logging_obj.model_call_details["websearch_interception_converted_stream"] = True
+        else:
+            litellm_logging_obj.model_call_details["websearch_interception_converted_stream"] = False
 
     if litellm_params.mock_response and isinstance(litellm_params.mock_response, str):
         return mock_response(
@@ -896,8 +912,13 @@ def anthropic_messages_handler(
             **_FORWARDED_KWARGS.validate_python(kwargs),
         )
 
-    anthropic_messages_provider_config: Final = _native_messages_config(
-        model, custom_llm_provider, kwargs.get("model_info"), api_base
+    from litellm.llms.claude_subscription import ClaudeSubscriptionMessagesConfig
+
+    deployment_model_info: Final = as_str_mapping(kwargs.get("model_info"))
+    anthropic_messages_provider_config: Final = (
+        ClaudeSubscriptionMessagesConfig()
+        if custom_llm_provider == "anthropic" and litellm_params.anthropic_auth_type == "claude_subscription"
+        else native_messages_config(model, custom_llm_provider, deployment_model_info, api_base)
     )
     thread: Final[object] = kwargs.get("thread")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # **kwargs of the handler is untyped
     if thread is not None and (
@@ -937,7 +958,6 @@ def anthropic_messages_handler(
         if refusal is not None:
             raise refusal
         kwargs.pop("diagnostics")  # pyright: ignore[reportUnknownMemberType]  # **kwargs of the handler is untyped
-    deployment_model_info: Final = as_str_mapping(kwargs.get("model_info"))
     drops_deferred_tools_setting: Final = drops_unsupported_params(litellm_params.drop_params)
     _refuse_deferred_tools(unknown_deferred_tools_refusal(deployment_model_info), drops_deferred_tools_setting)
     if anthropic_messages_provider_config is None:
@@ -1084,7 +1104,7 @@ def anthropic_messages_handler(
         ),
         anthropic_messages_provider_config=anthropic_messages_provider_config,
         anthropic_messages_optional_request_params=dict(
-            _with_deployment_output_effort(
+            with_deployment_output_effort(
                 anthropic_messages_optional_request_params,
                 model=model,
                 custom_llm_provider=custom_llm_provider,
@@ -1109,3 +1129,16 @@ def anthropic_messages_handler(
         partial(_proxy_classifies, model, safeguard_kwargs.get("safeguards"), anthropic_messages_provider_config),
         partial(_native_safeguards_evaluator, safeguard_kwargs, messages),
     )
+
+
+def serves_messages_natively(model: str, kwargs: Mapping[str, object]) -> bool:
+    """Whether /v1/messages sends this deployment's calls to a provider's own Messages API, the only route whose
+    agentic loop answers a server-side tool the proxy added."""
+    api_base: Final = optional_str(kwargs.get("api_base"))
+    try:
+        resolved_model, resolved_provider = resolve_model_and_provider_for_metadata(
+            model, optional_str(kwargs.get("custom_llm_provider")), api_base
+        )
+    except litellm.BadRequestError:
+        return False
+    return native_messages_config(resolved_model, resolved_provider, kwargs.get("model_info"), api_base) is not None

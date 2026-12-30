@@ -19,6 +19,7 @@ import pytest
 import time_machine
 
 import litellm
+from litellm_enterprise.proxy.management_endpoints import project_endpoints
 from litellm_enterprise.proxy.management_endpoints.project_endpoints import (
     new_project,
     update_project,
@@ -238,25 +239,6 @@ def test_check_team_project_limits_soft_budget_gte_max():
     assert "must be strictly lower" in str(exc_info.value.detail)
 
 
-def test_premium_user_gate():
-    """
-    Test that project endpoints require premium_user=True.
-    """
-
-    # This test just validates the premium_user check exists
-    # The actual endpoint test would need prisma, but we can verify
-    # the import path works
-    setattr(litellm.proxy.proxy_server, "premium_user", False)
-
-    # Verify that CommonProxyErrors.not_premium_user exists
-    from litellm.proxy._types import CommonProxyErrors
-
-    assert hasattr(CommonProxyErrors, "not_premium_user")
-
-    # Reset
-    setattr(litellm.proxy.proxy_server, "premium_user", True)
-
-
 def test_project_model_access_denied_error_type():
     """
     Test that ProxyErrorTypes.project_model_access_denied exists.
@@ -338,78 +320,6 @@ async def test_project_max_budget_check_fires_alert():
 
     assert "Project=test-project" in str(exc_info.value)
     assert "150.0" in str(exc_info.value)
-
-
-@pytest.mark.asyncio
-async def test_project_soft_budget_check():
-    """
-    Test that _project_soft_budget_check triggers alert when soft budget is exceeded.
-    """
-    from litellm.proxy.auth.auth_checks import _project_soft_budget_check
-    from litellm.proxy._types import (
-        LiteLLM_BudgetTable,
-        LiteLLM_ProjectTableCachedObj,
-    )
-
-    project = LiteLLM_ProjectTableCachedObj(
-        project_id="test-project",
-        spend=80.0,
-        created_by="admin",
-        updated_by="admin",
-        litellm_budget_table=LiteLLM_BudgetTable(soft_budget=75.0),
-    )
-
-    valid_token = UserAPIKeyAuth(
-        token="test-token",
-        user_id="user-1",
-        team_id="team-1",
-    )
-
-    mock_proxy_logging = mock.AsyncMock(spec=ProxyLogging)
-    mock_proxy_logging.budget_alerts = mock.AsyncMock()
-
-    # Should not raise (soft budget only alerts, doesn't block)
-    await _project_soft_budget_check(
-        project_object=project,
-        valid_token=valid_token,
-        proxy_logging_obj=mock_proxy_logging,
-    )
-
-
-@pytest.mark.asyncio
-async def test_project_soft_budget_check_no_alert_under_budget():
-    """
-    Test that _project_soft_budget_check does NOT trigger alert when under soft budget.
-    """
-    from litellm.proxy.auth.auth_checks import _project_soft_budget_check
-    from litellm.proxy._types import (
-        LiteLLM_BudgetTable,
-        LiteLLM_ProjectTableCachedObj,
-    )
-
-    project = LiteLLM_ProjectTableCachedObj(
-        project_id="test-project",
-        spend=50.0,
-        created_by="admin",
-        updated_by="admin",
-        litellm_budget_table=LiteLLM_BudgetTable(soft_budget=75.0),
-    )
-
-    valid_token = UserAPIKeyAuth(
-        token="test-token",
-        user_id="user-1",
-        team_id="team-1",
-    )
-
-    mock_proxy_logging = mock.AsyncMock(spec=ProxyLogging)
-    mock_proxy_logging.budget_alerts = mock.AsyncMock()
-
-    # Should not raise and should not alert
-    await _project_soft_budget_check(
-        project_object=project,
-        valid_token=valid_token,
-        proxy_logging_obj=mock_proxy_logging,
-    )
 
 
 def test_litellm_entity_type_has_project():
@@ -2212,6 +2122,49 @@ async def test_project_info_allows_team_members_and_org_admins_of_the_team_org(p
     )
 
     assert project.project_id == project_id
+
+
+async def _never_answers(*_: object) -> list[dict[str, object]]:
+    await asyncio.sleep(3600)
+    return []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "breakdown_query",
+    [mock.AsyncMock(side_effect=RuntimeError("database unavailable")), _never_answers],
+    ids=["query fails", "query runs past the time limit"],
+)
+async def test_project_info_loads_without_the_breakdown_when_its_query_fails_or_stalls(
+    project_access_db, monkeypatch, breakdown_query
+):
+    monkeypatch.setattr(litellm.proxy.proxy_server.prisma_client.db, "query_raw", breakdown_query)
+    monkeypatch.setattr(project_endpoints, "_MODEL_SPEND_TIMEOUT_SECONDS", 0.05)
+
+    project = await project_info(
+        project_id="p-a1",
+        user_api_key_dict=_caller("member"),
+        team_access=await _team_access_over_cached_users(),
+    )
+
+    assert (project.project_id, project.model_spend) == ("p-a1", None)
+
+
+@pytest.mark.asyncio
+async def test_project_info_reports_the_breakdown_the_query_returns(project_access_db, monkeypatch):
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server.prisma_client.db,
+        "query_raw",
+        mock.AsyncMock(return_value=[{"model": "model-a", "spend": 1.5}]),
+    )
+
+    project = await project_info(
+        project_id="p-a1",
+        user_api_key_dict=_caller("member"),
+        team_access=await _team_access_over_cached_users(),
+    )
+
+    assert project.model_spend == {"model-a": 1.5}
 
 
 @pytest.mark.asyncio
