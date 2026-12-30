@@ -1,6 +1,14 @@
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
-import { useIsMutating, useMutation } from "@tanstack/react-query";
+import {
+  skipToken,
+  useIsMutating,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type UseMutationOptions,
+  type UseQueryOptions,
+} from "@tanstack/react-query";
 import { OnChangeFn, PaginationState, RowSelectionState } from "@tanstack/react-table";
 import type { TFunction } from "i18next";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
@@ -33,7 +41,25 @@ interface LatestHealthCheck {
 type HealthStatusMap = { [key: string]: HealthStatus };
 
 const MAX_CONCURRENT_HEALTH_CHECKS = 10;
-const FULL_RUN_KEY = ["fullHealthCheckRun"];
+const MAX_WAIT_FOR_LAST_CHECKS_MS = 60_000;
+const NO_STATUSES: HealthStatusMap = {};
+const HEALTH_STATUSES_QUERY = {
+  queryKey: ["modelHealthStatuses"],
+  queryFn: skipToken,
+  gcTime: Infinity,
+  structuralSharing: false,
+} satisfies UseQueryOptions<HealthStatusMap>;
+
+const useHealthStatuses = () => {
+  const queryClient = useQueryClient();
+  const { data = NO_STATUSES } = useQuery<HealthStatusMap>(HEALTH_STATUSES_QUERY);
+  const setStatuses = useCallback(
+    (update: (prev: HealthStatusMap) => HealthStatusMap) =>
+      queryClient.setQueryData<HealthStatusMap>(HEALTH_STATUSES_QUERY.queryKey, (prev = NO_STATUSES) => update(prev)),
+    [queryClient],
+  );
+  return [data, setStatuses] as const;
+};
 
 const STATUS_TO_ERROR: Record<string, string> = {
   "400": "BadRequestError",
@@ -154,7 +180,7 @@ interface FullRun {
   checkModel: (modelId: string) => Promise<void>;
 }
 
-const startEveryCheck = async ({ pageModelIds, listModelIds, checkModel }: FullRun) => {
+const runLimitedChecks = async ({ pageModelIds, listModelIds, checkModel }: FullRun): Promise<string[]> => {
   const running = new Set<Promise<void>>();
   const startChecks = async (modelIds: string[]) => {
     for (const modelId of modelIds) {
@@ -165,11 +191,20 @@ const startEveryCheck = async ({ pageModelIds, listModelIds, checkModel }: FullR
   };
 
   const listing = listModelIds();
-  await startChecks(pageModelIds);
-  const modelIds = [...new Set([...pageModelIds, ...(await listing)])];
-  await startChecks(modelIds.slice(pageModelIds.length));
-  return { modelIds, unfinished: [...running] };
+  const firstIds = [...new Set(pageModelIds)];
+  await startChecks(firstIds);
+  const modelIds = [...new Set([...firstIds, ...(await listing)])];
+  await startChecks(modelIds.slice(firstIds.length));
+  const longestWait = new Promise((resolve) => setTimeout(resolve, MAX_WAIT_FOR_LAST_CHECKS_MS));
+  await Promise.race([Promise.all(running), longestWait]);
+  return modelIds;
 };
+
+const FULL_RUN = {
+  mutationKey: ["fullHealthCheckRun"],
+  mutationFn: runLimitedChecks,
+  networkMode: "always",
+} satisfies UseMutationOptions<string[], Error, FullRun>;
 
 interface HealthCheckComponentProps {
   accessToken: string | null;
@@ -200,13 +235,9 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
 }) => {
   const { t } = useTranslation();
   const controlPlane = useControlPlane();
-  const [modelHealthStatuses, setModelHealthStatuses] = useState<HealthStatusMap>({});
-  const { mutateAsync: startFullRun } = useMutation({
-    mutationKey: FULL_RUN_KEY,
-    mutationFn: startEveryCheck,
-    networkMode: "always",
-  });
-  const isFullRunActive = useIsMutating({ mutationKey: FULL_RUN_KEY }) > 0;
+  const [modelHealthStatuses, setModelHealthStatuses] = useHealthStatuses();
+  const { mutateAsync: runEveryModel } = useMutation(FULL_RUN);
+  const isFullRunActive = useIsMutating({ mutationKey: FULL_RUN.mutationKey }) > 0;
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({});
   const [errorModalVisible, setErrorModalVisible] = useState(false);
   const [selectedErrorDetails, setSelectedErrorDetails] = useState<{
@@ -265,7 +296,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
     };
 
     initializeHealthStatuses();
-  }, [accessToken, modelData]);
+  }, [accessToken, modelData, setModelHealthStatuses]);
 
   const runIndividualHealthCheck = useCallback(
     async (modelId: string) => {
@@ -349,7 +380,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
         }));
       }
     },
-    [accessToken],
+    [accessToken, setModelHealthStatuses],
   );
 
   const selectedModelIds = useMemo(
@@ -436,11 +467,11 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
       }
     };
 
-    const { modelIds: modelsToCheck, unfinished } =
-      hasSelection || isEveryModelLoaded
-        ? { modelIds: visibleModelsToCheck, unfinished: visibleModelsToCheck.map(checkModel) }
-        : await startFullRun({ pageModelIds, listModelIds, checkModel });
-    await Promise.all(unfinished);
+    const isFullRun = !hasSelection && !isEveryModelLoaded;
+    const modelsToCheck = isFullRun
+      ? await runEveryModel({ pageModelIds, listModelIds, checkModel })
+      : visibleModelsToCheck;
+    if (!isFullRun) await Promise.all(modelsToCheck.map(checkModel));
 
     try {
       if (!accessToken) return;
@@ -482,7 +513,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
       setModelHealthStatuses(finishedOnly);
       onPaginationChange(updaterOrValue);
     },
-    [onPaginationChange],
+    [onPaginationChange, setModelHealthStatuses],
   );
 
   const showErrorModal = useCallback((modelName: string, cleanedError: string, fullError: string) => {

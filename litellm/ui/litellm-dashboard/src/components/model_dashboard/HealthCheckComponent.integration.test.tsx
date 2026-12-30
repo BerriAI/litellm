@@ -248,9 +248,10 @@ describe("HealthCheckComponent", () => {
         await waitFor(() => expect(runButton()).toBeEnabled());
       });
 
-      it("checks each model once when the list repeats one and misses one on the page", async () => {
+      it("checks each model once when the page and the list repeat one and the list misses one on the page", async () => {
         const fetchAllModelIds = async () => ["id-alpha", "id-0", "id-0", "id-1"];
-        await renderHealthCheck({ ...props, fetchAllModelIds });
+        const modelData = { data: ["id-alpha", "id-alpha", "id-beta"].map((id) => makeModel(id)) };
+        await renderHealthCheck({ ...props, modelData, fetchAllModelIds });
 
         await userEvent.setup().click(runButton());
 
@@ -301,7 +302,8 @@ describe("HealthCheckComponent", () => {
         holdHealthChecks();
         const fetchAllModelIds = vi.fn(async () => []);
         const modelData = { data: otherIds.map((id) => makeModel(id)) };
-        await renderHealthCheck({ ...props, modelData, fetchAllModelIds, rowCount });
+        const pageProps = { ...props, modelData, fetchAllModelIds, rowCount };
+        await renderHealthCheck(pageProps);
 
         if (selectAll) await userEvent.setup().click(screen.getByTestId(selectAll));
         expect(runButton()).toHaveTextContent(selectAll ? "Run Selected Checks" : "Run All Checks");
@@ -325,18 +327,41 @@ describe("HealthCheckComponent", () => {
         expect(runButton()).toBeEnabled();
       });
 
-      it("allows a new full run after returning to the tab when only a hung check is left", async () => {
+      it("allows a new full run a minute after the last check started, even when a check hangs", async () => {
+        const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const answers = holdHealthChecks();
+          await renderHealthCheck(props);
+          await user.click(runButton());
+          await user.click(screen.getByTestId("pagination-next"));
+          for (const modelId of everyId.slice(1)) await act(async () => answers[modelId]());
+          expect(checkedIds()).toEqual(everyId);
+
+          await act(async () => vi.advanceTimersByTimeAsync(55_000));
+          expect(runButton()).toBeDisabled();
+          await act(async () => vi.advanceTimersByTimeAsync(10_000));
+          expect(runButton()).toBeEnabled();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("shows results that arrive after leaving the tab, also when they are not stored", async () => {
         const answers = holdHealthChecks();
         const queryClient = new QueryClient();
         const view = await renderHealthCheck(props, queryClient);
         await userEvent.setup().click(runButton());
         await waitFor(() => expect(checkedIds()).toHaveLength(10));
-        await leaveAndReturn(view, queryClient);
-        expect(runButton()).toBeDisabled();
+        view.unmount();
+        await act(async () => answers["id-alpha"]());
 
-        for (const modelId of everyId.slice(1)) await act(async () => answers[modelId]());
+        await renderHealthCheck(props, queryClient);
+        expect(screen.getAllByText("healthy")).toHaveLength(1);
+        rowButtons().forEach((button) => expect(button).toBeEnabled());
 
-        await waitFor(() => expect(runButton()).toBeEnabled());
+        await act(async () => answers["id-beta"]());
+        await waitFor(() => expect(screen.getAllByText("healthy")).toHaveLength(2));
       });
 
       it.each(["row", "selected"])(
