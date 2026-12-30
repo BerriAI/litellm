@@ -17584,7 +17584,6 @@
         "supports_response_schema": true
     },
     "bedrock/ap-south-1/meta.llama3-70b-instruct-v1:0": {
-        "successor_model": "meta.llama2-70b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md",
         "input_cost_per_token": 3.18e-06,
@@ -17599,7 +17598,6 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md"
     },
     "bedrock/ap-south-1/meta.llama3-8b-instruct-v1:0": {
-        "successor_model": "meta.llama2-13b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-8b-instruct.md",
         "input_cost_per_token": 3.6e-07,
@@ -17893,7 +17891,6 @@
         "supports_vision": false
     },
     "bedrock/ca-central-1/meta.llama3-70b-instruct-v1:0": {
-        "successor_model": "meta.llama2-70b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md",
         "input_cost_per_token": 3.05e-06,
@@ -17908,7 +17905,6 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md"
     },
     "bedrock/ca-central-1/meta.llama3-8b-instruct-v1:0": {
-        "successor_model": "meta.llama2-13b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-8b-instruct.md",
         "input_cost_per_token": 3.5e-07,
@@ -18265,7 +18261,6 @@
         "supports_vision": false
     },
     "bedrock/eu-west-1/meta.llama3-70b-instruct-v1:0": {
-        "successor_model": "meta.llama2-70b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md",
         "input_cost_per_token": 2.86e-06,
@@ -18280,7 +18275,6 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md"
     },
     "bedrock/eu-west-1/meta.llama3-8b-instruct-v1:0": {
-        "successor_model": "meta.llama2-13b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-8b-instruct.md",
         "input_cost_per_token": 3.2e-07,
@@ -18363,7 +18357,6 @@
         "supports_vision": false
     },
     "bedrock/eu-west-2/meta.llama3-70b-instruct-v1:0": {
-        "successor_model": "meta.llama2-70b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md",
         "input_cost_per_token": 3.45e-06,
@@ -18378,7 +18371,6 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md"
     },
     "bedrock/eu-west-2/meta.llama3-8b-instruct-v1:0": {
-        "successor_model": "meta.llama2-13b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-8b-instruct.md",
         "input_cost_per_token": 3.9e-07,
@@ -18648,7 +18640,6 @@
         }
     },
     "bedrock/sa-east-1/meta.llama3-70b-instruct-v1:0": {
-        "successor_model": "meta.llama2-70b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md",
         "input_cost_per_token": 4.45e-06,
@@ -18663,7 +18654,6 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md"
     },
     "bedrock/sa-east-1/meta.llama3-8b-instruct-v1:0": {
-        "successor_model": "meta.llama2-13b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-8b-instruct.md",
         "input_cost_per_token": 5e-07,
@@ -18996,7 +18986,6 @@
         "supports_tool_schema_defs": true
     },
     "bedrock/us-east-1/meta.llama3-70b-instruct-v1:0": {
-        "successor_model": "meta.llama2-70b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md",
         "input_cost_per_token": 2.65e-06,
@@ -19011,7 +19000,6 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md"
     },
     "bedrock/us-east-1/meta.llama3-8b-instruct-v1:0": {
-        "successor_model": "meta.llama2-13b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-8b-instruct.md",
         "input_cost_per_token": 3e-07,
@@ -19711,7 +19699,6 @@
         }
     },
     "bedrock/us-gov-west-1/meta.llama3-70b-instruct-v1:0": {
-        "successor_model": "meta.llama2-70b-chat-v1",
         "deprecation_date": "2027-05-09",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 2.65e-06,
@@ -19727,7 +19714,6 @@
         "supports_pdf_input": true
     },
     "bedrock/us-gov-west-1/meta.llama3-8b-instruct-v1:0": {
-        "successor_model": "meta.llama2-13b-chat-v1",
         "deprecation_date": "2027-05-09",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 3e-07,
@@ -19743,7 +19729,6 @@
         "supports_pdf_input": true
     },
     "bedrock/us-west-1/meta.llama3-70b-instruct-v1:0": {
-        "successor_model": "meta.llama2-70b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md",
         "input_cost_per_token": 2.65e-06,
@@ -19758,7 +19743,6 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md"
     },
     "bedrock/us-west-1/meta.llama3-8b-instruct-v1:0": {
-        "successor_model": "meta.llama2-13b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-8b-instruct.md",
         "input_cost_per_token": 3e-07,
@@ -20371,7 +20355,7 @@
         ],
         "deprecation_date": "2027-02-26",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
-        "successor_model": "gpt-live-transcribe",
+        "successor_model": "gpt-transcribe",
         "input_cost_per_second": 0.0001,
         "source": "https://developers.openai.com/api/docs/pricing"
     },
@@ -46046,7 +46030,7 @@
         ],
         "deprecation_date": "2027-02-26",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
-        "successor_model": "gpt-live-transcribe",
+        "successor_model": "gpt-transcribe",
         "input_cost_per_second": 5e-05,
         "source": "https://developers.openai.com/api/docs/pricing"
     },
@@ -46182,7 +46166,7 @@
         ],
         "deprecation_date": "2027-02-26",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
-        "successor_model": "gpt-live-transcribe",
+        "successor_model": "gpt-transcribe",
         "input_cost_per_second": 0.0001,
         "source": "https://developers.openai.com/api/docs/pricing"
     },
@@ -53985,7 +53969,6 @@
         "supports_tool_choice": false
     },
     "meta.llama3-1-70b-instruct-v1:0": {
-        "successor_model": "meta.llama2-70b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 7.2e-07,
@@ -54001,7 +53984,6 @@
         "supports_tool_choice": false
     },
     "meta.llama3-1-8b-instruct-v1:0": {
-        "successor_model": "meta.llama2-13b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 2.2e-07,
@@ -54087,7 +54069,6 @@
         "supports_vision": true
     },
     "meta.llama3-3-70b-instruct-v1:0": {
-        "successor_model": "meta.llama2-70b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 7.2e-07,
@@ -54103,7 +54084,6 @@
         "supports_tool_choice": false
     },
     "meta.llama3-70b-instruct-v1:0": {
-        "successor_model": "meta.llama2-70b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md",
         "input_cost_per_token": 2.65e-06,
@@ -54118,7 +54098,6 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-70b-instruct.md"
     },
     "meta.llama3-8b-instruct-v1:0": {
-        "successor_model": "meta.llama2-13b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-8b-instruct.md",
         "input_cost_per_token": 3e-07,
@@ -66097,7 +66076,6 @@
         "supports_tool_choice": false
     },
     "us.meta.llama3-1-70b-instruct-v1:0": {
-        "successor_model": "meta.llama2-70b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 7.2e-07,
@@ -66113,7 +66091,6 @@
         "supports_tool_choice": false
     },
     "us.meta.llama3-1-8b-instruct-v1:0": {
-        "successor_model": "meta.llama2-13b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 2.2e-07,
@@ -66199,7 +66176,6 @@
         "supports_vision": true
     },
     "us.meta.llama3-3-70b-instruct-v1:0": {
-        "successor_model": "meta.llama2-70b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 7.2e-07,
@@ -71705,7 +71681,7 @@
         ],
         "deprecation_date": "2027-02-26",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
-        "successor_model": "gpt-live-transcribe",
+        "successor_model": "gpt-transcribe",
         "source": "https://developers.openai.com/api/docs/pricing"
     },
     "xai/grok-4.20-multi-agent-beta-0309": {
@@ -76386,7 +76362,7 @@
     "gpt-4o-mini-transcribe-2025-12-15": {
         "deprecation_date": "2027-02-26",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
-        "successor_model": "gpt-live-transcribe",
+        "successor_model": "gpt-transcribe",
         "input_cost_per_audio_token": 3e-06,
         "input_cost_per_second": 5e-05,
         "input_cost_per_token": 1.25e-06,
