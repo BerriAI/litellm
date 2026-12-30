@@ -4504,6 +4504,34 @@ async def test_redaction_hides_fireworks_raw_output_from_loggers_but_not_from_th
 
 @pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
 @pytest.mark.asyncio
+async def test_redaction_hides_raw_output_an_openai_compatible_route_keeps_in_provider_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    test_custom_logger: Final = TestCustomLogger()
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    monkeypatch.setattr(litellm, "callbacks", [test_custom_logger])
+    client: Final = AsyncOpenAI(
+        api_key="fake-key", http_client=httpx.AsyncClient(transport=httpx.MockTransport(_fireworks_raw_output_reply))
+    )
+
+    response: Final = await litellm.acompletion(
+        model="openai/accounts/fireworks/models/glm-5p4",
+        messages=[{"role": "user", "content": SECRET}],
+        extra_body={"raw_output": True},
+        client=client,
+    )
+
+    await asyncio.wait_for(test_custom_logger.logged.wait(), timeout=LOGGING_WORKER_DRAIN_TIMEOUT_SECONDS)
+    logged: Final = test_custom_logger.logged_standard_logging_payload
+    assert logged is not None
+    assert SECRET not in json.dumps(
+        {"standard_logging_object": logged, "response_obj": test_custom_logger.response_obj}, default=str
+    )
+    assert SECRET in json.dumps(response.model_dump(), default=str)
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
 async def test_one_callback_opting_out_redacts_instructions_only_for_itself(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -732,6 +732,7 @@ def _redacted_provider_specific_fields(fields: Mapping[str, object]) -> Mapping[
                 "custom_outputs",
                 "tool_search_items",
                 "token_ids",
+                "raw_output",
             )
             if key in fields
         },

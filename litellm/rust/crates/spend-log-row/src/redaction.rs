@@ -26,7 +26,7 @@ const REDACTED_BY_LITELLM: &str = "redacted-by-litellm";
 const DISABLE_HEADER: &str = "litellm-disable-message-redaction";
 const SERVED_OUTPUT_TEXTS_KEY: &str = "served_output_texts";
 const REDACTED_REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_text"];
-const DROPPED_PROVIDER_FIELDS: [&str; 21] = [
+const DROPPED_PROVIDER_FIELDS: [&str; 22] = [
     "thinking_blocks",
     "reasoningContentBlocks",
     "reasoningContent",
@@ -48,6 +48,7 @@ const DROPPED_PROVIDER_FIELDS: [&str; 21] = [
     "custom_outputs",
     "tool_search_items",
     "token_ids",
+    "raw_output",
 ];
 const METADATA_BUCKETS: [&str; 2] = ["metadata", "litellm_metadata"];
 
@@ -796,6 +797,17 @@ mod tests {
         assert_eq!(
             json::dumps_compact(&redacted_response(&response)).unwrap(),
             r#"{"choices":[{"message":{"content":"redacted-by-litellm"},"raw_output":null}]}"#
+        );
+    }
+
+    #[test]
+    fn raw_output_in_provider_specific_fields_leaves_the_redacted_choice() {
+        let response = parsed(
+            r#"{"choices":[{"message":{"content":"hi","provider_specific_fields":{"raw_output":{"prompt_fragments":["say hi"]}}},"provider_specific_fields":{"raw_output":{"completion":"hi"}}}]}"#,
+        );
+        assert_eq!(
+            json::dumps_compact(&redacted_response(&response)).unwrap(),
+            r#"{"choices":[{"message":{"content":"redacted-by-litellm","provider_specific_fields":{"raw_output":null}},"provider_specific_fields":{"raw_output":null}}]}"#
         );
     }
 
