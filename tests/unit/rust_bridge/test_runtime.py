@@ -406,6 +406,23 @@ async def test_an_upstream_aws_signing_error_reaches_the_caller_without_its_sign
     assert session_token not in str(native_error)
 
 
+def test_a_failure_linked_after_an_upstream_error_still_shows_in_its_traceback() -> None:
+    calls: Final = recorder(RustUpstreamError(503, "upstream unavailable"))
+    first_attempt: Final = RuntimeError("the first attempt failed")
+
+    with pytest.raises(APIError) as caught:
+        run(Rollout.RUST_OPT_OUT, calls)
+
+    _context_chain(caught.value)[-1].__context__ = first_attempt
+
+    assert "the first attempt failed" in "".join(traceback.format_exception(caught.value))
+
+
+def _context_chain(error: BaseException) -> tuple[BaseException, ...]:
+    context: Final = error.__context__
+    return (error,) if context is None else (error, *_context_chain(context))
+
+
 def test_other_native_errors_propagate_without_fallback() -> None:
     failure: Final = ValueError("admitted")
     calls: Final = recorder(failure)

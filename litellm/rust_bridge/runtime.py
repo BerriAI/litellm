@@ -161,11 +161,8 @@ def attempt(
     except _rust.RustBridgeDeclined as error:
         return RustDeclined(reason=_decline_reason(error))
     except _rust.RustUpstreamError as error:
-        failure: Final = _upstream_failure(error, context)
-        cause: Final = without_signing_details(error)
-    else:
-        return RustHandled(adapt(value))
-    raise failure from cause
+        raise _upstream_failure(error, context) from without_signing_details(error)
+    return RustHandled(adapt(value))
 
 
 async def aattempt(
@@ -181,11 +178,8 @@ async def aattempt(
     except _rust.RustBridgeDeclined as error:
         return RustDeclined(reason=_decline_reason(error))
     except _rust.RustUpstreamError as error:
-        failure: Final = _upstream_failure(error, context)
-        cause: Final = without_signing_details(error)
-    else:
-        return RustHandled(adapt(value))
-    raise failure from cause
+        raise _upstream_failure(error, context) from without_signing_details(error)
+    return RustHandled(adapt(value))
 
 
 def without_signing_details(error: ErrorT) -> ErrorT:
