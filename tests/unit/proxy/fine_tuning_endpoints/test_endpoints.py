@@ -538,3 +538,21 @@ def test_a_cancel_for_a_provider_with_no_fine_tuning_settings_never_reaches_open
     assert [(call.request.method, call.request.url.path) for call in fine_tuning_providers.azure.calls] == [
         PROVIDER_PATHS["cancel"]
     ]
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("route", list(FINE_TUNING_ROUTES))
+def test_a_fine_tuning_route_rejects_a_provider_it_does_not_support_without_echoing_it(
+    admin_proxy_client: TestClient,
+    fine_tuning_providers: FineTuningProviders,
+    route: str,
+) -> None:
+    unsupported: Final = "not-a-fine-tuning-provider-" + "x" * 2000
+
+    response: Final = _send(admin_proxy_client, route, headers={"custom-llm-provider": unsupported})
+
+    assert response.status_code == 400, response.text
+    assert "openai, azure, vertex_ai" in response.text
+    assert unsupported not in response.text
+    assert fine_tuning_providers.azure.call_count == 0
+    assert fine_tuning_providers.openai.call_count == 0

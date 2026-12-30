@@ -75,7 +75,15 @@ async def _requested_provider(request: Request, query_provider: str | None) -> s
     )
 
 
+_FINE_TUNING_PROVIDERS: Final = ("openai", "azure", "vertex_ai")
+
+
 def _provider_params(custom_llm_provider: str) -> Mapping[str, object]:
+    if custom_llm_provider not in _FINE_TUNING_PROVIDERS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid custom_llm_provider. Fine-tuning supports {', '.join(_FINE_TUNING_PROVIDERS)}.",
+        )
     return {"custom_llm_provider": custom_llm_provider, **(get_fine_tuning_provider_config(custom_llm_provider) or {})}
 
 
