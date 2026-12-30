@@ -74,6 +74,7 @@ from litellm.proxy._types import (
     ProxyErrorTypes,
     ProxyException,
     ReconcileOutcome,
+    SpecialModelNames,
     TeamModelAddRequest,
     TeamModelDeleteRequest,
     UserAPIKeyAuth,
@@ -3066,6 +3067,9 @@ def _access_groups_held_outside_team(
     )
 
 
+_RESERVED_MODEL_NAMES: Final = frozenset(name.value for name in SpecialModelNames)
+
+
 async def _writer_model_infos(prisma_client: PrismaClient) -> tuple[object, ...]:
     all_models: Final[prisma_types.LiteLLM_ProxyModelTableWhereInput] = {}
     rows: Final = await ModelRepository(prisma_client).writer_table.find_many(where=all_models)
@@ -3247,16 +3251,17 @@ class ModelManagementAuthChecks:
         stored_model_infos: Sequence[object] = (),
         written_model_id: str | None = None,
     ) -> Literal[True]:
-        """A team model's public name joins its team's model list, which model limits read as an access group grant."""
+        """A team model's public name joins its team's model list, which reads reserved and access group names as grants."""
         if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN or not public_name or not team_id:
             return True
         held: Final = _access_groups_held_outside_team(llm_router, stored_model_infos, team_id, written_model_id)
-        if public_name not in held:
+        if public_name not in _RESERVED_MODEL_NAMES and public_name not in held:
             return True
         raise ProxyException(
             message=(
-                f"Only a proxy admin can name a team model {public_name!r}, because models outside the team are in "
-                f"an access group with that name. Pick another name. Your role={user_api_key_dict.user_role}."
+                f"Only a proxy admin can name a team model {public_name!r}, because it is a reserved model name or "
+                "an access group that models outside the team are in. Pick another name. "
+                f"Your role={user_api_key_dict.user_role}."
             ),
             type=ProxyErrorTypes.auth_error.value,
             code=status.HTTP_403_FORBIDDEN,

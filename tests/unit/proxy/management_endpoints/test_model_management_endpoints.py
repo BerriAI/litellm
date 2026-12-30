@@ -1293,6 +1293,17 @@ class TestModelManagementAuthChecks:
         assert exc_info.value.code == "403"
         assert exc_info.value.param == "model_name"
 
+    @pytest.mark.parametrize("public_name", ["all-proxy-models", "all-team-models", "no-default-models"])
+    def test_team_admin_cannot_name_a_team_model_a_reserved_model_name(self, public_name: str):
+        with pytest.raises(ProxyException) as exc_info:
+            ModelManagementAuthChecks.can_user_name_team_model(
+                public_name=public_name,
+                team_id="test_team",
+                user_api_key_dict=self.team_admin_user,
+            )
+        assert exc_info.value.code == "403"
+        assert exc_info.value.param == "model_name"
+
     @pytest.mark.parametrize(
         ("holder_info", "public_name"),
         [
