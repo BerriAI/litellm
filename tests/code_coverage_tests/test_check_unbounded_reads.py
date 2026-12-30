@@ -191,6 +191,50 @@ class TestLit10218EndUserList:
         source = _read("return await prisma_client.db.litellm_endusertable.find_many(take=None)\n")
         assert _tables(tmp_path, source) == ("LiteLLM_EndUserTable",)
 
+    @pytest.mark.parametrize(
+        "signature, take",
+        [
+            ("limit: int | None = None", "limit"),
+            ("limit: Optional[int] = 50", "limit"),
+            ('limit: "int | None"', "limit"),
+            ("limit=None", "limit"),
+            ("limit: int = Query(None)", "limit"),
+            ("limit: int = 50", "limit if limit > 0 else None"),
+            ("limit: int = 50", "(cap := None)"),
+            ("cap: int | None = None", "cap and 50"),
+        ],
+    )
+    def test_a_take_that_can_be_none_is_no_bound(self, tmp_path, signature, take):
+        source = (
+            f"async def read(prisma_client, x, {signature}):\n"
+            f"    return await prisma_client.db.litellm_endusertable.find_many(take={take})\n"
+        )
+        assert _tables(tmp_path, source) == ("LiteLLM_EndUserTable",)
+
+    @pytest.mark.parametrize(
+        "signature, take",
+        [
+            ("limit: int = 50", "limit"),
+            ("limit: int = Query(50)", "limit"),
+            ("limit", "limit"),
+            ("limit: int | None = None", "limit or 50"),
+        ],
+    )
+    def test_a_take_that_is_never_none_bounds(self, tmp_path, signature, take):
+        source = (
+            f"async def read(prisma_client, x, {signature}):\n"
+            f"    return await prisma_client.db.litellm_endusertable.find_many(take={take})\n"
+        )
+        assert _tables(tmp_path, source) == ()
+
+    def test_a_local_reassigned_to_none_is_no_bound(self, tmp_path):
+        source = (
+            "async def read(prisma_client, page_size: int):\n"
+            "    cap = page_size if page_size else None\n"
+            "    return await prisma_client.db.litellm_endusertable.find_many(take=cap)\n"
+        )
+        assert _tables(tmp_path, source) == ("LiteLLM_EndUserTable",)
+
 
 class TestWhereFilters:
     @pytest.mark.parametrize(
@@ -399,6 +443,11 @@ class TestRawSql:
             'SELECT * FROM "LiteLLM_UserTable" u JOIN "LiteLLM_TeamTable" t ON t.team_id = u.user_id',
             'SELECT model, COUNT(*) FROM "LiteLLM_SpendLogs" GROUP BY model LIMIT 10',
             'SELECT DISTINCT team_id FROM "LiteLLM_SpendLogs" LIMIT 10',
+            'SELECT * FROM "LiteLLM_SpendLogs" WHERE request_id = $1 OR team_id = $2',
+            'SELECT * FROM "LiteLLM_SpendLogs" WHERE (request_id = $1 OR team_id = $2)',
+            'SELECT * FROM "LiteLLM_SpendLogs" WHERE (request_id = $1 OR team_id = $2) AND team_id <> $3',
+            'SELECT * FROM "LiteLLM_SpendLogs" WHERE team_id = $2 OR (request_id = $1 AND api_key = $3)',
+            'SELECT * FROM "LiteLLM_SpendLogs" WHERE request_id BETWEEN $1 AND $2',
         ],
     )
     def test_unbounded_sql_is_reported(self, tmp_path, sql):
@@ -420,6 +469,11 @@ class TestRawSql:
             "SELECT * FROM audit_log_rows WHERE audit_id = $1",
             'SELECT * FROM "LiteLLM_SpendLogsArchive"',
             'SELECT * FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id = $1 FOR UPDATE',
+            'SELECT * FROM "LiteLLM_SpendLogs" WHERE request_id = $1 OR request_id = $2',
+            'SELECT * FROM "LiteLLM_SpendLogs" WHERE ((request_id = $1) OR (api_key = $2 AND team_id = $3))',
+            'SELECT * FROM "LiteLLM_SpendLogs" WHERE (request_id = $1 OR team_id = $2) AND api_key = $3',
+            'SELECT * FROM "LiteLLM_SpendLogs" WHERE team_id = $2 AND (request_id = $1 OR api_key = $3)',
+            'SELECT * FROM "LiteLLM_SpendLogs" WHERE team_id = $2 OR request_id = $1 LIMIT 10',
         ],
     )
     def test_bounded_sql_is_not_reported(self, tmp_path, sql):

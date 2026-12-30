@@ -3,9 +3,10 @@
 
 One admin page load or one background flush that reads every row of a growing table pins Postgres.
 Reported under litellm/: a Prisma `find_many` on a growing table with no `take=` and no equality filter
-on a column `litellm/proxy/schema.prisma` keys or indexes first, and SQL (Python string literals and the
+on a column `litellm/proxy/schema.prisma` keys or indexes first (a `take=` that can be None is no
+bound), and SQL (Python string literals and the
 `.sql` files under litellm/rust) that reads a growing table with neither a `LIMIT` on a non-aggregate
-statement nor an equality on such a column. Expression indexes the schema cannot declare, `LOWER(column)`,
+statement nor an equality on such a column in every `OR` branch of a filter. Expression indexes the schema cannot declare, `LOWER(column)`,
 come from the migrations. Receivers resolve through repositories, helper functions, `self` attributes and
 local names across the scanned files; a receiver that does not resolve is skipped.
 Record a real bound with `# bounded-read-ok: <reason>` on the reported line or alone on the line above,
@@ -29,7 +30,7 @@ import tokenize
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from functools import cache, reduce
-from itertools import groupby, takewhile
+from itertools import accumulate, groupby, takewhile
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, TypeAlias, TypeVar
@@ -62,6 +63,8 @@ GROWING_PATTERN: Final = re.compile(r"LiteLLM_Daily\w*Spend")
 PASS_THROUGH_REPOSITORIES: Final = frozenset({"BaseRepository", "PrismaTableRepository"})
 EQUALITY_OPERATORS: Final = frozenset({"equals", "in"})
 NON_METHOD_DECORATORS: Final = frozenset({"staticmethod", "classmethod"})
+PARAMETER_DEFAULTS: Final = frozenset({"Query", "Body", "Field", "Param", "Path", "Header", "Form"})
+PARENS: Final = frozenset({"(", ")"})
 TABLE_PROPERTY: Final = "table"
 MAX_RESOLUTION_DEPTH: Final = 32
 MIN_REASON_LEN: Final = 3
@@ -98,6 +101,14 @@ SQL_AGGREGATE: Final = re.compile(
 )
 SQL_SUBQUERY: Final = re.compile(r"\s*(?:SELECT|WITH)\b", re.IGNORECASE)
 SQL_FILTER_START: Final = re.compile(r"\b(?:WHERE|ON|USING)\b", re.IGNORECASE)
+SQL_CLAUSE_TOKEN: Final = re.compile(
+    r"[()]|\b(?:WHERE|ON|USING|JOIN|GROUP\s+BY|ORDER\s+BY|LIMIT|OFFSET|HAVING|UNION|INTERSECT|EXCEPT|RETURNING|"
+    r"WINDOW|FETCH)\b",
+    re.IGNORECASE,
+)
+SQL_OR_TOKEN: Final = re.compile(r"[()]|\bOR\b", re.IGNORECASE)
+SQL_AND_TOKEN: Final = re.compile(r"[()]|\bAND\b", re.IGNORECASE)
+SQL_PAREN_TOKEN: Final = re.compile(r"[()]")
 SQL_NOT_AN_ALIAS: Final = (
     "WHERE|JOIN|INNER|LEFT|RIGHT|FULL|CROSS|OUTER|NATURAL|LATERAL|ON|USING|GROUP|ORDER|LIMIT|OFFSET|SET|"
     "UNION|INTERSECT|EXCEPT|HAVING|WINDOW|RETURNING|FOR|AS|WITH|AND|OR|SELECT|VALUES|FETCH|INTO|TABLESAMPLE|"
@@ -823,6 +834,88 @@ def _is_none(expr: ast.expr) -> bool:
     return isinstance(expr, ast.Constant) and expr.value is None
 
 
+def _annotation_allows_none(annotation: ast.expr | None) -> bool:
+    match annotation:
+        case None:
+            return False
+        case ast.Constant(value=str(text)):
+            return re.search(r"\b(?:None|Optional)\b", text) is not None
+        case _:
+            return any(
+                (isinstance(node, ast.Constant) and node.value is None)
+                or (isinstance(node, ast.Name) and node.id == "Optional")
+                or (isinstance(node, ast.Attribute) and node.attr == "Optional")
+                for node in ast.walk(annotation)
+            )
+
+
+def _default_is_none(default: ast.expr | None) -> bool:
+    match default:
+        case ast.Constant(value=None):
+            return True
+        case ast.Call(func=ast.Name(id=name) | ast.Attribute(attr=name), args=args, keywords=keywords) if (
+            name in PARAMETER_DEFAULTS
+        ):
+            passed: Final = (*args[:1], *(keyword.value for keyword in keywords if keyword.arg == "default"))
+            return any(_is_none(value) for value in passed)
+        case _:
+            return False
+
+
+def _parameter_may_be_none(node: FunctionNode, name: str) -> bool:
+    arguments: Final = node.args
+    positional: Final = (*arguments.posonlyargs, *arguments.args)
+    defaulted: Final = positional[len(positional) - len(arguments.defaults) :]
+    defaults: Final = MappingProxyType(
+        {
+            **{arg.arg: default for arg, default in zip(defaulted, arguments.defaults)},
+            **{arg.arg: default for arg, default in zip(arguments.kwonlyargs, arguments.kw_defaults)},
+        }
+    )
+    annotations: Final = MappingProxyType({arg.arg: arg.annotation for arg in (*positional, *arguments.kwonlyargs)})
+    return _default_is_none(defaults.get(name)) or _annotation_allows_none(annotations.get(name))
+
+
+def _assigned_may_be_none(values: tuple[ast.expr | None, ...], context: Context) -> bool:
+    return any(
+        entered is not None and may_be_none(value, entered)
+        for value in values
+        if value is not None
+        for entered in (context.entering(id(value)),)
+    )
+
+
+def _name_may_be_none(name: str, context: Context, level: int) -> bool:
+    if level == 0:
+        return _assigned_may_be_none(scope_bindings(context.module.tree).get(name, ()), replace(context, frames=()))
+    frame: Final = context.frames[level - 1]
+    bindings: Final = scope_bindings(frame.node)
+    if name not in bindings:
+        return _name_may_be_none(name, context, level - 1)
+    scoped: Final = replace(context, frames=context.frames[:level])
+    return (name in _parameters(frame.node) and _parameter_may_be_none(frame.node, name)) or _assigned_may_be_none(
+        bindings[name], scoped
+    )
+
+
+def may_be_none(expr: ast.expr, context: Context) -> bool:
+    match expr:
+        case ast.Constant(value=None):
+            return True
+        case ast.IfExp(body=body, orelse=orelse):
+            return may_be_none(body, context) or may_be_none(orelse, context)
+        case ast.BoolOp(op=ast.Or(), values=[*_, last]):
+            return may_be_none(last, context)
+        case ast.BoolOp(values=values):
+            return any(may_be_none(value, context) for value in values)
+        case ast.NamedExpr(value=value):
+            return may_be_none(value, context)
+        case ast.Name(id=name):
+            return _name_may_be_none(name, context, len(context.frames))
+        case _:
+            return False
+
+
 def _is_equality(value: ast.expr) -> bool:
     match value:
         case ast.Dict(keys=keys):
@@ -895,7 +988,7 @@ def bounded_or_opaque(index: Index, call: ast.Call, table: Table, context: Conte
     keywords: Final = {keyword.arg: keyword.value for keyword in call.keywords}
     take: Final = keywords.get("take")
     where: Final = keywords.get("where")
-    return (take is not None and not _is_none(take)) or (
+    return (take is not None and not may_be_none(take, context)) or (
         where is not None and where_bounds(index, where, table, context)
     )
 
@@ -988,14 +1081,73 @@ def _limited(levels: Iterable[str]) -> bool:
     return False
 
 
+def _top_level(text: str, tokens: re.Pattern[str], start: int = 0) -> tuple[tuple[re.Match[str], int], ...]:
+    found: Final = tuple(tokens.finditer(text, start))
+    deltas: Final = (1 if token.group() == "(" else -1 if token.group() == ")" else 0 for token in found)
+    return tuple(zip(found, accumulate(deltas, initial=0)))
+
+
+def clause_end(text: str, start: int) -> int:
+    return next(
+        (
+            token.start()
+            for token, depth in _top_level(text, SQL_CLAUSE_TOKEN, start)
+            if depth == 0 and token.group() != "("
+        ),
+        len(text),
+    )
+
+
+def _split_top_level(text: str, tokens: re.Pattern[str]) -> tuple[str, ...]:
+    cuts: Final = tuple(
+        token for token, depth in _top_level(text, tokens) if depth == 0 and token.group() not in PARENS
+    )
+    starts: Final = (0, *(cut.end() for cut in cuts))
+    ends: Final = (*(cut.start() for cut in cuts), len(text))
+    return tuple(text[begin:end] for begin, end in zip(starts, ends))
+
+
+def _unwrapped(text: str) -> str:
+    stripped: Final = text.strip()
+    if not stripped.startswith("("):
+        return stripped
+    closing: Final = next(
+        (
+            token.start()
+            for token, depth in _top_level(stripped, SQL_PAREN_TOKEN)
+            if token.group() == ")" and depth == 1
+        ),
+        None,
+    )
+    return _unwrapped(stripped[1:-1]) if closing == len(stripped) - 1 else stripped
+
+
+def condition_bounds(condition: str, pattern: re.Pattern[str]) -> bool:
+    inner: Final = _unwrapped(condition)
+    branches: Final = _split_top_level(inner, SQL_OR_TOKEN)
+    if len(branches) > 1:
+        return all(condition_bounds(branch, pattern) for branch in branches)
+    conjuncts: Final = _split_top_level(inner, SQL_AND_TOKEN)
+    if len(conjuncts) > 1:
+        return any(condition_bounds(conjunct, pattern) for conjunct in conjuncts)
+    return pattern.search(inner) is not None
+
+
+def _clause_bounds(text: str, start: re.Match[str], pattern: re.Pattern[str]) -> bool:
+    end: Final = clause_end(text, start.end())
+    if start.group().upper() == "USING":
+        return pattern.search(text, start.start(), end) is not None
+    return condition_bounds(text[start.end() : end], pattern)
+
+
 def statement_is_bounded(statement: str, offset: int, table: Table, alias: str | None, joined: bool) -> bool:
     enclosing: Final = sorted(
         (span for span in subquery_spans(statement) if span[0] < offset < span[1]), key=lambda span: -span[0]
     )
     levels: Final = (*enclosing, (-1, len(statement)))
     innermost: Final = own_text(statement, *levels[0])
-    start: Final = SQL_FILTER_START.search(innermost, offset)
-    if start is not None and equality_pattern(table, alias, joined).search(innermost, start.start()) is not None:
+    pattern: Final = equality_pattern(table, alias, joined)
+    if any(_clause_bounds(innermost, start, pattern) for start in SQL_FILTER_START.finditer(innermost, offset)):
         return True
     return _limited(own_text(statement, *level) for level in levels)
 

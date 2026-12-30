@@ -36,6 +36,7 @@ litellm/proxy/management_endpoints/request_error_endpoints.py <module> raw-sql L
 litellm/proxy/management_endpoints/request_error_endpoints.py <module> raw-sql LiteLLM_DailyUserSpend FROM 4
 litellm/proxy/management_endpoints/request_error_endpoints.py <module> raw-sql LiteLLM_DailyUserSpend FROM 5
 litellm/proxy/management_endpoints/scim/scim_v2.py _identity_rows_for_chunk prisma LiteLLM_UserTable find_many 0
+litellm/proxy/management_endpoints/scim/scim_v2.py _users_named_by_member_value prisma LiteLLM_UserTable find_many 0
 litellm/proxy/management_endpoints/team_endpoints.py <module> raw-sql LiteLLM_UserTable FROM 0
 litellm/proxy/management_endpoints/team_endpoints.py <module> raw-sql LiteLLM_UserTable FROM 1
 litellm/proxy/management_endpoints/team_endpoints.py _team_member_delete prisma LiteLLM_UserTable find_many 0
@@ -91,7 +92,9 @@ litellm/proxy/utils.py PrismaClient.get_data prisma LiteLLM_SpendLogs find_many 
 litellm/proxy/utils.py PrismaClient.get_data prisma LiteLLM_SpendLogs find_many 1
 litellm/proxy/utils.py PrismaClient.get_data prisma LiteLLM_UserTable find_many 0
 litellm/proxy/utils.py PrismaClient.get_data prisma LiteLLM_UserTable find_many 1
+litellm/proxy/utils.py PrismaClient.get_data prisma LiteLLM_UserTable find_many 2
 litellm/proxy/utils.py PrismaClient.get_data prisma LiteLLM_VerificationToken find_many 0
+litellm/proxy/utils.py PrismaClient.get_data prisma LiteLLM_VerificationToken find_many 1
 litellm/proxy/utils.py migrate_passwords_to_scrypt_async prisma LiteLLM_UserTable find_many 0
 litellm/repositories/accounting_delivery_repository.py <module> raw-sql LiteLLM_SpendLogDelivery FROM 0
 litellm/repositories/daily_activity_sql.py build_key_search_sql raw-sql LiteLLM_VerificationToken FROM 0
