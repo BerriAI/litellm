@@ -946,6 +946,7 @@ class ANTHROPIC_BETA_HEADER_VALUES(str, Enum):
     THINKING_TOKEN_COUNT_2026_05_13 = "thinking-token-count-2026-05-13"
     SERVER_SIDE_FALLBACK_2026_06_01 = "server-side-fallback-2026-06-01"
     DANGEROUS_TOOL_USE_2026_09_03 = "dangerous-tool-use-2026-09-03"
+    TASK_BUDGETS_2026_03_13 = "task-budgets-2026-03-13"
     MCP_CLIENT_2025_04_04 = "mcp-client-2025-04-04"
     MESSAGE_THREADS_2026_08_12 = "message-threads-2026-08-12"
     RESUMPTION_2026_10_08 = "resumption-2026-10-08"
