@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
 
-from litellm.types.utils import ServiceTier, StandardLoggingPayload
+from litellm.types.utils import ServiceTier, StandardLoggingPayload, Usage
 
 # Tiers a caller may name in a request, across the providers that accept the
 # parameter: OpenAI ("auto", "default", "flex", "priority", "scale"), Bedrock
@@ -41,6 +41,10 @@ def get_served_service_tier(standard_logging_payload: StandardLoggingPayload) ->
         usage_object.get("service_tier") if usage_object is not None else None,
     )
     return next((tier for tier in served_candidates if isinstance(tier, str) and tier), None)
+
+
+def usage_with_service_tier(usage: Usage, service_tier: str | None) -> Usage:
+    return usage if service_tier is None else usage.model_copy(update={"service_tier": service_tier})
 
 
 def normalize_requested_service_tier(requested_tier: object) -> str | None:

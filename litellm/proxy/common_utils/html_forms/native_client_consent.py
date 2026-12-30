@@ -13,6 +13,7 @@ def render_native_client_consent_page(
     flow_handle: str,
     complete_url: str,
     team_choice_only: bool = False,
+    selected_team_id: str | None = None,
 ) -> str:
     """The consent page a native client's sign-in lands on: who is signed in, which
     loopback client asked, which team the credential is attributed to, and an explicit
@@ -77,7 +78,7 @@ button {{ flex: 1; padding: 10px; border-radius: 6px; font-size: 15px; cursor: p
 {request}
 <form method="post" action="{escape(complete_url)}">
 <input type="hidden" name="flow" value="{escape(flow_handle)}">
-{team_select_field(teams, require_choice=team_choice_only)}
+{team_select_field(teams, require_choice=team_choice_only, selected_team_id=selected_team_id)}
 <div class="actions">
 {actions}
 </div>
@@ -88,7 +89,9 @@ button {{ flex: 1; padding: 10px; border-radius: 6px; font-size: 15px; cursor: p
 """
 
 
-def team_select_field(teams: Sequence[tuple[str, str]], *, require_choice: bool = False) -> str:
+def team_select_field(
+    teams: Sequence[tuple[str, str]], *, require_choice: bool = False, selected_team_id: str | None = None
+) -> str:
     if not teams:
         return ""
     if len(teams) == 1:
@@ -97,9 +100,14 @@ def team_select_field(teams: Sequence[tuple[str, str]], *, require_choice: bool 
             f'<input type="hidden" name="team_id" value="{escape(team_id)}">'
             f"<p>Requests are attributed to team <strong>{escape(team_label)}</strong>.</p>"
         )
-    placeholder: Final = '<option value="" disabled selected>Choose a team</option>' if require_choice else ""
+    placeholder_selected: Final = "" if selected_team_id in {team_id for team_id, _ in teams} else " selected"
+    placeholder: Final = (
+        f'<option value="" disabled{placeholder_selected}>Choose a team</option>' if require_choice else ""
+    )
     options: Final = "".join(
-        f'<option value="{escape(team_id)}">{escape(team_label)}</option>' for team_id, team_label in teams
+        f'<option value="{escape(team_id)}"{" selected" if team_id == selected_team_id else ""}>'
+        f"{escape(team_label)}</option>"
+        for team_id, team_label in teams
     )
     required: Final = " required" if require_choice else ""
     return (

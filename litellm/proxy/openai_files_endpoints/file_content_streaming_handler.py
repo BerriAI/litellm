@@ -5,7 +5,7 @@ from fastapi.responses import StreamingResponse
 
 import litellm
 from litellm.files.types import FileContentProvider, FileContentStreamingResult
-from litellm.types.utils import FILE_CONTENT_STREAMING_PROVIDERS
+from litellm.types.utils import FILE_CONTENT_STREAMING_PROVIDERS, CallTypes
 
 if TYPE_CHECKING:
     from litellm.proxy._types import UserAPIKeyAuth
@@ -84,6 +84,7 @@ class FileContentStreamingHandler:
                 user_api_key_dict=user_api_key_dict,
                 original_exception=e,
                 request_data=data,
+                dispatched_call_type=CallTypes.afile_content.value,
             )
             raise
         finally:

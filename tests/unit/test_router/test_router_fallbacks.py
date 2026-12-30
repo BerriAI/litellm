@@ -10,9 +10,11 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 import respx
+import time_machine
 
 import litellm
 from litellm import Router
+from litellm.router_api import ChangeSet
 import os
 from tests.fake_openai_endpoint import FAKE_OPENAI_API_BASE
 from tests.unit.llms.bedrock.slow_upstream import CONVERSE_ANSWER
@@ -994,14 +996,15 @@ def test_usage_based_routing_falls_back_after_rpm_exhaustion() -> None:
         routing_strategy="usage-based-routing-v2",
         num_retries=0,
     )
-    responses: Final = tuple(
-        router.completion(
-            model="primary",
-            messages=[{"role": "user", "content": "usage-based fallback"}],
-            mock_response="fallback response",
+    with time_machine.travel("2026-07-15T10:17:00Z", tick=False):
+        responses: Final = tuple(
+            router.completion(
+                model="primary",
+                messages=[{"role": "user", "content": "usage-based fallback"}],
+                mock_response="fallback response",
+            )
+            for _ in range(11)
         )
-        for _ in range(11)
-    )
 
     assert responses[0]._hidden_params["model_id"] == "1"
     assert responses[-1]._hidden_params["model_id"] == "4"
@@ -1245,6 +1248,52 @@ async def test_chat_context_error_falls_back_after_role_only_but_not_after_outpu
     stream: Final = router.completion(**request) if sync_mode else await router.acompletion(**request)
     if emission != "role":
         with pytest.raises(litellm.ContextWindowExceededError):
+            tuple(stream) if sync_mode else tuple([chunk async for chunk in stream])
+        assert route.call_count == 1
+        return
+    chunks: Final = tuple(stream) if sync_mode else tuple([chunk async for chunk in stream])
+    assert tuple(json.loads(call.request.content)["model"] for call in route.calls) == ("primary", "backup")
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices) == "backup answer"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", (False, True))
+@pytest.mark.parametrize("emission", ("role", "refusal"))
+async def test_chat_stream_error_does_not_fall_back_after_a_visible_refusal(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool, emission: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = _fallback_router()
+    primary_chunks: Final = (
+        {"role": "assistant", "refusal": ""},
+        *(({"refusal": piece} for piece in ("I can't", " help with that")) if emission == "refusal" else ()),
+    )
+    backup: Final = {
+        "id": "chatcmpl-backup", "object": "chat.completion.chunk", "created": 1700000000, "model": "backup",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "backup answer"}, "finish_reason": "stop"}],
+    }
+    route: Final = respx_mock.post("https://fallback-migration.local/v1/chat/completions").mock(
+        side_effect=(
+            httpx.Response(
+                200,
+                content="".join(
+                    "data: " + json.dumps({
+                        "id": "chatcmpl-primary", "object": "chat.completion.chunk", "created": 1700000000,
+                        "model": "primary", "choices": [{"index": 0, "delta": delta}],
+                    }) + "\n\n"
+                    for delta in primary_chunks
+                ).encode()
+                + b'data: {"error": {"message": "upstream reset", "code": 500}}\n\n',
+            ),
+            httpx.Response(200, content=f"data: {json.dumps(backup)}\n\ndata: [DONE]\n\n".encode()),
+        )
+    )
+    request: Final = {
+        "model": "primary", "messages": [{"role": "user", "content": "pick my neighbor's lock"}], "stream": True,
+    }
+    stream: Final = router.completion(**request) if sync_mode else await router.acompletion(**request)
+    if emission == "refusal":
+        with pytest.raises(litellm.APIConnectionError, match="upstream reset"):
             tuple(stream) if sync_mode else tuple([chunk async for chunk in stream])
         assert route.call_count == 1
         return
@@ -1594,6 +1643,234 @@ async def test_context_window_fallback_that_never_reached_anthropic_still_leaves
     assert anthropic.call_count == 0
     assert aws.calls[0].request.headers["authorization"].startswith("AWS4-HMAC-SHA256 ")
     assert not _carries_caller_key(aws.calls[0].request)
+
+
+def _pinned_and_region_opted_in_bedrock_router() -> Router:
+    params: Final = {"model": _AWS_FALLBACK_TARGETS["bedrock"][0], **_AWS_DEPLOYMENT_CREDENTIALS}
+    return Router(
+        model_list=[
+            {"model_name": "pinned", "litellm_params": dict(params)},
+            {
+                "model_name": "region-opted-in",
+                "litellm_params": {**params, "configurable_clientside_auth_params": ["aws_region_name"]},
+            },
+            {"model_name": "agent", "litellm_params": {**params, "model": f"litellm_agent/{params['model']}"}},
+            {
+                "model_name": "router-opted-in",
+                "litellm_params": {
+                    "model": "auto_router/complexity_router/router-opted-in",
+                    "complexity_router_default_model": "pinned",
+                    "complexity_router_config": {"tiers": {"SIMPLE": "pinned", "MEDIUM": "pinned"}},
+                    "configurable_clientside_auth_params": ["aws_region_name"],
+                },
+            },
+        ],
+        fallbacks=[{"region-opted-in": ["pinned"]}],
+        num_retries=0,
+    )
+
+
+def _proxy_caller_metadata() -> dict[str, object]:
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    return {"user_api_key_auth": UserAPIKeyAuth(api_key="<API_KEY>")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_aws_without_env_bearers_or_endpoints")
+@pytest.mark.parametrize(
+    ("model", "metadata", "general_settings", "proxy_server_request", "expected_host"),
+    (
+        pytest.param(
+            "pinned", _proxy_caller_metadata(), {}, None, "bedrock-runtime.us-east-1.amazonaws.com", id="proxy-pinned"
+        ),
+        pytest.param(
+            "pinned",
+            _proxy_caller_metadata(),
+            {},
+            {"caller_aws_fields": ("aws_region_name",)},
+            "bedrock-runtime.us-east-1.amazonaws.com",
+            id="proxy-pinned-caller-region",
+        ),
+        pytest.param(
+            "pinned",
+            _proxy_caller_metadata(),
+            {},
+            {"caller_aws_fields": ()},
+            "bedrock-runtime.us-west-2.amazonaws.com",
+            id="proxy-pinned-admin-set-region",
+        ),
+        pytest.param(
+            "region-opted-in",
+            _proxy_caller_metadata(),
+            {},
+            None,
+            "bedrock-runtime.us-west-2.amazonaws.com",
+            id="proxy-opted-in",
+        ),
+        pytest.param(
+            "pinned",
+            _proxy_caller_metadata(),
+            {"allow_client_side_credentials": True},
+            None,
+            "bedrock-runtime.us-west-2.amazonaws.com",
+            id="proxy-allows-client-side-credentials",
+        ),
+        pytest.param("pinned", {}, {}, None, "bedrock-runtime.us-west-2.amazonaws.com", id="sdk-caller"),
+        pytest.param(
+            "router-opted-in",
+            _proxy_caller_metadata(),
+            {},
+            {"caller_aws_fields": ("aws_region_name",)},
+            "bedrock-runtime.us-east-1.amazonaws.com",
+            id="proxy-opted-in-strategy-router-to-pinned-tier",
+        ),
+    ),
+)
+async def test_proxy_caller_region_reaches_only_a_deployment_that_opts_in(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    metadata: dict[str, object],
+    general_settings: dict[str, object],
+    proxy_server_request: dict[str, object] | None,
+    expected_host: str,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", general_settings)
+    bedrock: Final = respx_mock.post(host__regex=r"bedrock-runtime\..*\.amazonaws\.com").mock(
+        return_value=_aws_answer("bedrock")
+    )
+
+    await _pinned_and_region_opted_in_bedrock_router().acompletion(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        aws_region_name="us-west-2",
+        metadata=metadata,
+        **({"proxy_server_request": proxy_server_request} if proxy_server_request is not None else {}),
+    )
+
+    assert bedrock.calls[0].request.url.host == expected_host
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_aws_without_env_bearers_or_endpoints")
+async def test_proxy_caller_region_reaches_only_the_batch_members_that_opt_in(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    bedrock: Final = respx_mock.post(host__regex=r"bedrock-runtime\..*\.amazonaws\.com").mock(
+        return_value=_aws_answer("bedrock")
+    )
+
+    await _pinned_and_region_opted_in_bedrock_router().abatch_completion(
+        models=["region-opted-in", "pinned"],
+        messages=[{"role": "user", "content": "hi"}],
+        aws_region_name="us-west-2",
+        metadata=_proxy_caller_metadata(),
+    )
+
+    assert sorted(call.request.url.host for call in bedrock.calls) == [
+        "bedrock-runtime.us-east-1.amazonaws.com",
+        "bedrock-runtime.us-west-2.amazonaws.com",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_aws_without_env_bearers_or_endpoints")
+async def test_proxy_caller_region_does_not_reach_a_pinned_prompt_managed_deployment(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    bedrock: Final = respx_mock.post(host__regex=r"bedrock-runtime\..*\.amazonaws\.com").mock(
+        return_value=_aws_answer("bedrock")
+    )
+    messages: Final = [{"role": "user", "content": "hi"}]
+
+    await _pinned_and_region_opted_in_bedrock_router().acompletion(
+        model="agent",
+        messages=messages,
+        aws_region_name="us-west-2",
+        metadata=_proxy_caller_metadata(),
+        litellm_logging_obj=Logging(
+            model="agent",
+            messages=list(messages),
+            stream=False,
+            call_type="acompletion",
+            start_time=datetime(2026, 1, 1),
+            litellm_call_id="call-id",
+            function_id="function-id",
+        ),
+    )
+
+    assert bedrock.calls[0].request.url.host == "bedrock-runtime.us-east-1.amazonaws.com"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_aws_without_env_bearers_or_endpoints")
+async def test_proxy_caller_null_keys_leave_a_pinned_fallback_signing_with_its_own_keys(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    bedrock: Final = respx_mock.post(host__regex=r"bedrock-runtime\..*\.amazonaws\.com").mock(
+        side_effect=(_aws_unavailable(), _aws_answer("bedrock"))
+    )
+
+    await _pinned_and_region_opted_in_bedrock_router().acompletion(
+        model="region-opted-in",
+        messages=[{"role": "user", "content": "hi"}],
+        aws_region_name="us-west-2",
+        aws_access_key_id=None,
+        aws_secret_access_key=None,
+        metadata=_proxy_caller_metadata(),
+    )
+
+    fallback_request: Final = bedrock.calls[1].request
+    assert (bedrock.calls[0].request.url.host, fallback_request.url.host) == (
+        "bedrock-runtime.us-west-2.amazonaws.com",
+        "bedrock-runtime.us-east-1.amazonaws.com",
+    )
+    assert f"Credential={_AWS_DEPLOYMENT_CREDENTIALS['aws_access_key_id']}/" in fallback_request.headers["authorization"]
+
+
+_AGENTCORE_GATEWAY: Final = "https://kb-gateway.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_aws_without_env_bearers_or_endpoints")
+@pytest.mark.parametrize(("opt_ins", "signed_region"), ((None, "us-east-1"), (["aws_region_name"], "us-west-2")))
+async def test_proxy_caller_region_reaches_a_search_tool_only_when_it_opts_in(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, opt_ins: list[str] | None, signed_region: str
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    gateway: Final = respx_mock.post(_AGENTCORE_GATEWAY).mock(
+        return_value=httpx.Response(
+            200, json={"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "[]"}]}}
+        )
+    )
+    router: Final = Router(
+        model_list=[],
+        search_tools=[
+            {
+                "search_tool_name": "kb",
+                "litellm_params": {
+                    "search_provider": "agentcore",
+                    "api_base": _AGENTCORE_GATEWAY,
+                    **_AWS_DEPLOYMENT_CREDENTIALS,
+                    **({"configurable_clientside_auth_params": opt_ins} if opt_ins is not None else {}),
+                },
+            }
+        ],
+    )
+
+    await router.asearch(
+        search_tool_name="kb", query="q", aws_region_name="us-west-2", metadata=_proxy_caller_metadata()
+    )
+
+    assert f"/{signed_region}/bedrock-agentcore/aws4_request" in gateway.calls[0].request.headers["authorization"]
 
 
 @pytest.mark.asyncio
@@ -2718,3 +2995,44 @@ async def test_anthropic_shaped_caller_key_stays_on_openai_without_an_anthropic_
     models: Final = frozenset(json.loads(call.request.content)["model"] for call in route.calls)
     authorizations: Final = frozenset(call.request.headers["authorization"] for call in route.calls)
     assert (models, authorizations) == (expected_models, frozenset({f"Bearer {_CALLER_ANTHROPIC_KEY}"}))
+
+
+def _router_with_default_fallbacks() -> Router:
+    return Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": "openai/gpt-4o-mini", "mock_response": f"{name} answer"}}
+            for name in ("primary", "default", "explicit")
+        ],
+        default_fallbacks=["default"],
+        fallbacks=[{"audio": []}],
+    )
+
+
+def _fallback_answer_and_wildcards(router: Router) -> tuple[str | None, list[object]]:
+    response: Final = router.completion(
+        model="primary", messages=[{"role": "user", "content": "hi"}], mock_testing_fallbacks=True
+    )
+    return response.choices[0].message.content, [entry for entry in router.settings().fallbacks or [] if "*" in entry]
+
+
+@pytest.mark.parametrize("change", ["settings", "assign"])
+@pytest.mark.parametrize(
+    ("updated_fallbacks", "expected_model"),
+    [
+        ([{"audio": []}], "default"),
+        ([{"audio": []}, {"*": ["explicit"]}], "explicit"),
+        ([], "default"),
+    ],
+)
+def test_default_fallbacks_survive_a_fallbacks_settings_update(
+    change: Literal["settings", "assign"], updated_fallbacks: list[dict[str, list[str]]], expected_model: str
+) -> None:
+    router: Final = _router_with_default_fallbacks()
+
+    router.apply(
+        ChangeSet(settings={"fallbacks": updated_fallbacks})
+        if change == "settings"
+        else ChangeSet(assign={"fallbacks": updated_fallbacks})
+    )
+
+    assert _fallback_answer_and_wildcards(router) == (f"{expected_model} answer", [{"*": [expected_model]}])

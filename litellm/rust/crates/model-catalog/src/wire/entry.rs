@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use litellm_cost::money::{Multiplier, UnitPrice};
+use litellm_cost::money::{DiscountMultiplier, Multiplier, UnitPrice};
 use serde_json::{Map, Value};
 
 use crate::error::{Error, Repr, pointer_for_key};
@@ -28,6 +28,8 @@ pub struct EntryWire {
     pub residency_uplift_eu: Option<Multiplier>,
     pub residency_uplift_us: Option<Multiplier>,
     pub fedramp_uplift: Option<Multiplier>,
+    pub completion_window_discount_2h: Option<DiscountMultiplier>,
+    pub completion_window_discount_8h: Option<DiscountMultiplier>,
     pub scheduled: Option<Vec<ScheduledChange>>,
     pub unknown: Fields,
     pub problems: Vec<Error>,
@@ -66,6 +68,12 @@ impl EntryWire {
                 self.residency_uplift_us = reader.value(path(), value)
             }
             "fedramp_uplift_multiplier" => self.fedramp_uplift = reader.value(path(), value),
+            "background_completion_window_discount_multiplier_2h" => {
+                self.completion_window_discount_2h = reader.value(path(), value)
+            }
+            "background_completion_window_discount_multiplier_8h" => {
+                self.completion_window_discount_8h = reader.value(path(), value)
+            }
             "scheduled_pricing" => self.scheduled = reader.value(path(), value),
             _ => self.read_open_key(reader, key, value),
         }

@@ -3,6 +3,7 @@ import {
   getGuardrailInfo,
   getGuardrailProviderSpecificParams,
   getGuardrailUISettings,
+  modelAvailableCall,
   updateGuardrailCall,
 } from "@/components/networking";
 import { copyToClipboard as utilCopyToClipboard } from "@/utils/dataUtils";
@@ -43,8 +44,16 @@ import {
   supportsDirectionalLoggingOnlyScope,
   toModeArray,
 } from "./guardrail_info_helpers";
-import { buildGuardrailUpdatePayload, guardrailInfoToFormValues } from "./guardrailInfoMapper";
+import {
+  buildGuardrailUpdatePayload,
+  guardrailInfoToFormValues,
+  llmJudgeFormValues,
+  llmJudgeUpdate,
+  withLatestOptionalParams,
+} from "./guardrailInfoMapper";
 import { createGuardrailInfoSchema } from "./guardrailInfoSchema";
+import { llmJudgeCriteriaProblem, llmJudgeEditTolerance } from "./guardrailFormValidation";
+import LLMJudgeFields from "./llm_judge/LLMJudgeFields";
 import { GuardrailStreamScopeCaption, StreamScopeFormField } from "./StreamScopeFields";
 import GuardrailOptionalParams from "./guardrail_optional_params";
 import GuardrailProviderFields from "./guardrail_provider_fields";
@@ -78,15 +87,20 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
   const [loading, setLoading] = useState(true);
   const [isEditing, setIsEditing] = useState(false);
   const guardrailProvider = guardrailData?.litellm_params?.guardrail ?? null;
-  const schema = useMemo(
-    () =>
-      createGuardrailInfoSchema({
-        guardrailProvider,
-        providerParams: guardrailProviderSpecificParams,
-        t,
-      }),
-    [guardrailProvider, guardrailProviderSpecificParams, t],
-  );
+  const isLlmJudge = guardrailProvider === "llm_as_a_judge";
+  const hasOwnProviderEditor = isLlmJudge || guardrailProvider === "tool_permission";
+  const [availableModels, setAvailableModels] = useState<string[]>([]);
+  const storedJudgeModel = asText(guardrailData?.litellm_params?.judge_model);
+  const judgeModels = [...new Set([storedJudgeModel, ...availableModels].filter(Boolean))];
+  const schema = useMemo(() => {
+    const schemaOptions = {
+      guardrailProvider,
+      providerParams: guardrailProviderSpecificParams,
+      storedParams: guardrailData?.litellm_params,
+      t,
+    };
+    return createGuardrailInfoSchema(schemaOptions);
+  }, [guardrailProvider, guardrailProviderSpecificParams, guardrailData?.litellm_params, t]);
   const form = useZodForm(schema, { defaultValues: {} });
   const [selectedPiiEntities, setSelectedPiiEntities] = useState<string[]>([]);
   const [selectedPiiActions, setSelectedPiiActions] = useState<{ [key: string]: string }>({});
@@ -228,6 +242,13 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
   }, [accessToken]);
 
   useEffect(() => {
+    if (!accessToken || !isLlmJudge) return;
+    modelAvailableCall(accessToken, "", "")
+      .then((response) => setAvailableModels((response?.data ?? []).map((model: { id: string }) => model.id)))
+      .catch((error) => console.error("Error fetching models for the judge model picker:", error));
+  }, [accessToken, isLlmJudge]);
+
+  useEffect(() => {
     fetchGuardrailInfo();
     fetchGuardrailUISettings();
   }, [guardrailId, accessToken]);
@@ -240,7 +261,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
     Object.entries(mapped).forEach(([key, value]) => {
       setValue(key, value);
     });
-  }, [guardrailData, guardrailProviderSpecificParams, setValue]);
+  }, [guardrailData, setValue]);
 
   const resetToolPermissionEditor = useCallback(() => {
     if (guardrailData?.litellm_params?.guardrail === "tool_permission") {
@@ -286,6 +307,18 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
     try {
       if (!accessToken) return;
 
+      const criteriaProblem =
+        "criteria" in llmJudgeUpdate(values, guardrailData.litellm_params) &&
+        llmJudgeCriteriaProblem(
+          values.criteria ?? [],
+          t,
+          llmJudgeEditTolerance(guardrailData.litellm_params?.criteria),
+        );
+      if (criteriaProblem) {
+        toast.fromError(criteriaProblem);
+        return;
+      }
+
       const updateParams = {
         values,
         guardrailData,
@@ -305,7 +338,10 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
         return;
       }
 
-      await updateGuardrailCall(accessToken, guardrailId, updateData);
+      const payload = updateData.litellm_params?.optional_params
+        ? withLatestOptionalParams(updateParams, updateData, await getGuardrailInfo(accessToken, guardrailId))
+        : updateData;
+      await updateGuardrailCall(accessToken, guardrailId, payload);
       toast.success(t("guardrails.info.toasts.updated"));
       setHasUnsavedContentFilterChanges(false);
       fetchGuardrailInfo();
@@ -646,14 +682,22 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
                           onUnsavedChanges={setHasUnsavedContentFilterChanges}
                         />
 
-                        {(guardrailData.litellm_params?.guardrail === "tool_permission" ||
-                          guardrailProviderSpecificParams) && (
+                        {(hasOwnProviderEditor || guardrailProviderSpecificParams) && (
                           <SectionHeading>{t("guardrails.info.settings.sections.providerSettings")}</SectionHeading>
                         )}
 
-                        {guardrailData.litellm_params?.guardrail === "tool_permission" ? (
+                        {guardrailProvider === "tool_permission" && (
                           <ToolPermissionRulesEditor value={toolPermissionConfig} onChange={setToolPermissionConfig} />
-                        ) : (
+                        )}
+                        {isLlmJudge && (
+                          <LLMJudgeFields
+                            availableModels={judgeModels}
+                            control={form.control}
+                            descriptionRequired={false}
+                            weightTolerance={llmJudgeEditTolerance(guardrailData.litellm_params?.criteria)}
+                          />
+                        )}
+                        {!hasOwnProviderEditor && (
                           <>
                             {/* Provider-specific fields */}
                             <GuardrailProviderFields
@@ -712,6 +756,9 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
                               setIsEditing(false);
                               setHasUnsavedContentFilterChanges(false);
                               resetToolPermissionEditor();
+                              const savedJudgeValues = llmJudgeFormValues(guardrailData.litellm_params);
+                              Object.entries(savedJudgeValues).forEach(([key, value]) => setValue(key, value));
+                              form.clearErrors(Object.keys(savedJudgeValues));
                             }}
                           >
                             {t("guardrails.info.settings.cancel")}
