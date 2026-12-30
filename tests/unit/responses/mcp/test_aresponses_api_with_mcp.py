@@ -21,6 +21,7 @@ from mcp.types import Tool as MCPTool
 import litellm
 from litellm.exceptions import GuardrailRaisedException, MidStreamFallbackError
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_prompt_management import CustomPromptManagement
 from litellm.integrations.langfuse.langfuse import langfuse_trace_id, langfuse_trace_metadata
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.xai.common_utils import xai_reported_cost_in_usd
@@ -30,6 +31,7 @@ from litellm.proxy.utils import _estimate_dispatched_failure_usage, _failure_fie
 from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
 from litellm.responses.mcp.mcp_streaming_iterator import MCPEnhancedStreamingIterator
 from litellm.types.llms.openai import (
+    AllMessageValues,
     OpenAIMcpServerTool,
     ResponseCompletedEvent,
     ResponsesAPIResponse,
@@ -37,7 +39,8 @@ from litellm.types.llms.openai import (
     ToolParam,
 )
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
-from litellm.types.utils import ModelResponse, StandardLoggingPayload, Usage
+from litellm.types.prompts.init_prompts import PromptSpec
+from litellm.types.utils import ModelResponse, StandardCallbackDynamicParams, StandardLoggingPayload, Usage
 
 
 class MockUserAPIKeyAuth:
@@ -3715,3 +3718,301 @@ async def test_bridged_stream_auto_execute_bills_nothing_for_a_round_served_from
     assert [(row["response_cost"], row["cache_hit"]) for row in both_cached.logged] == [(0.0, True)]
     assert client.usage is not None
     assert client.usage.cost == pytest.approx(_bridged_round_cost(470, 4))
+
+
+class _InPlaceExtraBodyPromptManager(CustomPromptManagement):
+    def __init__(self) -> None:
+        super().__init__()
+        self.runs: Final[list[str]] = []
+
+    def should_run_prompt_management(
+        self,
+        prompt_id: str | None,
+        prompt_spec: PromptSpec | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+    ) -> bool:
+        return prompt_id == "extra-body-template"
+
+    def _render(self, non_default_params: dict[str, object]) -> dict[str, object]:
+        self.runs.append("render")
+        extra_body: Final = non_default_params.get("extra_body")
+        tags: Final = extra_body.get("tags") if isinstance(extra_body, dict) else None
+        if isinstance(tags, list):
+            tags.append("template")
+        non_default_params.update({"max_output_tokens": 64, "reasoning": {"effort": "low"}, "tool_choice": "auto"})
+        return non_default_params
+
+    def get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: dict[str, object],
+        prompt_id: str | None,
+        prompt_variables: dict[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        prompt_spec: PromptSpec | None = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        return model, messages, self._render(non_default_params)
+
+    async def async_get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: dict[str, object],
+        prompt_id: str | None,
+        prompt_variables: dict[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        litellm_logging_obj: Logging,
+        prompt_spec: PromptSpec | None = None,
+        tools: list[dict] | None = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        return model, messages, self._render(non_default_params)
+
+
+class _ReasoningEffortPromptManager(_InPlaceExtraBodyPromptManager):
+    def _render(self, non_default_params: dict[str, object]) -> dict[str, object]:
+        self.runs.append("render")
+        return {**non_default_params, "reasoning_effort": "low"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize(
+    ("callers_effort", "sent_effort"), [(None, "low"), ("high", "high")], ids=["template_only", "caller_wins"]
+)
+async def test_every_gateway_mcp_round_sends_the_prompt_managers_reasoning_effort_unless_the_caller_set_one(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    callers_effort: str | None,
+    sent_effort: str,
+) -> None:
+    route: Final = _serve_rounds(respx_mock, monkeypatch, (_ROUND_ONE_BODY, _ROUND_TWO_BODY))
+    prompt_manager: Final = _ReasoningEffortPromptManager()
+    monkeypatch.setattr(litellm, "callbacks", [prompt_manager])
+    request: Final = {
+        "model": "openai/gpt-5.6",
+        "input": "Call echo with PING",
+        "tools": [dict(_ECHO_MCP_TOOL)],
+        "api_key": "<API_KEY>",
+        "api_base": "https://mcp-rounds.example.com/v1",
+        "prompt_id": "extra-body-template",
+        **({"reasoning_effort": callers_effort} if callers_effort is not None else {}),
+    }
+
+    with _echo_tool_served("PING"):
+        if is_async:
+            await litellm.aresponses(**request)
+        else:
+            litellm.responses(**request)
+
+    sent_bodies: Final = tuple(json.loads(call.request.content) for call in route.calls)
+    assert [(body.get("reasoning") or {}).get("effort") for body in sent_bodies] == [sent_effort, sent_effort]
+    assert prompt_manager.runs == ["render"]
+
+
+class _CacheKeyPromptManager(_InPlaceExtraBodyPromptManager):
+    def _render(self, non_default_params: dict[str, object]) -> dict[str, object]:
+        self.runs.append("render")
+        return {**non_default_params, "prompt_cache_key": "template-key"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize(
+    ("callers_key", "sent_key"), [(None, "template-key"), ("caller-key", "caller-key")], ids=["template_only", "caller_wins"]
+)
+async def test_every_gateway_mcp_round_keeps_a_field_the_caller_set_over_the_prompt_managers(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    callers_key: str | None,
+    sent_key: str,
+) -> None:
+    route: Final = _serve_rounds(respx_mock, monkeypatch, (_ROUND_ONE_BODY, _ROUND_TWO_BODY))
+    monkeypatch.setattr(litellm, "callbacks", [_CacheKeyPromptManager()])
+    request: Final = {
+        "model": "openai/gpt-5.6",
+        "input": "Call echo with PING",
+        "tools": [dict(_ECHO_MCP_TOOL)],
+        "api_key": "<API_KEY>",
+        "api_base": "https://mcp-rounds.example.com/v1",
+        "prompt_id": "extra-body-template",
+        **({"prompt_cache_key": callers_key} if callers_key is not None else {}),
+    }
+
+    with _echo_tool_served("PING"):
+        if is_async:
+            await litellm.aresponses(**request)
+        else:
+            litellm.responses(**request)
+
+    assert [json.loads(call.request.content).get("prompt_cache_key") for call in route.calls] == [sent_key, sent_key]
+
+
+def _chat_model_that_calls_echo_once(request: httpx.Request) -> httpx.Response:
+    body: Final = json.loads(request.content)
+    answered: Final = any(message["role"] == "tool" for message in body["messages"])
+    message: Final = (
+        {"role": "assistant", "content": "ECHO:PING"}
+        if answered
+        else {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_echo",
+                    "type": "function",
+                    "function": {"name": body["tools"][0]["function"]["name"], "arguments": '{"value": "PING"}'},
+                }
+            ],
+        }
+    )
+    return httpx.Response(
+        200,
+        json={
+            "id": "chat-1",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "fake",
+            "choices": [{"index": 0, "message": message, "finish_reason": "stop" if answered else "tool_calls"}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+async def test_every_chat_bridged_gateway_mcp_round_sends_an_allowed_template_reasoning_effort(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    route: Final = respx_mock.post("https://llm.test/v1/chat/completions").mock(
+        side_effect=_chat_model_that_calls_echo_once
+    )
+    monkeypatch.setattr(litellm, "callbacks", [_ReasoningEffortPromptManager()])
+    request: Final = {
+        "model": "custom_openai/fake",
+        "input": "Call echo with PING",
+        "tools": [dict(_ECHO_MCP_TOOL)],
+        "api_key": "<API_KEY>",
+        "api_base": "https://llm.test/v1",
+        "prompt_id": "extra-body-template",
+        "allowed_openai_params": ["reasoning_effort"],
+    }
+
+    with _echo_tool_served("PING"):
+        if is_async:
+            await litellm.aresponses(**request)
+        else:
+            litellm.responses(**request)
+
+    assert [json.loads(call.request.content).get("reasoning_effort") for call in route.calls] == ["low", "low"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+async def test_every_gateway_mcp_round_sends_what_the_prompt_manager_set_once(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    route: Final = _serve_rounds(respx_mock, monkeypatch, (_ROUND_ONE_BODY, _ROUND_TWO_BODY))
+    prompt_manager: Final = _InPlaceExtraBodyPromptManager()
+    monkeypatch.setattr(litellm, "callbacks", [prompt_manager])
+    request: Final = {
+        "model": "openai/gpt-5.6",
+        "input": "Call echo with PING",
+        "tools": [dict(_ECHO_MCP_TOOL)],
+        "api_key": "<API_KEY>",
+        "api_base": "https://mcp-rounds.example.com/v1",
+        "prompt_id": "extra-body-template",
+        "extra_body": {"tags": ["caller"]},
+    }
+
+    with _echo_tool_served("PING"):
+        if is_async:
+            await litellm.aresponses(**request)
+        else:
+            litellm.responses(**request)
+
+    sent_bodies: Final = tuple(json.loads(call.request.content) for call in route.calls)
+    assert [(body["tags"], body["max_output_tokens"], body.get("reasoning")) for body in sent_bodies] == [
+        (["caller", "template"], 64, {"effort": "low"})
+    ] * 2
+    assert sent_bodies[0]["tool_choice"] == "auto"
+    assert prompt_manager.runs == ["render"]
+
+
+def _anthropic_model_that_calls_echo_once(request: httpx.Request) -> httpx.Response:
+    body: Final = json.loads(request.content)
+    answered: Final = any(
+        isinstance(message.get("content"), list)
+        and any(block.get("type") == "tool_result" for block in message["content"])
+        for message in body["messages"]
+    )
+    content: Final = (
+        [{"type": "text", "text": "ECHO:PING"}]
+        if answered
+        else [{"type": "tool_use", "id": "toolu_1", "name": body["tools"][0]["name"], "input": {"value": "PING"}}]
+    )
+    return httpx.Response(
+        200,
+        json={
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-haiku-5-5",
+            "content": content,
+            "stop_reason": "end_turn" if answered else "tool_use",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 5, "output_tokens": 2},
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize(
+    "deployment",
+    [
+        {"model": "anthropic/claude-haiku-5-5", "allowed_openai_params": ["reasoning_effort"]},
+        {
+            "model": "azure_ai/claude-house-sonnet",
+            "api_base": "https://foundry.test/anthropic",
+            "base_model": "azure_ai/claude-sonnet-4-6",
+            "allowed_openai_params": ["reasoning_effort"],
+        },
+    ],
+    ids=["named_model", "base_model"],
+)
+async def test_a_gateway_mcp_round_never_sends_an_allowed_param_the_provider_already_maps(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool, deployment: dict[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    route: Final = respx_mock.post(url__regex=r"https://(api\.anthropic\.com|foundry\.test/anthropic)/v1/messages").mock(
+        side_effect=_anthropic_model_that_calls_echo_once
+    )
+    request: Final = {
+        **deployment,
+        "input": "Call echo with PING",
+        "tools": [dict(_ECHO_MCP_TOOL)],
+        "api_key": "<API_KEY>",
+        "reasoning": {"effort": "medium"},
+    }
+
+    with _echo_tool_served("PING"):
+        if is_async:
+            await litellm.aresponses(**request)
+        else:
+            litellm.responses(**request)
+
+    assert ["reasoning_effort" in json.loads(call.request.content) for call in route.calls] == [False, False]
