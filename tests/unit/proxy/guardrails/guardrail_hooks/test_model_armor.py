@@ -7331,36 +7331,45 @@ async def test_post_call_blocks_a_messages_reply_its_rewrite_leaves_only_whitesp
     assert exc_info.value.status_code == 400
 
 
+@pytest.mark.parametrize("text_rewrite", [" ", ""], ids=["whitespace", "every-finding-removed"])
 @pytest.mark.asyncio
-async def test_post_call_blocks_a_responses_reply_its_rewrite_leaves_only_line_breaks():
-    guardrail, _ = _messages_guardrail([{"sanitizationResult": _armor_redaction("\n")}], mask_response_content=True)
-    response: Final = ResponsesAPIResponse(
-        id="resp_1",
-        created_at=0,
-        model="gpt-4o-mini",
-        object="response",
-        output=[
-            {
-                "type": "message",
-                "id": "msg_1",
-                "status": "completed",
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": "jane@example.com\njane.doe@example.com", "annotations": []}],
-            }
+async def test_post_call_keeps_a_messages_tool_call_whose_text_masks_to_nothing(text_rewrite: str):
+    guardrail, handler = _messages_guardrail(
+        [
+            {"sanitizationResult": _armor_redaction("the text and the tool call, rewritten")},
+            {"sanitizationResult": _armor_redaction(text_rewrite)},
         ],
-        parallel_tool_calls=False,
-        tool_choice="auto",
-        tools=[],
+        mask_response_content=True,
+    )
+    reply: Final = _messages_reply(
+        {"type": "text", "text": "jane@example.com jane.doe@example.com"}, _LOOKUP_TOOL_USE, stop_reason="tool_use"
     )
 
+    await _run_messages_post_call(guardrail, reply)
+
+    assert len(handler.calls) == 2
+    assert reply["content"] == [_LOOKUP_TOOL_USE]
+
+
+@pytest.mark.asyncio
+async def test_post_call_blocks_a_messages_reply_model_armor_removed_every_finding_from():
+    guardrail, _ = _messages_guardrail([{"sanitizationResult": _armor_redaction("")}], mask_response_content=True)
+
     with pytest.raises(HTTPException) as exc_info:
-        await guardrail.async_post_call_success_hook(
-            data={"model": "gpt-4o-mini", "metadata": {"guardrails": ["model-armor-test"]}},
-            user_api_key_dict=UserAPIKeyAuth(),
-            response=response,
-        )
+        await _run_messages_post_call(guardrail, _messages_reply({"type": "text", "text": "jane@example.com"}))
 
     assert exc_info.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_post_call_scans_a_messages_tool_call_that_carries_no_input():
+    guardrail, handler = _messages_guardrail([_flagged_armor_response()])
+    tool_call: Final = {"type": "tool_use", "id": "toolu_1", "name": "lookup_jane_doe"}
+
+    with pytest.raises(HTTPException):
+        await _run_messages_post_call(guardrail, _messages_reply(tool_call, stop_reason="tool_use"))
+
+    assert "lookup_jane_doe" in _texts_sent_to_armor(handler)[0]
 
 
 @pytest.mark.asyncio

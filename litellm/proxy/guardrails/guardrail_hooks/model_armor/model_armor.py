@@ -179,17 +179,28 @@ def _anthropic_tool_use_ids(blocks: Sequence[object]) -> frozenset[str]:
     )
 
 
-def _anthropic_tool_call_text(index: int, block: object) -> str | None:
+def _anthropic_tool_call_text(block: object) -> str | None:
     fields: Final = as_str_mapping(block)
     if fields is None or fields.get("type") not in _ANTHROPIC_TOOL_CALL_BLOCK_TYPES:
         return None
-    return json.dumps(litellm.AnthropicConfig.convert_tool_use_to_openai_format(dict(fields), index))
+    return json.dumps(dict(fields), default=str)
 
 
 def _anthropic_reply_text(blocks: Sequence[object]) -> str:
     """Text to scan in a Messages reply: what chat scans for the same turn, its text then its tool calls."""
-    tool_calls: Final = (_anthropic_tool_call_text(index, block) for index, block in enumerate(blocks))
+    tool_calls: Final = map(_anthropic_tool_call_text, blocks)
     return "\n".join(filter(None, (_anthropic_message_text(blocks), *tool_calls)))
+
+
+_THINKING_BLOCK_TYPES: Final = frozenset({"thinking", "redacted_thinking"})
+
+
+def _delivers_content(blocks: Sequence[object]) -> bool:
+    """Whether a reply holds anything but thinking, which a client cannot use as an answer on its own."""
+    return any(
+        (fields := as_str_mapping(block)) is not None and fields.get("type") not in _THINKING_BLOCK_TYPES
+        for block in blocks
+    )
 
 
 @runtime_checkable
@@ -239,6 +250,18 @@ class _ModelArmorResponse(TypedDict):
     sanitizationResult: NotRequired[ReadOnly[_SanitizationResult]]
     sanitizedText: NotRequired[ReadOnly[str | None]]
     text: NotRequired[ReadOnly[str | None]]
+
+
+def _removed_every_finding(filt: _Filter) -> bool:
+    sdp: Final = filt.get("sdpFilterResult")
+    deidentify: Final = sdp.get("deidentifyResult") if sdp else None
+    data: Final = deidentify.get("data") if deidentify else None
+    return (
+        deidentify is not None
+        and deidentify.get("matchState") == "MATCH_FOUND"
+        and data is not None
+        and data.get("text") == ""
+    )
 
 
 class _ModelArmorResponseRoot(RootModel[_ModelArmorResponse]):
@@ -1077,10 +1100,13 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 request_data=request_data,
             )
 
+            anthropic_blocks: Final = _anthropic_message_blocks(response)
             blocked: Final = (
                 self._blocks_unmaskable_response(armor_response)
-                if isinstance(response, ResponsesAPIResponse) or _anthropic_message_blocks(response) is not None
+                if isinstance(response, ResponsesAPIResponse)
                 else self._should_block_content(armor_response, allow_sanitization=self.mask_response_content)
+                if anthropic_blocks is None
+                else self._blocks_messages_reply(armor_response, anthropic_blocks, content)
             )
             self._log_post_call_armor_response(data, armor_response, blocked=blocked)
 
@@ -1096,15 +1122,17 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 )
 
             # If mask_response_content is enabled, update response with sanitized content
-            if self.mask_response_content:
+            if self.mask_response_content and anthropic_blocks is not None:
+                messages_rewrite: Final = self._messages_rewrite(armor_response)
+                if messages_rewrite is not None and messages_rewrite != content:
+                    await self._mask_anthropic_message_text(response, content, messages_rewrite, request_data)
+            elif self.mask_response_content:
                 sanitized_content: Final = self._get_sanitized_content(armor_response)
                 if sanitized_content and sanitized_content != content:
                     if isinstance(response, ResponsesAPIResponse):
                         await self._mask_responses_message_text(response, content, sanitized_content, request_data)
                     if isinstance(response, litellm.ModelResponse):
                         self._apply_sanitized_content(response, sanitized_content)
-                    if isinstance(response, dict):
-                        await self._mask_anthropic_message_text(response, content, sanitized_content, request_data)
 
         except ModelArmorAPIError as e:
             self._raise_if_fail_closed(e)
@@ -1192,9 +1220,9 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         if not message_text:
             return
         message_sanitized: Final = (
-            sanitized if message_text == scanned else await self._rescanned_message_text(message_text, request_data)
+            sanitized if message_text == scanned else await self._rescanned_messages_text(message_text, request_data)
         )
-        if not message_sanitized or message_sanitized == message_text:
+        if message_sanitized is None or message_sanitized == message_text:
             return
         response["content"] = _anthropic_masked_blocks(blocks, message_sanitized)  # rebind-ok: the masked reply
         if "stop_details" in message:
@@ -1243,10 +1271,46 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         return self._get_sanitized_content(armor_response)
 
     def _blocks_unmaskable_response(self, armor_response: _ModelArmorResponse) -> bool:
-        rewrite: Final = self._get_sanitized_content(armor_response) or ""
         return self._should_block_content(armor_response, allow_sanitization=self.mask_response_content) or (
-            not rewrite.strip() and self._has_deidentify_match(armor_response)
+            not self._get_sanitized_content(armor_response) and self._has_deidentify_match(armor_response)
         )
+
+    def _messages_rewrite(self, armor_response: _ModelArmorResponse) -> str | None:
+        """Model Armor's rewrite of a Messages reply, an empty string when it removed every finding, else None."""
+        sanitized: Final = self._get_sanitized_content(armor_response)
+        if sanitized:
+            return sanitized
+        return "" if any(map(_removed_every_finding, self._filter_result_items(armor_response))) else None
+
+    def _blocks_unmaskable_messages_scan(self, armor_response: _ModelArmorResponse) -> bool:
+        return self._should_block_content(armor_response, allow_sanitization=self.mask_response_content) or (
+            self._has_deidentify_match(armor_response) and self._messages_rewrite(armor_response) is None
+        )
+
+    def _blocks_messages_reply(
+        self, armor_response: _ModelArmorResponse, blocks: Sequence[object], scanned: str
+    ) -> bool:
+        """Whether a Messages reply is refused: a finding masking cannot rewrite, or a rewrite that leaves the client
+        nothing but thinking. A reply whose scan took in a tool call always keeps that call, so it is never empty."""
+        if self._blocks_unmaskable_messages_scan(armor_response):
+            return True
+        rewrite: Final = self._messages_rewrite(armor_response) if self.mask_response_content else None
+        if rewrite is None or _anthropic_message_text(blocks) != scanned:
+            return False
+        return not _delivers_content(_anthropic_masked_blocks(blocks, rewrite))
+
+    async def _rescanned_messages_text(self, message_text: str, request_data: Mapping[str, object]) -> str | None:
+        armor_response: Final = await self.make_model_armor_request(
+            content=message_text, source="model_response", request_data=request_data
+        )
+        blocked: Final = self._blocks_unmaskable_messages_scan(armor_response)
+        self._log_post_call_armor_response(request_data, armor_response, blocked=blocked)
+        if blocked:
+            raise HTTPException(
+                status_code=400,
+                detail=self._build_block_error_detail("Response blocked by Model Armor", armor_response),
+            )
+        return self._messages_rewrite(armor_response)
 
     @staticmethod
     def _responses_message_text(response: ResponsesAPIResponse) -> str:
