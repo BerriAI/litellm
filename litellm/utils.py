@@ -7921,6 +7921,20 @@ def _get_model_info_from_model_cost(key: str) -> dict[str, object]:
     return litellm.model_cost[key]
 
 
+def model_cost_row_provider(model: str) -> str | None:
+    """The provider named by the model's own ``litellm.model_cost`` row, when it has one."""
+    key: Final = get_model_cost_key(model)
+    provider: Final = None if key is None else _get_model_info_from_model_cost(key).get("litellm_provider")
+    return provider if isinstance(provider, str) else None
+
+
+def model_cost_row_flag(model: str, flag: str) -> bool | None:
+    """What the model's own ``litellm.model_cost`` row says for a true or false field, None when it does not say."""
+    key: Final = get_model_cost_key(model)
+    value: Final = None if key is None else _get_model_info_from_model_cost(key).get(flag)
+    return value if isinstance(value, bool) else None
+
+
 def _check_provider_match(model_info: dict, custom_llm_provider: str | None) -> bool:
     """
     Check if the model info provider matches the custom provider.
