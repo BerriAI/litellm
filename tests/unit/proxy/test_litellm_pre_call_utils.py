@@ -1312,7 +1312,7 @@ def test_logged_user_config_sent_as_text_masks_the_key_inside_it() -> None:
 
 
 def test_logged_user_config_sent_as_bracketed_form_fields_masks_each_key() -> None:
-    secrets: Final = {name: uuid.uuid4().hex for name in ("api_key", "url_query")}
+    secrets: Final = {name: uuid.uuid4().hex for name in ("api_key", "url_query", "list_value")}
     logged: Final = with_masked_user_config(
         {
             "model": "whisper-1",
@@ -1320,6 +1320,7 @@ def test_logged_user_config_sent_as_bracketed_form_fields_masks_each_key() -> No
             "user_config[model_list][][litellm_params][model]": "openai/whisper-1",
             "user_config[model_list][][litellm_params][api_key]": secrets["api_key"],
             "user_config[model_list][][litellm_params][api_base]": f"https://gw.example/v1?key={secrets['url_query']}",
+            "user_config[model_list][][litellm_params][extra_headers][Authorization][]": secrets["list_value"],
         }
     )
 
