@@ -778,6 +778,43 @@ async def test_a_keyless_call_under_a_broader_entry_follows_the_entry_that_forwa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("registered", "configured"),
+    [
+        ([_OPEN_CHILD | {"auth": True}], [_OPEN_CHILD]),
+        ([_PROTECTED_PARENT, _OPEN_CHILD], [_OPEN_CHILD]),
+    ],
+    ids=["child-registered-with-auth", "registered-parent-gone-from-config"],
+)
+async def test_a_keyless_call_stays_closed_while_the_registered_routes_lag_the_config(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    registered: list[dict[str, object]],
+    configured: list[dict[str, object]],
+) -> None:
+    app: Final = FastAPI(exception_handlers={ProxyException: openai_exception_handler})
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", _MASTER_KEY_STUB)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"pass_through_endpoints": registered})
+    for entry in registered:
+        await _register_pass_through_endpoint(endpoint=entry, app=app, premium_user=False, visited_endpoints=set())
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"pass_through_endpoints": configured})
+    parent: Final = respx_mock.route(url__startswith=_PARENT_UPSTREAM).respond(json={"from": "parent"})
+    child: Final = respx_mock.get(_CHILD_UPSTREAM).respond(json={"from": "child"})
+
+    try:
+        with TestClient(app) as client:
+            response: Final = client.get("/nested/inner")
+    finally:
+        for entry in registered:
+            InitPassThroughEndpointHelpers.remove_endpoint_routes(endpoint_id=str(entry["id"]))
+
+    assert response.status_code == 401, response.text
+    assert not parent.called
+    assert not child.called
+
+
+@pytest.mark.asyncio
 async def test_an_open_entry_at_a_builtin_websocket_path_does_not_open_it(monkeypatch: pytest.MonkeyPatch) -> None:
     from starlette.websockets import WebSocket
 
