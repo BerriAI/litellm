@@ -1831,6 +1831,56 @@ def test_get_combined_tool_content_joins_a_tool_name_split_across_deltas_and_kee
     assert [tool_call.custom.name for tool_call in combined[3:]] == [expected_name] * 2
 
 
+def test_get_combined_tool_content_resets_arguments_and_provider_fields_when_an_index_is_reused() -> None:
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
+    chunks: Final = [
+        _tool_call_delta_chunk(
+            {
+                "index": 0,
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": '{"city":"Paris"}'},
+                "provider_specific_fields": {"thought_signature": "sig_1"},
+            }
+        ),
+        _tool_call_delta_chunk(
+            {
+                "index": 0,
+                "id": "call_2",
+                "type": "function",
+                "function": {"name": "get_local_time", "arguments": '{"tz":"UTC"}'},
+            }
+        ),
+    ]
+
+    combined: Final = processor.get_combined_tool_content(chunks)
+
+    assert len(combined) == 1
+    assert combined[0].id == "call_2"
+    assert combined[0].function.name == "get_local_time"
+    assert combined[0].function.arguments == '{"tz":"UTC"}'
+    assert getattr(combined[0], "provider_specific_fields", None) is None
+
+
+def test_get_combined_tool_content_resets_custom_input_when_an_index_is_reused() -> None:
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
+    chunks: Final = [
+        _tool_call_delta_chunk(
+            {"index": 0, "id": "call_1", "custom": {"name": "run_first", "input": '{"value":"old"}'}}
+        ),
+        _tool_call_delta_chunk(
+            {"index": 0, "id": "call_2", "custom": {"name": "run_second", "input": '{"value":"new"}'}}
+        ),
+    ]
+
+    combined: Final = processor.get_combined_tool_content(chunks)
+
+    assert len(combined) == 1
+    assert combined[0].id == "call_2"
+    assert combined[0].custom.name == "run_second"
+    assert combined[0].custom.input == '{"value":"new"}'
+
+
 def test_get_combined_tool_content_keeps_the_last_name_when_an_upstream_reuses_an_index_for_another_call() -> None:
     from types import SimpleNamespace
 

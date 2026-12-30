@@ -792,7 +792,10 @@ class ChunkProcessor:
     @staticmethod
     def _iter_tool_call_fragments(
         tool_call_chunks: Sequence["_ToolCallChunk"],
-    ) -> Iterator[tuple[_ToolCallKey, str, str]]:
+    ) -> Iterator[tuple[_ToolCallKey, int, str, str]]:
+        last_ids: dict[_ToolCallKey, object] = {}
+        generations: dict[_ToolCallKey, int] = {}
+
         for chunk in tool_call_chunks:
             for choice in chunk["choices"]:
                 delta = choice.get("delta")
@@ -805,36 +808,46 @@ class ChunkProcessor:
                     if isinstance(tool_call, dict):
                         key = (choice_index, tool_call.get("index", 0))
                         function = tool_call.get("function")
-                        if isinstance(function, dict):
-                            if fragment_arguments := function.get("arguments"):
-                                yield key, "arguments", fragment_arguments
-                        elif function_arguments := getattr(function, "arguments", None):
-                            yield key, "arguments", function_arguments
                         custom = tool_call.get("custom")
-                        if isinstance(custom, dict) and (custom_input := custom.get("input")):
-                            yield key, "custom_input", custom_input
                     else:
                         key = (choice_index, getattr(tool_call, "index", 0))
                         function = getattr(tool_call, "function", None)
-                        if object_arguments := getattr(function, "arguments", None):
-                            yield key, "arguments", object_arguments
                         custom = getattr(tool_call, "custom", None)
-                        if object_custom_input := getattr(custom, "input", None):
-                            yield key, "custom_input", object_custom_input
+
+                    delta_id = _field_of(tool_call, "id")
+                    delta_names = tuple(_iter_name_pieces(tool_call))
+                    if delta_names and delta_id and key in last_ids and last_ids[key] != delta_id:
+                        generations[key] = generations.get(key, 0) + 1
+                    if delta_id:
+                        last_ids[key] = delta_id
+                    generation = generations.get(key, 0)
+
+                    if isinstance(function, dict):
+                        if fragment_arguments := function.get("arguments"):
+                            yield key, generation, "arguments", fragment_arguments
+                    elif function_arguments := getattr(function, "arguments", None):
+                        yield key, generation, "arguments", function_arguments
+
+                    if isinstance(custom, dict):
+                        if custom_input := custom.get("input"):
+                            yield key, generation, "custom_input", custom_input
+                    elif object_custom_input := getattr(custom, "input", None):
+                        yield key, generation, "custom_input", object_custom_input
 
     @staticmethod
     def _join_fragments_by_key_and_field(
-        fragment_records: Iterator[tuple[_ToolCallKey, str, str]],
+        fragment_records: Iterator[tuple[_ToolCallKey, int, str, str]],
     ) -> Mapping[tuple[_ToolCallKey, str], str]:
-        def group_key(record: tuple[_ToolCallKey, str, str]) -> tuple[_ToolCallKey, str]:
-            return record[0], record[1]
+        current_generations: dict[_ToolCallKey, int] = {}
+        fragments: dict[tuple[_ToolCallKey, str], list[str]] = {}
 
-        return MappingProxyType(
-            {
-                key: "".join(fragment for _, _, fragment in group)
-                for key, group in groupby(sorted(fragment_records, key=group_key), key=group_key)
-            }
-        )
+        for key, generation, field, fragment in fragment_records:
+            if key in current_generations and current_generations[key] != generation:
+                fragments = {fragment_key: pieces for fragment_key, pieces in fragments.items() if fragment_key[0] != key}
+            current_generations[key] = generation
+            fragments.setdefault((key, field), []).append(fragment)
+
+        return MappingProxyType({key: "".join(pieces) for key, pieces in fragments.items()})
 
     def get_combined_tool_content(
         self, tool_call_chunks: Sequence["_ToolCallChunk"]
@@ -882,7 +895,12 @@ class ChunkProcessor:
                     if delta_names and delta_id and tool_call_map[index].id not in (None, delta_id):
                         name_pieces.pop((index, "name"), None)
                         name_pieces.pop((index, "custom_name"), None)
-                        tool_call_map[index] = replace(tool_call_map[index], type=None, caller=None)
+                        tool_call_map[index] = replace(
+                            tool_call_map[index],
+                            type=None,
+                            caller=None,
+                            provider_specific_fields=None,
+                        )
                     for name_kind, piece in delta_names:
                         name_pieces.setdefault((index, name_kind), []).append(piece)
 
