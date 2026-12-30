@@ -114,6 +114,55 @@ fn a_negative_minimum_billed_input_token_count_is_reported_on_its_row() {
 }
 
 #[rstest]
+fn per_turn_framing_counts_are_read_and_mergeable() {
+    let document = json!({
+        "fallback_generalizations": {"rules": [{"name": "family", "pattern": "^new-", "model_info": {}}]},
+        "Test": {
+            "litellm_provider": "test",
+            "token_count_user_turn_framing": 3,
+            "token_count_tool_call_framing": 22
+        }
+    });
+    let problems: Vec<String> = Catalog::problems(document.to_string().as_bytes())
+        .iter()
+        .map(report)
+        .collect();
+    assert!(problems.is_empty(), "{problems:#?}");
+    let catalog = catalog(document);
+    let model = Model::from_fields(catalog.lookup("Test").unwrap().entry.fields()).unwrap();
+    assert_eq!(model.attributes.token_count_user_turn_framing, Some(3));
+    assert_eq!(model.attributes.token_count_tool_call_framing, Some(22));
+}
+
+#[rstest]
+#[case::negative_user_turn("token_count_user_turn_framing", json!(-1))]
+#[case::user_turn_as_text("token_count_user_turn_framing", json!("19"))]
+#[case::fractional_user_turn("token_count_user_turn_framing", json!(1.5))]
+#[case::user_turn_as_a_flag("token_count_user_turn_framing", json!(true))]
+#[case::negative_tool_call("token_count_tool_call_framing", json!(-1))]
+#[case::tool_call_as_text("token_count_tool_call_framing", json!("22"))]
+#[case::fractional_tool_call("token_count_tool_call_framing", json!(1.5))]
+#[case::tool_call_as_a_flag("token_count_tool_call_framing", json!(true))]
+fn a_per_turn_framing_count_that_is_not_a_whole_number_fails_the_registry_check(
+    #[case] key: &str,
+    #[case] value: Value,
+) {
+    let document = json!({
+        "fallback_generalizations": {"rules": [{"name": "family", "pattern": "^new-", "model_info": {}}]},
+        "Test": {"litellm_provider": "test", key: value}
+    });
+    let problems: Vec<String> = Catalog::problems(document.to_string().as_bytes())
+        .iter()
+        .map(report)
+        .collect();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].starts_with(&format!("Test.{key}: invalid value")),
+        "{problems:?}"
+    );
+}
+
+#[rstest]
 fn unknown_keys_are_kept_raw_and_listed_as_unrecognized(fixture_catalog: Catalog) {
     let entry = fixture_catalog.lookup("Alpha").unwrap().entry;
     assert_eq!(
