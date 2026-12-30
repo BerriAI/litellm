@@ -4884,6 +4884,47 @@ def test_an_openai_config_default_fills_in_for_a_call_value_drop_params_removed(
 
 
 @pytest.mark.usefixtures("provider_config_defaults")
+@pytest.mark.parametrize(
+    "model, api_base, config_limit, call_params, sent",
+    [
+        (
+            "nscale/Qwen/Qwen3.8-27B",
+            "https://inference.api.nscale.com/v1",
+            {"max_completion_tokens": 40},
+            {"max_completion_tokens": 40, "drop_params": True},
+            {"max_completion_tokens": 40},
+        ),
+        (
+            "gpt-4.1-mini",
+            "https://api.openai.com/v1",
+            {"max_tokens": 200},
+            {"max_tokens": 300, "additional_drop_params": ["max_tokens"]},
+            {"max_tokens": 200},
+        ),
+    ],
+    ids=["drop-params-drops-the-call-limit", "additional-drop-params-drops-the-call-limit"],
+)
+def test_a_config_token_limit_fills_in_when_the_calls_own_limit_is_dropped(
+    model: str,
+    api_base: str,
+    config_limit: Mapping[str, int],
+    call_params: Mapping[str, object],
+    sent: Mapping[str, int],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(f"{api_base}/chat/completions").respond(json=_OPENAI_CHAT_ANSWER)
+    litellm.OpenAIConfig(**config_limit)
+
+    litellm.completion(
+        model=model, messages=[{"role": "user", "content": "hello"}], api_key="fake-key", api_base=api_base, **call_params
+    )
+
+    assert _sent_token_limits(route) == sent
+
+
+@pytest.mark.usefixtures("provider_config_defaults")
 def test_a_config_token_limit_a_provider_does_not_list_is_still_sent_under_drop_params(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):

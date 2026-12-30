@@ -1868,6 +1868,15 @@ def _unset_config_defaults(config: Mapping[str, object], request_args: Mapping[s
     }
 
 
+def _config_defaults_to_fill(config: Mapping[str, object], params: Mapping[str, object]) -> Mapping[str, object]:
+    limited: Final = not _TOKEN_LIMIT_ARGS.isdisjoint(params)
+    return {
+        name: value
+        for name, value in config.items()
+        if name not in params and not (limited and name in _TOKEN_LIMIT_ARGS)
+    }
+
+
 def _completion_arguments(values: Mapping[str, object]) -> Mapping[str, object]:
     return {name: value for name, value in values.items() if name in _COMPLETION_PARAMETERS}
 
@@ -1983,7 +1992,7 @@ def _complete_azure(ctx: CompletionDispatchContext) -> _CompletionDispatchResult
     if max_retries is not None:
         optional_params["max_retries"] = max_retries
 
-    optional_params.update({**ctx.raw_config_defaults, **optional_params})
+    optional_params.update(_config_defaults_to_fill(ctx.raw_config_defaults, optional_params))
 
     if litellm.AzureOpenAIO1Config().is_o_series_model(model=_azure_detection_model):
         response = azure_o1_chat_completions.completion(
@@ -2808,7 +2817,7 @@ def _complete_custom_openai(
         if openai_metadata is not None:
             optional_params["metadata"] = openai_metadata
 
-    optional_params.update({**ctx.raw_config_defaults, **optional_params})
+    optional_params.update(_config_defaults_to_fill(ctx.raw_config_defaults, optional_params))
 
     ## COMPLETION CALL
     try:
@@ -4915,14 +4924,11 @@ def _with_config_defaults(
             )
         )
     )
-    sent_raw: Final = unset.keys() - mapped
     return _CallParams(
         mapping_args=MappingProxyType(
             {**requested_args, **{name: value for name, value in unset.items() if name in mapped}}
         ),
-        raw_config_defaults=MappingProxyType(
-            {name: value for name, value in config.items() if name not in _TOKEN_LIMIT_ARGS or name in sent_raw}
-        ),
+        raw_config_defaults=MappingProxyType(dict(config)),
     )
 
 
