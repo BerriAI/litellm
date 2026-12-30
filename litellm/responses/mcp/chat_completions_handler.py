@@ -527,6 +527,7 @@ async def acompletion_with_mcp(
                             litellm_trace_id=self.litellm_trace_id,
                             request_tags=self.request_tags,
                             guardrail_context=context.guardrail_context,
+                            request_logging_obj=kwargs.get("litellm_logging_obj"),
                         )
 
             async def _prepare_follow_up_call(self):
@@ -717,6 +718,7 @@ async def acompletion_with_mcp(
             litellm_trace_id=context.litellm_trace_id,
             request_tags=request_tags,
             guardrail_context=context.guardrail_context,
+            request_logging_obj=logging_obj,
         )
 
         if not tool_results:

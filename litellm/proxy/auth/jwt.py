@@ -82,9 +82,17 @@ def _raise_if_denied(outcome: RustAuthOutcome) -> None:
         auth_denial.raise_denial(outcome)
 
 
-async def verify(settings: RustAuthSettings, token: str) -> dict[str, object]:
+async def verify(settings: RustAuthSettings, token: str, *, audience: Sequence[str] | None = None) -> dict[str, object]:
     """`auth_jwt`: the verified claims, or the proxy's error for a token it refuses."""
-    outcome: Final = await _drive(RustAuth.verify_jwt(token, time.time(), settings), token)
+    outcome: Final = await _drive(
+        RustAuth.verify_jwt(
+            token,
+            time.time(),
+            settings,
+            audience=None if audience is None else list(audience),
+        ),
+        token,
+    )
     _raise_if_denied(outcome)
     verified: Final = outcome.claims
     if verified is None:
@@ -125,6 +133,7 @@ async def authorize(
     headers: Mapping[str, str] | None = None,
     model: str | None = None,
     provisioning: bool,
+    audience: Sequence[str] | None = None,
 ) -> JWTAuthBuilderResult:
     """`JWTAuthManager.authorize_jwt`; `provisioning` is what `auth_builder` passes."""
     outcome: Final = await _drive(
@@ -132,6 +141,7 @@ async def authorize(
             core.request(token, route, request_method, headers=headers, model=model),
             settings,
             provisioning=provisioning,
+            audience=None if audience is None else list(audience),
         ),
         token,
         route,
@@ -190,6 +200,7 @@ def auth_from_result(result: JWTAuthBuilderResult, parent_otel_span: Span | None
         agent_id=result.get("agent_id"),
         user_tpm_limit=user.tpm_limit if user is not None and not admin else None,
         user_rpm_limit=user.rpm_limit if user is not None and not admin else None,
+        user_max_parallel_requests=user.max_parallel_requests if user is not None and not admin else None,
         user_model_max_budget=user.model_max_budget if user is not None and not admin else None,
         **team_grants(
             team_object=result["team_object"],
@@ -198,6 +209,8 @@ def auth_from_result(result: JWTAuthBuilderResult, parent_otel_span: Span | None
         ),
     )
     auth.managed_agent_context = result.get("managed_agent_context")
+    if auth.managed_agent_context is None:
+        auth.jwt_agent_id = auth.agent_id
     auth._managed_delegation_verified = (  # pyright: ignore[reportPrivateUsage]  # JWT admission produces the one-shot proof consumed by managed authorization
         auth.managed_agent_context is not None and auth.managed_agent_context.mode == "delegated"
     )

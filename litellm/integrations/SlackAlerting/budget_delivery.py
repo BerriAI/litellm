@@ -3,7 +3,7 @@
 import asyncio
 import hashlib
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Final, Literal, Protocol, TypeAlias
 from uuid import uuid4
@@ -14,7 +14,20 @@ from litellm._internal_context import service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.redis_cache import RedisCache
 
-DeliveryOutcome: TypeAlias = Literal["sent", "queued", "skipped", "failed"]
+
+@dataclass(frozen=True, slots=True)
+class RateLimited:
+    seconds: int
+
+    @classmethod
+    def from_headers(cls, headers: Mapping[str, str]) -> "RateLimited":
+        seconds: Final = headers.get("retry-after", "")
+        if seconds.isascii() and seconds.isdigit() and len(seconds) <= 10:
+            return cls(max(1, int(seconds)))
+        return cls(5)
+
+
+DeliveryOutcome: TypeAlias = Literal["sent", "skipped", "failed", "rejected"] | RateLimited
 DestinationSender: TypeAlias = Callable[[], Awaitable[DeliveryOutcome]]
 LeaseOutcome: TypeAlias = Literal["acquired", "contended", "unavailable"]
 RenewalOutcome: TypeAlias = Literal["renewed", "lost", "unavailable"]
@@ -133,7 +146,7 @@ class BudgetDelivery:
         self._sending.add(key)
         try:
             async with self._slots:
-                if await self._already_sent(key):
+                if await self.already_sent(key):
                     return "skipped"
                 owner: Final = str(uuid4())
                 try:
@@ -146,10 +159,10 @@ class BudgetDelivery:
                         else None
                     )
                     try:
-                        if await self._already_sent(key):
+                        if await self.already_sent(key):
                             return "skipped"
                         outcome: Final = await send()
-                        if outcome in ("sent", "queued"):
+                        if outcome == "sent":
                             await self._mark(key, ttl)
                         return outcome
                     finally:
@@ -178,16 +191,20 @@ class BudgetDelivery:
             except Exception:  # noqa: BLE001  # renewal failures must neither cancel the send nor expose secrets
                 verbose_proxy_logger.warning("Budget alert lease renewal failed; delivery remains best effort")
 
-    async def _already_sent(self, key: str) -> bool:
+    async def sent_until(self, key: str) -> float:
+        """When this key's sent marker expires, or 0 when nothing was sent in the reminder window."""
         try:
             with service_target(_TARGET):
                 expiry: Final = _MARKER.validate_python(
                     await self._cache.async_get_cache(key=key, _accept_entry=self._unexpired)
                 )
-            return self._unexpired(expiry)
+            return expiry if expiry is not None and self._unexpired(expiry) else 0.0
         except Exception:  # noqa: BLE001  # a broken marker cache must not prevent a best-effort alert
             verbose_proxy_logger.warning("Budget alert marker read failed")
-            return False
+            return 0.0
+
+    async def already_sent(self, key: str) -> bool:
+        return await self.sent_until(key) > 0
 
     @staticmethod
     def _unexpired(expiry: float | None) -> bool:

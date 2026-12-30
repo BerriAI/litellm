@@ -573,7 +573,7 @@ async def test_store_unified_object_id_drops_nul_characters_postgres_cannot_stor
     from litellm.types.llms.openai import ResponsesAPIResponse
 
     instance, store = _in_memory_managed_files()
-    creator = UserAPIKeyAuth(user_id="alice", team_id="team-alpha", api_key="hash-alice")
+    creator = UserAPIKeyAuth(user_id="alice", team_id="team-alpha", api_key="hash-alice", end_user_id="cust\x00omer")
     response = ResponsesAPIResponse(
         id="resp_nul",
         created_at=1,
@@ -602,6 +602,7 @@ async def test_store_unified_object_id_drops_nul_characters_postgres_cannot_stor
     assert stored["instructions"] == "be brief"
     assert stored["metadata"] == {"note": "keep this"}
     assert row["request_tags"].data == ["env:prod"]
+    assert "end_user_id" not in row
 
 
 @pytest.mark.asyncio

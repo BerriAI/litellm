@@ -180,3 +180,104 @@ async def test_add_shared_session_concurrent_recreation_uses_lock():
             # All should have the new session
             for d in results:
                 assert d.get("shared_session") is new_session
+
+
+@pytest.mark.asyncio
+async def test_per_deployment_keepalive_timeout_uses_separate_shared_sessions_and_closes_all():
+    import litellm.proxy.route_llm_request as route_module
+    from litellm.proxy import proxy_server as proxy_server_module
+    from litellm.proxy.route_llm_request import add_shared_session_to_data
+    from litellm.router import Router
+
+    route_module._shared_session_lock = None
+    proxy_server_module.shared_aiohttp_sessions.clear()
+
+    default_session = await proxy_server_module.initialize_shared_aiohttp_session()
+    assert default_session is not None
+    proxy_server_module.shared_aiohttp_session = default_session
+    proxy_server_module.shared_aiohttp_sessions[float(proxy_server_module.AIOHTTP_KEEPALIVE_TIMEOUT)] = default_session
+
+    router = Router(
+        model_list=[
+            {"model_name": "short-model", "litellm_params": {"model": "openai/gpt-4o", "keepalive_timeout": 2}},
+            {
+                "model_name": "short-model-2",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "keepalive_timeout": 2.0},
+            },
+            {"model_name": "long-model", "litellm_params": {"model": "openai/gpt-4o", "keepalive_timeout": 45}},
+            {"model_name": "zero-model", "litellm_params": {"model": "openai/gpt-4o", "keepalive_timeout": 0}},
+            {"model_name": "default-model", "litellm_params": {"model": "openai/gpt-4o"}},
+        ]
+    )
+
+    try:
+        short_data: dict[str, object] = {"model": "short-model"}
+        short_data_2: dict[str, object] = {"model": "short-model-2"}
+        long_data: dict[str, object] = {"model": "long-model"}
+        zero_data: dict[str, object] = {"model": "zero-model"}
+        default_data: dict[str, object] = {"model": "default-model"}
+
+        await add_shared_session_to_data(short_data, llm_router=router)
+        await add_shared_session_to_data(short_data_2, llm_router=router)
+        await add_shared_session_to_data(long_data, llm_router=router)
+        await add_shared_session_to_data(zero_data, llm_router=router)
+        await add_shared_session_to_data(default_data, llm_router=router)
+
+        short_session = short_data["shared_session"]
+        long_session = long_data["shared_session"]
+        zero_session = zero_data["shared_session"]
+
+        assert short_session is short_data_2["shared_session"]
+        assert short_session is not long_session
+        assert short_session is not default_session
+        assert long_session is not default_session
+        assert zero_session is not default_session
+        assert default_data["shared_session"] is default_session
+        assert short_session.connector._keepalive_timeout == 2.0
+        assert long_session.connector._keepalive_timeout == 45.0
+        assert zero_session.connector._keepalive_timeout == 0.0
+
+        await short_session.close()
+        recreated_data: dict[str, object] = {"model": "short-model"}
+        await add_shared_session_to_data(recreated_data, llm_router=router)
+        recreated_session = recreated_data["shared_session"]
+        assert recreated_session is not short_session
+        assert not recreated_session.closed
+        assert recreated_session.connector._keepalive_timeout == 2.0
+    finally:
+        tracked = list(proxy_server_module.shared_aiohttp_sessions.values())
+        await proxy_server_module.close_shared_aiohttp_sessions()
+        assert proxy_server_module.shared_aiohttp_session is None or proxy_server_module.shared_aiohttp_session.closed
+        assert len(proxy_server_module.shared_aiohttp_sessions) == 0
+        for session in tracked:
+            assert session.closed
+
+
+@pytest.mark.asyncio
+async def test_untrusted_request_body_keepalive_timeout_does_not_create_session():
+    import litellm.proxy.route_llm_request as route_module
+    from litellm.proxy import proxy_server as proxy_server_module
+    from litellm.proxy.route_llm_request import add_shared_session_to_data
+    from litellm.router import Router
+
+    route_module._shared_session_lock = None
+    proxy_server_module.shared_aiohttp_sessions.clear()
+
+    default_session = await proxy_server_module.initialize_shared_aiohttp_session()
+    assert default_session is not None
+    proxy_server_module.shared_aiohttp_session = default_session
+    proxy_server_module.shared_aiohttp_sessions[float(proxy_server_module.AIOHTTP_KEEPALIVE_TIMEOUT)] = default_session
+
+    router = Router(
+        model_list=[
+            {"model_name": "default-model", "litellm_params": {"model": "openai/gpt-4o"}},
+        ]
+    )
+
+    try:
+        forged_data: dict[str, object] = {"model": "default-model", "keepalive_timeout": 999}
+        await add_shared_session_to_data(forged_data, llm_router=router)
+        assert forged_data["shared_session"] is default_session
+        assert 999.0 not in proxy_server_module.shared_aiohttp_sessions
+    finally:
+        await proxy_server_module.close_shared_aiohttp_sessions()

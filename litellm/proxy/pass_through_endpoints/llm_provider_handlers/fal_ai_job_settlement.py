@@ -5,14 +5,14 @@ from typing import Final
 import httpx
 from pydantic import TypeAdapter, ValidationError
 
-from litellm.llms.custom_httpx.http_handler import (
-    get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # shared client factory has an untyped params dict
-)
-from litellm.llms.fal_ai.cost_calculator import (
+from litellm.cost.image.providers.fal_ai import (
     FAL_BILLABLE_UNITS_HEADER,
     fal_ai_passthrough_bills_from_result,
     fal_ai_queue_base,
     fal_ai_reports_billable_units,
+)
+from litellm.llms.custom_httpx.http_handler import (
+    get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # shared client factory has an untyped params dict
 )
 from litellm.types.llms.custom_http import httpxSpecialProvider
 

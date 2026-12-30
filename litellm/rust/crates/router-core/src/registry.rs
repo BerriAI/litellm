@@ -116,6 +116,8 @@ pub struct Deployment {
     pub extra: Map<String, Value>,
     /// The provider the host resolved for it, when it was built through the host.
     pub resolved_provider: Option<String>,
+    /// The configured `litellm_params.model` of a copy filled from a wildcard pattern.
+    pub filled_from: Option<String>,
 }
 
 impl Deployment {
@@ -140,6 +142,7 @@ impl Deployment {
             model_info: ModelInfo::from_raw(spec.model_info),
             extra: spec.extra,
             resolved_provider: spec.provider,
+            filled_from: None,
         })
     }
 
@@ -346,6 +349,15 @@ impl Deployment {
             || self.has_io_token_limits()
     }
 
+    /// What `total_tokens` adds to the deployment's per-minute tokens: all of them, less the
+    /// `cached_tokens` read from the provider's cache when `tpm_counts_cached_tokens` is false.
+    pub fn tpm_tokens(&self, total_tokens: u64, cached_tokens: u64) -> u64 {
+        match self.params.tpm_counts_cached_tokens {
+            Some(false) => total_tokens.saturating_sub(cached_tokens),
+            Some(true) | None => total_tokens,
+        }
+    }
+
     /// `deployment_has_io_token_limits`: `itpm` or `otpm` on the entry itself, in `litellm_params`
     /// or in `model_info`.
     pub fn has_io_token_limits(&self) -> bool {
@@ -373,19 +385,34 @@ pub(crate) fn routed_deployment(
     groups: &[String],
     request: &str,
 ) -> Arc<Deployment> {
+    filled_deployment(
+        deployment,
+        groups,
+        request,
+        cache_flags_left_to_the_catalog(&deployment.raw_params),
+    )
+}
+
+pub(crate) fn filled_deployment(
+    deployment: &Arc<Deployment>,
+    groups: &[String],
+    request: &str,
+    flags_left_to_the_catalog: &[&str],
+) -> Arc<Deployment> {
     let model = &deployment.params.model;
     if !model.contains('*') {
         return deployment.clone();
     }
     let named = deployment_model_name(groups, request, model);
     let mut routed = Deployment::clone(deployment);
-    for flag in cache_flags_left_to_the_catalog(&deployment.raw_params) {
+    for flag in flags_left_to_the_catalog {
         routed.model_info.raw.remove(*flag);
     }
     routed
         .raw_params
         .insert("model".to_owned(), Value::String(named.clone()));
     routed.params.model = named;
+    routed.filled_from = Some(model.clone());
     Arc::new(routed)
 }
 
@@ -866,12 +893,12 @@ impl Registry {
                 .map(|(_, _, indices)| self.at(indices)),
             None => {
                 let own: Vec<Arc<Deployment>> = self
-                    .deployments
-                    .iter()
-                    .filter(|d| {
-                        d.model_info.team_id.as_deref() == Some(team_id)
-                            && d.model_info.team_public_model_name.as_deref() == Some(name)
-                    })
+                    .by_team
+                    .get(team_id)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|index| self.deployments.get(*index))
+                    .filter(|d| d.model_info.team_public_model_name.as_deref() == Some(name))
                     .cloned()
                     .collect();
                 (!own.is_empty()).then_some(own)

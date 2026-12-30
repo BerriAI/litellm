@@ -27,7 +27,7 @@ from typing_extensions import LiteralString, ReadOnly, TypedDict
 
 import litellm
 from litellm._internal_context import service_target, with_service_target
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.accounting.metrics import Cadence
 from litellm.caching import RedisCache
 from litellm.constants import (
@@ -35,11 +35,13 @@ from litellm.constants import (
     DB_DAILY_TAG_SPEND_UPDATE_JOB_NAME,
     DB_SPEND_UPDATE_JOB_NAME,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
+    JWT_SESSION_KEY_PREFIX,
 )
+from litellm.cost.shared.guardrail_cost import guardrail_share_of_spend
 from litellm.litellm_core_utils.batch_utils import BATCH_COST_REQUEST_ID_SUFFIX
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, finite_cost, require_attributes, single_log_line
 from litellm.litellm_core_utils.litellm_logging import coerce_model_access_groups
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import guardrail_share_of_spend
+from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.proxy._types import (
     DB_RETRY_SAFE_ERROR_TYPES,
@@ -59,6 +61,7 @@ from litellm.proxy._types import (
     ToolDiscoveryQueueItem,
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
+from litellm.proxy.db.column_types import conform_spend_log_columns
 from litellm.proxy.db.daily_spend_bulk_upsert import (
     DAILY_SPEND_TABLES,
     build_bulk_upsert,
@@ -72,7 +75,7 @@ from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import (
 )
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
 from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
-from litellm.proxy.db.db_transaction_queue.spend_update_queue import SpendUpdateQueue
+from litellm.proxy.db.db_transaction_queue.spend_update_queue import ReadTagCreationTimes, SpendUpdateQueue
 from litellm.proxy.db.db_transaction_queue.tool_discovery_queue import (
     ToolDiscoveryQueue,
 )
@@ -80,17 +83,23 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     WindowSpendTransaction,
     WindowSpendUpdateQueue,
 )
+from litellm.proxy.db.destructive_migrations import destructive_migration_runner, is_conflict_key_mismatch
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, db_write_failure_is_requeue_safe
 from litellm.proxy.db.model_usage_rollup import build_model_usage_transaction, utc_date_from_start_time
 from litellm.proxy.db.request_error_tracking import request_error_accumulator
 from litellm.proxy.db.rollup_lock_timeout import apply_rollup_lock_timeout
+from litellm.proxy.db.routing_prisma_wrapper import writer_wrapper
 from litellm.proxy.route_llm_request import spend_endpoint
 from litellm.proxy.spend_tracking.compression_savings import (
     extract_compression_saved_tokens,
 )
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
 from litellm.proxy.spend_tracking.customer_cache_cost import recorded_customer_cache_cost
-from litellm.proxy.spend_tracking.customer_cost_margin import customer_margin_share_of_spend
+from litellm.proxy.spend_tracking.customer_cost_margin import (
+    charged_customer_hierarchy,
+    customer_margin_share_of_spend,
+)
+from litellm.proxy.spend_tracking.organization_budget_alerts import record_organization_budget_alerts
 from litellm.proxy.spend_tracking.savings import (
     compute_savings_spend,
     extract_cache_creation_tokens,
@@ -98,9 +107,16 @@ from litellm.proxy.spend_tracking.savings import (
     marks_gateway_injection,
 )
 from litellm.proxy.spend_tracking.session_spend_total import SessionSpendTotals
-from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
-from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
+from litellm.proxy.spend_tracking.spend_log_error_logger import spend_db_error
+from litellm.proxy.spend_tracking.spend_logs_ledger_setting import (
+    note_spend_logs_delivery_stored,
+    spend_logs_ledger_enabled,
+)
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.redis.stores.connection import connect
+from litellm.redis.stores.transaction_buffer import TransactionBufferStore
+from litellm.repositories.accounting_delivery_repository import GroupLockTimeout
+from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.prisma_protocols import BatchTable
 from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.types.proxy.auth.customer_hierarchy import (
@@ -139,7 +155,7 @@ def _parsed_request_tags(request_tags: object) -> Iterable[object] | TypeError |
         return None
     parsed: Final = _JSON_VALUE_ADAPTER.validate_python(safe_json_loads(request_tags, default=[]))
     if not parsed:
-        verbose_proxy_logger.debug("Failed to parse request_tags JSON: %s", request_tags)
+        verbose_db_logger.debug("Failed to parse request_tags JSON: %s", request_tags)
         return None
     if isinstance(parsed, (Sequence, Mapping)):
         return parsed
@@ -191,6 +207,15 @@ def _org_member_transaction_key(org_id: str, user_id: str) -> str:
 ACCOUNTING_LEDGER_KWARG: Final = "accounting_ledger"
 
 
+def request_uses_spend_logs_ledger(
+    settings: Mapping[str, object], charged_customers: CustomerHierarchyIds | None
+) -> bool:
+    """Unless `use_spend_logs_ledger` is true, only a request charged to a customer organization stores a delivery."""
+    return spend_logs_ledger_enabled(settings) or (
+        charged_customers is not None and charged_customers.customer_org_id is not None
+    )
+
+
 def _persistable_api_key(token: str | None, logged_api_key: str) -> str | None:
     from litellm.litellm_core_utils.litellm_logging import is_valid_sha256_hash
     from litellm.proxy.spend_tracking.spend_tracking_utils import redact_logged_api_key
@@ -211,7 +236,7 @@ async def _track_guardrail_usage_of_cost_row(
     try:
         await process_spend_logs_guardrail_usage(prisma_client=prisma_client, logs_to_process=(payload,))
     except Exception as e:  # noqa: BLE001  # guardrail usage is best effort, as at the spend log flush
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "Guardrail usage tracking failed for spend row %s (non-fatal): %s", payload["request_id"], e
         )
 
@@ -377,6 +402,8 @@ class SpendBatchManager(Protocol):
 class _SpendTransaction(Protocol):
     def batch_(self) -> SpendBatchManager: ...
 
+    async def query_raw(self, query: LiteralString, *args: object) -> Sequence[Mapping[str, object]]: ...
+
     async def execute_raw(self, query: LiteralString, *args: object) -> int: ...
 
 
@@ -427,27 +454,6 @@ _SpendTableName = Literal[
     "customer_team_list_transactions",
     "customer_member_list_transactions",
 ]
-_SPEND_TABLE_COMMIT_ORDER: Final[tuple[_SpendTableName, ...]] = (
-    "org_list_transactions",
-    "org_member_list_transactions",
-    "team_list_transactions",
-    "user_list_transactions",
-    "end_user_list_transactions",
-    "team_member_list_transactions",
-    "key_list_transactions",
-    "project_list_transactions",
-    "tag_list_transactions",
-    "model_access_group_list_transactions",
-    "agent_list_transactions",
-    "app_group_list_transactions",
-    "app_group_customer_org_list_transactions",
-    "app_list_transactions",
-    "app_customer_org_list_transactions",
-    "app_customer_member_list_transactions",
-    "customer_org_list_transactions",
-    "customer_team_list_transactions",
-    "customer_member_list_transactions",
-)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -460,6 +466,25 @@ class _CustomerHierarchyLevel:
 
 
 _CUSTOMER_HIERARCHY_LEVELS: Final = (
+    # Customer deletes lock the hierarchy before cascading to app and app-group associations.
+    _CustomerHierarchyLevel(
+        "customer_org_list_transactions",
+        "LiteLLM_CustomerOrganizationTable",
+        lambda batcher: batcher.litellm_customerorganizationtable,
+        "customer_org_id",
+    ),
+    _CustomerHierarchyLevel(
+        "customer_team_list_transactions",
+        "LiteLLM_CustomerTeamTable",
+        lambda batcher: batcher.litellm_customerteamtable,
+        "customer_team_id",
+    ),
+    _CustomerHierarchyLevel(
+        "customer_member_list_transactions",
+        "LiteLLM_CustomerMemberTable",
+        lambda batcher: batcher.litellm_customermembertable,
+        "customer_member_id",
+    ),
     _CustomerHierarchyLevel(
         "app_group_list_transactions",
         "LiteLLM_AppGroupTable",
@@ -501,24 +526,20 @@ _CUSTOMER_HIERARCHY_LEVELS: Final = (
         "app_id",
         "customer_member_id",
     ),
-    _CustomerHierarchyLevel(
-        "customer_org_list_transactions",
-        "LiteLLM_CustomerOrganizationTable",
-        lambda batcher: batcher.litellm_customerorganizationtable,
-        "customer_org_id",
-    ),
-    _CustomerHierarchyLevel(
-        "customer_team_list_transactions",
-        "LiteLLM_CustomerTeamTable",
-        lambda batcher: batcher.litellm_customerteamtable,
-        "customer_team_id",
-    ),
-    _CustomerHierarchyLevel(
-        "customer_member_list_transactions",
-        "LiteLLM_CustomerMemberTable",
-        lambda batcher: batcher.litellm_customermembertable,
-        "customer_member_id",
-    ),
+)
+_SPEND_TABLE_COMMIT_ORDER: Final[tuple[_SpendTableName, ...]] = (
+    "org_list_transactions",
+    "org_member_list_transactions",
+    "team_list_transactions",
+    "user_list_transactions",
+    "end_user_list_transactions",
+    "team_member_list_transactions",
+    "key_list_transactions",
+    "project_list_transactions",
+    "tag_list_transactions",
+    "model_access_group_list_transactions",
+    "agent_list_transactions",
+    *(level.transactions for level in _CUSTOMER_HIERARCHY_LEVELS),
 )
 
 
@@ -541,7 +562,7 @@ def _spend_tables_left_to_send(
         frozenset() if in_flight is None or db_write_failure_is_requeue_safe(failure) else frozenset({in_flight})
     )
     if dropped and in_flight is not None:
-        spend_log_error(
+        spend_db_error(
             "Spend tracking - dropped %d %s increments: the failed statement may have applied or the "
             "database refused the data, so re-sending it is not safe. Error: %s",
             len(cast(dict[str, dict[str, float] | None], transactions).get(in_flight) or ()),
@@ -571,7 +592,7 @@ def _merged_spend_restore(first: _SpendRestore, second: _SpendRestore) -> _Spend
 
 
 def _report_spend_update_step_failure(step_name: str, *, payload: Mapping[str, object], exc: Exception) -> None:
-    spend_log_error(
+    spend_db_error(
         "Spend tracking - %s failed, this request is missing from that spend rollup. request_id=%s api_key=%s",
         step_name,
         payload.get("request_id"),
@@ -591,7 +612,7 @@ def _parse_spend_log_metadata(payload: Mapping[str, object]) -> SpendLogsMetadat
     try:
         parsed: Final[SpendLogsMetadata] = json.loads(raw)
     except json.JSONDecodeError as e:
-        spend_log_error(
+        spend_db_error(
             "Spend tracking - unreadable spend log metadata, rollups for this request are written without "
             "metadata-derived fields. request_id=%s api_key=%s",
             payload.get("request_id"),
@@ -709,7 +730,7 @@ async def _requeue_daily_spend_the_commit_left_behind(
     failure: Final = commit_task.exception()
     if failure is None:
         return
-    spend_log_error(
+    spend_db_error(
         "Spend tracking - daily %s spend commit interrupted by shutdown failed. Re-queued %d rows for the "
         "shutdown flush. Error: %s",
         entity_type,
@@ -767,6 +788,16 @@ def charged_team_ids(updates: DBSpendUpdateTransactions) -> tuple[str, ...]:
             {*(updates.get("team_list_transactions") or {}), *(key.split("::")[1] for key in members)},
         )
     )
+
+
+async def lock_teams(transaction: _SpendTransaction, team_ids: tuple[str, ...]) -> None:
+    for team_id in team_ids:
+        try:
+            _ = await transaction.execute_raw(_TEAM_ADVISORY_LOCK_SQL, team_id)
+        except Exception as error:
+            if PrismaDBExceptionHandler.is_lock_timeout_error(error):
+                raise GroupLockTimeout(team_id) from error
+            raise
 
 
 async def _write_team_member_spend(transaction: _SpendTransaction, spend_by_member_key: Mapping[str, float]) -> None:
@@ -847,7 +878,7 @@ def debitable_model_access_groups(
 def _billable_cost(response_cost: float | None, payload: SpendLogsPayload) -> float | None:
     billable_cost: Final = finite_cost(response_cost)
     if response_cost is not None and billable_cost is None:
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "Spend tracking - recording a non-finite response_cost=%s as 0 for request_id=%s",
             response_cost,
             single_log_line(payload["request_id"]),
@@ -855,8 +886,34 @@ def _billable_cost(response_cost: float | None, payload: SpendLogsPayload) -> fl
     return billable_cost
 
 
+def _charged_under_its_delivery_id(payload: SpendLogsPayload) -> SpendLogsPayload:
+    if "accounting_delivery_id" not in payload:
+        return payload
+    return {**payload, "request_id": payload["accounting_delivery_id"]}
+
+
 def _iso_timestamp(value: datetime | str) -> str:
     return value.isoformat() if isinstance(value, datetime) else value
+
+
+def _billed_at(payload: Mapping[str, object]) -> datetime | None:
+    """When the request finished, in UTC, or None when the payload does not carry a readable end time."""
+    end_time: Final = payload.get("endTime")
+    try:
+        parsed: Final = end_time if isinstance(end_time, datetime) else datetime.fromisoformat(str(end_time))
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+
+
+def _tag_creation_times_reader(prisma_client: PrismaClient) -> ReadTagCreationTimes:
+    """Reads from the writer, since a tag missing on a lagging replica would have its spend dropped."""
+
+    async def read(tag_names: Sequence[str]) -> Mapping[str, datetime]:
+        rows: Final = await find_many_in(writer_wrapper(prisma_client.db).litellm_tagtable, "tag_name", tag_names)
+        return {row.tag_name: row.created_at for row in rows}
+
+    return read
 
 
 class DBSpendUpdateWriter:
@@ -877,7 +934,9 @@ class DBSpendUpdateWriter:
         self.session_spend_totals: Final = session_spend_totals
         self.accounting_storage_checks = Cadence(accounting_clock)
         self.accounting_delay_alerts = Cadence(accounting_clock)
-        self.redis_update_buffer = RedisUpdateBuffer(redis_cache=self.redis_cache)
+        self.redis_update_buffer = RedisUpdateBuffer(
+            buffer=None if redis_cache is None else TransactionBufferStore(connect(redis_cache).transaction_buffer())
+        )
         self.pod_lock_manager = PodLockManager()
         self.spend_update_queue = SpendUpdateQueue()
         self.tool_discovery_queue = ToolDiscoveryQueue()
@@ -926,13 +985,16 @@ class DBSpendUpdateWriter:
         proxy_settings: Final = cast(  # cast-ok: proxy settings use string keys
             Mapping[str, object], general_settings
         )
-        use_ledger: Final = spend_logs_ledger_enabled(proxy_settings)
         request_fields: Final = _SPEND_METADATA_ADAPTER.validate_python(kwargs or {})
         customer_hierarchy: Final = customer_hierarchy_ids_from_request(request_fields)
+        charged_customers: Final = charged_customer_hierarchy(request_fields, customer_hierarchy)
+        use_ledger: Final = request_uses_spend_logs_ledger(proxy_settings, charged_customers)
+        if use_ledger:
+            _ = note_spend_logs_delivery_stored()
         if kwargs is not None:
             kwargs[ACCOUNTING_LEDGER_KWARG] = use_ledger  # rebind-ok: spend counters leave ledger windows to the worker
         try:
-            verbose_proxy_logger.debug(
+            verbose_db_logger.debug(
                 "Enters prisma db call, response_cost: %s, token: %s; user_id: %s; team_id: %s",
                 response_cost,
                 token,
@@ -952,28 +1014,31 @@ class DBSpendUpdateWriter:
             )
 
             llm_router: Final = get_llm_router()
-            payload: Final = await get_logging_payload_async(
+            raw_payload: Final = await get_logging_payload_async(
                 kwargs=_SPEND_METADATA_ADAPTER.validate_python(kwargs) if kwargs is not None else None,
                 response_obj=completion_response,
                 start_time=start_time,
                 end_time=end_time,
                 llm_router=llm_router,
             )
-            billable_cost: Final = _billable_cost(response_cost, payload)
-            if (
+            billable_cost: Final = _billable_cost(response_cost, raw_payload)
+            reuses_creation_row_id: Final = (
                 proxy_settings.get("disable_responses_id_security") is True
-                and payload["call_type"] in {"aget_responses", "acancel_responses"}
-                and payload["status"] == "success"
+                and raw_payload["call_type"] in {"aget_responses", "acancel_responses"}
+                and raw_payload["status"] == "success"
                 and not billable_cost
-            ):
-                return True
-            payload["spend"] = billable_cost or 0.0
-            payload["startTime"] = _iso_timestamp(payload["startTime"])
-            payload["endTime"] = _iso_timestamp(payload["endTime"])
+            )
+            raw_payload["spend"] = billable_cost or 0.0
+            raw_payload["startTime"] = _iso_timestamp(raw_payload["startTime"])
+            raw_payload["endTime"] = _iso_timestamp(raw_payload["endTime"])
             if org_id:
-                payload["organization_id"] = org_id
+                raw_payload["organization_id"] = org_id
             if team_id:
-                payload["team_id"] = team_id
+                raw_payload["team_id"] = team_id
+
+            payload: Final = cast(  # cast-ok: the conformed copy has the payload's keys
+                SpendLogsPayload, conform_spend_log_columns(raw_payload, containers_only=True)
+            )
 
             if use_ledger:
                 from litellm.proxy.spend_tracking.rust_spend_log_rows import LedgerRowInput, ledger_columns
@@ -1016,13 +1081,17 @@ class DBSpendUpdateWriter:
                 if columns["accounting_delivery_id"] is not None:
                     payload["accounting_delivery_id"] = columns["accounting_delivery_id"]
                 payload["accounting_payload"] = columns["accounting_payload"]
-            keep_spend_logs: Final = disable_spend_logs is False and not (
-                "status" in payload
-                and payload["status"] == "failure"
-                and proxy_settings.get("disable_error_logs") is True
+            keep_spend_logs: Final = (
+                disable_spend_logs is False
+                and not reuses_creation_row_id
+                and not (
+                    "status" in payload
+                    and payload["status"] == "failure"
+                    and proxy_settings.get("disable_error_logs") is True
+                )
             )
             if not await self._record_spend_log(
-                payload=payload,
+                payload=_charged_under_its_delivery_id(payload) if reuses_creation_row_id else payload,
                 prisma_client=prisma_client,
                 disable_spend_logs=not keep_spend_logs,
                 llm_router=llm_router,
@@ -1045,7 +1114,7 @@ class DBSpendUpdateWriter:
                     kwargs=kwargs,
                 )
             else:
-                verbose_proxy_logger.debug(
+                verbose_db_logger.debug(
                     "disable_spend_logs=True. Skipping writing spend logs to db. Other spend updates - Key/User/Team table will still occur."
                 )
 
@@ -1077,10 +1146,10 @@ class DBSpendUpdateWriter:
                 team_id=team_id,
             )
 
-            verbose_proxy_logger.debug("Runs spend update on all tables")
+            verbose_db_logger.debug("Runs spend update on all tables")
             return True
         except Exception:
-            spend_log_error(
+            spend_db_error(
                 "Spend tracking - update_database failed. Spend log insertion or daily transaction enqueue "
                 "may not have completed for this request. "
                 "response_cost=%s, token=%s, user_id=%s, team_id=%s, org_id=%s, end_user_id=%s",
@@ -1183,7 +1252,8 @@ class DBSpendUpdateWriter:
         )
 
         row: Final = spend_log_row_with_retained_metadata(
-            _cost_row_to_write(payload, disable_spend_logs), configured_spend_logs_metadata_fields()
+            conform_spend_log_columns(_cost_row_to_write(payload, disable_spend_logs)),
+            configured_spend_logs_metadata_fields(),
         )
         repository: Final = SpendLogsRepository(prisma_client)
         try:
@@ -1204,23 +1274,21 @@ class DBSpendUpdateWriter:
                 None if claimed == 1 else await repository.table.find_unique(where={"request_id": request_id})
             )
         except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreachable DB queues the row like any other spend log
-            verbose_proxy_logger.warning(
-                "Could not claim spend row %s for a job's cost, queueing it: %s", request_id, e
-            )
+            verbose_db_logger.warning("Could not claim spend row %s for a job's cost, queueing it: %s", request_id, e)
             await self._insert_spend_log_to_db(payload=prisma_client.jsonify_object(row), prisma_client=prisma_client)
             return True
         if claimed == 1:
             await _track_guardrail_usage_of_cost_row(payload, prisma_client, disable_spend_logs)
             return True
         if existing is None or existing.call_type != payload["call_type"] or existing.status != "success":
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Spend row %s belongs to a %s request, so this job's cost is charged without a row of its own",
                 request_id,
                 getattr(existing, "call_type", None),
             )
             return True
         if existing.spend > 0:
-            verbose_proxy_logger.debug("Cost tracking skipped: spend row %s already charged this job", request_id)
+            verbose_db_logger.debug("Cost tracking skipped: spend row %s already charged this job", request_id)
             return False
         taken_over: Final = await self._take_over_uncharged_cost_row(
             payload=payload, prisma_client=prisma_client, row=row
@@ -1242,7 +1310,7 @@ class DBSpendUpdateWriter:
 
         request_id: Final = payload["request_id"]
         if payload["spend"] <= 0:
-            verbose_proxy_logger.debug(
+            verbose_db_logger.debug(
                 "Cost tracking skipped: this job costs nothing and spend row %s says so", request_id
             )
             return False
@@ -1259,12 +1327,12 @@ class DBSpendUpdateWriter:
                 },
             )
         except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; the next retrieve takes the row over
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Could not take over spend row %s, leaving this job's cost to the next poll: %s", request_id, e
             )
             return False
         if taken_over == 0:
-            verbose_proxy_logger.debug("Cost tracking skipped: spend row %s already charged this job", request_id)
+            verbose_db_logger.debug("Cost tracking skipped: spend row %s already charged this job", request_id)
             return False
         return True
 
@@ -1302,7 +1370,7 @@ class DBSpendUpdateWriter:
             async with prisma_client._tool_usage_transactions_lock:
                 prisma_client.tool_usage_transactions.append(transaction)
         except Exception as e:
-            verbose_proxy_logger.debug("_enqueue_tool_usage_transaction error (non-blocking): %s", e)
+            verbose_db_logger.debug("_enqueue_tool_usage_transaction error (non-blocking): %s", e)
 
     async def _enqueue_model_usage_transaction(
         self,
@@ -1316,7 +1384,7 @@ class DBSpendUpdateWriter:
             async with prisma_client._model_usage_transactions_lock:
                 prisma_client.model_usage_transactions.append(transaction)
         except Exception as e:
-            verbose_proxy_logger.debug("_enqueue_model_usage_transaction error (non-blocking): %s", e)
+            verbose_db_logger.debug("_enqueue_model_usage_transaction error (non-blocking): %s", e)
 
     async def _enqueue_autorouter_turn_transaction(
         self,
@@ -1368,7 +1436,7 @@ class DBSpendUpdateWriter:
                 ):
                     return
             except Exception:  # noqa: BLE001  # optional baseline capture must preserve the original actual-spend rollup
-                verbose_proxy_logger.warning("Auto-router baseline observation was unavailable; actual turn retained")
+                verbose_db_logger.warning("Auto-router baseline observation was unavailable; actual turn retained")
             if transaction is None:
                 return
             # Without spend logs only the router-day aggregate is kept: an empty session id makes the
@@ -1377,7 +1445,7 @@ class DBSpendUpdateWriter:
             async with prisma_client._autorouter_turn_transactions_lock:
                 prisma_client.autorouter_turn_transactions.append(kept)
         except Exception as e:  # noqa: BLE001  # a metrics enqueue must never fail the spend write
-            verbose_proxy_logger.debug("_enqueue_autorouter_turn_transaction error (non-blocking): %s", e)
+            verbose_db_logger.debug("_enqueue_autorouter_turn_transaction error (non-blocking): %s", e)
 
     async def _enqueue_baseline_accounting(
         self,
@@ -1418,7 +1486,7 @@ class DBSpendUpdateWriter:
         )
         async with prisma_client.baseline_accounting_lock:
             if len(prisma_client.baseline_accounting_transactions) >= 10000:
-                verbose_proxy_logger.warning("Auto-router baseline observation queue is full")
+                verbose_db_logger.warning("Auto-router baseline observation queue is full")
                 return False
             prisma_client.baseline_accounting_transactions.append(record)
         from litellm.proxy.utils import request_spend_log_flush
@@ -1556,7 +1624,7 @@ class DBSpendUpdateWriter:
             for tool_name in response_tool_call_names(completion_response, full_names):
                 _enqueue(tool_name)
         except Exception as e:
-            verbose_proxy_logger.debug("_enqueue_tool_registry_upsert error (non-blocking): %s", e)
+            verbose_db_logger.debug("_enqueue_tool_registry_upsert error (non-blocking): %s", e)
 
     async def _batch_database_updates(
         self,
@@ -1625,7 +1693,12 @@ class DBSpendUpdateWriter:
         )
         await self._run_spend_update_step(
             "_update_tag_db",
-            self._update_tag_db(response_cost=response_cost, request_tags=request_tags, prisma_client=prisma_client),
+            self._update_tag_db(
+                response_cost=response_cost,
+                request_tags=request_tags,
+                prisma_client=prisma_client,
+                billed_at=_billed_at(payload),
+            ),
             payload=payload_copy,
         )
         await self._update_model_access_group_db(
@@ -1704,7 +1777,7 @@ class DBSpendUpdateWriter:
         prisma_client: PrismaClient | None,
     ):
         try:
-            if hashed_token is None or prisma_client is None:
+            if hashed_token is None or prisma_client is None or hashed_token.startswith(f"{JWT_SESSION_KEY_PREFIX}-"):
                 return
 
             await self.spend_update_queue.add_update(
@@ -1715,7 +1788,7 @@ class DBSpendUpdateWriter:
                 )
             )
         except Exception as e:
-            spend_log_error("Update Key DB Call failed to execute - %s", str(e), exc=e)
+            spend_db_error("Update Key DB Call failed to execute - %s", str(e), exc=e)
             raise e
 
     async def _update_user_db(
@@ -1755,7 +1828,7 @@ class DBSpendUpdateWriter:
                         )
                     )
         except Exception as e:
-            spend_log_error(
+            spend_db_error(
                 "Spend tracking - failed to enqueue user spend update. "
                 "user_id=%s, end_user_id=%s, response_cost=%s - %s",
                 user_id,
@@ -1774,7 +1847,7 @@ class DBSpendUpdateWriter:
     ):
         try:
             if team_id is None or prisma_client is None:
-                verbose_proxy_logger.debug(
+                verbose_db_logger.debug(
                     "track_cost_callback: team_id is None or prisma_client is None. Not tracking spend for team"
                 )
                 return
@@ -1800,7 +1873,7 @@ class DBSpendUpdateWriter:
                         )
                     )
             except Exception as e:
-                spend_log_error(
+                spend_db_error(
                     "Spend tracking - failed to enqueue team member spend update. "
                     "team_id=%s, user_id=%s, response_cost=%s - %s",
                     team_id,
@@ -1810,7 +1883,7 @@ class DBSpendUpdateWriter:
                     exc=e,
                 )
         except Exception as e:
-            spend_log_error(
+            spend_db_error(
                 "Spend tracking - failed to enqueue team spend update. team_id=%s, response_cost=%s - %s",
                 team_id,
                 response_cost,
@@ -1841,7 +1914,7 @@ class DBSpendUpdateWriter:
     ):
         try:
             if org_id is None or prisma_client is None:
-                verbose_proxy_logger.debug(
+                verbose_db_logger.debug(
                     "track_cost_callback: org_id is None or prisma_client is None. Not tracking spend for org"
                 )
                 return
@@ -1863,7 +1936,7 @@ class DBSpendUpdateWriter:
                     )
                 )
         except Exception as e:
-            spend_log_error(
+            spend_db_error(
                 "Spend tracking - failed to enqueue org spend update. org_id=%s, response_cost=%s - %s",
                 org_id,
                 response_cost,
@@ -1889,7 +1962,7 @@ class DBSpendUpdateWriter:
                 )
             )
         except Exception as e:
-            spend_log_error(
+            spend_db_error(
                 "Spend tracking - failed to enqueue project spend update. project_id=%s, response_cost=%s - %s",
                 project_id,
                 response_cost,
@@ -1903,9 +1976,9 @@ class DBSpendUpdateWriter:
         response_cost: float | None,
         agent_id: str | None,
         prisma_client: PrismaClient | None,
-    ):
+    ) -> None:
         try:
-            if agent_id is None or prisma_client is None:
+            if not isinstance(agent_id, str) or prisma_client is None:
                 return
 
             await self.spend_update_queue.add_update(
@@ -1916,7 +1989,7 @@ class DBSpendUpdateWriter:
                 )
             )
         except Exception as e:
-            spend_log_error(
+            spend_db_error(
                 "Spend tracking - failed to enqueue agent spend update. agent_id=%s, response_cost=%s - %s",
                 agent_id,
                 response_cost,
@@ -1930,6 +2003,7 @@ class DBSpendUpdateWriter:
         response_cost: float | None,
         request_tags: str | None,
         prisma_client: PrismaClient | None,
+        billed_at: datetime | None = None,
     ):
         """
         Update spend for all tags in the request.
@@ -1938,6 +2012,7 @@ class DBSpendUpdateWriter:
             response_cost: Cost of the request
             request_tags: JSON string of tags list e.g. '["prod-tag", "test-tag"]'
             prisma_client: Prisma client instance
+            billed_at: When the request finished, so its cost stays off a tag created later
         """
         try:
             if request_tags is None or prisma_client is None:
@@ -1958,10 +2033,11 @@ class DBSpendUpdateWriter:
                             entity_type=Litellm_EntityType.TAG,
                             entity_id=tag_name,
                             response_cost=response_cost,
+                            billed_at=billed_at,
                         )
                     )
         except Exception as e:
-            spend_log_error(
+            spend_db_error(
                 "Spend tracking - failed to enqueue tag spend update. request_tags=%s, response_cost=%s - %s",
                 request_tags,
                 response_cost,
@@ -2005,7 +2081,7 @@ class DBSpendUpdateWriter:
                     )
                 )
         except Exception as e:  # noqa: BLE001  # isolation: a helper failure must not stop the batch
-            spend_log_error(
+            spend_db_error(
                 "Spend tracking - failed to enqueue model access group spend update. "
                 "model_access_groups=%s, response_cost=%s - %s",
                 request_model_access_groups,
@@ -2021,7 +2097,7 @@ class DBSpendUpdateWriter:
         spend_logs_url: str | None = os.getenv("SPEND_LOGS_URL"),
         llm_router: "Router | None" = None,
     ) -> PrismaClient | None:
-        verbose_proxy_logger.debug(
+        verbose_db_logger.debug(
             "Writing spend log to db - request_id: {}, spend: {}".format(
                 payload.get("request_id"), payload.get("spend")
             )
@@ -2033,7 +2109,7 @@ class DBSpendUpdateWriter:
             if _turn_chains_through_the_db(_SPEND_METADATA_ADAPTER.validate_python(payload), llm_router):
                 request_spend_log_flush(prisma_client)
         else:
-            verbose_proxy_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
+            verbose_db_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
 
         return prisma_client
 
@@ -2060,12 +2136,15 @@ class DBSpendUpdateWriter:
         else:
             - Regular flow of this method
         """
-        from litellm.accounting.worker import flush_accounting_deliveries
+        from litellm.proxy.spend_tracking.rust_spend_log_rows import drains_spend_logs_ledger
 
-        try:
-            await flush_accounting_deliveries(self, prisma_client, proxy_logging_obj)
-        except Exception:  # noqa: BLE001  # pending deliveries survive outages while legacy queues must still drain
-            verbose_proxy_logger.exception("Accounting delivery flush failed; pending work will retry")
+        if drains_spend_logs_ledger():
+            from litellm.accounting.worker import flush_accounting_deliveries
+
+            try:
+                await flush_accounting_deliveries(self, prisma_client, proxy_logging_obj)
+            except Exception:  # noqa: BLE001  # pending deliveries survive outages while legacy queues must still drain
+                verbose_db_logger.exception("Accounting delivery flush failed; pending work will retry")
 
         if RedisUpdateBuffer.should_commit_spend_updates_to_redis():
             await self._commit_spend_updates_to_db_with_redis(
@@ -2105,13 +2184,18 @@ class DBSpendUpdateWriter:
             daily_agent_spend_update_queue=self.daily_agent_spend_update_queue,
             daily_customer_member_spend_update_queue=self.daily_customer_member_spend_update_queue,
             window_spend_update_queue=self.window_spend_update_queue,
+            hold_timed_tag_spend=True,
+        )
+        # tag spend goes last: reading tag creation times can be slow, and no other entity's spend may wait on it
+        await self.redis_update_buffer.store_held_tag_spend_in_redis(
+            self.spend_update_queue, _tag_creation_times_reader(prisma_client)
         )
 
         # Only commit from redis to db if this pod is the leader
         if await self.pod_lock_manager.acquire_lock(
             cronjob_id=DB_SPEND_UPDATE_JOB_NAME,
         ):
-            verbose_proxy_logger.debug("acquired lock for spend updates")
+            verbose_db_logger.debug("acquired lock for spend updates")
 
             uncommitted: dict[str, _SpendRestore] = {}  # mutable-ok: tracks popped categories still needing commit
             committed_spend_tables: Final[list[_SpendTableName]] = []  # mutable-ok: filled as each table lands
@@ -2174,7 +2258,7 @@ class DBSpendUpdateWriter:
                 }
 
                 if db_spend_update_transactions is not None:
-                    verbose_proxy_logger.info(
+                    verbose_db_logger.info(
                         "Spend tracking - committing spend updates from Redis to DB: "
                         "keys=%d, users=%d, teams=%d, orgs=%d, end_users=%d, team_members=%d, org_members=%d, "
                         "projects=%d, tags=%d, agents=%d, model_access_groups=%d, customer_members=%d",
@@ -2272,7 +2356,7 @@ class DBSpendUpdateWriter:
                     except Exception as e:
                         if not db_write_failure_is_requeue_safe(e):
                             uncommitted.pop("window_spend_update_transactions", None)
-                            spend_log_error(
+                            spend_db_error(
                                 "Spend tracking - dropped %d budget window increments: the failed statement may have "
                                 "applied or the database refused the data, so re-sending it is not safe. Error: %s",
                                 len(window_spend_update_transactions),
@@ -2282,7 +2366,7 @@ class DBSpendUpdateWriter:
                         raise
                 uncommitted.pop("window_spend_update_transactions", None)
             except Exception as e:
-                spend_log_error(
+                spend_db_error(
                     "Spend tracking - failed to commit spend updates from Redis to DB. "
                     "Re-queuing uncommitted transactions to Redis for retry on next tick. Error: %s",
                     str(e),
@@ -2331,7 +2415,7 @@ class DBSpendUpdateWriter:
         except Exception as e:  # noqa: BLE001  # whatever failed here, the other tables must still flush
             if not transactions:
                 return
-            spend_log_error(
+            spend_db_error(
                 "Spend tracking - failed to commit daily %s spend updates. "
                 "Re-queued %d rows for retry on next tick. Error: %s",
                 entity_type,
@@ -2358,13 +2442,24 @@ class DBSpendUpdateWriter:
         # Aggregate all in memory spend updates (key, user, end_user, team, team_member, org) and commit to db
         ################## Spend Update Transactions ##################
         db_spend_update_transactions: Final = (
-            await self.spend_update_queue.flush_and_get_aggregated_db_spend_update_transactions()
+            await self.spend_update_queue.flush_and_get_aggregated_db_spend_update_transactions(
+                hold_timed_tag_spend=True
+            )
         )
         await self._commit_spend_updates_to_db(
             prisma_client=prisma_client,
             n_retry_times=n_retry_times,
             proxy_logging_obj=proxy_logging_obj,
             db_spend_update_transactions=db_spend_update_transactions,
+        )
+        # tag spend goes last: reading tag creation times can be slow, and no other entity's spend may wait on it
+        await self._commit_spend_updates_to_db(
+            prisma_client=prisma_client,
+            n_retry_times=n_retry_times,
+            proxy_logging_obj=proxy_logging_obj,
+            db_spend_update_transactions=await self.spend_update_queue.flush_held_tag_spend(
+                _tag_creation_times_reader(prisma_client)
+            ),
         )
 
         ################## Daily Spend Update Transactions ##################
@@ -2445,7 +2540,7 @@ class DBSpendUpdateWriter:
             )
         except Exception as e:  # noqa: BLE001  # the increments go back on the queue; the rest of the flush must run
             if db_write_failure_is_requeue_safe(e):
-                spend_log_error(
+                spend_db_error(
                     "Spend tracking - failed to commit budget window spend updates. "
                     "Re-queued %d window increments for retry on next tick. Error: %s",
                     len(window_spend_update_transactions),
@@ -2454,7 +2549,7 @@ class DBSpendUpdateWriter:
                 )
                 await self.window_spend_update_queue.update_queue.put(window_spend_update_transactions)
             else:
-                spend_log_error(
+                spend_db_error(
                     "Spend tracking - dropped %d budget window increments: the failed statement may have "
                     "applied or the database refused the data, so re-sending it is not safe. Error: %s",
                     len(window_spend_update_transactions),
@@ -2502,7 +2597,7 @@ class DBSpendUpdateWriter:
         if await self.pod_lock_manager.acquire_lock(
             cronjob_id=DB_DAILY_TAG_SPEND_UPDATE_JOB_NAME,
         ):
-            verbose_proxy_logger.debug("acquired lock for daily tag spend updates")
+            verbose_db_logger.debug("acquired lock for daily tag spend updates")
             try:
                 await self._drain_and_commit_daily_tag_spend_from_redis(
                     prisma_client=prisma_client,
@@ -2510,7 +2605,7 @@ class DBSpendUpdateWriter:
                     proxy_logging_obj=proxy_logging_obj,
                 )
             except Exception as e:
-                spend_log_error(
+                spend_db_error(
                     "Spend tracking - failed to commit daily tag spend updates from Redis to DB. "
                     "Re-queuing to Redis for retry on next tick. Error: %s",
                     str(e),
@@ -2619,7 +2714,7 @@ class DBSpendUpdateWriter:
         )
         if not is_retryable or attempt >= n_retry_times:
             raise_failed_update_spend_exception(e=e, start_time=start_time, proxy_logging_obj=proxy_logging_obj)
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "Retrying spend update after retryable DB error (attempt %s/%s): %s",
             attempt + 1,
             n_retry_times,
@@ -2662,8 +2757,7 @@ class DBSpendUpdateWriter:
     ) -> None:
         """Every team advisory lock is taken before the first row lock, the order the team roster writers use, so
         applying a batch of charges cannot deadlock with a concurrent roster change."""
-        for team_id in charged_team_ids(updates):
-            _ = await transaction.execute_raw(_TEAM_ADVISORY_LOCK_SQL, team_id)
+        await lock_teams(transaction, charged_team_ids(updates))
         await self._commit_spend_updates_to_db(
             prisma_client, 0, proxy_logging_obj, updates, outer_transaction=transaction
         )
@@ -2685,7 +2779,7 @@ class DBSpendUpdateWriter:
 
         ### UPDATE ORG TABLE ###
         org_list_transactions: Final = db_spend_update_transactions["org_list_transactions"]
-        verbose_proxy_logger.debug("Org Spend transactions: %s", org_list_transactions)
+        verbose_db_logger.debug("Org Spend transactions: %s", org_list_transactions)
         if org_list_transactions is not None and len(org_list_transactions.keys()) > 0:
             for i in range(n_retry_times + 1):
                 start_time = time.time()
@@ -2700,6 +2794,7 @@ class DBSpendUpdateWriter:
                                     where={"organization_id": org_id},
                                     data={"spend": {"increment": response_cost}},
                                 )
+                        await record_organization_budget_alerts(transaction, org_list_transactions, proxy_logging_obj)
                     break
                 except Exception as e:
                     if outer_transaction is not None:
@@ -2715,7 +2810,7 @@ class DBSpendUpdateWriter:
             on_table_committed("org_list_transactions")
 
         org_member_list_transactions: Final = db_spend_update_transactions.get("org_member_list_transactions")
-        verbose_proxy_logger.debug("Org Membership Spend transactions: %s", org_member_list_transactions)
+        verbose_db_logger.debug("Org Membership Spend transactions: %s", org_member_list_transactions)
         if org_member_list_transactions is not None and len(org_member_list_transactions.keys()) > 0:
             for i in range(n_retry_times + 1):
                 start_time = time.time()
@@ -2749,7 +2844,7 @@ class DBSpendUpdateWriter:
 
         ### UPDATE TEAM TABLE ###
         team_list_transactions: Final = db_spend_update_transactions["team_list_transactions"]
-        verbose_proxy_logger.debug("Team Spend transactions: %s", team_list_transactions)
+        verbose_db_logger.debug("Team Spend transactions: %s", team_list_transactions)
         if team_list_transactions is not None and len(team_list_transactions.keys()) > 0:
             for i in range(n_retry_times + 1):
                 start_time = time.time()
@@ -2760,9 +2855,7 @@ class DBSpendUpdateWriter:
                         async with transaction.batch_() as batcher:
                             # Sort by team_id for consistent lock ordering across pods to prevent deadlocks.
                             for team_id, response_cost in sorted(team_list_transactions.items()):
-                                verbose_proxy_logger.debug(
-                                    "Updating spend for team id=%s by %s", team_id, response_cost
-                                )
+                                verbose_db_logger.debug("Updating spend for team id=%s by %s", team_id, response_cost)
                                 batcher.litellm_teamtable.update_many(  # 'update_many' prevents error from being raised if no row exists
                                     where={"team_id": team_id},
                                     data={"spend": {"increment": response_cost}},
@@ -2783,7 +2876,7 @@ class DBSpendUpdateWriter:
 
         ### UPDATE USER TABLE ###
         user_list_transactions: Final = db_spend_update_transactions["user_list_transactions"]
-        verbose_proxy_logger.debug("User Spend transactions: %s", user_list_transactions)
+        verbose_db_logger.debug("User Spend transactions: %s", user_list_transactions)
         if user_list_transactions is not None and len(user_list_transactions.keys()) > 0:
             for i in range(n_retry_times + 1):
                 start_time = time.time()
@@ -2816,7 +2909,7 @@ class DBSpendUpdateWriter:
 
         ### UPDATE END-USER TABLE ###
         end_user_list_transactions: Final = db_spend_update_transactions["end_user_list_transactions"]
-        verbose_proxy_logger.debug("End-User Spend transactions: %s", end_user_list_transactions)
+        verbose_db_logger.debug("End-User Spend transactions: %s", end_user_list_transactions)
         if end_user_list_transactions is not None and len(end_user_list_transactions.keys()) > 0:
             await ProxyUpdateSpend.update_end_user_spend(
                 n_retry_times=n_retry_times,
@@ -2830,7 +2923,7 @@ class DBSpendUpdateWriter:
 
         ### UPDATE TEAM Membership TABLE with spend ###
         team_member_list_transactions: Final = db_spend_update_transactions["team_member_list_transactions"]
-        verbose_proxy_logger.debug("Team Membership Spend transactions: %s", team_member_list_transactions)
+        verbose_db_logger.debug("Team Membership Spend transactions: %s", team_member_list_transactions)
         if team_member_list_transactions is not None and len(team_member_list_transactions.keys()) > 0:
             # Track which team memberships will be updated for cache invalidation
             team_memberships_to_invalidate: Final[list[tuple[str, str]]] = []
@@ -2872,7 +2965,7 @@ class DBSpendUpdateWriter:
                             await user_api_key_cache.async_delete_cache(
                                 key=AuthObject.team_membership_reservation(user_id=user_id, team_id=team_id).key
                             )
-                            verbose_proxy_logger.debug(
+                            verbose_db_logger.debug(
                                 "Invalidated team membership cache for user_id=%s, team_id=%s", user_id, team_id
                             )
         elif on_table_committed is not None:
@@ -2880,7 +2973,7 @@ class DBSpendUpdateWriter:
 
         ### UPDATE KEY TABLE ###
         key_list_transactions: Final = db_spend_update_transactions["key_list_transactions"]
-        verbose_proxy_logger.debug("KEY Spend transactions: %s", key_list_transactions)
+        verbose_db_logger.debug("KEY Spend transactions: %s", key_list_transactions)
         if key_list_transactions is not None and len(key_list_transactions.keys()) > 0:
             for i in range(n_retry_times + 1):
                 start_time = time.time()
@@ -3117,7 +3210,7 @@ class DBSpendUpdateWriter:
             proxy_logging_obj: Proxy logging object
             outer_transaction: Existing ledger transaction owning the complete delivery update
         """
-        verbose_proxy_logger.debug("%s Spend transactions: %s", entity_name, transactions)
+        verbose_db_logger.debug("%s Spend transactions: %s", entity_name, transactions)
         if transactions is not None and len(transactions.keys()) > 0:
             for i in range(n_retry_times + 1):
                 start_time = time.time()
@@ -3128,7 +3221,7 @@ class DBSpendUpdateWriter:
                         async with transaction.batch_() as batcher:
                             # Sort by entity_id for consistent lock ordering across pods to prevent deadlocks.
                             for entity_id, response_cost in sorted(transactions.items()):
-                                verbose_proxy_logger.debug(
+                                verbose_db_logger.debug(
                                     "Updating spend for %s %s=%s by %s",
                                     entity_name,
                                     where_field,
@@ -3258,7 +3351,7 @@ class DBSpendUpdateWriter:
         """
         from litellm.proxy.utils import raise_failed_update_spend_exception
 
-        verbose_proxy_logger.debug(
+        verbose_db_logger.debug(
             "Daily %s Spend transactions: %s", entity_type.capitalize(), len(daily_spend_transactions)
         )
         BATCH_SIZE: Final = 100
@@ -3292,12 +3385,13 @@ class DBSpendUpdateWriter:
                         )
 
                         if len(transactions_to_process) == 0:
-                            verbose_proxy_logger.debug(
+                            verbose_db_logger.debug(
                                 "No new transactions to process for daily %s spend update", entity_type
                             )
                             return
 
                         table = DAILY_SPEND_TABLES[entity_type]
+                        defaulted_key_columns = destructive_migration_runner.defaulted_key_columns(table.name)
                         try:
                             # One statement per batch rather than per key: the same rows are
                             # aggregated, but concurrent writers no longer hold a batch's worth
@@ -3305,14 +3399,24 @@ class DBSpendUpdateWriter:
                             merged_batch = merge_by_conflict_key(
                                 table=table, transactions=tuple(transactions_to_process.values())
                             )
-                            sql, params = build_bulk_upsert(table=table, batch=merged_batch)
+                            sql, params = build_bulk_upsert(
+                                table=table,
+                                batch=merged_batch,
+                                defaulted_key_columns=defaulted_key_columns,
+                            )
                             async with _spend_update_tx(prisma_client, table.name, "upsert_daily_spend") as transaction:
                                 await transaction.execute_raw(sql, *params)
                                 _mark_daily_spend_commit_started()
                             _mark_daily_spend_commit_finished()
                         except Exception as batch_error:
+                            if is_conflict_key_mismatch(batch_error):
+                                _ = await destructive_migration_runner.refresh(prisma_client)
+                                if defaulted_key_columns != destructive_migration_runner.defaulted_key_columns(
+                                    table.name
+                                ):
+                                    continue
                             if db_write_failure_is_requeue_safe(batch_error):
-                                spend_log_error(
+                                spend_db_error(
                                     "Daily %s spend batch upsert failed. Table: %s, Rows: %d, Error: %s",
                                     entity_type,
                                     table.name,
@@ -3323,7 +3427,7 @@ class DBSpendUpdateWriter:
                                 raise
                             for key in transactions_to_process:
                                 daily_spend_transactions.pop(key, None)
-                            spend_log_error(
+                            spend_db_error(
                                 "Spend tracking - dropped %d daily %s spend rows: the failed statement may have "
                                 "applied or the database refused the data, so re-sending it is not safe. "
                                 "Table: %s, Error: %s",
@@ -3335,7 +3439,7 @@ class DBSpendUpdateWriter:
                             )
                             raise
 
-                        verbose_proxy_logger.debug(
+                        verbose_db_logger.debug(
                             f"Processed {len(transactions_to_process)} daily {entity_type} transactions in {time.time() - start_time:.2f}s"
                         )
 
@@ -3544,14 +3648,14 @@ class DBSpendUpdateWriter:
             return None
         expected_keys: Final = ("startTime", "api_key")
         if not all(key in payload for key in expected_keys):
-            verbose_proxy_logger.debug(
+            verbose_db_logger.debug(
                 "Missing expected keys: %s, in payload, skipping from daily_user_spend_transactions", expected_keys
             )
             return None
 
         any_expected_keys: Final = ["model", "mcp_namespaced_tool_name"]
         if not any(key in payload for key in any_expected_keys):
-            verbose_proxy_logger.debug(
+            verbose_db_logger.debug(
                 "Missing any expected keys: %s, in payload, skipping from daily_user_spend_transactions",
                 any_expected_keys,
             )
@@ -3559,7 +3663,7 @@ class DBSpendUpdateWriter:
         elif "mcp_namespaced_tool_name" in payload:
             pass
         elif "model" in payload and ("custom_llm_provider" not in payload or "model_group" not in payload):
-            verbose_proxy_logger.debug(
+            verbose_db_logger.debug(
                 "Missing custom_llm_provider or model_group in payload, skipping from daily_user_spend_transactions"
             )
             return None
@@ -3571,7 +3675,7 @@ class DBSpendUpdateWriter:
         # (see litellm/proxy/middleware/billable_request_metrics_middleware.py). The
         # spend, token and per-entity columns written here stay either way.
         request_status: Final = prisma_client.get_request_status(payload)
-        verbose_proxy_logger.debug("Logged request status: %s", request_status)
+        verbose_db_logger.debug("Logged request status: %s", request_status)
         _metadata: Final = _parse_spend_log_metadata(payload)
         usage_obj: Final = _metadata.get("usage_object", {}) or {}
         if isinstance(payload["startTime"], datetime):
@@ -3580,7 +3684,7 @@ class DBSpendUpdateWriter:
         elif isinstance(payload["startTime"], str):
             date = payload["startTime"].split("T")[0]
         else:
-            verbose_proxy_logger.debug(
+            verbose_db_logger.debug(
                 "Invalid start time: %s, skipping from daily_user_spend_transactions", payload["startTime"]
             )
             return None
@@ -3670,7 +3774,7 @@ class DBSpendUpdateWriter:
         If key exists, update the transaction with the new spend and usage
         """
         if prisma_client is None:
-            verbose_proxy_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
+            verbose_db_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
             return
 
         base_daily_transaction: Final = await self._common_add_spend_log_transaction_to_daily_transaction(
@@ -3690,7 +3794,7 @@ class DBSpendUpdateWriter:
         prisma_client: PrismaClient | None = None,
     ) -> None:
         if prisma_client is None:
-            verbose_proxy_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
+            verbose_db_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
             return
 
         base_daily_transaction: Final = await self._common_add_spend_log_transaction_to_daily_transaction(
@@ -3699,11 +3803,21 @@ class DBSpendUpdateWriter:
         if base_daily_transaction is None:
             return
         if payload["team_id"] is None:
-            verbose_proxy_logger.debug("team_id is None for request. Skipping incrementing team spend.")
+            verbose_db_logger.debug("team_id is None for request. Skipping incrementing team spend.")
             return
 
         endpoint_str: Final = base_daily_transaction.get("endpoint") or ""
-        daily_transaction_key = f"{payload['team_id']}_{base_daily_transaction['date']}_{payload['api_key']}_{payload['model']}_{payload['custom_llm_provider']}_{endpoint_str}"
+        daily_transaction_key: Final = safe_dumps(
+            (
+                payload["team_id"],
+                base_daily_transaction["date"],
+                payload["api_key"],
+                payload["model"],
+                payload["custom_llm_provider"],
+                base_daily_transaction.get("mcp_namespaced_tool_name"),
+                endpoint_str,
+            )
+        )
         daily_transaction: Final = DailyTeamSpendTransaction(team_id=payload["team_id"], **base_daily_transaction)
         await self.daily_team_spend_update_queue.add_update(update={daily_transaction_key: daily_transaction})
 
@@ -3714,11 +3828,11 @@ class DBSpendUpdateWriter:
         org_id: str | None = None,
     ) -> None:
         if prisma_client is None:
-            verbose_proxy_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
+            verbose_db_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
             return
 
         if org_id is None:
-            verbose_proxy_logger.debug("organization_id is None for request. Skipping incrementing organization spend.")
+            verbose_db_logger.debug("organization_id is None for request. Skipping incrementing organization spend.")
             return
 
         payload_with_org: Final = cast(
@@ -3735,9 +3849,8 @@ class DBSpendUpdateWriter:
         if base_daily_transaction is None:
             return
 
-        endpoint_str: Final = base_daily_transaction.get("endpoint") or ""
-        daily_transaction_key = f"{org_id}_{base_daily_transaction['date']}_{payload_with_org['api_key']}_{payload_with_org['model']}_{payload_with_org['custom_llm_provider']}_{endpoint_str}"
         daily_transaction: Final = DailyOrganizationSpendTransaction(organization_id=org_id, **base_daily_transaction)
+        daily_transaction_key: Final = json.dumps(conflict_key(DAILY_SPEND_TABLES["org"], daily_transaction))
         await self.daily_org_spend_update_queue.add_update(update={daily_transaction_key: daily_transaction})
 
     async def add_spend_log_transaction_to_daily_end_user_transaction(
@@ -3746,12 +3859,12 @@ class DBSpendUpdateWriter:
         prisma_client: PrismaClient | None = None,
     ) -> None:
         if prisma_client is None:
-            verbose_proxy_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
+            verbose_db_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
             return
 
         end_user_id: Final = payload.get("end_user")
         if end_user_id is None or end_user_id == "":
-            verbose_proxy_logger.debug("end_user is None or empty for request. Skipping incrementing end user spend.")
+            verbose_db_logger.debug("end_user is None or empty for request. Skipping incrementing end user spend.")
             return
 
         payload_with_end_user_id: Final = cast(
@@ -3768,9 +3881,8 @@ class DBSpendUpdateWriter:
         if base_daily_transaction is None:
             return
 
-        endpoint_str: Final = base_daily_transaction.get("endpoint") or ""
-        daily_transaction_key = f"{end_user_id}_{base_daily_transaction['date']}_{payload_with_end_user_id['api_key']}_{payload_with_end_user_id['model']}_{payload_with_end_user_id['custom_llm_provider']}_{endpoint_str}"
         daily_transaction: Final = DailyEndUserSpendTransaction(end_user_id=end_user_id, **base_daily_transaction)
+        daily_transaction_key: Final = json.dumps(conflict_key(DAILY_SPEND_TABLES["end_user"], daily_transaction))
         await self.daily_end_user_spend_update_queue.add_update(update={daily_transaction_key: daily_transaction})
 
     async def add_spend_log_transaction_to_daily_customer_member_transaction(
@@ -3815,7 +3927,7 @@ class DBSpendUpdateWriter:
         prisma_client: PrismaClient | None = None,
     ) -> None:
         if prisma_client is None:
-            verbose_proxy_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
+            verbose_db_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
             return
         if payload["agent_id"] is None:
             return
@@ -3831,9 +3943,8 @@ class DBSpendUpdateWriter:
         )
         if base_daily_transaction is None:
             return
-        endpoint_str: Final = base_daily_transaction.get("endpoint") or ""
-        daily_transaction_key = f"{payload['agent_id']}_{base_daily_transaction['date']}_{payload_with_agent_id['api_key']}_{payload_with_agent_id['model']}_{payload_with_agent_id['custom_llm_provider']}_{endpoint_str}"
         daily_transaction: Final = DailyAgentSpendTransaction(agent_id=payload["agent_id"], **base_daily_transaction)
+        daily_transaction_key: Final = json.dumps(conflict_key(DAILY_SPEND_TABLES["agent"], daily_transaction))
         await self.daily_agent_spend_update_queue.add_update(update={daily_transaction_key: daily_transaction})
 
     async def add_spend_log_transaction_to_daily_tag_transaction(
@@ -3842,7 +3953,7 @@ class DBSpendUpdateWriter:
         prisma_client: PrismaClient | None = None,
     ) -> None:
         if prisma_client is None:
-            verbose_proxy_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
+            verbose_db_logger.debug("prisma_client is None. Skipping writing spend logs to db.")
             return
 
         base_daily_transaction: Final = await self._common_add_spend_log_transaction_to_daily_transaction(
@@ -3851,17 +3962,16 @@ class DBSpendUpdateWriter:
         if base_daily_transaction is None:
             return
         if payload["request_tags"] is None:
-            verbose_proxy_logger.debug("request_tags is None for request. Skipping incrementing tag spend.")
+            verbose_db_logger.debug("request_tags is None for request. Skipping incrementing tag spend.")
             return
 
         request_tags: Final = daily_spend_entity_ids(payload, "tag")
         for tag in request_tags:
             if tag is None:
                 continue
-            endpoint_str = base_daily_transaction.get("endpoint") or ""
-            daily_transaction_key = f"{tag}_{base_daily_transaction['date']}_{payload['api_key']}_{payload['model']}_{payload['custom_llm_provider']}_{endpoint_str}"
             daily_transaction = DailyTagSpendTransaction(
                 tag=tag, **base_daily_transaction, request_id=payload["request_id"]
             )
+            daily_transaction_key = json.dumps(conflict_key(DAILY_SPEND_TABLES["tag"], daily_transaction))
 
             await self.daily_tag_spend_update_queue.add_update(update={daily_transaction_key: daily_transaction})

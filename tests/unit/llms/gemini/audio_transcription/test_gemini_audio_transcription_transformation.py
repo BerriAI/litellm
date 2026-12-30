@@ -123,6 +123,32 @@ class TestGetCompleteUrl:
         )
         assert url == "http://localhost:8080/v1beta/interactions"
 
+    @pytest.mark.parametrize(
+        ("api_base", "expected_url"),
+        [
+            ("https://my-proxy.example.com/v1beta", "https://my-proxy.example.com/v1beta/interactions"),
+            ("https://my-proxy.example.com/v1beta/", "https://my-proxy.example.com/v1beta/interactions"),
+            ("https://my-proxy.example.com/gemini/v1beta", "https://my-proxy.example.com/gemini/v1beta/interactions"),
+            ("https://my-proxy.example.com/v1alpha", "https://my-proxy.example.com/v1alpha/interactions"),
+            ("https://my-proxy.example.com/v1", "https://my-proxy.example.com/v1/v1beta/interactions"),
+            ("https://my-proxy.example.com/gemini", "https://my-proxy.example.com/gemini/v1beta/interactions"),
+            ("https://my-proxy.example.com/gemini/", "https://my-proxy.example.com/gemini/v1beta/interactions"),
+            ("https://v1beta.example.com", "https://v1beta.example.com/v1beta/interactions"),
+        ],
+    )
+    @respx.mock
+    def test_api_base_carrying_an_api_version_is_not_given_a_second_one(self, api_base, expected_url):
+        route = respx.post(expected_url).mock(return_value=httpx.Response(200, json=COMPLETED_RESPONSE))
+        response = litellm.transcription(
+            model="gemini/gemini-3.5-transcribe",
+            file=("call.wav", AUDIO_BYTES, "audio/wav"),
+            api_base=api_base,
+            api_key="test-key",
+            num_retries=0,
+        )
+        assert route.call_count == 1
+        assert response.text == COMPLETED_RESPONSE["steps"][0]["content"][0]["text"]
+
 
 class TestTransformRequest:
     def test_builds_json_interaction_request(self, config):
@@ -206,14 +232,32 @@ class TestTransformRequest:
         )
         assert "generation_config" not in request_data.data
 
-    def test_segment_granularity_sends_no_mode(self, config):
+    @pytest.mark.parametrize(
+        "optional_params",
+        [
+            {"timestamp_granularities": ["segment"]},
+            {"response_format": "verbose_json", "timestamp_granularities": ["segment"]},
+        ],
+    )
+    def test_segment_requests_ask_for_word_timestamps_without_diarization(self, config, optional_params):
         request_data = config.transform_audio_transcription_request(
             model="gemini-3.5-transcribe",
             audio_file=("sample.wav", AUDIO_BYTES, "audio/wav"),
-            optional_params={"timestamp_granularities": ["segment"]},
+            optional_params=optional_params,
             litellm_params={},
         )
-        assert "generation_config" not in request_data.data
+        assert request_data.data["generation_config"]["transcription_config"] == {
+            "mode": {"type": "verbatim", "timestamp_granularities": ("word",)}
+        }
+
+    def test_segment_and_word_granularities_keep_diarization(self, config):
+        request_data = config.transform_audio_transcription_request(
+            model="gemini-3.5-transcribe",
+            audio_file=("sample.wav", AUDIO_BYTES, "audio/wav"),
+            optional_params={"response_format": "verbose_json", "timestamp_granularities": ["segment", "word"]},
+            litellm_params={},
+        )
+        assert request_data.data["generation_config"]["transcription_config"]["mode"]["diarization_mode"] == "speaker"
 
 
 class TestTransformResponse:
@@ -264,7 +308,6 @@ class TestTransformResponse:
         response = config.transform_audio_transcription_response(make_response(payload))
         assert response["words"] == [{"word": "Hello"}]
         assert response.get("duration") is None
-
 
 
 class TestNonCompletedInteractionThroughRouter:
@@ -326,22 +369,112 @@ class TestNonCompletedInteractionThroughRouter:
         assert "sensitive transcript text" not in "".join(traceback.format_exception(excinfo.value))
 
 
+LONG_SENTENCE = (
+    "Four score and seven years ago, our fathers brought forth on this continent a new nation, conceived in liberty."
+)
+LONG_SENTENCE_STARTS = tuple(round(0.4 + 0.5 * index, 1) for index in range(len(LONG_SENTENCE.split())))
+
+
+def word_annotation(text, start, speaker=None):
+    annotation = {
+        "type": "word_info",
+        "text": text,
+        "start_offset": f"{start:.3f}s",
+        "end_offset": f"{start + 0.3:.3f}s",
+    }
+    return annotation if speaker is None else {**annotation, "speaker": speaker}
+
+
+def two_sentence_response(speaker=None):
+    words = [
+        *(word_annotation(word, start, speaker) for word, start in zip(LONG_SENTENCE.split(), LONG_SENTENCE_STARTS)),
+        word_annotation("Good", 12.0, speaker),
+        word_annotation("night.", 12.4, speaker),
+    ]
+    return {
+        "id": "v1_abc456",
+        "status": "completed",
+        "steps": [
+            {
+                "type": "model_output",
+                "content": [{"type": "text", "text": f"{LONG_SENTENCE} Good night.", "annotations": words}],
+            }
+        ],
+    }
+
+
+TWO_SENTENCE_SEGMENTS = [
+    {"id": 0, "start": 0.4, "end": 9.7, "text": LONG_SENTENCE},
+    {"id": 1, "start": 12.0, "end": 12.7, "text": "Good night."},
+]
+
+
+def transform_through_handler(config, optional_params, payload):
+    from unittest.mock import Mock
+
+    from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+    from litellm.types.utils import TranscriptionResponse
+
+    return BaseLLMHTTPHandler()._transform_audio_transcription_response(
+        provider_config=config,
+        model="gemini-3.5-transcribe",
+        response=make_response(payload),
+        model_response=TranscriptionResponse(),
+        logging_obj=Mock(),
+        optional_params=optional_params,
+        api_key=None,
+    )
+
+
+class TestSegmentsThroughHandler:
+    @pytest.mark.parametrize("response_format", [None, "json", "verbose_json"])
+    def test_segment_granularity_returns_whole_sentences_without_top_level_words(self, config, response_format):
+        optional_params = {"timestamp_granularities": ["segment"]} | (
+            {} if response_format is None else {"response_format": response_format}
+        )
+        response = transform_through_handler(config, optional_params, two_sentence_response())
+        assert response["segments"] == TWO_SENTENCE_SEGMENTS
+        assert "words" not in response
+        assert response.text == f"{LONG_SENTENCE} Good night."
+        assert response["duration"] == 12.7
+
+    def test_segment_and_word_granularities_return_speaker_segments_and_words(self, config):
+        response = transform_through_handler(
+            config,
+            {"response_format": "verbose_json", "timestamp_granularities": ["segment", "word"]},
+            two_sentence_response(speaker="spk:0"),
+        )
+        assert response["segments"] == [{**segment, "speaker": "spk:0"} for segment in TWO_SENTENCE_SEGMENTS]
+        assert len(response["words"]) == len(LONG_SENTENCE.split()) + 2
+        assert response["words"][0] == {"word": "Four", "start": 0.4, "end": 0.7, "speaker": "spk:0"}
+
+    def test_segment_granularity_without_word_annotations_returns_empty_segments(self, config):
+        payload = two_sentence_response()
+        payload["steps"][0]["content"][0]["annotations"] = []
+        response = transform_through_handler(config, {"timestamp_granularities": ["segment"]}, payload)
+        assert response["segments"] == []
+        assert response.text == f"{LONG_SENTENCE} Good night."
+
+    @pytest.mark.parametrize(
+        "optional_params",
+        [
+            {},
+            {"response_format": "json"},
+            {"response_format": "verbose_json"},
+            {"timestamp_granularities": ["word"]},
+            {"response_format": "verbose_json", "timestamp_granularities": ["word"]},
+            {"response_format": "srt"},
+            {"response_format": "vtt"},
+        ],
+    )
+    def test_requests_without_segment_granularity_get_no_segments(self, config, optional_params):
+        response = transform_through_handler(config, optional_params, two_sentence_response())
+        assert "segments" not in response
+
+
 class TestSubtitleSynthesisThroughHandler:
     def _transform(self, config, response_format):
-        from unittest.mock import Mock
-
-        from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
-        from litellm.types.utils import TranscriptionResponse
-
-        return BaseLLMHTTPHandler()._transform_audio_transcription_response(
-            provider_config=config,
-            model="gemini-3.5-transcribe",
-            response=make_response(COMPLETED_RESPONSE),
-            model_response=TranscriptionResponse(),
-            logging_obj=Mock(),
-            optional_params={"response_format": response_format},
-            api_key=None,
-        )
+        return transform_through_handler(config, {"response_format": response_format}, COMPLETED_RESPONSE)
 
     def test_supports_subtitle_synthesis(self, config):
         assert config.supports_subtitle_synthesis is True

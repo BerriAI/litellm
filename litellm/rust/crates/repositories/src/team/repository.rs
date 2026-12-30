@@ -5,6 +5,7 @@ use jiff::Timestamp;
 use litellm_db::Call;
 
 use super::queries::{self, Team};
+use crate::database::DefaultSchema;
 use crate::{Database, Inserted, Side, database::Connections};
 
 const FIND_TEAM: Call = Call {
@@ -66,9 +67,11 @@ impl TeamRepository {
         side: Side,
     ) -> Result<Option<Team>, litellm_db::Error> {
         self.database
-            .run(FIND_TEAM, || async {
-                let mut session = self.database.open_session(side).await?;
-                queries::find_team(session.executor(), team_id).await
+            .run(FIND_TEAM, || {
+                self.database
+                    .query(side, DefaultSchema::Public, async |db| {
+                        queries::find_team(db, team_id).await
+                    })
             })
             .await
     }
@@ -79,9 +82,11 @@ impl TeamRepository {
         alias: &str,
     ) -> Result<Vec<Team>, litellm_db::Error> {
         self.database
-            .run(FIND_TEAMS_BY_ALIAS, || async {
-                let mut session = self.database.open_session(Side::Read).await?;
-                queries::find_teams_by_alias(session.executor(), alias).await
+            .run(FIND_TEAMS_BY_ALIAS, || {
+                self.database
+                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                        queries::find_teams_by_alias(db, alias).await
+                    })
             })
             .await
     }

@@ -1,6 +1,7 @@
 """HTTP client for making requests to the LiteLLM proxy server."""
 
 from collections.abc import Mapping
+from enum import Enum
 from typing import Final
 
 import requests
@@ -12,6 +13,10 @@ _DECODED_JSON: Final = TypeAdapter(object)
 
 class _RequestOptions(TypedDict, total=False, extra_items=object):
     pass
+
+
+class _Timeout(Enum):
+    CLIENT_DEFAULT = "client_default"
 
 
 class HTTPClient:
@@ -37,6 +42,7 @@ class HTTPClient:
         data: Mapping[str, object] | list | bytes | None = None,
         json: object = None,
         headers: dict[str, str] | None = None,
+        timeout: float | tuple[float | None, float | None] | None | _Timeout = _Timeout.CLIENT_DEFAULT,
         **kwargs: Unpack[_RequestOptions],
     ) -> object:
         """Make an HTTP request to the LiteLLM proxy server.
@@ -52,6 +58,8 @@ class HTTPClient:
             json: (optional) A JSON serializable Python object to send in the body
                 of the request.
             headers: (optional) Dictionary of HTTP headers to send with the request.
+            timeout: (optional) Timeout in seconds for this request only, instead of
+                the client's timeout. None waits without a limit.
             **kwargs: Additional keyword arguments to pass to the request.
 
         Returns:
@@ -94,7 +102,7 @@ class HTTPClient:
             data=data,
             json=json,
             headers=request_headers,
-            timeout=self._timeout,
+            timeout=self._timeout if timeout is _Timeout.CLIENT_DEFAULT else timeout,
             **kwargs,
         )
 

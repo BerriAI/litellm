@@ -10,6 +10,7 @@ from types import MappingProxyType
 from typing import Final, Literal, NamedTuple, NoReturn, TypeVar, cast, overload
 
 import httpx
+from aiohttp import ClientSession
 from openai import DEFAULT_TIMEOUT, APIError, AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, OpenAI
 from pydantic import ConfigDict, TypeAdapter, with_config
 from typing_extensions import ReadOnly, TypedDict
@@ -18,10 +19,10 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
 from litellm.constants import DEFAULT_MAX_RETRIES
-from litellm.litellm_core_utils.core_helpers import SupportsGet, str_param
+from litellm.litellm_core_utils.core_helpers import SupportsGet, as_str_mapping, str_param
 from litellm.litellm_core_utils.single_flight import SingleFlight, single_flight_lru_cache
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.llms.custom_httpx.http_handler import HTTPHandler, MaskedHTTPStatusError
+from litellm.llms.custom_httpx.http_handler import HTTPHandler, MaskedHTTPStatusError, normalize_keepalive_timeout
 from litellm.llms.openai.common_utils import BaseOpenAILLM, OpenAIAsyncHTTPClient, OpenAIHTTPClient
 from litellm.secret_managers.get_azure_ad_token_provider import (
     get_azure_ad_token_provider,
@@ -344,8 +345,25 @@ def uses_azure_entra_id_auth(
 
 def has_explicit_azure_entra_credentials(params: SupportsGet | None) -> bool:
     return params is not None and (
-        bool(str_param(params, "azure_ad_token"))
+        params.get("azure_ad_token_provider") is not None
+        or bool(str_param(params, "azure_ad_token"))
         or all(str_param(params, field) for field in ("tenant_id", "client_id", "client_secret"))
+    )
+
+
+def resolve_azure_api_key(
+    api_key: str | None,
+    litellm_params: SupportsGet | None = None,
+) -> str | None:
+    if api_key:
+        return api_key
+    if has_explicit_azure_entra_credentials(litellm_params):
+        return None
+    return (
+        litellm.api_key
+        or litellm.azure_key
+        or get_secret_str("AZURE_OPENAI_API_KEY")
+        or get_secret_str("AZURE_API_KEY")
     )
 
 
@@ -846,6 +864,7 @@ class BaseAzureLLM(BaseOpenAILLM):
             f"|azure_password={hashlib.sha256(_azure_password.encode()).hexdigest() if isinstance(_azure_password, str) else None}"
             f"|azure_scope={_lp.get('azure_scope')}"
         )
+        client_initialization_params["keepalive_timeout"] = normalize_keepalive_timeout(_lp.get("keepalive_timeout"))
         if client is not None:
             if (
                 api_version is not None
@@ -1030,7 +1049,13 @@ class BaseAzureLLM(BaseOpenAILLM):
         }
         # init http client + SSL Verification settings
         if is_async is True:
-            azure_client_params["http_client"] = self._get_async_http_client()
+            lp_map: Final = as_str_mapping(litellm_params)  # pyright: ignore[reportUnknownArgumentType]  # initialize_azure_openai_client takes untyped dict
+            shared_session_val: Final[object] = lp_map.get("shared_session") if lp_map is not None else None
+            keepalive_val: Final[object] = lp_map.get("keepalive_timeout") if lp_map is not None else None
+            azure_client_params["http_client"] = self._get_async_http_client(
+                shared_session=shared_session_val if isinstance(shared_session_val, ClientSession) else None,
+                keepalive_timeout=normalize_keepalive_timeout(keepalive_val),
+            )
         else:
             azure_client_params["http_client"] = self._get_sync_http_client()
 
@@ -1107,7 +1132,7 @@ class BaseAzureLLM(BaseOpenAILLM):
 
     @staticmethod
     def _base_validate_azure_environment(
-        headers: _AzureHeaders, litellm_params: GenericLiteLLMParams | None, *, prefer_deployment_entra: bool = False
+        headers: _AzureHeaders, litellm_params: GenericLiteLLMParams | None, *, prefer_deployment_entra: bool = True
     ) -> _AzureHeaders:
         litellm_params = litellm_params or GenericLiteLLMParams()
 
@@ -1115,15 +1140,10 @@ class BaseAzureLLM(BaseOpenAILLM):
         if "api-key" in headers:
             return headers
 
-        api_key: Final = litellm_params.api_key or (
-            None
-            if prefer_deployment_entra and has_explicit_azure_entra_credentials(litellm_params)
-            else (
-                litellm.api_key
-                or litellm.azure_key
-                or get_secret_str("AZURE_OPENAI_API_KEY")
-                or get_secret_str("AZURE_API_KEY")
-            )
+        api_key: Final = (
+            resolve_azure_api_key(litellm_params.api_key, litellm_params)
+            if prefer_deployment_entra
+            else resolve_azure_api_key(litellm_params.api_key)
         )
 
         if api_key:
@@ -1145,7 +1165,7 @@ class BaseAzureLLM(BaseOpenAILLM):
         headers: dict[str, str],  # mutable-ok: mirrors override contract
         litellm_params: GenericLiteLLMParams | None,
         *,
-        prefer_deployment_entra: bool = False,
+        prefer_deployment_entra: bool = True,
     ) -> dict[str, str]: ...  # mutable-ok: mirrors override contract
 
     @overload
@@ -1155,7 +1175,7 @@ class BaseAzureLLM(BaseOpenAILLM):
         headers: dict[str, object],  # mutable-ok: mirrors override contract
         litellm_params: GenericLiteLLMParams | None,
         *,
-        prefer_deployment_entra: bool = False,
+        prefer_deployment_entra: bool = True,
     ) -> dict[str, object]: ...  # mutable-ok: mirrors override contract
 
     @classmethod
@@ -1164,7 +1184,7 @@ class BaseAzureLLM(BaseOpenAILLM):
         headers: _AzureHeaders,
         litellm_params: GenericLiteLLMParams | None,
         *,
-        prefer_deployment_entra: bool = False,
+        prefer_deployment_entra: bool = True,
     ) -> _AzureHeaders:
         return cls._base_validate_azure_environment(
             headers, litellm_params, prefer_deployment_entra=prefer_deployment_entra
@@ -1311,17 +1331,12 @@ def get_azure_credentials(
     api_base: str | None = None,
     api_key: str | None = None,
     api_version: str | None = None,
+    litellm_params: SupportsGet | None = None,
 ) -> AzureCredentials:
     """Resolve Azure credentials from params, litellm globals, and env vars."""
     resolved_api_base: Final = api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
     resolved_api_version: Final = api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
-    resolved_api_key: Final = (
-        api_key
-        or litellm.api_key
-        or litellm.azure_key
-        or get_secret_str("AZURE_OPENAI_API_KEY")
-        or get_secret_str("AZURE_API_KEY")
-    )
+    resolved_api_key: Final = resolve_azure_api_key(api_key=api_key, litellm_params=litellm_params)
     return AzureCredentials(
         api_base=resolved_api_base,
         api_key=resolved_api_key,
