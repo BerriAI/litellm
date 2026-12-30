@@ -2710,7 +2710,8 @@ def test_cohere_v2_resent_thinking_goes_only_to_models_that_reason(
 @pytest.mark.usefixtures("_cohere_httpx_transport")
 @pytest.mark.respx(assert_all_called=True)
 @pytest.mark.parametrize(
-    ("alias", "resends_thinking"), [("command-z", False), ("command-z-reasoning", True), ("command-y", False)]
+    ("alias", "resends_thinking"),
+    [("command-z", False), ("command-z-reasoning", True), ("command-y", False), ("command-x", False)],
 )
 def test_cohere_v2_alias_resends_thinking_only_when_its_versioned_name_reasons(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, alias: str, resends_thinking: bool
@@ -2725,6 +2726,8 @@ def test_cohere_v2_alias_resends_thinking_only_when_its_versioned_name_reasons(
                 "supports_reasoning": True,
             },
             "command-y-1.0": {"litellm_provider": "cohere_chat", "mode": "chat", "supports_reasoning": False},
+            "command-x-01-2026": {"litellm_provider": "cohere_chat", "mode": "chat", "supports_reasoning": False},
+            "command-x-05-2026": {"litellm_provider": "cohere_chat", "mode": "chat", "supports_reasoning": True},
         }
     )
     route: Final = respx_mock.post(COHERE_V2_CHAT_URL).mock(

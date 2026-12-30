@@ -229,8 +229,10 @@ def _known_to_reason(model: str, base_model: str | None) -> bool:
     if _declares_no_reasoning(_cohere_model_ids(model, None)):
         return False
     model_ids: Final = _cohere_model_ids(model, base_model)
-    known_ids: Final = model_ids + _versioned_names(frozenset(model_id.rpartition("/")[2] for model_id in model_ids))
-    return _any_model_supports(litellm.supports_reasoning, known_ids)
+    if _any_model_supports(litellm.supports_reasoning, model_ids):
+        return True
+    versions: Final = _versioned_names(frozenset(model_id.rpartition("/")[2] for model_id in model_ids))
+    return bool(versions) and all(_any_model_supports(litellm.supports_reasoning, (version,)) for version in versions)
 
 
 def _carries_reasoning(message: object) -> bool:
