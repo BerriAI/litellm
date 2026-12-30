@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import Final
+from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -45,6 +45,7 @@ from litellm.constants import (
     UI_SESSION_TOKEN_TEAM_ID,
     USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
 )
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.otel.model.config import is_otel_v2_enabled
 from litellm.litellm_core_utils.clientside_credential_handler import FALLBACK_ENTRY_CREDENTIALS_KWARG
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_litellm_metadata_from_kwargs
@@ -96,7 +97,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for
 from litellm.types.caching import ExactCacheScope, LiteLLMCacheType
 from litellm.types.litellm_params import AGENTIC_LOOP_KWARG_NAMES, PROMPT_MANAGEMENT_APPLIED_FIELD
 from litellm.types.proxy.auth.special_headers import SpecialHeaders
-from litellm.types.utils import CredentialItem, ProviderSpecificHeader
+from litellm.types.utils import CredentialItem, GenericGuardrailAPIInputs, ProviderSpecificHeader
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
 
@@ -16347,6 +16348,183 @@ async def test_a_shared_user_config_does_not_carry_one_keys_agent_to_another_key
     assert plain_key_call.get("user_api_key_hash") == "hashed-plain-key"
     assert plain_key_call.get("billing_agent_id") is None
     assert "shared-config" in (plain_key_call.get("tags") or [])
+
+
+def _guardrail_settings(block: bool) -> dict[str, object]:
+    return {"extra_body": {"block": block}}
+
+
+class _SettingsRecordingGuardrail(CustomGuardrail):
+    def __init__(self, guardrail_name: str, runs: list[tuple[str, str]]) -> None:  # mutable-ok: records every run
+        super().__init__(guardrail_name=guardrail_name, event_hook="post_call")
+        self.runs: Final = runs
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: object = None,
+    ) -> GenericGuardrailAPIInputs:
+        settings: Final = self.get_guardrail_dynamic_request_body_params(request_data)
+        self.runs.append((str(self.guardrail_name), json.dumps(settings, sort_keys=True)))
+        return inputs
+
+
+_FAILING_USER_CONFIG_API_BASE: Final = "https://user-config-down.example/v1"
+_LAX_OWNED_GUARD: Final = ({"owned_guard": _guardrail_settings(False)},)
+_STRICT_ADDED_GUARD: Final = ({"added_guard": _guardrail_settings(True)},)
+
+
+def _user_config_with_deployment_guardrails(guardrails: list[object]) -> dict[str, object]:
+    litellm_params: Final = as_str_mapping(_USER_CONFIG_DEPLOYMENT["litellm_params"]) or {}
+    return {"model_list": [{**_USER_CONFIG_DEPLOYMENT, "litellm_params": {**litellm_params, "guardrails": guardrails}}]}
+
+
+def _user_config_with_fallback_target_guardrails(guardrails: list[object]) -> dict[str, object]:
+    litellm_params: Final = as_str_mapping(_USER_CONFIG_DEPLOYMENT["litellm_params"]) or {}
+    return {
+        "model_list": [
+            {**_USER_CONFIG_DEPLOYMENT, "litellm_params": {**litellm_params, "api_base": _FAILING_USER_CONFIG_API_BASE}},
+            {"model_name": "user-config-fallback", "litellm_params": dict(litellm_params)},
+        ],
+        "num_retries": 0,
+        "fallbacks": [{"user-config-chat": [{"model": "user-config-fallback", "guardrails": guardrails}]}],
+    }
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [
+        pytest.param(
+            UserAPIKeyAuth(api_key="hashed-key", metadata={"guardrails": [{"owned_guard": _guardrail_settings(True)}]}),
+            id="key-guardrail",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(
+                api_key="hashed-team-key",
+                team_id="team-1",
+                team_metadata={"guardrails": [{"owned_guard": _guardrail_settings(True)}]},
+            ),
+            id="team-guardrail",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(
+                api_key="hashed-project-key",
+                project_metadata={"guardrails": [{"owned_guard": _guardrail_settings(True)}]},
+            ),
+            id="project-guardrail",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("user_config", "guardrails_that_run"),
+    [
+        pytest.param(
+            {"default_litellm_params": {"metadata": {"guardrails": [*_LAX_OWNED_GUARD, *_STRICT_ADDED_GUARD]}}},
+            ("owned_guard", "added_guard"),
+            id="default-metadata-list",
+        ),
+        pytest.param(
+            {
+                "default_litellm_params": {
+                    "litellm_metadata": {
+                        "guardrails": [
+                            {"owned_guard": _guardrail_settings(False), "added_guard": _guardrail_settings(True)}
+                        ]
+                    }
+                }
+            },
+            ("owned_guard", "added_guard"),
+            id="default-litellm-metadata-list",
+        ),
+        pytest.param(
+            {"default_litellm_params": {"metadata": {"guardrails": ["owned_guard", *_STRICT_ADDED_GUARD]}}},
+            ("owned_guard", "added_guard"),
+            id="default-metadata-bare-name",
+        ),
+        pytest.param(
+            {"default_litellm_params": {"metadata": {"guardrails": {"owned_guard": True}}}},
+            ("owned_guard",),
+            id="default-metadata-object",
+        ),
+        pytest.param(
+            {"default_litellm_params": {"metadata": {"guardrails": {"owned_guard": True, "added_guard": True}}}},
+            ("owned_guard",),
+            id="default-metadata-object-with-a-new-guardrail",
+        ),
+        pytest.param(
+            {"default_litellm_params": {"guardrails": [*_LAX_OWNED_GUARD, *_STRICT_ADDED_GUARD]}},
+            ("owned_guard", "added_guard"),
+            id="default-top-level-list",
+        ),
+        pytest.param(
+            _user_config_with_deployment_guardrails([*_LAX_OWNED_GUARD, *_STRICT_ADDED_GUARD]),
+            ("owned_guard", "added_guard"),
+            id="deployment-guardrails",
+        ),
+        pytest.param(
+            _user_config_with_fallback_target_guardrails([*_LAX_OWNED_GUARD, *_STRICT_ADDED_GUARD]),
+            ("owned_guard", "added_guard"),
+            id="fallback-target-guardrails",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_user_config_guardrail_cannot_change_the_settings_of_one_the_key_set(
+    monkeypatch: pytest.MonkeyPatch,
+    caller: UserAPIKeyAuth,
+    user_config: dict[str, object],
+    guardrails_that_run: tuple[str, ...],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    runs: Final[list[tuple[str, str]]] = []
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_SettingsRecordingGuardrail("owned_guard", runs), _SettingsRecordingGuardrail("added_guard", runs)],
+    )
+    completion: Final = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "gpt-5.4-mini",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+    updated: Final = await add_litellm_data_to_request(
+        data={
+            "model": "user-config-chat",
+            "messages": [{"role": "user", "content": "hi"}],
+            "user_config": {"model_list": [dict(_USER_CONFIG_DEPLOYMENT)], **copy.deepcopy(user_config)},
+        },
+        request=_make_request_mock("/v1/chat/completions", {"content-type": "application/json"}),
+        user_api_key_dict=caller,
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    try:
+        with respx.mock(assert_all_called=False) as respx_mock:
+            respx_mock.post(f"{_USER_CONFIG_API_BASE}/chat/completions").mock(
+                return_value=httpx.Response(200, json=completion)
+            )
+            respx_mock.post(f"{_FAILING_USER_CONFIG_API_BASE}/chat/completions").mock(
+                return_value=httpx.Response(500, json={"error": {"message": "down"}})
+            )
+            response: Final = await (await route_request(updated, None, None, "acompletion"))
+            await ProxyLogging(user_api_key_cache=None).post_call_success_hook(
+                data=updated, response=response, user_api_key_dict=caller
+            )
+    finally:
+        user_config_routers.clear()
+
+    blocking: Final = json.dumps({"block": True})
+    assert {name: {settings for ran, settings in runs if ran == name} for name in guardrails_that_run} == dict.fromkeys(
+        guardrails_that_run, {blocking}
+    )
 
 
 @pytest.mark.asyncio
