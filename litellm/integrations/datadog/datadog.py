@@ -421,15 +421,18 @@ class DataDogLogger(
             undelivered: Final = await self._send_with_413_split(batch_to_send)
             if undelivered:
                 self.log_queue = undelivered + self.log_queue
+                self._trim_log_queue()
 
             if self.is_mock_mode:
                 verbose_logger.debug("[DATADOG MOCK] Batch of %s events successfully mocked", len(batch_to_send))
 
         except BatchSendCancelled as cancelled:
             self.log_queue = list(cancelled.undelivered) + self.log_queue
+            self._trim_log_queue()
             raise asyncio.CancelledError() from cancelled
         except Exception as e:
             self.log_queue = batch_to_send + self.log_queue
+            self._trim_log_queue()
             verbose_logger.exception("Datadog Error sending batch API - %s\n%s", e, traceback.format_exc())
 
     async def _send_with_413_split(self, batch: list[DatadogPayload]) -> list[DatadogPayload]:

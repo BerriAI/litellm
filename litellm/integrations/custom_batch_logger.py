@@ -51,6 +51,18 @@ class CustomBatchLogger(CustomLogger):
             verbose_logger.debug("CustomLogger periodic flush after %s seconds", self.flush_interval)
             await self.flush_queue()
 
+    def _trim_log_queue(self) -> None:
+        overflow: Final = len(self.log_queue) - self.max_queue_size
+        if overflow <= 0:
+            return
+        del self.log_queue[:overflow]
+        verbose_logger.warning(
+            "%s: log queue exceeded max_queue_size=%s; dropped %s oldest events.",
+            type(self).__name__,
+            self.max_queue_size,
+            overflow,
+        )
+
     async def flush_queue(self):
         if self.flush_lock is None:
             return
@@ -71,17 +83,7 @@ class CustomBatchLogger(CustomLogger):
                         "CustomLogger: async_send_batch raised; preserving %s events in queue for retry",
                         log_queue_length,
                     )
-                    # Guard against unbounded queue growth if the destination
-                    # is persistently unreachable. Drop the oldest events
-                    # beyond ``max_queue_size``.
-                    overflow: Final = len(self.log_queue) - self.max_queue_size
-                    if overflow > 0:
-                        del self.log_queue[:overflow]
-                        verbose_logger.warning(
-                            "CustomLogger: log queue exceeded max_queue_size=%s; dropped %s oldest events.",
-                            self.max_queue_size,
-                            overflow,
-                        )
+                    self._trim_log_queue()
                     return
                 if self.preserve_events_added_during_flush:
                     del self.log_queue[:log_queue_length]
