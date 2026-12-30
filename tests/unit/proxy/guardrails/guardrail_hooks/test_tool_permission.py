@@ -3543,6 +3543,89 @@ class TestToolPermissionGuardrailAnthropicMessages:
 
         assert result["messages"] == data["messages"]
 
+    def _added_removed_and_added_back(self) -> list[dict[str, object]]:
+        return [
+            {"role": "user", "content": "Start."},
+            {
+                "role": "system",
+                "content": [self._tool_addition({"name": "delete_user", "input_schema": {"type": "object"}})],
+            },
+            {"role": "assistant", "content": "Ready."},
+            {"role": "user", "content": "Never mind."},
+            {"role": "system", "content": [self._tool_change("tool_removal", "delete_user")]},
+            {"role": "assistant", "content": "OK."},
+            {"role": "user", "content": "Delete user 42 now."},
+            {"role": "system", "content": [self._tool_change("tool_addition", "delete_user")]},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_pre_call_block_rejects_a_removed_tool_a_later_turn_adds_back_by_reference(self) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "block")
+        data = {"model": "claude-opus-5-6", "messages": self._added_removed_and_added_back()}
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._run_pre_call(guardrail, data, "anthropic_messages")
+
+        assert excinfo.value.detail["detection_message"] == "Tool 'delete_user' denied by rule 'deny'"
+
+    @pytest.mark.asyncio
+    async def test_pre_call_rewrite_drops_every_turn_that_adds_or_removes_a_tool_added_back_by_reference(self) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "rewrite")
+        messages = self._added_removed_and_added_back()
+        data = {"model": "claude-opus-5-6", "messages": messages}
+
+        result = await self._run_pre_call(guardrail, data, "anthropic_messages")
+
+        assert result["messages"] == [message for message in messages if message["role"] != "system"]
+
+    @pytest.mark.asyncio
+    async def test_pre_call_rewrite_leaves_a_removed_tool_alone_when_it_only_takes_out_a_later_one(self) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^code_execution$", "decision": "deny"}], "rewrite")
+        code_only = {"input_schema": {"type": "object"}, "allowed_callers": ["code_execution_20250825"]}
+        removed_earlier = [
+            {"role": "user", "content": "Start."},
+            {"role": "system", "content": [self._tool_addition({"name": "get_time", **code_only})]},
+            {"role": "assistant", "content": "Ready."},
+            {"role": "user", "content": "Drop that one."},
+            {"role": "system", "content": [self._tool_change("tool_removal", "get_time")]},
+            {"role": "assistant", "content": "OK."},
+            {"role": "user", "content": "Use the weather tool."},
+        ]
+        data = {
+            "model": "claude-opus-5-6",
+            "messages": [
+                *removed_earlier,
+                {"role": "system", "content": [self._tool_addition({"name": "get_weather", **code_only})]},
+            ],
+        }
+
+        result = await self._run_pre_call(guardrail, data, "anthropic_messages")
+
+        assert result["messages"] == removed_earlier
+
+    @pytest.mark.asyncio
+    async def test_pre_call_rewrite_rejects_a_compaction_summary_that_names_a_tool_it_would_remove(self) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "rewrite")
+        data = {
+            "model": "claude-opus-5-6",
+            "tools": [
+                {"name": "delete_user", "input_schema": {"type": "object"}, "defer_loading": True},
+                {"name": "get_time", "input_schema": {"type": "object"}},
+            ],
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [self._compaction(self._tool_change("tool_addition", "delete_user"))],
+                },
+                {"role": "user", "content": "Carry on."},
+            ],
+        }
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._run_pre_call(guardrail, data, "anthropic_messages")
+
+        assert excinfo.value.detail["detection_message"] == "Tool 'delete_user' denied by rule 'deny'"
+
     @pytest.mark.asyncio
     async def test_pre_call_rewrite_leaves_a_compaction_summary_that_adds_only_allowed_tools_as_sent(self) -> None:
         guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "rewrite")
