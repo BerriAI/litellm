@@ -2775,7 +2775,7 @@ def test_assume_role_login_sends_tags_without_the_web_identity_warnings(
             "AccessKeyId": "ASIAASSUMED",
             "SecretAccessKey": "secret",
             "SessionToken": "token",
-            "Expiration": datetime.now(timezone.utc) + timedelta(hours=1),
+            "Expiration": datetime(2099, 1, 1, tzinfo=timezone.utc),
         }
     }
 
@@ -2811,7 +2811,7 @@ def test_web_identity_token_without_session_name_still_warns_that_identity_tags_
             "AccessKeyId": "ASIAASSUMED",
             "SecretAccessKey": "secret",
             "SessionToken": "token",
-            "Expiration": datetime.now(timezone.utc) + timedelta(hours=1),
+            "Expiration": datetime(2099, 1, 1, tzinfo=timezone.utc),
         }
     }
 

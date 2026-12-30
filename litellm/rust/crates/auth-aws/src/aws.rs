@@ -2977,6 +2977,7 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
     #[tokio::test]
     async fn a_web_identity_login_sts_refuses_logs_no_tag_warning() {
         let sts = Sts {
