@@ -33,6 +33,7 @@ from litellm.types.integrations.slack_alerting import AlertType
 from litellm.types.proxy.guardrails.anthropic_inference_hooks import AnthropicInferenceHooksSettings
 from litellm.types.utils import GenericGuardrailAPIInputs
 
+_NOW: Final = 1_700_000_000
 _KEY: Final = b"synthetic-key-1"
 _SECRET: Final = "whsec_" + base64.b64encode(_KEY).decode()
 _CONFIG_TEST: Final = {"type": "prompt", "source": {"application": "config-test"}}
@@ -115,6 +116,7 @@ def _word_guardrail(
 
 @pytest.fixture(autouse=True)
 def _route_on(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setattr(time, "time", lambda: float(_NOW))
     settings: Final = AnthropicInferenceHooksSettings(signing_secret=_SECRET, max_request_size_mb=1)
     monkeypatch.setattr(INFERENCE_HOOKS_REGISTRY, "_settings", settings)
     monkeypatch.setattr(proxy_server, "general_settings", {})
@@ -154,7 +156,7 @@ def _frame(text: str) -> dict[str, JsonValue]:
 
 
 def _signed_headers(body: bytes, age: int = 0) -> dict[str, str]:
-    sent_at: Final = int(time.time()) - age
+    sent_at: Final = _NOW - age
     digest: Final = hmac.new(_KEY, f"msg_1.{sent_at}.".encode() + body, hashlib.sha256).digest()
     signature: Final = f"v1,{base64.b64encode(digest).decode()}"
     return {"webhook-id": "msg_1", "webhook-timestamp": str(sent_at), "webhook-signature": signature}
