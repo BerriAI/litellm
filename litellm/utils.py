@@ -127,7 +127,9 @@ from litellm.litellm_core_utils.fallback_generalizations import (
     match_fill_missing_generalizations,
 )
 from litellm.litellm_core_utils.fallback_utils import (
+    aopen_fallback_attempt_stream,
     checked_fallback_attempt,
+    open_fallback_attempt_stream,
     report_failed_sync_fallback_attempt,
     uses_fallbacks,
     without_global_fallbacks,
@@ -2843,6 +2845,7 @@ def client(original_function):
             try:
                 with retrying_call(retries_itself=retries_itself):
                     result = original_function(*args, **kwargs)
+                    open_fallback_attempt_stream(kwargs, result)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
             except Exception as deployment_error:
                 attempt_error: Final = first_output_miss_or(deployment_error)
                 report_failed_sync_fallback_attempt(kwargs, call_type, attempt_error)
@@ -3144,6 +3147,7 @@ def client(original_function):
                 async with github_copilot_shared_login_api_base(kwargs, model, call_type):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
                     with retrying_call(retries_itself=retries_itself):
                         result = await original_function(*args, **call_kwargs)
+                        await aopen_fallback_attempt_stream(call_kwargs, result)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
             except Exception as deployment_error:
                 _deployment_call_end_time = datetime.datetime.now()  # noqa: DTZ005  # matches the naive datetimes this whole function already times start_time/end_time with
                 try:
