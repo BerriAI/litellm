@@ -66,9 +66,7 @@ def _hop_inner_routes(model: str, provider_route: LaunchRoute) -> bool:
 
 
 def _merged_reasoning_routes(model: str, provider_route: LaunchRoute) -> bool:
-    return _hop_inner_routes(model, provider_route) or (
-        gemini_models(model, provider_route) and provider_route == "gemini"
-    )
+    return gemini_models(model, provider_route) and provider_route == "gemini"
 
 
 def _reviewed_by_the_proxy(model: str, provider_route: LaunchRoute) -> bool:
