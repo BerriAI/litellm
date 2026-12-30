@@ -190,6 +190,10 @@ async def _client_ip_denial(general_settings: dict[str, object], client_ip: str)
         ({"192.0.2.17": True}, "192.0.2.17", 403),
         (["192.0.2.17"], "192.0.2.17", None),
         (["192.0.2.17"], "192.0.2.1", 403),
+        ([], "192.0.2.17", 403),
+        ("", "192.0.2.17", 403),
+        (False, "192.0.2.17", 403),
+        (0, "192.0.2.17", 403),
         (None, "198.51.100.1", None),
     ],
     ids=[
@@ -200,6 +204,10 @@ async def _client_ip_denial(general_settings: dict[str, object], client_ip: str)
         "mapping",
         "list_names_the_client",
         "list_holds_the_client_as_a_prefix",
+        "empty_list",
+        "empty_string",
+        "false",
+        "zero",
         "no_value",
     ],
 )

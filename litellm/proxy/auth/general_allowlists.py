@@ -1,5 +1,6 @@
 from collections.abc import Sequence
 from functools import cache
+from types import MappingProxyType
 from typing import Annotated, Final
 
 from pydantic import BeforeValidator, TypeAdapter, ValidationError
@@ -14,8 +15,21 @@ def _bytearray_to_none(entry: object) -> object:
 _ALLOWLIST: Final = TypeAdapter(tuple[Annotated[str, BeforeValidator(_bytearray_to_none)], ...])
 
 
+_MALFORMED_WARNINGS: Final = MappingProxyType(
+    {
+        "public_routes": "general_settings.public_routes must be a list of route strings, so %s makes no route public",
+        "allowed_routes": "general_settings.allowed_routes must be a list of route strings, so %s allows no route",
+        "allowed_ips": "general_settings.allowed_ips must be a list of strings, so %s admits no client",
+    }
+)
+
+
 @cache
 def _warn_matches_nothing(setting: str, configured: str) -> None:
+    known: Final = _MALFORMED_WARNINGS.get(setting)
+    if known is not None:
+        verbose_proxy_logger.warning(known, configured)
+        return
     verbose_proxy_logger.warning(
         "general_settings.%s must be a list of strings, so %s matches nothing", setting, configured
     )
@@ -35,10 +49,9 @@ def _string_list(configured: object) -> tuple[str, ...] | None:
 
 
 def configured_allowlist(setting: str, configured: object) -> tuple[str, ...]:
-    if not configured:
-        return ()
     entries: Final = _string_list(configured)
-    if entries is None:
+    if entries is not None:
+        return entries
+    if configured is not None and configured != "":
         _warn_matches_nothing(setting, repr(configured))
-        return ()
-    return entries
+    return ()

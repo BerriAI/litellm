@@ -15323,7 +15323,7 @@ async def test_config_field_update_rejects_allowed_routes_with_a_non_string_entr
     from litellm.proxy._types import ConfigFieldUpdate
     from litellm.proxy.proxy_server import update_config_general_settings
 
-    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, api_key="sk-test")
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, api_key="<API_KEY>")
 
     with patch.object(proxy_server_module, "prisma_client", MagicMock()):
         with pytest.raises(HTTPException) as exc_info:

@@ -552,16 +552,19 @@ class RouteChecks:
 
     @staticmethod
     def is_allowed_on_proxy(route: str) -> bool:
-        from litellm.proxy.proxy_server import general_settings, general_settings_view, premium_user
+        from litellm.proxy.proxy_server import general_settings, premium_user
 
-        if "allowed_routes" not in general_settings:
+        settings: Final = cast(  # cast-ok: the legacy global is an untyped dict, and a typed copy costs every request
+            Mapping[str, object], general_settings
+        )
+        if "allowed_routes" not in settings:
             return True
         if premium_user is not True:
             verbose_proxy_logger.error(
                 "Trying to set allowed_routes. This is an Enterprise feature. %s",
                 CommonProxyErrors.not_premium_user.value,
             )
-        return route in configured_allowlist("allowed_routes", general_settings_view().get("allowed_routes"))
+        return route in configured_allowlist("allowed_routes", settings.get("allowed_routes"))
 
     @staticmethod
     def is_unbilled_route(route: str) -> bool:
