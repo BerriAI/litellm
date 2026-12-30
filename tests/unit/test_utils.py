@@ -4106,6 +4106,7 @@ def test_a_deployment_configured_with_a_non_object_extra_body_answers_400_unless
 
 
 class _TopK(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(frozen=True)
     top_k: int = 5
 
 
