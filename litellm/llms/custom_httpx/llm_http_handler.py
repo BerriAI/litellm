@@ -7231,7 +7231,7 @@ class BaseLLMHTTPHandler:
                         await callback.async_post_agentic_loop_response_hook(
                             response=self._finalize_refused_agentic_response(response=response, tool_calls=tool_calls),
                             plan=plan,
-                            kwargs=kwargs_with_provider,
+                            kwargs={**kwargs_with_provider, "stream": stream},
                         )
                     ),
                     logging_obj,
