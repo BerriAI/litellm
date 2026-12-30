@@ -102,7 +102,10 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     is_callback_env_reference,
     iter_client_callback_metadata_dicts,
 )
-from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
+from litellm.litellm_core_utils.internal_call_metadata import (
+    MODEL_ACCESS_GROUP_METADATA_KEY,
+    SPEND_ONLY_TEAM_ID_METADATA_KEY,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call, redacts_no_log_request
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
@@ -511,7 +514,6 @@ def sanitize_for_log(value: object) -> str:
 
 
 from litellm.litellm_core_utils.routing_common_utils import (
-    SPEND_ONLY_TEAM_ID_METADATA_KEY,
     metadata_defaults_under_request,
     resolve_model_group_alias,
 )

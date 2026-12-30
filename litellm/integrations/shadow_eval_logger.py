@@ -42,6 +42,7 @@ from litellm.litellm_core_utils.llm_judge import (
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
+from litellm.litellm_core_utils.routing_common_utils import routing_team_id_in
 from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
 from litellm.llms.base_llm.base_utils import type_to_response_format_param
 from litellm.redis.stores.spend_counters import (
@@ -802,7 +803,7 @@ def _forwarded_team_id(metadata: Mapping[str, object]) -> str | None:
     """The shadowed key's team, the identity the judge call already carries in its metadata
     and the router already selects deployments with. Read here too so the arm choice, which
     happens before the router sees the call, is made under the same team."""
-    team_id: Final = metadata.get("user_api_key_team_id")
+    team_id: Final = routing_team_id_in(metadata)
     return team_id if isinstance(team_id, str) and team_id else None
 
 

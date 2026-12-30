@@ -2490,6 +2490,22 @@ async def test_judge_call_resolves_its_arm_under_the_shadowed_keys_team(monkeypa
     sdk.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"user_api_key_team_id": "team-a"},
+        {"user_api_key_team_id": "team-b", "user_api_key_team_id_is_spend_label": True},
+        {},
+    ],
+    ids=["key-team", "trusted-header-team", "no-team"],
+)
+def test_the_judge_arm_is_chosen_under_the_team_the_router_routes_with(metadata: dict[str, object]) -> None:
+    from litellm.integrations.shadow_eval_logger import _forwarded_team_id
+    from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
+
+    assert _forwarded_team_id(metadata) == get_request_team_id({"metadata": metadata})
+
+
 @pytest.mark.asyncio
 class TestCostComparison:
     """The attempt row prices BOTH arms with what each actually billed: the real arm's
