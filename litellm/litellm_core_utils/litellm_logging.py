@@ -68,6 +68,7 @@ from litellm.constants import (
     REDACTED_BY_LITELLM,
     REDACTED_HEADER_VALUE,
 )
+from litellm.cost.chat.providers.anthropic_refusal import is_unbilled_anthropic_refusal
 from litellm.cost.entry import get_response_cost_from_hidden_params
 from litellm.cost.realtime.calculator import (
     BaseTokenUsageProcessor,
@@ -3899,6 +3900,8 @@ class Logging(LiteLLMLoggingBaseClass):
             return None
         model: Final = litellm_model_name or self.model
         custom_llm_provider: Final = self.model_call_details.get("custom_llm_provider")
+        if is_unbilled_anthropic_refusal(result, model, custom_llm_provider, usage):
+            return None
         pricing: Final = pricing_entry_for_cost_calc(
             model=model,
             completion_response=result,

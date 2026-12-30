@@ -11902,6 +11902,38 @@ def test_a_refused_tool_loop_pays_the_fixed_margin_once(monkeypatch: pytest.Monk
     )
 
 
+@pytest.mark.parametrize("tool_rounds", [0, 1, 2])
+def test_a_refusal_anthropic_does_not_bill_raises_no_zero_cost_warning(tool_rounds: int) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.model = "claude-haiku-5-5"
+    logging_obj.stream = False
+    logging_obj.optional_params = {}
+    logging_obj.defer_async_logging = True
+    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+    reply: Final = {
+        **_upstream_messages_reply({"input_tokens": 100, "output_tokens": 5}),
+        "model": "claude-haiku-5-5",
+    }
+    refusal: Final = {
+        **reply,
+        "content": [],
+        "stop_reason": "refusal",
+        "usage": {"input_tokens": 500, "output_tokens": 0},
+    }
+    for served in (*(reply for _ in range(tool_rounds)), refusal):
+        _schedule_async_success_logging(logging_obj, served, now, now, False)
+        logging_obj.record_tool_loop_reply(served)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    costs: Final = [cost for _, cost in logging_obj.failed_attempts_owed_on_success]
+    assert all(cost > 0 for cost in costs[:-1])
+    assert (len(costs), costs[-1]) == (tool_rounds + 1, 0)
+    assert not logging_obj.zero_cost_warned
+
+
 @pytest.mark.parametrize("margin,fee", [({"fixed_amount": 0.5}, 0.5), ({"percentage": 0.1}, 0.0), ({}, 0.0)])
 def test_a_refused_tool_loop_with_stated_costs_pays_the_fixed_margin_once(
     monkeypatch: pytest.MonkeyPatch, margin: dict[str, float], fee: float
