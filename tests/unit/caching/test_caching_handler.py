@@ -4682,8 +4682,15 @@ async def test_a_messages_call_after_a_chat_call_with_the_same_parameters_gets_a
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cache_type", (LiteLLMCacheType.REDIS_SEMANTIC, LiteLLMCacheType.VALKEY_SEMANTIC))
 @pytest.mark.parametrize("chat_first", (True, False), ids=("chat-first", "responses-first"))
+@pytest.mark.parametrize("chat_user", ("caller", "callerendpoint: responses"))
+@pytest.mark.parametrize("call_async", (True, False), ids=("async", "sync"))
 async def test_chat_and_responses_calls_with_the_same_settings_each_get_their_own_answer_from_a_semantic_cache(
-    cache_type: LiteLLMCacheType, chat_first: bool, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    cache_type: LiteLLMCacheType,
+    chat_first: bool,
+    chat_user: str,
+    call_async: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
 ) -> None:
     monkeypatch.setattr(litellm, "cache", Cache(type=cache_type, _backend=InMemoryCache()))
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -4695,7 +4702,7 @@ async def test_chat_and_responses_calls_with_the_same_settings_each_get_their_ow
                 "id": "chatcmpl-upstream",
                 "object": "chat.completion",
                 "created": 1,
-                "model": "gpt-4o-mini",
+                "model": "gpt-6.3-astra",
                 "choices": [
                     {"index": 0, "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}
                 ],
@@ -4711,7 +4718,7 @@ async def test_chat_and_responses_calls_with_the_same_settings_each_get_their_ow
                 "object": "response",
                 "created_at": 1,
                 "status": "completed",
-                "model": "gpt-4o-mini",
+                "model": "gpt-6.3-astra",
                 "output": [
                     {
                         "type": "message",
@@ -4726,16 +4733,18 @@ async def test_chat_and_responses_calls_with_the_same_settings_each_get_their_ow
         )
     )
     prompt: Final = _unique_messages()[0]["content"]
-    settings: Final = {"model": "openai/gpt-4o-mini", "temperature": 0, "top_p": 1, "api_key": "sk-test"}
+    settings: Final = {"model": "openai/gpt-6.3-astra", "api_key": "<API_KEY>", "stream": False}
 
     async def chat_id() -> str:
-        reply: Final = await litellm.acompletion(**settings, messages=[{"role": "user", "content": prompt}])
+        request: Final = {**settings, "messages": [{"role": "user", "content": prompt}], "user": chat_user}
+        reply: Final = await litellm.acompletion(**request) if call_async else completion(**request)
         await asyncio.gather(*_PENDING_CACHE_WRITES)
         assert reply.choices[0].message.content == "hello"
         return reply.id
 
     async def responses_id() -> str:
-        reply: Final = await litellm.aresponses(**settings, input=prompt)
+        request: Final = {**settings, "input": prompt, "user": "caller"}
+        reply: Final = await litellm.aresponses(**request) if call_async else responses(**request)
         await asyncio.gather(*_PENDING_CACHE_WRITES)
         assert reply.object == "response"
         assert [part.text for item in reply.output for part in item.content] == ["hello"]

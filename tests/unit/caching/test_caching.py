@@ -1822,6 +1822,50 @@ def test_cache_key_ignores_an_endpoint_marker_sent_as_request_data(sent_value: o
     assert cache.get_cache_key(**request, **{CACHE_KEY_ENDPOINT_KWARG: CallTypes.anthropic_messages}) != plain_key
 
 
+@pytest.mark.parametrize("cache_type", tuple(LiteLLMCacheType))
+@pytest.mark.parametrize(("field", "stream"), (("user", False), ("user", True), ("stop", None)))
+@pytest.mark.parametrize("provider_params", (False, True))
+def test_response_cache_keeps_endpoint_entries_separate_from_parameter_text(
+    cache_type: LiteLLMCacheType,
+    field: str,
+    stream: bool | None,
+    provider_params: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "enable_caching_on_provider_specific_optional_params", provider_params)
+    cache: Final = Cache(type=cache_type, _backend=InMemoryCache(), namespace="endpoint-isolation")
+    request: Final = {
+        "model": "model",
+        "messages": [{"role": "user", "content": "hello"}],
+        "metadata": {EXACT_CACHE_PARTITION_METADATA_KEY: "partition", "user_api_key": "tenant"},
+        **({"stream": stream} if stream is not None else {}),
+        field: "caller",
+    }
+    messages_request: Final = {**request, CACHE_KEY_ENDPOINT_KWARG: CallTypes.anthropic_messages}
+    chat_request: Final = {**request, field: "callerendpoint: anthropic_messages"}
+    messages_reply: Final = {"id": "messages-reply"}
+    chat_reply: Final = {"id": "chat-reply"}
+
+    cache.add_cache(messages_reply, **messages_request)
+
+    assert cache.get_cache(**request) is None
+    assert cache.get_cache(**chat_request) is None
+    assert cache.get_cache(**request, **{CACHE_KEY_ENDPOINT_KWARG: CallTypes.responses}) is None
+    cache.add_cache(chat_reply, **chat_request)
+    assert cache.get_cache(**messages_request) == messages_reply
+    assert cache.get_cache(**chat_request) == chat_reply
+    assert cache.get_cache(**messages_request, cache={"namespace": "other"}) is None
+    assert (
+        cache.get_cache(
+            **{
+                **messages_request,
+                "metadata": {EXACT_CACHE_PARTITION_METADATA_KEY: "other-partition", "user_api_key": "other-tenant"},
+            }
+        )
+        is None
+    )
+
+
 def test_provider_specific_param_caching_keeps_the_endpoint_marker_out_of_the_keyed_params(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
