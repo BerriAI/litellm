@@ -2896,3 +2896,30 @@ def test_bedrock_chat_invoke_reads_client_beta_lists_the_way_bedrock_would(
         client.close()
 
     assert json.loads(respond.call_args.args[0].content)["anthropic_beta"] == sent_betas
+
+
+def test_bedrock_chat_invoke_replaces_a_malformed_client_beta_when_litellm_adds_betas_of_its_own(
+    local_model_cost_map, local_beta_headers_config
+) -> None:
+    respond: Final = MagicMock(wraps=_claude_text_answer)
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond)))
+    try:
+        litellm.completion(
+            model="bedrock/invoke/us.anthropic.claude-sonnet-5-5",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=2048,
+            aws_access_key_id="test-access-key-id",
+            aws_secret_access_key="test-secret",
+            aws_region_name="us-east-1",
+            client=client,
+            anthropic_beta="context-1m-2025-08-07",
+            resumption={"type": "enabled"},
+            thinking={"type": "enabled", "budget_tokens": 1024, "display": "updates"},
+        )
+    finally:
+        client.close()
+
+    assert json.loads(respond.call_args.args[0].content)["anthropic_beta"] == [
+        "resumption-2026-10-08",
+        "thinking-display-updates-2026-08-18",
+    ]
