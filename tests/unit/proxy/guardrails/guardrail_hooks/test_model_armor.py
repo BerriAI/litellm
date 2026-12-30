@@ -7788,6 +7788,38 @@ async def test_a_tool_output_scan_with_a_skipped_filter_passes_when_fail_on_erro
     assert _scanned_prompt_texts(guardrail) == ["and then?", "very long tool output"]
 
 
+_UNREWRITTEN_DEIDENTIFY_MATCH: Final[dict[str, object]] = {
+    "sanitizationResult": {
+        "filterMatchState": "MATCH_FOUND",
+        "filterResults": {"sdp": {"sdpFilterResult": {"deidentifyResult": {"matchState": "MATCH_FOUND"}}}},
+    }
+}
+
+
+@pytest.mark.asyncio
+async def test_a_masking_tool_output_scan_that_returns_no_rewrite_fails_by_default():
+    guardrail = _tool_turn_guardrail(
+        [_clean_armor_response(), _UNREWRITTEN_DEIDENTIFY_MATCH], GuardrailEventHooks.pre_call, mask_request_content=True
+    )
+
+    with pytest.raises(ModelArmorAPIError, match="returned no rewrite"):
+        await _run_request_hook(guardrail, _long_tool_output_turn())
+
+
+@pytest.mark.asyncio
+async def test_a_masking_tool_output_scan_that_returns_no_rewrite_passes_as_sent_when_fail_on_error_is_off():
+    guardrail = _tool_turn_guardrail(
+        [_clean_armor_response(), _UNREWRITTEN_DEIDENTIFY_MATCH],
+        GuardrailEventHooks.pre_call,
+        mask_request_content=True,
+        fail_on_error=False,
+    )
+    data: Final = _long_tool_output_turn()
+
+    assert await _run_request_hook(guardrail, data) is data
+    assert cast(list[dict[str, object]], data["messages"])[1]["content"] == "very long tool output"
+
+
 def _prompt_text(json: dict[str, object] | None) -> str:
     text: Final = cast(dict[str, object], (json or {})["userPromptData"])["text"]
     assert isinstance(text, str)

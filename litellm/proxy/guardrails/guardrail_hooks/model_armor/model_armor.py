@@ -823,7 +823,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 )
 
     async def _scanned_prompt_text(
-        self, content: str, data: dict[str, object], hook_name: str, *, skipped_filter_fails: bool
+        self, content: str, data: dict[str, object], hook_name: str, *, tool_output: bool
     ) -> str | None:
         from litellm.proxy.common_utils.callback_utils import (
             add_guardrail_to_applied_guardrails_header,
@@ -845,7 +845,9 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                     detail=self._build_block_error_detail("Content blocked by Model Armor", armor_response),
                 )
             incomplete: Final = self._incomplete_scan_error(
-                armor_response, skipped_filter_fails=skipped_filter_fails, owes_a_rewrite=False
+                armor_response,
+                skipped_filter_fails=tool_output,
+                owes_a_rewrite=tool_output and self.mask_request_content,
             )
             if incomplete is not None:
                 raise incomplete
@@ -877,10 +879,10 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             () if effective_skip_tool_message_for_guardrail(self) else current_turn_tool_output_fields(messages)
         )
         sanitized_content: Final = (
-            await self._scanned_prompt_text(content, data, hook_name, skipped_filter_fails=False) if content else None
+            await self._scanned_prompt_text(content, data, hook_name, tool_output=False) if content else None
         )
         scan_tool_output_chunk: Final = partial(
-            self._scanned_prompt_text, data=data, hook_name=hook_name, skipped_filter_fails=True
+            self._scanned_prompt_text, data=data, hook_name=hook_name, tool_output=True
         )
         sanitized_tool_texts: Final = await gather_then_raise_first_failure(
             _sanitized_in_chunks(field.text, scan_tool_output_chunk) for field in tool_fields
