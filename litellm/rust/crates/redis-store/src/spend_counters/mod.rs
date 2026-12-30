@@ -243,7 +243,8 @@ impl SpendCounters {
     }
 
     /// `run_spend_counter_pipeline`: every increment in one round trip, totals in order. The caller
-    /// decides what a failure means for counters whose increment may or may not have landed.
+    /// decides what a failure means for counters whose increment may or may not have landed, and
+    /// memory takes the totals only when every increment lands.
     pub async fn increment_many(
         &self,
         increments: &[(SpendCounter, Number)],
@@ -264,12 +265,15 @@ impl SpendCounters {
                 Some(Expiry::Refresh(self.ttl(counter, remote.default_ttl))),
             ))
         });
-        let totals = Declared::all(totals.collect::<Vec<_>>()).await;
+        let totals = Declared::all(totals.collect::<Vec<_>>())
+            .await
+            .into_iter()
+            .collect::<Result<Vec<f64>, _>>()?;
         increments
             .iter()
             .zip(totals)
             .map(|((counter, _), total)| {
-                let total = Number::Float(total?);
+                let total = Number::Float(total);
                 self.cache
                     .memory()
                     .set(&counter.stored_key(), total, None)?;

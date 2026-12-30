@@ -660,6 +660,32 @@ async fn a_failed_post_call_increment_keeps_the_charge_in_memory_for_a_counter_i
 
 #[rstest]
 #[tokio::test]
+async fn a_pipeline_that_partly_fails_charges_each_counter_in_memory_once() {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let store = store(Some(connect(&deployment)));
+    let landed = team("landed");
+    let refused = team("refused");
+    store.increment(&landed, Number::Float(1.0)).await.unwrap();
+    store.increment(&refused, Number::Float(1.0)).await.unwrap();
+    deployment
+        .cli_on_every_node(&["SET", "spend:team:refused", "not a number"])
+        .await
+        .unwrap();
+    let charges = [
+        (landed.clone(), Number::Float(2.0)),
+        (refused.clone(), Number::Float(2.0)),
+    ];
+
+    let outcome = store.increment_many(&charges).await;
+    store.charge_memory(&charges).await;
+
+    assert!(outcome.is_err());
+    assert_eq!(store.get_local(&landed).unwrap(), Some(Number::Float(3.0)));
+    assert_eq!(store.get_local(&refused).unwrap(), Some(Number::Float(3.0)));
+}
+
+#[rstest]
+#[tokio::test]
 async fn the_request_tracks_only_its_committed_spend_charges_until_they_land(
     #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
 ) {

@@ -28,7 +28,15 @@ from tests.unit.proxy.spend_tracking.native_budgets_replica import RespRedis, na
 
 # The Rust step warms every counter with one MGET and never reads a counter on its own, so the per-counter read hook
 # this scenario pins concurrency with has nothing to observe. tests/charge.rs pins the concurrent scopes in Rust
-_FAKE_ONLY_SCENARIOS: Final = frozenset({"test_increment_spend_counters_runs_scopes_concurrently"})
+# The Rust step keeps a failed charge in memory where the fake drops the counter, so the two failure scenarios are
+# redefined below under names that say so
+_FAKE_ONLY_SCENARIOS: Final = frozenset(
+    {
+        "test_increment_spend_counters_runs_scopes_concurrently",
+        "test_increment_spend_counters_pipeline_failure_invalidates_all_counters",
+        "test_increment_spend_counters_timeout_invalidates_all_counters_without_failing",
+    }
+)
 
 globals().update(ledger_scenarios(scenarios, lambda name: name not in _FAKE_ONLY_SCENARIOS))
 
@@ -273,10 +281,10 @@ async def test_increment_spend_counters_pipelines_all_scopes_in_one_redis_call(m
 
 
 @pytest.mark.asyncio
-async def test_increment_spend_counters_pipeline_failure_invalidates_all_counters(
+async def test_increment_spend_counters_pipeline_failure_keeps_every_charge_in_memory_and_drops_redis(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A failing pipeline invalidates every pending counter, in Redis and in memory, and the error propagates."""
+    """A failing pipeline drops every pending counter from Redis, memory keeps each charge, and the error propagates."""
     redis: Final = RespRedis(values=dict.fromkeys(_PENDING_SPEND_COUNTER_KEYS, 1.0), failing=frozenset({"INCRBYFLOAT"}))
     monkeypatch.setattr(ps, "user_api_key_cache", UserApiKeyCache())
     monkeypatch.setattr(ps, "prisma_client", None)
@@ -293,14 +301,14 @@ async def test_increment_spend_counters_pipeline_failure_invalidates_all_counter
     ] == ["MGET"], "only the warm-check read runs besides the failed pipeline and the invalidation"
     assert redis.deleted() == set(_PENDING_SPEND_COUNTER_KEYS)
     assert redis.values == {}
-    assert memory == {}
+    assert memory == dict.fromkeys(_PENDING_SPEND_COUNTER_KEYS, 1.5)
 
 
 @pytest.mark.asyncio
-async def test_increment_spend_counters_timeout_invalidates_all_counters_without_failing(
+async def test_increment_spend_counters_timeout_keeps_every_charge_in_memory_without_failing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A pipeline that timed out invalidates the counters in memory and the request still succeeds."""
+    """A pipeline that timed out keeps each charge in memory and the request still succeeds."""
     redis: Final = SlowIncrementsRedis(values=dict.fromkeys(_PENDING_SPEND_COUNTER_KEYS, 1.0))
     monkeypatch.setattr(ps, "user_api_key_cache", UserApiKeyCache())
     monkeypatch.setattr(ps, "prisma_client", None)
@@ -311,7 +319,7 @@ async def test_increment_spend_counters_timeout_invalidates_all_counters_without
         await _increment_every_spend_counter()
         memory: Final = store.snapshot()
 
-    assert memory == {}
+    assert memory == dict.fromkeys(_PENDING_SPEND_COUNTER_KEYS, 1.5)
 
 
 class _VerificationTokenTable:
