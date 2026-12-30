@@ -166,9 +166,9 @@ def test_finished_prediction_returns_urls_without_downloading(output: object):
 
 
 def test_data_uri_output_is_returned_as_the_image_url():
-    data_uri = "data:image/webp;base64," + base64.b64encode(b"img0").decode()
-    client = _FakeClient()
-    result = _transform(
+    data_uri: Final = "data:image/webp;base64," + base64.b64encode(b"img0").decode()
+    client: Final = _FakeClient()
+    result: Final = _transform(
         _config(client),
         _prediction_response({"id": "p1", "status": "succeeded", "output": {"image": data_uri, "style_id": "s1"}}),
     )
@@ -181,8 +181,8 @@ def test_data_uri_output_is_returned_as_the_image_url():
     ["data:image/webp;base64," + base64.b64encode(b"<svg/>").decode(), "data:image/svg+xml,%3Csvg%2F%3E"],
 )
 def test_b64_json_reads_data_uri_output_without_downloading(data_uri: str):
-    client = _FakeClient(_download(IMAGE_URLS[0], b"img0"))
-    result = _transform(
+    client: Final = _FakeClient(_download(IMAGE_URLS[0], b"img0"))
+    result: Final = _transform(
         _config(client),
         _prediction_response({"id": "p1", "status": "succeeded", "output": [data_uri, IMAGE_URLS[0]]}),
         {"response_format": "b64_json"},
@@ -196,9 +196,9 @@ def test_b64_json_reads_data_uri_output_without_downloading(data_uri: str):
 
 @pytest.mark.asyncio
 async def test_async_b64_json_reads_data_uri_output_without_downloading():
-    client = _FakeAsyncClient()
-    config = ReplicateImageGenerationConfig(async_client_factory=lambda _ssl_verify: client)  # pyright: ignore[reportArgumentType]  # fake stands in for AsyncHTTPHandler
-    result = await config.async_transform_image_generation_response(
+    client: Final = _FakeAsyncClient()
+    config: Final = ReplicateImageGenerationConfig(async_client_factory=lambda _ssl_verify: client)  # pyright: ignore[reportArgumentType]  # fake stands in for AsyncHTTPHandler
+    result: Final = await config.async_transform_image_generation_response(
         model=MODEL,
         raw_response=_prediction_response(
             {
