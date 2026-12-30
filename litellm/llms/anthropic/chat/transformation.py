@@ -3366,6 +3366,13 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             effort_model=capability_model or model,
             drops_unsupported=drop_params and (litellm.drop_params is True or capability_model is not None),
             declared=self._declared_effort_flags(capability_model or model, litellm_params),
+            keeps_accepted_effort=litellm.drop_params is not True
+            and AnthropicModelInfo.is_listed_only_for_other_providers(
+                capability_model or model, self._resolved_provider
+            )
+            and not AnthropicModelInfo.states_effort_support(
+                capability_model or model, self._resolved_provider, litellm_params
+            ),
         )
         if sent is None:
             optional_params.pop("output_config", None)
@@ -3441,13 +3448,21 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         effort_model: str,
         drops_unsupported: bool,
         declared: Mapping[str, bool],
+        keeps_accepted_effort: bool,
     ) -> Mapping[str, object] | None:
-        if drops_unsupported and self._drops_unsupported_output_config(effort_model, output_config, declared):
+        effort: Final = output_config.get("effort")
+        valid_effort: Final = effort if isinstance(effort, str) and effort in _OUTPUT_CONFIG_EFFORTS else None
+        accepted: Final = (effort is None or valid_effort is not None) and (
+            self._declared_effort_gate(effort_model, valid_effort, declared) is None
+        )
+        if (
+            drops_unsupported
+            and not (keeps_accepted_effort and accepted)
+            and self._drops_unsupported_output_config(effort_model, output_config, declared)
+        ):
             litellm.verbose_logger.warning(DROP_UNSUPPORTED_OUTPUT_CONFIG_WARNING, effort_model)
             preserved_format: Final = output_config.get("format")
             return None if preserved_format is None else {"format": preserved_format}
-        effort: Final = output_config.get("effort")
-        valid_effort: Final = effort if isinstance(effort, str) and effort in _OUTPUT_CONFIG_EFFORTS else None
         if effort is not None and valid_effort is None:
             raise litellm.exceptions.BadRequestError(
                 message=(f"Invalid effort value: {effort!r}. Must be one of: 'high', 'medium', 'low', 'xhigh', 'max'"),
