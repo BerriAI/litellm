@@ -231,7 +231,7 @@ from litellm.types.utils import (
     is_server_derived_pricing_key,
     without_server_derived_pricing,
 )
-from litellm.utils import get_utc_datetime
+from litellm.utils import get_utc_datetime, ollama_routed_model
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -1539,8 +1539,14 @@ def _displayed_entry(
     lookup: Final = _looked_up_model(db_model, incoming_model_info, listed_row)
     if lookup is None or COST_MAP_LOOKUP_KEY not in incoming_model_info:
         return MappingProxyType({})
+    served: Final = _served_litellm_params(db_model, listed_row.llm_router)
+    shown_model: Final = (
+        lookup
+        if isinstance(incoming_model_info.get("base_model"), str)
+        else ollama_routed_model(lookup, served.get("custom_llm_provider"))
+    )
     try:
-        return deployment_model_info(lookup, _served_litellm_params(db_model, listed_row.llm_router))
+        return deployment_model_info(shown_model, served)
     except Exception:  # noqa: BLE001  # the lookup raises bare Exception for unmapped models
         return MappingProxyType({})
 
@@ -2112,6 +2118,14 @@ async def _patch_model_once(
             user_api_key_dict=user_api_key_dict,
             existing_litellm_params=db_model.litellm_params,
             null_detaches="aws_session_tags" in removals,
+        )
+
+        await ModelManagementAuthChecks.authorize_access_group_additions(
+            model_info=effective_patch.model_info,
+            user_api_key_dict=user_api_key_dict,
+            prisma_client=prisma_client,
+            llm_router=llm_router,
+            existing_model_info=db_model.model_info,
         )
 
         _raise_on_strategy_router_write_violation(
@@ -2963,6 +2977,77 @@ def _canonical_session_tags(tags: Sequence[AwsSessionTag]) -> tuple[tuple[str, s
     return tuple(sorted((tag["Key"], tag["Value"]) for tag in tags))
 
 
+def _access_groups_value(model_info: ModelInfo | None) -> object:
+    extra: Final = model_info.model_extra if model_info is not None else None
+    return _STR_OBJECT_DICT.validate_python(extra).get("access_groups") if extra else None
+
+
+def _access_group_names(value: object) -> frozenset[str] | None:
+    if value is None or value == "":
+        return frozenset()
+    try:
+        items: Final = _OBJECT_LIST.validate_python(value)
+    except ValidationError:
+        return None
+    names: Final = tuple(item for item in items if isinstance(item, str))
+    return frozenset(names) if len(names) == len(items) else None
+
+
+def _listed_access_group_names(value: object) -> frozenset[str]:
+    try:
+        items: Final = _OBJECT_LIST.validate_python(value)
+    except ValidationError:
+        return frozenset()
+    return frozenset(item for item in items if isinstance(item, str))
+
+
+def _team_id_of(model_info: ModelInfo | None) -> str | None:
+    team_id: Final = model_info.team_id if model_info is not None else None
+    return team_id if isinstance(team_id, str) and team_id else None
+
+
+_GROUP_TEXT_OF_JSON_LITERAL: Final[Mapping[str, str]] = MappingProxyType(
+    {"true": "True", "false": "False", "null": "None"}
+)
+
+
+def _held_access_group_texts(item: object) -> frozenset[str]:
+    """One list item as the texts request authorization may compare: a string as is, True, False, None, a number's JSON, and for a nested value its JSON in stored and sorted key order and its Python text."""
+    if isinstance(item, str):
+        return frozenset((item,))
+    encoded: Final = _DECODED_JSON.dump_json(item).decode()
+    if isinstance(item, (dict, list)):
+        decoded: Final[object] = json.loads(encoded)
+        return frozenset((encoded, json.dumps(decoded, sort_keys=True, separators=(",", ":")), str(decoded)))
+    return frozenset((_GROUP_TEXT_OF_JSON_LITERAL.get(encoded, encoded),))
+
+
+def _held_access_group_names(value: object) -> frozenset[str]:
+    """The group names request authorization reads from a stored value: a list's items as text, a string's characters."""
+    if isinstance(value, str):
+        return frozenset(value)
+    try:
+        items: Final = _OBJECT_LIST.validate_python(value)
+    except ValidationError:
+        return frozenset()
+    empty: Final[frozenset[str]] = frozenset()
+    return empty.union(*(_held_access_group_texts(item) for item in items))
+
+
+def _groups_held_outside_team(model_info: object, team_id: str) -> frozenset[str]:
+    info: Final = model_info_as_mapping(model_info) or {}
+    return frozenset() if info.get("team_id") == team_id else _held_access_group_names(info.get("access_groups"))
+
+
+def _access_groups_held_outside_team(
+    llm_router: Router | None, stored_model_infos: Sequence[object], team_id: str
+) -> frozenset[str]:
+    deployments: Final = _OBJECT_LIST.validate_python(llm_router.registry().all()) if llm_router is not None else []
+    loaded: Final = tuple(_STR_OBJECT_DICT.validate_python(deployment).get("model_info") for deployment in deployments)
+    empty: Final[frozenset[str]] = frozenset()
+    return empty.union(*(_groups_held_outside_team(info, team_id) for info in (*loaded, *stored_model_infos)))
+
+
 class ModelManagementAuthChecks:
     """
     Common auth checks for model management endpoints
@@ -3064,6 +3149,71 @@ class ModelManagementAuthChecks:
             type=ProxyErrorTypes.auth_error.value,
             code=status.HTTP_403_FORBIDDEN,
             param="aws_session_tags",
+        )
+
+    @staticmethod
+    def access_groups_added(
+        model_info: ModelInfo | None,
+        user_api_key_dict: UserAPIKeyAuth,
+        existing_model_info: ModelInfo | None = None,
+    ) -> frozenset[str] | None:
+        """The group names a non-proxy-admin's write adds, or None when it writes a changed value that is not a list of names."""
+        if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+            return frozenset()
+        stored: Final = _access_groups_value(existing_model_info)
+        requested: Final = _access_groups_value(model_info)
+        written: Final = stored if requested is None else requested
+        if _DECODED_JSON.dump_json(written) == _DECODED_JSON.dump_json(stored):
+            return frozenset()
+        written_names: Final = _access_group_names(written)
+        return written_names - _listed_access_group_names(stored) if written_names is not None else None
+
+    @staticmethod
+    def can_user_add_access_groups(
+        model_info: ModelInfo | None,
+        user_api_key_dict: UserAPIKeyAuth,
+        existing_model_info: ModelInfo | None = None,
+        llm_router: Router | None = None,
+        stored_model_infos: Sequence[object] = (),
+    ) -> Literal[True]:
+        added: Final = ModelManagementAuthChecks.access_groups_added(model_info, user_api_key_dict, existing_model_info)
+        team_id: Final = _team_id_of(model_info) or _team_id_of(existing_model_info)
+        held: Final = (
+            _access_groups_held_outside_team(llm_router, stored_model_infos, team_id)
+            if added and team_id
+            else added or ()
+        )
+        if added is not None and added.isdisjoint(held):
+            return True
+        raise ProxyException(
+            message=(
+                "Only a proxy admin can add a model to an access group that models outside its team are in, "
+                "or set model_info.access_groups to anything but a list of names. "
+                f"Others can keep or remove groups, and add ones only their team's models use. Your role={user_api_key_dict.user_role}."
+            ),
+            type=ProxyErrorTypes.auth_error.value,
+            code=status.HTTP_403_FORBIDDEN,
+            param="access_groups",
+        )
+
+    @staticmethod
+    async def authorize_access_group_additions(
+        model_info: ModelInfo | None,
+        user_api_key_dict: UserAPIKeyAuth,
+        prisma_client: PrismaClient,
+        llm_router: Router | None,
+        existing_model_info: ModelInfo | None = None,
+    ) -> Literal[True]:
+        """The saved models are read too, from the writer, so a group a proxy admin added through another pod counts before this pod or a read replica has it."""
+        added: Final = ModelManagementAuthChecks.access_groups_added(model_info, user_api_key_dict, existing_model_info)
+        all_models: Final[prisma_types.LiteLLM_ProxyModelTableWhereInput] = {}
+        rows: Final = await prisma_client.writer_db.litellm_proxymodeltable.find_many(where=all_models) if added else ()
+        return ModelManagementAuthChecks.can_user_add_access_groups(
+            model_info=model_info,
+            user_api_key_dict=user_api_key_dict,
+            existing_model_info=existing_model_info,
+            llm_router=llm_router,
+            stored_model_infos=tuple(row.model_info for row in rows),
         )
 
     @staticmethod
@@ -3602,6 +3752,13 @@ async def add_new_model(
         ModelManagementAuthChecks.can_user_set_aws_session_tags(
             litellm_params=model_params.litellm_params,
             user_api_key_dict=user_api_key_dict,
+        )
+
+        await ModelManagementAuthChecks.authorize_access_group_additions(
+            model_info=model_params.model_info,
+            user_api_key_dict=user_api_key_dict,
+            prisma_client=prisma_client,
+            llm_router=llm_router,
         )
 
         _raise_on_strategy_router_write_violation(
