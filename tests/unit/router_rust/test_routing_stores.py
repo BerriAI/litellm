@@ -1,4 +1,5 @@
 import asyncio
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final
@@ -12,6 +13,7 @@ from litellm.redis.stores.router_usage import RouterUsageStore
 from litellm.router_rust.routing_stores import (
     CACHE_STEP,
     AddRequestStep,
+    CooldownsStep,
     HealthStates,
     HealthStatesStep,
     IncrementAllowedFailsStep,
@@ -165,3 +167,24 @@ async def test_a_failed_request_counts_one_request_and_no_tokens() -> None:
     stores.answer_sync(counted)
 
     assert await stores.answer(read) == (None, 2)
+
+
+@pytest.mark.asyncio
+async def test_asking_whether_a_kubernetes_pod_is_cooling_takes_no_probe_from_it() -> None:
+    cooldowns: Final = CooldownCache(
+        store=RouterCooldownStore(connect(None).router_cooldowns()), default_cooldown_time=60
+    )
+    stores: Final = RoutingStores(cooldowns, RouterUsageStore(connect(None).router_usage()), NoHealthStates())
+    pods: Final = ("kubernetes_pod:vllm:vllm.svc:8000:10.0.0.3", "kubernetes_pod:vllm:vllm.svc:8000:10.0.0.4")
+    cooldown: Final = {**_ENTRY, "timestamp": time.time(), "cooldown_time": 0.2}
+    put: Final = CACHE_STEP.validate_python({"op": "put_cooldown", "id": pods[0], "cooldown": cooldown, "ttl": 0.2})
+    assert isinstance(put, PutCooldownStep)
+    _ = await stores.answer(put)
+    await asyncio.sleep(0.4)
+
+    async with cooldowns.probing():
+        first: Final = await stores.answer(CooldownsStep(op="cooldowns", ids=pods))
+        async with cooldowns.probing():
+            second: Final = await stores.answer(CooldownsStep(op="cooldowns", ids=pods))
+
+    assert (first, second) == ((None, None), (None, None))

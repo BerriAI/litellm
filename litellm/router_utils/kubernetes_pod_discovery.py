@@ -40,6 +40,7 @@ from litellm.constants import (
 from litellm.litellm_core_utils.attempt_settlement import release_in_background
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.redis.stores.router_pod_sessions import PodReservation, PodReservationFailure, RouterPodSessionStore
+from litellm.router_utils.cooldown_cache import KUBERNETES_POD_ID_PREFIX
 from litellm.router_utils.pre_call_checks.deployment_affinity_check import DeploymentAffinityCheck
 
 if TYPE_CHECKING:
@@ -104,7 +105,7 @@ class KubernetesPod:
 
     @property
     def counter_id(self) -> str:
-        return f"kubernetes_pod:{self.deployment_id}:{self.service_host}:{self.port}:{self.ip}"
+        return f"{KUBERNETES_POD_ID_PREFIX}{self.deployment_id}:{self.service_host}:{self.port}:{self.ip}"
 
 
 def _retry_count_from_metadata(metadata: object) -> int | None:

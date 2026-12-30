@@ -23,6 +23,7 @@ _PROBE_CLAIMS: Final[ContextVar[ProbeClaims | None]] = ContextVar("cooldown_prob
 
 
 PROBE_HOLD: Final = "probe_hold"  # read by `CooldownValue::is_probe_hold` in router-core
+KUBERNETES_POD_ID_PREFIX: Final = "kubernetes_pod:"
 
 
 def half_open_id(model_id: str) -> str:
@@ -157,7 +158,8 @@ class CooldownCache:
 
     async def async_put(self, model_id: str, value: CooldownCacheValue, ttl: float) -> None:
         await self.cooldown_store.async_put(model_id, value, ttl)
-        await self.cooldown_store.async_put(half_open_id(model_id), *self._half_open(value, ttl))
+        if not model_id.startswith(KUBERNETES_POD_ID_PREFIX):
+            await self.cooldown_store.async_put(half_open_id(model_id), *self._half_open(value, ttl))
 
     def _half_open(self, cooldown: CooldownCacheValue, ttl: float) -> tuple[CooldownCacheValue, float]:
         length: Final = 2 * max(ttl, self._probe_deadline)
