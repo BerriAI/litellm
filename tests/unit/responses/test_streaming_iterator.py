@@ -8,6 +8,7 @@ import copy
 import functools
 import gc
 import json
+import logging
 import threading
 import time
 import weakref
@@ -2703,7 +2704,9 @@ class _TerminalLoggingRecorder(CustomLogger):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", (False, True))
-async def test_stream_logs_only_its_first_terminal_event_when_the_upstream_sends_more(is_async: bool) -> None:
+async def test_stream_logs_only_its_first_terminal_event_when_the_upstream_sends_more(
+    is_async: bool, caplog: pytest.LogCaptureFixture
+) -> None:
     frames: Final = (
         _terminal_frame("in_progress", 16),
         _TEXT_DELTA_FRAME,
@@ -2727,9 +2730,10 @@ async def test_stream_logs_only_its_first_terminal_event_when_the_upstream_sends
         custom_llm_provider="openai",
     )
 
-    events: Final = (
-        [event async for event in stream] if isinstance(stream, ResponsesAPIStreamingIterator) else list(stream)
-    )
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        events: Final = (
+            [event async for event in stream] if isinstance(stream, ResponsesAPIStreamingIterator) else list(stream)
+        )
     await _wait_until(lambda: recorder.logged_output_tokens != ())
 
     assert [event.type for event in events] == [
@@ -2739,6 +2743,13 @@ async def test_stream_logs_only_its_first_terminal_event_when_the_upstream_sends
     ]
     assert recorder.logged_output_tokens == (16,)
     assert recorder.failures == 0
+    kept: Final = events[-1]
+    assert isinstance(kept, ResponseIncompleteEvent)
+    warnings: Final = tuple(record.getMessage() for record in caplog.records if record.levelno == logging.WARNING)
+    assert any(
+        all(part in message for part in ("openai", " 2 ", kept.response.id, "test-model", "incomplete"))
+        for message in warnings
+    ), caplog.text
 
 
 @pytest.mark.asyncio
