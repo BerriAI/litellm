@@ -751,3 +751,86 @@ def test_a_caller_api_base_that_repeats_the_hosts_watsonx_url_keeps_the_deployme
     with pytest.raises(litellm.BadRequestError, match="must bring its own api_key, token, or zen_api_key"):
         _call_through_router(route, {"token": "deploy-token"}, {"api_base": "https://caller.example"})
     assert routes["caller.example"].call_count == 0
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("route", ("chat", "embedding", "rerank"))
+@pytest.mark.parametrize(
+    ("deployment_params", "caller_params", "expected_authorization"),
+    (
+        ({**_HOST_BASE, "token": "deploy-token"}, {"token": ""}, "Bearer deploy-token"),
+        ({**_HOST_BASE, "zen_api_key": "deploy-zen"}, {"zen_api_key": ""}, "ZenApiKey deploy-zen"),
+        (
+            {"watsonx_credentials": {"url": "https://wx.example", "token": "deploy-token"}},
+            {"watsonx_credentials": {"url": "https://wx.example"}},
+            "Bearer deploy-token",
+        ),
+        (
+            {"litellm_credential_name": "wx-stored-credentials"},
+            {"watsonx_credentials": {"url": "https://wx.example"}},
+            "Bearer deploy-stored-token",
+        ),
+    ),
+    ids=(
+        "empty caller token",
+        "empty caller zen key",
+        "url-only caller block beside a deployment block",
+        "url-only caller block beside a stored block",
+    ),
+)
+def test_a_caller_field_without_a_credential_keeps_the_deployments_over_the_hosts(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    route: str,
+    deployment_params: dict[str, object],
+    caller_params: dict[str, object],
+    expected_authorization: str,
+):
+    routes: Final = _router_with_stored_credentials(monkeypatch, respx_mock)
+    monkeypatch.setenv("WATSONX_TOKEN", "host-token")
+
+    _call_through_router(route, deployment_params, caller_params)
+
+    assert routes["wx.example"].calls.last.request.headers["authorization"] == expected_authorization
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("route", ("chat", "embedding", "rerank"))
+@pytest.mark.parametrize(
+    "caller_params",
+    ({"token": 1}, {"zen_api_key": True}, {"watsonx_credentials": {"token": {"a": 1}}}),
+    ids=("number token", "boolean zen key", "object token in watsonx_credentials"),
+)
+def test_a_caller_credential_that_is_not_a_string_is_refused(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, route: str, caller_params: dict[str, object]
+):
+    routes: Final = _router_with_stored_credentials(monkeypatch, respx_mock)
+    monkeypatch.setenv("WATSONX_TOKEN", "host-token")
+
+    with pytest.raises(litellm.BadRequestError, match="must be a string"):
+        _call_through_router(route, {**_HOST_BASE, "token": "deploy-token"}, caller_params)
+
+    assert routes["wx.example"].call_count == 0
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("route", ("chat", "embedding", "rerank"))
+@pytest.mark.parametrize(
+    "deployment_params",
+    (
+        {"watsonx_credentials": {"url": "https://wx.example", "token": "deploy-token"}},
+        {"wx_credentials": {"url": "https://wx.example", "zen_api_key": "deploy-zen"}},
+        {"litellm_credential_name": "wx-stored-credentials"},
+    ),
+    ids=("deployment watsonx_credentials token", "deployment wx_credentials zen key", "stored watsonx_credentials"),
+)
+def test_a_url_only_caller_block_naming_another_endpoint_needs_the_callers_own_credential(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, route: str, deployment_params: dict[str, object]
+):
+    routes: Final = _router_with_stored_credentials(monkeypatch, respx_mock)
+    monkeypatch.setenv("WATSONX_TOKEN", "host-token")
+
+    with pytest.raises(litellm.BadRequestError, match="must bring its own api_key, token, or zen_api_key"):
+        _call_through_router(route, deployment_params, {"watsonx_credentials": {"url": "https://caller.example"}})
+
+    assert routes["caller.example"].call_count == 0

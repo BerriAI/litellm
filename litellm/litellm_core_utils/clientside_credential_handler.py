@@ -124,10 +124,41 @@ def _caller_brings_credential(request: Mapping[str, object]) -> bool:
     )
 
 
+def _credentials_blocks(params: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    return tuple(credentials_param_fields(params.get(key)) for key in _CREDENTIALS_PARAMS)
+
+
+def _is_url_only(fields: Mapping[str, object]) -> bool:
+    return not is_blank_credential(fields.get("url")) and not _carries_a_secret(fields)
+
+
+def _first_set(fields: Mapping[str, object], *names: str) -> object:
+    return next((fields[name] for name in names if not is_blank_credential(fields.get(name))), None)
+
+
+def _with_block_secrets_lifted(
+    deployment_params: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: the attempt's own copy of the deployment params
+    kept: Final = {key: value for key, value in deployment_params.items() if key not in _CREDENTIALS_PARAMS}
+    block: Final = next(
+        (fields for fields in _credentials_blocks(deployment_params) if _carries_a_secret(fields)), None
+    )
+    if block is None:
+        return kept
+    lifted: Final = {
+        "api_key": _first_set(block, "apikey", "api_key"),
+        "token": _first_set(block, "token", "watsonx_token"),
+        "zen_api_key": _first_set(block, "zen_api_key"),
+    }
+    return {**kept, **{key: value for key, value in lifted.items() if value is not None and key not in kept}}
+
+
 def without_credentials_the_caller_replaced(
     deployment_params: Mapping[str, object], request: Mapping[str, object]
 ) -> dict[str, object]:  # mutable-ok: the attempt's own copy of the deployment params
     if not _caller_brings_credential(request):
+        if any(_is_url_only(fields) for fields in _credentials_blocks(request)):
+            return _with_block_secrets_lifted(deployment_params)
         return dict(deployment_params)
     replaced: Final = (*_DEPLOYMENT_CREDENTIALS_A_CALLER_REPLACES, *_CREDENTIALS_PARAMS)
     kept: Final = {key: value for key, value in deployment_params.items() if key not in replaced}
@@ -149,6 +180,8 @@ CONFIGURABLE_CREDENTIAL_KEYS: Final = (
     *clientside_credential_keys,
     "litellm_credential_name",
     "organization",
+    "token",
+    "zen_api_key",
     *AWS_CREDENTIAL_KEYS,
 )
 _AWS_IDENTITY_KEYS_A_CALLER_KEY_PAIR_CLEARS: Final = frozenset(
@@ -296,6 +329,21 @@ def _host_watsonx_endpoint() -> tuple[str, ...]:
     return (endpoint.rstrip("/"),) if endpoint else ()
 
 
+def _block_urls(params: Mapping[str, object]) -> tuple[str, ...]:
+    urls: Final = (fields.get("url") for fields in _credentials_blocks(params))
+    return tuple(url.rstrip("/") for url in urls if isinstance(url, str) and url)
+
+
+def _own_watsonx_endpoints(litellm_params: Mapping[str, object], stored: Mapping[str, object]) -> frozenset[str]:
+    configured: Final = (
+        *_set_endpoints(litellm_params),
+        *_set_endpoints(stored),
+        *_block_urls(litellm_params),
+        *_block_urls(stored),
+    )
+    return frozenset(configured or _host_watsonx_endpoint())
+
+
 def _names_other_watsonx_endpoint(
     litellm_params: Mapping[str, object], own: frozenset[str], key: str, endpoint: object
 ) -> bool:
@@ -304,36 +352,19 @@ def _names_other_watsonx_endpoint(
     return not (key == "api_base" and isinstance(endpoint, str) and _admin_pins_endpoint(litellm_params, endpoint))
 
 
-def _request_chooses_watsonx_endpoint(
-    litellm_params: Mapping[str, object], request_kwargs: Mapping[str, object]
-) -> bool:
-    stored: Final = _named_credential_values(request_kwargs, (litellm_params,))
-    configured: Final = (*_set_endpoints(litellm_params), *_set_endpoints(stored))
-    own: Final = frozenset(configured or _host_watsonx_endpoint())
-    requested: Final = (
-        *((key, request_kwargs.get(key)) for key in _ENDPOINT_KEYS),
-        *(("api_base", credentials_param_fields(request_kwargs.get(key)).get("url")) for key in _CREDENTIALS_PARAMS),
-    )
-    return any(_names_other_watsonx_endpoint(litellm_params, own, key, endpoint) for key, endpoint in requested)
+def _block_endpoints(request: Mapping[str, object]) -> tuple[tuple[str, object], ...]:
+    return tuple(("api_base", fields.get("url")) for fields in _credentials_blocks(request))
+
+
+def _any_endpoints(request: Mapping[str, object]) -> tuple[tuple[str, object], ...]:
+    return (*((key, request.get(key)) for key in _ENDPOINT_KEYS), *_block_endpoints(request))
 
 
 _CREDENTIALS_PARAM_TOKENS: Final = ("token", "watsonx_token", "zen_api_key")
 
 
-def _endpointless_credentials_param_holds_token(params: Mapping[str, object]) -> bool:
-    blocks: Final = tuple(credentials_param_fields(params.get(key)) for key in _CREDENTIALS_PARAMS)
-    return any(
-        is_blank_credential(fields.get("url"))
-        and any(not is_blank_credential(fields.get(token)) for token in _CREDENTIALS_PARAM_TOKENS)
-        for fields in blocks
-    )
-
-
-def _deployment_uses_watsonx_token(litellm_params: Mapping[str, object], request: Mapping[str, object]) -> bool:
-    sources: Final = (litellm_params, _named_credential_values(request, (litellm_params,)))
-    return any(
-        configures_credential(key, request, litellm_params) for key in _DEPLOYMENT_CREDENTIALS_A_CALLER_REPLACES
-    ) or any(_endpointless_credentials_param_holds_token(source) for source in sources)
+def _holds_token(fields: Mapping[str, object]) -> bool:
+    return any(not is_blank_credential(fields.get(token)) for token in _CREDENTIALS_PARAM_TOKENS)
 
 
 def sends_watsonx_deployment_token_to_request_endpoint(
@@ -343,12 +374,22 @@ def sends_watsonx_deployment_token_to_request_endpoint(
 
     model: Final = litellm_params.get("model")
     provider: Final = litellm_params.get("custom_llm_provider")
-    return (
-        declared_provider(model if isinstance(model, str) else None, provider if isinstance(provider, str) else None)
-        in _WATSONX_PROVIDERS
-        and not _caller_brings_credential(request_kwargs)
-        and _deployment_uses_watsonx_token(litellm_params, request_kwargs)
-        and _request_chooses_watsonx_endpoint(litellm_params, request_kwargs)
+    if declared_provider(
+        model if isinstance(model, str) else None, provider if isinstance(provider, str) else None
+    ) not in _WATSONX_PROVIDERS or _caller_brings_credential(request_kwargs):
+        return False
+    stored: Final = _named_credential_values(request_kwargs, (litellm_params,))
+    own: Final = _own_watsonx_endpoints(litellm_params, stored)
+    blocks: Final = (*_credentials_blocks(litellm_params), *_credentials_blocks(stored))
+    token_blocks: Final = tuple(fields for fields in blocks if _holds_token(fields))
+    token_follows_any_endpoint: Final = any(
+        configures_credential(key, request_kwargs, litellm_params) for key in _DEPLOYMENT_CREDENTIALS_A_CALLER_REPLACES
+    ) or any(is_blank_credential(fields.get("url")) for fields in token_blocks)
+    requested: Final = (
+        _any_endpoints(request_kwargs) if token_follows_any_endpoint else _block_endpoints(request_kwargs)
+    )
+    return (token_follows_any_endpoint or bool(token_blocks)) and any(
+        _names_other_watsonx_endpoint(litellm_params, own, key, endpoint) for key, endpoint in requested
     )
 
 

@@ -26,6 +26,7 @@ from ..common_utils import (
     WatsonXCallAuth,
     aconvert_watsonx_messages_to_prompt,
     convert_watsonx_messages_to_prompt,
+    credential_str,
     get_api_params,
     optional_str,
     reject_url_param,
@@ -416,8 +417,8 @@ class IBMWatsonXAIConfig(IBMWatsonXMixin, BaseConfig):
             WatsonXCallAuth(
                 api_key=optional_str(api_key),
                 api_base=optional_str(api_base),
-                token=optional_str(params.get("token")),
-                zen_api_key=optional_str(params.get("zen_api_key")),
+                token=credential_str(params.get("token")),
+                zen_api_key=credential_str(params.get("zen_api_key")),
             ),
         )
         params["token"] = auth.token

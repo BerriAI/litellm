@@ -10,8 +10,8 @@ from litellm.types.utils import CustomStreamingDecoder, ModelResponse
 from ...openai_like.chat.handler import OpenAILikeChatHandler
 from ..common_utils import (
     WatsonXCallAuth,
+    credential_str,
     get_api_params,
-    optional_str,
     watsonx_authorization_header,
     with_watsonx_credentials,
 )
@@ -57,8 +57,8 @@ class WatsonXChatHandler(OpenAILikeChatHandler):
             WatsonXCallAuth(
                 api_key=api_key,
                 api_base=api_base,
-                token=optional_str(call_params.get("token")),
-                zen_api_key=optional_str(call_params.get("zen_api_key")),
+                token=credential_str(call_params.get("token")),
+                zen_api_key=credential_str(call_params.get("zen_api_key")),
             ),
         )
         call_headers: Final = headers or {}

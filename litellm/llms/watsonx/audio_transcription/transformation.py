@@ -26,7 +26,7 @@ from ...base_llm.audio_transcription.transformation import (
 from ...openai.transcriptions.whisper_transformation import (
     OpenAIWhisperAudioTranscriptionConfig,
 )
-from ..common_utils import IBMWatsonXMixin, WatsonXCallAuth, optional_str, with_watsonx_credentials
+from ..common_utils import IBMWatsonXMixin, WatsonXCallAuth, credential_str, with_watsonx_credentials
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -215,7 +215,7 @@ def _call_auth(optional_params: Mapping[str, object], api_key: str | None, api_b
         WatsonXCallAuth(
             api_key=api_key,
             api_base=api_base,
-            token=optional_str(optional_params.get("token")),
-            zen_api_key=optional_str(optional_params.get("zen_api_key")),
+            token=credential_str(optional_params.get("token")),
+            zen_api_key=credential_str(optional_params.get("zen_api_key")),
         ),
     )

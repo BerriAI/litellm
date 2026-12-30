@@ -917,12 +917,14 @@ def _stored_credential_values(kwargs: Mapping[str, object]) -> Mapping[str, obje
         if mode == "claude_subscription" and isinstance(token, str) and token.startswith("os.environ/")
         else values
     )
-    unfilled: Final = {
-        key: value
-        for key, value in resolved.items()
-        if is_blank_credential(kwargs.get(key)) and key != "github_copilot_app_private_key"
-    }
-    return MappingProxyType(without_credentials_the_caller_replaced(unfilled, kwargs))
+    replaced: Final = without_credentials_the_caller_replaced(resolved, kwargs)
+    return MappingProxyType(
+        {
+            key: value
+            for key, value in replaced.items()
+            if is_blank_credential(kwargs.get(key)) and key != "github_copilot_app_private_key"
+        }
+    )
 
 
 async def aresolve_api_key_secret_reference(

@@ -23,7 +23,7 @@ from litellm.types.rerank import (
     RerankTokens,
 )
 
-from ..common_utils import IBMWatsonXMixin, get_api_params, optional_str, watsonx_authorization_header
+from ..common_utils import IBMWatsonXMixin, credential_str, get_api_params, watsonx_authorization_header
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 _JSON_OBJECTS: Final = TypeAdapter(Iterable[Mapping[str, object]], config=ConfigDict(hide_input_in_errors=True))
@@ -77,8 +77,8 @@ class IBMWatsonXRerankConfig(IBMWatsonXMixin, BaseRerankConfig):
             "Accept": "application/json",
         }
 
-        token: Final = optional_str(optional_params.pop("token", None))
-        zen_api_key: Final = optional_str(optional_params.pop("zen_api_key", None))
+        token: Final = credential_str(optional_params.pop("token", None))
+        zen_api_key: Final = credential_str(optional_params.pop("zen_api_key", None))
         if "Authorization" in headers:
             return {**default_headers, **headers}
         headers["Authorization"] = watsonx_authorization_header(token, zen_api_key, api_key)

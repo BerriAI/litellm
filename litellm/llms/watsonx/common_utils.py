@@ -109,6 +109,12 @@ def optional_str(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def credential_str(value: object) -> str | None:
+    if value is None or isinstance(value, str):
+        return value or None
+    raise WatsonXAIError(status_code=400, message="Error: a watsonx api key, token, or zen_api_key must be a string.")
+
+
 @dataclass(frozen=True, slots=True)
 class WatsonXCallAuth:
     api_key: str | None
@@ -121,10 +127,10 @@ def with_watsonx_credentials(credentials: object, call: WatsonXCallAuth) -> Wats
     fields: Final = credentials_param_fields(credentials)
     api_base: Final = optional_str(fields.get("url")) or call.api_base
     own: Final = WatsonXCallAuth(
-        api_key=optional_str(fields.get("apikey")) or optional_str(fields.get("api_key")),
+        api_key=credential_str(fields.get("apikey")) or credential_str(fields.get("api_key")),
         api_base=api_base,
-        token=optional_str(fields.get("token")) or optional_str(fields.get("watsonx_token")),
-        zen_api_key=optional_str(fields.get("zen_api_key")),
+        token=credential_str(fields.get("token")) or credential_str(fields.get("watsonx_token")),
+        zen_api_key=credential_str(fields.get("zen_api_key")),
     )
     if own.api_key is None and own.token is None and own.zen_api_key is None:
         return replace(call, api_base=api_base)
@@ -132,7 +138,15 @@ def with_watsonx_credentials(credentials: object, call: WatsonXCallAuth) -> Wats
 
 
 def _is_host_api_key(api_key: str | None) -> bool:
-    return not api_key or api_key in frozenset(get_secret_str(name) for name in _HOST_API_KEY_ENV_VARS)
+    return not api_key or any(get_secret_str(name) == api_key for name in _HOST_API_KEY_ENV_VARS)
+
+
+def _host_authorization() -> str | None:
+    env_token: Final = get_secret_str("WATSONX_TOKEN")
+    if env_token:
+        return f"Bearer {env_token}"
+    env_zen_api_key: Final = get_secret_str("WATSONX_ZENAPIKEY")
+    return f"ZenApiKey {env_zen_api_key}" if env_zen_api_key else None
 
 
 def watsonx_authorization_header(token: str | None, zen_api_key: str | None, api_key: str | None) -> str:
@@ -140,14 +154,9 @@ def watsonx_authorization_header(token: str | None, zen_api_key: str | None, api
         return f"Bearer {token}"
     if zen_api_key:
         return f"ZenApiKey {zen_api_key}"
-    if not _is_host_api_key(api_key):
-        return f"Bearer {generate_watsonx_token(api_key=api_key, token=None)}"
-    env_token: Final = get_secret_str("WATSONX_TOKEN")
-    if env_token:
-        return f"Bearer {env_token}"
-    env_zen_api_key: Final = get_secret_str("WATSONX_ZENAPIKEY")
-    if env_zen_api_key:
-        return f"ZenApiKey {env_zen_api_key}"
+    host: Final = _host_authorization()
+    if host is not None and _is_host_api_key(api_key):
+        return host
     return f"Bearer {generate_watsonx_token(api_key=api_key, token=None)}"
 
 
@@ -314,8 +323,8 @@ class IBMWatsonXMixin:
             "Accept": "application/json",
         }
 
-        token: Final = optional_str(optional_params.pop("token", None))
-        zen_api_key: Final = optional_str(optional_params.pop("zen_api_key", None))
+        token: Final = credential_str(optional_params.pop("token", None))
+        zen_api_key: Final = credential_str(optional_params.pop("zen_api_key", None))
         if "Authorization" in headers:
             return {**default_headers, **headers}
         headers["Authorization"] = watsonx_authorization_header(token, zen_api_key, api_key)
@@ -373,8 +382,8 @@ class IBMWatsonXMixin:
             WatsonXCallAuth(
                 api_key=key,
                 api_base=base,
-                token=optional_str(call_params.get("token")),
-                zen_api_key=optional_str(call_params.get("zen_api_key")),
+                token=credential_str(call_params.get("token")),
+                zen_api_key=credential_str(call_params.get("zen_api_key")),
             ),
         )
         if auth.api_key is None and auth.token is None and auth.zen_api_key is None:
