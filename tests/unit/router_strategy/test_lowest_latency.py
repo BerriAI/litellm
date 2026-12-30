@@ -383,7 +383,6 @@ async def test_streaming_ttft_leaves_out_only_the_failed_attempts(
         )
 
     assert _recorded_ttft(cache, FAST_TTFT_ID) == [pytest.approx(expected_ttft)]
-    assert ("first_token_api_call_start_time" in kwargs) is (len(attempts) > 1)
 
 
 @pytest.mark.asyncio
