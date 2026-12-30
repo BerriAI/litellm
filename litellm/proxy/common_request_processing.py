@@ -1235,11 +1235,7 @@ def stream_usage_tracking_updates(
 ) -> Mapping[str, object]:
     for_top_level: Final = sent_body_stream_usage_updates(data, general_settings, route_type, supports_stream_options)
     extra_body: Final = as_str_mapping(data.get("extra_body"))
-    if (
-        route_type not in _STREAM_USAGE_TRACKED_ROUTES
-        or extra_body is None
-        or not _sets_well_formed_stream_options(extra_body)
-    ):
+    if route_type not in _STREAM_USAGE_TRACKED_ROUTES or extra_body is None or "stream_options" not in extra_body:
         return for_top_level
     for_extra_body: Final = sent_body_stream_usage_updates(
         {**data, "stream_options": extra_body["stream_options"]}, general_settings, route_type, supports_stream_options
@@ -1255,15 +1251,6 @@ def stream_usage_tracking_updates(
         **_stream_options_update(for_top_level),
         **({"extra_body": {**extra_body, **extra_body_stream_options}} if extra_body_stream_options else {}),
     }
-
-
-def _sets_well_formed_stream_options(extra_body: Mapping[str, object]) -> bool:
-    if "stream_options" not in extra_body:
-        return False
-    if extra_body["stream_options"] is None:
-        return True
-    stream_options: Final = as_str_mapping(extra_body["stream_options"])
-    return stream_options is not None and isinstance(stream_options.get("include_usage"), bool | None)
 
 
 def _asks_for_usage(stream_options: object) -> bool:

@@ -15160,15 +15160,19 @@ class TestApplyStreamUsageTracking:
 
         assert data["stream_options"] == top_level_stream_options
 
-    @pytest.mark.parametrize("malformed", [False, "off", 3, ["include_usage"], {"include_usage": "false"}])
-    def test_a_malformed_extra_body_stream_options_reaches_the_provider_as_sent(self, malformed: object):
-        data: Final = {"stream": True, "extra_body": {"stream_options": malformed}}
+    @pytest.mark.parametrize(
+        "malformed", [False, "off", 3, ["include_usage"], {"include_usage": "false"}, {"include_usage": 0}]
+    )
+    def test_a_malformed_extra_body_stream_options_gets_the_top_level_treatment(self, malformed: object):
+        sent_top_level: Final = {"stream": True, "stream_options": malformed}
+        sent_in_extra_body: Final = {"stream": True, "extra_body": {"stream_options": malformed}}
 
-        _apply_stream_usage_tracking(data=data, general_settings={}, route_type="acompletion")
+        _apply_stream_usage_tracking(data=sent_top_level, general_settings={}, route_type="acompletion")
+        _apply_stream_usage_tracking(data=sent_in_extra_body, general_settings={}, route_type="acompletion")
 
-        assert data["extra_body"] == {"stream_options": malformed}
-        assert data["stream_options"] == {"include_usage": True}
-        assert data["_litellm_strip_stream_usage"] is True
+        assert sent_in_extra_body["extra_body"] == {"stream_options": sent_top_level["stream_options"]}
+        assert sent_top_level["stream_options"]["include_usage"] is True
+        assert sent_in_extra_body["_litellm_strip_stream_usage"] is sent_top_level["_litellm_strip_stream_usage"] is True
 
     @pytest.mark.parametrize("route_type", ["aresponses", "anthropic_messages", "agenerate_content_stream"])
     def test_extra_body_stream_options_stays_as_sent_on_routes_that_do_not_bill_chat_stream_usage(self, route_type: str):
