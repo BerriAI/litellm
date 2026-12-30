@@ -1936,3 +1936,35 @@ async def test_router_max_effort_keeps_ollama_thinking_on_for_a_model_named_like
     await router.aanthropic_messages(model="local", **_MAX_EFFORT_ADAPTIVE_THINKING)
 
     assert json.loads(route.calls.last.request.content)["think"] is True
+
+
+def test_sdk_reads_the_twins_effort_levels_for_an_ollama_row_written_straight_into_the_price_map(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name: Final = f"own-row-{uuid.uuid4().hex}"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        name,
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "supports_reasoning": True,
+            "reasoning_effort_levels": ["none", "high", "max"],
+        },
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"ollama_chat/{name}",
+        {"litellm_provider": "ollama_chat", "mode": "chat", "supports_reasoning": True},
+    )
+    litellm.get_model_info.cache_clear()
+    route: Final = _ollama_route_answering_with_thinking(respx_mock)
+
+    try:
+        litellm.anthropic_interface.messages.create(
+            model=f"ollama_chat/{name}", api_base="http://ollama.test:11434", **_MAX_EFFORT_ADAPTIVE_THINKING
+        )
+    finally:
+        litellm.get_model_info.cache_clear()
+
+    assert json.loads(route.calls.last.request.content)["think"] is False

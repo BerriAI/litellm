@@ -69,13 +69,13 @@ def _bare_model_entry(model_info: Mapping[str, object]) -> Mapping[str, object]:
     """The unprefixed twin of a provider-prefixed map entry, which is where the flags often live:
     azure/gpt-5-mini carries none of them while gpt-5-mini carries all three. The request-path
     gates resolve through the same twin (_supports_factory, #20885), so reading it here is what
-    keeps the advertisement and the gate on the same answer. An Ollama model reads the twin only when the
-    loaded catalog has an Ollama row of its own, since otherwise the twin is another provider's model."""
+    keeps the advertisement and the gate on the same answer. An Ollama model reads the twin only when it has an
+    Ollama price row of its own, since otherwise the twin is another provider's model."""
     key: Final = model_info.get("key")
     provider: Final = model_info.get("litellm_provider")
     if not isinstance(key, str) or not isinstance(provider, str) or not key.startswith(f"{provider}/"):
         return _EMPTY_ENTRY
-    if provider in OLLAMA_PROVIDERS and not OllamaModelInfo.has_loaded_price_row(key):
+    if provider in OLLAMA_PROVIDERS and not OllamaModelInfo.has_own_price_row(key):
         return _EMPTY_ENTRY
     entry: Final[Mapping[str, object] | None] = litellm.model_cost.get(key.removeprefix(f"{provider}/"))
     return entry if entry is not None else _EMPTY_ENTRY
