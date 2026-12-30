@@ -312,7 +312,7 @@ class CohereV2ModelResponseIterator:
         finish_reason: Final = message_end.finish_reason or "COMPLETE"
         return finish_reason, None if message_end.usage is None else cohere_v2_usage(message_end.usage)
 
-    def chunk_parser(self, chunk: dict) -> ModelResponseStream:
+    def chunk_parser(self, chunk: dict) -> GenericStreamingChunk | ModelResponseStream:
         """
         Parse Cohere v2 streaming chunks.
 
@@ -339,6 +339,10 @@ class CohereV2ModelResponseIterator:
             # Handle different chunk types
             if chunk_type == "content-delta":
                 text, reasoning_content = self._parse_content_delta(chunk)
+                if text and not reasoning_content and "citations" not in chunk:
+                    return GenericStreamingChunk(
+                        text=text, tool_use=None, is_finished=False, finish_reason="", usage=None, index=0
+                    )
             elif chunk_type in ("tool-call-start", "tool-call-delta", "tool-call-end"):
                 tool_use = (
                     self._parse_tool_call_end(index)
@@ -382,7 +386,7 @@ class CohereV2ModelResponseIterator:
     def __iter__(self) -> "CohereV2ModelResponseIterator":
         return self
 
-    def __next__(self) -> ModelResponseStream:
+    def __next__(self) -> GenericStreamingChunk | ModelResponseStream:
         try:
             chunk: Final = self.response_iterator.__next__()
         except StopIteration:
@@ -397,9 +401,9 @@ class CohereV2ModelResponseIterator:
         except ValueError as e:
             raise RuntimeError(f"Error parsing chunk: {e},\nReceived chunk: {chunk}")
 
-    def convert_str_chunk_to_generic_chunk(self, chunk: str) -> ModelResponseStream:
+    def convert_str_chunk_to_generic_chunk(self, chunk: str) -> GenericStreamingChunk | ModelResponseStream:
         """
-        Convert a string chunk to a ModelResponseStream for v2
+        Convert a string chunk to a streaming chunk for v2
 
         Note: This is used for Cohere v2 pass through streaming logging
         """
@@ -422,7 +426,7 @@ class CohereV2ModelResponseIterator:
         self.async_response_iterator = self.streaming_response.__aiter__()
         return self
 
-    async def __anext__(self) -> ModelResponseStream:
+    async def __anext__(self) -> GenericStreamingChunk | ModelResponseStream:
         try:
             chunk: Final = await self.async_response_iterator.__anext__()
         except StopAsyncIteration:

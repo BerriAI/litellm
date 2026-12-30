@@ -151,6 +151,12 @@ def _has_thinking_part(content_parts: tuple[object, ...]) -> bool:
     return any((as_str_mapping(part) or _NOTHING).get("type") == "thinking" for part in content_parts)
 
 
+def _holds_more_than_thinking(content: object) -> bool:
+    return any(
+        (as_str_mapping(part) or _NOTHING).get("type") != "thinking" for part in _assistant_content_parts(content)
+    )
+
+
 def _cohere_tool_call(tool_call: object) -> object:
     fields: Final = as_str_mapping(tool_call)
     if fields is None:
@@ -189,7 +195,7 @@ def _without_calls_repeated_from(message: object, previous: object) -> object | 
     if new_calls:
         return {**fields, "tool_calls": new_calls}
     rest: Final = {key: value for key, value in fields.items() if key != "tool_calls"}
-    return rest if rest.get("content") else None
+    return rest if _holds_more_than_thinking(rest.get("content")) else None
 
 
 def _with_each_tool_call_once(messages: Sequence[object]) -> Sequence[object]:

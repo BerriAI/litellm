@@ -2655,6 +2655,33 @@ def test_cohere_v2_resent_history_sends_a_repeated_tool_call_once(respx_mock: re
 
 @pytest.mark.usefixtures("_cohere_httpx_transport")
 @pytest.mark.respx(assert_all_called=True)
+def test_cohere_v2_resent_history_drops_a_repeated_tool_call_turn_left_with_only_thinking(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(COHERE_V2_CHAT_URL).mock(
+        return_value=httpx.Response(200, json=_cohere_v2_response({"content": [{"type": "text", "text": "18 C"}]}))
+    )
+    tool_result: Final = {"role": "tool", "tool_call_id": "get_weather_0", "content": "18 C and sunny"}
+
+    litellm.completion(
+        model=f"cohere_chat/v2/{REASONING_MODEL}",
+        messages=[
+            WEATHER_QUESTION,
+            {"role": "assistant", "content": None, "tool_calls": [PARIS_TOOL_CALL]},
+            {"role": "assistant", "content": None, "reasoning_content": "Check Paris.", "tool_calls": [PARIS_TOOL_CALL]},
+            tool_result,
+        ],
+        tools=[WEATHER_TOOL],
+        api_key="cohere-test-key",
+    )
+
+    sent: Final = _sent_body(route)["messages"]
+    assert [message["role"] for message in sent] == ["user", "assistant", "tool"]
+    assert sent[1]["tool_calls"] == [PARIS_TOOL_CALL]
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
 @pytest.mark.parametrize(
     "history",
     [
