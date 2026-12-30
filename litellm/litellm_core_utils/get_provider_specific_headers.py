@@ -28,6 +28,7 @@ def override_headers(
 ANTHROPIC_USER_PROFILE_ID_PROVIDERS: Final = frozenset(
     (
         LlmProviders.ANTHROPIC.value,
+        LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value,
         LlmProviders.AZURE_AI.value,
         LlmProviders.BEDROCK.value,
         LlmProviders.BEDROCK_MANTLE.value,
@@ -64,6 +65,8 @@ def _applies_to_call(
     takes_user_profile_id: bool,
 ) -> bool:
     if scoped_header.get("native_anthropic_messages_only") and not native_anthropic_messages:
+        return False
+    if scoped_header.get("non_native_anthropic_messages_only") and native_anthropic_messages:
         return False
     if scoped_header.get("user_profile_id_models_only") and not takes_user_profile_id:
         return False

@@ -50,7 +50,8 @@ fn applies_to_call(
     custom_llm_provider: &str,
     takes_user_profile_id: bool,
 ) -> bool {
-    (!entry.user_profile_id_models_only || takes_user_profile_id)
+    !entry.non_native_anthropic_messages_only
+        && (!entry.user_profile_id_models_only || takes_user_profile_id)
         && (!entry.non_user_profile_id_models_only || !takes_user_profile_id)
         && entry
             .custom_llm_provider
@@ -225,6 +226,30 @@ mod tests {
                 Some(&configured),
                 "azure_ai",
                 takes_user_profile_id,
+                &Map::new()
+            )),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::non_native_entry(true, json!({}))]
+    #[case::any_route_entry(false, json!({"anthropic-user-profile-id": "uprof_caller"}))]
+    fn native_messages_skip_entries_scoped_to_other_routes(
+        #[case] non_native_only: bool,
+        #[case] expected: Value,
+    ) {
+        let configured: ProviderSpecificHeaders = serde_json::from_value(json!({
+            "custom_llm_provider": "anthropic",
+            "extra_headers": {"anthropic-user-profile-id": "uprof_caller"},
+            "non_native_anthropic_messages_only": non_native_only
+        }))
+        .unwrap();
+        assert_eq!(
+            Value::Object(get_provider_specific_headers(
+                Some(&configured),
+                "anthropic",
+                true,
                 &Map::new()
             )),
             expected

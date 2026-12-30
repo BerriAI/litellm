@@ -12641,6 +12641,92 @@ async def test_foundry_messages_keeps_the_pin_when_a_configured_api_key_authenti
     assert received[0].headers.get_list("anthropic-user-profile-id") == [sent_profile]
 
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deployment_headers,general_settings,sent_key,sent_profile",
+    [
+        ({"x-api-key": f"{SK_ANT}deployment"}, {}, f"{SK_ANT}deployment", []),
+        ({"x-api-key": f"{SK_ANT}deployment"}, {"forward_anthropic_user_profile_id": True}, f"{SK_ANT}deployment", ["uprof_client"]),
+        ({}, {}, "made-up-caller-key", ["uprof_client"]),
+    ],
+    ids=["deployment_key_authenticates", "deployment_key_authenticates_with_opt_in", "caller_key_authenticates"],
+)
+async def test_an_unpinned_clients_profile_id_follows_the_credential_that_reaches_anthropic(
+    deployment_headers: dict[str, str],
+    general_settings: dict[str, object],
+    sent_key: str,
+    sent_profile: list[str],
+) -> None:
+    import httpx
+
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    updated: Final = await _request_data_added_by_the_proxy(
+        {"api_key": "made-up-caller-key"}, {USER_PROFILE_ID_HEADER: "uprof_client"}, general_settings
+    )
+    received: Final[list[httpx.Request]] = []  # mutable-ok: the fake Anthropic endpoint records what the proxy sent
+
+    def anthropic_answers(request: httpx.Request) -> httpx.Response:
+        received.append(request)
+        return httpx.Response(status_code=200, json=dict(_ANTHROPIC_MESSAGE_REPLY), request=request)
+
+    upstream: Final = AsyncHTTPHandler(transport=httpx.MockTransport(anthropic_answers))
+    try:
+        await litellm.anthropic.messages.acreate(
+            model="anthropic/claude-sonnet-5-5",
+            messages=[{"role": "user", "content": "Say OK"}],
+            max_tokens=8,
+            api_key="made-up-caller-key",
+            extra_headers=dict(deployment_headers),
+            client=upstream,
+            provider_specific_header=updated["provider_specific_header"],
+        )
+    finally:
+        await upstream.close()
+
+    assert len(received) == 1
+    assert received[0].headers.get_list("x-api-key") == [sent_key]
+    assert received[0].headers.get_list("anthropic-user-profile-id") == sent_profile
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key,openai_headers,anthropic_headers",
+    [
+        (_PINNED_KEY, {"x-custom-tenant": "tenant-7"}, {USER_PROFILE_ID_HEADER: "uprof_key"}),
+        (
+            UserAPIKeyAuth(api_key="hashed-key", user_id="test-user"),
+            {"x-custom-tenant": "tenant-7"},
+            {"x-custom-tenant": "tenant-7"},
+        ),
+    ],
+    ids=["pinned_key", "unpinned_key"],
+)
+async def test_a_pin_keeps_the_callers_provider_specific_headers_for_models_that_never_take_a_profile_id(
+    key: UserAPIKeyAuth, openai_headers: dict[str, str], anthropic_headers: dict[str, str]
+) -> None:
+    updated: Final = await _request_data_added_by_the_proxy(
+        {
+            "provider_specific_header": {
+                "custom_llm_provider": "openai,anthropic",
+                "extra_headers": {"x-custom-tenant": "tenant-7"},
+            }
+        },
+        {},
+        {},
+        key,
+    )
+
+    def resolved(model: str, provider: str) -> Mapping[str, str]:
+        return ProviderSpecificHeaderUtils.get_provider_specific_headers(
+            provider_specific_header=updated.get("provider_specific_header"), custom_llm_provider=provider, model=model
+        )
+
+    assert resolved("gpt-5.5", "openai") == openai_headers
+    assert resolved("claude-sonnet-5-5", "anthropic") == anthropic_headers
+
+
 _UNLISTED_FOUNDRY_CLAUDE: Final = "azure_ai/claude-unlisted-deployment"
 _BASE_MODEL_CASES: Final = pytest.mark.parametrize(
     "model_info,caller_base_model,sent_profile",

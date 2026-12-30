@@ -5260,6 +5260,7 @@ class ProviderSpecificHeader(TypedDict):
     custom_llm_provider: str
     extra_headers: ReadOnly[dict[str, str]]
     native_anthropic_messages_only: NotRequired[ReadOnly[bool]]
+    non_native_anthropic_messages_only: NotRequired[ReadOnly[bool]]
     user_profile_id_models_only: NotRequired[ReadOnly[bool]]
     non_user_profile_id_models_only: NotRequired[ReadOnly[bool]]
     yields_to_configured: NotRequired[ReadOnly[bool]]

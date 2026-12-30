@@ -1586,6 +1586,64 @@ class TestBedrockLLMProxyRoute:
         ] == []
 
     @BEDROCK_PROXY_ROUTES
+    @pytest.mark.parametrize(
+        ("model", "action", "metadata", "sent_profile"),
+        [
+            pytest.param(
+                BEDROCK_PROXY_MODEL, "invoke", {"anthropic_user_profile_id": "uprof_pin"}, "uprof_pin", id="pinned_invoke"
+            ),
+            pytest.param(
+                BEDROCK_PROXY_MODEL,
+                "converse",
+                {"anthropic_user_profile_id": "uprof_pin"},
+                "uprof_pin",
+                id="pinned_converse",
+            ),
+            pytest.param(
+                "anthropic.claude-opus-4-1-20250805-v1:0",
+                "invoke",
+                {"anthropic_user_profile_id": "uprof_pin"},
+                None,
+                id="pinned_model_that_rejects_profile_ids",
+            ),
+            pytest.param(BEDROCK_PROXY_MODEL, "invoke", {}, "uprof_caller", id="unpinned_key"),
+        ],
+    )
+    def test_a_pinned_key_sends_its_profile_id_in_the_bedrock_body_over_the_callers(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        httpx_transport: None,
+        path_model: str,
+        uses_router: bool,
+        model: str,
+        action: str,
+        metadata: dict[str, str],
+        sent_profile: str | None,
+    ) -> None:
+        caller_fields: Final = (
+            {"user_profile_id": "uprof_caller"}
+            if action == "invoke"
+            else {"additionalModelRequestFields": {"user_profile_id": "uprof_caller"}}
+        )
+
+        sent, _ = _bedrock_invoke_through_proxy(
+            monkeypatch,
+            path_model if uses_router else model,
+            uses_router,
+            {},
+            key=UserAPIKeyAuth(api_key=BEDROCK_PROXY_CALLER_BEARER, metadata=metadata),
+            model=model,
+            action=action,
+            body=caller_fields,
+        )
+
+        body: Final = json.loads(sent.content)
+        fields: Final = body if action == "invoke" else body.get("additionalModelRequestFields", {})
+        other_place: Final = body.get("additionalModelRequestFields", {}) if action == "invoke" else body
+        assert fields.get("user_profile_id") == sent_profile
+        assert "user_profile_id" not in other_place
+
+    @BEDROCK_PROXY_ROUTES
     def test_invoke_sends_a_utf8_x_pass_header_upstream_byte_for_byte(
         self, monkeypatch: pytest.MonkeyPatch, httpx_transport: None, path_model: str, uses_router: bool
     ) -> None:
@@ -2023,8 +2081,45 @@ class _RequestDataCaptureGuardrail(CustomGuardrail):
         return data
 
 
+_BEDROCK_PROXY_REPLIES: Final[Mapping[str, Mapping[str, object]]] = MappingProxyType(
+    {
+        "invoke": {
+            "id": "msg_bedrock",
+            "type": "message",
+            "role": "assistant",
+            "model": BEDROCK_PROXY_MODEL,
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 5, "output_tokens": 1},
+        },
+        "converse": {
+            "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 5, "outputTokens": 1, "totalTokens": 6},
+        },
+    }
+)
+_BEDROCK_PROXY_BODIES: Final[Mapping[str, Mapping[str, object]]] = MappingProxyType(
+    {
+        "invoke": {
+            "anthropic_version": "bedrock-2023-05-31",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+        "converse": {"messages": [{"role": "user", "content": [{"text": "hi"}]}], "inferenceConfig": {"maxTokens": 16}},
+    }
+)
+
+
 def _bedrock_invoke_through_proxy(
-    monkeypatch: pytest.MonkeyPatch, path_model: str, uses_router: bool, headers: Mapping[str, str | bytes]
+    monkeypatch: pytest.MonkeyPatch,
+    path_model: str,
+    uses_router: bool,
+    headers: Mapping[str, str | bytes],
+    key: UserAPIKeyAuth | None = None,
+    model: str = BEDROCK_PROXY_MODEL,
+    action: str = "invoke",
+    body: Mapping[str, object] | None = None,
 ) -> tuple[httpx.Request, dict[str, object]]:
     from litellm.proxy import proxy_server
 
@@ -2038,7 +2133,7 @@ def _bedrock_invoke_through_proxy(
             model_list=[
                 {
                     "model_name": "bedrock-sonnet",
-                    "litellm_params": {"model": f"bedrock/{BEDROCK_PROXY_MODEL}", "aws_region_name": "us-east-1"},
+                    "litellm_params": {"model": f"bedrock/{model}", "aws_region_name": "us-east-1"},
                 }
             ]
         )
@@ -2051,33 +2146,16 @@ def _bedrock_invoke_through_proxy(
     monkeypatch.setitem(
         proxy_server.app.dependency_overrides,
         user_api_key_auth,
-        lambda: UserAPIKeyAuth(api_key=BEDROCK_PROXY_CALLER_BEARER),
+        lambda: key or UserAPIKeyAuth(api_key=BEDROCK_PROXY_CALLER_BEARER),
     )
 
     with respx.mock(assert_all_called=True) as upstream:
         invoke: Final = upstream.post(
-            f"https://bedrock-runtime.us-east-1.amazonaws.com/model/{BEDROCK_PROXY_MODEL}/invoke"
-        ).mock(
-            return_value=httpx.Response(
-                200,
-                json={
-                    "id": "msg_bedrock",
-                    "type": "message",
-                    "role": "assistant",
-                    "model": BEDROCK_PROXY_MODEL,
-                    "content": [{"type": "text", "text": "ok"}],
-                    "stop_reason": "end_turn",
-                    "usage": {"input_tokens": 5, "output_tokens": 1},
-                },
-            )
-        )
+            f"https://bedrock-runtime.us-east-1.amazonaws.com/model/{model}/{action}"
+        ).mock(return_value=httpx.Response(200, json=dict(_BEDROCK_PROXY_REPLIES[action])))
         response: Final = TestClient(proxy_server.app).post(
-            f"/bedrock/model/{path_model}/invoke",
-            json={
-                "anthropic_version": "bedrock-2023-05-31",
-                "max_tokens": 16,
-                "messages": [{"role": "user", "content": "hi"}],
-            },
+            f"/bedrock/model/{path_model}/{action}",
+            json={**_BEDROCK_PROXY_BODIES[action], **(body or {})},
             headers=dict(headers),
         )
 

@@ -1982,6 +1982,50 @@ def _mantle_count_request(
     return {**without_caller_profile, "user_profile_id": pinned} if takes_profile_id else without_caller_profile
 
 
+def _without_user_profile_id(request_body: Mapping[str, object]) -> Mapping[str, object]:
+    model_fields: Final = as_str_mapping(request_body.get("additionalModelRequestFields"))
+    return {
+        **{name: value for name, value in request_body.items() if name != "user_profile_id"},
+        **(
+            {}
+            if model_fields is None
+            else {
+                "additionalModelRequestFields": {
+                    name: value for name, value in model_fields.items() if name != "user_profile_id"
+                }
+            }
+        ),
+    }
+
+
+def _bedrock_deployment_takes_a_profile_id(deployment: Mapping[str, object]) -> bool:
+    litellm_params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
+    deployment_model: Final = litellm_params.get("model")
+    return isinstance(deployment_model, str) and takes_anthropic_user_profile_id(
+        deployment_model,
+        LlmProviders.BEDROCK.value,
+        deployment_base_model(litellm_params, deployment.get("model_info")),
+    )
+
+
+def _bedrock_route_takes_a_profile_id(model: str, deployments: Sequence[Mapping[str, object]]) -> bool:
+    if not deployments:
+        return takes_anthropic_user_profile_id(model, LlmProviders.BEDROCK.value)
+    return all(map(_bedrock_deployment_takes_a_profile_id, deployments))
+
+
+def _bedrock_runtime_request_with_the_pin(
+    request_body: Mapping[str, object], endpoint: str, pinned: str, takes_profile_id: bool
+) -> Mapping[str, object]:
+    without_caller_profile: Final = _without_user_profile_id(request_body)
+    if not takes_profile_id:
+        return without_caller_profile
+    if endpoint.rsplit("/", 1)[-1] not in ("converse", "converse-stream"):
+        return {**without_caller_profile, "user_profile_id": pinned}
+    model_fields: Final = as_str_mapping(without_caller_profile.get("additionalModelRequestFields")) or {}
+    return {**without_caller_profile, "additionalModelRequestFields": {**model_fields, "user_profile_id": pinned}}
+
+
 async def _bedrock_count_tokens(
     request: Request, user_api_key_dict: UserAPIKeyAuth, request_body: dict[str, object], litellm_call_id: str
 ) -> Mapping[str, object]:
@@ -2163,6 +2207,21 @@ async def bedrock_llm_proxy_route(
 
     # Check if this is a router model (from config.yaml)
     is_router_model = is_passthrough_request_using_router_model(request_body={"model": model}, llm_router=llm_router)
+    pinned_profile_id: Final = pinned_anthropic_user_profile_id(user_api_key_dict)
+    routed_body: Final = (
+        request_body
+        if pinned_profile_id is None
+        else dict(
+            _bedrock_runtime_request_with_the_pin(
+                request_body,
+                endpoint,
+                pinned_profile_id,
+                _bedrock_route_takes_a_profile_id(
+                    model, (llm_router.registry().deployments(model) or ()) if is_router_model and llm_router else ()
+                ),
+            )
+        )
+    )
 
     # If router model, use dedicated router passthrough handler
     # This uses the same common processing path as non-router models
@@ -2171,7 +2230,7 @@ async def bedrock_llm_proxy_route(
             model=model,
             endpoint=endpoint,
             request=request,
-            request_body=request_body,
+            request_body=routed_body,
             llm_router=llm_router,
             user_api_key_dict=user_api_key_dict,
             proxy_logging_obj=proxy_logging_obj,
@@ -2195,7 +2254,7 @@ async def bedrock_llm_proxy_route(
     passthrough_payload: Final[dict[str, object]] = {
         "method": request.method,
         "endpoint": endpoint,
-        "data": request_body,
+        "data": routed_body,
         "custom_llm_provider": "bedrock",
         "request_headers": await _bedrock_pass_through_headers(request),
     }

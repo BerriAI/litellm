@@ -6134,6 +6134,46 @@ def _pin_where_a_configured_credential_authenticates(
     )
 
 
+_CALLER_PROVIDER_SPECIFIC_HEADERS: Final[
+    TypeAdapter[ProviderSpecificHeader | Sequence[ProviderSpecificHeader] | None]
+] = TypeAdapter(ProviderSpecificHeader | Sequence[ProviderSpecificHeader] | None)
+
+
+def _caller_entry_outside(providers: frozenset[str], entry: ProviderSpecificHeader) -> ProviderSpecificHeader | None:
+    scoped: Final = (provider.strip() for provider in entry["custom_llm_provider"].split(","))
+    remaining: Final = tuple(provider for provider in scoped if provider and provider not in providers)
+    return ProviderSpecificHeader(**{**entry, "custom_llm_provider": ",".join(remaining)}) if remaining else None
+
+
+def _caller_entries_outside(
+    providers: frozenset[str], provider_specific_header: object
+) -> tuple[ProviderSpecificHeader, ...]:
+    try:
+        validated: Final = _CALLER_PROVIDER_SPECIFIC_HEADERS.validate_python(provider_specific_header)
+    except PydanticValidationError:
+        return ()
+    entries: Final = (validated,) if isinstance(validated, dict) else tuple(validated or ())
+    kept: Final = (_caller_entry_outside(providers, entry) for entry in entries)
+    return tuple(entry for entry in kept if entry is not None)
+
+
+def _caller_profile_unless_a_configured_credential_authenticates(
+    providers: frozenset[str],
+    caller_profile: str | None,
+    credential_headers: tuple[str, ...],
+    native_anthropic_messages: bool,
+) -> ProviderSpecificHeader:
+    return ProviderSpecificHeader(
+        custom_llm_provider=",".join(sorted(providers)),
+        extra_headers={ANTHROPIC_USER_PROFILE_ID_HEADER: caller_profile} if caller_profile and providers else {},
+        user_profile_id_models_only=True,
+        native_anthropic_messages_only=native_anthropic_messages,
+        non_native_anthropic_messages_only=not native_anthropic_messages,
+        configured_credential_headers=credential_headers,
+        without_configured_credential=True,
+    )
+
+
 def _profile_by_which_oauth_token_is_sent(
     providers: frozenset[str],
     user_profile_id: str | None,
@@ -6206,6 +6246,7 @@ def add_provider_specific_headers_to_request(
     )
     caller_oauth_providers: Final = ANTHROPIC_OAUTH_FORWARD_PROVIDERS if sends_anthropic_oauth else frozenset[str]()
     caller_api_key_providers: Final = _providers_on_caller_credentials(request_fields)
+    caller_key_only_providers: Final = caller_api_key_providers - caller_oauth_providers
     caller_credential_providers: Final = caller_oauth_providers | caller_api_key_providers
     caller_profile: Final = headers.get(ANTHROPIC_USER_PROFILE_ID_HEADER, caller_user_profile_id)
     client_profile: Final = headers.get(ANTHROPIC_USER_PROFILE_ID_HEADER) if forwards_client_user_profile_id else None
@@ -6235,14 +6276,31 @@ def add_provider_specific_headers_to_request(
                 user_profile_id or client_profile,
                 yields_to_configured=user_profile_id is None,
             ),
-            _user_profile_id_header(caller_api_key_providers - caller_oauth_providers, caller_profile),
+            *(
+                _caller_profile_unless_a_configured_credential_authenticates(
+                    frozenset((provider,)) & caller_key_only_providers,
+                    caller_profile,
+                    credential_headers,
+                    native_anthropic_messages=True,
+                )
+                for provider, credential_headers in _CREDENTIAL_HEADERS_MESSAGES_SENDS_OVER_A_CALLER_KEY.items()
+            ),
+            *(
+                _caller_profile_unless_a_configured_credential_authenticates(
+                    frozenset((provider,)) & caller_key_only_providers,
+                    caller_profile,
+                    _CREDENTIAL_HEADERS_CHAT_SENDS_BESIDE_OR_OVER_A_CALLER_KEY.get(provider, ()),
+                    native_anthropic_messages=False,
+                )
+                for provider in sorted(_PROVIDERS_A_CALLER_API_KEY_AUTHENTICATES)
+            ),
             _profile_by_which_oauth_token_is_sent(
                 caller_oauth_providers, caller_profile, caller_bearer_oauth_credentials, sends_the_callers_token=True
             ),
             *(
                 _pin_where_a_configured_credential_authenticates(
-                    frozenset((provider,)) & (caller_api_key_providers - caller_oauth_providers),
-                    user_profile_id,
+                    frozenset((provider,)) & caller_key_only_providers,
+                    user_profile_id or client_profile,
                     credential_headers,
                     native_anthropic_messages_only=True,
                 )
@@ -6250,8 +6308,8 @@ def add_provider_specific_headers_to_request(
             ),
             *(
                 _pin_where_a_configured_credential_authenticates(
-                    frozenset((provider,)) & (caller_api_key_providers - caller_oauth_providers),
-                    user_profile_id,
+                    frozenset((provider,)) & caller_key_only_providers,
+                    user_profile_id or client_profile,
                     credential_headers,
                     native_anthropic_messages_only=False,
                 )
@@ -6285,8 +6343,16 @@ def add_provider_specific_headers_to_request(
         if scoped_header["extra_headers"]
     ]
 
+    kept_headers: Final = [
+        *(
+            _caller_entries_outside(ANTHROPIC_USER_PROFILE_ID_PROVIDERS, request_fields.get("provider_specific_header"))
+            if all(scoped_header.get("user_profile_id_models_only") for scoped_header in scoped_headers)
+            else ()
+        ),
+        *scoped_headers,
+    ]
     if scoped_headers:
-        data["provider_specific_header"] = scoped_headers[0] if len(scoped_headers) == 1 else scoped_headers
+        data["provider_specific_header"] = kept_headers[0] if len(kept_headers) == 1 else kept_headers
     return any(
         anthropic_oauth_token_from_header(value) is not None for value in anthropic_oauth_credential_headers.values()
     )

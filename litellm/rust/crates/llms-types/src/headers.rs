@@ -8,6 +8,8 @@ pub struct ProviderSpecificHeader {
     #[serde(default)]
     pub extra_headers: Map<String, Value>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub non_native_anthropic_messages_only: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub user_profile_id_models_only: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub non_user_profile_id_models_only: bool,
