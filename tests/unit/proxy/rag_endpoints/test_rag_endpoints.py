@@ -1350,7 +1350,9 @@ def test_rag_query_refuses_an_s3_image_in_a_bucket_the_proxy_does_not_list(
     response, search = _rag_query_with_s3_image(client_team_a, respx_mock, {})
 
     assert response.status_code == 403, response.json()
-    assert "allowed_client_side_s3_buckets" in response.json()["detail"]
+    error: Final = response.json()["error"]
+    assert error["code"] == "403"
+    assert "allowed_client_side_s3_buckets" in error["message"]
     assert search.call_count == 0
 
 
@@ -1383,6 +1385,7 @@ def _rag_query_naming_a_managed_file(
     file_created_by: str,
     stream: bool,
     earlier_messages: Sequence[object] = (),
+    later_messages: Sequence[object] = (),
 ) -> tuple[httpx.Response, respx.Route]:
     search: Final = respx_mock.post(f"{_TEAM_OPENAI_BASE}/vector_stores/provider-native-store/search").respond(
         json=_OPENAI_SEARCH_PAGE
@@ -1404,6 +1407,7 @@ def _rag_query_naming_a_managed_file(
                             {"type": "file", "file": {"file_id": _managed_file_id("file-owned")}},
                         ],
                     },
+                    *later_messages,
                 ],
             },
         )
@@ -1412,14 +1416,28 @@ def _rag_query_naming_a_managed_file(
 
 @pytest.mark.usefixtures("httpx_transport")
 @pytest.mark.parametrize(
-    ("stream", "earlier_messages"),
-    [(False, ()), (True, ()), (False, ("not a message object",))],
+    ("stream", "earlier_messages", "later_messages"),
+    [
+        (False, (), ()),
+        (True, (), ()),
+        (False, ("not a message object",), ()),
+        (False, (), ({"role": "user", "content": "What does that file say?"},)),
+    ],
 )
 def test_rag_query_refuses_a_managed_file_another_user_created_with_the_chat_error_body(
-    client_team_a: TestClient, respx_mock: respx.MockRouter, stream: bool, earlier_messages: Sequence[object]
+    client_team_a: TestClient,
+    respx_mock: respx.MockRouter,
+    stream: bool,
+    earlier_messages: Sequence[object],
+    later_messages: Sequence[object],
 ) -> None:
     response, search = _rag_query_naming_a_managed_file(
-        client_team_a, respx_mock, file_created_by="another-user", stream=stream, earlier_messages=earlier_messages
+        client_team_a,
+        respx_mock,
+        file_created_by="another-user",
+        stream=stream,
+        earlier_messages=earlier_messages,
+        later_messages=later_messages,
     )
 
     assert response.status_code == 403, response.text

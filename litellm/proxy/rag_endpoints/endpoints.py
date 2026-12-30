@@ -477,14 +477,13 @@ async def _refuse_files_the_key_may_not_read(
     general_settings: Mapping[str, object],
     managed_files_obj: object | None,
 ) -> None:
-    await refuse_s3_media_the_key_may_not_read(data, user_api_key_dict, general_settings, managed_files_obj)
     messages: Final = _as_list(data.get("messages"))
-    if messages is None or not isinstance(managed_files_obj, _ChatMessageFileAccessChecker):
-        return
     try:
-        await managed_files_obj.check_chat_messages_file_access(
-            tuple(filter(None, map(_as_string_keyed_mapping, messages))), user_api_key_dict
-        )
+        await refuse_s3_media_the_key_may_not_read(data, user_api_key_dict, general_settings, managed_files_obj)
+        if messages is not None and isinstance(managed_files_obj, _ChatMessageFileAccessChecker):
+            await managed_files_obj.check_chat_messages_file_access(
+                tuple(filter(None, map(_as_string_keyed_mapping, messages))), user_api_key_dict
+            )
     except HTTPException as error:
         raise proxy_exception_from_route_error(error) from error
 
