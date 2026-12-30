@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import Any, Final
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 import pytest
@@ -7449,6 +7449,39 @@ async def test_two_members_of_one_customer_team_share_the_team_bucket_but_not_ea
         await _rpm_request(handler, cache, second, "target")
     assert exc.value.headers["rate_limited_by"] in {"customer_team", "customer_member"}
     assert "team-1" in str(exc.value.detail) or "member-2" in str(exc.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_deployment_limits_read_the_group_once_per_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "target",
+                "litellm_params": {
+                    "model": "openai/gpt-test",
+                    "api_key": "test-key",
+                    "default_api_key_rpm_limit": rpm,
+                    "default_api_key_tpm_limit": tpm,
+                },
+                "model_info": {"id": f"deployment-{rpm}"},
+            }
+            for rpm, tpm in ((4, 1000), (1, 2000))
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    cache: Final = DualCache()
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(cache))
+    auth: Final = UserAPIKeyAuth(api_key=hash_token("sk-default-limits"))
+    registry: Final = Mock(wraps=router.registry())
+    with patch.object(router, "registry", return_value=registry):
+        await _rpm_request(handler, cache, auth, "target")
+        assert registry.deployments.call_count == 1
+        with pytest.raises(HTTPException) as exc:
+            await _rpm_request(handler, cache, auth, "target")
+        assert exc.value.status_code == 429
+        assert registry.deployments.call_count == 2
 
 
 @pytest.mark.asyncio
