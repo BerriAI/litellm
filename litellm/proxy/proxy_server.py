@@ -625,6 +625,7 @@ from litellm.proxy.common_request_processing import (  # noqa: F401, RUF100  # l
     first_stream_frame_refused,
     is_azure_model_router_request,
     log_llm_api_exception,
+    model_deployments_support_stream_options,
     open_sse_before_first_byte,
     proxy_exception_from_http_exception,
     proxy_exception_from_route_error,
@@ -634,6 +635,7 @@ from litellm.proxy.common_request_processing import (  # noqa: F401, RUF100  # l
     saved_router_weights,
     should_return_raw_model_name,
     sse_error_payload,
+    stream_usage_tracking_updates,
     ttft_keepalive_interval,
     withheld_provider_output,
 )
@@ -22091,6 +22093,7 @@ async def async_queue_request(
             raise HTTPException(status_code=500, detail={"error": CommonProxyErrors.no_llm_router.value})
         router: Final = llm_router
 
+        data.update(_queued_stream_usage_updates(data, router, user_api_key_dict.team_id))
         data.update(
             router.health().priority_header_fields(
                 model=request_body["model"], kwargs=data, header=request.headers.get(SCHEDULER_PRIORITY_HEADER)
@@ -22147,6 +22150,28 @@ async def async_queue_request(
         if failure is e:
             raise
         raise failure from e
+
+
+def _queued_stream_usage_updates(
+    data: Mapping[str, object], router: Router, team_id: str | None
+) -> Mapping[str, object]:
+    model: Final = data.get("model")
+    deployments_set_stream_options: Final = (
+        data.get("stream") is True
+        and "stream_options" not in data
+        and isinstance(model, str)
+        and RoutingContext(router).deployments_configure_stream_options(model, team_id)
+    )
+    if deployments_set_stream_options:
+        return MappingProxyType({})
+    return stream_usage_tracking_updates(
+        data=data,
+        general_settings=general_settings_view(),
+        route_type="acompletion",
+        supports_stream_options=lambda: model_deployments_support_stream_options(
+            model=model, llm_router=router, team_id=team_id
+        ),
+    )
 
 
 def _queued_call_failure(e: Exception) -> ProxyException:

@@ -1858,6 +1858,13 @@ class RoutingContext:
         configured: Final = self.settings().default_litellm_params
         return {key: value for key, value in (configured or {}).items() if value is not None}
 
+    def deployments_configure_stream_options(self, model_name: str, team_id: str | None) -> bool:
+        """Whether the router defaults or any deployment of the group set their own ``stream_options``."""
+        if self.default_litellm_params().get("stream_options") is not None:
+            return True
+        deployments: Final = self.registry().deployments(model_name, team_id=team_id) or ()
+        return any(deployment["litellm_params"].get("stream_options") is not None for deployment in deployments)
+
     def settings(self) -> RouterSettings:
         return self._router.settings()
 
