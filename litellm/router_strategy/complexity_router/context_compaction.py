@@ -254,13 +254,23 @@ async def _count(ctx: RoutingContext, payload: Mapping[str, object]) -> int:
     )
 
 
+def _router_model_info(ctx: RoutingContext, deployment: Mapping[str, object], model: str) -> Mapping[str, object]:
+    from litellm.exceptions import ModelNotMappedError
+
+    try:
+        return _MAPPING.validate_python(
+            ctx.registry().router_model_info(deployment=_DICT.validate_python(deployment), received_model_name=model)
+        )
+    except ModelNotMappedError:
+        declared: Final = deployment.get("model_info")
+        return _MAPPING.validate_python(declared) if isinstance(declared, Mapping) else _EMPTY
+
+
 def _budget(
     ctx: RoutingContext, deployment: Mapping[str, object], payload: Mapping[str, object], ratio: float
 ) -> InputBudget:
     model: Final = str(payload.get("model", ""))
-    info: Final = _MAPPING.validate_python(
-        ctx.registry().router_model_info(deployment=_DICT.validate_python(deployment), received_model_name=model)
-    )
+    info: Final = _router_model_info(ctx, deployment, model)
     raw_window: Final = info.get("max_input_tokens")
     window: Final = raw_window if isinstance(raw_window, int) and not isinstance(raw_window, bool) else None
     output: Final = next(
@@ -310,15 +320,27 @@ async def _compactor_model(
     )
 
 
+def _without_cache_markers(items: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
+    return [
+        {
+            **item,
+            **{
+                key: [{name: value for name, value in part.items() if name != "cache_control"} for part in parts]
+                for key in ("content", "output")
+                if (parts := _blocks(item, key))
+            },
+        }
+        for item in items
+    ]
+
+
 def _native_prefix(payload: Mapping[str, object], surface: Surface) -> Mapping[str, object]:
     if surface != "responses":
         return payload
-    from openai.types.responses.response_create_params import ResponseInputParam
-
     from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
 
     messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
-        input=TypeAdapter(ResponseInputParam).validate_python(payload["input"]),
+        input=_without_cache_markers(_ITEMS.validate_python(payload["input"])),  # pyright: ignore[reportArgumentType]  # validating as ResponseInputParam leaves one-shot iterators in content
         responses_api_request=_DICT.validate_python(payload),
     )
     tools, _ = LiteLLMCompletionResponsesConfig.transform_responses_api_tools_to_chat_completion_tools(
