@@ -161,11 +161,6 @@ except ImportError:
     ResendEmailLogger = None
 
 try:
-    from litellm_enterprise.enterprise_callbacks.send_emails.ses_email import SESEmailLogger
-except ImportError:
-    SESEmailLogger = None
-
-try:
     import backoff
 except ImportError:
     raise ImportError("backoff is not installed. Please install it via 'pip install backoff'")
@@ -263,6 +258,7 @@ from litellm.litellm_core_utils.litellm_logging import (
     Logging,
     deployment_pricing_model_info,
     registered_model_info,
+    ses_email_logger_class,
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.provider_affinity import sent_session_kwargs
@@ -606,8 +602,8 @@ def _get_email_logger_class():
         return SMTPEmailLogger
 
     # Check for AWS SES configuration
-    if SESEmailLogger is not None and os.getenv("AWS_SES_SENDER_EMAIL"):
-        return SESEmailLogger
+    if os.getenv("AWS_SES_SENDER_EMAIL") and (ses_logger_class := ses_email_logger_class()) is not None:
+        return ses_logger_class
 
     # Fallback to BaseEmailLogger (though it won't actually send emails)
     return BaseEmailLogger

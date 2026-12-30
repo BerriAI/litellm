@@ -77,7 +77,7 @@ def test_get_email_logger_class_priority_matrix(monkeypatch):
     monkeypatch.setattr(utils_mod, "SendGridEmailLogger", sg)
     monkeypatch.setattr(utils_mod, "ResendEmailLogger", rs)
     monkeypatch.setattr(utils_mod, "SMTPEmailLogger", smtp)
-    monkeypatch.setattr(utils_mod, "SESEmailLogger", ses)
+    monkeypatch.setattr(utils_mod, "ses_email_logger_class", lambda: ses)
     for k in ("SENDGRID_API_KEY", "RESEND_API_KEY", "SMTP_HOST", "AWS_SES_SENDER_EMAIL"):
         monkeypatch.delenv(k, raising=False)
 
@@ -108,7 +108,6 @@ def test_get_email_logger_class_priority_matrix(monkeypatch):
 
 def test_get_email_logger_class_error_when_no_enterprise_module(monkeypatch):
     monkeypatch.setattr(utils_mod, "BaseEmailLogger", None)
-    monkeypatch.setattr(utils_mod, "SESEmailLogger", None)
     # Returns ``None`` rather than raising; this is the documented failure
     # mode when the optional enterprise package is missing.
     assert _get_email_logger_class() is None

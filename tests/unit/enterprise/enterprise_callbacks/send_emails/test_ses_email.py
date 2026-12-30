@@ -1,7 +1,4 @@
 import logging
-import os
-import subprocess
-import sys
 import threading
 from collections.abc import Callable
 from typing import Final
@@ -10,6 +7,9 @@ from unittest import mock
 import pytest
 from botocore.exceptions import ClientError
 from litellm_enterprise.enterprise_callbacks.send_emails.ses_email import SESEmailLogger
+
+from litellm.litellm_core_utils.custom_logger_registry import CustomLoggerRegistry
+from tests.test_litellm_rust.support.child_interpreter import run_child_interpreter
 
 _BODY: Final = "<p>Your invite link</p>"
 
@@ -174,19 +174,29 @@ def test_a_plaintext_ses_endpoint_is_refused(monkeypatch):
         SESEmailLogger()
 
 
+def test_a_running_ses_logger_is_reported_under_its_callback_name():
+    assert CustomLoggerRegistry.get_callback_str_from_class_type(SESEmailLogger) == "ses_email"
+
+
 def test_an_enterprise_package_without_ses_keeps_the_other_email_providers():
-    script: Final = (
-        "import sys\n"
-        "sys.modules['litellm_enterprise.enterprise_callbacks.send_emails.ses_email'] = None\n"
-        "from litellm.proxy import utils\n"
-        "assert utils.SESEmailLogger is None\n"
-        "assert None not in (utils.SMTPEmailLogger, utils.SendGridEmailLogger, utils.ResendEmailLogger)\n"
-    )
-    finished: Final = subprocess.run(
-        [sys.executable, "-c", script],
-        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
-        capture_output=True,
-        text=True,
-        check=False,
+    finished: Final = run_child_interpreter(
+        """
+import os, sys
+sys.modules["litellm_enterprise.enterprise_callbacks.send_emails.ses_email"] = None
+from litellm.litellm_core_utils.custom_logger_registry import CustomLoggerRegistry
+from litellm.litellm_core_utils.litellm_logging import _init_custom_logger_compatible_class
+from litellm.proxy import utils
+
+names = CustomLoggerRegistry.CALLBACK_CLASS_STR_TO_CLASS_TYPE
+assert "ses_email" not in names and {"smtp_email", "sendgrid_email", "resend_email"} <= set(names)
+smtp = _init_custom_logger_compatible_class("smtp_email", None, None, {})
+assert type(smtp) is utils.SMTPEmailLogger
+assert _init_custom_logger_compatible_class("ses_email", None, None, {}) is None
+os.environ["AWS_SES_SENDER_EMAIL"] = "sender@example.com"
+assert utils._get_email_logger_class() is utils.BaseEmailLogger
+os.environ["SMTP_HOST"] = "smtp.example.com"
+assert utils._get_email_logger_class() is utils.SMTPEmailLogger
+""",
+        timeout=120,
     )
     assert finished.returncode == 0, finished.stderr[-2000:]

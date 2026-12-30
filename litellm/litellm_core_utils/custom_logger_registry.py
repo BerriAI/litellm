@@ -153,6 +153,13 @@ class CustomLoggerRegistry:
     except ImportError:
         pass  # enterprise not installed
 
+    try:
+        from litellm_enterprise.enterprise_callbacks.send_emails.ses_email import SESEmailLogger
+
+        CALLBACK_CLASS_STR_TO_CLASS_TYPE.update({"ses_email": SESEmailLogger})
+    except ImportError:
+        pass  # enterprise not installed, or older than the SES provider
+
     @classmethod
     def get_callback_str_from_class_type(cls, class_type: type) -> str | None:
         """

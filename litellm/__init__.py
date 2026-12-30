@@ -152,6 +152,7 @@ _custom_logger_compatible_callbacks_literal = Literal[
     "resend_email",
     "sendgrid_email",
     "smtp_email",
+    "ses_email",
     "deepeval",
     "s3_v2",
     "clickhouse",
