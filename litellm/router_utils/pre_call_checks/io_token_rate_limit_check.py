@@ -42,7 +42,6 @@ from litellm.litellm_core_utils.internal_call_metadata import (
     IO_TOKEN_ATTEMPT_KEY,
     IO_TOKEN_RESERVATION_ID_KEY,
     IO_TOKEN_RESERVATION_KEYS,
-    IO_TOKEN_RESERVATION_SIGNATURE_KEY,
     ITPM_COUNTER_KEY,
     ITPM_RESERVED_KEY,
     OTPM_COUNTER_KEY,
@@ -82,11 +81,11 @@ class _SettledReservations:
             return True
 
 
-_SETTLED_RESERVATIONS: Final = _SettledReservations(window=RoutingArgsTTL * 2)
+_SETTLE_WINDOW_SECONDS: Final = RoutingArgsTTL * 2
+_SETTLED_RESERVATIONS: Final = _SettledReservations(window=_SETTLE_WINDOW_SECONDS)
 
 _RESERVATION_SIGNING_KEY: Final = secrets.token_bytes(32)
 _SIGNED_RESERVATION_FIELDS: Final = (
-    IO_TOKEN_RESERVATION_ID_KEY,
     ITPM_RESERVED_KEY,
     OTPM_RESERVED_KEY,
     ITPM_COUNTER_KEY,
@@ -498,32 +497,46 @@ def _resolve_reconcile_usage_tokens(
 
 
 def _reservation(
-    itpm_reserved: int, otpm_reserved: int, itpm: UsageCounter | None, otpm: UsageCounter | None
+    itpm_reserved: int,
+    otpm_reserved: int,
+    itpm: UsageCounter | None,
+    otpm: UsageCounter | None,
+    *,
+    issued_at: float | None = None,
 ) -> Mapping[str, object]:
     """The reservation as plain fields, which survive the copies logging makes of the request metadata."""
     fields: Final = MappingProxyType(
         {
-            IO_TOKEN_RESERVATION_ID_KEY: uuid.uuid4().hex,
             ITPM_RESERVED_KEY: itpm_reserved,
             OTPM_RESERVED_KEY: otpm_reserved,
             ITPM_COUNTER_KEY: None if itpm is None else asdict(itpm),
             OTPM_COUNTER_KEY: None if otpm is None else asdict(otpm),
         }
     )
-    return MappingProxyType({**fields, IO_TOKEN_RESERVATION_SIGNATURE_KEY: _reservation_signature(fields)})
+    stamp: Final = f"{uuid.uuid4().hex}.{int((time.monotonic() if issued_at is None else issued_at) * 1000)}"
+    return MappingProxyType({**fields, IO_TOKEN_RESERVATION_ID_KEY: f"{stamp}.{_reservation_mac(stamp, fields)}"})
 
 
-def _reservation_signature(fields: Mapping[str, object]) -> str:
-    signed: Final = json.dumps([fields.get(field) for field in _SIGNED_RESERVATION_FIELDS], sort_keys=True, default=str)
+def _reservation_mac(stamp: str, fields: Mapping[str, object]) -> str:
+    signed: Final = json.dumps(
+        [stamp, *(fields.get(field) for field in _SIGNED_RESERVATION_FIELDS)], sort_keys=True, default=str
+    )
     return hmac.new(_RESERVATION_SIGNING_KEY, signed.encode(), hashlib.sha256).hexdigest()
 
 
-def _issued_here(stash: Mapping[str, object]) -> bool:
-    """Request metadata is caller controlled, so only a reservation this process signed names a counter to settle."""
-    signature: Final = stash.get(IO_TOKEN_RESERVATION_SIGNATURE_KEY)
-    return isinstance(signature, str) and hmac.compare_digest(
-        signature.encode(), _reservation_signature(stash).encode()
-    )
+def _issued_at(stash: Mapping[str, object]) -> float | None:
+    """When this process issued the stash, or None when it never did: request metadata is caller controlled and logged,
+    so the id signs the reservation and its issue time, and a copy replayed after the settle window refunds nothing."""
+    reservation_id: Final = stash.get(IO_TOKEN_RESERVATION_ID_KEY)
+    if not isinstance(reservation_id, str):
+        return None
+    stamp, _, mac = reservation_id.rpartition(".")
+    issued_ms: Final = stamp.rpartition(".")[2]
+    if not (issued_ms.isascii() and issued_ms.isdigit()):
+        return None
+    if not hmac.compare_digest(mac.encode(), _reservation_mac(stamp, stash).encode()):
+        return None
+    return int(issued_ms) / 1000
 
 
 def _stash_reservation_in_metadata(request: _IoTokenRateLimitRequest | None, reservation: Mapping[str, object]) -> None:
@@ -541,18 +554,18 @@ def _this_minute(counter: UsageCounter) -> UsageCounter:
     return replace(counter, window=get_utc_datetime().strftime("%H-%M"))
 
 
-_Reservation = tuple[int, int, UsageCounter | None, UsageCounter | None]
+_Reservation = tuple[int, int, UsageCounter | None, UsageCounter | None, bool]
 
 
 def _reconcile_increments(
     reservation: _Reservation, billable_input: int, completion_tokens: int
 ) -> tuple[tuple[UsageCounter, int], ...]:
-    itpm_reserved, otpm_reserved, itpm, otpm = reservation
+    itpm_reserved, otpm_reserved, itpm, otpm, refundable = reservation
     deltas: Final = ((itpm, billable_input - itpm_reserved), (otpm, completion_tokens - otpm_reserved))
     return tuple(
         (counter if delta < 0 else _this_minute(counter), delta)
         for counter, delta in deltas
-        if counter is not None and delta
+        if counter is not None and (delta > 0 or (delta < 0 and refundable))
     )
 
 
@@ -569,12 +582,13 @@ def _reserved_tokens(value: object) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
-def _extract_reservation(reservation: Mapping[str, object]) -> _Reservation:
+def _extract_reservation(reservation: Mapping[str, object], *, refundable: bool = True) -> _Reservation:
     return (
         _reserved_tokens(reservation.get(ITPM_RESERVED_KEY)),
         _reserved_tokens(reservation.get(OTPM_RESERVED_KEY)),
         _stashed_counter(reservation.get(ITPM_COUNTER_KEY)),
         _stashed_counter(reservation.get(OTPM_COUNTER_KEY)),
+        refundable,
     )
 
 
@@ -607,7 +621,7 @@ def _stashed_reservation(kwargs: Mapping[str, object] | None) -> Mapping[str, ob
         (
             channel
             for channel in channels
-            if channel is not None and ITPM_RESERVED_KEY in channel and _issued_here(channel)
+            if channel is not None and ITPM_RESERVED_KEY in channel and _issued_at(channel) is not None
         ),
         None,
     )
@@ -621,15 +635,18 @@ def _claim_reservation_from_kwargs(kwargs: Mapping[str, object] | None, *, any_a
     """
     stashed: Final = _stashed_reservation(kwargs)
     if stashed is None:
-        return 0, 0, None, None
+        return 0, 0, None, None, False
     attempt: Final = current_attempt_id()
     if not any_attempt and attempt is not None and stashed.get(IO_TOKEN_ATTEMPT_KEY) not in (None, attempt):
-        return 0, 0, None, None
-    reservation: Final = _extract_reservation(stashed)
+        return 0, 0, None, None, False
+    issued_at: Final = _issued_at(stashed)
+    reservation: Final = _extract_reservation(
+        stashed, refundable=issued_at is not None and time.monotonic() - issued_at <= _SETTLE_WINDOW_SECONDS
+    )
     reservation_id: Final = stashed.get(IO_TOKEN_RESERVATION_ID_KEY)
     _clear_reservation_from_kwargs(kwargs)
     if isinstance(reservation_id, str) and not _SETTLED_RESERVATIONS.claim(reservation_id):
-        return 0, 0, None, None
+        return 0, 0, None, None, False
     return reservation
 
 
@@ -972,7 +989,7 @@ def io_token_reconcile_success(
     request_kwargs: Final[Mapping[str, object] | None] = kwargs
     response: Final[object] = response_obj
     reservation: Final = _claim_reservation_from_kwargs(request_kwargs)
-    itpm_reserved, otpm_reserved, itpm_counter, otpm_counter = reservation
+    itpm_reserved, otpm_reserved, itpm_counter, otpm_counter, _ = reservation
     if itpm_counter is None and otpm_counter is None:
         return
 
@@ -1007,7 +1024,7 @@ async def async_io_token_reconcile_success(
     request_kwargs: Final[Mapping[str, object] | None] = kwargs
     response: Final[object] = response_obj
     reservation: Final = _claim_reservation_from_kwargs(request_kwargs)
-    itpm_reserved, otpm_reserved, itpm_counter, otpm_counter = reservation
+    itpm_reserved, otpm_reserved, itpm_counter, otpm_counter, _ = reservation
     if itpm_counter is None and otpm_counter is None:
         return
 
@@ -1053,7 +1070,7 @@ def io_token_refund_failure(
 ) -> None:
     request_kwargs: Final[Mapping[str, object] | None] = kwargs
     reservation: Final = _claim_reservation_from_kwargs(request_kwargs, any_attempt=any_attempt)
-    itpm_reserved, otpm_reserved, _, _ = reservation
+    itpm_reserved, otpm_reserved, _, _, _ = reservation
     for counter, delta in _refunds(reservation):
         usage.increment_sync(counter, delta, RoutingArgsTTL)
     verbose_router_logger.debug("[IO TOKEN LIMIT] refunded ITPM=%s OTPM=%s", itpm_reserved, otpm_reserved)
@@ -1109,7 +1126,9 @@ def release_io_token_reservation(
 
 
 def _refunds(reservation: _Reservation) -> tuple[tuple[UsageCounter, int], ...]:
-    itpm_reserved, otpm_reserved, itpm_counter, otpm_counter = reservation
+    itpm_reserved, otpm_reserved, itpm_counter, otpm_counter, refundable = reservation
+    if not refundable:
+        return ()
     held: Final = ((itpm_counter, itpm_reserved), (otpm_counter, otpm_reserved))
     return tuple((counter, -reserved) for counter, reserved in held if counter is not None and reserved > 0)
 

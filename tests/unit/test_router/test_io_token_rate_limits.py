@@ -4,6 +4,7 @@ Tests for separate ITPM/OTPM deployment rate limits (enforce_model_rate_limits).
 
 import asyncio
 import contextvars
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -20,7 +21,7 @@ import litellm
 from litellm import Router
 from litellm.constants import NO_MAX_TOKENS_TPM_RESERVATION_FRACTION
 from litellm.litellm_core_utils.attempt_settlement import routed_attempt
-from litellm.litellm_core_utils.internal_call_metadata import IO_TOKEN_RESERVATION_SIGNATURE_KEY
+from litellm.litellm_core_utils.internal_call_metadata import IO_TOKEN_RESERVATION_ID_KEY
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.redis.stores.connection import connect
@@ -73,8 +74,10 @@ def _router_stash(
     itpm: UsageCounter | None = None,
     otpm_reserved: int = 0,
     otpm: UsageCounter | None = None,
+    *,
+    issued_at: float | None = None,
 ) -> dict[str, object]:
-    return dict(_reservation(itpm_reserved, otpm_reserved, itpm, otpm))
+    return dict(_reservation(itpm_reserved, otpm_reserved, itpm, otpm, issued_at=issued_at))
 
 
 class _FailingKind(FakeUsageHandle):
@@ -2439,18 +2442,20 @@ def _caller_request_fields(channel: str, fields: Mapping[str, object]) -> dict[s
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("channel", "claimed_signature"),
+    ("channel", "claimed_id"),
     [
         ("metadata", None),
         ("litellm_metadata", None),
         ("litellm_params.metadata", None),
         ("litellm_params.litellm_metadata", None),
         ("litellm_params.metadata", "f" * 64),
+        ("litellm_params.metadata", f"{'0' * 32}.1.{'f' * 64}"),
+        ("litellm_params.metadata", f"{'0' * 32}.²."),
         ("litellm_params.metadata", "signé"),
     ],
 )
 async def test_a_reservation_the_caller_writes_into_its_request_never_moves_the_deployment_counter(
-    channel: str, claimed_signature: str | None
+    channel: str, claimed_id: str | None
 ) -> None:
     router: Final = _router_with_io_limits()
     first_minute: Final = _current_minute()
@@ -2458,8 +2463,8 @@ async def test_a_reservation_the_caller_writes_into_its_request_never_moves_the_
     own_counter: Final = _io(
         deployment["model_info"]["id"], deployment["litellm_params"]["model"], "itpm", first_minute
     )
-    signature: Final = {} if claimed_signature is None else {IO_TOKEN_RESERVATION_SIGNATURE_KEY: claimed_signature}
-    forged: Final = {ITPM_RESERVED_KEY: 1_000_000, ITPM_COUNTER_KEY: asdict(own_counter), **signature}
+    reservation_id: Final = {} if claimed_id is None else {IO_TOKEN_RESERVATION_ID_KEY: claimed_id}
+    forged: Final = {ITPM_RESERVED_KEY: 1_000_000, ITPM_COUNTER_KEY: asdict(own_counter), **reservation_id}
 
     async def call(caller_fields: Mapping[str, object]) -> None:
         _ = await router.acompletion(
@@ -2477,3 +2482,43 @@ async def test_a_reservation_the_caller_writes_into_its_request_never_moves_the_
 
     assert honest > 0
     assert with_forged == 2 * honest
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("issued_seconds_ago", "left_reserved"), [(0, 0), (121, 500)])
+async def test_a_logged_reservation_replayed_after_its_settle_window_refunds_nothing(
+    issued_seconds_ago: int, left_reserved: int
+) -> None:
+    usage: Final = _memory_usage()
+    counter: Final = _io("io-replayed-id", "bedrock_mantle/test", "itpm", "00-00")
+    usage.increment_local(CounterIncrement(counter, 500, 60))
+    copied: Final = _router_stash(500, counter, issued_at=time.monotonic() - issued_seconds_ago)
+
+    refund_stale_reservation_before_retry(usage, {"litellm_params": {"metadata": copied}})
+
+    assert usage.get_local(counter) == left_reserved
+
+
+@pytest.mark.asyncio
+async def test_a_reservation_past_its_settle_window_still_charges_usage_above_it() -> None:
+    usage: Final = _memory_usage()
+    itpm_key: Final = _io("io-long-id", "bedrock_mantle/test", "itpm", "99-99")
+    otpm_key: Final = _io("io-long-id", "bedrock_mantle/test", "otpm", "99-99")
+    usage.increment_local(CounterIncrement(itpm_key, 20, 60))
+    usage.increment_local(CounterIncrement(otpm_key, 10, 60))
+    kwargs: Final = {"metadata": _router_stash(20, itpm_key, 10, otpm_key, issued_at=time.monotonic() - 121)}
+    response: Final = ModelResponse(
+        choices=[{"message": {"role": "assistant", "content": "hi"}, "index": 0, "finish_reason": "stop"}],
+        usage=Usage(prompt_tokens=4, completion_tokens=25, total_tokens=29),
+    )
+    minute_before: Final = get_utc_datetime().strftime("%H-%M")
+
+    await async_io_token_reconcile_success(usage, kwargs, response)
+
+    finished_minutes: Final = {minute_before, get_utc_datetime().strftime("%H-%M")}
+    charged: Final = [
+        usage.get_local(_io("io-long-id", "bedrock_mantle/test", "otpm", minute)) for minute in finished_minutes
+    ]
+    assert usage.get_local(itpm_key) == 20
+    assert usage.get_local(otpm_key) == 10
+    assert sum(value or 0 for value in charged) == 25 - 10

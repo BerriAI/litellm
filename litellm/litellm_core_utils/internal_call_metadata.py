@@ -50,7 +50,6 @@ ITPM_COUNTER_KEY: Final = "_litellm_itpm_counter"
 OTPM_COUNTER_KEY: Final = "_litellm_otpm_counter"
 IO_TOKEN_ATTEMPT_KEY: Final = "_litellm_io_token_attempt"
 IO_TOKEN_RESERVATION_ID_KEY: Final = "_litellm_io_token_reservation_id"
-IO_TOKEN_RESERVATION_SIGNATURE_KEY: Final = "_litellm_io_token_reservation_signature"
 IO_TOKEN_RESERVATION_KEYS: Final = frozenset(
     {
         ITPM_RESERVED_KEY,
@@ -59,7 +58,6 @@ IO_TOKEN_RESERVATION_KEYS: Final = frozenset(
         OTPM_COUNTER_KEY,
         IO_TOKEN_ATTEMPT_KEY,
         IO_TOKEN_RESERVATION_ID_KEY,
-        IO_TOKEN_RESERVATION_SIGNATURE_KEY,
     }
 )
 SOCKET_TURN_TPM_RESERVATION_ID_KEY: Final = "_litellm_socket_turn_tpm_reservation_id"

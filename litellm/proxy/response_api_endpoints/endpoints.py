@@ -40,6 +40,7 @@ from litellm.constants import (
     AGENT_ATTRIBUTION_METADATA_KEYS,
     CALLER_SESSION_ID_METADATA_KEY,
     EMPTY_MAPPING,
+    INTERNAL_KWARG_PREFIX,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
     PROXY_BATCH_POLLING_ENABLED,
     SESSION_ID_GENERATED_METADATA_KEY,
@@ -113,9 +114,9 @@ from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 from litellm.proxy.hooks.responses_id_security import ResponsesIDSecurity, decrypted_response_id
 from litellm.proxy.litellm_pre_call_utils import (
     _CLIENT_PRICING_METADATA_FIELDS,  # pyright: ignore[reportPrivateUsage]  # the HTTP path's own strip list
-    _UNTRUSTED_METADATA_CONTROL_FIELDS,  # pyright: ignore[reportPrivateUsage]  # the HTTP path's own strip list
     _UNTRUSTED_ROOT_CONTROL_FIELDS,  # pyright: ignore[reportPrivateUsage]  # the HTTP path's own strip list
     ROUTER_RESERVED_METADATA_FIELDS,
+    _is_proxy_owned_metadata_key,  # pyright: ignore[reportPrivateUsage]  # the HTTP path's own strip rule
     add_guardrails_from_policy_engine,
     caller_alias_target,
     client_pricing_fields_stripped_for,
@@ -2869,7 +2870,7 @@ def _without_client_metadata(source: Mapping[str, object]) -> Mapping[str, objec
 
 def _forwarded_frame_fields(source: Mapping[str, object]) -> dict[str, object]:
     return {
-        key: _without_guardrail_selection(value) if key == "metadata" else value
+        key: _forwarded_metadata(value) if key == "metadata" else value
         for key, value in source.items()
         if key not in _UNFORWARDED_FRAME_FIELDS
     }
@@ -2970,13 +2971,14 @@ def _frame_guardrail_selection(
         raise ValueError(f"response.create {first_validation_error(e, prefix=location)}") from e
 
 
-def _without_guardrail_selection(metadata: object) -> object:
+def _forwarded_metadata(metadata: object) -> object:
     if not isinstance(metadata, dict):
         return metadata
     return {
         name: item
         for name, item in _WS_FRAME.validate_python(metadata).items()
-        if name not in _METADATA_GUARDRAIL_SELECTORS or isinstance(item, str)
+        if not name.startswith(INTERNAL_KWARG_PREFIX)
+        and (name not in _METADATA_GUARDRAIL_SELECTORS or isinstance(item, str))
     }
 
 
@@ -3012,8 +3014,7 @@ def _without_untrusted_metadata(key: str, value: object) -> object:
     return {
         name: item
         for name, item in _WS_FRAME.validate_python(value).items()
-        if not name.startswith("user_api_key_")
-        and name not in _UNTRUSTED_METADATA_CONTROL_FIELDS
+        if not _is_proxy_owned_metadata_key(name)
         and name not in _CLIENT_PRICING_METADATA_FIELDS
         and name not in ROUTER_RESERVED_METADATA_FIELDS
         and name not in ("headers", "pii_tokens", _GUARDRAIL_INFORMATION_KEY, *_CLIENT_GUARDRAIL_SELECTORS)

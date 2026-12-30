@@ -4706,12 +4706,15 @@ class TestResponsesWSFirstFrameModelAuth:
             "user_api_key_metadata": {"disable_global_guardrails": True},
             "disable_global_guardrails": True,
             "headers": {"x-litellm-tags": "forged"},
+            "_litellm_itpm_reserved": 1_000_000,
+            "_litellm_code_execution_enabled": True,
             "tag": "kept",
         }
 
-        await guard(json.dumps({"type": "response.create", "input": "hi", "metadata": metadata}))
+        turn = await guard(json.dumps({"type": "response.create", "input": "hi", "metadata": metadata}))
 
         assert proxy_logging_obj.pre_call_hook.await_args.kwargs["data"]["metadata"] == {"tag": "kept"}
+        assert not [key for key in json.loads(turn.frame)["metadata"] if key.startswith("_litellm_")]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
