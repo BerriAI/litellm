@@ -17209,9 +17209,11 @@ class CountRoute:
         healthy: Final = tuple(
             deployment for deployment in allowed if deployment_model_id(deployment) not in cooling_down
         )
-        return simple_shuffle(
-            lambda _model: None, _lowest_order_deployments(healthy or allowed), self.served, self.select_request
-        )
+        pool: Final = _lowest_order_deployments(healthy or allowed)
+        try:
+            return simple_shuffle(lambda _model: None, pool, self.served, self.select_request)
+        except TypeError:
+            return pool[0]
 
 
 def _count_context_management(

@@ -9780,8 +9780,13 @@ class _RaiseOnBedrockCandidates(CustomLogger):
         (litellm.RateLimitError(message="over the limit", llm_provider="bedrock", model=_BEDROCK_COUNT_MODEL), 429),
         (ValueError("No deployments available - crossed budget"), 429),
         (RuntimeError("the routing callback failed"), 400),
+        (
+            litellm.ServiceUnavailableError(message="unavailable", llm_provider="bedrock", model=_BEDROCK_COUNT_MODEL),
+            503,
+        ),
+        (ProxyException(message="not allowed", type="auth_error", param=None, code=403), 403),
     ),
-    ids=("rate-limit-error", "budget-limiter", "unexpected-error"),
+    ids=("rate-limit-error", "budget-limiter", "unexpected-error", "service-unavailable", "proxy-exception"),
 )
 async def test_bedrock_native_count_tokens_answers_a_routing_callback_refusal_with_its_status(
     monkeypatch: pytest.MonkeyPatch,
@@ -9819,6 +9824,37 @@ async def test_bedrock_native_count_tokens_answers_a_routing_callback_refusal_wi
     assert exc_info.value.status_code == status_code
     assert len(respx_mock.calls) == 0
     assert [line["status_code"] for line in token_count_log_lines()] == [status_code]
+
+
+@pytest.mark.asyncio
+async def test_bedrock_native_count_tokens_counts_a_cooling_group_whose_weights_are_strings(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    token_count_log_lines: Callable[[], tuple[dict[str, object], ...]],
+) -> None:
+    string_weighted: Final = tuple(
+        {**deployment, "litellm_params": {**params, "weight": "2"}}
+        for deployment in (
+            _bedrock_count_deployment(_BEDROCK_COUNT_ALIAS, _BEDROCK_COUNT_MODEL, {"id": "first-bedrock-deployment"}),
+            _bedrock_count_deployment(_BEDROCK_COUNT_ALIAS, _BEDROCK_COUNT_MODEL, {"id": "second-bedrock-deployment"}),
+        )
+        if isinstance(params := deployment["litellm_params"], dict)
+    )
+
+    result: Final = await _bedrock_native_count(
+        monkeypatch,
+        respx_mock,
+        httpx.Response(200, json={"inputTokens": 12}),
+        Response(),
+        request_body={"input": _AWS_SDK_CONVERSE_INPUT},
+        model_list=string_weighted,
+        cooled_down_ids=("first-bedrock-deployment", "second-bedrock-deployment"),
+        routing_strategy="latency-based-routing",
+    )
+
+    assert result == {"inputTokens": 12}
+    assert [line["model_id"] for line in token_count_log_lines()] == ["first-bedrock-deployment"]
 
 
 @pytest.mark.asyncio

@@ -73,6 +73,7 @@ from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
     attribute_or_none,
+    error_status_code,
     require_get,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
@@ -1969,9 +1970,7 @@ def _is_bedrock_count_tokens_deployment(deployment: Mapping[str, object], provid
 
 
 def _routing_filter_refusal_status(error: Exception) -> int:
-    if isinstance(error, openai.APIStatusError):
-        return error.status_code
-    return int(proxy_exception_status_code(str(error), "400"))
+    return error_status_code(error, int(proxy_exception_status_code(str(error), "400")))
 
 
 def is_bedrock_native_count_tokens_body(request_body: Mapping[str, object]) -> bool:
@@ -2057,6 +2056,7 @@ async def _bedrock_count_tokens(
         except HTTPException:
             raise
         except Exception as e:
+            verbose_proxy_logger.exception("A routing callback refused the Bedrock count fallback: %s", e)
             raise rejected_token_count(
                 HTTPException(status_code=_routing_filter_refusal_status(e), detail={"error": str(e)}),
                 litellm_call_id,
