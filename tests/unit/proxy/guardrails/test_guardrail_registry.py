@@ -1515,6 +1515,18 @@ class TestLoggingOnlyScopeValidation:
 
         assert parsed.logging_only_continue_on_input_failure is None
 
+    @pytest.mark.parametrize("value", [7, [1], {"a": 1}, "maybe"])
+    def test_invalid_presidio_concurrent_calls_is_tolerated_by_parse_tolerant(self, value: object) -> None:
+        params: Final = {
+            "guardrail": "presidio",
+            "mode": "pre_call",
+            "presidio_concurrent_calls": value,
+        }
+
+        parsed: Final = parse_tolerant_litellm_params(params, "invalid-concurrent-calls-test")
+
+        assert parsed.presidio_concurrent_calls is None
+
     def test_invalid_continue_flag_raises_without_tolerance(self) -> None:
         with pytest.raises(ValidationError):
             LitellmParams(guardrail="test", mode="logging_only", logging_only_continue_on_input_failure="banana")

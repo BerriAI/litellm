@@ -956,7 +956,13 @@ def parse_tolerant_litellm_params(
     try:
         return params_model(**litellm_params_data)
     except ValidationError as validation_error:
-        tolerated_fields: Final = ("logging_only_scope", "logging_only_continue_on_input_failure")
+        tolerated_fields: Final = MappingProxyType(
+            {
+                "logging_only_scope": "the guardrail keeps its configured mode",
+                "logging_only_continue_on_input_failure": "the guardrail keeps its configured mode",
+                "presidio_concurrent_calls": "the guardrail sends one Presidio call at a time",
+            }
+        )
         error_locs: Final = {tuple(error["loc"]) for error in validation_error.errors()}
         tolerated_locs: Final = frozenset((field,) for field in tolerated_fields)
         if any(loc not in tolerated_locs for loc in error_locs):
@@ -964,14 +970,15 @@ def parse_tolerant_litellm_params(
         sanitized: Final = MappingProxyType(
             {**litellm_params_data, **{field: None for field in tolerated_fields if (field,) in error_locs}}
         )
-        for field in tolerated_fields:
+        for field, outcome in tolerated_fields.items():
             if (field,) in error_locs:
                 verbose_proxy_logger.error(
-                    "Guardrail %s: %s=%r is not a valid value. Ignoring %s; the guardrail keeps its configured mode.",
+                    "Guardrail %s: %s=%r is not a valid value. Ignoring %s; %s.",
                     guardrail_name.replace("\r", "").replace("\n", ""),
                     field,
                     str(litellm_params_data.get(field)).replace("\r", "").replace("\n", "")[:100],
                     field,
+                    outcome,
                 )
         return params_model(**sanitized)
 

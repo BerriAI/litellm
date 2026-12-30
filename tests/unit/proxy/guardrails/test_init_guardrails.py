@@ -243,14 +243,22 @@ def test_initialize_presidio_forwards_analyze_chunk_size_bytes():
     assert initialized[-1].presidio_analyze_chunk_size_bytes == 250_000
 
 
-@pytest.mark.parametrize("configured, expected", [({}, False), ({"presidio_concurrent_calls": True}, True)])
-def test_initialize_presidio_forwards_presidio_concurrent_calls(configured: dict[str, bool], expected: bool) -> None:
+@pytest.mark.parametrize(
+    "configured, expected",
+    [
+        ({}, False),
+        ({"presidio_concurrent_calls": True}, True),
+        ({"presidio_concurrent_calls": 7}, False),
+        ({"presidio_concurrent_calls": [1]}, False),
+    ],
+)
+def test_initialize_presidio_forwards_presidio_concurrent_calls(configured: dict[str, object], expected: bool) -> None:
     import litellm
     from litellm.proxy.guardrails.guardrail_hooks.presidio import (
         OPTIONAL_PresidioPIIMasking,
     )
 
-    guardrail_name: Final = f"test_presidio_concurrent_calls_{expected}"
+    guardrail_name: Final = f"test_presidio_concurrent_calls_{configured.get('presidio_concurrent_calls')}"
     InMemoryGuardrailHandler().initialize_guardrail(
         guardrail={
             "guardrail_name": guardrail_name,
