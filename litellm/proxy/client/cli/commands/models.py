@@ -347,7 +347,9 @@ _PARAM_HELP: Final = (
     "A number, true/false, or JSON list or object is sent as that type unless the parameter takes text. "
     "A JSON list or object still goes out parsed for a chat parameter that also takes one, like tool_choice. "
     "Digits with a leading zero, like 0042, stay text, "
-    """and so does any value in double quotes, which are removed, like -p guardrailVersion='"1"'"""
+    """and so does any value in double quotes, which are removed, like -p guardrailVersion='"1"'. """
+    "A parameter litellm does not declare whose name reads as a secret, like token, keeps its text, JSON included. "
+    "A bare null is refused"
 )
 _ADD_PARAM_HELP: Final = f"-p model=<provider>/<model>, the upstream model, is required. {_PARAM_HELP}"
 
@@ -402,8 +404,7 @@ def _typed_param_value(name: str, value: str) -> JsonValue:
         return value[1:-1]
     if value.strip() == "null":
         raise click.UsageError(
-            f"--param {name}=null sends nothing the proxy stores, so leave it out, "
-            f"or send the text null with -p {name}='\"null\"'"
+            f"--param {name}=null is not supported, so leave it out, or send the text null with -p {name}='\"null\"'"
         )
     if name in _ROUTER_TEXT_PARAMS:
         return value
@@ -447,7 +448,7 @@ def _typed_params(param: tuple[str, ...]) -> Mapping[str, JsonValue]:
 def add_model(ctx: click.Context, model_name: str, param: tuple[str, ...], info: tuple[str, ...]) -> None:
     """Add a new model to the proxy"""
     model_params: Final = _typed_params(param)
-    if "model" not in model_params:
+    if not model_params.get("model"):
         raise click.UsageError(
             f"--param model=<provider>/<model> is required, the upstream model {model_name} routes to, "
             f"like -p model=<provider>/{model_name}"

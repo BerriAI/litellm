@@ -599,8 +599,11 @@ def test_models_add_sends_params_the_proxy_stores_with_their_json_type(mock_clie
     }
 
 
-def test_models_add_refuses_a_model_without_its_upstream_model(mock_client, cli_runner):
-    result = cli_runner.invoke(cli, ["models", "add", "gpt-6.1-sol", "-p", "api_key=test-key", "-p", "max_tokens=2048"])
+@pytest.mark.parametrize("upstream", [(), ("-p", "model="), ("-p", 'model=""')])
+def test_models_add_refuses_a_model_without_its_upstream_model(mock_client, cli_runner, upstream):
+    result = cli_runner.invoke(
+        cli, ["models", "add", "gpt-6.1-sol", *upstream, "-p", "api_key=test-key", "-p", "max_tokens=2048"]
+    )
 
     assert result.exit_code == 2, result.output
     assert "--param model=<provider>/<model> is required" in result.output
@@ -699,7 +702,7 @@ def test_models_commands_refuse_a_bare_null(mock_client, cli_runner, command, se
     result = cli_runner.invoke(cli, ["models", *command, "-p", f"{name}=null"])
 
     assert result.exit_code == 2, result.output
-    assert f"--param {name}=null sends nothing the proxy stores" in result.output
+    assert f"--param {name}=null is not supported" in result.output
     getattr(mock_client.return_value.models, sender).assert_not_called()
 
 
