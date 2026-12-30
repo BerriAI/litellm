@@ -28,6 +28,7 @@ from litellm.proxy.common_utils.http_parsing_utils import read_request_body
 from litellm.proxy.realtime_endpoints import live_endpoints
 from litellm.proxy.realtime_endpoints.live_endpoints import _attachable_session, _LiveSession, _session_token
 from litellm.proxy.realtime_endpoints.sideband import SidebandClientWebSocket
+from tests.unit.conftest import write_cost_map_field
 
 _NOW: Final = 1_800_000_000
 _OWNER: Final = UserAPIKeyAuth(token="owner-key-hash", team_id="team-a")
@@ -442,6 +443,7 @@ class _BilledSessions(CustomLogger):
         self.billed: Final[list[tuple[object, object]]] = []  # mutable-ok: records each logged session's key and cost
         self.owners: Final[list[tuple[object, object]]] = []  # mutable-ok: records each logged session's team and user
         self.models: Final[list[tuple[object, object]]] = []  # mutable-ok: records each logged model and group
+        self.rows: Final[list[tuple[dict[str, object], object, datetime, datetime]]] = []  # mutable-ok: logged rows
         self.logged: Final = asyncio.Event()
 
     async def async_log_success_event(
@@ -449,6 +451,8 @@ class _BilledSessions(CustomLogger):
     ) -> None:
         if kwargs.get("call_type") != "_arealtime":
             return
+        if isinstance(start_time, datetime) and isinstance(end_time, datetime):
+            self.rows.append((kwargs, response_obj, start_time, end_time))
         litellm_params: Final = kwargs.get("litellm_params")
         metadata: Final = litellm_params.get("metadata") if isinstance(litellm_params, dict) else None
         self.billed.append((metadata.get("user_api_key") if isinstance(metadata, dict) else None, kwargs.get("response_cost")))
@@ -653,7 +657,15 @@ _PASSTHROUGH_CALLER: Final = UserAPIKeyAuth(
 _PASSTHROUGH_PATHS: Final = ("/openai/v1/live/sessions", "/openai_passthrough/v1/live/sessions")
 _LIVE_MODEL: Final = "gpt-live-1.2"
 _WEBRTC_TRANSPORT: Final = {"type": "webrtc", "sdp": "v=0 offer"}
-_SIP_TRANSPORT: Final = {"type": "sip", "to": "sip:+15550100@example.com"}
+_SIP_TRANSPORT: Final = {
+    "type": "sip",
+    "destination": "+14155550123",
+    "trunk": {
+        "provider_url": "sips:sip.example.com:5061",
+        "auth": {"type": "digest", "username": "<SIP_USERNAME>", "password": "<SIP_PASSWORD>"},
+        "caller_number": "+14155550100",
+    },
+}
 
 
 def _passthrough_create_body(transport: Mapping[str, object] = _WEBRTC_TRANSPORT) -> dict[str, object]:
@@ -661,8 +673,8 @@ def _passthrough_create_body(transport: Mapping[str, object] = _WEBRTC_TRANSPORT
 
 
 def _passthrough_created(transport: Mapping[str, object] = _WEBRTC_TRANSPORT) -> dict[str, object]:
-    answer: Final = {"type": "webrtc", "sdp": "v=0 answer"} if transport.get("type") == "webrtc" else dict(transport)
-    return {"session": {"id": "live_pt", "model": _LIVE_MODEL}, "transport": answer}
+    answer: Final = {"type": "webrtc", "sdp": "v=0 answer"} if transport.get("type") == "webrtc" else {"type": "sip"}
+    return {"session": {"id": "live_pt"}, "transport": answer}
 
 
 def _seconds_cost(seconds: float) -> float:
@@ -703,11 +715,16 @@ def passthrough_session_ended(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
 
 
 class _ReportingSocket:
-    def __init__(self, session_may_end: asyncio.Event) -> None:
+    def __init__(self, session_may_end: asyncio.Event, reported_model: str | None) -> None:
         self._session_may_end: Final = session_may_end
+        started: Final = (
+            {"type": "session.started"}
+            if reported_model is None
+            else {"type": "session.started", "session": {"model": reported_model}}
+        )
         self._frames: Final = iter(
             (
-                json.dumps({"type": "session.started", "session": {"model": _LIVE_MODEL}}),
+                json.dumps(started),
                 json.dumps({"type": "session.closed", "reason": "client_hangup", "usage": {"seconds": 15}}),
             )
         )
@@ -737,15 +754,16 @@ class _ReportingSocket:
 
 
 class _ProviderReportsTheSession:
-    def __init__(self, session_may_end: asyncio.Event | None = None) -> None:
+    def __init__(self, session_may_end: asyncio.Event | None = None, reported_model: str | None = _LIVE_MODEL) -> None:
         self.attaches: Final[list[tuple[str, dict[str, str]]]] = []  # mutable-ok: records each attach the proxy opens
         self.session_may_end: Final = asyncio.Event() if session_may_end is None else session_may_end
+        self._reported_model: Final = reported_model
         if session_may_end is None:
             self.session_may_end.set()
 
     def __call__(self, url: str, *, additional_headers: Mapping[str, str], **_kwargs: object) -> _ReportingSocket:
         self.attaches.append((url, dict(additional_headers)))
-        return _ReportingSocket(self.session_may_end)
+        return _ReportingSocket(self.session_may_end, self._reported_model)
 
 
 @pytest.mark.asyncio
@@ -1077,3 +1095,124 @@ async def test_the_live_route_still_counts_its_meter_joined_once_the_relay_runs(
 
     assert response.status_code == 201, response.text
     assert hop.attached_urls == ["wss://api.openai.com/v1/live/sessions/live_upstream/attach"]
+
+
+_CHEAPER_LIVE_MODEL: Final = "gpt-live-1.1"
+
+
+@pytest.fixture
+def cheaper_live_model(monkeypatch: pytest.MonkeyPatch) -> str:
+    write_cost_map_field(
+        monkeypatch,
+        _CHEAPER_LIVE_MODEL,
+        "input_cost_per_second",
+        litellm.model_cost[_LIVE_MODEL]["input_cost_per_second"] / 10,
+    )
+    return _CHEAPER_LIVE_MODEL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outer_session", [None, {"model": _CHEAPER_LIVE_MODEL}], ids=["no-outer-model", "cheaper"])
+async def test_a_passthrough_live_create_is_billed_at_the_model_its_forwarded_custom_body_names(
+    passthrough_proxy: _BilledSessions,
+    cheaper_live_model: str,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    outer_session: dict[str, object] | None,
+) -> None:
+    create: Final = respx_mock.post("https://api.openai.com/v1/live/sessions").mock(
+        return_value=httpx.Response(201, json=_passthrough_created())
+    )
+    monkeypatch.setattr("websockets.connect", _ProviderReportsTheSession(reported_model=None))
+    forwarded: Final = _passthrough_create_body()
+    body: Final = {
+        **({} if outer_session is None else {"session": outer_session, "transport": dict(_WEBRTC_TRANSPORT)}),
+        "custom_body": forwarded,
+    }
+
+    response: Final = await _create(body, "/openai/v1/live/sessions")
+    await asyncio.wait_for(passthrough_proxy.logged.wait(), 5)
+
+    assert response.status_code == 201, response.text
+    assert json.loads(create.calls.last.request.content) == forwarded
+    assert litellm.model_cost[cheaper_live_model]["input_cost_per_second"] < _seconds_cost(1)
+    assert passthrough_proxy.billed == [("caller-key-hash", pytest.approx(_seconds_cost(15)))]
+    assert passthrough_proxy.models == [(f"openai/{_LIVE_MODEL}", _LIVE_MODEL)]
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_live_create_that_names_no_model_anywhere_is_hung_up_and_answered_503(
+    passthrough_proxy: _BilledSessions,
+    passthrough_session_ended: asyncio.Event,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+    respx_mock.post("https://api.openai.com/v1/live/sessions").mock(
+        return_value=httpx.Response(201, json=_passthrough_created())
+    )
+    hangup: Final = respx_mock.post("https://api.openai.com/v1/live/sessions/live_pt/hangup").mock(
+        return_value=httpx.Response(200)
+    )
+    provider: Final = _ProviderReportsTheSession()
+    monkeypatch.setattr("websockets.connect", provider)
+
+    response: Final = await _create({"transport": dict(_WEBRTC_TRANSPORT)}, "/openai/v1/live/sessions")
+    await asyncio.wait_for(passthrough_session_ended.wait(), 5)
+    await GLOBAL_LOGGING_WORKER.clear_queue()
+
+    assert response.status_code == 503, response.text
+    assert "could not join this session to meter it" in response.text
+    assert "v=0 answer" not in response.text
+    assert hangup.call_count == 1, "a session the proxy cannot price must be ended"
+    assert provider.attaches == []
+    assert passthrough_proxy.billed == []
+
+
+@pytest.mark.asyncio
+async def test_a_metered_passthrough_live_call_counts_one_request_with_its_billed_spend_in_the_daily_tables(
+    passthrough_proxy: _BilledSessions, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import MagicMock
+
+    from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+    respx_mock.post("https://api.openai.com/v1/live/sessions").mock(
+        return_value=httpx.Response(201, json=_passthrough_created())
+    )
+    monkeypatch.setattr("websockets.connect", _ProviderReportsTheSession())
+
+    response: Final = await _create(_passthrough_create_body(), "/openai/v1/live/sessions")
+    await asyncio.wait_for(passthrough_proxy.logged.wait(), 5)
+    (meter_kwargs, meter_response, meter_start, meter_end), = passthrough_proxy.rows
+    meter_row: Final = get_logging_payload(
+        kwargs=meter_kwargs, response_obj=meter_response, start_time=meter_start, end_time=meter_end
+    )
+    create_row: Final = {
+        **meter_row,
+        "request_id": "the-create",
+        "call_type": "pass_through_endpoint",
+        "model": "unknown",
+        "model_group": "",
+        "spend": 0.0,
+        "metadata": json.dumps({"user_api_key": "caller-key-hash", "user_api_key_user_id": "caller-user"}),
+    }
+    prisma: Final = MagicMock()
+    prisma.get_request_status = MagicMock(return_value="success")
+    writer: Final = DBSpendUpdateWriter()
+    daily: Final = [
+        await writer._common_add_spend_log_transaction_to_daily_transaction(
+            payload=row, prisma_client=prisma, type="user"
+        )
+        for row in (create_row, meter_row)
+    ]
+
+    assert response.status_code == 201, response.text
+    assert all(transaction is not None for transaction in daily)
+    assert sum(transaction["api_requests"] for transaction in daily if transaction is not None) == 1
+    assert sum(transaction["successful_requests"] for transaction in daily if transaction is not None) == 1
+    assert sum(transaction["spend"] for transaction in daily if transaction is not None) == pytest.approx(
+        _seconds_cost(15)
+    )

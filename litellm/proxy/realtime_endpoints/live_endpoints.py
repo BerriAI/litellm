@@ -17,6 +17,7 @@ from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
+from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, json_loaded
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # untyped dict params
@@ -27,10 +28,7 @@ from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth, user_api_key_auth_live_websocket
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper, encrypt_value_helper
-from litellm.proxy.common_utils.http_parsing_utils import (
-    form_labelled_body_error,
-    read_request_body,  # pyright: ignore[reportUnknownVariableType]  # returns an untyped dict
-)
+from litellm.proxy.common_utils.http_parsing_utils import form_labelled_body_error
 from litellm.proxy.realtime_endpoints.live_delegation import (
     authorize_live_delegation,
     deployment_delegation,
@@ -46,6 +44,7 @@ from litellm.proxy.realtime_endpoints.sideband import (
 )
 from litellm.realtime_api.main import live_guardrails_configured, live_session_upstream
 from litellm.types.llms.custom_http import httpxSpecialProvider
+from litellm.types.utils import LIVE_PASSTHROUGH_METER_CALL_ORIGIN
 
 router: Final = APIRouter()
 
@@ -444,6 +443,7 @@ async def _meter_passthrough(
                     **(as_str_mapping(attribution.get("metadata")) or {}),
                     "model_group": session.model,
                     "deployment": f"openai/{session.model}",
+                    INTERNAL_CALL_ORIGIN_METADATA_KEY: LIVE_PASSTHROUGH_METER_CALL_ORIGIN,
                 },
             },
         )
@@ -474,34 +474,40 @@ def _passthrough_session_model(request_body: Mapping[str, object], created_sessi
     return next((model for model in candidates if isinstance(model, str) and model), None)
 
 
-async def _passthrough_hung_up(session: _PassThroughLiveSession) -> bool:
-    upstream: Final = await _passthrough_upstream(session.upstream)
-    return upstream is not None and await _hung_up(upstream, session.session_id)
+async def _passthrough_hung_up(upstream: PassThroughLiveUpstream, session_id: str) -> bool:
+    live_upstream: Final = await _passthrough_upstream(upstream)
+    return live_upstream is not None and await _hung_up(live_upstream, session_id)
+
+
+async def _passthrough_closed_and_billed(session: _PassThroughLiveSession, user_api_key_dict: UserAPIKeyAuth) -> bool:
+    return await end_call(
+        _LIVE_SESSIONS_PATH,
+        lambda client, _metered_seconds: _meter_passthrough(
+            client,
+            session,
+            user_api_key_dict,
+            LiveAttach(session_id=session.session_id, metered=True, closes_session=True, joins_on_session_event=True),
+        ),
+    )
+
+
+async def _unpriceable() -> bool:
+    return False
 
 
 async def _end_unmetered_passthrough_session(
-    session: _PassThroughLiveSession, user_api_key_dict: UserAPIKeyAuth
+    session_id: str, upstream: PassThroughLiveUpstream, closed_and_billed: Callable[[], Awaitable[bool]]
 ) -> None:
     await _end_unmetered(
-        session.session_id,
-        "the OpenAI pass-through",
-        lambda: end_call(
-            _LIVE_SESSIONS_PATH,
-            lambda client, _metered_seconds: _meter_passthrough(
-                client,
-                session,
-                user_api_key_dict,
-                LiveAttach(
-                    session_id=session.session_id, metered=True, closes_session=True, joins_on_session_event=True
-                ),
-            ),
-        ),
-        lambda: _passthrough_hung_up(session),
+        session_id, "the OpenAI pass-through", closed_and_billed, lambda: _passthrough_hung_up(upstream, session_id)
     )
 
 
 async def metered_passthrough_live_session(
-    response: Response, request: Request, user_api_key_dict: UserAPIKeyAuth, upstream: PassThroughLiveUpstream
+    response: Response,
+    forwarded_body: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+    upstream: PassThroughLiveUpstream,
 ) -> Response:
     from litellm.proxy.proxy_server import (
         general_settings,  # pyright: ignore[reportUnknownVariableType]  # untyped proxy settings dict
@@ -514,12 +520,10 @@ async def metered_passthrough_live_session(
     created: Final = _created_session(bytes(response.body))
     if created is None:
         return response
-    request_body: Final = as_str_mapping(
-        await read_request_body(request)  # pyright: ignore[reportUnknownArgumentType]  # returns an untyped dict
-    )
-    model: Final = _passthrough_session_model(request_body or {}, created[1])
+    model: Final = _passthrough_session_model(forwarded_body, created[1])
     if model is None:
-        return response
+        run_detached(_end_unmetered_passthrough_session(created[2], upstream, _unpriceable))
+        raise HTTPException(status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE, detail=_UNMETERED_SESSION_DETAIL)
     session: Final = _PassThroughLiveSession(session_id=created[2], model=model, upstream=upstream)
     if await join_sideband(
         _LIVE_SESSIONS_PATH,
@@ -539,7 +543,11 @@ async def metered_passthrough_live_session(
         joins_on_session_event=True,
     ):
         return response
-    run_detached(_end_unmetered_passthrough_session(session, user_api_key_dict))
+    run_detached(
+        _end_unmetered_passthrough_session(
+            session.session_id, upstream, lambda: _passthrough_closed_and_billed(session, user_api_key_dict)
+        )
+    )
     raise HTTPException(status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE, detail=_UNMETERED_SESSION_DETAIL)
 
 
