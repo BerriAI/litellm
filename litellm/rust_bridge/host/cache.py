@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import weakref
 from collections.abc import AsyncIterator, Callable, Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, cast  # noqa: TID251  # bounded cast of the served response
 
 from pydantic import TypeAdapter
@@ -10,6 +11,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_par
 
 if TYPE_CHECKING:
     from litellm.caching.caching import Cache
+    from litellm.caching.dual_cache import DualCache
     from litellm.litellm_core_utils.litellm_logging import Logging
 
 _RUST_RESPONSE_HEADER: Final = "x-litellm-rust"
@@ -40,22 +42,57 @@ def _python_entry(response: Mapping[str, object]) -> Mapping[str, object]:
     return {**entry, "_hidden_params": stored} if stored else entry
 
 
+@dataclass(frozen=True, slots=True)
+class _StoredEntry:
+    cache_key: object
+    tiers: DualCache | None
+
+    def keyed(self, kwargs: Mapping[str, object]) -> Mapping[str, object]:
+        return kwargs if self.cache_key is None else {**kwargs, "cache_key": self.cache_key}
+
+
+def _stored_entry(cache: Cache, kwargs: Mapping[str, object]) -> _StoredEntry:
+    """Where this call's write lands: the key and tiers its read used, or, when no-cache skipped the read, the key
+    that read would have looked up, so the next plain call is served what this call stores."""
+    from litellm.caching.caching_handler import LLMCachingHandler, lookup_key, response_cache_tiers
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    logging_obj: Final = kwargs.get("litellm_logging_obj")
+    if not isinstance(logging_obj, Logging):
+        return _StoredEntry(cache_key=None, tiers=None)
+    handler: Final = logging_obj.llm_caching_handler
+    if isinstance(handler, LLMCachingHandler):
+        return _StoredEntry(cache_key=handler.preset_cache_key, tiers=handler.dual_cache)
+    read_kwargs: Final = {**kwargs, "max_tokens": _UNCLAMPED.pop(logging_obj)} if logging_obj in _UNCLAMPED else kwargs
+    return _StoredEntry(cache_key=lookup_key(cache, read_kwargs), tiers=response_cache_tiers(cache))
+
+
+def _store_whole(cache: Cache, entry: Mapping[str, object], kwargs: Mapping[str, object]) -> None:
+    from litellm.caching.caching_handler import create_cache_write_task, forget_worker_copy
+
+    stored: Final = _stored_entry(cache, kwargs)
+
+    async def write() -> None:
+        await cache.async_add_cache(  # pyright: ignore[reportUnknownMemberType]  # Cache.async_add_cache leaves its result untyped
+            entry,
+            **stored.keyed(kwargs),  # pyright: ignore[reportArgumentType]  # the cache call's own keyword arguments, as Python passes them
+        )
+        forget_worker_copy(stored.tiers, stored.cache_key)
+
+    create_cache_write_task(write)
+
+
 def store_response(
     cache: Cache,
     response: Mapping[str, object],
     /,
     **kwargs: object,  # kwargs-ok: the cache call's own arguments
 ) -> None:
-    from litellm.caching.caching_handler import create_cache_write_task, is_response_without_output
+    from litellm.caching.caching_handler import is_response_without_output
 
     if is_response_without_output(response):
         return
-    create_cache_write_task(
-        lambda: cache.async_add_cache(  # pyright: ignore[reportUnknownMemberType]  # Cache.async_add_cache leaves its result untyped
-            _python_entry(response),
-            **kwargs,  # pyright: ignore[reportArgumentType]  # the cache call's own keyword arguments, as Python passes them
-        )
-    )
+    _store_whole(cache, _python_entry(response), kwargs)
 
 
 def store_verbatim(
@@ -64,16 +101,11 @@ def store_verbatim(
     /,
     **kwargs: object,  # kwargs-ok: the cache call's own arguments
 ) -> None:
-    from litellm.caching.caching_handler import create_cache_write_task, is_response_without_output
+    from litellm.caching.caching_handler import is_response_without_output
 
     if is_response_without_output(response):
         return
-    create_cache_write_task(
-        lambda: cache.async_add_cache(  # pyright: ignore[reportUnknownMemberType]  # Cache.async_add_cache leaves its result untyped
-            response,
-            **kwargs,  # pyright: ignore[reportArgumentType]  # the cache call's own keyword arguments, as Python passes them
-        )
-    )
+    _store_whole(cache, response, kwargs)
 
 
 async def store_stream(
@@ -83,15 +115,11 @@ async def store_stream(
     **kwargs: object,  # kwargs-ok: the cache call's own arguments
 ) -> None:
     from litellm._logging import verbose_logger
-    from litellm.caching.caching_handler import LLMCachingHandler, create_cache_write_task
+    from litellm.caching.caching_handler import create_cache_write_task
     from litellm.types.caching import CACHED_STREAM_EVENTS_KEY
 
     events: Final = entry.get(CACHED_STREAM_EVENTS_KEY)
-    handler: Final = getattr(kwargs.get("litellm_logging_obj"), "llm_caching_handler", None)
-    preset_cache_key: Final = handler.preset_cache_key if isinstance(handler, LLMCachingHandler) else None
-    cache_key_override: Final[Mapping[str, object]] = (
-        {"cache_key": preset_cache_key} if preset_cache_key is not None else {}
-    )
+    stored: Final = _stored_entry(cache, kwargs)
 
     async def write() -> None:
         try:
@@ -99,8 +127,8 @@ async def store_stream(
                 {**entry, CACHED_STREAM_EVENTS_KEY: tuple(_EVENTS.validate_python(events))}
                 if isinstance(events, list)
                 else entry,
-                dynamic_cache_object=handler.dual_cache if isinstance(handler, LLMCachingHandler) else None,
-                **{**kwargs, **cache_key_override},  # pyright: ignore[reportArgumentType]  # the cache call's own keyword arguments, as Python passes them
+                dynamic_cache_object=stored.tiers,
+                **stored.keyed(kwargs),  # pyright: ignore[reportArgumentType]  # the cache call's own keyword arguments, as Python passes them
             )
         except Exception as e:  # noqa: BLE001  # a cache write must never surface as a client-visible stream error
             verbose_logger.exception("Anthropic Messages stream cache write failed: %s", e)
