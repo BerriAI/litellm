@@ -179,6 +179,7 @@ from litellm.proxy.management_endpoints.common_daily_activity import (
     unless_database_fails,
 )
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
+    SET_METADATA_KEEPING_STORED_TOOL_BLOCK_SQL,
     BlockedAiToolsWrite,
     _check_disable_global_guardrails_caller_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _check_passthrough_routes_caller_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -195,6 +196,7 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     invalid_blocked_ai_tools,
     member_budget_patch,
     metadata_sends_blocked_ai_tools,
+    metadata_without_blocked_ai_tools,
     new_blocked_ai_tools_admin_only,
     refuse_blocked_ai_tools_failure,
     semantic_cache_metadata_changed,
@@ -1715,22 +1717,10 @@ def _team_update_tx(prisma_client: PrismaClient, org_allocation: "_OrgAllocation
     return prisma_client.tx(timeout=_ORG_ALLOCATION_TX_TIMEOUT) if org_allocation is not None else prisma_client.tx()
 
 
-_LOCK_TEAM_METADATA_SQL: Final = 'SELECT metadata FROM "LiteLLM_TeamTable" WHERE team_id = $1::text FOR UPDATE'
-
-
-async def _team_update_keeping_current_block(
-    tx: _TeamUpdateTx,
-    team_id: str,
-    team_update_data: Mapping[str, object],
-    block_write: BlockedAiToolsWrite | None,
-) -> Mapping[str, object]:
-    if block_write is None or "metadata" not in team_update_data:
-        return team_update_data
-    rows: Final = await tx.query_raw(_LOCK_TEAM_METADATA_SQL, team_id)
-    stored: Final = stored_json_value(rows[0].get("metadata")) if rows else None
-    written: Final = team_update_data["metadata"]
-    kept: Final = block_write.metadata_over(stored_json_value(written), stored)
-    return {**team_update_data, "metadata": json.dumps(kept) if isinstance(written, str) else kept}
+_WRITE_TEAM_METADATA_KEEPING_TOOL_BLOCK_SQL: Final = (
+    f'UPDATE "LiteLLM_TeamTable" AS stored SET {SET_METADATA_KEEPING_STORED_TOOL_BLOCK_SQL}'
+    " WHERE stored.team_id = $3::text"
+)
 
 
 async def _write_team_update(
@@ -1740,12 +1730,11 @@ async def _write_team_update(
     max_budget_guard: _MaxBudgetGuard | None,
     original_windows: Sequence[BudgetLimitEntry] | None,
     org_allocation: "_OrgAllocation | None" = None,
-    block_write: BlockedAiToolsWrite | None = None,
+    keeps_stored_block: bool = False,
 ) -> "prisma_models.LiteLLM_TeamTable | None":
     rebases_windows: Final = "budget_limits" in team_update_data or "budget_duration" in team_update_data
-    rewrites_block: Final = block_write is not None and "metadata" in team_update_data
-    needs_transaction: Final = rebases_windows or org_allocation is not None or rewrites_block
-    if needs_transaction and prisma_client is not None:
+    writes_metadata_keeping_block: Final = keeps_stored_block and "metadata" in team_update_data
+    if (rebases_windows or org_allocation is not None) and prisma_client is not None:
         async with _team_update_tx(prisma_client, org_allocation) as tx_ctx:
             tx: Final = cast("_TeamUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
             if org_allocation is not None:
@@ -1754,14 +1743,47 @@ async def _write_team_update(
                     org_allocation.org_table,
                     org_allocation.data,
                 )
-            kept_block: Final = await _team_update_keeping_current_block(tx, team_id, team_update_data, block_write)
             rebased: Final = (
-                await rebase_budget_limits_update(tx, "LiteLLM_TeamTable", team_id, original_windows, kept_block)
+                await rebase_budget_limits_update(tx, "LiteLLM_TeamTable", team_id, original_windows, team_update_data)
                 if rebases_windows
-                else kept_block
+                else team_update_data
             )
+            if writes_metadata_keeping_block:
+                return await _write_team_update_keeping_stored_block(
+                    tx.litellm_teamtable, tx.execute_raw, tx.litellm_teamtable, team_id, rebased, max_budget_guard
+                )
             return await _write_team_update_on_table(tx.litellm_teamtable, team_id, rebased, max_budget_guard)
+    if writes_metadata_keeping_block and prisma_client is not None:
+        return await _write_team_update_keeping_stored_block(
+            _team_db(prisma_client),
+            _execute_raw(prisma_client),
+            TeamRepository(prisma_client, use_writer=True).table,
+            team_id,
+            team_update_data,
+            max_budget_guard,
+        )
     return await _write_team_update_on_table(_team_db(prisma_client), team_id, team_update_data, max_budget_guard)
+
+
+async def _write_team_update_keeping_stored_block(
+    table: "TableActions[prisma_models.LiteLLM_TeamTable]",
+    execute_raw: _ExecuteRaw,
+    writer_table: "TableActions[prisma_models.LiteLLM_TeamTable]",
+    team_id: str,
+    team_update_data: Mapping[str, object],
+    max_budget_guard: _MaxBudgetGuard | None,
+) -> "prisma_models.LiteLLM_TeamTable | None":
+    other_fields: Final = {key: value for key, value in team_update_data.items() if key != "metadata"}
+    _ = await _write_team_update_on_table(table, team_id, other_fields, max_budget_guard)
+    sent: Final = metadata_without_blocked_ai_tools(stored_json_value(team_update_data["metadata"]))
+    _ = await execute_raw(
+        _WRITE_TEAM_METADATA_KEEPING_TOOL_BLOCK_SQL,
+        None if sent is None else json.dumps(sent),
+        BLOCKED_AI_TOOLS_METADATA_KEY,
+        team_id,
+    )
+    by_id: Final[_TeamIdWhere] = {"team_id": team_id}
+    return await writer_table.find_unique(where=by_id, include=_TEAM_UPDATE_INCLUDE)
 
 
 async def _write_team_update_on_table(
@@ -3434,7 +3456,7 @@ async def update_team(
             max_budget_guard,
             existing_team.budget_limits,
             org_allocation,
-            team_block_write,
+            team_block_write.keeps_stored_block,
         )
 
         if team_row is None or team_row.team_id is None:

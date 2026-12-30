@@ -74,6 +74,7 @@ from litellm.proxy.management_endpoints.common_daily_activity import (
 )
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     ROLLOVER_BUDGET_FIELDS,
+    SET_METADATA_KEEPING_STORED_TOOL_BLOCK_SQL,
     BlockedAiToolsWrite,
     InvalidBlockedAiTools,
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -181,13 +182,7 @@ _LOCK_ALL_USERS_SQL: Final = (
     'SELECT 1 AS locked FROM "LiteLLM_UserTable" WHERE TRUE ORDER BY user_id COLLATE "C" FOR UPDATE'
 )
 _WRITE_ALL_USERS_METADATA_KEEPING_TOOL_BLOCKS_SQL: Final = (
-    'UPDATE "LiteLLM_UserTable" AS stored SET updated_at = CURRENT_TIMESTAMP, metadata = ('
-    " SELECT CASE WHEN kept.block IS NULL THEN $1::text::jsonb"
-    " ELSE COALESCE($1::text::jsonb, '{}'::jsonb) || jsonb_build_object($2::text, kept.block) END"
-    " FROM (SELECT jsonb_agg(listed.entry ORDER BY listed.position) AS block"
-    " FROM jsonb_array_elements(CASE WHEN jsonb_typeof(stored.metadata -> $2::text) = 'array'"
-    " THEN stored.metadata -> $2::text ELSE '[]'::jsonb END) WITH ORDINALITY AS listed(entry, position)"
-    " WHERE jsonb_typeof(listed.entry) = 'string') AS kept)"
+    f'UPDATE "LiteLLM_UserTable" AS stored SET {SET_METADATA_KEEPING_STORED_TOOL_BLOCK_SQL}'
 )
 _LOCK_USER_ROLLOVER_SQL: Final = 'SELECT max_budget, rollover_max_budget, budget_duration FROM "LiteLLM_UserTable" WHERE user_id = $1::text FOR UPDATE'
 _LOCK_USER_METADATA_SQL: Final = 'SELECT metadata FROM "LiteLLM_UserTable" WHERE user_id = $1::text FOR UPDATE'

@@ -99,6 +99,15 @@ _ROLLOVER_DURATION: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
 _AI_TOOL_IDS: Final = TypeAdapter(list[str])
 _DEFAULT_INTERNAL_USER_PARAMS: Final = TypeAdapter(dict[str, object])
 _NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
+SET_METADATA_KEEPING_STORED_TOOL_BLOCK_SQL: Final = (
+    "updated_at = CURRENT_TIMESTAMP, metadata = ("
+    " SELECT CASE WHEN kept.block IS NULL THEN $1::text::jsonb"
+    " ELSE COALESCE($1::text::jsonb, '{}'::jsonb) || jsonb_build_object($2::text, kept.block) END"
+    " FROM (SELECT jsonb_agg(listed.entry ORDER BY listed.position) AS block"
+    " FROM jsonb_array_elements(CASE WHEN jsonb_typeof(stored.metadata -> $2::text) = 'array'"
+    " THEN stored.metadata -> $2::text ELSE '[]'::jsonb END) WITH ORDINALITY AS listed(entry, position)"
+    " WHERE jsonb_typeof(listed.entry) = 'string') AS kept)"
+)
 
 
 def semantic_cache_metadata_changed(requested: object, stored: object) -> bool:
@@ -260,11 +269,13 @@ class BlockedAiToolsWrite:
     requested: Sequence[str] | None
     sends_block: bool
 
+    @property
+    def keeps_stored_block(self) -> bool:
+        return self.requested is None and not self.sends_block
+
     def metadata_over(self, written_metadata: object, stored_metadata: object) -> object:
         sent: Final = (
-            written_metadata
-            if self.requested is not None or self.sends_block
-            else metadata_without_blocked_ai_tools(written_metadata)
+            metadata_without_blocked_ai_tools(written_metadata) if self.keeps_stored_block else written_metadata
         )
         refuse_blocked_ai_tools_failure(
             blocked_ai_tools_change_admin_only(self.caller, self.owner, sent, self.requested, stored_metadata)

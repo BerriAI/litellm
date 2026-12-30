@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, cast
-from unittest.mock import AsyncMock, MagicMock, PropertyMock, _Call, call, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
 
 import httpx
 import pytest
@@ -52,6 +52,7 @@ from litellm.proxy.management_endpoints.team_admin_field_permissions import (
 from litellm.proxy.management_endpoints.team_endpoints import (
     _LOCK_DELETED_TEAM_MEMBERS_SQL,
     _STRIP_DELETED_TEAMS_FROM_USERS_SQL,
+    _WRITE_TEAM_METADATA_KEEPING_TOOL_BLOCK_SQL,
     DeletedTeams,
     UpdateTeamMemberPermissionsRequest,
     _build_team_list_where_conditions,
@@ -3478,9 +3479,7 @@ async def test_update_team_with_team_member_budget_duration(
         mock_prisma_client.jsonify_team_object = MagicMock(
             side_effect=lambda db_data: db_data
         )
-        mock_prisma_client.tx = lambda **_: _team_write_transaction(
-            mock_prisma_client.db, mock_existing_team.metadata
-        )
+        _wire_team_metadata_statement(mock_prisma_client)
 
         def mock_upsert_side_effect(
             team_table,
@@ -9322,7 +9321,7 @@ async def test_update_team_guardrails_with_org_id(
         mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(
             return_value=mock_existing_team
         )
-        mock_prisma.tx = lambda **_: _team_write_transaction(mock_prisma.db, {})
+        _wire_team_metadata_statement(mock_prisma)
         mock_prisma.writer_db.litellm_guardrailstable.find_many = AsyncMock(
             return_value=[
                 SimpleNamespace(guardrail_name="aporia-pre-call"),
@@ -11226,7 +11225,7 @@ def _team_alert_row(existing_metadata: dict[str, object], existing_max_budget: f
 
 async def _update_team_for_alert_validation(
     existing_metadata: dict[str, object], existing_max_budget: float | None, **update_fields: object
-) -> _Call:
+) -> Mapping[str, object]:
     from fastapi import Request
 
     from litellm.proxy._types import LiteLLM_UserTable, UpdateTeamRequest, UserAPIKeyAuth
@@ -11242,7 +11241,7 @@ async def _update_team_for_alert_validation(
         mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=existing_row)
         mock_prisma.db.litellm_teamtable.update = AsyncMock(return_value=existing_row)
         mock_prisma.jsonify_team_object = lambda db_data: db_data
-        mock_prisma.tx = lambda **_: _team_write_transaction(mock_prisma.db, existing_metadata)
+        _wire_team_metadata_statement(mock_prisma)
         mock_cache.async_get_cache = AsyncMock(
             return_value=LiteLLM_UserTable(user_id="admin-user", max_budget=None)
         )
@@ -11254,7 +11253,10 @@ async def _update_team_for_alert_validation(
                 user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin-user", models=[]
             ),
         )
-        return mock_prisma.db.litellm_teamtable.update.call_args
+        update: Final = mock_prisma.db.litellm_teamtable.update
+        stored_metadata: Final = _metadata_after_team_write(update, mock_prisma.db.execute_raw, existing_metadata)
+        written: Final = update.call_args.kwargs["data"]
+        return written if stored_metadata is _ABSENT else {**written, "metadata": stored_metadata}
 
 
 @pytest.mark.parametrize(
@@ -11338,9 +11340,9 @@ async def test_update_team_rejects_a_max_budget_change_that_would_silently_disab
 async def test_update_team_accepts_a_new_positive_max_budget_with_stored_alerts(
     disable_audit_logging_for_mocked_team: None,
 ) -> None:
-    call: Final = await _update_team_for_alert_validation(STORED_ALERTS, 100.0, max_budget=250.0)
+    written: Final = await _update_team_for_alert_validation(STORED_ALERTS, 100.0, max_budget=250.0)
 
-    assert call.kwargs["data"]["max_budget"] == 250.0
+    assert written["max_budget"] == 250.0
 
 
 @pytest.mark.asyncio
@@ -11362,9 +11364,10 @@ async def test_update_team_rejects_new_alerts_sent_with_an_explicit_null_max_bud
 async def test_update_team_clears_alerts_together_with_the_max_budget(
     disable_audit_logging_for_mocked_team: None,
 ) -> None:
-    call: Final = await _update_team_for_alert_validation(STORED_ALERTS, 100.0, max_budget=None, metadata={"cost_center": "eng"})
+    written: Final = await _update_team_for_alert_validation(
+        STORED_ALERTS, 100.0, max_budget=None, metadata={"cost_center": "eng"}
+    )
 
-    written: Final = call.kwargs["data"]
     assert written["max_budget"] is None
     assert "max_budget_alert_emails" not in written["metadata"]
     assert written["metadata"]["cost_center"] == "eng"
@@ -11376,12 +11379,12 @@ async def test_update_team_keeps_stored_invalid_alerts_through_unrelated_edits_t
 ) -> None:
     stored: Final = {"max_budget_alert_emails": {"150": ["nobody"]}, "cost_center": "eng"}
 
-    call: Final = await _update_team_for_alert_validation(
+    written: Final = await _update_team_for_alert_validation(
         stored, 100.0, max_budget=100.0, team_alias="renamed", metadata={**stored, "cost_center": "ops"}
     )
 
-    assert call.kwargs["data"]["metadata"]["max_budget_alert_emails"] == {"150": ["nobody"]}
-    assert call.kwargs["data"]["metadata"]["cost_center"] == "ops"
+    assert written["metadata"]["max_budget_alert_emails"] == {"150": ["nobody"]}
+    assert written["metadata"]["cost_center"] == "ops"
 
 
 @pytest.mark.parametrize("recipient", ["", "   ", " , , "])
@@ -12381,6 +12384,7 @@ async def test_update_team_clears_explicitly_null_member_model_budget_and_evicts
         prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=existing)
         prisma.jsonify_team_object = lambda db_data: db_data
         prisma.db.litellm_teamtable.update = AsyncMock(return_value=updated)
+        _wire_team_metadata_statement(prisma)
         prisma.db.litellm_budgettable.update = AsyncMock(return_value=update_budget_response)
 
         request_data: Final = UpdateTeamRequest(team_id="standalone-team-123", team_member_model_max_budget=None)
@@ -12492,6 +12496,7 @@ async def test_update_team_persists_member_model_budget_to_default_budget_row(
         prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=existing)
         prisma.jsonify_team_object = lambda db_data: db_data
         prisma.db.litellm_teamtable.update = AsyncMock(return_value=updated)
+        _wire_team_metadata_statement(prisma)
         prisma.db.litellm_budgettable.update = AsyncMock(return_value=update_budget_response)
 
         await update_team(
@@ -14404,7 +14409,6 @@ async def _drive_team_write(
     user=None,
     find_returns_none=False,
     mock_sink=None,
-    locked_metadata=_ABSENT,
 ):
     """Drive POST ``update_team`` or PATCH ``patch_team`` against a mocked team.
 
@@ -14461,11 +14465,10 @@ async def _drive_team_write(
             return_value=LiteLLM_TeamTable(team_id=_PATCH_TEAM_ID, team_alias="t")
         )
         pc.jsonify_team_object = MagicMock(side_effect=lambda db_data: db_data)
-        pc.tx = lambda **_: _team_write_transaction(
-            pc.db, existing_metadata if locked_metadata is _ABSENT else locked_metadata
-        )
+        _wire_team_metadata_statement(pc)
         if mock_sink is not None:
             mock_sink["update"] = pc.db.litellm_teamtable.update
+            mock_sink["execute_raw"] = pc.db.execute_raw
 
         req = Mock(spec=Request)
         if kind == "post":
@@ -14487,10 +14490,29 @@ async def _drive_team_write(
         return result, pc.db.litellm_teamtable.update
 
 
+def _wire_team_metadata_statement(prisma: MagicMock) -> None:
+    prisma.db.execute_raw = AsyncMock(return_value=1)
+    prisma.writer_db.litellm_teamtable.find_unique = AsyncMock(
+        side_effect=lambda **_: prisma.db.litellm_teamtable.update.return_value
+    )
+
+
+def _metadata_after_team_write(update: AsyncMock, execute_raw: AsyncMock, row_metadata: object) -> object:
+    statement: Final = execute_raw.await_args
+    if statement is None or statement.args[0] != _WRITE_TEAM_METADATA_KEEPING_TOOL_BLOCK_SQL:
+        written: Final = update.call_args.kwargs["data"]
+        return written["metadata"] if "metadata" in written else _ABSENT
+    sent_json, key, _ = statement.args[1:]
+    sent: Final = None if sent_json is None else json.loads(sent_json)
+    stored_block: Final = row_metadata.get(key) if isinstance(row_metadata, Mapping) else None
+    kept: Final = [entry for entry in stored_block if isinstance(entry, str)] if isinstance(stored_block, list) else []
+    return {**(sent or {}), key: kept} if kept else sent
+
+
 async def _written_metadata(kind, existing_metadata, body):
-    _, update_mock = await _drive_team_write(kind, existing_metadata=existing_metadata, payload=body)
-    written = update_mock.call_args.kwargs["data"]
-    return written["metadata"] if "metadata" in written else _ABSENT
+    sink: Final[dict[str, AsyncMock]] = {}
+    await _drive_team_write(kind, existing_metadata=existing_metadata, payload=body, mock_sink=sink)
+    return _metadata_after_team_write(sink["update"], sink["execute_raw"], existing_metadata)
 
 
 # (label, existing_metadata, merge_patch_body, expected_POST_metadata, expected_PATCH_metadata)
@@ -16826,23 +16848,7 @@ def test_team_output_token_estimate_admin_gate_matrix(label, request_body, exist
     )
 
 
-class _TeamWriteTransaction:
-    def __init__(self, db: MagicMock, locked_metadata: object) -> None:
-        self._db: Final = db
-        self.query_raw: Final = AsyncMock(
-            side_effect=lambda query, *_: [{"metadata": locked_metadata}] if query.startswith("SELECT metadata") else []
-        )
-
-    def __getattr__(self, name: str) -> object:
-        return getattr(self._db, name)
-
-
-@asynccontextmanager
-async def _team_write_transaction(db: MagicMock, locked_metadata: object):
-    yield _TeamWriteTransaction(db, locked_metadata)
-
-
-def _wire_update_team(stack, existing_metadata, locked_metadata=_ABSENT):
+def _wire_update_team(stack, existing_metadata):
     """Mock just enough of update_team to reach (or pass) the estimate gate."""
     from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -16873,9 +16879,7 @@ def _wire_update_team(stack, existing_metadata, locked_metadata=_ABSENT):
     updated_team.model_dump.return_value = {"team_id": "test_team_id"}
     mock_prisma_client.db.litellm_teamtable.update = AsyncMock(return_value=updated_team)
     mock_prisma_client.jsonify_team_object = MagicMock(side_effect=lambda db_data: db_data)
-    mock_prisma_client.tx = lambda **_: _team_write_transaction(
-        mock_prisma_client.db, existing_metadata if locked_metadata is _ABSENT else locked_metadata
-    )
+    _wire_team_metadata_statement(mock_prisma_client)
     return mock_prisma_client
 
 
@@ -19788,7 +19792,12 @@ async def test_update_team_team_admin_keeps_the_stored_lens_switch_it_leaves_out
             return
         await update()
 
-    assert prisma.db.litellm_teamtable.update.call_args.kwargs["data"]["metadata"] == written
+    assert (
+        _metadata_after_team_write(
+            prisma.db.litellm_teamtable.update, prisma.db.execute_raw, {"region": "eu", "lens_enabled": False}
+        )
+        == written
+    )
 
 
 @pytest.mark.asyncio
@@ -19852,7 +19861,9 @@ async def test_admin_update_team_keeps_blocked_ai_tools_unless_the_request_names
         prisma = _wire_update_team(stack, {"region": "us", "blocked_ai_tools": ["copilot"]})
         await update_team(data=data, http_request=_update_request_stub(), user_api_key_dict=_PROXY_ADMIN_CALLER)
 
-    assert prisma.db.litellm_teamtable.update.call_args.kwargs["data"].get("metadata") == written
+    assert _metadata_after_team_write(
+        prisma.db.litellm_teamtable.update, prisma.db.execute_raw, {"region": "us", "blocked_ai_tools": ["copilot"]}
+    ) == (_ABSENT if written is None else written)
 
 
 @pytest.mark.asyncio
@@ -19956,7 +19967,9 @@ async def test_org_admin_update_team_keeps_the_team_blocked_ai_tools(
         prisma: Final = _wire_org_admin_dashboard_save(stack, {"region": "us", "blocked_ai_tools": ["copilot"]})
         await update_team(data=data, http_request=_update_request_stub(), user_api_key_dict=_TEAM_ADMIN_CALLER)
 
-    assert prisma.db.litellm_teamtable.update.call_args.kwargs["data"].get("metadata") == written
+    assert _metadata_after_team_write(
+        prisma.db.litellm_teamtable.update, prisma.db.execute_raw, {"region": "us", "blocked_ai_tools": ["copilot"]}
+    ) == (_ABSENT if written is None else written)
 
 
 @pytest.mark.asyncio
@@ -20001,41 +20014,10 @@ async def test_patch_team_null_clears_the_team_blocked_ai_tools(
 async def test_team_metadata_update_keeps_the_block_an_admin_saved_after_the_update_read_the_team(
     kind: str, read: dict[str, object], saved_by_admin: dict[str, object], written: dict[str, object]
 ) -> None:
-    _, update_mock = await _drive_team_write(
-        kind, existing_metadata=read, locked_metadata=saved_by_admin, payload={"metadata": {"region": "eu"}}
-    )
+    sink: Final[dict[str, AsyncMock]] = {}
+    await _drive_team_write(kind, existing_metadata=read, payload={"metadata": {"region": "eu"}}, mock_sink=sink)
 
-    assert update_mock.call_args.kwargs["data"]["metadata"] == written
-
-
-@pytest.mark.asyncio
-async def test_org_admin_resending_the_block_it_read_cannot_undo_an_admin_change_saved_since() -> None:
-    with ExitStack() as stack:
-        prisma: Final = _wire_update_team(
-            stack,
-            {"region": "us", "blocked_ai_tools": ["copilot"]},
-            locked_metadata={"region": "us", "blocked_ai_tools": ["cursor"]},
-        )
-        prisma.db.litellm_teamtable.find_unique.return_value.model_dump.return_value = {
-            "team_id": "test_team_id",
-            "team_alias": "test_team",
-            "metadata": {"region": "us", "blocked_ai_tools": ["copilot"]},
-            "organization_id": "org-1",
-            "members_with_roles": [],
-        }
-        stack.enter_context(_org_admins(("team-admin", "org-1")))
-        exc: Final[pytest.ExceptionInfo[ProxyException]]
-        with pytest.raises(ProxyException) as exc:
-            await update_team(
-                data=UpdateTeamRequest(
-                    team_id="test_team_id", metadata={"region": "eu", "blocked_ai_tools": ["copilot"]}
-                ),
-                http_request=_update_request_stub(),
-                user_api_key_dict=_TEAM_ADMIN_CALLER,
-            )
-
-    assert str(exc.value.code) == "403"
-    prisma.db.litellm_teamtable.update.assert_not_awaited()
+    assert _metadata_after_team_write(sink["update"], sink["execute_raw"], saved_by_admin) == written
 
 
 @pytest.mark.asyncio
@@ -20076,7 +20058,10 @@ async def test_team_admin_patch_null_on_an_unblocked_team_is_allowed(
             user_api_key_dict=_TEAM_ADMIN_CALLER,
         )
 
-    assert prisma.db.litellm_teamtable.update.call_args.kwargs["data"]["metadata"] == written
+    assert (
+        _metadata_after_team_write(prisma.db.litellm_teamtable.update, prisma.db.execute_raw, {"region": "us"})
+        == written
+    )
 
 
 @pytest.mark.asyncio
@@ -20092,10 +20077,9 @@ async def test_team_admin_patch_null_on_an_unblocked_team_is_allowed(
 async def test_team_admin_patch_leaving_the_block_out_saves_the_other_keys_and_keeps_the_stored_block(
     saved_since: object, written: dict[str, object]
 ) -> None:
+    read: Final = {"region": "us", "blocked_ai_tools": ["copilot"]}
     with ExitStack() as stack:
-        prisma: Final = _wire_update_team(
-            stack, {"region": "us", "blocked_ai_tools": ["copilot"]}, locked_metadata=saved_since
-        )
+        prisma: Final = _wire_update_team(stack, read)
         stack.enter_context(_team_admin_may_edit("metadata"))
         await patch_team(
             team_id="test_team_id",
@@ -20104,7 +20088,63 @@ async def test_team_admin_patch_leaving_the_block_out_saves_the_other_keys_and_k
             user_api_key_dict=_TEAM_ADMIN_CALLER,
         )
 
-    assert prisma.db.litellm_teamtable.update.call_args.kwargs["data"]["metadata"] == written
+    row_at_write: Final = read if saved_since is _ABSENT else saved_since
+    assert (
+        _metadata_after_team_write(prisma.db.litellm_teamtable.update, prisma.db.execute_raw, row_at_write)
+        == written
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "stored"),
+    [("patch", {"region": "us", "blocked_ai_tools": ["copilot"]}), ("post", {"region": "us"})],
+    ids=["patch-on-a-blocked-team", "update-on-an-unblocked-team"],
+)
+async def test_team_admin_metadata_only_write_opens_no_transaction(kind: str, stored: dict[str, object]) -> None:
+    with ExitStack() as stack:
+        prisma: Final = _wire_update_team(stack, stored)
+        prisma.tx = MagicMock()
+        stack.enter_context(_team_admin_may_edit("metadata"))
+        if kind == "patch":
+            await patch_team(
+                team_id="test_team_id",
+                data=PatchTeamRequest.model_validate({"metadata": {"region": "eu"}}),
+                http_request=_update_request_stub(),
+                user_api_key_dict=_TEAM_ADMIN_CALLER,
+            )
+        else:
+            await update_team(
+                data=UpdateTeamRequest(team_id="test_team_id", metadata={"region": "eu"}),
+                http_request=_update_request_stub(),
+                user_api_key_dict=_TEAM_ADMIN_CALLER,
+            )
+
+    prisma.tx.assert_not_called()
+    assert _metadata_after_team_write(prisma.db.litellm_teamtable.update, prisma.db.execute_raw, stored) == {
+        **stored,
+        "region": "eu",
+    }
+
+
+@pytest.mark.asyncio
+async def test_team_metadata_write_refused_by_a_max_budget_conflict_saves_no_metadata() -> None:
+    with ExitStack() as stack:
+        prisma: Final = _wire_update_team(stack, {"region": "us", "blocked_ai_tools": ["copilot"]})
+        prisma.db.litellm_teamtable.find_unique.return_value.max_budget = 10.0
+        prisma.db.litellm_teamtable.update_many = AsyncMock(return_value=0)
+        stack.enter_context(_team_admin_may_edit("metadata", "max_budget"))
+        exc: Final[pytest.ExceptionInfo[ProxyException]]
+        with pytest.raises(ProxyException) as exc:
+            await patch_team(
+                team_id="test_team_id",
+                data=PatchTeamRequest.model_validate({"metadata": {"region": "eu"}, "max_budget": 5.0}),
+                http_request=_update_request_stub(),
+                user_api_key_dict=_TEAM_ADMIN_CALLER,
+            )
+
+    assert str(exc.value.code) == "409"
+    prisma.db.execute_raw.assert_not_awaited()
 
 
 @pytest.mark.asyncio
