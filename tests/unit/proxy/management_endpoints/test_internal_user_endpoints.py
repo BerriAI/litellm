@@ -38,6 +38,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth import auth_checks
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management_endpoints.internal_user_endpoints import (
+    _WRITE_USER_METADATA_KEEPING_TOOL_BLOCK_SQL,
     _authorize_user_list_request,
     _resolve_org_filter_for_user_search,
     _resolve_user_email_metadata,
@@ -55,6 +56,7 @@ from litellm.types.proxy.management_endpoints.internal_user_endpoints import (
     BulkUpdateUserResponse,
     InsensitiveContains,
 )
+from tests.unit.proxy._prisma import QueuedBatch
 from tests.unit.proxy.auth._user_table import UserTable, prisma_over, user_row
 from tests.unit.proxy.management_endpoints.jwt_key_mapping_doubles import (
     CascadingJWTMappingTable,
@@ -324,16 +326,35 @@ UserWhereCondition = InsensitiveContains | Sequence[Mapping[str, InsensitiveCont
 
 
 @asynccontextmanager
-async def _transaction_over(db: object) -> AsyncIterator[SimpleNamespace]:
-    yield SimpleNamespace(query_raw=AsyncMock(return_value=[]), litellm_usertable=getattr(db, "litellm_usertable"))
+async def _transaction_over(db: object, execute_raw: AsyncMock | None = None) -> AsyncIterator[SimpleNamespace]:
+    yield SimpleNamespace(
+        query_raw=AsyncMock(return_value=[]),
+        litellm_usertable=getattr(db, "litellm_usertable"),
+        execute_raw=execute_raw if execute_raw is not None else AsyncMock(return_value=1),
+    )
+
+
+def _batch_user_writes(prisma_client: MagicMock, row: object) -> AsyncMock:
+    upsert: Final = AsyncMock(return_value=row)
+    prisma_client.db.litellm_usertable.upsert = upsert
+    prisma_client.db.execute_raw = AsyncMock(return_value=1)
+    prisma_client.db.batch_ = lambda: QueuedBatch(prisma_client.db)
+    prisma_client.writer_db.litellm_usertable.find_unique = AsyncMock(return_value=row)
+    return upsert
 
 
 def _upsert_user_writes(prisma_client: MagicMock, row: object) -> AsyncMock:
-    upsert: Final = AsyncMock(return_value=row)
-    prisma_client.db.litellm_usertable.upsert = upsert
-    prisma_client.tx = lambda: _transaction_over(prisma_client.db)
+    upsert: Final = _batch_user_writes(prisma_client, row)
+    prisma_client.tx = lambda: _transaction_over(prisma_client.db, prisma_client.db.execute_raw)
     prisma_client.jsonify_object = PrismaClient.jsonify_object.__get__(prisma_client)
     return upsert
+
+
+def _metadata_written_by_user_write(prisma_client: MagicMock) -> object:
+    statement: Final = prisma_client.db.execute_raw.await_args
+    if statement is not None and statement.args[0] == _WRITE_USER_METADATA_KEEPING_TOOL_BLOCK_SQL:
+        return json.loads(statement.args[1])
+    return _upserted_user_fields(prisma_client.db.litellm_usertable.upsert)["metadata"]
 
 
 def _upserted_user_fields(upsert: AsyncMock) -> dict[str, object]:
@@ -2784,16 +2805,38 @@ async def test_self_update_cannot_change_or_remove_semantic_cache_metadata(
     assert table.row(saved_user.user_id).metadata == {"cache_params": {"enabled": False}}
 
 
+def _metadata_after_the_statement(sent_json: str | None, key: str, stored: object) -> object:
+    sent: Final = None if sent_json is None else json.loads(sent_json)
+    block: Final = stored.get(key) if isinstance(stored, Mapping) else None
+    kept: Final = [entry for entry in block if isinstance(entry, str)] if isinstance(block, list) else []
+    return {**(sent or {}), key: kept} if kept else sent
+
+
+def _user_writes_over(table: UserTable) -> SimpleNamespace:
+    async def upsert(where: Mapping[str, object], data: Mapping[str, Mapping[str, object]]) -> LiteLLM_UserTable:
+        updated: Final = await table.update(where, data["update"])
+        return updated if updated is not None else await table.create(data["create"])
+
+    async def execute_raw(query: str, sent_json: str | None, key: str, user_id: str) -> int:
+        assert query == _WRITE_USER_METADATA_KEEPING_TOOL_BLOCK_SQL
+        row: Final = await table.find_unique({"user_id": user_id})
+        if row is None:
+            return 0
+        _ = await table.update(
+            {"user_id": user_id}, {"metadata": _metadata_after_the_statement(sent_json, key, row.metadata)}
+        )
+        return 1
+
+    return SimpleNamespace(litellm_usertable=SimpleNamespace(upsert=upsert), execute_raw=execute_raw)
+
+
 @asynccontextmanager
 async def _user_write_transaction(table: UserTable) -> AsyncIterator[SimpleNamespace]:
     async def locked_row(query: str, user_id: str) -> list[Mapping[str, object]]:
         return [row.model_dump() for row in table.rows if row.user_id == user_id]
 
-    async def upsert(where: Mapping[str, object], data: Mapping[str, Mapping[str, object]]) -> LiteLLM_UserTable:
-        updated: Final = await table.update(where, data["update"])
-        return updated if updated is not None else await table.create(data["create"])
-
-    yield SimpleNamespace(query_raw=locked_row, litellm_usertable=SimpleNamespace(upsert=upsert))
+    writes: Final = _user_writes_over(table)
+    yield SimpleNamespace(query_raw=locked_row, litellm_usertable=writes.litellm_usertable, execute_raw=writes.execute_raw)
 
 
 def _user_table_database(
@@ -2807,6 +2850,7 @@ def _user_table_database(
 
     prisma_client.update_data = update_data
     prisma_client.tx = lambda: _user_write_transaction(users)
+    prisma_client.db.batch_ = lambda: QueuedBatch(_user_writes_over(users))
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_client)
     return users
 
@@ -3054,16 +3098,33 @@ async def test_self_update_resending_the_block_it_read_cannot_undo_an_admin_chan
     )
     table: Final = _user_table_database(monkeypatch, saved_user, _AdminSavesAfterTheRead(saved_user, saved_by_admin))
 
-    with pytest.raises(HTTPException) as exc:
-        await _update_single_user_helper(
-            user_request=UpdateUserRequest(
-                user_id="user-spruce", metadata={"region": "eu", "blocked_ai_tools": ["copilot"]}
-            ),
-            user_api_key_dict=UserAPIKeyAuth(user_id="user-spruce", user_role=LitellmUserRoles.INTERNAL_USER),
-        )
+    await _update_single_user_helper(
+        user_request=UpdateUserRequest(user_id="user-spruce", metadata={"region": "eu", "blocked_ai_tools": ["copilot"]}),
+        user_api_key_dict=UserAPIKeyAuth(user_id="user-spruce", user_role=LitellmUserRoles.INTERNAL_USER),
+    )
 
-    assert exc.value.status_code == 403
-    assert table.row("user-spruce").metadata == saved_by_admin
+    assert table.row("user-spruce").metadata == {"region": "eu", "blocked_ai_tools": ["cursor"]}
+
+
+@pytest.mark.asyncio
+async def test_user_alias_only_update_opens_no_interactive_transaction(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import _update_single_user_helper
+
+    table: Final = _user_table_database(
+        monkeypatch, LiteLLM_UserTable(user_id="user-spruce", metadata={"region": "us", "blocked_ai_tools": ["copilot"]})
+    )
+    proxy_server.prisma_client.tx = MagicMock(side_effect=lambda: _user_write_transaction(table))
+
+    await _update_single_user_helper(
+        user_request=UpdateUserRequest(user_id="user-spruce", user_alias="spruce"),
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin-spruce", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    proxy_server.prisma_client.tx.assert_not_called()
+    assert (table.row("user-spruce").user_alias, table.row("user-spruce").metadata) == (
+        "spruce",
+        {"region": "us", "blocked_ai_tools": ["copilot"]},
+    )
 
 
 @pytest.mark.asyncio
@@ -3148,7 +3209,7 @@ async def test_user_status_update_refreshes_cached_user(
     )
 
     assert upsert.await_args.kwargs["where"] == {"user_id": saved_user.user_id}
-    assert _upserted_user_fields(upsert)["metadata"] == (
+    assert _metadata_written_by_user_write(prisma_client) == (
         {"department": "engineering"} if active is None else {"scim_active": active}
     )
     assert await cache.async_get_cache(key=AuthObject.user(saved_user.user_id), model_type=LiteLLM_UserTable) is None
@@ -3248,6 +3309,7 @@ async def test_user_update_applies_internal_user_budget_defaults_only_when_the_u
     prisma_client.db.litellm_usertable.find_first = mocker.AsyncMock(return_value=saved_user)
     prisma_client.update_data = mocker.AsyncMock(return_value={"user_id": saved_user.user_id, "data": saved_user})
     prisma_client.db.litellm_usertable.update = mocker.AsyncMock(return_value=saved_user)
+    batch_upsert: Final = _batch_user_writes(prisma_client, saved_user)
     prisma_client.jsonify_object = PrismaClient.jsonify_object.__get__(prisma_client)
     transaction: Final = prisma_client.tx.return_value.__aenter__.return_value
     transaction.query_raw = mocker.AsyncMock(return_value=[saved_user.model_dump()])
@@ -3273,6 +3335,8 @@ async def test_user_update_applies_internal_user_budget_defaults_only_when_the_u
     written: Final = (
         transaction.litellm_usertable.upsert.call_args.kwargs["data"]["update"]
         if transaction.litellm_usertable.upsert.await_count
+        else batch_upsert.call_args.kwargs["data"]["update"]
+        if batch_upsert.await_count
         else prisma_client.db.litellm_usertable.update.call_args.kwargs["data"]
         if prisma_client.db.litellm_usertable.update.await_count
         else prisma_client.update_data.call_args.kwargs["data"]
@@ -3914,10 +3978,15 @@ async def test_user_update_reaches_cached_user_on_every_worker(
     class _DatabaseMocks:
         def __init__(self, litellm_usertable: _UserTableMocks) -> None:
             self.litellm_usertable = litellm_usertable
+            self.execute_raw = AsyncMock(return_value=1)
+
+        def batch_(self) -> QueuedBatch:
+            return QueuedBatch(self)
 
     class _PrismaClientMock:
         def __init__(self, db: _DatabaseMocks, get_data: AsyncMock) -> None:
             self.db = db
+            self.writer_db = db
             self.get_data = get_data
             self.jsonify_object = PrismaClient.jsonify_object.__get__(self)
 
@@ -5637,7 +5706,7 @@ async def test_admin_user_update_spend_invalidates_counter(mocker):
     existing_user.model_dump.return_value = {"user_id": "target-user", "spend": 50.0}
     existing_user.user_id = "target-user"
     mock_prisma_client.db.litellm_usertable.find_first = mocker.AsyncMock(return_value=existing_user)
-    mock_prisma_client.update_data = mocker.AsyncMock(return_value={"user_id": "target-user", "spend": -25.0})
+    _ = _batch_user_writes(mock_prisma_client, existing_user)
     mock_prisma_client.jsonify_object = mocker.MagicMock(side_effect=lambda x: x)
     mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
     mocker.patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin")
@@ -7070,7 +7139,7 @@ async def test_bulk_update_screens_shared_password_with_single_lookup(_admin_pri
     existing_user.model_dump.return_value = {"user_id": "user-0"}
     existing_user.user_id = "user-0"
     mock_prisma_client.db.litellm_usertable.find_first = mocker.AsyncMock(return_value=existing_user)
-    mock_prisma_client.update_data = mocker.AsyncMock(return_value={"user_id": "user-0"})
+    _ = _batch_user_writes(mock_prisma_client, existing_user)
     mock_prisma_client.jsonify_object = mocker.MagicMock(side_effect=lambda x: x)
 
     admin_caller = UserAPIKeyAuth(user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN)
@@ -7385,7 +7454,7 @@ async def test_user_update_password_revokes_target_sessions(_admin_prisma, mocke
     existing_user.model_dump.return_value = {"user_id": "target-user"}
     existing_user.user_id = "target-user"
     mock_prisma_client.db.litellm_usertable.find_first = mocker.AsyncMock(return_value=existing_user)
-    mock_prisma_client.update_data = mocker.AsyncMock(return_value={"user_id": "target-user"})
+    _ = _batch_user_writes(mock_prisma_client, existing_user)
     mock_prisma_client.jsonify_object = mocker.MagicMock(side_effect=lambda x: x)
 
     revoke_mock = mocker.patch(
@@ -7417,7 +7486,7 @@ async def test_user_update_without_password_revokes_nothing(_admin_prisma, mocke
     existing_user.model_dump.return_value = {"user_id": "target-user"}
     existing_user.user_id = "target-user"
     mock_prisma_client.db.litellm_usertable.find_first = mocker.AsyncMock(return_value=existing_user)
-    mock_prisma_client.update_data = mocker.AsyncMock(return_value={"user_id": "target-user"})
+    _ = _batch_user_writes(mock_prisma_client, existing_user)
     mock_prisma_client.jsonify_object = mocker.MagicMock(side_effect=lambda x: x)
 
     revoke_mock = mocker.patch(

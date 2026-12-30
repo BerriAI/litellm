@@ -102,6 +102,7 @@ from litellm.types.proxy.management_endpoints.team_endpoints import (
 )
 from litellm.types.utils import StandardAuditLogPayload
 from tests._master_key import MASTER_KEY
+from tests.unit.proxy._prisma import QueuedBatch
 from tests.unit.proxy.db.fake_prisma_engine import statement_timeout_error, statement_timeout_reads
 from tests.unit.proxy.management_endpoints.jwt_key_mapping_doubles import (
     CascadingJWTMappingTable,
@@ -14492,6 +14493,7 @@ async def _drive_team_write(
 
 def _wire_team_metadata_statement(prisma: MagicMock) -> None:
     prisma.db.execute_raw = AsyncMock(return_value=1)
+    prisma.db.batch_ = lambda: QueuedBatch(prisma.db)
     prisma.writer_db.litellm_teamtable.find_unique = AsyncMock(
         side_effect=lambda **_: prisma.db.litellm_teamtable.update.return_value
     )
@@ -20157,6 +20159,10 @@ async def test_team_metadata_write_refused_by_a_max_budget_conflict_saves_no_met
         prisma: Final = _wire_update_team(stack, {"region": "us", "blocked_ai_tools": ["copilot"]})
         prisma.db.litellm_teamtable.find_unique.return_value.max_budget = 10.0
         prisma.db.litellm_teamtable.update_many = AsyncMock(return_value=0)
+        transaction: Final = MagicMock()
+        transaction.__aenter__ = AsyncMock(return_value=prisma.db)
+        transaction.__aexit__ = AsyncMock(return_value=None)
+        prisma.tx = MagicMock(return_value=transaction)
         stack.enter_context(_team_admin_may_edit("metadata", "max_budget"))
         exc: Final[pytest.ExceptionInfo[ProxyException]]
         with pytest.raises(ProxyException) as exc:
@@ -20169,6 +20175,7 @@ async def test_team_metadata_write_refused_by_a_max_budget_conflict_saves_no_met
 
     assert str(exc.value.code) == "409"
     prisma.db.execute_raw.assert_not_awaited()
+    assert transaction.__aexit__.await_args.args[0] is HTTPException
 
 
 @pytest.mark.asyncio

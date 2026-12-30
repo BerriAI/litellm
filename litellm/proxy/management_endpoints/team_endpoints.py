@@ -193,15 +193,15 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     check_disable_global_guardrails_caller_permission,
     check_passthrough_routes_caller_permission,
     check_require_trace_id_caller_permission,
+    fields_besides_metadata,
     invalid_blocked_ai_tools,
     member_budget_patch,
+    metadata_keeping_stored_tool_block_args,
     metadata_sends_blocked_ai_tools,
-    metadata_without_blocked_ai_tools,
     new_blocked_ai_tools_admin_only,
     refuse_blocked_ai_tools_failure,
     semantic_cache_metadata_changed,
     set_object_metadata_field,
-    stored_json_value,
     team_member_has_permission,
     update_metadata_fields,
     upsert_budget_and_membership,
@@ -1734,7 +1734,12 @@ async def _write_team_update(
 ) -> "prisma_models.LiteLLM_TeamTable | None":
     rebases_windows: Final = "budget_limits" in team_update_data or "budget_duration" in team_update_data
     writes_metadata_keeping_block: Final = keeps_stored_block and "metadata" in team_update_data
-    if (rebases_windows or org_allocation is not None) and prisma_client is not None:
+    needs_transaction: Final = (
+        rebases_windows
+        or org_allocation is not None
+        or (writes_metadata_keeping_block and max_budget_guard is not None)
+    )
+    if needs_transaction and prisma_client is not None:
         async with _team_update_tx(prisma_client, org_allocation) as tx_ctx:
             tx: Final = cast("_TeamUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
             if org_allocation is not None:
@@ -1749,41 +1754,47 @@ async def _write_team_update(
                 else team_update_data
             )
             if writes_metadata_keeping_block:
-                return await _write_team_update_keeping_stored_block(
-                    tx.litellm_teamtable, tx.execute_raw, tx.litellm_teamtable, team_id, rebased, max_budget_guard
-                )
+                return await _write_team_update_keeping_stored_block(tx, team_id, rebased, max_budget_guard)
             return await _write_team_update_on_table(tx.litellm_teamtable, team_id, rebased, max_budget_guard)
     if writes_metadata_keeping_block and prisma_client is not None:
-        return await _write_team_update_keeping_stored_block(
-            _team_db(prisma_client),
-            _execute_raw(prisma_client),
-            TeamRepository(prisma_client, use_writer=True).table,
-            team_id,
-            team_update_data,
-            max_budget_guard,
-        )
+        return await _batch_team_update_keeping_stored_block(prisma_client, team_id, team_update_data)
     return await _write_team_update_on_table(_team_db(prisma_client), team_id, team_update_data, max_budget_guard)
 
 
 async def _write_team_update_keeping_stored_block(
-    table: "TableActions[prisma_models.LiteLLM_TeamTable]",
-    execute_raw: _ExecuteRaw,
-    writer_table: "TableActions[prisma_models.LiteLLM_TeamTable]",
+    tx: _TeamUpdateTx,
     team_id: str,
     team_update_data: Mapping[str, object],
     max_budget_guard: _MaxBudgetGuard | None,
 ) -> "prisma_models.LiteLLM_TeamTable | None":
-    other_fields: Final = {key: value for key, value in team_update_data.items() if key != "metadata"}
-    _ = await _write_team_update_on_table(table, team_id, other_fields, max_budget_guard)
-    sent: Final = metadata_without_blocked_ai_tools(stored_json_value(team_update_data["metadata"]))
-    _ = await execute_raw(
+    _ = await _write_team_update_on_table(
+        tx.litellm_teamtable, team_id, fields_besides_metadata(team_update_data), max_budget_guard
+    )
+    _ = await tx.execute_raw(
         _WRITE_TEAM_METADATA_KEEPING_TOOL_BLOCK_SQL,
-        None if sent is None else json.dumps(sent),
-        BLOCKED_AI_TOOLS_METADATA_KEY,
+        *metadata_keeping_stored_tool_block_args(team_update_data["metadata"]),
         team_id,
     )
     by_id: Final[_TeamIdWhere] = {"team_id": team_id}
-    return await writer_table.find_unique(where=by_id, include=_TEAM_UPDATE_INCLUDE)
+    return await tx.litellm_teamtable.find_unique(where=by_id, include=_TEAM_UPDATE_INCLUDE)
+
+
+async def _batch_team_update_keeping_stored_block(
+    prisma_client: PrismaClient, team_id: str, team_update_data: Mapping[str, object]
+) -> "prisma_models.LiteLLM_TeamTable | None":
+    by_id: Final[_TeamIdWhere] = {"team_id": team_id}
+    other_fields: Final = fields_besides_metadata(team_update_data)
+    async with prisma_client.db.batch_() as batch:
+        if other_fields:
+            batch.litellm_teamtable.update(where=by_id, data=other_fields)
+        batch.execute_raw(
+            _WRITE_TEAM_METADATA_KEEPING_TOOL_BLOCK_SQL,
+            *metadata_keeping_stored_tool_block_args(team_update_data["metadata"]),
+            team_id,
+        )
+    return await TeamRepository(prisma_client, use_writer=True).table.find_unique(
+        where=by_id, include=_TEAM_UPDATE_INCLUDE
+    )
 
 
 async def _write_team_update_on_table(

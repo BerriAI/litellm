@@ -321,6 +321,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import AsyncMock, MagicMock, Mock
 
+from tests.unit.proxy._prisma import QueuedBatch
 from tests.unit.proxy.management_helpers import team_metadata_validator_impls as impls
 
 from litellm.proxy._types import ProxyException
@@ -452,6 +453,7 @@ async def _drive_update(kind, existing_metadata, payload):
             return_value=LiteLLM_TeamTable(team_id=team_id, team_alias="matrix")
         )
         pc.db.execute_raw = AsyncMock(return_value=1)
+        pc.db.batch_ = lambda: QueuedBatch(pc.db)
         pc.writer_db.litellm_teamtable.find_unique = AsyncMock(
             return_value=LiteLLM_TeamTable(team_id=team_id, team_alias="matrix")
         )

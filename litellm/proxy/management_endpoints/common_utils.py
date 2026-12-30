@@ -262,6 +262,15 @@ def stored_json_value(raw: object) -> object:
     return json.loads(raw) if isinstance(raw, str) else raw
 
 
+def fields_besides_metadata(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in fields.items() if key != "metadata"}
+
+
+def metadata_keeping_stored_tool_block_args(metadata: object) -> tuple[str | None, str]:
+    sent: Final = metadata_without_blocked_ai_tools(stored_json_value(metadata))
+    return (None if sent is None else json.dumps(sent), BLOCKED_AI_TOOLS_METADATA_KEY)
+
+
 @dataclass(frozen=True, slots=True)
 class BlockedAiToolsWrite:
     caller: UserAPIKeyAuth

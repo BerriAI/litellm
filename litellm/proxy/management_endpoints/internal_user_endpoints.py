@@ -81,14 +81,15 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     blocked_ai_tools_or_default,
     check_opted_out_global_guardrails_caller_permission,
     configured_default_internal_user_params,
+    fields_besides_metadata,
     invalid_blocked_ai_tools,
+    metadata_keeping_stored_tool_block_args,
     metadata_sends_blocked_ai_tools,
     new_blocked_ai_tools_admin_only,
     raise_blocked_ai_tools_failure,
     refuse_blocked_ai_tools_failure,
     require_caller_user_id_for_non_admin,
     semantic_cache_metadata_changed,
-    stored_json_value,
     user_api_key_has_admin_view,
     validate_budget_duration,
     validate_finite_spend,
@@ -185,7 +186,10 @@ _WRITE_ALL_USERS_METADATA_KEEPING_TOOL_BLOCKS_SQL: Final = (
     f'UPDATE "LiteLLM_UserTable" AS stored SET {SET_METADATA_KEEPING_STORED_TOOL_BLOCK_SQL}'
 )
 _LOCK_USER_ROLLOVER_SQL: Final = 'SELECT max_budget, rollover_max_budget, budget_duration FROM "LiteLLM_UserTable" WHERE user_id = $1::text FOR UPDATE'
-_LOCK_USER_METADATA_SQL: Final = 'SELECT metadata FROM "LiteLLM_UserTable" WHERE user_id = $1::text FOR UPDATE'
+_WRITE_USER_METADATA_KEEPING_TOOL_BLOCK_SQL: Final = (
+    f'UPDATE "LiteLLM_UserTable" AS stored SET {SET_METADATA_KEEPING_STORED_TOOL_BLOCK_SQL}'
+    " WHERE stored.user_id = $3::text"
+)
 
 
 @with_config(ConfigDict(extra="allow", strict=True))
@@ -1828,17 +1832,23 @@ async def _invalidate_cached_user_entitlement(user_id: str | None, object_permis
     await evict_and_broadcast(cache_keys=keys, user_api_key_cache=user_api_key_cache)
 
 
-async def _user_update_keeping_current_block(
-    transaction: BudgetLimitsTransaction,
-    user_id: str,
-    data: Mapping[str, object],
-    block_write: BlockedAiToolsWrite | None,
+async def _batch_user_update_keeping_stored_block(
+    prisma_client: "PrismaClient", user_id: str, data: Mapping[str, object]
 ) -> Mapping[str, object]:
-    if block_write is None or "metadata" not in data:
-        return data
-    rows: Final = await transaction.query_raw(_LOCK_USER_METADATA_SQL, user_id)
-    stored: Final = stored_json_value(rows[0].get("metadata")) if rows else None
-    return {**data, "metadata": block_write.metadata_over(data["metadata"], stored)}
+    fields: Final = prisma_client.jsonify_object(data)
+    async with prisma_client.db.batch_() as batch:
+        batch.litellm_usertable.upsert(
+            where={"user_id": user_id}, data={"create": fields, "update": fields_besides_metadata(fields)}
+        )
+        batch.execute_raw(
+            _WRITE_USER_METADATA_KEEPING_TOOL_BLOCK_SQL,
+            *metadata_keeping_stored_tool_block_args(data["metadata"]),
+            user_id,
+        )
+    return {
+        "user_id": user_id,
+        "data": await UserRepository(prisma_client, use_writer=True).table.find_unique(where={"user_id": user_id}),
+    }
 
 
 async def _write_user_update(
@@ -1849,13 +1859,19 @@ async def _write_user_update(
     block_write: BlockedAiToolsWrite | None = None,
 ) -> Mapping[str, object] | None:
     changes_rollover: Final = bool(data.keys() & ROLLOVER_BUDGET_FIELDS)
-    rewrites_block: Final = block_write is not None and "metadata" in data
-    if "budget_limits" not in data and not changes_rollover and not rewrites_block:
+    keeps_stored_block: Final = block_write is not None and block_write.keeps_stored_block and "metadata" in data
+    if "budget_limits" not in data and not changes_rollover:
+        if keeps_stored_block:
+            return await _batch_user_update_keeping_stored_block(prisma_client, user_id, data)
         return cast(  # cast-ok: the user branch returns a user_id/data dictionary
             "Mapping[str, object] | None",
             await prisma_client.update_data(user_id=user_id, data=data, table_name="user"),
         )
-    if data.keys() & ROLLOVER_BUDGET_FIELDS == {"max_budget"} and "budget_limits" not in data and not rewrites_block:
+    if (
+        data.keys() & ROLLOVER_BUDGET_FIELDS == {"max_budget"}
+        and "budget_limits" not in data
+        and not keeps_stored_block
+    ):
         uncapped: Final = await _user_table(prisma_client).update(
             where={"user_id": user_id, "rollover_max_budget": None}, data=prisma_client.jsonify_object(data)
         )
@@ -1863,19 +1879,25 @@ async def _write_user_update(
             return {"user_id": user_id, "data": uncapped}
     async with prisma_client.tx() as transaction:
         lock_tx: Final = cast("BudgetLimitsTransaction", transaction)  # cast-ok: Prisma implements raw queries
-        written: Final = await _user_update_keeping_current_block(lock_tx, user_id, data, block_write)
         if changes_rollover:
             rows: Final = await lock_tx.query_raw(_LOCK_USER_ROLLOVER_SQL, user_id)
-            validate_rollover_budget_patch(written, rows[0] if rows else {})
+            validate_rollover_budget_patch(data, rows[0] if rows else {})
         rebased: Final = await rebase_budget_limits_update(
             lock_tx,
             "LiteLLM_UserTable",
             user_id,
             original.budget_limits if original is not None else None,
-            prisma_client.jsonify_object(written),
+            prisma_client.jsonify_object(data),
         )
+        if keeps_stored_block:
+            _ = await lock_tx.execute_raw(
+                _WRITE_USER_METADATA_KEEPING_TOOL_BLOCK_SQL,
+                *metadata_keeping_stored_tool_block_args(data["metadata"]),
+                user_id,
+            )
         row: Final = await user_tx_db(transaction).upsert(
-            where={"user_id": user_id}, data={"create": rebased, "update": rebased}
+            where={"user_id": user_id},
+            data={"create": rebased, "update": fields_besides_metadata(rebased) if keeps_stored_block else rebased},
         )
     return {"user_id": user_id, "data": row}
 
