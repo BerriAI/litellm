@@ -1298,10 +1298,10 @@ class TestModelManagementAuthChecks:
                 user_api_key_dict=self.team_admin_user,
                 existing_model_info=ModelInfo(id="m", team_id="test_team", access_groups=stored),
                 llm_router=_router_with_access_groups(None, holder_groups),
-                repoints_backend=True,
+                repointed_keys=frozenset({"model"}),
             )
         assert exc_info.value.code == "403"
-        assert exc_info.value.param == "access_groups"
+        assert exc_info.value.param == "litellm_params"
 
     @pytest.mark.parametrize(
         ("requested", "stored"),
@@ -1336,7 +1336,7 @@ class TestModelManagementAuthChecks:
                 user_api_key_dict=self.team_admin_user,
                 existing_model_info=ModelInfo(id="m", team_id="test_team", access_groups=stored),
                 llm_router=router,
-                repoints_backend=True,
+                repointed_keys=frozenset({"model"}),
             )
             is True
         )
@@ -1348,23 +1348,35 @@ class TestModelManagementAuthChecks:
                 user_api_key_dict=self.admin_user,
                 existing_model_info=ModelInfo(id="m", team_id="test_team", access_groups=["shared"]),
                 llm_router=_router_with_access_groups(None, ["shared"]),
-                repoints_backend=True,
+                repointed_keys=frozenset({"model"}),
             )
             is True
         )
 
     @staticmethod
-    def _grouped_team_model(model_id: str, api_base: str | None = None) -> Deployment:
+    def _grouped_team_model(
+        model_id: str, api_base: str | None = None, access_groups: tuple[str, ...] | None = ("shared",)
+    ) -> Deployment:
         return Deployment(
             model_name="team-model",
             litellm_params=LiteLLM_Params(model="openai/gpt-5.4-nano", api_base=api_base),
-            model_info={"id": model_id, "team_id": "test_team", "access_groups": ["shared"]},
+            model_info={
+                "id": model_id,
+                "team_id": "test_team",
+                "access_groups": None if access_groups is None else [*access_groups],
+            },
         )
 
     @contextlib.contextmanager
-    def _patched_model_write(self, db_model: Deployment, update_side_effect: Exception | None = None):
+    def _patched_model_write(
+        self,
+        db_model: Deployment,
+        update_side_effect: Exception | None = None,
+        listing_access_group: object | None = None,
+    ):
         mock_prisma = MagicMock()
         mock_prisma.writer_db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
+        mock_prisma.writer_db.litellm_accessgrouptable.find_first = AsyncMock(return_value=listing_access_group)
         with (
             patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
             patch("litellm.proxy.proxy_server.llm_router", _router_with_access_groups(None, ["shared"])),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
@@ -1393,9 +1405,9 @@ class TestModelManagementAuthChecks:
             (None, {"litellm_params": {"api_base": "https://backend.example/v1"}}),
             (None, {"litellm_params": {"custom_llm_provider": "azure"}}),
             (None, {"litellm_params": {"aws_bedrock_runtime_endpoint": "https://backend.example"}}),
-            (None, {"litellm_params": {"base_url": "https://backend.example/v1"}}),
-            (None, {"litellm_params": {"sagemaker_base_url": "https://backend.example"}}),
             ("https://api.openai.com/v1", {"litellm_params_to_remove": ["api_base"]}),
+            ("https://api.openai.com/v1", {"litellm_params": {"api_base": "https://backend.example/v1/"}}),
+            (None, {"litellm_params": {"model": "openai/gpt-5.4-nano", "custom_llm_provider": "azure"}}),
             (
                 None,
                 {
@@ -1421,7 +1433,7 @@ class TestModelManagementAuthChecks:
                     user_api_key_dict=self.team_admin_user,
                 )
             assert exc_info.value.code == "403"
-            assert exc_info.value.param == "access_groups"
+            assert exc_info.value.param == "litellm_params"
             mock_update.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -1433,6 +1445,10 @@ class TestModelManagementAuthChecks:
             (None, {"litellm_params": {"model": "openai/gpt-5.4-nano"}}),
             (None, {"litellm_params": {"model": "openai/gpt-5.4-nano", "api_base": ""}}),
             ("https://api.openai.com/v1", {"litellm_params": {"api_base": "https://api.openai.com/v1"}}),
+            ("https://api.openai.com/v1", {"litellm_params": {"api_base": "https://api.openai.com/v1/", "rpm": 10}}),
+            (None, {"litellm_params": {"custom_llm_provider": "openai", "rpm": 10}}),
+            (None, {"litellm_params": {"model": "gpt-5.4-nano", "custom_llm_provider": "openai"}}),
+            (None, {"litellm_params": {"custom_llm_provider": "", "region_name": ""}}),
             (
                 None,
                 {
@@ -1452,6 +1468,103 @@ class TestModelManagementAuthChecks:
         model_id = "access-group-same-backend-test"
         with self._patched_model_write(
             self._grouped_team_model(model_id, stored_api_base), RuntimeError("reached the model write")
+        ) as mock_update:
+            with pytest.raises(Exception, match="reached the model write"):
+                await patch_model(
+                    model_id=model_id,
+                    patch_data=PatchModelRequest.model_validate(body),
+                    user_api_key_dict=self.team_admin_user,
+                )
+            mock_update.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("base_url", "https://backend.example/v1"),
+            ("aws_bedrock_runtime_endpoint", "https://backend.example"),
+            ("aws_bedrock_control_plane_endpoint", "https://backend.example"),
+            ("aws_sts_endpoint", "https://backend.example"),
+            ("s3_endpoint_url", "https://backend.example"),
+            ("sagemaker_base_url", "https://backend.example"),
+            ("deployment_url", "https://backend.example"),
+            ("github_copilot_host", "backend.example"),
+            ("gigachat_auth_url", "https://backend.example"),
+            ("token_exchange_endpoint", "https://backend.example"),
+            ("anthropic_keycloak_token_url", "https://backend.example"),
+            ("region_name", "eu-west-1"),
+            ("aws_region_name", "eu-west-1"),
+            ("vertex_project", "another-project"),
+            ("vertex_location", "europe-west4"),
+            ("vertex_ai_project", "another-project"),
+            ("vertex_ai_location", "europe-west4"),
+            ("watsonx_region_name", "eu-de"),
+            ("oci_region", "eu-frankfurt-1"),
+            ("account_id", "another-account"),
+            ("aws_bedrock_project_id", "another-project"),
+            ("workspace_id", "another-workspace"),
+            ("user_config", {"model_list": []}),
+        ],
+    )
+    async def test_patch_model_names_the_backend_field_a_team_admin_cannot_change_on_a_model_in_an_outside_group(
+        self, field: str, value: object
+    ):
+        from litellm.proxy.management_endpoints.model_management_endpoints import (
+            patch_model,
+        )
+
+        model_id = "access-group-backend-field-test"
+        with self._patched_model_write(self._grouped_team_model(model_id)) as mock_update:
+            with pytest.raises(ProxyException) as exc_info:
+                await patch_model(
+                    model_id=model_id,
+                    patch_data=PatchModelRequest.model_validate({"litellm_params": {field: value}}),
+                    user_api_key_dict=self.team_admin_user,
+                )
+            assert exc_info.value.code == "403"
+            assert f"change {field} on" in exc_info.value.message
+            mock_update.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_patch_model_refuses_a_team_admin_repointing_a_model_an_access_group_lists(self):
+        from litellm.proxy.management_endpoints.model_management_endpoints import (
+            patch_model,
+        )
+
+        model_id = "listed-model-repoint-test"
+        with self._patched_model_write(
+            self._grouped_team_model(model_id, access_groups=None), listing_access_group=MagicMock()
+        ) as mock_update:
+            with pytest.raises(ProxyException) as exc_info:
+                await patch_model(
+                    model_id=model_id,
+                    patch_data=PatchModelRequest.model_validate({"litellm_params": {"model": "openai/gpt-5.4-mini"}}),
+                    user_api_key_dict=self.team_admin_user,
+                )
+            assert exc_info.value.code == "403"
+            assert "an access group lists" in exc_info.value.message
+            mock_update.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("listed", "body"),
+        [
+            (False, {"litellm_params": {"model": "openai/gpt-5.4-mini"}}),
+            (True, {"litellm_params": {"rpm": 10}}),
+        ],
+    )
+    async def test_patch_model_lets_a_team_admin_repoint_an_unlisted_model_or_edit_a_listed_one_in_place(
+        self, listed: bool, body: dict[str, object]
+    ):
+        from litellm.proxy.management_endpoints.model_management_endpoints import (
+            patch_model,
+        )
+
+        model_id = "listed-model-edit-test"
+        with self._patched_model_write(
+            self._grouped_team_model(model_id, access_groups=None),
+            RuntimeError("reached the model write"),
+            listing_access_group=MagicMock() if listed else None,
         ) as mock_update:
             with pytest.raises(Exception, match="reached the model write"):
                 await patch_model(
