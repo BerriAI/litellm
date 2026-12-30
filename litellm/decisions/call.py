@@ -1890,7 +1890,7 @@ _FIELDS_DROP_PARAMS_KEEPS: Final = frozenset(("model", "input", "questions"))
 _MAX_NATIVE_RESENDS: Final = 2
 _SENT_BODY_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _DROP_PARAMS_HINT: Final = (
-    "To drop it, set `litellm.drop_params=True` or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
+    "To drop it, set `drop_params: true` in the request, in the deployment's litellm_params, or under litellm_settings."
 )
 
 

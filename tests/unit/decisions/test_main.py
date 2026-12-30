@@ -8561,6 +8561,11 @@ def test_openai_rejects_a_request_whose_only_input_is_a_dropped_pdf(
     assert not route.called
 
 
+_DROP_PARAMS_HINT: Final = (
+    "To drop it, set `drop_params: true` in the request, in the deployment's litellm_params, or under litellm_settings."
+)
+
+
 def _unknown_parameter_error(param: str) -> Mapping[str, object]:
     # The 400 body OpenAI's and Azure's /v1/decisions send for a field they do not know, read live 2026-12-29
     return {
@@ -8734,7 +8739,7 @@ async def test_without_drop_params_the_providers_unknown_parameter_400_comes_bac
         )
 
     assert route.call_count == 1
-    assert "Unknown parameter: 'instructions'. To drop it, set `litellm.drop_params=True`" in caught.value.message
+    assert f"Unknown parameter: 'instructions'. {_DROP_PARAMS_HINT}" in caught.value.message
     assert caught.value.status_code == 400
 
 

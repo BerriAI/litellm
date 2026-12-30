@@ -3294,6 +3294,9 @@ _NATIVE_PROVIDER_DEPLOYMENTS: Final[tuple[tuple[Mapping[str, object], str], ...]
     ({"model": "azure/luna-deployment", "api_base": "https://decisions.openai.azure.com"}, _AZURE_UPSTREAM),
 )
 _UPSTREAM_REQUEST_ID: Final = "req_litellm_qa_upstream"
+_DROP_PARAMS_HINT: Final = (
+    "To drop it, set `drop_params: true` in the request, in the deployment's litellm_params, or under litellm_settings."
+)
 
 
 def _provider_400(param: str, code: str) -> Mapping[str, object]:
@@ -3347,6 +3350,25 @@ def test_a_providers_400_keeps_the_providers_headers_with_or_without_the_drop_pa
     assert upstream.call_count == 1
     assert response.status_code == 400, response.text
     assert response.headers["llm_provider-x-request-id"] == _UPSTREAM_REQUEST_ID
+
+
+
+@pytest.mark.parametrize(("deployment", "upstream_url"), _NATIVE_PROVIDER_DEPLOYMENTS, ids=("openai", "azure"))
+def test_the_drop_params_hint_reaches_a_proxy_client_intact(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment: Mapping[str, object],
+    upstream_url: str,
+) -> None:
+    _route_decider_to_a_400(
+        monkeypatch, respx_mock, deployment, upstream_url, _provider_400("instructions", "unknown_parameter")
+    )
+
+    response: Final = client.post("/v1/decisions", json=_native_request(instructions="Be terse."))
+
+    assert response.status_code == 400, response.text
+    assert _DROP_PARAMS_HINT in response.json()["error"]["message"]
 
 
 def _hide_secrets() -> CustomGuardrail:
