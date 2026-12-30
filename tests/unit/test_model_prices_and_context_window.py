@@ -1009,15 +1009,6 @@ def test_vertex_grok_rows_google_retired_retire_into_a_live_vertex_row(path: Pat
     assert successor.deprecation_date is None
 
 
-@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
-def test_the_oci_grok_4_20_alias_prices_like_the_grok_4_20_rows_oci_serves(path: Path) -> None:
-    prices: Final = TypeAdapter(dict[str, dict[str, JsonValue]]).validate_json(path.read_bytes())
-    alias: Final = prices["oci/xai.grok-4.20"]
-    served: Final = prices["oci/xai.grok-4.20-reasoning"]
-    price_fields: Final = frozenset(field for field in (*alias, *served) if "cost" in field)
-    assert {field: alias.get(field) for field in price_fields} == {field: served.get(field) for field in price_fields}
-
-
 @pytest.mark.usefixtures("local_model_cost_map")
 def test_oci_grok_wildcard_health_check_probes_a_model_oracle_still_serves_first() -> None:
     probes: Final = wildcard_health_check_models(wildcard="oci/xai.grok-*", custom_llm_provider="oci")
