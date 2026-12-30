@@ -1,5 +1,5 @@
 import json
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from typing import Final
 
 import httpx
@@ -7,6 +7,7 @@ import pytest
 import respx
 
 import litellm
+from litellm import Router
 
 _XAI_CHAT_URL: Final = "https://api.x.ai/v1/chat/completions"
 _PROVIDER_USAGE: Final = {"prompt_tokens": 1283, "completion_tokens": 268, "total_tokens": 1551}
@@ -35,14 +36,19 @@ def _httpx_transport(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 async def _streamed_usage(extra_body: Mapping[str, object]) -> Mapping[str, object]:
-    stream: Final = await litellm.anthropic.messages.acreate(
-        model="xai/grok-4.7-latest",
-        api_key="fake-key",
-        max_tokens=256,
-        stream=True,
-        messages=[{"role": "user", "content": "How many sheep are left?"}],
-        extra_body=dict(extra_body),
+    return await _message_delta_usage(
+        await litellm.anthropic.messages.acreate(
+            model="xai/grok-4.7-latest",
+            api_key="fake-key",
+            max_tokens=256,
+            stream=True,
+            messages=[{"role": "user", "content": "How many sheep are left?"}],
+            extra_body=dict(extra_body),
+        )
     )
+
+
+async def _message_delta_usage(stream: AsyncIterator[bytes]) -> Mapping[str, object]:
     sse: Final = b"".join([chunk async for chunk in stream])
     events: Final = [
         json.loads(line.removeprefix(b"data: ")) for line in sse.splitlines() if line.startswith(b"data: ")
@@ -67,6 +73,38 @@ async def test_extra_body_stream_options_cannot_turn_off_the_provider_usage_a_br
     respx_mock.post(_XAI_CHAT_URL).mock(side_effect=_provider_stream)
 
     usage: Final = await _streamed_usage({"stream_options": stream_options})
+
+    assert usage["input_tokens"] == _PROVIDER_USAGE["prompt_tokens"]
+    assert usage["output_tokens"] == _PROVIDER_USAGE["completion_tokens"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=True)
+async def test_a_deployments_extra_body_stream_options_cannot_turn_off_the_provider_usage_a_bridged_stream_bills(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post(_XAI_CHAT_URL).mock(side_effect=_provider_stream)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "grok",
+                "litellm_params": {
+                    "model": "xai/grok-4.7-latest",
+                    "api_key": "fake-key",
+                    "extra_body": {"stream_options": {"include_obfuscation": False}},
+                },
+            }
+        ]
+    )
+
+    usage: Final = await _message_delta_usage(
+        await router.aanthropic_messages(
+            model="grok",
+            max_tokens=256,
+            stream=True,
+            messages=[{"role": "user", "content": "How many sheep are left?"}],
+        )
+    )
 
     assert usage["input_tokens"] == _PROVIDER_USAGE["prompt_tokens"]
     assert usage["output_tokens"] == _PROVIDER_USAGE["completion_tokens"]
