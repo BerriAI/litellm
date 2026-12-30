@@ -338,7 +338,6 @@ _MESSAGES_FIELDS_WITHOUT_RESPONSES_EQUIVALENT: Final = {
     "top_k": 5,
     "cache_control": {"type": "ephemeral"},
     "speed": "standard",
-    "inference_geo": "us",
     "server_timeout_minutes": 5,
 }
 
@@ -382,6 +381,7 @@ async def test_messages_fields_without_a_responses_equivalent_stay_out_of_the_br
     plain: Final = await sent_body(request_fields)
     assert plain["access_programs"] == {"cyber": "standard"}
     assert await sent_body({**request_fields, **_MESSAGES_FIELDS_WITHOUT_RESPONSES_EQUIVALENT}) == plain
+    assert await sent_body({**request_fields, "inference_geo": "us"}) == {**plain, "inference_geo": "us"}
 
 
 @respx.mock

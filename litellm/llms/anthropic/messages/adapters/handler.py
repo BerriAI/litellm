@@ -100,9 +100,11 @@ if TYPE_CHECKING:
 
 # Anthropic-only keys already mapped by the translator; strip on extra_kwargs re-merge.
 ANTHROPIC_ONLY_REQUEST_KEYS: Final[frozenset[str]] = frozenset({"output_config", "safeguards"})
+# Dropping one would answer from a region the caller ruled out, so the provider refuses it instead.
+_DATA_RESIDENCY_FIELDS: Final[frozenset[str]] = frozenset({"inference_geo"})
 _MESSAGES_FIELDS_WITHOUT_RESPONSES_EQUIVALENT: Final = frozenset(
     AnthropicMessagesRequestOptionalParams.__annotations__
-).difference(ResponsesAPIOptionalRequestParams.__annotations__, OPENAI_CHAT_COMPLETION_PARAMS)
+).difference(ResponsesAPIOptionalRequestParams.__annotations__, OPENAI_CHAT_COMPLETION_PARAMS, _DATA_RESIDENCY_FIELDS)
 _REQUEST_KWARGS: Final = TypeAdapter(Mapping[str, object])
 _PREPARED_REQUEST_PARAMS: Final = frozenset(
     {
