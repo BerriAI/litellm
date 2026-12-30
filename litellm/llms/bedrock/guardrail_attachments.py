@@ -49,6 +49,7 @@ _NestedToolBlocks: TypeAlias = Callable[
 ]
 
 NO_ATTACHMENTS: Final = RequestAttachments(images=(), unscannable=())
+_DATA_URI_SCHEME: Final = "data:"
 
 _IMAGE_FORMAT_BY_MIME: Final[Mapping[str, BedrockImageFormat]] = MappingProxyType(
     {"image/png": "png", "image/jpeg": "jpeg", "image/jpg": "jpeg"}
@@ -399,10 +400,10 @@ def _converse_document_parts(source: Mapping[str, object]) -> tuple[str, ...] | 
 
 
 def _classify_data_uri(url: object, label: str) -> _Image | _Unscannable:
-    if not isinstance(url, str) or not url.startswith("data:"):
+    if not isinstance(url, str) or url[: len(_DATA_URI_SCHEME)].lower() != _DATA_URI_SCHEME:
         return _Unscannable(f"{label} (remote URL or file id)")
     header, _, payload = url.partition(",")
-    params: Final = header.removeprefix("data:").lower().split(";")
+    params: Final = header[len(_DATA_URI_SCHEME) :].lower().split(";")
     if "base64" not in params[1:]:
         return _Unscannable(f"{label} (not base64)")
     return _classify_base64(params[0], payload, label)

@@ -790,6 +790,10 @@ def test_systemone_always_sends_images_so_they_are_checked_without_state(call_ty
     "images, scanned, unscannable",
     [
         pytest.param([f"data:image/png;base64,{PNG_B64}"], (_png_item(),), (), id="png-data-url"),
+        pytest.param([f"DATA:image/png;base64,{PNG_B64}"], (_png_item(),), (), id="png-data-url-uppercase-scheme"),
+        pytest.param(
+            [f"Data:image/webp;base64,{WEBP_B64}"], (), ("image (image/webp)",), id="webp-data-url-mixed-case-scheme"
+        ),
         pytest.param([{"content_type": "image/jpeg", "base64": JPEG_B64}], (_jpeg_item(),), (), id="jpeg"),
         pytest.param([f"data:image/webp;base64,{WEBP_B64}"], (), ("image (image/webp)",), id="webp-data-url"),
         pytest.param([{"content_type": "image/gif", "base64": GIF_B64}], (), ("image (image/gif)",), id="gif"),
