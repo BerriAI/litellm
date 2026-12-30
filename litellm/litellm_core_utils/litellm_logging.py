@@ -525,9 +525,10 @@ _REQUEST_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _RESPONSE_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO_CUSTOM_PRICING_KEYS: Final[frozenset[str]] = _CUSTOM_PRICING_KEYS | DEPLOYMENT_SCOPED_PRICING_FIELDS
 _LOGGING_OWNED_BILLING_FIELDS: Final = frozenset(
-    {"failed_attempts_billed_on_success", "refused_tool_rounds", "cache_hit"}
+    {"failed_attempts_billed_on_success", "failed_attempt_deployments_billed_on_success", "cache_hit"}
 )
 COMBINED_USAGE_BILLING_KWARGS: Final = frozenset({"failed_attempts_billed_on_success", "continued_partial_usage"})
+COMPLETED_INTERACTION_EVENT_TYPES: Final = frozenset({"interaction.completed", "interaction.complete"})
 
 
 def _without_logging_owned_billing_fields(request_fields: Mapping[str, object]) -> Mapping[str, object]:
@@ -1492,6 +1493,10 @@ def _router_model_infos(litellm_params: object) -> Iterator[Mapping[str, object]
         yield as_str_mapping((as_str_mapping(params.get(key)) or {}).get("model_info")) or {}
 
 
+def router_model_id(litellm_params: object) -> str | None:
+    return next((str(info["id"]) for info in _router_model_infos(litellm_params) if info.get("id") is not None), None)
+
+
 def priced_router_model_id(litellm_params: object) -> str | None:
     info: Final = next((info for info in _router_model_infos(litellm_params) if info.get("id") is not None), None)
     if info is None:
@@ -1859,6 +1864,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stash_failure_logged: bool = False
         self._stash_billed_by_continuation: bool = False
         self._failed_attempts_owed_on_success: tuple[ServedRound, ...] = ()
+        self._failed_attempt_deployments_owed_on_success: tuple[str | None, ...] = ()
         self._owes_discarded_success: bool = False
         self._failure_logged_cost_owed_on_success: float = 0.0
         self.failed_attempts_billed_on_success: tuple[ServedRound, ...] = ()
@@ -4123,6 +4129,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 start_time=start_time,
                 end_time=end_time,
                 cache_hit=cache_hit,
+                ends_stream=True,
                 **kwargs,
             )
             return
@@ -4145,6 +4152,7 @@ class Logging(LiteLLMLoggingBaseClass):
             end_time=end_time,
             cache_hit=cache_hit,
             for_async_request=True,
+            ends_stream=True,
             **kwargs,
         )
 
@@ -4426,7 +4434,7 @@ class Logging(LiteLLMLoggingBaseClass):
         )
         if not owed_on_success or billed_by_continuation:
             return
-        self._failed_attempts_owed_on_success = (*self._failed_attempts_owed_on_success, attempt)
+        self._owe_failed_attempt_on_success(attempt)
         if failure_logged:
             self._failure_logged_cost_owed_on_success = self._failure_logged_cost_owed_on_success + attempt[1]
 
@@ -4529,18 +4537,22 @@ class Logging(LiteLLMLoggingBaseClass):
             self._route_priced_cost = None
             self.model_call_details.pop("response_cost", None)
             self._owes_discarded_success = True
-            self.model_call_details["refused_tool_rounds"] = (
-                *self.model_call_details.get("refused_tool_rounds", ()),
-                *(usage for usage, _ in served[1:]),
-            )
         if not served:
             return True
         self.model_call_details["failed_attempts_usage"] = (
             *self.model_call_details.get("failed_attempts_usage", ()),
             *served,
         )
-        self._failed_attempts_owed_on_success = (*self._failed_attempts_owed_on_success, *served)
+        for attempt in served:
+            self._owe_failed_attempt_on_success(attempt)
         return True
+
+    def _owe_failed_attempt_on_success(self, attempt: ServedRound) -> None:
+        self._failed_attempts_owed_on_success = (*self._failed_attempts_owed_on_success, attempt)
+        self._failed_attempt_deployments_owed_on_success = (
+            *self._failed_attempt_deployments_owed_on_success,
+            router_model_id(self._model_call_details_view.get("litellm_params")),
+        )
 
     def unpark_success_log(self) -> bool:
         if self.deferred_success_result is None or self.enqueue_deferred_logging is None:
@@ -4596,6 +4608,9 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details.pop("failed_attempts_usage", None)
         self.failed_attempts_billed_on_success = failed_attempts
         self.model_call_details["failed_attempts_billed_on_success"] = failed_attempts
+        self.model_call_details["failed_attempt_deployments_billed_on_success"] = (
+            self._failed_attempt_deployments_owed_on_success
+        )
         self.model_call_details["combined_usage_object"] = BaseTokenUsageProcessor.combine_usage_objects(
             usage_objects=[
                 usage for usage in (own_usage, *(usage for usage, _ in failed_attempts)) if usage is not None
@@ -4709,6 +4724,13 @@ class Logging(LiteLLMLoggingBaseClass):
     @property
     def failed_attempts_owed_on_success(self) -> tuple[ServedRound, ...]:
         return self._failed_attempts_owed_on_success
+
+    def round_recorded_for_failure(self) -> ServedRound | None:
+        usage: Final = self._model_call_details_view.get("combined_usage_object")
+        response_cost: Final = self._model_call_details_view.get("response_cost")
+        if not isinstance(usage, Usage):
+            return None
+        return usage, float(response_cost) if isinstance(response_cost, (int, float)) else 0.0
 
     def record_served_rounds_for_failure(self, served_rounds: tuple[ServedRound, ...]) -> None:
         if not served_rounds:
@@ -5460,7 +5482,7 @@ class Logging(LiteLLMLoggingBaseClass):
             or isinstance(logging_result, ExtractionResponse)
             or (
                 isinstance(logging_result, InteractionsAPIResponse)
-                and logging_result.usage is not None
+                and (logging_result.usage is not None or logging_result.status == "completed")
                 and self._is_interactions_create_call_type()
             )
             or isinstance(logging_result, dict)
@@ -5484,9 +5506,10 @@ class Logging(LiteLLMLoggingBaseClass):
         (``create_interaction``/``acreate_interaction``); the SDK sets it from
         the decorated function name (``create``/``acreate``).
 
-        Recognition additionally requires a usage block (checked at the call
-        site): a ``background=true`` create returns ``in_progress`` without
-        usage, and billing it would write a $0 spend log under the interaction
+        Recognition additionally requires a usage block or a ``completed``
+        status (checked at the call site): a song is billed per output and
+        Vertex returns it without usage, while a ``background=true`` create
+        returns ``in_progress`` without usage, and billing it would write a $0 spend log under the interaction
         id that collides with the row the background poll task writes once the
         interaction completes (see
         ``litellm.interactions.background_cost_polling``).
@@ -5625,10 +5648,14 @@ class Logging(LiteLLMLoggingBaseClass):
         cache_hit: bool | None = None,
         *,
         for_async_request: bool = False,
+        ends_stream: bool = False,
         **kwargs: object,  # kwargs-ok: forwarded to _success_handler_body
     ) -> None:
         """Restores trace_id/session_id contextvars once this attempt's own success
-        logging (including any nested calls its callbacks trigger) is fully done."""
+        logging (including any nested calls its callbacks trigger) is fully done.
+
+        ``ends_stream`` marks a stream's one end-of-stream log, which still reaches callbacks that skip chunk logs
+        when the response builder failed and the result is a chunk carrying best-effort usage."""
         try:
             with post_response_phase(), outside_mirrored_call(), self._parent_otel_span_anchored():
                 return self._success_handler_body(
@@ -5637,7 +5664,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     end_time=end_time,
                     cache_hit=cache_hit,
                     for_async_request=for_async_request,
-                    ends_stream=False,
+                    ends_stream=ends_stream,
                     request_snapshot=_NO_REQUEST_SNAPSHOT,
                     **kwargs,
                 )
@@ -5662,13 +5689,7 @@ class Logging(LiteLLMLoggingBaseClass):
             self._restore_correlation_context()
 
     def stream_end_success_handler(self, result: object, cache_hit: bool | None) -> None:
-        """The stream wrapper's one end-of-stream log, which still reaches callbacks that skip chunk logs
-        when the response builder failed and the result is a chunk carrying best-effort usage."""
-        try:
-            with post_response_phase(), outside_mirrored_call(), self._parent_otel_span_anchored():
-                self._success_handler_body(result=result, cache_hit=cache_hit, ends_stream=True)
-        finally:
-            self._restore_correlation_context()
+        self.success_handler(result, cache_hit=cache_hit, ends_stream=True)
 
     def _litellm_metadata_flag_is_set(self, key: str) -> bool:
         litellm_metadata: Final = (self.litellm_params or {}).get("litellm_metadata")
@@ -7746,7 +7767,7 @@ class Logging(LiteLLMLoggingBaseClass):
         """
         completed: Final = (
             InteractionsAPIResponse.model_validate(result.interaction)
-            if result.event_type == "interaction.completed" and result.interaction is not None
+            if result.event_type in COMPLETED_INTERACTION_EVENT_TYPES and result.interaction is not None
             else InteractionsAPIResponse.model_validate(
                 result.model_dump(
                     exclude={

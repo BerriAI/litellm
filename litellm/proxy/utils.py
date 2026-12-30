@@ -117,6 +117,7 @@ from litellm.proxy.common_utils.fips import fips_mode_active
 from litellm.proxy.common_utils.hook_cache import HookCache
 from litellm.proxy.common_utils.openai_error_payload import (
     attribute_of,
+    callback_response_headers,
     error_status_code,
     litellm_call_id_headers,
     openai_shaped_proxy_exception,
@@ -2872,6 +2873,16 @@ class _PostCallGuardrails:
         return self.parallel_view
 
 
+def _merge_as_latest(
+    merged: dict[str, object],  # mutable-ok: the live mapping a hook run's callbacks merge into
+    added: Mapping[str, object],
+) -> None:
+    latest: Final = dict(added)
+    for name in latest:
+        _ = merged.pop(name, None)
+    merged.update(latest)
+
+
 class HookRunFields(LiveFields, Generic[_T]):
     __slots__ = ("_kwargs", "_run", "_slot")
 
@@ -2914,7 +2925,7 @@ class HookRunFields(LiveFields, Generic[_T]):
         current: Final = self._run.response
         if not isinstance(current, dict):
             raise InvalidPatchError(f"{self._slot.value} holds no mapping here, so keys cannot be merged into it")
-        cast("dict[str, object]", current).update(keys)  # cast-ok: merged headers are str-keyed
+        _merge_as_latest(cast("dict[str, object]", current), keys)  # cast-ok: merged headers are str-keyed
 
 
 _NO_KWARGS: Final[Mapping[str, object]] = MappingProxyType({})
@@ -6211,15 +6222,16 @@ class ProxyLogging:
     ) -> dict[str, str]:
         """
         Calls async_post_call_response_headers_hook on all CustomLogger callbacks.
-        Merges all returned header dicts (later callbacks override earlier ones).
+        Merges all returned header dicts (later callbacks override earlier ones, whatever case they spell a name in).
 
         Returns:
-            Dict[str, str]: Merged headers from all callbacks.
+            Dict[str, str]: Merged headers from all callbacks, under lowercase names. Set-Cookie keeps its spelling,
+                since a response can carry several. Headers HTTP cannot carry are left out.
         """
-        merged_headers: Final[dict[str, str]] = {}  # mutable-ok: callbacks merge their headers into it
+        merged_headers: Final[dict[str, object]] = {}  # mutable-ok: callbacks merge their headers into it
         caps: Final = ProxyLogging.callback_capabilities()
         if not caps.has_post_call_response_headers and not caps.has_v2:
-            return merged_headers
+            return {}
 
         try:
             litellm_call_info: Final = self._build_litellm_call_info(data=data, response=response)
@@ -6243,11 +6255,11 @@ class ProxyLogging:
             )
         except Exception as e:
             verbose_proxy_logger.exception("Error in post_call_response_headers_hook: %s", str(e))
-        return merged_headers
+        return callback_response_headers(merged_headers)
 
     async def _response_headers_one(
         self,
-        merged_headers: dict[str, str],  # mutable-ok: the merged headers this hook returns
+        merged_headers: dict[str, object],  # mutable-ok: the merged headers this hook returns
         data: dict[str, object],  # mutable-ok: same request-payload shape as post_call_response_headers_hook's
         user_api_key_dict: UserAPIKeyAuth,
         response: object,
@@ -6276,7 +6288,7 @@ class ProxyLogging:
             )
         )
         if result is not None:
-            merged_headers.update(result)
+            _merge_as_latest(merged_headers, result)
 
     @staticmethod
     def filters_listed_models() -> bool:
@@ -11902,11 +11914,7 @@ def join_paths(base_path: str, route: str) -> str:
 
 def get_custom_url(request_base_url: str, route: str | None = None) -> str:
     # Use environment variable value, otherwise use URL from request
-    server_base_url: Final = get_proxy_base_url()
-    if server_base_url is not None:
-        base_url = server_base_url
-    else:
-        base_url = request_base_url
+    base_url: Final = get_proxy_base_url() or request_base_url
 
     # get_request_root_path() returns the prefix the router is actually
     # resolving this request under: the matched SERVER_ROOT_PATHS entry when
@@ -11920,7 +11928,7 @@ def get_custom_url(request_base_url: str, route: str | None = None) -> str:
         get_request_root_path,
     )
 
-    server_root_path: Final = get_request_root_path()
+    server_root_path: Final = get_request_root_path().rstrip("/")
     if route is not None:
         if server_root_path != "":
             # First join base_url with server_root_path, then with route

@@ -75,7 +75,7 @@ from litellm.integrations.custom_prompt_management import CustomPromptManagement
 from litellm.integrations.opentelemetry import OpenTelemetry
 from litellm.integrations.otel.logger import OpenTelemetryV2
 from litellm.integrations.prompt_cache_alerts.detector import PromptCacheAlertLogger
-from litellm.litellm_core_utils import litellm_logging, streaming_handler
+from litellm.litellm_core_utils import litellm_logging, streaming_handler, thread_pool_executor
 from litellm.litellm_core_utils.litellm_logging import (
     BilledRoundsSpend,
     Logging,
@@ -9420,6 +9420,69 @@ def test_a_sync_stream_whose_response_builder_fails_calls_a_success_callback_fun
     assert calls == ["ModelResponseStream"]
 
 
+def test_stream_end_success_handler_sends_a_chunk_to_a_string_callback_integration_once(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    integration: Final = _SyncStringCallbackIntegrationRecorder()
+    monkeypatch.setattr(litellm_logging, "promptLayerLogger", integration, raising=False)
+    monkeypatch.setattr("litellm.utils.callback_list", ["promptlayer"])
+    monkeypatch.setattr(litellm, "success_callback", ["promptlayer"])
+    logging_obj: Final = Logging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="completion",
+        start_time=dt_object(2026, 1, 1),
+        litellm_call_id="stream-end",
+        function_id="stream-end",
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-4o", user=None, optional_params={}, litellm_params={"litellm_call_id": "stream-end"}
+    )
+
+    logging_obj.stream_end_success_handler(ModelResponseStream(), None)
+
+    assert integration.logged_responses == ["ModelResponseStream"]
+
+
+@pytest.mark.parametrize(
+    ("callback", "integration_global"),
+    [
+        ("promptlayer", "promptLayerLogger"),
+        ("athina", "athinaLogger"),
+        ("wandb", "weightsBiasesLogger"),
+        ("traceloop", "traceloopLogger"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_async_stream_whose_response_builder_fails_sends_a_string_callback_integration_one_success(
+    monkeypatch: pytest.MonkeyPatch, callback: str, integration_global: str
+):
+    integration: Final = _SyncStringCallbackIntegrationRecorder()
+
+    def fail_to_build(**_: object) -> None:
+        raise ValueError("assembly failed")
+
+    monkeypatch.setattr(litellm_logging, integration_global, integration, raising=False)
+    monkeypatch.setattr("litellm.utils.callback_list", [callback])
+    monkeypatch.setattr(thread_pool_executor, "executor", _InlineExecutor())
+    monkeypatch.setattr(litellm, "stream_chunk_builder", fail_to_build)
+    monkeypatch.setattr(litellm, "success_callback", [callback])
+
+    stream: Final = await litellm.acompletion(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="Hello there, how are you today?",
+        stream=True,
+    )
+    assert isinstance(stream, litellm.CustomStreamWrapper)
+    async for _ in stream:
+        pass
+    await stream.logging_obj.stream_success_logged()
+
+    assert integration.logged_responses == ["ModelResponseStream"]
+
+
 @pytest.mark.asyncio
 async def test_async_success_handler_sets_standard_logging_object_for_streaming_pass_through():
     """
@@ -12035,13 +12098,18 @@ async def test_refused_tool_rounds_stay_on_the_row_but_out_of_the_answering_depl
     now: Final = datetime.datetime(2026, 1, 1, 12, 0, tzinfo=datetime.timezone.utc)
     monkeypatch.setattr(lowest_tpm_rpm_v2, "get_utc_datetime", lambda: now)
     deployment: Final = "anthropic/claude-haiku-5-5"
-    model_info: Final = {"id": "answering", "tpm_counts_cached_tokens": counts_cached_tokens}
-    logging_obj: Final = _anthropic_messages_logging_obj()
-    logging_obj.update_from_kwargs(
-        kwargs={},
-        optional_params={},
-        litellm_params={"metadata": {"model_group": "answer", "deployment": deployment, "model_info": model_info}},
+    refusing, answering = (
+        {
+            "metadata": {
+                "model_group": served_by,
+                "deployment": deployment,
+                "model_info": {"id": served_by, "tpm_counts_cached_tokens": counts_cached_tokens},
+            }
+        }
+        for served_by in ("refusing", "answering")
     )
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.update_from_kwargs(kwargs={}, optional_params={}, litellm_params=refusing)
     logging_obj.stream = False
     logging_obj.defer_async_logging = True
     logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
@@ -12050,6 +12118,7 @@ async def test_refused_tool_rounds_stay_on_the_row_but_out_of_the_answering_depl
         _schedule_async_success_logging(logging_obj, refused, now, now, False)
         logging_obj.record_tool_loop_reply(refused)
     logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+    logging_obj.update_from_kwargs(kwargs={}, optional_params={}, litellm_params=answering)
     logging_obj._success_handler_helper_fn(result=_upstream_messages_reply({"input_tokens": 12, "output_tokens": 7}))
 
     fields: Final = logging_obj.model_call_details
@@ -12060,8 +12129,7 @@ async def test_refused_tool_rounds_stay_on_the_row_but_out_of_the_answering_depl
     await lowest_tpm_rpm_v2.LowestTPMLoggingHandler_v2(usage=routing).async_log_success_event(fields, {}, now, now)
     await ModelRateLimitingCheck(usage=limits, clock=lambda: now).async_log_success_event(fields, {}, now, now)
     minute: Final = UsageCounter.for_deployment("answering", deployment, "tpm", "12-00")
-    minute_tokens: Final = 145 + 19 if counts_cached_tokens else 105 + 19
-    assert (routing.get_local(minute), limits.get_local(minute)) == (minute_tokens, minute_tokens)
+    assert (routing.get_local(minute), limits.get_local(minute)) == (19, 19)
 
 
 @pytest.mark.parametrize("bridged", [False, True])
@@ -12114,6 +12182,7 @@ def test_a_refused_tool_loop_priced_per_second_pays_for_the_time_it_took(
         ({"percentage": 0.1}, {}, 1.1, 0.0),
         ({"fixed_amount": 0.5}, {}, 1.0, 0.5),
         ({}, {"edenai": 0.2}, 0.8, 0.0),
+        ({}, {"edenai": 1.0}, 0.0, 0.0),
     ],
 )
 def test_a_discarded_reply_on_a_deployment_with_its_own_price_pays_that_price_and_not_the_stated_cost(
@@ -12151,6 +12220,34 @@ def test_a_discarded_reply_on_a_deployment_with_its_own_price_pays_that_price_an
     assert sum(cost for _, cost in logging_obj.failed_attempts_owed_on_success) == pytest.approx(
         15 * own_price * factor * (tool_rounds + 1) + fee
     )
+
+
+@pytest.mark.parametrize("price,discount", [(0.0, 0.0), (0.001, 1.0), (0.001, 0.2)])
+def test_a_discarded_reply_priced_through_its_base_model_does_not_pay_the_stated_cost(
+    monkeypatch: pytest.MonkeyPatch, price: float, discount: float
+) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    monkeypatch.setattr(litellm, "cost_discount_config", {"edenai": discount})
+    rates: Final = {"input_cost_per_token": price, "output_cost_per_token": price}
+    monkeypatch.setitem(litellm.model_cost, "listed-model", {**rates, "litellm_provider": "edenai", "mode": "chat"})
+    now: Final = datetime.datetime.now()
+    refused: Final = _upstream_messages_reply({"input_tokens": 11, "output_tokens": 2})
+    logging_obj: Final = _logging_obj_answered_by(refused, False, "edenai")
+    logging_obj.update_from_kwargs(
+        kwargs={},
+        optional_params={},
+        litellm_params={"metadata": {"model_info": {"id": "based-deployment", "base_model": "listed-model"}}},
+    )
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    logging_obj.record_upstream_charge(0.03)
+    _schedule_async_success_logging(logging_obj, refused, now, now, False)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == [
+        pytest.approx(13 * price * (1 - discount))
+    ]
 
 
 def test_a_tool_loop_an_ordinary_error_ended_is_not_charged_for_a_later_refusal() -> None:
@@ -12809,6 +12906,20 @@ def test_interactions_response_is_recognized_for_logging(call_type):
         status="completed",
         usage=dict(INTERACTIONS_USAGE_BLOCK),
     )
+    assert logging_obj._is_recognized_call_type_for_logging(logging_result=response) is True
+
+
+@pytest.mark.parametrize("call_type", ["create", "acreate", "create_interaction", "acreate_interaction"])
+def test_a_completed_interaction_that_reports_no_usage_is_recognized_for_logging(call_type):
+    from litellm.types.interactions import InteractionsAPIResponse
+
+    logging_obj = _interactions_logging_obj(stream=False, call_type=call_type)
+    response = InteractionsAPIResponse(
+        model="lyria-3-clip-preview",
+        status="completed",
+        outputs=[{"type": "audio", "mime_type": "audio/mpeg", "data": "c29uZw=="}],
+    )
+
     assert logging_obj._is_recognized_call_type_for_logging(logging_result=response) is True
 
 

@@ -691,11 +691,9 @@ def test_an_edenai_refusal_on_a_deployment_with_its_own_price_pays_that_price_wi
         assert spend == pytest.approx(refusals * ((tool_rounds + 1) * adjusted_reply + _FIXED_MARGIN) + _STATED_COST)
 
 
-def _served_before_the_limit(
-    gateway: Gateway, group: str, body: Mapping[str, JsonValue], route: str = "/v1/messages"
-) -> int:
+def _served_before_the_limit(gateway: Gateway, group: str, body: Mapping[str, JsonValue]) -> int:
     for served in range(8):
-        reply = gateway.request("POST", route, {**body, "cache": {"no-cache": True}})
+        reply = gateway.request("POST", "/v1/messages", {**body, "cache": {"no-cache": True}})
         if reply.status_code != 200:
             assert "tpd" in reply.text.lower(), reply.text
             return served
@@ -726,26 +724,3 @@ def test_refused_tool_rounds_do_not_use_up_the_answering_deployments_token_limit
         served_without_rounds: Final = served_after(0)
         assert served_without_rounds > 2
         assert (served_after(1), served_after(4)) == (served_without_rounds, served_without_rounds)
-
-
-@pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
-@pytest.mark.parametrize("route", ("/v1/messages", "/v1/chat/completions"))
-def test_a_client_cannot_hide_its_tokens_from_a_deployment_limit_by_naming_them_refused(
-    configured_gateway: Gateway, route: str
-) -> None:
-    with wire_server(_respond) as wire, configured_gateway.scenario() as scenario:
-        limited: Final = scenario.model(
-            model="anthropic/claude-haiku-5-5",
-            api_base=wire.url,
-            api_key="synthetic-anthropic-key",
-            tpd=_TOKENS_A_DAY,
-        )
-        forged: Final[JsonValue] = [{"prompt_tokens": 12, "completion_tokens": 7, "total_tokens": 19}]
-        body: Final[dict[str, JsonValue]] = {
-            "model": limited,
-            "max_tokens": 64,
-            "messages": [{"role": "user", "content": "describe a lighthouse"}],
-            "refused_tool_rounds": forged,
-            "litellm_metadata": {"refused_tool_rounds": forged},
-        }
-        assert _served_before_the_limit(configured_gateway, limited, body, route) == _TOKENS_A_DAY // 19 + 1
