@@ -81,7 +81,7 @@ class _SyncRedisEval(Protocol):
 class _SyncRedisPipeline(Protocol):
     def set(self, name: str, value: int, *, ex: int) -> object: ...
 
-    def execute(self) -> object: ...
+    def execute(self, raise_on_error: bool = True) -> Sequence[object]: ...
 
 
 class _SyncRedisPipelines(Protocol):
@@ -1009,14 +1009,19 @@ class RedisCache(BaseCache):
     @_redis_circuit_breaker_guard_sync
     def set_present(self, keys: Sequence[str], ttl: int) -> None:
         """Write each of ``keys`` for ``ttl`` seconds with its own SET, all in one pipelined round trip, so a Redis
-        proxy routes every key to its own server."""
+        proxy routes every key to its own server. A refused write raises Redis's own reply, which redis-py would
+        otherwise prefix with the failing command's position in the pipeline."""
         client: Final[object] = getattr(self, "redis_client", None)
         if not has_attributes(client, _SyncRedisPipelines, "pipeline"):
             raise NotImplementedError("Redis client does not support pipelines")
         pipe: Final = client.pipeline(transaction=False)
         for key in keys:
             pipe.set(self.check_and_fix_namespace(key), 1, ex=ttl)
-        pipe.execute()
+        refused: Final = next(
+            (reply for reply in pipe.execute(raise_on_error=False) if isinstance(reply, Exception)), None
+        )
+        if refused is not None:
+            raise refused
 
     @_redis_circuit_breaker_guard_sync
     def batch_get_counts(self, key_list: list[str]) -> tuple[int | None, ...]:

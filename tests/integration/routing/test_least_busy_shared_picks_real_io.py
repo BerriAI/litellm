@@ -181,7 +181,11 @@ def _a_replica(redis: Redis) -> None:
     redis.execute_command("REPLICAOF", _HOST, str(allocate_port()))
 
 
-@pytest.mark.parametrize("refuse_writes", [_out_of_memory, _a_replica])
+def _too_few_replicas(redis: Redis) -> None:
+    redis.config_set("min-replicas-to-write", 1)
+
+
+@pytest.mark.parametrize("refuse_writes", [_out_of_memory, _a_replica, _too_few_replicas])
 async def test_a_pick_while_redis_refuses_writes_answers_with_the_shared_counts_and_reserves_nothing(
     redis_server: OwnedRedis, refuse_writes: Callable[[Redis], None]
 ) -> None:
@@ -655,7 +659,7 @@ async def _split_by_two_routers(
                 for router, name in zip(routers, names, strict=True)
             )
         )
-        await asyncio.to_thread(eventually, lambda: _settled(redis, group, deployment_ids), bool)
+        await asyncio.to_thread(eventually, lambda: _settled(redis, group, deployment_ids), bool, 30)
         return Counter(response._hidden_params["model_id"] for response in answered)
 
     with wire_server(_held_until_both_arrive(threading.Barrier(2, timeout=60))) as upstream:
