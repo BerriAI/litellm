@@ -23,7 +23,7 @@ from psycopg.rows import class_row
 from litellm.constants import SPEND_LOG_PARTITION_PRECREATE_AHEAD
 from litellm.proxy.db.db_transaction_queue.spend_logs_partition_manager import upcoming_partitions
 
-pytestmark: Final = pytest.mark.timeout(240)
+pytestmark: Final = pytest.mark.timeout(300)
 
 REPO_ROOT: Final = Path(__file__).resolve().parents[3]
 PRISMA_DIR: Final = REPO_ROOT / "litellm" / "proxy-extras" / "litellm_proxy_extras"
@@ -79,10 +79,8 @@ ORIGINAL_SPEND_LOGS_INDEXES: Final = (
     "LiteLLM_SpendLogs_startTime_request_id_idx",
 )
 DEDUP_INDEX: Final = "LiteLLM_SpendLogs_startTime_request_id_litellm_call_id_idx"
-SPEND_LOGS_INDEXES: Final = (
-    *ORIGINAL_SPEND_LOGS_INDEXES,
-    DEDUP_INDEX,
-)
+ERROR_INDEX: Final = "LiteLLM_SpendLogs_error_code_startTime_idx"
+SPEND_LOGS_INDEXES: Final = (*ORIGINAL_SPEND_LOGS_INDEXES, DEDUP_INDEX, ERROR_INDEX)
 JOB_ONLY_INDEXES: Final = tuple(
     index.name
     for index in REQUEST_LOG_INDEXES
@@ -395,8 +393,8 @@ def test_the_migration_job_leaves_a_plain_table_that_applied_the_original_index_
         assert built == list(JOB_ONLY_INDEXES), job.stdout + job.stderr
         assert ledger(database_url) == {name: True for name in SHIPPED_MIGRATIONS}
         after: Final = index_oids(database_url)
-        assert after.keys() - before.keys() == {DEDUP_INDEX}
-        assert {name: oid for name, oid in after.items() if name != DEDUP_INDEX} == before
+        assert after.keys() - before.keys() == {DEDUP_INDEX, ERROR_INDEX}
+        assert {name: after[name] for name in before} == before
         assert_the_serving_proxy_boots_and_finds_the_indexes_in_place(gateway, tmp_path, database_url, resolver)
 
 
