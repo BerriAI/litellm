@@ -26,7 +26,7 @@ MINTED_ID: Final = re.compile(r"^rs_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][
 _INNER_ID: Final = re.compile(r"response_id:([^;]+)")
 _WRAPPER_PREFIX: Final = "litellm:custom_llm_provider:"
 _PROXY_WRAPPED_PREFIX: Final = "litellm_proxy:responses_api:response_id:"
-_PROXY_SEALED_ITEM_PREFIX: Final = "litellm_proxy:responses_api:item_id:"
+_ITEM_ID_TAG_SUFFIX: Final = re.compile(r"^[123][A-Za-z0-9_-]{22}$")
 
 
 def signature(marker: str) -> str:
@@ -115,41 +115,13 @@ def same_response(left: str, right: str) -> bool:
     return bool(response_identities(left) & response_identities(right))
 
 
-@dataclass(frozen=True, slots=True)
-class SealedItem:
-    raw_id: str
-    user_id: str
-    team_id: str
-
-
-def sealed_item(value: str) -> SealedItem | None:
-    from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_if_encrypted_with
-
-    _, separator, sealed = value.partition("_")
-    salt: Final = os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt")
-    opened: Final = decrypt_if_encrypted_with(sealed, salt) if separator and sealed else None
-    if opened is None or not opened.startswith(_PROXY_SEALED_ITEM_PREFIX):
-        return None
-    raw_id, _, owner = opened.removeprefix(_PROXY_SEALED_ITEM_PREFIX).partition(";user_id:")
-    user_id, _, team_id = owner.rpartition(";team_id:")
-    return SealedItem(raw_id=raw_id, user_id=user_id, team_id=team_id)
+def tagged_item_raw_id(value: str) -> str | None:
+    raw_id, separator, suffix = value.rpartition(".")
+    return raw_id if separator and raw_id and _ITEM_ID_TAG_SUFFIX.match(suffix) else None
 
 
 def raw_item_id(value: str) -> str:
-    sealed: Final = sealed_item(value)
-    return value if sealed is None else sealed.raw_id
-
-
-def response_owner(value: str) -> tuple[str, str] | None:
-    from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_if_encrypted_with
-
-    salt: Final = os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt")
-    opened: Final = decrypt_if_encrypted_with(value.removeprefix("resp_"), salt)
-    if opened is None or not opened.startswith(_PROXY_WRAPPED_PREFIX):
-        return None
-    _, _, owner = opened.partition(";user_id:")
-    user_id, _, team_id = owner.rpartition(";team_id:")
-    return user_id, team_id
+    return tagged_item_raw_id(value) or value
 
 
 @dataclass(frozen=True, slots=True)

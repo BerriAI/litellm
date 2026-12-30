@@ -5,6 +5,9 @@ This hook uses the DBSpendUpdateWriter to batch-write response IDs to the databa
 instead of writing immediately on each request.
 """
 
+import base64
+import hmac
+import json
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
@@ -62,16 +65,28 @@ _UNMANAGED_RESPONSE_ID_DETAIL: Final = (
     "general_settings::allow_unmanaged_response_ids to True in the config.yaml file."
 )
 _UNMANAGED_ITEM_ID_DETAIL: Final = (
-    "Forbidden. This input item id was not issued by this proxy, so the proxy cannot tell who owns it. "
+    "Forbidden. This input references an item id this proxy did not issue, so the proxy cannot tell who owns it. "
     "To let keys reference items this proxy did not issue, set "
     "general_settings::allow_unmanaged_response_ids to True in the config.yaml file."
 )
+_FOREIGN_ITEM_ID_DETAIL: Final = (
+    "Forbidden. This item id was issued to a different user or team than the one this key belongs to."
+)
 _PROXY_ADMIN_ROLES: Final = frozenset({LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN.value})
-_ITEM_ID_PAYLOAD_PREFIX: Final = SpecialEnums.LITELLM_MANAGED_RESPONSE_API_ITEM_ID_COMPLETE_STR.value.partition("{}")[0]
-_UNPREFIXED_ITEM_ID_PREFIX: Final = "item_"
+_ITEM_ID_TAG_SEPARATOR: Final = "."
+_ITEM_ID_TAG_KEY_SALT: Final = b"litellm_proxy:responses_api:item_id_tag:v1"
+_ITEM_ID_TAG_BYTES: Final = 16
+_ITEM_ID_TAG_LENGTH: Final = 22
+_BINDING_FLAGS: Final[Mapping[tuple[bool, bool], str]] = MappingProxyType(
+    {(True, False): "1", (False, True): "2", (True, True): "3"}
+)
+_ITEM_ID_BINDINGS: Final[Mapping[str, tuple[bool, bool]]] = MappingProxyType(
+    {flag: binding for binding, flag in _BINDING_FLAGS.items()}
+)
 _ITEM_ID_FIELDS: Final = ("id",)
 _APPROVAL_LINKED_ID_FIELDS: Final = ("id", "approval_request_id")
 _APPROVAL_LINKED_ITEM_TYPES: Final = frozenset({"mcp_approval_response", "mcp_call"})
+_REFERENCE_ONLY_ITEM_KEYS: Final = frozenset({"id", "type"})
 _INPUT_ITEMS_ROUTE_SUFFIX: Final = "/input_items"
 _INPUT_ITEMS_REQUEST_CURSORS: Final = ("after", "before")
 _INPUT_ITEMS_PAGE_CURSORS: Final = ("first_id", "last_id")
@@ -163,33 +178,53 @@ def _lists_input_items(request_route: str | None) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
-class _ManagedItemId:
-    raw_id: str
-    user_id: str | None
+class _ItemOwner:
+    owner_id: str | None
     team_id: str | None
 
 
-def _managed_item_id(item_id: str) -> _ManagedItemId | None:
-    _, separator, sealed = item_id.partition("_")
-    if not separator or not sealed:
-        return None
-    payload: Final = decrypt_value_helper(value=sealed, key="item_id", exception_type="debug")
-    if payload is None or not payload.startswith(_ITEM_ID_PAYLOAD_PREFIX):
-        return None
-    raw_id, user_separator, owner = payload.removeprefix(_ITEM_ID_PAYLOAD_PREFIX).partition(";user_id:")
-    user_id, team_separator, team_id = owner.rpartition(";team_id:")
-    if not user_separator or not team_separator:
-        return None
-    return _ManagedItemId(raw_id=raw_id, user_id=user_id or None, team_id=team_id or None)
+@dataclass(frozen=True, slots=True)
+class _TaggedItemId:
+    raw_id: str
+    binds_owner: bool
+    binds_team: bool
+    tag: str
 
 
-def _visible_item_id_prefix(raw_item_id: str) -> str:
-    kind, separator, _ = raw_item_id.partition("_")
-    return f"{kind}_" if separator else _UNPREFIXED_ITEM_ID_PREFIX
+def _item_owner(user_api_key_dict: "UserAPIKeyAuth") -> _ItemOwner:
+    return _ItemOwner(
+        owner_id=_response_owner_id(user_api_key_dict) or None,
+        team_id=user_api_key_dict.team_id or None,
+    )
+
+
+@cache
+def _item_id_tag_key(signing_key: str) -> bytes:
+    return hmac.digest(_ITEM_ID_TAG_KEY_SALT, signing_key.encode(), "sha256")
+
+
+def _item_id_tag(signing_key: str, raw_id: str, owner: _ItemOwner) -> str:
+    message: Final = json.dumps([raw_id, owner.owner_id, owner.team_id], separators=(",", ":")).encode()
+    digest: Final = hmac.digest(_item_id_tag_key(signing_key), message, "sha256")[:_ITEM_ID_TAG_BYTES]
+    return base64.urlsafe_b64encode(digest).decode().rstrip("=")
+
+
+def _tagged_item_id(item_id: str) -> _TaggedItemId | None:
+    raw_id, _, suffix = item_id.rpartition(_ITEM_ID_TAG_SEPARATOR)
+    binding: Final = _ITEM_ID_BINDINGS.get(suffix[:1])
+    tag: Final = suffix[1:]
+    if not raw_id or binding is None or len(tag) != _ITEM_ID_TAG_LENGTH:
+        return None
+    binds_owner, binds_team = binding
+    return _TaggedItemId(raw_id=raw_id, binds_owner=binds_owner, binds_team=binds_team, tag=tag)
 
 
 def _item_id_fields(item_type: object) -> tuple[str, ...]:
     return _APPROVAL_LINKED_ID_FIELDS if item_type in _APPROVAL_LINKED_ITEM_TYPES else _ITEM_ID_FIELDS
+
+
+def _references_stored_item(fields: Mapping[str, object], id_field: str) -> bool:
+    return id_field != "id" or fields.get("type") == "item_reference" or fields.keys() <= _REFERENCE_ONLY_ITEM_KEYS
 
 
 def _managed_id_fields(read: Callable[[str], object], manage: Callable[[str], str]) -> Mapping[str, str]:
@@ -252,12 +287,6 @@ def _with_managed_page_ids(page: Mapping[str, object], manage: Callable[[str], s
         if isinstance(cursor := page.get(name), str) and cursor
     }
     return {**page, **({} if items is None else {"data": _with_managed_item_ids(items, manage)}), **cursors}
-
-
-def _is_response_id_payload(decrypted_value: str) -> bool:
-    return decrypted_value.startswith(SpecialEnums.LITELM_MANAGED_FILE_ID_PREFIX.value) and not (
-        decrypted_value.startswith(_ITEM_ID_PAYLOAD_PREFIX)
-    )
 
 
 def _upstream_response_id(response_id: str) -> str:
@@ -380,23 +409,51 @@ class ResponsesIDSecurity(CustomLogger):
         if fields is None:
             return item
         authorized: Final = {
-            name: self._authorize_item_id(item_id, user_api_key_dict)
+            name: self._authorize_item_id(item_id, _references_stored_item(fields, name), user_api_key_dict)
             for name in _item_id_fields(fields.get("type"))
             if isinstance(item_id := fields.get(name), str) and item_id
         }
         unchanged: Final = all(fields.get(name) == authorized_id for name, authorized_id in authorized.items())
-        return item if unchanged else {**fields, **authorized}
+        if unchanged:
+            return item
+        dropped: Final = frozenset(name for name, authorized_id in authorized.items() if authorized_id is None)
+        return {name: authorized.get(name, value) for name, value in fields.items() if name not in dropped}
 
-    def _authorize_item_id(self, item_id: str, user_api_key_dict: "UserAPIKeyAuth") -> str:
-        managed: Final = _managed_item_id(item_id)
-        if managed is not None:
-            self.check_user_access_to_response_id(managed.user_id, managed.team_id, user_api_key_dict)
-            return managed.raw_id
+    def _authorize_item_id(
+        self,
+        item_id: str,
+        references_stored_item: bool,
+        user_api_key_dict: "UserAPIKeyAuth",
+    ) -> str | None:
+        tagged: Final = _tagged_item_id(item_id)
+        if tagged is not None and self._holds_item_id(tagged, user_api_key_dict):
+            return tagged.raw_id
 
-        if self._unmanaged_response_ids_allowed(user_api_key_dict):
+        if tagged is None and self._unmanaged_response_ids_allowed(user_api_key_dict):
             return item_id
 
-        raise HTTPException(status_code=403, detail=_UNMANAGED_ITEM_ID_DETAIL)
+        if references_stored_item:
+            raise HTTPException(
+                status_code=403,
+                detail=_UNMANAGED_ITEM_ID_DETAIL if tagged is None else _FOREIGN_ITEM_ID_DETAIL,
+            )
+
+        return None
+
+    def _holds_item_id(self, tagged: _TaggedItemId, user_api_key_dict: "UserAPIKeyAuth") -> bool:
+        signing_key: Final = self._get_signing_key()
+        if (
+            signing_key is None
+            or user_api_key_dict.user_role in _PROXY_ADMIN_ROLES
+            or self._general_settings_reader().get("disable_responses_id_security", False)
+        ):
+            return True
+        caller: Final = _item_owner(user_api_key_dict)
+        claimed: Final = _ItemOwner(
+            owner_id=caller.owner_id if tagged.binds_owner else None,
+            team_id=caller.team_id if tagged.binds_team else None,
+        )
+        return hmac.compare_digest(_item_id_tag(signing_key, tagged.raw_id, claimed), tagged.tag)
 
     def _authorized_cursor_fields(
         self,
@@ -424,11 +481,12 @@ class ResponsesIDSecurity(CustomLogger):
         }
 
     def _authorized_cursor(self, cursor: str, user_api_key_dict: "UserAPIKeyAuth") -> str:
-        managed: Final = _managed_item_id(cursor)
-        if managed is None:
+        tagged: Final = _tagged_item_id(cursor)
+        if tagged is None:
             return cursor
-        self.check_user_access_to_response_id(managed.user_id, managed.team_id, user_api_key_dict)
-        return managed.raw_id
+        if not self._holds_item_id(tagged, user_api_key_dict):
+            raise HTTPException(status_code=403, detail=_FOREIGN_ITEM_ID_DETAIL)
+        return tagged.raw_id
 
     def _authorized_extra_body_previous_response(
         self,
@@ -568,7 +626,7 @@ class ResponsesIDSecurity(CustomLogger):
         if decrypted_value is None:
             return False
 
-        return _is_response_id_payload(decrypted_value)
+        return decrypted_value.startswith(SpecialEnums.LITELM_MANAGED_FILE_ID_PREFIX.value)
 
     def _decrypt_response_id(self, response_id: str) -> tuple[str, str | None, str | None]:
         """
@@ -587,7 +645,7 @@ class ResponsesIDSecurity(CustomLogger):
         if decrypted_value is None:
             return response_id, None, None
 
-        if _is_response_id_payload(decrypted_value):
+        if decrypted_value.startswith(SpecialEnums.LITELM_MANAGED_FILE_ID_PREFIX.value):
             # Expected format: "litellm_proxy:responses_api:response_id:{response_id};user_id:{user_id}"
             parts: Final = decrypted_value.split(";")
 
@@ -654,27 +712,24 @@ class ResponsesIDSecurity(CustomLogger):
 
         return encrypt
 
-    def _item_id_encrypter(self, user_api_key_dict: "UserAPIKeyAuth") -> Callable[[str], str] | None:
-        if user_api_key_dict.user_role in _PROXY_ADMIN_ROLES or self._get_signing_key() is None:
+    def _item_id_tagger(self, user_api_key_dict: "UserAPIKeyAuth") -> Callable[[str], str] | None:
+        signing_key: Final = self._get_signing_key()
+        owner: Final = _item_owner(user_api_key_dict)
+        flag: Final = _BINDING_FLAGS.get((owner.owner_id is not None, owner.team_id is not None))
+        if user_api_key_dict.user_role in _PROXY_ADMIN_ROLES or signing_key is None or flag is None:
             return None
-        owner_id: Final = _response_owner_id(user_api_key_dict) or ""
-        team_id: Final = user_api_key_dict.team_id or ""
 
-        @cache
-        def encrypt(raw_item_id: str) -> str:
-            managed_id: Final = SpecialEnums.LITELLM_MANAGED_RESPONSE_API_ITEM_ID_COMPLETE_STR.value.format(
-                raw_item_id, owner_id, team_id
-            )
-            return f"{_visible_item_id_prefix(raw_item_id)}{encrypt_value_helper(value=managed_id)}"
+        def tag(raw_item_id: str) -> str:
+            return f"{raw_item_id}{_ITEM_ID_TAG_SEPARATOR}{flag}{_item_id_tag(signing_key, raw_item_id, owner)}"
 
-        return encrypt
+        return tag
 
-    def _streamed_item_id_encrypter(self, user_api_key_dict: "UserAPIKeyAuth") -> Callable[[str], str] | None:
+    def _streamed_item_id_tagger(self, user_api_key_dict: "UserAPIKeyAuth") -> Callable[[str], str] | None:
         if not _streams_response_ids(user_api_key_dict.request_route):
             return None
         if self._general_settings_reader().get("disable_responses_id_security", False):
             return None
-        return self._item_id_encrypter(user_api_key_dict)
+        return self._item_id_tagger(user_api_key_dict)
 
     def _streamed_response_id_advertiser(
         self,
@@ -728,7 +783,7 @@ class ResponsesIDSecurity(CustomLogger):
         output: Final = as_object_list(attribute_or_none(response, "output"))
         if not isinstance(response, ResponsesAPIResponse) or not output:
             return response
-        manage: Final = self._item_id_encrypter(user_api_key_dict)
+        manage: Final = self._item_id_tagger(user_api_key_dict)
         if manage is None:
             return response
         return response.model_copy(update={"output": _with_managed_item_ids(output, manage)})
@@ -739,7 +794,7 @@ class ResponsesIDSecurity(CustomLogger):
         user_api_key_dict: "UserAPIKeyAuth",
     ) -> LLMResponseTypes | Mapping[str, object]:
         page: Final = _response_payload(response) if _lists_input_items(user_api_key_dict.request_route) else None
-        manage: Final = None if page is None else self._item_id_encrypter(user_api_key_dict)
+        manage: Final = None if page is None else self._item_id_tagger(user_api_key_dict)
         if page is None or manage is None:
             return response
         return _with_managed_page_ids(page, manage)
@@ -762,7 +817,7 @@ class ResponsesIDSecurity(CustomLogger):
         self, user_api_key_dict: "UserAPIKeyAuth", response: AsyncIterable[object], request_data: dict[str, object]
     ) -> AsyncGenerator[object, None]:
         advertise: Final = self._streamed_response_id_advertiser(user_api_key_dict, request_data)
-        manage_item_id: Final = self._streamed_item_id_encrypter(user_api_key_dict)
+        manage_item_id: Final = self._streamed_item_id_tagger(user_api_key_dict)
         async for chunk in response:
             yield _advertised_chunk(chunk, advertise, manage_item_id)
 

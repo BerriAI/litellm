@@ -5580,8 +5580,6 @@ class SpecialEnums(Enum):
         "litellm_proxy:responses_api:response_id:{};user_id:{};team_id:{}"
     )
 
-    LITELLM_MANAGED_RESPONSE_API_ITEM_ID_COMPLETE_STR = "litellm_proxy:responses_api:item_id:{};user_id:{};team_id:{}"
-
     LITELLM_MANAGED_GENERIC_RESPONSE_COMPLETE_STR = "litellm_proxy;model_id:{};generic_response_id:{}"  # generic implementation of 'managed batches' - used for finetuning and any future work.
 
     LITELLM_MANAGED_VIDEO_COMPLETE_STR = "litellm:custom_llm_provider:{};model_id:{};video_id:{}"
