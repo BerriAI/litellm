@@ -1,5 +1,6 @@
 import asyncio
 import functools
+import importlib
 import itertools
 import json
 import queue
@@ -39,6 +40,15 @@ from integration._support.tls import write_self_signed_cert
 from litellm.types.utils import ModelResponseStream, TextCompletionResponse
 from tests.test_litellm_rust.support.recording_server import ResponseSpec, recording_service
 from tests.unit.test_router.core.streaming_helpers import request_logging
+
+
+@pytest.fixture
+def _logging_modules_are_imported_before_the_first_output_deadline_starts() -> None:
+    for module in (
+        "litellm.litellm_core_utils.custom_logger_registry",
+        "litellm.integrations.shadow_eval_logger",
+    ):
+        _ = importlib.import_module(module)
 
 
 class _AttemptLog(CustomLogger):
@@ -227,6 +237,7 @@ def test_a_sync_chat_stream_held_by_pings_past_its_first_output_deadline_is_serv
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("_logging_modules_are_imported_before_the_first_output_deadline_starts")
 async def test_a_text_completion_stream_held_by_pings_past_its_first_output_deadline_is_served_by_the_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

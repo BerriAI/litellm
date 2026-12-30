@@ -8,7 +8,8 @@ Router cooldown handlers
 
 import asyncio
 import math
-from collections.abc import Collection, Mapping, Sequence
+import os
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -35,7 +36,7 @@ from litellm.exceptions import (
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
-from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider, inferred_provider
 from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.router_deprecated import renamed_router_param
@@ -991,6 +992,65 @@ def is_caller_entra_credential_failure(
         != (_first_configured(configured_by_precedence, key) or environment.get(key))
         for key in AZURE_ENTRA_LITELLM_PARAM_KEYS
     )
+
+
+def is_missing_caller_api_key_failure(
+    deployment: Deployment | None,
+    router_defaults: Mapping[str, object],
+    model_call_details: Mapping[str, object],
+    exception_status: object,
+) -> bool:
+    """The deployment takes its ``api_key`` from callers and holds none of its own, and this caller sent none."""
+    if deployment is None or cast_exception_status_to_int(exception_status) not in (401, 403):
+        return False
+    if "api_key" not in (deployment.litellm_params.configurable_clientside_auth_params or ()):
+        return False
+    if _call_credential_values(model_call_details).get("api_key"):
+        return False
+    if _first_configured(_configured_by_precedence(deployment, router_defaults), "api_key"):
+        return False
+    return not _has_shared_provider_key(deployment)
+
+
+def _has_shared_provider_key(deployment: Deployment) -> bool:
+    """Whether a keyless call to the deployment still authenticates with a key the process holds for everyone:
+    a global litellm key, or a key one of the provider's own lookups resolves from the environment."""
+    model: Final = deployment.litellm_params.model
+    provider: Final = deployment.litellm_params.custom_llm_provider or inferred_provider(model)
+    if litellm.api_key:
+        return True
+    if provider is None:
+        return False
+    from litellm.utils import (
+        _ALTERNATE_KEY_ENV_VARS,  # pyright: ignore[reportPrivateUsage]  # the names validate_environment accepts
+    )
+
+    variable: Final = f"{provider.upper()}_API_KEY"
+    if getattr(litellm, f"{provider}_key", None) or any(
+        os.environ.get(name) for name in (variable, *_ALTERNATE_KEY_ENV_VARS.get(variable, ()))
+    ):
+        return True
+    return any(_resolves_a_key(lookup, model, provider) for lookup in (_routing_key, _model_info_key))
+
+
+def _resolves_a_key(lookup: Callable[[str, str], object], model: str, provider: str) -> bool:
+    try:
+        return bool(lookup(model, provider))
+    except Exception:  # noqa: BLE001  # a provider the lookup does not know resolves no key
+        return False
+
+
+def _routing_key(model: str, provider: str) -> object:
+    return get_llm_provider(model=model, custom_llm_provider=provider)[2]
+
+
+def _model_info_key(model: str, provider: str) -> object:
+    from litellm.types.utils import LlmProviders
+    from litellm.utils import ProviderConfigManager
+
+    info: Final = ProviderConfigManager.get_provider_model_info(model=model, provider=LlmProviders(provider))
+    # A lookup the provider inherits reads another provider's variable (OpenCode's reads ``OPENAI_API_KEY``).
+    return info.get_api_key(None) if info is not None and "get_api_key" in vars(type(info)) else None
 
 
 def is_caller_credential_failure(
