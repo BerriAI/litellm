@@ -134,6 +134,7 @@ _PRESIDIO_ANONYMIZE_ADAPTER: Final[TypeAdapter[_PresidioAnonymizeResponse | None
 )
 _DECODED_JSON: Final = TypeAdapter(object)
 _TRANSLATED_RESPONSE: Final = TypeAdapter(object)
+_GUARDRAIL_EXTRA_BODY: Final = TypeAdapter(dict[str, object])
 
 
 class _JsonResponse(Protocol):
@@ -705,6 +706,8 @@ def _resolve_overlapping_spans(analyze_results: Sequence[_DetectionFields]) -> t
 
 _NUMBERED_TOKEN: Final = re.compile(r"<(.+)_\d+>")
 
+_CALLER_SETTABLE_ANALYZE_FIELDS: Final = frozenset({"correlation_id", "context", "return_decision_process"})
+
 
 class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
     user_api_key_cache = None
@@ -915,9 +918,20 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         if presidio_config and presidio_config.language:
             analyze_payload["language"] = presidio_config.language
 
-        casted_analyze_payload: Final[dict] = cast(dict, analyze_payload)
-        casted_analyze_payload.update(self.get_guardrail_dynamic_request_body_params(request_data=request_data))
-        return cast(PresidioAnalyzeRequest, casted_analyze_payload)
+        dynamic_params: Final = _GUARDRAIL_EXTRA_BODY.validate_python(
+            self.get_guardrail_dynamic_request_body_params(request_data=request_data)
+        )
+        ignored_fields: Final = sorted(key for key in dynamic_params if key not in _CALLER_SETTABLE_ANALYZE_FIELDS)
+        if ignored_fields:
+            verbose_proxy_logger.warning(
+                "Presidio guardrail %s: ignoring extra_body keys %s, which could narrow what the guardrail detects",
+                self.guardrail_name,
+                ignored_fields,
+            )
+        caller_fields: Final = {
+            key: value for key, value in dynamic_params.items() if key in _CALLER_SETTABLE_ANALYZE_FIELDS
+        }
+        return cast(PresidioAnalyzeRequest, {**analyze_payload, **caller_fields})
 
     async def analyze_text(
         self,
