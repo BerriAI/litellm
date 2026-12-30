@@ -156,9 +156,9 @@ class _SupportsCallType(Protocol):
 
 def _is_embedding_call(kwargs: Mapping[str, object]) -> bool:
     logging_obj: Final = kwargs.get("litellm_logging_obj")
-    return (
-        has_attributes(logging_obj, _SupportsCallType, "call_type") and logging_obj.call_type in _EMBEDDING_CALL_TYPES
-    )
+    if has_attributes(logging_obj, _SupportsCallType, "call_type"):
+        return logging_obj.call_type in _EMBEDDING_CALL_TYPES
+    return "input" in kwargs and "messages" not in kwargs
 
 
 def _keys_provider_param(param: str, value: object, embedding_call: bool) -> bool:

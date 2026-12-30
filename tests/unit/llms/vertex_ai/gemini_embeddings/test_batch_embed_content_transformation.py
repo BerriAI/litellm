@@ -1567,8 +1567,16 @@ def test_gemini_batch_embedding_gives_a_videos_extracted_audio_tokens_to_the_vid
     assert tuple(usage.prompt_tokens_details.audio_tokens for usage in response.item_usage) == expected_audio_tokens
 
 
+@pytest.mark.parametrize(
+    "config_params",
+    [
+        {"extra_body": {"embedContentConfig": {1: True}}},
+        {"embedContentConfig": {1: True}},
+    ],
+    ids=["extra-body", "top-level"],
+)
 def test_gemini_batch_embedding_sends_an_embed_content_config_with_non_string_keys_to_google(
-    respx_mock: respx.MockRouter,
+    respx_mock: respx.MockRouter, config_params: dict[str, object]
 ) -> None:
     route: Final = respx_mock.post(
         "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-2:batchEmbedContents"
@@ -1584,7 +1592,7 @@ def test_gemini_batch_embedding_sends_an_embed_content_config_with_non_string_ke
             model="gemini/gemini-embedding-2",
             input=["hello"],
             api_key="gemini-test-key",
-            extra_body={"embedContentConfig": {1: True}},
+            **config_params,
         )
 
     assert route.call_count == 1

@@ -975,6 +975,21 @@ def test_default_embedding_cache_key_tells_apart_provider_params_that_change_the
     assert key_of(**{param: None}) == unset_key
 
 
+@pytest.mark.parametrize("call_type", ["embedding", "aembedding"])
+def test_embedding_cache_key_without_a_logging_object_matches_the_one_the_call_path_stores(
+    monkeypatch: pytest.MonkeyPatch, call_type: str
+) -> None:
+    monkeypatch.setattr(litellm, "enable_caching_on_provider_specific_optional_params", False)
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+
+    stored_key: Final = cache.get_cache_key(
+        **_EMBEDDING_REQUEST, task_type="RETRIEVAL_QUERY", litellm_logging_obj=_LoggedCall(call_type)
+    )
+
+    assert cache.get_cache_key(**_EMBEDDING_REQUEST, task_type="RETRIEVAL_QUERY") == stored_key
+    assert cache.get_cache_key(**_EMBEDDING_REQUEST, task_type="RETRIEVAL_DOCUMENT") != stored_key
+
+
 @pytest.mark.parametrize(
     ("param", "first", "second"),
     [

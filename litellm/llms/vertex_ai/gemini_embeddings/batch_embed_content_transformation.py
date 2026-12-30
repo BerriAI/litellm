@@ -594,14 +594,18 @@ def _is_google_true(value: object) -> bool:
     return str(value).lower() in _GOOGLE_TRUE_VALUES
 
 
-def _top_level_embed_content_config(optional_params: Mapping[str, object]) -> Mapping[str, object]:
+def _google_config_field(key: object) -> object:
+    return _EMBED_CONTENT_CONFIG_FIELD_BY_PARAM.get(key, key) if isinstance(key, str) else key
+
+
+def _top_level_embed_content_config(optional_params: Mapping[str, object]) -> Mapping[object, object]:
     configs: Final = tuple(
-        _STRING_KEYED_FIELDS.validate_python(config)
+        _ANY_KEYED_FIELDS.validate_python(config)
         for config in (optional_params.get(spelling) for spelling in reversed(_EMBED_CONTENT_CONFIG_SPELLINGS))
         if isinstance(config, Mapping)
     )
     return {
-        _EMBED_CONTENT_CONFIG_FIELD_BY_PARAM.get(key, key): value
+        _google_config_field(key): value
         for key, value in itertools.chain.from_iterable(config.items() for config in configs)
     }
 
