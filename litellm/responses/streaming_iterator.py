@@ -2209,7 +2209,11 @@ async def bill_responses_stream_its_consumer_left(stream: object) -> bool:
     partial: Final = await offload_token_count(partial_responses_incomplete_event_on_disconnect)(stream)
     if partial is None:
         return False
-    await success_dispatcher(logging_obj).dispatch_success_handlers(partial, prefer_async_handlers=True)
+    try:
+        await success_dispatcher(logging_obj).dispatch_success_handlers(partial, prefer_async_handlers=True)
+    except Exception as e:  # noqa: BLE001  # a failed bill leaves the stream unbilled, as before it was billed
+        verbose_logger.warning("Billing a Responses stream its consumer left failed: %s", e)
+        return False
     return True
 
 
@@ -4301,6 +4305,12 @@ class _WarmupTurn:
         return len(self.input_json) + len((self.previous_response_id or "").encode())
 
 
+@dataclass(frozen=True, slots=True)
+class _RelayedTurn:
+    terminal_event: object
+    client_left: bool
+
+
 class ManagedResponsesWebSocketHandler:
     """
     Handles Responses API WebSocket mode for providers that do not expose a
@@ -4804,6 +4814,12 @@ class ManagedResponsesWebSocketHandler:
         return await self._forward_turn_stream(stream_response, reservation)
 
     async def _forward_turn_stream(self, stream_response: object, reservation: Mapping[str, object]) -> object:
+        relayed: Final = await self._relay_turn_stream(stream_response, reservation)
+        if relayed.client_left and relayed.terminal_event is None:
+            await _finish_even_if_cancelled(self._settle_cut_turn(stream_response, reservation))
+        return relayed.terminal_event
+
+    async def _relay_turn_stream(self, stream_response: object, reservation: Mapping[str, object]) -> _RelayedTurn:
         terminal_event: object = None
         try:
             async for chunk in cast(AsyncIterable[object], stream_response):  # cast-ok: aresponses returns a stream
@@ -4823,31 +4839,22 @@ class ManagedResponsesWebSocketHandler:
                     await self.websocket.send_text(self._unmask_for_client(serialized))
                 except Exception as send_exc:
                     verbose_logger.debug("ManagedResponsesWS: error sending chunk to client: %s", send_exc)
-                    if terminal_event is None:
-                        await self._settle_cut_turn(stream_response, reservation)
-                    return terminal_event  # Client disconnected
+                    return _RelayedTurn(terminal_event=terminal_event, client_left=True)
         except asyncio.CancelledError:
             if terminal_event is None:
-                _ = await asyncio.wait(
-                    (
-                        spawn_logging_task(
-                            asyncio.get_running_loop(),
-                            self._settle_cut_turn(stream_response, reservation),
-                            task_name="Responses WebSocket cut turn billing",
-                        ),
-                    )
-                )
+                await _finish_even_if_cancelled(self._settle_cut_turn(stream_response, reservation))
             raise
-        return terminal_event
+        return _RelayedTurn(terminal_event=terminal_event, client_left=False)
 
     async def _settle_cut_turn(self, stream_response: object, reservation: Mapping[str, object]) -> None:
         """A turn cut before its terminal event bills what its stream relayed, as an HTTP stream its client cuts
         does, and only a turn with nothing to bill leaves its socket holding the turn's token reservation."""
+        if not await bill_responses_stream_its_consumer_left(stream_response):
+            self._report_unfinished_turn(reservation)
         try:
-            if not await bill_responses_stream_its_consumer_left(stream_response):
-                self._report_unfinished_turn(reservation)
-        finally:
             await aclose_if_supported(stream_response)
+        except Exception as e:  # noqa: BLE001  # the client already left, so a failed close leaves the stream to time out
+            verbose_logger.debug("ManagedResponsesWS: closing a cut turn's stream failed: %s", e)
 
     def _report_unfinished_turn(self, reservation: Mapping[str, object]) -> None:
         forget_turn_give_backs(reservation.values())

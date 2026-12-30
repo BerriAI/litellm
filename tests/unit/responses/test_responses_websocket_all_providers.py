@@ -3934,7 +3934,7 @@ class TestWebSocketTurnAdmission:
         assert unfinished_reports == (["unfinished"] if left_unfinished else [])
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("cut", ["client_left", "session_limit"])
+    @pytest.mark.parametrize("cut", ["client_left", "session_limit", "session_limit_then_shutdown"])
     async def test_managed_turn_cut_before_its_terminal_event_is_billed_for_what_the_provider_streamed(
         self, cut: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -3989,6 +3989,7 @@ class TestWebSocketTurnAdmission:
                 self.rows: list[Mapping[str, object]] = []
 
             async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+                await asyncio.sleep(0.2)
                 self.rows.append(kwargs["standard_logging_object"])
 
         spend_rows: Final = SpendRows()
@@ -4029,14 +4030,19 @@ class TestWebSocketTurnAdmission:
             )
         )
         await asyncio.wait_for(delta_sent.wait(), timeout=10)
-        if cut == "session_limit":
+        if cut == "client_left":
+            await asyncio.wait_for(turn, timeout=10)
+        else:
             turn.cancel()
+            if cut == "session_limit_then_shutdown":
+                await asyncio.sleep(0.05)
+                turn.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await turn
-        else:
-            await asyncio.wait_for(turn, timeout=10)
+        rows_when_the_turn_ended: Final = len(spend_rows.rows)
         await drain_logging_tasks()
 
+        assert rows_when_the_turn_ended == 1
         assert len(spend_rows.rows) == 1
         row: Final = spend_rows.rows[0]
         assert row["prompt_tokens"] == 21
