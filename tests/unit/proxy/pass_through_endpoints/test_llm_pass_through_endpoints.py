@@ -9827,6 +9827,41 @@ async def test_bedrock_native_count_tokens_answers_a_routing_callback_refusal_wi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("callback_error", "status_code"),
+    (
+        (
+            litellm.ServiceUnavailableError(message="unavailable", llm_provider="bedrock", model=_BEDROCK_COUNT_MODEL),
+            503,
+        ),
+        (ProxyException(message="not allowed", type="auth_error", param=None, code=403), 403),
+        (RuntimeError("the routing callback failed"), 400),
+    ),
+    ids=("service-unavailable", "proxy-exception", "unexpected-error"),
+)
+async def test_bedrock_native_count_tokens_answers_a_routing_callback_refusal_of_the_routers_own_pick_with_its_status(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    callback_error: Exception,
+    status_code: int,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_RaiseOnBedrockCandidates(callback_error)])
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _bedrock_native_count(
+            monkeypatch,
+            respx_mock,
+            httpx.Response(200, json={"inputTokens": 12}),
+            Response(),
+            request_body={"input": _AWS_SDK_CONVERSE_INPUT},
+        )
+
+    assert exc_info.value.status_code == status_code
+    assert len(respx_mock.calls) == 0
+
+
+@pytest.mark.asyncio
 async def test_bedrock_native_count_tokens_counts_a_cooling_group_whose_weights_are_strings(
     monkeypatch: pytest.MonkeyPatch,
     httpx_transport: None,

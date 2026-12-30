@@ -1969,7 +1969,7 @@ def _is_bedrock_count_tokens_deployment(deployment: Mapping[str, object], provid
         return False
 
 
-def _routing_filter_refusal_status(error: Exception) -> int:
+def _routing_refusal_status(error: Exception) -> int:
     return error_status_code(error, int(proxy_exception_status_code(str(error), "400")))
 
 
@@ -2037,10 +2037,7 @@ async def _bedrock_count_tokens(
             routed_deployment is None or not isinstance(route.miss, _ROUTING_CAPACITY_MISSES)
         ):
             raise rejected_token_count(
-                HTTPException(
-                    status_code=int(proxy_exception_status_code(str(route.miss), "400")),
-                    detail={"error": str(route.miss)},
-                ),
+                HTTPException(status_code=_routing_refusal_status(route.miss), detail={"error": str(route.miss)}),
                 litellm_call_id,
                 model,
             )
@@ -2058,7 +2055,7 @@ async def _bedrock_count_tokens(
         except Exception as e:
             verbose_proxy_logger.exception("A routing callback refused the Bedrock count fallback: %s", e)
             raise rejected_token_count(
-                HTTPException(status_code=_routing_filter_refusal_status(e), detail={"error": str(e)}),
+                HTTPException(status_code=_routing_refusal_status(e), detail={"error": str(e)}),
                 litellm_call_id,
                 model,
             ) from e
