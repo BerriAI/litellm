@@ -138,7 +138,7 @@ class _ObjectPermissionRow(Protocol):
 class _UserTableClient(Protocol):
     async def find_unique(self, where: Mapping[str, object]) -> "PrismaUserTable | None": ...
 
-    async def find_many(self, where: Mapping[str, object]) -> "Sequence[PrismaUserTable]": ...
+    async def find_many(self, *, where: Mapping[str, object]) -> "Sequence[PrismaUserTable]": ...
 
 
 class _BudgetTableClient(Protocol):
@@ -1559,7 +1559,9 @@ async def _create_member_budget(max_budget: float, user_api_key_dict: UserAPIKey
     return budget_id
 
 
-async def _find_users_by_email(user_email: str, prisma_client: PrismaClient) -> "Sequence[PrismaUserTable]":
+async def _find_users_by_email(
+    user_email: str, prisma_client: PrismaClient, *, table: _UserTableClient | None = None
+) -> "Sequence[PrismaUserTable]":
     """Users whose email matches in any letter case, or only the exact matches when there are some
 
     Several users can have a blank email, so a blank one never identifies anybody. A lagging read replica
@@ -1567,15 +1569,18 @@ async def _find_users_by_email(user_email: str, prisma_client: PrismaClient) -> 
     email: Final = user_email.strip()
     if not email:
         return ()
-    users: Final = await _table(UserRepository(prisma_client, use_writer=True)).find_many(
+    users_table: Final = table if table is not None else _table(UserRepository(prisma_client, use_writer=True))
+    users: Final = await users_table.find_many(
         where={"user_email": {"equals": escape_ilike(email), "mode": "insensitive"}}
     )
     return [user for user in users if user.user_email == email] or users
 
 
-async def existing_user_id_for_email(user_email: str, prisma_client: PrismaClient) -> str | None:
+async def existing_user_id_for_email(
+    user_email: str, prisma_client: PrismaClient, *, table: _UserTableClient | None = None
+) -> str | None:
     """The id of the one user an organization add would match by this email, or None when it would create one"""
-    users: Final = await _find_users_by_email(user_email, prisma_client)
+    users: Final = await _find_users_by_email(user_email, prisma_client, table=table)
     if len(users) > 1:
         raise HTTPException(
             status_code=400,

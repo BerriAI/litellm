@@ -118,6 +118,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     check_model_access_helper,
     delete_cache_key_objects,
     delete_cache_team_object,
+    escape_ilike,
     evict_budget_windows_absent_marker,
     get_jwt_key_mapping_cache_keys_for_tokens,
     get_org_object,
@@ -265,6 +266,7 @@ from litellm.proxy.management_helpers.utils import (
     MemberWriteTx,
     add_new_member,
     budget_windows_json,
+    get_new_internal_user_defaults,
     management_endpoint_wrapper,
 )
 from litellm.proxy.spend_tracking.committed_spend import drop_committed_spend
@@ -2686,34 +2688,57 @@ async def _auto_add_team_members_to_organization(
             )
 
 
+class _OrganizationMemberIdentity(NamedTuple):
+    user_id: str | None
+    created_user: LiteLLM_UserTable | None = None
+
+
 async def _ensure_organization_membership(
     member: Member,
     organization_id: str,
     scope: frozenset[str] | None,
     prisma_client: PrismaClient,
     attempts_left: int = 2,
-) -> None:
-    """Add the member to the organization, or leave them as they are when they are already in it.
+) -> _OrganizationMemberIdentity:
+    if member.user_id is None and member.user_email is not None:
+        email: Final = member.user_email.strip()
+        async with prisma_client.tx() as tx:
+            await tx.query_raw(
+                "SELECT 1 FROM pg_advisory_xact_lock(hashtext('org_team_email'), hashtext(lower($1)))", email
+            )
+            existing_id: Final = await existing_user_id_for_email(email, prisma_client, table=_user_tx_db(tx))
+            if existing_id is None:
+                defaults: Final = get_new_internal_user_defaults(user_id=str(uuid.uuid4()), user_email=email)
+                user: Final = await _user_tx_db(tx).create(
+                    data={
+                        **prisma_client.jsonify_object(defaults),
+                        "organization_memberships": {
+                            "create": [
+                                {
+                                    "organization": {"connect": {"organization_id": organization_id}},
+                                    "user_role": LitellmUserRoles.INTERNAL_USER.value,
+                                }
+                            ]
+                        },
+                    }
+                )
+                return _OrganizationMemberIdentity(user.user_id, LiteLLM_UserTable.model_validate(user.model_dump()))
+        return await _ensure_organization_membership(
+            member.model_copy(update={"user_id": existing_id}), organization_id, scope, prisma_client
+        )
 
-    The loser of a race on a user that did not exist yet tries once more, since the winner has written the user
-    and maybe not yet the membership.
-    """
     try:
         await add_member_to_organization(
-            member=OrgMember(
-                user_id=member.user_id,
-                user_email=member.user_email if member.user_id is None else None,
-                role=LitellmUserRoles.INTERNAL_USER,
-            ),
+            member=OrgMember(user_id=member.user_id, role=LitellmUserRoles.INTERNAL_USER),
             organization_id=organization_id,
             prisma_client=prisma_client,
-            may_match_email=scope is None,
             caller_org_admin_scope=scope,
         )
     except ValueError:
         if member.user_id is None or attempts_left <= 1:
             raise
-        await _ensure_organization_membership(member, organization_id, scope, prisma_client, attempts_left - 1)
+        return await _ensure_organization_membership(member, organization_id, scope, prisma_client, attempts_left - 1)
+    return _OrganizationMemberIdentity(member.user_id)
 
 
 def _names_nobody(member: Member) -> bool:
@@ -2769,15 +2794,15 @@ async def _strict_new_team_request(
     _refuse_members_naming_nobody((*data.members_with_roles, *deprecated_list_members))
     listed_members: Final = tuple(member.model_copy() for member in data.members_with_roles)
     for member in listed_members:
-        await _validate_and_populate_member_user_info(member=member, prisma_client=prisma_client)
+        await _validate_and_populate_member_user_info(member=member, prisma_client=prisma_client, literal_email=True)
     members: Final = await _members_resolved_by_email(listed_members, prisma_client)
-    await _enforce_strict_org_membership_for_team_add(
+    resolved, _ = await _enforce_strict_org_membership_for_team_add(
         organization_id=data.organization_id,
         members=(*members, *deprecated_list_members),
         user_api_key_dict=user_api_key_dict,
         prisma_client=prisma_client,
     )
-    return data.model_copy(update={"members_with_roles": list(members)})
+    return data.model_copy(update={"members_with_roles": list(resolved[: len(members)])})
 
 
 async def _enforce_strict_org_membership_for_team_add(
@@ -2785,24 +2810,25 @@ async def _enforce_strict_org_membership_for_team_add(
     members: Sequence[Member],
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: PrismaClient,
-) -> None:
+    current_member_ids: frozenset[str] = frozenset(),
+) -> tuple[tuple[Member, ...], tuple[LiteLLM_UserTable, ...]]:
     """Create each member's missing organization membership before the team write, when strict membership is on.
 
     The organization membership goes first, so a later failure leaves an organization member with no team and
     never a team member outside the organization.
     """
     if organization_id is None or not strict_org_membership_enabled():
-        return
+        return tuple(members), ()
 
     addable: Final = tuple(
         {
             (member.user_id, member.user_email): member
             for member in members
-            if member.user_id != SpecialProxyStrings.default_user_id.value
+            if member.user_id != SpecialProxyStrings.default_user_id.value and member.user_id not in current_member_ids
         }.values()
     )
     if not addable:
-        return
+        return tuple(members), ()
 
     scope: Final = await caller_org_admin_scope(user_api_key_dict, prisma_client)
     may_create: Final = scope is None or organization_id in scope
@@ -2821,7 +2847,7 @@ async def _enforce_strict_org_membership_for_team_add(
         member for member in addable if member.user_id is None or member.user_id not in already_members
     )
     if not missing:
-        return
+        return tuple(members), ()
     if not may_create:
         raise HTTPException(
             status_code=403,
@@ -2851,8 +2877,22 @@ async def _enforce_strict_org_membership_for_team_add(
             detail={"error": "A new member is listed more than once by email. List each member once."},
         )
 
-    for member in missing:
-        await _ensure_organization_membership(member, organization_id, scope, prisma_client)
+    identities: Final = {
+        (member.user_id, member.user_email): await _ensure_organization_membership(
+            member, organization_id, scope, prisma_client
+        )
+        for member in missing
+    }
+    resolved: Final = tuple(
+        member.model_copy(update={"user_id": identities[(None, member.user_email)].user_id})
+        if member.user_id is None and (None, member.user_email) in identities
+        else member
+        for member in members
+    )
+    created: Final = tuple(
+        identity.created_user for identity in identities.values() if identity.created_user is not None
+    )
+    return resolved, created
 
 
 async def fetch_and_validate_organization(
@@ -4384,6 +4424,8 @@ _schedule_team_member_add_audit_logs: Final = schedule_team_member_add_audit_log
 async def _validate_and_populate_member_user_info(
     member: Member,
     prisma_client: PrismaClient,
+    *,
+    literal_email: bool = False,
 ) -> Member:
     """
     Validate and populate user_email/user_id for a member.
@@ -4442,8 +4484,9 @@ async def _validate_and_populate_member_user_info(
 
     # Case 2: Only user_email provided - populate user_id from DB
     if member.user_email is not None and member.user_id is None:
+        email: Final = escape_ilike(member.user_email) if literal_email else member.user_email
         user_by_email = await _user_db(prisma_client).find_first(
-            where={"user_email": {"equals": member.user_email, "mode": "insensitive"}}
+            where={"user_email": {"equals": email, "mode": "insensitive"}}
         )
 
         if user_by_email is None:
@@ -4578,42 +4621,28 @@ async def team_member_add(
     )
     members_before_add: Final = tuple(complete_team_data.members_with_roles)
 
-    # Validate and populate user_email/user_id for members before processing
-    if isinstance(data.member, Member):
+    for member in requested_members:
         await _validate_and_populate_member_user_info(
-            member=data.member,
-            prisma_client=prisma_client,
+            member=member, prisma_client=prisma_client, literal_email=strict_org_membership
         )
-    elif isinstance(data.member, list):
-        for m in data.member:
-            await _validate_and_populate_member_user_info(
-                member=m,
-                prisma_client=prisma_client,
-            )
 
     members_to_add: Final = (
         await _members_resolved_by_email(requested_members, prisma_client)
         if strict_org_membership
         else requested_members
     )
-    add_request: Final = (
-        data.model_copy(update={"member": list(members_to_add) if isinstance(data.member, list) else members_to_add[0]})
-        if strict_org_membership
-        else data
-    )
-
-    pre_existing_user_ids: Final = _pre_existing_user_ids(
-        members=members_to_add,
-        caller_supplied_user_ids=caller_supplied_user_ids,
-        existing_user_ids=existing_user_ids,
-    )
-
     current_member_ids: Final = frozenset(member.user_id for member in members_before_add if member.user_id is not None)
-    await _enforce_strict_org_membership_for_team_add(
+    resolved, created_by_email = await _enforce_strict_org_membership_for_team_add(
         organization_id=complete_team_data.organization_id,
-        members=tuple(member for member in members_to_add if member.user_id not in current_member_ids),
+        members=members_to_add,
         user_api_key_dict=user_api_key_dict,
         prisma_client=prisma_client,
+        current_member_ids=current_member_ids,
+    )
+    add_request: Final = (
+        data.model_copy(update={"member": list(resolved) if isinstance(data.member, list) else resolved[0]})
+        if strict_org_membership
+        else data
     )
 
     (
@@ -4646,11 +4675,21 @@ async def team_member_add(
 
     _emit_team_members_metric(complete_team_data)
 
+    pre_existing_user_ids: Final = _pre_existing_user_ids(
+        members=resolved,
+        caller_supplied_user_ids=caller_supplied_user_ids,
+        existing_user_ids=existing_user_ids,
+    )
+    audit_users: Final = (
+        tuple({user.user_id: user for user in (*created_by_email, *updated_users)}.values())
+        if created_by_email
+        else updated_users
+    )
     _schedule_team_member_add_audit_logs(
         team_id=data.team_id,
         team_alias=complete_team_data.team_alias,
-        updated_users=updated_users,
-        existing_user_ids=pre_existing_user_ids,
+        updated_users=audit_users,
+        existing_user_ids=pre_existing_user_ids.difference(user.user_id for user in created_by_email),
         before_members=members_before_add,
         after_members=tuple(complete_team_data.members_with_roles),
         user_api_key_dict=user_api_key_dict,
@@ -5435,15 +5474,18 @@ def _create_results_from_response(
     """
     results: Final[list[TeamMemberAddResult]] = []
 
+    resolve_memberships: Final = response.organization_id is not None and strict_org_membership_enabled()
     for member, named_user in zip(members, named_users, strict=True):
         updated_user = named_user.model_dump() if named_user is not None else None
 
-        # Find corresponding updated team membership
-        updated_team_membership = None
-        for tm in response.updated_team_memberships:
-            if member.user_id and tm.user_id == member.user_id:
-                updated_team_membership = tm.model_dump()
-                break
+        membership_user_id = (
+            named_user.user_id
+            if resolve_memberships and member.user_id is None and named_user is not None
+            else member.user_id
+        )
+        updated_team_membership = next(
+            (tm.model_dump() for tm in response.updated_team_memberships if tm.user_id == membership_user_id), None
+        )
 
         results.append(
             TeamMemberAddResult(

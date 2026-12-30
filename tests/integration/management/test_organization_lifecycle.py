@@ -12,7 +12,7 @@ import httpx
 import psycopg
 import pytest
 import yaml
-from integration._support.client import Gateway, Scenario, eventually, object_value, string_value
+from integration._support.client import Gateway, Scenario, eventually, held, object_value, string_value
 from integration._support.database import read_rows, write_rows
 from integration._support.process import OwnedProxy, OwnedState, owned_proxy_process
 from psycopg import sql
@@ -439,6 +439,7 @@ _STRICT_SELF_JOIN_TEAM: Final = f"integration-strict-self-join-{uuid.uuid4().hex
 def _strict_membership_config(directory: Path) -> Path:
     config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
     config["general_settings"]["strict_organization_membership"] = True
+    config["litellm_settings"]["store_audit_logs"] = True
     config["litellm_settings"]["default_internal_user_params"] = {"available_teams": [_STRICT_SELF_JOIN_TEAM]}
     path: Final = directory / "strict-org-membership.yaml"
     path.write_text(yaml.safe_dump(config))
@@ -1230,6 +1231,83 @@ def test_strict_team_admin_cannot_add_a_new_email_to_a_team_whose_roster_has_an_
 
 
 @_STRICT_GROUP
+@pytest.mark.parametrize("endpoint", ["/team/new", "/team/member_add"])
+def test_strict_team_add_treats_an_underscore_in_a_new_email_literally(
+    strict_membership_gateway: Gateway, endpoint: str
+) -> None:
+    with strict_membership_gateway.scenario() as scenario:
+        organization: Final = scenario.organization()
+        email: Final = f"integration_{uuid.uuid4().hex}@example.com"
+        other: Final = scenario.user(user_role="internal_user", user_email=email.replace("_", "x"))
+        member: Final[dict[str, JsonValue]] = {"role": "user", "user_email": email}
+        team: Final = scenario.team(
+            organization_id=organization, members_with_roles=[member] if endpoint == "/team/new" else []
+        )
+        if endpoint == "/team/member_add":
+            _ = strict_membership_gateway.post(endpoint, {"team_id": team, "member": member})
+        users: Final = read_rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE user_email = %s', (email,))
+        for row in users:
+            scenario.cleanups.callback(scenario.delete_user, string_value(row["user_id"]))
+        assert other not in _org_member_ids(organization)
+        assert other not in _team_membership_user_ids(team)
+        assert len(users) == 1
+        assert string_value(users[0]["user_id"]) in _org_member_ids(organization)
+        assert string_value(users[0]["user_id"]) in _team_membership_user_ids(team)
+
+
+@_STRICT_GROUP
+@pytest.mark.parametrize(("mixed_case", "two_teams"), [(False, False), (True, False), (True, True)])
+def test_strict_concurrent_adds_of_one_new_email_create_one_user_on_the_team_and_in_the_organization(
+    gateway: Gateway, strict_membership_gateway: Gateway, mixed_case: bool, two_teams: bool
+) -> None:
+    with gateway.scenario() as scenario:
+        organization: Final = scenario.organization()
+        team: Final = scenario.team(organization_id=organization)
+        other_team: Final = scenario.team(organization_id=organization) if two_teams else team
+        email: Final = f"integration-{uuid.uuid4().hex}@example.com"
+
+        def add(team_id: str, address: str) -> httpx.Response:
+            return strict_membership_gateway.request(
+                "POST", "/team/member_add", {"team_id": team_id, "member": {"role": "user", "user_email": address}}
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            with psycopg.connect(os.environ["DATABASE_URL"]) as barrier:
+                _ = barrier.execute('LOCK TABLE "LiteLLM_UserTable" IN SHARE MODE')
+                requests: Final = (
+                    pool.submit(add, team, email),
+                    pool.submit(add, other_team, email.upper() if mixed_case else email),
+                )
+                _ = eventually(
+                    lambda: read_rows(
+                        "WITH RECURSIVE waiting(pid) AS (SELECT %s::int UNION "
+                        "SELECT a.pid FROM pg_stat_activity a JOIN waiting w ON w.pid = ANY(pg_blocking_pids(a.pid))) "
+                        "SELECT pid FROM waiting",
+                        (str(barrier.info.backend_pid),),
+                    ),
+                    lambda rows: len(rows) >= 3,
+                )
+            responses: Final = tuple(request.result() for request in requests)
+        users: Final = read_rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE lower(user_email) = %s', (email,))
+        for row in users:
+            scenario.cleanups.callback(scenario.delete_user, string_value(row["user_id"]))
+        assert len(users) == 1, users
+        assert all(response.status_code == 200 for response in responses), [r.text for r in responses]
+        user_id: Final = string_value(users[0]["user_id"])
+        assert user_id in _org_member_ids(organization)
+        assert user_id in _team_membership_user_ids(team)
+        assert user_id in _team_membership_user_ids(other_team)
+        creations: Final = held(
+            lambda: read_rows(
+                """SELECT id FROM "LiteLLM_AuditLog" WHERE object_id = %s AND action = 'created'""", (user_id,)
+            ),
+            lambda rows: len(rows) == 1,
+            holding=0.5,
+        )
+        assert len(creations) == 1, creations
+
+
+@_STRICT_GROUP
 def test_strict_add_of_a_new_email_with_spaces_around_it_adds_one_user_to_both(
     gateway: Gateway, strict_membership_gateway: Gateway
 ) -> None:
@@ -1422,6 +1500,7 @@ def test_strict_bulk_member_add_by_a_spaced_email_reports_the_user_it_added(
         assert response.status_code == 200, response.text
         row: Final = object_value(response.json()["results"][0])
         assert object_value(row["updated_user"])["user_id"] == existing_user, row
+        assert object_value(row["updated_team_membership"])["user_id"] == existing_user, row
         assert existing_user in _team_membership_user_ids(team)
 
 
