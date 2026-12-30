@@ -4165,6 +4165,17 @@ class TestRequestDisabledBackends:
             owner=owner,
         )
 
+    def test_an_operator_exporter_writing_elsewhere_does_not_stand_in_for_the_tenants_account(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        capture: Final = self._capture(monkeypatch)
+        elsewhere: Final = ExporterSpec(kind="otlp_http", endpoint="http://elsewhere.local")
+        logger: Final = OpenTelemetryV2(OpenTelemetryV2Config(exporters=(elsewhere,)))
+
+        received: Final = self._shared_account_copies(monkeypatch, capture, logger, ("signoz",))
+
+        assert received == {"server": 2, "redis get": 2, "chat": 2}
+
     def test_a_shared_account_gets_the_datastore_spans_its_remaining_exporter_drops(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
