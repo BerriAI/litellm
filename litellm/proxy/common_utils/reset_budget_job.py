@@ -963,17 +963,25 @@ class ResetBudgetJob:
         commit opens a window where get_current_spend reads 0 from Redis
         while the DB still holds the pre-reset value, allowing bypass.
         """
+        await ResetBudgetJob._drop_after_reset(
+            tuple((twin, spend_after_reset) for twin in committed_spend_keys((counter_key,)))
+        )
+        await ResetBudgetJob._drop_after_reset(((counter_key, spend_after_reset),))
+
+    @staticmethod
+    @with_service_target(SPEND_COUNTERS_TARGET)
+    async def _drop_after_reset(resets: Sequence[tuple[str, float | None]]) -> None:
+        """One drop of the reset's counters or of their twins, so a failure of one still sends the other."""
+        if not resets:
+            return
         from litellm.proxy.proxy_server import spend_counter_store
 
         try:
-            await spend_counter_store.delete_after_reset(
-                tuple((twin, spend_after_reset) for twin in committed_spend_keys((counter_key,)))
-            )
-            await spend_counter_store.delete_after_reset(((counter_key, spend_after_reset),))
-        except Exception as e:
+            await spend_counter_store.delete_after_reset(resets)
+        except RedisStoreError as e:
             verbose_proxy_logger.warning(
-                "Failed to reset spend counter %s in Redis: %s. Budget may be over-enforced until counter expires.",
-                counter_key,
+                "Failed to reset %d spend counter entries in Redis: %s. Budgets may be over-enforced until they expire.",
+                len(resets),
                 e,
             )
 
@@ -1023,25 +1031,14 @@ class ResetBudgetJob:
     async def _drop_reset_spend_counters(counter_resets: Sequence[tuple[str, float | None]]) -> None:
         """The spend counter share of a batch, awaited separately so a failure
         still leaves the management cache invalidated."""
-        if not counter_resets:
-            return
         twins: Final = tuple(
             chain.from_iterable(
                 ((twin, spend_after_reset) for twin in committed_spend_keys((counter_key,)))
                 for counter_key, spend_after_reset in counter_resets
             )
         )
-        from litellm.proxy.proxy_server import spend_counter_store
-
-        try:
-            await spend_counter_store.delete_after_reset(twins)
-            await spend_counter_store.delete_after_reset(counter_resets)
-        except RedisStoreError as e:
-            verbose_proxy_logger.warning(
-                "Failed to invalidate %d spend counter entries: %s. Budgets may be over-enforced until they expire.",
-                len(counter_resets),
-                e,
-            )
+        await ResetBudgetJob._drop_after_reset(twins)
+        await ResetBudgetJob._drop_after_reset(counter_resets)
 
     @staticmethod
     async def _invalidate_cache(cache: _InvalidatedCache, keys: Sequence[str]) -> None:

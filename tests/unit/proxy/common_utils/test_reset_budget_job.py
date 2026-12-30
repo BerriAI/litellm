@@ -779,13 +779,10 @@ def test_a_failed_key_default_lookup_after_the_commit_still_invalidates_the_link
 
     assert mock_prisma_client.db.key_customer_lookups == 2
     assert [set(deleted) for deleted in counter_cache.deletes] == [
-        {
-            "spend:end_user:customer-linked",
-            "spend:committed:end_user:customer-linked",
-            "spend:end_user:customer-spruce",
-            "spend:committed:end_user:customer-spruce",
-        },
-        {"spend:end_user:customer-linked", "spend:committed:end_user:customer-linked"},
+        {"spend:committed:end_user:customer-linked", "spend:committed:end_user:customer-spruce"},
+        {"spend:end_user:customer-linked", "spend:end_user:customer-spruce"},
+        {"spend:committed:end_user:customer-linked"},
+        {"spend:end_user:customer-linked"},
     ]
 
 
@@ -2988,7 +2985,7 @@ def test_enduser_invalidation_is_paged_and_batched(reset_budget_job, mock_prisma
         f"cust-{RESET_BUDGET_JOB_BATCH_SIZE * 2 - 1:06d}",
     ]
 
-    assert len(counter_cache.deletes) == 6
+    assert len(counter_cache.deletes) == 12
     assert counter_cache.user_api_key_cache.async_delete_cache_keys.await_count == 6
 
     invalidated: Final = counter_cache.deleted()

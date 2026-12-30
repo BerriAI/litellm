@@ -268,6 +268,7 @@ class FakeSpendCounters:
             return _done(None)
         if self.fail:
             return _failed(unavailable(self.failure))
+        self.commands.append(f"PENDING {twin}")
         pending: Final = self.redis.get(twin)
         return _done(None if pending is None else float(pending))
 
