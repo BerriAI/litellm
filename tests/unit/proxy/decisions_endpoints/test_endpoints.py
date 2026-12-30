@@ -25,6 +25,7 @@ from starlette.routing import Match
 import litellm
 from litellm.caching.dual_cache import DualCache
 from litellm.cost.shared.decisions_pricing import apply_decisions_pricing
+from litellm.exceptions import ModifyResponseException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
@@ -2157,6 +2158,8 @@ def _clairic_vendor_result(state_text: str | None = None) -> Mapping[str, object
 
 
 class _BlockWithoutRaising(CustomGuardrail):
+    failures_seen: tuple[Exception, ...] = ()
+
     async def async_pre_call_hook(
         self,
         user_api_key_dict: UserAPIKeyAuth,
@@ -2168,6 +2171,15 @@ class _BlockWithoutRaising(CustomGuardrail):
             violation_message="Bedrock guardrail cannot scan 1 attachment(s)", request_data=data
         )
 
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> None:
+        self.failures_seen = (*self.failures_seen, original_exception)
+
 
 @pytest.mark.parametrize(
     ("endpoint", "request_body", "upstream_url"),
@@ -2178,7 +2190,7 @@ class _BlockWithoutRaising(CustomGuardrail):
     ),
     ids=("systemone", "openai_format", "extraction"),
 )
-def test_a_guardrail_block_with_exceptions_disabled_answers_400_without_calling_the_model(
+def test_a_guardrail_block_with_exceptions_disabled_answers_400_and_reaches_failure_callbacks_as_the_block(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
@@ -2188,11 +2200,10 @@ def test_a_guardrail_block_with_exceptions_disabled_answers_400_without_calling_
 ) -> None:
     if endpoint == "/v1/extraction":
         _route_invoice_reader_to_clairic(monkeypatch)
-    monkeypatch.setattr(
-        litellm,
-        "callbacks",
-        [_BlockWithoutRaising(guardrail_name="block", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    blocker: Final = _BlockWithoutRaising(
+        guardrail_name="block", event_hook=GuardrailEventHooks.pre_call, default_on=True
     )
+    monkeypatch.setattr(litellm, "callbacks", [blocker])
     upstream: Final = respx_mock.post(upstream_url).respond(json={})
 
     response: Final = client.post(endpoint, json=request_body)
@@ -2202,6 +2213,8 @@ def test_a_guardrail_block_with_exceptions_disabled_answers_400_without_calling_
         "error": "Violated guardrail policy",
         "reason": "Bedrock guardrail cannot scan 1 attachment(s)",
     }, response.text
+    assert [type(failure) for failure in blocker.failures_seen] == [ModifyResponseException]
+
 
 @pytest.mark.parametrize(
     ("guardrail_email", "sent_state", "returned_vendor"),

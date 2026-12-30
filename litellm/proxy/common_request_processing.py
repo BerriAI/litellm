@@ -2261,11 +2261,15 @@ class _AnthropicPassthroughBlockReply:
         )
 
 
-def guardrail_block_as_bad_request(block: ModifyResponseException) -> HTTPException:
-    return HTTPException(
-        status_code=status.HTTP_400_BAD_REQUEST,
-        detail={"error": "Violated guardrail policy", "reason": block.message},
-    )
+def _client_failure(answered: Exception, transformed: Exception | None) -> Exception:
+    if transformed is not None:
+        return transformed
+    if isinstance(answered, ModifyResponseException):
+        return HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error": "Violated guardrail policy", "reason": answered.message},
+        )
+    return answered
 
 
 def _responses_late_failure_frames(exc: Exception) -> tuple[str, ...]:
@@ -6233,8 +6237,7 @@ class ProxyBaseLLMRequestProcessing:
             request_data=self.data,
             dispatched_call_type=self.route_type,
         )
-        # Use transformed exception if callback returned one, otherwise use original
-        failure: Final = transformed_exception if transformed_exception is not None else answered
+        failure: Final = _client_failure(answered, transformed_exception)
         litellm_debug_info: Final = getattr(failure, "litellm_debug_info", "")
         verbose_proxy_logger.debug(
             "An error occurred: %s %s",

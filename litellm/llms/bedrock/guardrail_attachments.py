@@ -410,18 +410,18 @@ def _classify_data_uri(url: object, label: str) -> _Image | _Unscannable:
 
 
 def _classify_base64(mime: object, encoded: object, label: str) -> _Image | _Unscannable:
-    image_format: Final = _IMAGE_FORMAT_BY_MIME.get(mime.lower()) if isinstance(mime, str) else None
-    if image_format is None:
-        return _Unscannable(f"{label} ({mime[:_MAX_LABEL_MIME_CHARS]})" if isinstance(mime, str) and mime else label)
+    declared_format: Final = _IMAGE_FORMAT_BY_MIME.get(mime.lower()) if isinstance(mime, str) else None
     standard: Final = _standard_base64(encoded)
+    decoded: Final = _decoded(standard) if len(standard) <= _MAX_IMAGE_BASE64_CHARS else None
+    actual_format: Final = _sniffed_format(decoded) if decoded is not None else None
+    if declared_format is None and actual_format is None:
+        return _Unscannable(f"{label} ({mime[:_MAX_LABEL_MIME_CHARS]})" if isinstance(mime, str) and mime else label)
     if len(standard) > _MAX_IMAGE_BASE64_CHARS:
         return _Unscannable(f"{label} (over 4 MB)")
-    decoded: Final = _decoded(standard)
     if decoded is None:
         return _Unscannable(f"{label} (invalid base64)")
     if len(decoded) > _MAX_IMAGE_BYTES:
         return _Unscannable(f"{label} (over 4 MB)")
-    actual_format: Final = _sniffed_format(decoded)
     if actual_format is None:
         return _Unscannable(f"{label} (not PNG or JPEG data)")
     if max(_pixel_size(decoded, actual_format), default=0) > _MAX_IMAGE_SIDE_PIXELS:

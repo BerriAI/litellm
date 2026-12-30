@@ -8383,12 +8383,14 @@ def test_bedrock_tool_calling_pt():
         ("data:image/jpeg;base64,1234", "image/jpeg"),
         ("data:application/pdf;base64,1234", "application/pdf"),
         (r"data:image\/jpeg;base64,1234", "image/jpeg"),
+        ("DATA:image/png;BASE64,1234", "image/png"),
+        ("Data:image/jpeg;Base64,1234", "image/jpeg"),
     ],
 )
 def test_base64_image_input(url, expected_media_type):
     response = convert_to_anthropic_image_obj(openai_image_url=url, format=None)
 
-    assert response["media_type"] == expected_media_type
+    assert (response["media_type"], response["data"]) == (expected_media_type, "1234")
 
 
 def test_create_anthropic_image_param_with_http_url():

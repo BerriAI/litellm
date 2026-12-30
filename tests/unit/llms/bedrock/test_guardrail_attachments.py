@@ -9,6 +9,8 @@ from litellm.types.utils import CallTypes
 
 PNG_B64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake-png").decode()
 JPEG_B64 = base64.b64encode(b"\xff\xd8\xfffake-jpeg").decode()
+WEBP_B64 = base64.b64encode(b"RIFF\x00\x00\x00\x00WEBPVP8 fake-webp").decode()
+GIF_B64 = base64.b64encode(b"GIF89afake-gif").decode()
 OVERSIZE_PNG_B64 = base64.b64encode(b"\x89PNG" + b"\0" * (4 * 1024 * 1024)).decode()
 PDF_B64 = base64.b64encode(b"%PDF-1.4 fake").decode()
 
@@ -80,7 +82,7 @@ TEXT = {"type": "text", "text": "hello"}
             id="chat-remote-image",
         ),
         pytest.param(
-            _chat({"type": "image_url", "image_url": {"url": f"data:image/gif;base64,{PNG_B64}"}}),
+            _chat({"type": "image_url", "image_url": {"url": f"data:image/gif;base64,{GIF_B64}"}}),
             CallTypes.acompletion.value,
             [],
             ["image_url (image/gif)"],
@@ -355,7 +357,7 @@ def test_scan_only_tool_results_keeps_only_tool_output():
 
 
 def test_long_mime_is_truncated_in_label():
-    data = _chat({"type": "image_url", "image_url": {"url": f"data:image/{'x' * 500};base64,{PNG_B64}"}})
+    data = _chat({"type": "image_url", "image_url": {"url": f"data:image/{'x' * 500};base64,{WEBP_B64}"}})
 
     found = find_request_attachments(data, CallTypes.acompletion.value, False, False)
 
@@ -548,6 +550,32 @@ def test_image_format_is_taken_from_the_bytes(mime, raw, sent_format):
 
 
 @pytest.mark.parametrize(
+    ("data", "call_type"),
+    [
+        pytest.param(
+            _chat({"type": "image_url", "image_url": {"url": f"data:image/webp;base64,{PNG_B64}"}}),
+            CallTypes.acompletion.value,
+            id="chat",
+        ),
+        pytest.param(
+            {"state": "Invoice", "images": [{"content_type": "image/gif", "base64": PNG_B64}]},
+            CallTypes.aextraction.value,
+            id="extraction",
+        ),
+        pytest.param(
+            {"state": "Label the image", "images": [f"data:image/webp;base64,{PNG_B64}"]},
+            CallTypes.asystemone.value,
+            id="systemone",
+        ),
+    ],
+)
+def test_png_bytes_under_another_image_type_are_sent_to_bedrock(data: dict, call_type: str) -> None:
+    found = find_request_attachments(data, call_type, False, False)
+
+    assert (found.images, found.unscannable) == ((_png_item(),), ())
+
+
+@pytest.mark.parametrize(
     "mime, raw, label",
     [
         pytest.param("image/png", _png_bytes(8001, 10), "image_url (over 8000 pixels)", id="png-too-wide"),
@@ -704,8 +732,6 @@ DECISIONS_CALL_TYPES = [
     CallTypes.systemone.value,
     CallTypes.asystemone.value,
 ]
-WEBP_B64 = base64.b64encode(b"RIFF\x00\x00\x00\x00WEBPVP8 fake-webp").decode()
-GIF_B64 = base64.b64encode(b"GIF89afake-gif").decode()
 
 
 @pytest.mark.parametrize("call_type", DECISIONS_CALL_TYPES)
@@ -856,7 +882,8 @@ def test_decisions_top_level_media_is_not_checked_when_only_tool_results_are_sca
         ),
         pytest.param({"type": "video", "uri": "https://www.youtube.com/watch?v=abc"}, (), ("video",), id="video-uri"),
         pytest.param({"type": "audio", "data": "UklGRg=="}, (), ("audio",), id="audio-without-mime-type"),
-        pytest.param({"type": "image", "data": PNG_B64}, (), ("image",), id="image-without-mime-type"),
+        pytest.param({"type": "image", "data": WEBP_B64}, (), ("image",), id="image-without-mime-type"),
+        pytest.param({"type": "image", "data": PNG_B64}, (_png_item(),), (), id="png-without-mime-type"),
         pytest.param({"type": "audio", "uri": "gs://bucket/clip.wav"}, (), (), id="non-http-audio-is-never-sent"),
         pytest.param({"type": "video"}, (), (), id="block-with-no-media"),
     ],

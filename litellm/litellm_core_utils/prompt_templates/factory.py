@@ -886,6 +886,16 @@ def convert_generic_image_chunk_to_openai_image_obj(
     return "data:{};{},{}".format(media_type, image_chunk["type"], image_chunk["data"])
 
 
+_DATA_URL_BASE64: Final = re.compile(r"data:([^,]*?);base64,(.*)", re.IGNORECASE | re.DOTALL)
+
+
+def _data_url_media_type_and_base64(url: str) -> tuple[str, str]:
+    parsed: Final = _DATA_URL_BASE64.search(url)
+    if parsed is None:
+        raise ValueError("not a base64 data URL")
+    return parsed.group(1), parsed.group(2)
+
+
 def convert_to_anthropic_image_obj(
     openai_image_url: str, format: str | None, *, max_bytes: int | None = None
 ) -> GenericImageParsingChunk:
@@ -903,8 +913,7 @@ def convert_to_anthropic_image_obj(
     try:
         if openai_image_url.startswith("http"):
             openai_image_url = convert_url_to_base64(url=openai_image_url, max_bytes=max_bytes)
-        # Extract the media type and base64 data
-        media_type, base64_data = openai_image_url.split("data:")[1].split(";base64,")
+        media_type, base64_data = _data_url_media_type_and_base64(openai_image_url)
 
         if format:
             media_type = format
