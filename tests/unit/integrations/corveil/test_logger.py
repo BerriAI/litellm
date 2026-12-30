@@ -819,7 +819,7 @@ def test_two_workers_that_start_a_session_at_the_same_moment_send_their_parts_un
     assert len({request.url.path for request in corveil.requests}) == 2
 
 
-@pytest.mark.parametrize("session_id", ["s", "s" * 1_000_000])
+@pytest.mark.parametrize("session_id", ["s", "s" * 1_000_000], ids=["short", "1 MB"])
 def test_the_uploaded_id_fits_corveils_limit(session_id: str) -> None:
     corveil: Final = Corveil()
     clock: Final = Clock(SECOND_ANSWERED)
