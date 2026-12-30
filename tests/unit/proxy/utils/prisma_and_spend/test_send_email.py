@@ -12,7 +12,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from litellm.proxy.utils import send_email
+from litellm.proxy.utils import _should_use_smtp_ssl, send_email
 
 
 @pytest.fixture(autouse=True)
@@ -176,3 +176,62 @@ async def test_should_send_plain_text_and_html_as_multipart_alternative(monkeypa
     assert tuple(part.get_content_type() for part in parts) == ("text/plain", "text/html")
     assert parts[0].get_payload(decode=True).decode() == "Model retirement"
     assert parts[1].get_payload(decode=True).decode() == "<p>Model retirement</p>"
+
+
+@pytest.mark.parametrize(
+    ("env_value", "smtp_port", "expected"),
+    [
+        ("true", 587, True),
+        ("True", 587, True),
+        ("TRUE", 587, True),
+        (" true ", 587, True),
+        ("false", 587, False),
+        ("False", 587, False),
+        (None, 587, False),
+        (None, 465, True),
+    ],
+)
+def test_should_use_smtp_ssl_case_insensitive(
+    monkeypatch: pytest.MonkeyPatch,
+    env_value: str | None,
+    smtp_port: int,
+    expected: bool,
+) -> None:
+    if env_value is None:
+        monkeypatch.delenv("SMTP_USE_SSL", raising=False)
+    else:
+        monkeypatch.setenv("SMTP_USE_SSL", env_value)
+    assert _should_use_smtp_ssl(smtp_port=smtp_port) is expected
+
+
+@pytest.mark.parametrize(
+    ("env_value", "expected_starttls"),
+    [
+        ("false", False),
+        ("False", False),
+        ("FALSE", False),
+        (" false ", False),
+        ("true", True),
+        ("True", True),
+        (None, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_send_email_smtp_tls_case_insensitive(
+    in_memory_smtp: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    env_value: str | None,
+    expected_starttls: bool,
+) -> None:
+    if env_value is None:
+        monkeypatch.delenv("SMTP_TLS", raising=False)
+    else:
+        monkeypatch.setenv("SMTP_TLS", env_value)
+    delivered = await send_email(
+        receiver_email="to@invalid",
+        subject="Hi",
+        html="<p>x</p>",
+    )
+    assert delivered is True
+    assert len(in_memory_smtp.sent) == 1
+    assert in_memory_smtp.sent[0].starttls_called is expected_starttls
