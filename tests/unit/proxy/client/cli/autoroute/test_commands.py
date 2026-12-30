@@ -187,6 +187,83 @@ class TestStartCommand:
         assert written_config["general_settings"]["master_key"] == "fixed-master-key"
         assert stat.S_IMODE(config_path.stat().st_mode) == 0o600
 
+    def test_teardown_leaves_a_newer_sessions_settings_alone_after_stop_ran_elsewhere(self, monkeypatch, tmp_path):
+        config_path, log_path, claude_settings_path, backup_path, pid_record_path = _patch_paths(monkeypatch, tmp_path)
+        config_path.write_text(yaml.safe_dump({"model_list": []}))
+        claude_settings_path.write_text(json.dumps({"theme": "dark"}))
+        _silence_signal_handling(monkeypatch)
+        stopped = []
+        monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=555))
+        monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
+        monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
+        monkeypatch.setattr(commands_module, "stop_launched_proxy", lambda proc, **k: stopped.append(proc.pid))
+        monkeypatch.setattr(commands_module.secrets, "token_urlsafe", lambda n: "fixed-master-key")
+        newer_settings = {"theme": "dark", "env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:6000"}}
+        newer_backup = {"existed": True, "content": {"theme": "dark"}}
+
+        def stop_and_start_again_in_another_terminal(self, timeout=None):
+            write_pid_record(
+                PidRecord(pid=777, port=6000, config_path=str(config_path), log_path=str(log_path)), pid_record_path
+            )
+            backup_path.write_text(json.dumps(newer_backup))
+            claude_settings_path.write_text(json.dumps(newer_settings))
+            return True
+
+        monkeypatch.setattr("threading.Event.wait", stop_and_start_again_in_another_terminal)
+
+        result = self.runner.invoke(start)
+
+        assert result.exit_code == 0, result.output
+        assert stopped == [555]
+        assert json.loads(pid_record_path.read_text())["pid"] == 777
+        assert json.loads(backup_path.read_text()) == newer_backup
+        assert json.loads(claude_settings_path.read_text()) == newer_settings
+
+    def test_teardown_still_restores_settings_when_the_pid_record_turned_unreadable(self, monkeypatch, tmp_path):
+        config_path, log_path, claude_settings_path, backup_path, pid_record_path = _patch_paths(monkeypatch, tmp_path)
+        config_path.write_text(yaml.safe_dump({"model_list": []}))
+        claude_settings_path.write_text(json.dumps({"theme": "dark"}))
+        _silence_signal_handling(monkeypatch)
+        monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=555))
+        monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
+        monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
+        monkeypatch.setattr(commands_module, "stop_launched_proxy", lambda proc, **k: None)
+        monkeypatch.setattr(commands_module.secrets, "token_urlsafe", lambda n: "fixed-master-key")
+
+        def corrupt_the_pid_record(self, timeout=None):
+            pid_record_path.write_text("{not json")
+            return True
+
+        monkeypatch.setattr("threading.Event.wait", corrupt_the_pid_record)
+
+        result = self.runner.invoke(start)
+
+        assert result.exit_code == 0, result.output
+        assert not pid_record_path.exists()
+        assert not backup_path.exists()
+        assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}
+
+    def test_a_failed_startup_keeps_the_pid_record_a_newer_session_wrote_meanwhile(self, monkeypatch, tmp_path):
+        config_path, log_path, _claude_settings_path, _backup_path, pid_record_path = _patch_paths(monkeypatch, tmp_path)
+        config_path.write_text(yaml.safe_dump({"model_list": []}))
+
+        def stop_and_start_again_in_another_terminal(*args, **kwargs):
+            write_pid_record(
+                PidRecord(pid=777, port=6000, config_path=str(config_path), log_path=str(log_path)), pid_record_path
+            )
+            raise ProcessLaunchError("Ephemeral proxy exited early (code -15).")
+
+        monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=555))
+        monkeypatch.setattr(commands_module, "poll_liveliness", stop_and_start_again_in_another_terminal)
+        monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
+        monkeypatch.setattr(commands_module, "stop_launched_proxy", lambda proc, **k: None)
+        monkeypatch.setattr(commands_module.secrets, "token_urlsafe", lambda n: "fixed-master-key")
+
+        result = self.runner.invoke(start)
+
+        assert result.exit_code != 0
+        assert json.loads(pid_record_path.read_text())["pid"] == 777
+
     def test_teardown_reports_clean_error_when_backup_is_corrupt(self, monkeypatch, tmp_path):
         """A corrupt backup at teardown time (e.g. a concurrent process wrote garbage to it) must
         not crash the whole command -- _restore_once in up.py handles the identical case in

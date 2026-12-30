@@ -70,6 +70,42 @@ def _restore_claude_settings_or_report() -> bool:
     return True
 
 
+def _recorded_for_another_session(pid: int) -> bool:
+    """`lite autoroute stop` in another terminal clears this session's pid record, and a newer `start` then records its
+    own proxy and settings backup, which this session must leave alone when it stops."""
+    try:
+        record: Final = read_pid_record()
+    except ClaudeSettingsError:
+        return False
+    return record is not None and record.pid != pid
+
+
+def _release_session(pid: int, *, restore: bool) -> None:
+    if _recorded_for_another_session(pid):
+        return
+    clear_pid_record()
+    if restore:
+        _restore_claude_settings_or_report()
+
+
+def _finish_teardown(pid: int, port: int) -> None:
+    if _recorded_for_another_session(pid):
+        click.echo(
+            "\nStopped ephemeral proxy. A newer `lite autoroute start` now owns Claude Code settings, so they were "
+            "left as they are."
+        )
+        return
+    clear_pid_record()
+    if not _restore_claude_settings_or_report():
+        return
+    click.echo("\nStopped ephemeral proxy and restored Claude Code settings.")
+    click.echo(
+        f"Restart any Claude Code session still open from this session, or another local account could "
+        f"bind the now-free port {port} and receive its requests. Do not use `lite autoroute start` on a "
+        f"shared or multi-tenant host."
+    )
+
+
 def _interrupt_startup(_signum: int, _frame: FrameType | None) -> None:
     raise KeyboardInterrupt
 
@@ -204,13 +240,12 @@ def start(port: int) -> None:
         _on_stop_signals(_handle_signal)
     except (ProcessLaunchError, ClaudeSettingsError) as e:
         stop_launched_proxy(process)
-        clear_pid_record()
+        _release_session(process.pid, restore=False)
         raise click.ClickException(str(e))
     except KeyboardInterrupt:
         _on_stop_signals(_handle_signal)
         stop_launched_proxy(process)
-        clear_pid_record()
-        _restore_claude_settings_or_report()
+        _release_session(process.pid, restore=True)
         raise
 
     click.echo(f"litellm: ephemeral auto-router proxy up at {base_url} (pid {process.pid})")
@@ -222,15 +257,7 @@ def start(port: int) -> None:
         if not restored.acquire(blocking=False):
             return
         stop_launched_proxy(process)
-        clear_pid_record()
-        if not _restore_claude_settings_or_report():
-            return
-        click.echo("\nStopped ephemeral proxy and restored Claude Code settings.")
-        click.echo(
-            f"Restart any Claude Code session still open from this session, or another local account could "
-            f"bind the now-free port {port} and receive its requests. Do not use `lite autoroute start` on a "
-            f"shared or multi-tenant host."
-        )
+        _finish_teardown(process.pid, port)
 
     atexit.register(_teardown)
 

@@ -650,6 +650,34 @@ def test_stop_from_another_terminal_treats_a_group_macos_refuses_after_sigterm_a
     assert proxy.received == [("group", signal.SIGTERM)]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
+def test_a_live_proxy_group_this_user_may_not_signal_still_counts_as_running(monkeypatch):
+    def _refuse(_pgid: int, _sig: int) -> None:
+        raise PermissionError
+
+    monkeypatch.setattr(process_module.os, "getsid", lambda pid: pid)
+    monkeypatch.setattr(process_module.os, "killpg", _refuse)
+
+    assert is_running(4242, 4321) is True
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
+def test_stop_shrugs_off_the_refused_sigkill_when_the_last_worker_exits_just_before_it(monkeypatch):
+    sent: list[int] = []
+
+    def _killpg(_pgid: int, sig: int) -> None:
+        if sig == signal.SIGKILL:
+            raise PermissionError
+        sent.append(sig)
+
+    monkeypatch.setattr(process_module.os, "getsid", lambda pid: pid)
+    monkeypatch.setattr(process_module.os, "killpg", _killpg)
+
+    terminate(4242, 4321, grace_period=0)
+
+    assert [sig for sig in sent if sig != 0] == [signal.SIGTERM]
+
+
 class _ProxyThatExitsOnSigterm:
     """A launched proxy that exits on SIGTERM and stays a zombie until polled, with the group answers the OS gives."""
 

@@ -339,17 +339,20 @@ def _leads_proxy_session(pid: int, port: int) -> bool:
         return not is_port_available(port)
 
 
-def _signal_proxy(pid: int, sig: int, *, whole_group: bool) -> None:
+def _signal_proxy(pid: int, sig: int, *, whole_group: bool, refusal_means_exited: bool = False) -> None:
     """Signal the process group pid leads, so the proxy's workers get it even after the proxy itself died.
 
     A pid that leads no group (a proxy recorded before launch_proxy started its own session) is signalled alone.
-    A group macOS refuses with EPERM holds only exited processes, like the proxy a `lite autoroute start` in another
-    terminal has not reaped yet, so it counts as gone.
+    Once the proxy took this run's SIGTERM, a group macOS refuses with EPERM holds only exited processes, like the proxy
+    a `lite autoroute start` in another terminal has not reaped yet, so it counts as gone. Before that, a refusal means
+    a live process this user may not signal, so it stands.
     """
     if whole_group:
         try:
             os.killpg(pid, sig)
         except PermissionError as refused:
+            if not refusal_means_exited:
+                raise
             raise ProcessLookupError(refused.errno, "the proxy's process group holds no live process") from refused
         except ProcessLookupError:
             pass
@@ -358,9 +361,9 @@ def _signal_proxy(pid: int, sig: int, *, whole_group: bool) -> None:
     os.kill(pid, sig)
 
 
-def _responds(pid: int, *, whole_group: bool) -> bool:
+def _responds(pid: int, *, whole_group: bool, refusal_means_exited: bool = False) -> bool:
     try:
-        _signal_proxy(pid, 0, whole_group=whole_group)
+        _signal_proxy(pid, 0, whole_group=whole_group, refusal_means_exited=refusal_means_exited)
     except ProcessLookupError:
         return False
     except PermissionError:
@@ -372,14 +375,15 @@ def is_running(pid: int, port: int) -> bool:
     return _responds(pid, whole_group=_leads_proxy_session(pid, port))
 
 
-def _stop(running: Callable[[], bool], send: Callable[[int], None], grace_period: float) -> None:
-    if not running():
+def _stop(running: Callable[[bool], bool], send: Callable[[int], None], grace_period: float) -> None:
+    """The running callback is told whether this run's SIGTERM has already reached the proxy."""
+    if not running(False):
         return
     send(signal.SIGTERM)
     deadline: Final = time.monotonic() + grace_period
-    while time.monotonic() < deadline and running():
+    while time.monotonic() < deadline and running(True):
         time.sleep(0.2)
-    if running():
+    if running(True):
         send(signal.SIGKILL)
 
 
@@ -388,8 +392,8 @@ def terminate(pid: int, port: int, grace_period: float = 5.0) -> None:
     whole_group: Final = _leads_proxy_session(pid, port)
     with contextlib.suppress(ProcessLookupError):
         _stop(
-            lambda: _responds(pid, whole_group=whole_group),
-            lambda sig: _signal_proxy(pid, sig, whole_group=whole_group),
+            lambda signalled: _responds(pid, whole_group=whole_group, refusal_means_exited=signalled),
+            lambda sig: _signal_proxy(pid, sig, whole_group=whole_group, refusal_means_exited=sig != signal.SIGTERM),
             grace_period,
         )
 
@@ -421,7 +425,11 @@ def stop_launched_proxy(process: "subprocess.Popen[bytes]", grace_period: float 
     Polling reaps the proxy as soon as it exits. Until then its group holds its zombie, which Linux keeps accepting
     signals for, so the wait ran out the whole grace period, and which macOS answers with EPERM.
     """
-    _stop(lambda: _launched_proxy_running(process), lambda sig: _signal_launched_proxy(process, sig), grace_period)
+    _stop(
+        lambda _signalled: _launched_proxy_running(process),
+        lambda sig: _signal_launched_proxy(process, sig),
+        grace_period,
+    )
 
 
 def stream_log(log_path: Path, stop_event: threading.Event) -> None:
