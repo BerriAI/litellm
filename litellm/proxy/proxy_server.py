@@ -930,6 +930,8 @@ from litellm.proxy.management_endpoints.fallback_management_endpoints import (
 from litellm.proxy.management_endpoints.fallback_management_endpoints import (
     router as fallback_management_router,
 )
+from litellm.proxy.management_endpoints.first_admin_endpoints import announce_setup_token
+from litellm.proxy.management_endpoints.first_admin_endpoints import router as first_admin_router
 from litellm.proxy.management_endpoints.gateway_request_endpoints import (
     router as gateway_request_router,
 )
@@ -2286,6 +2288,9 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     )
     if prisma_client is not None:
         await ProxyStartupEvent.update_default_team_member_budget()
+        await announce_setup_token(
+            ConfigRepository(prisma_client, use_writer=True), UserRepository(prisma_client, use_writer=True)
+        )
 
         ## SYNC UI SETTINGS ##
         await ProxyStartupEvent.sync_ui_settings_to_general_settings()
@@ -25314,6 +25319,7 @@ include_router(app, internal_user_router, RouteCategory.MANAGEMENT)
 include_router(app, daily_activity_router, RouteCategory.MANAGEMENT)
 include_router(app, password_management_router, RouteCategory.MANAGEMENT)
 include_router(app, session_management_router, RouteCategory.AUTH)
+include_router(app, first_admin_router, RouteCategory.AUTH)
 include_router(app, team_router, RouteCategory.MANAGEMENT)
 include_router(app, ui_sso_router, RouteCategory.AUTH)
 include_router(app, organization_router, RouteCategory.MANAGEMENT)

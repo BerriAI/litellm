@@ -22,6 +22,7 @@ from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.rust_bridge._rust import RustUserRepository
+from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 
 if TYPE_CHECKING:
     from prisma import Prisma
@@ -372,6 +373,9 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
         the deactivated ones.
         """
         return await _count_billable_users(self.table)
+
+    async def proxy_admin_exists(self) -> bool:
+        return await self.table.find_first(where={"user_role": LitellmUserRoles.PROXY_ADMIN.value}) is not None
 
     async def upsert_user(
         self, data: Mapping[str, object], *, allow_existing: bool = True
