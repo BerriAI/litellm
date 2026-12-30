@@ -46,6 +46,7 @@ from litellm.constants import (
     USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
 )
 from litellm.integrations.otel.model.config import is_otel_v2_enabled
+from litellm.litellm_core_utils.clientside_credential_handler import FALLBACK_ENTRY_CREDENTIALS_KWARG
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, get_litellm_metadata_from_kwargs
 from litellm.litellm_core_utils.ecb_reference_rates import EcbReferenceRates
 from litellm.litellm_core_utils.get_provider_specific_headers import (
@@ -398,6 +399,61 @@ async def test_stamped_auth_object_reflects_header_derived_identity():
 
     stamped = updated_data["metadata"]["user_api_key_auth"]
     assert stamped.end_user_id == "end-user-from-header"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("header_user", "key_metadata", "proxy_default_budget_id", "expected_end_user_id"),
+    [
+        ("unknown-end-user", {}, None, None),
+        ("known-end-user", {}, None, "known-end-user"),
+        ("unknown-end-user", {"end_user_budget_id": "key-default-budget"}, None, "unknown-end-user"),
+        ("unknown-end-user", {}, "proxy-default-budget", "unknown-end-user"),
+        ('{"device_id": "d1"}', {"end_user_budget_id": "key-default-budget"}, None, None),
+    ],
+)
+async def test_user_header_end_user_is_validated_when_validation_is_on(
+    monkeypatch, header_user, key_metadata, proxy_default_budget_id, expected_end_user_id
+):
+    """With validate_end_user_id_in_db on, an end user that auth found unknown in the DB must not come back
+    through user_header_name and get billed, while a known one, or one the key's default end-user budget
+    covers or the proxy-wide default end-user budget covers, still does. A JSON-shaped header value is never
+    an end user, as auth already treats it."""
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+    from litellm.redis.stores.auth_cache import AuthObject
+    from litellm.utils import get_end_user_id_for_cost_tracking
+
+    cache = UserApiKeyCache()
+    await cache.async_set_cache(key=AuthObject.end_user_validation("unknown-end-user"), value="invalid")
+    await cache.async_set_cache(key=AuthObject.end_user_validation("known-end-user"), value="valid")
+    monkeypatch.setattr(litellm, "validate_end_user_id_in_db", True)
+    monkeypatch.setattr(litellm, "max_end_user_budget_id", proxy_default_budget_id)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", cache)
+
+    request_mock = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.path = "/v1/responses"
+    request_mock.url.__str__.return_value = "http://localhost/v1/responses"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json", "x-end-user": header_user}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+    user_api_key_dict = UserAPIKeyAuth(api_key="hashed-key", metadata=key_metadata, team_metadata={})
+
+    updated_data = await add_litellm_data_to_request(
+        data={"model": "gpt-5.4-mini"},
+        request=request_mock,
+        user_api_key_dict=user_api_key_dict,
+        proxy_config=MagicMock(),
+        general_settings={"user_header_name": "x-end-user"},
+        version="test-version",
+    )
+
+    assert user_api_key_dict.end_user_id == expected_end_user_id
+    assert get_end_user_id_for_cost_tracking(updated_data) == expected_end_user_id
 
 
 @pytest.mark.asyncio
@@ -1404,6 +1460,18 @@ async def test_body_fields_leave_out_a_blank_endpoint_the_stored_body_keeps(blan
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blank", [None, ""])
+async def test_body_fields_leave_out_a_blank_aws_key_the_router_drops(blank: str | None) -> None:
+    updated: Final = await _request_data_added_by_the_proxy(
+        {"aws_access_key_id": blank, "aws_region_name": blank, "temperature": 0.2}, {}, {}
+    )
+
+    recorded: Final = updated["proxy_server_request"]
+    assert {"aws_access_key_id", "aws_region_name"}.isdisjoint(recorded["body_fields"])
+    assert "temperature" in recorded["body_fields"]
+
+
+@pytest.mark.asyncio
 async def test_refreshed_body_fields_follow_a_blank_endpoint_a_hook_filled() -> None:
     from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
 
@@ -1785,6 +1853,7 @@ async def test_add_litellm_data_to_request_strips_string_encoded_admin_injection
         ("attempted_targets", ["forged"]),
         ("_excluded_deployment_ids", ["pinned-deployment"]),
         ("_retry_skipped_deployment_ids", ["pinned-deployment"]),
+        (FALLBACK_ENTRY_CREDENTIALS_KWARG, {"api_key": None}),
     ],
 )
 async def test_add_litellm_data_to_request_strips_forged_fallback_hop_state(
