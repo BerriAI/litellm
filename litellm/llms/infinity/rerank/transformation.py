@@ -28,7 +28,7 @@ from litellm.types.rerank import (
 from ..common_utils import InfinityError
 
 
-class _InfinityRerankUsage(TypedDict, extra_items=ReadOnly[int]):
+class _InfinityRerankUsage(TypedDict, extra_items=ReadOnly[int | None]):
     """The token counters Infinity reports in the ``usage`` block of a rerank response."""
 
 
@@ -44,7 +44,7 @@ class _InfinityRerankResponse(TypedDict):
     """The JSON body returned by Infinity's ``/v1/rerank`` endpoint."""
 
     id: ReadOnly[NotRequired[str]]
-    usage: ReadOnly[NotRequired[_InfinityRerankUsage]]
+    usage: ReadOnly[NotRequired[_InfinityRerankUsage | None]]
     results: ReadOnly[Sequence[_InfinityRerankResult]]
 
 
@@ -109,13 +109,14 @@ class InfinityRerankConfig(CohereRerankConfig):
         except Exception:
             raise InfinityError(message=raw_response.text, status_code=raw_response.status_code)
 
-        _billed_units: Final = RerankBilledUnits(**raw_response_json.get("usage", {}))
+        usage: Final = raw_response_json.get("usage") or {}
+        prompt_tokens: Final = usage.get("prompt_tokens") or 0
+        total_tokens: Final = usage.get("total_tokens") or 0
+
+        _billed_units: Final = RerankBilledUnits(**usage)
         _tokens: Final = RerankTokens(
-            input_tokens=raw_response_json.get("usage", {}).get("prompt_tokens", 0),
-            output_tokens=(
-                raw_response_json.get("usage", {}).get("total_tokens", 0)
-                - raw_response_json.get("usage", {}).get("prompt_tokens", 0)
-            ),
+            input_tokens=prompt_tokens,
+            output_tokens=total_tokens - prompt_tokens,
         )
         rerank_meta: Final = RerankResponseMeta(billed_units=_billed_units, tokens=_tokens)
 

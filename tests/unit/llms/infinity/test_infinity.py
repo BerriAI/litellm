@@ -1,11 +1,15 @@
 import asyncio
 import importlib
 import json
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 import litellm
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.llms.infinity.rerank.transformation import InfinityRerankConfig
+from litellm.types.rerank import RerankResponse
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 
@@ -164,6 +168,63 @@ async def test_infinity_rerank_with_env(monkeypatch):
 
         assert response.id == "cmpl-mockid"
         assert response.results == [{"index": 0, "relevance_score": 0.95}]
+
+
+def test_infinity_rerank_transform_null_usage():
+    config = InfinityRerankConfig()
+    raw_response = httpx.Response(200, json={"usage": None, "results": []})
+    response = config.transform_rerank_response(
+        model="rerank-model",
+        raw_response=raw_response,
+        model_response=RerankResponse(id="init-id", results=[]),
+        logging_obj=MagicMock(spec=LiteLLMLoggingObj),
+    )
+
+    assert response.results == []
+    assert response.meta is not None
+    assert response.meta["tokens"] == {"input_tokens": 0, "output_tokens": 0}
+    assert response.meta["billed_units"] == {}
+
+
+def test_infinity_rerank_transform_null_usage_fields():
+    config = InfinityRerankConfig()
+    raw_response = httpx.Response(
+        200,
+        json={"usage": {"prompt_tokens": None, "total_tokens": None}, "results": []},
+    )
+    response = config.transform_rerank_response(
+        model="rerank-model",
+        raw_response=raw_response,
+        model_response=RerankResponse(id="init-id", results=[]),
+        logging_obj=MagicMock(spec=LiteLLMLoggingObj),
+    )
+
+    assert response.results == []
+    assert response.meta is not None
+    assert response.meta["tokens"] == {"input_tokens": 0, "output_tokens": 0}
+    assert response.meta["billed_units"] == {"prompt_tokens": None, "total_tokens": None}
+
+
+def test_infinity_rerank_transform_usage_and_results():
+    config = InfinityRerankConfig()
+    raw_response = httpx.Response(
+        200,
+        json={
+            "usage": {"prompt_tokens": 10, "total_tokens": 15},
+            "results": [{"index": 0, "relevance_score": 0.9, "document": "doc"}],
+        },
+    )
+    response = config.transform_rerank_response(
+        model="rerank-model",
+        raw_response=raw_response,
+        model_response=RerankResponse(id="init-id", results=[]),
+        logging_obj=MagicMock(spec=LiteLLMLoggingObj),
+    )
+
+    assert response.results == [{"index": 0, "relevance_score": 0.9, "document": {"text": "doc"}}]
+    assert response.meta is not None
+    assert response.meta["tokens"] == {"input_tokens": 10, "output_tokens": 5}
+    assert response.meta["billed_units"] == {"prompt_tokens": 10, "total_tokens": 15}
 
 
 #### Embedding Tests
