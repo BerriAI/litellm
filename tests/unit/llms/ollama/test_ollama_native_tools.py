@@ -186,6 +186,20 @@ def test_a_streamed_native_reply_keeps_one_id_and_gives_every_tool_call_an_id(
         pytest.param({"response_format": {"type": "json_object"}}, id="json-object-format"),
         pytest.param({"format": "json"}, id="ollama-format"),
         pytest.param({"extra_body": {"format": "json"}}, id="ollama-format-in-extra-body"),
+        *(
+            pytest.param({"extra_body": {field: value}}, id=f"generate-only-{field}")
+            for field, value in {
+                "system": "Be brief.",
+                "template": "{{ .Prompt }}",
+                "raw": True,
+                "context": [1, 2],
+                "suffix": "end",
+                "images": ["aGk="],
+            }.items()
+        ),
+        pytest.param({"messages": [{"role": "system", "content": "Look up Paris."}]}, id="only-a-system-message"),
+        pytest.param({"messages": [_RESULT]}, id="no-user-message"),
+        pytest.param({"messages": [_QUESTION, {"role": "assistant", "content": "It is"}]}, id="ends-on-the-assistant"),
         pytest.param({"roles": {"user": {"pre_message": "U:", "post_message": ""}}}, id="custom-prompt-template"),
         pytest.param({"tools": None, "functions": [_WEATHER_TOOL["function"]]}, id="legacy-functions"),
         pytest.param(
@@ -320,11 +334,18 @@ def test_a_mocked_request_asks_the_server_nothing(respx_mock: respx.MockRouter) 
     assert not show.called
 
 
-def test_an_empty_tool_list_is_never_sent_to_the_chat_endpoint(respx_mock: respx.MockRouter) -> None:
+@pytest.mark.parametrize(
+    "request_params",
+    [{"tools": []}, {"tools": [_WEATHER_TOOL], "additional_drop_params": ["tools"]}],
+    ids=["empty", "dropped"],
+)
+def test_a_request_left_without_tools_is_never_sent_to_the_chat_endpoint(
+    respx_mock: respx.MockRouter, request_params: Mapping[str, object]
+) -> None:
     _show(respx_mock)
     generate: Final = _generate(respx_mock)
 
-    litellm.completion(model=_MODEL, messages=[_QUESTION], tools=[], api_base=_SERVER)
+    litellm.completion(model=_MODEL, messages=[_QUESTION], api_base=_SERVER, **request_params)
 
     assert generate.call_count == 1
 

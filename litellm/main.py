@@ -5609,6 +5609,7 @@ def completion(
             )
             if custom_llm_provider == "ollama"
             and functions is None
+            and "tools" not in drop_policy(kwargs).additional_drop_params
             and kwargs.get("text_completion") is not True
             and mock_response is None
             and not mock_tool_calls

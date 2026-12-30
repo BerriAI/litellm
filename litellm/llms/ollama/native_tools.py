@@ -58,6 +58,7 @@ class _Tool(TypedDict):
 
 _TOOLS: Final = TypeAdapter(Sequence[_Tool])
 _DECODED_JSON: Final = TypeAdapter(object)
+_GENERATE_ONLY_FIELDS: Final = frozenset({"prompt", "suffix", "system", "template", "context", "raw", "images"})
 
 
 class OllamaNativeToolsConfig(OllamaChatConfig):
@@ -189,14 +190,15 @@ def _with_readable_images(message: object) -> object:
     return {**fields, "images": [convert_image(image) if isinstance(image, str) else image for image in images]}
 
 
-def _asks_for_a_reply_format(response_format: object, provider_params: Mapping[str, object]) -> bool:
+def _needs_the_generate_endpoint(response_format: object, provider_params: Mapping[str, object]) -> bool:
     extra_body: Final = as_str_mapping(provider_params.get("extra_body")) or {}
     asks_for_text: Final = (as_str_mapping(response_format) or {}).get("type") == "text"
-    return (
+    asks_for_a_format: Final = (
         (response_format is not None and not asks_for_text)
         or provider_params.get("format") is not None
         or extra_body.get("format") is not None
     )
+    return asks_for_a_format or not _GENERATE_ONLY_FIELDS.isdisjoint(extra_body)
 
 
 def _fits_ollama_tools(tools: object) -> bool:
@@ -229,6 +231,11 @@ def _fits_ollama_message(message: object) -> bool:
     )
 
 
+def _awaits_a_reply(messages: Sequence[object]) -> bool:
+    roles: Final = tuple((as_str_mapping(message) or {}).get("role") for message in messages)
+    return "user" in roles and roles[-1] != "assistant"
+
+
 def native_tools_config(
     *,
     model: str,
@@ -241,9 +248,9 @@ def native_tools_config(
     api_base: str | None,
     bearer: str | None,
 ) -> OllamaNativeToolsConfig | None:
-    if tool_choice not in (None, "auto", "none") or _asks_for_a_reply_format(response_format, provider_params):
+    if tool_choice not in (None, "auto", "none") or _needs_the_generate_endpoint(response_format, provider_params):
         return None
-    if not _fits_ollama_tools(tools) or not all(map(_fits_ollama_message, messages)):
+    if not _awaits_a_reply(messages) or not all(map(_fits_ollama_message, messages)) or not _fits_ollama_tools(tools):
         return None
     if model in (custom_prompts or litellm.custom_prompt_dict):  # pyright: ignore[reportUnknownMemberType]  # bare dict
         return None
