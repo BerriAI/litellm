@@ -222,7 +222,8 @@ def _merge_session_fields(
             )
         return update[key]
 
-    return MappingProxyType({key: merged_value(key) for key in dict.fromkeys((*base, *update))})
+    kept_keys: Final = tuple(key for key in base if key not in update)
+    return MappingProxyType({key: merged_value(key) for key in (*kept_keys, *update)})
 
 
 def _session_update_frame(session: Mapping[str, object]) -> str:
@@ -1276,12 +1277,19 @@ class RealTimeStreaming:
         client_event: Final = _decode_json_object(message)
         session: Final = client_event.get("session")
         update: Final = _SESSION_FIELDS.validate_python(session) if isinstance(session, Mapping) else _NO_SESSION_FIELDS
-        if self._leaves_applied_setup_unchanged(update):
+        setup_sent: Final = self.session_configuration_request is not None
+        checked_session: Final = (
+            update if setup_sent else _merge_session_fields(self._held_session_update or _NO_SESSION_FIELDS, update)
+        )
+        field_rejection: Final = provider_config.setup_session_update_rejection(
+            self.model, checked_session, setup_sent=False
+        )
+        if field_rejection is None and self._leaves_applied_setup_unchanged(update):
             provider_config.record_accepted_session_update(update)
             await self._acknowledge_session_setup(self._applied_session_fields or _NO_SESSION_FIELDS)
             return True
-        rejection: Final = provider_config.setup_session_update_rejection(
-            self.model, update, setup_sent=self.session_configuration_request is not None
+        rejection: Final = field_rejection or (
+            provider_config.setup_session_update_rejection(self.model, update, setup_sent=True) if setup_sent else None
         )
         if rejection is None:
             return False

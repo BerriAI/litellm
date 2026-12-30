@@ -3859,6 +3859,10 @@ def test_session_update_without_context_window_compression_leaves_it_out_of_the_
         ),
         ({"context_window_compression": {"trigger_tokens": 2**63}}, "session.context_window_compression.trigger_tokens"),
         ({"context_window_compression": {"trigger_tokens": -5.0}}, "session.context_window_compression.trigger_tokens"),
+        # Live API triggerTokens runs from 5,000 to 128,000, per
+        # https://firebase.google.com/docs/ai-logic/live-api/sessions (read 2026-12-30)
+        ({"context_window_compression": {"trigger_tokens": 4999}}, "session.context_window_compression.trigger_tokens"),
+        ({"context_window_compression": {"trigger_tokens": 128001}}, "session.context_window_compression.trigger_tokens"),
         (
             {"context_window_compression": {"trigger_tokens": "9" * 20}},
             "session.context_window_compression.trigger_tokens",
@@ -3892,7 +3896,7 @@ def test_session_update_with_a_malformed_context_window_compression_is_rejected(
         {"triggerTokens": "25600"},
         {"trigger_tokens": 25600, "slidingWindow": {"targetTokens": 1}},
         {"trigger_tokens": 5000, "sliding_window": {"target_tokens": 5000}},
-        {"trigger_tokens": 2**63 - 1},
+        {"trigger_tokens": 128000},
         {"trigger_tokens": 5000.0},
         {"sliding_window": {"target_tokens": 0}},
     ],

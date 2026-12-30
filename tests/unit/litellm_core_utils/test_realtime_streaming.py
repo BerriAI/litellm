@@ -3255,6 +3255,69 @@ async def test_default_mode_merges_nested_audio_settings_across_session_updates(
     assert setup["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Kore"
 
 
+def _session_update(session: Mapping[str, object], event_id: str = "evt_update") -> str:
+    return json.dumps({"type": "session.update", "event_id": event_id, "session": session})
+
+
+@pytest.mark.asyncio
+async def test_default_mode_takes_the_compression_spelling_sent_last_across_session_updates(monkeypatch):
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch,
+        [
+            _session_update({"context_window_compression": {"trigger_tokens": 100000}}),
+            _session_update({"contextWindowCompression": {"triggerTokens": 50000}}),
+            _session_update({"context_window_compression": {"trigger_tokens": 6000}}),
+            _TEXT_ITEM_CREATE,
+            _RESPONSE_CREATE,
+        ],
+        model="gemini-live-2.5-flash",
+    )
+
+    await streaming.client_ack_messages()
+
+    setup: Final = json.loads(backend_ws.send.await_args_list[0].args[0])["setup"]
+    assert setup["contextWindowCompression"] == {"triggerTokens": 6000, "slidingWindow": {}}
+
+
+@pytest.mark.asyncio
+async def test_default_mode_refuses_a_compression_target_above_a_trigger_from_an_earlier_session_update(monkeypatch):
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch,
+        [
+            _session_update({"context_window_compression": {"trigger_tokens": 6000}}),
+            _session_update({"context_window_compression": {"sliding_window": {"target_tokens": 9000}}}, "evt_target"),
+            _TEXT_ITEM_CREATE,
+            _RESPONSE_CREATE,
+        ],
+        model="gemini-live-2.5-flash",
+    )
+
+    await streaming.client_ack_messages()
+
+    errors: Final = [event["error"] for event in _events_sent_to_client(streaming) if event["type"] == "error"]
+    assert [(error["code"], error["param"], error["event_id"]) for error in errors] == [
+        ("invalid_value", "session.context_window_compression.sliding_window.target_tokens", "evt_target")
+    ]
+    setup: Final = json.loads(backend_ws.send.await_args_list[0].args[0])["setup"]
+    assert setup["contextWindowCompression"] == {"triggerTokens": 6000, "slidingWindow": {}}
+
+
+@pytest.mark.asyncio
+async def test_default_mode_answers_a_malformed_litellm_events_after_the_first_content_with_invalid_value(monkeypatch):
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch,
+        [_TEXT_ITEM_CREATE, _session_update({"litellm_events": ["litellm.session.go_away", "litellm.go_away"]}, "evt_late")],
+    )
+
+    await streaming.client_ack_messages()
+
+    errors: Final = [event["error"] for event in _events_sent_to_client(streaming) if event["type"] == "error"]
+    assert [(error["code"], error["param"], error["event_id"]) for error in errors] == [
+        ("invalid_value", "session.litellm_events", "evt_late")
+    ]
+    assert backend_ws.send.await_count == 2
+
+
 def test_merge_session_fields_replaces_nested_mappings_wholesale_past_the_depth_cap():
     def nested(levels: int, key: str) -> dict:
         return {key: levels, **({"child": nested(levels - 1, key)} if levels else {})}
