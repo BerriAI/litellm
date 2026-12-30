@@ -163,10 +163,25 @@ def new_guardrail_entries(known: Sequence[object], entries: Sequence[_EntryT]) -
     return tuple(entry for entry in entries if unstamped[id(entry)] not in runs)
 
 
-def unstamped_copy_index(entries: Sequence[object], entry: object) -> int | None:
-    """Where ``entries`` hold a copy of ``entry`` taken before the proxy stamped its ``latency_added``, if they do."""
-    run: Final = _unstamped(entry)
-    return entries.index(run) if run is not entry and run in entries else None
+def _stamped(entry: object) -> bool:
+    return is_str_keyed_dict(entry) and entry.get("latency_added") is not None
+
+
+def log_guardrail_entry(
+    logged: list[object],  # mutable-ok: the logged call's own guardrail records, appended to in place
+    entry: object,
+) -> None:
+    """Add ``entry`` to ``logged`` unless it holds that guardrail run already. A copy taken before the proxy stamped the
+    run's ``latency_added`` is that run, and the stamped record is the one kept."""
+    if entry in logged:
+        return
+    if _stamped(entry):
+        if (copy := _unstamped(entry)) in logged:
+            logged[logged.index(copy)] = entry
+            return
+    elif any(_stamped(kept) and _unstamped(kept) == entry for kept in logged):
+        return
+    logged.append(entry)
 
 
 def _trace_field(response: object, field: str) -> Mapping[str, object] | None:
