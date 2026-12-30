@@ -12,6 +12,7 @@ from typing import (
     Protocol,
 )
 
+import aiohttp
 import httpx
 from pydantic import TypeAdapter
 from typing_extensions import TypedDict, Unpack
@@ -238,12 +239,7 @@ class LLMShieldProxyGuardrail(CustomGuardrail):
         blocks the request instead of passing it through.
         """
         try:
-            response: Final = await self.async_handler.post(
-                f"{self.api_base}{path}",
-                headers=self._headers(session_id),
-                json=payload,
-                timeout=_DEFAULT_TIMEOUT_SECONDS,
-            )
+            response: Final = await self._post_with_one_reconnect(path, session_id, payload)
             response.raise_for_status()
             return _SHIELD_BODY.validate_python(response.json(), strict=True)
         except httpx.HTTPStatusError as exc:
@@ -258,6 +254,24 @@ class LLMShieldProxyGuardrail(CustomGuardrail):
                 guardrail_name=self.guardrail_name,
                 message="LLM Shield Proxy is unreachable; blocking the request.",
             ) from exc
+
+    async def _post_with_one_reconnect(self, path: str, session_id: str, payload: JsonBody) -> httpx.Response:
+        """Tries once more when the shield had closed the pooled connection while it sat idle, which its
+        default five-second keep-alive does between a request's attempts. Redacting or restoring again is safe."""
+        post: Final = functools.partial(
+            self.async_handler.post,
+            f"{self.api_base}{path}",
+            headers=self._headers(session_id),
+            json=payload,
+            timeout=_DEFAULT_TIMEOUT_SECONDS,
+        )
+        try:
+            return await post()
+        except httpx.ReadError as exc:
+            if not isinstance(exc.__cause__, aiohttp.ServerDisconnectedError):
+                raise
+            verbose_proxy_logger.debug("LLM Shield Proxy closed an idle connection; sending %s again", path)
+            return await post()
 
     async def _redact(self, texts: Sequence[str], session_id: str) -> Sequence[str]:
         payload: Final[JsonBody] = {"texts": list(texts)}

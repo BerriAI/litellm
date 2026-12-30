@@ -5,6 +5,8 @@ from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock
 
+import aiohttp
+import httpx
 import pytest
 from httpx import Request, Response
 
@@ -96,6 +98,13 @@ def _tool_chunk(arguments: str, finish_reason: str | None = None) -> ModelRespon
 def _field(holder: object, name: str) -> object:
     """Reads a field from a dict or a model; the guardrail emits both shapes."""
     return holder.get(name) if isinstance(holder, dict) else getattr(holder, name)
+
+
+def _server_disconnected() -> httpx.ReadError:
+    """What LiteLLM's aiohttp transport raises when the server had already closed the pooled connection."""
+    error = httpx.ReadError("Server disconnected")
+    error.__cause__ = aiohttp.ServerDisconnectedError()
+    return error
 
 
 class _FakeShield:
@@ -1374,6 +1383,47 @@ class TestFailClosed:
                 data={"messages": [{"role": "user", "content": "a@b.com"}]},
                 call_type="completion",
             )
+
+    @pytest.mark.asyncio
+    async def test_a_connection_the_shield_closed_while_idle_gets_one_more_try(self):
+        guardrail = _guardrail()
+        guardrail.async_handler.post = AsyncMock(
+            side_effect=[_server_disconnected(), _response({"texts": ["[EMAIL_1]"]})]
+        )
+        data = {"messages": [{"role": "user", "content": "a@b.com"}]}
+
+        await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data, call_type="completion")
+
+        assert data["messages"][0]["content"] == "[EMAIL_1]"
+        assert guardrail.async_handler.post.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_a_second_dropped_connection_still_blocks_the_request(self):
+        guardrail = _guardrail()
+        guardrail.async_handler.post = AsyncMock(side_effect=[_server_disconnected(), _server_disconnected()])
+
+        with pytest.raises(GuardrailRaisedException):
+            await guardrail.async_pre_call_hook(
+                user_api_key_dict=None,
+                cache=None,
+                data={"messages": [{"role": "user", "content": "a@b.com"}]},
+                call_type="completion",
+            )
+
+    @pytest.mark.asyncio
+    async def test_a_read_error_mid_response_is_not_sent_again(self):
+        guardrail = _guardrail()
+        guardrail.async_handler.post = AsyncMock(side_effect=httpx.ReadError("connection reset mid-body"))
+
+        with pytest.raises(GuardrailRaisedException):
+            await guardrail.async_pre_call_hook(
+                user_api_key_dict=None,
+                cache=None,
+                data={"messages": [{"role": "user", "content": "a@b.com"}]},
+                call_type="completion",
+            )
+
+        assert guardrail.async_handler.post.await_count == 1
 
     @pytest.mark.asyncio
     async def test_error_status_blocks_the_request(self):
