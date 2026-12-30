@@ -904,6 +904,7 @@ class _DataLakeOverRest:
                 return httpx.Response(412, request=httpx.Request("PATCH", url))
             self.files[file_path] = self.pending.pop(file_path)
             self.etags[file_path] = f'"flushed-{len(self.created)}-{len(self.files[file_path])}"'
+            return httpx.Response(200, headers={"ETag": self.etags[file_path]}, request=httpx.Request("PATCH", url))
         elif file_path.rsplit("/", 1)[-1] in self.append_fails_once:
             self.append_fails_once.remove(file_path.rsplit("/", 1)[-1])
             return httpx.Response(503, request=httpx.Request("PATCH", url))
@@ -990,11 +991,12 @@ class _SdkFile:
 
     async def flush_data(
         self, *, position: int, offset: int, etag: str | None = None, match_condition: MatchConditions | None = None
-    ) -> None:
+    ) -> dict[str, str]:
         if match_condition is MatchConditions.IfNotModified and etag != self.store.etags.get(self.file_path):
             raise ResourceModifiedError(self.file_path)
         self.files[self.file_path] = self.store.pending.pop(self.file_path)
         self.store.etags[self.file_path] = f'"flushed-{len(self.store.created)}-{len(self.files[self.file_path])}"'
+        return {"etag": self.store.etags[self.file_path]}
 
     async def download_file(self) -> "_SdkFile":
         if self.file_path not in self.files:
@@ -1255,17 +1257,18 @@ class _LoggerWhoseOwnUploadRefusesOneLog(_LoggerWithItsOwnCredential):
 
 
 @pytest.mark.asyncio
-async def test_subclass_with_its_own_upload_method_drops_a_failed_log_as_before_and_uploads_the_rest(
+async def test_subclass_with_its_own_upload_method_ends_its_flush_at_a_failed_upload_as_before(
     mock_env_vars, monkeypatch
 ):
-    """Its upload cannot be told to write only if the file is unchanged, so a retry could replace a newer log"""
+    """Its upload cannot be told to write only if the file is unchanged, so a retry could replace a newer log, and
+    an upload after a failed one could empty a file that is already stored"""
     monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
     stored: Final[list[str]] = []
     logger: Final = _LoggerWhoseOwnUploadRefusesOneLog(stored)
 
     await _log_and_flush(logger, _chat_events("chatcmpl-1", "chatcmpl-2", "chatcmpl-3"))
 
-    assert stored == ["chatcmpl-1", "chatcmpl-3"]
+    assert stored == ["chatcmpl-1"]
     assert logger._held == []
     assert logger._retries is None
 
@@ -1830,6 +1833,59 @@ async def test_newer_log_held_while_the_older_logs_retry_fails_replaces_the_empt
     assert json.loads(next(content for path, content in data_lake.files.items() if "call-1" in path))["status"] == (
         "success"
     )
+
+
+class _LoggerWhoseFilePathFailsForOneLog(AzureBlobStorageLogger):
+    def _log_file_path(self, payload: StandardLoggingPayload, file_name: str) -> str:
+        if payload["id"] == "chatcmpl-2":
+            raise RuntimeError("no path for this log")
+        return super()._log_file_path(payload, file_name)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data_lake", ["account-key"], indirect=True)
+async def test_subclass_whose_file_path_fails_for_one_log_still_uploads_the_logs_after_it_as_before(data_lake):
+    logger: Final = _LoggerWhoseFilePathFailsForOneLog()
+
+    await _log_and_flush(logger, _chat_events("chatcmpl-1", "chatcmpl-2", "chatcmpl-3"))
+
+    assert _file_names(sorted(data_lake.files)) == ["chatcmpl-1.json", "chatcmpl-3.json"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("another_worker_stores_a_newer_log", [False, True])
+async def test_log_skipped_while_a_retry_writes_its_file_only_replaces_what_that_retry_stored(
+    data_lake, another_worker_stores_a_newer_log: bool
+):
+    """The skipped log is sent later than its flush, so with no condition it would write over a newer log that
+    another worker stored in the meantime"""
+    worker: Final = AzureBlobStorageLogger(clock=lambda: 1_000.0)
+    worker.azure_auth_token, worker.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
+    other_worker: Final = _logger_holding_a_token()
+    oldest, middle, newest = (
+        _queued_log(*_success_event({**_logged_request(object_key=None, payload_id="call-1"), "status": status}))
+        for status in ("failure", "success", "newest")
+    )
+    data_lake.busy_once.append("call-1.json")
+    worker.log_queue.append(oldest)
+    await worker.flush_queue()
+
+    async def a_flush_meets_the_file_being_written() -> None:
+        del data_lake.slow["call-1.json"]
+        worker.log_queue.append(middle)
+        await worker.flush_queue()
+
+    data_lake.slow["call-1.json"] = a_flush_meets_the_file_being_written
+    await worker.retry_held_logs()
+    if another_worker_stores_a_newer_log:
+        other_worker.log_queue.append(newest)
+        await other_worker.flush_queue()
+    await worker.retry_held_logs()
+
+    assert [json.loads(content)["status"] for content in data_lake.files.values()] == [
+        "newest" if another_worker_stores_a_newer_log else "success"
+    ]
+    assert _waiting(worker) == []
 
 
 @pytest.mark.asyncio

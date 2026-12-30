@@ -181,10 +181,11 @@ _file_a_retry_may_replace: Final[ContextVar[str | None]] = ContextVar(
 
 @dataclass(slots=True)
 class _UploadReport:
-    """What one upload tells the code that started it: the ETag of the file it created, and for a failure the
+    """What one upload tells the code that started it: the ETags of the file it created and stored, and for a failure the
     account key upload method logged without raising, whether storage refused it because the file had changed"""
 
     created_etag: str | None = None
+    stored_etag: str | None = None
     account_key_refusal: bool | None = None
 
 
@@ -474,18 +475,32 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             len(self.log_queue),
         )
 
+        if not self._uploads_with_the_stock_methods():
+            await self._send_batch_without_retries()
+            return
         results: Final[list[AzureStorageLogQueueItem | None]] = []  # mutable-ok: uploads run one at a time
         for item in tuple(self.log_queue):
             results.append(await self._uploaded_or_held(item, results))
         not_uploaded: Final = sum(result is not None for result in results)
         if not_uploaded:
-            verbose_logger.warning(
-                "AzureBlobStorageLogger - %s logs were not uploaded, %s are held for retry and the %s oldest are dropped",
+            verbose_logger.error(
+                "AzureBlobStorageLogger Error sending batch API - %s logs were not uploaded, %s are held for retry and the %s oldest are dropped",
                 not_uploaded,
                 len(self._held),
                 self._dropped_over_the_limit,
             )
             self._dropped_over_the_limit = 0
+
+    async def _send_batch_without_retries(self) -> None:
+        """The flush as it was. A logger with an upload step of its own cannot be told to write conditionally, so
+        it gets neither a retry nor an upload after a failed one, which could empty a file that is already stored"""
+        try:
+            for item in tuple(self.log_queue):
+                await self.async_upload_payload_to_azure_blob_storage(
+                    payload=item.payload, file_name=item.file_name, cold_storage_path=item.cold_storage_path
+                )
+        except Exception as e:
+            verbose_logger.exception("AzureBlobStorageLogger Error sending batch API - %s", e)
 
     async def _uploaded_or_held(
         self, item: AzureStorageLogQueueItem, earlier: Sequence[AzureStorageLogQueueItem | None]
@@ -507,7 +522,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         )
         kept: Final = await self._upload_or_keep(log) if tried else log
         if kept is not None:
-            self._hold(kept, tried)
+            self._hold(kept, tried and not skipped)
         return None if skipped else kept
 
     def _hold(self, log: AzureStorageLogQueueItem, tried: bool) -> None:
@@ -548,20 +563,9 @@ class AzureBlobStorageLogger(CustomBatchLogger):
                 )
 
     async def _retried(self, item: AzureStorageLogQueueItem, now: float) -> AzureStorageLogQueueItem | None:
-        """A flush may have held a newer log of the file while this retry ran, in place of the retried one. The
-        newer log is then the one to replace the empty file this retry left"""
         kept: Final = await self._upload_or_keep(item, now)
         still_held: Final = () if kept is None or kept.retry_at < now else (kept,)
-        replaced: Final = kept is not None and not any(held is item for held in self._held)
-        left: Final = (self._file_path_of(item), kept.created_etag) if kept is not None and replaced else None
-        self._held[:] = chain.from_iterable(
-            still_held
-            if held is item
-            else (replace(held, created_etag=left[1]),)
-            if left is not None and self._file_path_of(held) == left[0]
-            else (held,)
-            for held in self._held
-        )
+        self._held[:] = chain.from_iterable(still_held if held is item else (held,) for held in self._held)
         return kept
 
     def _file_path_of(self, item: AzureStorageLogQueueItem) -> str:
@@ -597,6 +601,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             (self._upload_bytes_with_account_key, stock._upload_bytes_with_account_key),
             (self._create_file, stock._create_file),
             (self._flush_data, stock._flush_data),
+            (self._log_file_path, stock._log_file_path),
         )
         return all(isinstance(mine, MethodType) and mine.__func__ is theirs for mine, theirs in uploads)
 
@@ -616,9 +621,11 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         refusal: Final = await self._refusal_of_the_upload(attempt, may_replace, report)
         if refusal is None:
             self._forget_older_logs_of(attempt)
+            self._leave_the_file_to_newer_logs(attempt, report.stored_etag)
             return None
         if may_replace is not None and refusal:
             return None
+        self._leave_the_file_to_newer_logs(attempt, report.created_etag or attempt.created_etag)
         now: Final = max(self._clock(), retried_at)  # a clock set back mid-retry must not read as an hour gone
         first_failed_at: Final = now if attempt.first_failed_at is None else attempt.first_failed_at
         return replace(
@@ -629,6 +636,17 @@ class AzureBlobStorageLogger(CustomBatchLogger):
                 first_failed_at + _MAX_RETRY_AGE_SECONDS,
             ),
             created_etag=report.created_etag or attempt.created_etag,
+        )
+
+    def _leave_the_file_to_newer_logs(self, log: AzureStorageLogQueueItem, etag: str | None) -> None:
+        """A flush may hold a newer log of the file while this upload runs. That log is sent later than its
+        flush, so it may only replace the file exactly as this upload left it"""
+        file_path: Final = self._file_path_of(log)
+        self._held[:] = (
+            replace(held, created_etag=etag)
+            if held.queued > log.queued and self._file_path_of(held) == file_path
+            else held
+            for held in self._held
         )
 
     async def _refusal_of_the_upload(
@@ -738,8 +756,12 @@ class AzureBlobStorageLogger(CustomBatchLogger):
                 "Authorization": f"Bearer {self.azure_auth_token}",
                 **({"If-Match": created_etag} if created_etag and _file_a_retry_may_replace.get() else {}),
             }
-            response: Final = await client.patch(f"{base_url}?action=flush&position={position}", headers=headers)
-            response.raise_for_status()
+            response: Final[httpx.Response] = await client.patch(
+                f"{base_url}?action=flush&position={position}", headers=headers
+            )
+            _ = response.raise_for_status()
+            if report is not None:
+                report.stored_etag = dict(response.headers).get("etag")
             verbose_logger.debug("Successfully flushed data")
         except Exception as e:
             verbose_logger.exception("Error flushing data: %s", e)
@@ -932,9 +954,14 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         )
         etag: Final = _report_the_file_created((as_str_mapping(created) or {}).get("etag"))
         await file_client.append_data(data=content, offset=0, length=len(content))
-        if may_replace is None or etag is None:
-            await file_client.flush_data(position=len(content), offset=0)
-            return
-        await file_client.flush_data(
-            position=len(content), offset=0, etag=etag, match_condition=MatchConditions.IfNotModified
+        flushed: Final = await (
+            file_client.flush_data(position=len(content), offset=0)
+            if may_replace is None or etag is None
+            else file_client.flush_data(
+                position=len(content), offset=0, etag=etag, match_condition=MatchConditions.IfNotModified
+            )
         )
+        report: Final = _report_of_the_upload.get()
+        stored_etag: Final = (as_str_mapping(flushed) or {}).get("etag")
+        if report is not None and isinstance(stored_etag, str):
+            report.stored_etag = stored_etag
