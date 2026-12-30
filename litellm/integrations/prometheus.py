@@ -2248,7 +2248,6 @@ class PrometheusLogger(CustomLogger):
         _tags: Final = standard_logging_payload["request_tags"]
         self._record_held_guardrail_runs(
             standard_logging_payload.get("guardrail_information"),
-            failed=False,
             team_alias=user_api_team_alias or "",
             api_key_alias=user_api_key_alias or "",
         )
@@ -3742,7 +3741,6 @@ class PrometheusLogger(CustomLogger):
 
         self._record_held_guardrail_runs(
             list(guardrail_log_entries(request_data)),
-            failed=True,
             team_alias=user_api_key_dict.team_alias or "",
             api_key_alias=user_api_key_dict.key_alias or "",
         )
@@ -4440,24 +4438,20 @@ class PrometheusLogger(CustomLogger):
             verbose_logger.exception("Prometheus Error: set_llm_deployment_success_metrics. Exception occured - %s", e)
             return
 
-    def _record_held_guardrail_runs(
-        self, entries: object, *, failed: bool, team_alias: str, api_key_alias: str
-    ) -> None:
+    def _record_held_guardrail_runs(self, entries: object, *, team_alias: str, api_key_alias: str) -> None:
         """Counts a guardrail run whose block on reasoning only fallbacks read waited for the request's outcome: it
-        intervened once an attempt was refused or the request failed, and passed otherwise."""
+        intervened once an attempt was refused, and passed otherwise."""
         from litellm.integrations.custom_guardrail import holds_fallback_block
 
         for entry in as_object_list(entries) or ():
             if holds_fallback_block(entry):
                 self._record_held_guardrail_run(
-                    as_str_mapping(entry) or {}, failed=failed, team_alias=team_alias, api_key_alias=api_key_alias
+                    as_str_mapping(entry) or {}, team_alias=team_alias, api_key_alias=api_key_alias
                 )
 
-    def _record_held_guardrail_run(
-        self, entry: Mapping[str, object], *, failed: bool, team_alias: str, api_key_alias: str
-    ) -> None:
+    def _record_held_guardrail_run(self, entry: Mapping[str, object], *, team_alias: str, api_key_alias: str) -> None:
         name: Final = str(entry.get("guardrail_name") or "")
-        blocked: Final = failed or entry.get("guardrail_status") == "guardrail_intervened"
+        blocked: Final = entry.get("guardrail_status") == "guardrail_intervened"
         modes: Final = entry.get("guardrail_mode")
         mode: Final = (as_object_list(modes) or (modes,))[0]
         hook_type: Final = str(getattr(mode, "value", mode) or "")

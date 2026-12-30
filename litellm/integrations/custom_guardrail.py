@@ -37,7 +37,6 @@ from litellm.caching.evicted_client_closer import running_loop_token
 from litellm.cost.shared.guardrail_cost import proxy_recorded, proxy_recorded_entries
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import (
-    as_object_list,
     as_str_mapping,
     attribute_or_none,
     get_metadata_variable_name_from_kwargs,
@@ -2625,49 +2624,12 @@ def holds_fallback_block(entry: object) -> bool:
     return scan is not None and scan.get("blocked_for_fallbacks") is True
 
 
-def _uncounted_fallback_block(entry: object) -> bool:
-    fields: Final = as_str_mapping(entry)
-    return (
-        holds_fallback_block(entry) and fields is not None and fields.get("guardrail_status") != "guardrail_intervened"
-    )
-
-
-def _counted_block(entry: object) -> object:
-    if not _uncounted_fallback_block(entry):
-        return entry
-    recorded: Final = cast(StandardLoggingGuardrailInformation, entry)  # cast-ok: the check above read its fields
-    return _kept_proxy_recorded(
-        recorded | StandardLoggingGuardrailInformation(guardrail_status="guardrail_intervened"), (recorded,)
-    )
-
-
-def guardrail_entries_for_outcome(
-    entries: object, *, failed: bool
-) -> list[StandardLoggingGuardrailInformation] | None:  # mutable-ok: the payload's guardrail_information is a list
-    """The guardrail entries a request's outcome logs: a failed request counts the block a guardrail held back for
-    the fallbacks that would read the blocked reasoning, since the request needed its fallbacks."""
-    listed: Final = as_object_list(entries)
-    logged: Final = (
-        [_counted_block(entry) for entry in listed]
-        if failed and listed is not None and any(map(_uncounted_fallback_block, listed))
-        else entries
-    )
-    return cast("list[StandardLoggingGuardrailInformation] | None", logged)  # cast-ok: what the guardrails recorded
-
-
 def count_replayed_reasoning_block(request_data: Mapping[str, object], guardrail_name: str | None) -> None:
     """Counts a block the guardrail's replayed reasoning scan held back for the attempts that would send it, once
-    one of them is refused."""
+    one of them is refused. The entry changes in place, so every log and payload holding it counts one block."""
     for entry in guardrail_log_entries(request_data):
-        if _name(entry) == guardrail_name and _folded_scan(entry) is not None:
-            _rewrite_guardrail_logs(
-                request_data,
-                entry,
-                _kept_proxy_recorded(
-                    entry | StandardLoggingGuardrailInformation(guardrail_status="guardrail_intervened"), (entry,)
-                ),
-                (),
-            )
+        if _name(entry) == guardrail_name and holds_fallback_block(entry):
+            entry["guardrail_status"] = "guardrail_intervened"
 
 
 def _sync_guardrail_info_to_logging_obj(request_data: dict, logging_obj: object) -> None:

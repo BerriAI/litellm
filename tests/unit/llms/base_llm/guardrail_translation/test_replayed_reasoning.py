@@ -3400,29 +3400,46 @@ class PreCallTimedCanaryGuardrail(TimedCanaryGuardrail):
         )
 
 
+def _timed_canary_statuses(entries: object) -> list[str]:
+    listed: Final = entries if isinstance(entries, list) else []
+    return [entry["guardrail_status"] for entry in listed if entry.get("guardrail_name") == "timed-canary"]
+
+
 class OutcomeCapture(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
-        self.outcomes: list[tuple[str, str, list[str]]] = []
-
-    def _capture(self, kind: str, kwargs: dict[str, object]) -> None:
-        payload: Final = kwargs.get("standard_logging_object") or {}
-        entries: Final = [
-            entry["guardrail_status"]
-            for entry in payload.get("guardrail_information") or []
-            if entry.get("guardrail_name") == "timed-canary"
-        ]
-        self.outcomes.append((kind, (payload.get("status_fields") or {}).get("guardrail_status"), entries))
-
-    async def async_log_failure_event(
-        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
-    ) -> None:
-        self._capture("failure", kwargs)
+        self.logged: list[str] = []
+        self.spent: list[list[str]] = []
 
     async def async_log_success_event(
         self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
-        self._capture("success", kwargs)
+        payload: Final = kwargs.get("standard_logging_object") or {}
+        self.logged.extend(_timed_canary_statuses(payload.get("guardrail_information")))
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: "UserAPIKeyAuth",
+        traceback_str: str | None = None,
+    ) -> None:
+        from litellm.proxy.hooks.proxy_track_cost_callback import failure_spend_rows
+
+        self.spent.extend(
+            _timed_canary_statuses((row.get("standard_logging_object") or {}).get("guardrail_information"))
+            for row in failure_spend_rows(request_data, original_exception, user_api_key_dict, traceback_str)
+        )
+
+
+class PostCallBlocker(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="post-blocker", event_hook=GuardrailEventHooks.post_call, default_on=True)
+
+    async def async_post_call_success_hook(
+        self, data: dict[str, object], user_api_key_dict: "UserAPIKeyAuth", response: object
+    ) -> None:
+        raise GuardrailRaisedException(guardrail_name=self.guardrail_name, message="response blocked")
 
 
 @pytest.fixture
@@ -3454,14 +3471,28 @@ def _guardrail_requests(status: str) -> float:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("model", "outcome", "status", "counted"),
+    ("model", "post_call", "logged", "spent", "counted"),
     [
-        pytest.param("claude", "failure", "guardrail_intervened", "intervened", id="the-fallback-attempt-is-refused"),
-        pytest.param("claude-healthy", "success", "success", "success", id="the-primary-serves"),
+        pytest.param("claude-healthy", (), ["success"], [], "success", id="the-primary-serves"),
+        pytest.param(
+            "claude-healthy",
+            (PostCallBlocker,),
+            [],
+            [["success"]],
+            "success",
+            id="the-primary-serves-and-a-post-call-guardrail-blocks-the-response",
+        ),
+        pytest.param("claude", (), [], [["guardrail_intervened"]], "intervened", id="the-fallback-attempt-is-refused"),
     ],
 )
-async def test_the_logged_payload_and_prometheus_agree_on_a_block_held_for_the_fallbacks(
-    model: str, outcome: str, status: str, counted: str, prometheus: CustomLogger, monkeypatch: pytest.MonkeyPatch
+async def test_a_block_held_for_the_fallbacks_logs_one_entry_and_counts_once_as_what_happened(
+    model: str,
+    post_call: tuple[Callable[[], CustomGuardrail], ...],
+    logged: list[str],
+    spent: list[list[str]],
+    counted: str,
+    prometheus: CustomLogger,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from fastapi import Request, Response
 
@@ -3474,7 +3505,11 @@ async def test_the_logged_payload_and_prometheus_agree_on_a_block_held_for_the_f
     router: Final = _hop_router("deepseek")
     capture: Final = OutcomeCapture()
     monkeypatch.setattr(proxy_server, "llm_router", router)
-    monkeypatch.setattr(litellm, "callbacks", [PreCallTimedCanaryGuardrail(), capture, prometheus])
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [PreCallTimedCanaryGuardrail(), *(guardrail() for guardrail in post_call), capture, prometheus],
+    )
     processing: Final = ProxyBaseLLMRequestProcessing(data=_chat_request(model, deepcopy(REASONING_CONTENT)))
     user: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="user-1")
     proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
@@ -3502,7 +3537,7 @@ async def test_the_logged_payload_and_prometheus_agree_on_a_block_held_for_the_f
             await processing.handle_llm_api_exception(error, user, proxy_logging)
     await asyncio.sleep(0.2)
 
-    assert (outcome, status, [status]) in capture.outcomes
+    assert (capture.logged, capture.spent) == (logged, spent)
     assert (
         _guardrail_requests(counted),
         _guardrail_requests("success" if counted == "intervened" else "intervened"),
