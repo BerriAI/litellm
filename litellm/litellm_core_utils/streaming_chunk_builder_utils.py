@@ -794,7 +794,7 @@ class ChunkProcessor:
         return response
 
     @staticmethod
-    def _iter_keyed_tool_calls(
+    def iter_keyed_tool_calls(
         tool_call_chunks: Sequence["_ToolCallChunk"],
     ) -> Iterator[tuple[_ToolCallKey, _ToolCallDeltaItem]]:
         """Pair each tool call delta with the call it belongs to.
@@ -803,7 +803,7 @@ class ChunkProcessor:
         on index 0. A function delta with a name and a new id starts another call on that index only once the
         arguments so far are complete JSON, since a call that is still mid-arguments is being re-announced.
         """
-        pending_arguments: Final[dict[tuple[int, int], str]] = {}  # mutable-ok: filled while walking the deltas
+        pending_arguments: Final[dict[tuple[int, int], list[str]]] = {}  # mutable-ok: filled while walking the deltas
         last_ids: Final[dict[tuple[int, int], object]] = {}  # mutable-ok: filled while walking the deltas
         call_counts: Final[dict[tuple[int, int], int]] = {}  # mutable-ok: filled while walking the deltas
         for chunk in tool_call_chunks:
@@ -826,14 +826,14 @@ class ChunkProcessor:
                         if (
                             any(name_kind == "name" for name_kind, _ in _iter_name_pieces(tool_call))
                             and last_ids.get(slot) not in (None, delta_id)
-                            and _is_complete_json(pending_arguments.get(slot, ""))
+                            and _is_complete_json("".join(pending_arguments.get(slot, ())))
                         ):
                             call_counts[slot] = call_counts.get(slot, 0) + 1
-                            pending_arguments[slot] = ""
+                            pending_arguments.pop(slot, None)
                         last_ids[slot] = delta_id
                     delta_arguments = _field_of(_field_of(tool_call, "function"), "arguments")
                     if isinstance(delta_arguments, str):
-                        pending_arguments[slot] = pending_arguments.get(slot, "") + delta_arguments
+                        pending_arguments.setdefault(slot, []).append(delta_arguments)
                     yield (*slot, call_counts.get(slot, 0)), tool_call
 
     @staticmethod
@@ -880,7 +880,7 @@ class ChunkProcessor:
         tool_call_map: Final[dict[_ToolCallKey, _ToolCallAccumulator]] = {}
         name_pieces: Final[_NamePieces] = {}
 
-        keyed_tool_calls: Final = tuple(self._iter_keyed_tool_calls(tool_call_chunks))
+        keyed_tool_calls: Final = tuple(self.iter_keyed_tool_calls(tool_call_chunks))
         for index, tool_call in keyed_tool_calls:
             if index not in tool_call_map:
                 tool_call_map[index] = _ToolCallAccumulator()
@@ -1827,7 +1827,7 @@ def stamp_streaming_usage_cost(usage: Usage, response: ModelResponse, logging_ob
 def _is_complete_json(text: str) -> bool:
     try:
         json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
     return True
 

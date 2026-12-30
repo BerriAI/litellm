@@ -3862,3 +3862,16 @@ def test_get_combined_tool_content_keeps_one_call_when_an_upstream_repeats_the_n
     assert [(tool_call.id, tool_call.function.name, tool_call.function.arguments) for tool_call in combined] == [
         ("call_c", "get_weather", '{"city":"Paris"}')
     ]
+
+
+def test_get_combined_tool_content_keeps_one_call_when_arguments_nest_too_deep_to_parse_before_a_new_id() -> None:
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
+    nested: Final = "[" * 100_000
+    chunks: Final = [
+        _tool_call_delta_chunk({"index": 0, "id": call_id, "function": {"name": "get_weather", "arguments": piece}})
+        for call_id, piece in (("call_a", nested), ("call_b", "]"))
+    ]
+
+    combined: Final = processor.get_combined_tool_content(chunks)
+
+    assert [(tool_call.id, tool_call.function.arguments) for tool_call in combined] == [("call_b", f"{nested}]")]
