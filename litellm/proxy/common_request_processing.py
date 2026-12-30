@@ -88,7 +88,7 @@ from litellm.google_genai.streaming_iterator import (
     AsyncCustomGenerateContentStreamingIterator,
     BaseGoogleGenAIGenerateContentStreamingIterator,
 )
-from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
+from litellm.integrations.custom_guardrail import GUARDRAIL_REFUSAL_ERRORS, CustomGuardrail, ModifyResponseException
 from litellm.integrations.custom_logger import subclass_overrides_hook
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
 from litellm.integrations.custom_logger_v2.legacy import hook_subscribers
@@ -6512,6 +6512,7 @@ class ProxyBaseLLMRequestProcessing:
         *,
         serialize_chunk: StreamChunkSerializer,
         serialize_error: StreamErrorSerializer,
+        serialize_guardrail_error: StreamErrorSerializer | None = None,
         request: Request | None = None,
         flush_tail: Callable[[], bytes] | None = None,
         seal_open_frame: Callable[[bytes], str] | None = None,
@@ -6684,7 +6685,16 @@ class ProxyBaseLLMRequestProcessing:
                 raise failure from e
             stream_completed = True
             for frame in _after_open_frame_seal(block_frames, seal_open_frame, recent_tail) or (
-                _stream_failure_frame(failure, serialize_error, seal_open_frame, recent_tail),
+                _stream_failure_frame(
+                    failure,
+                    (
+                        serialize_guardrail_error
+                        if serialize_guardrail_error is not None and isinstance(failure, GUARDRAIL_REFUSAL_ERRORS)
+                        else serialize_error
+                    ),
+                    seal_open_frame,
+                    recent_tail,
+                ),
             ):
                 yield frame
         finally:
