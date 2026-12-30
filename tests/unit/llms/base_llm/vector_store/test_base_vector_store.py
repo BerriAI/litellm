@@ -12,6 +12,7 @@ import pytest
 import respx
 
 import litellm
+from litellm.llms.base_llm.vector_store.transformation import BaseVectorStoreConfig
 
 OPENAI_VECTOR_STORES_URL: Final = "https://api.openai.com/v1/vector_stores"
 OPENAI_VECTOR_STORE_SEARCH_URL: Final = "https://api.openai.com/v1/vector_stores/vs_abc123/search"
@@ -96,3 +97,17 @@ async def test_basic_search_vector_store(respx_mock: respx.MockRouter, monkeypat
     assert first_result["score"] == 0.87
     assert first_result["content"][0]["type"] == "text"
     assert first_result["content"][0]["text"] == "machine learning answer chunk"
+
+
+@pytest.mark.parametrize(
+    "api_base",
+    [
+        "https://api.example.com/v1/vector_stores",
+        "https://api.example.com/v1/vector_stores/",
+        "https://api.example.com/v1/vector_stores///",
+    ],
+)
+def test_get_vector_store_url_strips_trailing_slashes(api_base: str) -> None:
+    config: Final = BaseVectorStoreConfig()
+    url: Final = config.get_vector_store_url(api_base=api_base, encoded_vector_store_id="vs_123")
+    assert url == "https://api.example.com/v1/vector_stores/vs_123"
