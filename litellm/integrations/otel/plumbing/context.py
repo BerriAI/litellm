@@ -499,7 +499,8 @@ def inject_trace_context(headers: Mapping[str, str], parent_span: object = None)
     Parent preference: ``parent_span`` (the request span auth stashed on the key), then
     the anchored request root span, then the ambient active span. Only trace context is
     injected, never Baggage. Unchanged when no valid span exists anywhere. A ``traceparent``
-    already in ``headers`` from a different trace is forwarded as-is instead of replaced.
+    already in ``headers`` from a different trace is forwarded as-is instead of replaced, unless the proxy ignores
+    context propagation.
     """
     context: Final = _outgoing_trace_context(parent_span)
     if context is None:

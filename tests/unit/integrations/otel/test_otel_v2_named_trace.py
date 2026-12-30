@@ -1416,6 +1416,28 @@ async def test_a_gzip_body_kept_for_the_app_gives_its_room_to_a_later_request(mo
 
 
 @pytest.mark.asyncio
+async def test_a_gzip_body_kept_for_the_app_stays_when_giving_it_back_would_not_make_room(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import gzip
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", "true")
+    body: Final = _named_body()
+    sent: Final = {"type": "http.request", "body": gzip.compress(body), "more_body": False}
+    budget: Final = named_trace.LookaheadBudget()
+    scope: Final = {**GZIP_JSON_POST}
+
+    async with named_trace.read_named_trace(scope, _sends(sent), budget) as (named, replay):
+        assert named == NAMED
+        held: Final = budget.held_bytes
+        assert not budget.try_hold(budget.max_bytes - len(sent["body"]) + 1)
+        assert budget.held_bytes == held
+        assert "litellm_request_body_decoded_ahead" in scope["state"]
+        assert await replay() == sent
+
+
+@pytest.mark.asyncio
 async def test_a_compressed_body_names_no_trace_when_the_budget_cannot_cover_its_decoding():
     import gzip
 

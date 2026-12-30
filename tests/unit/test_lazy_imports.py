@@ -154,3 +154,16 @@ def test_the_otel_trace_context_module_loads_without_the_otel_sdk():
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines()[-1] == "False"
+
+
+def test_naming_a_requests_trace_id_loads_no_otel_trace_naming_without_the_ignore_flag():
+    result: Final = run_child_interpreter(
+        "import os, sys\n"
+        "os.environ.pop('OTEL_IGNORE_CONTEXT_PROPAGATION', None)\n"
+        "from litellm.proxy.litellm_pre_call_utils import add_otel_trace_id_to_request\n"
+        "add_otel_trace_id_to_request({}, 'metadata', None)\n"
+        "print('litellm.integrations.otel.plumbing.named_trace' in sys.modules)\n",
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == "False"
