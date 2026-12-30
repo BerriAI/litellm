@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from itertools import chain
-from typing import Final, Literal, NamedTuple
+from typing import Final, Literal, NamedTuple, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
@@ -17,6 +17,7 @@ SERVED_OUTPUT_TEXTS_KEY: Final = "served_output_texts"
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _JSON_LIST: Final = TypeAdapter(list[object])
+_Response = TypeVar("_Response")
 
 
 class ServedChoiceText(NamedTuple):
@@ -218,7 +219,7 @@ def overlay_served_output_texts(
     }
 
 
-def with_served_output_texts(response: object, served_texts: object) -> object:
+def with_served_output_texts(response: _Response, served_texts: object) -> _Response:
     if served_texts is None or not isinstance(response, ModelResponse):
         return response
     logged: Final = _as_json_object(response)
