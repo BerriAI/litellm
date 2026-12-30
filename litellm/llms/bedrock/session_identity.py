@@ -78,6 +78,6 @@ def _warn_identity_tags_not_applied(role: str, fields: tuple[str, ...]) -> None:
 def warn_session_tags_without_role(tag_keys: tuple[str, ...]) -> None:
     verbose_logger.warning(
         "aws_session_tags %s are not applied: this deployment sets no aws_role_name, so no STS AssumeRole call "
-        "carries them. Set aws_role_name to the role the tags belong on.",
+        "carries them.",
         list(tag_keys),
     )

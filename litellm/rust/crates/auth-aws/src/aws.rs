@@ -595,7 +595,7 @@ async fn build_provider(
     {
         tracing::warn!(
             "aws_session_tags {:?} are not applied: this deployment sets no aws_role_name, so no STS AssumeRole call \
-             carries them. Set aws_role_name to the role the tags belong on.",
+             carries them.",
             tags.iter().map(|tag| tag.key.as_str()).collect::<Vec<_>>()
         );
     }
