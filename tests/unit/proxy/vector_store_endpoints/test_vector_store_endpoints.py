@@ -4742,47 +4742,23 @@ async def test_a_teams_only_personal_key_whose_owner_cannot_be_read_is_refused_l
 
 
 @pytest.mark.asyncio
-async def test_concurrent_calls_from_a_caller_the_list_narrowing_skips_share_one_scan(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("key_models", "expected_status", "expected_tokens"),
+    [
+        pytest.param(["gpt-qa"], 200, [_GRANTED_OPENAI_DEPLOYMENT_KEY], id="allowed_openai"),
+        pytest.param(["claude-qa"], 403, [], id="limited_to_claude"),
+    ],
+)
+async def test_an_agent_key_with_no_access_group_ceiling_follows_its_key_list(
+    monkeypatch: pytest.MonkeyPatch, key_models: list[str], expected_status: int, expected_tokens: list[str]
 ) -> None:
-    import asyncio
-
-    from litellm.proxy._types import LiteLLM_UserTable
-    from litellm.proxy.auth import user_api_key_auth
-    from litellm.proxy.vector_store_endpoints.utils import model_less_vector_store_credentials
-
-    checked: Final[list[str]] = []
-    real_check: Final = user_api_key_auth.is_model_allowed_for_key
-
-    async def counting_check(model: str, *args: object, **kwargs: object) -> bool:
-        checked.append(model)
-        return await real_check(model, *args, **kwargs)
-
-    session: Final = UserAPIKeyAuth(api_key="hashed-shared-scan-session", user_id="shared-scan-owner")
-    session.bind_dashboard_session(
-        UserAPIKeyAuth(api_key="hashed-ui-login", user_id="shared-scan-owner", team_id="litellm-dashboard")
-    )
-    await _call_vector_store_route(
+    response, upstream_requests = await _call_vector_store_route(
         monkeypatch,
-        session,
+        UserAPIKeyAuth(api_key="hashed-agent-key", agent_id="unmanaged-qa-agent", models=key_models),
         "GET",
         "/v1/vector_stores",
         None,
-        users=(LiteLLM_UserTable(user_id="shared-scan-owner", models=["claude-qa"]),),
     )
-    from litellm.proxy import proxy_server
 
-    monkeypatch.setattr(user_api_key_auth, "is_model_allowed_for_key", counting_check)  # test-quality-ok: the count of full checks is the behavior
-    router: Final = litellm.Router(model_list=list(_QA_MODEL_LIST))
-    monkeypatch.setattr(proxy_server, "llm_router", router)
-
-    deployment_names: Final = {deployment["model_name"] for deployment in _QA_MODEL_LIST}
-    decisions: Final = await asyncio.gather(
-        *(model_less_vector_store_credentials(router, session, "openai") for _ in range(5))
-    )
-    deployment_checks_for_five_calls: Final = [model for model in checked if model in deployment_names]
-    await model_less_vector_store_credentials(router, session, "openai")
-
-    assert {type(decision).__name__ for decision in decisions} == {"NoGrantedDeployment"}
-    assert deployment_checks_for_five_calls == ["gpt-qa"]
-    assert [model for model in checked if model in deployment_names] == ["gpt-qa"]
+    assert response.status_code == expected_status, response.text
+    assert _bearer_tokens(upstream_requests) == expected_tokens

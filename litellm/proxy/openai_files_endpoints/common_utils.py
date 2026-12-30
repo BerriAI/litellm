@@ -6,8 +6,7 @@ import itertools
 import logging
 import mimetypes
 import re
-import time
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import IntEnum
@@ -680,9 +679,6 @@ async def _personal_key_owner_models(user_api_key_dict: "UserAPIKeyAuth") -> tup
     return grant.models if isinstance(grant, RestrictedModelGrant) else ()
 
 
-_MODEL_NAMES: Final = TypeAdapter(tuple[str, ...])
-
-
 async def _key_access_group_models(user_api_key_dict: "UserAPIKeyAuth") -> tuple[str, ...]:
     from litellm.proxy.auth.auth_checks import get_access_group_tables
     from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
@@ -695,21 +691,81 @@ async def _key_access_group_models(user_api_key_dict: "UserAPIKeyAuth") -> tuple
 
 async def _agent_ceiling_models(user_api_key_dict: "UserAPIKeyAuth") -> tuple[str, ...] | None:
     from litellm.proxy.agent_endpoints.auth.agent_access_groups import resolve_agent_access_group_ceiling
-    from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_agent_policy
 
     if not user_api_key_dict.agent_id:
         return None
-    managed: Final = managed_agent_policy(user_api_key_dict)
-    if managed is not None:
-        try:
-            return _MODEL_NAMES.validate_python((managed.object_permission or {}).get("models", ()))
-        except ValidationError:
-            return ()
     try:
         ceiling: Final = await resolve_agent_access_group_ceiling(user_api_key_dict.agent_id)
     except Exception:  # noqa: BLE001  # an unreadable ceiling only skips the narrowing, the full check still runs
         return None
     return None if ceiling is None else tuple(ceiling.models)
+
+
+async def _team_member_models(user_api_key_dict: "UserAPIKeyAuth") -> tuple[str, ...]:
+    from litellm.proxy.auth.auth_checks import get_team_membership
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    if user_api_key_dict.team_id is None or user_api_key_dict.user_id is None:
+        return ()
+    try:
+        membership: Final = await get_team_membership(
+            user_id=user_api_key_dict.user_id,
+            team_id=user_api_key_dict.team_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+    except Exception:  # noqa: BLE001  # an unreadable membership only skips the narrowing, the full check still runs
+        return ()
+    budget: Final = None if membership is None else membership.litellm_budget_table
+    return tuple(budget.allowed_models) if budget is not None and budget.allowed_models else ()
+
+
+async def _personal_key_teams_models(
+    llm_router: "Router", user_api_key_dict: "UserAPIKeyAuth"
+) -> tuple[str, ...] | None:
+    from litellm.proxy._types import UI_TEAM_ID
+    from litellm.proxy.auth.auth_checks import get_team_object, get_user_object, personal_key_team_model_access_applies
+    from litellm.proxy.auth.resolvers.grants import RestrictedModelGrant, UnrestrictedModelGrant, read_user_model_grant
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    if not personal_key_team_model_access_applies(user_api_key_dict) or user_api_key_dict.user_id is None:
+        return None
+    try:
+        owner: Final = await get_user_object(
+            user_id=user_api_key_dict.user_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            user_id_upsert=False,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+        teams: Final = await asyncio.gather(
+            *(
+                get_team_object(
+                    team_id=team_id,
+                    prisma_client=prisma_client,
+                    user_api_key_cache=user_api_key_cache,
+                    proxy_logging_obj=proxy_logging_obj,
+                )
+                for team_id in dict.fromkeys(owner.teams if owner is not None else ())
+            )
+        )
+    except Exception:  # noqa: BLE001  # an unreadable owner or team only skips the narrowing, the full check still runs
+        return None
+    team_lists: Final = tuple(_expanded(llm_router, team.team_id, tuple(team.models)) for team in teams)
+    on_the_dashboard: Final = user_api_key_dict.dashboard_session_origin is not None or (
+        user_api_key_dict.team_id == UI_TEAM_ID
+    )
+    owner_grant: Final = read_user_model_grant(owner) if on_the_dashboard else None
+    owner_list: Final = (
+        _expanded(llm_router, None, owner_grant.models) if isinstance(owner_grant, RestrictedModelGrant) else ()
+    )
+    grants_every_model: Final = (
+        any(not team_list for team_list in team_lists)
+        or isinstance(owner_grant, UnrestrictedModelGrant)
+        or (isinstance(owner_grant, RestrictedModelGrant) and not owner_list)
+    )
+    return None if grants_every_model else tuple(itertools.chain(*team_lists, owner_list))
 
 
 async def _list_the_caller_is_held_to(
@@ -718,7 +774,7 @@ async def _list_the_caller_is_held_to(
     from litellm.proxy._types import UI_TEAM_ID
 
     if user_api_key_dict.dashboard_session_origin is not None or user_api_key_dict.team_id == UI_TEAM_ID:
-        return None
+        return await _personal_key_teams_models(llm_router, user_api_key_dict)
     agent_models: Final = await _agent_ceiling_models(user_api_key_dict)
     if agent_models is not None:
         return agent_models
@@ -726,10 +782,12 @@ async def _list_the_caller_is_held_to(
         _key_model_allowlist(llm_router, user_api_key_dict)
         or _expanded(llm_router, user_api_key_dict.team_id, tuple(user_api_key_dict.team_models or ()))
         or _expanded(llm_router, None, await _personal_key_owner_models(user_api_key_dict))
+        or _expanded(llm_router, user_api_key_dict.team_id, await _project_models(user_api_key_dict))
+        or _expanded(llm_router, user_api_key_dict.team_id, await _team_member_models(user_api_key_dict))
     )
-    if not held:
-        return None
-    return (*held, *await _key_access_group_models(user_api_key_dict))
+    if held:
+        return (*held, *await _key_access_group_models(user_api_key_dict))
+    return await _personal_key_teams_models(llm_router, user_api_key_dict)
 
 
 def _names_the_caller_may_reach(
@@ -747,55 +805,6 @@ def _names_the_caller_may_reach(
         or _key_reaches(name, allowlist)
         or any(_key_reaches(alias, allowlist) for alias in aliases_of[name])
     )
-
-
-@dataclass(frozen=True, slots=True)
-class _SharedScan:
-    task: "asyncio.Task[Mapping[str, object] | None]"
-    started_at: float
-
-
-_SHARED_SCAN_SECONDS: Final = 10.0
-_SHARED_SCAN_LIMIT: Final = 10_000
-_shared_scans: Final[dict[str, _SharedScan]] = {}  # mutable-ok: a per-worker cache of in-flight and recent scans
-
-
-def _shared_scan_key(llm_router: "Router", user_api_key_dict: "UserAPIKeyAuth", custom_llm_provider: str) -> str:
-    return repr(
-        (
-            id(llm_router),
-            llm_router.registry().version,
-            custom_llm_provider,
-            user_api_key_dict.token or user_api_key_dict.api_key,
-            user_api_key_dict.team_id,
-            user_api_key_dict.user_id,
-            user_api_key_dict.project_id,
-            user_api_key_dict.agent_id,
-            tuple(user_api_key_dict.team_models or ()),
-            tuple(user_api_key_dict.access_group_ids or ()),
-        )
-    )
-
-
-async def _scan_once_per_caller(
-    key: str, scan: Callable[[], Awaitable[Mapping[str, object] | None]]
-) -> Mapping[str, object] | None:
-    now: Final = time.monotonic()
-    cached: Final = _shared_scans.get(key)
-    shared: Final = (
-        cached
-        if cached is not None and now - cached.started_at < _SHARED_SCAN_SECONDS
-        else _SharedScan(asyncio.ensure_future(scan()), now)
-    )
-    if shared is not cached:
-        if len(_shared_scans) >= _SHARED_SCAN_LIMIT:
-            _shared_scans.clear()
-        _shared_scans[key] = shared
-    try:
-        return await asyncio.shield(shared.task)
-    except Exception:
-        _shared_scans.pop(key, None)
-        raise
 
 
 async def provider_credentials_the_caller_may_use(
@@ -859,12 +868,7 @@ async def provider_credentials_the_caller_may_use(
                 return deployment_credentials
         return None
 
-    allowlist: Final = await _list_the_caller_is_held_to(llm_router, user_api_key_dict)
-    if allowlist is not None:
-        return await first_usable(allowlist)
-    return await _scan_once_per_caller(
-        _shared_scan_key(llm_router, user_api_key_dict, custom_llm_provider), lambda: first_usable(None)
-    )
+    return await first_usable(await _list_the_caller_is_held_to(llm_router, user_api_key_dict))
 
 
 async def team_deployment_as_the_caller_reaches_it(
