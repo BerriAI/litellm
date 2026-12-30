@@ -24,6 +24,7 @@ RESPONSES_PARAMS: Final[Mapping[str, Mapping[str, JsonValue]]] = MappingProxyTyp
         "max_output_tokens": {"max_output_tokens": 48},
         "metadata": {"metadata": {"ticket": "synthetic-ticket"}},
         "parallel_tool_calls": {"tools": [_WEATHER_TOOL], "parallel_tool_calls": False},
+        "conversation": {"conversation": "conv_synthetic_conversation"},
         "previous_response_id": {"previous_response_id": "resp_synthetic_previous_response"},
         "reasoning": {"reasoning": {"effort": "low", "summary": "auto"}},
         "store": {"store": False},
