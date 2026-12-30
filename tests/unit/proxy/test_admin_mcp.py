@@ -15,7 +15,11 @@ from litellm.constants import STANDARD_CUSTOMER_ID_HEADERS
 from litellm.proxy import proxy_server
 from litellm.proxy._lazy_features import attach_lazy_features
 from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, ProxyException, SpecialHeaders, UserAPIKeyAuth
-from litellm.proxy.admin_mcp import admin_mcp_lifespan, get_admin_mcp_permissions
+from litellm.proxy.admin_mcp import (
+    _authorize_hosted_caller,  # pyright: ignore[reportPrivateUsage]  # the in-process hosted auth path has no public entry
+    admin_mcp_lifespan,
+    get_admin_mcp_permissions,
+)
 from litellm.proxy.admin_mcp_connector_names import CONNECTOR_TOOL_ROUTES
 from litellm.proxy.auth.user_api_key_auth import get_api_key, get_api_key_from_custom_header, user_api_key_auth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -68,7 +72,7 @@ def management_app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
         credential: Final = _native_credential(request)
         if credential == "team-key":
             raise HTTPException(status_code=404, detail="User None not found")
-        if credential not in {"admin-a", "admin-b", "admin-b-limited", "member", "viewer"}:
+        if credential not in {"admin-a", "admin-b", "admin-b-limited", "admin-budget-rows", "member", "viewer"}:
             raise HTTPException(status_code=401)
         user_id: Final = "admin-b" if credential == "admin-b-limited" else credential
         role: Final = {"member": LitellmUserRoles.INTERNAL_USER, "viewer": LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY}.get(
@@ -76,7 +80,9 @@ def management_app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
         )
         auth: Final = UserAPIKeyAuth(
             user_id=user_id, user_role=role,
-            allowed_routes=["/user/info"] if credential == "admin-b-limited" else None,
+            allowed_routes={"admin-b-limited": ["/user/info"], "admin-budget-rows": ["/user/info", "/budget/list"]}.get(
+                credential
+            ),
         )
         permissions: Final = await get_admin_mcp_permissions(
             auth, request, request.query_params.get("mcp_tool"), request.query_params.get("mcp_path")
@@ -452,6 +458,93 @@ def test_hosted_server_lists_the_connector_tools_unless_told_to_list_all(
         )
     assert response.status_code == 200, response.text
     assert {tool["name"] for tool in response.json()["result"]["tools"]} & {"list_keys", "widgets"} == listed
+
+
+def _hosted_tool_names(app: FastAPI, credential: str) -> set[str]:
+    with TestClient(app, base_url="http://localhost:4000") as client:
+        response: Final = client.post(
+            "/admin/mcp",
+            headers={"Authorization": "Bearer " + credential, "Accept": "application/json, text/event-stream"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        )
+    assert response.status_code == 200, response.text
+    return {tool["name"] for tool in response.json()["result"]["tools"]}
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+def test_hosted_server_tool_list_accepts_the_connector_names_operators_saved(
+    management_app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_ADMIN_TOOLS", "get_key")
+
+    @management_app.get("/key/info", openapi_extra=route_category(RouteCategory.MANAGEMENT))
+    async def info_key_fn() -> dict[str, str]:
+        return {}
+
+    names: Final = _hosted_tool_names(management_app, "admin-a")
+    assert "info_key_fn" in names
+    assert "list_keys" not in names
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+def test_hosted_server_never_lists_a_tool_by_a_connector_name_that_means_another_route(
+    management_app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_ADMIN_TOOLS", "*")
+
+    @management_app.get("/budget/list", openapi_extra=route_category(RouteCategory.MANAGEMENT))
+    async def budget_rows() -> list[str]:
+        return []
+
+    @management_app.get("/management/v1/budgets", openapi_extra=route_category(RouteCategory.MANAGEMENT))
+    async def list_budgets() -> list[str]:
+        return []
+
+    names: Final = _hosted_tool_names(management_app, "admin-budget-rows")
+    assert "budget_rows" in names
+    assert "list_budgets" not in names
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+async def test_in_process_hosted_authorization_never_grants_a_tool_by_a_connector_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.mcp_server import bridge_token_flow
+
+    app: Final = FastAPI()
+
+    @app.get("/budget/list", openapi_extra=route_category(RouteCategory.MANAGEMENT))
+    async def budget_rows() -> list[str]:
+        return []
+
+    @app.get("/management/v1/budgets", openapi_extra=route_category(RouteCategory.MANAGEMENT))
+    async def list_budgets() -> list[str]:
+        return []
+
+    caller: Final = UserAPIKeyAuth(
+        user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN, allowed_routes=["/budget/list"]
+    )
+
+    async def resolved(request: Request, write_route: str | None = None, *, report_outages: bool = False) -> UserAPIKeyAuth:
+        return caller
+
+    monkeypatch.setattr(bridge_token_flow, "resolve_mcp_request_auth", resolved)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/admin/mcp",
+            "headers": [],
+            "query_string": b"",
+            "client": ("127.0.0.1", 50000),
+            "app": app,
+        }
+    )
+    authorization: Final = await _authorize_hosted_caller(request, "caller-key", None, None)
+    assert "budget_rows" in authorization.tools
+    assert "list_budgets" not in authorization.tools
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")

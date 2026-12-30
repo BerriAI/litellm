@@ -409,12 +409,14 @@ def _create_http_app(
         raise ValueError("LITELLM_ADMIN_READ_ONLY must be true or false")
     operations: Final = _operations(dict(_admin_routes(app)))
     connector_routes: Final = frozenset(CONNECTOR_TOOL_ROUTES.values())
+    connector_named_routes: Final = frozenset(route for name, route in CONNECTOR_TOOL_ROUTES.items() if name in allowed)
     selected: Final = {
         op.operation_id: op
         for op in operations.values()
         if (
             "*" in allowed
             or op.name in allowed
+            or (op.method, op.path) in connector_named_routes
             # No list set: the tools the standalone connector had, which fit a model provider's tool limit
             or (not allowed and (op.method, op.path) in connector_routes)
         )
