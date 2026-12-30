@@ -51,6 +51,7 @@ pub struct ModelInfoFields {
     pub cache_creation_input_token_cost_above_200k_tokens_batches: Option<f64>,
     pub cache_creation_input_token_cost_above_272k_tokens_batches: Option<f64>,
     pub cache_creation_input_token_cost_above_1hr: Option<f64>,
+    pub cache_creation_input_token_cost_above_1hr_batches: Option<f64>,
     pub cache_creation_input_token_cost_above_12hr: Option<f64>,
     pub cache_creation_input_token_cost_above_12hr_flex: Option<f64>,
     pub cache_creation_input_token_cost_above_12hr_priority: Option<f64>,

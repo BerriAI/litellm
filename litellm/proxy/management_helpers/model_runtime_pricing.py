@@ -22,7 +22,7 @@ from litellm.litellm_core_utils.litellm_logging import router_pricing_provider, 
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import ModelServer, deployment_server
 from litellm.litellm_core_utils.ptu_pricing import declares_ptu, is_ptu_cost_attribution_enabled, ptu_terms
 from litellm.proxy.auth.model_checks import catalog_entry
-from litellm.router_rust.surface.registry import cost_map_backend_model
+from litellm.router_rust.surface.registry import cost_map_backend_model, family_batch_rate_field
 from litellm.types.utils import DEPLOYMENT_SCOPED_PRICING_FIELDS, CallTypes, is_server_derived_pricing_key
 from litellm.utils import get_base_model_from_metadata
 
@@ -101,6 +101,33 @@ def _price_source(field: str, params: Mapping[str, object], model_info: Mapping[
     if model_info.get(field) is not None:
         return "model_info"
     return "cost_map"
+
+
+def _source_field(
+    field: str,
+    batch_rates: Mapping[str, DerivedRate],
+    entry: Mapping[str, object],
+    published: Mapping[str, object] | None,
+    params: Mapping[str, object],
+    model_info: Mapping[str, object],
+) -> str:
+    if field in batch_rates:
+        return batch_rates[field].discounted_field
+    real_time: Final = field.removesuffix("_batches")
+    family: Final = (
+        family_batch_rate_field(real_time, {**params, **model_info})
+        if real_time != field and _price_source(field, params, model_info) == "cost_map"
+        else None
+    )
+    if family is not None:
+        return family
+    derived_at_registration: Final = (
+        real_time != field
+        and published is not None
+        and _price_source(field, params, model_info) == "cost_map"
+        and published.get(field) != entry.get(field)
+    )
+    return real_time if derived_at_registration else field
 
 
 _PTU_REPORTED_FIELDS: Final = ("ptu_count", "cost_per_ptu_per_hour", "ptu_effective_from", "ptu_effective_to")
@@ -245,9 +272,8 @@ def runtime_pricing(
     published: Final = (
         _own_model_cost_map_row(model_name, pricing_provider or provider, server) if from_deployment else None
     )
-    own_batch: Final[Mapping[str, DerivedRate]] = (
-        own_batch_rates(entry, published[1] if published is not None else None) if from_deployment else {}
-    )
+    published_row: Final = published[1] if published is not None else None
+    own_batch: Final[Mapping[str, DerivedRate]] = own_batch_rates(entry, published_row) if from_deployment else {}
     batch_rates: Final = {
         **derived_batch_rates({**entry, **{field: own.rate for field, own in own_batch.items()}}),
         **own_batch,
@@ -257,7 +283,9 @@ def runtime_pricing(
             field=field,
             value=value,
             source=_price_source(
-                batch_rates[field].discounted_field if field in batch_rates else field, own_params, own_model_info
+                _source_field(field, batch_rates, entry, published_row, own_params, own_model_info),
+                own_params,
+                own_model_info,
             ),
         )
         for field, value in sorted({**entry, **{field: derived.rate for field, derived in batch_rates.items()}}.items())
