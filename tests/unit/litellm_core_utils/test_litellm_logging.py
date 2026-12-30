@@ -3476,7 +3476,9 @@ class TestRetrieveBatchCostPassesModelIdentity:
         from litellm.litellm_core_utils import litellm_logging as logging_module
         from litellm.responses.streaming_iterator import drain_logging_tasks
 
-        recorder: Final = _use_vertex_batch_test_env(monkeypatch, {"VERTEXAI_LOCATION": "us-central1"})
+        _use_vertex_batch_test_env(monkeypatch, {"VERTEXAI_LOCATION": "us-central1"})
+        recorder: Final = _BatchSpendRecorderSlowToRecord()
+        monkeypatch.setattr(litellm, "_async_success_callback", [recorder])
         pricing_started: Final = asyncio.Event()
         output_downloaded: Final = asyncio.Event()
 
@@ -3501,11 +3503,7 @@ class TestRetrieveBatchCostPassesModelIdentity:
         success_callback.cancel()
         await asyncio.wait((success_callback,))
 
-        async def drain_before_the_final_spend_flush() -> None:
-            await drain_logging_tasks(10)
-            await GLOBAL_LOGGING_WORKER.flush()
-
-        shutdown: Final = asyncio.ensure_future(drain_before_the_final_spend_flush())
+        shutdown: Final = asyncio.ensure_future(drain_logging_tasks(10))
         for _ in range(5):
             await asyncio.sleep(0)
         output_downloaded.set()
@@ -3748,6 +3746,18 @@ class _BatchSpendRecorder(CustomLogger):
     ) -> None:
         if kwargs.get("call_type") == CallTypes.aretrieve_batch.value:
             self.logged.put_nowait(kwargs)
+
+
+class _BatchSpendRecorderSlowToRecord(_BatchSpendRecorder):
+    async def async_log_success_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime.datetime,
+        end_time: datetime.datetime,
+    ) -> None:
+        await asyncio.sleep(0.05)
+        await super().async_log_success_event(kwargs, response_obj, start_time, end_time)
 
 
 class _BatchSpendRecorderSlowToPrepareItsFirstLog(_BatchSpendRecorder):

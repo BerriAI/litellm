@@ -1568,6 +1568,7 @@ async def _flush_spend_around_logging_drain_on_shutdown(
         await drain_deferred_rows(callback_timeout)
         await drain_tasks(callback_timeout)
         await worker.flush()
+        await drain_tasks(callback_timeout)
 
     try:
         await asyncio.wait_for(drain_callbacks(), timeout=callback_timeout)

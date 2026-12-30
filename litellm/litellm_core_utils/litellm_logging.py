@@ -214,7 +214,6 @@ from litellm.litellm_core_utils.logging_utils import (
     truncate_base64_in_messages,
     truncate_base64_in_messages_async,
 )
-from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.per_call_pricing import without_request_price_mark
 from litellm.litellm_core_utils.provider_error_fields import relayed_provider_specific_fields
@@ -5453,19 +5452,6 @@ class Logging(LiteLLMLoggingBaseClass):
         finally:
             self._restore_correlation_context()
 
-    def _log_batch_priced_after_deadline(
-        self,
-        result: object,
-        start_time: datetime.datetime | None,
-        end_time: datetime.datetime | None,
-        pricing: asyncio.Future[BatchCostUsageResult],
-    ) -> None:
-        if not _batch_pricing_failed(pricing):
-            self._batch_pricing_waited_on = pricing
-            GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
-                self.async_success_handler(result=result, start_time=start_time, end_time=end_time)
-            )
-
     def _log_batch_again_once_priced(
         self, result: object, start_time: datetime.datetime | None, end_time: datetime.datetime | None
     ) -> None:
@@ -5489,7 +5475,10 @@ class Logging(LiteLLMLoggingBaseClass):
         pricing: asyncio.Future[BatchCostUsageResult],
     ) -> None:
         _ = await asyncio.wait((pricing,))
-        self._log_batch_priced_after_deadline(result, start_time, end_time, pricing)
+        if _batch_pricing_failed(pricing):
+            return
+        self._batch_pricing_waited_on = pricing
+        await self.async_success_handler(result=result, start_time=start_time, end_time=end_time)
 
     def _litellm_metadata_flag_is_set(self, key: str) -> bool:
         litellm_metadata: Final = (self.litellm_params or {}).get("litellm_metadata")
