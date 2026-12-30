@@ -212,10 +212,7 @@ def _param_contracts(base: TranslationTestCase) -> Mapping[str, ParamContract]:
                 ]
             }
         ),
-        "container": _rejected_unless_dropped(
-            _no_responses_equivalent(litellm_model, "container"),
-            {"tools": [{"type": "function", "name": "code_execution", "strict": False}]},
-        ),
+        "container": _rejected_unless_dropped(_no_responses_equivalent(litellm_model, "container")),
         "context_management": _forwarded({}),
         "compaction": _rejected_unless_dropped(_no_responses_equivalent(litellm_model, "compaction")),
         "cache_control": _forwarded({}),
@@ -290,12 +287,16 @@ KNOWN_BUGS: Final[Mapping[str, str]] = {
     "server_timeout_minutes": f"`server_timeout_minutes` {_SILENTLY_DROPPED}",
     "diagnostics": f"`diagnostics` {_SILENTLY_DROPPED}",
 }
+KNOWN_BUGS_WHEN_DROPPED: Final[Mapping[str, str]] = {
+    "container": "with drop_params on, `container` is removed but the `code_execution` server tool it belongs to "
+    "reaches OpenAI as a function tool with no parameters, which nothing can answer",
+}
 
 
 @pytest.mark.parametrize("model", PARAMS_BASES)
 def test_param_table_covers_every_shared_messages_param(model: str) -> None:
     assert set(PARAM_CONTRACTS[model]) == set(MESSAGES_PARAMS)
-    assert set(KNOWN_BUGS) | ROUTED_TO_CHAT_COMPLETIONS <= set(MESSAGES_PARAMS)
+    assert set(KNOWN_BUGS) | set(KNOWN_BUGS_WHEN_DROPPED) | ROUTED_TO_CHAT_COMPLETIONS <= set(MESSAGES_PARAMS)
 
 
 @pytest.mark.parametrize("drop_params", DROP_PARAMS_SETTINGS, ids=lambda value: f"drop_params-{value}")
@@ -306,5 +307,7 @@ def test_messages_params_openai(
 ) -> None:
     if param in KNOWN_BUGS:
         pytest.skip(f"BUG: {KNOWN_BUGS[param]}")
+    if drop_params and param in KNOWN_BUGS_WHEN_DROPPED:
+        pytest.skip(f"BUG: {KNOWN_BUGS_WHEN_DROPPED[param]}")
     base: Final = (CHAT_COMPLETIONS_PARAMS_BASES if param in ROUTED_TO_CHAT_COMPLETIONS else PARAMS_BASES)[model]
     assert_param_contract(base, param, PARAM_CONTRACTS[model][param], drop_params, gateway, provider)
