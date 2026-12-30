@@ -1045,7 +1045,7 @@ class TestCopilotModelSync:
                     "id": "first-chat",
                     "provider": "litellm",
                     "maxPromptTokens": 1000,
-                    "capabilities": {"limits": {"max_output_tokens": 100}},
+                    "capabilities": {"limits": {"max_output_tokens": 100, "max_context_window_tokens": 1100}},
                 },
                 {"id": "second-chat", "provider": "litellm"},
             ],
@@ -1134,10 +1134,26 @@ class TestCopilotModelSync:
                 "id": "capped",
                 "provider": "litellm",
                 "maxPromptTokens": 200000,
-                "capabilities": {"limits": {"max_output_tokens": 64000}},
+                "capabilities": {"limits": {"max_output_tokens": 64000, "max_context_window_tokens": 264000}},
             },
             {"id": "uncapped", "provider": "litellm", "maxPromptTokens": 200000},
         ]
+
+    def test_an_output_cap_as_large_as_the_prompt_limit_still_leaves_copilot_room_for_the_prompt(self, tmp_path):
+        listing = self._listing(
+            {"id": "grok-4.7", "mode": "chat", "max_input_tokens": 500000, "max_output_tokens": 500000}
+        )
+        self._sync(tmp_path, listing)
+
+        (model,) = self._providers_file(tmp_path)["models"]
+        limits = model["capabilities"]["limits"]
+        assert limits["max_context_window_tokens"] - limits["max_output_tokens"] == model["maxPromptTokens"] == 500000
+
+    def test_a_model_with_no_prompt_limit_gets_no_output_cap_to_fill_copilots_own_window(self, tmp_path):
+        listing = self._listing({"id": "grok-4.7", "mode": "chat", "max_output_tokens": 500000})
+        self._sync(tmp_path, listing)
+
+        assert self._providers_file(tmp_path)["models"] == [{"id": "grok-4.7", "provider": "litellm"}]
 
     def test_the_picker_file_lists_fifty_models_plus_the_one_the_launch_names(self, tmp_path):
         listing = self._listing(

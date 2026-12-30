@@ -5,7 +5,6 @@ import { Eye, MoreHorizontal, Pencil, Trash2 } from "lucide-react";
 
 import { DataTableSortHeader } from "@/components/shared/DataTable";
 import { IdentityCell } from "@/components/shared/table_cells";
-import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -15,14 +14,14 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/cva.config";
-import type { CustomRole, Role } from "@/lib/http/rolesPaths";
+import type { Role } from "@/app/(dashboard)/hooks/roles/types";
 
 import { roleAreas } from "./permissionAreas";
 
 interface RoleTableColumnsDeps {
   readonly onView: (role: Role) => void;
-  readonly onEdit: (role: CustomRole) => void;
-  readonly onDelete: (role: CustomRole) => void;
+  readonly onEdit: (role: Role) => void;
+  readonly onDelete: (role: Role) => void;
   readonly t: TFunction;
 }
 
@@ -41,18 +40,6 @@ export const getRoleTableColumns = ({ onView, onEdit, onDelete, t }: RoleTableCo
         className="max-w-96"
         onClick={() => onView(row.original)}
       />
-    ),
-  },
-  {
-    id: "type",
-    accessorFn: (role) => String(role.built_in),
-    meta: { title: t("users.roles.columns.type") },
-    header: ({ column }) => <DataTableSortHeader column={column} title={t("users.roles.columns.type")} />,
-    size: 100,
-    cell: ({ row }) => (
-      <Badge variant={row.original.built_in ? "secondary" : "outline"}>
-        {t(row.original.built_in ? "users.roles.builtIn" : "users.roles.custom")}
-      </Badge>
     ),
   },
   {
@@ -94,19 +81,15 @@ export const getRoleTableColumns = ({ onView, onEdit, onDelete, t }: RoleTableCo
               <Eye />
               {t("users.roles.view")}
             </DropdownMenuItem>
-            {!role.built_in && (
-              <>
-                <DropdownMenuItem onClick={() => onEdit(role)}>
-                  <Pencil />
-                  {t("users.roles.edit")}
-                </DropdownMenuItem>
-                <DropdownMenuSeparator />
-                <DropdownMenuItem variant="destructive" onClick={() => onDelete(role)}>
-                  <Trash2 />
-                  {t("users.roles.delete")}
-                </DropdownMenuItem>
-              </>
-            )}
+            <DropdownMenuItem onClick={() => onEdit(role)}>
+              <Pencil />
+              {t("users.roles.edit")}
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem variant="destructive" onClick={() => onDelete(role)}>
+              <Trash2 />
+              {t("users.roles.delete")}
+            </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
       );

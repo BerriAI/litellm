@@ -753,6 +753,33 @@ def test_upstream_failure_headers_match_the_python_clients_rebuilt_response(
     assert dict(_get_response_headers(mapped) or {}) == expected
 
 
+_SENT_KEY: Final = "sk-ant-" + "sent-key-0123456789"
+
+
+@pytest.mark.parametrize(
+    ("credentials", "echo"),
+    [
+        ({"api_key": _SENT_KEY}, f"invalid x-api-key {_SENT_KEY}"),
+        ({"headers": {"x-api-key": _SENT_KEY}}, f"invalid x-api-key {_SENT_KEY}"),
+        ({"extra_headers": {"Authorization": f"Bearer {_SENT_KEY}"}}, f"invalid token {_SENT_KEY}"),
+        ({}, f"rejected key={_SENT_KEY}"),
+    ],
+)
+def test_upstream_failure_masks_the_key_the_call_sent(credentials: Mapping[str, object], echo: str) -> None:
+    from litellm.litellm_core_utils.exception_mapping_utils import _get_response_headers
+
+    body: Final = json.dumps({"type": "error", "error": {"type": "authentication_error", "message": echo}})
+    upstream: Final = ValueError(401, body)
+    upstream.headers = [("content-type", "application/json")]  # pyright: ignore[reportAttributeAccessIssue]  # set by the native host
+
+    mapped: Final = messages_host.map_failure(upstream, {"model": _ADAPTIVE_OPUS, **credentials}, "anthropic")
+
+    assert isinstance(mapped, litellm.AuthenticationError)
+    assert _SENT_KEY not in str(mapped)
+    assert "[REDACTED_API_KEY]" in str(mapped)
+    assert dict(_get_response_headers(mapped) or {})["content-length"] == str(len(body.encode()))
+
+
 @pytest.mark.parametrize("status", [200, 500])
 def test_upstream_failure_without_wire_headers_states_no_headers(status: int) -> None:
     from litellm.litellm_core_utils.exception_mapping_utils import _get_response_headers
@@ -2065,6 +2092,57 @@ def test_record_agentic_loop_names_the_requested_model_for_follow_up_calls() -> 
         "custom_llm_provider": "anthropic",
     }
     assert details["websearch_interception_converted_stream"] is True
+
+
+def test_record_agentic_loop_clears_stale_converted_stream_flag_on_reused_logger() -> None:
+    logger: Final = _agentic_logger([])
+    messages_host.record_agentic_loop(
+        {
+            "model": "bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+            "litellm_logging_obj": logger,
+            "_websearch_interception_converted_stream": True,
+        },
+        "bedrock",
+    )
+    assert logger.model_call_details["websearch_interception_converted_stream"] is True
+
+    messages_host.record_agentic_loop(
+        {
+            "model": "anthropic/claude-sonnet-4-5",
+            "litellm_logging_obj": logger,
+        },
+        "anthropic",
+    )
+    assert logger.model_call_details["websearch_interception_converted_stream"] is False
+
+
+def test_mcp_gateway_clears_stale_converted_stream_flag_on_reused_logger(monkeypatch: pytest.MonkeyPatch) -> None:
+    logger: Final = _agentic_logger([])
+    logger.model_call_details["websearch_interception_converted_stream"] = True
+
+    def _stub_mcp(**_kwargs: object) -> str:
+        return "ok"
+
+    monkeypatch.setattr(mcp_handler, "anthropic_messages_with_mcp", _stub_mcp)
+
+    result: Final = messages_host._gateway(
+        {
+            "model": "anthropic/claude-sonnet-4-5",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": True,
+            "api_key": "synthetic-key",
+            "litellm_logging_obj": logger,
+        },
+        [{"role": "user", "content": "hi"}],
+        None,
+        model="anthropic/claude-sonnet-4-5",
+        provider="anthropic",
+        tools=[dict(MCP_REFERENCE)],
+        presanitized=True,
+    )
+    assert result == "ok"
+    assert logger.model_call_details["websearch_interception_converted_stream"] is False
 
 
 def test_agentic_stream_tags_the_head_only_when_a_hook_runs(monkeypatch: pytest.MonkeyPatch) -> None:
