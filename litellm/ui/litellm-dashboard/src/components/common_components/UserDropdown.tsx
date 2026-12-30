@@ -19,7 +19,7 @@ export const userOptionLabel = (user: Pick<UserInfo, "user_id" | "user_alias" | 
   return user.user_id;
 };
 
-const userOption = (user: Pick<UserInfo, "user_id" | "user_alias" | "user_email">): SearchSelectOption => ({
+export const userOption = (user: Pick<UserInfo, "user_id" | "user_alias" | "user_email">): SearchSelectOption => ({
   value: user.user_id,
   label: userOptionLabel(user),
   ...(user.user_alias && user.user_email ? { sublabel: user.user_email } : {}),

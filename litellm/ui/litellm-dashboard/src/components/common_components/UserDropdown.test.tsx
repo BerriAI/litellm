@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useInfiniteUsers, useUserLookup } from "@/app/(dashboard)/hooks/users/useUsers";
 import type { UserInfo } from "@/components/networking";
-import UserDropdown, { userOptionLabel } from "./UserDropdown";
+import UserDropdown, { userOption, userOptionLabel } from "./UserDropdown";
 
 vi.mock("@/app/(dashboard)/hooks/users/useUsers", () => ({
   useInfiniteUsers: vi.fn(),
@@ -94,17 +94,6 @@ describe("UserDropdown", () => {
     expect(screen.getByText("Alice Admin (user-1)")).toBeInTheDocument();
     expect(screen.getByText("bob@example.com (user-2)")).toBeInTheDocument();
     expect(screen.getByText("user-3")).toBeInTheDocument();
-  });
-
-  it("shows the email under the alias when a user has both, and adds no second line otherwise", async () => {
-    const user = userEvent.setup();
-    render(<UserDropdown onChange={vi.fn()} />);
-
-    await user.click(combobox());
-
-    expect(screen.getByRole("option", { name: /Alice Admin \(user-1\)/ })).toHaveTextContent("alice@example.com");
-    expect(screen.getByRole("option", { name: /bob@example.com/ })).toHaveTextContent(/^bob@example.com \(user-2\)$/);
-    expect(screen.getByRole("option", { name: /user-3/ })).toHaveTextContent(/^user-3$/);
   });
 
   it("deduplicates a user that appears on more than one page", async () => {
@@ -227,5 +216,26 @@ describe("userOptionLabel", () => {
 
   it("falls back to the bare id", () => {
     expect(userOptionLabel(BARE)).toBe("user-3");
+  });
+});
+
+describe("userOption", () => {
+  it("puts the email on a second line when the user has both an alias and an email", () => {
+    expect(userOption(ALIASED)).toEqual({
+      value: "user-1",
+      label: "Alice Admin (user-1)",
+      sublabel: "alice@example.com",
+    });
+  });
+
+  it("adds no second line when the label already carries the email", () => {
+    expect(userOption(EMAILED)).toEqual({ value: "user-2", label: "bob@example.com (user-2)" });
+  });
+
+  it("adds no second line for a user with an alias and no email", () => {
+    expect(userOption(userRow("user-4", { user_alias: "Carol Alias" }))).toEqual({
+      value: "user-4",
+      label: "Carol Alias (user-4)",
+    });
   });
 });

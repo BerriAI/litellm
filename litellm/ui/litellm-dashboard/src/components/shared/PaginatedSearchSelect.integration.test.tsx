@@ -150,6 +150,21 @@ describe("PaginatedSearchSelect", () => {
     expect(screen.getByRole("combobox")).toHaveValue("alias-from-an-earlier-page");
   });
 
+  it("shows an option's sublabel in its row and leaves rows without one on a single line", async () => {
+    const user = userEvent.setup();
+    renderSelect({
+      options: [
+        { label: "alias-alpha", value: "alias-alpha", sublabel: "alpha@example.com" },
+        { label: "alias-beta", value: "alias-beta" },
+      ],
+    });
+
+    await user.click(screen.getByRole("combobox"));
+
+    expect(await screen.findByRole("option", { name: /alias-alpha/ })).toHaveTextContent("alpha@example.com");
+    expect(screen.getByRole("option", { name: /alias-beta/ })).toHaveTextContent(/^alias-beta$/);
+  });
+
   it("reports the selected option's value", async () => {
     const user = userEvent.setup();
     const onValueChange = vi.fn();
