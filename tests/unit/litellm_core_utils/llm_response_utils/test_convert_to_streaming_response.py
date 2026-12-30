@@ -805,7 +805,7 @@ async def test_a_replayed_stream_carries_the_cached_top_level_provider_fields_on
 
 @pytest.mark.parametrize("replay", ["async", "sync"])
 @pytest.mark.asyncio
-async def test_a_streamed_ollama_cache_hit_logs_its_original_response_id_where_the_miss_did(
+async def test_a_streamed_ollama_cache_hit_keeps_its_original_response_id_inside_provider_specific_fields(
     replay: Literal["async", "sync"],
 ) -> None:
     cached: Final = {
@@ -814,8 +814,11 @@ async def test_a_streamed_ollama_cache_hit_logs_its_original_response_id_where_t
         "provider_specific_fields": {"original_response_id": "chatcmpl-ollama"},
     }
 
-    logged_hit: Final = litellm.stream_chunk_builder(chunks=await _client_chunks(cached, replay)).model_dump()
+    hit_chunks: Final = await _client_chunks(cached, replay)
+    logged_hit: Final = litellm.stream_chunk_builder(chunks=hit_chunks).model_dump()
 
+    assert hit_chunks[0].model_dump()["provider_specific_fields"] == {"original_response_id": "chatcmpl-ollama"}
+    assert all("original_response_id" not in chunk.model_dump() for chunk in hit_chunks)
     assert logged_hit["provider_specific_fields"] == {"original_response_id": "chatcmpl-ollama"}
     assert "original_response_id" not in logged_hit
 

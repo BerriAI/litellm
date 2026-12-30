@@ -340,6 +340,10 @@ _TRACE_TEXT_KEYS: Final = frozenset({"match", "regex", "modelOutput", "naturalLa
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 
 
+def _redacted_trace_text(value: JsonValue) -> JsonValue:
+    return ["[REDACTED]" for _ in value] if isinstance(value, list) else "[REDACTED]"
+
+
 def _without_trace_text(trace: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
     redacted: Final = dict(copy.deepcopy(trace))
     stack: Final[list[JsonValue]] = [redacted]  # mutable-ok: iterative walk, recursive_detector bans recursion here
@@ -347,7 +351,7 @@ def _without_trace_text(trace: Mapping[str, JsonValue]) -> Mapping[str, JsonValu
         node = stack.pop()
         if isinstance(node, dict):
             for key in _TRACE_TEXT_KEYS & node.keys():
-                node[key] = "[REDACTED]"
+                node[key] = _redacted_trace_text(node[key])
             stack.extend(node.values())
         elif isinstance(node, list):
             stack.extend(node)

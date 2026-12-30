@@ -37,6 +37,7 @@ from litellm._internal_context import is_resent_failure
 from litellm._uuid import uuid
 from litellm.constants import (
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
+    NESTED_PROVIDER_FIELDS_HIDDEN_PARAM,
     PROVIDER_FINISH_REASONS_HIDDEN_PARAM,
     RESPONSE_LEVEL_FIELDS_HIDDEN_PARAM,
     STREAM_CHUNK_CHOICE_FIELDS,
@@ -68,6 +69,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.hidden_params import (
     HIDDEN_PARAMS_ATTR,
     get_hidden_params,
+    hidden_field_names,
     set_extra_attribute,
     set_hidden_param,
     stored_attribute,
@@ -1558,7 +1560,9 @@ class CustomStreamWrapper:
         if provider_specific_fields is not None:
             model_response.provider_specific_fields = provider_specific_fields
             if model_response.provider_specific_fields is not None:
-                _apply_provider_fields(model_response, model_response.provider_specific_fields)
+                kept_nested: Final = hidden_field_names(original_chunk, NESTED_PROVIDER_FIELDS_HIDDEN_PARAM)
+                fields: Final[Mapping[str, object]] = model_response.provider_specific_fields
+                _apply_provider_fields(model_response, {key: fields[key] for key in fields if key not in kept_nested})
         return model_response
 
     def is_chunk_non_empty(

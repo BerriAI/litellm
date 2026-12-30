@@ -37,6 +37,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.hidden_params import (
     HIDDEN_PARAMS_ATTR,
     get_hidden_params,
+    hidden_field_names,
     set_hidden_param,
     set_hidden_params,
 )
@@ -2024,16 +2025,10 @@ def _simple_text_part(choices: Sequence[object]) -> str | None:
 
 _NO_TRACE_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
 _NO_PROVIDER_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
-_FIELD_NAMES: Final = TypeAdapter(tuple[str, ...])
-
-
-def _response_level_field_names(chunk: object) -> frozenset[str]:
-    names: Final = (get_hidden_params(chunk) or {}).get(RESPONSE_LEVEL_FIELDS_HIDDEN_PARAM)
-    return frozenset(_FIELD_NAMES.validate_python(names)) if names is not None else frozenset()
 
 
 def _chunk_level_provider_fields(chunk: object) -> Iterator[tuple[str, object]]:
-    names: Final = _response_level_field_names(chunk)
+    names: Final = hidden_field_names(chunk, RESPONSE_LEVEL_FIELDS_HIDDEN_PARAM)
     fields: Final = object_mapping(_field_of(chunk, "provider_specific_fields")) or _NO_PROVIDER_FIELDS
     return ((key, value) for key, value in fields.items() if value is not None and key in names)
 

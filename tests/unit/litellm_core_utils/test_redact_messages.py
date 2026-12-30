@@ -5116,6 +5116,24 @@ def test_perform_redaction_strips_the_assessed_text_from_the_bedrock_guardrail_t
     assert "Jane Roe" in response.model_dump_json(), "the caller's own response is not redacted"
 
 
+@pytest.mark.parametrize(
+    ("model_output", "redacted_output"),
+    [([_ASSESSED_TEXT, _ASSESSED_TEXT], ["[REDACTED]", "[REDACTED]"]), ([], [])],
+    ids=["two_outputs", "no_output"],
+)
+def test_perform_redaction_keeps_a_bedrock_guardrail_traces_model_output_a_list(
+    model_output: list[JsonValue], redacted_output: list[JsonValue]
+) -> None:
+    trace: Final = {"guardrail": {"modelOutput": model_output, "actionReason": "Guardrail masked."}}
+
+    redacted: Final = fully_redacted_response_obj_for_custom_logger(
+        {"choices": [], "trace": trace}, CustomLogger(message_logging=False)
+    )
+
+    assert isinstance(redacted, dict)
+    assert redacted["trace"]["guardrail"]["modelOutput"] == redacted_output
+
+
 _GUARDRAIL_RECORD: Final = MappingProxyType(
     {
         "guardrail_name": "bedrock-guard",

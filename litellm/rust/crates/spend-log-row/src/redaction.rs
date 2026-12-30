@@ -307,7 +307,8 @@ fn without_vertex_metadata(response: &Value) -> Value {
     })
 }
 
-/// `_without_trace_text(trace)`: every value under a `TRACE_TEXT_KEYS` key at any depth replaced.
+/// `_without_trace_text(trace)`: every value under a `TRACE_TEXT_KEYS` key at any depth replaced, a list item by
+/// item.
 fn without_trace_text(node: &Value) -> Value {
     match node {
         Value::Dict(items) => Value::Dict(
@@ -317,7 +318,7 @@ fn without_trace_text(node: &Value) -> Value {
                     let matched =
                         matches!(key, Value::Str(name) if TRACE_TEXT_KEYS.contains(&name.as_str()));
                     let stored = if matched {
-                        text("[REDACTED]")
+                        redacted_trace_text(value)
                     } else {
                         without_trace_text(value)
                     };
@@ -327,6 +328,14 @@ fn without_trace_text(node: &Value) -> Value {
         ),
         Value::List(items) => Value::List(items.iter().map(without_trace_text).collect()),
         other => other.clone(),
+    }
+}
+
+/// `_redacted_trace_text(value)`.
+fn redacted_trace_text(value: &Value) -> Value {
+    match value {
+        Value::List(items) => Value::List(items.iter().map(|_| text("[REDACTED]")).collect()),
+        _ => text("[REDACTED]"),
     }
 }
 
@@ -747,7 +756,11 @@ mod tests {
     #[rstest]
     #[case::model_output(
         r#"{"guardrail":{"modelOutput":["Jane Roe"],"actionReason":"masked"}}"#,
-        r#"{"guardrail":{"modelOutput":"[REDACTED]","actionReason":"masked"}}"#
+        r#"{"guardrail":{"modelOutput":["[REDACTED]"],"actionReason":"masked"}}"#
+    )]
+    #[case::no_model_output(
+        r#"{"guardrail":{"modelOutput":[]}}"#,
+        r#"{"guardrail":{"modelOutput":[]}}"#
     )]
     #[case::reasoning_statements(
         r#"{"guardrail":{"outputAssessments":{"gid":[{"automatedReasoningPolicy":{"findings":[{"valid":{"translation":{"premises":[{"logic":"Jane Roe","naturalLanguage":"Jane Roe"}],"untranslatedClaims":[{"text":"Jane Roe"}]}}}]}}]}}}"#,

@@ -18,6 +18,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import (
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
+    NESTED_PROVIDER_FIELDS_HIDDEN_PARAM,
     RESPONSE_FORMAT_TOOL_NAME,
     RESPONSE_LEVEL_FIELDS_HIDDEN_PARAM,
     STREAM_CHUNK_CHOICE_FIELDS,
@@ -389,11 +390,9 @@ def _with_own_provider_fields(fields: Mapping[str, object], cached: _CachedRespo
     return {**fields, "provider_specific_fields": dict(own)} if own else fields
 
 
-def _naming_response_level_fields(frame: ModelResponseStream, fields: Mapping[str, object]) -> ModelResponseStream:
-    if fields:
-        set_hidden_params(
-            frame, {**(get_hidden_params(frame) or {}), RESPONSE_LEVEL_FIELDS_HIDDEN_PARAM: tuple(fields)}
-        )
+def _naming_fields(frame: ModelResponseStream, param: str, names: tuple[str, ...]) -> ModelResponseStream:
+    if names:
+        set_hidden_params(frame, {**(get_hidden_params(frame) or {}), param: names})
     return frame
 
 
@@ -422,16 +421,23 @@ def _replay_frames(
     response: ModelResponseStream, prompt_fields: Mapping[str, object], response_fields: _CachedResponseFields
 ) -> Iterator[ModelResponseStream]:
     top_level: Final = response_fields.top_level
+    response_level: Final = tuple(top_level)
+    nested: Final = tuple(key for key in response_fields.own_provider_fields if key not in top_level)
     if len(response.choices) != 1:
         provider_fields: Final = {**response_fields.own_provider_fields, **top_level}
-        yield _naming_response_level_fields(
-            response.model_copy(
-                update={
-                    **prompt_fields,
-                    **({"provider_specific_fields": provider_fields} if provider_fields else {}),
-                }
+        yield _naming_fields(
+            _naming_fields(
+                response.model_copy(
+                    update={
+                        **prompt_fields,
+                        **({"provider_specific_fields": provider_fields} if provider_fields else {}),
+                    }
+                ),
+                RESPONSE_LEVEL_FIELDS_HIDDEN_PARAM,
+                response_level,
             ),
-            top_level,
+            NESTED_PROVIDER_FIELDS_HIDDEN_PARAM,
+            nested,
         )
         return
     usage: Final = getattr(response, "usage", None)
@@ -446,13 +452,17 @@ def _replay_frames(
     # Each frame copies the response and gets its own logprobs, so the copies leave the whole list behind.
     without_logprobs: Final = response.model_copy(update={"choices": [choice.model_copy(update={"logprobs": None})]})
     for index, chunk in enumerate(chunks):
-        yield _replay_frame(
-            without_logprobs,
-            chunk,
-            finish_reason=None,
-            keeps_choice_metadata=index == first_text,
-            prompt_fields=_with_own_provider_fields(prompt_fields, response_fields) if index == 0 else _NO_FIELDS,
-            logprobs=logprobs[index],
+        yield _naming_fields(
+            _replay_frame(
+                without_logprobs,
+                chunk,
+                finish_reason=None,
+                keeps_choice_metadata=index == first_text,
+                prompt_fields=_with_own_provider_fields(prompt_fields, response_fields) if index == 0 else _NO_FIELDS,
+                logprobs=logprobs[index],
+            ),
+            NESTED_PROVIDER_FIELDS_HIDDEN_PARAM,
+            nested if index == 0 else (),
         )
     finish_frame: Final = _replay_frame(
         without_logprobs,
@@ -462,7 +472,7 @@ def _replay_frames(
     )
     if usage is not None:
         setattr(finish_frame, "usage", usage)
-    yield _naming_response_level_fields(finish_frame, top_level)
+    yield _naming_fields(finish_frame, RESPONSE_LEVEL_FIELDS_HIDDEN_PARAM, response_level)
 
 
 def _first_replay_delta(message: Mapping[str, object]) -> Delta:
