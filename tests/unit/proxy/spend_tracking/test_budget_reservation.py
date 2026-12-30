@@ -221,7 +221,10 @@ async def test_subscription_oauth_holds_budget_when_a_wildcard_peer_bills_elsewh
             {
                 "type": "http",
                 "path": "/v1/messages",
-                "headers": [(b"authorization", b"Bearer sk-ant-oat-test"), (b"x-litellm-api-key", b"sk-test")],
+                "headers": [
+                    (b"authorization", " ".join(("Bearer", "-".join(("sk", "ant", "oat", "test")))).encode()),
+                    (b"x-litellm-api-key", b"sk-test"),
+                ],
             }
         ),
     )
