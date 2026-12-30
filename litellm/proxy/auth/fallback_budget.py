@@ -29,7 +29,7 @@ Two known limitations of that narrow scope, both shared with `fallback_model_acc
   one means reserving per fallback attempt and reconciling on completion.
 * A request that reaches the router without `metadata["user_api_key_auth"]` is not restricted.
   Only `add_litellm_data_to_request` populates that key, so endpoints that assemble metadata by
-  hand (for example `/queue/chat/completions`) fall through as unauthenticated.
+  hand fall through as unauthenticated.
 """
 
 from collections.abc import Callable, Mapping

@@ -619,20 +619,16 @@ from litellm.proxy.common_request_processing import (  # noqa: F401, RUF100  # l
     arm_disconnect_drain,
     bill_detached_stream_drains_on_shutdown,
     close_guarded_stream,
-    create_response,
     first_stream_frame_refused,
     is_azure_model_router_request,
     log_llm_api_exception,
-    open_sse_before_first_byte,
     proxy_exception_from_http_exception,
     proxy_exception_from_route_error,
-    refuse_s3_media_the_key_may_not_read,
     resolve_litellm_call_id,
     resolve_per_request_model_group_alias,
     saved_router_weights,
     should_return_raw_model_name,
     sse_error_payload,
-    ttft_keepalive_interval,
     withheld_provider_output,
 )
 from litellm.proxy.common_utils.anthropic_error_payload import (
@@ -681,11 +677,9 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF10
     dispatches_model_kind,
     dispatches_url_model,
     get_form_data,
-    parse_json_route_body,
     read_json_route_body,
     read_request_body,
     resolve_inference_model,
-    safe_get_request_headers,
 )
 from litellm.proxy.common_utils.http_parsing_utils import (
     resolve_realtime_route_model as _resolve_realtime_route_model,
@@ -729,7 +723,6 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_error_type,
     proxy_exception_for,
     relayable_headers,
-    relayable_raised_headers,
     route_failure_proxy_exception,
     sendable_headers,
     under_caller_headers,
@@ -889,8 +882,6 @@ from litellm.proxy.litellm_pre_call_utils import (
     SCHEDULER_PRIORITY_HEADER,
     LiteLLMProxyRequestSetup,
     add_litellm_data_to_request,
-    caller_credential_fields,
-    drop_client_set_user_api_key_fields,
     parse_litellm_settings_drop_params,
     request_routing_metadata,
     request_served_model,
@@ -1160,7 +1151,6 @@ from litellm.proxy.spend_tracking.background_interaction_settlement import (
 from litellm.proxy.spend_tracking.budget_reservation import (
     BudgetCounter,
     customer_window_counters,
-    release_cancelled_budget_reservation,
     release_unbound_budget_reservation,
 )
 from litellm.proxy.spend_tracking.experimental_cost_features import (
@@ -1261,7 +1251,6 @@ from litellm.secret_managers.main import (
     str_to_bool,
 )
 from litellm.types.integrations.slack_alerting import AlertType, SlackAlertingArgs
-from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD
 from litellm.types.llms.anthropic import (
     AnthropicMessagesRequest,
     AnthropicResponse,
@@ -15052,6 +15041,17 @@ async def chat_completion(
     ```
 
     """
+    return await _serve_chat_completion(request, fastapi_response, model, user_api_key_dict, queued=False)
+
+
+async def _serve_chat_completion(
+    request: Request,
+    fastapi_response: Response,
+    model: str | None,
+    user_api_key_dict: UserAPIKeyAuth,
+    *,
+    queued: bool,
+) -> object:
     global general_settings, user_debug, proxy_logging_obj, llm_model_list
     global user_temperature, user_request_timeout, user_max_tokens, user_api_base
     data: Final = await read_request_body(request=request)
@@ -15072,7 +15072,7 @@ async def chat_completion(
         if hasattr(user_api_key_dict, "agent_id") and user_api_key_dict.agent_id is not None:
             data["metadata"]["agent_id"] = user_api_key_dict.agent_id
 
-    base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
+    base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data, queued=queued)
     try:
         result: Final = await base_llm_response_processor.base_process_llm_request(
             request=request,
@@ -15095,6 +15095,10 @@ async def chat_completion(
                 block, user_api_key_dict, request, base_llm_response_processor
             ),
         )
+        queued_priority: Final = base_llm_response_processor.queued_priority
+        if queued_priority is not None:
+            response_headers: Final = result.headers if isinstance(result, Response) else fastapi_response.headers
+            response_headers[SCHEDULER_PRIORITY_HEADER] = str(queued_priority)
         if isinstance(result, BaseModel):
             return model_dump_with_preserved_fields(result, exclude_unset=True)
         else:
@@ -19410,10 +19414,6 @@ class _SupportsCopy(Protocol):
     def copy(self) -> object: ...
 
 
-class _SupportsPop(Protocol):
-    def pop(self, key: str, default: object = None, /) -> object: ...
-
-
 class _SupportsLower(Protocol):
     def lower(self) -> object: ...
 
@@ -21443,7 +21443,6 @@ async def model_group_info(
     - /model_group/info?team_id=team-1 returns the model groups that team can call, under the names the team calls them, including the team's own (BYOK) models. The caller must be a member of the team or a proxy admin
 
 
-
     Example Request (All Models):
     ```shell
     curl -X 'GET' \
@@ -21951,179 +21950,15 @@ async def alerting_settings(
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
 )
-@dispatches_url_model("model", "completion", group_alias="ignored")
+@dispatches_url_model("model", "completion", group_alias="applied")
 async def async_queue_request(
     request: Request,
     fastapi_response: Response,
     model: str | None = None,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
-    global general_settings, user_debug, proxy_logging_obj
-    """
-    v2 attempt at a background worker to handle queuing
-
-    Just supports /chat/completion calls currently.
-
-    Now using a FastAPI background task + /chat/completions compatible endpoint
-    """
-    litellm_call_id: Final = resolve_litellm_call_id(request.headers.get(LITELLM_CALL_ID_HEADER))
-    request_body = {}
-    try:
-        request_body = await parse_json_route_body(request)
-        queued_body: Final = _UNTYPED_VALUE.validate_python(request_body)
-        require_attributes(queued_body, _SupportsPop, "pop").pop("_litellm_strip_stream_usage", None)
-        str_keyed_body: Final = as_str_mapping(queued_body)
-        data: Final = str_keyed_body if isinstance(str_keyed_body, dict) else {**unpackable_mapping(queued_body)}
-        data.pop(STREAM_USAGE_INJECTED_FIELD, None)
-        drop_client_set_user_api_key_fields(data)
-        await refuse_s3_media_the_key_may_not_read(
-            data, user_api_key_dict, general_settings, proxy_logging_obj.get_proxy_hook("managed_files")
-        )
-
-        # Include original request and headers in the data
-        data["proxy_server_request"] = {
-            "url": str(request.url),
-            "method": request.method,
-            "headers": safe_get_request_headers(request).copy(),
-            "body": copy.copy(data),  # use copy instead of deepcopy
-            "caller_credential_fields": caller_credential_fields(data),
-        }
-
-        data["model"] = (
-            general_settings.get("completion_model", None)  # server default
-            or user_model  # model name passed via cli args
-            or model  # for azure deployments
-            or data.get("model", None)  # default passed in http request
-        )
-
-        # users can pass in 'user' param to /chat/completions. Don't override it
-        if data.get("user", None) is None and user_api_key_dict.user_id is not None:
-            # if users are using user_api_key_auth, set `user` in `data`
-            data["user"] = user_api_key_dict.user_id
-
-        data["litellm_call_id"] = litellm_call_id
-
-        caller_litellm_metadata: Final = LiteLLMProxyRequestSetup.caller_metadata(data.pop("litellm_metadata", None))
-        queued_metadata: Final = {
-            **caller_litellm_metadata,
-            **LiteLLMProxyRequestSetup.caller_metadata(data.get("metadata")),
-        }
-        data["metadata"] = queued_metadata
-        logged_api_key: Final = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
-        queued_metadata["user_api_key"] = logged_api_key
-        queued_metadata["user_api_key_hash"] = logged_api_key
-        queued_metadata.update(LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_dict))
-        _headers: Final = safe_get_request_headers(request).copy()
-        _headers.pop("authorization", None)  # do not store the original `sk-..` api key in the db
-        queued_metadata["headers"] = _headers
-        queued_metadata["user_api_key_alias"] = getattr(user_api_key_dict, "key_alias", None)
-        queued_metadata["user_api_key_user_id"] = user_api_key_dict.user_id
-        queued_metadata["user_api_key_team_id"] = getattr(user_api_key_dict, "team_id", None)
-        queued_metadata["user_api_key_object_permission_id"] = getattr(user_api_key_dict, "object_permission_id", None)
-        queued_metadata["user_api_key_team_object_permission_id"] = getattr(
-            user_api_key_dict, "team_object_permission_id", None
-        )
-        queued_metadata["endpoint"] = str(request.url)
-        LiteLLMProxyRequestSetup.add_litellm_metadata_from_request_headers(
-            headers=_headers, data=data, _metadata_variable_name="metadata"
-        )
-        queued_tags: Final = LiteLLMProxyRequestSetup.merged_request_tags(
-            request=request,
-            metadata_buckets=(queued_metadata, caller_litellm_metadata),
-            body_tags=data.get("tags"),
-            user_api_key_dict=user_api_key_dict,
-        )
-        if queued_tags:
-            queued_metadata["tags"] = list(queued_tags)
-        queued_metadata["inherited_tags"] = LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_dict)
-        queued_metadata["user_api_key_budget_reservation"] = user_api_key_dict.budget_reservation
-        LiteLLMProxyRequestSetup.apply_authenticated_baggage_tags(
-            request=request, request_data=data, metadata_key="metadata"
-        )
-
-        global user_temperature, user_request_timeout, user_max_tokens, user_api_base
-        # override with user settings, these are params passed via cli
-        if user_temperature:
-            data["temperature"] = user_temperature
-        if user_request_timeout:
-            data["request_timeout"] = user_request_timeout
-        if user_max_tokens:
-            data["max_tokens"] = user_max_tokens
-        if user_api_base:
-            data["api_base"] = user_api_base
-
-        if llm_router is None:
-            raise HTTPException(status_code=500, detail={"error": CommonProxyErrors.no_llm_router.value})
-        router: Final = llm_router
-
-        data.update(
-            router.health().priority_header_fields(
-                model=request_body["model"], kwargs=data, header=request.headers.get(SCHEDULER_PRIORITY_HEADER)
-            )
-        )
-        queued_priority, _ = router.health().split_priority(request_body["model"], data)
-        queued_headers: Final = {"x-litellm-priority": str(queued_priority), LITELLM_CALL_ID_HEADER: litellm_call_id}
-
-        async def schedule_queued_call() -> object:
-            try:
-                return await router.schedule_acompletion(**data)
-            except asyncio.CancelledError:
-                await release_cancelled_budget_reservation(user_api_key_dict.budget_reservation)
-                raise
-
-        if "stream" in data and data["stream"] is True:  # use generate_responses to stream responses
-
-            async def produce_queue_stream() -> StreamingResponse | JSONResponse:
-                queued_stream: Final = await schedule_queued_call()
-                data["litellm_logging_obj"] = getattr(queued_stream, "logging_obj", None)
-                return await create_response(
-                    generator=async_data_generator(
-                        user_api_key_dict=user_api_key_dict,
-                        response=queued_stream,
-                        request_data=data,
-                        request=request,
-                    ),
-                    media_type="text/event-stream",
-                    headers=queued_headers,
-                    request=request,
-                    general_settings=general_settings_view(),
-                )
-
-            async def audit_late_failure(exc: Exception) -> HTTPException | None:
-                return await proxy_logging_obj.post_call_failure_hook(
-                    user_api_key_dict=user_api_key_dict, original_exception=exc, request_data=data
-                )
-
-            return await open_sse_before_first_byte(
-                produce_queue_stream(),
-                ping_interval_seconds=ttft_keepalive_interval(data, router),
-                on_late_failure=audit_late_failure,
-            )
-
-        response: Final = await schedule_queued_call()
-        fastapi_response.headers.update(queued_headers)
-        return response
-    except Exception as e:
-        await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict, original_exception=e, request_data=request_body
-        )
-        failure: Final = _queued_call_failure(e)
-        failure.headers = under_caller_headers(failure.headers, {LITELLM_CALL_ID_HEADER: litellm_call_id})
-        if failure is e:
-            raise
-        raise failure from e
-
-
-def _queued_call_failure(e: Exception) -> ProxyException:
-    if isinstance(e, litellm.BadRequestError):
-        return ProxyException(
-            message=e.message,
-            type="invalid_request_error",
-            param=getattr(e, "param", None),
-            code=e.status_code,
-            headers=relayable_raised_headers(e),
-        )
-    return proxy_exception_for(e, default_status_code=status.HTTP_400_BAD_REQUEST)
+    """/chat/completions, except every request waits its turn in the scheduler's priority queue."""
+    return await _serve_chat_completion(request, fastapi_response, model, user_api_key_dict, queued=True)
 
 
 @app.get(

@@ -171,6 +171,7 @@ from litellm.llms.custom_httpx.stream_close import SupportsAclose, SupportsClose
 from litellm.llms.openai.common_utils import NON_IDEMPOTENT_CREATES, CreatedResource, create_may_already_exist
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._types import (
+    CommonProxyErrors,
     LiteLLMRoutes,
     LitellmUserRoles,
     ProxyErrorTypes,
@@ -3747,18 +3748,47 @@ def _stream_chunk_text(proxy_logging_obj: ProxyLogging, chunk: object) -> str:
     return ""
 
 
+def _unqueueable_request_message(requested: object) -> str:
+    if requested is None:
+        return "priority is required to queue a request, send one or set router_settings.default_priority"
+    return (
+        f"priority must be an integer, got {type(requested).__name__} {requested!r}, "
+        "and there is no router_settings.default_priority to queue it at instead"
+    )
+
+
 class ProxyBaseLLMRequestProcessing:
-    def __init__(self, data: dict, served_model: str | None = None, route_type: str | None = None):
+    def __init__(
+        self, data: dict, served_model: str | None = None, route_type: str | None = None, queued: bool = False
+    ):
         self.data = data
         self.served_model = served_model
         self.dashboard_fallback_model: str | None = None
         self._tags_before_guardrails: frozenset[str] | None = None
         self.route_type: str | None = route_type
         self.route_type_sent_to_provider: str | None = None
+        self.queued = queued
+        self.queued_priority: int | None = None
 
     @property
     def litellm_call_id(self) -> str | None:
         return request_litellm_call_id(self.data)
+
+    def _resolve_queued_priority(self, llm_router: Router | None, model: object) -> int:
+        if llm_router is None:
+            raise HTTPException(status_code=500, detail={"error": CommonProxyErrors.no_llm_router.value})
+        request_fields: Final = _REQUEST_FIELDS.validate_python(self.data)
+        priority, _ = llm_router.health().split_priority(
+            model if isinstance(model, str) else str(model), request_fields
+        )
+        if priority is None:
+            raise ProxyException(
+                message=_unqueueable_request_message(request_fields.get("priority")),
+                type="invalid_request_error",
+                param="priority",
+                code=status.HTTP_400_BAD_REQUEST,
+            )
+        return priority
 
     @staticmethod
     def _merge_passthrough_streaming_headers(
@@ -4143,6 +4173,9 @@ class ProxyBaseLLMRequestProcessing:
                     model=aliased_model, kwargs=self.data, header=request.headers.get(SCHEDULER_PRIORITY_HEADER)
                 )
             )
+        if self.queued:
+            self.queued_priority = self._resolve_queued_priority(llm_router, aliased_model)
+            self.data["priority"] = self.queued_priority
 
         litellm_call_id: Final = resolve_litellm_call_id(request.headers.get("x-litellm-call-id"))
         self.data["litellm_call_id"] = litellm_call_id

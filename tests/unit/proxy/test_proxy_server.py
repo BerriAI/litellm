@@ -5117,7 +5117,6 @@ def test_fail_startup_on_invalid_guardrail_write_is_refused_when_the_yaml_leaves
         ("GET", "/v1/skills"),
         ("GET", "/v1/skills/skill-1"),
         ("DELETE", "/v1/skills/skill-1"),
-        ("POST", "/queue/chat/completions"),
         ("POST", "/cache/delete"),
         ("POST", "/assemblyai/v2/transcript"),
         ("POST", "/eu.assemblyai/v2/transcript"),

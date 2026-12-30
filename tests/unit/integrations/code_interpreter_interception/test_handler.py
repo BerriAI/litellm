@@ -1594,17 +1594,14 @@ class _SandboxKeyRecorder(CustomLogger):
 
 
 @pytest.mark.asyncio
-async def test_every_queued_call_gets_a_fresh_sandbox_whoever_sends_the_session_id(
+async def test_queued_calls_share_or_split_sandboxes_exactly_as_chat_calls_do(
     monkeypatch: pytest.MonkeyPatch,
 ):
     from starlette.responses import Response
 
     from litellm.proxy import proxy_server
-    from litellm.proxy.proxy_server import async_queue_request
+    from litellm.proxy.proxy_server import async_queue_request, chat_completion
 
-    recorder: Final = _SandboxKeyRecorder()
-    interception: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
-    monkeypatch.setattr(litellm, "callbacks", [interception, recorder])
     monkeypatch.setattr(
         proxy_server,
         "llm_router",
@@ -1631,12 +1628,12 @@ async def test_every_queued_call_gets_a_fresh_sandbox_whoever_sends_the_session_
     async def receive() -> dict[str, object]:
         return {"type": "http.request", "body": body, "more_body": False}
 
-    async def queue(caller: UserAPIKeyAuth) -> None:
+    async def send(path: str, caller: UserAPIKeyAuth) -> None:
         request: Final = Request(
             {
                 "type": "http",
                 "method": "POST",
-                "path": "/queue/chat/completions",
+                "path": path,
                 "headers": [(b"content-type", b"application/json")],
                 "query_string": b"",
                 "scheme": "http",
@@ -1645,7 +1642,8 @@ async def test_every_queued_call_gets_a_fresh_sandbox_whoever_sends_the_session_
             },
             receive,
         )
-        await async_queue_request(request=request, fastapi_response=Response(), user_api_key_dict=caller)
+        handler: Final = async_queue_request if path == "/queue/chat/completions" else chat_completion
+        await handler(request=request, fastapi_response=Response(), user_api_key_dict=caller)
 
     def key(api_key: str) -> UserAPIKeyAuth:
         return UserAPIKeyAuth(api_key=api_key, user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN)
@@ -1659,11 +1657,19 @@ async def test_every_queued_call_gets_a_fresh_sandbox_whoever_sends_the_session_
             user_role=LitellmUserRoles.PROXY_ADMIN,
         )
 
-    for caller in (key("hash-key-a"), key("hash-key-a"), key("hash-key-b"), login("admin-1"), login("admin-2")):
-        await queue(caller)
+    callers: Final = (key("hash-key-a"), key("hash-key-a"), key("hash-key-b"), login("admin-1"), login("admin-2"))
 
-    assert all(isinstance(sandbox_key, str) and sandbox_key != "notebook" for sandbox_key in recorder.sandbox_keys)
-    assert len(set(recorder.sandbox_keys)) == len(recorder.sandbox_keys) == 5
+    async def sandbox_reuse(path: str) -> list[list[bool]]:
+        recorder: Final = _SandboxKeyRecorder()
+        interception: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
+        monkeypatch.setattr(litellm, "callbacks", [interception, recorder])
+        for caller in callers:
+            await send(path, caller)
+        assert len(recorder.sandbox_keys) == len(callers)
+        assert all(isinstance(sandbox_key, str) and sandbox_key != "notebook" for sandbox_key in recorder.sandbox_keys)
+        return [[first == second for second in recorder.sandbox_keys] for first in recorder.sandbox_keys]
+
+    assert await sandbox_reuse("/queue/chat/completions") == await sandbox_reuse("/v1/chat/completions")
 
 
 @pytest.mark.asyncio

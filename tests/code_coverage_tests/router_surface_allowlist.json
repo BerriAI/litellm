@@ -34,7 +34,6 @@
     "registry",
     "reserving_picks",
     "retire",
-    "schedule_acompletion",
     "select",
     "settings"
   ],
