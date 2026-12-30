@@ -652,6 +652,52 @@ async def test_a_model_list_agent_deployment_sends_one_request_to_a_served_group
 
 
 @pytest.mark.parametrize("acompletion", [False, True])
+async def test_a_model_list_agent_deployment_moves_on_to_the_next_served_deployment_when_the_first_fails(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, acompletion: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    failing_route: Final = respx_mock.post("https://served-down.test/v1/chat/completions").respond(
+        503, json={"error": {"message": "unavailable", "type": "server_error", "param": None, "code": None}}
+    )
+    healthy_route: Final = respx_mock.post("https://served-up.test/v1/chat/completions").mock(
+        return_value=_chat_reply("from the healthy served deployment")
+    )
+
+    response: Final = await _complete(
+        acompletion,
+        {
+            "model": "agent",
+            "messages": [{"role": "user", "content": "hi"}],
+            "model_list": [
+                {"model_name": "agent", "litellm_params": {"model": "litellm_agent/served"}},
+                {
+                    "model_name": "served",
+                    "litellm_params": {
+                        "model": "openai/served-model",
+                        "api_base": "https://served-down.test/v1",
+                        "api_key": "down-key",
+                    },
+                },
+                {
+                    "model_name": "served",
+                    "litellm_params": {
+                        "model": "openai/served-model",
+                        "api_base": "https://served-up.test/v1",
+                        "api_key": "up-key",
+                    },
+                },
+            ],
+            "max_retries": 0,
+            "num_retries": 0,
+        },
+    )
+
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == "from the healthy served deployment"
+    assert (len(failing_route.calls), len(healthy_route.calls)) == (1, 1)
+
+
+@pytest.mark.parametrize("acompletion", [False, True])
 @pytest.mark.parametrize(
     "model_list",
     [

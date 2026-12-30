@@ -204,8 +204,8 @@ def _served_through(
     )
 
 
-def _served_slots(
-    model_list: Sequence[object], model: str, caller_provider: object
+def served_slots(
+    model_list: Sequence[object], model: str, caller_provider: object = None
 ) -> tuple[tuple[Mapping[str, object], ...], ...]:
     entries: Final = tuple(unpackable_mapping(entry) for entry in model_list)
     deployments: Final = _deployments_named(entries, model)
@@ -221,13 +221,19 @@ def _served_slots(
 def deployments_for(
     model_list: Sequence[object], model: str, caller_provider: object = None
 ) -> tuple[Mapping[str, object], ...]:
-    return tuple(chain.from_iterable(_served_slots(model_list, model, caller_provider)))
+    return tuple(chain.from_iterable(served_slots(model_list, model, caller_provider)))
 
 
-def deployments_sent_at_once(
-    model_list: Sequence[object], model: str, caller_provider: object = None
-) -> tuple[Mapping[str, object], ...]:
-    return tuple(slot[0] for slot in _served_slots(model_list, model, caller_provider))
+def _first_answer_from(
+    slot: Sequence[KeywordArguments], request: KeywordArguments, nested_kwargs: KeywordArguments
+) -> object:
+    *earlier, last = slot
+    for deployment in earlier:
+        try:
+            return litellm.completion(**{**request, **deployment, **nested_kwargs})
+        except Exception as error:  # noqa: BLE001  # a failed deployment moves the call on to the next one
+            verbose_logger.exception("model_list deployment %s failed: %s", deployment["model"], error)
+    return litellm.completion(**{**request, **last, **nested_kwargs})
 
 
 async def acompletion_from_deployments(
@@ -280,18 +286,21 @@ def batch_completion_models(*args: object, **kwargs: object):
             ):
                 if future.result() is not None:
                     return future.result()
-    elif "deployments" in kwargs:
-        deployments: Final = kwargs["deployments"]
-        kwargs.pop("deployments")
+    elif "deployments" in kwargs or "deployment_slots" in kwargs:
+        slots: Final = (
+            tuple(
+                tuple(unpackable_mapping(deployment) for deployment in iter_items(slot))
+                for slot in iter_items(kwargs.pop("deployment_slots"))
+            )
+            if "deployment_slots" in kwargs
+            else tuple((unpackable_mapping(deployment),) for deployment in iter_items(kwargs.pop("deployments")))
+        )
         kwargs.pop("model_list")
-        nested_kwargs: Final = kwargs.pop("kwargs", {})
+        nested_kwargs: Final = unpackable_mapping(kwargs.pop("kwargs", {}))
         futures = {}
-        with ThreadPoolExecutor(max_workers=length_of(deployments)) as executor:
-            for index, deployment in enumerate(iter_items(deployments)):
-                futures[index] = executor.submit(
-                    litellm.completion,
-                    **{**kwargs, **unpackable_mapping(deployment), **unpackable_mapping(nested_kwargs)},
-                )
+        with ThreadPoolExecutor(max_workers=length_of(slots)) as executor:
+            for index, slot in enumerate(slots):
+                futures[index] = executor.submit(_first_answer_from, slot, kwargs, nested_kwargs)
 
             while futures:
                 # wait for the first returned future
