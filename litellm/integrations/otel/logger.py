@@ -124,7 +124,7 @@ if TYPE_CHECKING:
     )
 
 _published_v2_provider: ApiTracerProvider | None = None
-_MODEL_IN_URL: Final = re.compile(r"(?<=/openai/deployments/)[^/]+|(?<=/models/)(?!count-tokens:)[^/:]+(?=:\w+$)")
+_MODEL_IN_URL: Final = re.compile(r"(?<=/openai/deployments/)[^/]+|(?<=/models/)(?!count-tokens:)[^/:]+(?=:\w+/?$)")
 
 
 def _pass_through_request_model(kwargs: Mapping[str, object]) -> str | None:
@@ -136,7 +136,8 @@ def _pass_through_request_model(kwargs: Mapping[str, object]) -> str | None:
     if in_url := _MODEL_IN_URL.search((as_str(sent.get("url")) or "").partition("?")[0]):
         return in_url.group()
     body: Final = as_str_mapping(sent.get("request_body")) or MappingProxyType({})
-    return (as_str(body.get("model")) or "").removeprefix("models/")
+    prefix: Final = "models/" if kwargs.get("custom_llm_provider") == "gemini" else ""
+    return (as_str(body.get("model")) or "").removeprefix(prefix)
 
 
 def _provider_request_model(kwargs: Mapping[str, object]) -> str | None:
