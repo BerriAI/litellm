@@ -11189,7 +11189,7 @@ def test_a_cached_provider_listing_expires_after_the_cache_ttl() -> None:
 
     now: list[float] = [0.0]
     cache: Final = AvailableModelsCache(ttl_seconds=300, max_size=1000, clock=lambda: now[0])
-    deployment: Final = LiteLLM_Params(model="openrouter/*", api_key="sk-or-listing")
+    deployment: Final = LiteLLM_Params(model="openrouter/*", api_key="<API_KEY>")
     cache.set_cached_model_info("openrouter", deployment, ["openrouter/listed-model"])
 
     now[0] = 299.0

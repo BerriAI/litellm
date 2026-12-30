@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import httpx
 import pytest
+import respx
 
 import litellm
 from litellm import utils as litellm_utils
@@ -308,40 +309,42 @@ def test_header_override_in_another_letter_case_replaces_the_default_on_the_mode
     assert seen[0].headers.get_list("copilot-integration-id") == ["copilot-developer-cli"]
 
 
-def test_shared_mode_omits_without_token_and_caches_before_api_base_lookup(tmp_path) -> None:
-    seen: list[httpx.Request] = []
-    client: Final = _capi_client(
-        {
-            "shared-oauth-token": [
+@respx.mock
+def test_shared_mode_omits_without_token_and_caches_before_api_base_lookup(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.delenv("GITHUB_COPILOT_ACCESS_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("GITHUB_COPILOT_API_BASE", raising=False)
+    user_lookup: Final = respx.get(COPILOT_USER_URL).respond(200, json={"endpoints": {"api": DEFAULT_API_BASE}})
+    catalog: Final = respx.get(f"{DEFAULT_API_BASE}/models").respond(
+        200,
+        json={
+            "data": [
                 {"id": "gpt-4.1", "model_picker_enabled": True, "capabilities": {"type": "chat"}},
                 {"id": "gpt-4o-mini-utility", "model_picker_enabled": False, "capabilities": {"type": "chat"}},
             ]
         },
-        requests=seen,
     )
-    missing_auth: Final = _StubAuthenticator(str(tmp_path / "missing-access-token"))
-    missing_info: Final = GithubCopilotModelInfo(authenticator=missing_auth, client=client)
-    assert missing_info.discover_models({"model": "github_copilot/*"}) == []
-    assert seen == []
-
-    token_file: Final = tmp_path / "access-token"
-    token_file.write_text("shared-oauth-token\n")
-    auth: Final = _StubAuthenticator(str(token_file), api_base=DEFAULT_API_BASE)
-    model_info: Final = GithubCopilotModelInfo(authenticator=auth, client=client)
     params: Final = LiteLLM_Params(model="github_copilot/*")
 
-    with patch.object(ProviderConfigManager, "get_provider_model_info", return_value=model_info):
-        first: Final = get_valid_models(
-            check_provider_endpoint=True, custom_llm_provider="github_copilot", litellm_params=params
-        )
-        second: Final = get_valid_models(
-            check_provider_endpoint=True, custom_llm_provider="github_copilot", litellm_params=params
-        )
+    without_login: Final = get_valid_models(
+        check_provider_endpoint=True, custom_llm_provider="github_copilot", litellm_params=params
+    )
+    calls_without_login: Final = (user_lookup.call_count, catalog.call_count)
+    (tmp_path / "access-token").write_text("shared-login-for-the-listing-cache-test\n")
+    first: Final = get_valid_models(
+        check_provider_endpoint=True, custom_llm_provider="github_copilot", litellm_params=params
+    )
+    second: Final = get_valid_models(
+        check_provider_endpoint=True, custom_llm_provider="github_copilot", litellm_params=params
+    )
 
+    assert (without_login, calls_without_login) == ([], (0, 0))
     assert first == ["github_copilot/gpt-4.1"]
     assert second == first
-    assert auth.api_base_timeouts == [LIST_MODELS_TIMEOUT_SECONDS]
-    assert len(seen) == 1
+    assert (user_lookup.call_count, catalog.call_count) == (1, 1)
+    assert user_lookup.calls.last.request.extensions["timeout"]["read"] == LIST_MODELS_TIMEOUT_SECONDS
 
 
 def test_github_app_mode_sends_cli_integration_id_and_lists_models() -> None:
