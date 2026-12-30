@@ -1293,7 +1293,11 @@ def _names_a_known_model(model: str) -> bool:
     from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 
     named_model: Final = get_bedrock_base_model(model)
-    return BaseAWSLLM.get_bedrock_invoke_provider(named_model) is not None or _model_cost_entry(named_model) is not None
+    return (
+        BaseAWSLLM.get_bedrock_invoke_provider(named_model) is not None
+        or _model_cost_entry(named_model) is not None
+        or bedrock_model_is_in_catalog(model)
+    )
 
 
 def _may_name_claude(model: str) -> bool:

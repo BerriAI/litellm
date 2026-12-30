@@ -440,6 +440,11 @@ def test_claude_toolsets_reach_a_bedrock_arn_that_may_serve_claude(
         ("us-west-2/arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/agent", _NOVA_BASE_MODEL),
         ("arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent", {"base_model": "gpt-4o"}),
         ("invoke/us.anthropic.claude-sonnet-5-5", {}),
+        ("converse/us.xai.grok-4.7", {}),
+        (
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent",
+            {"base_model": "us.xai.grok-4.7"},
+        ),
     ],
     ids=[
         "system-profile-of-nova",
@@ -453,6 +458,8 @@ def test_claude_toolsets_reach_a_bedrock_arn_that_may_serve_claude(
         "region-path-application-profile-of-nova",
         "application-profile-of-a-listed-openai-model",
         "claude-on-invoke",
+        "listed-regional-grok",
+        "application-profile-of-a-listed-regional-grok",
     ],
 )
 def test_claude_toolsets_to_a_bedrock_arn_of_another_model_answer_400(
