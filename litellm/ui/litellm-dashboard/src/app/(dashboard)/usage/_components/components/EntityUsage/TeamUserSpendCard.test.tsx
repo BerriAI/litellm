@@ -52,6 +52,6 @@ describe("TeamUserSpendCard", () => {
     renderCard();
 
     expect(await screen.findByText("No user spend in this range")).toBeInTheDocument();
-    expect(screen.queryAllByText(/^Reading the spend logs of older days took too long\./)).toHaveLength(notes);
+    expect(screen.queryAllByText(/^The spend logs for older days could not be read\./)).toHaveLength(notes);
   });
 });

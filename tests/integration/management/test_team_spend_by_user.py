@@ -939,6 +939,72 @@ def test_spend_without_a_request_stays_with_the_owner_when_the_logs_name_every_r
     ]
 
 
+@pytest.mark.parametrize(
+    "spend,prompt,completion",
+    [(0.5, 0, 0), (1e-8, 0, 0), (0.0, 1, 0), (0.0, 0, 1)],
+)
+def test_a_missing_charge_without_a_request_stays_with_the_named_user(
+    gateway: Gateway, scenario: Scenario, spend: float, prompt: int, completion: int
+) -> None:
+    team: Final = _team_with_old_usage(scenario)
+    owner: Final = _member(scenario, team)
+    user: Final = _member(scenario, team)
+    key: Final = owner.stored_key
+    insert_daily_rows((_daily_total(team, key, UPGRADE_DAY, 1, "chat"),))
+    charge: Final = _daily_total(team, key, UPGRADE_DAY, 0, "storage")
+    _insert_rows_storing_a_user(
+        (replace(charge, spend=spend, prompt_tokens=prompt, completion_tokens=completion),), user.user
+    )
+    _log_requests(team, key, UPGRADE_DAY, {"old-user": 1})
+    rows: Final = _reported(_spend_by_user(gateway, (team,), UPGRADE_DAY, UPGRADE_DAY))
+    assert {row["user_id"]: row for row in rows} == {
+        owner.user: pytest.approx(_seeded(team, owner.user, owner.email, 1)),
+        user.user: pytest.approx(
+            _row(team, user.user, user.email, spend=spend, prompt=prompt, completion=completion, requests=0)
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    "metadata,complete",
+    [
+        pytest.param({"billed_retry_attempt": True}, False, id="missing_free_request"),
+        pytest.param({"internal_call_origin": "classifier"}, False, id="missing_request_next_to_internal_call"),
+        pytest.param({"billed_retry_attempt": True}, True, id="all_logged_attempts_stay_visible"),
+    ],
+)
+def test_a_log_for_an_extra_attempt_cannot_replace_a_missing_request(
+    gateway: Gateway, scenario: Scenario, metadata: Mapping[str, bool | str], complete: bool
+) -> None:
+    team: Final = _team_with_old_usage(scenario)
+    owner: Final = _member(scenario, team)
+    user: Final = _member(scenario, team)
+    key: Final = owner.stored_key
+    attempts: Final = _daily_total(team, key, UPGRADE_DAY, 2, "old")
+    insert_daily_rows((replace(attempts, successful_requests=1),))
+    named: Final = _daily_total(team, key, UPGRADE_DAY, int(complete), "new")
+    _insert_rows_storing_a_user((replace(named, successful_requests=1),), user.user)
+    _log_requests(team, key, UPGRADE_DAY, {"old-user": 1})
+    _log_requests(team, key, UPGRADE_DAY, {"old-user": 1}, status="failure")
+    write_rows(
+        """UPDATE "LiteLLM_SpendLogs" SET metadata = %s::jsonb WHERE team_id = %s AND status = 'failure'""",
+        (json.dumps(metadata), team),
+    )
+    if complete:
+        _log_requests(team, key, UPGRADE_DAY, {user.user: 1})
+    rows: Final = _reported(_spend_by_user(gateway, (team,), UPGRADE_DAY, UPGRADE_DAY))
+    expected: Final = (
+        {**_seeded(team, "old-user", None, 2), "successful_requests": 1, "failed_requests": 1}
+        if complete
+        else {**_seeded(team, owner.user, owner.email, 2), "api_requests": 1, "successful_requests": 1}
+    )
+    named_row: Final = _seeded(team, user.user, user.email, int(complete))
+    assert rows == [
+        pytest.approx(expected),
+        pytest.approx({**named_row, "api_requests": 1, "successful_requests": 1}),
+    ]
+
+
 def test_partly_deleted_logs_never_count_a_request_twice(gateway: Gateway, scenario: Scenario) -> None:
     team: Final = _team_with_old_usage(scenario)
     owner: Final = _member(scenario, team)
@@ -988,6 +1054,37 @@ def test_a_row_with_any_kind_of_usage_stays_on_the_card(gateway: Gateway, scenar
     _insert_rows_storing_a_user(tuple(replace(row, model=f"kind-{i}") for i, row in enumerate(rows_of_one_kind)))
     rows: Final = _reported(_spend_by_user(gateway, (team,), NEW_DAY, NEW_DAY))
     assert rows == [pytest.approx(_seeded(team, member.user, member.email, 1))]
+
+
+def test_a_small_charge_without_a_log_is_not_a_rounding_error(gateway: Gateway, scenario: Scenario) -> None:
+    team: Final = _team_with_old_usage(scenario)
+    owner: Final = _member(scenario, team)
+    storage: Final = _daily_total(team, owner.stored_key, OLD_DAY, 0, "storage")
+    insert_daily_rows((replace(storage, spend=1e-8),))
+    rows: Final = _reported(_spend_by_user(gateway, (team,), OLD_DAY, OLD_DAY))
+    assert rows == [pytest.approx(_row(team, owner.user, owner.email, spend=1e-8, prompt=0, completion=0, requests=0))]
+
+
+def test_a_small_logged_charge_keeps_the_other_users_named_despite_rounding(
+    gateway: Gateway, scenario: Scenario
+) -> None:
+    team: Final = _team_with_old_usage(scenario)
+    owner: Final = _member(scenario, team)
+    key: Final = owner.stored_key
+    old: Final = _daily_total(team, key, UPGRADE_DAY, 1, "old")
+    tiny: Final = replace(_daily_total(team, key, UPGRADE_DAY, 1, "new"), spend=1e-8)
+    insert_daily_rows((replace(old, spend=old.spend + 1e-9),))
+    _insert_rows_storing_a_user((tiny,), "new-user")
+    _log_requests(team, key, UPGRADE_DAY, {"old-user": 1, "new-user": 1})
+    write_rows(
+        """UPDATE "LiteLLM_SpendLogs" SET spend = %s WHERE team_id = %s AND "user" = %s""",
+        (tiny.spend, team, "new-user"),
+    )
+    rows: Final = _reported(_spend_by_user(gateway, (team,), UPGRADE_DAY, UPGRADE_DAY))
+    assert rows == [
+        pytest.approx(_seeded(team, "old-user", None, 1)),
+        pytest.approx({**_seeded(team, "new-user", None, 1), "spend": tiny.spend}),
+    ]
 
 
 def test_a_rounding_difference_between_logs_and_daily_usage_shows_no_row(gateway: Gateway, scenario: Scenario) -> None:

@@ -280,7 +280,7 @@ class TeamUserSpendResponse(LiteLLMBaseModel):
     older_usage_by_key_owner: bool = Field(
         default=False,
         description=(
-            "True when the spend logs of days recorded before the user was stored took too long to read, "
-            "so usage of those days is under the key's current owner."
+            "True when the proxy could not read the spend logs for older days and used the daily totals "
+            "to show usage for those days under the key's current owner."
         ),
     )

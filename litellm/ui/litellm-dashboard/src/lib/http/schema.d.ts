@@ -55880,7 +55880,7 @@ export interface components {
             end_date: string;
             /**
              * Older Usage By Key Owner
-             * @description True when the spend logs of days recorded before the user was stored took too long to read, so usage of those days is under the key's current owner.
+             * @description True when the proxy could not read the spend logs for older days and used the daily totals to show usage for those days under the key's current owner.
              * @default false
              */
             older_usage_by_key_owner: boolean;

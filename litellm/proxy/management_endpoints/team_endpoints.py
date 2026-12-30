@@ -8123,6 +8123,10 @@ def _logged_usage_sql(first: date, last: date, api_key: str) -> str:
             SELECT
                 team_id COLLATE "C", to_char("startTime"::date, 'YYYY-MM-DD') COLLATE "C", api_key COLLATE "C",
                 COALESCE("user", '') COLLATE "C", FALSE, TRUE,
+                COUNT(*) FILTER (WHERE CASE
+                    WHEN "startTime" >= (SELECT MIN(date)::timestamp {_TEAM_DAILY_ROWS_SQL} AND sole_user_id <> '')
+                    THEN metadata -> 'billed_retry_attempt' = 'true'::jsonb OR metadata ->> 'internal_call_origin' <> ''
+                END),
                 SUM(spend), SUM(prompt_tokens), SUM(completion_tokens), COUNT(*),
                 COUNT(*) FILTER (WHERE status IS DISTINCT FROM 'failure'), COUNT(*) FILTER (WHERE status = 'failure')
             FROM "LiteLLM_SpendLogs"
@@ -8140,25 +8144,30 @@ def _team_user_spend_with_logs_sql(first: date, last: date, api_keys: Sequence[s
     the daily rows hold beyond the logs stays with the key. When logs are missing and a daily row names a user, the
     daily rows stay as they are, since that row can hold requests of somebody else that the logs count again.
 
+    Retry attempts and internal calls count on the old card, but cannot cover a missing caller's request. Only
+    check their metadata from the first day a daily row names a user. Keep the rounding tolerance below a
+    whole daily charge so it cannot hide a small payment.
+
     Each of ``api_keys`` is read on its own, since one read of keyed and keyless logs would scan the whole table.
     Dates and the empty key are no parameters, since the plan Postgres caches without them skips the key index.
     Sorting is most of the work, so it uses the "C" collation and starts with the key, which differs the most.
     """
     return f"""
-    WITH usage AS (
+    WITH totals AS (
         SELECT
             *,
-            BOOL_OR(from_old_release) OVER key_and_day AND (
-                NOT BOOL_OR(NOT is_log AND user_id <> '') OVER key_and_day
-                OR SUM(CASE WHEN is_log THEN -api_requests ELSE api_requests END) OVER key_and_day <= 0
-            ) AS from_logs,
+            BOOL_OR(from_old_release) OVER key_and_day AS has_old_rows,
+            BOOL_OR(NOT is_log AND user_id <> '') OVER key_and_day AS has_named_rows,
+            SUM(non_caller_logs) OVER key_and_day AS extra_attempts,
+            LEAST(0.000001, MIN(spend) FILTER (WHERE NOT is_log AND spend > 0) OVER key_and_day / 2) AS rounding,
             ROW_NUMBER() OVER key_and_day AS place,
             {_each_counter("SUM(CASE WHEN is_log THEN -{0} ELSE {0} END) OVER key_and_day", "unlogged_{0}")}
         FROM (
             SELECT
                 team_id COLLATE "C" AS team_id, date COLLATE "C" AS date, api_key COLLATE "C" AS api_key,
                 COALESCE(sole_user_id, '') COLLATE "C" AS user_id,
-                sole_user_id IS NULL AS from_old_release, FALSE AS is_log, {_each_counter("{0}::float")}
+                sole_user_id IS NULL AS from_old_release, FALSE AS is_log, 0 AS non_caller_logs,
+                {_each_counter("{0}::float")}
             {_TEAM_DAILY_ROWS_SQL}
             {"".join(_logged_usage_sql(first, last, api_key) for api_key in api_keys)}
         ) AS daily_and_logged
@@ -8166,9 +8175,15 @@ def _team_user_spend_with_logs_sql(first: date, last: date, api_keys: Sequence[s
             PARTITION BY api_key, date, team_id
             ORDER BY is_log ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
         )
+    ), usage AS (
+        SELECT *, has_old_rows AND (NOT has_named_rows OR (
+            unlogged_api_requests + extra_attempts <= 0 AND unlogged_spend <= rounding
+            AND unlogged_prompt_tokens <= 0 AND unlogged_completion_tokens <= 0
+        )) AS from_logs
+        FROM totals
     ), shown AS (
         SELECT
-            team_id, from_logs AND NOT is_log AS is_left_over,
+            team_id, from_logs AND NOT is_log AS is_left_over, rounding,
             CASE WHEN from_logs AND NOT is_log THEN '' ELSE user_id END AS user_id,
             CASE WHEN is_log OR (user_id <> '' AND NOT from_logs) THEN '' ELSE api_key END AS api_key,
             {_each_counter("CASE WHEN from_logs AND NOT is_log THEN GREATEST(unlogged_{0}, 0) ELSE {0} END")}
@@ -8188,7 +8203,7 @@ def _team_user_spend_with_logs_sql(first: date, last: date, api_keys: Sequence[s
             CASE WHEN is_left_over THEN LEAST(failed_requests, api_requests) ELSE failed_requests END
         )::bigint AS failed_requests
     FROM shown
-    WHERE NOT is_left_over OR spend > 0.000001 OR prompt_tokens > 0 OR completion_tokens > 0 OR api_requests > 0
+    WHERE NOT is_left_over OR spend > rounding OR prompt_tokens > 0 OR completion_tokens > 0 OR api_requests > 0
     GROUP BY 1, 2, 3
     """
 
