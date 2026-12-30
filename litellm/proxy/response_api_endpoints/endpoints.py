@@ -93,6 +93,7 @@ from litellm.proxy.common_request_processing import (
     refuse_s3_media_the_key_may_not_read,
     resolve_counted_tool_fields,
     resolve_litellm_call_id,
+    resolve_per_request_model_group_alias,
 )
 from litellm.proxy.common_utils.error_body_call_id import error_body_call_id, with_call_id
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
@@ -3122,9 +3123,12 @@ async def _responses_websocket_session(
             user_api_key_dict=user_api_key_dict, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
         )
         caller_group_alias: Final = _caller_model_group_alias(router_settings)
-        routed_model: Final = (
-            resolve_model_group_alias(caller_group_alias, resolved_model) if isinstance(resolved_model, str) else None
-        ) or resolved_model
+        alias_target: Final = (
+            await resolve_per_request_model_group_alias(resolved_model, router_settings, user_api_key_dict, llm_router)
+            if router_settings is not None and llm_router is not None
+            else None
+        )
+        routed_model: Final = alias_target or resolved_model
         request: Final = _ws_pre_call_request(websocket, routed_model)
         if not model:
             await _enforce_responses_ws_first_frame_model_auth(

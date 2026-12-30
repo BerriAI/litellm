@@ -6800,9 +6800,12 @@ class TestResponsesWSFirstFrameModelAuth:
         assert error_frame["status"] == 400
 
     @pytest.mark.asyncio
-    async def test_first_frame_on_an_alias_is_refused_when_the_key_cannot_call_its_target(self):
+    @pytest.mark.parametrize("opening", ["query", "first_frame"])
+    async def test_socket_on_an_alias_is_refused_when_the_key_cannot_call_its_target(
+        self, opening: Literal["query", "first_frame"]
+    ):
         ws, routed = await self._open_socket_on_router_settings_alias(
-            opening="first_frame", model="ws-named", key_models=["ws-named"]
+            opening=opening, model="ws-named", key_models=["ws-named"]
         )
 
         routed.assert_not_awaited()
