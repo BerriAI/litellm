@@ -1325,6 +1325,23 @@ def test_per_clip_price_is_found_when_the_provider_is_set_apart_from_the_model(
     assert hc_module.bills_media_on_probe(deployment) is billed
 
 
+def test_the_skip_follows_a_cost_map_row_that_changes_after_a_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    deployment: Final = {"litellm_params": {"model": "openai/health-skip-repriced"}, "model_info": {"id": "repriced"}}
+
+    assert hc_module.bills_media_on_probe(deployment) is False
+    litellm.register_model(
+        {
+            "openai/health-skip-repriced": {
+                "litellm_provider": "openai",
+                "mode": "image_generation",
+                "output_cost_per_image": 0.04,
+            }
+        }
+    )
+    assert hc_module.bills_media_on_probe(deployment) is True
+
+
 @pytest.mark.parametrize(
     "model_info",
     [

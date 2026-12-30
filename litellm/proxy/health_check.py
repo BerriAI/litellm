@@ -1,6 +1,7 @@
 # This file runs a health check for the LLM, used on litellm/proxy
 
 import asyncio
+import json
 import logging
 import random
 import sys
@@ -9,6 +10,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from dataclasses import dataclass, field
 from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeVar
@@ -36,6 +38,7 @@ from litellm.litellm_core_utils.health_check_helpers import (
     interactions_health_check_mode,
     provider_family_health_check_mode,
 )
+from litellm.litellm_core_utils.model_cost_table import VersionCached
 from litellm.litellm_core_utils.routing_common_utils import deployment_model_id_pin, is_model_capability_field
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     StrategyRouterDependency,
@@ -350,6 +353,7 @@ async def run_with_timeout(
 
 
 _BILLED_MEDIA_GENERATION_MODES: Final = frozenset({"image_generation", "image_edit", "video_generation"})
+_BILLED_MEDIA_RULE_CACHE_SIZE: Final = 4096
 BILLED_MEDIA_NOT_CHECKED_WARNING: Final = (
     "Not checked, because this health check would generate media the provider may bill. "
     "Set model_info.disable_background_health_check: false to check this model on every interval, "
@@ -419,6 +423,30 @@ def _probe_generates_billed_media(model_info: Mapping[str, object], litellm_para
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _ProbeTarget:
+    fingerprint: str
+    model_info: Mapping[str, object] = field(compare=False, hash=False)
+    litellm_params: Mapping[str, object] = field(compare=False, hash=False)
+
+
+def _target_generates_billed_media(target: _ProbeTarget) -> bool:
+    return _probe_generates_billed_media(target.model_info, target.litellm_params)
+
+
+_cached_target_generates_billed_media: Final = VersionCached(
+    _target_generates_billed_media, maxsize=_BILLED_MEDIA_RULE_CACHE_SIZE
+)
+
+
+def _deployment_generates_billed_media(model_info: Mapping[str, object], litellm_params: Mapping[str, object]) -> bool:
+    try:
+        fingerprint: Final = json.dumps([model_info, litellm_params], sort_keys=True, default=repr)
+    except (TypeError, ValueError):
+        return _probe_generates_billed_media(model_info, litellm_params)
+    return _cached_target_generates_billed_media(_ProbeTarget(fingerprint, model_info, litellm_params))
+
+
 def _disable_background_flag(deployment: Mapping[str, object]) -> object:
     model_info: Final = deployment.get("model_info")
     return model_info.get("disable_background_health_check") if isinstance(model_info, Mapping) else None
@@ -429,7 +457,7 @@ def bills_media_on_probe(deployment: Mapping[str, object]) -> bool:
     if explicit is not None and not explicit:
         return False
     try:
-        return _probe_generates_billed_media(
+        return _deployment_generates_billed_media(
             _str_key_mapping(deployment.get("model_info")), _str_key_mapping(deployment.get("litellm_params"))
         )
     except Exception:
