@@ -6,11 +6,13 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.cost.shared.constants import VIDEO_POLL_CALL_TYPES
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.model_cost_table import published
 from litellm.types.utils import ModelInfo
 
 _VIDEO_USAGE_NUMBER: Final[TypeAdapter[float | None]] = TypeAdapter(float | None)
+_TOKENS_PER_MILLION: Final = 1_000_000
 _VIDEO_COST_INFO: Final = TypeAdapter(Mapping[str, object])
 
 
@@ -21,6 +23,7 @@ class VideoGenerationCostRequest:
     usage: object
     model_info: ModelInfo | None = None
     requested_model: str | None = None
+    call_type: str | None = None
 
 
 class VideoGenerationCostCalculator(Protocol):
@@ -29,7 +32,7 @@ class VideoGenerationCostCalculator(Protocol):
 
 class ProviderVideoGenerationCostCalculator:
     def calculate(self, request: VideoGenerationCostRequest) -> float:
-        from litellm.cost.video.pricing import video_generation_cost
+        from litellm.cost.video.pricing import video_cost_per_million_tokens, video_generation_cost
 
         duration_seconds: Final = _VIDEO_USAGE_NUMBER.validate_python(
             _video_usage_value(request.usage, "duration_seconds")
@@ -40,7 +43,37 @@ class ProviderVideoGenerationCostCalculator:
         resolution_value: Final = _video_usage_value(request.usage, "video_resolution")
         video_resolution: Final = str(resolution_value).strip().lower() if resolution_value is not None else None
         has_video_input: Final = _video_usage_value(request.usage, "has_video_input") is True
+        rate_info: Final = (
+            request.model_info
+            if request.model_info is not None
+            else _video_cost_info(request.model, request.custom_llm_provider)
+        )
+        token_rate: Final = (
+            video_cost_per_million_tokens(rate_info, video_resolution, has_video_input)
+            if rate_info is not None
+            else None
+        )
 
+        if token_rate is not None:
+            tokens: Final = _billed_video_tokens(request.usage)
+            if tokens is None:
+                verbose_logger.info(
+                    "Video model %s bills by the tokens the task reports, which this response does not carry yet, "
+                    "so the task settles at completion",
+                    request.model,
+                )
+                return 0.0
+            return tokens * token_rate / _TOKENS_PER_MILLION * _video_count(request.usage) + _video_input_image_cost(
+                request.requested_model or request.model,
+                request.custom_llm_provider,
+                request.model_info,
+                request.usage,
+            )
+        if request.call_type in VIDEO_POLL_CALL_TYPES:
+            verbose_logger.info(
+                "Polling video model %s costs nothing: it bills its tasks when they are created", request.model
+            )
+            return 0.0
         if request.model_info is None and provider_reported_cost is not None:
             return float(provider_reported_cost)
         if duration_seconds is not None:
@@ -67,6 +100,16 @@ class ProviderVideoGenerationCostCalculator:
 def _video_usage_value(usage: object, field: str) -> object:
     fields: Final = as_str_mapping(usage)
     return fields.get(field) if fields is not None else attribute_or_none(usage, field)
+
+
+def _billed_video_tokens(usage: object) -> float | None:
+    """The tokens a provider bills a finished task by: its total, which counts a reference clip's own tokens when
+    the task carries one, or the generated count for a provider that reports only that."""
+    reported: Final = tuple(
+        _VIDEO_USAGE_NUMBER.validate_python(_video_usage_value(usage, field))
+        for field in ("total_tokens", "completion_tokens")
+    )
+    return next((tokens for tokens in reported if tokens is not None and tokens > 0), None)
 
 
 def _video_count(usage: object) -> int:

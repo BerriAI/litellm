@@ -1493,6 +1493,37 @@ def test_video_id_round_trips_served_model_and_deployment_id(
     }
 
 
+def test_video_id_round_trips_the_video_input_flag_only_when_the_task_carried_one() -> None:
+    from litellm.types.videos.utils import (
+        decode_video_id_with_provider,
+        encode_video_id_with_provider,
+        video_id_carries_video_input,
+    )
+
+    with_input: Final = encode_video_id_with_provider(
+        "task_1", "volcengine", "seedance-group", requested_model="seedance-group", video_input=True
+    )
+    without_input: Final = encode_video_id_with_provider(
+        "task_1", "volcengine", "seedance-group", requested_model="seedance-group"
+    )
+
+    assert video_id_carries_video_input(with_input) is True
+    assert video_id_carries_video_input(without_input) is False
+    assert decode_video_id_with_provider(with_input) == {
+        "custom_llm_provider": "volcengine",
+        "model_id": "seedance-group",
+        "video_id": "task_1",
+        "requested_model": "seedance-group",
+        "video_input": True,
+    }
+    assert decode_video_id_with_provider(without_input) == {
+        "custom_llm_provider": "volcengine",
+        "model_id": "seedance-group",
+        "video_id": "task_1",
+        "requested_model": "seedance-group",
+    }
+
+
 class TestVideoListTransformation:
     """Tests for video list request/response transformation with provider ID encoding."""
 

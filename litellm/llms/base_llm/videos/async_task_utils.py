@@ -143,13 +143,18 @@ def routed_video_models(logging_obj: object) -> tuple[str, str | None] | None:
     return next((models for models in stamped if models), None)
 
 
+def polled_video_id(logging_obj: object) -> str | None:
+    video_id: Final = _logged_litellm_params(logging_obj).get("video_id")
+    return video_id if isinstance(video_id, str) else None
+
+
 def polled_video_models(logging_obj: object) -> tuple[str | None, str | None]:
     """
     The served group survives into the returned id only when the router sent this poll to it, so an edited id
     cannot write any name it likes back.
     """
-    video_id: Final = _logged_litellm_params(logging_obj).get("video_id")
-    if not isinstance(video_id, str):
+    video_id: Final = polled_video_id(logging_obj)
+    if video_id is None:
         return None, None
     decoded: Final = decode_video_id_with_provider(video_id)
     served: Final = decoded.get("served_model")

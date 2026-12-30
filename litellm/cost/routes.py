@@ -13,6 +13,7 @@ from litellm.cost.shared.constants import (
     SPEECH_CALL_TYPES,
     TRANSCRIPTION_CALL_TYPES,
     VIDEO_CALL_TYPES,
+    VIDEO_POLL_CALL_TYPES,
 )
 
 
@@ -106,7 +107,7 @@ def cost_route(call_type: str) -> CostRoute:
         return _TRANSCRIPTION
     if call_type in IMAGE_CALL_TYPES:
         return _IMAGE
-    if call_type in VIDEO_CALL_TYPES:
+    if call_type in VIDEO_CALL_TYPES or call_type in VIDEO_POLL_CALL_TYPES:
         return _VIDEO
     if call_type == AREALTIME_CALL_TYPE:
         return _REALTIME

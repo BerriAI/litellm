@@ -17,6 +17,7 @@ VIDEO_ID_PREFIX: Final = "video_"
 VIDEO_ID_SERVED_MODEL_PREFIX: Final = "served_model:"
 VIDEO_ID_DEPLOYMENT_PREFIX: Final = "deployment_id:"
 VIDEO_ID_REQUESTED_MODEL_PREFIX: Final = "requested_model:"
+VIDEO_ID_VIDEO_INPUT_PREFIX: Final = "video_input:"
 VIDEO_STATUS_CALL_TYPES: Final = frozenset({"avideo_status", "video_status"})
 VIDEO_COST_REQUEST_ID_SUFFIX: Final = "_video_cost"
 VIDEO_STATUS_REQUEST_ID_SUFFIX: Final = "_video_status"
@@ -68,6 +69,7 @@ def encode_video_id_with_provider(
     served_model: str | None = None,
     deployment_id: str | None = None,
     requested_model: str | None = None,
+    video_input: bool = False,
 ) -> str:
     """Encode provider and model_id into video_id using base64."""
     if not provider or not video_id:
@@ -86,9 +88,10 @@ def encode_video_id_with_provider(
     served_part: Final = f";{VIDEO_ID_SERVED_MODEL_PREFIX}{served_model}" if served_model else ""
     deployment_part: Final = f";{VIDEO_ID_DEPLOYMENT_PREFIX}{deployment_id}" if deployment_id else ""
     requested_part: Final = f";{VIDEO_ID_REQUESTED_MODEL_PREFIX}{requested_model}" if requested_model else ""
+    video_input_part: Final = f";{VIDEO_ID_VIDEO_INPUT_PREFIX}true" if video_input else ""
 
     base64_encoded_id: Final[str] = base64.b64encode(
-        (assembled_id + served_part + deployment_part + requested_part).encode("utf-8")
+        (assembled_id + served_part + deployment_part + requested_part + video_input_part).encode("utf-8")
     ).decode("utf-8")
 
     return f"{VIDEO_ID_PREFIX}{base64_encoded_id}"
@@ -167,13 +170,25 @@ def decode_video_id_with_provider(encoded_video_id: str) -> DecodedVideoId:
     with_deployment: Final[DecodedVideoId] = (
         with_served if deployment_id is None else {**with_served, "deployment_id": deployment_id}
     )
-    return with_deployment if requested_model is None else {**with_deployment, "requested_model": requested_model}
+    with_requested: Final[DecodedVideoId] = (
+        with_deployment if requested_model is None else {**with_deployment, "requested_model": requested_model}
+    )
+    return (
+        {**with_requested, "video_input": True}
+        if _trailing_part(parts, VIDEO_ID_VIDEO_INPUT_PREFIX) == "true"
+        else with_requested
+    )
 
 
 def extract_original_video_id(encoded_video_id: str) -> str:
     """Extract original video ID without encoding."""
     decoded: Final = decode_video_id_with_provider(encoded_video_id)
     return decoded.get("video_id", encoded_video_id)
+
+
+def video_id_carries_video_input(encoded_video_id: str) -> bool:
+    """Whether the task this id names was created with a video input, which a provider bills at its own rate."""
+    return decode_video_id_with_provider(encoded_video_id).get("video_input") is True
 
 
 def encode_character_id_with_provider(character_id: str, provider: object, model_id: str | None = None) -> str:

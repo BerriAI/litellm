@@ -25,6 +25,7 @@ def video_cost(request: CostRequest, resolved: ResolvedCandidate) -> float:
                 request.litellm_logging_obj, request.custom_pricing, request.router_model_id
             ),
             requested_model=request.requested_model,
+            call_type=request.call_type,
         )
     )
     return billed_flat_cost(

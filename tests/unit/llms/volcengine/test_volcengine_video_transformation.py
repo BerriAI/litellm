@@ -601,6 +601,36 @@ def test_the_created_id_carries_the_requested_and_served_model_groups():
     }
 
 
+def test_the_created_id_carries_the_video_input_flag_a_task_with_a_reference_video_bills_by():
+    video = _created({"duration": 5, "resolution": "720p", "content": [REFERENCE_VIDEO_ITEM]})
+
+    assert decode_video_id_with_provider(video.id) == {
+        "custom_llm_provider": "volcengine",
+        "model_id": SEEDANCE_2_5,
+        "video_id": TASK_ID,
+        "video_input": True,
+    }
+
+
+def test_a_poll_of_a_video_input_task_reports_the_lower_rate_flag_its_id_carries():
+    created = _created({"duration": 5, "resolution": "720p", "content": [REFERENCE_VIDEO_ITEM]})
+    logging_obj = Mock(litellm_params={"video_id": created.id})
+
+    video = _polled(
+        _task(resolution="720p", duration=5, usage={"completion_tokens": 108000, "total_tokens": 108000}),
+        logging_obj=logging_obj,
+    )
+
+    assert decode_video_id_with_provider(video.id).get("video_input") is True
+    assert video.usage == {
+        "duration_seconds": 5.0,
+        "video_resolution": "720p",
+        "completion_tokens": 108000,
+        "total_tokens": 108000,
+        "has_video_input": True,
+    }
+
+
 def test_a_create_without_router_metadata_carries_the_model():
     video = _created({"duration": 5}, logging_obj=Mock(litellm_params={}))
 
@@ -678,7 +708,12 @@ def test_a_completed_task_reports_its_delivered_geometry_duration_and_tokens():
         "seconds": "4",
         "size": "864x496",
         "model": SEEDANCE_2_0,
-        "usage": {"duration_seconds": 4.0, "video_resolution": "480p", "total_tokens": 40594},
+        "usage": {
+            "duration_seconds": 4.0,
+            "video_resolution": "480p",
+            "completion_tokens": 40594,
+            "total_tokens": 40594,
+        },
     }
 
 
@@ -947,6 +982,7 @@ def test_an_edit_bills_the_source_length_at_the_video_input_rate():
 
     assert video.usage == {"duration_seconds": 5.0, "video_resolution": "720p", "has_video_input": True}
     assert video.model == SEEDANCE_2_5
+    assert decode_video_id_with_provider(video.id).get("video_input") is True
 
 
 def _extension_request(seconds: str, video_id: str = "https://x/source.mp4", **extra_body: object):
@@ -1003,6 +1039,7 @@ def test_an_extension_bills_the_output_length_at_the_video_input_rate():
 
     assert video.usage == {"duration_seconds": 8.0, "video_resolution": "720p", "has_video_input": True}
     assert video.model == SEEDANCE_2_5
+    assert decode_video_id_with_provider(video.id).get("video_input") is True
 
 
 @pytest.mark.parametrize(
@@ -1083,6 +1120,12 @@ ARK_VIDEO_TIERS: Final = {
     SEEDANCE_2_0_FAST: {"480p": ((864, 496), 37), "720p": ((1280, 720), 37)},
     "doubao-seedance-2-0-mini-260615": {"480p": ((864, 496), 23), "720p": ((1280, 720), 23)},
 }
+ARK_VIDEO_INPUT_CNY: Final = {
+    SEEDANCE_2_5: {"480p": 42, "720p": 42, "1080p": 46},
+    SEEDANCE_2_0: {"480p": 28, "720p": 28, "1080p": 31, "4k": 16},
+    SEEDANCE_2_0_FAST: {"480p": 22, "720p": 22},
+    "doubao-seedance-2-0-mini-260615": {"480p": 14, "720p": 14},
+}
 CNY_PER_USD: Final = 7.0
 
 
@@ -1094,11 +1137,23 @@ def test_each_tier_rate_is_its_rendered_pixels_at_arks_price_for_that_tier(model
     from https://www.volcengine.com/docs/82379/1544106, whose own 2.0 examples agree: 1080p 16:9 5s bills
     2.48 CNY/s and 4k bills 5.05 CNY/s."""
     info = litellm.get_model_info(model=model, custom_llm_provider="volcengine")
-    frames = info["provider_specific_entry"]["volcengine_video_frames"]
+    provider_specific = json.loads((REPO_ROOT / "model_prices_and_context_window.json").read_text())[
+        f"volcengine/{model}"
+    ]["provider_specific_entry"]
+    frames = provider_specific["volcengine_video_frames"]
 
     assert {tier: info[f"output_cost_per_second_{tier}"] for tier in ARK_VIDEO_TIERS[model]} == {
         tier: pytest.approx(width * height * 24 / 1024 * cny_per_million / 1e6 / CNY_PER_USD, rel=1e-5)
         for tier, ((width, height), cny_per_million) in ARK_VIDEO_TIERS[model].items()
+    }
+
+    assert provider_specific["video_output_cost_per_million_tokens"] == {
+        tier: pytest.approx(cny_per_million / CNY_PER_USD, rel=1e-5)
+        for tier, (_, cny_per_million) in ARK_VIDEO_TIERS[model].items()
+    }
+    assert provider_specific["video_input_cost_per_million_tokens"] == {
+        tier: pytest.approx(cny_per_million / CNY_PER_USD, rel=1e-5)
+        for tier, cny_per_million in ARK_VIDEO_INPUT_CNY[model].items()
     }
 
     assert {

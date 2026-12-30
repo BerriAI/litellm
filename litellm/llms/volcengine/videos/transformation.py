@@ -14,6 +14,7 @@ from litellm.litellm_core_utils.url_utils import encode_url_path_segment
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.videos.async_task_utils import (
     input_reference_url,
+    polled_video_id,
     polled_video_models,
     routed_video_models,
     video_image_params,
@@ -30,7 +31,11 @@ from litellm.secret_managers.main import get_secret_str
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import ModelInfo
 from litellm.types.videos.main import VideoCreateOptionalRequestParams, VideoObject
-from litellm.types.videos.utils import encode_video_id_with_provider, extract_original_video_id
+from litellm.types.videos.utils import (
+    encode_video_id_with_provider,
+    extract_original_video_id,
+    video_id_carries_video_input,
+)
 from litellm.utils import get_model_info
 
 if TYPE_CHECKING:
@@ -54,6 +59,7 @@ class _TaskContent(BaseModel, frozen=True):
 
 
 class _TaskUsage(BaseModel, frozen=True):
+    completion_tokens: int | None = None
     total_tokens: int | None = None
 
 
@@ -378,7 +384,7 @@ def _source_video_url(video_id: str, model: str) -> str:
 
 def _billing_tier(source: Mapping[str, object], model: str, *, required: bool) -> str | None:
     """The output resolution tier, read from extra_body.resolution or derived from extra_body.size. An edit keeps
-    the source video's resolution, so the create-time bill needs it, and Ark only reports it when the task runs."""
+    the source video's resolution, so the create-time estimate needs it, and Ark only reports it when the task runs."""
     resolution: Final = source.get("resolution")
     listed: Final = resolution.strip().lower() if isinstance(resolution, str) and resolution.strip() else None
     size: Final = source.get("size")
@@ -404,8 +410,8 @@ def _create_time_fields(extra_body: Mapping[str, object] | None, pinned: frozens
 
 
 def _edit_billing(extra_body: Mapping[str, object] | None, model: str) -> tuple[int, str]:
-    """An edit keeps the source video's length and resolution, so the create-time bill needs both from the caller:
-    Ark only reports them when the task runs, after litellm has already charged it."""
+    """An edit keeps the source video's length and resolution, so the create-time estimate needs both from the
+    caller: Ark only reports them when the task runs."""
     source: Final = extra_body or _EMPTY_PARAMS
     seconds: Final = _duration_param(source.get("seconds"))
     if seconds is None or not (_VOLCENGINE_MIN_EXTENSION_SECONDS <= seconds <= _VOLCENGINE_MAX_EXTENSION_SECONDS):
@@ -474,8 +480,8 @@ def _is_input_video(item: Mapping[str, object]) -> bool:
 
 
 def _carries_video_input(content: object) -> bool:
-    """Ark bills a task that carries a video at its lower per-token rate, and the create response has to say so
-    since the create call is the only billed one."""
+    """Ark bills a task that carries a video at its lower per-token rate, so the flag travels in the returned id to
+    the completion read that bills the task."""
     try:
         return any(_is_input_video(item) for item in _CONTENT_ITEMS_ADAPTER.validate_python(content))
     except ValidationError:
@@ -537,8 +543,8 @@ def _seconds_label(seconds: object) -> str | None:
 
 
 def _requested_usage(request_data: Mapping[str, object]) -> Mapping[str, object]:
-    """The create call is the only billed one and Ark's create response carries no usage, so the requested duration
-    and tier are what the video bills at, plus the lower per-token rate Ark charges when it has a video input."""
+    """Ark's create response carries no usage, so the requested duration and tier are reported as the create-time
+    estimate, and the task itself bills at completion from the tokens Ark reports."""
     duration: Final = _duration_param(request_data.get("duration"))
     resolution: Final = request_data.get("resolution")
     return MappingProxyType(
@@ -555,8 +561,8 @@ def _requested_usage(request_data: Mapping[str, object]) -> Mapping[str, object]
 
 
 def _logged_request_body(logging_obj: object) -> Mapping[str, object]:
-    """The edit and extension responses have no request data of their own, and the create-time bill needs the body
-    that was sent, which the logging object keeps from its pre-call."""
+    """The edit and extension responses have no request data of their own, and the create-time estimate needs the
+    body that was sent, which the logging object keeps from its pre-call."""
     try:
         details: Final = _FIELDS_ADAPTER.validate_python(getattr(logging_obj, "model_call_details", None))
         additional: Final = _FIELDS_ADAPTER.validate_python(details.get("additional_args"))
@@ -569,7 +575,7 @@ def _is_seedance_2_5(model: str) -> bool:
     return _SEEDANCE_2_5_MARKER in model.lower()
 
 
-def _task_usage(task: _Task) -> Mapping[str, object]:
+def _task_usage(task: _Task, video_input: bool) -> Mapping[str, object]:
     resolution: Final = task.resolution.strip().lower() if task.resolution else None
     return MappingProxyType(
         {
@@ -577,7 +583,9 @@ def _task_usage(task: _Task) -> Mapping[str, object]:
             for key, value in (
                 ("duration_seconds", float(task.duration) if task.duration is not None else None),
                 ("video_resolution", resolution),
+                ("completion_tokens", task.usage.completion_tokens if task.usage is not None else None),
                 ("total_tokens", task.usage.total_tokens if task.usage is not None else None),
+                ("has_video_input", True if video_input else None),
             )
             if value is not None
         }
@@ -591,9 +599,11 @@ def _task_status(task: _Task, raw_response: httpx.Response) -> str:
     return status
 
 
-def _video_object_from_task(task: _Task, raw_response: httpx.Response, model: str | None) -> VideoObject:
+def _video_object_from_task(
+    task: _Task, raw_response: httpx.Response, model: str | None, video_input: bool = False
+) -> VideoObject:
     status: Final = _task_status(task, raw_response)
-    usage: Final = _task_usage(task)
+    usage: Final = _task_usage(task, video_input)
     seconds: Final = usage.get("duration_seconds")
     error: Final[dict[str, object] | None] = (  # mutable-ok: VideoObject.error is a dict field
         {key: value for key, value in (("code", task.error.code), ("message", task.error.message)) if value is not None}
@@ -739,11 +749,11 @@ class VolcEngineVideoConfig(BaseVideoConfig):
         headers: dict[str, str],  # mutable-ok: BaseVideoConfig contract
     ) -> tuple[dict[str, object], RequestFiles, str]:  # mutable-ok: BaseVideoConfig contract
         """
-        Ark bills a video when the task finishes, while litellm bills it here at create, so every request has to
-        carry a length and a tier whose cost is known now. Ark-picked length (``duration: -1``) and a video input
-        (edits, extensions and reference videos, billed at a different rate per token) are rejected for that reason,
-        and an omitted length is sent as OpenAI's documented default of 4 seconds, since the 2.5 family's own default
-        is ``-1``.
+        Ark bills a video when the task finishes, and the completed task is billed from the token count Ark reports,
+        so a request may carry a video input (edits, extensions and reference videos, billed at a lower rate per
+        token). Ark-picked length (``duration: -1``) is rejected because the create response has to report the
+        length the task runs and the request should bound what it can spend, and an omitted length is sent as
+        OpenAI's documented default of 4 seconds, since the 2.5 family's own default is ``-1``.
         """
         drop_params: Final = _drops_params(litellm_params)
         dropped_by_config: Final = _additional_drop_keys(video_create_optional_request_params)
@@ -764,8 +774,8 @@ class VolcEngineVideoConfig(BaseVideoConfig):
             raise _droppable(
                 model,
                 f"duration must be a positive whole number of seconds, got {requested_duration!r}. Ark-picked length "
-                "(-1) is not supported through litellm, since the video is billed when the task is created, before "
-                "Ark has picked its length",
+                "(-1) is not supported through litellm, since the create response has to report the length the task "
+                "runs",
             )
         duration: Final = (
             parsed_duration
@@ -847,7 +857,13 @@ class VolcEngineVideoConfig(BaseVideoConfig):
         resolution: Final = request_data.get("resolution")
         ratio: Final = request_data.get("ratio")
         return VideoObject(
-            id=encode_video_id_with_provider(task.id, custom_llm_provider, requested_model, served_model)
+            id=encode_video_id_with_provider(
+                task.id,
+                custom_llm_provider,
+                requested_model,
+                served_model,
+                video_input=_carries_video_input(request_data.get("content")),
+            )
             if custom_llm_provider
             else task.id,
             object="video",
@@ -896,9 +912,13 @@ class VolcEngineVideoConfig(BaseVideoConfig):
     ) -> VideoObject:
         task: Final = _parse(_TASK_ADAPTER, raw_response)
         model, served_model = polled_video_models(logging_obj)
-        video_obj: Final = _video_object_from_task(task, raw_response, model)
+        polled_id: Final = polled_video_id(logging_obj)
+        video_input: Final = video_id_carries_video_input(polled_id) if polled_id is not None else False
+        video_obj: Final = _video_object_from_task(task, raw_response, model, video_input)
         if custom_llm_provider:
-            video_obj.id = encode_video_id_with_provider(task.id, custom_llm_provider, model, served_model)
+            video_obj.id = encode_video_id_with_provider(
+                task.id, custom_llm_provider, model, served_model, video_input=video_input
+            )
         return video_obj
 
     def transform_video_content_request(
@@ -968,8 +988,8 @@ class VolcEngineVideoConfig(BaseVideoConfig):
         prefetched_source_data: dict[str, object] | None = None,  # mutable-ok: BaseVideoConfig contract
     ) -> tuple[str, Mapping[str, object], RequestFiles | None]:
         """An Ark edit is a create call that references the source video and lets Ark keep its length and ratio.
-        The caller states that length and resolution tier so the create-time bill is known, and the values travel
-        as request headers Ark ignores rather than as body fields."""
+        The caller states that length and resolution tier so the create-time estimate is known, and the values
+        travel as request headers Ark ignores rather than as body fields."""
         model: Final = _video_request_model(litellm_params, extra_body)
         seconds, tier = _edit_billing(extra_body, model)
         headers[_BILLING_SECONDS_HEADER] = str(seconds)
@@ -1029,7 +1049,7 @@ class VolcEngineVideoConfig(BaseVideoConfig):
         extra_body: dict[str, object] | None = None,  # mutable-ok: BaseVideoConfig contract
     ) -> tuple[str, dict[str, object]]:  # mutable-ok: BaseVideoConfig contract
         """An Ark extension is a create call that references the source video, keeps its ratio, and asks for the
-        total output length. It is billed at that length, since the create call is the only one litellm bills."""
+        total output length, which the task bills at completion from the tokens Ark reports."""
         model: Final = _video_request_model(litellm_params, extra_body)
         duration: Final = _duration_param(seconds)
         if duration is None or not (_VOLCENGINE_MIN_EXTENSION_SECONDS <= duration <= _VOLCENGINE_MAX_EXTENSION_SECONDS):
