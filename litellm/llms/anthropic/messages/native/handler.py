@@ -42,7 +42,10 @@ from litellm.litellm_core_utils.bridged_audio_output import (
 from litellm.litellm_core_utils.call_kwargs import optional_str
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.exception_mapping_utils import exception_type
-from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+from litellm.litellm_core_utils.get_llm_provider_logic import (
+    resolve_model_and_provider_for_metadata,
+    resolve_model_and_provider_without_login,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.reasoning_effort_capability import (
     RequestedReasoningEffort,
@@ -447,7 +450,7 @@ async def _execute_pre_request_hooks(
     # If custom_llm_provider not provided, extract from model
     if not custom_llm_provider:
         try:
-            _, custom_llm_provider = resolve_model_and_provider_for_metadata(model=model)
+            _, custom_llm_provider = resolve_model_and_provider_without_login(model=model)
         except Exception:
             # If extraction fails, continue without provider
             pass
@@ -592,7 +595,7 @@ def provider_after_pre_request_hooks(
     if derived:
         return derived
     try:
-        _, resolved = resolve_model_and_provider_for_metadata(model=model)
+        _, resolved = resolve_model_and_provider_without_login(model=model)
     except Exception:  # noqa: BLE001  # an unknown model keeps the provider the hooks left
         return derived
     return resolved

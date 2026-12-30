@@ -180,6 +180,28 @@ def resolve_model_and_provider_for_metadata(
     return resolved_model, resolved_provider
 
 
+def declared_login_provider(model: str | None, custom_llm_provider: str | None = None) -> str | None:
+    """The provider whose login get_llm_provider would run to resolve this pair, or None.
+
+    A call routed to the LiteLLM proxy by default runs no provider login, so it names no provider here.
+    """
+    if litellm.LiteLLMProxyChatConfig.should_use_litellm_proxy_by_default():
+        return None
+    return declared_authenticating_provider(model, custom_llm_provider)
+
+
+def resolve_model_and_provider_without_login(
+    model: str, custom_llm_provider: str | None = None, api_base: str | None = None
+) -> tuple[str, str]:
+    declared: Final = declared_login_provider(model, custom_llm_provider)
+    if declared is not None:
+        return model.removeprefix(f"{declared}/"), declared
+    resolved_model, resolved_provider, _, _ = get_llm_provider(
+        model=model, custom_llm_provider=custom_llm_provider, api_base=api_base
+    )
+    return resolved_model, resolved_provider
+
+
 def inferred_provider(model: str | None) -> str | None:
     if not model:
         return None

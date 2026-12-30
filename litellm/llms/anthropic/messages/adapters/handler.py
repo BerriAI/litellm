@@ -21,8 +21,8 @@ from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value
 from litellm.litellm_core_utils.get_llm_provider_logic import (
-    declared_authenticating_provider,
-    resolve_model_and_provider_for_metadata,
+    declared_login_provider,
+    resolve_model_and_provider_without_login,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_base
@@ -151,9 +151,9 @@ def _reasoning_target(
     api_base: str | None,
     api_key: str | None,
 ) -> tuple[str, str, str | None]:
-    declared: Final = declared_authenticating_provider(model, custom_llm_provider)
+    declared: Final = declared_login_provider(model, custom_llm_provider)
     if declared is not None:
-        local_model, provider = resolve_model_and_provider_for_metadata(model, custom_llm_provider)
+        local_model, provider = resolve_model_and_provider_without_login(model, custom_llm_provider)
         return (
             resolve_model_latest_alias(local_model, provider),
             provider,

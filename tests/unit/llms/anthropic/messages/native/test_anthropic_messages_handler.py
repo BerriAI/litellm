@@ -5536,3 +5536,30 @@ def test_provider_after_pre_request_hooks_names_an_oauth_provider_without_starti
     assert provider == provider_name
     assert copilot_login.call_count == 0
     assert chatgpt_login.call_count == 0
+
+
+@pytest.mark.parametrize("model", ["github_copilot/gpt-4.1", "chatgpt/gpt-5.5"])
+async def test_pre_request_hooks_name_the_litellm_proxy_for_an_oauth_provider_model_sent_to_the_proxy(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    monkeypatch.setenv("USE_LITELLM_PROXY", "True")
+
+    hooked: Final = await _execute_pre_request_hooks(
+        model=model, messages=[{"role": "user", "content": "hi"}], tools=None, stream=False, custom_llm_provider=None
+    )
+
+    assert hooked["litellm_params"] == {"custom_llm_provider": "litellm_proxy"}
+    assert python_messages.provider_after_pre_request_hooks(model, None, {}) == "litellm_proxy"
+
+
+def test_malformed_messages_call_sent_to_the_proxy_names_the_litellm_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("USE_LITELLM_PROXY", "True")
+
+    with pytest.raises(litellm.BadRequestError) as raised:
+        litellm.anthropic.messages.create(
+            model="github_copilot/gpt-4.1",
+            messages=[{"role": "user", "content": [{"type": "text", "text": 7}]}],
+            max_tokens=16,
+        )
+
+    assert raised.value.llm_provider == "litellm_proxy"
