@@ -14,7 +14,10 @@ from integration._support.wire import Reply, Request, wire_server
 from integration.providers._cache_control_marks_support import owned_config
 from pydantic import JsonValue
 
+_STATED_COST: Final = 0.03
 _FIXED_MARGIN: Final = 0.5
+_PERCENTAGE_MARGIN: Final = 0.1
+_DISCOUNT: Final = 0.2
 _REPLY_SECONDS: Final = 0.4
 _TOKENS_A_DAY: Final = 120
 _REFUSED_REPLY: Final = 11 * 0.001 + 2 * 0.002
@@ -169,23 +172,13 @@ def _refuses_or_answers(request: Request) -> Reply:
     return Reply(body=json.dumps({**_ANSWERED, **refused}).encode())
 
 
-@pytest.mark.parametrize(
-    ("refusing_model", "refusals"),
-    (
-        ("anthropic/claude-haiku-5-5", 1),
-        ("anthropic/claude-haiku-5-5", 2),
-        ("edenai/anthropic/claude-haiku-5-5", 1),
-        ("edenai/anthropic/claude-haiku-5-5", 2),
-    ),
-)
-def test_a_refusal_rescued_by_deepseek_bills_each_refusal_once_plus_the_answer(
-    gateway: Gateway, refusing_model: str, refusals: int
-) -> None:
+@pytest.mark.parametrize("refusals", (1, 2))
+def test_a_refusal_rescued_by_deepseek_bills_each_refusal_once_plus_the_answer(gateway: Gateway, refusals: int) -> None:
     with wire_server(_refuses_or_answers) as wire, gateway.scenario() as scenario:
         refused_directly, *refusing = (
             scenario.model(
-                model=refusing_model,
-                api_base=f"{wire.url}/refusing/{refusing_model.split('/')[0]}",
+                model="anthropic/claude-haiku-5-5",
+                api_base=f"{wire.url}/refusing/anthropic",
                 api_key="synthetic-refusing-key",
             )
             for _ in range(refusals + 1)
@@ -324,13 +317,13 @@ def test_a_refusal_after_mcp_tool_rounds_bills_every_round_plus_the_answer(
 @pytest.fixture(scope="module")
 def configured_gateway(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
     directory: Final = tmp_path_factory.mktemp("refused-replies")
-    margin: Final[JsonValue] = {"fixed_amount": _FIXED_MARGIN}
+    margin: Final[dict[str, JsonValue]] = {"fixed_amount": _FIXED_MARGIN}
     config: Final = owned_config(
         directory,
         (),
         litellm_settings={
-            "cost_margin_config": {"anthropic": margin, "edenai": margin},
-            "custom_pricing_overrides_provider_returned_cost": True,
+            "cost_margin_config": {"anthropic": margin, "edenai": {**margin, "percentage": _PERCENTAGE_MARGIN}},
+            "cost_discount_config": {"edenai": _DISCOUNT},
         },
         router_settings={"optional_pre_call_checks": ["enforce_model_rate_limits"]},
     )
@@ -622,16 +615,15 @@ def test_a_refused_tool_loop_does_not_charge_again_for_the_replies_the_cache_ser
 
 
 @pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
-@pytest.mark.parametrize("provider", ("anthropic", "edenai"))
 def test_a_refused_tool_loop_with_its_own_price_pays_that_price_and_one_fixed_margin(
-    configured_gateway: Gateway, provider: str
+    configured_gateway: Gateway,
 ) -> None:
     with wire_server(_refuses_or_answers) as wire, mcp_peer() as peer, configured_gateway.scenario() as scenario:
         alias: Final = "math" + uuid.uuid4().hex[:8]
         register_mcp(scenario, peer, alias, allow_all_keys=True)
         refusing: Final = scenario.model(
-            model="anthropic/claude-haiku-5-5" if provider == "anthropic" else "edenai/anthropic/claude-haiku-5-5",
-            api_base=f"{wire.url}/after-2-tools/refusing/{provider}",
+            model="anthropic/claude-haiku-5-5",
+            api_base=f"{wire.url}/after-2-tools/refusing/anthropic",
             api_key="synthetic-refusing-key",
             input_cost_per_token=0.001,
             output_cost_per_token=0.002,
@@ -648,6 +640,45 @@ def test_a_refused_tool_loop_with_its_own_price_pays_that_price_and_one_fixed_ma
 
         spend: Final = float(str(_rows_of(configured_gateway, rescuer, 1)[0]["spend"]))
         assert spend == pytest.approx(3 * _REFUSED_REPLY + _FIXED_MARGIN + _ANSWER)
+
+
+def _edenai_refuses_or_answers(request: Request) -> Reply:
+    reply: Final = _refuses_or_answers(request)
+    return Reply(body=json.dumps({**object_value(json.loads(reply.body)), "cost": _STATED_COST}).encode())
+
+
+@pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
+@pytest.mark.parametrize("tool_rounds", (0, 1))
+@pytest.mark.parametrize("refusals", (1, 2))
+def test_an_edenai_refusal_on_a_deployment_with_its_own_price_pays_that_price_with_its_margin_and_discount(
+    configured_gateway: Gateway, refusals: int, tool_rounds: int
+) -> None:
+    with wire_server(_edenai_refuses_or_answers) as wire, mcp_peer() as peer, configured_gateway.scenario() as scenario:
+        alias: Final = "math" + uuid.uuid4().hex[:8]
+        register_mcp(scenario, peer, alias, allow_all_keys=True)
+        *refusing, rescuer = (
+            scenario.model(
+                model="edenai/anthropic/claude-haiku-5-5",
+                api_base=f"{wire.url}{path}",
+                api_key="synthetic-edenai-key",
+                input_cost_per_token=0.001,
+                output_cost_per_token=0.002,
+            )
+            for path in (*(f"/after-{tool_rounds}-tools/refusing/edenai" for _ in range(refusals)), "")
+        )
+        request: Final = {
+            **_tool_request(alias, refusing[0], rescuer),
+            "content_policy_fallbacks": [{refusing[0]: [*refusing[1:], rescuer]}],
+        }
+        body: Final = {key: value for key, value in request.items() if tool_rounds or key != "tools"}
+        rescued: Final = configured_gateway.request("POST", "/v1/messages", body)
+        assert rescued.status_code == 200, rescued.text
+        assert "Waves fold light." in rescued.text
+        assert str(peer.drain()).count("tools/call") == tool_rounds * refusals
+
+        adjusted_reply: Final = _REFUSED_REPLY * (1 - _DISCOUNT) * (1 + _PERCENTAGE_MARGIN)
+        spend: Final = float(str(_rows_of(configured_gateway, rescuer, 1)[0]["spend"]))
+        assert spend == pytest.approx(refusals * ((tool_rounds + 1) * adjusted_reply + _FIXED_MARGIN) + _STATED_COST)
 
 
 def _served_before_the_limit(

@@ -11683,7 +11683,6 @@ def _messages_call_after_a_discarded_reply(
     content_policy_fallback: bool,
     reported_cost: float | None = None,
     leftover_cost: float | None = None,
-    has_usage: bool = True,
 ) -> LitellmLogging:
     from litellm.utils import _schedule_async_success_logging
 
@@ -11692,7 +11691,7 @@ def _messages_call_after_a_discarded_reply(
     logging_obj.stream = False
     logging_obj.optional_params = {}
     logging_obj.defer_async_logging = True
-    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+    logging_obj.model_call_details["custom_llm_provider"] = "edenai" if reported_cost else "anthropic"
     if route_cost is not None:
         logging_obj.record_route_cost(route_cost)
     if reported_cost is not None:
@@ -11700,8 +11699,6 @@ def _messages_call_after_a_discarded_reply(
     if leftover_cost is not None:
         logging_obj.model_call_details["response_cost"] = leftover_cost
     refused: Final = ModelResponse(model="claude-haiku-5-5", usage=Usage(prompt_tokens=9, total_tokens=9))
-    if not has_usage:
-        del refused.usage
     _schedule_async_success_logging(logging_obj, refused, now, now, False)
     logging_obj.carry_failed_attempt_usage(content_policy_fallback=content_policy_fallback)
     return logging_obj
@@ -11738,13 +11735,8 @@ def test_the_route_price_of_a_discarded_reply_does_not_price_the_answer_that_rep
     assert logging_obj.response_cost_calculator(result=answer) != 0.5
 
 
-@pytest.mark.parametrize(("route_cost", "reported_cost"), [(0.5, None), (None, 0.5)])
-def test_an_answer_without_a_cost_of_its_own_is_priced_from_its_own_tokens_after_a_discarded_reply(
-    route_cost: float | None, reported_cost: float | None
-) -> None:
-    logging_obj: Final = _messages_call_after_a_discarded_reply(
-        route_cost=route_cost, reported_cost=reported_cost, content_policy_fallback=True
-    )
+def test_an_answer_without_a_cost_of_its_own_is_priced_from_its_own_tokens_after_a_discarded_reply() -> None:
+    logging_obj: Final = _messages_call_after_a_discarded_reply(route_cost=0.5, content_policy_fallback=True)
     logging_obj.model_call_details["custom_llm_provider"] = "deepseek"
     answer: Final = {**_upstream_messages_reply({"input_tokens": 12, "output_tokens": 7}), "model": "deepseek-chat"}
     price: Final = litellm.get_model_info("deepseek-chat", custom_llm_provider="deepseek")
@@ -11756,14 +11748,6 @@ def test_an_answer_without_a_cost_of_its_own_is_priced_from_its_own_tokens_after
     assert own_cost > 0
     assert (payload["prompt_tokens"], payload["completion_tokens"]) == (21, 7)
     assert payload["response_cost"] == pytest.approx(0.5 + own_cost)
-
-
-def test_the_cost_a_discarded_reply_reported_is_owed_even_when_it_reported_no_usage() -> None:
-    logging_obj: Final = _messages_call_after_a_discarded_reply(
-        route_cost=None, reported_cost=0.5, has_usage=False, content_policy_fallback=True
-    )
-
-    assert [(usage.total_tokens, cost) for usage, cost in logging_obj.failed_attempts_owed_on_success] == [(0, 0.5)]
 
 
 def test_a_reported_cost_of_zero_prices_a_discarded_reply_like_a_direct_one() -> None:
@@ -11800,6 +11784,7 @@ def test_the_cost_one_reply_reported_is_not_charged_for_the_next_discarded_reply
     logging_obj: Final = _messages_call_after_a_discarded_reply(
         route_cost=None, reported_cost=0.5, content_policy_fallback=False
     )
+    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
     refused: Final = ModelResponse(model="claude-haiku-5-5", usage=Usage(prompt_tokens=20, total_tokens=20))
     _schedule_async_success_logging(logging_obj, refused, now, now, False)
     logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
@@ -11817,7 +11802,7 @@ def test_every_round_of_a_refused_tool_loop_is_billed_at_its_own_cost(stated_by_
     logging_obj.stream = False
     logging_obj.optional_params = {}
     logging_obj.defer_async_logging = True
-    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+    logging_obj.model_call_details["custom_llm_provider"] = "edenai" if stated_by_provider else "anthropic"
     for tokens, cost in ((10, 0.1), (20, 0.2), (40, 0.4)):
         reply = _upstream_messages_reply({"input_tokens": tokens, "output_tokens": 1})
         (logging_obj.record_upstream_charge if stated_by_provider else logging_obj.record_route_cost)(cost)
@@ -11941,9 +11926,12 @@ def test_a_refused_tool_loop_with_stated_costs_pays_the_fixed_margin_once(
     from litellm.utils import _schedule_async_success_logging
 
     monkeypatch.setattr(litellm, "cost_margin_config", {"edenai": margin} if margin else {})
+    unpriced: Final = {"mode": "chat", "litellm_provider": "edenai"}
+    monkeypatch.setitem(litellm.model_cost, "edenai/anthropic/claude-haiku-5-5", unpriced)
     now: Final = datetime.datetime.now()
     reply: Final = _upstream_messages_reply({"input_tokens": 11, "output_tokens": 2})
     logging_obj: Final = _logging_obj_answered_by(reply, False, "edenai")
+    logging_obj.model = "anthropic/claude-haiku-5-5"
     logging_obj.stream = False
     logging_obj.defer_async_logging = True
     for charge in (0.02, 0.04, 0.03):
@@ -12101,14 +12089,31 @@ def test_a_refused_tool_loop_priced_per_second_pays_for_the_time_it_took(
     assert not logging_obj.zero_cost_warned
 
 
-@pytest.mark.parametrize("custom_price_wins", [False, True])
-def test_a_discarded_reply_with_a_stated_cost_follows_the_custom_price_setting(
-    monkeypatch: pytest.MonkeyPatch, custom_price_wins: bool
+@pytest.mark.parametrize("tool_rounds", [0, 2])
+@pytest.mark.parametrize("own_price", [0.0, 0.001])
+@pytest.mark.parametrize(
+    "margin,discount,factor,fee",
+    [
+        ({}, {}, 1.0, 0.0),
+        ({"percentage": 0.1}, {}, 1.1, 0.0),
+        ({"fixed_amount": 0.5}, {}, 1.0, 0.5),
+        ({}, {"edenai": 0.2}, 0.8, 0.0),
+    ],
+)
+def test_a_discarded_reply_on_a_deployment_with_its_own_price_pays_that_price_and_not_the_stated_cost(
+    monkeypatch: pytest.MonkeyPatch,
+    margin: dict[str, float],
+    discount: dict[str, float],
+    factor: float,
+    fee: float,
+    own_price: float,
+    tool_rounds: int,
 ) -> None:
     from litellm.utils import _schedule_async_success_logging
 
-    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_returned_cost", custom_price_wins)
-    rates: Final = {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}
+    monkeypatch.setattr(litellm, "cost_margin_config", {"edenai": margin} if margin else {})
+    monkeypatch.setattr(litellm, "cost_discount_config", discount)
+    rates: Final = {"input_cost_per_token": own_price, "output_cost_per_token": 2 * own_price}
     monkeypatch.setitem(litellm.model_cost, "priced-deployment", {**rates, "litellm_provider": "edenai"})
     now: Final = datetime.datetime.now()
     refused: Final = {**_upstream_messages_reply({"input_tokens": 11, "output_tokens": 2}), "cost": 0.03}
@@ -12116,17 +12121,20 @@ def test_a_discarded_reply_with_a_stated_cost_follows_the_custom_price_setting(
     logging_obj.update_from_kwargs(
         kwargs={},
         optional_params={},
-        litellm_params={"metadata": {"model_info": {"id": "priced-deployment", **rates}}},
+        litellm_params={**rates, "metadata": {"model_info": {"id": "priced-deployment", **rates}}},
     )
     logging_obj.stream = False
     logging_obj.defer_async_logging = True
-    logging_obj.record_upstream_charge(0.03)
-    _schedule_async_success_logging(logging_obj, refused, now, now, False)
+    for _ in range(tool_rounds + 1):
+        logging_obj.record_upstream_charge(0.03)
+        _schedule_async_success_logging(logging_obj, refused, now, now, False)
+        if tool_rounds:
+            logging_obj.record_tool_loop_reply(refused)
     logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
 
-    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == [
-        pytest.approx(11 * 0.001 + 2 * 0.002 if custom_price_wins else 0.03)
-    ]
+    assert sum(cost for _, cost in logging_obj.failed_attempts_owed_on_success) == pytest.approx(
+        15 * own_price * factor * (tool_rounds + 1) + fee
+    )
 
 
 def test_a_tool_loop_an_ordinary_error_ended_is_not_charged_for_a_later_refusal() -> None:

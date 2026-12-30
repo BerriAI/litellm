@@ -96,7 +96,6 @@ from litellm.cost.shared.model_resolution import (
     pricing_entry_for_cost_calc,
     select_model_name_for_cost_calc,
 )
-from litellm.cost.shared.pricing_bridge import adjusted_cost
 from litellm.cost.shared.ptu import additional_headers_of, call_is_covered_by_ptu, deployment_model_info
 from litellm.cost.shared.response_costs import billed_flat_cost, provider_stated_cost_is_overridden
 from litellm.cost.shared.response_usage import decisions_usage, get_usage_object, served_service_tier
@@ -3730,8 +3729,16 @@ class Logging(LiteLLMLoggingBaseClass):
                 if isinstance(reported_cost, float)
                 and math.isfinite(reported_cost)
                 and reported_cost >= 0
-                and not self._stated_cost_is_overridden(
-                    custom_pricing, router_model_id if isinstance(router_model_id, str) else None
+                and not provider_stated_cost_is_overridden(
+                    custom_pricing=custom_pricing,
+                    custom_cost_per_token=self.custom_cost_per_token if custom_pricing else None,
+                    custom_cost_per_second=self.custom_cost_per_second if custom_pricing else None,
+                    requested_model_info_override=self.custom_model_info
+                    if custom_pricing and self.per_call_pricing_beats_provider_total
+                    else None,
+                    request_set_prices=self.prices_set_by_request,
+                    router_model_id=router_model_id if isinstance(router_model_id, str) else None,
+                    call_type=str(self.call_type),
                 )
                 and base_model is None
                 else litellm.response_cost_calculator(**response_cost_calculator_kwargs)
@@ -3812,19 +3819,6 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def uncached_price(self, result: object) -> UncachedPrice:
         return self._price_without_recording(result, cache_hit=False, ignore_stamped_cost=True)
-
-    def _stated_cost_is_overridden(self, custom_pricing: bool, router_model_id: str | None) -> bool:
-        return provider_stated_cost_is_overridden(
-            custom_pricing=custom_pricing,
-            custom_cost_per_token=self.custom_cost_per_token if custom_pricing else None,
-            custom_cost_per_second=self.custom_cost_per_second if custom_pricing else None,
-            requested_model_info_override=self.custom_model_info
-            if custom_pricing and self.per_call_pricing_beats_provider_total
-            else None,
-            request_set_prices=self.prices_set_by_request,
-            router_model_id=router_model_id,
-            call_type=str(self.call_type),
-        )
 
     def _price_without_recording(
         self, result: object, *, cache_hit: bool | None, ignore_stamped_cost: bool
@@ -4485,16 +4479,9 @@ class Logging(LiteLLMLoggingBaseClass):
         usage: Final = self._discarded_usage(
             discarded.response if discarded.bridged is None or discarded.cache_hit else discarded.bridged
         )
-        if discarded.upstream_charge and not self._stated_cost_is_overridden(
-            self.custom_pricing_for(discarded.response), self.get_router_model_id()
-        ):
-            provider: Final = self._model_call_details_view.get("custom_llm_provider")
-            fee: Final = adjusted_cost(
-                0.0, provider if isinstance(provider, str) else None, self.model
-            ).margin_fixed_amount
-            return _DiscardedRound(usage or Usage(), discarded.upstream_charge + fee, fee)
+        stated_cost: Final = 0.0 if reply_ms is None else discarded.upstream_charge or 0.0
         if usage is None:
-            return None
+            return _DiscardedRound(Usage(), stated_cost, 0.0) if stated_cost else None
         self._route_priced_cost = discarded.route_cost
         self.bridged_model_response = discarded.bridged
         if discarded.httpx_response is not None:
@@ -4507,7 +4494,9 @@ class Logging(LiteLLMLoggingBaseClass):
         cost: Final = price.cost or 0.0
         breakdown: Final = price.cost_breakdown
         priced_by_breakdown: Final = breakdown is not None and math.isclose(breakdown.get("total_cost", 0.0), cost)
-        return _DiscardedRound(usage, cost, min(_fixed_margin(breakdown), cost) if priced_by_breakdown else 0.0)
+        fee: Final = min(_fixed_margin(breakdown), cost) if priced_by_breakdown else 0.0
+        has_own_price: Final = cost > fee or self.custom_pricing_for(discarded.response)
+        return _DiscardedRound(usage, cost if has_own_price else cost + stated_cost, fee)
 
     def _discarded_rounds(self, replies: tuple[_ServedReply, ...]) -> tuple[ServedRound, ...]:
         """The fixed margin is a per-request fee, so a tool loop pays it once however many replies it took. A price per
@@ -4537,9 +4526,10 @@ class Logging(LiteLLMLoggingBaseClass):
             else (() if parked_round is None else (parked_round,))
         )
         if content_policy_fallback:
+            if self._route_priced_cost is not None or len(tool_loop_replies) > 1:
+                self.model_call_details.pop("response_cost", None)
             self.bridged_model_response = None
             self._route_priced_cost = None
-            self.model_call_details.pop("response_cost", None)
             self._owes_discarded_success = True
             self.model_call_details["refused_tool_rounds"] = (
                 *self.model_call_details.get("refused_tool_rounds", ()),
