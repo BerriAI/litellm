@@ -2797,6 +2797,8 @@ def test_anthropic_chat_request_keeps_an_effort_level_the_name_supports_over_a_n
     ("model", "litellm_params"),
     [
         pytest.param("deepseek-chat", {"drop_params": True}, id="name_listed_for_another_provider"),
+        pytest.param("glm-latest", {"drop_params": True}, id="alias_listed_for_another_provider"),
+        pytest.param("kimi-latest", {"drop_params": True}, id="second_alias_listed_for_another_provider"),
         pytest.param(
             "house-alias", {"drop_params": True, "base_model": "deepseek-chat"}, id="base_model_listed_elsewhere"
         ),

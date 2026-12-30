@@ -1439,7 +1439,7 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         rows: Final = (
             catalog[key]
             for key, catalog in product(keys, (get_bundled_model_cost_map(), GetModelCostMap.loaded_model_cost_map()))
-            if key in catalog
+            if key in catalog and "alias_of" not in catalog[key]
         )
         listed: Final = tuple(row.get("litellm_provider") for row in rows)
         return bool(listed) and not any(
