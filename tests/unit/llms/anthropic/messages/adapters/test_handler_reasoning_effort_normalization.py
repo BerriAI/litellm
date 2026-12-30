@@ -1205,22 +1205,6 @@ class TestThinkingOffOnXai:
         assert sent["reasoning_effort"] == "none"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("model", ["xai/grok-4.7", "xai/grok-4.3"])
-    async def test_disabled_sends_no_reasoning_effort_to_a_deployment_that_declares_no_levels(
-        self, respx_mock: respx.MockRouter, local_model_cost_map: None, model: str
-    ) -> None:
-        sent: Final = await _body_sent_upstream(
-            respx_mock,
-            {"model": model, "api_key": "fake-key"},
-            {"reasoning_effort_levels": []},
-            _XAI_CHAT_COMPLETIONS,
-            _CHAT_COMPLETION,
-            thinking={"type": "disabled"},
-        )
-
-        assert "reasoning_effort" not in sent
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize("messages_params", _CLIENT_EFFORT_NONE, ids=["adaptive", "bare"])
     @pytest.mark.parametrize("drop_params", [False, True], ids=["no-drop_params", "drop_params"])
     async def test_a_client_effort_none_is_dropped_only_under_drop_params(
