@@ -24,6 +24,7 @@ from litellm.types.decisions import (
     OpenAIDecisionResponse,
     OpenAIPredicateAnswer,
     OpenAIPredicateQuestion,
+    OpenAIRefusalAnswer,
 )
 from litellm.types.llms.anthropic import (
     SafeguardResult,
@@ -334,13 +335,15 @@ class SafeguardsEvaluator:
         ]
         if not all(isinstance(response, OpenAIDecisionResponse) for response in responses):
             return None
+        answers: Final = tuple(chain.from_iterable(response.answers for response in responses))
         probabilities: Final = {
-            answer.name: answer.probability
-            for answer in chain.from_iterable(response.answers for response in responses)
-            if isinstance(answer, OpenAIPredicateAnswer)
+            answer.name: answer.probability for answer in answers if isinstance(answer, OpenAIPredicateAnswer)
         }
+        refused: Final = frozenset(answer.name for answer in answers if isinstance(answer, OpenAIRefusalAnswer))
         return {
-            tool_use.id: _verdict_for_probability(probabilities.get(tool_use.id), self.flag_threshold)
+            tool_use.id: _unavailable("refused")
+            if tool_use.id in refused
+            else _verdict_for_probability(probabilities.get(tool_use.id), self.flag_threshold)
             for tool_use in tool_uses
         }
 

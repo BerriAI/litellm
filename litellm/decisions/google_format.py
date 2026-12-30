@@ -392,12 +392,15 @@ def _google_usage(usage: DecisionsUsage) -> Mapping[str, JsonValue]:
 
 def google_response(response: DecisionsResponse) -> Mapping[str, JsonValue]:
     usage: Final = response.usage
+    fields: Final = _JSON_OBJECT.validate_python(
+        response.model_dump(mode="json", exclude={"model", "answers", "usage"})
+    )
     return {
-        **_JSON_OBJECT.validate_python(response.model_dump(mode="json", exclude={"model", "answers", "usage"})),
+        **fields,
         **(
-            {"answers": {name: dict(_google_answer(answer)) for name, answer in response.answers.items()}}
-            if response.answers
-            else {}
+            {}
+            if not response.answers and "prompt_feedback" in fields
+            else {"answers": {name: dict(_google_answer(answer)) for name, answer in response.answers.items()}}
         ),
         **({} if usage is None else {"usage": dict(_google_usage(usage))}),
     }

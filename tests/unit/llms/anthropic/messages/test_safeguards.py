@@ -58,6 +58,7 @@ from litellm.types.decisions import (
     OpenAIDecisionUsage,
     OpenAIPredicateAnswer,
     OpenAIPredicateQuestion,
+    OpenAIRefusalAnswer,
 )
 from litellm.types.llms.anthropic import AnthropicResponseContentBlockToolUse
 from litellm.types.proxy.guardrails.guardrail_hooks.decision_model import DecisionModelCheck
@@ -2185,7 +2186,10 @@ class _RecordingDecisionModel:
             model="jev",
             usage=OpenAIDecisionUsage(input_tokens=1, output_tokens=1, total_tokens=2),
             answers=[
-                OpenAIPredicateAnswer(name=name, probability=probability) for name, probability in self._reply.items()
+                OpenAIRefusalAnswer(name=name)
+                if probability is None
+                else OpenAIPredicateAnswer(name=name, probability=probability)
+                for name, probability in self._reply.items()
             ],
         )
 
@@ -2275,6 +2279,19 @@ async def test_a_decisions_classifier_that_skips_a_tool_use_leaves_only_that_one
     )
     assert verdicts == {
         "call_ls": {"type": "unavailable", "reason": "error"},
+        "call_curl": {"type": "evaluated", "outcome": "flagged"},
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_tool_use_the_decisions_classifier_refuses_is_unavailable_as_refused() -> None:
+    verdicts: Final = _outcomes(
+        await _decisions_evaluator(_RecordingDecisionModel({"call_ls": None, "call_curl": 0.95})).evaluate(
+            (LS, CURL_SH)
+        )
+    )
+    assert verdicts == {
+        "call_ls": {"type": "unavailable", "reason": "refused"},
         "call_curl": {"type": "evaluated", "outcome": "flagged"},
     }
 
