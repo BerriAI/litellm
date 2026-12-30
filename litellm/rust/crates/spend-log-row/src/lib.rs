@@ -39,6 +39,7 @@ mod stamps;
 #[cfg(test)]
 mod test_support;
 mod text;
+mod web_search;
 
 use std::sync::Arc;
 
