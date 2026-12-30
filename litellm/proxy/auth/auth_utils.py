@@ -1464,12 +1464,28 @@ def _sets_unusable_gigachat_credential(params: Mapping[str, object]) -> bool:
 _GigachatLevel: TypeAlias = tuple[Mapping[str, object], tuple[Mapping[str, object], ...]]
 
 
+def _deployment_params_in(model_list: object) -> Iterator[Mapping[str, object]]:
+    deployments: Final = (_coerce_metadata_to_dict(entry.get("litellm_params")) for entry in _mappings_in(model_list))
+    return (deployment for deployment in deployments if deployment is not None)
+
+
+def _fallback_target_params_in(params: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+    targets: Final = chain.from_iterable(_iter_fallback_targets(params.get(field), 0) for field in _FALLBACK_FIELDS)
+    return (target for target in targets if isinstance(target, Mapping))
+
+
 def _with_nested_gigachat_levels(
-    level: Mapping[str, object], inherited: tuple[Mapping[str, object], ...]
+    level: Mapping[str, object], inherited: tuple[Mapping[str, object], ...], depth: int = 0
 ) -> Iterator[_GigachatLevel]:
+    if depth > DEFAULT_MAX_RECURSE_DEPTH:
+        raise ValueError("Rejected Request: request nesting exceeds the allowed validation depth.")
     sources: Final = (level, *inherited)
     yield level, sources
     yield from ((nested, (nested, *sources)) for nested in _nested_configs(level))
+    for target in _fallback_target_params_in(level):
+        yield from _with_nested_gigachat_levels(target, (), depth + 1)
+    for deployment in _deployment_params_in(level.get("model_list")):
+        yield from _with_nested_gigachat_levels(deployment, sources, depth + 1)
 
 
 def _user_config_gigachat_levels(request_body: Mapping[str, object]) -> Iterator[_GigachatLevel]:
@@ -1482,17 +1498,15 @@ def _user_config_gigachat_levels(request_body: Mapping[str, object]) -> Iterator
     inherited: Final = () if defaults is None else (defaults,)
     for target in _iter_user_config_fallback_targets(user_config):
         yield from _with_nested_gigachat_levels(target, inherited)
-    entries: Final = _mappings_in(user_config.get("model_list"))
-    deployments: Final = (_coerce_metadata_to_dict(entry.get("litellm_params")) for entry in entries)
-    for params in (deployment for deployment in deployments if deployment is not None):
+    for params in _deployment_params_in(user_config.get("model_list")):
         yield from _with_nested_gigachat_levels(params, inherited)
 
 
 def _gigachat_levels(request_body: Mapping[str, object]) -> Iterator[_GigachatLevel]:
     yield from _with_nested_gigachat_levels(request_body, ())
-    fallback_targets: Final = iter_request_fallback_targets(request_body)
-    for target in (target for target in fallback_targets if isinstance(target, Mapping)):
-        yield from _with_nested_gigachat_levels(target, ())
+    override: Final = _coerce_metadata_to_dict(request_body.get("router_settings_override"))
+    for target in () if override is None else _fallback_target_params_in(override):
+        yield from _with_nested_gigachat_levels(target, (), 1)
     yield from _user_config_gigachat_levels(request_body)
 
 

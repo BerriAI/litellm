@@ -38,6 +38,7 @@ _PROVIDER_BOUND_PARAMS: Final = UPSTREAM_BOUND_PARAMS | {
     "client",
     "headers",
     "litellm_credential_name",
+    "gigachat_auth_url",
 }
 _MODEL_BOUND_PARAMS: Final = frozenset(CustomPricingLiteLLMParams.model_fields) | {"base_model"}
 _GLOBAL_FALLBACKS_OFF: Final[ContextVar[bool]] = ContextVar("litellm_global_model_fallbacks_off", default=False)

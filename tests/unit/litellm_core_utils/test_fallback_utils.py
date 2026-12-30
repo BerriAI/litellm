@@ -5,6 +5,7 @@ import contextlib
 import json
 import pathlib
 import threading
+import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from typing import Final, NoReturn
@@ -1199,6 +1200,45 @@ async def test_acompletion_fallback_sends_credentials_only_to_the_provider_they_
     assert response.choices[0].message.content == "ok"
     assert str(respx_mock.calls.last.request.url) == fallback_url
     assert respx_mock.calls.last.request.headers[header] == value
+
+
+@pytest.mark.timeout(30, method="thread")
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_acompletion_fallback_to_gigachat_never_sends_its_credentials_to_the_first_calls_token_url(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    for name in ("GIGACHAT_ACCESS_TOKEN", "GIGACHAT_API_KEY", "GIGACHAT_SCOPE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GIGACHAT_CREDENTIALS", "fallback-test-host-gigachat-credentials")
+    monkeypatch.setenv("GIGACHAT_AUTH_URL", "https://auth.gigachat.example/oauth")
+    monkeypatch.setenv("GIGACHAT_API_BASE", "https://gigachat.example/api/v1")
+    expires_at: Final = int((time.time() + 3600) * 1000)
+    _ = respx_mock.post("https://gateway.example/v1/chat/completions").mock(return_value=_model_unavailable())
+    caller_token_url: Final = respx_mock.post("https://auth.caller.example/oauth").mock(
+        return_value=httpx.Response(200, json={"access_token": "caller-url-token", "expires_at": expires_at})
+    )
+    _ = respx_mock.post("https://auth.gigachat.example/oauth").mock(
+        return_value=httpx.Response(200, json={"access_token": "host-token", "expires_at": expires_at})
+    )
+    gigachat_route: Final = respx_mock.post("https://gigachat.example/api/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=OPENAI_ANSWER)
+    )
+
+    response: Final = await python_acompletion(
+        model="openai/first",
+        messages=[{"role": "user", "content": "hello"}],
+        api_key="caller-key",
+        api_base="https://gateway.example/v1",
+        gigachat_auth_url="https://auth.caller.example/oauth",
+        fallbacks=["gigachat/GigaChat-2-Max"],
+    )
+
+    assert response.choices[0].message.content == "ok"
+    assert not caller_token_url.called
+    assert gigachat_route.calls.last.request.headers["authorization"] == "Bearer host-token"
 
 
 GATEWAY_CREDENTIAL_CARRIERS: Final = (
