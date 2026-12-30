@@ -157,6 +157,8 @@ def rig(
             "ANTHROPIC_API_KEY": "synthetic",
             "GEMINI_API_BASE": provider.url,
             "GEMINI_API_KEY": "synthetic",
+            "AZURE_API_BASE": provider.url,
+            "AZURE_API_KEY": "synthetic",
         }
         with owned_proxy(gateway, directory, environment, config=path) as proxy:
             yield Rig(proxy=proxy, sink=audit_sinks.operator, groups=groups, enabled=enabled)
@@ -212,27 +214,35 @@ def test_llm_span_request_model_follows_the_setting(
 
 
 @pytest.mark.parametrize(
-    ("route", "body", "sent"),
+    ("route", "body", "sent", "group"),
     [
         (
             "/anthropic/v1/messages",
             {"model": ANTHROPIC_SENT, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]},
+            ANTHROPIC_SENT,
             ANTHROPIC_SENT,
         ),
         (
             f"/gemini/v1beta/models/{GEMINI_SENT}:generateContent",
             {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
             GEMINI_SENT,
+            GEMINI_SENT,
+        ),
+        (
+            f"/azure/openai/deployments/{DISPATCHED['azure']}/chat/completions?api-version=2024-10-21",
+            {"messages": [{"role": "user", "content": "hi"}]},
+            DISPATCHED["azure"],
+            None,
         ),
     ],
-    ids=["anthropic", "gemini"],
+    ids=["anthropic", "gemini", "azure"],
 )
 def test_pass_through_llm_span_names_the_model_that_was_sent(
-    rig: Rig, route: str, body: dict[str, JsonValue], sent: str
+    rig: Rig, route: str, body: dict[str, JsonValue], sent: str, group: str | None
 ) -> None:
     start, _ = recorded_spans(rig.sink)
     response: Final = rig.proxy.request("POST", route, body, headers={"x-goog-api-key": rig.proxy.key})
     assert response.status_code == 200, response.text
     attributes: Final = _llm_span(rig, start, response.headers["x-litellm-call-id"])
     observed: Final = (attributes["gen_ai.request.model"], attributes.get("litellm.model_group"))
-    assert observed == (sent, sent if rig.enabled else None), attributes
+    assert observed == ((sent, group) if rig.enabled else (group or "unknown", None)), attributes

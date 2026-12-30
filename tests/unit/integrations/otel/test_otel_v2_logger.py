@@ -262,9 +262,7 @@ def test_provider_model_as_request_model_moves_the_group_to_its_own_attribute(
 
 
 def test_provider_model_as_request_model_drops_the_prefix_a_sync_cache_hit_logs() -> None:
-    logger, exporter = _logger(
-        config=OpenTelemetryV2Config(exporter="in_memory", provider_model_as_request_model=True)
-    )
+    logger, exporter = _logger(config=OpenTelemetryV2Config(exporter="in_memory", provider_model_as_request_model=True))
     kwargs: Final = {
         **_kwargs(_payload(model="openai/gpt-4o-mini", model_group=None, cache_hit=True)),
         "model": "openai/gpt-4o-mini",
@@ -278,9 +276,7 @@ def test_provider_model_as_request_model_drops_the_prefix_a_sync_cache_hit_logs(
 
 
 def test_provider_model_as_request_model_keeps_the_known_name_of_a_failed_pass_through_call() -> None:
-    logger, exporter = _logger(
-        config=OpenTelemetryV2Config(exporter="in_memory", provider_model_as_request_model=True)
-    )
+    logger, exporter = _logger(config=OpenTelemetryV2Config(exporter="in_memory", provider_model_as_request_model=True))
     kwargs: Final = {
         **_kwargs(_payload(model="unknown", model_group="gemini-2.5-pro")),
         "model": "unknown",
@@ -298,18 +294,28 @@ def test_provider_model_as_request_model_keeps_the_known_name_of_a_failed_pass_t
     [
         ("https://api.anthropic.com/v1/messages", {"model": "claude-haiku-4-5"}, "claude-haiku-4-5"),
         ("https://google.test/v1beta/models/gemini-flash-latest:generateContent", {}, "gemini-flash-latest"),
-        ("https://google.test/v1beta/models/embedder:embedContent", {"model": "models/embedder"}, "embedder"),
+        ("https://google.test/v1beta/models/gemini-flash-latest:x", {"model": "models/other"}, "gemini-flash-latest"),
+        ("https://google.test/v1/publishers/anthropic/models/count-tokens:rawPredict", {"model": "claude"}, "claude"),
+        ("https://azure.test/openai/deployments/my-dep/chat/completions?api-version=1", {}, "my-dep"),
+        ("https://azure.test/openai/deployments/my-dep/chat/completions", {"model": "gpt-4o"}, "my-dep"),
         ("https://foundry.test/models/chat/completions", {}, "served-model"),
         ("https://foundry.test/models/chat/completions", None, "served-model"),
     ],
-    ids=["body", "google-url", "google-body", "no-model-sent", "no-body"],
+    ids=[
+        "body",
+        "google-url",
+        "google-url-over-body",
+        "vertex-count-tokens",
+        "azure-url",
+        "azure-url-over-body",
+        "no-model-sent",
+        "no-body",
+    ],
 )
 def test_provider_model_as_request_model_reports_the_model_a_pass_through_call_sent(
     url: str, body: dict[str, str] | None, expected: str
 ) -> None:
-    logger, exporter = _logger(
-        config=OpenTelemetryV2Config(exporter="in_memory", provider_model_as_request_model=True)
-    )
+    logger, exporter = _logger(config=OpenTelemetryV2Config(exporter="in_memory", provider_model_as_request_model=True))
     kwargs: Final = {
         **_kwargs(_payload(model="served-model", model_group="requested-group")),
         "model": "served-model",

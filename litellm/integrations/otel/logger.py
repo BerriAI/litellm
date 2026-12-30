@@ -124,17 +124,18 @@ if TYPE_CHECKING:
     )
 
 _published_v2_provider: ApiTracerProvider | None = None
-_GOOGLE_MODEL_URL: Final = re.compile(r"/models/([^/:?#]+):")
+_MODEL_IN_URL: Final = re.compile(r"(?<=/openai/deployments/)[^/?#]+|(?<=/models/)(?!count-tokens:)[^/:?#]+(?=:)")
 
 
 def _pass_through_request_model(kwargs: Mapping[str, object]) -> str | None:
-    """The model a pass-through call sent, in its body or in a Google URL. ``kwargs["model"]`` can be the served one."""
+    """The model a pass-through call sent. ``kwargs["model"]`` can be the served one.
+
+    Azure and Google pick the model by the URL whatever the body says, except Vertex's ``count-tokens``.
+    """
     sent: Final = as_str_mapping(kwargs.get("passthrough_logging_payload")) or MappingProxyType({})
-    body: Final = as_str_mapping(sent.get("request_body")) or MappingProxyType({})
-    if model := as_str(body.get("model")):
-        return model.removeprefix("models/")
-    in_url: Final = _GOOGLE_MODEL_URL.search(as_str(sent.get("url")) or "")
-    return in_url.group(1) if in_url else None
+    if in_url := _MODEL_IN_URL.search(as_str(sent.get("url")) or ""):
+        return in_url.group()
+    return as_str((as_str_mapping(sent.get("request_body")) or MappingProxyType({})).get("model"))
 
 
 def _provider_request_model(kwargs: Mapping[str, object]) -> str | None:
