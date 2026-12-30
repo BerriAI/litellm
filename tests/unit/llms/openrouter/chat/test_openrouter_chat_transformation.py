@@ -7,7 +7,7 @@ from concurrent.futures import Future
 from datetime import datetime
 from itertools import chain
 from typing import Final
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -1311,15 +1311,43 @@ def _failed_then_recovered_bodies() -> Iterator[Mapping[str, object]]:
 async def test_openrouter_sdk_retry_bills_the_failed_attempt() -> None:
     bodies: Final = _failed_then_recovered_bodies()
     recorder: Final = _SuccessUsageRecorder()
-    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=next(bodies)))) as sync_client:
+    with (
+        httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=next(bodies)))) as sync_client,
+        patch("time.sleep"),
+    ):
         response: Final = litellm.completion(
             model="openrouter/openai/gpt-4o",
             messages=[{"role": "user", "content": "hi"}],
-            api_key="sk-test",
+            api_key="<API_KEY>",
             num_retries=1,
             callbacks=[recorder],
             client=HTTPHandler(client=sync_client),
         )
+
+    assert response.choices[0].message.content == "full answer"
+    payload: Final = await asyncio.wrap_future(recorder.payload)
+    assert payload["status"] == "success"
+    assert payload["prompt_tokens"] == 17
+    assert payload["completion_tokens"] == 8
+    assert payload["response_cost"] == pytest.approx(0.003)
+
+
+@pytest.mark.asyncio
+async def test_openrouter_async_sdk_retry_bills_the_failed_attempt() -> None:
+    bodies: Final = _failed_then_recovered_bodies()
+    recorder: Final = _SuccessUsageRecorder()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=next(bodies)))
+    ) as async_client:
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            response: Final = await litellm.acompletion(
+                model="openrouter/openai/gpt-4o",
+                messages=[{"role": "user", "content": "hi"}],
+                api_key="<API_KEY>",
+                num_retries=1,
+                callbacks=[recorder],
+                client=AsyncHTTPHandler(client=async_client),
+            )
 
     assert response.choices[0].message.content == "full answer"
     payload: Final = await asyncio.wrap_future(recorder.payload)

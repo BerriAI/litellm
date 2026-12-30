@@ -1370,9 +1370,19 @@ def _iter_user_config_litellm_params(user_config: object) -> Iterator[Mapping[st
             yield params
 
 
-def iter_request_fallback_targets(request_body: Mapping[str, object]) -> Iterator[str | Mapping[str, object]]:
+def _iter_context_window_fallback_dict_targets(request_body: Mapping[str, object]) -> Iterator[str]:
+    fallback_map: Final = _coerce_metadata_to_dict(request_body.get("context_window_fallback_dict")) or {}
+    yield from (target for target in fallback_map.values() if isinstance(target, str))
+
+
+def iter_routed_fallback_targets(request_body: Mapping[str, object]) -> Iterator[str | Mapping[str, object]]:
     for value in _iter_fallback_field_values(request_body):
         yield from _iter_fallback_targets(value, 0)
+
+
+def iter_request_fallback_targets(request_body: Mapping[str, object]) -> Iterator[str | Mapping[str, object]]:
+    yield from iter_routed_fallback_targets(request_body)
+    yield from _iter_context_window_fallback_dict_targets(request_body)
 
 
 def fallback_target_model_name(target: object) -> str | None:
@@ -1424,6 +1434,14 @@ def router_fallback_model_names(
 
 def model_name_holds_a_newline(name: object) -> bool:
     return isinstance(name, str) and "\n" in name
+
+
+def routed_fallback_model_names(request_body: Mapping[str, object]) -> frozenset[str]:
+    return frozenset(
+        name
+        for target in iter_routed_fallback_targets(request_body)
+        if (name := fallback_target_model_name(target)) is not None
+    )
 
 
 def request_fallback_model_names(request_body: Mapping[str, object]) -> tuple[str, ...]:

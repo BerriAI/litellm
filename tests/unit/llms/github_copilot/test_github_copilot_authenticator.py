@@ -5,13 +5,14 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Final
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import litellm
 import pytest
 import respx
 
+from litellm.chat_completions import dispatch as chat_completions_dispatch
 from litellm.litellm_core_utils.asyncify import T_Retval, handing_human_steps_to
 from litellm.llms.github_copilot.authenticator import Authenticator, github_api_headers
 from litellm.llms.github_copilot.common_utils import GetAccessTokenError, GetDeviceCodeError
@@ -620,7 +621,7 @@ async def test_failed_shared_login_lookup_is_retried_once_the_async_call_ends(
 
 @pytest.mark.asyncio
 async def test_sdk_retry_of_an_async_call_keeps_the_shared_login_lookup_off_the_event_loop(
-    logged_in_token_dir: tuple[Path, str],
+    logged_in_token_dir: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     loop_thread: Final = threading.current_thread()
     lookup_threads: Final[list[threading.Thread]] = []
@@ -635,9 +636,10 @@ async def test_sdk_retry_of_an_async_call_keeps_the_shared_login_lookup_off_the_
         attempts.append(Authenticator().get_api_base())
         raise litellm.APIConnectionError(message="upstream down", llm_provider="github_copilot", model=model)
 
+    monkeypatch.setattr(chat_completions_dispatch, "acompletion", acompletion)
     with respx.mock(assert_all_called=True) as router:
         _ = router.get(COPILOT_USER_URL).mock(side_effect=lookup)
-        with pytest.raises(litellm.APIConnectionError):
+        with pytest.raises(litellm.APIConnectionError), patch("asyncio.sleep", new_callable=AsyncMock):
             await acompletion(
                 model="github_copilot/gpt-4o", messages=[{"role": "user", "content": "hi"}], num_retries=1
             )

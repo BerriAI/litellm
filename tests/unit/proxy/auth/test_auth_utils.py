@@ -4755,6 +4755,26 @@ class TestIsRequestBodySafeRejectsUrlValuedFallback:
                 model="gpt-4",
             )
 
+    def test_url_valued_context_window_fallback_dict_target_is_rejected(self):
+        with pytest.raises(ValueError, match="URL-valued fallback"):
+            is_request_body_safe(
+                request_body={
+                    "model": "gpt-4",
+                    "context_window_fallback_dict": {"gpt-4": "huggingface/http://attacker.example/path"},
+                },
+                general_settings={},
+                llm_router=None,
+                model="gpt-4",
+            )
+
+    def test_ordinary_context_window_fallback_dict_target_is_allowed(self):
+        assert is_request_body_safe(
+            request_body={"model": "gpt-4", "context_window_fallback_dict": {"gpt-4": "gpt-4-32k"}},
+            general_settings={},
+            llm_router=None,
+            model="gpt-4",
+        )
+
     def test_ordinary_string_fallback_is_allowed(self):
         assert (
             is_request_body_safe(
