@@ -258,6 +258,23 @@ def _excluding(disjunct: object, exclusion: Mapping[str, object]) -> Mapping[str
     return None if _is_logical(disjunct) else {"andAll": [disjunct, exclusion]}
 
 
+def _logical_members(aws_filter: object) -> Sequence[object] | None:
+    conjuncts: Final = _members(aws_filter, "andAll")
+    return conjuncts if conjuncts is not None else _members(aws_filter, "orAll")
+
+
+def _is_flat_group(members: Sequence[object] | None) -> bool:
+    return members is not None and len(members) >= 2 and not any(_is_logical(member) for member in members)
+
+
+def _bedrock_accepts(aws_filter: object) -> bool:
+    members: Final = _logical_members(aws_filter)
+    if members is None:
+        return True
+    nested: Final = tuple(_logical_members(member) for member in members)
+    return len(members) >= 2 and all(group is None or _is_flat_group(group) for group in nested)
+
+
 def _flattened(disjuncts: Sequence[object]) -> Iterator[object]:
     for disjunct in disjuncts:
         yield from _members(disjunct, "orAll") or (disjunct,)
@@ -268,6 +285,8 @@ def _without_modalities(sent_filter: object, modalities: frozenset[str]) -> Mapp
     exclusion: Final[Mapping[str, object]] = {"notIn": {"key": _MODALITY_KEY, "value": sorted(modalities)}}
     if sent_filter is None:
         return exclusion
+    if not _bedrock_accepts(sent_filter):
+        return None
     conjuncts: Final = _members(sent_filter, "andAll")
     if conjuncts is not None:
         return {"andAll": list(conjuncts) if exclusion in conjuncts else [*conjuncts, exclusion]}
