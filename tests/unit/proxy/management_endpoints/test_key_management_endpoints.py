@@ -17439,6 +17439,20 @@ async def test_member_cannot_change_settings_while_rotating_a_team_key_nobody_ow
     assert "cannot change its settings" in exc.value.message
 
 
+def _request_fields_a_member_cannot_send() -> tuple[str, ...]:
+    from litellm.proxy._types import RegenerateKeyRequest
+
+    return tuple(sorted(set(RegenerateKeyRequest.model_fields) - {"key", "new_key", "grace_period"}))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", _request_fields_a_member_cannot_send())
+async def test_member_rotating_a_team_key_nobody_owns_can_send_no_other_request_field(field: str) -> None:
+    with pytest.raises(ProxyException) as exc:
+        await _regenerate_team_key("member", None, ["/key/regenerate"], {field: None})
+    assert exc.value.code == "403"
+
+
 _SPEND_ACCESS: Final = MappingProxyType({"permissions": {"get_spend_routes": True}})
 
 
