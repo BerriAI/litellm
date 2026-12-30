@@ -12765,37 +12765,36 @@ def create_model_info_response(
     )
     with_endpoints: Final[ModelInfoResponse] = (
         {**base, "supported_endpoints": supported_endpoints} if supported_endpoints else base
-    )   
-    
+    )
 
     cost_supports_reasoning: Final = _group_supports_reasoning(candidate_sets)
-    supports_reasoning: Final = (      
+    supports_reasoning: Final = (
         listing_info.supports_reasoning
-        if listing_info is not None and listing_info.supports_reasoning is not None      
+        if listing_info is not None and listing_info.supports_reasoning is not None
         else cost_supports_reasoning
-    )      
+    )
     cost_reasoning_effort_levels: Final = _group_reasoning_effort_levels(candidate_sets)
-    reasoning_effort_levels: Final = (      
+    reasoning_effort_levels: Final = (
         listing_info.reasoning_effort_levels
-        if listing_info is not None and listing_info.reasoning_effort_levels is not None      
+        if listing_info is not None and listing_info.reasoning_effort_levels is not None
         else cost_reasoning_effort_levels
-    )      
+    )
     cost_default_reasoning_effort: Final = _group_default_reasoning_effort(candidate_sets)
-    default_reasoning_effort: Final = (      
+    default_reasoning_effort: Final = (
         None
-        if listing_info is not None and listing_info.conflicting_default_reasoning_effort      
+        if listing_info is not None and listing_info.conflicting_default_reasoning_effort
         else (
-            listing_info.default_reasoning_effort      
+            listing_info.default_reasoning_effort
             if listing_info is not None and listing_info.default_reasoning_effort is not None
-            else cost_default_reasoning_effort      
+            else cost_default_reasoning_effort
         )
-    )      
+    )
     listed: Final = _attach_reasoning_fields(
-        with_endpoints,      
+        with_endpoints,
         supports_reasoning=supports_reasoning,
-        reasoning_effort_levels=reasoning_effort_levels,      
+        reasoning_effort_levels=reasoning_effort_levels,
         default_reasoning_effort=default_reasoning_effort,
-    )      
+    )
 
     if not include_metadata:
         return listed
