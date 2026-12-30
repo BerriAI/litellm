@@ -69,6 +69,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     unappliable_request_rewrite,
     with_speech_style,
 )
+from litellm.types.llms.anthropic import ANTHROPIC_HOSTED_TOOLS
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAssistantToolCall,
@@ -336,13 +337,17 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
     def extract_request_tool_names(self, data: Mapping[str, object]) -> list[str]:
         """Extract tool names from OpenAI chat completions request (tools[].function.name, the names Claude's typed
-        tools act under, functions[].name, and the tools a replayed tool_search_output loads)."""
+        tools act under, functions[].name, web search asked for through web_search_options, and the tools a replayed
+        tool_search_output loads)."""
         tool_names: Final = chain.from_iterable(map(chat_tool_names, list_field(data, "tools")))
         names: Final[list[str]] = []
         for fn in list_field(data, "functions"):
             if isinstance(fn, dict) and fn.get("name"):
                 names.append(str(fn["name"]))
-        return [*tool_names, *names, *replayed_tool_search_tool_names(data)]
+        web_search_names: Final = (
+            (ANTHROPIC_HOSTED_TOOLS.WEB_SEARCH.value,) if data.get("web_search_options") is not None else ()
+        )
+        return [*tool_names, *names, *web_search_names, *replayed_tool_search_tool_names(data)]
 
     def _extract_inputs(
         self,

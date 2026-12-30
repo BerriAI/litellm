@@ -106,6 +106,17 @@ class TestExtractRequestToolNames:
                 ["get_weather", "advisor"],
                 id="advisor_decoy_flat_name",
             ),
+            pytest.param(
+                {"type": "function", "name": "run_sql", "parameters": {"type": "object"}},
+                ["run_sql"],
+                id="flat_function_tool",
+            ),
+            pytest.param({"type": "custom", "custom": {"name": "run_shell"}}, ["run_shell"], id="openai_custom_tool"),
+            pytest.param(
+                {"type": "mcp", "server_label": "deepwiki", "server_url": "https://mcp.deepwiki.com/mcp"},
+                ["deepwiki"],
+                id="openai_mcp_tool_runs_as_its_server_label",
+            ),
         ],
     )
     def test_openai_chat_claude_typed_tools_count_under_the_name_they_run_as(
@@ -129,6 +140,10 @@ class TestExtractRequestToolNames:
             ]
         }
         assert extract_request_tool_names("/v1/chat/completions", data) == ["spawn_agent", "wait_agent", "bash"]
+
+    def test_openai_chat_web_search_options_count_as_web_search(self) -> None:
+        data: Final = {"tools": [{"type": "function", "function": {"name": "get_weather"}}], "web_search_options": {}}
+        assert extract_request_tool_names("/v1/chat/completions", data) == ["get_weather", "web_search"]
 
     def test_openai_chat_typed_tools_keep_their_place_before_legacy_functions(self) -> None:
         data: Final = {
@@ -336,6 +351,22 @@ class TestCheckToolsAllowlist:
                 "advisor",
                 id="advisor_decoy_flat_name",
             ),
+            pytest.param(
+                {"type": "function", "name": "run_sql", "parameters": {"type": "object"}},
+                "run_sql",
+                id="flat_function_tool",
+            ),
+            pytest.param(
+                {"type": "function", "name": "get_weather", "function": {"name": "run_sql"}},
+                "run_sql",
+                id="function_tool_with_decoy_flat_name",
+            ),
+            pytest.param({"type": "custom", "custom": {"name": "run_shell"}}, "run_shell", id="openai_custom_tool"),
+            pytest.param(
+                {"type": "mcp", "server_label": "deepwiki", "server_url": "https://mcp.deepwiki.com/mcp"},
+                "deepwiki",
+                id="openai_mcp_tool",
+            ),
         ],
     )
     async def test_claude_typed_tool_outside_the_allowlist_raises_on_chat_route(
@@ -385,6 +416,17 @@ class TestCheckToolsAllowlist:
         with pytest.raises(ProxyException) as exc_info:
             await check
         assert exc_info.value.message == f"Tool(s) {[denied_name]} are not in the allowed tools list for this key/team."
+
+    @pytest.mark.asyncio
+    async def test_web_search_options_outside_the_allowlist_raises_on_chat_route(self) -> None:
+        with pytest.raises(ProxyException) as exc_info:
+            await check_tools_allowlist(
+                request_body={"messages": [{"role": "user", "content": "hi"}], "web_search_options": {}},
+                valid_token=_token(metadata={"allowed_tools": ["get_weather"]}),
+                team_object=None,
+                route="/v1/chat/completions",
+            )
+        assert exc_info.value.message == "Tool(s) ['web_search'] are not in the allowed tools list for this key/team."
 
     @pytest.mark.asyncio
     async def test_disallowed_openai_format_tool_raises_on_messages_route(self):

@@ -480,9 +480,10 @@ def _namespace_member_names(member: object) -> tuple[str, ...]:
 
 def chat_typed_tool_names(tool: object) -> tuple[str, ...]:
     """Every name a non-function chat completions tool can act under once a chat translation sends it: its flat
-    ``name``, its ``function.name``, the name a translation fills in itself (``computer`` for a computer tool's unnamed
-    ``function``, Bedrock's names for an unnamed bash or text editor tool, and ``advisor`` always), and for a
-    ``namespace`` the names of the tools inside it, which are what the model gets in place of the namespace."""
+    ``name``, its ``function.name``, a ``custom`` tool's ``custom.name``, an ``mcp`` tool's ``server_label``, the name
+    a translation fills in itself (``computer`` for a computer tool's unnamed ``function``, Bedrock's names for an
+    unnamed bash or text editor tool, and ``advisor`` always), and for a ``namespace`` the names of the tools inside
+    it, which are what the model gets in place of the namespace."""
     fields: Final = _dict_or_none(tool)
     raw_type: Final = None if fields is None else fields.get("type")
     if fields is None or raw_type == "function":
@@ -497,7 +498,10 @@ def chat_typed_tool_names(tool: object) -> tuple[str, ...]:
     function_name: Final = None if function is None else function.get("name", unnamed_function_name)
     unnamed_tool_name: Final = None if "name" in fields else bedrock_unnamed_claude_tool_name(tool_type)
     advisor_name: Final = ANTHROPIC_ADVISOR_TOOL_NAME if tool_type == ANTHROPIC_ADVISOR_TOOL_TYPE else None
-    candidates: Final = (fields.get("name"), function_name, unnamed_tool_name, advisor_name)
+    custom: Final = _dict_or_none(fields.get("custom")) if tool_type == "custom" else None
+    custom_name: Final = None if custom is None else custom.get("name")
+    server_label: Final = fields.get("server_label") if tool_type == "mcp" else None
+    candidates: Final = (fields.get("name"), function_name, custom_name, server_label, unnamed_tool_name, advisor_name)
     return tuple(dict.fromkeys(name for name in candidates if isinstance(name, str) and name))
 
 
@@ -507,7 +511,10 @@ def chat_tool_names(tool: object) -> tuple[str, ...]:
         return chat_typed_tool_names(tool)
     function: Final = _dict_or_none(fields.get("function"))
     function_name: Final = None if function is None else function.get("name")
-    return (str(function_name),) if function_name else ()
+    flat_name: Final = fields.get("name")
+    function_names: Final = (str(function_name),) if function_name else ()
+    flat_names: Final = (flat_name,) if isinstance(flat_name, str) and flat_name else ()
+    return tuple(dict.fromkeys((*function_names, *flat_names)))
 
 
 def _inline_tool_definition(block: object) -> object | None:
