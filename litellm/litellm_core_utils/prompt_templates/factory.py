@@ -32,7 +32,12 @@ import litellm.types
 import litellm.types.llms
 from litellm import verbose_logger
 from litellm._uuid import uuid
-from litellm.constants import MAX_IMAGE_URL_DOWNLOAD_SIZE_MB, REDACTED_BY_LITELLM
+from litellm.constants import (
+    LITELLM_TRUNCATED_PAYLOAD_FIELD,
+    LITELLM_TRUNCATION_MARKER_PATTERN,
+    MAX_IMAGE_URL_DOWNLOAD_SIZE_MB,
+    REDACTED_BY_LITELLM,
+)
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.cloud_storage_security import is_s3_uri
 from litellm.litellm_core_utils.core_helpers import (
@@ -5084,6 +5089,19 @@ def parse_mime_type(base64_data: str) -> str | None:
 _parse_mime_type = parse_mime_type
 
 
+_STORED_CUT_MARKER: Final = re.compile(LITELLM_TRUNCATION_MARKER_PATTERN)
+_STORED_CUT_DATA_URL_MESSAGE: Final = (
+    "Bedrock Converse cannot send this file or image, because LiteLLM stored it in its spend logs cut to the "
+    "MAX_STRING_LENGTH_PROMPT_IN_DB limit. Send the file again, which for a previous_response_id follow-up means "
+    "sending the whole conversation in input without previous_response_id, or ask the proxy admin to raise "
+    "MAX_STRING_LENGTH_PROMPT_IN_DB."
+)
+_UNREADABLE_DATA_URL_MESSAGE: Final = (
+    "Bedrock Converse cannot read this base64 data URL. "
+    "Send it as `data:<media type>;base64,<data>`, with exactly one comma, right before the data."
+)
+
+
 class BedrockImageProcessor:
     """Handles both sync and async image processing for Bedrock conversations."""
 
@@ -5138,7 +5156,11 @@ class BedrockImageProcessor:
     @staticmethod
     def _parse_base64_image(image_url: str) -> tuple[str, str, str]:
         """Parse base64 encoded image data."""
-        image_metadata, img_without_base_64 = image_url.split(",")
+        if LITELLM_TRUNCATED_PAYLOAD_FIELD in image_url and _STORED_CUT_MARKER.search(image_url):
+            raise litellm.BadRequestError(message=_STORED_CUT_DATA_URL_MESSAGE, model="", llm_provider="bedrock")
+        image_metadata, separator, img_without_base_64 = image_url.partition(",")
+        if not separator or "," in img_without_base_64:
+            raise litellm.BadRequestError(message=_UNREADABLE_DATA_URL_MESSAGE, model="", llm_provider="bedrock")
 
         # Extract MIME type using regular expression
         mime_type_match: Final = re.match(r"data:(.*?);base64", image_metadata)
@@ -5332,7 +5354,7 @@ class BedrockImageProcessor:
 
         if is_s3_uri(image_url):
             return cls._create_s3_block(image_url, format, bucket_owner)
-        if "base64" in image_url:
+        if "base64" in image_url and not image_url.startswith(("http://", "https://")):
             img_bytes, mime_type, image_format = cls._parse_base64_image(image_url)
         elif "http://" in image_url or "https://" in image_url:
             img_bytes, mime_type = BedrockImageProcessor.get_image_details(image_url)
@@ -5355,7 +5377,7 @@ class BedrockImageProcessor:
 
         if is_s3_uri(image_url):
             return cls._create_s3_block(image_url, format, bucket_owner)
-        if "base64" in image_url:
+        if "base64" in image_url and not image_url.startswith(("http://", "https://")):
             img_bytes, mime_type, image_format = cls._parse_base64_image(image_url)
         elif "http://" in image_url or "https://" in image_url:
             img_bytes, mime_type = await BedrockImageProcessor.get_image_details_async(image_url)
@@ -7441,7 +7463,7 @@ def add_cache_point_tool_block(
             cache_point_block: Final[CachePointBlock] = {"type": "default"}
             if isinstance(cache_control, dict) and "ttl" in cache_control:
                 ttl: Final = cache_control["ttl"]
-                if ttl in ["5m", "1h"] and bedrock_cache_point_ttl_supported(model, deployment_model):
+                if ttl in ["5m", "1h"] and bedrock_cache_point_ttl_supported(model, deployment_model, model_info):
                     cache_point_block["ttl"] = ttl
             return {"cachePoint": cache_point_block}
     return None
