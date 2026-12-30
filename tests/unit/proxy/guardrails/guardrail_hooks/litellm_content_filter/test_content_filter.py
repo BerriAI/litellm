@@ -2228,6 +2228,8 @@ async def test_windows_path_folder_starting_with_n_or_r_is_not_read_as_a_line_br
         "Saved to C:\\logs\\Notes:\\nman",
         "Saved to C:\\temp,\\nman",
         "Records:\\\\nman\\tx",
+        "Restore C:\\oracle\\rman\\n\\nman",
+        "Restore C:\\oracle\\rman\\r\\nwomen",
     ],
 )
 @pytest.mark.asyncio

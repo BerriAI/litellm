@@ -95,7 +95,7 @@ ESCAPED_LINE_BREAK: Final = re.compile(r"\\[nr]")
 WINDOWS_PATH_NAME: Final = r"""[^\s\\"'`<>|:*?]+"""
 WINDOWS_PATH_WORD: Final = r"""[^\s\\"'`<>|:*?]*[^\s\\"'`<>|:*?.,;]"""
 WINDOWS_PATH_FOLDER: Final = (
-    rf"""(?:{WINDOWS_PATH_WORD}(?: {WINDOWS_PATH_WORD}){{1,4}}(?P=separator)(?![nr])"""
+    rf"""(?![nr](?P=separator))(?:{WINDOWS_PATH_WORD}(?: {WINDOWS_PATH_WORD}){{1,4}}(?P=separator)(?![nr])"""
     rf"""|{WINDOWS_PATH_WORD}(?P=separator))"""
 )
 WINDOWS_PATH_ROOT: Final = (
