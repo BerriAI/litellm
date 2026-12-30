@@ -2691,17 +2691,14 @@ async def _reserve_tag_object_tokens(
     request: Mapping[str, object],
     call_type: str,
     min_tpm_limit: int,
+    configured_output_tokens: int | None,
 ) -> tuple[ReservationOperation, ...]:
     model: Final = request.get("model")
-    if not limiter.tpm_reservation_enabled:
-        return ()
     estimate: Final = await offload_token_count(estimate_tokens_and_unpriced_media)(
         data=dict(request),
         min_configured_tpm_limit=min_tpm_limit,
         call_type=call_type,
-        configured_output_tokens=get_estimated_output_tokens(
-            user_api_key_dict=user_api_key_dict, model_name=model if isinstance(model, str) else None
-        ),
+        configured_output_tokens=configured_output_tokens,
         team_id=user_api_key_dict.team_id,
         media_model_resolver=limiter.media_model_resolver,
     )
@@ -2733,9 +2730,16 @@ def untagged_admission(request: Mapping[str, object]) -> TagObjectAdmission:
     return TagObjectAdmission(request=request, settle=_settle_nothing)
 
 
-def _output_capped(request: Mapping[str, object], call_type: str, min_tpm_limit: int) -> Mapping[str, object]:
+def _output_capped(
+    request: Mapping[str, object], call_type: str, min_tpm_limit: int, configured_output_tokens: int | None
+) -> Mapping[str, object]:
     capped: Final = dict(request)
-    cap_output_for_limit(capped, min_tpm_limit, call_type)
+    _apply_implicit_output_cap(
+        data=capped,
+        min_configured_limit=min_tpm_limit,
+        call_type=call_type,
+        configured_output_tokens=configured_output_tokens,
+    )
     return MappingProxyType(capped)
 
 
@@ -2747,8 +2751,8 @@ async def charge_tag_object_limits(
     call_type: str,
 ) -> TagObjectAdmission:
     """Check and count a request the proxy runs outside its pre-call against the rpm and tpm limits set on its
-    tags' Tag objects, as a direct call's pre-call does: the output cap a small tpm limit puts on a request with
-    none, a reservation of its estimated tokens when token reservation is on, and the 429 once a limit is used up.
+    tags' Tag objects, as a direct call's pre-call does: when token reservation is on, the output cap a small tpm
+    limit puts on a request with none and a reservation of its estimated tokens, and the 429 once a limit is used up.
     The admission's settlement, called once whether the request succeeded or not, charges the tokens it used to
     each tpm-limited tag and gives back the reservation, as a direct call's success or failure does."""
     model: Final = request.get("model")
@@ -2771,9 +2775,17 @@ async def charge_tag_object_limits(
     )
     if not tpm_limits:
         return untagged_admission(request)
-    capped: Final = _output_capped(request, call_type, min(tpm_limits))
-    refunds: Final = await _reserve_tag_object_tokens(
-        limiter, user_api_key_dict, tagged, capped, call_type, min(tpm_limits)
+    configured_output_tokens: Final = get_estimated_output_tokens(
+        user_api_key_dict=user_api_key_dict, model_name=model if isinstance(model, str) else None
+    )
+    reserves: Final = limiter.tpm_reservation_enabled
+    sent: Final = _output_capped(request, call_type, min(tpm_limits), configured_output_tokens) if reserves else request
+    refunds: Final = (
+        await _reserve_tag_object_tokens(
+            limiter, user_api_key_dict, tagged, sent, call_type, min(tpm_limits), configured_output_tokens
+        )
+        if reserves
+        else ()
     )
 
     async def settle(usage: Usage | None) -> None:
@@ -2793,7 +2805,7 @@ async def charge_tag_object_limits(
             )
             await increment_reservation_aware_tokens(limiter, refunds, user_api_key_dict.parent_otel_span)
 
-    return TagObjectAdmission(request=capped, settle=settle)
+    return TagObjectAdmission(request=sent, settle=settle)
 
 
 async def _release_request_capacity_when_admitted(
