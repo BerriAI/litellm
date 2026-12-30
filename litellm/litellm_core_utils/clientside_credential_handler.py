@@ -234,6 +234,50 @@ def _sends_pinned_gigachat_token_to_request_endpoint(
     )
 
 
+_WATSONX_PROVIDERS: Final = frozenset({LlmProviders.WATSONX.value, LlmProviders.WATSONX_TEXT.value})
+
+
+def _request_chooses_watsonx_endpoint(
+    litellm_params: Mapping[str, object], request_kwargs: Mapping[str, object]
+) -> bool:
+    credential_urls: Final = tuple(
+        credentials_param_fields(request_kwargs.get(key)).get("url") for key in _CREDENTIALS_PARAMS
+    )
+    return any(
+        _request_chooses_endpoint(litellm_params, key, request_kwargs.get(key)) for key in _ENDPOINT_KEYS
+    ) or any(_request_chooses_endpoint(litellm_params, "api_base", url) for url in credential_urls)
+
+
+def sends_watsonx_deployment_token_to_request_endpoint(
+    litellm_params: Mapping[str, object], request_kwargs: Mapping[str, object]
+) -> bool:
+    from litellm.litellm_core_utils.get_llm_provider_logic import declared_provider
+
+    model: Final = litellm_params.get("model")
+    provider: Final = litellm_params.get("custom_llm_provider")
+    return (
+        declared_provider(model if isinstance(model, str) else None, provider if isinstance(provider, str) else None)
+        in _WATSONX_PROVIDERS
+        and not _caller_brings_credential(request_kwargs)
+        and any(
+            configures_credential(key, request_kwargs, litellm_params)
+            for key in _DEPLOYMENT_CREDENTIALS_A_CALLER_REPLACES
+        )
+        and _request_chooses_watsonx_endpoint(litellm_params, request_kwargs)
+    )
+
+
+def watsonx_request_endpoint_error() -> BadRequestError:
+    return BadRequestError(
+        message=(
+            "This watsonx deployment uses its own token or zen_api_key, so a request that sets its own api_base, "
+            "base_url, or watsonx_credentials url must also send its own api_key, token, or zen_api_key."
+        ),
+        llm_provider=LlmProviders.WATSONX.value,
+        model=None,
+    )
+
+
 def get_dynamic_litellm_params(litellm_params: dict, request_kwargs: Mapping[str, object]) -> dict[str, object]:
     """
     Generate a unique model_id for the deployment.
@@ -288,6 +332,8 @@ def get_dynamic_litellm_params(litellm_params: dict, request_kwargs: Mapping[str
             llm_provider=LlmProviders.GIGACHAT.value,
             model=None,
         )
+    if sends_watsonx_deployment_token_to_request_endpoint(app_params, request_kwargs):
+        raise watsonx_request_endpoint_error()
 
     # update litellm_params with clientside credentials
     for key in clientside_credential_keys:

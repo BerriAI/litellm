@@ -34,6 +34,8 @@ from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_
 from litellm.litellm_core_utils.clientside_credential_handler import (
     UPSTREAM_BOUND_PARAMS,
     blank_request_credentials_over_configured,
+    sends_watsonx_deployment_token_to_request_endpoint,
+    watsonx_request_endpoint_error,
     without_credentials_the_caller_replaced,
 )
 from litellm.litellm_core_utils.core_helpers import (
@@ -1033,7 +1035,10 @@ _VECTOR_STORE_SEARCH_OPS: Final = frozenset({"vector_stores.main.asearch", "vect
 def _deployment_params(
     plan: Plan, deployment: Mapping[str, object], request: Mapping[str, object]
 ) -> dict[str, object]:  # mutable-ok: the attempt's own copy of the deployment params
-    params: Final = without_credentials_the_caller_replaced(as_dict(deployment.get("litellm_params")), request)
+    litellm_params: Final = as_dict(deployment.get("litellm_params"))
+    if sends_watsonx_deployment_token_to_request_endpoint(litellm_params, request):
+        raise watsonx_request_endpoint_error()
+    params: Final = without_credentials_the_caller_replaced(litellm_params, request)
     return as_dict(store_search_params(params)) if plan.host_op in _VECTOR_STORE_SEARCH_OPS else params
 
 
