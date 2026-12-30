@@ -1,9 +1,11 @@
+from __future__ import annotations
+
 import os
 from dataclasses import dataclass
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Final, Literal
 
-import requests
-from requests.adapters import HTTPAdapter
+if TYPE_CHECKING:
+    import requests
 
 
 @dataclass(frozen=True, slots=True)
@@ -12,17 +14,25 @@ class OtlpHttpTls:
     session: requests.Session | None
 
 
-class _NoVerifyAdapter(HTTPAdapter):
-    def cert_verify(
-        self,
-        conn: object,
-        url: str,
-        verify: bool | str,
-        cert: str | tuple[str, str] | None,
-    ) -> None:
-        super().cert_verify(  # pyright: ignore[reportUnknownMemberType]  # requests stubs omit HTTPAdapter.cert_verify
-            conn, url, False, cert
-        )
+def _no_verify_session() -> requests.Session:
+    import requests
+    from requests.adapters import HTTPAdapter
+
+    class NoVerifyAdapter(HTTPAdapter):
+        def cert_verify(
+            self,
+            conn: object,
+            url: str,
+            verify: bool | str,
+            cert: str | tuple[str, str] | None,
+        ) -> None:
+            super().cert_verify(  # pyright: ignore[reportUnknownMemberType]  # requests stubs omit HTTPAdapter.cert_verify
+                conn, url, False, cert
+            )
+
+    session: Final = requests.Session()
+    session.mount("https://", NoVerifyAdapter())
+    return session
 
 
 def resolve_otlp_http_tls(signal: Literal["TRACES", "METRICS", "LOGS"]) -> OtlpHttpTls:
@@ -33,9 +43,7 @@ def resolve_otlp_http_tls(signal: Literal["TRACES", "METRICS", "LOGS"]) -> OtlpH
 
     verify: Final = get_ssl_verify()
     if verify is False:
-        session: Final = requests.Session()
-        session.mount("https://", _NoVerifyAdapter())
-        return OtlpHttpTls(certificate_file=None, session=session)
+        return OtlpHttpTls(certificate_file=None, session=_no_verify_session())
     if isinstance(verify, str):
         return OtlpHttpTls(certificate_file=verify, session=None)
     return OtlpHttpTls(certificate_file=None, session=None)

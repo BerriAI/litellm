@@ -21,7 +21,7 @@ impl EndUserDatabase {
     }
 
     /// The end user `end_user_id`, or `None` when no row has that id.
-    pub async fn end_user(&self, end_user_id: &str) -> Result<Option<EndUserEntry>, Error> {
+    pub async fn find_end_user(&self, end_user_id: &str) -> Result<Option<EndUserEntry>, Error> {
         self.end_users
             .find_with_budget_and_object_permission(end_user_id)
             .await?
@@ -31,7 +31,7 @@ impl EndUserDatabase {
 
     /// The ids of the end users whose row restricts something, at most `limit` of them, which
     /// `_load_end_user_restricted_registry` caches whole.
-    pub async fn restricted_ids(&self, limit: i64) -> Result<Vec<String>, Error> {
+    pub async fn find_restricted_ids(&self, limit: i64) -> Result<Vec<String>, Error> {
         Ok(self.end_users.find_restricted_ids(limit).await?)
     }
 }

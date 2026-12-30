@@ -10,7 +10,7 @@ use std::{
 
 use axum::{body::Body, extract::Request, http::StatusCode, response::Response};
 use http_body_util::BodyExt;
-use litellm_gateway_forward::ANSWERED_BY_HEADER;
+use litellm_gateway_forward::SERVED_BY_HEADER;
 use rstest::rstest;
 use support::{Gateway, client, raw_upstream, recording, within};
 use tokio::sync::{Notify, mpsc};
@@ -158,7 +158,7 @@ async fn a_conditional_request_gets_python_304_with_its_validators_only() {
         names.sort_unstable();
         assert_eq!(
             names,
-            ["cache-control", "date", "etag", "vary", ANSWERED_BY_HEADER]
+            ["cache-control", "date", "etag", "vary", SERVED_BY_HEADER]
         );
         assert_eq!(head.header("etag"), Some(&b"\"5f1-abc\""[..]));
         assert_eq!(

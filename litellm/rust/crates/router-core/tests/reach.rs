@@ -79,6 +79,11 @@ fn router(settings: Value) -> Router {
     "claude",
     &["claude", "backup"]
 )]
+#[case::a_fallback_to_an_alias_with_a_resolved_chain(
+    json!({"fallbacks": [{"claude": ["spare"]}, {"last": ["backup"]}], "model_group_alias": {"spare": "last"}}),
+    "claude",
+    &["claude", "last", "backup"]
+)]
 #[case::an_alias(
     json!({"model_group_alias": {"sonnet": {"model": "claude", "hidden": true}}}),
     "sonnet",
@@ -86,6 +91,19 @@ fn router(settings: Value) -> Router {
 )]
 #[case::a_chain_keyed_by_the_alias_asked_for(
     json!({"fallbacks": [{"sonnet": ["backup"]}], "model_group_alias": {"sonnet": "claude"}}),
+    "sonnet",
+    &["claude", "backup"]
+)]
+#[case::a_chain_keyed_by_the_resolved_group(
+    json!({"fallbacks": [{"claude": ["backup"]}], "model_group_alias": {"sonnet": "claude"}}),
+    "sonnet",
+    &["claude", "backup"]
+)]
+#[case::an_alias_chain_before_the_resolved_groups_chain(
+    json!({
+        "fallbacks": [{"claude": ["last"]}, {"sonnet": ["backup"]}],
+        "model_group_alias": {"sonnet": "claude"},
+    }),
     "sonnet",
     &["claude", "backup"]
 )]

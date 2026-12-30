@@ -2,7 +2,7 @@
 
 use litellm_gateway_inference::messages::REQUEST_SETTINGS;
 use litellm_llms_types::formats::messages::MessagesOptionalParams;
-use litellm_python_compat::unicode::isspace;
+use litellm_python_compat::{flags::lax_bool, json::from_json, unicode::isspace};
 use serde_json::{Map, Value};
 
 use super::{Admit, Reason, Refused};
@@ -10,8 +10,8 @@ use super::{Admit, Reason, Refused};
 const REQUIRED: [&str; 2] = ["model", "messages"];
 const HOSTED_TOOLS: [&str; 2] = ["mcp", "advisor_20260301"];
 
-/// A key the Messages request type does not name is sent on to the provider by the native route,
-/// and the proxy reads its own (`user`, `tags`, `timeout`, `fallbacks`). The native route reads
+/// A key the Messages request type does not name is sent on to the provider by the Rust route,
+/// and the proxy reads its own (`user`, `tags`, `timeout`, `fallbacks`). The Rust route reads
 /// the request's messages settings (`drop_params`, `additional_drop_params`) as the proxy does.
 /// The rest are Messages params the proxy acts on before the provider sees them.
 pub(in crate::admit) fn fields(_: &Admit, fields: &Map<String, Value>) -> Option<Reason> {
@@ -36,6 +36,11 @@ pub(in crate::admit) fn fields(_: &Admit, fields: &Map<String, Value>) -> Option
         (
             "metadata",
             sent("metadata").is_some_and(|metadata| !is_a_user_id(metadata)),
+        ),
+        (
+            "additional_drop_params",
+            sent("additional_drop_params").is_some_and(|paths| !is_a_list_of_text(paths))
+                && !sent("drop_params").is_some_and(turns_drops_on),
         ),
         ("hosted_tool", names_a_hosted_tool(fields)),
     ]
@@ -72,6 +77,18 @@ fn is_a_user_id(metadata: &Value) -> bool {
     })
 }
 
+/// The request's own `drop_params` read as Python reads it, `lax_bool(value) is True`. The Rust
+/// route then keeps the text entries of a malformed drop list, as Python drops the rest.
+fn turns_drops_on(value: &Value) -> bool {
+    lax_bool(&from_json(value.clone())) == Some(true)
+}
+
+fn is_a_list_of_text(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|items| items.iter().all(Value::is_string))
+}
+
 #[cfg(test)]
 mod tests {
     use litellm_config::Config;
@@ -85,7 +102,7 @@ mod tests {
         fields(&admit, &sent).map(|reason| reason.over.into())
     }
 
-    fn asking(rest: &str) -> Option<String> {
+    fn named_with(rest: &str) -> Option<String> {
         named(&format!(r#"{{"model":"claude","messages":[]{rest}}}"#))
     }
 
@@ -103,8 +120,16 @@ mod tests {
     #[case::the_requests_messages_settings(
         r#","drop_params":"yes","additional_drop_params":["metadata.user_id"]"#
     )]
+    #[case::an_empty_additional_drop_params_list(r#","additional_drop_params":[]"#)]
+    #[case::additional_drop_params_sent_as_null(r#","additional_drop_params":null"#)]
+    #[case::a_malformed_drop_list_the_request_drops(
+        r#","drop_params":true,"additional_drop_params":7"#
+    )]
+    #[case::a_mixed_drop_list_the_request_drops(
+        r#","drop_params":"yes","additional_drop_params":["stop_sequences",5]"#
+    )]
     fn a_body_of_messages_params_is_kept(#[case] rest: &str) {
-        assert_eq!(asking(rest), None);
+        assert_eq!(named_with(rest), None);
     }
 
     #[rstest]
@@ -125,8 +150,32 @@ mod tests {
         r#","tools":[{"type":"advisor_20260301","name":"advisor","model":"claude-opus-5-5"}]"#,
         "hosted_tool"
     )]
+    #[case::additional_drop_params_as_a_number(
+        r#","additional_drop_params":7"#,
+        "additional_drop_params"
+    )]
+    #[case::additional_drop_params_as_a_flag(
+        r#","additional_drop_params":true"#,
+        "additional_drop_params"
+    )]
+    #[case::additional_drop_params_as_text(
+        r#","additional_drop_params":"temperature""#,
+        "additional_drop_params"
+    )]
+    #[case::additional_drop_params_as_an_object(
+        r#","additional_drop_params":{"temperature":true}"#,
+        "additional_drop_params"
+    )]
+    #[case::additional_drop_params_with_a_number_in_the_list(
+        r#","additional_drop_params":["temperature",5]"#,
+        "additional_drop_params"
+    )]
+    #[case::a_malformed_drop_list_with_drops_off(
+        r#","drop_params":false,"additional_drop_params":7"#,
+        "additional_drop_params"
+    )]
     fn a_body_with_something_the_proxy_reads_is_named(#[case] rest: &str, #[case] over: &str) {
-        assert_eq!(asking(rest).as_deref(), Some(over));
+        assert_eq!(named_with(rest).as_deref(), Some(over));
     }
 
     #[rstest]

@@ -264,6 +264,31 @@ KEEPALIVE_INTERVALS: Final = pytest.mark.parametrize(
 )
 
 
+class _ReplaceEveryRequestWithoutRequestData(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> None:
+        raise ModifyResponseException(message=_BLOCK_TEXT, model="gpt-4o", request_data={}, guardrail_name="rail")
+
+
+@pytest.mark.asyncio
+async def test_a_chat_stream_replaced_by_a_block_without_request_data_streams_the_block_message() -> None:
+    released: Final = asyncio.Event()
+    released.set()
+    response, frames = await _reply(
+        "/v1/chat/completions",
+        {"model": "gpt-4o", "messages": [], "stream": True},
+        _ReplaceEveryRequestWithoutRequestData(),
+        released,
+        None,
+    )
+
+    chunks: Final = tuple(ModelResponseStream.model_validate_json(frame) for frame in _data_frames(frames))
+    assert isinstance(response, StreamingResponse) and response.status_code == 200, frames
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == _BLOCK_TEXT, frames
+    assert frames[-1] == "data: [DONE]"
+
+
 @pytest.mark.asyncio
 @KEEPALIVE_INTERVALS
 async def test_a_blocked_chat_stream_gets_the_block_message_and_a_content_filter_finish(

@@ -1,4 +1,11 @@
-import { useQuery, useInfiniteQuery, useQueryClient, UseQueryResult } from "@tanstack/react-query";
+import {
+  hashKey,
+  useQuery,
+  useInfiniteQuery,
+  useQueryClient,
+  type UseQueryOptions,
+  UseQueryResult,
+} from "@tanstack/react-query";
 import { useMemo } from "react";
 import { createQueryKeys } from "../common/queryKeysFactory";
 import { modelInfoCall, modelHubCall, modelAvailableCall } from "@/components/networking";
@@ -131,6 +138,7 @@ export interface AutoRouterDeployment extends AutoRouterCandidateDeployment {
     updated_at?: string | null;
     team_id?: string | null;
     created_by?: string | null;
+    access_groups?: string[] | null;
   } | null;
 }
 
@@ -174,23 +182,65 @@ export const selectPlainChatModelGroups = (deployments: AutoRouterDeployment[]):
       .filter((name): name is string => Boolean(name)),
   );
 
+export interface ModelAccessGroupMembers {
+  membersByGroup: ReadonlyMap<string, ReadonlySet<string>>;
+  deployedModelNames: ReadonlySet<string>;
+}
+
+export const selectModelAccessGroupMembers = (deployments: AutoRouterDeployment[]): ModelAccessGroupMembers => {
+  const membersByGroup = new Map<string, Set<string>>();
+  const deployedModelNames = new Set<string>();
+  for (const deployment of deployments) {
+    const modelName = deployment.model_name;
+    if (!modelName) continue;
+    deployedModelNames.add(modelName);
+    const accessGroups = deployment.model_info?.access_groups;
+    if (!accessGroups) continue;
+    for (const group of accessGroups) {
+      if (!group) continue;
+      let members = membersByGroup.get(group);
+      if (!members) {
+        members = new Set<string>();
+        membersByGroup.set(group, members);
+      }
+      members.add(modelName);
+    }
+  }
+  return { membersByGroup, deployedModelNames };
+};
+
 export const fetchAllModelDeployments = async (
   accessToken: string,
   userId: string,
   userRole: string,
+  options?: { includeTeamModels?: boolean; suppressToast?: boolean },
 ): Promise<AutoRouterDeployment[]> => {
-  const firstPage: PaginatedModelInfoResponse = await modelInfoCall(
-    accessToken,
-    userId,
-    userRole,
-    1,
-    AUTO_ROUTER_LOOKUP_PAGE_SIZE,
-  );
+  const fetchPage = (page: number): Promise<PaginatedModelInfoResponse> =>
+    options === undefined
+      ? modelInfoCall(accessToken, userId, userRole, page, AUTO_ROUTER_LOOKUP_PAGE_SIZE)
+      : modelInfoCall(
+          accessToken,
+          userId,
+          userRole,
+          page,
+          AUTO_ROUTER_LOOKUP_PAGE_SIZE,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          options,
+        );
+
+  const firstPage = await fetchPage(1);
   const totalPages = firstPage?.total_pages ?? 1;
   const remainingPages = await Promise.all(
-    Array.from({ length: Math.max(0, totalPages - 1) }, (_unused, index) =>
-      modelInfoCall(accessToken, userId, userRole, index + 2, AUTO_ROUTER_LOOKUP_PAGE_SIZE),
-    ),
+    Array.from({ length: Math.max(0, totalPages - 1) }, (_unused, index) => fetchPage(index + 2)),
   );
   return [firstPage, ...remainingPages].flatMap(
     (page: PaginatedModelInfoResponse) => page?.data ?? [],
@@ -212,16 +262,37 @@ export const autoRouterListKey = (userId: string | null, userRole: string | null
     },
   });
 
+export const AUTO_ROUTER_LIST_STALE_MS = 60_000;
+
 const useDeployments = <TSelected>(
   select: (deployments: AutoRouterDeployment[]) => TSelected,
 ): UseQueryResult<TSelected, Error> => {
   const { accessToken, userId, userRole } = useAuthorized();
-  return useQuery<AutoRouterDeployment[], Error, TSelected>({
+  const options: UseQueryOptions<AutoRouterDeployment[], Error, TSelected> = {
     queryKey: autoRouterListKey(userId, userRole),
     queryFn: async () => await fetchAllModelDeployments(accessToken!, userId!, userRole!),
     enabled: Boolean(accessToken && userId && userRole),
     select,
-  });
+    staleTime: AUTO_ROUTER_LIST_STALE_MS,
+  };
+  return useQuery(options);
+};
+
+const selectModelFilterOptions = (deployments: AutoRouterDeployment[]) => {
+  const listedDeployments = deployments.filter((deployment) => !isAutoRouterDeployment(deployment));
+  return {
+    availableModelGroups: Array.from(
+      new Set(listedDeployments.flatMap(({ model_name }) => (model_name ? [model_name] : []))),
+    ).sort(),
+    availableModelAccessGroups: Array.from(
+      new Set(listedDeployments.flatMap(({ model_info }) => model_info?.access_groups ?? [])),
+    ),
+  };
+};
+
+export const useModelFilterOptions = () => {
+  const query = useDeployments(selectModelFilterOptions);
+  return query.isError ? undefined : query.data;
 };
 
 export const useAutoRouterModelGroups = (): ReadonlySet<string> =>
@@ -239,10 +310,57 @@ export const usePlainChatModelDeployments = (): AutoRouterDeployment[] =>
 export const useAutoRouters = (): UseQueryResult<AutoRouterDeployment[], Error> =>
   useDeployments(selectAutoRouterDeployments);
 
+export const useModelAccessGroupMembers = ({ enabled = true }: { enabled?: boolean } = {}): UseQueryResult<
+  ModelAccessGroupMembers,
+  Error
+> => {
+  const { accessToken, userId, userRole } = useAuthorized();
+  const options: UseQueryOptions<AutoRouterDeployment[], Error, ModelAccessGroupMembers> = {
+    queryKey: modelKeys.list({
+      filters: {
+        scope: "accessGroupMembers",
+        ...(userId && { userId }),
+        ...(userRole && { userRole }),
+      },
+    }),
+    queryFn: async () =>
+      await fetchAllModelDeployments(accessToken!, userId!, userRole!, {
+        includeTeamModels: false,
+        suppressToast: true,
+      }),
+    enabled: enabled && Boolean(accessToken && userId && userRole),
+    select: selectModelAccessGroupMembers,
+    staleTime: AUTO_ROUTER_LIST_STALE_MS,
+  };
+  return useQuery(options);
+};
+
 export const useInvalidateAutoRouters = (): (() => Promise<void>) => {
   const queryClient = useQueryClient();
   return async () => {
     await queryClient.invalidateQueries({ queryKey: modelKeys.lists() });
+  };
+};
+
+export const useShowCreatedAutoRouter = (): ((created: AutoRouterDeployment) => Promise<void>) => {
+  const queryClient = useQueryClient();
+  const { userId, userRole } = useAuthorized();
+  return async (created) => {
+    const listKey = autoRouterListKey(userId, userRole);
+    if (queryClient.getQueryData(listKey) === undefined) {
+      await queryClient.invalidateQueries({ queryKey: modelKeys.lists() });
+      return;
+    }
+    await queryClient.cancelQueries({ queryKey: listKey, exact: true });
+    queryClient.setQueryData<AutoRouterDeployment[]>(listKey, (previous) => [
+      ...(previous ?? []).filter((row) => row.model_info?.id !== created.model_info?.id),
+      created,
+    ]);
+    const listHash = hashKey(listKey);
+    await queryClient.invalidateQueries({
+      queryKey: modelKeys.lists(),
+      predicate: (query) => query.queryHash !== listHash,
+    });
   };
 };
 

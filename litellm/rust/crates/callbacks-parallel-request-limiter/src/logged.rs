@@ -22,8 +22,6 @@ use crate::{
     state::RateLimitedModel,
 };
 
-/// `CallTypes.aresponses_websocket`, whose turns settle without a PTU charge.
-pub const RESPONSES_WEBSOCKET_CALL_TYPE: &str = "_aresponses_websocket";
 /// The one internal call origin that still consumes the caller's token limits.
 const COMPACTION_ORIGIN: &str = "autorouter_compaction";
 
@@ -142,13 +140,13 @@ pub struct Resolved {
     pub policy: PolicyFacts,
 }
 
-fn truthy(value: Option<&Value>) -> bool {
-    value.is_some_and(json_truthy)
-}
-
 /// Python's `first or second`.
 fn either<'a>(first: Option<&'a Value>, second: Option<&'a Value>) -> Option<&'a Value> {
-    if truthy(first) { first } else { second }
+    if first.is_some_and(json_truthy) {
+        first
+    } else {
+        second
+    }
 }
 
 /// A Python `int`, a `bool` among them; a count that is not one counts nothing.
@@ -165,7 +163,7 @@ fn count(value: Option<&Value>) -> i64 {
 
 /// `f"{value}"` of a truthy scalar, else None.
 fn text(value: Option<&Value>) -> Option<String> {
-    if !truthy(value) {
+    if !value.is_some_and(json_truthy) {
         return None;
     }
     match value? {
@@ -243,7 +241,7 @@ pub fn aggregate_only(usage: Option<&UsageObject>) -> i64 {
         ),
         Some(UsageObject::Other) | None => return 0,
     };
-    if truthy(prompt) || truthy(completion) {
+    if prompt.is_some_and(json_truthy) || completion.is_some_and(json_truthy) {
         return 0;
     }
     count(total)
@@ -253,7 +251,7 @@ pub fn aggregate_only(usage: Option<&UsageObject>) -> i64 {
 /// cache reads still inside the prompt, or None when it reports neither prompt nor completion.
 /// A dict in Anthropic's own shape reports `input_tokens` without its cache reads and cache
 /// writes, so its prompt is the sum of the three.
-pub fn reconciled(usage: Option<&UsageObject>) -> Option<Usage> {
+pub fn resolve_reconciled_usage(usage: Option<&UsageObject>) -> Option<Usage> {
     let (prompt_tokens, completion_tokens, cached_tokens) = match usage? {
         UsageObject::Chat { members } => (
             count(members.get("prompt_tokens")),
@@ -279,7 +277,7 @@ pub fn reconciled(usage: Option<&UsageObject>) -> Option<Usage> {
             ));
             let cache_reads = count(members.get("cache_read_input_tokens"));
             let cache_writes = count(members.get("cache_creation_input_tokens"));
-            let anthropic_shaped = !truthy(members.get("prompt_tokens"))
+            let anthropic_shaped = !members.get("prompt_tokens").is_some_and(json_truthy)
                 && detailed.is_none()
                 && (cache_reads != 0 || cache_writes != 0);
             if anthropic_shaped {
@@ -362,13 +360,13 @@ impl LoggedObject {
     }
 
     /// `resolve_reconciled_usage` of the response.
-    fn reconciled(&self) -> Option<Usage> {
+    fn resolve_reconciled_usage(&self) -> Option<Usage> {
         if let Self::Rerank { meta: Some(meta) } = self
             && let Some(usage) = rerank_usage(meta)
         {
             return Some(usage);
         }
-        reconciled(self.usage())
+        resolve_reconciled_usage(self.usage())
     }
 }
 
@@ -402,14 +400,10 @@ impl LoggedCall {
             .is_some_and(|call_type| EMBEDDING_CALL_TYPES.contains(&call_type))
     }
 
-    fn socket(&self) -> bool {
-        self.call_type.as_deref() == Some(RESPONSES_WEBSOCKET_CALL_TYPE)
-    }
-
     /// Background evaluations are exempt from the caller's token limits; foreground compaction is
     /// caller traffic and is charged.
     fn exempt(&self) -> bool {
-        truthy(Some(&self.origin)) && self.origin.as_str() != Some(COMPACTION_ORIGIN)
+        json_truthy(&self.origin) && self.origin.as_str() != Some(COMPACTION_ORIGIN)
     }
 
     fn targets(&self) -> TargetFacts {
@@ -447,40 +441,35 @@ impl LoggedCall {
 
     /// `recovered_partial_usage_tokens`: the usage a failed stream recovered before it broke,
     /// charged under the rate limit type, and its reconciled split.
-    pub fn recovered(&self, kind: TokenRateLimitType) -> (i64, i64, Option<Usage>) {
+    pub fn post_call_failure_facts(&self, kind: TokenRateLimitType) -> PostCallFailureFacts {
         match self.combined_usage() {
             Some(usage @ UsageObject::Chat { members })
                 if self.provider_billed || count(members.get("completion_tokens")) > 0 =>
             {
-                (
-                    charged_tokens(Some(usage), kind),
-                    cached_tokens_left_out(Some(usage), kind),
-                    reconciled(Some(usage)),
-                )
+                PostCallFailureFacts {
+                    tpm_actual: charged_tokens(Some(usage), kind),
+                    cached_tokens_left_out: cached_tokens_left_out(Some(usage), kind),
+                    partial_usage: resolve_reconciled_usage(Some(usage)),
+                }
             }
-            _ => (0, 0, None),
+            _ => PostCallFailureFacts::default(),
         }
     }
 
     pub fn billed_with_usage(&self) -> bool {
         self.provider_billed
-            && reconciled(self.combined_usage())
+            && resolve_reconciled_usage(self.combined_usage())
                 .is_some_and(|usage| usage.prompt_tokens > 0 || usage.completion_tokens > 0)
     }
 
     pub fn failure_facts(&self, kind: TokenRateLimitType) -> FailureFacts {
-        let (tpm_actual, cached_tokens_left_out, partial_usage) = self.recovered(kind);
-        FailureFacts {
-            call_id: self.call_id.clone(),
+        let PostCallFailureFacts {
             tpm_actual,
             cached_tokens_left_out,
             partial_usage,
-        }
-    }
-
-    pub fn post_call_failure_facts(&self, kind: TokenRateLimitType) -> PostCallFailureFacts {
-        let (tpm_actual, cached_tokens_left_out, partial_usage) = self.recovered(kind);
-        PostCallFailureFacts {
+        } = self.post_call_failure_facts(kind);
+        FailureFacts {
+            call_id: self.call_id.clone(),
             tpm_actual,
             cached_tokens_left_out,
             partial_usage,
@@ -505,16 +494,9 @@ impl LoggedCall {
             && reported_tokens(usage, TokenRateLimitType::Total) == 0
             && reported_tokens(usage, TokenRateLimitType::Input) == 0;
         let settled = match usage {
-            Some(usage) => reconciled(source(usage)),
-            None => self.response.reconciled(),
+            Some(usage) => resolve_reconciled_usage(source(usage)),
+            None => self.response.resolve_reconciled_usage(),
         };
-        let socket = self.socket();
-        let ptu_usage = if usage.is_none() || socket {
-            self.response.reconciled()
-        } else {
-            settled
-        };
-        let ptu_total = if socket { 0 } else { total_tokens };
         let targets = self.targets();
         let models = resolved
             .models
@@ -525,8 +507,8 @@ impl LoggedCall {
                         value: format!("{team}:{}", ceiling.model_group),
                         actual_tokens: settlement_tokens(
                             Some(ceiling),
-                            ptu_usage.as_ref(),
-                            ptu_total,
+                            settled.as_ref(),
+                            total_tokens,
                         ),
                     }),
                     _ => None,
@@ -555,8 +537,8 @@ impl LoggedCall {
             policy: resolved.policy,
             usage: settled,
             io_usage: IoUsage {
-                response: self.response.reconciled(),
-                combined: self.combined.reconciled(),
+                response: self.response.resolve_reconciled_usage(),
+                combined: self.combined.resolve_reconciled_usage(),
                 aggregate_total: match aggregate_only(self.response.usage()) {
                     0 => aggregate_only(self.combined.usage()),
                     total => total,
@@ -653,7 +635,7 @@ mod tests {
             },
         };
         assert_eq!(
-            response.reconciled(),
+            response.resolve_reconciled_usage(),
             Some(Usage {
                 prompt_tokens: 9,
                 completion_tokens: 4,
@@ -689,7 +671,7 @@ mod tests {
         #[case] usage: Value,
         #[case] expected: (i64, i64, i64, i64),
     ) {
-        let resolved = reconciled(Some(&UsageObject::Mapping {
+        let resolved = resolve_reconciled_usage(Some(&UsageObject::Mapping {
             members: members(usage),
             nested: None,
         }));
@@ -710,7 +692,7 @@ mod tests {
             meta: Some(members(json!({"billed_units": {"total_tokens": 11}}))),
         };
         assert_eq!(
-            response.reconciled(),
+            response.resolve_reconciled_usage(),
             Some(Usage {
                 prompt_tokens: 11,
                 completion_tokens: 0,
@@ -730,20 +712,20 @@ mod tests {
             ..LoggedCall::default()
         };
         assert_eq!(
-            partial(0).recovered(TokenRateLimitType::Total),
-            (0, 0, None)
+            partial(0).post_call_failure_facts(TokenRateLimitType::Total),
+            PostCallFailureFacts::default()
         );
         assert_eq!(
-            partial(5).recovered(TokenRateLimitType::Total),
-            (
-                15,
-                0,
-                Some(Usage {
+            partial(5).post_call_failure_facts(TokenRateLimitType::Total),
+            PostCallFailureFacts {
+                tpm_actual: 15,
+                cached_tokens_left_out: 0,
+                partial_usage: Some(Usage {
                     prompt_tokens: 10,
                     completion_tokens: 5,
                     cached_tokens: 0,
-                })
-            )
+                }),
+            }
         );
     }
 
@@ -759,23 +741,23 @@ mod tests {
             ..LoggedCall::default()
         };
         assert_eq!(
-            call.recovered(TokenRateLimitType::Total),
-            (
-                777,
-                0,
-                Some(Usage {
+            call.post_call_failure_facts(TokenRateLimitType::Total),
+            PostCallFailureFacts {
+                tpm_actual: 777,
+                cached_tokens_left_out: 0,
+                partial_usage: Some(Usage {
                     prompt_tokens: 777,
                     completion_tokens: 0,
                     cached_tokens: 0,
-                })
-            )
+                }),
+            }
         );
     }
 
     #[test]
     fn an_unmodeled_response_charges_its_combined_usage() {
         let call = LoggedCall {
-            call_type: Some(RESPONSES_WEBSOCKET_CALL_TYPE.to_owned()),
+            call_type: Some("_aresponses_websocket".to_owned()),
             origin: json!("autorouter_compaction"),
             metadata: members(json!({"user_api_key_team_id": "team-a", "session_id": 7})),
             response: LoggedObject::Other,
@@ -795,6 +777,49 @@ mod tests {
                 prompt_tokens: 3,
                 completion_tokens: 4,
                 cached_tokens: 0,
+            })
+        );
+    }
+
+    #[rstest]
+    #[case::responses_websocket_turn("_aresponses_websocket")]
+    #[case::http_responses_call("aresponses")]
+    fn a_call_charges_the_team_ptu_share_the_normalized_tokens_its_usage_implies(
+        #[case] call_type: &str,
+    ) {
+        let call = LoggedCall {
+            call_type: Some(call_type.to_owned()),
+            metadata: members(json!({"user_api_key_team_id": "t"})),
+            response: LoggedObject::Events {
+                usage: Some(UsageObject::Responses {
+                    members: members(
+                        json!({"input_tokens": 140, "output_tokens": 10, "total_tokens": 150, "cached_tokens": 40}),
+                    ),
+                }),
+            },
+            ..LoggedCall::default()
+        };
+        let resolved = Resolved {
+            models: BTreeMap::from([(
+                "gpt".to_owned(),
+                SettledModel {
+                    candidates: Vec::new(),
+                    ptu_ceiling: Some(Ceiling {
+                        model_group: "gpt".into(),
+                        tpm_limit: 30_000,
+                        output_to_input_ratio: 4.0,
+                        cached_input_ratio: 0.5,
+                    }),
+                },
+            )]),
+            ..Resolved::default()
+        };
+        let facts = call.success_facts(&resolved, TokenRateLimitType::Total, true);
+        assert_eq!(
+            facts.models["gpt"].ptu,
+            Some(PtuFacts {
+                value: "t:gpt".into(),
+                actual_tokens: 100 + 20 + 40,
             })
         );
     }

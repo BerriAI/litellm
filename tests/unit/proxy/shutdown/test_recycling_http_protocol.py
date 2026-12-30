@@ -7,12 +7,21 @@ import uvicorn
 from uvicorn._types import ASGIReceiveCallable, ASGISendCallable, Scope
 from uvicorn.server import ServerState
 
-from litellm.proxy.shutdown.recycling_http_protocol import RecyclingHTTPProtocol
+from litellm.proxy.pipelined_request_guard import http_protocol
+
+
+def _recycling_protocol(reset_pipelined_requests: bool) -> type[asyncio.Protocol]:
+    protocol: Final = http_protocol(recycle_workers=True, reset_pipelined_requests=reset_pipelined_requests)
+    assert protocol is not None
+    return protocol
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reset_pipelined_requests", (False, True))
 @pytest.mark.parametrize("shutdown_when", ("before request", "idle", "before headers", "after headers"))
-async def test_recycling_http_worker_finishes_requests_and_signals_connection_close(shutdown_when: str) -> None:
+async def test_recycling_http_worker_finishes_requests_and_signals_connection_close(
+    shutdown_when: str, reset_pipelined_requests: bool
+) -> None:
     request_started: Final = asyncio.Event()
     finish_request: Final = asyncio.Event()
 
@@ -28,7 +37,7 @@ async def test_recycling_http_worker_finishes_requests_and_signals_connection_cl
     state: Final = ServerState()
     transport: Final = MagicMock(spec=asyncio.Transport, is_closing=MagicMock(return_value=False))
     config: Final = uvicorn.Config(app, log_config=None, ws="none")
-    protocol: Final = RecyclingHTTPProtocol(config, state, {})
+    protocol: Final = _recycling_protocol(reset_pipelined_requests)(config, state, {})
     protocol.connection_made(transport)
     request: Final = b"GET /health/liveliness HTTP/1.1\r\nHost: localhost\r\n\r\n"
     try:
@@ -81,7 +90,7 @@ async def test_recycling_http_worker_bounds_idle_drain_by_graceful_shutdown_time
     state: Final = ServerState()
     transport: Final = MagicMock(spec=asyncio.Transport, is_closing=MagicMock(return_value=False))
     config: Final = uvicorn.Config(app, log_config=None, ws="none", timeout_keep_alive=15, timeout_graceful_shutdown=3)
-    protocol: Final = RecyclingHTTPProtocol(config, state, {})
+    protocol: Final = _recycling_protocol(False)(config, state, {})
     protocol.connection_made(transport)
     try:
         protocol.data_received(b"GET /health/liveliness HTTP/1.1\r\nHost: localhost\r\n\r\n")

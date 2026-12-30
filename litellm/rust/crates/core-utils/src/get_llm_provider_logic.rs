@@ -1,3 +1,4 @@
+use litellm_llms_types::providers::bedrock::BedrockRegion;
 use strum::{EnumString, IntoStaticStr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +64,29 @@ pub fn get_custom_llm_provider<'a>(
         model,
         custom_llm_provider,
     })
+}
+
+/// The provider and model Python's `get_llm_provider` returns: [`get_custom_llm_provider`], with a
+/// `bedrock_mantle` model's leading AWS region dropped, since that region only picks the endpoint.
+pub fn get_llm_provider<'a>(
+    model: &'a str,
+    custom_llm_provider: Option<&'a str>,
+) -> Option<CustomLlmProvider<'a>> {
+    let named = get_custom_llm_provider(model, custom_llm_provider)?;
+    match LlmProviders::try_from(named.custom_llm_provider) {
+        Ok(LlmProviders::BedrockMantle) => Some(CustomLlmProvider {
+            model: split_mantle_region_prefix(named.model).1,
+            ..named
+        }),
+        _ => Some(named),
+    }
+}
+
+pub fn split_mantle_region_prefix(model: &str) -> (Option<&str>, &str) {
+    match model.split_once('/') {
+        Some((head, tail)) if head.parse::<BedrockRegion>().is_ok() => (Some(head), tail),
+        _ => (None, model),
+    }
 }
 
 fn strip_custom_llm_provider_prefix<'a>(model: &'a str, custom_llm_provider: &str) -> &'a str {

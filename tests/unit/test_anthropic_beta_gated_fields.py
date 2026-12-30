@@ -226,6 +226,64 @@ def test_system_turn_emptied_by_the_strip_is_dropped_when_its_output_config_is_g
     assert result.stripped[-1] == "messages[].system (emptied by the strip)"
 
 
+OUTPUT_CONFIG_BETAS: Final = frozenset(
+    {"per-turn-control-2026-07-01", ANTHROPIC_MID_CONVERSATION_OUTPUT_CONFIG_BETA_HEADER}
+)
+
+
+@pytest.mark.parametrize(
+    ("system", "sent"),
+    [
+        pytest.param(
+            {"role": "system", "content": "terse", "output_config": {"effort": "low"}},
+            [{"role": "system", "content": "terse"}],
+            id="turn_with_text_keeps_its_text",
+        ),
+        pytest.param({"role": "system", "content": [], "output_config": {"effort": "low"}}, [], id="empty_blocks"),
+        pytest.param({"role": "system", "content": "", "output_config": {"effort": "low"}}, [], id="empty_text"),
+        pytest.param({"role": "system", "output_config": {"effort": "low"}}, [], id="no_content"),
+    ],
+)
+def test_model_without_per_turn_effort_loses_message_output_config_even_with_its_betas(
+    system: dict[str, object], sent: list[dict[str, object]]
+) -> None:
+    conversation: Final = [{"role": "user", "content": "hi"}, system, {"role": "user", "content": "go on"}]
+    request: Final = {"output_config": {"effort": "high"}, "messages": conversation}
+
+    result: Final = strip_beta_gated_request_fields(
+        request, OUTPUT_CONFIG_BETAS, drop_params=True, supports_per_turn_effort=False
+    )
+
+    assert result.request == {
+        "output_config": {"effort": "high"},
+        "messages": [{"role": "user", "content": "hi"}, *sent, {"role": "user", "content": "go on"}],
+    }
+    assert result.stripped[0] == "messages[].system.output_config (the model lacks supports_per_turn_effort)"
+
+
+@pytest.mark.parametrize(
+    ("drop_params", "supports_per_turn_effort"),
+    [pytest.param(True, True, id="model_with_per_turn_effort"), pytest.param(False, False, id="drop_params_off")],
+)
+def test_message_output_config_is_sent_as_is(
+    drop_params: bool, supports_per_turn_effort: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    request: Final = {
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "system", "content": [], "output_config": {"effort": "low"}},
+            {"role": "user", "content": "go on"},
+        ]
+    }
+    assert (
+        strip_beta_gated_request_fields(
+            request, OUTPUT_CONFIG_BETAS, drop_params=drop_params, supports_per_turn_effort=supports_per_turn_effort
+        ).request
+        is request
+    )
+
+
 def test_request_strip_replaces_only_thinking_and_messages_and_keeps_the_dict_otherwise() -> None:
     request: Final = {
         "model": "claude",

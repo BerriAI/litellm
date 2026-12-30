@@ -9,12 +9,14 @@ export const perSecondCostTiers = (modelInfo: Record<string, unknown> | null | u
   });
 
 interface RawLitellmParams extends LiteLLMParams {
+  input_cost_per_second?: number;
   output_cost_per_second?: number;
 }
 
 interface RawModelInfo extends ModelInfo {
   input_cost_per_token?: number | null;
   output_cost_per_token?: number | null;
+  input_cost_per_second?: number | null;
   output_cost_per_second?: number;
   max_tokens?: number;
   max_input_tokens?: number;
@@ -52,6 +54,7 @@ const transformModel = (rawModel: RawModel, getProviderFromModel: (model: string
     provider: resolveProvider(litellmParams.model, litellmParams.custom_llm_provider, getProviderFromModel),
     input_cost: costPerMillionTokens(modelInfo?.input_cost_per_token),
     output_cost: costPerMillionTokens(modelInfo?.output_cost_per_token),
+    input_cost_per_second: litellmParams.input_cost_per_second ?? modelInfo?.input_cost_per_second ?? null,
     output_cost_per_second: litellmParams.output_cost_per_second ?? modelInfo?.output_cost_per_second ?? null,
     output_cost_per_second_tiers: perSecondCostTiers(modelInfo),
     litellm_model_name: litellmParams.model,
