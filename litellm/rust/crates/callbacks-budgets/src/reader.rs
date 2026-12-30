@@ -3,9 +3,9 @@
 //! The counter is read from Redis first, since every pod charges it there, and from this process's
 //! memory only when Redis cannot answer, as memory holds only this pod's charges. A clean Redis miss
 //! is a cold counter, seeded once from its row under the counter's seed lock (`SET NX`, so one pod
-//! wins), and no lower than its committed twin, whose charges can still be waiting on a batched DB
-//! write. For a cold counter with no row, a read answers the larger of the spend the caller's plan
-//! read and its twin, and writes nothing, as `get_current_spend` does.
+//! wins), and no lower than its committed twin while a charge in it can still be waiting on a
+//! batched DB write. For a cold counter with no row, a read answers the larger of the spend the
+//! caller's plan read and that twin, and writes nothing, as `get_current_spend` does.
 //!
 //! A counter Redis reloaded from an older snapshot reads below the spend its caller already knows
 //! of, so a read under the budget that is below that spend is held to its row's spend as a floor,
@@ -93,8 +93,8 @@ impl SpendReader {
     }
 
     async fn committed_spend(&self, counter: &SpendCounter) -> Option<f64> {
-        let twin = counter.clone().committed_twin()?;
-        self.read_cached_spend(&twin).await
+        let pending = self.store.pending_committed(counter).await.ok()?;
+        pending.map(Number::as_f64)
     }
 
     /// `SpendCounterReseed.coalesced`: seeds a cold counter from its row under the counter's seed

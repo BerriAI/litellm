@@ -249,6 +249,7 @@ from litellm.router_strategy.auto_router.auto_router_tuning_baseline import (
     snapshot_tuning_baselines,
     tuning_limit_violation,
 )
+from litellm.rust_bridge._rust import RedisStoreError
 from litellm.rust_bridge.catalog import NATIVE_MESSAGES_TARGETS, Target
 from litellm.types.caching import EXACT_CACHE_SCOPE_PARAM, ExactCacheScope
 from litellm.types.utils import (
@@ -1152,7 +1153,6 @@ from litellm.proxy.spend_tracking.budget_reservation import (
     release_cancelled_budget_reservation,
     release_unbound_budget_reservation,
 )
-from litellm.proxy.spend_tracking.committed_spend import committed_spend_key, has_committed_twin
 from litellm.proxy.spend_tracking.experimental_cost_features import (
     prompt_cache_alerts_flag_enabled,
     spend_reconciliation_flag_enabled,
@@ -3782,10 +3782,10 @@ async def _read_spend_counter_estimate(counter_key: str, fallback_spend: float) 
 async def _committed_spend_floor(counter_key: str) -> float | None:
     """A counter with no row to reseed from (an end user, or a failed DB read) still has its charges-only twin,
     which outlives the batched DB write the fallback spend is still missing."""
-    if not has_committed_twin(counter_key):
+    try:
+        return await spend_counter_store.pending_committed(counter_key)
+    except RedisStoreError:
         return None
-    committed, _ = await read_spend_counter_cache_value(counter_key=committed_spend_key(counter_key))
-    return committed
 
 
 async def increment_spend_counters(

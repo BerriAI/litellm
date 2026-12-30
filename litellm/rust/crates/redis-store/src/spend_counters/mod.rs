@@ -14,7 +14,7 @@ use std::{
 use tokio::sync::{Mutex, MutexGuard};
 
 use litellm_python_compat::repr::to_str;
-use litellm_redis_client::{Declared, Expiry, RedisBatch, commands};
+use litellm_redis_client::{Declared, Expiry, RedisBatch, Ttl, commands};
 
 pub use self::keys::{NotASpendCounter, SpendCounter};
 pub use self::types::{LostSeed, Reading};
@@ -444,10 +444,14 @@ impl SpendCounters {
         let fence = client
             .sibling_key(&key, RESET_FENCE)
             .map(|fence| pipeline.add(commands::get::<Vec<u8>>(&fence)));
-        let twin = counter
-            .clone()
-            .committed_twin()
-            .map(|twin| pipeline.add(commands::get::<Vec<u8>>(&twin.stored_key())));
+        let twin = counter.clone().committed_twin().map(|twin| {
+            let key = twin.stored_key();
+            (
+                pipeline.add(commands::get::<Vec<u8>>(&key)),
+                pipeline.add(commands::ttl(&key)),
+                self.ttl(&twin, *default_ttl),
+            )
+        });
         let won = written.resolve().await?;
         let cap = match fence {
             Some(fence) => match fence.resolve().await? {
@@ -457,7 +461,11 @@ impl SpendCounters {
             None => None,
         };
         let committed = match twin {
-            Some(twin) => types::decode(twin.resolve().await?)?,
+            Some((spend, left, lifetime)) => pending_charges(
+                types::decode(spend.resolve().await?)?,
+                left.resolve().await?,
+                lifetime,
+            ),
             None => None,
         };
         let target = seed_target(spend, committed, cap);
@@ -491,6 +499,31 @@ impl SpendCounters {
         };
         self.cache.memory().set(&key, current, None)?;
         Ok(current)
+    }
+
+    /// What `counter`'s committed twin holds while a charge in it may still be waiting on its batched
+    /// DB write (see [`pending_charges`]), so a counter with no row to seed from reads no lower than
+    /// it. `None` without Redis.
+    pub async fn pending_committed(&self, counter: &SpendCounter) -> Result<Option<Number>, Error> {
+        let Some(twin) = counter.clone().committed_twin() else {
+            return Ok(None);
+        };
+        let Some(Remote {
+            client,
+            default_ttl,
+        }) = self.cache.redis().get()
+        else {
+            return Ok(None);
+        };
+        let pipeline = RedisBatch::pipelined(client.clone());
+        let key = twin.stored_key();
+        let spend = pipeline.add(commands::get::<Vec<u8>>(&key));
+        let left = pipeline.add(commands::ttl(&key));
+        Ok(pending_charges(
+            types::decode(spend.resolve().await?)?,
+            left.resolve().await?,
+            self.ttl(&twin, *default_ttl),
+        ))
     }
 
     /// A spend reset: memory, then Redis, each for `ttl` or its own default. Redis takes the reset's
@@ -718,6 +751,17 @@ impl SpendCounters {
         if let Err(error) = self.delete(counters).await {
             tracing::debug!(%error, "dropping spend counters from Redis failed");
         }
+    }
+}
+
+/// A twin's spend while its last charge is recent enough that the DB write holding it may still be
+/// pending. Every charge moves its expiry out to its full `lifetime`, twice the longest a charge
+/// waits for its DB write, so once less than half is left every charge in it has reached the row.
+/// Past that the twin can only hold spend a reset or delete Redis refused to drop.
+fn pending_charges(spend: Option<Number>, left: Ttl, lifetime: Duration) -> Option<Number> {
+    match left {
+        Ttl::Expires(left) if left * 2 >= lifetime => spend,
+        _ => None,
     }
 }
 

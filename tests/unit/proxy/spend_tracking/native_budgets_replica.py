@@ -139,6 +139,14 @@ class RespRedis:
         self.expires_at[key] = time.monotonic() + self.ttl
         return b":1\r\n"
 
+    def _ttl(self, key: str) -> bytes:
+        if key not in self.values and key not in self.text:
+            return b":-2\r\n"
+        expires: Final = self.expires_at.get(key)
+        if expires is None:
+            return b":-1\r\n"
+        return b":%d\r\n" % max(0, int(expires - time.monotonic()))
+
     def answer(self, command: tuple[str, ...]) -> bytes:
         handshake_reply: Final = _HANDSHAKE_REPLIES.get(command[0].upper())
         if handshake_reply is not None:
@@ -171,6 +179,8 @@ class RespRedis:
                 return b":%d\r\n" % sum(self.values.pop(key, None) is not None for key in args)
             case "EXPIRE":
                 return self._expire(args[0])
+            case "TTL":
+                return self._ttl(args[0])
             case "SET":
                 return self._set(args[0], args[1], args[2:])
             case "EVAL" if SET_MAX_SCRIPT_MARKER in args[0]:

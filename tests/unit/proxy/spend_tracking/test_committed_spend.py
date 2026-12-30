@@ -16,6 +16,7 @@ from litellm.integrations.prometheus import PrometheusLogger
 from litellm.proxy.spend_tracking.committed_spend import (
     bind_committed_admission_counters,
     drop_committed_spend,
+    drop_deleted_spend,
     read_admission_committed_spend,
     read_committed_budget_spend,
     seed_committed_spend,
@@ -291,6 +292,18 @@ async def test_a_twin_seed_that_read_the_row_before_the_drop_comes_down_to_the_s
     seeded: Final = await store.seed("spend:committed:org:o1", 20.0, increment_if_lost=False)
 
     assert seeded == 2.0
+
+
+@pytest.mark.asyncio
+async def test_a_repair_landing_after_a_delete_cannot_refill_the_deleted_entitys_counter():
+    spend: Final = FakeSpendCounters(redis={"spend:team:t1": 7.0, "spend:committed:team:t1": 7.0})
+    store: Final = spend.store()
+
+    await drop_deleted_spend(store, ("spend:team:t1",))
+    late_repair: Final = await store.set_max("spend:team:t1", 7.0)
+
+    assert late_repair is None
+    assert spend.redis == {}
 
 
 @pytest.mark.asyncio

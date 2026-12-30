@@ -225,6 +225,20 @@ impl PySpendCounters {
         })
     }
 
+    fn pending_committed<'py>(
+        &self,
+        py: Python<'py>,
+        counter: PyData<SpendCounter>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let store = self.0.clone();
+        redis_async(py, "async_get_cache", kind_error, async move {
+            store
+                .pending_committed(&counter.0)
+                .await
+                .map(|pending| pending.map(PyNumber))
+        })
+    }
+
     fn refresh_ttl<'py>(
         &self,
         py: Python<'py>,

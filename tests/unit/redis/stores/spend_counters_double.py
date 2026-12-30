@@ -261,6 +261,16 @@ class FakeSpendCounters:
             self.redis.pop(counter, None)
         return _done(None)
 
+    def pending_committed(self, counter: str) -> asyncio.Future[float | None]:
+        _check(counter)
+        twin: Final = _committed_twin(counter)
+        if twin is None or self.redis is None:
+            return _done(None)
+        if self.fail:
+            return _failed(unavailable(self.failure))
+        pending: Final = self.redis.get(twin)
+        return _done(None if pending is None else float(pending))
+
     def delete_after_reset(self, resets: Sequence[tuple[str, float | None]]) -> asyncio.Future[None]:
         if self.redis is not None and not self.fail and "delete" not in self.failing:
             self.fenced.update(resets)

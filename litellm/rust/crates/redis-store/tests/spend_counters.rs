@@ -830,8 +830,8 @@ async fn without_redis_counters_live_in_memory() {
 }
 
 // Python's RedisCache: async_increment(refresh_ttl=True), MGET for a batched read, async_set_max as
-// a plain EVAL, SET EX NX for a seed pipelined with reads of its reset fence and committed twin, and
-// one multi-key DEL per chunk
+// a plain EVAL, SET EX NX for a seed pipelined with reads of its reset fence and of its committed
+// twin and that twin's TTL, and one multi-key DEL per chunk
 #[rstest]
 #[tokio::test]
 async fn spend_counters_send_the_commands_main_sends(
@@ -874,6 +874,7 @@ async fn spend_counters_send_the_commands_main_sends(
     assert_eq!(calls("set").await, 2);
     assert!(calls("mget").await > 0);
     assert_eq!(calls("get").await, 4);
+    assert_eq!(calls("ttl").await, 1);
     assert!(calls("del").await > 0);
 }
 
@@ -1063,6 +1064,50 @@ async fn a_cold_counter_seeds_no_lower_than_its_committed_twin(
             Some(total)
         );
     }
+}
+
+/// A twin whose last charge is long enough ago that its DB write has landed can only hold spend a
+/// reset or delete Redis refused to drop, so a cold counter seeds from the row and a counter with no
+/// row reads nothing from it, while a twin charged just now still counts.
+#[rstest]
+#[tokio::test]
+async fn a_twin_counts_only_while_its_last_charge_may_still_be_waiting_on_the_db(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let raw = connect(&deployment);
+    let pod = store(Some(connect(&deployment)));
+    let [landed, pending] = [team("landed"), team("pending")];
+    for counter in [&landed, &pending] {
+        pod.increment(&committed(counter.clone()), Number::Float(20.0))
+            .await
+            .unwrap();
+    }
+    raw.send(commands::expire(
+        &committed(landed.clone()).key(),
+        Duration::from_secs(10),
+    ))
+    .await
+    .unwrap();
+
+    let pending_reads = [
+        pod.pending_committed(&landed).await.unwrap(),
+        pod.pending_committed(&pending).await.unwrap(),
+    ];
+    let seeds = [
+        pod.seed(&landed, Number::Float(5.0), LostSeed::ReturnSeed)
+            .await
+            .unwrap(),
+        pod.seed(&pending, Number::Float(5.0), LostSeed::ReturnSeed)
+            .await
+            .unwrap(),
+    ];
+
+    assert_eq!(
+        pending_reads.map(|read| read.map(Number::as_f64)),
+        [None, Some(20.0)]
+    );
+    assert_eq!(seeds.map(|seed| seed.as_f64()), [5.0, 20.0]);
 }
 
 /// A reset dropped a counter and its twin, and a call in flight across it charged the twin: a seed
