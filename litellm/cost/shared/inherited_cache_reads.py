@@ -309,10 +309,16 @@ def _capped_tier(tier: Mapping[str, object], own: Mapping[str, object], flat_inp
 
 
 def _set_by(own: Mapping[str, object], field: str) -> bool:
-    """Whether ``own`` sets ``field``, or its real-time price when ``field`` is a batch or Decisions rate, since that
-    rate of a price the deployment sets is the price's own, whichever row it was read from"""
+    """Whether ``own`` sets ``field``, or, for a batch or Decisions rate, the real-time price it is read for or that
+    meter's flat cache read price, since those rates of a price the deployment sets are the price's own, whichever row
+    they were read from"""
+    if own.get(field) is not None:
+        return True
     real_time: Final = field.removesuffix(_BATCH_SUFFIX).removesuffix(_DECISIONS_SUFFIX)
-    return own.get(field) is not None or (real_time != field and own.get(real_time) is not None)
+    pair: Final = _cache_read_and_fresh_rate(real_time)
+    if real_time == field or pair is None:
+        return False
+    return own.get(real_time) is not None or own.get(pair[0]) is not None
 
 
 def _capped_field(

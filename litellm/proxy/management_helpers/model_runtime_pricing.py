@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import litellm
 from litellm.cost.shared.batch_rates import DerivedRate, derived_batch_rates, own_batch_rates
+from litellm.cost.shared.inherited_cache_reads import is_cache_read_rate
 from litellm.cost.shared.model_resolution import (
     base_model_for_pricing,
     base_model_pricing_provider,
@@ -175,6 +176,27 @@ def _video_input_image_rate(model: str | None, provider: str | None, server: Mod
     return {_VIDEO_INPUT_IMAGE_RATE_FIELD: rate} if rate is not None else {}
 
 
+_INPUT_RATE: Final = "input_cost_per_token"
+
+
+def _capped_cache_reads(
+    entry: Mapping[str, object], published: Mapping[str, object] | None, own: Mapping[str, object]
+) -> frozenset[str]:
+    """The cache read prices of a deployment's billing row that registration lowered to the deployment's own input
+    price, so they read as priced by that input price rather than by the cost map row that holds more"""
+    own_input_rates: Final = frozenset(
+        value for field, value in own.items() if field.startswith(_INPUT_RATE) and isinstance(value, int | float)
+    )
+    if published is None or not own_input_rates:
+        return frozenset()
+    lowered: Final = (
+        field
+        for field, value in entry.items()
+        if is_cache_read_rate(field) and own.get(field) is None and value != published.get(field)
+    )
+    return frozenset(field for field in lowered if entry[field] in own_input_rates)
+
+
 def runtime_pricing(
     *,
     model_id: str | None,
@@ -254,12 +276,21 @@ def runtime_pricing(
         **derived_batch_rates({**entry, **{field: own.rate for field, own in own_batch.items()}}),
         **own_batch,
     }
+    capped: Final = _capped_cache_reads(
+        entry, published[1] if published is not None else None, {**own_model_info, **own_params}
+    )
     prices: Final = tuple(
         RuntimePrice(
             field=field,
             value=value,
             source=_price_source(
-                batch_rates[field].discounted_field if field in batch_rates else field, own_params, own_model_info
+                batch_rates[field].discounted_field
+                if field in batch_rates
+                else _INPUT_RATE
+                if field in capped
+                else field,
+                own_params,
+                own_model_info,
             ),
         )
         for field, value in sorted({**entry, **{field: derived.rate for field, derived in batch_rates.items()}}.items())

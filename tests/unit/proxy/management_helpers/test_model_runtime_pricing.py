@@ -475,3 +475,10 @@ def test_a_cost_map_row_whose_mode_is_not_a_string_lists_like_a_row_without_a_mo
     publish(litellm.model_cost)
 
     assert _listed({}, {"id": "rp-plain"})["runtime_pricing"] == plain
+
+
+def test_a_cache_read_price_capped_at_the_deployment_input_price_names_that_price_as_its_source(catalog: None) -> None:
+    own_input_rate: Final = CATALOG_CACHE_READ / 2
+    row: Final = _listed({"input_cost_per_token": own_input_rate}, {"id": "rp-below-cache-rate"})
+
+    assert _sources(row)["cache_read_input_token_cost"] == (own_input_rate, "litellm_params")
