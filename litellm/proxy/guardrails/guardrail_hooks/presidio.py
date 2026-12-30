@@ -134,6 +134,7 @@ _PRESIDIO_ANONYMIZE_ADAPTER: Final[TypeAdapter[_PresidioAnonymizeResponse | None
 )
 _DECODED_JSON: Final = TypeAdapter(object)
 _TRANSLATED_RESPONSE: Final = TypeAdapter(object)
+_GUARDRAIL_ENTRY: Final = TypeAdapter(dict[str, object])
 
 
 class _JsonResponse(Protocol):
@@ -706,6 +707,13 @@ def _resolve_overlapping_spans(analyze_results: Sequence[_DetectionFields]) -> t
 _NUMBERED_TOKEN: Final = re.compile(r"<(.+)_\d+>")
 
 
+def _sets_extra_body(entry: object, guardrail_name: str | None) -> bool:
+    if guardrail_name is None or not isinstance(entry, dict):
+        return False
+    settings: Final = _GUARDRAIL_ENTRY.validate_python(entry).get(guardrail_name)
+    return isinstance(settings, dict) and "extra_body" in settings
+
+
 @lru_cache(maxsize=256)
 def _warn_once_ignored_extra_body(guardrail_name: str | None) -> None:
     verbose_proxy_logger.warning(
@@ -924,7 +932,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         if presidio_config and presidio_config.language:
             analyze_payload["language"] = presidio_config.language
 
-        if self.get_guardrail_dynamic_request_body_params(request_data=request_data):
+        requested: Final = self.get_guardrail_from_metadata(request_data)
+        if any(_sets_extra_body(entry, self.guardrail_name) for entry in requested):
             _warn_once_ignored_extra_body(self.guardrail_name)
         return analyze_payload
 

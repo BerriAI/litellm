@@ -6,6 +6,7 @@ Tests PII detection and masking for different message formats
 import asyncio
 import copy
 import json
+import logging
 import os
 import re
 import tracemalloc
@@ -7042,10 +7043,11 @@ async def _pre_call_with_presidio_settings(
     analyzed: asyncio.Queue[dict[str, object]],
     user_api_key_dict: UserAPIKeyAuth,
     cache: DualCache,
+    guardrail_name: str = "presidio-pii",
 ) -> dict:
     async with TestServer(_scoped_phone_presidio_app(analyzed)) as server:
         guardrail: Final = OPTIONAL_PresidioPIIMasking(
-            guardrail_name="presidio-pii",
+            guardrail_name=guardrail_name,
             presidio_analyzer_api_base=str(server.make_url("/")),
             presidio_anonymizer_api_base=str(server.make_url("/")),
             pii_entities_config={PiiEntityType.PHONE_NUMBER: PiiAction.MASK},
@@ -7129,6 +7131,51 @@ async def test_request_extra_body_as_key_value_pairs_cannot_narrow_what_presidio
 
     assert analyzed.get_nowait().get("entities") == ["PHONE_NUMBER"]
     assert masked["messages"][0]["content"] == "Call me at <PHONE_NUMBER> tomorrow."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settings", [None, "x", 3, ["entities", ["URL"]]])
+async def test_a_malformed_presidio_entry_in_the_request_still_masks(
+    settings: object, mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
+) -> None:
+    analyzed: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
+
+    masked: Final = await _pre_call_with_presidio_settings(
+        {"guardrails": [{"presidio-pii": settings}]}, analyzed, mock_user_api_key, mock_cache
+    )
+
+    assert analyzed.get_nowait().get("entities") == ["PHONE_NUMBER"]
+    assert masked["messages"][0]["content"] == "Call me at <PHONE_NUMBER> tomorrow."
+
+
+@pytest.mark.asyncio
+async def test_ignored_request_extra_body_is_logged_once_per_guardrail_without_its_keys(
+    mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache, caplog: pytest.LogCaptureFixture
+) -> None:
+    analyzed: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
+    proxy_logger: Final = logging.getLogger("LiteLLM Proxy")
+    proxy_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+            await _pre_call_with_presidio_settings(
+                {"guardrails": ["presidio-warn-once"]}, analyzed, mock_user_api_key, mock_cache, "presidio-warn-once"
+            )
+            quiet: Final = [record for record in caplog.records if "presidio-warn-once" in record.getMessage()]
+            for secret_key in ("first-made-up-key", "second-made-up-key"):
+                await _pre_call_with_presidio_settings(
+                    {"guardrails": [{"presidio-warn-once": {"extra_body": {secret_key: "v"}}}]},
+                    analyzed,
+                    mock_user_api_key,
+                    mock_cache,
+                    "presidio-warn-once",
+                )
+    finally:
+        proxy_logger.removeHandler(caplog.handler)
+
+    warned: Final = {id(record): record.getMessage() for record in caplog.records if "presidio-warn-once" in record.getMessage()}
+    assert quiet == []
+    assert len(warned) == 1
+    assert all("made-up-key" not in message for message in warned.values())
 
 
 @pytest.mark.asyncio
