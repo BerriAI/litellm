@@ -1,3 +1,5 @@
+from typing import Final
+
 import pytest
 
 from litellm.caching import DualCache
@@ -12,7 +14,7 @@ from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reserv
 
 # The Rust step keeps a failed charge in memory where the Python step drops the counter, so this scenario is
 # redefined below under a name that says so
-_PYTHON_ONLY_SCENARIOS = frozenset({"test_direct_increment_runs_when_reservation_reconcile_hits_redis_failure"})
+_PYTHON_ONLY_SCENARIOS: Final = frozenset({"test_direct_increment_runs_when_reservation_reconcile_hits_redis_failure"})
 
 globals().update(ledger_scenarios(scenarios, lambda name: name not in _PYTHON_ONLY_SCENARIOS))
 
@@ -27,13 +29,13 @@ async def test_a_charge_redis_refuses_replaces_its_hold_in_memory_and_reports_th
     monkeypatch: pytest.MonkeyPatch,
     native_budgets_on: None,
 ) -> None:
-    counter_key = "spend:key:hashed_test_token"
-    spend = SpendCounterStore(connect(None).spend_counters())
+    counter_key: Final = "spend:key:hashed_test_token"
+    spend: Final = SpendCounterStore(connect(None).spend_counters())
     spend.set_local(counter_key, 0.0)
     monkeypatch.setattr(proxy_server, "prisma_client", None)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", DualCache())
     monkeypatch.setattr(proxy_server, "spend_counter_store", spend)
-    budget_reservation = await native_reservation(
+    budget_reservation: Final = await native_reservation(
         spend,
         UserAPIKeyAuth(token="hashed_test_token"),
         [{"counter_key": counter_key, "entity_type": "Key", "entity_id": "hashed_test_token"}],

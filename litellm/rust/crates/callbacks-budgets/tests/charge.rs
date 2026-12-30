@@ -837,16 +837,19 @@ async fn a_pipeline_that_fails_keeps_its_charges_in_memory_and_reports_the_failu
     assert_eq!(snapshot(&store), values(&[("spend:key:k", 3.0)]));
 }
 
+#[rstest]
 #[tokio::test]
 async fn a_pipeline_that_partly_fails_charges_each_counter_in_memory_once() {
     let server = RedisServer::start().await.unwrap();
     let store = redis(&server, None);
-    for key in ["spend:key:k", "spend:team:t"] {
-        store
-            .set(&counter(key), Number::Float(1.0), None)
-            .await
-            .unwrap();
-    }
+    store
+        .set(&counter("spend:key:k"), Number::Float(1.0), None)
+        .await
+        .unwrap();
+    store
+        .set(&counter("spend:team:t"), Number::Float(1.0), None)
+        .await
+        .unwrap();
     server
         .cli(&["SET", "spend:team:t", "not a number"])
         .await
@@ -876,16 +879,19 @@ async fn a_pipeline_that_partly_fails_charges_each_counter_in_memory_once() {
     );
 }
 
+#[rstest]
 #[tokio::test]
 async fn a_fail_open_reservation_redis_partly_takes_leaves_no_hold_in_memory() {
     let server = RedisServer::start().await.unwrap();
     let store = redis(&server, None);
-    for key in ["spend:key:k", "spend:team:t"] {
-        store
-            .set(&counter(key), Number::Float(8.0), None)
-            .await
-            .unwrap();
-    }
+    store
+        .set(&counter("spend:key:k"), Number::Float(8.0), None)
+        .await
+        .unwrap();
+    store
+        .set(&counter("spend:team:t"), Number::Float(8.0), None)
+        .await
+        .unwrap();
     server
         .cli(&["SET", "spend:team:t", "not a number"])
         .await
