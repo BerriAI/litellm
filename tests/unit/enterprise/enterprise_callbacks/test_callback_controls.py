@@ -288,6 +288,11 @@ class TestEnterpriseCallbackControls:
 
         assert disabled == ("langfuse", "datadog")
 
+    def test_an_unusable_entry_in_the_key_list_does_not_switch_the_other_entries_off(self, mock_premium_user) -> None:
+        key_disabled: Final = StandardCallbackDynamicParams(litellm_disabled_callbacks=[None, 5, " Langfuse "])
+
+        assert EnterpriseCallbackControls.is_callback_disabled_dynamically("langfuse", {}, key_disabled) is True
+
     def test_callback_not_disabled_when_header_none(
         self, mock_premium_user, mock_request_headers
     ):
