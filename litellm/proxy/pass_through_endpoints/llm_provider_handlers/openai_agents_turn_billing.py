@@ -957,10 +957,6 @@ class OpenAIAgentsTurnBiller:
     async def _root_turns(self, turn_start: AgentsTurnStart, root: _ClaimedTurn) -> _TurnsPage | _FetchFailed:
         return await self._fetch_turns(turn_start, root.turns_path, root.turn.created_at)
 
-    async def _next_root_created_at(self, turn_start: AgentsTurnStart, root: _ClaimedTurn) -> float | _FetchFailed:
-        roots: Final = await self._root_turns(turn_start, root)
-        return roots if isinstance(roots, _FetchFailed) else _next_root_created_at(roots, root)
-
     async def _fetch(self, turn_start: AgentsTurnStart, path: str) -> bytes | _FetchFailed:
         try:
             response: Final = await self._get(turn_start.base_url, path, turn_start.scope_headers)

@@ -1268,7 +1268,7 @@ def _per_search() -> float:
 
 def _subagent_api(
     subagent_turns: Sequence[Mapping[str, object]],
-    root_usages: Sequence[Mapping[str, object]] = (TURN_USAGE,),
+    root_usages: Sequence[Mapping[str, object] | None] = (TURN_USAGE,),
     replies: Mapping[str, Sequence[_Reply]] | None = None,
 ) -> _AgentsApi:
     return _AgentsApi(
@@ -1349,6 +1349,54 @@ async def test_web_searches_a_subagent_ran_add_their_price_to_the_root_turn_usag
 
 
 @pytest.mark.asyncio
+async def test_a_root_turn_whose_usage_reads_back_empty_keeps_the_usage_it_already_reported(local_model_cost_map: None):
+    rows: Final = _SpendRows()
+    api: Final = _subagent_api(
+        (_turn("subturn_1", CALL_STARTED_AT + 3, "completed", SECOND_TURN_USAGE),),
+        root_usages=(TURN_USAGE, None),
+    )
+
+    await _relay_call(
+        _biller(api, _Clock()),
+        rows,
+        EVENTS_URL,
+        {"events": [INPUT_MESSAGE]},
+        None,
+        "3a5c7e9a-1c3e-4a5c-9e7a-1c3e5a7c9e1a",
+    )
+    row: Final = await rows.only_row()
+
+    assert row["total_tokens"] == TURN_USAGE["total_tokens"]
+    assert row["spend"] == pytest.approx(_expected_cost(TURN_USAGE))
+
+
+@pytest.mark.asyncio
+async def test_searches_a_subagent_already_ran_are_billed_when_its_turn_is_still_running_at_the_deadline(
+    local_model_cost_map: None, caplog: pytest.LogCaptureFixture
+):
+    rows: Final = _SpendRows()
+    api: Final = _subagent_api(
+        (_turn("subturn_1", CALL_STARTED_AT + 3, "in_progress", None),),
+        replies={_subagent_turn_items_url("subagent_1", "subturn_1"): (_page(WEB_SEARCH),)},
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await _relay_call(
+            _biller(api, _Clock()),
+            rows,
+            EVENTS_URL,
+            {"events": [INPUT_MESSAGE]},
+            None,
+            "5c7e9a1c-3e5a-4c7e-8a1c-3e5a7c9e1a3c",
+        )
+        row: Final = await rows.only_row()
+
+    assert row["total_tokens"] == TURN_USAGE["total_tokens"]
+    assert row["spend"] == pytest.approx(_expected_cost(TURN_USAGE) + _per_search())
+    assert any(SESSION_ID in message and "did not settle" in message for message in caplog.messages)
+
+
+@pytest.mark.asyncio
 async def test_a_subagent_turn_from_before_the_call_is_never_billed_to_it(local_model_cost_map: None):
     rows: Final = _SpendRows()
     api: Final = _subagent_api(
@@ -1377,7 +1425,7 @@ async def test_a_subagent_turn_a_later_root_turn_started_is_never_billed_to_the_
     api: Final = _AgentsApi(
         turn_pages=(
             (
-                _turn("turn_2", CALL_STARTED_AT + 10, "completed", TURN_USAGE),
+                _turn("turn_2", CALL_STARTED_AT + 10, "completed", SECOND_TURN_USAGE),
                 _turn("turn_1", CALL_STARTED_AT + 1, "completed", TURN_USAGE),
             ),
         ),
