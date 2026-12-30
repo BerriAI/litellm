@@ -2827,7 +2827,11 @@ def _override_openai_response_model(
        that was used (e.g., gpt-5-nano-2025-08-07) instead of the router model.
     3. If this was a fastest_response batch completion, use the winning model's
        model group name instead of the comma-separated list the client sent.
+    4. Image responses keep the model the provider reported, or none when it reported
+       none, the same as the `completed` event of a streamed image.
     """
+    if isinstance(response_obj, ImageResponse):
+        return response_obj
     if return_raw_model_name:
         return _without_litellm_model_prefix(response_obj, log_context, litellm_model_prefix)
     if not requested_model:

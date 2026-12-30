@@ -138,6 +138,7 @@ from litellm.types.utils import (
     CachingDetails,
     Delta,
     GenericStreamingChunk,
+    ImageResponse,
     ModelResponse,
     ModelResponseStream,
     SpecialEnums,
@@ -4091,6 +4092,17 @@ class TestOverrideOpenAIResponseModel:
 
         expected_model = "gpt-4o-mini" if return_raw_model_name else "auto_router/complexity_router"
         assert response_obj["model"] == expected_model
+
+    @pytest.mark.parametrize("provider_model", [{"model": "provider-resolved-snapshot"}, {}])
+    def test_image_response_keeps_the_model_the_provider_reported(self, provider_model: dict[str, str]) -> None:
+        result: Final = _override_openai_response_model(
+            response_obj=ImageResponse(created=1788457009, data=[{"b64_json": "/9j/4AAQSkZJRg=="}], **provider_model),
+            requested_model="public-alias",
+            log_context="test_context",
+        )
+
+        served: Final = result.model_dump()
+        assert {key: served[key] for key in served if key == "model"} == provider_model, served
 
     @pytest.mark.parametrize("as_dict", [False, True])
     @pytest.mark.parametrize(
