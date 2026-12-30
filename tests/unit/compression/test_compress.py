@@ -590,14 +590,8 @@ def test_a_character_cut_keeps_the_same_bytes_as_the_conversation_grows() -> Non
     assert cuts[0] == cuts[1], "a provider's prompt cache only matches a cut that stays byte-identical"
 
 
-@pytest.mark.parametrize(
-    ("stub_attachments_past_tokens", "cut_by_characters"),
-    [(1_000_000, False), (1_000, True)],
-    ids=["request_fits_the_window", "request_could_overflow"],
-)
-def test_a_route_that_cannot_read_a_cut_back_cuts_a_long_line_only_when_the_request_could_overflow(
-    stub_attachments_past_tokens: int, cut_by_characters: bool
-) -> None:
+@pytest.mark.parametrize("cuts_by_characters", [True, False])
+def test_a_one_line_message_is_cut_by_characters_only_where_the_caller_allows_it(cuts_by_characters: bool) -> None:
     result: Final = compress(
         [
             {"role": "user", "content": _ONE_LINE_RECORDS},
@@ -608,11 +602,11 @@ def test_a_route_that_cannot_read_a_cut_back_cuts_a_long_line_only_when_the_requ
         call_type=CallTypes.anthropic_messages,
         compression_trigger=5_000,
         compression_target=_CUT_TARGET,
-        stub_attachments_past_tokens=stub_attachments_past_tokens,
         drops_left_out_tool_exchanges=True,
+        cuts_by_characters=cuts_by_characters,
     )
 
-    assert (result["messages"][0]["content"] != _ONE_LINE_RECORDS) is cut_by_characters
+    assert (result["messages"][0]["content"] != _ONE_LINE_RECORDS) is cuts_by_characters
 
 
 def test_a_multi_line_message_is_still_cut_at_line_breaks() -> None:

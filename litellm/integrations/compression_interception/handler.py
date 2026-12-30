@@ -245,7 +245,9 @@ class CompressionInterceptionLogger(CustomLogger):
             or _read_back_breaks_thinking(catalog_model, kwargs, binds_thinking)
         )
 
-        async def compress_request(drops_left_out_tool_exchanges: bool, trigger: int) -> CompressedResult:
+        async def compress_request(
+            drops_left_out_tool_exchanges: bool, trigger: int, cuts_by_characters: bool
+        ) -> CompressedResult:
             return await asyncify(compress)(
                 messages=messages,
                 model=model,
@@ -261,25 +263,28 @@ class CompressionInterceptionLogger(CustomLogger):
                 thinking_block_binding=thinking_block_binding if isinstance(thinking_block_binding, bool) else None,
                 stub_attachments_past_tokens=int(context_window * _COUNTED_SHARE_OF_CONTEXT_WINDOW),
                 drops_left_out_tool_exchanges=drops_left_out_tool_exchanges,
+                cuts_by_characters=cuts_by_characters,
             )
 
         # The local count never reads above the provider's, so a request it puts past the window is one the provider
         # rejects. That request is compressed as before #61439, dropping left-out tool exchanges: one on a route
         # left whole below that size, and one whose kept tool calls alone still overflow the window. A route left
-        # whole cannot answer a read-back, so its request is never offered the retrieval tool.
+        # whole cannot answer a read-back, so its request is never offered the retrieval tool. A GitHub Copilot
+        # request cannot read a cut back either, so its messages are cut by characters only on that second pass.
         first_pass: Final = await compress_request(
             drops_left_out_tool_exchanges=not reads_back or left_whole_until_overflow,
             trigger=max(self.compression_trigger, context_window)
             if left_whole_until_overflow
             else self.compression_trigger,
+            cuts_by_characters=reads_back,
         )
-        still_overflows: Final = (
-            reads_back
-            and not left_whole_until_overflow
-            and _counts_past(first_pass.get("compressed_tokens"), context_window)
+        still_overflows: Final = not left_whole_until_overflow and _counts_past(
+            first_pass.get("compressed_tokens"), context_window
         )
         compressed: Final = (
-            await compress_request(drops_left_out_tool_exchanges=True, trigger=self.compression_trigger)
+            await compress_request(
+                drops_left_out_tool_exchanges=True, trigger=self.compression_trigger, cuts_by_characters=True
+            )
             if still_overflows
             else first_pass
         )

@@ -716,15 +716,6 @@ def _stub_every_tool_result(
     return reduce(stub_next, result_indices, empty)[1]
 
 
-def _cuts_by_characters(original_tokens: int, past_tokens: int | None, drops_left_out_tool_exchanges: bool) -> bool:
-    """
-    A character cut on a route that cannot read it back loses the middle for
-    good, so there it runs only once the request could overflow the window,
-    where sending the message whole would fail anyway.
-    """
-    return not drops_left_out_tool_exchanges or (past_tokens is not None and original_tokens > past_tokens)
-
-
 def _stubs_attachments(original_tokens: int, past_tokens: int | None, drops_left_out_tool_exchanges: bool) -> bool:
     return drops_left_out_tool_exchanges or (past_tokens is not None and original_tokens > past_tokens)
 
@@ -886,6 +877,7 @@ def compress(
     thinking_block_binding: bool | None = None,
     stub_attachments_past_tokens: int | None = None,
     drops_left_out_tool_exchanges: bool = False,
+    cuts_by_characters: bool = True,
 ) -> CompressedResult:
     """
     Compress a list of messages by replacing low-relevance content with stubs.
@@ -929,6 +921,10 @@ def compress(
             left-out tool calls, for a route with no live proof of the newer behavior. A
             left-out tool exchange is dropped whole, attachments and server tool turns get
             no special handling, and a result that saves nothing is still returned.
+        cuts_by_characters: Cut a relevant message by characters when its lines are too
+            long for the line cut, as with minified JSON. A route that cannot read a cut
+            back passes False until the request would otherwise overflow, since the cut
+            middle is lost for good there.
 
     Returns:
         A ``CompressedResult`` dict containing compressed messages, token
@@ -987,6 +983,7 @@ def compress(
                 base_model=base_model,
                 stub_attachments_past_tokens=stub_attachments_past_tokens,
                 drops_left_out_tool_exchanges=drops_left_out_tool_exchanges,
+                cuts_by_characters=cuts_by_characters,
             )
 
         return _compress_around_replayed_thinking(
@@ -1096,9 +1093,7 @@ def compress(
         tool_exchange_costs=tool_exchange_costs,
         notes_removed_parts=not drops_left_out_tool_exchanges,
         kept_whole_for_content=attachments_kept_whole | server_tool_turns,
-        cuts_by_characters=_cuts_by_characters(
-            original_tokens, stub_attachments_past_tokens, drops_left_out_tool_exchanges
-        ),
+        cuts_by_characters=cuts_by_characters,
     )
 
     # Build compressed messages and cache

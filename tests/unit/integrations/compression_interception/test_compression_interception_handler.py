@@ -965,6 +965,42 @@ async def test_a_github_copilot_request_keeps_its_tool_result_whole_and_is_offer
     assert sent == request
 
 
+_ONE_LINE_EXPORT: Final = "".join(f"record {i} shipped; " for i in range(6_000))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("max_input_tokens", "cut_by_characters"),
+    [(48_000, False), (20_000, True)],
+    ids=["request_past_half_the_window_but_fits_it", "request_past_the_window"],
+)
+async def test_a_github_copilot_request_cuts_a_long_line_by_characters_only_when_it_would_overflow(
+    max_input_tokens: int, cut_by_characters: bool
+) -> None:
+    logger: Final = CompressionInterceptionLogger(compression_trigger=5000, compression_target=2000)
+
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={
+            "model": "github_copilot/claude-sonnet-4-5",
+            "litellm_credential_name": "copilot-team",
+            "github_copilot_auth_type": "per_user_oauth",
+            "model_info": {"max_input_tokens": max_input_tokens},
+            "messages": [
+                *({"role": "user", "content": f"chit chat about weather number {i} " * 200} for i in range(3)),
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": _ONE_LINE_EXPORT},
+                {"role": "assistant", "content": "got it"},
+                {"role": "user", "content": "which record shipped"},
+            ],
+        },
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    assert sent is not None
+    sent_texts: Final = [str(message.get("content")) for message in _MESSAGES.validate_python(sent["messages"])]
+    assert (_ONE_LINE_EXPORT not in sent_texts) is cut_by_characters
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("thinks_by_default", [False, True])
 async def test_a_streamed_request_reads_stubs_back_unless_its_model_thinks_by_default(
