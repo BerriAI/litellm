@@ -9,6 +9,8 @@ import pytest
 import respx
 
 import litellm
+from litellm.exceptions import UnsupportedParamsError
+from litellm.utils import ProviderConfigManager
 
 MODEL: Final = "minimax/MiniMax-M3.1-Flash"
 API_BASE: Final = "https://api.minimax.cn/v1"
@@ -119,3 +121,27 @@ async def test_minimax_responses_can_still_use_the_chat_bridge(minimax_env: None
     )
 
     assert chat_route.called is True
+
+
+@pytest.mark.asyncio
+async def test_minimax_responses_refuse_to_cancel(minimax_env: None, respx_mock: respx.MockRouter) -> None:
+    route = respx_mock.post(f"{API_BASE}/responses/resp_minimax/cancel").mock(
+        return_value=httpx.Response(200, json=responses_body())
+    )
+
+    with pytest.raises(UnsupportedParamsError):
+        await litellm.acancel_responses(
+            response_id="resp_minimax",
+            custom_llm_provider="minimax",
+            api_base=API_BASE,
+            api_key="minimax-test-key",
+        )
+
+    assert route.called is False
+
+
+def test_minimax_responses_do_not_open_a_native_websocket(minimax_env: None) -> None:
+    config = ProviderConfigManager.get_provider_responses_api_config("minimax", MODEL, API_BASE)
+
+    assert config is not None
+    assert config.supports_native_websocket() is False
