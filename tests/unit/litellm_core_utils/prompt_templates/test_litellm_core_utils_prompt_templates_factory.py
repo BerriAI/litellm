@@ -968,10 +968,38 @@ async def test_bedrock_converse_replays_reasoning_to_claude_only_as_base64_of_cl
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
+async def test_bedrock_converse_never_replays_responses_api_encrypted_reasoning_to_openai_gpt(use_async: bool):
+    """Only the redactedContent Converse itself returned goes back to GPT. Reasoning the Responses API encrypted
+    for OpenAI reached Bedrock through the bridge and was never minted by it."""
+    block: Final = {"type": "redacted_thinking", "data": encrypted_reasoning_signature("gAAAA_1")}
+    messages: Final = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello", "thinking_blocks": [block]},
+        {"role": "user", "content": "again"},
+    ]
+    model: Final = "us.openai.gpt-6-luna"
+
+    result: Final = (
+        await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(
+            messages=messages, model=model, llm_provider="bedrock"
+        )
+        if use_async
+        else _bedrock_converse_messages_pt(messages=messages, model=model, llm_provider="bedrock")
+    )
+
+    assert next(m["content"] for m in result if m["role"] == "assistant") == [{"text": "hello"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize(
     "model, final_text",
-    [("us.anthropic.claude-sonnet-4-6", "Leaves fall"), ("us.amazon.nova-pro-v1:0", "Leaves fall \n")],
-    ids=["claude", "nova"],
+    [
+        ("us.anthropic.claude-sonnet-4-6", "Leaves fall"),
+        ("us.amazon.nova-pro-v1:0", "Leaves fall \n"),
+        ("us.openai.gpt-6-luna", "Leaves fall \n"),
+    ],
+    ids=["claude", "nova", "gpt"],
 )
 async def test_bedrock_converse_strips_trailing_whitespace_from_a_final_assistant_turn_for_claude_only(
     use_async: bool, model: str, final_text: str
@@ -1031,8 +1059,9 @@ def test_translate_thinking_blocks_keeps_dropping_redacted_data_when_called_the_
     ) == [{"reasoningContent": {"reasoningText": {"text": ""}}}]
 
 
+@pytest.mark.parametrize("model", ["us.anthropic.claude-sonnet-4-6", "us.openai.gpt-6-luna"])
 @pytest.mark.parametrize("data", ["", "  "])
-def test_bedrock_converse_drops_redacted_thinking_with_blank_data(data: str):
+def test_bedrock_converse_drops_redacted_thinking_with_blank_data(data: str, model: str):
     """Bedrock 400s on a blank redactedContent, so a redacted block with no payload is dropped, not sent."""
     messages: Final = [
         {"role": "user", "content": "hi"},
@@ -1044,9 +1073,7 @@ def test_bedrock_converse_drops_redacted_thinking_with_blank_data(data: str):
         {"role": "user", "content": "again"},
     ]
 
-    result: Final = _bedrock_converse_messages_pt(
-        messages=messages, model="us.anthropic.claude-sonnet-4-6", llm_provider="bedrock"
-    )
+    result: Final = _bedrock_converse_messages_pt(messages=messages, model=model, llm_provider="bedrock")
 
     assistant_content: Final = next(m["content"] for m in result if m["role"] == "assistant")
     assert assistant_content == [{"text": "hello"}]
@@ -2528,6 +2555,123 @@ async def test_bedrock_process_image_async_factory():
 
     assert content_block["document"]["format"] == "pdf"
     assert content_block["document"]["source"] == {"bytes": image_url.partition("base64,")[2]}
+
+
+@pytest.mark.parametrize(
+    ("image_url", "reason"),
+    [
+        ("data:text/plain;base64,QUJD,REVG", "cannot read this base64 data URL"),
+        ("data:image/png;base64", "cannot read this base64 data URL"),
+        (
+            "data:text/plain;base64,TGluZSAx... (litellm_truncated skipped 9 chars. Full, untruncated data) ...IGVuZA==",
+            "cut to the MAX_STRING_LENGTH_PROMPT_IN_DB limit",
+        ),
+        (
+            "data:image/png;base64,iVBORw0KGgo... (litellm_truncated skipped 4096 chars.) ...RU5ErkJggg==",
+            "cut to the MAX_STRING_LENGTH_PROMPT_IN_DB limit",
+        ),
+    ],
+    ids=["comma_inside_the_data", "no_comma", "stored_cut", "stored_cut_with_one_comma"],
+)
+def test_bedrock_converse_answers_400_for_a_base64_data_url_it_cannot_split(image_url: str, reason: str):
+    with respx.mock(assert_all_called=False) as router:
+        bedrock: Final = router.post(url__regex=r"https://bedrock-runtime\..*").mock(
+            return_value=httpx.Response(200, json={})
+        )
+        with pytest.raises(litellm.BadRequestError, match=reason) as refusal:
+            litellm.completion(
+                model="bedrock/converse/us.anthropic.claude-sonnet-5-6",
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "What does this say?"},
+                            {"type": "image_url", "image_url": {"url": image_url}},
+                        ],
+                    }
+                ],
+                aws_access_key_id="test-access-key-id",
+                aws_secret_access_key="test-secret-access-key",
+                aws_region_name="us-east-1",
+                num_retries=0,
+            )
+
+    assert refusal.value.status_code == 400
+    assert not bedrock.called
+
+
+def test_bedrock_converse_fetches_an_image_link_whose_path_says_base64(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    png: Final = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    )
+    converse_answer: Final = {
+        "output": {"message": {"role": "assistant", "content": [{"text": "A logo."}]}},
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 5, "outputTokens": 2, "totalTokens": 7},
+    }
+    with respx.mock(assert_all_called=False) as router:
+        image: Final = router.get("https://cdn.example.com/base64/logo.png").mock(
+            return_value=httpx.Response(200, content=png, headers={"content-type": "image/png"})
+        )
+        bedrock: Final = router.post(url__regex=r"https://bedrock-runtime\..*").mock(
+            return_value=httpx.Response(200, json=converse_answer)
+        )
+        litellm.completion(
+            model="bedrock/converse/us.anthropic.claude-sonnet-5-6",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "What does this show?"},
+                        {"type": "image_url", "image_url": {"url": "https://cdn.example.com/base64/logo.png"}},
+                    ],
+                }
+            ],
+            aws_access_key_id="test-access-key-id",
+            aws_secret_access_key="test-secret-access-key",
+            aws_region_name="us-east-1",
+            num_retries=0,
+        )
+
+    assert image.called
+    assert base64.b64encode(png).decode() in bedrock.calls.last.request.content.decode()
+
+
+def test_bedrock_converse_reads_a_data_url_whose_parameters_name_a_link():
+    png: Final = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    )
+    converse_answer: Final = {
+        "output": {"message": {"role": "assistant", "content": [{"text": "A dot."}]}},
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 5, "outputTokens": 2, "totalTokens": 7},
+    }
+    data_url: Final = "data:image/png;src=https://cdn.example.com/dot.png;base64," + base64.b64encode(png).decode()
+    with respx.mock(assert_all_called=False) as router:
+        link: Final = router.get(url__regex=r"https://cdn\.example\.com/.*").mock(return_value=httpx.Response(404))
+        bedrock: Final = router.post(url__regex=r"https://bedrock-runtime\..*").mock(
+            return_value=httpx.Response(200, json=converse_answer)
+        )
+        litellm.completion(
+            model="bedrock/converse/us.anthropic.claude-sonnet-5-6",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "What does this show?"},
+                        {"type": "image_url", "image_url": {"url": data_url}},
+                    ],
+                }
+            ],
+            aws_access_key_id="test-access-key-id",
+            aws_secret_access_key="test-secret-access-key",
+            aws_region_name="us-east-1",
+            num_retries=0,
+        )
+
+    assert not link.called
+    assert base64.b64encode(png).decode() in bedrock.calls.last.request.content.decode()
 
 
 def test_unpack_defs_resolves_nested_ref_inside_anyof_items():

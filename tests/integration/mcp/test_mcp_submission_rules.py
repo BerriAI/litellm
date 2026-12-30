@@ -150,7 +150,7 @@ def test_team_submission_missing_a_required_field_is_rejected_and_complete_one_i
 
 def test_a_rule_naming_the_accounts_field_is_an_unknown_field_name(gateway: Gateway) -> None:
     with mcp_peer() as peer, _submission_rules_lock(), gateway.scenario() as scenario:
-        updated: Final = _set_submission_rules(gateway, ("additional_auth",))
+        updated: Final = _set_submission_rules(gateway, ("auth_profiles",))
         scenario.cleanups.callback(_delete_submission_rules, gateway)
         assert updated.status_code == 200, updated.text
 
@@ -165,8 +165,6 @@ def test_a_rule_naming_the_accounts_field_is_an_unknown_field_name(gateway: Gate
 
         eventually(
             submit,
-            lambda response: (
-                response.status_code == 500 and "unknown field names: ['additional_auth']" in response.text
-            ),
+            lambda response: response.status_code == 500 and "unknown field names: ['auth_profiles']" in response.text,
             seconds=30,
         )

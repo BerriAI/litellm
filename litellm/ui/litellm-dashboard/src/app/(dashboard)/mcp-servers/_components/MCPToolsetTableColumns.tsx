@@ -38,12 +38,13 @@ export function toolsetEndpointUrl(toolsetName: string): string {
 
 interface ToolsetRowActionsProps {
   toolset: MCPToolset;
-  isAdmin: boolean;
+  canUpdate: boolean;
+  canDelete: boolean;
   onEditClick: (toolset: MCPToolset) => void;
   onDeleteClick: (toolsetId: string) => void;
 }
 
-function ToolsetRowActions({ toolset, isAdmin, onEditClick, onDeleteClick }: ToolsetRowActionsProps) {
+function ToolsetRowActions({ toolset, canUpdate, canDelete, onEditClick, onDeleteClick }: ToolsetRowActionsProps) {
   const { t } = useTranslation();
   return (
     <DropdownMenu>
@@ -74,22 +75,22 @@ function ToolsetRowActions({ toolset, isAdmin, onEditClick, onDeleteClick }: Too
           <Copy />
           {t("mcpServers.toolsetTableColumns.actions.copyId")}
         </DropdownMenuItem>
-        {isAdmin && (
-          <>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem data-testid="toolset-action-edit" onClick={() => onEditClick(toolset)}>
-              <Pencil />
-              {t("mcpServers.toolsetTableColumns.actions.edit")}
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              variant="destructive"
-              data-testid="toolset-action-delete"
-              onClick={() => onDeleteClick(toolset.toolset_id)}
-            >
-              <Trash2 />
-              {t("mcpServers.toolsetTableColumns.actions.delete")}
-            </DropdownMenuItem>
-          </>
+        {(canUpdate || canDelete) && <DropdownMenuSeparator />}
+        {canUpdate && (
+          <DropdownMenuItem data-testid="toolset-action-edit" onClick={() => onEditClick(toolset)}>
+            <Pencil />
+            {t("mcpServers.toolsetTableColumns.actions.edit")}
+          </DropdownMenuItem>
+        )}
+        {canDelete && (
+          <DropdownMenuItem
+            variant="destructive"
+            data-testid="toolset-action-delete"
+            onClick={() => onDeleteClick(toolset.toolset_id)}
+          >
+            <Trash2 />
+            {t("mcpServers.toolsetTableColumns.actions.delete")}
+          </DropdownMenuItem>
         )}
       </DropdownMenuContent>
     </DropdownMenu>
@@ -97,7 +98,8 @@ function ToolsetRowActions({ toolset, isAdmin, onEditClick, onDeleteClick }: Too
 }
 
 interface MCPToolsetTableColumnsDeps {
-  isAdmin: boolean;
+  canUpdate: boolean;
+  canDelete: boolean;
   serverPrefixById: Map<string, string>;
   onEditClick: (toolset: MCPToolset) => void;
   onDeleteClick: (toolsetId: string) => void;
@@ -105,7 +107,8 @@ interface MCPToolsetTableColumnsDeps {
 }
 
 export const getMCPToolsetTableColumns = ({
-  isAdmin,
+  canUpdate,
+  canDelete,
   serverPrefixById,
   onEditClick,
   onDeleteClick,
@@ -135,7 +138,7 @@ export const getMCPToolsetTableColumns = ({
         title={row.original.toolset_name}
         subtitle={toolsetEndpointUrl(row.original.toolset_name)}
         className="max-w-80"
-        onClick={isAdmin ? () => onEditClick(row.original) : undefined}
+        onClick={canUpdate ? () => onEditClick(row.original) : undefined}
       />
     ),
   },
@@ -201,7 +204,8 @@ export const getMCPToolsetTableColumns = ({
       <div className="flex justify-end">
         <ToolsetRowActions
           toolset={row.original}
-          isAdmin={isAdmin}
+          canUpdate={canUpdate}
+          canDelete={canDelete}
           onEditClick={onEditClick}
           onDeleteClick={onDeleteClick}
         />

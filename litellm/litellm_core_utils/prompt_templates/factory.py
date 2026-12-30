@@ -33,7 +33,12 @@ import litellm.types
 import litellm.types.llms
 from litellm import verbose_logger
 from litellm._uuid import uuid
-from litellm.constants import MAX_IMAGE_URL_DOWNLOAD_SIZE_MB, REDACTED_BY_LITELLM
+from litellm.constants import (
+    LITELLM_TRUNCATED_PAYLOAD_FIELD,
+    LITELLM_TRUNCATION_MARKER_PATTERN,
+    MAX_IMAGE_URL_DOWNLOAD_SIZE_MB,
+    REDACTED_BY_LITELLM,
+)
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.cloud_storage_security import is_s3_uri
 from litellm.litellm_core_utils.core_helpers import (
@@ -42,6 +47,7 @@ from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     require_attributes,
 )
+from litellm.litellm_core_utils.prompt_templates.file_id_utils import get_format_from_file_id
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     anthropic_system_messages,
     find_anthropic_server_tool_result,
@@ -106,6 +112,12 @@ from .common_utils import (
 )
 from .image_handling import convert_url_to_base64, is_pdf_media_type
 from .json_schema_utils import schema_with_root_ref_resolved, schema_without_unreferenced_defs
+from .reasoning_utils import (
+    converse_reasoning_signature_signers,
+    converse_redacted_reasoning_signers,
+    is_converse_reasoning_signature,
+    is_converse_signed_redacted_reasoning,
+)
 from .tool_call_json_repair import parse_tool_call_arguments_object
 
 if TYPE_CHECKING:
@@ -1613,6 +1625,12 @@ def _gemini_media_format(fields: Mapping[str, object]) -> str | None:
     return hint if isinstance(hint, str) else None
 
 
+def gemini_file_detail(part: Mapping[str, object]) -> str | None:
+    file: Final = {**part, **(as_str_mapping(part.get("file")) or {})}
+    detail: Final = file.get("resolution") or file.get("detail")
+    return detail if isinstance(detail, str) else None
+
+
 def _gemini_media_processing(fields: Mapping[str, object]) -> str | None:
     processing: Final = fields.get("processing")
     return processing.upper() if isinstance(processing, str) and processing else None
@@ -1697,11 +1715,10 @@ def gemini_media_source(content: Mapping[str, object], *, prefer_file_id: bool =
     if source is None:
         return None
     file_format: Final = _gemini_media_format(file)
-    file_detail: Final = file.get("resolution") or file.get("detail")
     return GeminiMediaSource(
         url=_gemini_inline_url(source, file_format) if source == file_data else source,
         format=file_format,
-        detail=file_detail if isinstance(file_detail, str) else None,
+        detail=gemini_file_detail(content),
         video_metadata=as_str_mapping(file.get("video_metadata")),
         inline_in_tool_result=source == file_data,
         document_metadata=as_str_mapping(file.get("document_metadata")),
@@ -2978,6 +2995,26 @@ def anthropic_infer_file_id_content_type(
         return "container_upload"
 
 
+def _anthropic_file_id_block_type(
+    file_id: str, format: str | None
+) -> Literal["document", "image", "document_url", "container_upload"]:
+    return (
+        select_anthropic_content_block_type_for_file(format)
+        if format
+        else anthropic_infer_file_id_content_type(file_id)
+    )
+
+
+def becomes_anthropic_container_upload(part: object) -> bool:
+    fields: Final = as_str_mapping(part)
+    file: Final = as_str_mapping(fields.get("file")) if fields is not None and fields.get("type") == "file" else None
+    file_id: Final = file.get("file_id") if file is not None and not file.get("file_data") else None
+    if file is None or not isinstance(file_id, str) or not file_id:
+        return False
+    format: Final = file.get("format", get_format_from_file_id(file_id))
+    return _anthropic_file_id_block_type(file_id, format if isinstance(format, str) else None) == "container_upload"
+
+
 def anthropic_process_openai_file_message(
     message: ChatCompletionFileObject,
 ) -> AnthropicMessagesDocumentParam | AnthropicMessagesImageParam | AnthropicMessagesContainerUploadParam:
@@ -3007,11 +3044,7 @@ def anthropic_process_openai_file_message(
         )
         return anthropic_document_param
     elif file_id:
-        content_block_type: Final = (
-            select_anthropic_content_block_type_for_file(format)
-            if format
-            else anthropic_infer_file_id_content_type(file_id)
-        )
+        content_block_type: Final = _anthropic_file_id_block_type(file_id, format)
         return_block_param: (
             AnthropicMessagesDocumentParam | AnthropicMessagesImageParam | AnthropicMessagesContainerUploadParam | None
         ) = None
@@ -5036,6 +5069,8 @@ import httpx
 
 from litellm.types.llms.bedrock import (
     BedrockConverseReasoningContentBlock,
+    BedrockConverseReasoningSigner,
+    BedrockConverseReasoningTarget,
     BedrockConverseReasoningTextBlock,
     BedrockToolSpec,
     SearchResultBlock,
@@ -5069,6 +5104,19 @@ def parse_mime_type(base64_data: str) -> str | None:
 
 
 _parse_mime_type = parse_mime_type
+
+
+_STORED_CUT_MARKER: Final = re.compile(LITELLM_TRUNCATION_MARKER_PATTERN)
+_STORED_CUT_DATA_URL_MESSAGE: Final = (
+    "Bedrock Converse cannot send this file or image, because LiteLLM stored it in its spend logs cut to the "
+    "MAX_STRING_LENGTH_PROMPT_IN_DB limit. Send the file again, which for a previous_response_id follow-up means "
+    "sending the whole conversation in input without previous_response_id, or ask the proxy admin to raise "
+    "MAX_STRING_LENGTH_PROMPT_IN_DB."
+)
+_UNREADABLE_DATA_URL_MESSAGE: Final = (
+    "Bedrock Converse cannot read this base64 data URL. "
+    "Send it as `data:<media type>;base64,<data>`, with exactly one comma, right before the data."
+)
 
 
 class BedrockImageProcessor:
@@ -5125,7 +5173,11 @@ class BedrockImageProcessor:
     @staticmethod
     def _parse_base64_image(image_url: str) -> tuple[str, str, str]:
         """Parse base64 encoded image data."""
-        image_metadata, img_without_base_64 = image_url.split(",")
+        if LITELLM_TRUNCATED_PAYLOAD_FIELD in image_url and _STORED_CUT_MARKER.search(image_url):
+            raise litellm.BadRequestError(message=_STORED_CUT_DATA_URL_MESSAGE, model="", llm_provider="bedrock")
+        image_metadata, separator, img_without_base_64 = image_url.partition(",")
+        if not separator or "," in img_without_base_64:
+            raise litellm.BadRequestError(message=_UNREADABLE_DATA_URL_MESSAGE, model="", llm_provider="bedrock")
 
         # Extract MIME type using regular expression
         mime_type_match: Final = re.match(r"data:(.*?);base64", image_metadata)
@@ -5319,7 +5371,7 @@ class BedrockImageProcessor:
 
         if is_s3_uri(image_url):
             return cls._create_s3_block(image_url, format, bucket_owner)
-        if "base64" in image_url:
+        if "base64" in image_url and not image_url.startswith(("http://", "https://")):
             img_bytes, mime_type, image_format = cls._parse_base64_image(image_url)
         elif "http://" in image_url or "https://" in image_url:
             img_bytes, mime_type = BedrockImageProcessor.get_image_details(image_url)
@@ -5342,7 +5394,7 @@ class BedrockImageProcessor:
 
         if is_s3_uri(image_url):
             return cls._create_s3_block(image_url, format, bucket_owner)
-        if "base64" in image_url:
+        if "base64" in image_url and not image_url.startswith(("http://", "https://")):
             img_bytes, mime_type, image_format = cls._parse_base64_image(image_url)
         elif "http://" in image_url or "https://" in image_url:
             img_bytes, mime_type = await BedrockImageProcessor.get_image_details_async(image_url)
@@ -6567,8 +6619,8 @@ class BedrockConverseMessagesProcessor:
         model_info: Mapping[str, object] | None = None,
     ) -> list[BedrockMessageBlock]:
         from litellm.llms.bedrock.common_utils import (
-            bedrock_converse_accepts_redacted_thinking,
             bedrock_converse_reads_tool_result_status,
+            bedrock_converse_reasoning_target,
             bedrock_converse_rejects_assistant_prefill,
             bedrock_converse_rejects_signed_thinking,
         )
@@ -6576,7 +6628,7 @@ class BedrockConverseMessagesProcessor:
         contents: list[BedrockMessageBlock] = []
         answered_tool_results: Final[dict[str, _AnsweredBedrockToolResult]] = {}  # mutable-ok: tracked across turns
         msg_i = 0
-        to_claude: Final = bedrock_converse_accepts_redacted_thinking(model, base_model)
+        reasoning_target: Final = bedrock_converse_reasoning_target(model, base_model, model_info)
         drop_signed_thinking: Final = bedrock_converse_rejects_signed_thinking(model, base_model)
         reads_tool_status: Final = functools.cache(
             functools.partial(bedrock_converse_reads_tool_result_status, model, base_model, model_info)
@@ -6777,7 +6829,7 @@ class BedrockConverseMessagesProcessor:
                         ()
                         if _written_content is not None
                         else _thinking_in_replay_order(_assistant_content, thinking_blocks),
-                        to_claude=to_claude,
+                        reasoning_target=reasoning_target,
                         drop_signed=drop_signed_thinking,
                     )
                 )
@@ -6797,7 +6849,7 @@ class BedrockConverseMessagesProcessor:
                                 assistants_parts = BedrockConverseMessagesProcessor.add_thinking_blocks_to_assistant_content(
                                     thinking_blocks=BedrockConverseMessagesProcessor.translate_thinking_blocks_to_reasoning_content_blocks(
                                         (_written_thinking,),
-                                        to_claude=to_claude,
+                                        reasoning_target=reasoning_target,
                                         drop_signed=drop_signed_thinking,
                                     ),
                                     assistant_parts=assistants_parts,
@@ -6833,7 +6885,10 @@ class BedrockConverseMessagesProcessor:
                             model_info=model_info,
                         )
                         if _cache_point_block is not None and BedrockConverseMessagesProcessor.keeps_cache_point(
-                            element, drop_params=drop_params, drop_signed=drop_signed_thinking
+                            element,
+                            drop_params=drop_params,
+                            reasoning_target=reasoning_target,
+                            drop_signed=drop_signed_thinking,
                         ):
                             assistants_parts.append(_cache_point_block)
                     assistant_content.extend(assistants_parts)
@@ -6890,7 +6945,7 @@ class BedrockConverseMessagesProcessor:
         converse_messages: Final = _ensure_document_messages_have_text(
             _rename_duplicate_bedrock_document_names(contents)
         )
-        if not (to_claude and converse_messages):
+        if not (reasoning_target == "claude" and converse_messages):
             return converse_messages
         return [*converse_messages[:-1], _assistant_turn_rstripped(converse_messages[-1])]
 
@@ -6898,48 +6953,84 @@ class BedrockConverseMessagesProcessor:
     def translate_thinking_blocks_to_reasoning_content_blocks(
         thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
         *,
-        to_claude: bool = False,
+        reasoning_target: BedrockConverseReasoningTarget = "other",
         drop_signed: bool = False,
     ) -> list[BedrockContentBlock]:
         return [
             BedrockContentBlock(
                 reasoningContent=BedrockConverseMessagesProcessor._to_reasoning_content_block(
-                    thinking_block, to_claude=to_claude
+                    thinking_block, reasoning_target=reasoning_target
                 )
             )
             for thinking_block in thinking_blocks
-            if not (to_claude and is_encrypted_reasoning_block(thinking_block))
-            and not (drop_signed and BedrockConverseMessagesProcessor._is_signed(thinking_block))
+            if not (reasoning_target == "claude" and is_encrypted_reasoning_block(thinking_block))
+            and BedrockConverseMessagesProcessor._keeps_signature(
+                thinking_block, reasoning_target=reasoning_target, drop_signed=drop_signed
+            )
         ]
 
     @staticmethod
-    def keeps_cache_point(element: object, *, drop_params: bool, drop_signed: bool) -> bool:
+    def keeps_cache_point(
+        element: object,
+        *,
+        drop_params: bool,
+        reasoning_target: BedrockConverseReasoningTarget,
+        drop_signed: bool,
+    ) -> bool:
         match _as_thinking_block(element):
             case None:
                 return True
             case thinking_block:
-                return not (
-                    drop_params or (drop_signed and BedrockConverseMessagesProcessor._is_signed(thinking_block))
+                return not drop_params and BedrockConverseMessagesProcessor._keeps_signature(
+                    thinking_block, reasoning_target=reasoning_target, drop_signed=drop_signed
                 )
 
     @staticmethod
-    def _is_signed(thinking_block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock) -> bool:
+    def _keeps_signature(
+        thinking_block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock,
+        *,
+        reasoning_target: BedrockConverseReasoningTarget,
+        drop_signed: bool,
+    ) -> bool:
         match thinking_block:
+            case {"signature": str() as signature} if signature:
+                return BedrockConverseMessagesProcessor._replays_signature(
+                    signature, reasoning_target=reasoning_target, drop_signed=drop_signed
+                )
             case {"signature": signature} if signature:
-                return True
+                return not (drop_signed or isinstance(reasoning_target, BedrockConverseReasoningSigner))
             case _:
-                return False
+                return True
+
+    @staticmethod
+    def _replays_signature(
+        signature: str, *, reasoning_target: BedrockConverseReasoningTarget, drop_signed: bool
+    ) -> bool:
+        match reasoning_target:
+            case BedrockConverseReasoningSigner(name=signer):
+                signers: Final = converse_reasoning_signature_signers(signature)
+                return signers is not None and signer in signers
+            case "claude":
+                return not is_converse_reasoning_signature(signature)
+            case _:
+                return not drop_signed
 
     @staticmethod
     def _to_reasoning_content_block(
         thinking_block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock,
         *,
-        to_claude: bool,
+        reasoning_target: BedrockConverseReasoningTarget,
     ) -> BedrockConverseReasoningContentBlock:
-        match thinking_block:
-            case {"type": "redacted_thinking", "data": str() as data} if to_claude and data.strip():
+        match thinking_block, reasoning_target:
+            case {"type": "redacted_thinking", "data": str() as data}, "claude" if data.strip() and not (
+                is_converse_signed_redacted_reasoning(data)
+            ):
                 return BedrockConverseReasoningContentBlock(redactedContent=converse_redacted_content(data))
-            case {"signature": signature} if signature is not None:
+            case {"type": "redacted_thinking", "data": str() as data}, BedrockConverseReasoningSigner(name=signer) if (
+                signer in converse_redacted_reasoning_signers(data)
+            ):
+                return BedrockConverseReasoningContentBlock(redactedContent=data)
+            case {"signature": signature}, _ if signature is not None:
                 return BedrockConverseReasoningContentBlock(
                     reasoningText=BedrockConverseReasoningTextBlock(
                         text=BedrockConverseMessagesProcessor._thinking_text(thinking_block), signature=signature
@@ -7095,8 +7186,8 @@ def _bedrock_converse_messages_pt(
     - Conversation blocks and tool result blocks cannot be provided in the same turn. Issue: https://github.com/BerriAI/litellm/issues/6053
     """
     from litellm.llms.bedrock.common_utils import (
-        bedrock_converse_accepts_redacted_thinking,
         bedrock_converse_reads_tool_result_status,
+        bedrock_converse_reasoning_target,
         bedrock_converse_rejects_assistant_prefill,
         bedrock_converse_rejects_signed_thinking,
     )
@@ -7104,7 +7195,7 @@ def _bedrock_converse_messages_pt(
     contents: list[BedrockMessageBlock] = []
     answered_tool_results: Final[dict[str, _AnsweredBedrockToolResult]] = {}  # mutable-ok: tracked across turns
     msg_i = 0
-    to_claude: Final = bedrock_converse_accepts_redacted_thinking(model, base_model)
+    reasoning_target: Final = bedrock_converse_reasoning_target(model, base_model, model_info)
     drop_signed_thinking: Final = bedrock_converse_rejects_signed_thinking(model, base_model)
     reads_tool_status: Final = functools.cache(
         functools.partial(bedrock_converse_reads_tool_result_status, model, base_model, model_info)
@@ -7305,7 +7396,7 @@ def _bedrock_converse_messages_pt(
                     ()
                     if _written_content is not None
                     else _thinking_in_replay_order(_assistant_content, thinking_blocks),
-                    to_claude=to_claude,
+                    reasoning_target=reasoning_target,
                     drop_signed=drop_signed_thinking,
                 )
             )
@@ -7325,7 +7416,7 @@ def _bedrock_converse_messages_pt(
                             assistants_parts = BedrockConverseMessagesProcessor.add_thinking_blocks_to_assistant_content(
                                 thinking_blocks=BedrockConverseMessagesProcessor.translate_thinking_blocks_to_reasoning_content_blocks(
                                     (_written_thinking,),
-                                    to_claude=to_claude,
+                                    reasoning_target=reasoning_target,
                                     drop_signed=drop_signed_thinking,
                                 ),
                                 assistant_parts=assistants_parts,
@@ -7362,7 +7453,10 @@ def _bedrock_converse_messages_pt(
                             model_info=model_info,
                         )
                         if _cache_point_block is not None and BedrockConverseMessagesProcessor.keeps_cache_point(
-                            element, drop_params=drop_params, drop_signed=drop_signed_thinking
+                            element,
+                            drop_params=drop_params,
+                            reasoning_target=reasoning_target,
+                            drop_signed=drop_signed_thinking,
                         ):
                             assistants_parts.append(_cache_point_block)
                 assistant_content.extend(assistants_parts)
@@ -7415,7 +7509,7 @@ def _bedrock_converse_messages_pt(
             )
 
     converse_messages: Final = _ensure_document_messages_have_text(_rename_duplicate_bedrock_document_names(contents))
-    if not (to_claude and converse_messages):
+    if not (reasoning_target == "claude" and converse_messages):
         return converse_messages
     return [*converse_messages[:-1], _assistant_turn_rstripped(converse_messages[-1])]
 
@@ -7465,7 +7559,7 @@ def add_cache_point_tool_block(
             cache_point_block: Final[CachePointBlock] = {"type": "default"}
             if isinstance(cache_control, dict) and "ttl" in cache_control:
                 ttl: Final = cache_control["ttl"]
-                if ttl in ["5m", "1h"] and bedrock_cache_point_ttl_supported(model, deployment_model):
+                if ttl in ["5m", "1h"] and bedrock_cache_point_ttl_supported(model, deployment_model, model_info):
                     cache_point_block["ttl"] = ttl
             return {"cachePoint": cache_point_block}
     return None
