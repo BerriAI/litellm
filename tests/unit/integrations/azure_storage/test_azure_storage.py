@@ -2938,11 +2938,10 @@ async def test_failed_upload_is_freed_without_waiting_for_the_garbage_collector(
         raised.append(weakref.ref(error))
         return error
 
-    async def refuse(*_args: object, **_kwargs: object) -> None:
+    async def refuse() -> None:
         raise refusal()
 
-    monkeypatch.setattr(logger, "_upload_bytes_with_account_key", refuse)
-    monkeypatch.setattr(logger, "_create_file", refuse)
+    data_lake.slow["chatcmpl-1.json"] = refuse
     monkeypatch.setattr(azure_storage_module.verbose_logger, "disabled", True)
     logger.log_queue.extend(_queued_log(kwargs, payload) for kwargs, payload in _chat_events("chatcmpl-1"))
     gc.disable()
