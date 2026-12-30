@@ -866,15 +866,18 @@ def _peer_called_names(peer: McpPeer) -> list[str]:
 ECHOED: Final = _McpResult(content=[_McpText(type="text", text='{"probe": "policy"}')], isError=False)
 
 
-def _assert_mcp_refused(gateway: Gateway, peer: McpPeer, key: str, identity: str, alias: str, tool: str) -> None:
+def _assert_mcp_refused(
+    gateway: Gateway, peer: McpPeer, key: str, identity: str, alias: str, tool: str, blocked: str | None = None
+) -> None:
     peer.drain()
+    named: Final = tool if blocked is None else blocked
     rest: Final = _mcp_call(gateway, key, identity, tool)
     assert rest.status_code == 400, rest.text
     assert rest.json() == {
         "detail": {
             "error": "Violated tool policy",
-            "blocked_tools": [tool],
-            "message": f"Tool(s) {[tool]} are blocked by policy.",
+            "blocked_tools": [named],
+            "message": f"Tool(s) {[named]} are blocked by policy.",
             "guardrail_name": "integration-tool-policy",
             "guardrail_mode": ["pre_call", "pre_mcp_call"],
         }
@@ -902,11 +905,6 @@ def _assert_mcp_served(gateway: Gateway, peer: McpPeer, key: str, identity: str,
 def test_global_blocked_tool_policy_refuses_the_mcp_rest_and_json_rpc_call_naming_it(
     gateway: Gateway, tmp_path: Path
 ) -> None:
-    pytest.skip(
-        "BUG: with a tool_policy guardrail in mode [pre_call, pre_mcp_call], /mcp-rest/tools/call and /{alias}/mcp"
-        " tools/call run a tool whose global input_policy is blocked, because ToolPolicyGuardrail does not list"
-        " pre_mcp_call in its supported_event_hooks so it never runs on an MCP tool call"
-    )
     model: Final = "integration-tool-policy-" + uuid.uuid4().hex
     suffix: Final = uuid.uuid4().hex[:12]
     blocked: Final = f"lookup_{suffix}"
@@ -939,11 +937,6 @@ def test_global_blocked_tool_policy_refuses_the_mcp_rest_and_json_rpc_call_namin
 def test_scoped_tool_override_refuses_the_mcp_call_only_for_its_team_or_key_and_delete_restores(
     gateway: Gateway, tmp_path: Path
 ) -> None:
-    pytest.skip(
-        "BUG: a team_id or key_hash blocked override does not refuse /mcp-rest/tools/call or /{alias}/mcp tools/call"
-        " from that team or key, because ToolPolicyGuardrail does not list pre_mcp_call in its supported_event_hooks"
-        " so it never runs on an MCP tool call"
-    )
     model: Final = "integration-tool-override-" + uuid.uuid4().hex
     suffix: Final = uuid.uuid4().hex[:12]
     tool: Final = f"lookup_{suffix}"
@@ -991,6 +984,37 @@ def test_scoped_tool_override_refuses_the_mcp_call_only_for_its_team_or_key_and_
             assert removed.status_code == 200, removed.text
             assert removed.json() == {"deleted": True, "tool_name": tool}, removed.text
         assert_scopes((), (team_key, sibling_team_key, blocked_key, sibling_key))
+
+
+def test_blocking_the_name_an_mcp_tool_was_discovered_under_refuses_its_rest_and_json_rpc_calls(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    model: Final = "integration-tool-policy-" + uuid.uuid4().hex
+    suffix: Final = uuid.uuid4().hex[:12]
+    tool: Final = f"lookup_{suffix}"
+    alias: Final = "discovered" + suffix
+    with (
+        wire_server(_chat_upstream) as upstream,
+        owned_proxy(
+            gateway,
+            tmp_path,
+            {},
+            config=_tool_policy_config(tmp_path, model, upstream.url, mode=["pre_call", "pre_mcp_call"]),
+        ) as candidate,
+        candidate.scenario() as scenario,
+        scripted_peer(echo_tool(tool)) as peer,
+    ):
+        identity: Final = register_mcp(scenario, peer, alias)
+        mcp_key: Final = scenario.key(object_permission={"mcp_servers": [identity]})
+        scenario.cleanups.callback(_forget_tool, tool)
+        _assert_mcp_served(candidate, peer, mcp_key, identity, alias, tool)
+        discovered: Final = string_value(_discovered_tool(candidate, f"{alias}/{tool}")["tool_name"])
+        scenario.cleanups.callback(_forget_tool, discovered)
+        policy: Final = candidate.request(
+            "POST", "/v1/tool/policy", {"tool_name": discovered, "input_policy": "blocked"}
+        )
+        assert policy.status_code == 200, policy.text
+        _assert_mcp_refused(candidate, peer, mcp_key, identity, alias, tool, blocked=discovered)
 
 
 _TEAM_PERMISSION: Final = 'SELECT object_permission_id FROM "LiteLLM_TeamTable" WHERE team_id = %s'

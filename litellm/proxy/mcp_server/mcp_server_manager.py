@@ -74,7 +74,7 @@ from litellm.constants import (
     MCP_UPSTREAM_SESSION_SHUTDOWN_TIMEOUT_SECONDS,
 )
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
-from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
+from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY, MCP_TOOL_NAMES_KEY
 from litellm.litellm_core_utils.core_helpers import as_object_list, decoded_json_object
 from litellm.litellm_core_utils.url_utils import SSRFError, async_get_configured_url, async_safe_get, validate_url
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
@@ -266,6 +266,7 @@ from litellm.proxy.mcp_server.utils import (
     parse_admin_env_vars,
     server_answers_to,
     strip_known_server_prefix,
+    tool_policy_names,
     validate_mcp_server_name,
 )
 from litellm.proxy.middleware.per_request_root_path_middleware import (
@@ -7462,6 +7463,7 @@ class MCPServerManager:
             ),
             "litellm_logging_obj": litellm_logging_obj,
             MCP_SERVER_GUARDRAILS_KEY: list(server.guardrails or ()),
+            MCP_TOOL_NAMES_KEY: tool_policy_names(name, server),
         }
 
         try:

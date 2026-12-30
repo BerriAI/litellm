@@ -88,6 +88,8 @@ GUARDRAIL_SESSIONS_TARGET: Final = "guardrail_sessions"
 
 MCP_SERVER_GUARDRAILS_KEY: Final = "mcp_server_guardrails"
 
+MCP_TOOL_NAMES_KEY: Final = "mcp_tool_names"
+
 MCP_TOOL_CALL_EVENTS: Final = frozenset(
     {GuardrailEventHooks.pre_mcp_call, GuardrailEventHooks.during_mcp_call, GuardrailEventHooks.post_mcp_call}
 )
