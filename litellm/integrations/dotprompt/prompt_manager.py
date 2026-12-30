@@ -99,12 +99,11 @@ class PromptManager:
         # Sandboxed env: templates can come from user input via /prompts/test,
         # so we must block access to unsafe Python attributes and mutation of
         # caller-supplied mutables.
-        from jinja2 import DictLoader, select_autoescape
+        from jinja2 import DictLoader
         from jinja2.sandbox import ImmutableSandboxedEnvironment
 
         self.jinja_env = ImmutableSandboxedEnvironment(
             loader=DictLoader({}),
-            autoescape=select_autoescape(["html", "xml"]),
             # Use Handlebars-style delimiters to match Dotprompt spec
             variable_start_string="{{",
             variable_end_string="}}",

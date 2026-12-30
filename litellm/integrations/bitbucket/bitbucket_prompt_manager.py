@@ -6,7 +6,7 @@ Fetches .prompt files from BitBucket repositories and provides team-based access
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
-from jinja2 import DictLoader, select_autoescape
+from jinja2 import DictLoader
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from litellm.integrations.custom_prompt_management import CustomPromptManagement
@@ -89,7 +89,6 @@ class BitBucketTemplateManager:
         # intact. Matches the dotprompt manager's hardening.
         self.jinja_env = ImmutableSandboxedEnvironment(
             loader=DictLoader({}),
-            autoescape=select_autoescape(["html", "xml"]),
             # Use Handlebars-style delimiters to match Dotprompt spec
             variable_start_string="{{",
             variable_end_string="}}",

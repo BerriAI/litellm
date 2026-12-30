@@ -115,12 +115,11 @@ class ArizePhoenixTemplateManager:
         # proxy host. The sandbox blocks that attribute traversal while
         # leaving normal `{{ var }}` substitution intact. Matches the
         # dotprompt manager's hardening.
-        from jinja2 import DictLoader, select_autoescape
+        from jinja2 import DictLoader
         from jinja2.sandbox import ImmutableSandboxedEnvironment
 
         self.jinja_env = ImmutableSandboxedEnvironment(
             loader=DictLoader({}),
-            autoescape=select_autoescape(["html", "xml"]),
             # Use Mustache/Handlebars-style delimiters
             variable_start_string="{{",
             variable_end_string="}}",
