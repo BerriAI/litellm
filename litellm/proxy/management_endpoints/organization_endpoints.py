@@ -1568,7 +1568,7 @@ async def _save_member_with_budget(
                 "organization": {"connect": {"organization_id": organization_id}},
                 "user": {"connect": this_user}
                 if new_user is None
-                else {"connectOrCreate": {"where": this_user, "create": prisma_client.jsonify_object(new_user)}},
+                else {"connectOrCreate": {"where": this_user, "create": new_user}},
                 "litellm_budget_table": {
                     "create": {
                         "max_budget": budget.max_budget,

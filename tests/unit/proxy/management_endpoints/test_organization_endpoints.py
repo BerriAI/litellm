@@ -2543,6 +2543,7 @@ class _OrgMemberTables:
     def __init__(self, users: tuple[LiteLLM_UserTable, ...]) -> None:
         self.users = users
         self.budgets: tuple[tuple[str | None, float | None], ...] = ()
+        self.budget_authors: tuple[tuple[object, object], ...] = ()
         self.memberships: tuple[LiteLLM_OrganizationMembershipTable, ...] = ()
         self.db = SimpleNamespace(
             litellm_organizationtable=SimpleNamespace(find_unique=self._organization),
@@ -2608,6 +2609,7 @@ class _OrgMemberTables:
             }
         )
         self.users, self.budgets, self.memberships = staged.users, staged.budgets, staged.memberships
+        self.budget_authors = staged.budget_authors
         return saved.model_copy(update={"user": await self._user_by_id({"user_id": user_id})})
 
     async def _memberships(self, where: dict[str, object]) -> list[LiteLLM_OrganizationMembershipTable]:
@@ -2631,12 +2633,10 @@ class _OrgMemberTables:
         self.users = (*self.users, user)
         return user
 
-    def jsonify_object(self, data: Mapping[str, object]) -> dict[str, object]:
-        return dict(data)
-
     async def _create_budget(self, data: dict[str, object]) -> str:
         budget_id: Final = f"budget-{len(self.budgets) + 1}"
         self.budgets = (*self.budgets, (budget_id, cast(float, data["max_budget"])))
+        self.budget_authors = (*self.budget_authors, (data["created_by"], data["updated_by"]))
         return budget_id
 
 
@@ -2862,6 +2862,7 @@ async def test_a_new_user_is_saved_with_their_budget_and_membership(monkeypatch:
 
     [user], [(budget_id, max_budget)], [membership] = tables.users, tables.budgets, tables.memberships
     assert (user.user_email, max_budget) == ("new@example.com", 7.0)
+    assert tables.budget_authors == (("admin", "admin"),)
     assert (membership.user_id, membership.budget_id) == (user.user_id, budget_id)
     assert [each.user_id for each in response.updated_users] == [user.user_id]
     assert [each.user for each in response.updated_organization_memberships] == [None]
