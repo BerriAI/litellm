@@ -3,7 +3,7 @@ import ipaddress
 import os
 import re
 import secrets
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime
 from datetime import datetime as dt
 from functools import partial
@@ -1084,9 +1084,25 @@ def _bounded_compaction_summary(
 _MAX_DEPTH_EXCEEDED: Final = "MaxDepthExceeded"
 
 
+class _WalkedMember(NamedTuple):
+    mask_credentials: bool
+
+
+def _stored_member(
+    parent: Mapping[str, object], key: str, member: object, mask_credentials: bool, keep_compaction_blocks: bool
+) -> str | None | _WalkedMember:
+    if mask_credentials and _is_request_body_credential(key, member):
+        return REDACTED_BY_LITELM_STRING
+    if key == "logprobs" and _logprobs_spell_a_token(member):
+        return None
+    bounded_summary: Final = _bounded_compaction_summary(parent, key, member, keep_compaction_blocks)
+    if bounded_summary is not None:
+        return bounded_summary
+    return _WalkedMember(mask_credentials and not _is_spend_log_content(parent, key))
+
+
 def _sanitize_request_body_for_spend_logs_payload(
     request_body: Mapping[str, object],
-    visited: set[int] | None = None,
     max_string_length_prompt_in_db: int | None = None,
     mask_credentials: bool = True,
     keep_compaction_blocks: bool = False,
@@ -1103,43 +1119,45 @@ def _sanitize_request_body_for_spend_logs_payload(
     and logprobs whose tokens join into one are dropped.
 
     A value nested more than max_depth levels below request_body is stored as _MAX_DEPTH_EXCEEDED, the cut safe_dumps
-    makes when it writes the result, so a body nested as deep as the proxy accepts never reaches Python's recursion limit.
+    makes when it writes the result. The walk takes one stack frame per level, as safe_dumps does, so a body safe_dumps
+    can store never reaches Python's recursion limit here.
     """
-    if visited is None:
-        visited = set()
-    if max_string_length_prompt_in_db is None:
-        max_string_length_prompt_in_db = _get_max_string_length_prompt_in_db()
+    max_length: Final = (
+        max_string_length_prompt_in_db
+        if max_string_length_prompt_in_db is not None
+        else _get_max_string_length_prompt_in_db()
+    )
+    visited: Final[set[int]] = set()  # mutable-ok: ids of the mappings walked so far, which cuts reference cycles
 
-    # Get the object's memory address to track visited objects
-    obj_id: Final = id(request_body)
-    if obj_id in visited:
-        return {}
-    visited.add(obj_id)
+    def _members(mapping: Mapping[str, object], mask: bool) -> Iterator[tuple[str, object, str | None | _WalkedMember]]:
+        return (
+            (key, member, _stored_member(mapping, key, member, mask, keep_compaction_blocks))
+            for key, member in mapping.items()
+            if key not in _SENSITIVE_REQUEST_BODY_KEYS
+        )
 
-    def _sanitize_value(value: object, mask_credentials: bool, levels_left: int) -> object:
+    def _walk_spend_log_body(value: object, mask: bool, levels_left: int) -> object:
         if levels_left < 0:
             return _MAX_DEPTH_EXCEEDED
-        if isinstance(value, Mapping):
-            return _sanitize_request_body_for_spend_logs_payload(
-                value, visited, max_string_length_prompt_in_db, mask_credentials, keep_compaction_blocks, levels_left
-            )
-        elif isinstance(value, list):
-            return [_sanitize_value(item, mask_credentials, levels_left - 1) for item in value]
-        elif isinstance(value, str):
-            return _truncated_for_db(_without_tokens(value), max_string_length_prompt_in_db)
+        mapping: Final = as_str_mapping(value)
+        if mapping is not None:
+            if id(mapping) in visited:
+                return {}
+            visited.add(id(mapping))
+            return {
+                key: _walk_spend_log_body(member, stored.mask_credentials, levels_left - 1)
+                if isinstance(stored, _WalkedMember)
+                else stored
+                for key, member, stored in _members(mapping, mask)
+            }
+        items: Final = as_object_list(value)
+        if items is not None:
+            return [_walk_spend_log_body(item, mask, levels_left - 1) for item in items]
+        if isinstance(value, str):
+            return _truncated_for_db(_without_tokens(value), max_length)
         return value
 
-    def _stored_value(key: str, value: object) -> object:
-        if mask_credentials and _is_request_body_credential(key, value):
-            return REDACTED_BY_LITELM_STRING
-        if key == "logprobs" and _logprobs_spell_a_token(value):
-            return None
-        bounded_summary: Final = _bounded_compaction_summary(request_body, key, value, keep_compaction_blocks)
-        if bounded_summary is not None:
-            return bounded_summary
-        return _sanitize_value(value, mask_credentials and not _is_spend_log_content(request_body, key), max_depth - 1)
-
-    return {k: _stored_value(k, v) for k, v in request_body.items() if k not in _SENSITIVE_REQUEST_BODY_KEYS}
+    return dict(as_str_mapping(_walk_spend_log_body(request_body, mask_credentials, max_depth)) or {})
 
 
 # Quoted-key form: ``"input"`` / ``'messages'`` / ``"prompt"`` followed by

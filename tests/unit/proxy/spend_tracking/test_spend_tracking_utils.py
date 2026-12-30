@@ -1648,6 +1648,16 @@ def test_stored_request_body_nested_as_deep_as_the_proxy_accepts_is_what_safe_du
     assert stored == safe_dumps(request_body)
 
 
+@pytest.mark.parametrize("with_lists", [False, True], ids=["dicts", "dicts_and_lists"])
+def test_request_body_cleanup_keeps_up_with_safe_dumps_at_a_raised_max_depth(with_lists: bool):
+    raised_max_depth: Final = 600
+    request_body: Final = {"metadata": _nested_containers(MAX_JSON_NESTING - 1, with_lists)}
+
+    sanitized: Final = _sanitize_request_body_for_spend_logs_payload(request_body, max_depth=raised_max_depth)
+
+    assert sanitized == safe_json_structure(request_body, raised_max_depth)
+
+
 @patch("litellm.proxy.spend_tracking.spend_tracking_utils.should_store_prompts_and_responses_in_spend_logs")
 def test_get_vector_store_request_for_spend_logs_payload_store_prompts_true(
     mock_should_store,
