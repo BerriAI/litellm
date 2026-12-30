@@ -3,8 +3,7 @@
 import asyncio
 import json
 import re
-from collections.abc import Callable, Mapping
-from contextlib import suppress
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Annotated, Final
 
@@ -311,7 +310,13 @@ async def _refuse_a_fork_beyond_its_delegation(
     try:
         async with realtime_main.openai_live_sessions.attach_socket(deployment.upstream, forked_id) as sideband:
             started: Final = _started_session(await asyncio.wait_for(sideband.recv(), _FORK_READ_SECONDS))
-            await _admitted_or_closed(sideband, started, delegation_provider(deployment.litellm_params), caller)
+            await _admitted_or_closed(
+                sideband,
+                started,
+                delegation_provider(deployment.litellm_params),
+                caller,
+                hang_up=lambda: _hung_up(deployment.upstream, forked_id),
+            )
     except (ProxyException, HTTPException):
         raise
     except Exception as unreadable:  # noqa: BLE001  # no sideband on the fork, so it is ended by hangup and refused
@@ -326,20 +331,26 @@ async def _admitted_or_closed(
     started: Mapping[str, object] | None,
     provider: str | None,
     caller: UserAPIKeyAuth,
+    *,
+    hang_up: Callable[[], Awaitable[bool]],
 ) -> None:
     try:
         if started is None:
             raise HTTPException(status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE, detail=_FORK_UNREADABLE)
         await authorize_reported_delegation(started, provider, caller)
     except (ProxyException, HTTPException):
-        await _closed(sideband)
+        if not await _closed(sideband):
+            await hang_up()
         raise
 
 
-async def _closed(sideband: LiveBackendWebSocket) -> None:
-    with suppress(Exception):
+async def _closed(sideband: LiveBackendWebSocket) -> bool:
+    try:
         await sideband.send(_SESSION_CLOSE_FRAME)
         await asyncio.wait_for(_until_session_closed(sideband), _FORK_READ_SECONDS)
+    except Exception:  # noqa: BLE001  # a close the provider never confirms leaves the fork to the hangup
+        return False
+    return True
 
 
 async def _until_session_closed(sideband: LiveBackendWebSocket) -> None:

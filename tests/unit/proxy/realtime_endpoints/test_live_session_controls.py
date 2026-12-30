@@ -1032,6 +1032,7 @@ _DELEGATING_STARTED: Final = json.dumps(
         },
     }
 )
+_SESSION_CLOSED: Final = json.dumps({"type": "session.closed"})
 _LOST_DELEGATED_ACCESS: Final = _OWNER.model_copy(update={"models": ["live-group"]})
 _DELEGATED_ACCESS: Final = _OWNER.model_copy(update={"models": ["live-group", "delegated-group"]})
 
@@ -1082,7 +1083,7 @@ def test_a_fork_is_ended_when_the_provider_reports_a_delegation_the_caller_may_n
     caller: UserAPIKeyAuth,
     forked: bool,
 ) -> None:
-    connector: Final = _relay_through(monkeypatch, (_DELEGATING_STARTED,), speaks_first=True)
+    connector: Final = _relay_through(monkeypatch, (_DELEGATING_STARTED, _SESSION_CLOSED), speaks_first=True)
     token: Final = _session_token(_SESSION, caller, stored=True)
 
     with respx.mock(assert_all_called=False) as provider:
@@ -1095,6 +1096,26 @@ def test_a_fork_is_ended_when_the_provider_reports_a_delegation_the_caller_may_n
     assert connector.urls == ["wss://api.openai.com/v1/live/sessions/live_forked/attach"]
     assert (connector.upstream.sent == ['{"type": "session.close"}']) is not forked
     assert not hangup.called
+    assert started_sidebands == [_LiveSession(session_id="live_forked", model="live-group", deployment_id="deployment-1")]
+
+
+def test_a_refused_fork_whose_close_the_provider_never_confirms_is_hung_up(
+    client_for: _ClientFor,
+    delegation_router: None,
+    monkeypatch: pytest.MonkeyPatch,
+    started_sidebands: list[_LiveSession],
+) -> None:
+    connector: Final = _relay_through(monkeypatch, (_DELEGATING_STARTED,), speaks_first=True)
+    token: Final = _session_token(_SESSION, _LOST_DELEGATED_ACCESS, stored=True)
+
+    with respx.mock(assert_all_called=False) as provider:
+        provider.post(f"{_UPSTREAM}/live_upstream/fork").mock(return_value=httpx.Response(201, json=_FORKED_ANSWER))
+        hangup: Final = provider.post(f"{_UPSTREAM}/live_forked/hangup").mock(return_value=httpx.Response(200))
+        response: Final = client_for(_LOST_DELEGATED_ACCESS).post(f"/v1/live/sessions/{token}/fork", json=_FORK_BODY)
+
+    assert response.status_code == 403, response.text
+    assert connector.upstream.sent == ['{"type": "session.close"}']
+    assert hangup.call_count == 1, "a fork the provider never confirmed closed must still be ended"
     assert started_sidebands == [_LiveSession(session_id="live_forked", model="live-group", deployment_id="deployment-1")]
 
 
