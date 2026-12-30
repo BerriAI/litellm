@@ -231,7 +231,7 @@ def test_a_bridged_stream_whose_completed_event_has_no_output_is_logged(rig: _Ri
 @pytest.mark.parametrize(
     "headers", ({}, {"x-litellm-enable-message-redaction": "true"}), ids=("unredacted", "redacted")
 )
-def test_a_refusal_whose_fallback_fails_first_is_billed_the_same_with_redaction_on(
+def test_a_refusal_whose_fallback_fails_first_has_the_same_spend_row_with_redaction_on(
     rig: _Rig, headers: Mapping[str, str]
 ) -> None:
     marker: Final = f"made-up-prompt-{uuid.uuid4().hex}"
@@ -255,10 +255,13 @@ def test_a_refusal_whose_fallback_fails_first_is_billed_the_same_with_redaction_
     assert (marker not in json.dumps(events[0])) is bool(headers), events[0]
     rows: Final = eventually(
         lambda: read_rows(
-            'SELECT status, spend FROM "LiteLLM_SpendLogs" WHERE litellm_call_id = %s ORDER BY status',
+            "SELECT status, spend, model, model_group, custom_llm_provider, model_id, api_base "
+            'FROM "LiteLLM_SpendLogs" WHERE litellm_call_id = %s ORDER BY status',
             (response.headers["x-litellm-call-id"],),
         ),
         lambda found: len(found) == 2,
         seconds=70,
     )
-    assert rows == [{"status": "failure", "spend": 0}, {"status": "success", "spend": 0}]
+    failure, refusal = rows
+    assert (failure["spend"], failure["status"]) == (0, "failure")
+    assert refusal == {**failure, "status": "success", "model_group": "fails"}

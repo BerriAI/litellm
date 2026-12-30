@@ -22026,6 +22026,13 @@ async def test_a_refused_stream_log_and_the_failure_of_its_fallback_see_each_oth
         ) -> None:
             logged.put(("failure", kwargs.get("named_by_callback")))
 
+    async def records_all(kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object) -> None:
+        payload: Final = kwargs["standard_logging_object"]
+        params: Final = kwargs["litellm_params"]
+        assert isinstance(payload, dict) and isinstance(params, dict)
+        logged.put(("named", (kwargs["model"], payload["model"], params["metadata"]["model_group"])))
+        logged.put(("prompt in function", "made-up prompt" in json.dumps([kwargs["input"], params], default=str)))
+
     monkeypatch.setattr(litellm, "_async_success_callback", [])
     monkeypatch.setattr(litellm, "success_callback", [])
     monkeypatch.setattr(litellm, "turn_off_message_logging", redacted)
@@ -22039,12 +22046,19 @@ async def test_a_refused_stream_log_and_the_failure_of_its_fallback_see_each_oth
         start_time=now,
         litellm_call_id="refused-then-failed",
         function_id="refused-then-failed",
-        dynamic_async_success_callbacks=[FallbackFailsMeanwhile(), Records()],
+        dynamic_async_success_callbacks=[FallbackFailsMeanwhile(), Records(), records_all],
     )
 
     def start_attempt(model: str) -> None:
         logging_obj.update_environment_variables(
-            model=model, user="", optional_params={}, litellm_params={"input_cost_per_token": 0.5}
+            model=model,
+            user="",
+            optional_params={},
+            litellm_params={
+                "input_cost_per_token": 0.5,
+                "metadata": {"model_group": model},
+                "proxy_server_request": {"body": {"messages": prompt}},
+            },
         )
         logging_obj.pre_call(input=prompt, api_key="made-up-key", additional_args={})
 
@@ -22057,7 +22071,14 @@ async def test_a_refused_stream_log_and_the_failure_of_its_fallback_see_each_oth
     seen: Final = {name: value for name, value in (logged.get_nowait() for _ in range(logged.qsize()))}
     refusal_cost: Final = seen.pop("refusal")
     assert isinstance(refusal_cost, float) and refusal_cost > 0
-    assert seen == {"failure": True, "status": "failure", "billed": (0, 0), "prompt": not redacted}
+    assert seen == {
+        "failure": True,
+        "status": "failure",
+        "billed": (0, 0),
+        "named": ("gpt-5.4-mini", "gpt-5.4-mini", "gpt-5.4-mini"),
+        "prompt": not redacted,
+        "prompt in function": not redacted,
+    }
     assert logging_obj.model_call_details["named_by_callback"] == "renamed"
 
 

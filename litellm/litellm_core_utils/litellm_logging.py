@@ -6811,12 +6811,9 @@ class Logging(LiteLLMLoggingBaseClass):
             if failure_payload is not None and should_redact_message_logging(self.model_call_details)
             else failure_payload
         )
-        if self._refusal_log is not None:
-            self._refusal_log[0].model_call_details.update(
-                (key, self.model_call_details[key])
-                for key in ("standard_logging_object", "response_cost")
-                if key in self.model_call_details
-            )
+        # Building the payload redacted the shared details, so without one they may still hold the fallback's request
+        if self._refusal_log is not None and failure_payload is not None:
+            self._refusal_log[0].model_call_details.update(self.model_call_details)
         self.model_call_details = call_details_for_callbacks(self.model_call_details)
         return start_time, end_time
 
