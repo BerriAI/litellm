@@ -1234,13 +1234,12 @@ class ToolPermissionGuardrail(CustomGuardrail):
                     False,
                     f"Missing value for path '{path}' required by rule '{rule.id}'",
                 )
-            for raw_value in values:
-                if not compiled_pattern.fullmatch(str(raw_value)):
-                    return (
-                        False,
-                        f"Value '{raw_value}' for path '{path}' does not match allowed pattern"
-                        f" '{compiled_pattern.pattern}' for tool '{tool_name or 'unknown_tool'}'",
-                    )
+            if not all(compiled_pattern.fullmatch(str(value)) for value in values):
+                return (
+                    False,
+                    f"Value for path '{path}' does not match allowed pattern '{compiled_pattern.pattern}'"
+                    f" required by rule '{rule.id}' for tool '{tool_name or 'unknown_tool'}'",
+                )
 
         return True, None
 

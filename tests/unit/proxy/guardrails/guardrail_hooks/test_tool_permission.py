@@ -452,6 +452,67 @@ class TestToolPermissionGuardrail:
         assert isinstance(choice.message.content, str)
         assert "berri" in choice.message.content
 
+    @staticmethod
+    def _shell_allowlist_guardrail(on_disallowed_action: Literal["block", "rewrite"]) -> ToolPermissionGuardrail:
+        return ToolPermissionGuardrail(
+            guardrail_name="shell-guardrail",
+            rules=[
+                {
+                    "id": "ls_only",
+                    "tool_name": "run_shell",
+                    "decision": "allow",
+                    "allowed_param_patterns": {"command": r"^ls( .*)?$"},
+                }
+            ],
+            default_action="deny",
+            on_disallowed_action=on_disallowed_action,
+            event_hook=GuardrailEventHooks.post_call,
+        )
+
+    @staticmethod
+    def _denied_shell_response(command: str) -> ModelResponse:
+        tool_call: Final = {
+            "id": "call_shell",
+            "function": {"name": "run_shell", "arguments": json.dumps({"command": command})},
+            "type": "function",
+        }
+        return ModelResponse(choices=[Choices(message={"tool_calls": [tool_call]})])
+
+    @pytest.mark.asyncio
+    async def test_param_pattern_block_names_path_rule_and_tool_without_the_denied_value(self):
+        guardrail: Final = self._shell_allowlist_guardrail("block")
+        denied_command: Final = "cat /etc/shadow"
+
+        with pytest.raises(GuardrailRaisedException) as raised:
+            await guardrail.async_post_call_success_hook(
+                data={"guardrails": ["shell-guardrail"]},
+                user_api_key_dict=UserAPIKeyAuth(),
+                response=self._denied_shell_response(denied_command),
+            )
+
+        message: Final = str(raised.value)
+        assert denied_command not in message
+        assert all(part in message for part in ("'command'", "'ls_only'", "'run_shell'"))
+
+    @pytest.mark.asyncio
+    async def test_param_pattern_rewrite_names_path_rule_and_tool_without_the_denied_value(self):
+        guardrail: Final = self._shell_allowlist_guardrail("rewrite")
+        denied_command: Final = "cat /etc/shadow"
+        response: Final = self._denied_shell_response(denied_command)
+
+        await guardrail.async_post_call_success_hook(
+            data={"guardrails": ["shell-guardrail"]},
+            user_api_key_dict=UserAPIKeyAuth(),
+            response=response,
+        )
+
+        choice: Final = response.choices[0]
+        assert isinstance(choice, Choices)
+        assert not choice.message.tool_calls
+        assert isinstance(choice.message.content, str)
+        assert denied_command not in choice.message.content
+        assert all(part in choice.message.content for part in ("'command'", "'ls_only'", "'run_shell'"))
+
     @pytest.mark.asyncio
     async def test_rewrite_denies_only_the_choice_whose_call_is_denied_when_choices_share_a_call_id(self):
         guardrail = ToolPermissionGuardrail(
