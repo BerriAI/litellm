@@ -50,7 +50,8 @@ from litellm.proxy.auth.user_api_key_auth import (
     fetch_global_spend_with_event_coordination,
     get_model_from_request_context,
     get_model_names_for_budget_checks,
-    jwt_budget_served_model,
+    user_budget_model_names,
+    user_budget_served_model,
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
@@ -225,7 +226,7 @@ class BudgetChecks:
         if not user_model_max_budget:
             return
         requested: Final = self._requested_model(team_id)
-        served: Final = await jwt_budget_served_model(
+        served: Final = await user_budget_served_model(
             requested, self.request_data, self.request, self.llm_router, await _jwt_caller(team_id, team_row)
         )
         if self._skips_budget_checks_for(served):
@@ -235,7 +236,7 @@ class BudgetChecks:
             user_model_max_budget=user_model_max_budget,
             team_id=team_id,
             model_max_budget_limiter=self.model_max_budget_limiter,
-            models=_budget_model_names(requested, served),
+            models=user_budget_model_names(requested, served),
         )
 
     async def _user_model(self, token: UserAPIKeyAuth) -> None:
@@ -244,11 +245,13 @@ class BudgetChecks:
         if token.user_id is None or not token.user_model_max_budget:
             return
         requested: Final = self._requested_model(token.team_id)
-        served: Final = await budget_served_model(requested, self.request_data, self.request, self.llm_router, token)
+        served: Final = await user_budget_served_model(
+            requested, self.request_data, self.request, self.llm_router, token
+        )
         await check_user_model_budget(
             valid_token=token,
             model_max_budget_limiter=self.model_max_budget_limiter,
-            models=_budget_model_names(requested, served),
+            models=user_budget_model_names(requested, served),
         )
 
 
@@ -257,14 +260,6 @@ async def _jwt_caller(
 ) -> UserAPIKeyAuth:
     aliases: Final = team_model_aliases(None if team_id is None else await team_row(team_id))
     return UserAPIKeyAuth(team_id=team_id, team_model_aliases=None if aliases is None else dict(aliases))
-
-
-def _budget_model_names(requested: str | Sequence[str] | None, served: str | Sequence[str] | None) -> tuple[str, ...]:
-    return tuple(
-        dict.fromkeys(
-            (*get_model_names_for_budget_checks(model=requested), *get_model_names_for_budget_checks(model=served))
-        )
-    )
 
 
 async def proxy_budget_alert(

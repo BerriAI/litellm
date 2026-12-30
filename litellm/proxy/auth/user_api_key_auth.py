@@ -441,22 +441,31 @@ async def budget_served_model(
     return await _served_through_caller_aliases(model, llm_router, valid_token)
 
 
-async def jwt_budget_served_model(
+async def user_budget_served_model(
     model: str | Sequence[str] | None,
     request_data: Mapping[str, object],
     request: Request | None,
     llm_router: litellm.Router | None,
     caller: UserAPIKeyAuth,
 ) -> str | Sequence[str] | None:
-    """`budget_served_model` for a JWT, whose body auth never rewrites through its team's
-    `router_settings.model_group_alias`, so that alias is resolved here with the team's and global aliases."""
-    if request is None or llm_router is None:
+    """The model a chat, completions, responses or messages request is served with through the caller's team, key,
+    global and router aliases, for the user's per-model budget. A JWT's body never passed through its team's router
+    aliases at auth as a key's did, so they are resolved here too."""
+    if request is None or llm_router is None or not isinstance(model, str):
         return model
-    if get_request_route_template(request) == _PERSISTENT_CHAT_TURN_ROUTE:
-        return await _persistent_chat_budget_model(request_data, llm_router, caller)
-    if not isinstance(model, str) or not _serves_body_model(model, request_data, request):
+    if not _serves_body_model(model, request_data, request):
         return model
     return await _served_through_caller_aliases(model, llm_router, caller)
+
+
+def user_budget_model_names(
+    requested: str | Sequence[str] | None, served: str | Sequence[str] | None
+) -> tuple[str, ...]:
+    return tuple(
+        dict.fromkeys(
+            (*get_model_names_for_budget_checks(model=requested), *get_model_names_for_budget_checks(model=served))
+        )
+    )
 
 
 def _serves_body_model(model: str, request_data: Mapping[str, object], request: Request) -> bool:
@@ -4777,10 +4786,13 @@ async def _run_post_custom_auth_checks(
     )
     valid_token.user_model_max_budget = user_budget  # rebind-ok: the spend hook reads it off this token
     if not skip_budget_checks and current_models:
+        user_served: Final = await user_budget_served_model(
+            current_model, request_data, request, llm_router, valid_token
+        )
         await check_user_model_budget(
             valid_token=valid_token,
             model_max_budget_limiter=model_max_budget_limiter,
-            models=current_models,
+            models=user_budget_model_names(current_model, user_served),
         )
 
     # 4. Check end-user model_max_budget

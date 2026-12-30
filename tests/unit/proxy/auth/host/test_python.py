@@ -814,11 +814,21 @@ async def test_a_jwt_user_over_its_model_budget_is_refused_and_one_within_it_car
     assert (projected.user_id, projected.user_model_max_budget) == ("u1", _MODEL_BUDGET)
 
 
-_TEAM_MODEL_ALIASES: Final = {"team-alias": "gpt-a", "gpt-b": "gpt-c"}
+_TEAM_MODEL_ALIASES: Final = {"team-alias": "gpt-a", "gpt-b": "gpt-c", "gpt-d": "gpt-free"}
 _TEAM_ALIASED_ROW: Final = {
     "team_id": "team-a",
     "litellm_model_table": {"model_aliases": _TEAM_MODEL_ALIASES, "created_by": "admin", "updated_by": "admin"},
     "router_settings": {"model_group_alias": {"router-alias": "gpt-a"}},
+}
+
+
+_PAID: Final = {"input_cost_per_token": 1e-6, "output_cost_per_token": 1e-6}
+_PRICES: Final = {
+    "gpt-a": _PAID,
+    "gpt-b": _PAID,
+    "gpt-c": _PAID,
+    "gpt-d": _PAID,
+    "gpt-free": {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0},
 }
 
 
@@ -856,8 +866,8 @@ async def _host_with_user_over_its_gpt_a_budget(
         model_max_budget_limiter=limiter,
         llm_router=Router(
             model_list=[
-                {"model_name": name, "litellm_params": {"model": f"openai/{name}", "input_cost_per_token": 1e-6}}
-                for name in ("gpt-a", "gpt-b", "gpt-c")
+                {"model_name": name, "litellm_params": {"model": f"openai/{name}", **_PRICES[name]}}
+                for name in ("gpt-a", "gpt-b", "gpt-c", "gpt-d", "gpt-free")
             ]
         )
         if with_router
@@ -873,7 +883,7 @@ async def _host_with_user_over_its_gpt_a_budget(
         ("team-alias", "/v1/messages", True),
         ("router-alias", "/v1/messages", True),
         ("team-alias", "/v1/chat/completions", True),
-        ("team-alias", "/v1/litellm-chat/vercel-ai/chat", True),
+        ("team-alias", "/v1/litellm-chat/vercel-ai/chat", False),
         (["gpt-b", "gpt-a"], "/v1/messages", True),
         ("gpt-b", "/v1/messages", False),
     ],
@@ -882,7 +892,7 @@ async def _host_with_user_over_its_gpt_a_budget(
         "team_model_alias",
         "team_router_settings_alias",
         "team_model_alias_on_chat_completions",
-        "team_model_alias_on_persistent_chat",
+        "team_model_alias_on_persistent_chat_which_serves_no_alias",
         "several_models_one_budgeted",
         "other_model",
     ],
@@ -913,13 +923,22 @@ _GPT_B_BUDGET: Final = {"gpt-b": {"budget_limit": 1.0, "time_period": "1mo"}}
 
 
 @pytest.mark.asyncio
-async def test_a_jwt_user_over_its_budget_on_a_model_a_team_alias_reroutes_is_refused_on_that_name(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("body_model", "refused"),
+    [("gpt-b", True), ("gpt-d", False)],
+    ids=["alias_serves_a_paid_model", "alias_serves_a_free_model"],
+)
+async def test_a_jwt_user_over_its_budget_on_a_model_a_team_alias_reroutes_is_judged_on_both_names(
+    monkeypatch: pytest.MonkeyPatch, body_model: str, refused: bool
 ) -> None:
-    host: Final = await _host_with_user_over_its_gpt_a_budget(monkeypatch, "gpt-b", spent_model="gpt-b")
-    user: Final = LiteLLM_UserTable(user_id="u1", user_role="internal_user", model_max_budget=_GPT_B_BUDGET)
+    host: Final = await _host_with_user_over_its_gpt_a_budget(monkeypatch, body_model, spent_model=body_model)
+    user: Final = LiteLLM_UserTable(
+        user_id="u1",
+        user_role="internal_user",
+        model_max_budget={body_model: {"budget_limit": 1.0, "time_period": "1mo"}},
+    )
 
-    with pytest.raises(litellm.BudgetExceededError, match="model=gpt-b"):
+    with pytest.raises(litellm.BudgetExceededError, match=f"model={body_model}") if refused else nullcontext():
         await host.jwt_user_model_budget(user, "u1", "team-a")
 
 

@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -144,6 +145,62 @@ async def test_custom_auth_enforces_end_user_budget_when_common_checks_skipped()
                 valid_token=valid_token,
                 request=None,
                 request_data={"model": "gpt-4"},
+                route="/v1/chat/completions",
+                parent_otel_span=None,
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body_model", "refused"),
+    [("gpt-a", True), ("team-alias", True), ("gpt-b", False)],
+    ids=["budgeted_model", "team_model_alias", "other_model"],
+)
+async def test_custom_auth_user_over_its_model_budget_is_refused_on_a_team_alias_of_that_model(
+    monkeypatch: pytest.MonkeyPatch, body_model: str, refused: bool
+) -> None:
+    from litellm import Router
+    from litellm.models.user import LiteLLM_UserTable
+    from litellm.proxy import proxy_server
+
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    await limiter.dual_cache.async_set_cache(
+        key=model_budget_spend_cache_key(Litellm_EntityType.USER, "u1", "gpt-a", "1mo"), value=5.0, ttl=600
+    )
+    monkeypatch.setattr(proxy_server, "model_max_budget_limiter", limiter)
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {"model_name": name, "litellm_params": {"model": f"openai/{name}", "input_cost_per_token": 1e-6}}
+                for name in ("gpt-a", "gpt-b")
+            ]
+        ),
+    )
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "headers": [],
+            "query_string": b"",
+            "route": Route("/v1/chat/completions", endpoint=lambda _: None),
+        }
+    )
+    token: Final = UserAPIKeyAuth(token="t1", user_id="u1", team_id="team-a", team_model_aliases={"team-alias": "gpt-a"})
+    user: Final = LiteLLM_UserTable(
+        user_id="u1", user_role="internal_user", model_max_budget={"gpt-a": {"budget_limit": 1.0, "time_period": "1mo"}}
+    )
+
+    with patch("litellm.proxy.auth.user_api_key_auth.get_user_object", new_callable=AsyncMock, return_value=user):
+        with pytest.raises(litellm.BudgetExceededError, match="model=gpt-a") if refused else nullcontext():
+            await _run_post_custom_auth_checks(
+                valid_token=token,
+                request=request,
+                request_data={"model": body_model},
                 route="/v1/chat/completions",
                 parent_otel_span=None,
             )
