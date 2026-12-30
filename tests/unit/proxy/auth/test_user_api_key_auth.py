@@ -2535,6 +2535,44 @@ async def test_key_model_allowlist_applies_to_context_window_fallback_dict_targe
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "models",
+    [pytest.param(["cheap-model", "premium-model"], id="key-allows-the-target"), pytest.param([], id="key-without-a-model-list")],
+)
+@pytest.mark.parametrize(
+    "listed_models",
+    [pytest.param((), id="cli-model-proxy-without-a-router"), pytest.param(("cheap-model",), id="router-without-the-target")],
+)
+async def test_a_context_window_fallback_dict_target_the_key_may_call_needs_no_router_deployment(
+    models: list[str], listed_models: tuple[str, ...]
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import enforce_key_and_fallback_model_access
+
+    router: Final = (
+        litellm.Router(
+            model_list=[
+                {"model_name": name, "litellm_params": {"model": f"openai/{name}", "api_key": "sk-fake"}}
+                for name in listed_models
+            ]
+        )
+        if listed_models
+        else None
+    )
+
+    assert (
+        await enforce_key_and_fallback_model_access(
+            valid_token=UserAPIKeyAuth(models=models),
+            request_data={"model": "cheap-model", "context_window_fallback_dict": {"cheap-model": "premium-model"}},
+            route="/v1/chat/completions",
+            request=None,
+            llm_model_list=None if router is None else list(router.model_list),
+            llm_router=router,
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
 async def test_jwt_non_admin_team_route_access(monkeypatch: pytest.MonkeyPatch) -> None:
     _serve_jwks(monkeypatch, LiteLLM_JWTAuth())
     token: Final = _signed_jwt({"sub": "not-an-admin"})

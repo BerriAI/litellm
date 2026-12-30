@@ -1377,11 +1377,15 @@ def _sdk_context_window_fallback_targets(source: object) -> Iterator[str]:
         yield from (target for target in targets.values() if isinstance(target, str))
 
 
-def iter_request_fallback_targets(request_body: Mapping[str, object]) -> Iterator[str | Mapping[str, object]]:
+def iter_routed_fallback_targets(request_body: Mapping[str, object]) -> Iterator[str | Mapping[str, object]]:
     for value in _iter_fallback_field_values(request_body):
-        for target in _iter_fallback_targets(value, 0):
-            yield target
-            yield from _sdk_context_window_fallback_targets(target)
+        yield from _iter_fallback_targets(value, 0)
+
+
+def iter_request_fallback_targets(request_body: Mapping[str, object]) -> Iterator[str | Mapping[str, object]]:
+    for target in iter_routed_fallback_targets(request_body):
+        yield target
+        yield from _sdk_context_window_fallback_targets(target)
     yield from _sdk_context_window_fallback_targets(request_body)
 
 
@@ -1443,6 +1447,14 @@ def request_fallback_model_names(request_body: Mapping[str, object]) -> tuple[st
             for target in iter_request_fallback_targets(request_body)
             if (name := fallback_target_model_name(target)) is not None
         )
+    )
+
+
+def routed_fallback_model_names(request_body: Mapping[str, object]) -> frozenset[str]:
+    return frozenset(
+        name
+        for target in iter_routed_fallback_targets(request_body)
+        if (name := fallback_target_model_name(target)) is not None
     )
 
 
