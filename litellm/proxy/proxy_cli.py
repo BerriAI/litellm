@@ -21,7 +21,7 @@ import httpx
 from click.core import ParameterSource
 from dotenv import load_dotenv
 from pydantic import BeforeValidator, ConfigDict, TypeAdapter
-from typing_extensions import NotRequired, ReadOnly, TypedDict
+from typing_extensions import NotRequired, ReadOnly, TypedDict, assert_never
 
 import litellm
 from litellm._logging import StartupOutputSettings, print_startup_message, print_startup_warning, terminal_text
@@ -38,6 +38,14 @@ from litellm.proxy.db.pgbouncer import (
     PgBouncerSettings,
     export_pooled_database_url,
     start_in_container_pgbouncer,
+)
+from litellm.proxy.db.prisma_generated_client import (
+    AlreadyPostponed,
+    CouldNotPostpone,
+    NotNeeded,
+    Postponed,
+    PostponeOutcome,
+    postpone_generated_client_annotations,
 )
 from litellm.proxy.db.query_engine_reaper import start_query_engine_reaper
 from litellm.proxy.granian_respawn import serve_replacing_dead_workers
@@ -1177,6 +1185,27 @@ class CliDependencies:
     decrypt_env: Callable[[], Mapping[str, str | bool]] = _decrypt_env_var
     license_check: Callable[[], _ControlPlaneLicense] = _control_plane_license_check
     migrate_control_plane: Callable[[], None] = _migrate_control_plane
+    postpone_generated_client: Callable[[], PostponeOutcome] = postpone_generated_client_annotations
+
+
+def report_generated_client_postponement(outcome: PostponeOutcome) -> None:
+    match outcome:
+        case Postponed(path=path):
+            print_startup_message(
+                f"LiteLLM Proxy: the generated Prisma client at {path} now postpones annotation evaluation, "
+                "so it loads quickly on this Python version."
+            )
+        case CouldNotPostpone(path=path, reason=reason):
+            print_startup_warning(
+                f"\033[1;33mLiteLLM Proxy: could not make the generated Prisma client at {path} postpone annotation "
+                f"evaluation ({reason}). On Python 3.14 and later the client then takes minutes to import, so workers "
+                "can fail the worker health check. Make the prisma package writable for the proxy's user, or run on "
+                "Python 3.13 or lower.\033[0m"
+            )
+        case NotNeeded() | AlreadyPostponed():
+            pass
+        case _:
+            assert_never(outcome)
 
 
 def _decrypt_kms_env_vars(decrypt_env: Callable[[], Mapping[str, str | bool]]) -> None:
@@ -1785,6 +1814,7 @@ def run_server(
             raise SystemExit(supervised)
 
     args: Final = locals()
+    report_generated_client_postponement(dependencies.postpone_generated_client())
     try:
         from litellm.proxy.auth.auth_utils import record_forwarded_allow_ips_at_server_start
         from litellm.proxy.proxy_server import (

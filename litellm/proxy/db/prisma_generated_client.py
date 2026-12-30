@@ -1,0 +1,125 @@
+"""Keep the generated Prisma client quick to import on Python 3.14 and later.
+
+`prisma generate` writes a `types.py` of tens of thousands of TypedDicts without
+`from __future__ import annotations`. Under PEP 649 every one of them evaluates
+its annotations at class creation against a copy of the whole module namespace,
+so the import grows quadratically and takes minutes. Postponed annotations stay
+plain strings, which brings the import back to its Python 3.12 time.
+"""
+
+import contextlib
+import importlib.machinery
+import importlib.util
+import os
+import stat
+import sys
+import tempfile
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from itertools import takewhile
+from pathlib import Path
+from typing import Final, TypeAlias
+
+GENERATED_CLIENT_PACKAGE: Final = "prisma"
+GENERATED_TYPES_FILE: Final = "types.py"
+FIRST_PYTHON_WITH_DEFERRED_ANNOTATIONS: Final = (3, 14)
+POSTPONED_ANNOTATIONS_IMPORT: Final = b"from __future__ import annotations\n"
+_FUTURE_IMPORT_TOKENS: Final = (b"from", b"__future__", b"import")
+
+
+@dataclass(frozen=True, slots=True)
+class NotNeeded:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class AlreadyPostponed:
+    path: Path
+
+
+@dataclass(frozen=True, slots=True)
+class Postponed:
+    path: Path
+
+
+@dataclass(frozen=True, slots=True)
+class CouldNotPostpone:
+    path: Path
+    reason: str
+
+
+PostponeOutcome: TypeAlias = NotNeeded | AlreadyPostponed | Postponed | CouldNotPostpone
+SpecFinder: TypeAlias = Callable[[str], importlib.machinery.ModuleSpec | None]
+
+
+def _code_tokens(line: bytes) -> tuple[bytes, ...]:
+    code: Final = line.split(b"#", 1)[0]
+    return tuple(code.replace(b"(", b" ").replace(b")", b" ").replace(b",", b" ").split())
+
+
+def _is_blank_or_comment(line: bytes) -> bool:
+    return not _code_tokens(line)
+
+
+def _is_future_import(line: bytes) -> bool:
+    return _code_tokens(line)[:3] == _FUTURE_IMPORT_TOKENS
+
+
+def _is_preamble(line: bytes) -> bool:
+    return _is_blank_or_comment(line) or _is_future_import(line)
+
+
+def _postpones_annotations(line: bytes) -> bool:
+    return _is_future_import(line) and b"annotations" in _code_tokens(line)[3:]
+
+
+def _generated_types_path(find_spec: SpecFinder) -> Path | None:
+    spec: Final = find_spec(GENERATED_CLIENT_PACKAGE)
+    locations: Final = () if spec is None else spec.submodule_search_locations or ()
+    candidates: Final = (Path(location) / GENERATED_TYPES_FILE for location in locations)
+    return next((candidate for candidate in candidates if candidate.is_file()), None)
+
+
+def _preamble(path: Path) -> tuple[bytes, ...]:
+    with path.open("rb") as source:
+        return tuple(takewhile(_is_preamble, source))
+
+
+def _replace_atomically(path: Path, chunks: Iterable[bytes]) -> None:
+    mode: Final = stat.S_IMODE(path.stat().st_mode)
+    descriptor, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(descriptor, "wb") as temp:
+            temp.writelines(chunks)
+            temp.flush()
+            os.fsync(temp.fileno())
+        os.chmod(temp_name, mode)
+        os.replace(temp_name, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temp_name)
+
+
+def _postpone(path: Path) -> AlreadyPostponed | Postponed:
+    preamble: Final = _preamble(path)
+    if any(_postpones_annotations(line) for line in preamble):
+        return AlreadyPostponed(path=path)
+    insert_at: Final = sum(len(line) for line in takewhile(_is_blank_or_comment, preamble))
+    source: Final = path.read_bytes()
+    _replace_atomically(path, (source[:insert_at], POSTPONED_ANNOTATIONS_IMPORT, source[insert_at:]))
+    return Postponed(path=path)
+
+
+def postpone_generated_client_annotations(
+    python_version: tuple[int, ...] = sys.version_info[:2],
+    find_spec: SpecFinder = importlib.util.find_spec,
+) -> PostponeOutcome:
+    if python_version < FIRST_PYTHON_WITH_DEFERRED_ANNOTATIONS:
+        return NotNeeded()
+    path: Final = _generated_types_path(find_spec)
+    if path is None:
+        return NotNeeded()
+    try:
+        return _postpone(path)
+    except OSError as error:
+        return CouldNotPostpone(path=path, reason=str(error))

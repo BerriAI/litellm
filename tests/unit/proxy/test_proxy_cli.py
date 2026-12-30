@@ -47,6 +47,7 @@ from litellm.proxy.control_plane.main import serve as serve_control_plane
 from litellm.proxy.control_plane.settings import ControlPlaneSettings
 from litellm.proxy.db.connection_budget import RUST_READER_CONNECTIONS_ENV_VAR, RUST_WRITER_CONNECTIONS_ENV_VAR
 from litellm.proxy.db.db_url_settings import PRISMA_APPLICATION_NAME
+from litellm.proxy.db.prisma_generated_client import AlreadyPostponed, CouldNotPostpone, NotNeeded, Postponed
 from litellm.proxy.proxy_cli import CliDependencies, ProxyInitializationHelpers, run_server
 from litellm.proxy.rust_forward.mode import Supervised, supervised_environment
 from litellm.proxy.rust_forward.server import Listener, Server
@@ -5715,6 +5716,43 @@ def test_version_prints_the_version_even_with_the_control_plane_flag(mock_uvicor
     result: Final = CliRunner().invoke(run_server, ["--control-plane", "--version"])
     assert result.exit_code == 0, result.output
     assert "version" in result.output.lower() and mock_uvicorn_run.call_count == 0
+
+
+GENERATED_PRISMA_TYPES: Final = Path("/opt/venv/lib/python3.14/site-packages/prisma/types.py")
+
+
+@pytest.mark.parametrize(
+    ("outcome", "reported"),
+    [
+        (Postponed(path=GENERATED_PRISMA_TYPES), (str(GENERATED_PRISMA_TYPES),)),
+        (
+            CouldNotPostpone(path=GENERATED_PRISMA_TYPES, reason="[Errno 30] Read-only file system"),
+            (str(GENERATED_PRISMA_TYPES), "[Errno 30] Read-only file system"),
+        ),
+    ],
+)
+def test_run_server_reports_a_generated_prisma_client_it_postponed_or_could_not(
+    outcome: Postponed | CouldNotPostpone, reported: tuple[str, ...]
+) -> None:
+    result: Final = CliRunner().invoke(
+        run_server, ["--version"], obj=CliDependencies(postpone_generated_client=lambda: outcome)
+    )
+
+    assert result.exit_code == 0, result.output
+    assert all(fragment in result.output for fragment in reported), result.output
+
+
+@pytest.mark.parametrize("outcome", [NotNeeded(), AlreadyPostponed(path=GENERATED_PRISMA_TYPES)])
+def test_run_server_says_nothing_about_a_generated_prisma_client_that_needs_no_change(
+    outcome: NotNeeded | AlreadyPostponed,
+) -> None:
+    result: Final = CliRunner().invoke(
+        run_server, ["--version"], obj=CliDependencies(postpone_generated_client=lambda: outcome)
+    )
+
+    printed: Final = [line for line in result.output.splitlines() if line.strip()]
+    assert result.exit_code == 0, result.output
+    assert len(printed) == 1 and printed[0].startswith("LiteLLM: Current Version"), result.output
 
 
 @pytest.mark.parametrize("flag", ["--run_hypercorn", "--run_gunicorn", "--run_granian", "--reload"])
