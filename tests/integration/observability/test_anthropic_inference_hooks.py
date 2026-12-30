@@ -583,6 +583,33 @@ def test_a_guardrail_that_masks_a_structured_message_in_place_denies_the_prompt(
         assert _hook_log(_logged(proxy, frame))["redacted_by"] == ["mask"]
 
 
+def test_a_reported_outage_takes_precedence_over_an_empty_rewrite(gateway: Gateway, tmp_path: Path) -> None:
+    (tmp_path / "offline_filter.py").write_text(
+        "from litellm.integrations.custom_guardrail import CustomGuardrail\n"
+        "class OfflineFilter(CustomGuardrail):\n"
+        "    async def apply_guardrail(self, inputs, request_data, **kwargs):\n"
+        "        self.add_standard_logging_guardrail_information_to_request_data(\n"
+        "            guardrail_json_response={}, request_data=request_data,\n"
+        "            guardrail_status='guardrail_failed_to_respond',\n"
+        "        )\n"
+        "        return {'texts': []}\n"
+    )
+    params: Final = {"guardrail": "offline_filter.OfflineFilter", "mode": "pre_call", "default_on": True}
+    config: Final = _write_config(
+        tmp_path,
+        {"signing_secret": "os.environ/HOOK_SECRET", "block_on_redaction": False},
+        [{"guardrail_name": "offline", "litellm_params": params}],
+        [],
+    )
+    with owned_proxy(gateway, tmp_path, {"HOOK_SECRET": _SECRET}, config=config) as proxy:
+        frame: Final = _prompt(_CLEAN)
+        response: Final = _send(proxy, frame)
+        assert response.status_code == 503 and "action" not in response.json(), response.text
+        entry: Final = _logged(proxy, frame)
+        assert entry["status"] == "failure", entry
+        assert _hook_log(entry)["failed"] == ["offline"], entry
+
+
 def test_a_guardrail_only_a_policy_attaches_is_not_logged_as_applied(gateway: Gateway, tmp_path: Path) -> None:
     with wire_server(_scanner_reply) as scanner:
         config: Final = _write_config(
