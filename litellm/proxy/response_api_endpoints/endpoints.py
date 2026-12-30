@@ -1780,17 +1780,20 @@ async def _with_managed_file_id_mapping(
     return caller_fields if mapping is None else {**caller_fields, MODEL_FILE_ID_MAPPING_FIELD: mapping}
 
 
-def _with_authorized_previous_response(
+def _with_authorized_response_and_item_ids(
     data: Mapping[str, object], security: ResponsesIDSecurity | None, user_api_key_dict: UserAPIKeyAuth
 ) -> Mapping[str, object]:
-    previous_response_id: Final = data.get("previous_response_id")
-    if security is None or not isinstance(previous_response_id, str) or not previous_response_id:
+    if security is None:
         return data
     try:
+        with_items: Final = security.authorized_input_item_ids(data, user_api_key_dict)
+        previous_response_id: Final = with_items.get("previous_response_id")
+        if not isinstance(previous_response_id, str) or not previous_response_id:
+            return with_items
         authorized_id: Final = security.authorize_response_id(previous_response_id, user_api_key_dict)
     except HTTPException as e:
         raise ProxyException(message=str(e.detail), type="permission_error", param=None, code=e.status_code) from e
-    return {**data, "previous_response_id": authorized_id, ADDRESSED_RESPONSE_ID_FIELD: previous_response_id}
+    return {**with_items, "previous_response_id": authorized_id, ADDRESSED_RESPONSE_ID_FIELD: previous_response_id}
 
 
 def _responses_invalid_request_response(
@@ -2083,7 +2086,7 @@ async def _responses_input_tokens(
     left_out_fields: Final = counted_fields.keys() | client_pricing_fields_stripped_for(user_api_key_dict)
     try:
         responses_request: Final = await _with_managed_file_id_mapping(
-            _with_authorized_previous_response(
+            _with_authorized_response_and_item_ids(
                 {
                     **{name: value for name, value in request_fields.items() if name not in left_out_fields},
                     **token_fields,

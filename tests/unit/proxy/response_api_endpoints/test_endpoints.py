@@ -8398,6 +8398,11 @@ class TestResponsesInputTokens:
         from litellm.types.utils import ADDRESSED_RESPONSE_ID_FIELD
 
         class DecodingSecurity:
+            def authorized_input_item_ids(
+                self, data: Mapping[str, object], user_api_key_dict: object
+            ) -> dict[str, object]:
+                return dict(data)
+
             def authorize_response_id(self, response_id: str, user_api_key_dict: object) -> str:
                 return {"resp_client_form": "resp_raw"}[response_id]
 
@@ -8412,6 +8417,42 @@ class TestResponsesInputTokens:
             "resp_raw",
             "resp_client_form",
         )
+
+    def test_an_item_id_the_proxy_issued_reaches_the_counter_raw_and_an_unissued_one_answers_403(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.proxy.hooks.responses_id_security import ResponsesIDSecurity
+
+        salt_key: Final = "input-tokens-item-id-unit-test-salt"
+        monkeypatch.setenv("LITELLM_SALT_KEY", salt_key)
+        security: Final = ResponsesIDSecurity(general_settings_reader=lambda: {}, signing_key_reader=lambda: salt_key)
+        raw_item_id: Final = "msg_fabricatedcountedmessageitemaaaaaaaa"
+        answer: Final = ResponsesAPIResponse(id="resp_fabricated", created_at=1, output=[], status="completed")
+        listed: Final = asyncio.run(
+            security.async_post_call_success_hook(
+                data={},
+                user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+                response=answer.model_copy(update={"output": [{"type": "message", "id": raw_item_id}]}),
+            )
+        )
+        issued_item_id: Final = listed.output[0]["id"]
+
+        counted, counter = self._post_input_tokens(
+            {"model": "gpt-4o", "input": [{"type": "item_reference", "id": issued_item_id}]},
+            response_id_security=security,
+        )
+        refused, refused_counter = self._post_input_tokens(
+            {"model": "gpt-4o", "input": [{"type": "item_reference", "id": raw_item_id}]},
+            response_id_security=security,
+        )
+
+        assert counted.status_code == 200, counted.text
+        assert counter.await_args.kwargs["responses_request"]["input"] == [
+            {"type": "item_reference", "id": raw_item_id}
+        ]
+        assert refused.status_code == 403, refused.text
+        assert "allow_unmanaged_response_ids" in refused.json()["error"]["message"]
+        refused_counter.assert_not_awaited()
 
     def test_managed_file_ids_reach_the_counter_with_the_mapping_inference_uses(self) -> None:
         from litellm.integrations.custom_logger import CustomLogger
