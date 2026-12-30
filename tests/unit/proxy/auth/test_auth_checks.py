@@ -1902,13 +1902,13 @@ async def test_a_team_models_wildcard_name_still_grants_what_the_team_model_serv
     )
 
 
-def _database_holding_team_x_model_named(public_name: str) -> MagicMock:
+def _database_holding_team_x_model_named(public_name: str, team_id: str = "team-x") -> MagicMock:
     prisma: Final = MagicMock()
     prisma.writer_db.litellm_proxymodeltable.find_many = AsyncMock(
         return_value=[
             SimpleNamespace(
-                model_name="model_name_team-x_unloaded",
-                model_info={"team_id": "team-x", "team_public_model_name": public_name},
+                model_name=f"model_name_{team_id}_unloaded",
+                model_info={"team_id": team_id, "team_public_model_name": public_name},
             )
         ]
     )
@@ -1936,6 +1936,36 @@ async def test_a_team_models_wildcard_name_reaches_no_proxy_admin_model_while_th
             )
 
     assert denied.value.type == ProxyErrorTypes.team_model_access_denied
+
+
+@pytest.mark.asyncio
+async def test_team_model_names_are_read_again_only_when_the_teams_wildcards_change() -> None:
+    database: Final = _database_holding_team_x_model_named("admin-*", team_id="team-busy")
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": "openai/gpt-6-luna", "api_key": "k"}}
+            for name in ("global-untagged", "admin-tagged")
+        ]
+    )
+
+    def team(models: list[str], minute: int) -> LiteLLM_TeamTable:
+        return LiteLLM_TeamTable(
+            team_id="team-busy", models=models, updated_at=datetime(2026, 12, 30, 12, minute, tzinfo=timezone.utc)
+        )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", database):  # test-quality-ok: the team limit reads the proxy's database client, which has no injection seam
+        for minute in range(3):
+            with pytest.raises(ProxyException):
+                await can_team_access_model(
+                    model="admin-tagged", team_object=team(["global-untagged", "admin-*"], minute), llm_router=router
+                )
+        reads_while_unchanged: Final = database.writer_db.litellm_proxymodeltable.find_many.await_count
+        with pytest.raises(ProxyException):
+            await can_team_access_model(
+                model="admin-tagged", team_object=team(["global-untagged", "admin-*", "beta-*"], 4), llm_router=router
+            )
+
+    assert (reads_while_unchanged, database.writer_db.litellm_proxymodeltable.find_many.await_count) == (1, 2)
 
 
 @pytest.mark.asyncio

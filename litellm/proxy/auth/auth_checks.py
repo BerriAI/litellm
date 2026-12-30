@@ -6259,26 +6259,27 @@ async def can_team_access_model(
         raise
 
 
-class _TeamModelNamesByVersion(Protocol):
-    def get(self, key: tuple[str, datetime | None], /) -> frozenset[str] | None: ...
+class _TeamModelNamesByWildcards(Protocol):
+    def get(self, key: tuple[str, frozenset[str]], /) -> frozenset[str] | None: ...
 
-    def __setitem__(self, key: tuple[str, datetime | None], value: frozenset[str], /) -> None: ...
+    def __setitem__(self, key: tuple[str, frozenset[str]], value: frozenset[str], /) -> None: ...
 
 
-def _team_model_names_cache() -> _TeamModelNamesByVersion:
+def _team_model_names_cache() -> _TeamModelNamesByWildcards:
     return LimitedSizeOrderedDict(max_size=1000)
 
 
-_team_model_public_names_by_version: Final = _team_model_names_cache()
+_team_model_public_names_by_wildcards: Final = _team_model_names_cache()
 
 
 async def _team_model_public_names(team_object: LiteLLM_TeamTable) -> frozenset[str]:
     from litellm.proxy.proxy_server import prisma_client
 
-    if prisma_client is None or not any(map(_is_wildcard_pattern, team_object.models)):
+    wildcards: Final = frozenset(filter(_is_wildcard_pattern, team_object.models))
+    if prisma_client is None or not wildcards:
         return frozenset[str]()
-    version: Final = (team_object.team_id, team_object.updated_at)
-    cached: Final = _team_model_public_names_by_version.get(version) if team_object.updated_at is not None else None
+    key: Final = (team_object.team_id, wildcards)
+    cached: Final = _team_model_public_names_by_wildcards.get(key)
     if cached is not None:
         return cached
     from litellm.proxy.management_endpoints.model_management_endpoints import team_model_public_names
@@ -6288,8 +6289,7 @@ async def _team_model_public_names(team_object: LiteLLM_TeamTable) -> frozenset[
     except Exception as e:  # noqa: BLE001  # a failed read leaves the loaded team models to decide, retried next request
         verbose_proxy_logger.warning("Team %s team model names could not be read: %s", team_object.team_id, e)
         return frozenset[str]()
-    if team_object.updated_at is not None:
-        _team_model_public_names_by_version[version] = names
+    _team_model_public_names_by_wildcards[key] = names
     return names
 
 
