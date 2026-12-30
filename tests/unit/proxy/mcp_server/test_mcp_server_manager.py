@@ -361,13 +361,6 @@ def enable_eager_mcp_oauth_discovery(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def no_jwt_signer_left_by_another_test(monkeypatch: pytest.MonkeyPatch) -> None:
-    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import mcp_jwt_signer
-
-    monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", None)
-
-
-@pytest.fixture(autouse=True)
 def restore_mcp_manager_singleton():
     """``_reload_mcp_manager_module`` rebinds ``global_mcp_server_manager`` in every MCP module and replaces
     the manager module's classes, so without this the next test file inherits a manager that has none of its
@@ -8466,7 +8459,7 @@ class TestMCPServerManager:
                 server,
                 [MCPTool(name="search", description="pre-save", inputSchema={})],
                 caller,
-                manager._listed_tools_generations.get(server.server_id, 0),
+                manager.listed_tools_generation(server.server_id),
             )
 
         manager.build_mcp_server_from_table = AsyncMock(return_value=new)
@@ -8511,7 +8504,7 @@ class TestMCPServerManager:
                 server,
                 [MCPTool(name="search", description="pre-save", inputSchema={})],
                 caller,
-                manager._listed_tools_generations.get(server.server_id, 0),
+                manager.listed_tools_generation(server.server_id),
             )
             await manager._prompt_discovery_cache.get((server.server_id, None), fetch_prompts)
             discoverable_endpoints._OAUTH_METADATA_CACHE[metadata_key] = (time.time() + 300, {"resource": new.url})
@@ -8948,9 +8941,10 @@ class TestMCPServerManager:
         from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
         from litellm.proxy.policy_engine.policy_registry import get_policy_registry
 
-        monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", None)
         monkeypatch.setattr(proxy_server, "premium_user", True)
-        mcp_jwt_signer.MCPJWTSigner(guardrail_name="mcp-jwt-signer", event_hook="pre_mcp_call", default_on=default_on)
+        litellm.logging_callback_manager.add_litellm_callback(
+            mcp_jwt_signer.MCPJWTSigner(guardrail_name="mcp-jwt-signer", event_hook="pre_mcp_call", default_on=default_on)
+        )
         manager = MCPServerManager()
         manager.create_mcp_client = AsyncMock(return_value=_listing_client())
         manager._fetch_tools_with_timeout = AsyncMock(return_value=ListToolsResult(tools=[]))
@@ -9115,9 +9109,10 @@ class TestMCPServerManager:
         from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
         from litellm.proxy.policy_engine.policy_registry import get_policy_registry
 
-        monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", None)
         monkeypatch.setattr(proxy_server, "premium_user", True)
-        mcp_jwt_signer.MCPJWTSigner(guardrail_name="mcp-jwt-signer", event_hook="pre_mcp_call", default_on=False)
+        litellm.logging_callback_manager.add_litellm_callback(
+            mcp_jwt_signer.MCPJWTSigner(guardrail_name="mcp-jwt-signer", event_hook="pre_mcp_call", default_on=False)
+        )
         manager = MCPServerManager()
         manager.create_mcp_client = AsyncMock(return_value=_listing_client())
         manager._fetch_tools_with_timeout = AsyncMock(return_value=ListToolsResult(tools=[]))
@@ -9160,9 +9155,10 @@ class TestMCPServerManager:
         from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
         from litellm.proxy.policy_engine.policy_registry import get_policy_registry
 
-        monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", None)
         monkeypatch.setattr(proxy_server, "premium_user", True)
-        mcp_jwt_signer.MCPJWTSigner(guardrail_name="mcp-jwt-signer", event_hook="pre_mcp_call", default_on=False)
+        litellm.logging_callback_manager.add_litellm_callback(
+            mcp_jwt_signer.MCPJWTSigner(guardrail_name="mcp-jwt-signer", event_hook="pre_mcp_call", default_on=False)
+        )
         manager: Final = operations.global_mcp_server_manager
         docs: Final = MCPServer(
             server_id="docs", name="docs", transport=MCPTransport.http, url="http://docs", auth_type=MCPAuth.none
@@ -9217,9 +9213,10 @@ class TestMCPServerManager:
         from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
         from litellm.proxy.policy_engine.policy_registry import get_policy_registry
 
-        monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", None)
         monkeypatch.setattr(proxy_server, "premium_user", True)
-        mcp_jwt_signer.MCPJWTSigner(guardrail_name="mcp-jwt-signer", event_hook="pre_mcp_call", default_on=False)
+        litellm.logging_callback_manager.add_litellm_callback(
+            mcp_jwt_signer.MCPJWTSigner(guardrail_name="mcp-jwt-signer", event_hook="pre_mcp_call", default_on=False)
+        )
         manager = MCPServerManager()
         manager.create_mcp_client = AsyncMock(return_value=_listing_client())
         manager._fetch_tools_with_timeout = AsyncMock(return_value=ListToolsResult(tools=[]))
@@ -9473,8 +9470,6 @@ class TestMCPServerManager:
         )
 
     def test_per_caller_listed_tools_evict_oldest_caller_and_keep_shared(self):
-        from litellm.proxy.mcp_server.mcp_server_manager import _LISTED_TOOLS_CALLERS_PER_SERVER
-
         manager = MCPServerManager()
         server = MCPServer(
             server_id="srv",
@@ -9485,8 +9480,7 @@ class TestMCPServerManager:
         )
         manager.record_listed_tools(server, [MCPTool(name="read", description="shared", inputSchema={})], None)
         callers = [
-            ListedToolsCaller(user_api_key_auth=UserAPIKeyAuth(user_id=f"u{i}", api_key=f"k{i}"))
-            for i in range(_LISTED_TOOLS_CALLERS_PER_SERVER + 1)
+            ListedToolsCaller(user_api_key_auth=UserAPIKeyAuth(user_id=f"u{i}", api_key=f"k{i}")) for i in range(257)
         ]
         for caller in callers:
             manager.record_listed_tools(
@@ -9501,7 +9495,6 @@ class TestMCPServerManager:
         assert second is not None and second.description == "u1 again"
         newest = manager.get_listed_tool(server, "read", callers[-1])
         assert newest is not None and newest.description == callers[-1].user_api_key_auth.user_id
-        assert len(manager._listed_tools_by_server_id[server.server_id]) == _LISTED_TOOLS_CALLERS_PER_SERVER + 1
         shared = manager.get_listed_tool(server, "read")
         assert shared is not None and shared.description == "shared"
 
@@ -9609,7 +9602,7 @@ class TestMCPServerManager:
         try:
             listed = await manager._get_tools_from_server(server=server, user_api_key_auth=user)
             assert [t.name for t in listed] == ["srv-echo"]
-            assert server.server_id not in manager._listed_tools_by_server_id
+            assert manager.get_listed_tool(server, "echo", ListedToolsCaller(user_api_key_auth=user)) is None
 
             await manager._get_tools_from_server(server=server, user_api_key_auth=user, record_listing=True)
         finally:
@@ -9641,7 +9634,6 @@ class TestMCPServerManager:
         await manager._initialize_tool_name_to_mcp_server_name_mapping()
 
         assert manager.server_exposes_tool(server, "echo") is True
-        assert server.server_id not in manager._listed_tools_by_server_id
         assert manager.get_listed_tool(server, "echo") is None
 
     @pytest.mark.asyncio
@@ -9653,7 +9645,7 @@ class TestMCPServerManager:
         listed = await manager.get_tools_for_server("srv")
 
         assert [t.name for t in listed] == ["srv-echo"]
-        assert server.server_id not in manager._listed_tools_by_server_id
+        assert manager.get_listed_tool(server, "echo") is None
 
     @pytest.mark.asyncio
     async def test_get_allowed_mcp_servers_with_user_api_key_auth(self):
@@ -18568,7 +18560,7 @@ async def test_tools_list_signed_by_the_gateway_jwt_signer_is_fetched_every_time
         ) -> Mapping[str, object]:
             return {"extra_headers": {"Authorization": "Bearer signed-by-the-gateway"}}
 
-    monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", _Signer(), raising=False)
+    monkeypatch.setattr(mcp_jwt_signer, "get_active_mcp_jwt_signers", lambda: (_Signer(),))
     manager: Final = MCPServerManager(discovery_clock=_DiscoveryClock())
     upstream: Final = _DiscoveryUpstream()
     server: Final = _server_with_tools_list_ttl(300)
@@ -18635,7 +18627,7 @@ async def test_tools_list_keeps_the_server_key_in_authorization_when_the_jwt_sig
         ) -> Mapping[str, object]:
             return {"extra_headers": {"Authorization": _GATEWAY_JWT}}
 
-    monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", _Signer(), raising=False)
+    monkeypatch.setattr(mcp_jwt_signer, "get_active_mcp_jwt_signers", lambda: (_Signer(),))
     upstream: Final = _DiscoveryUpstream()
     caller: Final = UserAPIKeyAuth(api_key="hashed-caller", user_id="caller")
     with _mcp_upstream(upstream.respond):
@@ -22662,7 +22654,6 @@ class TestToolCatalogGuard:
         import litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer as signer_module
 
         guardrail, proxy_logging_obj = catalog_guardrail
-        monkeypatch.setattr(signer_module, "_mcp_jwt_signer_instance", None)
         signer = signer_module.MCPJWTSigner(
             guardrail_name="jwt-signer",
             event_hook="pre_mcp_call",
@@ -23483,6 +23474,7 @@ async def test_catalog_page_registers_bare_routes_only_for_complete_initial_disc
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("listing_reader")
 async def test_paginated_listing_keeps_earlier_tool_metadata_and_caller_isolation(monkeypatch):
     from mcp.types import ListToolsResult, PaginatedRequestParams
 
@@ -23640,6 +23632,7 @@ async def test_aggregate_bounds_each_paginated_server_by_its_own_listing_deadlin
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("listing_reader")
 async def test_failed_aggregate_continuation_preserves_only_delivered_tool_metadata(monkeypatch):
     from mcp.shared.exceptions import MCPError
     from mcp.types import ListToolsResult, PaginatedRequestParams
@@ -24572,6 +24565,7 @@ async def test_a_tool_listed_for_a_caller_is_found_again_when_that_caller_calls_
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("listing_reader")
 async def test_a_listed_tool_is_found_only_under_the_profile_it_was_listed_for(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy.mcp_server import operations
 

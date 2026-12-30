@@ -2329,7 +2329,7 @@ async def test_update_daily_spend_logs_detailed_error_on_batch_upsert_failure():
     Test that when batch upsert fails, detailed error information is logged.
     This ensures proper debugging information is available for issues like unique constraint violations.
     """
-    from litellm._logging import verbose_proxy_logger
+    from litellm._logging import verbose_db_logger
 
     def raise_constraint_violation():
         raise Exception("Unique constraint violation")
@@ -2360,7 +2360,7 @@ async def test_update_daily_spend_logs_detailed_error_on_batch_upsert_failure():
     # Capture the ERROR-level log emitted by the spend_log_error helper.
     # We assert against the formatted message instead of patching a specific
     # logger method so the test stays valid as the helper evolves.
-    with patch.object(verbose_proxy_logger, "error") as mock_error_logger:
+    with patch.object(verbose_db_logger, "error") as mock_error_logger:
         # Call the method and expect it to raise the exception
         with pytest.raises(Exception, match="Unique constraint violation"):
             await DBSpendUpdateWriter._update_daily_spend(

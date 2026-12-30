@@ -80,16 +80,15 @@ jobs:
           uv sync --frozen --only-group dev --no-install-project
 
       # The OpenAPI gate imports the proxy app, so it needs the same install the
-      # test-linting.yml python job uses, Prisma client included.
+      # test-linting.yml python job uses, Prisma client included. A dispatched ref
+      # older than the install helper builds the bridge from source instead.
       - name: Install the proxy
         if: matrix.checker == 'openapi-docs'
         env:
           BRIDGE_RESTORED: ${{ steps.bridge.outputs.restored }}
         run: |
-          if [ "${BRIDGE_RESTORED}" = true ]; then
-            uv sync --frozen --group proxy-dev --group e2e-dev --extra proxy --no-install-project --no-install-package litellm-proxy
-            uv pip install --no-deps --python .venv/bin/python rust-bridge-dist/*.whl
-            cp rust-bridge-dist/litellm/rust_bridge/_rust.abi3.so litellm/rust_bridge/_rust.abi3.so
+          if [ "${BRIDGE_RESTORED}" = true ] && [ -x .github/scripts/ci/sync_with_rust_bridge.sh ]; then
+            .github/scripts/ci/sync_with_rust_bridge.sh --gateway --frozen --group proxy-dev --group e2e-dev --extra proxy
           else
             uv sync --frozen --group proxy-dev --group e2e-dev --extra proxy
           fi

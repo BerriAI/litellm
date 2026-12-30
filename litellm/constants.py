@@ -915,6 +915,10 @@ ANTHROPIC_IMAGE_PIXELS_PER_TOKEN: Final = 750
 OPENAI_PDF_TEXT_PAGE_FRAMING_TOKENS: Final = 13
 OPENAI_CHAT_PDF_FILE_TOKENS: Final = 192
 TEXT_READ_PDF_DOCUMENT_TOKENS: Final = 46
+GEMINI_PDF_PAGE_TOKENS: Final = 560
+GEMINI_HIGH_PDF_PAGE_TOKENS: Final = 1120
+GEMINI_2_PDF_PAGE_TOKENS: Final = 258
+GEMINI_2_ONE_PAGE_PDF_TOKENS: Final = 1290
 PDF_DATA_URL_PREFIX: Final = "data:application/pdf;base64,"
 TRUNCATED_BASE64_MARKER: Final = "[base64_data truncated: "
 PDF_MAX_FORM_XOBJECT_DEPTH: Final = 32
@@ -1904,6 +1908,7 @@ SESSION_ID_INHERITED_METADATA_KEY: Final = "litellm_session_id_inherited"
 PREVIOUS_RESPONSE_IDS_METADATA_KEY: Final = "litellm_previous_response_ids"
 COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY: Final = "_complexity_router_child_session_id"
 LITELLM_TRUNCATED_PAYLOAD_FIELD: Final = "litellm_truncated"
+LITELLM_TRUNCATION_MARKER_PATTERN: Final = r"\(litellm_truncated (?:skipped )?\d+ chars[.)]"
 LITELLM_TRUNCATION_DB_SAFEGUARD_NOTE: Final = (
     "Truncation is a DB storage safeguard. "
     "Full, untruncated data is logged to logging callbacks (OTEL, Datadog, etc.). "
@@ -2372,6 +2377,7 @@ SENTRY_DENYLIST: Final = [
     "x-goog-api-key",
     "ocp-apim-subscription-key",
     "x-litellm-api-key",
+    "x-litellm-claude-connection-token",
     "x-mcp-auth",
     "cookie",
     "set-cookie",
