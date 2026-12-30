@@ -111,11 +111,57 @@ class TestStreamUsageRelay:
         assert relay.body == body
         assert relay.strips_usage is False
 
+    @pytest.mark.parametrize("include_usage", [None, False, "false", "no", "off", "0", 0, 0.0])
+    def test_an_include_usage_vllm_reads_as_no_usage_gets_usage_injected_and_stripped(self, include_usage):
+        body = {"model": MODEL, "messages": [], "stream": True, "stream_options": {"include_usage": include_usage}}
+
+        relay = stream_usage_relay(
+            endpoint="chat/completions", request_body=body, general_settings={}, supports_stream_options=lambda: True
+        )
+
+        assert relay.body == {**body, "stream_options": {"include_usage": True}}
+        assert relay.strips_usage is True
+
+    @pytest.mark.parametrize("stream", ["true", 1, "yes"])
+    @pytest.mark.parametrize("stream_options", [None, {"include_usage": None}, {"include_usage": False}])
+    def test_a_stream_flag_vllm_reads_as_true_gets_usage_injected_and_stripped(self, stream, stream_options):
+        body = {"model": MODEL, "messages": [], "stream": stream} | (
+            {} if stream_options is None else {"stream_options": stream_options}
+        )
+
+        relay = stream_usage_relay(
+            endpoint="chat/completions", request_body=body, general_settings={}, supports_stream_options=lambda: True
+        )
+
+        assert relay.body == {**body, "stream_options": {"include_usage": True}}
+        assert relay.strips_usage is True
+
+    @pytest.mark.parametrize("stream", ["false", 0, None, "banana"])
+    def test_a_stream_flag_vllm_does_not_read_as_true_is_relayed_untouched(self, stream):
+        body = {"model": MODEL, "messages": [], "stream": stream, "stream_options": {"include_usage": None}}
+
+        relay = stream_usage_relay(
+            endpoint="chat/completions", request_body=body, general_settings={}, supports_stream_options=lambda: True
+        )
+
+        assert relay.body == body
+        assert relay.strips_usage is False
+
     @pytest.mark.parametrize(
         "stream_options",
-        [True, "include_usage", ["include_usage"], {"include_usage": "true"}, {"include_usage": 1}],
+        [
+            True,
+            "include_usage",
+            ["include_usage"],
+            {"include_usage": "true"},
+            {"include_usage": 1},
+            {"include_usage": "banana"},
+            {"include_usage": 2},
+        ],
     )
-    def test_stream_options_the_proxy_cannot_read_reach_the_server_as_the_caller_sent_them(self, stream_options):
+    def test_stream_options_that_ask_for_usage_or_that_vllm_rejects_reach_the_server_as_the_caller_sent_them(
+        self, stream_options
+    ):
         body = {"model": MODEL, "messages": [], "stream": True, "stream_options": stream_options}
 
         relay = stream_usage_relay(

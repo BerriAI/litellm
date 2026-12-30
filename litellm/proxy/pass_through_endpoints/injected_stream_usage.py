@@ -20,6 +20,7 @@ _SSE_FRAME_END_LOOKBACK: Final = 3
 _USAGE_OR_FINISH: Final = re.compile(rb'"usage"\s*:\s*\{|"finish_reason"\s*:\s*"')
 _SSE_DATA_FIELD: Final = b"data:"
 _JSON_OBJECT_ADAPTER: Final = TypeAdapter(Mapping[str, object])
+_VLLM_BOOL_ADAPTER: Final[TypeAdapter[bool | None]] = TypeAdapter(bool | None)
 _INJECTION_OFF: Final[Mapping[str, object]] = MappingProxyType({"always_include_stream_usage": False})
 _DEFAULT_INJECTION: Final[Mapping[str, object]] = MappingProxyType({})
 
@@ -97,8 +98,18 @@ def _forwards_stream_options_as_sent(request_body: Mapping[str, object]) -> bool
         return False
     if not isinstance(stream_options, Mapping):
         return True
-    include_usage: Final = _JSON_OBJECT_ADAPTER.validate_python(stream_options).get("include_usage", False)
-    return not isinstance(include_usage, bool)
+    include_usage: Final = _JSON_OBJECT_ADAPTER.validate_python(stream_options).get("include_usage")
+    try:
+        return _VLLM_BOOL_ADAPTER.validate_python(include_usage) is True
+    except ValidationError:
+        return True
+
+
+def _vllm_streams(request_body: Mapping[str, object]) -> bool:
+    try:
+        return _VLLM_BOOL_ADAPTER.validate_python(request_body.get("stream")) is True
+    except ValidationError:
+        return False
 
 
 def stream_usage_relay(
@@ -110,7 +121,7 @@ def stream_usage_relay(
     if not _relays_usage_frames(endpoint) or _forwards_stream_options_as_sent(request_body):
         return StreamUsageRelay(body=request_body, strips_usage=False)
     updates: Final = stream_usage_tracking_updates(
-        data=request_body,
+        data={**request_body, "stream": _vllm_streams(request_body)},
         general_settings=_relay_settings(general_settings),
         route_type=CallTypes.acompletion.value,
         supports_stream_options=supports_stream_options,
