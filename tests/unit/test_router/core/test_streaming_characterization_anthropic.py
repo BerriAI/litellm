@@ -1249,6 +1249,66 @@ async def test_a_context_window_fallback_that_sends_an_error_frame_before_conten
     assert recorder.outcomes == ["failure"]
 
 
+async def test_every_retry_of_a_failed_context_window_fallback_has_recorded_its_tokens_when_the_error_reaches_the_caller(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    attempts: Final[list[LiteLLMLogging]] = []
+    message_start: Final = sse(
+        "message_start",
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_2",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-5",
+                "content": [],
+                "usage": {"input_tokens": 1000, "output_tokens": 0},
+            },
+        },
+    )
+
+    async def overloaded_after_reading_the_prompt() -> AsyncIterator[bytes]:
+        yield message_start
+        yield error_frame()
+
+    upstream: Final = MagicMock(spec=httpx.Response)
+    upstream.status_code = 200
+    upstream.aiter_bytes = overloaded_after_reading_the_prompt
+
+    def fallback_stream(**_request: object) -> AsyncIterator[bytes]:
+        attempt_logging: Final = LiteLLMLogging(
+            model="claude-sonnet-4-5",
+            messages=MESSAGES,
+            stream=True,
+            call_type="anthropic_messages",
+            start_time=datetime(2026, 1, 1),
+            litellm_call_id=f"fallback-attempt-{len(attempts)}",
+            function_id="fallback-attempt",
+        )
+        attempts.append(attempt_logging)
+        return PassThroughStreamingHandler.chunk_processor(
+            response=upstream,
+            request_body={"model": "claude-sonnet-4-5", "stream": True},
+            litellm_logging_obj=attempt_logging,
+            endpoint_type=EndpointType.ANTHROPIC,
+            start_time=datetime(2026, 1, 1),
+            passthrough_success_handler_obj=MagicMock(),
+            url_route="/v1/messages",
+        )
+
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, error=context_window("a")))
+    host.answer("openai/b", fallback_stream)
+    core = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], num_retries=2)
+    stream = await open_stream(core)
+    with pytest.raises(litellm.InternalServerError, match="Overloaded"):
+        await anext(aiter(stream))
+    recorded: Final = [attempt.model_call_details.get("combined_usage_object") for attempt in attempts]
+    assert [getattr(usage, "prompt_tokens", None) for usage in recorded] == [1000, 1000, 1000], (
+        "an attempt whose tokens are recorded after the request's failure is billed is left off the bill"
+    )
+
+
 async def test_the_provider_error_behind_a_bridged_error_frame_surfaces_when_the_context_window_fallback_fails(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:

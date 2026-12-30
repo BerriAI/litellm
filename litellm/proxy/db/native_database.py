@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, pkcs12
 
 from litellm._internal_context import current_service_call_requests, request_parent_otel_span_in
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm._service_logger import ServiceTypes
 from litellm.proxy.db.db_span import db_event_metadata
 from litellm.proxy.db.pgbouncer import database_url_is_pooled
@@ -124,7 +124,7 @@ async def _refresh(install: Callable[[str], None], rotation: TokenRotation, now:
     try:
         token: Final = await asyncio.to_thread(rotation.mint)
     except Exception as error:  # noqa: BLE001  # boto3 and azure-identity raise many types; any failure means retry
-        verbose_proxy_logger.error(
+        verbose_db_logger.error(
             "Native database pool keeps its current %s (%r); retrying in %.0fs.",
             rotation.auth.label,
             error,

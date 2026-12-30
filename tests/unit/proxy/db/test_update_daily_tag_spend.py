@@ -44,7 +44,7 @@ async def test_update_daily_tag_spend_logs_error_and_does_not_raise():
     proxy_logging_obj.db_spend_update_writer.commit_daily_tag_spend_to_db = AsyncMock(side_effect=ValueError("boom"))
     proxy_logging_obj.db_spend_update_writer.commit_daily_tag_spend_to_db_with_redis = AsyncMock()
 
-    with patch("litellm.proxy.utils.verbose_proxy_logger.error") as error_logger:
+    with patch("litellm.proxy.utils.verbose_db_logger.error") as error_logger:
         await update_daily_tag_spend(
             prisma_client,
             proxy_logging_obj,

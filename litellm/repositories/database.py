@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.db_span import proxy_service_logging
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
@@ -119,14 +119,14 @@ async def _ping_prisma(prisma: "PrismaClient", round_trip_seconds: float) -> Non
     except Exception as error:
         if not PrismaDBExceptionHandler.is_database_transport_error(error):
             raise
-        verbose_proxy_logger.warning("Prisma failed its database health check, attempting reconnect")
+        verbose_db_logger.warning("Prisma failed its database health check, attempting reconnect")
         await prisma.attempt_db_reconnect(
             reason="database_health_check",
             timeout_seconds=round_trip_seconds,
             lock_timeout_seconds=round_trip_seconds,
         )
         await asyncio.wait_for(prisma.health_check(), timeout=round_trip_seconds)
-        verbose_proxy_logger.info("Prisma reconnected after a failed database health check")
+        verbose_db_logger.info("Prisma reconnected after a failed database health check")
 
 
 async def _ping_rust(rust_pool: RustDatabase, round_trip_seconds: float) -> None:
@@ -153,14 +153,14 @@ async def refuse_unreachable(
 ) -> None:
     unreachable: Final = () if database is None else await database.unreachable_pools(round_trip_seconds)
     for failure in unreachable:
-        verbose_proxy_logger.error(
+        verbose_db_logger.error(
             "The %s database pool cannot reach the database, so operations on it would fail on first use. Cause: %s",
             failure.pool,
             failure.cause,
         )
     for failure in unreachable:
         if isinstance(failure.cause, RustDatabaseFailure) and failure.cause.tls_rejected:
-            verbose_proxy_logger.error(
+            verbose_db_logger.error(
                 "The %s database pool failed its TLS handshake, which does not resolve on its own, "
                 "so allow_requests_on_db_unavailable does not keep the proxy booting",
                 failure.pool,

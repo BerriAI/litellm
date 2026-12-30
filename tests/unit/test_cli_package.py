@@ -6,6 +6,7 @@ import importlib.util
 import io
 import runpy
 import shutil
+import stat
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -41,6 +42,7 @@ def _wheel(directory: Path, files: dict[str, bytes]) -> Path:
 
 def test_wheel_mapping_preserves_payload_and_records_installed_package_paths(tmp_path: Path) -> None:
     files: Final = {
+        "litellm/cli/": b"",
         "litellm/cli/__init__.py": b"",
         "litellm/cli/main.py": b"def cli(): return 'lazy'\n",
         "litellm/__init__.py": b"raise AssertionError('SDK initialized')\n",
@@ -63,7 +65,21 @@ def test_wheel_mapping_preserves_payload_and_records_installed_package_paths(tmp
         if name != record
     }
     assert {name: (digest, size) for name, digest, size in rows} == {**expected, record: ("", "")}
-    assert set(contents) == {"litellm_cli/__init__.py", "litellm_cli/main.py", "litellm/__init__.py", record}
+    assert set(contents) == {
+        "litellm_cli/__init__.py",
+        "litellm_cli/main.py",
+        "litellm/__init__.py",
+        "litellm/_release.py",
+        record,
+    }
+
+
+def test_wheel_mapping_lets_other_users_read_the_release_module(tmp_path: Path) -> None:
+    wheel: Final = _wheel(tmp_path, {"litellm/cli/__init__.py": b"", "litellm-1.0.dist-info/RECORD": b""})
+    _mapper().map_wheel(wheel)
+    with ZipFile(wheel) as archive:
+        mode: Final = archive.getinfo("litellm/_release.py").external_attr >> 16
+    assert mode & stat.S_IROTH, f"litellm/_release.py has mode {oct(mode)}"
 
 
 def test_release_command_maps_each_produced_wheel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -152,12 +168,12 @@ def test_wheel_mapping_replaces_source_alias_with_cli_package(tmp_path: Path) ->
     assert not any(name.startswith(("litellm/cli/", "litellm-1.0.data/")) for name in contents)
 
 
-def test_console_scripts_import_from_unmapped_maturin_packages_without_initializing_sdk(
+def test_console_scripts_import_from_installed_cli_without_initializing_sdk(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project: Final = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    shutil.copytree(ROOT / project["tool"]["maturin"]["data"] / "platlib", tmp_path, dirs_exist_ok=True)
-    shutil.copytree(ROOT / "litellm/cli", tmp_path / "litellm/cli")
+    shutil.copytree(ROOT / "litellm/cli", tmp_path / "litellm_cli")
+    (tmp_path / "litellm").mkdir()
     (tmp_path / "litellm/__init__.py").write_text("raise AssertionError('SDK initialized')\n")
     with monkeypatch.context() as context:
         paths: Final = (entry for entry in sys.path if Path(entry or ".").resolve() != ROOT)

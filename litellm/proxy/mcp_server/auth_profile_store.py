@@ -1,42 +1,58 @@
-"""The named accounts of MCP servers, as the server endpoints save them.
+"""The named accounts of MCP servers, as the server endpoints save and show them.
 
-A secret left out of a listed account keeps the stored one, unless its auth type or token_url changed.
+A secret left out of a listed account keeps the stored one, unless its auth type or token_url changed. Answers
+never carry a secret or a client id, only an admin view is shown accounts, and only a proxy admin their token_url.
+Reads go to the writer.
 """
 
-from collections.abc import Mapping
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Final, TypeAlias
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 from typing_extensions import assert_never
 
-from litellm.proxy._types import LitellmUserRoles
+from litellm._logging import verbose_proxy_logger
+from litellm.models.mcp_server import LiteLLM_MCPServerTable, ProfileView
 from litellm.proxy.common_utils.encrypt_decrypt_utils import get_salt_key
 from litellm.proxy.mcp_server.auth_profile_selection import takes_profiles
-from litellm.proxy.mcp_server.auth_profiles import InvalidAuthProfiles
+from litellm.proxy.mcp_server.auth_profiles import InvalidAuthProfiles, parse_auth_profiles
 from litellm.proxy.mcp_server.stored_auth_profiles import (
     MissingSigningKey,
     ProfileEncryptionFailed,
     encrypt_auth_profiles,
     ids_with_lost_secrets,
 )
+from litellm.types.mcp_server.auth_profile import MCPAuthProfile
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_has_admin_view
+from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 
 if TYPE_CHECKING:
     from prisma import models as prisma_db_models
 
-    from litellm.proxy._types import NewMCPServerRequest, UpdateMCPServerRequest, UserAPIKeyAuth
+    from litellm.proxy._types import NewMCPServerRequest, UpdateMCPServerRequest
     from litellm.proxy.db.prisma_client import PrismaTransaction
+    from litellm.proxy.utils import PrismaClient
 
+UNREADABLE_PROFILES: Final = "unreadable"
 _JSON: Final = TypeAdapter(object)
 _LIST: Final = TypeAdapter(tuple[object, ...])
 _OBJECT: Final = TypeAdapter(Mapping[str, object])
+_VIEW: Final = TypeAdapter(ProfileView)
 _LOCK: Final = 'SELECT additional_auth::text AS stored FROM "LiteLLM_MCPServerTable" WHERE server_id = $1 FOR UPDATE'
 _WRITE: Final = 'UPDATE "LiteLLM_MCPServerTable" SET additional_auth = $1::jsonb WHERE server_id = $2'
+# Names the column, unlike the load: a column that can't be read must never show as "no accounts".
+_READ: Final = (
+    'SELECT server_id, additional_auth::text AS stored FROM "LiteLLM_MCPServerTable" '
+    "WHERE server_id = ANY($1::text[]) AND additional_auth IS NOT NULL"
+)
+_ROWS: Final = 'SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id = ANY($1::text[])'
 
 
 class AccountsRefused(HTTPException):
-    """The request's additional_auth was refused. Raised inside the row write's transaction, so it rolls back."""
+    """The request's auth_profiles was refused. Raised inside the row write's transaction, so it rolls back."""
 
 
 def refuse_accounts(sent: object) -> None:
@@ -44,7 +60,7 @@ def refuse_accounts(sent: object) -> None:
     if sent is not None:
         raise AccountsRefused(
             status_code=400,
-            detail={"error": "Accounts can't be set here. Send additional_auth to POST or PUT /v1/mcp/server."},
+            detail={"error": "Accounts can't be set here. Send auth_profiles to POST or PUT /v1/mcp/server."},
         )
 
 
@@ -147,7 +163,7 @@ def replace_refusal_error(refusal: ReplaceRefusal) -> AccountsRefused:
 
 @dataclass(frozen=True, slots=True)
 class AccountsWrite:
-    """A request's additional_auth, saved with the server row. The write reports what it did."""
+    """A request's auth_profiles, saved with the server row. The write reports what it did."""
 
     submitted: object = field(repr=False)  # holds secrets
     saved: list[ReplacedProfiles] = field(default_factory=list)  # mutable-ok: the write reports back
@@ -156,12 +172,12 @@ class AccountsWrite:
     def asked(
         cls, payload: "NewMCPServerRequest | UpdateMCPServerRequest", caller: "UserAPIKeyAuth"
     ) -> "AccountsWrite | None":
-        """None when additional_auth wasn't sent. Only a proxy admin may send it."""
-        if "additional_auth" not in payload.model_fields_set:
+        """None when auth_profiles wasn't sent. Only a proxy admin may send it."""
+        if "auth_profiles" not in payload.model_fields_set:
             return None
         if caller.user_role != LitellmUserRoles.PROXY_ADMIN:
-            raise AccountsRefused(status_code=403, detail={"error": "Only a proxy admin can set additional_auth."})
-        return cls(payload.additional_auth)
+            raise AccountsRefused(status_code=403, detail={"error": "Only a proxy admin can set auth_profiles."})
+        return cls(payload.auth_profiles)
 
     @property
     def changed(self) -> bool:
@@ -172,7 +188,7 @@ class AccountsWrite:
             row.transport, spec_path=row.spec_path, is_byok=row.is_byok, auth_type=row.auth_type
         )
         if self.submitted not in (None, []) and not kind_takes:
-            needed: Final = "additional_auth needs an HTTP or SSE server that is not BYOK, OpenAPI or true_passthrough"
+            needed: Final = "auth_profiles needs an HTTP or SSE server that is not BYOK, OpenAPI or true_passthrough"
             raise AccountsRefused(status_code=400, detail={"error": needed})
         outcome: Final = await replace_auth_profiles(
             tx, row.server_id, self.submitted, signing_key=get_salt_key() or ""
@@ -180,3 +196,69 @@ class AccountsWrite:
         if not isinstance(outcome, ReplacedProfiles):
             raise replace_refusal_error(outcome)
         self.saved.append(outcome)
+
+
+async def read_auth_profiles(
+    client: "PrismaClient", server_ids: Iterable[str]
+) -> Mapping[str, tuple[ProfileView, ...] | Literal["unreadable"]]:
+    """The accounts of each server with a stored set. An emptied set is (), and a server that never had one is left
+    out.
+    """
+    found: Final = await client.writer_db.query_raw(_READ, list(server_ids))
+    return {str(row["server_id"]): _views(str(row["server_id"]), row["stored"]) for row in found}
+
+
+def _views(server_id: str, column: object) -> tuple[ProfileView, ...] | Literal["unreadable"]:
+    profiles: Final = parse_auth_profiles(server_id, _JSON.validate_json(str(column)) or ())
+    if isinstance(profiles, InvalidAuthProfiles):
+        return UNREADABLE_PROFILES
+    return _profile_views(profiles)
+
+
+def _profile_views(profiles: Iterable[MCPAuthProfile]) -> tuple[ProfileView, ...]:
+    return tuple(_VIEW.validate_python(profile.model_dump()) for profile in profiles)
+
+
+async def show_accounts(
+    client: "PrismaClient | None",
+    caller: UserAPIKeyAuth,
+    servers: Sequence[LiteLLM_MCPServerTable],
+    configured: Mapping[str, MCPServer],
+) -> Sequence[LiteLLM_MCPServerTable]:
+    """The servers with their accounts for an admin view, unchanged for anyone else.
+
+    A server with a database row shows that row's accounts, and one only in ``configured`` shows its YAML entry's.
+    """
+    if not user_api_key_has_admin_view(caller):
+        return servers
+    asked: Final = tuple(server.server_id for server in servers)
+    accounts: Final = await _accounts_of(client, asked, configured)
+    # A view-only admin never sees a server's token_url, so not an account's either.
+    full: Final = caller.user_role == LitellmUserRoles.PROXY_ADMIN
+    shown: Final = accounts if full else {key: _without_token_urls(views) for key, views in accounts.items()}
+    return tuple(server.model_copy(update={"auth_profiles": shown.get(server.server_id)}) for server in servers)
+
+
+def _without_token_urls(
+    views: tuple[ProfileView, ...] | Literal["unreadable"],
+) -> tuple[ProfileView, ...] | Literal["unreadable"]:
+    return views if views == UNREADABLE_PROFILES else tuple(replace(view, token_url=None) for view in views)
+
+
+async def _accounts_of(
+    client: "PrismaClient | None", server_ids: Sequence[str], configured: Mapping[str, MCPServer]
+) -> Mapping[str, tuple[ProfileView, ...] | Literal["unreadable"]]:
+    from_yaml: Final = {
+        server_id: _profile_views(entry.auth_profiles) for server_id, entry in configured.items() if entry.auth_profiles
+    }
+    if client is None:
+        return from_yaml
+    try:
+        stored: Final = await read_auth_profiles(client, server_ids)
+        rows: Final = await client.writer_db.query_raw(_ROWS, list(from_yaml.keys() & set(server_ids)))
+    except Exception as exc:  # noqa: BLE001  # an answer never fails for the accounts it shows
+        verbose_proxy_logger.warning("MCP server accounts could not be read: %s", type(exc).__name__)
+        # Never "no accounts": a save from that answer would delete the stored ones.
+        return dict.fromkeys(server_ids, UNREADABLE_PROFILES)
+    in_database: Final = frozenset(str(row["server_id"]) for row in rows)
+    return {**{key: value for key, value in from_yaml.items() if key not in in_database}, **stored}
