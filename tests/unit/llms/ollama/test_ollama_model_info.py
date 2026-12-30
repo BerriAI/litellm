@@ -1,4 +1,3 @@
-import contextlib
 import os
 import sys
 from collections.abc import Callable, Mapping
@@ -2649,21 +2648,19 @@ def test_a_registration_named_like_another_providers_listed_model_still_asks_the
 
 
 @pytest.mark.respx(assert_all_called=False)
-def test_a_registration_without_a_provider_applies_only_to_the_route_its_key_names(
+def test_a_registration_without_a_provider_completes_both_ollama_routes_as_before_51561(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
-    show: Final = respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
     litellm.register_model(
         {"ollama_chat/route-probe": {"input_cost_per_token": 1e-7, "output_cost_per_token": 2e-7, "mode": "chat"}}
     )
 
-    with contextlib.suppress(Exception):
-        litellm.get_model_info("ollama/route-probe", api_base=_CALL_API_BASE)
-    asked_for_the_other_route: Final = show.called
+    generate_info: Final = litellm.get_model_info("ollama/route-probe", api_base=_CALL_API_BASE)
     chat_info: Final = litellm.get_model_info("ollama_chat/route-probe", api_base=_CALL_API_BASE)
 
-    assert not asked_for_the_other_route
+    assert (generate_info["max_input_tokens"], generate_info["supports_function_calling"]) == (40960, True)
     assert (chat_info["max_input_tokens"], chat_info["input_cost_per_token"]) == (40960, 1e-7)
 
 
