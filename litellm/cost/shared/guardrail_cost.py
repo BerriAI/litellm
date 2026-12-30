@@ -197,6 +197,8 @@ def log_guardrail_entries(
             if stamped_runs is not None:
                 stamped_runs.append(run)
             continue
+        if stamped_runs and entry in stamped_runs:
+            continue
         if entry in logged:
             continue
         if entry is not fresh and _awaiting_stamp(entry):
