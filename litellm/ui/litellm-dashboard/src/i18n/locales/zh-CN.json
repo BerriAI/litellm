@@ -20749,6 +20749,17 @@
       "disconnect": "断开连接",
       "connect": "连接"
     },
+    "claudeSubscription": {
+      "connectHelp": "在你的电脑上运行此命令，使用 Claude Code 登录并添加模型。无需复制任何内容回来。",
+      "reconnectHelp": "在你的电脑上运行此命令以重新登录。模型保持不变。",
+      "manualHelp": "或者在下方粘贴 claude setup-token 生成的令牌。",
+      "copyCommand": "复制命令",
+      "commandCopied": "命令已复制",
+      "copyReconnect": "复制重新连接命令",
+      "copyDisconnect": "复制断开连接命令",
+      "expired": "已过期，请重新连接",
+      "expiresBy": "最晚于 {{date}} 过期"
+    },
     "credentialsTableColumns": {
       "federated": "工作负载身份联合",
       "openActions": "打开凭据操作菜单",

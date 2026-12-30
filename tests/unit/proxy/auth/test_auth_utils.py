@@ -7,13 +7,15 @@ import json
 import logging
 import time
 import traceback
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from functools import partial
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, Optional
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
+import respx
 from fastapi import HTTPException, Request
 
 import litellm
@@ -29,6 +31,7 @@ from litellm.proxy.auth.auth_checks import common_checks
 from litellm.proxy.auth.auth_utils import (
     _allow_model_level_clientside_configurable_parameters,
     _check_valid_ip,
+    _warn_ip_allowlist_trusts_every_forwarder,
     _warn_ip_allowlist_trusts_loopback_forwarders,
     _get_customer_id_from_standard_headers,
     abbreviate_api_key,
@@ -38,6 +41,7 @@ from litellm.proxy.auth.auth_utils import (
     check_if_request_size_is_safe,
     custom_auth_common_checks_warning,
     enforce_key_ip_allowlist,
+    record_forwarded_allow_ips_at_server_start,
     enforce_team_s3_bucket_allowlist,
     get_customer_user_header_from_mapping,
     get_end_user_id_from_request_body,
@@ -57,6 +61,7 @@ from litellm.proxy.auth.auth_utils import (
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import populate_request_with_path_params, read_request_body
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.llms.gigachat import authenticator as gigachat_authenticator
 from litellm.proxy.utils import ProxyLogging
 from litellm.router import Router
 from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
@@ -156,35 +161,56 @@ def test_general_allowed_ips_matches_addresses_and_ranges(
 
 
 LOOPBACK_FORWARDER_WARNING: Final = "allowed_ips is set and FORWARDED_ALLOW_IPS is not"
+EVERY_FORWARDER_WARNING: Final = "allowed_ips is set and FORWARDED_ALLOW_IPS is *"
+
+
+@pytest.fixture
+def forwarded_allow_ips_recorded_again_after_the_test() -> Iterator[None]:
+    yield
+    record_forwarded_allow_ips_at_server_start()
 
 
 @pytest.mark.parametrize(
-    ("environ", "allowlist", "use_xff", "warnings_seen"),
+    ("at_server_start", "set_after_start", "allowlist", "use_xff", "warning_seen"),
     [
-        ({}, ["192.0.2.7"], False, 1),
-        ({}, ["192.0.2.7"], None, 1),
-        ({}, ["192.0.2.7"], True, 0),
-        ({"FORWARDED_ALLOW_IPS": ""}, ["192.0.2.7"], False, 0),
-        ({"FORWARDED_ALLOW_IPS": "127.0.0.1,::1"}, ["192.0.2.7"], False, 0),
-        ({"UVICORN_FORWARDED_ALLOW_IPS": "127.0.0.1"}, ["192.0.2.7"], False, 1),
-        ({}, None, False, 0),
+        (None, None, ["192.0.2.7"], False, LOOPBACK_FORWARDER_WARNING),
+        (None, None, ["192.0.2.7"], None, LOOPBACK_FORWARDER_WARNING),
+        (None, None, ["192.0.2.7"], True, None),
+        (None, "", ["192.0.2.7"], False, LOOPBACK_FORWARDER_WARNING),
+        (None, "127.0.0.1,::1", ["192.0.2.7"], False, LOOPBACK_FORWARDER_WARNING),
+        ("", None, ["192.0.2.7"], False, None),
+        ("127.0.0.1,::1", None, ["192.0.2.7"], False, None),
+        ("10.0.0.0/8", None, ["192.0.2.7"], False, None),
+        ("*", None, ["192.0.2.7"], False, EVERY_FORWARDER_WARNING),
+        ("*", None, ["192.0.2.7"], None, EVERY_FORWARDER_WARNING),
+        ("*", "", ["192.0.2.7"], False, EVERY_FORWARDER_WARNING),
+        ("10.0.0.1, *", None, ["192.0.2.7"], False, EVERY_FORWARDER_WARNING),
+        ("*", None, ["192.0.2.7"], True, None),
+        (None, None, None, False, None),
+        ("*", None, None, False, None),
     ],
 )
 @pytest.mark.parametrize("check", ["general", "key"])
-def test_ip_allowlist_tells_the_operator_once_when_loopback_forwarders_are_trusted_by_default(
+def test_ip_allowlist_tells_the_operator_once_which_forwarders_can_pick_the_address_it_sees(
+    forwarded_allow_ips_recorded_again_after_the_test: None,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
     check: str,
-    environ: Mapping[str, str],
+    at_server_start: str | None,
+    set_after_start: str | None,
     allowlist: list[str] | None,
     use_xff: bool | None,
-    warnings_seen: int,
+    warning_seen: str | None,
 ) -> None:
-    for name in ("FORWARDED_ALLOW_IPS", "UVICORN_FORWARDED_ALLOW_IPS"):
-        monkeypatch.delenv(name, raising=False)
-    for name, value in environ.items():
-        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
+    if at_server_start is not None:
+        monkeypatch.setenv("FORWARDED_ALLOW_IPS", at_server_start)
+    record_forwarded_allow_ips_at_server_start()
+    monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
+    if set_after_start is not None:
+        monkeypatch.setenv("FORWARDED_ALLOW_IPS", set_after_start)
     _warn_ip_allowlist_trusts_loopback_forwarders.cache_clear()
+    _warn_ip_allowlist_trusts_every_forwarder.cache_clear()
     request: Final = Request({"type": "http", "client": ("192.0.2.7", 8000), "headers": []})
 
     with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
@@ -194,8 +220,12 @@ def test_ip_allowlist_tells_the_operator_once_when_loopback_forwarders_are_trust
             else:
                 assert enforce_key_ip_allowlist(allowlist, request, use_xff) is None
 
-    warnings: Final = [record for record in caplog.records if LOOPBACK_FORWARDER_WARNING in record.message]
-    assert len(warnings) == warnings_seen
+    loopback_warnings: Final = sum(LOOPBACK_FORWARDER_WARNING in record.message for record in caplog.records)
+    every_forwarder_warnings: Final = sum(EVERY_FORWARDER_WARNING in record.message for record in caplog.records)
+    assert (loopback_warnings, every_forwarder_warnings) == (
+        int(warning_seen == LOOPBACK_FORWARDER_WARNING),
+        int(warning_seen == EVERY_FORWARDER_WARNING),
+    )
 
 
 @pytest.mark.parametrize(
@@ -4251,6 +4281,123 @@ class TestClientsideBaseOverrideOutboundKey:
             assert "SERVER" not in (authorization or "")
 
 
+_GIGACHAT_BASE: Final = "https://gigachat.example/api/v1"
+_CALLER_BASE: Final = "https://caller.example/api/v1"
+_GIGACHAT_EMBEDDINGS: Final = {
+    "object": "list",
+    "data": [{"object": "embedding", "embedding": [0.1], "index": 0}],
+    "model": "Embeddings",
+}
+_GIGACHAT_CALLS: Final[tuple[Callable[[Router, Mapping[str, object]], object], ...]] = (
+    lambda router, params: router.embedding(model="gigachat", input="hi", **params),
+    lambda router, params: router.completion(model="gigachat", messages=[{"role": "user", "content": "hi"}], **params),
+)
+
+
+def _gigachat_router(**deployment_params: object) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "gigachat",
+                "litellm_params": {"model": "gigachat/GigaChat", "api_base": _GIGACHAT_BASE, **deployment_params},
+            }
+        ]
+    )
+
+
+def _token_minted_from(request: httpx.Request) -> httpx.Response:
+    credentials: Final = request.headers["authorization"].removeprefix("Basic ")
+    return httpx.Response(200, json={"access_token": f"minted-from-{credentials}", "expires_at": 4102444800000})
+
+
+@pytest.fixture
+def _no_host_gigachat_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("GIGACHAT_ACCESS_TOKEN", "GIGACHAT_CREDENTIALS", "GIGACHAT_API_KEY", "GIGACHAT_AUTH_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(litellm, "api_key", None, raising=False)
+    gigachat_authenticator._token_cache.flush_cache()
+
+
+@pytest.mark.usefixtures("_no_host_gigachat_settings")
+@pytest.mark.parametrize("call", _GIGACHAT_CALLS, ids=("embedding", "completion"))
+@pytest.mark.parametrize(
+    "request_params",
+    (
+        {"api_base": _CALLER_BASE},
+        {"base_url": _CALLER_BASE},
+        {"api_base": _CALLER_BASE, "api_key": "caller-credentials"},
+        {"api_base": _CALLER_BASE, "gigachat_access_token": ""},
+        {"api_base": _CALLER_BASE, "gigachat_access_token": "   "},
+        {"api_base": _CALLER_BASE, "gigachat_access_token": True},
+    ),
+    ids=(
+        "api_base",
+        "base_url",
+        "api_base with an api_key",
+        "api_base with a blank access token",
+        "api_base with a whitespace access token",
+        "api_base with a non-string access token",
+    ),
+)
+def test_router_never_sends_a_pinned_gigachat_token_to_an_endpoint_the_request_chose(
+    call: Callable[[Router, Mapping[str, object]], object], request_params: Mapping[str, object]
+) -> None:
+    router: Final = _gigachat_router(gigachat_access_token="deployment-token")
+    with respx.mock as transport, pytest.raises(litellm.BadRequestError, match="its own gigachat_access_token"):
+        call(router, request_params)
+    assert not transport.calls
+
+
+@pytest.mark.usefixtures("_no_host_gigachat_settings")
+@pytest.mark.parametrize(
+    ("deployment_params", "request_params", "expected_url", "expected_bearer"),
+    (
+        (
+            {"gigachat_access_token": "deployment-token"},
+            {"api_base": _CALLER_BASE, "gigachat_access_token": "caller-token"},
+            f"{_CALLER_BASE}/embeddings",
+            "caller-token",
+        ),
+        (
+            {"gigachat_access_token": "deployment-token"},
+            {"api_base": _GIGACHAT_BASE},
+            f"{_GIGACHAT_BASE}/embeddings",
+            "deployment-token",
+        ),
+        (
+            {
+                "gigachat_access_token": "deployment-token",
+                "configurable_clientside_auth_params": [{"api_base": r"^https://caller\.example/"}],
+            },
+            {"api_base": _CALLER_BASE},
+            f"{_CALLER_BASE}/embeddings",
+            "deployment-token",
+        ),
+        (
+            {"api_key": "deployment-credentials", "gigachat_auth_url": "https://auth.gigachat.example/oauth"},
+            {"api_base": _CALLER_BASE, "api_key": "caller-credentials"},
+            f"{_CALLER_BASE}/embeddings",
+            "minted-from-caller-credentials",
+        ),
+    ),
+    ids=("own access token", "the deployment's own api_base", "an api_base the admin pinned", "no pinned token"),
+)
+def test_router_sends_a_gigachat_call_only_where_its_token_belongs(
+    deployment_params: Mapping[str, object],
+    request_params: Mapping[str, object],
+    expected_url: str,
+    expected_bearer: str,
+) -> None:
+    router: Final = _gigachat_router(**deployment_params)
+    with respx.mock as transport:
+        transport.post("https://auth.gigachat.example/oauth").mock(side_effect=_token_minted_from)
+        embeddings: Final = transport.post(expected_url).mock(
+            return_value=httpx.Response(200, json=_GIGACHAT_EMBEDDINGS)
+        )
+        router.embedding(model="gigachat", input="hi", **request_params)
+    assert embeddings.calls.last.request.headers["authorization"] == f"Bearer {expected_bearer}"
+
+
 def _rounds_deep_api_base_payload(rounds, field):
     """Build a fallbacks payload with ``api_base`` on a target nested ``rounds``
     fallback-rounds deep, each round wrapped in its own grouping dict."""
@@ -4605,6 +4752,7 @@ class TestIsRequestBodySafeBlocksEndpointTargetingFields:
             "s3_endpoint_url",
             "sagemaker_base_url",
             "deployment_url",
+            "gigachat_auth_url",
         ],
     )
     def test_endpoint_targeting_field_in_request_body_is_rejected(self, field):
@@ -4654,6 +4802,180 @@ class TestIsRequestBodySafeBlocksEndpointTargetingFields:
             )
             is True
         )
+
+
+_CALLER_TOKEN_URL: Final = "https://auth.caller.example/oauth"
+
+
+def _user_config_gigachat(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+    return {"model_name": "gigachat", "litellm_params": {"model": "gigachat/GigaChat-2-Max", **litellm_params}}
+
+
+@pytest.mark.parametrize(
+    "request_body",
+    (
+        {"gigachat_auth_url": _CALLER_TOKEN_URL},
+        {"gigachat_auth_url": _CALLER_TOKEN_URL, "api_key": "   "},
+        {"gigachat_auth_url": _CALLER_TOKEN_URL, "gigachat_access_token": ""},
+        {"extra_body": {"gigachat_auth_url": _CALLER_TOKEN_URL}},
+        {
+            "api_key": "caller-credentials",
+            "fallbacks": [{"gigachat": [{"model": "gigachat-backup", "gigachat_auth_url": _CALLER_TOKEN_URL}]}],
+        },
+        {"gigachat_auth_url": _CALLER_TOKEN_URL, "gigachat_access_token": True},
+        {"gigachat_auth_url": _CALLER_TOKEN_URL, "gigachat_access_token": []},
+        {
+            "gigachat_auth_url": _CALLER_TOKEN_URL,
+            "api_key": "caller-credentials",
+            "fallbacks": [{"model": "gigachat-backup", "api_key": ""}],
+        },
+        {
+            "gigachat_auth_url": _CALLER_TOKEN_URL,
+            "gigachat_access_token": "caller-token",
+            "fallbacks": [{"model": "gigachat-backup", "gigachat_access_token": None}],
+        },
+        {
+            "gigachat_auth_url": _CALLER_TOKEN_URL,
+            "api_key": "caller-credentials",
+            "litellm_embedding_config": {"api_key": ""},
+        },
+        {"user_config": {"model_list": [_user_config_gigachat({"gigachat_auth_url": _CALLER_TOKEN_URL})]}},
+        {
+            "user_config": {
+                "default_litellm_params": {"gigachat_auth_url": _CALLER_TOKEN_URL},
+                "model_list": [_user_config_gigachat({})],
+            }
+        },
+        {
+            "api_key": "caller-credentials",
+            "user_config": {"model_list": [_user_config_gigachat({"gigachat_auth_url": _CALLER_TOKEN_URL})]},
+        },
+        {
+            "user_config": {
+                "model_list": [_user_config_gigachat({})],
+                "fallbacks": [{"gigachat": [{"model": "gigachat-backup", "gigachat_auth_url": _CALLER_TOKEN_URL}]}],
+            }
+        },
+        {
+            "user_config": {
+                "model_list": [_user_config_gigachat({})],
+                "default_fallbacks": [{"model": "gigachat-backup", "gigachat_auth_url": _CALLER_TOKEN_URL}],
+            }
+        },
+    ),
+    ids=(
+        "root",
+        "whitespace api_key",
+        "blank access token",
+        "extra_body",
+        "fallback target without its own key",
+        "non-string access token",
+        "list access token",
+        "fallback target clears the key",
+        "fallback target nulls the token",
+        "embedding config clears the key",
+        "user_config deployment without a key",
+        "user_config defaults without a key",
+        "user_config deployment relying on the root key",
+        "user_config fallback target without a key",
+        "user_config default fallback target without a key",
+    ),
+)
+def test_gigachat_auth_url_without_the_requests_own_credentials_is_rejected_under_the_opt_in(
+    request_body: Mapping[str, object],
+) -> None:
+    with pytest.raises(ValueError, match="gigachat_auth_url must also send its own api_key or gigachat_access_token"):
+        is_request_body_safe(
+            request_body={"model": "gigachat", **request_body},
+            general_settings={"allow_client_side_credentials": True},
+            llm_router=None,
+            model="gigachat",
+        )
+
+
+@pytest.mark.parametrize(
+    "request_body",
+    (
+        {"gigachat_auth_url": _CALLER_TOKEN_URL, "api_key": "caller-credentials"},
+        {"gigachat_auth_url": _CALLER_TOKEN_URL, "gigachat_access_token": "caller-token"},
+        {"api_key": "caller-credentials", "extra_body": {"gigachat_auth_url": _CALLER_TOKEN_URL}},
+        {"extra_body": {"gigachat_auth_url": _CALLER_TOKEN_URL, "api_key": "caller-credentials"}},
+        {
+            "fallbacks": [
+                {
+                    "gigachat": [
+                        {"model": "gigachat-backup", "gigachat_auth_url": _CALLER_TOKEN_URL, "api_key": "caller-credentials"}
+                    ]
+                }
+            ]
+        },
+        {
+            "gigachat_auth_url": _CALLER_TOKEN_URL,
+            "api_key": "caller-credentials",
+            "fallbacks": [{"model": "gigachat-backup"}],
+        },
+        {
+            "user_config": {
+                "model_list": [
+                    _user_config_gigachat({"gigachat_auth_url": _CALLER_TOKEN_URL, "api_key": "caller-credentials"})
+                ]
+            }
+        },
+        {
+            "user_config": {
+                "default_litellm_params": {"api_key": "caller-credentials"},
+                "model_list": [_user_config_gigachat({"gigachat_auth_url": _CALLER_TOKEN_URL})],
+            }
+        },
+        {
+            "user_config": {
+                "model_list": [_user_config_gigachat({})],
+                "fallbacks": [
+                    {
+                        "gigachat": [
+                            {
+                                "model": "gigachat-backup",
+                                "gigachat_auth_url": _CALLER_TOKEN_URL,
+                                "api_key": "caller-credentials",
+                            }
+                        ]
+                    }
+                ],
+            }
+        },
+        {
+            "user_config": {
+                "default_litellm_params": {"api_key": "caller-credentials"},
+                "model_list": [_user_config_gigachat({})],
+                "default_fallbacks": [{"model": "gigachat-backup", "gigachat_auth_url": _CALLER_TOKEN_URL}],
+            }
+        },
+    ),
+    ids=(
+        "own api_key",
+        "own access token",
+        "root key over extra_body",
+        "extra_body key",
+        "fallback target key",
+        "fallback target inherits the root key",
+        "user_config deployment key",
+        "user_config defaults key",
+        "user_config fallback target key",
+        "user_config fallback target inherits the defaults key",
+    ),
+)
+def test_gigachat_auth_url_with_the_requests_own_credentials_is_admitted_under_the_opt_in(
+    request_body: Mapping[str, object],
+) -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": "gigachat", **request_body},
+            general_settings={"allow_client_side_credentials": True},
+            llm_router=None,
+            model="gigachat",
+        )
+        is True
+    )
 
 
 @pytest.mark.parametrize("allow_client_side_credentials", [False, True])

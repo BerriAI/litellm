@@ -65,26 +65,16 @@ _OPENAI: Final = deployment("e", "p7-openai", model="openai/gpt-4o", weight=0)
 _ANTHROPIC: Final = deployment("e", "p7-anthropic", model="anthropic/claude-sonnet-4-5-20250929", weight=1)
 
 
-def test_adecisions_skips_a_heavier_deployment_whose_provider_has_no_decisions_config(
-    make_core: MakeCore, host: EndpointHost
+@pytest.mark.parametrize("op", ["adecisions", "decisions", "asystemone", "systemone"])
+def test_a_call_skips_a_heavier_deployment_whose_provider_has_no_decisions_config(
+    make_core: MakeCore, host: EndpointHost, op: str
 ) -> None:
     core: Final = make_core(model_list=[_OPENAI, _ANTHROPIC], num_retries=0)
 
     for _ in range(5):
-        _call(core, "adecisions", model="e", **QUESTION)
+        _call(core, op, model="e", **(QUESTION if op.endswith("decisions") else {"input": "Is it?"}))
 
-    assert host.deployments_called("adecisions") == ["p7-openai"] * 5
-
-
-def test_sync_decisions_skips_a_heavier_deployment_whose_provider_has_no_decisions_config(
-    make_core: MakeCore, host: EndpointHost
-) -> None:
-    core: Final = make_core(model_list=[_OPENAI, _ANTHROPIC], num_retries=0)
-
-    for _ in range(5):
-        _call(core, "decisions", model="e", **QUESTION)
-
-    assert host.deployments_called("decisions") == ["p7-openai"] * 5
+    assert host.deployments_called(op) == ["p7-openai"] * 5
 
 
 @pytest.mark.parametrize("op", ["adecisions", "decisions"])
