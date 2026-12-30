@@ -37,12 +37,14 @@ class Switch:
 
 
 class PreviousModel(BaseModel):
-    """The newest older model of the family, and the launch routes that still serve it."""
+    """The newest older model of the family, the launch routes that still serve it, and why it cannot continue a
+    conversation the launch model wrote, when its provider refuses that."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     model: Annotated[str, Field(min_length=1)]
     routes: Annotated[tuple[LaunchRoute, ...], Field(min_length=1)]
+    refuses_launch_history: Annotated[str, Field(min_length=1)] | None = None
 
 
 class LaunchModels(BaseModel):
@@ -86,7 +88,8 @@ class LaunchModels(BaseModel):
         for model, previous in self.previous_in_family.items():
             for route in previous.routes:
                 yield Switch(previous.model, route, model, route)
-                yield Switch(model, route, previous.model, route)
+                if previous.refuses_launch_history is None:
+                    yield Switch(model, route, previous.model, route)
         for model, routes in self.models.items():
             fallback = ROUTER_FALLBACK_ROUTES.get(self.home_route(model))
             if fallback in routes:
