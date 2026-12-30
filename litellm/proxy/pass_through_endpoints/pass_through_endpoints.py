@@ -218,7 +218,7 @@ from litellm.proxy.utils import normalize_route_for_root_path
 from litellm.repositories.team_repository import TeamRepository
 from litellm.secret_managers.main import get_secret_str
 from litellm.types import utils as types_utils
-from litellm.types.litellm_params import ProxyRequestState, wire_names
+from litellm.types.litellm_params import ProxyRequestState, ProxyStampedCallbackVars, wire_names
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY,
@@ -1245,7 +1245,7 @@ def resolve_team_callback_wiring(
         if not callback_vars
         else {
             **callback_vars,
-            TRUSTED_CALLBACK_VARS_FIELD: callback_vars,
+            TRUSTED_CALLBACK_VARS_FIELD: ProxyStampedCallbackVars(callback_vars),
             "metadata": {},
             "model_info": {},
         }

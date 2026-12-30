@@ -2,7 +2,7 @@ import asyncio
 import copy
 import json
 import os
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from typing import TYPE_CHECKING, Final
 
 from typing_extensions import Unpack
@@ -35,10 +35,14 @@ from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2, on
 from litellm.integrations.custom_logger_v2.outcomes import Abort, Patch
 from litellm.integrations.custom_logger_v2.rust import RustLogger
 from litellm.integrations.custom_logger_v2.selection import Selection
-from litellm.integrations.s3 import resolve_s3_max_queue_size, resolve_s3_max_retry_age_seconds
+from litellm.integrations.s3 import (
+    resolve_s3_log_prompts_only,
+    resolve_s3_max_queue_size,
+    resolve_s3_max_retry_age_seconds,
+)
 from litellm.llms.bedrock.web_identity_session_policy import S3_LOGGING_SESSION_POLICY, session_policy_document
 from litellm.secret_managers.main import get_secret, get_secret_str
-from litellm.types.integrations.s3_v2 import S3LoggerSettings, S3PartitionGranularity
+from litellm.types.integrations.s3_v2 import NO_S3_DESTINATION, S3LoggerSettings, S3PartitionGranularity
 from litellm.types.utils import StandardAuditLogPayload, StandardBatchLineItemsPayload, StandardLoggingPayload
 
 if TYPE_CHECKING:
@@ -230,6 +234,21 @@ def _constructed_params(
     return {**params, **overrides}
 
 
+_KMS_PARAMS: Final = frozenset({"s3_server_side_encryption", "s3_sse_kms_key_id"})
+
+
+def _for_destination(
+    params: Mapping[str, object], org_destination: Mapping[str, str]
+) -> dict[str, object]:  # mutable-ok: handed to Rust
+    """An organization's bucket keeps its default encryption, as it may be in a region or account without the KMS key."""
+    algorithm: Final = params.get("s3_server_side_encryption")
+    key_id: Final = params.get("s3_sse_kms_key_id")
+    ignores_key: Final = isinstance(algorithm, str) and algorithm != "" and not algorithm.startswith("aws:kms")
+    uses_kms_key: Final = isinstance(key_id, str) and key_id != "" and not ignores_key
+    dropped: Final = _KMS_PARAMS if org_destination and uses_kms_key else frozenset[str]()
+    return {**{name: value for name, value in params.items() if name not in dropped}, **org_destination}
+
+
 class _Base64Stripper(CustomLogger):
     def strip(self, payload: StandardLoggingPayload) -> None:
         _ = self._strip_base64_from_messages_sync(payload)
@@ -246,7 +265,7 @@ def _shallow_copy(message: object) -> object:
 _STRIPPER: Final = _Base64Stripper()
 
 
-def legacy_should_log(kwargs: Mapping[str, object]) -> bool:
+def legacy_should_log(kwargs: Mapping[str, object], *, can_be_disabled: bool = True) -> bool:
     from litellm.litellm_core_utils import litellm_logging
     from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call
 
@@ -258,7 +277,7 @@ def legacy_should_log(kwargs: Mapping[str, object]) -> bool:
         return False
     if is_redacted_no_log_call(litellm_params):
         return False
-    return not litellm_logging.callback_disabled_dynamically(
+    return not can_be_disabled or not litellm_logging.callback_disabled_dynamically(
         callback=CALLBACK_NAME,
         litellm_params=litellm_params,
         standard_callback_dynamic_params=kwargs.get("standard_callback_dynamic_params") or {},  # pyright: ignore[reportArgumentType]  # the dynamic params dict the legacy path hands the same check
@@ -363,16 +382,20 @@ _ATTEMPT_ENDED_READS: Final = frozenset(
 
 class S3Logger(RustLogger):
     selection = Selection(name=CALLBACK_NAME, honors_no_log=True)
+    _log_prompts_only: object = None
+    _strip_base64_files: bool = False
 
     def __init__(
         self,
         s3_callback_params_override: Mapping[str, object] | None = None,
+        *,
+        org_destination: Mapping[str, str] = NO_S3_DESTINATION,
         **settings: Unpack[S3LoggerSettings],  # kwargs-ok: the S3Logger constructor keywords
     ) -> None:
         from litellm.rust_bridge._rust import S3Log
 
         host: Final = _Host()
-        params: Final = _constructed_params(s3_callback_params_override, settings)
+        params: Final = _for_destination(_constructed_params(s3_callback_params_override, settings), org_destination)
         sink: Final = S3Log(
             params,
             _constants(settings.get("s3_batch_size", DEFAULT_S3_BATCH_SIZE)),
@@ -381,6 +404,9 @@ class S3Logger(RustLogger):
             None if params.get("s3_region_name") else _region_from_environment(),
         )
         self.s3_region_name: Final[object] = params.get("s3_region_name") or settings.get("s3_region_name")
+        self.org_destination: Final = org_destination
+        self._log_prompts_only = params.get("s3_log_prompts_only")
+        self._strip_base64_files = sink.strip_base64_files
         self.sink: Final = sink
         self.s3_host: Final = host
         self.periodic_flush_task: Final = asyncio.create_task(
@@ -393,6 +419,21 @@ class S3Logger(RustLogger):
             else None
         )
 
+    @staticmethod
+    def for_organization(
+        org_destination: Mapping[str, str], for_successes: Iterable[object], for_failures: Iterable[object]
+    ) -> "S3Logger":
+        """An organization's logger, which also leaves out the content that every proxy-wide S3 logger leaves out."""
+        proxy_wide: Final = _s3_loggers(for_successes) or _s3_loggers(for_failures)
+        if not proxy_wide:
+            return S3Logger(org_destination=org_destination)
+        prompts_only: Final = all(resolve_s3_log_prompts_only(logger._log_prompts_only) for logger in proxy_wide)
+        return S3Logger(
+            org_destination=org_destination,
+            s3_log_prompts_only=prompts_only or None,
+            s3_strip_base64_files=all(logger._strip_base64_files for logger in proxy_wide),
+        )
+
     @on(Hook.attempt_ended, reads=_ATTEMPT_ENDED_READS, awaited=True)
     async def on_attempt_ended(self, view: object, ctx: CallContext[object]) -> Patch | Abort | None:
         return await self.run_rust(Hook.attempt_ended, _ATTEMPT_ENDED_READS, view, ctx)
@@ -403,7 +444,9 @@ class S3Logger(RustLogger):
         from litellm.litellm_core_utils.litellm_logging import V2_ASYNC_LOGGING_LINE
 
         kwargs: Final = getattr(view, Field.deprecated_kwargs.value, None)
-        if not V2_ASYNC_LOGGING_LINE.get() or not isinstance(kwargs, Mapping) or not legacy_should_log(kwargs):  # pyright: ignore[reportUnknownArgumentType]  # the legacy kwargs dict
+        if not V2_ASYNC_LOGGING_LINE.get() or not isinstance(kwargs, Mapping):
+            return None
+        if not legacy_should_log(kwargs, can_be_disabled=not self.org_destination):  # pyright: ignore[reportUnknownArgumentType]  # the legacy kwargs dict
             return None
         payload: Final[object] = kwargs.get("standard_logging_object")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the legacy kwargs dict
         if payload is not None and not isinstance(payload, Mapping):
@@ -474,6 +517,10 @@ class S3Logger(RustLogger):
         except Exception as e:  # noqa: BLE001  # a failed read is None, as in S3Logger
             verbose_logger.exception("Error retrieving object %s from cold storage: %s", object_key, e)
             return None
+
+
+def _s3_loggers(callbacks: Iterable[object]) -> tuple[S3Logger, ...]:
+    return tuple(callback for callback in callbacks if isinstance(callback, S3Logger))
 
 
 __all__ = [

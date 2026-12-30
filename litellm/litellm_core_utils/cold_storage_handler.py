@@ -9,6 +9,7 @@ from typing import Final
 import litellm
 from litellm import _custom_logger_compatible_callbacks_literal
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.core_helpers import attribute_or_none
 
 
 class ColdStorageHandler:
@@ -27,12 +28,14 @@ class ColdStorageHandler:
     async def get_proxy_server_request_from_cold_storage_with_object_key(
         self,
         object_key: str,
+        organization_id: object = None,
     ) -> dict[str, object] | None:
         """
         Get the proxy server request from cold storage using the object key directly.
 
         Args:
             object_key: The S3/GCS object key to retrieve
+            organization_id: The organization on the stored spend log, whose own S3 bucket is read first
 
         Returns:
             Optional[dict]: The proxy server request dict or None if not found
@@ -41,8 +44,47 @@ class ColdStorageHandler:
         if custom_logger is None:
             return None
 
+        org_logger: Final = await self._organization_s3_logger(custom_logger, organization_id)
+        own_log: Final = (
+            await org_logger.get_proxy_server_request_from_cold_storage_with_object_key(object_key=object_key)
+            if org_logger is not None
+            else None
+        )
+        if own_log is not None:
+            return own_log
         return await custom_logger.get_proxy_server_request_from_cold_storage_with_object_key(
             object_key=object_key,
+        )
+
+    @staticmethod
+    async def _organization_s3_logger(
+        cold_storage_logger: CustomLogger, organization_id: object
+    ) -> CustomLogger | None:
+        """The ``s3_v2`` logger of the organization's current destination, or None when its logs are proxy-wide."""
+        from litellm.integrations.s3_v2 import S3Logger
+
+        if not organization_id or not isinstance(cold_storage_logger, S3Logger):
+            return None
+        from litellm.litellm_core_utils.litellm_logging import (
+            _init_custom_logger_compatible_class,  # pyright: ignore[reportPrivateUsage]  # the one loggers cache
+        )
+        from litellm.proxy.auth.auth_checks import get_org_object_for_request
+        from litellm.proxy.common_utils.callback_config_validation import usable_org_s3_entry
+        from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+
+        if prisma_client is None:
+            return None
+        org: Final = await get_org_object_for_request(
+            str(organization_id), prisma_client, user_api_key_cache, None, None
+        )
+        entry: Final = usable_org_s3_entry(attribute_or_none(org, "metadata"))
+        if entry is None:
+            return None
+        return _init_custom_logger_compatible_class(
+            "s3_v2",
+            internal_usage_cache=None,
+            llm_router=None,
+            custom_logger_init_args=dict(entry.callback_vars.params()),
         )
 
     def _resolve_cold_storage_logger(self) -> CustomLogger | None:

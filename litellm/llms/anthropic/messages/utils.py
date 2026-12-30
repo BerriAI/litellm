@@ -25,6 +25,7 @@ from litellm.constants import (
 from litellm.exceptions import BadRequestError, MalformedRequestFieldError, MissingMessageRoleError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.internal_call_metadata import minted_session_metadata, sanitize_user_api_key_auth
+from litellm.types.litellm_params import ProxyStampedCallbackVars
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import REASONING_EFFORT
 from litellm.types.utils import (
@@ -426,7 +427,10 @@ def proxy_sub_call_logging_kwargs(parent_kwargs: Mapping[str, object]) -> ProxyS
     dynamic_params: Final[ProxySubCallLoggingKwargs] = (
         {**parent_params, "proxy_server_request": {"headers": sub_call_headers}} if sub_call_headers else parent_params
     )
-    trusted_vars: Final = object_mapping(parent_kwargs.get(TRUSTED_CALLBACK_VARS_FIELD))
+    parent_vars: Final = parent_kwargs.get(TRUSTED_CALLBACK_VARS_FIELD)
+    trusted_vars: Final = (
+        parent_vars if isinstance(parent_vars, ProxyStampedCallbackVars) else object_mapping(parent_vars)
+    )
     if trusted_vars is None:
         return dynamic_params
     return {**dynamic_params, "litellm_trusted_callback_vars": trusted_vars}

@@ -1271,6 +1271,7 @@ class ResponsesSessionHandler:
                 _proxy_server_request_dict = (
                     await ResponsesSessionHandler.get_proxy_server_request_from_cold_storage_with_object_key(
                         object_key=cold_storage_object_key,
+                        organization_id=spend_log.get("organization_id"),
                     )
                 )
             if _proxy_server_request_dict:
@@ -1306,12 +1307,14 @@ class ResponsesSessionHandler:
     @staticmethod
     async def get_proxy_server_request_from_cold_storage_with_object_key(
         object_key: str,
+        organization_id: object = None,
     ) -> dict[str, object] | None:
         """
         Get the proxy server request from cold storage using the object key directly.
 
         Args:
             object_key: The S3/GCS object key to retrieve
+            organization_id: The organization on the stored spend log
 
         Returns:
             Optional[dict]: The proxy server request dict or None if not found
@@ -1321,6 +1324,7 @@ class ResponsesSessionHandler:
         proxy_server_request_dict: Final = (
             await COLD_STORAGE_HANDLER.get_proxy_server_request_from_cold_storage_with_object_key(
                 object_key=object_key,
+                organization_id=organization_id,
             )
         )
 

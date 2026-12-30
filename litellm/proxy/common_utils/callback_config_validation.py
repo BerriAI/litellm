@@ -15,6 +15,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+from litellm.types.integrations.s3_v2 import S3_DESTINATION_CALLBACK_VARS, OrgS3LoggingEntry
 from litellm.types.utils import (
     BAGGAGE_METADATA_KEYS_VAR,
     EXCLUDED_SERVICES_VAR,
@@ -37,6 +38,11 @@ _ARIZE_PROJECT_NAME_VAR: Final = "arize_project_name"
 _ARIZE_SAMPLING_RATE_VARS: Final[frozenset[str]] = frozenset(
     {"arize_success_sampling_rate", "arize_error_sampling_rate"}
 )
+
+
+def s3_destination_error(callback_vars: object) -> str | None:
+    name: Final = next((name for name in string_keyed(callback_vars) if name in S3_DESTINATION_CALLBACK_VARS), None)
+    return None if name is None else f"{name} can only be set in an organization's metadata.logging"
 
 
 def callback_config_error(
@@ -591,6 +597,25 @@ def normalize_logging_entries(
             return InvalidLoggingMetadata("metadata.logging callback_vars must be an object")
         verbose_proxy_logger.warning("Ignoring invalid metadata.logging items, expected callback_vars to be an object")
     return valid_entries
+
+
+def org_s3_logging_entry(value: object) -> OrgS3LoggingEntry | InvalidLoggingMetadata | None:
+    """An organization's ``metadata.logging``, or the reason it can't be used, which never repeats a stored value."""
+    entries: Final = normalize_logging_entries(value)
+    if isinstance(entries, InvalidLoggingMetadata):
+        return entries
+    if len(entries) > 1:
+        return InvalidLoggingMetadata("An organization's metadata.logging takes a single s3_v2 entry")
+    try:
+        return OrgS3LoggingEntry.model_validate(entries[0]) if entries else None
+    except ValidationError as e:
+        problems: Final = (f"{'.'.join(map(str, error['loc']))}: {error['msg']}" for error in e.errors())
+        return InvalidLoggingMetadata(f"Invalid organization metadata.logging entry, {', '.join(problems)}")
+
+
+def usable_org_s3_entry(organization_metadata: object) -> OrgS3LoggingEntry | None:
+    entry: Final = org_s3_logging_entry(string_keyed(organization_metadata).get("logging"))
+    return None if isinstance(entry, InvalidLoggingMetadata) else entry
 
 
 def has_invalid_logging_callback_vars(entry: object) -> bool:

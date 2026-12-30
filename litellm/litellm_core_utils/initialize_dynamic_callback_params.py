@@ -7,6 +7,8 @@ from typing import Final
 
 from pydantic import TypeAdapter
 
+from litellm.types.integrations.s3_v2 import S3_DESTINATION_CALLBACK_VARS
+from litellm.types.litellm_params import ProxyStampedCallbackVars
 from litellm.types.utils import (
     ARIZE_OTLP_PROTOCOLS,
     BAGGAGE_METADATA_KEYS_VAR,
@@ -216,6 +218,7 @@ def get_trusted_callback_params(kwargs: Mapping[str, object] | None) -> tuple[tu
 
     Request-body values never reach this field: the proxy strips it from client input before
     setting it, so callbacks can consume credentials and destinations here without re-validating.
+    An S3 destination only counts in the type the proxy stamps.
 
     Returned as pairs rather than a mapping because the caller keeps this on the Logging object,
     which the proxy deep-copies; a mappingproxy is not copyable and a dict would be mutable.
@@ -223,7 +226,12 @@ def get_trusted_callback_params(kwargs: Mapping[str, object] | None) -> tuple[tu
     trusted_vars: Final = kwargs.get(TRUSTED_CALLBACK_VARS_FIELD) if kwargs else None
     if not isinstance(trusted_vars, Mapping):
         return ()
-    return tuple((key, str(value)) for key, value in trusted_vars.items() if isinstance(key, str))
+    ignored: Final = (
+        frozenset[str]() if isinstance(trusted_vars, ProxyStampedCallbackVars) else S3_DESTINATION_CALLBACK_VARS
+    )
+    return tuple(
+        (key, str(value)) for key, value in trusted_vars.items() if isinstance(key, str) and key not in ignored
+    )
 
 
 def initialize_standard_callback_dynamic_params(

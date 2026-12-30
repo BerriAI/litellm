@@ -1,3 +1,4 @@
+import json
 import math
 
 """
@@ -29,7 +30,7 @@ from typing import (
 import fastapi
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
-from pydantic import ConfigDict, TypeAdapter, ValidationError
+from pydantic import ConfigDict, Json, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
@@ -47,6 +48,12 @@ from litellm.proxy.auth.auth_checks import (
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
+from litellm.proxy.common_utils.callback_config_validation import (
+    InvalidLoggingMetadata,
+    org_s3_logging_entry,
+    string_keyed,
+    usable_org_s3_entry,
+)
 from litellm.proxy.common_utils.openai_error_payload import proxy_exception_for
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -241,6 +248,8 @@ class _TransactionTables(Protocol):
 
     @property
     def litellm_organizationtable(self) -> "_OrganizationTxClient": ...
+
+    async def query_raw(self, query: str, *args: object) -> object: ...
 
 
 class _TransactionManager(Protocol):
@@ -513,6 +522,7 @@ async def new_organization(
             detail={"error": f"soft_budget must be a non-negative finite number. Received: {data.soft_budget}"},
         )
     validate_budget_duration(data.budget_duration)
+    _validate_org_logging_metadata(data.metadata)
 
     user_object_correct_type: LiteLLM_UserTable | None = None
 
@@ -769,6 +779,85 @@ def _parse_organization_update(payload: dict[str, object]) -> LiteLLM_Organizati
         raise RequestValidationError(exc.errors(include_input=False, include_context=False)) from exc
 
 
+def _validate_org_logging_metadata(
+    metadata: Mapping[str, object] | None, *, stored: object = None, status_code: int = 400
+) -> None:
+    """``metadata.logging`` took any value before, so a client may still send back the one that is stored."""
+    logging: Final = (metadata or MappingProxyType({})).get("logging")
+    if logging == string_keyed(stored).get("logging"):
+        return
+    entry: Final = org_s3_logging_entry(logging)
+    if isinstance(entry, InvalidLoggingMetadata):
+        raise HTTPException(status_code=status_code, detail={"error": entry.message})
+
+
+def _require_proxy_admin_for_s3_destination(caller: UserAPIKeyAuth, *, stored: object, saved: object) -> None:
+    if caller.user_role == LitellmUserRoles.PROXY_ADMIN or usable_org_s3_entry(stored) == usable_org_s3_entry(saved):
+        return
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={"error": "Only a proxy admin can change an organization's S3 logging destination"},
+    )
+
+
+class _LockedOrganization(TypedDict):
+    metadata: ReadOnly[Json[object]]
+
+
+_LOCKED_ORGANIZATIONS: Final = TypeAdapter(tuple[_LockedOrganization, ...])
+_LOCK_ORGANIZATION_SQL: Final = (
+    'SELECT metadata::text AS metadata FROM "LiteLLM_OrganizationTable" WHERE organization_id = $1 FOR NO KEY UPDATE'
+)
+_ORGANIZATION_UPDATE_INCLUDE: Final = MappingProxyType({"members": True, "teams": True, "litellm_budget_table": True})
+
+
+def _may_undo_s3_destination_change(caller: UserAPIKeyAuth, saved_metadata: object) -> bool:
+    return saved_metadata is not None and caller.user_role != LitellmUserRoles.PROXY_ADMIN
+
+
+async def _keep_current_s3_destination(
+    tx: _TransactionTables,
+    caller: UserAPIKeyAuth,
+    organization_id: str,
+    saved_metadata: object,
+    write: Mapping[str, object],
+) -> Mapping[str, object]:
+    """The caller's save was checked against a row read before `tx`. If a proxy admin has changed the destination
+    since, the save keeps the new one. The row stays locked until `tx` ends."""
+    if not _may_undo_s3_destination_change(caller, saved_metadata):
+        return write
+    locked: Final = _LOCKED_ORGANIZATIONS.validate_python(await tx.query_raw(_LOCK_ORGANIZATION_SQL, organization_id))
+    if not locked or usable_org_s3_entry(locked[0]["metadata"]) == usable_org_s3_entry(saved_metadata):
+        return write
+    current: Final = string_keyed(locked[0]["metadata"])
+    others: Final = {name: value for name, value in string_keyed(saved_metadata).items() if name != "logging"}
+    return {
+        **write,
+        "metadata": json.dumps({**others, "logging": current["logging"]} if "logging" in current else others),
+    }
+
+
+async def _write_organization_row(
+    prisma_client: PrismaClient,
+    caller: UserAPIKeyAuth,
+    organization_id: str,
+    saved_metadata: object,
+    write: Mapping[str, object],
+) -> "PrismaOrganizationTable | None":
+    by_id: Final[_OrganizationIdFilter] = {"organization_id": organization_id}
+    if not _may_undo_s3_destination_change(caller, saved_metadata):
+        return await _table(OrganizationRepository(prisma_client)).update(
+            where=by_id, data=write, include=_ORGANIZATION_UPDATE_INCLUDE
+        )
+    tx_manager: Final[_TransactionManager] = prisma_client.db.tx()
+    async with tx_manager as tx:
+        return await tx.litellm_organizationtable.update(
+            where=by_id,
+            data=await _keep_current_s3_destination(tx, caller, organization_id, saved_metadata, write),
+            include=_ORGANIZATION_UPDATE_INCLUDE,
+        )
+
+
 @router.patch(
     "/organization/update",
     tags=["organization management"],
@@ -837,6 +926,12 @@ async def update_organization(
 
     if existing_organization_row is None:
         raise ValueError(f"Organization not found for organization_id={data.organization_id}")
+    _validate_org_logging_metadata(data.metadata, stored=existing_organization_row.metadata)
+    _require_proxy_admin_for_s3_destination(
+        user_api_key_dict,
+        stored=existing_organization_row.metadata,
+        saved=update_dictionary({**string_keyed(existing_organization_row.metadata)}, data.metadata or {}),
+    )
 
     reassigned_budget_id: Final = data.budget_id if data.budget_id != existing_organization_row.budget_id else None
     if reassigned_budget_id is not None:
@@ -885,10 +980,12 @@ async def update_organization(
     if reassigned_budget_id is not None:
         updated_organization_row["budget_id"] = reassigned_budget_id
 
-    response: Final = await _table(OrganizationRepository(prisma_client)).update(
-        where={"organization_id": data.organization_id},
-        data=updated_organization_row,
-        include={"members": True, "teams": True, "litellm_budget_table": True},
+    response: Final = await _write_organization_row(
+        prisma_client,
+        user_api_key_dict,
+        data.organization_id,
+        updated_organization_row_json.get("metadata"),
+        updated_organization_row,
     )
 
     if data.spend is not None:
@@ -896,7 +993,7 @@ async def update_organization(
 
         await drop_committed_spend(spend_counter_store, (org_counter(data.organization_id),))
 
-    return organization_without_team_secrets(response)
+    return None if response is None else organization_without_team_secrets(response)
 
 
 async def handle_update_object_permission(
@@ -1028,6 +1125,12 @@ async def update_organization_v2(
             status_code=404,
             detail={"error": f"Organization not found for organization_id={organization_id}"},
         )
+    _validate_org_logging_metadata(data.metadata, stored=existing_organization_row.metadata, status_code=422)
+    _require_proxy_admin_for_s3_destination(
+        user_api_key_dict,
+        stored=existing_organization_row.metadata,
+        saved=data.metadata if "metadata" in data.model_fields_set else existing_organization_row.metadata,
+    )
 
     field_values: Final = _STR_OBJECT_DICT_ADAPTER.validate_python(data.model_dump())
     present_fields: Final = data.model_fields_set
@@ -1092,8 +1195,10 @@ async def update_organization_v2(
             )
         response: Final = await tx.litellm_organizationtable.update(
             where={"organization_id": organization_id},
-            data=organization_write_data,
-            include={"members": True, "teams": True, "litellm_budget_table": True},
+            data=await _keep_current_s3_destination(
+                tx, user_api_key_dict, organization_id, org_column_updates.get("metadata"), organization_write_data
+            ),
+            include=_ORGANIZATION_UPDATE_INCLUDE,
         )
 
     return None if response is None else organization_without_team_secrets(response)

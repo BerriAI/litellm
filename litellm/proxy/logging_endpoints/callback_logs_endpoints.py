@@ -25,6 +25,8 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.callback_config_validation import string_keyed
+from litellm.proxy.request_auth_context import logging_for, organization_log_destinations
 from litellm.types.proxy.callback_logs_endpoints import (
     CallbackLogFailure,
     CallbackLogRecord,
@@ -161,9 +163,16 @@ class CallbackLogsReplayer:
         is reported back with its batch index so the caller can retry/triage it."""
         processed = 0
         failures: Final[list[CallbackLogFailure]] = []
-        for index, record in enumerate(records):
+        owners: Final = await organization_log_destinations(
+            tuple(
+                string_keyed(record.standard_logging_payload.get("metadata")).get("user_api_key_org_id")
+                for record in records
+            )
+        )
+        for index, (record, owner) in enumerate(zip(records, owners)):
             try:
-                await self.replay(record)
+                with logging_for(owner):
+                    await self.replay(record)
                 processed += 1
             except Exception as e:
                 failures.append(CallbackLogFailure(index=index, error=str(e)))

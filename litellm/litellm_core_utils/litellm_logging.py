@@ -260,7 +260,7 @@ from litellm.types.containers.main import ContainerObject
 from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
 from litellm.types.extraction import ExtractionResponse
 from litellm.types.integrations.custom_logger_v2 import Outcome
-from litellm.types.integrations.s3_v2 import S3PartitionGranularity
+from litellm.types.integrations.s3_v2 import S3_DESTINATION_CALLBACK_VARS, S3PartitionGranularity
 from litellm.types.interactions import (
     InteractionsAPIResponse,
     InteractionsAPIStreamingResponse,
@@ -1559,6 +1559,7 @@ class Logging(LiteLLMLoggingBaseClass):
     a2a_agent_cost_per_query: object = None
     a2a_agent_id: str | None = None
     replaced_global_callback_keys: frozenset[str] = frozenset()
+    org_s3_path: str | None = None
     stream_options = None
     litellm_request_debug: bool = False
     streamed_anthropic_message_id: str | None = None
@@ -1743,7 +1744,9 @@ class Logging(LiteLLMLoggingBaseClass):
         self.standard_callback_dynamic_params: StandardCallbackDynamicParams = (
             self.initialize_standard_callback_dynamic_params(kwargs)
         )
-        self._trusted_callback_vars: tuple[tuple[str, str], ...] = get_trusted_callback_params(kwargs)
+        call_kwargs: Final = as_str_mapping(kwargs)
+        self._trusted_callback_vars: tuple[tuple[str, str], ...] = get_trusted_callback_params(call_kwargs)
+        self._inherit_org_s3_logging(call_kwargs)
 
         # Process dynamic callbacks (after standard_callback_dynamic_params is initialized,
         # so team-scoped credentials are available for callback initialization)
@@ -1910,6 +1913,53 @@ class Logging(LiteLLMLoggingBaseClass):
             litellm.logging_callback_manager.get_custom_logger_key(callback)
         }
 
+    def _inherit_org_s3_logging(self, kwargs: Mapping[str, object] | None) -> None:
+        """A call made while the proxy serves an organization's request logs to that organization's S3 destination."""
+        from litellm.proxy.request_auth_context import log_destination_auth
+
+        request_auth: Final = log_destination_auth()
+        if request_auth is None or not request_auth.organization_metadata:
+            return
+        names: Final = (*(self.dynamic_success_callbacks or ()), *(self.dynamic_failure_callbacks or ()))
+        if "s3_v2" in names and any(name in S3_DESTINATION_CALLBACK_VARS for name, _ in self._trusted_callback_vars):
+            return
+        from litellm.proxy.litellm_pre_call_utils import caller_turned_off_message_logging, org_s3_entry_for_nested_call
+
+        entry: Final = org_s3_entry_for_nested_call(request_auth, kwargs)
+        if entry is None:
+            return
+        if caller_turned_off_message_logging(request_auth):
+            self.standard_callback_dynamic_params = {
+                **self.standard_callback_dynamic_params,
+                "turn_off_message_logging": True,
+            }
+        self._trusted_callback_vars = (*self._trusted_callback_vars, *entry.callback_vars.params().items())
+        if entry.callback_type != "failure":
+            self.dynamic_success_callbacks = self._with_dynamic_callback(self.dynamic_success_callbacks, "s3_v2")
+        if entry.callback_type != "success":
+            self.dynamic_failure_callbacks = self._with_dynamic_callback(self.dynamic_failure_callbacks, "s3_v2")
+
+    def _replace_global_s3_loggers(self, org_logger: CustomLogger) -> None:
+        """Send ``org_logger`` every event the proxy-wide ``s3_v2`` logger would have written for this request."""
+        from litellm.integrations.s3_v2 import S3Logger
+
+        if isinstance(org_logger, S3Logger):
+            self.org_s3_path = org_logger.s3_path or ""
+        manager: Final = litellm.logging_callback_manager
+        if any(isinstance(callback, S3Logger) for callback in manager.get_success_callbacks()):
+            self.dynamic_async_success_callbacks = self._with_dynamic_callback(
+                self.dynamic_async_success_callbacks, org_logger
+            )
+        if any(isinstance(callback, S3Logger) for callback in manager.get_failure_callbacks()):
+            self.dynamic_async_failure_callbacks = self._with_dynamic_callback(
+                self.dynamic_async_failure_callbacks, org_logger
+            )
+        self.replaced_global_callback_keys = self.replaced_global_callback_keys | {
+            manager.get_custom_logger_key(callback)
+            for callback in manager.get_all_callbacks()
+            if isinstance(callback, S3Logger)
+        }
+
     def add_dynamic_function_callbacks(
         self,
         *,
@@ -1928,7 +1978,7 @@ class Logging(LiteLLMLoggingBaseClass):
     @staticmethod
     def _with_dynamic_callback(
         callbacks: Sequence[str | Callable[..., object] | CustomLogger] | None,
-        callback: Callable[..., object] | CustomLogger,
+        callback: str | Callable[..., object] | CustomLogger,
     ) -> list[str | Callable[..., object] | CustomLogger]:
         existing: Final = tuple(callbacks or ())
         return [*existing, *(() if callback in existing else (callback,))]
@@ -2008,14 +2058,17 @@ class Logging(LiteLLMLoggingBaseClass):
         custom_logger_init_args: dd_*/newrelic_* params are blocked from
         standard_callback_dynamic_params (request-level security), so the
         trusted-vars channel is the only way credentials reach a per-team logger.
+
+        An organization's S3 destination takes the same channel to its own s3_v2 logger,
+        which replaces the proxy-wide one for this request.
         """
         _trusted_var_prefix: Final = "dd_" if callback == "datadog" else "newrelic_" if callback == "newrelic" else None
-        _custom_logger_init_args: Final[dict[str, object] | None] = (
-            {k: v for k, v in self._trusted_callback_vars if k.startswith(_trusted_var_prefix)}
-            if _trusted_var_prefix is not None
-            else None
-        )
-
+        _trusted_var_names: Final[frozenset[str]] = S3_DESTINATION_CALLBACK_VARS if callback == "s3_v2" else frozenset()
+        _custom_logger_init_args: Final[dict[str, object]] = {
+            k: v
+            for k, v in self._trusted_callback_vars
+            if k in _trusted_var_names or (_trusted_var_prefix is not None and k.startswith(_trusted_var_prefix))
+        }
         callback_class: Final = _init_custom_logger_compatible_class(
             callback,
             internal_usage_cache=None,
@@ -2024,6 +2077,8 @@ class Logging(LiteLLMLoggingBaseClass):
         )
         if callback_class is None:
             return ()
+        if callback == "s3_v2" and _custom_logger_init_args:
+            self._replace_global_s3_loggers(callback_class)
 
         # With team creds, "newrelic" resolves to the per-team METRICS logger;
         # resolve the name again without creds so the trace logger (OTel v2 /
@@ -8282,11 +8337,20 @@ def build_custom_logger_compatible_class(
     elif logging_integration == "s3_v2":
         from litellm.integrations.s3_v2 import S3Logger as S3V2Logger
 
+        org_destination: Final = {name: str(value) for name, value in custom_logger_init_args_value.items()}
         for callback in _in_memory_loggers:
-            if isinstance(callback, S3V2Logger):
+            if isinstance(callback, S3V2Logger) and callback.org_destination == org_destination:
                 return callback
 
-        _s3_v2_logger: Final = S3V2Logger()
+        _s3_v2_logger: Final = (
+            S3V2Logger.for_organization(
+                org_destination,
+                litellm._async_success_callback,  # pyright: ignore[reportPrivateUsage]  # shared logging registry
+                litellm._async_failure_callback,  # pyright: ignore[reportPrivateUsage]  # shared logging registry
+            )
+            if org_destination
+            else S3V2Logger()
+        )
         _in_memory_loggers.append(_s3_v2_logger)
         return _s3_v2_logger
     elif logging_integration == "clickhouse":
@@ -9147,7 +9211,7 @@ def get_custom_logger_compatible_class(
             from litellm.integrations.s3_v2 import S3Logger as S3V2Logger
 
             for callback in _in_memory_loggers:
-                if isinstance(callback, S3V2Logger):
+                if isinstance(callback, S3V2Logger) and not callback.org_destination:
                     return callback
         elif logging_integration == "clickhouse":
             for callback in _in_memory_loggers:
@@ -9486,6 +9550,7 @@ class StandardLoggingPayloadSetup:
         response_id: str | None = None,
         custom_llm_provider: str | None = None,
         is_silent_experiment: bool = False,
+        org_s3_path: str | None = None,
     ) -> StandardLoggingMetadata:
         """
         Clean and filter the metadata dictionary to include only the specified keys in StandardLoggingMetadata.
@@ -9599,6 +9664,7 @@ class StandardLoggingPayloadSetup:
                 response_id=response_id,
                 team_alias=aliases.get("user_api_key_team_alias"),
                 key_alias=aliases.get("user_api_key_alias"),
+                org_s3_path=org_s3_path,
             )
             if cold_storage_object_key:
                 clean_metadata["cold_storage_object_key"] = cold_storage_object_key
@@ -9820,6 +9886,7 @@ class StandardLoggingPayloadSetup:
         response_id: str,
         team_alias: object = None,
         key_alias: object = None,
+        org_s3_path: str | None = None,
     ) -> str | None:
         """
         Generate cold storage object key in the same format as S3Logger.
@@ -9829,6 +9896,8 @@ class StandardLoggingPayloadSetup:
             response_id: The response ID
             team_alias: The key's team alias, a folder in the key when the Azure Data Lake logger has team folders on
             key_alias: The key's alias, a folder in the key when the Azure Data Lake logger has key folders on
+            org_s3_path: The prefix of the organization's own s3_v2 logger, or an empty string when it has none. It is
+                used in place of the proxy-wide logger's, and None means the log is proxy-wide
 
         Returns:
             Optional[str]: The generated object key or None if cold storage not configured
@@ -9864,6 +9933,7 @@ class StandardLoggingPayloadSetup:
                 from litellm.integrations.s3_v2 import S3Logger as S3V2Logger
 
                 if isinstance(custom_logger, S3V2Logger):
+                    s3_path = s3_path if org_s3_path is None else org_s3_path  # rebind-ok: the prefix the log is under
                     partition_granularity = custom_logger.resolve_partition_granularity()
                 if isinstance(custom_logger, AzureBlobStorageLogger):
                     folder_prefix = custom_logger.log_folder_prefix(  # rebind-ok: the file the logger writes
@@ -10459,6 +10529,7 @@ def get_standard_logging_object_payload(
             response_id=id,
             custom_llm_provider=selected_provider if isinstance(selected_provider, str) else None,
             is_silent_experiment=logging_obj.is_silent_experiment is True,
+            org_s3_path=logging_obj.org_s3_path,
         )
         subscription_details: Final = {**logging_obj.model_call_details, **_METADATA_MAPPING.validate_python(kwargs)}
         clean_metadata: Final[StandardLoggingMetadata] = {
