@@ -1555,29 +1555,24 @@ def test_bedrock_embedding_bearer_token_never_runs_the_sigv4_credential_chain(mo
     assert mock_post.call_args.kwargs["headers"]["Authorization"] == "Bearer env-bearer-token-12345"
 
 
-def test_bedrock_embedding_signs_with_the_call_s_own_aws_keys_over_the_env_bearer_token(monkeypatch):
+def test_bedrock_embedding_signs_with_the_call_s_own_aws_keys_over_the_env_bearer_token(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "env-bearer-token-12345")
-    client = HTTPHandler()
+    route: Final = respx_mock.post(
+        "https://bedrock-runtime.us-west-2.amazonaws.com/model/amazon.titan-embed-text-v1/invoke"
+    ).mock(return_value=httpx.Response(200, json=titan_embedding_response))
 
-    with patch.object(client, "post") as mock_post:
-        mock_response = Mock()
-        mock_response.status_code = 200
-        mock_response.text = json.dumps(titan_embedding_response)
-        mock_response.json = lambda: json.loads(mock_response.text)
-        mock_post.return_value = mock_response
-
-        litellm.embedding(
-            model="bedrock/amazon.titan-embed-text-v1",
-            input=test_input,
-            client=client,
-            aws_region_name="us-west-2",
-            aws_access_key_id="caller-key-id",
-            aws_secret_access_key="caller-secret",
-        )
-
-    assert mock_post.call_args.kwargs["headers"]["Authorization"].startswith(
-        "AWS4-HMAC-SHA256 Credential=caller-key-id/"
+    response: Final = litellm.embedding(
+        model="bedrock/amazon.titan-embed-text-v1",
+        input=test_input,
+        aws_region_name="us-west-2",
+        aws_access_key_id="caller-key-id",
+        aws_secret_access_key="caller-secret",
     )
+
+    assert response.data[0]["embedding"] == titan_embedding_response["embedding"]
+    assert route.calls.last.request.headers["authorization"].startswith("AWS4-HMAC-SHA256 Credential=caller-key-id/")
 
 
 @pytest.mark.asyncio
