@@ -21989,6 +21989,78 @@ async def test_a_stream_log_no_fallback_can_change_shares_live_state_with_its_ca
     assert seen.get_nowait() == (chunks, "late")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redacted", (True, False), ids=("redacted", "unredacted"))
+async def test_a_refused_stream_log_and_the_failure_of_its_fallback_see_each_other(
+    monkeypatch: pytest.MonkeyPatch, redacted: bool
+) -> None:
+    prompt: Final = [{"role": "user", "content": "made-up prompt"}]
+    logged: Final[queue.SimpleQueue[tuple[str, object]]] = queue.SimpleQueue()
+
+    class FallbackFailsMeanwhile(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logging_obj.attempt_scoped_copy().failure_handler(ValueError("one attempt failed"), "traceback")
+            payload: Final = kwargs["standard_logging_object"]
+            assert isinstance(payload, dict)
+            logged.put(("refusal", payload["response_cost"]))
+            kwargs["named_by_callback"] = True
+            start_attempt("gpt-5.4-mini")
+            await logging_obj.async_failure_handler(ValueError("fallback failed"), "traceback")
+            kwargs["named_by_callback"] = "renamed"
+
+    class Records(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            payload: Final = kwargs["standard_logging_object"]
+            assert isinstance(payload, dict)
+            logged.put(("status", payload["status"]))
+            logged.put(("billed", (payload["response_cost"], kwargs["response_cost"])))
+            seen_by_logger: Final = [kwargs["messages"], kwargs["input"], payload]
+            logged.put(("prompt", "made-up prompt" in json.dumps(seen_by_logger, default=str)))
+
+        async def async_log_failure_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged.put(("failure", kwargs.get("named_by_callback")))
+
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", redacted)
+    monkeypatch.setattr(litellm, "_async_failure_callback", [Records()])
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = LitellmLogging(
+        model="claude-haiku-5-5",
+        messages=prompt,
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=now,
+        litellm_call_id="refused-then-failed",
+        function_id="refused-then-failed",
+        dynamic_async_success_callbacks=[FallbackFailsMeanwhile(), Records()],
+    )
+
+    def start_attempt(model: str) -> None:
+        logging_obj.update_environment_variables(
+            model=model, user="", optional_params={}, litellm_params={"input_cost_per_token": 0.5}
+        )
+        logging_obj.pre_call(input=prompt, api_key="made-up-key", additional_args={})
+
+    start_attempt("claude-haiku-5-5")
+
+    await logging_obj.async_success_handler(
+        result=_REFUSED_CHAT_RESPONSE.model_copy(deep=True), start_time=now, end_time=now
+    )
+
+    seen: Final = {name: value for name, value in (logged.get_nowait() for _ in range(logged.qsize()))}
+    refusal_cost: Final = seen.pop("refusal")
+    assert isinstance(refusal_cost, float) and refusal_cost > 0
+    assert seen == {"failure": True, "status": "failure", "billed": (0, 0), "prompt": not redacted}
+    assert logging_obj.model_call_details["named_by_callback"] == "renamed"
+
+
 def _responses_event(**response: object) -> ResponseCompletedEvent:
     shaped: Final = _REFUSED_RESPONSES_EVENT.response.model_copy(update=response)
     return _REFUSED_RESPONSES_EVENT.model_copy(update={"response": shaped})

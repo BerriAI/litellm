@@ -3,12 +3,13 @@ import uuid
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Semaphore
+from threading import Event, Semaphore
 from typing import Final
 
 import pytest
 import yaml
 from integration._support.client import Gateway, eventually, gateway_from_environment
+from integration._support.database import read_rows
 from integration._support.openai_wire import responses_reply
 from integration._support.process import owned_proxy
 from integration._support.responses_stream import spend_row
@@ -32,6 +33,11 @@ async def _post(path, body):
 
 
 class WaitsForTheFallback(CustomLogger):
+    async def async_logging_hook(self, kwargs, result, call_type):
+        if kwargs.get("standard_logging_object"):
+            await _post("/before-delivery", {})
+        return kwargs, result
+
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
         await _post("/wait-for-fallback", {})
 
@@ -48,6 +54,9 @@ class Records(CustomLogger):
                 **({"provider_request": kwargs.get("additional_args")} if kwargs.get("no-log") else {}),
             },
         )
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        await _post("/failed", {})
 
 
 waits = WaitsForTheFallback()
@@ -101,6 +110,7 @@ class _Rig:
     proxy: Gateway
     provider: Wire
     sink: Wire
+    deliverable: Event
 
     def logged(self) -> tuple[Mapping[str, JsonValue], ...]:
         return tuple(json.loads(request.body) for request in self.sink.drain() if request.target == "/logged")
@@ -110,12 +120,16 @@ class _Rig:
 def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
     directory: Final = tmp_path_factory.mktemp("fallback-message-redaction")
     fallback_started: Final = Semaphore(0)
+    deliverable: Final = Event()
+    deliverable.set()
 
     def answer(request: Request) -> Reply:
         body: Final = json.loads(request.body)
         if request.target == "/v1/messages":
             return _refused_stream(body["model"])
         fallback_started.release()
+        if body["model"] == "gpt-5.4":
+            return Reply(status=400, body=b'{"error": {"message": "made-up failure", "type": "invalid_request_error"}}')
         if body["model"] == "gpt-5.4-nano":
             return _answer_whose_completed_event_has_no_output(body["model"])
         return responses_reply(uuid.uuid4().hex, body["model"], "answered by the fallback", stream=body["stream"])
@@ -123,6 +137,10 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
     def collect(request: Request) -> Reply:
         if request.target == "/wait-for-fallback":
             assert fallback_started.acquire(timeout=20)
+        if request.target == "/failed":
+            deliverable.set()
+        if request.target == "/before-delivery":
+            assert deliverable.wait(timeout=20)
         return Reply()
 
     with wire_server(answer) as provider, wire_server(collect) as sink, gateway_from_environment() as gateway:
@@ -136,6 +154,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
                 ("refuses", "anthropic/claude-haiku-5-5", provider.url),
                 ("also-refuses", "anthropic/claude-haiku-5-5", provider.url),
                 ("answers", "openai/gpt-5.4-mini", provider.url + "/v1"),
+                ("fails", "openai/gpt-5.4", provider.url + "/v1"),
                 ("answers-without-output", "openai/gpt-5.4-nano", provider.url + "/v1"),
             )
         ]
@@ -146,7 +165,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
         path: Final = directory / "fallback-message-redaction.yaml"
         _ = path.write_text(yaml.safe_dump(config))
         with owned_proxy(gateway, directory, {"LOG_SINK_URL": sink.url}, config=path, workers=2) as proxy:
-            yield _Rig(proxy=proxy, provider=provider, sink=sink)
+            yield _Rig(proxy=proxy, provider=provider, sink=sink, deliverable=deliverable)
 
 
 @pytest.mark.parametrize("refusals", (("refuses",), ("refuses", "also-refuses")), ids=("one-hop", "two-hops"))
@@ -207,3 +226,39 @@ def test_a_bridged_stream_whose_completed_event_has_no_output_is_logged(rig: _Ri
 
     assert len(eventually(rig.logged, bool, seconds=30)) == 1
     _ = spend_row(response.headers["x-litellm-call-id"])
+
+
+@pytest.mark.parametrize(
+    "headers", ({}, {"x-litellm-enable-message-redaction": "true"}), ids=("unredacted", "redacted")
+)
+def test_a_refusal_whose_fallback_fails_first_is_billed_the_same_with_redaction_on(
+    rig: _Rig, headers: Mapping[str, str]
+) -> None:
+    marker: Final = f"made-up-prompt-{uuid.uuid4().hex}"
+    rig.deliverable.clear()
+    response: Final = rig.proxy.request(
+        "POST",
+        "/v1/messages",
+        {
+            "model": "refuses",
+            "max_tokens": 64,
+            "stream": True,
+            "messages": [{"role": "user", "content": marker}],
+            "content_policy_fallbacks": [{"refuses": ["fails"]}],
+        },
+        headers=headers,
+    )
+    assert tuple(request.target for request in rig.provider.drain()) == ("/v1/messages", "/v1/responses")
+
+    events: Final = eventually(rig.logged, bool, seconds=30)
+    assert len(events) == 1, events
+    assert (marker not in json.dumps(events[0])) is bool(headers), events[0]
+    rows: Final = eventually(
+        lambda: read_rows(
+            'SELECT status, spend FROM "LiteLLM_SpendLogs" WHERE litellm_call_id = %s ORDER BY status',
+            (response.headers["x-litellm-call-id"],),
+        ),
+        lambda found: len(found) == 2,
+        seconds=70,
+    )
+    assert rows == [{"status": "failure", "spend": 0}, {"status": "success", "spend": 0}]
