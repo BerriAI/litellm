@@ -115,7 +115,6 @@ from litellm.litellm_core_utils.cloud_storage_security import (
 from litellm.litellm_core_utils.core_helpers import (
     FinishEvidence,
     as_object_list,
-    as_str_mapping,
     attribute_or_none,
     finish_evidence_of,
     finite_cost,
@@ -1481,30 +1480,6 @@ def proxy_exception_from_route_error(exc: Exception) -> ProxyException:
     )
 
 
-_STORE_ID_LIST: Final = TypeAdapter(list[str], config=ConfigDict(strict=True))
-
-
-def _malformed_vector_store_ids(field: str) -> HTTPException:
-    return HTTPException(status_code=400, detail={"error": f"{field} must be a list of strings"})
-
-
-def _file_search_vector_store_ids(store_ids: object) -> tuple[str, ...]:
-    try:
-        ids: Final = tuple(_STORE_ID_LIST.validate_python(store_ids or []))
-    except ValidationError:
-        raise _malformed_vector_store_ids("file_search.vector_store_ids") from None
-    if not all(store_id and "\x00" not in store_id for store_id in ids):
-        raise _malformed_vector_store_ids("file_search.vector_store_ids")
-    return ids
-
-
-def _tool_vector_store_ids(tool: object) -> tuple[str, ...]:
-    fields: Final = as_str_mapping(tool)
-    if fields is not None and fields.get("type") == "file_search":
-        return _file_search_vector_store_ids(fields.get("vector_store_ids"))
-    return vector_store_ids_in_tool(tool)
-
-
 def _vector_store_ids_named_by(request: Mapping[str, object]) -> Iterator[str]:
     request_input: Final = request.get("input")
     tools: Final = (
@@ -1514,7 +1489,7 @@ def _vector_store_ids_named_by(request: Mapping[str, object]) -> Iterator[str]:
     )
     return chain(
         listed_vector_store_ids(request.get("vector_store_ids")),
-        chain.from_iterable(map(_tool_vector_store_ids, tools)),
+        chain.from_iterable(map(vector_store_ids_in_tool, tools)),
     )
 
 
@@ -1524,7 +1499,7 @@ def _requested_vector_store_ids(data: Mapping[str, object]) -> frozenset[str]:
         chain.from_iterable(map(_vector_store_ids_named_by, (data, *fallback_requests)))
     )
     if any("\x00" in vector_store_id for vector_store_id in vector_store_ids):
-        raise _malformed_vector_store_ids("vector_store_ids")
+        raise HTTPException(status_code=400, detail={"error": "a vector store id must not contain a NUL character"})
     return vector_store_ids
 
 

@@ -492,6 +492,12 @@ async def _send_through_the_proxy(route_type: str, path: str, body: dict[str, ob
         pytest.param(
             "acompletion",
             "/v1/chat/completions",
+            {"messages": _HELLO, "tools": [{"type": "file_search", "vector_store_ids": _OTHER_TEAMS_STORE}]},
+            id="chat-file-search-tool-with-a-store-id-string",
+        ),
+        pytest.param(
+            "acompletion",
+            "/v1/chat/completions",
             {"messages": _HELLO, "fallbacks": [{"model": "gpt-test", "vector_store_ids": [_OTHER_TEAMS_STORE]}]},
             id="chat-fallback-target",
         ),
@@ -572,6 +578,16 @@ async def test_a_request_naming_another_teams_registered_vector_store_is_refused
             id="a-store-the-proxy-does-not-register",
         ),
         pytest.param(UserAPIKeyAuth(team_id="team-a"), {"vector_store_ids": [""]}, id="an-empty-store-id"),
+        pytest.param(
+            UserAPIKeyAuth(team_id="team-a"),
+            {"tools": [{"type": "file_search", "vector_store_ids": 5}]},
+            id="a-store-list-of-the-wrong-type",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(team_id="team-a"),
+            {"tools": [{"type": "file_search", "vector_store_ids": [7, {"id": _OTHER_TEAMS_STORE}]}]},
+            id="store-entries-that-are-not-strings",
+        ),
     ],
 )
 async def test_callers_allowed_to_read_a_vector_store_are_let_through(
@@ -656,56 +672,19 @@ async def test_a_hundred_configuration_update_vector_store_ids_are_authorized_in
     assert (exc_info.value.status_code, round_trips) == (403, [vector_store_ids])
 
 
-_MALFORMED_FILE_SEARCH: Final = {"error": "file_search.vector_store_ids must be a list of strings"}
-_MALFORMED_IDS: Final = {"error": "vector_store_ids must be a list of strings"}
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("request_body", "detail"),
+    "request_body",
     [
-        pytest.param(
-            {"tools": [{"type": "file_search", "vector_store_ids": ["vs_\x00abc"]}]},
-            _MALFORMED_FILE_SEARCH,
-            id="file-search-nul-byte",
-        ),
-        pytest.param(_configuration_update_adding(["vs_\x00abc"]), _MALFORMED_FILE_SEARCH, id="configuration-update-add"),
-        pytest.param(
-            {"tools": [{"type": "file_search", "vector_store_ids": "vs_abc"}]},
-            _MALFORMED_FILE_SEARCH,
-            id="file-search-string",
-        ),
-        pytest.param(
-            {"tools": [{"type": "file_search", "vector_store_ids": ["vs_abc", 7]}]},
-            _MALFORMED_FILE_SEARCH,
-            id="file-search-non-string-id",
-        ),
-        pytest.param(
-            {"tools": [{"type": "file_search", "vector_store_ids": [""]}]},
-            _MALFORMED_FILE_SEARCH,
-            id="file-search-empty-id",
-        ),
-        pytest.param(
-            {"tools": [{"type": "file_search", "vector_store_ids": 5}]},
-            _MALFORMED_FILE_SEARCH,
-            id="file-search-number",
-        ),
-        pytest.param({"vector_store_ids": ["vs_\x00abc"]}, _MALFORMED_IDS, id="top-level-nul-byte"),
-        pytest.param(
-            {"tools": [{"type": "function", "vector_store_ids": ["vs_\x00abc"]}]},
-            _MALFORMED_IDS,
-            id="other-tool-nul-byte",
-        ),
-        pytest.param(
-            {"fallbacks": [{"model": "gpt-test", "vector_store_ids": ["vs_\x00abc"]}]},
-            _MALFORMED_IDS,
-            id="fallback-target-nul-byte",
-        ),
+        {"tools": [{"type": "file_search", "vector_store_ids": ["vs_\x00abc"]}]},
+        _configuration_update_adding(["vs_\x00abc"]),
+        {"vector_store_ids": ["vs_\x00abc"]},
+        {"tools": [{"type": "function", "vector_store_ids": "vs_\x00abc"}]},
+        {"fallbacks": [{"model": "gpt-test", "vector_store_ids": ["vs_\x00abc"]}]},
     ],
+    ids=["file-search-tool", "configuration-update-add", "top-level", "other-tool-string", "fallback-target"],
 )
-async def test_an_unreadable_vector_store_id_is_a_400_and_never_reaches_the_store_lookup(
-    request_body: dict[str, object], detail: dict[str, str]
-):
+async def test_a_nul_byte_vector_store_id_is_a_400_and_never_reaches_the_store_lookup(request_body):
     from litellm.proxy.common_request_processing import _authorize_requested_vector_stores
 
     lookup = AsyncMock(return_value=[])
@@ -721,7 +700,11 @@ async def test_an_unreadable_vector_store_id_is_a_400_and_never_reaches_the_stor
                 user_api_key_dict=UserAPIKeyAuth(team_id="team-a"),
             )
 
-    assert (exc_info.value.status_code, exc_info.value.detail, lookup.await_count) == (400, detail, 0)
+    assert (exc_info.value.status_code, exc_info.value.detail, lookup.await_count) == (
+        400,
+        {"error": "a vector store id must not contain a NUL character"},
+        0,
+    )
 
 
 @pytest.mark.asyncio
