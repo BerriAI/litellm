@@ -1,4 +1,4 @@
-use std::{collections::HashSet, iter, time::Duration};
+use std::{borrow::Cow, collections::HashSet, iter, time::Duration};
 
 use jiff::{SignedDuration, Timestamp};
 use jsonwebtoken::{
@@ -68,6 +68,16 @@ pub struct Claims(pub Map<String, Value>);
 pub struct Expected {
     pub audience: Vec<String>,
     pub required_claims: Vec<String>,
+    /// The only issuers the caller trusts, in place of the gateway's own.
+    pub issuers: Option<Vec<AcceptedIssuer>>,
+}
+
+/// One issuer a caller trusts. Without a `jwks_url` its keys come from the gateway's entry for the issuer, else from
+/// OIDC discovery.
+#[derive(Clone, Debug)]
+pub struct AcceptedIssuer {
+    pub issuer: String,
+    pub jwks_url: Option<String>,
 }
 
 impl KeyFailure {
@@ -246,8 +256,18 @@ pub async fn verify_assertion(
         Ok(header) => header,
         Err(error) => return reject(AssertionRejection::Malformed(error)),
     };
-    let issuer_config = configured_issuer(token, settings);
     let claimed_issuer = unverified_claims(token).and_then(|claims| claims.0.get("iss").cloned());
+    let issuer_config = match &expected.issuers {
+        Some(accepted) => {
+            let claimed = claimed_issuer.as_ref().and_then(Value::as_str);
+            let Some(config) = accepted_issuer_config(accepted, claimed, settings) else {
+                return reject(AssertionRejection::UntrustedIssuer);
+            };
+            Some(Cow::Owned(config))
+        }
+        None => configured_issuer(token, settings).map(Cow::Borrowed),
+    };
+    let issuer_config = issuer_config.as_deref();
     let trusted_issuer = issuer_config
         .map(|config| config.issuer.as_str())
         .or(settings.issuer.as_deref())
@@ -270,6 +290,10 @@ pub async fn verify_assertion(
     let key = match key {
         Ok(key) => key,
         Err(failure @ KeyFailure::Unreachable { .. }) => {
+            return Err(VerifyDenial::Key(failure).into());
+        }
+        // A caller's own issuer publishing no keys is its outage, not a bad token.
+        Err(failure @ KeyFailure::NoJwksUri { .. }) if expected.issuers.is_some() => {
             return Err(VerifyDenial::Key(failure).into());
         }
         Err(failure) => return reject(AssertionRejection::NoSigningKey(failure)),
@@ -328,6 +352,32 @@ fn configured_issuer<'s>(token: &str, settings: &'s JwtSettings) -> Option<&'s J
         .as_str()
         .filter(|issuer| !issuer.is_empty())?;
     issuers.iter().find(|config| config.issuer == issuer)
+}
+
+/// The config that verifies a token against a caller's own issuers: the listed issuer equal to `iss`, on top of the
+/// gateway's entry for it when there is one, so its trust domain and claim mappings still apply.
+fn accepted_issuer_config(
+    accepted: &[AcceptedIssuer],
+    claimed: Option<&str>,
+    settings: &JwtSettings,
+) -> Option<JwtIssuerConfig> {
+    let listed = accepted
+        .iter()
+        .find(|accepted| Some(accepted.issuer.as_str()) == claimed)?;
+    let configured = settings
+        .config
+        .issuers
+        .iter()
+        .flatten()
+        .find(|config| config.issuer == listed.issuer);
+    let base = configured.cloned().unwrap_or_else(|| JwtIssuerConfig {
+        issuer: listed.issuer.clone(),
+        ..JwtIssuerConfig::default()
+    });
+    Some(JwtIssuerConfig {
+        jwks_url: listed.jwks_url.clone().or_else(|| base.jwks_url.clone()),
+        ..base
+    })
 }
 
 fn jwks_url_for_issuer(issuer: &JwtIssuerConfig) -> String {
@@ -2328,7 +2378,152 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
                 "https://gw.example".to_owned(),
             ],
             required_claims: vec!["jti".to_owned(), "exp".to_owned()],
+            issuers: None,
         }
+    }
+
+    fn expected_from(issuer: &str, jwks_url: Option<&str>) -> Expected {
+        Expected {
+            issuers: Some(vec![AcceptedIssuer {
+                issuer: issuer.to_owned(),
+                jwks_url: jwks_url.map(str::to_owned),
+            }]),
+            ..expected_assertion()
+        }
+    }
+
+    #[rstest]
+    #[case::its_own_keys(Some(ISSUER_JWKS), json!({}), Ok(()))]
+    #[case::not_listed(Some(ISSUER_JWKS), json!({"iss": "https://evil.example"}), Err(AssertionRejection::UntrustedIssuer))]
+    #[case::no_issuer(Some(ISSUER_JWKS), json!({"iss": null}), Err(AssertionRejection::UntrustedIssuer))]
+    #[case::not_a_string(Some(ISSUER_JWKS), json!({"iss": 7}), Err(AssertionRejection::UntrustedIssuer))]
+    #[tokio::test]
+    async fn an_assertion_is_checked_against_the_callers_issuers(
+        settings: JwtSettings,
+        #[case] jwks_url: Option<&str>,
+        #[case] claims: Value,
+        #[case] expected: Result<(), AssertionRejection>,
+    ) {
+        let host = host(&[(ISSUER_JWKS, jwks(&[rsa_jwk("k", RSA_A_N)]))]);
+
+        let verified = verify_assertion(
+            &host,
+            &assertion(claims),
+            &expected_from(ISSUER, jwks_url),
+            &settings,
+            AT,
+        )
+        .await;
+
+        assert_eq!(
+            verified.map(|_| ()),
+            expected.map_err(|rejection| VerifyDenial::Assertion(rejection).into())
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn the_callers_issuers_replace_the_gateways_global_issuer(settings: JwtSettings) {
+        let host = host(&[(JWKS, jwks(&[rsa_jwk("k", RSA_A_N)]))]);
+
+        let verified = verify_assertion(
+            &host,
+            &assertion(json!({})),
+            &expected_from("https://other.example", None),
+            &assertion_settings(settings),
+            AT,
+        )
+        .await;
+
+        assert_eq!(
+            verified,
+            Err(VerifyDenial::Assertion(AssertionRejection::UntrustedIssuer).into())
+        );
+        assert_eq!(fetches(&host), Vec::<String>::new());
+    }
+
+    #[rstest]
+    #[case::the_gateway_entry_supplies_the_keys(Some(issuer_config()), &[format!("fetch {ISSUER_JWKS}")])]
+    #[case::discovery(None, &[format!("fetch {ISSUER_DISCOVERY}"), format!("fetch {ISSUER_JWKS}")])]
+    #[tokio::test]
+    async fn a_callers_issuer_without_jwks_url_finds_its_keys(
+        settings: JwtSettings,
+        #[case] configured: Option<JwtIssuerConfig>,
+        #[case] fetched: &[String],
+    ) {
+        let settings = match configured {
+            Some(issuer) => with_issuer(settings, issuer),
+            None => settings,
+        };
+        let host = host(&[
+            (ISSUER_DISCOVERY, Some(json!({"jwks_uri": ISSUER_JWKS}))),
+            (ISSUER_JWKS, jwks(&[rsa_jwk("k", RSA_A_N)])),
+        ]);
+
+        let verified = verify_assertion(
+            &host,
+            &assertion(json!({})),
+            &expected_from(ISSUER, None),
+            &settings,
+            AT,
+        )
+        .await;
+
+        assert_eq!(verified.map(|_| ()), Ok(()));
+        assert_eq!(fetches(&host), fetched);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_callers_issuer_without_a_jwks_uri_is_an_outage(settings: JwtSettings) {
+        let host = host(&[(ISSUER_DISCOVERY, Some(json!({})))]);
+
+        let verified = verify_assertion(
+            &host,
+            &assertion(json!({})),
+            &expected_from(ISSUER, None),
+            &settings,
+            AT,
+        )
+        .await;
+
+        assert_eq!(
+            verified,
+            Err(VerifyDenial::Key(KeyFailure::NoJwksUri {
+                url: ISSUER_DISCOVERY.to_owned()
+            })
+            .into())
+        );
+    }
+
+    #[rstest]
+    #[case::in_the_trust_domain(WORKLOAD, Ok(()))]
+    #[case::outside_it(
+        "spiffe://partner.example/agents/research-bot",
+        Err(AssertionRejection::Invalid(TokenError::ForeignTrustDomain))
+    )]
+    #[tokio::test]
+    async fn a_callers_spiffe_issuer_keeps_the_gateways_trust_domain(
+        settings: JwtSettings,
+        #[case] subject: &str,
+        #[case] expected: Result<(), AssertionRejection>,
+    ) {
+        let settings = with_issuer(settings, spiffe_issuer());
+        let host = host(&[(JWKS, jwks(&[rsa_jwk("k", RSA_A_N)]))]);
+
+        let verified = verify_assertion(
+            &host,
+            &assertion(json!({"sub": subject})),
+            &expected_from(ISSUER, Some(JWKS)),
+            &settings,
+            AT,
+        )
+        .await;
+
+        assert_eq!(
+            verified.map(|_| ()),
+            expected.map_err(|rejection| VerifyDenial::Assertion(rejection).into())
+        );
     }
 
     fn assertion(claims: Value) -> String {
