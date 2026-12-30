@@ -5,6 +5,12 @@ import { renderWithProviders, screen, testQueryClient, waitFor, within } from ".
 import ModelHubTable from "./ModelHubTable";
 
 const mockUseUISettings = vi.hoisted(() => vi.fn());
+const PUBLIC_MODEL_HUB_INFO = vi.hoisted(() => ({
+  docs_title: "Docs",
+  custom_docs_description: null,
+  litellm_version: "1.0.0",
+  useful_links: {},
+}));
 
 vi.mock("@/components/networking", () => ({
   getUiConfig: vi.fn(),
@@ -12,12 +18,7 @@ vi.mock("@/components/networking", () => ({
   modelHubCall: vi.fn(),
   getConfigFieldSetting: vi.fn(),
   getGlobalLitellmHeaderName: vi.fn(() => "X-Litellm-Key"),
-  getPublicModelHubInfo: vi.fn().mockResolvedValue({
-    docs_title: "Docs",
-    custom_docs_description: null,
-    litellm_version: "1.0.0",
-    useful_links: {},
-  }),
+  getPublicModelHubInfo: vi.fn().mockResolvedValue(PUBLIC_MODEL_HUB_INFO),
   getProxyBaseUrl: vi.fn(() => "http://localhost:4000"),
   getGatewayBaseUrl: vi.fn(() => "http://gateway.local:5000"),
   getUiPageUrl: (url: string) => url,
