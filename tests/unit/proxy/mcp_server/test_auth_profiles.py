@@ -25,12 +25,12 @@ def test_profile_ids_keep_their_declared_spelling() -> None:
     [
         (
             ("Build", "BUILD"),
-            "additional_auth[1] of MCP server 'tickets' repeats profile id 'BUILD' "
-            "(first 'Build' at additional_auth[0])",
+            "auth_profiles[1] of MCP server 'tickets' repeats profile id 'BUILD' "
+            "(first 'Build' at auth_profiles[0])",
         ),
         (
             ("A", "B", "b", "a"),
-            "additional_auth[2] of MCP server 'tickets' repeats profile id 'b' (first 'B' at additional_auth[1])",
+            "auth_profiles[2] of MCP server 'tickets' repeats profile id 'b' (first 'B' at auth_profiles[1])",
         ),
     ],
 )
@@ -44,7 +44,7 @@ def test_profile_ids_are_unique_ignoring_case_and_the_first_collision_is_reporte
 @pytest.mark.parametrize("raw", (None, False, {}, "[]"))
 def test_a_supplied_non_list_is_invalid(raw: object) -> None:
     assert parse_auth_profiles("tickets", raw) == InvalidAuthProfiles(
-        "additional_auth of MCP server 'tickets' must be a list"
+        "auth_profiles of MCP server 'tickets' must be a list"
     )
 
 
@@ -58,7 +58,7 @@ def test_the_profile_count_is_limited() -> None:
     assert isinstance(within, tuple), within
     assert len(within) == 256
     assert parse_auth_profiles("tickets", entries) == InvalidAuthProfiles(
-        "additional_auth of MCP server 'tickets' has more than 256 profiles"
+        "auth_profiles of MCP server 'tickets' has more than 256 profiles"
     )
 
 
@@ -72,7 +72,7 @@ def test_a_tuple_of_profiles_parses_like_a_list() -> None:
     [
         (
             {"id": "default", "auth_type": "basic", "auth_value": "secret-value"},
-            "additional_auth[1].id of MCP server 'tickets' is invalid: "
+            "auth_profiles[1].id of MCP server 'tickets' is invalid: "
             "Value error, the default credential has no profile id",
         ),
         (
@@ -82,27 +82,27 @@ def test_a_tuple_of_profiles_parses_like_a_list() -> None:
                 "oauth2_flow": "authorization_code",
                 "client_secret": "secret-value",
             },
-            "additional_auth[1].oauth2_flow of MCP server 'tickets' is invalid: Input should be 'client_credentials'",
+            "auth_profiles[1].oauth2_flow of MCP server 'tickets' is invalid: Input should be 'client_credentials'",
         ),
         (
             {"id": "reader", "auth_type": "secret-value"},
-            "additional_auth[1] of MCP server 'tickets' is invalid: Unknown auth type",
+            "auth_profiles[1] of MCP server 'tickets' is invalid: Unknown auth type",
         ),
         (
             {"id": "reader", "auth_type": "basic", "secret-value": "x"},
-            "additional_auth[1] of MCP server 'tickets' is invalid: Extra inputs are not permitted",
+            "auth_profiles[1] of MCP server 'tickets' is invalid: Extra inputs are not permitted",
         ),
         (
             {"auth_type": "basic", "auth_value": "secret-value"},
-            "additional_auth[1].id of MCP server 'tickets' is invalid: Field required",
+            "auth_profiles[1].id of MCP server 'tickets' is invalid: Field required",
         ),
         (
             {"id": "reader", "auth_type": "oauth2", "client_id": "secret-value"},
-            "additional_auth[1].oauth2_flow of MCP server 'tickets' is invalid: Field required",
+            "auth_profiles[1].oauth2_flow of MCP server 'tickets' is invalid: Field required",
         ),
         (
             {"id": "reader", "auth_type": "oauth2", "oauth2_flow": "client_credentials", "token_url": 5},
-            "additional_auth[1].token_url of MCP server 'tickets' is invalid: Input should be a valid string",
+            "auth_profiles[1].token_url of MCP server 'tickets' is invalid: Input should be a valid string",
         ),
     ],
 )
@@ -118,7 +118,7 @@ def test_the_first_invalid_entry_is_reported() -> None:
     bad: Final = {"id": "default", "auth_type": "basic"}
     assert parse_auth_profiles("tickets", [bad, {"id": "ok", "auth_type": "basic"}, {"auth_type": "basic"}]) == (
         InvalidAuthProfiles(
-            "additional_auth[0].id of MCP server 'tickets' is invalid: "
+            "auth_profiles[0].id of MCP server 'tickets' is invalid: "
             "Value error, the default credential has no profile id"
         )
     )

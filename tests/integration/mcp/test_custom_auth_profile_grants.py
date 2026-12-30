@@ -163,7 +163,7 @@ def test_custom_auth_lists_and_calls_with_the_account_it_states_over_the_saved_o
             "alias": "archive",
             "allow_all_keys": True,
             "client_id": "ordinary",
-            "additional_auth": [{**machine, "id": name, "client_id": name.lower()} for name in ("Reader", "Writer")],
+            "auth_profiles": [{**machine, "id": name, "client_id": name.lower()} for name in ("Reader", "Writer")],
         }
         with issuer.lock:
             issuer.clients.update(dict.fromkeys(("reader", "writer", "ordinary"), environment["TEST_MACHINE_SECRET"]))
@@ -228,7 +228,7 @@ def test_custom_auth_inline_assignment_without_a_permission_id_selects_the_profi
             "client_secret": "os.environ/TEST_MACHINE_SECRET",
             "token_url": issuer.issuer + "/token",
         }
-        server["additional_auth"] = [
+        server["auth_profiles"] = [
             {
                 "id": "Reader",
                 "auth_type": "oauth2",

@@ -434,6 +434,7 @@ if TYPE_CHECKING:
     from litellm.llms.base_llm.passthrough.transformation import BasePassthroughConfig
     from litellm.responses.streaming_iterator import (
         ResponsesWsFrameGuard,
+        ResponsesWsModelCheck,
         ResponsesWsTurnAdmission,
         ResponsesWsTurnUsageRecorder,
     )
@@ -1479,6 +1480,8 @@ class BaseLLMHTTPHandler:
             )
             if litellm_params.get("_websearch_interception_converted_stream", False):
                 logging_obj.model_call_details["websearch_interception_converted_stream"] = True
+            else:
+                logging_obj.model_call_details.pop("websearch_interception_converted_stream", None)
             return data, signed[0], signed[1]
 
         def dispatch_async(
@@ -2368,7 +2371,12 @@ class BaseLLMHTTPHandler:
         async_httpx_client: Final = (
             client
             if client is not None
-            else get_async_httpx_client(llm_provider=litellm.LlmProviders(custom_llm_provider))
+            else get_async_httpx_client(
+                llm_provider=next(
+                    (member for member in litellm.LlmProviders if member.value == custom_llm_provider),
+                    custom_llm_provider,
+                )
+            )
         )
         try:
             response: Final = await async_httpx_client.post(
@@ -3309,7 +3317,8 @@ class BaseLLMHTTPHandler:
             headers = update_headers_with_filtered_beta(
                 headers=headers,
                 provider=custom_llm_provider,
-                keep=anthropic_messages_provider_config.model_specific_anthropic_betas(model, litellm_params),
+                keep=anthropic_messages_provider_config.model_specific_anthropic_betas(model, litellm_params)
+                | anthropic_messages_provider_config.request_specific_anthropic_betas(request_params),
             )
 
         from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
@@ -7942,6 +7951,7 @@ class BaseLLMHTTPHandler:
         turn_usage_recorder: "ResponsesWsTurnUsageRecorder | None" = None,
         frame_guard: "ResponsesWsFrameGuard | None" = None,
         on_unfinished_turn: Callable[[], None] | None = None,
+        socket_model_check: "ResponsesWsModelCheck | None" = None,
         **kwargs: object,
     ) -> Exception | None:
         """
@@ -8011,6 +8021,7 @@ class BaseLLMHTTPHandler:
                 guardrail_callbacks=_ws_guardrail_callbacks,  # pyright: ignore[reportUnknownArgumentType]  # duck-typed callbacks from litellm.callbacks
                 frame_guard=frame_guard,
                 on_unfinished_turn=on_unfinished_turn,
+                socket_model_check=socket_model_check,
                 **kwargs,
             )
             return await handler.run()

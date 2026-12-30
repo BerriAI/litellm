@@ -23,6 +23,7 @@ from litellm.proxy.management.roles.authorize import (
 from litellm.proxy.management.roles.permissions import Needs, NeedsPermissions, NeedsProxyAdmin, Permission
 from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
 from litellm.proxy.mcp_server.catalog import catalog_operation
+from tests.unit.proxy.management.roles.role_switch import switch_roles
 
 TESTER_ROW: Final = {"role_id": "tester", "permissions": ["guardrail.test"]}
 TEST_ROUTE: Final = "/guardrails/test_custom_code"
@@ -30,7 +31,7 @@ TEST_ROUTE: Final = "/guardrails/test_custom_code"
 
 @pytest.fixture(autouse=True)
 def _roles_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
+    switch_roles(monkeypatch, True)
 
 
 @dataclass(slots=True)
@@ -116,14 +117,14 @@ def test_exactly_these_guardrail_endpoints_are_marked() -> None:
     }
     assert marked == {
         "apply_guardrail": ["guardrail.test"],
-        "approve_guardrail_submission": ["guardrail.approve"],
+        "approve_guardrail_submission": ["guardrail.submission.approve"],
         "create_guardrail": ["guardrail.create"],
         "delete_guardrail": ["guardrail.delete"],
         "patch_guardrail": ["guardrail.update"],
-        "reject_guardrail_submission": ["guardrail.approve"],
+        "reject_guardrail_submission": ["guardrail.submission.approve"],
         "get_guardrail_info": ["guardrail.read"],
-        "get_guardrail_submission": ["guardrail.read"],
-        "list_guardrail_submissions": ["guardrail.read"],
+        "get_guardrail_submission": ["guardrail.submission.read"],
+        "list_guardrail_submissions": ["guardrail.submission.read"],
         "list_guardrails_v2": ["guardrail.read"],
     }
 
@@ -291,7 +292,7 @@ def test_auth_hands_the_handler_the_permissions(database: FakeDatabase, monkeypa
 def test_with_the_switch_off_auth_hands_on_the_very_object_it_built(
     database: FakeDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv("LITELLM_ENABLE_ROLES")
+    switch_roles(monkeypatch, None)
 
     async def never(request: Request, caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
         raise AssertionError("roles were asked for with the switch off")
@@ -305,7 +306,7 @@ def test_with_the_switch_off_auth_hands_on_the_very_object_it_built(
 def test_with_the_switch_off_the_route_check_is_mains_own_function(
     database: FakeDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv("LITELLM_ENABLE_ROLES")
+    switch_roles(monkeypatch, None)
     caller: Final = _attached(_caller())
     assert widened_by_roles(_rule, _request(), caller) is _rule
     assert database.reads == []
