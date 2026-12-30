@@ -11,12 +11,8 @@ REPO: Final = Path(__file__).parents[3]
 
 
 def _wheel_excludes() -> tuple[str, ...]:
-    maturin: Final = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["maturin"]
-    return tuple(
-        entry if isinstance(entry, str) else entry["path"]
-        for entry in maturin["exclude"]
-        if isinstance(entry, str) or entry.get("format") == "wheel"
-    )
+    backend: Final = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["uv"]["build-backend"]
+    return (*backend.get("source-exclude", ()), *backend.get("wheel-exclude", ()))
 
 
 def _link_or_copy(source: str, destination: str) -> None:

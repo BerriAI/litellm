@@ -1,5 +1,6 @@
 import fnmatch
 import importlib.util
+import itertools
 import os
 import re
 import runpy
@@ -7,7 +8,7 @@ import sys
 import tomllib
 from contextvars import ContextVar
 from importlib.machinery import ModuleSpec
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Final, cast
 
 import pytest
@@ -292,17 +293,17 @@ class _ReadAFileTheWheelLeavesOut(Exception):
 
 
 def _wheel_excludes() -> tuple[str, ...]:
-    maturin: Final = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["maturin"]
-    return tuple(
-        entry if isinstance(entry, str) else entry["path"]
-        for entry in maturin["exclude"]
-        if isinstance(entry, str) or entry.get("format") == "wheel"
-    )
+    backend: Final = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["uv"]["build-backend"]
+    return (*backend.get("source-exclude", ()), *backend.get("wheel-exclude", ()))
 
 
 def _left_out_of_the_wheel(path: Path, excludes: tuple[str, ...]) -> bool:
-    return path.is_relative_to(REPO) and any(
-        fnmatch.fnmatchcase(path.relative_to(REPO).as_posix(), glob) for glob in excludes
+    if not path.is_relative_to(REPO):
+        return False
+    relative: Final = PurePosixPath(path.relative_to(REPO).as_posix())
+    return any(
+        fnmatch.fnmatchcase(str(candidate), glob)
+        for candidate, glob in itertools.product((relative, *relative.parents), excludes)
     )
 
 
