@@ -337,16 +337,52 @@ async def test_prompt_text_in_any_shape_is_replaced_by_the_guarded_text(
     [
         pytest.param([{"type": "text", "text": {"value": "card"}}], id="part_text_is_an_object"),
         pytest.param(["card for ", "jane@example.com"], id="list_of_plain_strings"),
+        pytest.param(12345, id="number"),
+        pytest.param({"type": "text", "text": "card for jane@example.com"}, id="single_part_object"),
     ],
 )
 async def test_a_prompt_the_guardrail_cannot_read_is_refused_as_a_bad_request(
-    call_type: CallTypes, prompt: list[object]
+    call_type: CallTypes, prompt: object
 ) -> None:
     with pytest.raises(BadRequestError, match="Invalid prompt"):
         await get_guardrail_translation_mapping(call_type)().process_input_messages(
             {"model": "gpt-image-1", "prompt": prompt, "messages": [{"role": "user", "content": prompt}]},
             _EmailMaskingGuardrail(guardrail_name="mask-email"),
         )
+
+
+class _PromptReadingGuardrail(CustomGuardrail):
+    def __init__(self, guardrail_name: str) -> None:
+        super().__init__(guardrail_name=guardrail_name)
+        self.prompts: list[object] = []  # mutable-ok: the double records the request prompt each call hands it
+
+    async def apply_guardrail(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, inputs: Mapping[str, list[str]], request_data: Mapping[str, object], **_: object
+    ) -> dict[str, list[str]]:
+        self.prompts.append(request_data.get("prompt"))
+        return {"texts": list(inputs["texts"])}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "data"),
+    [
+        pytest.param(
+            CallTypes.aimage_generation,
+            {"prompt": _TEXT_PARTS_PROMPT, "messages": [{"role": "user", "content": _TEXT_PARTS_PROMPT}]},
+            id="generation",
+        ),
+        pytest.param(CallTypes.aimage_edit, {"prompt": _TEXT_PARTS_PROMPT}, id="edit"),
+    ],
+)
+async def test_a_guardrail_reading_the_request_prompt_sees_the_text_it_scans(
+    call_type: CallTypes, data: dict[str, object]
+) -> None:
+    guardrail: Final = _PromptReadingGuardrail(guardrail_name="vendor")
+
+    await get_guardrail_translation_mapping(call_type)().process_input_messages(data, guardrail)
+
+    assert guardrail.prompts == ["card for jane@example.com"]
 
 
 @pytest.mark.asyncio

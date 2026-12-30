@@ -41,15 +41,23 @@ def _text_messages(messages: Sequence[AllMessageValues]) -> Sequence[Mapping[str
     return [{"role": "user", "content": "".join(text for _, text in roles_and_texts)}]
 
 
-def _readable_text_messages(messages: Sequence[AllMessageValues], model: str | None) -> Sequence[Mapping[str, str]]:
+def _invalid_prompt(model: str | None) -> BadRequestError:
+    return BadRequestError(
+        message="Invalid prompt: send a string or a list of text parts whose text is a string",
+        model=model,
+        llm_provider=None,
+    )
+
+
+def _readable_text_messages(
+    prompt: object, rebuilt_from: Sequence[AllMessageValues] | None, model: str | None
+) -> Sequence[Mapping[str, str]]:
+    if not isinstance(prompt, (str, list)):
+        raise _invalid_prompt(model)
     try:
-        return _text_messages(messages)
+        return _text_messages(rebuilt_from if rebuilt_from is not None else [{"role": "user", "content": prompt}])  # pyright: ignore[reportArgumentType]  # untyped request fields, read the way the endpoint rebuilds its prompt
     except (AttributeError, TypeError) as error:
-        raise BadRequestError(
-            message="Invalid prompt: send a string or a list of text parts whose text is a string",
-            model=model,
-            llm_provider=None,
-        ) from error
+        raise _invalid_prompt(model) from error
 
 
 class OpenAIImageGenerationHandler(BaseTranslation):
@@ -91,14 +99,22 @@ class OpenAIImageGenerationHandler(BaseTranslation):
         prompt_is_rebuilt_from_messages: Final = isinstance(messages, list) and messages != []
         model: Final = data.get("model")
         guarded_messages: Final = _readable_text_messages(
-            messages if prompt_is_rebuilt_from_messages else [{"role": "user", "content": prompt}],  # pyright: ignore[reportArgumentType]  # untyped request fields, read the way the endpoint rebuilds its prompt
+            prompt,
+            messages if prompt_is_rebuilt_from_messages else None,  # pyright: ignore[reportArgumentType]  # same untyped hook output the endpoint rebuilds its prompt from
             model if isinstance(model, str) else None,
         )
         text: Final = "".join(message["content"] for message in guarded_messages)
+        request_is_plain_text: Final = isinstance(prompt, str) and (
+            not prompt_is_rebuilt_from_messages or guarded_messages == messages
+        )
         guarded_request: Final = (
-            {**data, "messages": guarded_messages}
-            if prompt_is_rebuilt_from_messages and guarded_messages != messages
-            else data
+            data
+            if request_is_plain_text
+            else {
+                **data,
+                "prompt": text,
+                **({"messages": guarded_messages} if prompt_is_rebuilt_from_messages else {}),
+            }
         )
         request_before: Final = dict(guarded_request)
         inputs: Final = GenericGuardrailAPIInputs(texts=[text])

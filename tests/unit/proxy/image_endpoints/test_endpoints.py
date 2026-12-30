@@ -1735,6 +1735,11 @@ def test_image_prompt_masked_by_pre_call_guardrails_reaches_the_provider_masked(
             id="messages_without_prompt",
         ),
         pytest.param(
+            {"prompt": None, "messages": [{"role": "user", "content": "card for jane@example.com"}]},
+            (400, None),
+            id="null_prompt_beside_messages",
+        ),
+        pytest.param(
             {"prompt": [{"type": "text", "text": {"value": "card for jane@example.com"}}]},
             (400, None),
             id="text_part_holding_an_object",
