@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -10,6 +11,7 @@ from typing import Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
+from fastapi import HTTPException
 import pytest
 import respx
 from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
@@ -2166,7 +2168,7 @@ async def test_a_passthrough_post_call_guardrail_leaves_an_embedding_row_in_the_
 
 
 class RaisingGuardrail(CustomGuardrail):
-    def __init__(self, error: GuardrailRaisedException) -> None:
+    def __init__(self, error: Exception) -> None:
         super().__init__(guardrail_name=GUARDRAIL_NAME, event_hook=GuardrailEventHooks.post_call, default_on=True)
         self.error = error
 
@@ -2174,6 +2176,65 @@ class RaisingGuardrail(CustomGuardrail):
         self, data: dict[str, object], user_api_key_dict: UserAPIKeyAuth, response: object
     ) -> None:
         raise self.error
+
+
+async def test_a_guardrail_error_json_cannot_encode_fails_only_its_row(registered_callbacks: list[object]) -> None:
+    unencodable: Final = HTTPException(status_code=400, detail={"error": "blocked", "match": re.match("a", "a")})
+    registered_callbacks.append(RaisingGuardrail(unencodable))
+    harness: Final = make_runner(content=jsonl(chat_row("row-1", "hi 1")))
+    harness.router.acompletion.return_value = chat_answer(BLOCKED_ANSWER)
+    _, finished = await harness.create_and_finish()
+
+    assert finished.status == "completed"
+    assert finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
+    assert error_line_response(harness, "row-1")["status_code"] == 400
+
+
+async def test_a_guardrail_that_cannot_run_gives_the_row_the_direct_calls_error_without_its_host(
+    registered_callbacks: list[object],
+) -> None:
+    registered_callbacks.append(RaisingGuardrail(Exception("guardrail at http://10.2.3.4:8000/scan refused the connection")))
+    harness: Final = make_runner(content=jsonl(chat_row("row-1", "hi 1")))
+    harness.router.acompletion.return_value = chat_answer(CLEAN_ANSWER)
+    _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
+    response: Final = error_line_response(harness, "row-1")
+    assert response["status_code"] == 500
+    error: Final = response["body"]["error"]
+    assert (error["type"], error["code"]) == ("internal_server_error", "500")
+    assert "10.2.3.4" not in error["message"]
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "body", "method", "blocked_reply"),
+    [
+        (
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "hi"}], "metadata": {"guardrails": [GUARDRAIL_NAME]}},
+            "acompletion",
+            chat_answer(BLOCKED_ANSWER),
+        ),
+        (
+            "/v1/responses",
+            {"input": "hi", "litellm_metadata": {"guardrails": [GUARDRAIL_NAME]}},
+            "aresponses",
+            responses_answer(BLOCKED_ANSWER),
+        ),
+    ],
+    ids=["chat-metadata", "responses-litellm-metadata"],
+)
+async def test_a_post_call_guardrail_a_row_names_in_its_metadata_blocks_its_answer(
+    registered_callbacks: list[object], endpoint: BatchEndpoint, body: Mapping[str, object], method: str, blocked_reply: object
+) -> None:
+    registered_callbacks.append(content_filter(default_on=False))
+    row: Final = {"custom_id": "row-1", "method": "POST", "url": endpoint, "body": {"model": "row-model", **body}}
+    harness: Final = make_runner(content=jsonl(row))
+    getattr(harness.router, method).return_value = blocked_reply
+    _, finished = await harness.create_and_finish(endpoint)
+
+    assert finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
+    assert_blocked_by_the_guardrail(error_line_response(harness, "row-1"))
 
 
 async def test_a_guardrail_raised_exception_gives_the_row_the_direct_calls_error(

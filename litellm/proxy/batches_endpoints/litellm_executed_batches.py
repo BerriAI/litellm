@@ -789,11 +789,17 @@ class LiteLLMExecutedBatchRunner:
             }
         )
         response: Final = await self._router_call(run.endpoint)(**params)
-        guarded: Final = await self.proxy_logging_obj.post_call_guardrail_hook(
-            data=await _guardrail_request(params, run.endpoint, run.row_auth, self.llm_router),
-            response=response,  # pyright: ignore[reportArgumentType]  # an endpoint's reply model, TextCompletionResponse included, which LLMResponseTypes omits
-            user_api_key_dict=run.row_auth,
-        )
+        request: Final = await _guardrail_request(params, line.body, run.endpoint, run.row_auth, self.llm_router)
+        try:
+            guarded: Final = await self.proxy_logging_obj.post_call_guardrail_hook(
+                data=request,
+                response=response,  # pyright: ignore[reportArgumentType]  # an endpoint's reply model, TextCompletionResponse included, which LLMResponseTypes omits
+                user_api_key_dict=run.row_auth,
+            )
+        except (HTTPException, GuardrailRaisedException, ModifyResponseException):
+            raise
+        except Exception as e:  # noqa: BLE001  # a guardrail that could not run answers with the direct route's error
+            raise proxy_exception_from_route_error(e) from e
         return _dump(guarded)
 
     def _proxy_metadata(self, run: _BatchRun, body: Mapping[str, object]) -> Mapping[str, object]:
@@ -842,7 +848,7 @@ class LiteLLMExecutedBatchRunner:
     ) -> str | None:
         if not outcomes:
             return None
-        content: Final = "".join(f"{json.dumps(_result_line(outcome))}\n" for outcome in outcomes).encode()
+        content: Final = "".join(f"{json.dumps(_result_line(outcome), default=str)}\n" for outcome in outcomes).encode()
         file_data: Final[ExtractedFileData] = {
             "filename": f"{run.llm_batch_id}_{kind}.jsonl",
             "content": content,
@@ -878,8 +884,25 @@ class LiteLLMExecutedBatchRunner:
         return await self._advance(run, requested, fields)
 
 
+def _named_guardrails(value: object) -> tuple[object, ...]:
+    return tuple(as_object_list(value) or ())
+
+
+def _row_named_guardrails(body: Mapping[str, object]) -> Mapping[str, object]:
+    named: Final = (
+        *_named_guardrails(body.get("guardrails")),
+        *_named_guardrails((as_str_mapping(body.get("metadata")) or {}).get("guardrails")),
+        *_named_guardrails((as_str_mapping(body.get("litellm_metadata")) or {}).get("guardrails")),
+    )
+    return {"guardrails": list(named)} if named else {}
+
+
 async def _guardrail_request(
-    params: Mapping[str, object], endpoint: BatchEndpoint, row_auth: UserAPIKeyAuth, llm_router: "Router"
+    params: Mapping[str, object],
+    body: Mapping[str, object],
+    endpoint: BatchEndpoint,
+    row_auth: UserAPIKeyAuth,
+    llm_router: "Router",
 ) -> dict[str, object]:  # mutable-ok: the post-call guardrail hook records what ran into the request
     slot: Final = metadata_variable_name_for_route(endpoint)
     request: Final[dict[str, object]] = {  # mutable-ok: guardrails move in
@@ -890,6 +913,7 @@ async def _guardrail_request(
             if (fields := as_str_mapping(params.get(bucket)))
         },
         slot: dict(as_str_mapping(params.get(slot)) or {}),
+        **_row_named_guardrails(body),
     }
     await move_guardrails_to_metadata(request, slot, row_auth)
     merged: Final[dict[str, object]] = check_and_merge_model_level_guardrails(  # pyright: ignore[reportUnknownVariableType]  # it returns the untyped request dict  # mutable-ok: the hook writes into it
