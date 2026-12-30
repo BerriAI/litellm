@@ -362,14 +362,27 @@ def openai_thinking_routes_to_responses(
     return model_info is None or model_info.get("supports_reasoning") is not False
 
 
+def _reasoning_effort_level(reasoning_effort: str | Mapping[str, object] | None) -> object:
+    return reasoning_effort.get("effort") if isinstance(reasoning_effort, Mapping) else reasoning_effort
+
+
 def _keeps_encrypted_reasoning_for_responses(
     model: str | None,
     custom_llm_provider: str | None,
     deployment_model_info: Mapping[str, object] | None,
     route: ChatRouteInputs,
 ) -> bool:
+    from litellm.llms.bedrock.common_utils import bedrock_request_bridges_to_responses
     from litellm.responses.bridge_check import chat_completion_ends_in_responses_api
 
+    if model and bedrock_request_bridges_to_responses(
+        custom_llm_provider,
+        model,
+        {"tools": route.tools, "reasoning_effort": _reasoning_effort_level(route.reasoning_effort)},
+        None,
+        deployment_model_info,
+    ):
+        return True
     return openai_thinking_routes_to_responses(
         model, custom_llm_provider, route.thinking, deployment_model_info, route.api_base
     ) or chat_completion_ends_in_responses_api(
@@ -1707,8 +1720,8 @@ class LiteLLMAnthropicMessagesAdapter:
         Bedrock Converse takes the tier in ``output_config`` with or without a ``thinking`` block, so
         it travels on its own instead of only alongside ``thinking``. ``format`` stays behind, since
         ``_translate_output_format_to_openai`` carries it as ``response_format``. Without ``thinking``
-        only ``effort`` goes, since the other keys (``task_budget``) never reached Converse there and
-        it rejects them, and only through the ``bedrock`` provider, since an ARN-named model on another
+        only ``effort`` goes and the other keys (``task_budget``) stay behind, and only through the
+        ``bedrock`` provider, since an ARN-named model on another
         (``litellm_proxy``) never got it there. It also goes only when ``translate_bare_output_effort``
         says the deployment pins no ``reasoning_effort``, since that pin outranks a bare client effort
         here as on every other target.
