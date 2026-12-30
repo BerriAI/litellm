@@ -1400,6 +1400,7 @@ def _user_config_without_proxy_owned_metadata(user_config: object) -> Mapping[st
         return None
     return {key: _user_config_entry_without_proxy_owned_metadata(key, value) for key, value in fields.items()}
 
+
 _CLIENT_CALLBACK_CONTROL_FIELDS: Final = frozenset({*_request_blocked_callback_params, TRUSTED_CALLBACK_VARS_FIELD})
 _FALLBACK_ENTRY_INHERITED_FIELDS: Final = frozenset({*_METADATA_SLOTS, "litellm_logging_obj", "litellm_call_id"})
 _ROUTER_SETTINGS_OVERRIDE_FIELD: Final = "router_settings_override"
