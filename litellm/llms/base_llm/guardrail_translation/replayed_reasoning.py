@@ -9,12 +9,12 @@ import re
 import sys
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from functools import lru_cache, reduce
-from itertools import chain, groupby
+from itertools import chain, groupby, takewhile
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -90,6 +90,8 @@ REPLAYED_REASONING_SCOPE: Final = REPLAYED_REASONING_GUARDRAIL_SCOPE
 _MARKER_PATTERN: Final = re.compile(r"\[litellm-replayed-reasoning-(\d+)\]")
 _OFF_LOOP_ENTRIES: Final = 64
 _MainResult = TypeVar("_MainResult")
+_Walked = TypeVar("_Walked")
+_UNREACHED: Final = object()
 _probing: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
     "litellm_replayed_reasoning_probe", default=False
 )
@@ -269,14 +271,24 @@ def _fallback_groups(group: str, fallback_lists: Sequence[Sequence[object]]) -> 
     return tuple(chain.from_iterable(fallback_continuation(list(entries), group) for entries in fallback_lists))
 
 
-def _closure(
-    pending: tuple[str, ...], seen: tuple[str, ...], fallback_lists: Sequence[Sequence[object]]
-) -> tuple[str, ...]:
-    if not pending:
-        return seen
-    if pending[0] in seen:
-        return _closure(pending[1:], seen, fallback_lists)
-    return _closure((*pending[1:], *_fallback_groups(pending[0], fallback_lists)), (*seen, pending[0]), fallback_lists)
+def _drained(queue: "deque[_Walked]") -> Iterator[_Walked]:  # mutable-ok: the walk's own queue, emptied as it goes
+    while queue:
+        yield queue.popleft()
+
+
+def _popped(stack: list[_Walked]) -> Iterator[_Walked]:  # mutable-ok: the walk's own stack, emptied as it goes
+    while stack:
+        yield stack.pop()
+
+
+def _closure(start: tuple[str, ...], fallback_lists: Sequence[Sequence[object]]) -> tuple[str, ...]:
+    pending: Final = deque(start)
+    seen: Final[dict[str, None]] = {}  # mutable-ok: the groups visited, in the order they were visited
+    for group in _drained(pending):
+        if group not in seen:
+            seen[group] = None
+            pending.extend(_fallback_groups(group, fallback_lists))
+    return tuple(seen)
 
 
 def _model_groups(request: Mapping[str, object], settings: FallbackSettings | None) -> tuple[str, ...]:
@@ -285,7 +297,7 @@ def _model_groups(request: Mapping[str, object], settings: FallbackSettings | No
         return ()
     if fallbacks_disabled(request):
         return (model,)
-    return _closure((model,), (), _fallback_lists(request, settings))
+    return _closure((model,), _fallback_lists(request, settings))
 
 
 def _declared_provider_and_model(model: str, provider_hint: str | None) -> tuple[str, str] | None:
@@ -457,7 +469,7 @@ def _mirror_groups(
         return ()
     if fallbacks_disabled(request):
         return tuple(dict.fromkeys(silent_models))
-    return _closure(tuple(silent_models), (), _fallback_lists(request, settings))
+    return _closure(tuple(silent_models), _fallback_lists(request, settings))
 
 
 def _thinking_text(block: object) -> tuple[str, bool] | None:
@@ -492,21 +504,28 @@ def _think_chunk_texts(msg_idx: int, content: object) -> Iterator[ReplayedReason
                 pass
 
 
-def _nested_texts(
-    msg_idx: int, path: tuple[str | int, ...], value: object, *, signed: bool = False
-) -> Iterator[ReplayedReasoningText]:
+_NestedEntry: TypeAlias = tuple[tuple[str | int, ...], str | int, object]
+
+
+def _nested_entries(path: tuple[str | int, ...], value: object) -> tuple[_NestedEntry, ...]:
     fields: Final = as_str_mapping(value)
     keyed: Final = (
         tuple((key, item) for key, item in fields.items() if key in _NESTED_TEXT_KEYS)
         if fields is not None
         else tuple(enumerate(as_object_list(value) or ()))
     )
-    for key, item in keyed:
-        if isinstance(item, str):
-            if item:
-                yield ReplayedReasoningText(msg_idx, path, key, item, signed=signed)
-        else:
-            yield from _nested_texts(msg_idx, (*path, key), item, signed=signed)
+    return tuple((path, key, item) for key, item in keyed)
+
+
+def _nested_texts(
+    msg_idx: int, path: tuple[str | int, ...], value: object, *, signed: bool = False
+) -> Iterator[ReplayedReasoningText]:
+    pending: Final = list(reversed(_nested_entries(path, value)))
+    for container_path, key, item in _popped(pending):
+        if not isinstance(item, str):
+            pending.extend(reversed(_nested_entries((*container_path, key), item)))
+        elif item:
+            yield ReplayedReasoningText(msg_idx, container_path, key, item, signed=signed)
 
 
 def _field_texts(
@@ -576,19 +595,33 @@ def _texts_of(
     )
 
 
-def _replaced(value: object, path: tuple[str | int, ...], field: str | int, text: str) -> object:
-    if not path:
-        return _with_field(value, field, text)
-    head: Final = path[0]
+def _child(value: object, head: str | int) -> object:
     items: Final = as_object_list(value)
-    if isinstance(head, int) and items is not None and head < len(items):
-        return [
-            _replaced(entry, path[1:], field, text) if index == head else entry for index, entry in enumerate(items)
-        ]
+    if isinstance(head, int) and items is not None and -len(items) <= head < len(items):
+        return items[head]
     mapping: Final = as_str_mapping(value)
     if isinstance(head, str) and mapping is not None and head in mapping:
-        return {**mapping, head: _replaced(mapping[head], path[1:], field, text)}
-    return value
+        return mapping[head]
+    return _UNREACHED
+
+
+def _with_child(value: object, head: str | int, child: object) -> object:
+    if isinstance(head, int):
+        return [child if index == head else entry for index, entry in enumerate(as_object_list(value) or ())]
+    return {**(as_str_mapping(value) or _NO_FIELDS), head: child}
+
+
+def _path_nodes(value: object, path: tuple[str | int, ...]) -> Iterator[object]:
+    return (reduce(_child, path[:depth], value) for depth in range(len(path) + 1))
+
+
+def _replaced(value: object, path: tuple[str | int, ...], field: str | int, text: str) -> object:
+    nodes: Final = tuple(takewhile(lambda node: node is not _UNREACHED, _path_nodes(value, path)))
+    reached: Final = len(nodes) - 1
+    leaf: Final = _with_field(nodes[-1], field, text) if reached == len(path) else nodes[-1]
+    return reduce(
+        lambda child, level: _with_child(level[0], level[1], child), reversed(tuple(zip(nodes, path[:reached]))), leaf
+    )
 
 
 def _with_field(value: object, field: str | int, text: str) -> object:
@@ -1317,18 +1350,19 @@ class _ItemAssignable(Protocol):
     def __setitem__(self, key: str, value: object, /) -> None: ...
 
 
-def _containers(value: object, path: tuple[str | int, ...]) -> Iterator[object]:
-    if not path:
-        yield value
-        return
-    head: Final = path[0]
+def _children_at(value: object, head: str | int) -> tuple[object, ...]:
     if isinstance(head, int):
-        for entry in as_object_list(value) or ():
-            yield from _containers(entry, path[1:])
-        return
+        return tuple(as_object_list(value) or ())
     fields: Final = as_str_mapping(value)
-    if fields is not None and head in fields:
-        yield from _containers(fields[head], path[1:])
+    return (fields[head],) if fields is not None and head in fields else ()
+
+
+def _next_containers(containers: tuple[object, ...], head: str | int) -> tuple[object, ...]:
+    return tuple(chain.from_iterable(_children_at(container, head) for container in containers))
+
+
+def _containers(value: object, path: tuple[str | int, ...]) -> Iterator[object]:
+    return iter(reduce(_next_containers, path, (value,)))
 
 
 def _holds(container: object, item: ReplayedReasoningText) -> bool:
@@ -1437,19 +1471,29 @@ async def _guardrailed(
     return _rewrites(tuple(item.text for item in texts), guardrailed, assistant_turns)
 
 
+_KeptField: TypeAlias = tuple[dict[str, object], str, object]
+
+
+def _nested_fields(kept: dict[str, object], value: Mapping[str, object]) -> list[_KeptField]:  # mutable-ok: pushed
+    return [(kept, nested_key, nested_value) for nested_key, nested_value in reversed(tuple(value.items()))]
+
+
 def _keep_field(
     request_data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
     key: str,
     value: object,
 ) -> None:
-    kept: Final = request_data.get(key)
-    if key not in request_data:
-        request_data[key] = value  # rebind-ok: a guardrail keeps what it recorded, as on the request itself
-        return
-    if kept is value or not isinstance(kept, dict) or not isinstance(value, Mapping):
-        return
-    for nested_key, nested_value in cast("Mapping[str, object]", value).items():  # cast-ok: JSON object fields
-        _keep_field(cast("dict[str, object]", kept), nested_key, nested_value)  # cast-ok: JSON object fields
+    pending: Final[list[_KeptField]] = [(request_data, key, value)]  # mutable-ok: the fields still to keep
+    for target, name, item in _popped(pending):
+        if name not in target:
+            target[name] = item
+        elif isinstance(kept := target[name], dict) and kept is not item and isinstance(item, Mapping):
+            pending.extend(
+                _nested_fields(
+                    cast("dict[str, object]", kept),  # cast-ok: JSON object fields
+                    cast("Mapping[str, object]", item),  # cast-ok: JSON object fields
+                )
+            )
 
 
 def _rewrites(
@@ -1708,12 +1752,18 @@ def _skipped(fingerprints: frozenset[_Fingerprint]) -> _Skipped:
     return _Skipped(fingerprints, frozenset((print_.container, print_.field) for print_ in fingerprints))
 
 
-def _holds_skipped(container: str, value: object, skipped: _Skipped) -> bool:
+def _keyed_values(value: object) -> tuple[tuple[str, object], ...]:
     fields: Final = as_str_mapping(value)
-    keyed: Final = (
-        tuple(fields.items()) if fields is not None else tuple(("", item) for item in as_object_list(value) or ())
-    )
-    return any(skipped.has(container, key, item) or _holds_skipped(container, item, skipped) for key, item in keyed)
+    return tuple(fields.items()) if fields is not None else tuple(("", item) for item in as_object_list(value) or ())
+
+
+def _holds_skipped(container: str, value: object, skipped: _Skipped) -> bool:
+    pending: Final[list[object]] = [value]  # mutable-ok: the values still to look through
+    for keyed in map(_keyed_values, _popped(pending)):
+        if any(skipped.has(container, key, item) for key, item in keyed):
+            return True
+        pending.extend(item for _, item in keyed)
+    return False
 
 
 def _kept_fields(container: str, fields: Mapping[str, object], skipped: _Skipped) -> object:
