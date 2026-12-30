@@ -341,14 +341,11 @@ _TEXT_OUTPUT_MODEL: Final = "gemini-litellm-test-text-output"
 @pytest.fixture
 def candidate_rows(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
-    for route, provider, config_key in (
-        ("gemini", "gemini", "gemini_provider_config"),
-        ("vertex_ai", "vertex_ai-language-models", "vertex_ai_provider_config"),
-    ):
+    for route, provider in (("gemini", "gemini"), ("vertex_ai", "vertex_ai-language-models")):
         monkeypatch.setitem(
             litellm.model_cost,
             f"{route}/{_ONE_CANDIDATE_MODEL}",
-            {"litellm_provider": provider, "mode": "chat", config_key: {"supports_multiple_candidates": False}},
+            {"litellm_provider": provider, "mode": "chat", "supports_multiple_candidates": False},
         )
         monkeypatch.setitem(
             litellm.model_cost,
@@ -414,6 +411,13 @@ def test_native_candidate_count_the_model_cannot_return_answers_a_400_naming_it(
             id="drop_params_drops_it_next_to_response_modalities",
         ),
         pytest.param(_IMAGE_OUTPUT_MODEL, {"candidateCount": 2}, False, True, id="image_model_without_modalities"),
+        pytest.param(
+            _IMAGE_OUTPUT_MODEL,
+            {"candidateCount": 2, "responseModalities": []},
+            False,
+            True,
+            id="image_model_with_empty_response_modalities",
+        ),
         pytest.param(_ONE_CANDIDATE_MODEL, {"candidateCount": 1}, False, True, id="one_candidate"),
     ],
 )

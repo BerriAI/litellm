@@ -3064,15 +3064,12 @@ SEVERAL_CANDIDATES_MODEL: Final = "gemini-litellm-test-several-candidates"
 @pytest.fixture
 def candidate_rows(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
-    for route, provider, config_key in (
-        ("gemini", "gemini", "gemini_provider_config"),
-        ("vertex_ai", "vertex_ai-language-models", "vertex_ai_provider_config"),
-    ):
+    for route, provider in (("gemini", "gemini"), ("vertex_ai", "vertex_ai-language-models")):
         rows: Mapping[str, Mapping[str, object]] = {
-            ONE_CANDIDATE_MODEL: {"mode": "chat", config_key: {"supports_multiple_candidates": False}},
+            ONE_CANDIDATE_MODEL: {"mode": "chat", "supports_multiple_candidates": False},
             IMAGE_OUTPUT_MODEL: {"mode": "image_generation", "supported_output_modalities": ["text", "image"]},
             TEXT_OUTPUT_MODEL: {"mode": "chat", "supported_output_modalities": ["text"]},
-            SEVERAL_CANDIDATES_MODEL: {"mode": "chat", config_key: {"supports_multiple_candidates": True}},
+            SEVERAL_CANDIDATES_MODEL: {"mode": "chat", "supports_multiple_candidates": True},
         }
         for model, row in rows.items():
             monkeypatch.setitem(litellm.model_cost, f"{route}/{model}", {"litellm_provider": provider, **row})
@@ -3202,6 +3199,7 @@ def test_drop_params_drops_n_the_model_cannot_return_and_warns_once(
     ("model", "n", "modalities", "drop_params", "allowed_openai_params", "candidate_count"),
     [
         pytest.param(IMAGE_OUTPUT_MODEL, 2, None, False, None, 2, id="image_model_without_modalities"),
+        pytest.param(IMAGE_OUTPUT_MODEL, 2, [], False, None, 2, id="image_model_with_empty_modalities"),
         pytest.param(SEVERAL_CANDIDATES_MODEL, 2, None, False, None, 2, id="several_candidates_model"),
         pytest.param(SEVERAL_CANDIDATES_MODEL, 2, ["text"], False, None, 2, id="text_modalities"),
         pytest.param(SEVERAL_CANDIDATES_MODEL, 2, ["audio"], False, None, 2, id="audio_modalities"),
@@ -3274,6 +3272,77 @@ def test_completion_sends_n_above_one_to_gemini_only_when_the_model_can_return_i
 
     assert json.loads(route.calls.last.request.content).get("generationConfig") == generation_config
     assert response.choices[0].message.images[0]["image_url"]["url"] == "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="
+
+
+@pytest.mark.usefixtures("candidate_rows")
+@pytest.mark.parametrize("custom_llm_provider", ["vertex_ai", "gemini"])
+def test_text_only_modalities_on_an_image_model_points_at_leaving_modalities_out(
+    custom_llm_provider: Literal["vertex_ai", "gemini"],
+) -> None:
+    from litellm.utils import get_optional_params
+
+    with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
+        get_optional_params(model=IMAGE_OUTPUT_MODEL, custom_llm_provider=custom_llm_provider, n=2, modalities=["text"])
+
+    assert "leave modalities out, or set drop_params" in excinfo.value.message
+    assert "n=1" not in excinfo.value.message
+
+
+@pytest.mark.usefixtures("candidate_rows")
+@pytest.mark.respx(assert_all_called=False)
+def test_raw_response_modalities_with_n_above_one_on_an_image_model_answers_a_400_before_calling_gemini(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.route().mock(return_value=httpx.Response(200, json=GEMINI_IMAGE_RESPONSE))
+
+    with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
+        completion(
+            model=f"gemini/{IMAGE_OUTPUT_MODEL}",
+            messages=[{"role": "user", "content": "Draw a red square"}],
+            n=2,
+            responseModalities=["IMAGE"],
+            api_key="test-api-key",
+            client=HTTPHandler(),
+        )
+
+    assert excinfo.value.status_code == 400
+    assert "n=2 with responseModalities set" in excinfo.value.message
+    assert not respx_mock.calls
+
+
+@pytest.mark.usefixtures("candidate_rows")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("drop_params", "allowed_openai_params", "candidate_count"),
+    [
+        pytest.param(True, None, None, id="drop_params_drops_n"),
+        pytest.param(False, ["n"], 2, id="allowed_openai_params_forwards_n"),
+    ],
+)
+def test_raw_response_modalities_with_n_above_one_sends_what_the_caller_allowed(
+    drop_params: bool,
+    allowed_openai_params: list[str] | None,
+    candidate_count: int | None,
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(
+        url__regex=rf"https://generativelanguage\.googleapis\.com/v1\w+/models/{re.escape(IMAGE_OUTPUT_MODEL)}:generateContent"
+    ).mock(return_value=httpx.Response(200, json=GEMINI_IMAGE_RESPONSE))
+
+    completion(
+        model=f"gemini/{IMAGE_OUTPUT_MODEL}",
+        messages=[{"role": "user", "content": "Draw a red square"}],
+        n=2,
+        responseModalities=["IMAGE"],
+        drop_params=drop_params,
+        allowed_openai_params=allowed_openai_params,
+        api_key="test-api-key",
+        client=HTTPHandler(),
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)["generationConfig"]
+    assert sent.get("candidate_count") == candidate_count
+    assert sent["responseModalities"] == ["IMAGE"]
 
 
 @pytest.mark.usefixtures("candidate_rows")

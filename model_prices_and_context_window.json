@@ -37717,10 +37717,7 @@
         "gemini_requires_thought_signature": false,
         "gemini_uses_v1alpha_api": false,
         "gemini_supports_response_json_schema": true,
-        "supports_multiple_candidates": false,
-        "vertex_ai_provider_config": {
-            "supports_multiple_candidates": false
-        }
+        "supports_multiple_candidates": false
     },
     "gemini-3-pro-image": {
         "cache_read_input_token_cost": 2e-07,
@@ -40192,10 +40189,7 @@
         "gemini_requires_thought_signature": true,
         "gemini_uses_v1alpha_api": true,
         "gemini_supports_response_json_schema": true,
-        "supports_multiple_candidates": false,
-        "gemini_provider_config": {
-            "supports_multiple_candidates": false
-        }
+        "supports_multiple_candidates": false
     },
     "gemini/gemini-3.1-flash-image-preview": {
         "deprecation_date": "2026-06-25",
@@ -40251,10 +40245,7 @@
         "gemini_requires_thought_signature": true,
         "gemini_uses_v1alpha_api": true,
         "gemini_supports_response_json_schema": true,
-        "supports_multiple_candidates": false,
-        "gemini_provider_config": {
-            "supports_multiple_candidates": false
-        }
+        "supports_multiple_candidates": false
     },
     "gemini/gemini-3.1-flash-lite-preview": {
         "cache_read_input_audio_token_cost": 5e-08,
@@ -40347,7 +40338,8 @@
             "supports_search_tools_with_functions": true,
             "supports_url_context": true,
             "uses_v1alpha_api": true
-        }
+        },
+        "supports_multiple_candidates": false
     },
     "gemini/gemini-embedding-2-preview": {
         "deprecation_date": "2026-11-06",
@@ -40617,10 +40609,7 @@
         "gemini_requires_thought_signature": false,
         "gemini_uses_v1alpha_api": false,
         "gemini_supports_response_json_schema": true,
-        "supports_multiple_candidates": false,
-        "gemini_provider_config": {
-            "supports_multiple_candidates": false
-        }
+        "supports_multiple_candidates": false
     },
     "gemini/gemini-3-pro-image": {
         "input_cost_per_image": 0.0011,
@@ -40678,10 +40667,7 @@
         "gemini_requires_thought_signature": true,
         "gemini_uses_v1alpha_api": true,
         "gemini_supports_response_json_schema": true,
-        "supports_multiple_candidates": false,
-        "gemini_provider_config": {
-            "supports_multiple_candidates": false
-        }
+        "supports_multiple_candidates": false
     },
     "gemini/nano-banana-pro-preview": {
         "input_cost_per_image": 0.0011,
@@ -40730,10 +40716,7 @@
             "search_context_size_high": 0.014
         },
         "web_search_billing_unit": "per_query",
-        "supports_multiple_candidates": false,
-        "gemini_provider_config": {
-            "supports_multiple_candidates": false
-        }
+        "supports_multiple_candidates": false
     },
     "gemini/gemini-3.1-flash-image": {
         "input_cost_per_token": 5e-07,
@@ -40789,10 +40772,7 @@
         "gemini_requires_thought_signature": true,
         "gemini_uses_v1alpha_api": true,
         "gemini_supports_response_json_schema": true,
-        "supports_multiple_candidates": false,
-        "gemini_provider_config": {
-            "supports_multiple_candidates": false
-        }
+        "supports_multiple_candidates": false
     },
     "gemini/gemini-3.1-flash-lite-image": {
         "input_cost_per_image": 0.00028,
@@ -40841,10 +40821,7 @@
         "gemini_requires_thought_signature": true,
         "gemini_uses_v1alpha_api": true,
         "gemini_supports_response_json_schema": true,
-        "supports_multiple_candidates": false,
-        "gemini_provider_config": {
-            "supports_multiple_candidates": false
-        }
+        "supports_multiple_candidates": false
     },
     "gemini/deep-research-pro-preview-12-2025": {
         "supports_reasoning": true,
@@ -41423,7 +41400,8 @@
             "supports_search_tools_with_functions": true,
             "supports_url_context": true,
             "uses_v1alpha_api": true
-        }
+        },
+        "supports_multiple_candidates": false
     },
     "gemini/gemini-3.5-flash-lite": {
         "cache_read_input_token_cost": 3e-08,
@@ -41511,7 +41489,8 @@
             "supports_search_tools_with_functions": true,
             "supports_url_context": true,
             "uses_v1alpha_api": true
-        }
+        },
+        "supports_multiple_candidates": false
     },
     "gemini/gemini-3-flash-preview": {
         "cache_read_input_audio_token_cost": 1e-07,
@@ -41610,7 +41589,8 @@
             "supports_search_tools_with_functions": true,
             "supports_url_context": true,
             "uses_v1alpha_api": true
-        }
+        },
+        "supports_multiple_candidates": false
     },
     "gemini/gemini-3.5-flash": {
         "prompt_cache_min_tokens": 4096,
@@ -41702,7 +41682,8 @@
             "supports_search_tools_with_functions": true,
             "supports_url_context": true,
             "uses_v1alpha_api": true
-        }
+        },
+        "supports_multiple_candidates": false
     },
     "gemini/gemini-3.6-flash": {
         "prompt_cache_min_tokens": 4096,
@@ -41793,7 +41774,8 @@
             "supports_search_tools_with_functions": true,
             "supports_url_context": true,
             "uses_v1alpha_api": true
-        }
+        },
+        "supports_multiple_candidates": false
     },
     "gemini/gemini-3.7-flash": {
         "prompt_cache_min_tokens": 4096,
@@ -41885,7 +41867,8 @@
             "supports_search_tools_with_functions": true,
             "supports_url_context": true,
             "uses_v1alpha_api": true
-        }
+        },
+        "supports_multiple_candidates": false
     },
     "gemini/gemini-3.8-flash": {
         "prompt_cache_min_tokens": 4096,
@@ -41977,7 +41960,8 @@
             "supports_search_tools_with_functions": true,
             "supports_url_context": true,
             "uses_v1alpha_api": true
-        }
+        },
+        "supports_multiple_candidates": false
     },
     "gemini/gemini-omni-flash-preview": {
         "supports_part_media_resolution": false,
@@ -42139,7 +42123,8 @@
             "supports_search_tools_with_functions": true,
             "supports_url_context": true,
             "uses_v1alpha_api": true
-        }
+        },
+        "supports_multiple_candidates": false
     },
     "gemini/gemini-3.1-pro-preview-customtools": {
         "prompt_cache_min_tokens": 4096,
@@ -42240,7 +42225,8 @@
             "supports_search_tools_with_functions": true,
             "supports_url_context": true,
             "uses_v1alpha_api": true
-        }
+        },
+        "supports_multiple_candidates": false
     },
     "gemini-3-flash-preview": {
         "cache_read_input_audio_token_cost": 1e-07,
@@ -69481,10 +69467,7 @@
         "gemini_requires_thought_signature": false,
         "gemini_uses_v1alpha_api": false,
         "gemini_supports_response_json_schema": true,
-        "supports_multiple_candidates": false,
-        "vertex_ai_provider_config": {
-            "supports_multiple_candidates": false
-        }
+        "supports_multiple_candidates": false
     },
     "vertex_ai/gemini-3-pro-image": {
         "cache_read_input_token_cost": 2e-07,
@@ -77024,10 +77007,7 @@
         "supports_function_calling": false,
         "supports_response_schema": false,
         "supports_web_search": false,
-        "supports_multiple_candidates": false,
-        "gemini_provider_config": {
-            "supports_multiple_candidates": false
-        }
+        "supports_multiple_candidates": false
     },
     "gemini/gemini-3.8-flash-tts": {
         "input_cost_per_token": 5e-07,
@@ -77052,10 +77032,7 @@
         "scheduled_pricing": [
             {"effective_at":"2027-01-01T08:00:00Z","input_cost_per_token":1e-06,"input_cost_per_token_batches":5e-07,"input_cost_per_token_flex":5e-07,"input_cost_per_token_priority":1.8e-06,"output_cost_per_audio_token":1.8e-05,"output_cost_per_token":1.8e-05,"output_cost_per_token_batches":9e-06,"output_cost_per_token_flex":9e-06,"output_cost_per_token_priority":3.24e-05,"source":"https://ai.google.dev/gemini-api/docs/pricing"}
         ],
-        "supports_multiple_candidates": false,
-        "gemini_provider_config": {
-            "supports_multiple_candidates": false
-        }
+        "supports_multiple_candidates": false
     },
     "gemini/gemini-3.8-flash-lite-tts": {
         "input_cost_per_token": 5e-07,
@@ -77080,10 +77057,7 @@
         "scheduled_pricing": [
             {"effective_at":"2027-01-01T08:00:00Z","input_cost_per_token":1e-06,"input_cost_per_token_batches":5e-07,"input_cost_per_token_flex":5e-07,"input_cost_per_token_priority":1.8e-06,"output_cost_per_audio_token":1.2e-05,"output_cost_per_token":1.2e-05,"output_cost_per_token_batches":6e-06,"output_cost_per_token_flex":6e-06,"output_cost_per_token_priority":2.16e-05,"source":"https://ai.google.dev/gemini-api/docs/pricing"}
         ],
-        "supports_multiple_candidates": false,
-        "gemini_provider_config": {
-            "supports_multiple_candidates": false
-        }
+        "supports_multiple_candidates": false
     },
     "gemini-2.5-flash-preview-tts": {
         "deprecation_date": "2027-01-30",
@@ -92331,10 +92305,7 @@
         "output_cost_per_token_batches": 1e-05,
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
         "supports_speech_metadata": true,
-        "supports_multiple_candidates": false,
-        "vertex_ai_provider_config": {
-            "supports_multiple_candidates": false
-        }
+        "supports_multiple_candidates": false
     },
     "vertex_ai/gemini-3.5-transcribe": {
         "input_cost_per_audio_token": 2e-06,
@@ -101189,10 +101160,7 @@
         "scheduled_pricing": [
             {"effective_at":"2027-01-01T08:00:00Z","input_cost_per_token":1e-06,"output_cost_per_audio_token":1.8e-05,"output_cost_per_token":1.8e-05,"source":"https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"}
         ],
-        "supports_multiple_candidates": false,
-        "vertex_ai_provider_config": {
-            "supports_multiple_candidates": false
-        }
+        "supports_multiple_candidates": false
     },
     "vertex_ai/gemini-3.8-flash-lite-tts": {
         "input_cost_per_token": 5e-07,
@@ -101210,10 +101178,7 @@
         "scheduled_pricing": [
             {"effective_at":"2027-01-01T08:00:00Z","input_cost_per_token":1e-06,"output_cost_per_audio_token":1.2e-05,"output_cost_per_token":1.2e-05,"source":"https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"}
         ],
-        "supports_multiple_candidates": false,
-        "vertex_ai_provider_config": {
-            "supports_multiple_candidates": false
-        }
+        "supports_multiple_candidates": false
     },
     "vertex_ai/xai/grok-4.7": {
         "cache_read_input_token_cost": 5e-07,
@@ -101436,10 +101401,7 @@
         "gemini_requires_thought_signature": true,
         "gemini_uses_v1alpha_api": true,
         "gemini_supports_response_json_schema": true,
-        "supports_multiple_candidates": false,
-        "gemini_provider_config": {
-            "supports_multiple_candidates": false
-        }
+        "supports_multiple_candidates": false
     },
     "gemini/nano-banana-latest": {
         "alias_of": "gemini/gemini-nano-banana-3"
@@ -103099,7 +103061,8 @@
             "supports_search_tools_with_functions": true,
             "supports_url_context": true,
             "uses_v1alpha_api": true
-        }
+        },
+        "supports_multiple_candidates": false
     },
     "vertex_ai/gemini-4-argon": {
         "supports_media_in_tool_response": true,
@@ -113902,7 +113865,8 @@
             "supports_search_tools_with_functions": true,
             "supports_url_context": true,
             "uses_v1alpha_api": true
-        }
+        },
+        "supports_multiple_candidates": false
     },
     "vertex_ai/gemini-4-carbon": {
         "cache_read_input_token_cost": 2e-07,
@@ -127162,7 +127126,8 @@
             "supports_search_tools_with_functions": true,
             "supports_url_context": true,
             "uses_v1alpha_api": true
-        }
+        },
+        "supports_multiple_candidates": false
     },
     "vertex_ai/gemini-4-hydrogen": {
         "cache_read_input_token_cost": 7.5e-08,
@@ -150179,7 +150144,8 @@
             "supports_search_tools_with_functions": true,
             "supports_url_context": true,
             "uses_v1alpha_api": true
-        }
+        },
+        "supports_multiple_candidates": false
     },
     "vertex_ai/gemini-4-neon": {
         "cache_read_input_token_cost": 1.5e-07,
@@ -153516,10 +153482,7 @@
         "gemini_max_image_size": "8K",
         "gemini_uses_v1alpha_api": true,
         "gemini_supports_response_json_schema": true,
-        "supports_multiple_candidates": false,
-        "gemini_provider_config": {
-            "supports_multiple_candidates": false
-        }
+        "supports_multiple_candidates": false
     },
     "azure_ai/FW-Kimi-K3.1-Pro": {
         "cache_read_input_token_cost": 2.5e-07,

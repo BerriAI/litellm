@@ -909,7 +909,9 @@ def _one_candidate(request: CandidateRequest, support: GeminiOutputSupport) -> _
         return _OneCandidate(
             f"{sent} with {modalities_param} set",
             f"The model returns several candidates only when {modalities_param} is left out",
-            f"leave {modalities_param} out, send {param}=1",
+            f"leave {modalities_param} out, send {param}=1"
+            if request.asks_for_image
+            else f"leave {modalities_param} out",
         )
     if request.asks_for_image:
         return _OneCandidate(
@@ -949,7 +951,7 @@ def chat_candidate_request(n: object, modalities: Sequence[object] | None) -> Ca
         param="n",
         modalities_param="modalities",
         count=_candidate_count(n),
-        sets_modalities=modalities is not None,
+        sets_modalities=bool(modalities),
         asks_for_image=modalities is not None and "image" in modalities,
     )
 
@@ -967,7 +969,7 @@ def native_candidate_request(generation_config: Mapping[str, object]) -> Candida
         param=count_param,
         modalities_param="responseModalities",
         count=_candidate_count(generation_config.get(count_param)),
-        sets_modalities=modalities is not None,
+        sets_modalities=bool(modalities),
         asks_for_image=modalities is not None and any(_is_image_modality(item) for item in modalities),
     )
 
@@ -982,6 +984,52 @@ def native_response_modalities(generation_config: Mapping[str, object]) -> tuple
 
 def without_image_modality(modalities: Sequence[object]) -> tuple[object, ...]:
     return tuple(item for item in modalities if not _is_image_modality(item))
+
+
+def _without_image_output(generation_config: Mapping[str, object], model: str, drop: DropParam) -> Mapping[str, object]:
+    verbose_logger.warning("Dropping image from responseModalities for %s. %s", model, drop.reason)
+    kept: Final = without_image_modality(native_response_modalities(generation_config) or ())
+    return {
+        key: kept if key in ("responseModalities", "response_modalities") else value
+        for key, value in generation_config.items()
+        if kept or key not in ("responseModalities", "response_modalities")
+    }
+
+
+def gemini_with_supported_output(
+    model: str,
+    generation_config: Mapping[str, object],
+    drop_params: bool,
+    llm_provider: str,
+    *,
+    forwarded_as_sent: frozenset[str] = frozenset(),
+    count_param: str | None = None,
+) -> Mapping[str, object]:
+    image_output: Final = gemini_image_output(
+        model,
+        "responseModalities",
+        "modalities" not in forwarded_as_sent and native_candidate_request(generation_config).asks_for_image,
+        drop_params,
+        llm_provider,
+    )
+    if isinstance(image_output, UnsupportedParamsError):
+        raise image_output
+    config: Final = (
+        generation_config
+        if image_output == "forward"
+        else _without_image_output(generation_config, model, image_output)
+    )
+    found: Final = native_candidate_request(config)
+    request: Final = found if count_param is None else replace(found, param=count_param)
+    candidate_count: Final = gemini_candidate_count(model, request, drop_params, "n" in forwarded_as_sent, llm_provider)
+    if isinstance(candidate_count, UnsupportedParamsError):
+        raise candidate_count
+    if candidate_count == "forward":
+        return config
+    verbose_logger.warning(
+        "Dropping %s=%s for %s. %s", request.param, config[found.param], model, candidate_count.reason
+    )
+    return {key: value for key, value in config.items() if key != found.param}
 
 
 def normalize_gemini_speech_config(

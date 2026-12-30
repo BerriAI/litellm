@@ -172,6 +172,8 @@ class OpenCodeGoogleGenAIConfig(GoogleGenAIConfig):
         self,
         generate_content_config_dict: Mapping[str, object],
         model: str,
+        *,
+        drop_params: bool = False,
     ) -> dict[str, object]:  # mutable-ok: mirrors override contract
         return dict(generate_content_config_dict)
 
