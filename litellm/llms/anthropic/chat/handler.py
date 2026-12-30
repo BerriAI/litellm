@@ -446,6 +446,10 @@ class _RequestTarget:
             return f"{self.model} {self.api_base} {self.scope_fingerprint}"
         return f"{self.model} {self.api_base}"
 
+    @property
+    def guessed_resend_key(self) -> str:
+        return f"{_GUESSED_RESEND_ANSWERED} {self.model} {self.api_base}"
+
 
 class _UnsignedThinkingMemory(Protocol):
     def get_cache(self, key: str) -> object: ...
@@ -499,7 +503,7 @@ def _remember_unsigned_thinking_acceptance(
     target: _RequestTarget,
     memory: _UnsignedThinkingMemory = _TARGETS_UNSIGNED_THINKING_SUPPORT,
 ) -> None:
-    if memory.get_cache(target.key) not in (None, _GUESSED_RESEND_ANSWERED):
+    if memory.get_cache(target.key) is not None:
         return
     if messages_without_unsignable_thinking(request.get("messages")) is None:
         return
@@ -509,8 +513,8 @@ def _remember_unsigned_thinking_acceptance(
 def _remember_guessed_resend_answered(
     target: _RequestTarget, memory: _UnsignedThinkingMemory = _TARGETS_UNSIGNED_THINKING_SUPPORT
 ) -> None:
-    if memory.get_cache(target.key) is None:
-        memory.set_cache(target.key, _GUESSED_RESEND_ANSWERED)
+    if memory.get_cache(target.guessed_resend_key) is None:
+        memory.set_cache(target.guessed_resend_key, _GUESSED_RESEND_ANSWERED)
 
 
 def _request_the_target_accepts(
@@ -600,9 +604,9 @@ def _repaired_request(
             request=without_unsigned_thinking,
             remember_unsigned_thinking_rejection=is_anthropic_invalid_thinking_signature_error(error_text),
         )
-    remembered: Final = memory.get_cache(target.key)
-    if remembered == _ACCEPTS_UNSIGNED_THINKING:
+    if memory.get_cache(target.key) == _ACCEPTS_UNSIGNED_THINKING:
         return None
+    a_guessed_resend_answered: Final = memory.get_cache(target.guessed_resend_key) == _GUESSED_RESEND_ANSWERED
     verbose_logger.warning(
         "%s at %s answered %s to a request carrying unsigned thinking blocks, so LiteLLM resent it once without "
         "them. If this model is Claude, set model_info.base_model to its Claude name to leave them out up front",
@@ -612,7 +616,7 @@ def _repaired_request(
     )
     return _RequestRepair(
         request=without_unsigned_thinking,
-        error_if_resend_fails=None if remembered == _GUESSED_RESEND_ANSWERED else error,
+        error_if_resend_fails=None if a_guessed_resend_answered else error,
         remember_guessed_resend_answered=True,
     )
 
