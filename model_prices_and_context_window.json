@@ -163343,5 +163343,23 @@
             "/v1/images/generations"
         ],
         "supports_vision": true
+    },
+    "replicate/ideogram-ai/ideogram-v4-turbo": {
+        "litellm_provider": "replicate",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.03,
+        "source": "https://replicate.com/ideogram-ai/ideogram-v4-turbo"
+    },
+    "replicate/recraft-ai/recraft-v4-styles": {
+        "litellm_provider": "replicate",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.035,
+        "source": "https://replicate.com/recraft-ai/recraft-v4-styles"
+    },
+    "replicate/recraft-ai/recraft-v4-styles-svg": {
+        "litellm_provider": "replicate",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.05,
+        "source": "https://replicate.com/recraft-ai/recraft-v4-styles-svg"
     }
 }
