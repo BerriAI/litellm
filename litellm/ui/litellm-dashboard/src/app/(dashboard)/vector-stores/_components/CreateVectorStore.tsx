@@ -1,6 +1,8 @@
 import React, { useEffect, useId, useRef, useState } from "react";
+import { useController } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { toast } from "@/lib/toast";
+import { useZodForm } from "@/lib/forms/useZodForm";
 import { CircleCheck, CircleHelp, Inbox, X } from "lucide-react";
 import { v4 as uuidv4 } from "uuid";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/shared/Alert";
@@ -24,6 +26,16 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import S3VectorsConfig from "./S3VectorsConfig";
+import {
+  asText,
+  mapCreateVectorStoreIngestArgs,
+  validateCreateVectorStoreInput,
+} from "./create-vector-store-form/mapper";
+import {
+  createVectorStoreSchema,
+  defaultCreateVectorStoreValues,
+  type CreateVectorStoreFormValues,
+} from "./create-vector-store-form/schema";
 
 const ACCEPTED_DOCUMENT_EXTENSIONS = ".pdf,.txt,.docx,.md,.doc";
 
@@ -45,8 +57,6 @@ const providerItems = Object.entries(VectorStoreProviders)
     value: vectorStoreProviderMap[providerEnum],
     label: providerDisplayName,
   }));
-
-const asText = (value: unknown): string => (typeof value === "string" ? value : "");
 
 const IngestSuccessAlert: React.FC<{ ingestResults: RAGIngestResponse[] }> = ({ ingestResults }) => {
   const { t } = useTranslation();
@@ -103,11 +113,17 @@ const CreateVectorStore: React.FC<CreateVectorStoreProps> = ({ accessToken, onSu
   const { t } = useTranslation();
   const [documents, setDocuments] = useState<DocumentUpload[]>([]);
   const [isCreating, setIsCreating] = useState(false);
-  const [selectedProvider, setSelectedProvider] = useState<string>("bedrock");
-  const [vectorStoreName, setVectorStoreName] = useState<string>("");
-  const [vectorStoreDescription, setVectorStoreDescription] = useState<string>("");
   const [ingestResults, setIngestResults] = useState<RAGIngestResponse[]>([]);
-  const [providerParams, setProviderParams] = useState<Record<string, unknown>>({});
+  const form = useZodForm(createVectorStoreSchema, {
+    defaultValues: defaultCreateVectorStoreValues,
+  });
+  const { field: nameField } = useController({ control: form.control, name: "name" });
+  const { field: descriptionField } = useController({ control: form.control, name: "description" });
+  const { field: providerField } = useController({ control: form.control, name: "provider" });
+  const { field: providerParamsField } = useController({ control: form.control, name: "providerParams" });
+  const selectedProvider = providerField.value;
+  const providerParams = providerParamsField.value;
+  const isSubmitting = isCreating || form.formState.isSubmitting;
   const documentsInputId = useId();
   const resetTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
@@ -144,44 +160,21 @@ const CreateVectorStore: React.FC<CreateVectorStoreProps> = ({ accessToken, onSu
     setDocuments((prev) => prev.filter((doc) => doc.uid !== uid));
   };
 
-  const handleCreateVectorStore = async () => {
-    if (documents.length === 0) {
-      toast.warning(t("vectorStores.create.toasts.noDocuments"));
+  const submitCreateVectorStore = async (values: CreateVectorStoreFormValues) => {
+    const validationError = validateCreateVectorStoreInput(values, documents.length, accessToken);
+    if (validationError) {
+      if (validationError.kind === "error") {
+        toast.error(t(validationError.key));
+      } else if ("fieldLabelKey" in validationError) {
+        toast.warning(t(validationError.key, { field: t(validationError.fieldLabelKey) }));
+      } else {
+        toast.warning(t(validationError.key));
+      }
       return;
     }
 
-    if (!selectedProvider) {
-      toast.warning(t("vectorStores.create.toasts.noProvider"));
-      return;
-    }
-
-    // Validate provider-specific required fields
-    const requiredFields = getProviderSpecificFields(selectedProvider).filter((field) => field.required);
-    for (const field of requiredFields) {
-      if (!providerParams[field.name]) {
-        toast.warning(t("vectorStores.create.toasts.fieldRequired", { field: t(field.label) }));
-        return;
-      }
-    }
-
-    // S3 Vectors specific validation
-    if (selectedProvider === "s3_vectors") {
-      const bucketName = asText(providerParams.vector_bucket_name);
-      const indexName = asText(providerParams.index_name);
-      if (bucketName && bucketName.length < 3) {
-        toast.warning(t("vectorStores.create.toasts.bucketTooShort"));
-        return;
-      }
-      if (indexName && indexName.length > 0 && indexName.length < 3) {
-        toast.warning(t("vectorStores.create.toasts.indexTooShort"));
-        return;
-      }
-    }
-
-    if (!accessToken) {
-      toast.error(t("vectorStores.create.toasts.noAccessToken"));
-      return;
-    }
+    const token = accessToken!;
+    const ingestArgs = mapCreateVectorStoreIngestArgs(values);
 
     setIsCreating(true);
     const results: RAGIngestResponse[] = [];
@@ -198,13 +191,13 @@ const CreateVectorStore: React.FC<CreateVectorStoreProps> = ({ accessToken, onSu
 
         try {
           const result = await ragIngestCall(
-            accessToken,
+            token,
             doc.originFileObj,
-            selectedProvider,
+            ingestArgs.provider,
             vectorStoreId, // Use the same vector store ID for subsequent uploads
-            vectorStoreName || undefined,
-            vectorStoreDescription || undefined,
-            providerParams,
+            ingestArgs.vectorStoreName,
+            ingestArgs.vectorStoreDescription,
+            ingestArgs.providerParams,
           );
 
           // Store the vector store ID from the first successful ingest
@@ -265,6 +258,8 @@ const CreateVectorStore: React.FC<CreateVectorStoreProps> = ({ accessToken, onSu
       setIsCreating(false);
     }
   };
+
+  const handleCreateVectorStore = () => void form.handleSubmit(submitCreateVectorStore)();
 
   return (
     <TooltipProvider>
@@ -337,8 +332,8 @@ const CreateVectorStore: React.FC<CreateVectorStoreProps> = ({ accessToken, onSu
                 </FieldLabel>
                 <Input
                   id="vector-store-name"
-                  value={vectorStoreName}
-                  onChange={(e) => setVectorStoreName(e.target.value)}
+                  value={nameField.value}
+                  onChange={(e) => nameField.onChange(e.target.value)}
                   placeholder={t("vectorStores.create.fields.namePlaceholder")}
                 />
               </Field>
@@ -352,8 +347,8 @@ const CreateVectorStore: React.FC<CreateVectorStoreProps> = ({ accessToken, onSu
                 </FieldLabel>
                 <Textarea
                   id="vector-store-description"
-                  value={vectorStoreDescription}
-                  onChange={(e) => setVectorStoreDescription(e.target.value)}
+                  value={descriptionField.value}
+                  onChange={(e) => descriptionField.onChange(e.target.value)}
                   placeholder={t("vectorStores.create.fields.descriptionPlaceholder")}
                   rows={2}
                 />
@@ -369,7 +364,7 @@ const CreateVectorStore: React.FC<CreateVectorStoreProps> = ({ accessToken, onSu
                 <Select
                   items={providerItems}
                   value={selectedProvider}
-                  onValueChange={(value: string | null) => value !== null && setSelectedProvider(value)}
+                  onValueChange={(value: string | null) => value !== null && providerField.onChange(value)}
                 >
                   <SelectTrigger id="vector-store-provider" className="w-full">
                     <SelectValue placeholder={t("vectorStores.create.fields.providerPlaceholder")} />
@@ -390,7 +385,7 @@ const CreateVectorStore: React.FC<CreateVectorStoreProps> = ({ accessToken, onSu
                 <S3VectorsConfig
                   accessToken={accessToken}
                   providerParams={providerParams}
-                  onParamsChange={setProviderParams}
+                  onParamsChange={(params) => providerParamsField.onChange(params)}
                 />
               )}
 
@@ -405,7 +400,12 @@ const CreateVectorStore: React.FC<CreateVectorStoreProps> = ({ accessToken, onSu
                       id={`vector-store-${field.name}`}
                       type={field.type === "password" ? "password" : "text"}
                       value={asText(providerParams[field.name])}
-                      onChange={(e) => setProviderParams((prev) => ({ ...prev, [field.name]: e.target.value }))}
+                      onChange={(e) =>
+                        providerParamsField.onChange({
+                          ...form.getValues("providerParams"),
+                          [field.name]: e.target.value,
+                        })
+                      }
                       placeholder={field.placeholderKey ? t(field.placeholderKey) : field.placeholder}
                     />
                   </Field>
@@ -416,7 +416,7 @@ const CreateVectorStore: React.FC<CreateVectorStoreProps> = ({ accessToken, onSu
               <Button
                 size="lg"
                 onClick={handleCreateVectorStore}
-                disabled={isCreating || documents.length === 0 || !selectedProvider}
+                disabled={isSubmitting || documents.length === 0 || !selectedProvider}
               >
                 {isCreating && <UiLoadingSpinner className="size-4" />}
                 {isCreating ? t("vectorStores.create.buttons.creating") : t("vectorStores.create.buttons.create")}

@@ -268,6 +268,46 @@ async def test_chat_reasoning_effort_forwarded_regression(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "effort"),
+    (
+        ("kimi-k3", "low"),
+        ("kimi-k3", "medium"),
+        ("kimi-k3", "high"),
+        ("glm-5.3", "medium"),
+        ("glm-5.4", "medium"),
+        ("kimi-k3.1-pro", "medium"),
+        ("deepseek-v4.1-flash", "medium"),
+        ("hy4", "low"),
+        ("hy4", "medium"),
+        ("hy4-flash", "low"),
+        ("hy4-flash", "medium"),
+    ),
+)
+async def test_go_messages_effort_reaches_upstream_with_drop_params(
+    monkeypatch: pytest.MonkeyPatch, model: str, effort: str
+) -> None:
+    monkeypatch.delenv("OPENCODE_GO_API_BASE", raising=False)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=upstream_reply("chat/completions", model))
+
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(side_effect=respond)
+        await litellm.anthropic.messages.acreate(
+            model=f"opencode_go/{model}",
+            messages=[{"role": "user", "content": "hello"}],
+            max_tokens=1000,
+            output_config={"effort": effort},
+            api_key="fake-go-key",
+            litellm_session_id="conversation-1",
+            drop_params=True,
+        )
+        sent: Final = json.loads(route.calls.last.request.content)
+        assert sent.get("reasoning_effort") == effort, sent
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("drop_params", (True, False))
 async def test_unknown_chat_reasoning_effort_guard(drop_params: bool) -> None:
     def respond(request: httpx.Request) -> httpx.Response:
