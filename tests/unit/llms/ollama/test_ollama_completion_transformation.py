@@ -1188,11 +1188,17 @@ async def test_ollama_json_answer_to_a_prompted_tool_request_reaches_the_caller_
     params: Mapping[str, object],
 ) -> None:
     body, outcome = await _ask_ollama(
-        respx_mock, monkeypatch, mode, '{"answer": "It is \\"22.50\\u00b0\\"."}', messages, temperature=0.2, **params
+        respx_mock,
+        monkeypatch,
+        mode,
+        '{"reply_to_user": "It is \\"22.50\\u00b0\\"."}',
+        messages,
+        temperature=0.2,
+        **params,
     )
 
     assert outcome == _Outcome(content='It is "22.50°".', reasoning="", calls=(), finish_reason="stop")
-    assert '{"answer": ' in str(body["prompt"])
+    assert '{"reply_to_user": ' in str(body["prompt"])
     assert body["format"] == "json"
     assert body["options"] == {"temperature": 0.2}
 
@@ -1214,6 +1220,11 @@ async def test_ollama_json_answer_to_a_prompted_tool_request_reaches_the_caller_
         {"json_mode": True},
         {"tools": [_WEATHER_TOOL], "tool_choice": "required", "json_mode": True},
         {"functions": [_DEEPWIKI_MCP_TOOL], "drop_params": True},
+        {
+            "functions": [_WEATHER_TOOL["function"]],
+            "function_call": {"name": "get_weather"},
+            "drop_params": True,
+        },
     ],
     ids=[
         "no_tools",
@@ -1226,15 +1237,16 @@ async def test_ollama_json_answer_to_a_prompted_tool_request_reaches_the_caller_
         "json_mode_field",
         "json_mode_field_and_required",
         "only_a_dropped_hosted_tool",
+        "legacy_named_function",
     ],
 )
-async def test_ollama_keeps_an_answer_object_the_caller_asked_for_themselves(
+async def test_ollama_leaves_the_reply_alone_when_it_never_offered_the_json_answer_form(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, mode: str, params: Mapping[str, object]
 ) -> None:
-    body, outcome = await _ask_ollama(respx_mock, monkeypatch, mode, '{"answer": "sunny"}', **params)
+    body, outcome = await _ask_ollama(respx_mock, monkeypatch, mode, '{"reply_to_user": "sunny"}', **params)
 
-    assert outcome == _Outcome(content='{"answer": "sunny"}', reasoning="", calls=(), finish_reason="stop")
-    assert '{"answer": ' not in str(body["prompt"])
+    assert outcome == _Outcome(content='{"reply_to_user": "sunny"}', reasoning="", calls=(), finish_reason="stop")
+    assert '{"reply_to_user": ' not in str(body["prompt"])
 
 
 @_CALL_MODES
@@ -1254,15 +1266,16 @@ async def test_ollama_second_call_after_a_tool_result_comes_back_as_a_tool_call(
     ("reply", "content"),
     [
         ("It is 22.50 degrees.", "It is 22.50 degrees."),
-        ('```json\n{"answer": "sunny"}\n```', "sunny"),
-        ('{"answer": "one\ntwo"}', "one\ntwo"),
-        ('{"answer": "It is 22.', "It is 22."),
-        ('{"answer": "It is \\', "It is "),
-        ('{"answer": "It is \\u00', "It is "),
-        ('{"answer": "Sun \\ud83d\\ude00 \\ud83d', "Sun \N{GRINNING FACE} "),
-        ('{"answer": "sunny", "city": "Rome"}', '{"answer": "sunny", "city": "Rome"}'),
-        ('{"answer": "sunny"} {"answer": "wet"}', '{"answer": "sunny"} {"answer": "wet"}'),
-        ('{"answer": "bad \\q"}', '{"answer": "bad \\q"}'),
+        ('```json\n{"reply_to_user": "sunny"}\n```', "sunny"),
+        ('{"reply_to_user": "one\ntwo"}', "one\ntwo"),
+        ('{"reply_to_user": "It is 22.', "It is 22."),
+        ('{"reply_to_user": "It is \\', "It is "),
+        ('{"reply_to_user": "It is \\u00', "It is "),
+        ('{"reply_to_user": "Sun \\ud83d\\ude00 \\ud83d', "Sun \N{GRINNING FACE} "),
+        ('{"reply_to_user": "sunny", "city": "Rome"}', '{"reply_to_user": "sunny", "city": "Rome"}'),
+        ('{"reply_to_user": "sunny"} {"reply_to_user": "wet"}', '{"reply_to_user": "sunny"} {"reply_to_user": "wet"}'),
+        ('{"reply_to_user": "bad \\q"}', '{"reply_to_user": "bad \\q"}'),
+        ('{"answer": "sunny"}', '{"answer": "sunny"}'),
     ],
     ids=[
         "plain_text",
@@ -1275,6 +1288,7 @@ async def test_ollama_second_call_after_a_tool_result_comes_back_as_a_tool_call(
         "extra_key",
         "two_objects",
         "invalid_escape",
+        "json_the_caller_asked_for",
     ],
 )
 async def test_ollama_unwraps_only_a_whole_or_cut_off_json_answer(
@@ -1288,9 +1302,9 @@ async def test_ollama_unwraps_only_a_whole_or_cut_off_json_answer(
 @pytest.mark.parametrize(
     "reply",
     [
-        '{"answer": "sunny"' + " " * 100_000 + ",",
-        '{"answer": "sunny"' + " " * 100_000 + "}" + " " * 100_000 + ",",
-        '```json\n{"answer": "sunny"}' + " " * 100_000 + ",",
+        '{"reply_to_user": "sunny"' + " " * 100_000 + ",",
+        '{"reply_to_user": "sunny"' + " " * 100_000 + "}" + " " * 100_000 + ",",
+        '```json\n{"reply_to_user": "sunny"}' + " " * 100_000 + ",",
     ],
     ids=["before_brace", "after_brace", "in_code_fence"],
 )
@@ -1312,7 +1326,7 @@ def test_ollama_cached_reply_keeps_the_form_each_request_asked_for(
     monkeypatch.setattr(litellm, "add_function_to_prompt", False)
     monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
     route: Final = respx_mock.post("http://ollama.test:11434/api/generate").mock(
-        side_effect=lambda request: _generate_reply_to(request, '{"answer": "sunny"}')
+        side_effect=lambda request: _generate_reply_to(request, '{"reply_to_user": "sunny"}')
     )
     extra: Final[Mapping[str, Mapping[str, object]]] = {"plain": {}, "json": {"format": "json"}}
 
@@ -1330,7 +1344,7 @@ def test_ollama_cached_reply_keeps_the_form_each_request_asked_for(
         for form in (*order, *order)
     ]
 
-    expected: Final = {"plain": "sunny", "json": '{"answer": "sunny"}'}
+    expected: Final = {"plain": "sunny", "json": '{"reply_to_user": "sunny"}'}
     assert contents == [expected[form] for form in (*order, *order)]
     assert route.call_count == 2
 
@@ -1338,8 +1352,8 @@ def test_ollama_cached_reply_keeps_the_form_each_request_asked_for(
 @pytest.mark.parametrize(
     "fields",
     [
-        {"response": '{"answer": "sunny"}', "thinking": "Rome is left"},
-        {"response": '<think>Rome is left</think>{"answer": "sunny"}'},
+        {"response": '{"reply_to_user": "sunny"}', "thinking": "Rome is left"},
+        {"response": '<think>Rome is left</think>{"reply_to_user": "sunny"}'},
     ],
     ids=["thinking_field", "inline_think_tags"],
 )

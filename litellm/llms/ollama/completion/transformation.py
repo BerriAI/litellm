@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_str_from_messages,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import (
+    PROMPTED_REPLY_KEY,
     convert_to_ollama_image,
     ollama_pt,
     render_custom_prompt_template,
@@ -115,7 +116,8 @@ class _OllamaGenerateResponse(TypedDict):
 _OLLAMA_GENERATE_RESPONSE: Final = TypeAdapter(_OllamaGenerateResponse)
 _JSON_VALUE: Final = TypeAdapter(object)
 _PROMPTED_ANSWER: Final = re.compile(
-    r"""\s*\{\s*"answer"\s*:\s*"((?:[^"\\]|\\u[0-9a-fA-F]{4}|\\[^u])*)(?:"\s*(?:\}\s*)?|\\(?:u[0-9a-fA-F]{0,3})?)?"""
+    rf"""\s*\{{\s*"{PROMPTED_REPLY_KEY}"\s*:\s*"((?:[^"\\]|\\u[0-9a-fA-F]{{4}}|\\[^u])*)"""
+    r"""(?:"\s*(?:\}\s*)?|\\(?:u[0-9a-fA-F]{0,3})?)?"""
 )
 _JSON_OBJECT_START: Final = re.compile(r"(?:```(?:json)?\s*)?\{")
 _JSON_OBJECT_PARTIAL_START: Final = re.compile(r"`{0,3}|```(?:j|js|jso|json)?\s*")

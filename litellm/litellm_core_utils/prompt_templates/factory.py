@@ -7653,7 +7653,8 @@ def _content_with_function_prompt(
 
 
 _FUNCTION_CALL_HEADER: Final = """To call a function, reply with JSON ONLY in this format {"name": "function_name", "arguments":{"argument_name": "argument_value"}}. Once a function result answers the request, reply to the user in plain text instead of calling a function again. The following functions are available to you:"""
-_FUNCTION_CALL_OR_JSON_ANSWER_HEADER: Final = """Reply with JSON ONLY. To call a function, reply in this format {"name": "function_name", "arguments":{"argument_name": "argument_value"}}. To reply to the user, use this format {"answer": "your whole reply as plain text"}. Once a function result answers the request, reply to the user instead of calling a function again. The following functions are available to you:"""
+PROMPTED_REPLY_KEY: Final = "reply_to_user"
+_FUNCTION_CALL_OR_JSON_ANSWER_HEADER: Final = f"""Reply with JSON ONLY. To call a function, reply in this format {{"name": "function_name", "arguments":{{"argument_name": "argument_value"}}}}. To reply to the user, use this format {{"{PROMPTED_REPLY_KEY}": "your whole reply as plain text"}}. Once a function result answers the request, reply to the user instead of calling a function again. The following functions are available to you:"""
 
 
 # Function call template

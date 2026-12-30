@@ -27,7 +27,7 @@ _CONFIG_MODEL: Final = "ollama-prompt-tools-chaos"
 _INSTRUCTION: Final = (
     'Reply with JSON ONLY. To call a function, reply in this format {"name": "function_name", '
     '"arguments":{"argument_name": "argument_value"}}. To reply to the user, use this format '
-    '{"answer": "your whole reply as plain text"}. Once a function result answers the request, '
+    '{"reply_to_user": "your whole reply as plain text"}. Once a function result answers the request, '
     "reply to the user instead of calling a function again. "
     "The following functions are available to you:"
 )

@@ -6447,7 +6447,7 @@ _TOOL_LIST: Final = TypeAdapter(list[object])
 def _prompts_json_answers(passed_params: Mapping[str, object], non_default_params: Mapping[str, object]) -> bool:
     response_format: Final = as_str_mapping(non_default_params.get("response_format"))
     extra_body: Final = as_str_mapping(passed_params.get("extra_body"))
-    tool_choice: Final = non_default_params.get("tool_choice")
+    tool_choice: Final = non_default_params.get("tool_choice", non_default_params.get("function_call"))
     return not (
         passed_params.get("format")
         or (extra_body and extra_body.get("format"))
