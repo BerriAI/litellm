@@ -1850,6 +1850,34 @@ async fn the_provider_prefix_is_stripped_exactly_once(
 }
 
 #[rstest]
+#[case::bedrock_invoke("bedrock")]
+#[case::bedrock_mantle("bedrock_mantle")]
+#[tokio::test]
+async fn a_user_profile_header_reaches_bedrock_as_the_body_field(
+    call: MessagesCall,
+    #[case] provider: &str,
+) {
+    let upstream = upstream([message_response()]).await;
+
+    run_message(MessagesCall {
+        custom_llm_provider: Some(provider.into()),
+        api_key: Some("sk".into()),
+        api_base: Some(upstream.uri()),
+        extra_headers: headers([("Anthropic-User-Profile-Id", "uprof_caller")]),
+        ..call
+    })
+    .await;
+
+    let request = only_request(&upstream).await;
+    assert_eq!(request.json()["user_profile_id"], "uprof_caller");
+    assert!(
+        request
+            .header_values("anthropic-user-profile-id")
+            .is_empty()
+    );
+}
+
+#[rstest]
 #[case::anthropic("anthropic")]
 #[case::azure("azure_ai")]
 #[case::bedrock("bedrock")]
