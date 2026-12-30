@@ -1902,6 +1902,55 @@ async def test_a_team_models_wildcard_name_still_grants_what_the_team_model_serv
     )
 
 
+def _database_holding_team_x_model_named(public_name: str) -> MagicMock:
+    prisma: Final = MagicMock()
+    prisma.writer_db.litellm_proxymodeltable.find_many = AsyncMock(
+        return_value=[
+            SimpleNamespace(
+                model_name="model_name_team-x_unloaded",
+                model_info={"team_id": "team-x", "team_public_model_name": public_name},
+            )
+        ]
+    )
+    return prisma
+
+
+@pytest.mark.parametrize("public_name", ["admin-*", "*"])
+@pytest.mark.asyncio
+async def test_a_team_models_wildcard_name_reaches_no_proxy_admin_model_while_the_router_has_not_loaded_it(
+    public_name: str,
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": "openai/gpt-6-luna", "api_key": "k"}}
+            for name in ("global-untagged", "admin-tagged")
+        ]
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _database_holding_team_x_model_named(public_name)):  # test-quality-ok: the team limit reads the proxy's database client, which has no injection seam
+        with pytest.raises(ProxyException) as denied:
+            await can_team_access_model(
+                model="admin-tagged",
+                team_object=LiteLLM_TeamTable(team_id="team-x", models=["global-untagged", public_name]),
+                llm_router=router,
+            )
+
+    assert denied.value.type == ProxyErrorTypes.team_model_access_denied
+
+
+@pytest.mark.asyncio
+async def test_a_team_wildcard_reaches_only_the_teams_own_deployments_while_its_team_model_names_cannot_be_read() -> None:
+    unreadable: Final = MagicMock()
+    unreadable.writer_db.litellm_proxymodeltable.find_many = AsyncMock(side_effect=RuntimeError("database down"))
+    team_object: Final = LiteLLM_TeamTable(team_id="team-x", models=["global-untagged", "admin-*"])
+    router: Final = _router_with_team_x_model_named("admin-*")
+
+    with patch("litellm.proxy.proxy_server.prisma_client", unreadable):  # test-quality-ok: the team limit reads the proxy's database client, which has no injection seam
+        with pytest.raises(ProxyException):
+            await can_team_access_model(model="admin-tagged", team_object=team_object, llm_router=router)
+        assert await can_team_access_model(model="admin-new-name", team_object=team_object, llm_router=router) is True
+
+
 @pytest.mark.parametrize("granted", ["admin-*", "*"])
 @pytest.mark.asyncio
 async def test_a_wildcard_grant_still_reaches_proxy_models_when_another_team_has_a_team_model_by_that_name(

@@ -5244,6 +5244,7 @@ def check_model_access_helper(
     team_id: str | None = None,
     teamless_caller: UserAPIKeyAuth | None = None,
     team_model_wildcards_reach: TeamModelWildcardReach = "own_deployments",
+    team_model_names: frozenset[str] | None = frozenset(),
 ) -> bool:
     access_groups: Final[Mapping[str, Sequence[str]]] = (
         _model_access_groups(model, llm_router, models, team_id, teamless_caller)
@@ -5267,7 +5268,7 @@ def check_model_access_helper(
     own_team_model_patterns: Final = (
         frozenset[str]()
         if team_model_wildcards_reach == "any_model"
-        else _own_team_model_patterns(filtered_models, llm_router, team_id)
+        else _own_team_model_patterns(filtered_models, llm_router, team_id, team_model_names)
     )
     shared_models: Final = [m for m in filtered_models if m not in own_team_model_patterns]
 
@@ -5294,13 +5295,18 @@ def check_model_access_helper(
 
 
 def _own_team_model_patterns(
-    models: Sequence[str], llm_router: RegistryReader | None, team_id: str | None
+    models: Sequence[str],
+    llm_router: RegistryReader | None,
+    team_id: str | None,
+    team_model_names: frozenset[str] | None,
 ) -> frozenset[str]:
     patterns: Final = tuple(filter(_is_wildcard_pattern, models))
-    if llm_router is None or team_id is None or not patterns:
+    if team_id is None or not patterns:
         return frozenset[str]()
-    team_public_names: Final = llm_router.registry().index("team_model")
-    return frozenset(m for m in patterns if (team_id, m) in team_public_names)
+    if team_model_names is None:
+        return frozenset(patterns)
+    loaded_team_names: Final = llm_router.registry().index("team_model") if llm_router is not None else {}
+    return frozenset(m for m in patterns if m in team_model_names or (team_id, m) in loaded_team_names)
 
 
 def _served_only_by_team_deployments(model: str, llm_router: RegistryReader, team_id: str) -> bool:
@@ -5357,6 +5363,7 @@ def _can_object_call_model(
     team_aliases_grant_access: bool = True,
     teamless_caller: UserAPIKeyAuth | None = None,
     team_model_wildcards_reach: TeamModelWildcardReach = "own_deployments",
+    team_model_names: frozenset[str] | None = frozenset(),
 ) -> Literal[True]:
     """
     Checks if token can call a given model
@@ -5390,6 +5397,7 @@ def _can_object_call_model(
                 team_aliases_grant_access=team_aliases_grant_access,
                 teamless_caller=teamless_caller,
                 team_model_wildcards_reach=team_model_wildcards_reach,
+                team_model_names=team_model_names,
             )
         return True
 
@@ -5462,6 +5470,7 @@ def _can_object_call_model(
             team_id=team_id,
             teamless_caller=teamless_caller,
             team_model_wildcards_reach=team_model_wildcards_reach,
+            team_model_names=team_model_names,
         ):
             return True
     if any(
@@ -5471,6 +5480,7 @@ def _can_object_call_model(
             models=models,
             team_id=team_id,
             team_model_wildcards_reach=team_model_wildcards_reach,
+            team_model_names=team_model_names,
         )
         for name in owning_team_names
     ):
@@ -6215,6 +6225,7 @@ async def can_team_access_model(
     1. First checks native team-level model permissions (current implementation)
     2. If not allowed natively, falls back to access_group_ids on the team
     """
+    team_model_names: Final = await _team_model_public_names(team_object) if team_object else frozenset[str]()
     try:
         return can_object_call_model(
             model=model,
@@ -6225,6 +6236,7 @@ async def can_team_access_model(
             key_model_aliases=key_model_aliases,
             object_type="team",
             team_model_wildcards_reach=team_model_wildcards_reach,
+            team_model_names=team_model_names,
         )
     except ProxyException:
         # Fallback: check team's access_group_ids
@@ -6244,8 +6256,43 @@ async def can_team_access_model(
                     key_model_aliases=key_model_aliases,
                     object_type="team",
                     team_model_wildcards_reach=team_model_wildcards_reach,
+                    team_model_names=team_model_names,
                 )
         raise
+
+
+class _TeamModelNamesByVersion(Protocol):
+    def get(self, key: tuple[str, datetime | None], /) -> frozenset[str] | None: ...
+
+    def __setitem__(self, key: tuple[str, datetime | None], value: frozenset[str], /) -> None: ...
+
+
+def _team_model_names_cache() -> _TeamModelNamesByVersion:
+    return LimitedSizeOrderedDict(max_size=1000)
+
+
+_team_model_public_names_by_version: Final = _team_model_names_cache()
+
+
+async def _team_model_public_names(team_object: LiteLLM_TeamTable) -> frozenset[str] | None:
+    from litellm.proxy.proxy_server import prisma_client
+
+    if prisma_client is None or not any(map(_is_wildcard_pattern, team_object.models)):
+        return frozenset[str]()
+    version: Final = (team_object.team_id, team_object.updated_at)
+    cached: Final = _team_model_public_names_by_version.get(version) if team_object.updated_at is not None else None
+    if cached is not None:
+        return cached
+    from litellm.proxy.management_endpoints.model_management_endpoints import team_model_public_names
+
+    try:
+        names: Final = await team_model_public_names(team_object.team_id, prisma_client)
+    except Exception as e:  # noqa: BLE001  # fail closed: with its names unknown, a team wildcard reaches only the team
+        verbose_proxy_logger.warning("Team %s team model names could not be read: %s", team_object.team_id, e)
+        return None
+    if team_object.updated_at is not None:
+        _team_model_public_names_by_version[version] = names
+    return names
 
 
 def _group_grants_key(

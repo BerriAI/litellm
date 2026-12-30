@@ -2867,6 +2867,15 @@ async def _get_team_public_model_names(
     return public_names
 
 
+async def team_model_public_names(team_id: str, prisma_client: PrismaClient) -> frozenset[str]:
+    rows: Final = await _get_team_deployments(team_id, prisma_client, table=ModelRepository(prisma_client).writer_table)
+    return frozenset(name for name in map(_row_team_public_model_name, rows) if isinstance(name, str) and name)
+
+
+def _row_team_public_model_name(row: _ProxyModelRow) -> object:
+    return (model_info_as_mapping(row.model_info) or {}).get("team_public_model_name")
+
+
 async def _remove_unbacked_team_models(
     model_params: Deployment,
     prisma_client: PrismaClient,
