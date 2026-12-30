@@ -1797,8 +1797,9 @@ async def test_create_rejects_a_responses_row_naming_a_response_id_the_key_may_n
     with pytest.raises(ProxyException) as raised:
         await harness.create("/v1/responses")
 
-    assert raised.value.code == "400"
-    assert raised.value.message.startswith("Invalid batch input file: line 2")
+    assert raised.value.code == "403"
+    assert raised.value.type == "permission_error"
+    assert raised.value.message.startswith("Batch input file line 2 names a response id this key may not use.")
     assert "allow_unmanaged_response_ids" in raised.value.message
     assert harness.store.calls == []
     assert harness.router.aresponses.await_count == 0

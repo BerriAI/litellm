@@ -122,7 +122,7 @@ def _addressed_response_ids(body: Mapping[str, object]) -> tuple[str, ...]:
     return tuple(candidate for candidate in candidates if isinstance(candidate, str) and candidate)
 
 
-def response_id_refusal_in(body: Mapping[str, object], refuse_response_id: ResponseIdRefuser) -> str | None:
+def _response_id_refusal_in(body: Mapping[str, object], refuse_response_id: ResponseIdRefuser) -> str | None:
     refusals: Final = (refuse_response_id(response_id) for response_id in _addressed_response_ids(body))
     return next((refusal for refusal in refusals if refusal is not None), None)
 
@@ -131,8 +131,34 @@ def _refused_response_id(
     line_number: int, parsed: Mapping[str, object], refuse_response_id: ResponseIdRefuser
 ) -> BatchFileResponseIdRefused | None:
     body: Final = as_str_mapping(parsed.get("body"))
-    detail: Final = None if body is None else response_id_refusal_in(body, refuse_response_id)
+    detail: Final = None if body is None else _response_id_refusal_in(body, refuse_response_id)
     return None if detail is None else BatchFileResponseIdRefused(line_number=line_number, detail=detail)
+
+
+def _parsed_object(raw_line: bytes) -> Mapping[str, object] | None:
+    try:
+        return as_str_mapping(_DECODED_LINE.validate_python(json.loads(raw_line)))
+    except (ValueError, RecursionError):
+        return None
+
+
+def _numbered_objects(file_source: bytes | BinaryIO) -> Iterator[tuple[int, Mapping[str, object]]]:
+    candidates: Final = (
+        (line_number, _parsed_object(raw_line))
+        for line_number, raw_line in enumerate(_iter_lines(file_source), start=1)
+        if raw_line.strip()
+    )
+    return ((line_number, parsed) for line_number, parsed in candidates if parsed is not None)
+
+
+def first_line_naming_a_refused_response_id(
+    file_source: bytes | BinaryIO, refuse_response_id: ResponseIdRefuser
+) -> BatchFileResponseIdRefused | None:
+    refusals: Final = (
+        _refused_response_id(line_number, parsed, refuse_response_id)
+        for line_number, parsed in _numbered_objects(file_source)
+    )
+    return next((refusal for refusal in refusals if refusal is not None), None)
 
 
 def _check_line(

@@ -19,6 +19,7 @@ from litellm.proxy.openai_files_endpoints.batch_file_validation import (
     BatchFileTooManyRecords,
     BatchFileWrongExtension,
     check_batch_file_upload,
+    first_line_naming_a_refused_response_id,
     raise_batch_file_validation_failure,
 )
 from litellm.proxy.openai_files_endpoints.file_usage_caps import FileUsageLimit
@@ -349,3 +350,26 @@ def test_refused_response_id_maps_to_a_403_naming_the_line_and_the_reason():
     assert "line 4" in exc_info.value.message
     assert _REFUSAL_DETAIL in exc_info.value.message
     assert "not forwarded" in exc_info.value.message
+
+
+@pytest.mark.parametrize("as_handle", (False, True), ids=("bytes", "handle"))
+def test_first_refused_line_keeps_file_line_numbers_past_blank_and_unparseable_lines(as_handle):
+    content = b"\n".join(
+        (
+            _responses_line({"previous_response_id": _OWN_RESPONSE_ID}),
+            b"",
+            b"not json",
+            b"[1, 2]",
+            _responses_line({"extra_body": {"previous_response_id": _FOREIGN_RESPONSE_ID}}),
+        )
+    )
+
+    refused = first_line_naming_a_refused_response_id(io.BytesIO(content) if as_handle else content, _refuse_foreign)
+
+    assert refused == BatchFileResponseIdRefused(line_number=5, detail=_REFUSAL_DETAIL)
+
+
+def test_first_refused_line_is_none_when_every_id_is_allowed():
+    content = _responses_line({"previous_response_id": _OWN_RESPONSE_ID}) + b"\n" + VALID_LINE
+
+    assert first_line_naming_a_refused_response_id(content, _refuse_foreign) is None
