@@ -1250,6 +1250,45 @@ async def test_ollama_leaves_the_reply_alone_when_it_never_offered_the_json_answ
 
 
 @_CALL_MODES
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"role": "system", "content": "Always answer with a JSON object with the keys answer and confidence."},
+        {"role": "developer", "content": 'Answer in the form { "answer": string }.'},
+        {"role": "user", "content": "Answer in the form {'answer': string}."},
+        {"role": "user", "content": [{"type": "text", "text": "Give me that as json"}]},
+    ],
+    ids=["system", "developer_example", "user_python_example", "user_text_part"],
+)
+async def test_ollama_does_not_ask_for_its_own_reply_form_when_the_caller_talks_about_json(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, mode: str, message: Mapping[str, object]
+) -> None:
+    reply: Final = '{"reply_to_user": "sunny"}'
+    messages: Final = [message, *_RESULT_HISTORY]
+
+    body, outcome = await _ask_ollama(respx_mock, monkeypatch, mode, reply, messages, tools=[_WEATHER_TOOL])
+
+    assert outcome == _Outcome(content=reply, reasoning="", calls=(), finish_reason="stop")
+    assert '{"reply_to_user": ' not in str(body["prompt"])
+    assert body["format"] == "json"
+
+
+@pytest.mark.parametrize("role", ["assistant", "tool"])
+async def test_ollama_still_unwraps_when_only_a_model_or_tool_turn_holds_json(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, role: str
+) -> None:
+    messages: Final = [
+        {**turn, "content": '{"sky": "clear json"}'} if turn["role"] == role else turn for turn in _RESULT_HISTORY
+    ]
+
+    _, outcome = await _ask_ollama(
+        respx_mock, monkeypatch, "sync", '{"reply_to_user": "sunny"}', messages, tools=[_WEATHER_TOOL]
+    )
+
+    assert outcome == _Outcome(content="sunny", reasoning="", calls=(), finish_reason="stop")
+
+
+@_CALL_MODES
 @pytest.mark.parametrize("reply", [_WEATHER_CALL, f"```json\n{_WEATHER_CALL}\n```"], ids=["bare", "fenced"])
 async def test_ollama_second_call_after_a_tool_result_comes_back_as_a_tool_call(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, mode: str, reply: str

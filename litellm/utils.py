@@ -6444,7 +6444,25 @@ def remove_sensitive_keys_from_dict(d: Mapping[str, object]) -> dict[str, object
 _TOOL_LIST: Final = TypeAdapter(list[object])
 
 
-def _prompts_json_answers(passed_params: Mapping[str, object], non_default_params: Mapping[str, object]) -> bool:
+_JSON_IN_PROMPT: Final = re.compile(r"""json|\{\s*["']""", re.IGNORECASE)
+_ROLES_THE_CALLER_DOES_NOT_WRITE: Final = frozenset({"assistant", "tool", "function"})
+
+
+def _caller_mentions_json(messages: Sequence[Mapping[str, object]] | None) -> bool:
+    from litellm.litellm_core_utils.prompt_templates.common_utils import get_semantic_cache_prompt_from_messages
+
+    return any(
+        _JSON_IN_PROMPT.search(get_semantic_cache_prompt_from_messages((message,)))
+        for message in messages or ()
+        if message.get("role") not in _ROLES_THE_CALLER_DOES_NOT_WRITE
+    )
+
+
+def _prompts_json_answers(
+    passed_params: Mapping[str, object],
+    non_default_params: Mapping[str, object],
+    messages: Sequence[AllMessageValues] | None,
+) -> bool:
     response_format: Final = as_str_mapping(non_default_params.get("response_format"))
     extra_body: Final = as_str_mapping(passed_params.get("extra_body"))
     tool_choice: Final = non_default_params.get("tool_choice", non_default_params.get("function_call"))
@@ -6454,6 +6472,7 @@ def _prompts_json_answers(passed_params: Mapping[str, object], non_default_param
         or (response_format and response_format.get("type") != "text")
         or tool_choice == "required"
         or isinstance(tool_choice, Mapping)
+        or _caller_mentions_json(messages)
     )
 
 
@@ -6463,6 +6482,7 @@ def pre_process_optional_params(
     custom_llm_provider: str,
     model: str,
     drop_params: bool | None,
+    messages: Sequence[AllMessageValues] | None = None,
 ) -> dict[str, object]:
     """For .completion(), preprocess optional params"""
     optional_params: dict[str, object] = {}
@@ -6494,7 +6514,7 @@ def pre_process_optional_params(
     if "functions" in non_default_params or "function_call" in non_default_params or "tools" in non_default_params:
         if tools_go_into_prompt(custom_llm_provider):
             if custom_llm_provider == "ollama":
-                prompts_json_answers: Final = _prompts_json_answers(passed_params, non_default_params)
+                prompts_json_answers: Final = _prompts_json_answers(passed_params, non_default_params, messages)
                 if "tools" in non_default_params:
                     sent_tools: Final = _TOOL_LIST.validate_python(non_default_params.pop("tools"))
                     non_default_params.pop("tool_choice", None)  # causes ollama requests to hang
@@ -6807,6 +6827,7 @@ def get_optional_params(
         custom_llm_provider=custom_llm_provider,
         model=model,
         drop_params=drop_params,
+        messages=messages,
     )
 
     def _check_valid_arg(supported_params: list[str]):

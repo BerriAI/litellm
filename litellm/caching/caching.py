@@ -80,7 +80,6 @@ _REQUEST_TTL_TYPES: Final = (int, float, str)
 _ALWAYS_KEYED_PROVIDER_PARAMS: Final = frozenset(
     {
         "continuation_token",
-        "format",
         "return_prompt_text",
         "return_token_ids",
         "responseFormat",
@@ -88,6 +87,7 @@ _ALWAYS_KEYED_PROVIDER_PARAMS: Final = frozenset(
         "generation_config",
     }
 )
+_KEYED_TOP_LEVEL_PARAMS: Final = _ALWAYS_KEYED_PROVIDER_PARAMS | {"format"}
 _DECODED_LITERAL: Final = TypeAdapter(object)
 _REDIS_STARTUP_NODES_ADAPTER: Final = TypeAdapter(
     list[dict[str, object]], config=ConfigDict(strict=True, hide_input_in_errors=True)
@@ -983,7 +983,7 @@ class Cache:
                 continue
             if (
                 param in combined_kwargs
-                or param in _ALWAYS_KEYED_PROVIDER_PARAMS
+                or param in _KEYED_TOP_LEVEL_PARAMS
                 or ModelParamHelper.is_image_config_form_field(param)
             ):
                 if (param_value := self._get_param_value(param, kwargs)) is not None and (

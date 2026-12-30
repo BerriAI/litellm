@@ -1005,6 +1005,19 @@ def test_cache_key_tells_apart_requests_that_ask_for_the_prompt_text() -> None:
     )
 
 
+@pytest.mark.parametrize("output_format", ["json", "", {}, {"type": "object"}], ids=["json", "empty", "no_schema", "schema"])
+def test_cache_key_tells_apart_requests_that_set_a_format(output_format: object) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    request: Final = {"model": "ollama/llama3.2", "messages": [{"role": "user", "content": "count"}]}
+    plain_key: Final = cache.get_cache_key(**request)
+
+    assert cache.get_cache_key(**request, format=output_format) != plain_key
+    assert cache.get_cache_key(**request, format=output_format) == cache.get_cache_key(**request, format=output_format)
+    assert cache.get_cache_key(**request, extra_body={"format": output_format}) != plain_key
+    assert cache.get_cache_key(**request, extra_body={"format": None}) != plain_key
+    assert cache.get_cache_key(**request, format=None) == plain_key
+
+
 def test_cache_key_tells_apart_requests_that_ask_for_token_ids_through_extra_body() -> None:
     cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
     request: Final = {"model": "hosted_vllm/qwen3", "messages": [{"role": "user", "content": "count"}]}
