@@ -1257,10 +1257,11 @@ async def test_ollama_leaves_the_reply_alone_when_it_never_offered_the_json_answ
         {"role": "developer", "content": 'Answer in the form { "answer": string }.'},
         {"role": "user", "content": "Answer in the form {'answer': string}."},
         {"role": "user", "content": [{"type": "text", "text": "Give me that as json"}]},
+        {"role": "system", "content": "Always reply in YAML."},
     ],
-    ids=["system", "developer_example", "user_python_example", "user_text_part"],
+    ids=["system", "developer_example", "user_python_example", "user_text_part", "yaml"],
 )
-async def test_ollama_does_not_ask_for_its_own_reply_form_when_the_caller_talks_about_json(
+async def test_ollama_does_not_ask_for_its_own_reply_form_when_the_caller_talks_about_json_or_yaml(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, mode: str, message: Mapping[str, object]
 ) -> None:
     reply: Final = '{"reply_to_user": "sunny"}'

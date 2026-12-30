@@ -6444,15 +6444,15 @@ def remove_sensitive_keys_from_dict(d: Mapping[str, object]) -> dict[str, object
 _TOOL_LIST: Final = TypeAdapter(list[object])
 
 
-_JSON_IN_PROMPT: Final = re.compile(r"""json|\{\s*["']""", re.IGNORECASE)
+_STRUCTURED_REPLY_IN_PROMPT: Final = re.compile(r"""json|yaml|\{\s*["']""", re.IGNORECASE)
 _ROLES_THE_CALLER_DOES_NOT_WRITE: Final = frozenset({"assistant", "tool", "function"})
 
 
-def _caller_mentions_json(messages: Sequence[Mapping[str, object]] | None) -> bool:
+def _caller_wants_json_or_yaml(messages: Sequence[Mapping[str, object]] | None) -> bool:
     from litellm.litellm_core_utils.prompt_templates.common_utils import get_semantic_cache_prompt_from_messages
 
     return any(
-        _JSON_IN_PROMPT.search(get_semantic_cache_prompt_from_messages((message,)))
+        _STRUCTURED_REPLY_IN_PROMPT.search(get_semantic_cache_prompt_from_messages((message,)))
         for message in messages or ()
         if message.get("role") not in _ROLES_THE_CALLER_DOES_NOT_WRITE
     )
@@ -6472,7 +6472,7 @@ def _prompts_json_answers(
         or (response_format and response_format.get("type") != "text")
         or tool_choice == "required"
         or isinstance(tool_choice, Mapping)
-        or _caller_mentions_json(messages)
+        or _caller_wants_json_or_yaml(messages)
     )
 
 
