@@ -5,13 +5,17 @@ import os
 import re
 import runpy
 import sys
-import tomllib
 from contextvars import ContextVar
 from importlib.machinery import ModuleSpec
 from pathlib import Path, PurePosixPath
 from typing import Final, cast
 
 import pytest
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
 
 import litellm
 from litellm.proxy.lint_config import _GATEWAY_GENERAL_SETTINGS, format_finding, lint_file, main
