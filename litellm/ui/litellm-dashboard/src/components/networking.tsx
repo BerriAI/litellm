@@ -1465,15 +1465,16 @@ export const dailyActivityAggregatedCall = (
     if (getProxyBaseUrl() !== baseUrl) {
       throw new Error("The API base changed while loading daily activity. Please retry.");
     }
+    const pageParams = {
+      page,
+      api_key_limit: req.apiKeyLimit,
+      entity_limit: entity === "tag" ? USAGE_TOP_TAGS_LIMIT : undefined,
+      include_entity_breakdown: req.includeEntityBreakdown,
+    };
     return apiClient.get<DailyActivityAggregatedResponse>(`/${entity}/daily/activity/aggregated`, {
       accessToken: req.accessToken,
       signal: req.signal,
-      query: dailyActivityQuery(entity, req, {
-        page,
-        api_key_limit: req.apiKeyLimit,
-        entity_limit: entity === "tag" ? USAGE_TOP_TAGS_LIMIT : undefined,
-        include_entity_breakdown: req.includeEntityBreakdown,
-      }),
+      query: dailyActivityQuery(entity, req, pageParams),
     });
   };
   return req.apiKey == null ? fetchDailyActivityPages(fetchPage) : fetchPage();
