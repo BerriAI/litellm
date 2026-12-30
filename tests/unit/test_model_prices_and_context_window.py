@@ -26,6 +26,7 @@ from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUs
 from litellm.llms.bedrock.common_utils import BedrockModelInfo
 from litellm.llms.openai.chat.gpt_reasoning_transformation import is_gpt_reasoning_series_name
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.proxy.common_utils.token_count_settings import resolve_token_count_settings
 from litellm.types.utils import (
     CacheCreationTokenDetails,
@@ -1007,6 +1008,25 @@ def test_vertex_grok_rows_google_retired_retire_into_a_live_vertex_row(path: Pat
     successor: Final = _ShutdownRow.model_validate(prices[retired.successor_model])
     assert successor.litellm_provider == "vertex_ai"
     assert successor.deprecation_date is None
+
+
+# On 2026-12-30 Vertex AI answered 400 "Publisher model 'xai/<id>' in region 'us-central1' is only available via
+# global endpoint." for each of these, and 200 on the global endpoint
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    "model", ("xai/grok-4.3", "xai/grok-4.6", "xai/grok-4.7", "xai/grok-4.20-reasoning", "xai/grok-4.20-non-reasoning")
+)
+def test_vertex_grok_rows_send_a_call_with_no_location_to_the_global_endpoint(model: str) -> None:
+    assert VertexBase.get_vertex_region(vertex_region=None, model=model) == "global"
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_the_oci_grok_4_20_alias_prices_like_the_grok_4_20_rows_oci_serves(path: Path) -> None:
+    prices: Final = TypeAdapter(dict[str, dict[str, JsonValue]]).validate_json(path.read_bytes())
+    alias: Final = prices["oci/xai.grok-4.20"]
+    served: Final = prices["oci/xai.grok-4.20-reasoning"]
+    price_fields: Final = frozenset(field for field in (*alias, *served) if "cost" in field)
+    assert {field: alias.get(field) for field in price_fields} == {field: served.get(field) for field in price_fields}
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
