@@ -348,7 +348,8 @@ _PARAM_HELP: Final = (
     "A JSON list or object still goes out parsed for a chat parameter that also takes one, like tool_choice. "
     "Digits with a leading zero, like 0042, stay text unless the parameter takes only a number, like max_tokens or rpm, "
     """and so does any value in double quotes, which are removed, like -p guardrailVersion='"1"'. """
-    "A parameter litellm does not declare whose name reads as a secret, like token, keeps its text, JSON included. "
+    "A parameter litellm does not declare whose name reads as a secret, like token, keeps its text, JSON included, "
+    "except true and false, which go out as booleans. "
     "A bare null is refused"
 )
 _ADD_PARAM_HELP: Final = f"-p model=<provider>/<model>, the upstream model, is required. {_PARAM_HELP}"
