@@ -43,7 +43,7 @@ from litellm.constants import (
 )
 from litellm.integrations.otel.runtime import phase_span
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes, require_attributes
-from litellm.litellm_core_utils.hidden_params import get_hidden_params, recorded_model_prefix
+from litellm.litellm_core_utils.hidden_params import recorded_model_prefix
 from litellm.litellm_core_utils.model_param_helper import (
     ModelParamHelper,
     embeds_thought_signature_in_tool_call_id,
@@ -161,18 +161,8 @@ def _embedding_cache_row(row: object) -> _SupportsFieldLookup:
     }
 
 
-def _embedding_cache_rows(result: _SupportsEmbeddingData) -> Iterable[_SupportsFieldLookup]:
-    return (_embedding_cache_row(row) for row in result.data)
-
-
-def _embedding_cache_snapshot(result: EmbeddingResponse) -> EmbeddingResponse:
-    return EmbeddingResponse(
-        model=result.model,
-        data=list(_embedding_cache_rows(result)),
-        usage=deepcopy(result.usage),
-        item_usage=deepcopy(result.item_usage),
-        hidden_params=dict(get_hidden_params(result) or {}),
-    )
+def _embedding_cache_rows(result: _SupportsEmbeddingData) -> Sequence[_SupportsFieldLookup]:
+    return [_embedding_cache_row(row) for row in result.data]
 
 
 def _extra_body_mapping(raw_extra_body: object) -> Mapping[str, object] | None:
@@ -1598,11 +1588,11 @@ class Cache:
             if not self.should_use_cache(**request):
                 return None
             kwargs: Final = {**request, "input": deepcopy(request["input"])}
-            if has_per_input_extra_body(request):
+            if "extra_body" in request:
                 kwargs["extra_body"] = deepcopy(request["extra_body"])
             return partial(
                 self.async_add_cache_pipeline,
-                _embedding_cache_snapshot(result),
+                result.copy_for_cache(_embedding_cache_rows(result)),
                 dynamic_cache_object=dynamic_cache_object,
                 **kwargs,
             )

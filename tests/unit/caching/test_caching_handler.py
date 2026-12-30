@@ -3276,6 +3276,41 @@ async def test_background_embedding_write_respects_a_cache_that_declines_storage
 
 
 @pytest.mark.asyncio
+async def test_background_embedding_write_preserves_provider_headers_and_missing_usage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    writes: Final = []
+
+    class CustomCache(Cache):
+        async def async_add_cache_pipeline(
+            self, result: EmbeddingResponse, dynamic_cache_object: object = None, **kwargs: object
+        ) -> None:
+            writes.append((result._response_headers, result.usage, kwargs["extra_body"]))
+
+    monkeypatch.setattr(litellm, "cache", CustomCache(type="local"))
+    handler: Final = LLMCachingHandler(
+        original_function=litellm.aembedding, request_kwargs={}, start_time=datetime(2026, 1, 1)
+    )
+    headers: Final = {"x-provider-skip-write": "yes"}
+    options: Final = {"input_type": "query"}
+    response: Final = EmbeddingResponse(
+        model=_EMBEDDER_MODEL,
+        data=[Embedding(index=0, embedding=[2.0], object="embedding")],
+    ).model_copy(update={"usage": None})
+    response._response_headers = headers
+    await handler.async_set_cache(
+        result=response,
+        original_function=litellm.aembedding,
+        kwargs={"model": _EMBEDDER_MODEL, "input": ["aa"], "extra_body": options},
+    )
+    options["input_type"] = "document"
+    headers.clear()
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    assert writes == [({"x-provider-skip-write": "yes"}, None, {"input_type": "query"})]
+
+
+@pytest.mark.asyncio
 async def test_background_embedding_write_is_not_scheduled_when_caching_is_disabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
