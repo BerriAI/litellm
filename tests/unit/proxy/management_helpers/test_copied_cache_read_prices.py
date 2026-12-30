@@ -3,6 +3,7 @@ import logging
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from itertools import chain
 from types import MappingProxyType
 from typing import Final
@@ -22,6 +23,7 @@ from litellm.proxy.management_helpers.copied_cache_read_prices import (
     CacheReadRate,
     CatalogRow,
     CopiedCacheReadPrice,
+    catalog_row_as_of,
     copied_cache_read_prices,
     loaded_catalog_row,
     runtime_billed_prices,
@@ -685,6 +687,115 @@ def test_a_copy_of_todays_price_on_a_flat_only_name_is_not_named() -> None:
     )
 
     assert warn_on_copied_cache_read_prices((deployment,)) == ()
+
+
+_SCHEDULE: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+
+
+def _scheduled_changes(entry: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    schedule: Final = entry.get("scheduled_pricing")
+    return _SCHEDULE.validate_python(schedule) if isinstance(schedule, list) else ()
+
+
+def _switch_time(change: Mapping[str, object]) -> datetime | None:
+    written: Final = change.get("effective_at")
+    if not isinstance(written, str) or "T" not in written:
+        return None
+    moment: Final = datetime.fromisoformat(written.replace("Z", "+00:00"))
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)
+
+
+def _scheduled_cache_read_change() -> tuple[str, float, float, datetime] | None:
+    catalog: Final = GetModelCostMap.loaded_model_cost_map()
+    changes: Final = chain.from_iterable(
+        ((key, entry.get(FLAT_FIELD), change) for change in _scheduled_changes(entry))
+        for key, entry in sorted(catalog.items())
+    )
+    moving: Final = (
+        (key, before, after, switch)
+        for key, before, change in changes
+        if isinstance(before, float)
+        and isinstance(after := change.get(FLAT_FIELD), float)
+        and after != before
+        and (switch := _switch_time(change)) is not None
+    )
+    return next(
+        (
+            (key, before, after, switch)
+            for key, before, after, switch in moving
+            if (row := _resolved_row(key)) is not None and row.key == key
+        ),
+        None,
+    )
+
+
+def test_a_copy_of_the_price_before_a_scheduled_change_is_named_once_the_change_takes_effect() -> None:
+    found: Final = _scheduled_cache_read_change()
+    if found is None:
+        pytest.skip("the loaded cost map schedules no cache read price change on a resolvable row")
+    key, before, after, switch = found
+    deployments: Final = _router_deployments(
+        (
+            _db_entry("dep-before-price", {"model": key, FLAT_FIELD: before}),
+            _db_entry("dep-after-price", {"model": key, FLAT_FIELD: after}),
+        )
+    )
+
+    def named_at(moment: datetime) -> tuple[CopiedCacheReadPrice, ...]:
+        return copied_cache_read_prices(deployments, catalog_row_as_of(lambda: moment), runtime_billed_prices)
+
+    before_the_switch: Final = named_at(switch - timedelta(hours=1))
+    after_the_switch: Final = named_at(switch + timedelta(hours=1))
+
+    assert all(copied.source == "cost_map" for copied in before_the_switch)
+    assert tuple(
+        (copied.model_id, copied.source, tuple(rate for rate in copied.rates if rate.kind == "short_prompt"))
+        for copied in after_the_switch
+        if copied.model_id == "dep-before-price"
+    ) == (
+        (
+            "dep-before-price",
+            "earlier_cost_map",
+            (CacheReadRate(kind="short_prompt", label=FLAT_FIELD, listed=after, still_billed=None),),
+        ),
+    )
+    assert all(copied.source == "cost_map" for copied in after_the_switch if copied.model_id == "dep-after-price")
+
+
+def test_a_copy_of_the_price_before_a_scheduled_change_is_named_when_no_earlier_price_was_recorded() -> None:
+    found: Final = _scheduled_cache_read_change()
+    if found is None:
+        pytest.skip("the loaded cost map schedules no cache read price change on a resolvable row")
+    key, before, after, switch = found
+    deployments: Final = _router_deployments((_db_entry("dep-before-price", {"model": key, FLAT_FIELD: before}),))
+    no_recorded_prices: Final[Mapping[str, frozenset[float]]] = MappingProxyType({})
+
+    named: Final = copied_cache_read_prices(
+        deployments,
+        catalog_row_as_of(lambda: switch + timedelta(hours=1), no_recorded_prices),
+        runtime_billed_prices,
+    )
+
+    assert tuple((copied.model_id, copied.source) for copied in named) == (("dep-before-price", "earlier_cost_map"),)
+    assert tuple(rate.listed for copied in named for rate in copied.rates if rate.kind == "short_prompt") == (after,)
+
+
+def test_a_deployment_registered_under_a_catalog_key_does_not_change_the_price_copies_are_compared_to() -> None:
+    candidates: Final = _openai_catalog_models_with_a_long_context_cache_read_rate()
+    if not candidates:
+        pytest.skip("the loaded cost map has no openai model with a long-context cache read rate")
+    key, rate = candidates[0]
+    typed: Final = rate * 1.37
+    deployments: Final = _router_deployments(
+        (
+            _db_entry(key, {"model": f"openai/{key}", FLAT_FIELD: typed}),
+            _db_entry("dep-catalog-copy", {"model": f"openai/{key}", FLAT_FIELD: rate}),
+        )
+    )
+
+    named: Final = warn_on_copied_cache_read_prices(deployments)
+
+    assert tuple((copied.model_id, copied.source) for copied in named) == (("dep-catalog-copy", "cost_map"),)
 
 
 def _resolved_row(model: str) -> CatalogRow | None:

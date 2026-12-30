@@ -1,6 +1,7 @@
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from itertools import chain
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
@@ -67,30 +68,43 @@ def _own_names(model: str, provider: str | None) -> tuple[str, ...]:
     return (model,) if provider is None else potential_model_names_in_lookup_order(model, provider)
 
 
-def loaded_catalog_row(deployment: Deployment) -> CatalogRow | None:
-    model: Final = cost_map_backend_model(deployment)
-    provider: Final = deployment.model_info.pricing_provider or deployment.litellm_params.custom_llm_provider
-    info: Final = lookup_catalog_model_info(model, provider)
-    if isinstance(info, ModelInfoLookupMiss):
-        return None
-    key: Final = info["key"]
-    entry: Final = GetModelCostMap.loaded_model_cost_map().get(key)
-    if entry is None:
-        return None
-    row_names: Final = frozenset(_row_names(key))
-    own_names: Final = (
-        name for name in _own_names(model, provider or info.get("litellm_provider")) if name in row_names
-    )
-    return CatalogRow(
-        key=key,
-        entry=entry,
-        listed_short_prompt_prices=MappingProxyType(
-            {
-                name: LISTED_SHORT_PROMPT_CACHE_READ_PRICES.get(name, frozenset())
-                for name in dict.fromkeys((key, *own_names))
-            }
-        ),
-    )
+def catalog_row_as_of(
+    now: Callable[[], datetime],
+    listed_prices: Mapping[str, frozenset[float]] = LISTED_SHORT_PROMPT_CACHE_READ_PRICES,
+) -> CatalogLookup:
+    def catalog_row(deployment: Deployment) -> CatalogRow | None:
+        model: Final = cost_map_backend_model(deployment)
+        provider: Final = deployment.model_info.pricing_provider or deployment.litellm_params.custom_llm_provider
+        info: Final = lookup_catalog_model_info(model, provider)
+        if isinstance(info, ModelInfoLookupMiss):
+            return None
+        key: Final = info["key"]
+        listed_entry: Final = GetModelCostMap.loaded_model_cost_map().get(key)
+        if listed_entry is None:
+            return None
+        listed_price: Final = _rate(listed_entry.get(_CACHE_READ_FIELD))
+        row_names: Final = frozenset(_row_names(key))
+        own_names: Final = (
+            name
+            for name in _own_names(model, provider or info.get("litellm_provider"))
+            if name in row_names and name != key
+        )
+        return CatalogRow(
+            key=key,
+            entry=model_cost_table.priced_as_of(listed_entry, now()),
+            listed_short_prompt_prices=MappingProxyType(
+                {
+                    key: listed_prices.get(key, frozenset())
+                    | (frozenset[float]() if listed_price is None else frozenset((listed_price,))),
+                    **{name: listed_prices.get(name, frozenset()) for name in own_names},
+                }
+            ),
+        )
+
+    return catalog_row
+
+
+loaded_catalog_row: Final = catalog_row_as_of(lambda: datetime.now(timezone.utc))
 
 
 def runtime_billed_prices(deployment: Deployment) -> Mapping[str, object]:
