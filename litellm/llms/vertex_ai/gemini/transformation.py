@@ -1717,7 +1717,7 @@ def _without_search_tools_next_to_functions(tools: Tools) -> Tools:
     return cast(Tools, list(kept))  # cast-ok: a subset of the caller's tools list
 
 
-def _caller_tool_config(extra_body: object) -> JsonValue | None:
+def caller_tool_config(extra_body: object) -> JsonValue | None:
     extra_body_fields: Final = as_str_mapping(extra_body)
     if extra_body_fields is None:
         return None
@@ -1745,10 +1745,10 @@ def _settled_tool_fields(
     from .vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
     extra_body: Final = optional_params.get("extra_body")
-    caller_tool_config: Final = _caller_tool_config(extra_body)
+    extra_body_tool_config: Final = caller_tool_config(extra_body)
     drops_search_next_to_functions: Final = optional_params.get(
         "includeServerSideToolInvocations"
-    ) is False or VertexGeminiConfig.caller_tool_config_keeps_the_old_search_drop(caller_tool_config)
+    ) is False or VertexGeminiConfig.caller_tool_config_keeps_the_old_search_drop(extra_body_tool_config)
     tools: Final = cast(Tools | None, optional_params.get("tools"))  # cast-ok: map_openai_params built these tools
     tool_choice: Final = cast(ToolConfig | None, optional_params.get("tool_choice"))  # cast-ok: mapped params
     flags_server_side_tools: Final = (
@@ -1768,8 +1768,8 @@ def _settled_tool_fields(
                 tools_fit_for_the_sent_request(
                     cast(JsonValue, kept_tools),  # cast-ok: LiteLLM built these tools as JSON request data
                     cast(JsonValue, tool_choice),  # cast-ok: the built tool config is JSON request data
-                    caller_tool_config,
-                    asks_for_json(optional_params) or _caller_asks_for_json(extra_body),
+                    extra_body_tool_config,
+                    asks_for_json(optional_params) or caller_asks_for_json(extra_body),
                     model,
                     custom_llm_provider,
                 ),
@@ -1815,7 +1815,7 @@ def asks_for_json(params: Mapping[str, object]) -> bool:
     )
 
 
-def _caller_asks_for_json(extra_body: object) -> bool:
+def caller_asks_for_json(extra_body: object) -> bool:
     caller_fields: Final = as_str_mapping(extra_body)
     caller_generation_config: Final = (
         None

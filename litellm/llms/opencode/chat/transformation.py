@@ -566,7 +566,7 @@ class OpenCodeGeminiChatConfig(_OpenCodeReportedCostMixin, GoogleAIStudioGeminiC
         tools: Final = request.get("tools")
         recounted_tools: Final = (
             None
-            if not isinstance(tools, list)
+            if "tools" in merged or not isinstance(tools, list)
             else tools_fit_for_the_sent_request(
                 _JSON.validate_python(tools),
                 _JSON.validate_python(request.get("toolConfig")),

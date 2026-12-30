@@ -33,6 +33,7 @@ class VertexGeminiCountContextError:
 
 _SYSTEM_BLOCKS: Final = TypeAdapter(tuple[AnthropicMessagesTextParam, ...])
 _TOOLS: Final = TypeAdapter(tuple[Mapping[str, JsonValue], ...])
+_JSON: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _VERTEX_TOOL_KEYS: Final = MappingProxyType(
     {
         "function_declarations": "functionDeclarations",
@@ -84,6 +85,7 @@ def _map_function_tools(
     allow_parameters_json_schema: bool,
     custom_llm_provider: str | None = None,
     chat_params: Mapping[str, JsonValue] = MappingProxyType({}),
+    extra_body: object = None,
 ) -> tuple[Mapping[str, object], ...] | None | VertexGeminiCountContextError:
     try:
         tool_values: Final = _TOOLS.validate_python(tools or ())
@@ -96,8 +98,14 @@ def _map_function_tools(
         return _INVALID_TOOLS
 
     from litellm.llms.vertex_ai.common_utils import gemini_row_flag, with_integer_enums_that_fit
+    from litellm.llms.vertex_ai.gemini.transformation import (
+        caller_asks_for_json,
+        caller_tool_config,
+        tools_fit_for_the_sent_request,
+    )
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
         VertexGeminiConfig,
+        gemini_tool_config_for,
         gemini_tools_budget_view,
     )
 
@@ -126,9 +134,20 @@ def _map_function_tools(
         )
     except (AttributeError, TypeError, ValueError):
         return _INVALID_TOOLS
+    sent_tools: Final = _TOOLS.validate_python(
+        tools_fit_for_the_sent_request(
+            _JSON.validate_python(mapped_tools),
+            gemini_tool_config_for(
+                chat_params.get("tool_choice"), _JSON.validate_python([dict(tool) for tool in chat_tools])
+            ),
+            caller_tool_config(extra_body),
+            caller_asks_for_json(extra_body),
+            model,
+            custom_llm_provider,
+        )
+    )
     return tuple(
-        MappingProxyType({_VERTEX_TOOL_KEYS.get(key, key): value for key, value in tool.items()})
-        for tool in mapped_tools
+        MappingProxyType({_VERTEX_TOOL_KEYS.get(key, key): value for key, value in tool.items()}) for tool in sent_tools
     )
 
 
@@ -193,12 +212,13 @@ def vertex_gemini_count_context(
     *,
     custom_llm_provider: str = "vertex_ai",
     chat_params: Mapping[str, JsonValue] = MappingProxyType({}),
+    extra_body: object = None,
 ) -> VertexGeminiCountContext | VertexGeminiCountContextError:
     system_parts: Final = _system_parts(system)
     if isinstance(system_parts, VertexGeminiCountContextError):
         return system_parts
     function_tools: Final = _map_function_tools(
-        tools, model, allow_parameters_json_schema, custom_llm_provider, chat_params
+        tools, model, allow_parameters_json_schema, custom_llm_provider, chat_params, extra_body
     )
     if isinstance(function_tools, VertexGeminiCountContextError):
         return function_tools

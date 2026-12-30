@@ -593,6 +593,7 @@ class GoogleAIStudioTokenCounter(BaseTokenCounter):
             model=model_to_use,
             custom_llm_provider="gemini",
             chat_params=gemini_count_call_params(messages_format, chat_params, count_options, output_format),
+            extra_body=litellm_params.get("extra_body"),
         )
         if isinstance(count_context, VertexGeminiCountContextError):
             return count_context_error_response(count_context, request_model, model_to_use)

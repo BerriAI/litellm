@@ -5214,12 +5214,13 @@ _ANSWER_SCHEMA_FORMAT: Final = {
         ({}, True),
         ({"tool_choice": "auto"}, True),
         ({"tool_choice": "validated"}, True),
-        ({"tool_choice": "none"}, True),
+        ({"tool_choice": "none"}, False),
         ({"tool_choice": "required"}, False),
         ({"tool_choice": {"type": "function", "function": {"name": "set_level"}}}, True),
         ({"tool_choice": {"type": "function", "function": {"name": "pick_region"}}}, False),
         ({"response_format": _ANSWER_SCHEMA_FORMAT}, False),
         ({"response_format": {"type": "json_object"}}, False),
+        ({"response_format": {"type": "json_schema", "json_schema": {"name": "a", "schema": {}}}}, False),
     ],
     ids=[
         "no-tool-choice",
@@ -5231,6 +5232,7 @@ _ANSWER_SCHEMA_FORMAT: Final = {
         "named-large-tool",
         "json-schema-response",
         "json-object-response",
+        "empty-json-schema-response",
     ],
 )
 @pytest.mark.parametrize("large_tool_shape", list(_LARGE_TOOL_PARAMETERS))

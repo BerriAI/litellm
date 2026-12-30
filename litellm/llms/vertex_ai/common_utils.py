@@ -1026,8 +1026,6 @@ def gemini_constrained_declarations(tools: JsonValue, tool_config: JsonValue, as
                 for declaration in declarations
                 if not allowed or declared_function_name(declaration) in allowed
             ]
-        case "NONE":
-            return []
         case None | "AUTO" | "VALIDATED":
             return declarations if asks_for_json else []
         case _:
@@ -2639,6 +2637,7 @@ class VertexAITokenCounter(BaseTokenCounter):
                 allow_parameters_json_schema=False,
                 custom_llm_provider="vertex_ai",
                 chat_params=gemini_count_call_params(messages_format, chat_params, count_options, output_format),
+                extra_body=gemini_litellm_params.get("extra_body"),
             )
             if isinstance(count_context, VertexGeminiCountContextError):
                 return count_context_error_response(count_context, request_model, model_to_use)

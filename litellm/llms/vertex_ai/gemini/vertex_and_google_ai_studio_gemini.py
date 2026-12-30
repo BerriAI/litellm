@@ -1103,7 +1103,7 @@ def _function_names_forced_by(tool_choice: object, tools: JsonValue) -> frozense
             return frozenset()
 
 
-def _tool_config_for(tool_choice: object, tools: JsonValue) -> JsonValue:
+def gemini_tool_config_for(tool_choice: object, tools: JsonValue) -> JsonValue:
     match tool_choice:
         case None | "auto":
             return {"functionCallingConfig": {"mode": "AUTO"}}
@@ -1131,10 +1131,7 @@ def _response_format_schemas(response_format: Mapping[str, object]) -> tuple[obj
 
 def _asks_for_json(response_format: object) -> bool:
     fields: Final = as_str_mapping(response_format)
-    return fields is not None and (
-        fields.get("type") == "json_object"
-        or any(isinstance(schema, dict) and schema != {} for schema in _response_format_schemas(fields))
-    )
+    return fields is not None and (fields.get("type") == "json_object" or bool(_response_format_schemas(fields)))
 
 
 def gemini_tools_budget_view(request_params: Mapping[str, object]) -> Callable[[object], JsonValue]:
@@ -1143,7 +1140,7 @@ def gemini_tools_budget_view(request_params: Mapping[str, object]) -> Callable[[
         *_listed(cast(JsonValue, request_params.get("functions"))),  # cast-ok: functions are JSON request data
     ]
     return gemini_constrained_declarations_view(
-        _tool_config_for(_TOOL_CHOICE_PARAM.validate_python(request_params).get("tool_choice"), tools),
+        gemini_tool_config_for(_TOOL_CHOICE_PARAM.validate_python(request_params).get("tool_choice"), tools),
         _asks_for_json(request_params.get("response_format")),
     )
 

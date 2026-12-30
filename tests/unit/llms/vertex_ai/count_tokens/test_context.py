@@ -208,6 +208,46 @@ _DEEP_SCHEMA: Final = _nested_schema(400)
 
 
 @pytest.mark.parametrize(
+    ("extra_body", "budget_counts_the_tool"),
+    (
+        (None, False),
+        ({"toolConfig": {"functionCallingConfig": {"mode": "AUTO"}}}, False),
+        ({"toolConfig": {"functionCallingConfig": {"mode": "ANY"}}}, True),
+        ({"generationConfig": {"responseMimeType": "application/json"}}, True),
+        ({"generation_config": {"response_schema": {"type": "object"}}}, True),
+    ),
+    ids=("no-extra-body", "extra-body-auto", "extra-body-forces-a-call", "extra-body-json-mime", "extra-body-schema"),
+)
+def test_a_count_counts_the_integer_enums_its_extra_body_call_sends(
+    extra_body: JsonValue, budget_counts_the_tool: bool
+) -> None:
+    ids: Final = range(10**12, 10**12 + 200)
+    tool: Final = {
+        "type": "function",
+        "function": {
+            "name": "open_record",
+            "parameters": {
+                "type": "object",
+                "properties": {"record_id": {"type": "integer", "enum": list(ids)}},
+                "required": ["record_id"],
+            },
+        },
+    }
+
+    context: Final = vertex_gemini_count_context(
+        model="gemini-3.8-flash", system=None, tools=[tool], extra_body=extra_body
+    )
+
+    assert isinstance(context, VertexGeminiCountContext)
+    assert context.tools is not None
+    assert context.tools[0]["functionDeclarations"][0]["parameters"]["properties"]["record_id"] == (
+        {"type": "integer"}
+        if budget_counts_the_tool
+        else {"type": "integer", "enum": [str(record_id) for record_id in ids]}
+    )
+
+
+@pytest.mark.parametrize(
     ("count_options", "output_format", "budget_counts_the_tool"),
     (
         ({}, None, False),

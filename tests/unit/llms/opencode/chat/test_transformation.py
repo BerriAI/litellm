@@ -1118,3 +1118,41 @@ async def test_gemini_drops_integer_enums_an_extra_body_mode_cannot_take(
     assert cast(Mapping[str, Mapping[str, object]], declarations[1]["parameters"]["properties"])["level"] == (
         {"type": "integer", "enum": ["1", "2", "5"]} if kept else {"type": "integer"}
     )
+
+
+@pytest.mark.asyncio
+async def test_gemini_keeps_the_tools_an_extra_body_sends_in_place_of_the_built_ones(
+    go_catalog: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "opencode_go/fixture-gemini",
+        {**litellm.model_cost["opencode_go/fixture-gemini"], "gemini_supports_integer_enums": True},
+    )
+    caller_tools: Final = [
+        {
+            "function_declarations": [
+                {
+                    "name": "set_level",
+                    "parameters": {"type": "OBJECT", "properties": {"level": {"type": "STRING", "enum": ["1", "2"]}}},
+                }
+            ]
+        }
+    ]
+    sent: Final[list[Mapping[str, object]]] = []  # mutable-ok: collects the request respx saw
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json=upstream_reply("gemini", "fixture-gemini"))
+
+    with respx.mock(using="httpx") as transport:
+        transport.post().mock(side_effect=respond)
+        await litellm.acompletion(
+            model="opencode_go/fixture-gemini",
+            api_key="fake-go-key",
+            messages=[{"role": "user", "content": "Set the level"}],
+            tools=[{"type": "function", "function": {"name": "open_record", "parameters": _PAST_THE_ENUM_BUDGET}}],
+            extra_body={"tools": caller_tools, "toolConfig": {"functionCallingConfig": {"mode": "ANY"}}},
+        )
+
+    assert sent[0]["tools"] == caller_tools

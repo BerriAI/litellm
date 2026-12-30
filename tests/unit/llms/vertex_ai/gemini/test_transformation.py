@@ -1468,12 +1468,12 @@ _ANSWER_SCHEMA_FORMAT: Final = {
         ({}, {"mode": "ANY", "allowed_function_names": ["open_record"]}, False),
         ({}, {"mode": "AUTO"}, True),
         ({}, {"streamFunctionCallArguments": True}, True),
-        ({"tool_choice": "none"}, {"mode": "AUTO"}, True),
+        ({"tool_choice": "none"}, {"mode": "AUTO"}, False),
         ({"tool_choice": "none", "response_format": _ANSWER_SCHEMA_FORMAT}, {"mode": "AUTO"}, False),
         (
             {"tool_choice": "none", "response_format": _ANSWER_SCHEMA_FORMAT},
             {"streamFunctionCallArguments": True},
-            True,
+            False,
         ),
     ],
     ids=[
@@ -1539,7 +1539,7 @@ _ANSWER_SCHEMA: Final = {"type": "object", "properties": {"answer": {"type": "st
                     "toolConfig": {"functionCallingConfig": {"mode": "NONE"}},
                 }
             },
-            True,
+            False,
         ),
     ],
     ids=[
