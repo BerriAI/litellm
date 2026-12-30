@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import shutil
 import subprocess
 import threading
@@ -7,6 +8,7 @@ import uuid
 import zlib
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Final
 
@@ -19,7 +21,7 @@ from integration._support.wire import Reply, Request, wire_server
 from redis import Redis
 from redis.crc import key_slot
 from redis.exceptions import ConnectionError as RedisConnectionError
-from redis.exceptions import OutOfMemoryError, ResponseError
+from redis.exceptions import OutOfMemoryError, ReadOnlyError, ResponseError
 
 import litellm
 from litellm import Router
@@ -170,16 +172,27 @@ def test_a_reservation_lapses_after_its_ttl(redis_server: OwnedRedis) -> None:
     assert eventually(lambda: picks.pick(_IDLE, (), ""), lambda index: index == 0) == 0
 
 
-def test_a_pick_while_redis_is_out_of_memory_reserves_nothing(redis_server: OwnedRedis) -> None:
+def _out_of_memory(redis: Redis) -> None:
+    redis.set("filler", "x" * 1_000_000)
+    redis.config_set("maxmemory", int(redis.info("memory")["used_memory"]) - 100_000)
+
+
+def _a_replica(redis: Redis) -> None:
+    redis.execute_command("REPLICAOF", _HOST, str(allocate_port()))
+
+
+@pytest.mark.parametrize("refuse_writes", [_out_of_memory, _a_replica])
+async def test_a_pick_while_redis_refuses_writes_answers_with_the_shared_counts_and_reserves_nothing(
+    redis_server: OwnedRedis, refuse_writes: Callable[[Redis], None]
+) -> None:
     picks: Final = _picks(redis_server)
+    counters: Final = _counters("ab")
     with Redis(host=redis_server.host, port=redis_server.port) as redis:
-        redis.set("filler", "x" * 1_000_000)
-        redis.config_set("maxmemory", int(redis.info("memory")["used_memory"]) - 100_000)
+        redis.set(counters[0], 5)
+        refuse_writes(redis)
 
-        with pytest.raises(OutOfMemoryError):
-            picks.pick(_IDLE, (), _token())
-
-        redis.config_set("maxmemory", 0)
+        assert picks.pick(_IDLE, counters, _token()) == SharedCounts((5, 0))
+        assert await picks.async_pick(_IDLE, counters, _token()) == SharedCounts((5, 0))
         assert redis.zcard(picks_key("a")) + redis.zcard(picks_key("b")) == 0
 
 
@@ -274,29 +287,53 @@ class ProxyRefusingScriptsAcrossShards(OneEndpointShardedRedis):
     refusal = "ERR keys of a script must live on one server behind this proxy"
 
 
-class StartsACallBetweenReads(ProxyRefusingScriptsAcrossShards):
-    """A worker behind a Redis proxy, during whose pick another worker starts a call right after the counters
-    are read."""
+class ActsAfterReadingCounters(ProxyRefusingScriptsAcrossShards):
+    """A worker behind a Redis proxy, during whose pick another worker acts right after the counters are read."""
 
-    def __init__(self, start_between_reads: Callable[[], None], *args: object, **kwargs: object) -> None:
+    def __init__(self, counters: Sequence[str], act: Callable[[], None], *args: object, **kwargs: object) -> None:
         super().__init__(*args, **kwargs)
-        self.start_between_reads = start_between_reads
+        self.counters = list(counters)
+        self.act = act
 
     def batch_get_counts(self, key_list: list[str]) -> tuple[int | None, ...]:
         counts: Final = super().batch_get_counts(key_list)
-        self.start_between_reads()
+        if key_list == self.counters:
+            self.act()
         return counts
 
 
-def test_a_split_pick_counts_a_call_a_joined_worker_starts_between_its_reads(redis_server: OwnedRedis) -> None:
+def test_a_split_pick_counts_a_call_a_joined_worker_starts_after_it_reads_the_counters(
+    redis_server: OwnedRedis,
+) -> None:
     joined: Final = _picks(redis_server)
     counters: Final = _counters("ab")
     started: Final = _token()
     assert joined.pick(_IDLE, counters, started) == 0
     split: Final = RedisPicks(
-        StartsACallBetweenReads(
-            lambda: joined.start("a", started, counters[0], 600), host=redis_server.host, port=redis_server.port
+        ActsAfterReadingCounters(
+            counters,
+            lambda: joined.start("a", started, counters[0], 600),
+            host=redis_server.host,
+            port=redis_server.port,
         )
+    )
+
+    assert split.pick(_IDLE, counters, "") == 1
+
+
+def test_a_split_pick_counts_a_call_another_worker_picks_and_starts_after_it_reads_the_counters(
+    redis_server: OwnedRedis,
+) -> None:
+    other: Final = RedisPicks(ProxyRefusingScriptsAcrossShards(host=redis_server.host, port=redis_server.port))
+    counters: Final = _counters("ab")
+    token: Final = _token()
+
+    def picks_and_starts_a() -> None:
+        assert other.pick(_IDLE, counters, token) == 0
+        other.start("a", token, counters[0], 600)
+
+    split: Final = RedisPicks(
+        ActsAfterReadingCounters(counters, picks_and_starts_a, host=redis_server.host, port=redis_server.port)
     )
 
     assert split.pick(_IDLE, counters, "") == 1
@@ -307,12 +344,16 @@ class FirstKeyRoutingProxy(RedisCache):
     and a whole script sent with EVAL to its first key's server, with no check that its other keys live there.
     Like twemproxy it closes the connection on SCRIPT LOAD, which a script run by its SHA needs."""
 
-    def __init__(self, servers: tuple[RedisCache, RedisCache], *args: object, **kwargs: object) -> None:
+    def __init__(
+        self, servers: tuple[RedisCache, RedisCache], *args: object, hash_tags: bool = False, **kwargs: object
+    ) -> None:
         super().__init__(*args, **kwargs)
         self.servers = servers
+        self.hash_tags = hash_tags
 
     def server_of(self, key: str) -> RedisCache:
-        return self.servers[zlib.crc32(key.encode()) % 2]
+        tag: Final = re.search(r"\{([^}]+)\}", key) if self.hash_tags else None
+        return self.servers[zlib.crc32((key if tag is None else tag.group(1)).encode()) % 2]
 
     def increment_with_floor(self, key: str, value: int, ttl: int) -> int:
         return self.server_of(key).increment_with_floor(key, value, ttl)
@@ -343,6 +384,18 @@ class FirstKeyRoutingProxy(RedisCache):
 
 @pytest.fixture
 def two_servers_behind_one_proxy(tmp_path: Path) -> Iterator[FirstKeyRoutingProxy]:
+    with _two_servers_behind_one_proxy(tmp_path, hash_tags=False) as proxy:
+        yield proxy
+
+
+@pytest.fixture
+def two_servers_behind_a_proxy_honoring_hash_tags(tmp_path: Path) -> Iterator[FirstKeyRoutingProxy]:
+    with _two_servers_behind_one_proxy(tmp_path, hash_tags=True) as proxy:
+        yield proxy
+
+
+@contextmanager
+def _two_servers_behind_one_proxy(tmp_path: Path, hash_tags: bool) -> Iterator[FirstKeyRoutingProxy]:
     (tmp_path / "first").mkdir()
     (tmp_path / "second").mkdir()
     with owned_redis(tmp_path / "first") as first, owned_redis(tmp_path / "second") as second:
@@ -350,7 +403,17 @@ def two_servers_behind_one_proxy(tmp_path: Path) -> Iterator[FirstKeyRoutingProx
             RedisCache(host=first.host, port=first.port),
             RedisCache(host=second.host, port=second.port),
         )
-        yield FirstKeyRoutingProxy(servers, host=first.host, port=first.port)
+        yield FirstKeyRoutingProxy(servers, host=first.host, port=first.port, hash_tags=hash_tags)
+
+
+async def test_behind_a_proxy_that_honors_hash_tags_workers_share_their_picks(
+    two_servers_behind_a_proxy_honoring_hash_tags: FirstKeyRoutingProxy,
+) -> None:
+    proxy: Final = two_servers_behind_a_proxy_honoring_hash_tags
+    counters: Final = _counters("ab")
+
+    assert RedisPicks(proxy).pick(_IDLE, counters, _token()) == 0
+    assert await RedisPicks(proxy).async_pick(_IDLE, counters, _token()) == 1
 
 
 async def test_behind_a_proxy_that_spreads_keys_a_worker_picks_from_the_shared_counts_and_holds_its_own_picks(
@@ -434,7 +497,7 @@ def test_a_refused_script_splits_picks_only_until_the_store_tries_one_call_again
     clock.now = 61.0
     picks.pick(_IDLE, counters, "")
 
-    assert redis.keys_per_script == [16, 2, 2, 2, 2, 16, 4]
+    assert redis.keys_per_script == [16, 4, 4, 16, 4]
 
 
 @pytest.mark.parametrize(
@@ -450,6 +513,8 @@ def test_a_refused_script_splits_picks_only_until_the_store_tries_one_call_again
             "Error running script (call to f_bbf62851afdac4f76d00340c0767975f4d848d88): @user_script:1: "
             "@user_script: 1: -READONLY You can't write against a read only replica."
         ),
+        ReadOnlyError("You can't write against a read only replica."),
+        ResponseError("LOADING Redis is loading the dataset in memory"),
     ],
 )
 def test_a_refusal_redis_gives_every_worker_fails_the_start_without_splitting_later_picks(
@@ -463,7 +528,7 @@ def test_a_refusal_redis_gives_every_worker_fails_the_start_without_splitting_la
         picks.start("a", "token", counters[0], 60)
     picks.pick(_IDLE, counters, "")
 
-    assert redis.keys_per_script == [1, 16, 4]
+    assert redis.keys_per_script == [2, 16, 4]
 
 
 def _worker(redis: RedisCache) -> LeastBusyLoggingHandler:
