@@ -437,12 +437,13 @@ async def model_less_vector_store_credentials(
     user_api_key_dict: UserAPIKeyAuth,
     custom_llm_provider: str,
 ) -> ProxyProviderCredentials | GrantedDeploymentCredentials | NoGrantedDeployment:
-    from litellm.proxy.auth.auth_checks import caller_has_model_allowlist
+    from litellm.proxy.auth.auth_checks import caller_has_model_allowlist, user_grant_limiting_personal_key
 
-    if not caller_has_model_allowlist(user_api_key_dict):
+    user_grant: Final = await user_grant_limiting_personal_key(user_api_key_dict)
+    if user_grant is None and not caller_has_model_allowlist(user_api_key_dict):
         return ProxyProviderCredentials()
     credentials: Final = await provider_credentials_the_caller_may_use(
-        llm_router, user_api_key_dict, custom_llm_provider
+        llm_router, user_api_key_dict, custom_llm_provider, user_grant
     )
     if credentials is None:
         return NoGrantedDeployment(custom_llm_provider)

@@ -46,6 +46,8 @@ from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stub
 if TYPE_CHECKING:
     import httpx
 
+    from litellm.proxy._types import LiteLLM_UserTable
+
 
 def _serialize_litellm_params(litellm_params):
     """Serialize ``litellm_params`` to a string for substring assertions.
@@ -4166,6 +4168,7 @@ async def _call_vector_store_route(
     body: Mapping[str, object] | None,
     registered_stores: Sequence[LiteLLM_ManagedVectorStore] = (),
     model_list: Sequence[DeploymentTypedDict] = _QA_MODEL_LIST,
+    users: Sequence["LiteLLM_UserTable"] = (),
 ) -> tuple["httpx.Response", tuple["httpx.Request", ...]]:
     import httpx
     import respx
@@ -4174,6 +4177,8 @@ async def _call_vector_store_route(
     from litellm.proxy import proxy_server
     from litellm.proxy._types import ProxyException
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.redis.stores.auth_cache import AuthObject
     from litellm.proxy.utils import ProxyLogging
     from litellm.proxy.vector_store_endpoints.endpoints import router
     from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
@@ -4187,7 +4192,11 @@ async def _call_vector_store_route(
     monkeypatch.setattr(litellm, "vector_store_registry", VectorStoreRegistry(list(registered_stores)))
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=list(model_list)))
-    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(proxy_server.user_api_key_cache))
+    user_cache: Final = UserApiKeyCache()
+    for user in users:
+        await user_cache.async_set_cache(key=AuthObject.user(user.user_id), value=user)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", user_cache)
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_cache))
     app: Final = FastAPI()
     app.include_router(router)
     app.add_exception_handler(ProxyException, proxy_server.openai_exception_handler)
@@ -4504,6 +4513,33 @@ async def test_a_wildcard_key_reaches_vector_stores_through_a_deployment_its_cha
                 "litellm_params": {"model": "openai/gpt-5.5", "api_key": "wildcard-granted-openai-key"},
             },
         ),
+    )
+
+    assert response.status_code == expected_status, response.text
+    assert _bearer_tokens(upstream_requests) == expected_tokens
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user_models", "expected_status", "expected_tokens"),
+    [
+        pytest.param(["claude-qa"], 403, [], id="user_limited_to_claude"),
+        pytest.param(["gpt-qa"], 200, [_GRANTED_OPENAI_DEPLOYMENT_KEY], id="user_allowed_the_openai_deployment"),
+        pytest.param([], 200, [_PROCESS_OPENAI_KEY], id="user_allowed_every_model"),
+    ],
+)
+async def test_a_personal_keys_user_model_list_limits_its_vector_store_calls_like_chat(
+    monkeypatch: pytest.MonkeyPatch, user_models: list[str], expected_status: int, expected_tokens: list[str]
+) -> None:
+    from litellm.proxy._types import LiteLLM_UserTable
+
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        UserAPIKeyAuth(api_key="hashed-personal-key", user_id="personal-key-owner"),
+        "GET",
+        "/v1/vector_stores",
+        None,
+        users=(LiteLLM_UserTable(user_id="personal-key-owner", models=user_models),),
     )
 
     assert response.status_code == expected_status, response.text

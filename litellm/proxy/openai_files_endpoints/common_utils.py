@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     from prisma.models import LiteLLM_ManagedObjectTable, LiteLLM_SpendLogs
 
     from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.resolvers.grants import UserModelGrant
     from litellm.proxy.utils import PrismaClient
     from litellm.router import Router
     from litellm.router_api import RouterRegistry
@@ -618,10 +619,17 @@ async def provider_credentials_the_caller_may_use(
     llm_router: Optional["Router"],
     user_api_key_dict: "UserAPIKeyAuth",
     custom_llm_provider: str,
+    user_grant: "UserModelGrant | None" = None,
 ) -> Mapping[str, object] | None:
-    credentials: Final = await model_less_provider_credentials(llm_router, user_api_key_dict, custom_llm_provider)
-    if credentials is not None or llm_router is None:
-        return credentials
+    from litellm.proxy.auth.auth_checks import key_model_aliases_for_auth_check, user_grant_allows_model
+
+    shared_pick: Final = (
+        await model_less_provider_credentials(llm_router, user_api_key_dict, custom_llm_provider)
+        if user_grant is None
+        else None
+    )
+    if shared_pick is not None or llm_router is None:
+        return shared_pick
     registry: Final = llm_router.registry()
     team_id: Final = user_api_key_dict.team_id
     provider_deployments: Final = tuple(
@@ -631,7 +639,15 @@ async def provider_credentials_the_caller_may_use(
         is not None
     )
     for model_name, deployment_credentials in provider_deployments:
-        if await caller_may_use_model(model_name, llm_router, user_api_key_dict):
+        if await caller_may_use_model(model_name, llm_router, user_api_key_dict) and (
+            user_grant is None
+            or user_grant_allows_model(
+                model=model_name,
+                grant=user_grant,
+                llm_router=llm_router,
+                key_model_aliases=key_model_aliases_for_auth_check(user_api_key_dict),
+            )
+        ):
             return deployment_credentials
     return None
 
