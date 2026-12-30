@@ -511,9 +511,35 @@ _request_destinations: Final['ContextVar[tuple["OtelDestination", ...]]'] = Cont
 )
 
 
+#: The trace whose sampling was decided when its request arrived, and the anchored
+#: destinations whose rates drop that trace whether or not a span of it fails.
+_NOTHING_SAMPLED_OUT: Final['tuple[int, tuple["OtelDestination", ...]]'] = (0, ())
+_request_sampled_out: Final['ContextVar[tuple[int, tuple["OtelDestination", ...]]]'] = ContextVar(
+    "litellm_otel_request_sampled_out", default=_NOTHING_SAMPLED_OUT
+)
+
+
 def set_request_destinations(destinations: 'tuple["OtelDestination", ...]') -> "Token[tuple[OtelDestination, ...]]":
-    """Anchor the destinations this request exports to and return a reset token."""
+    """Anchor the destinations this request exports to and return a reset token. A
+    sampling decision made for an earlier anchoring does not carry over."""
+    _request_sampled_out.set(_NOTHING_SAMPLED_OUT)
     return _request_destinations.set(destinations)
+
+
+def set_request_sampled_out(trace_id: int, destinations: 'tuple["OtelDestination", ...]') -> None:
+    """Record the anchored destinations that will drop every span of ``trace_id``."""
+    _request_sampled_out.set((trace_id, destinations) if trace_id and destinations else _NOTHING_SAMPLED_OUT)
+
+
+def exporting_request_destinations(trace_id: int) -> 'tuple["OtelDestination", ...]':
+    """The anchored destinations a span of ``trace_id`` can still be exported to: all of
+    them, less the ones already known to drop that trace. The dropped ones stay anchored,
+    so the operator's exporter keeps standing down for their backend."""
+    anchored: Final = _request_destinations.get()
+    decided_trace, dropped = _request_sampled_out.get()
+    if not dropped or trace_id != decided_trace:
+        return anchored
+    return tuple(destination for destination in anchored if not any(destination is gone for gone in dropped))
 
 
 def reset_request_destinations(token: "Token[tuple[OtelDestination, ...]]") -> None:

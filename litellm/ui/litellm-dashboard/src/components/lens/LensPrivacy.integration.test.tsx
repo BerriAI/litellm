@@ -159,6 +159,23 @@ describe("Lens exclusions", () => {
     ]);
   });
 
+  it("adds an exclusion once when the button is clicked again right after the first click", async () => {
+    const page = (...userIds: string[]) => Response.json({ user_ids: userIds, next_cursor: null });
+    network.mockImplementation(async (input) =>
+      new Request(input).method === "PUT" ? Response.json({ user_id: "qa-user", excluded: true }) : page("kept-user"),
+    );
+    renderWithProviders(<LensExclusions adminId="admin" />);
+    await screen.findByRole("cell", { name: "kept-user" });
+    fireEvent.change(screen.getByRole("textbox", { name: "User ID" }), { target: { value: "qa-user" } });
+
+    const add = screen.getByRole("button", { name: "Add exclusion" });
+    fireEvent.click(add);
+    fireEvent.click(add);
+
+    expect(await screen.findByText("Excluded qa-user from Lens collection.")).toBeVisible();
+    expect(network.mock.calls.filter(([input]) => new Request(input).method === "PUT")).toHaveLength(1);
+  });
+
   it("loads the next cursor without dropping exclusions from the first page", async () => {
     network.mockResolvedValueOnce(Response.json({ user_ids: ["first"], next_cursor: "first" }));
     network.mockResolvedValueOnce(Response.json({ user_ids: ["second"], next_cursor: null }));

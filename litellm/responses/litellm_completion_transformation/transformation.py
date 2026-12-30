@@ -533,6 +533,11 @@ def _responses_file_part(item: Mapping[str, object]) -> _ResponsesFilePart:
     )
 
 
+def _responses_audio_file_part(item: Mapping[str, object]) -> _ResponsesFilePart:
+    audio_format: Final = as_str_mapping(item.get("format"))
+    return _responses_file_part(item if audio_format is None else {**item, "format": audio_format.get("type")})
+
+
 def decode_responses_media(item: Mapping[str, object]) -> _ResponsesMediaPart | None:
     kind: Final = item.get("type")
     if kind in ("input_image", "image_url", "computer_screenshot") and any(key in item for key in ("image_url", "url")):
@@ -541,6 +546,8 @@ def decode_responses_media(item: Mapping[str, object]) -> _ResponsesMediaPart | 
         return image if (image_url if isinstance(image_url, str) else image_url["url"]) else None
     if kind == "input_audio" and "input_audio" in item:
         return _responses_audio_part(item)
+    if kind == "input_audio" and item.get("file_id"):
+        return _responses_audio_file_part(item)
     if kind in ("input_file", "file"):
         nested: Final = item.get("file")
         declared: Final = any(
@@ -984,15 +991,35 @@ def _turns_with_an_unreplayed_tool_step(
     return frozenset(turn for turn, item in zip(turns, input_items, strict=True) if _is_unreplayed_tool_step(item))
 
 
-def _are_side_by_side_thinking_blocks_of_unknown_place(reasoning_messages: Sequence[object]) -> bool:
-    blocks: Final = tuple(
+def _thinking_blocks_of(reasoning_messages: Sequence[object]) -> tuple[object, ...]:
+    return tuple(
         chain.from_iterable(
             as_object_list((as_str_mapping(message) or {}).get("thinking_blocks")) or ()
             for message in reasoning_messages
         )
     )
+
+
+def _are_side_by_side_thinking_blocks_of_unknown_place(reasoning_messages: Sequence[object]) -> bool:
+    from litellm.llms.anthropic.common_utils import is_narration_block
+
+    blocks: Final = _thinking_blocks_of(reasoning_messages)
     return len(blocks) > 1 and all(
-        message_field(block, "type") == "thinking" and message_field(block, "text_offset") is None for block in blocks
+        message_field(block, "type") == "thinking"
+        and message_field(block, "text_offset") is None
+        and not is_narration_block(block)
+        for block in blocks
+    )
+
+
+def _are_written_by_a_model_that_does_not_bind_them(reasoning_messages: Sequence[object]) -> bool:
+    from litellm.llms.anthropic.common_utils import AnthropicModelInfo, thinking_block_writer
+
+    writers: Final = frozenset(map(thinking_block_writer, _thinking_blocks_of(reasoning_messages)))
+    return bool(writers) and not any(
+        writer is None
+        or AnthropicModelInfo.supports_model_capability(writer, "supports_thinking_block_binding", "anthropic")
+        for writer in writers
     )
 
 
@@ -1013,6 +1040,47 @@ def _reasoning_items_before_text_and_a_client_tool_call(input_items: Sequence[Ma
         if item.get("type") == "reasoning"
         and _is_assistant_text_item(following)
         and text_runs_end_in_a_client_tool_call[index + 1]
+    )
+
+
+def _reasoning_items_of_a_text_only_answer(
+    input_items: Sequence[Mapping[str, object]], no_tool_step_in_its_turn: bool
+) -> frozenset[int]:
+    def _is_reasoning_or_text(item: Mapping[str, object]) -> bool:
+        return item.get("type") == "reasoning" or _is_assistant_text_item(item)
+
+    def _answer_ends_in_a_client_tool_call(rest_of_answer_does: bool, item: Mapping[str, object]) -> bool:
+        return rest_of_answer_does if _is_reasoning_or_text(item) else item.get("type") in _TOOL_CALL_ITEM_TYPES
+
+    def _text_follows_in_answer(text_follows_next_item: bool, item: Mapping[str, object]) -> bool:
+        return _is_assistant_text_item(item) or (item.get("type") == "reasoning" and text_follows_next_item)
+
+    turns: Final = tuple(accumulate(int(_starts_a_turn(item)) for item in input_items))
+    turns_with_a_tool_step: Final = (
+        frozenset(
+            turn
+            for turn, item in zip(turns, input_items, strict=True)
+            if not _starts_a_turn(item) and not _is_reasoning_or_text(item)
+        )
+        if no_tool_step_in_its_turn
+        else frozenset[int]()
+    )
+    answers_end_in_a_client_tool_call: Final[tuple[bool, ...]] = tuple(
+        accumulate(reversed(input_items), _answer_ends_in_a_client_tool_call, initial=False)
+    )[:0:-1]
+    text_follows_in_answer: Final[tuple[bool, ...]] = tuple(
+        accumulate(reversed(input_items), _text_follows_in_answer, initial=False)
+    )[:0:-1]
+    return frozenset(
+        index
+        for index, (turn, item) in enumerate(zip(turns, input_items, strict=True))
+        if item.get("type") == "reasoning"
+        and text_follows_in_answer[index]
+        and (
+            turn not in turns_with_a_tool_step
+            if no_tool_step_in_its_turn
+            else not answers_end_in_a_client_tool_call[index]
+        )
     )
 
 
@@ -1458,6 +1526,23 @@ def target_binds_thinking_blocks(model: str, custom_llm_provider: str | None) ->
     except BadRequestError:
         return False
     return AnthropicModelInfo.supports_model_capability(model, "supports_thinking_block_binding", resolved_provider)
+
+
+_PROVIDERS_READING_A_WHOLE_TOOL_TURN_AS_ONE_WITH_A_REMOTE_MCP_STEP: Final = frozenset({"anthropic", "vertex_ai"})
+
+
+def target_reads_a_whole_tool_turn_as_one_with_a_remote_mcp_step(model: str, custom_llm_provider: str | None) -> bool:
+    """Only the routes this was run on live. Bedrock and the rest keep reading up to the next tool step."""
+    from litellm.exceptions import BadRequestError
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
+    try:
+        return (
+            resolve_model_and_provider_for_metadata(model=model, custom_llm_provider=custom_llm_provider)[1]
+            in _PROVIDERS_READING_A_WHOLE_TOOL_TURN_AS_ONE_WITH_A_REMOTE_MCP_STEP
+        )
+    except BadRequestError:
+        return False
 
 
 def routes_to_snowflake(model: str, custom_llm_provider: str | None) -> bool:
@@ -2024,7 +2109,10 @@ class LiteLLMCompletionResponsesConfig:
             keep_tool_references=chat_config_builds_anthropic_request(
                 _resolved_chat_config(model, custom_llm_provider)
             ),
-            request_has_remote_mcp=False if target_binds_thinking_blocks(model, custom_llm_provider) else None,
+            target_binds_thinking_blocks=target_binds_thinking_blocks(model, custom_llm_provider),
+            target_reads_a_whole_tool_turn_as_one_with_a_remote_mcp_step=target_reads_a_whole_tool_turn_as_one_with_a_remote_mcp_step(
+                model, custom_llm_provider
+            ),
             target_writes_thinking_blocks_apart=target_writes_thinking_blocks_apart(model, custom_llm_provider),
         )
         converted_messages: Final = (
@@ -2134,7 +2222,9 @@ class LiteLLMCompletionResponsesConfig:
         keep_tool_references: bool = False,
         use_tool_call_cache: bool = True,
         request_has_remote_mcp: bool | None = None,
+        target_binds_thinking_blocks: bool = False,
         target_writes_thinking_blocks_apart: bool = False,
+        target_reads_a_whole_tool_turn_as_one_with_a_remote_mcp_step: bool = False,
     ) -> list[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -2227,7 +2317,9 @@ class LiteLLMCompletionResponsesConfig:
                 if request_has_remote_mcp is None
                 else request_has_remote_mcp
             ),
+            target_binds_thinking_blocks=target_binds_thinking_blocks,
             target_writes_thinking_blocks_apart=target_writes_thinking_blocks_apart,
+            target_reads_a_whole_tool_turn_as_one_with_a_remote_mcp_step=target_reads_a_whole_tool_turn_as_one_with_a_remote_mcp_step,
         )
         try:
             converted: Final = (
@@ -2468,7 +2560,9 @@ class LiteLLMCompletionResponsesConfig:
         keep_tool_references: bool = False,
         use_tool_call_cache: bool = True,
         request_has_remote_mcp: bool = False,
+        target_binds_thinking_blocks: bool = False,
         target_writes_thinking_blocks_apart: bool = False,
+        target_reads_a_whole_tool_turn_as_one_with_a_remote_mcp_step: bool = False,
     ) -> list[
         AllMessageValues | GenericChatCompletionMessage | ChatCompletionMessageToolCall | ChatCompletionResponseMessage
     ]:
@@ -2481,17 +2575,30 @@ class LiteLLMCompletionResponsesConfig:
         ``request_has_remote_mcp`` is on when the request offers a remote MCP
         tool. Claude returns no item for a remote MCP step, so the thinking
         blocks it wrote on both sides of that step arrive in one reasoning item
-        and every turn is read as one that may hold such a step. It stays off
-        for a model that binds thinking blocks to their history, which writes
-        several blocks in a row with no step between them and rejects a turn
-        resent without any of them.
+        and every turn is read as one that may hold such a step.
+
+        ``target_binds_thinking_blocks`` is on for a model that binds thinking
+        blocks to their history. It writes several blocks in a row with no step
+        between them and rejects a turn resent without any of them, so its own
+        turns keep every block. A turn an older Claude model wrote is still read
+        as one that may hold a remote MCP step, except for a reasoning item of
+        an answer that is only text. That item is replayed the same with or without a
+        remote MCP tool, since this model also rejects a block it did not see on
+        an earlier turn of the same chat.
+
+        ``target_reads_a_whole_tool_turn_as_one_with_a_remote_mcp_step`` is on
+        for Anthropic direct and Vertex AI. There an answer is only text when
+        its turn has no tool step of any kind. Elsewhere it is one that does
+        not end in a client tool call.
 
         ``target_writes_thinking_blocks_apart`` is on for a Claude model that
         does not bind thinking blocks. It never writes two of them in a row, so
         a reasoning item holding several unmarked blocks ahead of text and a
         client tool call was saved before blocks recorded their place, with
         text between them. That item keeps only its newest block, since Claude
-        rejects the blocks side by side.
+        rejects the blocks side by side. It is also on for a name that hides a
+        model that does bind them, such as an inference profile ARN, so an item
+        with a narration block, which only those models write, keeps every block.
         """
         messages: list[
             AllMessageValues
@@ -2513,12 +2620,20 @@ class LiteLLMCompletionResponsesConfig:
                 frozenset[int]()
                 if not replay_reasoning
                 else frozenset(turns)
-                if request_has_remote_mcp
+                if request_has_remote_mcp and not target_binds_thinking_blocks
                 else _turns_with_an_unreplayed_tool_step(turns, input_items)
             )
             reasoning_items_before_text_and_a_client_tool_call: Final = (
                 _reasoning_items_before_text_and_a_client_tool_call(input_items)
                 if replay_reasoning and target_writes_thinking_blocks_apart
+                else frozenset[int]()
+            )
+            reasoning_items_of_a_text_only_answer: Final = (
+                _reasoning_items_of_a_text_only_answer(
+                    input_items,
+                    no_tool_step_in_its_turn=target_reads_a_whole_tool_turn_as_one_with_a_remote_mcp_step,
+                )
+                if replay_reasoning and request_has_remote_mcp and target_binds_thinking_blocks
                 else frozenset[int]()
             )
             for index, (turn, _input) in enumerate(zip(turns, input_items, strict=True)):
@@ -2543,7 +2658,19 @@ class LiteLLMCompletionResponsesConfig:
                     index in reasoning_items_before_text_and_a_client_tool_call
                     and _are_side_by_side_thinking_blocks_of_unknown_place(chat_completion_messages)
                 )
-                if sits_in_a_turn_with_an_unreplayed_tool_step or holds_blocks_of_unknown_place:
+                may_surround_an_unreplayed_remote_mcp_step = (
+                    replay_reasoning
+                    and request_has_remote_mcp
+                    and target_binds_thinking_blocks
+                    and _input.get("type") == "reasoning"
+                    and index not in reasoning_items_of_a_text_only_answer
+                    and _are_written_by_a_model_that_does_not_bind_them(chat_completion_messages)
+                )
+                if (
+                    sits_in_a_turn_with_an_unreplayed_tool_step
+                    or holds_blocks_of_unknown_place
+                    or may_surround_an_unreplayed_remote_mcp_step
+                ):
                     reasoning_run_start = _trailing_reasoning_run_start(messages)
                     messages[reasoning_run_start:] = _with_only_the_newest_thinking_block_per_step(
                         (*messages[reasoning_run_start:], *chat_completion_messages)

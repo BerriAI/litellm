@@ -125,10 +125,12 @@ class DeploymentAffinityCheck(CustomLogger):
         ]
         | None = None,
         registered_deployment_ids: Callable[[str, str | None], Sequence[str]] | None = None,
+        deployments_named: Callable[[str], Sequence[Mapping[str, object]]] | None = None,
     ):
         super().__init__()
         self.session_pin_admits = session_pin_admits
         self.registered_deployment_ids = registered_deployment_ids
+        self.deployments_named = deployments_named
         self.pins: Final = pins
         self.ttl_seconds = ttl_seconds
         self.enable_user_key_affinity = enable_user_key_affinity
@@ -292,6 +294,17 @@ class DeploymentAffinityCheck(CustomLogger):
         if team_model is not None:
             return team_model[1], team_model[0]
         return cls.get_served_deployment_name(request_kwargs), None
+
+    def _served_flags(self, request_kwargs: Mapping[str, object], model_group: str) -> tuple[bool, bool, bool]:
+        """The flags of the served deployment's group. A ``model_group_affinity_config`` entry for its own
+        ``model_name`` wins over its team's public name, since a group mixing shared and team-scoped
+        deployments is configured, and read, under that one name."""
+        deployment_name: Final = self.get_served_deployment_name(request_kwargs)
+        return self._get_effective_flags(
+            deployment_name
+            if deployment_name is not None and deployment_name in self.model_group_affinity_config
+            else model_group
+        )
 
     @classmethod
     def get_served_deployment_name(cls, request_kwargs: Mapping[str, object]) -> str | None:
@@ -470,6 +483,49 @@ class DeploymentAffinityCheck(CustomLogger):
             preserve_legacy_model_ids=True,
         )
         return self._pinned_model_id(winner)
+
+    async def _holds_caller_pin_under_another_name(
+        self, request_kwargs: Mapping[str, object], pin_group: str, user_key: str
+    ) -> bool:
+        """Whether the caller is already pinned, under the other name of a group mixing shared and
+        team-scoped deployments, to a deployment still in that group. A second pin for the deployment a
+        failover reached would otherwise outrank the first one after its deployment recovers. Only the
+        deployments the requested route reaches count, so a request through a team's public name, which
+        reads that team's pin alone, still saves it."""
+        deployment_name: Final = self.get_served_deployment_name(request_kwargs)
+        metadata_dicts: Final = self._iter_metadata_dicts(request_kwargs)
+        # An auto-router keeps its own name as ``model_group`` and records the route it picked.
+        requested: Final = self._first_metadata_value(
+            metadata_dicts, "pre_routing_selected_model"
+        ) or self._first_metadata_value(metadata_dicts, "model_group")
+        if self.deployments_named is None or self.registered_deployment_ids is None:
+            return False
+        if deployment_name is None or requested is None:
+            return False
+        team_id: Final = self.get_served_team_id(request_kwargs) or self._first_metadata_value(
+            metadata_dicts, "user_api_key_team_id"
+        )
+        route_ids: Final = frozenset(self.registered_deployment_ids(requested, team_id))
+        named: Final = tuple(
+            (deployment, as_str_mapping(deployment.get("model_info")) or {})
+            for deployment in self.deployments_named(deployment_name)
+        )
+        on_route: Final = tuple(deployment for deployment, info in named if info.get("id") in route_ids)
+        # A name that reaches the group indirectly, like an auto-router's, lists none of its deployments.
+        reachable: Final = on_route or tuple(
+            deployment
+            for deployment, info in named
+            if (team_model := self._team_model(info)) is None or team_model[0] == team_id
+        )
+        for other_group in self._get_stable_model_map_keys_from_deployments(reachable):
+            if other_group == pin_group:
+                continue
+            model_id = self._pinned_model_id(
+                await self.pins.get(self.get_affinity_cache_key(model_group=other_group, user_key=user_key))
+            )
+            if model_id and self._find_deployment_by_model_id(reachable, model_id) is not None:
+                return True
+        return False
 
     @staticmethod
     def _find_deployment_by_model_id(healthy_deployments: Sequence[_DeploymentT], model_id: str) -> _DeploymentT | None:
@@ -737,7 +793,7 @@ class DeploymentAffinityCheck(CustomLogger):
         if model_group is None or self._get_session_id_from_request_kwargs(request_kwargs) is None:
             return None
         if (
-            not self._get_effective_flags(model_group)[2]
+            not self._served_flags(request_kwargs, model_group)[2]
             and self._get_marker_session_affinity_ttl(request_kwargs) is None
         ):
             return None
@@ -754,7 +810,7 @@ class DeploymentAffinityCheck(CustomLogger):
         shared and team-scoped deployments the pin moves under both of their names, since a pin left under
         the other name would send the session back once its old deployment recovers."""
         marker_ttl: Final = self._get_marker_session_affinity_ttl(request_kwargs)
-        if not self._get_effective_flags(model_group)[2] and marker_ttl is None:
+        if not self._served_flags(request_kwargs, model_group)[2] and marker_ttl is None:
             return
         session_id: Final = self._get_session_id_from_request_kwargs(request_kwargs)
         if session_id is None:
@@ -802,7 +858,7 @@ class DeploymentAffinityCheck(CustomLogger):
             enable_user_key,
             _enable_responses_api,
             enable_session_id,
-        ) = self._get_effective_flags(deployment_model_name)
+        ) = self._served_flags(kwargs, deployment_model_name)
 
         marker_session_ttl: Final = self._get_marker_session_affinity_ttl(request_kwargs=kwargs)
         session_affinity_active: Final = enable_session_id or marker_session_ttl is not None
@@ -839,12 +895,16 @@ class DeploymentAffinityCheck(CustomLogger):
         if enable_user_key and user_key is not None:
             try:
                 cache_key: Final = self.get_affinity_cache_key(model_group=pin_group, user_key=user_key)
-                claimed_user_pin: Final = await self._claim_caller_pin(
-                    model_group=deployment_model_name,
-                    team_id=team_id,
-                    cache_key=cache_key,
-                    pin_value=pin_value,
-                    ttl_seconds=self.ttl_seconds,
+                claimed_user_pin: Final = (
+                    None
+                    if await self._holds_caller_pin_under_another_name(kwargs, pin_group, user_key)
+                    else await self._claim_caller_pin(
+                        model_group=deployment_model_name,
+                        team_id=team_id,
+                        cache_key=cache_key,
+                        pin_value=pin_value,
+                        ttl_seconds=self.ttl_seconds,
+                    )
                 )
                 if claimed_user_pin == pin_value["model_id"]:
                     verbose_router_logger.debug(

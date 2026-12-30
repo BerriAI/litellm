@@ -96,3 +96,18 @@ def test_prompt_layer_tracked_messages_drop_attachments_only_when_strip_base64_f
     track_request: Final = posted[0][1]
     assert isinstance(track_request, dict)
     assert track_request["kwargs"]["messages"] == [{"role": "user", "content": logged_content}]
+
+
+def test_prompt_layer_tracks_the_metadata_of_a_request_that_carries_the_callers_otel_span(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request_kwargs: Final = {
+        **REQUEST_KWARGS,
+        "litellm_params": {"metadata": {"team": "search", "litellm_parent_otel_span": object()}},
+    }
+
+    posted, logged = _log_to_promptlayer(monkeypatch, {"success": True, "request_id": 42}, request_kwargs)
+
+    assert posted[1:] == [
+        ("/rest/track-metadata", {"request_id": 42, "api_key": "pl-key", "metadata": {"team": "search"}})
+    ], logged

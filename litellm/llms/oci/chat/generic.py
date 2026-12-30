@@ -310,24 +310,26 @@ def adapt_tools_to_openai_standard(
 # ---------------------------------------------------------------------------
 
 
-def usage_from_oci_usage(oci_usage: OCIResponseUsage) -> Usage:
+def _usage_from_oci(oci_usage: OCIResponseUsage) -> Usage:
+    reported_completion_tokens: Final = oci_usage.completionTokens or 0
     reasoning_tokens: Final = (
         oci_usage.completionTokensDetails.reasoningTokens if oci_usage.completionTokensDetails else None
     )
-    cached_tokens: Final = oci_usage.promptTokensDetails.cachedTokens if oci_usage.promptTokensDetails else None
-    visible_tokens: Final = oci_usage.completionTokens or 0
-    reasoning_outside_completion: Final = (
-        reasoning_tokens is not None
-        and oci_usage.totalTokens == oci_usage.promptTokens + visible_tokens + reasoning_tokens
+    # OCI leaves reasoning out of completionTokens for xAI and Google models but not for gpt-oss
+    unreported_reasoning_tokens: Final = (
+        reasoning_tokens
+        if reasoning_tokens
+        and oci_usage.totalTokens >= oci_usage.promptTokens + reported_completion_tokens + reasoning_tokens
+        else 0
     )
+    completion_tokens: Final = reported_completion_tokens + unreported_reasoning_tokens
+    cached_tokens: Final = oci_usage.promptTokensDetails.cachedTokens if oci_usage.promptTokensDetails else None
     return Usage(
         prompt_tokens=oci_usage.promptTokens,
-        completion_tokens=visible_tokens + (reasoning_tokens or 0) if reasoning_outside_completion else visible_tokens,
+        completion_tokens=completion_tokens,
         total_tokens=oci_usage.totalTokens,
         reasoning_tokens=reasoning_tokens,
-        prompt_tokens_details=(
-            PromptTokensDetailsWrapper(cached_tokens=cached_tokens) if cached_tokens is not None else None
-        ),
+        prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=cached_tokens) if cached_tokens else None,
     )
 
 
@@ -388,7 +390,7 @@ def handle_generic_response(
 
     model_response.choices[0].finish_reason = normalize_oci_finish_reason(response_choice.finishReason)
 
-    model_response.usage = usage_from_oci_usage(completion_response.chatResponse.usage)
+    model_response.usage = _usage_from_oci(completion_response.chatResponse.usage)
 
     return model_response
 
@@ -472,4 +474,4 @@ def handle_generic_stream_chunk(dict_chunk: Mapping) -> ModelResponseStream:
     reported_usage: Final = _reported_stream_usage(typed_chunk.usage)
     if reported_usage is None:
         return ModelResponseStream(choices=choices)
-    return ModelResponseStream(choices=choices, usage=usage_from_oci_usage(reported_usage))
+    return ModelResponseStream(choices=choices, usage=_usage_from_oci(reported_usage))

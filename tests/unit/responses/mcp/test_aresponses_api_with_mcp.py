@@ -1111,6 +1111,7 @@ async def test_aresponses_mcp_call_forwards_listed_admission_authorization(
         "litellm.proxy.proxy_server",
         types.SimpleNamespace(
             general_settings={},
+            general_settings_view=dict,
             master_key="test-master-key",
             proxy_logging_obj=None,
             prisma_client=None,
@@ -2148,7 +2149,7 @@ def _serve_the_demo_mcp_listing(monkeypatch: pytest.MonkeyPatch) -> _ListingReco
     )
     demo_server: Final = SimpleNamespace(
         server_id="demo", name="demo", alias="demo", server_name="demo", auth_type=None, extra_headers=None,
-        uses_auth_profile=False, additional_auth=None, auth_profiles_unreadable=False,
+        uses_auth_profile=False, auth_profiles=None, auth_profiles_unreadable=False,
     )
     monkeypatch.setitem(
         sys.modules, "litellm.proxy.proxy_server", SimpleNamespace(proxy_logging_obj=None, prisma_client=None)
