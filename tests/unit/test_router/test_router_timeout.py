@@ -484,6 +484,7 @@ async def test_native_live_stream_cut_at_the_stream_timeout_is_not_blamed_on_the
 
 
 _SHORT_TIMEOUT_SECONDS: Final = 0.1
+_MEDIUM_TIMEOUT_SECONDS: Final = UPSTREAM_FIRST_BYTE_SECONDS / 4
 _LONG_TIMEOUT_SECONDS: Final = UPSTREAM_FIRST_BYTE_SECONDS * 2
 _READ_TIMEOUT: Final = TypeAdapter(dict[str, float | None])
 
@@ -497,13 +498,17 @@ async def _upstream_that_waits_out_its_read_timeout(request: httpx.Request) -> h
     raise httpx.ReadTimeout(f"no byte arrived within {read_timeout}s", request=request)
 
 
+async def _drain(call: Awaitable[object]) -> None:
+    response: Final = await call
+    if isinstance(response, AsyncIterator):
+        _ = [chunk async for chunk in response]
+
+
 async def _acompletion_as_the_proxy_sends_it(router: Router, **request: object) -> None:
     logging_obj, data = litellm.utils.function_setup(
         "acompletion", litellm.utils.Rules(), datetime.now(), litellm_call_id=str(uuid.uuid4()), **request
     )
-    response: Final = await router.acompletion(**data, litellm_logging_obj=logging_obj)
-    if isinstance(response, AsyncIterator):
-        _ = [chunk async for chunk in response]
+    await _drain(router.acompletion(**data, litellm_logging_obj=logging_obj))
 
 
 @pytest.mark.asyncio
@@ -515,6 +520,18 @@ async def _acompletion_as_the_proxy_sends_it(router: Router, **request: object) 
         (False, {}, {"timeout": _SHORT_TIMEOUT_SECONDS}, False),
         (True, {}, {"stream_timeout": _SHORT_TIMEOUT_SECONDS}, False),
         (False, {"timeout": _SHORT_TIMEOUT_SECONDS}, {"timeout": _SHORT_TIMEOUT_SECONDS}, True),
+        (
+            True,
+            {"stream_timeout": _SHORT_TIMEOUT_SECONDS, "fake_stream": True},
+            {"timeout": _MEDIUM_TIMEOUT_SECONDS},
+            False,
+        ),
+        (
+            True,
+            {"timeout": _MEDIUM_TIMEOUT_SECONDS, "fake_stream": True},
+            {"stream_timeout": _SHORT_TIMEOUT_SECONDS},
+            True,
+        ),
     ],
     ids=[
         "stream_timeout-on-a-call",
@@ -522,11 +539,13 @@ async def _acompletion_as_the_proxy_sends_it(router: Router, **request: object) 
         "timeout-on-a-call",
         "stream_timeout-on-a-stream",
         "timeout-equal-to-the-deployments",
+        "timeout-on-a-faked-stream",
+        "stream_timeout-on-a-faked-stream",
     ],
 )
 async def test_a_caller_timeout_field_exempts_the_408_only_when_it_set_the_deadline_the_call_hit(
     stream: bool,
-    deployment_timeout: Mapping[str, float],
+    deployment_timeout: Mapping[str, float | bool],
     caller_timeout: Mapping[str, float],
     counted: bool,
     respx_mock: respx.MockRouter,
@@ -558,6 +577,40 @@ async def test_a_caller_timeout_field_exempts_the_408_only_when_it_set_the_deadl
         )
 
     assert router.health().failures_this_minute("slow-deployment") == (1 if counted else 0)
+
+
+@pytest.mark.asyncio
+async def test_a_caller_stream_timeout_is_exempt_on_a_stream_called_without_a_shared_logging_object(
+    respx_mock: respx.MockRouter,
+    ttft_httpx_transport: None,
+) -> None:
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=_upstream_that_waits_out_its_read_timeout
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "slow",
+                "litellm_params": {"model": "openai/gpt-4.1", "api_key": "fake"},
+                "model_info": {"id": "slow-deployment"},
+            }
+        ],
+        num_retries=0,
+        allowed_fails=100,
+    )
+
+    with pytest.raises(litellm.Timeout):
+        await _drain(
+            router.acompletion(
+                model="slow",
+                messages=[{"role": "user", "content": "hi"}],
+                stream=True,
+                stream_timeout=_SHORT_TIMEOUT_SECONDS,
+                client_side_timeout=True,
+            )
+        )
+
+    assert router.health().failures_this_minute("slow-deployment") == 0
 
 
 @pytest.mark.asyncio

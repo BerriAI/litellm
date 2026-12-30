@@ -35,7 +35,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     is_whitespace_only,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     uses_claude_subscription,
 )
-from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
+from litellm.litellm_core_utils.completion_timeout import CompletionTimeout, RequestDeadlineSource
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping, without
 from litellm.litellm_core_utils.get_litellm_params import SUPPLEMENTAL_KWARGS_KEYS
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider, inferred_provider
@@ -1023,24 +1023,38 @@ def _attempt_timeouts(
     return MappingProxyType({"timeout": call_timeout(shaping, kwargs, deployment_params)})
 
 
-def _attempt_deadline(
-    shaping: Shaping, deployment_params: Mapping[str, object], kwargs: Mapping[str, object], function_name: str | None
-) -> object:
-    if function_name == "_ageneric_api_call_with_fallbacks":
-        return _passthrough_timeout(shaping, deployment_params)(kwargs=_passthrough_timeout_request(kwargs))
-    return call_timeout(shaping, kwargs, deployment_params)
+def _live_deadline(timeouts: Mapping[str, object]) -> object:
+    stream_deadline: Final = timeouts.get("stream_timeout")
+    return stream_deadline if stream_deadline is not None else timeouts.get("timeout")
 
 
-def _request_sets_deadline(
-    shaping: Shaping, deployment_params: Mapping[str, object], kwargs: Mapping[str, object], function_name: str | None
-) -> bool:
+def _request_deadline_sources(
+    shaping: Shaping,
+    deployment_params: Mapping[str, object],
+    kwargs: Mapping[str, object],
+    function_name: str | None,
+    splits_stream_timeout: bool,
+    timeouts: Mapping[str, object],
+) -> tuple[RequestDeadlineSource, RequestDeadlineSource]:
     try:
-        deployment_deadline: Final = _attempt_deadline(
-            shaping, deployment_params, without(kwargs, *_REQUEST_TIMEOUT_FIELDS), function_name
+        deployment_timeouts: Final = _attempt_timeouts(
+            shaping, deployment_params, without(kwargs, *_REQUEST_TIMEOUT_FIELDS), function_name, splits_stream_timeout
         )
-    except ValueError:
-        return True
-    return deployment_deadline != _attempt_deadline(shaping, deployment_params, kwargs, function_name)
+    except (TypeError, ValueError):
+        return (
+            RequestDeadlineSource(deadline=_live_deadline(timeouts), set_by_request=True),
+            RequestDeadlineSource(deadline=timeouts.get("timeout"), set_by_request=True),
+        )
+    return (
+        RequestDeadlineSource(
+            deadline=_live_deadline(timeouts),
+            set_by_request=_live_deadline(timeouts) != _live_deadline(deployment_timeouts),
+        ),
+        RequestDeadlineSource(
+            deadline=timeouts.get("timeout"),
+            set_by_request=timeouts.get("timeout") != deployment_timeouts.get("timeout"),
+        ),
+    )
 
 
 def _set_timeouts(
@@ -1052,20 +1066,26 @@ def _set_timeouts(
 ) -> None:
     timeouts: Final = _attempt_timeouts(shaping, deployment_params, kwargs, function_name, splits_stream_timeout)
     if kwargs.get("client_side_timeout"):
-        _record_caller_timeout_marker(kwargs, _request_sets_deadline(shaping, deployment_params, kwargs, function_name))
+        _record_request_deadline_sources(
+            kwargs,
+            _request_deadline_sources(
+                shaping, deployment_params, kwargs, function_name, splits_stream_timeout, timeouts
+            ),
+        )
     kwargs.update(timeouts)
 
 
-def _record_caller_timeout_marker(
+def _record_request_deadline_sources(
     kwargs: MutableMapping[str, object],  # mutable-ok: the attempt's kwargs, shaped in place
-    caller_set_deadline: bool,
+    sources: tuple[RequestDeadlineSource, RequestDeadlineSource],
 ) -> None:
     from litellm.litellm_core_utils.litellm_logging import Logging
 
-    kwargs["client_side_timeout"] = caller_set_deadline  # rebind-ok: the attempt's kwargs are shaped in place
+    live_source, _ = sources
+    kwargs["client_side_timeout"] = live_source.set_by_request  # rebind-ok: the attempt's kwargs are shaped in place
     logging_obj: Final = kwargs.get("litellm_logging_obj")
     if isinstance(logging_obj, Logging):
-        logging_obj.record_caller_timeout_marker(caller_set_deadline)
+        logging_obj.record_request_deadline_sources(sources, live_source.set_by_request)
 
 
 def stamp_deployment_num_retries(error: BaseException, deployment: Mapping[str, object]) -> None:

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from enum import Enum
 from functools import partial
 from types import MappingProxyType
@@ -20,6 +21,33 @@ class StreamKind(Enum):
     NOT_STREAMED = "not_streamed"
     LIVE = "live"
     FAKED = "faked"
+
+
+@dataclass(frozen=True, slots=True)
+class RequestDeadlineSource:
+    deadline: object
+    set_by_request: bool
+
+
+def request_set_applied_deadline(
+    sources: Sequence[RequestDeadlineSource], applied: float | httpx.Timeout
+) -> bool | None:
+    """Whether the request set the deadline the call applied, or None when no source is that deadline.
+
+    An unset deadline stands for the configured fallback, so it is matched only when no set one is.
+    """
+    matching: Final = tuple(source for source in sources if _is_limit(source.deadline, applied))
+    candidates: Final = matching or tuple(source for source in sources if source.deadline is None)
+    return all(source.set_by_request for source in candidates) if candidates else None
+
+
+def _is_limit(deadline: object, applied: float | httpx.Timeout) -> bool:
+    if deadline is None:
+        return False
+    try:
+        return CompletionTimeout.as_limit(deadline) == applied
+    except (TypeError, ValueError):
+        return False
 
 
 class CompletionTimeout:

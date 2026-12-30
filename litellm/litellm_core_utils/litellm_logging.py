@@ -163,6 +163,7 @@ from litellm.litellm_core_utils.classifier_logging import (
     classifier_input_snapshot,
     is_classifier_call,
 )
+from litellm.litellm_core_utils.completion_timeout import RequestDeadlineSource, request_set_applied_deadline
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
@@ -1671,6 +1672,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._pending_retried_request_body: Mapping[str, object] | None = None
         self.passthrough_stream: bool | None = None
         self.applied_timeout: float | Timeout | None = None
+        self.request_deadline_sources: tuple[RequestDeadlineSource, ...] = ()
         self.service_tier_dropped_before_sending: bool = False
         self.start_time = start_time  # log the call start time
         self.call_type = call_type
@@ -2256,11 +2258,15 @@ class Logging(LiteLLMLoggingBaseClass):
         if logged_params is not self.litellm_params:
             self.model_call_details["litellm_params"] = {**logged_params, "custom_llm_provider": provider}
 
-    def record_caller_timeout_marker(self, caller_set_deadline: bool) -> None:
-        self.litellm_params["client_side_timeout"] = caller_set_deadline
+    def record_request_deadline_sources(self, sources: tuple[RequestDeadlineSource, ...], set_by_request: bool) -> None:
+        self.request_deadline_sources = sources
+        self._record_caller_timeout_marker(set_by_request)
+
+    def _record_caller_timeout_marker(self, set_by_request: bool) -> None:
+        self.litellm_params["client_side_timeout"] = set_by_request
         logged_params: Final[object] = self.model_call_details.get("litellm_params")
         if is_str_keyed_dict(logged_params) and logged_params is not self.litellm_params:
-            self.model_call_details["litellm_params"] = {**logged_params, "client_side_timeout": caller_set_deadline}
+            self.model_call_details["litellm_params"] = {**logged_params, "client_side_timeout": set_by_request}
 
     def bill_as_a2a_agent(self, agent_id: str | None, cost_per_query: object) -> None:
         self.a2a_agent_billing = A2AAgentBilling(agent_id=agent_id, cost_per_query=cost_per_query)
@@ -2290,6 +2296,9 @@ class Logging(LiteLLMLoggingBaseClass):
         self.applied_timeout = timeout
         self.litellm_params["timeout"] = timeout
         self.model_call_details["litellm_params"] = self.litellm_params
+        set_by_request: Final = request_set_applied_deadline(self.request_deadline_sources, timeout)
+        if set_by_request is not None:
+            self._record_caller_timeout_marker(set_by_request)
 
     def record_dropped_service_tier(self) -> None:
         params: Final[object] = getattr(self, "optional_params", None)

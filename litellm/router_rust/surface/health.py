@@ -117,14 +117,18 @@ def logged_call(op: str, kwargs: Mapping[str, object], started: datetime | None 
         "client_side_timeout",
         "client_side_stream_ttft_timeout",
         "stream_ttft_timeout",
-        "timeout",
     )
     return {
         "call_type": call_type,
-        "litellm_params": {name: kwargs.get(name) for name in fields},
+        "litellm_params": {**{name: kwargs.get(name) for name in fields}, "timeout": _attempt_deadline(kwargs)},
         "start_time": started,
         "end_time": ended,
     }
+
+
+def _attempt_deadline(kwargs: Mapping[str, object]) -> object:
+    stream_deadline: Final = kwargs.get("stream_timeout") if kwargs.get("stream") else None
+    return stream_deadline if stream_deadline is not None else kwargs.get("timeout")
 
 
 def _authenticates_per_caller(litellm_params: object) -> bool:
