@@ -2418,14 +2418,9 @@ async def _alias_target_within_model_budget(
     from litellm.proxy.auth.auth_exception_handler import (
         _as_proxy_exception,  # pyright: ignore[reportPrivateUsage]  # the budget refusal HTTP gives
     )
-    from litellm.proxy.auth.fallback_budget import (
-        _scopes_within_model_budget,  # pyright: ignore[reportPrivateUsage]  # the organization, project and tag per-model budgets auth checks
-    )
-    from litellm.proxy.auth.user_api_key_auth import (
-        _is_within_every_model_budget,  # pyright: ignore[reportPrivateUsage]  # the per-model budget walk a request's own model gets
-        check_key_model_budget_with_fallback,
-    )
+    from litellm.proxy.auth.user_api_key_auth import check_key_model_budget_with_fallback, check_user_model_budget
     from litellm.proxy.proxy_server import current_general_settings, model_max_budget_limiter
+    from litellm.proxy.spend_tracking.own_hold import own_hold_excluded
 
     if is_model_cost_zero(model=target, llm_router=llm_router):
         return target
@@ -2440,19 +2435,21 @@ async def _alias_target_within_model_budget(
             llm_model_list=llm_router.registry().all(),
             llm_router=llm_router,
         )
+        served: Final = str(request_data["model"])
+        await check_user_model_budget(
+            valid_token=user_api_key_dict, model_max_budget_limiter=model_max_budget_limiter, models=(served,)
+        )
+        with own_hold_excluded(user_api_key_dict.budget_reservation):
+            admitted: Final = await _enforce_responses_ws_first_frame_model_auth(
+                request=_ws_pre_call_request(websocket, served),
+                model=served,
+                user_api_key_dict=user_api_key_dict.model_copy(),
+                llm_router=llm_router,
+                sub_call=True,
+            )
     except litellm.BudgetExceededError as refusal:
         raise _as_proxy_exception(refusal, current_general_settings()) from refusal
-    served: Final = str(request_data["model"])
-    if await _is_within_every_model_budget(
-        valid_token=user_api_key_dict, model_max_budget_limiter=model_max_budget_limiter, model=served
-    ) and await _scopes_within_model_budget(model_max_budget_limiter, user_api_key_dict, served):
-        return served
-    raise ProxyException(
-        message=f"Budget exceeded for model={served}",
-        type=ProxyErrorTypes.budget_exceeded,
-        param="model",
-        code=litellm.budget_exceeded_status_code,
-    )
+    return admitted if isinstance(admitted, str) else served
 
 
 async def _enforce_responses_ws_first_frame_model_auth(
@@ -2463,7 +2460,7 @@ async def _enforce_responses_ws_first_frame_model_auth(
     *,
     sub_call: bool = False,
     turn: Mapping[str, object] = MappingProxyType({}),
-) -> None:
+) -> object:
     from litellm.proxy.auth.user_api_key_auth import (
         enforce_key_and_fallback_model_access,
         run_centralized_common_checks,
@@ -2482,9 +2479,9 @@ async def _enforce_responses_ws_first_frame_model_auth(
         or general_settings.get("enable_oauth2_auth", False)
         or general_settings.get("enable_oauth2_proxy_auth", False)
     ):
-        return
+        return model
     if user_custom_auth is not None and not general_settings.get("custom_auth_run_common_checks", False):
-        return
+        return model
     await enforce_key_and_fallback_model_access(
         valid_token=user_api_key_dict,
         request_data=request_data,
@@ -2500,6 +2497,7 @@ async def _enforce_responses_ws_first_frame_model_auth(
         route=route,
         sub_call=sub_call,
     )
+    return request_data["model"]
 
 
 _WS_FRAME: Final = TypeAdapter(dict[str, object])

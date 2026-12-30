@@ -36,13 +36,20 @@ from litellm.cost.shared.guardrail_cost import proxy_recorded
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
-from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import (
+    LiteLLM_TeamMembership,
+    LiteLLM_TeamTableCachedObj,
+    ProxyException,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.hooks import PROXY_HOOKS
 from litellm.proxy.hooks.parallel_request_limiter import PROXY_MaxParallelRequestsHandler
 from litellm.proxy.hooks.parallel_request_limiter_v3 import ParallelRequestLimiterHook
 from litellm.proxy.proxy_server import app
 from litellm.proxy.utils import InternalUsageCache, ProxyLogging
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
@@ -6689,6 +6696,8 @@ class TestResponsesWSFirstFrameModelAuth:
         pre_call_error: Exception | None = None,
         model_group_alias: Mapping[str, str] = MappingProxyType({"ws-named": "ws-target", "ws-ghost": "ws-target"}),
         key_fields: Mapping[str, object] = MappingProxyType({}),
+        router_fallbacks: Sequence[Mapping[str, list[str]]] = (),
+        user_api_key_cache: UserApiKeyCache | None = None,
     ) -> tuple[MagicMock, AsyncMock]:
         from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
 
@@ -6723,7 +6732,8 @@ class TestResponsesWSFirstFrameModelAuth:
             model_list=[
                 {"model_name": name, "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "<API_KEY>"}}
                 for name in ("ws-named", "ws-target", "ws-fb")
-            ]
+            ],
+            fallbacks=[dict(fallback) for fallback in router_fallbacks],
         )
         user_api_key_dict: Final = UserAPIKeyAuth(
             token="key-hash",
@@ -6740,6 +6750,7 @@ class TestResponsesWSFirstFrameModelAuth:
             patch("litellm.proxy.proxy_server.llm_model_list", []),
             patch("litellm.proxy.proxy_server.llm_router", router),
             patch("litellm.proxy.proxy_server.prisma_client", None),
+            patch("litellm.proxy.proxy_server.user_api_key_cache", user_api_key_cache or UserApiKeyCache()),
             patch(  # test-quality-ok: the pre-call processor needs a live proxy; the model the socket routes is under test
                 "litellm.proxy.response_api_endpoints.endpoints.ProxyBaseLLMRequestProcessing",
                 side_effect=pre_call_processor,
@@ -6923,6 +6934,39 @@ class TestResponsesWSFirstFrameModelAuth:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("opening", ["query", "first_frame"])
+    async def test_socket_on_an_alias_whose_target_spent_a_team_member_budget_is_served_by_the_router_fallback(
+        self, opening: Literal["query", "first_frame"]
+    ):
+        cache: Final = UserApiKeyCache()
+        await cache.async_set_cache(
+            key=AuthObject.team_membership_reservation(user_id="member-1", team_id="team-a"),
+            value=LiteLLM_TeamMembership(user_id="member-1", team_id="team-a"),
+            model_type=LiteLLM_TeamMembership,
+        )
+        await cache.async_set_cache(
+            key=AuthObject.team("team-a"),
+            value=LiteLLM_TeamTableCachedObj(team_id="team-a", models=["ws-target", "ws-fb"]),
+            model_type=LiteLLM_TeamTableCachedObj,
+        )
+
+        ws, routed = await self._open_socket_on_router_settings_alias(
+            opening=opening,
+            model="ws-named",
+            key_models=["ws-target", "ws-fb"],
+            key_fields={
+                "user_id": "member-1",
+                "team_id": "team-a",
+                "team_member_model_max_budget": {"ws-target": {"max_budget": 0.0, "budget_duration": "1d"}},
+            },
+            router_fallbacks=[{"ws-target": ["ws-fb"]}],
+            user_api_key_cache=cache,
+        )
+
+        ws.close.assert_not_awaited()
+        assert routed.await_args.kwargs["data"]["model"] == "ws-fb"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("opening", ["query", "first_frame"])
     @pytest.mark.parametrize(
         "key_fields",
         [
@@ -6932,8 +6976,17 @@ class TestResponsesWSFirstFrameModelAuth:
                 "team_model_max_budget": {"ws-target": {"max_budget": 0.0, "budget_duration": "1d"}},
                 "budget_fallbacks": {"ws-target": ["ws-fb"]},
             },
+            {
+                "user_id": "member-1",
+                "team_id": "team-a",
+                "team_member_model_max_budget": {"ws-target": {"max_budget": 0.0, "budget_duration": "1d"}},
+            },
         ],
-        ids=["key-budget-without-a-fallback", "team-budget-a-key-fallback-does-not-cover"],
+        ids=[
+            "key-budget-without-a-fallback",
+            "team-budget-a-key-fallback-does-not-cover",
+            "team-member-budget-without-a-router-fallback",
+        ],
     )
     async def test_socket_on_an_alias_whose_target_spent_its_budget_is_refused_like_http(
         self, opening: Literal["query", "first_frame"], key_fields: Mapping[str, object]
