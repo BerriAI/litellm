@@ -1,8 +1,9 @@
-from copy import copy
+import asyncio
 import json
 import re
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
+from copy import copy
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Final, cast
@@ -2545,10 +2546,12 @@ class _OrgMemberTables:
         users: tuple[LiteLLM_UserTable, ...],
         insert_error: Exception | None = None,
         lock_wait: timedelta = timedelta(),
+        connection_wait: timedelta = timedelta(),
     ) -> None:
         self.users = users
         self.insert_error = insert_error
         self.lock_wait = lock_wait
+        self.connection_wait = connection_wait
         self.budgets: tuple[tuple[str | None, float | None], ...] = ()
         self.memberships: tuple[LiteLLM_OrganizationMembershipTable, ...] = ()
         self.db = SimpleNamespace(
@@ -2625,15 +2628,22 @@ class _OrgMemberTables:
 
     @asynccontextmanager
     async def tx(self, *, timeout: timedelta, **_: object) -> AsyncIterator[SimpleNamespace]:
+        await asyncio.sleep(self.connection_wait.total_seconds())
         staged: Final = copy(self)
+        execute_raw: Final = AsyncMock(return_value=0)
         yield SimpleNamespace(
-            execute_raw=AsyncMock(return_value=0),
+            execute_raw=execute_raw,
             litellm_budgettable=SimpleNamespace(create=staged._create_budget),
             litellm_usertable=SimpleNamespace(upsert=staged._upsert_user),
             litellm_organizationmembership=SimpleNamespace(create=staged._create_membership),
         )
-        if self.lock_wait > timeout:
-            raise TimeoutError("transaction expired while waiting on a lock")
+        lock_timeouts: Final = (
+            timedelta(milliseconds=int(found[1]))
+            for call in execute_raw.await_args_list
+            if (found := re.search(r"lock_timeout = (\d+)", call.args[0]))
+        )
+        if self.lock_wait > min(timeout, *lock_timeouts):
+            raise TimeoutError("gave up waiting on a lock")
         self.users, self.budgets, self.memberships = staged.users, staged.budgets, staged.memberships
 
 
@@ -2834,6 +2844,29 @@ async def test_a_budgeted_add_survives_a_lock_wait_the_database_client_allows(mo
 
     assert [max_budget for _, max_budget in tables.budgets] == [7.0]
     assert [row.user_id for row in tables.memberships] == ["u1"]
+
+
+@pytest.mark.asyncio
+async def test_a_budgeted_add_gives_up_before_the_database_client_does_when_the_connection_came_late(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database_client_timeout: Final = timedelta(seconds=30)
+    connection_wait: Final = timedelta(seconds=0.6)
+    tables: Final = _OrgMemberTables(
+        users=(),
+        connection_wait=connection_wait,
+        lock_wait=database_client_timeout - connection_wait + timedelta(milliseconds=50),
+    )
+
+    with pytest.raises(ProxyException):
+        await _add_org_members(
+            monkeypatch,
+            tables,
+            member={"role": "internal_user", "user_id": "newcomer"},
+            max_budget_in_organization=7.0,
+        )
+
+    assert (tables.users, tables.budgets, tables.memberships) == ((), (), ())
 
 
 @pytest.mark.asyncio
