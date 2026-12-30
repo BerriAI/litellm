@@ -30,6 +30,7 @@ import promptSecurityLogo from "../../../../../public/assets/logos/prompt_securi
 import promptguardLogo from "../../../../../public/assets/logos/promptguard.svg";
 import qohashLogo from "../../../../../public/assets/logos/qohash.jpg";
 import realmlabsLogo from "../../../../../public/assets/logos/realmlabs.svg";
+import opamiProtectLogo from "../../../../../public/assets/logos/opami_protect.svg";
 import recoLogo from "../../../../../public/assets/logos/reco.png";
 import repelloAiLogo from "../../../../../public/assets/logos/repelloai.png";
 import straikerLogo from "../../../../../public/assets/logos/straiker.svg";
@@ -341,6 +342,7 @@ export const guardrailLogoMap = {
   Reco: recoLogo.src,
   "CrowdStrike AIDR Guardrail": crowdstrikeLogo.src,
   "Realm Labs": realmlabsLogo.src,
+  "Opami Protect": opamiProtectLogo.src,
   "Decision Model": litellmLogo.src,
 } satisfies Record<string, string>;
 

@@ -51,6 +51,7 @@ const EXPECTED_PARTNER_LOGO_FILES: Record<string, string> = {
   reco: "reco.png",
   crowdstrike_aidr: "crowdstrike.png",
   realmlabs: "realmlabs.svg",
+  opami_protect: "opami_protect.svg",
 };
 
 describe("CrowdStrike AIDR preset", () => {
@@ -69,6 +70,22 @@ describe("CrowdStrike AIDR preset", () => {
     expect(preset.mode).toEqual(["pre_call", "post_call"]);
     expect(preset.defaultOn).toBe(false);
     expect(getGuardrailLogoAndName(providerId)).toEqual({ displayName, logo: card?.logo });
+  });
+});
+
+describe("Opami Protect preset", () => {
+  it("opens the create form on the registered provider with both halves of the round trip on", () => {
+    const providerParams = { opami_protect: { ui_friendly_name: "Opami Protect" } };
+    populateGuardrailProviders(providerParams);
+    populateGuardrailProviderMap(providerParams);
+    const card = PARTNER_GUARDRAIL_CARDS.find(({ id }) => id === "opami_protect");
+    const preset = GUARDRAIL_PRESETS.opami_protect;
+
+    expect(card?.providerKey).toBe(preset.provider);
+    expect(guardrail_provider_map[preset.provider]).toBe("opami_protect");
+    expect(preset.mode).toEqual(["pre_call", "post_call"]);
+    expect(preset.defaultOn).toBe(false);
+    expect(getGuardrailLogoAndName("opami_protect")).toEqual({ displayName: "Opami Protect", logo: card?.logo });
   });
 });
 

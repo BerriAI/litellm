@@ -417,4 +417,10 @@ export const GUARDRAIL_PRESETS: Record<string, GuardrailPreset> = {
     mode: ["pre_call", "post_call"],
     defaultOn: false,
   },
+  opami_protect: {
+    provider: "OpamiProtect",
+    guardrailNameSuggestion: "Opami Protect",
+    mode: ["pre_call", "post_call"],
+    defaultOn: false,
+  },
 };
