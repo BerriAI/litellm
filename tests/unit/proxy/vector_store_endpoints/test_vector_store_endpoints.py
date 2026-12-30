@@ -3812,7 +3812,7 @@ def _install_managed_vector_stores(
     from litellm.proxy import proxy_server
 
     router: Final = MagicMock() if llm_router is None else llm_router
-    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj: Final = MagicMock(post_call_failure_hook=AsyncMock(return_value=None))
     proxy_logging_obj.get_proxy_hook.side_effect = lambda name: managed if name == "managed_vector_stores" else None
     monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging_obj)
     monkeypatch.setattr(proxy_server, "llm_router", router)
@@ -3963,6 +3963,62 @@ async def test_managed_vector_store_create_answers_400_for_a_metadata_string_nes
         )
 
     assert (raised.value.code, raised.value.param) == ("400", field)
+    assert managed.calls == []
+
+
+@pytest.mark.asyncio
+async def test_managed_vector_store_create_refuses_a_key_whose_enforced_param_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import Response
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import ProxyException
+    from litellm.proxy.vector_store_endpoints.endpoints import vector_store_create
+
+    managed: Final = _RecordingManagedVectorStores()
+    _install_managed_vector_stores(monkeypatch, managed)
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+
+    with pytest.raises(ProxyException) as raised:
+        await vector_store_create(
+            request=_vector_store_create_request({"name": "docs", "target_model_names": "embed-a"}),
+            fastapi_response=Response(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", metadata={"enforced_params": ["user"]}),
+        )
+
+    assert "param=user" in raised.value.message
+    assert managed.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("hook_installed", "router_installed", "expected_detail"),
+    [(False, True, "Managed vector stores not configured"), (True, False, "LLM Router not initialized")],
+    ids=["no_managed_hook", "no_router"],
+)
+async def test_managed_vector_store_create_answers_500_when_the_proxy_cannot_serve_it(
+    monkeypatch: pytest.MonkeyPatch, hook_installed: bool, router_installed: bool, expected_detail: str
+) -> None:
+    from fastapi import Response
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.vector_store_endpoints.endpoints import vector_store_create
+
+    managed: Final = _RecordingManagedVectorStores()
+    _install_managed_vector_stores(monkeypatch, managed if hook_installed else None)
+    if not router_installed:
+        monkeypatch.setattr(proxy_server, "llm_router", None)
+
+    with pytest.raises(HTTPException) as raised:
+        await vector_store_create(
+            request=_vector_store_create_request({"name": "docs", "target_model_names": "embed-a"}),
+            fastapi_response=Response(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+        )
+
+    assert raised.value.status_code == 500
+    assert expected_detail in str(raised.value.detail)
     assert managed.calls == []
 
 
