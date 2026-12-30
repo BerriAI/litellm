@@ -155,6 +155,7 @@ from litellm.router_rust.invoke.shaping import (
     non_stream_timeout,
     serves_caller_credentials,
     sole_provider,
+    without_caller_target_fields_the_deployment_does_not_opt_in,
 )
 from litellm.router_rust.invoke.slots import enter_deployment_slot, max_parallel_requests_limit
 from litellm.router_rust.invoke.streaming import (
@@ -5601,7 +5602,9 @@ class _Driver:
                 **deployment,
                 "litellm_params": with_cache_lock(params, self._cache_lock),
             }
-        request: Final = self._attempt_request(step, self._inherited_request(step, deployment, shape, requested))
+        request: Final = self._attempt_request(
+            step, self._inherited_request(step, deployment, shape, requested), deployment
+        )
         call: Final = attempt_call(
             self._core._port,  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
             self._plan,
@@ -6081,14 +6084,20 @@ class _Driver:
         return None
 
     def _attempt_request(
-        self, step: Mapping[str, object], inherited: Mapping[str, object] | None = None
+        self, step: Mapping[str, object], request: Mapping[str, object], deployment: Mapping[str, object]
     ) -> Mapping[str, object]:
-        """The request as the attempt sends it: with the params a fallback's dict target sets (``kwargs.update``)."""
-        request: Final = self._request if inherited is None else inherited
+        """The request as the attempt sends it: with the params a fallback's dict target sets (``kwargs.update``),
+        less the AWS or Vertex fields the caller set in a fallback target that the deployment does not opt in to."""
         target: Final = as_str_mapping(step.get("params"))
         if target is None:
             return request
-        params: Final = canonical_drop_params(target)
+        params: Final = (
+            without_caller_target_fields_the_deployment_does_not_opt_in(
+                self._request, canonical_drop_params(target), as_str_mapping(deployment.get("litellm_params")) or {}
+            )
+            if self._plan.kind != "search"
+            else canonical_drop_params(target)
+        )
         policy: Final = semantic_cache_policy(self._request) if "cache" in params else None
         if policy is None:
             return {**request, **params}

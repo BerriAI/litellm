@@ -1952,6 +1952,9 @@ def _unopted_fields(
     return frozenset(param for param in params if param in body and not _is_param_allowed(param, body[param], opt_ins))
 
 
+_FALLBACK_TARGET_PATH_PREFIX: Final = "fallback_target."
+
+
 def _iter_pinned_field_paths(request_body: Mapping[str, object]) -> Iterator[str]:
     yield from (param for param in _PINNED_PARAMS if param in request_body)
     for key in _NESTED_CONFIG_KEYS:
@@ -1960,8 +1963,31 @@ def _iter_pinned_field_paths(request_body: Mapping[str, object]) -> Iterator[str
             yield from (f"{key}.{param}" for param in _PINNED_PARAMS if param in nested)
 
 
+def _caller_fallback_target_bodies(request_body: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+    yield from (target for target in iter_request_fallback_targets(request_body) if isinstance(target, Mapping))
+    user_config: Final = _coerce_metadata_to_dict(request_body.get("user_config"))
+    if user_config is not None:
+        yield from _iter_user_config_fallback_targets(user_config)
+
+
 def caller_pinned_field_paths(request_body: Mapping[str, object], route: str | None) -> tuple[str, ...]:
-    return tuple(_iter_pinned_field_paths(_without_route_named_vertex_target(request_body, route)))
+    root: Final = _without_route_named_vertex_target(request_body, route)
+    target_paths: Final = chain.from_iterable(map(_iter_pinned_field_paths, _caller_fallback_target_bodies(root)))
+    return tuple(
+        dict.fromkeys(
+            chain(_iter_pinned_field_paths(root), (f"{_FALLBACK_TARGET_PATH_PREFIX}{path}" for path in target_paths))
+        )
+    )
+
+
+def caller_fallback_target_field_paths(caller_paths: frozenset[str] | None) -> frozenset[str] | None:
+    if caller_paths is None:
+        return None
+    return frozenset(
+        path.removeprefix(_FALLBACK_TARGET_PATH_PREFIX)
+        for path in caller_paths
+        if path.startswith(_FALLBACK_TARGET_PATH_PREFIX)
+    )
 
 
 def _caller_sent(path: str, caller_paths: frozenset[str] | None) -> bool:

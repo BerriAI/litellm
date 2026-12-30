@@ -3265,3 +3265,54 @@ async def test_proxy_caller_vertex_project_reaches_only_a_deployment_that_opts_i
         )
 
     assert f"/projects/{expected_project}/" in str(vertex.calls.last.request.url)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fallback_group", "caller_sent_fallbacks", "expected_project"),
+    (
+        pytest.param("router-not-opted-in", True, "configured-project", id="caller-target-to-strategy-router-tier"),
+        pytest.param("pinned", True, "configured-project", id="caller-target-to-pinned"),
+        pytest.param("router-to-opted-in-tier", True, "caller-project", id="caller-target-to-opted-in-tier"),
+        pytest.param("router-not-opted-in", False, "caller-project", id="admin-target-to-strategy-router-tier"),
+    ),
+)
+async def test_vertex_project_a_caller_sets_in_a_fallback_target_reaches_only_a_deployment_that_opts_in(
+    monkeypatch: pytest.MonkeyPatch, fallback_group: str, caller_sent_fallbacks: bool, expected_project: str
+) -> None:
+    import responses
+
+    from litellm.proxy.auth.auth_utils import caller_pinned_field_paths
+
+    fallbacks: Final = [{"model": fallback_group, "vertex_project": "caller-project"}]
+    caller_body: Final = {"model": "openai-down", **({"fallbacks": fallbacks} if caller_sent_fallbacks else {})}
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    router: Final = _pinned_and_project_opted_in_vertex_router()
+    with responses.RequestsMock(assert_all_requests_are_fired=False) as token_endpoint, respx.mock:
+        token_endpoint.add(
+            responses.POST,
+            "https://oauth2.test/_oauth/token",
+            json={"access_token": "configured-token", "token_type": "Bearer", "expires_in": 3600},
+        )
+        respx.post(url__startswith="https://api.openai.com").mock(
+            return_value=httpx.Response(500, json={"error": {"message": "down"}})
+        )
+        vertex: Final = respx.post(url__startswith="https://us-central1-aiplatform.googleapis.com").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "candidates": [{"content": {"role": "model", "parts": [{"text": "hi"}]}, "finishReason": "STOP"}],
+                    "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+                },
+            )
+        )
+        await router.acompletion(
+            model="openai-down",
+            messages=[{"role": "user", "content": "hi"}],
+            fallbacks=fallbacks,
+            metadata=_proxy_caller_metadata(),
+            proxy_server_request={"caller_pinned_fields": caller_pinned_field_paths(caller_body, "/chat/completions")},
+        )
+
+    assert f"/projects/{expected_project}/" in str(vertex.calls.last.request.url)

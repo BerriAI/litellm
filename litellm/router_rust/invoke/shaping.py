@@ -773,6 +773,24 @@ def without_caller_pinned_fields_the_target_does_not_opt_in(
     )
 
 
+def without_caller_target_fields_the_deployment_does_not_opt_in(
+    request: Mapping[str, object], target_params: Mapping[str, object], deployment_params: Mapping[str, object]
+) -> Mapping[str, object]:
+    """A fallback dict target's params without the AWS or Vertex fields a proxy caller set in its own fallback
+    targets that ``deployment_params`` does not opt in to. Targets an admin set keep every field."""
+    if request_user_api_key_auth(request) is None:
+        return target_params
+    from litellm.proxy.auth.auth_utils import caller_fallback_target_field_paths, without_unopted_pinned_fields
+    from litellm.proxy.proxy_server import current_general_settings
+
+    return without_unopted_pinned_fields(
+        target_params,
+        deployment_params,
+        current_general_settings(),
+        caller_fallback_target_field_paths(_caller_pinned_field_paths(request)),
+    )
+
+
 def _caller_pinned_field_paths(request: Mapping[str, object]) -> frozenset[str] | None:
     proxy_request: Final = as_str_mapping(request.get("proxy_server_request"))
     recorded: Final = proxy_request.get("caller_pinned_fields") if proxy_request is not None else None
