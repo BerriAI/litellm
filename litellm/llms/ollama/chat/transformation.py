@@ -4,7 +4,7 @@ import time
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from dataclasses import replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Protocol, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, cast
 
 from httpx._models import Headers, Response
 from pydantic import BaseModel, TypeAdapter
@@ -205,6 +205,8 @@ class OllamaChatConfig(BaseConfig):
     - `template` (string): the full prompt or prompt template (overrides what is defined in the Modelfile)
     """
 
+    _route: ClassVar[str] = "ollama_chat"
+
     mirostat: int | None = None
     mirostat_eta: float | None = None
     mirostat_tau: float | None = None
@@ -366,7 +368,7 @@ class OllamaChatConfig(BaseConfig):
         function_name: Final = optional_params.pop("function_name", None)
         litellm_params["function_name"] = function_name
         tools: Final = optional_params.pop("tools", None)
-        reject_input_audio("ollama_chat", messages, litellm_params)
+        reject_input_audio(self._route, messages, litellm_params)
 
         split_ids_by_message: Final = split_tool_use_ids_per_message(
             messages, concatenated_argument_object_count, str, "_"
@@ -520,8 +522,8 @@ class OllamaChatConfig(BaseConfig):
             if _message.tool_calls:
                 model_response.choices[0].finish_reason = "tool_calls"
         model_response.created = int(time.time())
-        model_response.model = "ollama_chat/" + model
-        set_hidden_param(model_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "ollama_chat/")
+        model_response.model = f"{self._route}/{model}"
+        set_hidden_param(model_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, f"{self._route}/")
         prompt_eval_count: Final = response_fields.get("prompt_eval_count")
         prompt_tokens: Final = (
             prompt_eval_count

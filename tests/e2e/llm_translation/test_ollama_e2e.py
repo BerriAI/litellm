@@ -1,9 +1,12 @@
 """Ollama behind the proxy on /chat/completions, /v1/messages and /v1/responses.
 
 Ollama has two litellm routes with different tool plumbing: `ollama_chat/` calls
-/api/chat and forwards native tools, while `ollama/` calls /api/generate, which
-has no tools field, so litellm prompts the model for a JSON function call and
-turns that JSON back into a tool call. Each route runs the same conversation
+/api/chat and forwards native tools. `ollama/` does the same when the model lists
+tool support, unless the request forces a call or asks for a reply format. Those
+requests go to /api/generate, which has no tools field, so litellm prompts the
+model for a JSON function call and turns that JSON back into a tool call. A forced
+first turn followed by a tool result therefore covers both paths on `ollama/`.
+Each route runs the same conversation
 contract as the conversational matrix on every surface, through the matrix's
 SDK-backed surfaces, plus a streamed tool call on chat completions, the shape
 coding agents such as OpenCode consume.
