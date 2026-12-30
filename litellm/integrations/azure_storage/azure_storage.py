@@ -493,23 +493,22 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         """With Entra ID a flush used to send nothing after its first failed upload, so the logs after one are
         sent the way a retry is, and never write over a file that is already stored. Such a log may still replace
         the empty file that a failed try of an older log of its file left"""
-        after_a_failure: Final = not self.azure_storage_account_key and any(
-            log is not None and log.first_failed_at is not None for log in earlier
-        )
+        after_a_failure: Final = not self.azure_storage_account_key and any(log is not None for log in earlier)
         tried: Final = not (after_a_failure and _storage_is_failing(earlier))
         file_path: Final = self._file_path_of(item)
+        skipped: Final = tried and file_path in self._files_being_written
         left_by_an_older_try: Final = (
             held.created_etag for held in self._held if self._file_path_of(held) == file_path
         )
         log: Final = (
             replace(item, first_failed_at=self._clock(), created_etag=next(left_by_an_older_try, None))
-            if after_a_failure and tried
+            if after_a_failure
             else item
         )
         kept: Final = await self._upload_or_keep(log) if tried else log
         if kept is not None:
             self._hold(kept, tried)
-        return kept
+        return None if skipped else kept
 
     def _hold(self, log: AzureStorageLogQueueItem, tried: bool) -> None:
         """A failed try may have reached storage, and an older log of the same file sent after it would write over
@@ -517,8 +516,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         subclass's own upload method may not make, so its failed log is dropped as before"""
         if not self._uploads_with_the_stock_methods():
             return
-        if tried:
-            self._forget_older_logs_of(log)
+        self._forget_older_logs_of(log)
         self._held.append(log if tried else replace(log, first_failed_at=self._clock()))
         self._dropped_over_the_limit += len(self._held[:-_MAX_LOGS_HELD_FOR_RETRY])
         del self._held[:-_MAX_LOGS_HELD_FOR_RETRY]
