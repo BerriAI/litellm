@@ -1,132 +1,189 @@
-"""Regression tests for GuardrailReceiptEmitter.
-
-Mutation targets:
-- Removing the signature means the receipt cannot be verified -> test_receipt_signature_is_valid fails
-- Dropping the request_sha256 field -> test_receipt_contains_expected_fields fails
-- Using unsorted JSON for signing -> test_receipt_signature_is_valid fails (signature over different bytes)
-- Skipping emission when no guardrail_information -> test_no_receipt_when_no_guardrail_information passes
-"""
-
 import base64
 import hashlib
 import json
-import os
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
+from typing import Final
 
 import pytest
-
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from fastapi import HTTPException
 
-from litellm.integrations.guardrail_receipt_emitter import GuardrailReceiptEmitter, _canonical
+import litellm
+from litellm.integrations.custom_guardrail import CustomGuardrail, log_guardrail_information
+from litellm.integrations.guardrail_receipt_emitter import GuardrailReceiptEmitter
+from litellm.litellm_core_utils.custom_logger_registry import CustomLoggerRegistry
+from litellm.litellm_core_utils.litellm_logging import _init_custom_logger_compatible_class
+from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.utils import ModelResponse
+
+_KEY: Final = Ed25519PrivateKey.generate()
+_SEED_B64: Final = base64.urlsafe_b64encode(_KEY.private_bytes_raw()).decode()
+_MESSAGES: Final = ({"role": "user", "content": "héllo, my card is 4111"},)
 
 
-def _make_keypair():
-    private_key = Ed25519PrivateKey.generate()
-    seed = private_key.private_bytes_raw()
-    signing_key_b64 = base64.urlsafe_b64encode(seed).decode()
-    public_key_bytes = private_key.public_key().public_bytes_raw()
-    return signing_key_b64, public_key_bytes
+def _sha256_of(value: object) -> str:
+    text: Final = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
-def _standard_logging_object(guardrail_name: str, status: str, request: object) -> dict:
+def _verify(receipt: Mapping[str, object]) -> None:
+    unsigned: Final = {key: value for key, value in receipt.items() if key != "signature_b64"}
+    message: Final = json.dumps(unsigned, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    _KEY.public_key().verify(base64.urlsafe_b64decode(str(receipt["signature_b64"])), message)
+
+
+class _Guardrail(CustomGuardrail):
+    def __init__(self, name: str = "pii-guard", *, block: bool = False) -> None:
+        super().__init__(guardrail_name=name, event_hook=GuardrailEventHooks.pre_call)
+        self.block: Final = block
+
+    @log_guardrail_information
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        if self.block:
+            raise HTTPException(status_code=400, detail="blocked")
+        data["messages"][0]["content"] = "masked"
+        return data
+
+    @log_guardrail_information
+    async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+        return response
+
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        return {**inputs, "texts": ["masked"]}
+
+
+def _request(request_id: str = "call-1") -> dict[str, object]:
     return {
-        "id": "call-abc123",
-        "guardrail_information": [
-            {
-                "guardrail_name": guardrail_name,
-                "guardrail_status": status,
-                "guardrail_request": request,
-            }
-        ],
+        "litellm_call_id": request_id,
+        "model": "m",
+        "messages": [dict(message) for message in _MESSAGES],
+        "metadata": {},
     }
 
 
-def _read_receipt(receipt_dir: Path, request_id: str, guardrail_name: str) -> dict:
-    slug = guardrail_name.replace("/", "-")
-    path = receipt_dir / f"{request_id}_{slug}.json"
-    return json.loads(path.read_text())
+async def _pre_call(guardrail: _Guardrail, data: dict[str, object]) -> None:
+    await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data, call_type="completion")
 
 
-class TestGuardrailReceiptEmitter:
-    def test_receipt_contains_expected_fields(self, tmp_path: Path) -> None:
-        signing_key_b64, _ = _make_keypair()
-        emitter = GuardrailReceiptEmitter(signing_key_b64=signing_key_b64, receipt_dir=str(tmp_path))
-        slo = _standard_logging_object("my-pii-guard", "guardrail_flagged", {"text": "secret"})
-        emitter._emit(slo)  # pyright: ignore[reportArgumentType]  # test-only direct call
+@pytest.fixture
+def receipts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[], tuple[dict[str, object], ...]]]:
+    emitter: Final = GuardrailReceiptEmitter(_SEED_B64, str(tmp_path / "receipts"))
+    monkeypatch.setattr(litellm, "callbacks", [emitter])
 
-        receipt = _read_receipt(tmp_path, "call-abc123", "my-pii-guard")
-        assert receipt["request_id"] == "call-abc123"
-        assert receipt["guardrail_name"] == "my-pii-guard"
-        assert receipt["status"] == "guardrail_flagged"
-        assert len(receipt["request_sha256"]) == 64
-        assert "timestamp_utc" in receipt
-        assert "public_key_b64" in receipt
-        assert "signature_b64" in receipt
+    def written() -> tuple[dict[str, object], ...]:
+        emitter.close()
+        return tuple(json.loads(path.read_text("utf-8")) for path in sorted((tmp_path / "receipts").glob("*.json")))
 
-    def test_receipt_signature_is_valid(self, tmp_path: Path) -> None:
-        signing_key_b64, public_key_bytes = _make_keypair()
-        emitter = GuardrailReceiptEmitter(signing_key_b64=signing_key_b64, receipt_dir=str(tmp_path))
-        slo = _standard_logging_object("guard-x", "guardrail_intervened", "hello world")
-        emitter._emit(slo)  # pyright: ignore[reportArgumentType]  # test-only direct call
+    yield written
+    emitter.close()
 
-        receipt = _read_receipt(tmp_path, "call-abc123", "guard-x")
-        signature = base64.urlsafe_b64decode(receipt.pop("signature_b64") + "==")
-        payload_bytes = _canonical(receipt)
 
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-        pub = Ed25519PublicKey.from_public_bytes(public_key_bytes)
-        pub.verify(signature, payload_bytes)
+async def test_a_masked_request_gets_a_verifiable_receipt_of_what_the_guardrail_saw(receipts):
+    await _pre_call(_Guardrail("pii-gärd"), _request())
+    (receipt,) = receipts()
+    _verify(receipt)
+    assert receipt["request_id"] == "call-1"
+    assert receipt["guardrail_name"] == "pii-gärd"
+    assert receipt["guardrail_mode"] == "pre_call"
+    assert (receipt["status"], receipt["verdict"]) == ("success", "mask")
+    assert receipt["input_scope"] == "request"
+    assert receipt["input_sha256"] == _sha256_of({"messages": _MESSAGES})
 
-    def test_request_sha256_matches_canonical_request(self, tmp_path: Path) -> None:
-        signing_key_b64, _ = _make_keypair()
-        emitter = GuardrailReceiptEmitter(signing_key_b64=signing_key_b64, receipt_dir=str(tmp_path))
-        request_data = {"messages": [{"role": "user", "content": "hi"}]}
-        slo = _standard_logging_object("g", "success", request_data)
-        emitter._emit(slo)  # pyright: ignore[reportArgumentType]  # test-only direct call
 
-        receipt = _read_receipt(tmp_path, "call-abc123", "g")
-        expected = hashlib.sha256(_canonical(request_data)).hexdigest()
-        assert receipt["request_sha256"] == expected
+async def test_a_blocked_request_gets_a_receipt(receipts):
+    with pytest.raises(HTTPException):
+        await _pre_call(_Guardrail(block=True), _request())
+    (receipt,) = receipts()
+    _verify(receipt)
+    assert receipt["status"] == "guardrail_intervened"
+    assert receipt["input_sha256"] == _sha256_of({"messages": _MESSAGES})
 
-    def test_tampered_receipt_fails_verification(self, tmp_path: Path) -> None:
-        signing_key_b64, public_key_bytes = _make_keypair()
-        emitter = GuardrailReceiptEmitter(signing_key_b64=signing_key_b64, receipt_dir=str(tmp_path))
-        slo = _standard_logging_object("guard-y", "guardrail_flagged", "sensitive")
-        emitter._emit(slo)  # pyright: ignore[reportArgumentType]  # test-only direct call
 
-        receipt = _read_receipt(tmp_path, "call-abc123", "guard-y")
-        signature = base64.urlsafe_b64decode(receipt.pop("signature_b64") + "==")
-        receipt["status"] = "success"
-        tampered_bytes = _canonical(receipt)
+async def test_apply_guardrail_is_hashed_over_the_inputs_it_was_given(receipts):
+    await _Guardrail().apply_guardrail(inputs={"texts": ["secret"]}, request_data=_request(), input_type="request")
+    (receipt,) = receipts()
+    assert receipt["input_scope"] == "guardrail_inputs"
+    assert receipt["input_sha256"] == _sha256_of({"texts": ["secret"]})
 
-        from cryptography.hazmat.primitives.exceptions import InvalidSignature
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-        pub = Ed25519PublicKey.from_public_bytes(public_key_bytes)
-        with pytest.raises(InvalidSignature):
-            pub.verify(signature, tampered_bytes)
 
-    def test_no_receipt_when_no_guardrail_information(self, tmp_path: Path) -> None:
-        signing_key_b64, _ = _make_keypair()
-        emitter = GuardrailReceiptEmitter(signing_key_b64=signing_key_b64, receipt_dir=str(tmp_path))
-        emitter._emit({"id": "call-xyz", "guardrail_information": []})  # pyright: ignore[reportArgumentType]  # test-only direct call
-        assert list(tmp_path.iterdir()) == []
+async def test_a_post_call_check_is_hashed_over_the_request_and_the_response(receipts):
+    response: Final = ModelResponse()
+    await _Guardrail().async_post_call_success_hook(data=_request(), user_api_key_dict=None, response=response)
+    (receipt,) = receipts()
+    assert receipt["input_scope"] == "request_and_response"
+    assert receipt["input_sha256"] == _sha256_of(
+        {"request": {"messages": _MESSAGES}, "response": response.model_dump(mode="json", exclude_none=True)}
+    )
 
-    def test_no_receipt_when_signing_key_unset(self, tmp_path: Path) -> None:
-        emitter = GuardrailReceiptEmitter(signing_key_b64=None, receipt_dir=str(tmp_path))
-        slo = _standard_logging_object("g", "guardrail_flagged", "data")
-        emitter._emit(slo)  # pyright: ignore[reportArgumentType]  # test-only direct call
-        assert list(tmp_path.iterdir()) == []
 
-    def test_one_receipt_file_per_guardrail_entry(self, tmp_path: Path) -> None:
-        signing_key_b64, _ = _make_keypair()
-        emitter = GuardrailReceiptEmitter(signing_key_b64=signing_key_b64, receipt_dir=str(tmp_path))
-        slo = {
-            "id": "call-multi",
-            "guardrail_information": [
-                {"guardrail_name": "guard-a", "guardrail_status": "success", "guardrail_request": "x"},
-                {"guardrail_name": "guard-b", "guardrail_status": "guardrail_flagged", "guardrail_request": "y"},
-            ],
-        }
-        emitter._emit(slo)  # pyright: ignore[reportArgumentType]  # test-only direct call
-        files = {p.name for p in tmp_path.iterdir()}
-        assert files == {"call-multi_guard-a.json", "call-multi_guard-b.json"}
+async def test_every_decision_of_one_guardrail_on_one_request_keeps_its_own_receipt(receipts):
+    data: Final = _request()
+    await _pre_call(_Guardrail(), data)
+    await _Guardrail().async_post_call_success_hook(data=data, user_api_key_dict=None, response=ModelResponse())
+    assert {receipt["guardrail_mode"] for receipt in receipts()} == {"pre_call", "post_call"}
+
+
+@pytest.mark.parametrize("request_id", ["../../escaped", "..\\..\\escaped", "/etc/escaped", "C:\\escaped", "a" * 5000])
+async def test_a_caller_chosen_request_id_cannot_leave_the_receipt_folder(receipts, tmp_path, request_id):
+    await _pre_call(_Guardrail(), _request(request_id))
+    (receipt,) = receipts()
+    assert receipt["request_id"] == request_id
+    assert {path.parent for path in tmp_path.rglob("*") if path.is_file()} == {tmp_path / "receipts"}
+
+
+async def test_a_changed_receipt_fails_verification(receipts):
+    await _pre_call(_Guardrail(), _request())
+    (receipt,) = receipts()
+    with pytest.raises(InvalidSignature):
+        _verify({**receipt, "status": "guardrail_intervened"})
+
+
+async def test_an_input_that_cannot_be_hashed_is_reported_as_missing_and_the_guardrail_still_runs(receipts):
+    data: Final = {**_request(), "tools": [object()]}
+    await _pre_call(_Guardrail(), data)
+    (receipt,) = receipts()
+    _verify(receipt)
+    assert receipt["input_sha256"] is None
+    assert data["messages"] == [{"role": "user", "content": "masked"}]
+
+
+async def test_a_streamed_response_is_left_unread(receipts):
+    stream: Final = iter(("a", "b"))
+    await _Guardrail().async_post_call_success_hook(data=_request(), user_api_key_dict=None, response=stream)
+    assert tuple(stream) == ("a", "b")
+    assert receipts()[0]["input_sha256"] is None
+
+
+async def test_a_folder_that_cannot_be_written_does_not_break_the_guardrail(tmp_path, monkeypatch):
+    blocked: Final = tmp_path / "a-file"
+    blocked.write_text("")
+    emitter: Final = GuardrailReceiptEmitter(_SEED_B64, str(blocked))
+    monkeypatch.setattr(litellm, "callbacks", [emitter])
+    data: Final = _request()
+    await _pre_call(_Guardrail(), data)
+    emitter.close()
+    assert data["messages"] == [{"role": "user", "content": "masked"}]
+
+
+async def test_nothing_is_written_when_the_callback_is_not_configured(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LITELLM_GUARDRAIL_RECEIPT_SIGNING_KEY", _SEED_B64)
+    monkeypatch.setattr(litellm, "callbacks", [])
+    await _pre_call(_Guardrail(), _request())
+    assert tuple(tmp_path.iterdir()) == ()
+
+
+def test_a_missing_signing_key_is_an_error_instead_of_silently_writing_nothing(monkeypatch):
+    monkeypatch.delenv("LITELLM_GUARDRAIL_RECEIPT_SIGNING_KEY", raising=False)
+    with pytest.raises(ValueError, match="LITELLM_GUARDRAIL_RECEIPT_SIGNING_KEY"):
+        GuardrailReceiptEmitter()
+
+
+def test_the_config_name_builds_one_emitter(monkeypatch):
+    monkeypatch.setenv("LITELLM_GUARDRAIL_RECEIPT_SIGNING_KEY", _SEED_B64)
+    first: Final = _init_custom_logger_compatible_class("guardrail_receipts", None, None, {})
+    assert isinstance(first, GuardrailReceiptEmitter)
+    assert _init_custom_logger_compatible_class("guardrail_receipts", None, None, {}) is first
+    assert CustomLoggerRegistry.get_callback_str_from_class_type(GuardrailReceiptEmitter) == "guardrail_receipts"

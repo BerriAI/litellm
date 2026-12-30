@@ -145,6 +145,7 @@ from litellm.integrations.custom_logger_v2.outcomes import Patch
 from litellm.integrations.custom_logger_v2.rust import RustLogger
 from litellm.integrations.custom_logger_v2.selection import RequestSelection
 from litellm.integrations.deepeval.deepeval import DeepEvalLogger
+from litellm.integrations.guardrail_receipt_emitter import GuardrailReceiptEmitter
 from litellm.integrations.langtrace import langtrace_trace_endpoint
 from litellm.integrations.mlflow import MlflowLogger
 from litellm.integrations.sqs import SQSLogger
@@ -8289,6 +8290,14 @@ def build_custom_logger_compatible_class(
         _s3_v2_logger: Final = S3V2Logger()
         _in_memory_loggers.append(_s3_v2_logger)
         return _s3_v2_logger
+    elif logging_integration == "guardrail_receipts":
+        for callback in _in_memory_loggers:
+            if isinstance(callback, GuardrailReceiptEmitter):
+                return callback
+
+        receipt_emitter: Final = GuardrailReceiptEmitter()
+        _in_memory_loggers.append(receipt_emitter)
+        return receipt_emitter
     elif logging_integration == "clickhouse":
         for callback in _in_memory_loggers:
             if isinstance(callback, ClickHouseSpendLogger):
@@ -9148,6 +9157,10 @@ def get_custom_logger_compatible_class(
 
             for callback in _in_memory_loggers:
                 if isinstance(callback, S3V2Logger):
+                    return callback
+        elif logging_integration == "guardrail_receipts":
+            for callback in _in_memory_loggers:
+                if isinstance(callback, GuardrailReceiptEmitter):
                     return callback
         elif logging_integration == "clickhouse":
             for callback in _in_memory_loggers:
