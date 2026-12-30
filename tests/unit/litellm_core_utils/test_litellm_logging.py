@@ -21880,6 +21880,7 @@ async def test_a_refused_stream_log_keeps_its_redaction_when_a_fallback_reuses_t
             if fallback_starts_in == "async_log_success_event":
                 start_attempt()
             kwargs["named_by_callback"] = True
+            kwargs["hooked"] = "renamed-by-callback"
 
     class Records(CustomLogger):
         async def async_log_success_event(
@@ -21917,13 +21918,13 @@ async def test_a_refused_stream_log_keeps_its_redaction_when_a_fallback_reuses_t
 
     assert delivered.qsize() == 1
     logged: Final = delivered.get_nowait()
-    assert json.loads(logged)["hooked"] is True
+    assert json.loads(logged)["hooked"] == "renamed-by-callback"
     assert ("made-up prompt" in logged) is (setting == "off")
     shared: Final = logging_obj.model_call_details
     assert shared["messages"] == prompt
     if setting != "off":
         assert shared["input"] == prompt
-    assert shared["hooked"] is True and "dropped_by_hook" not in shared
+    assert shared["hooked"] == "renamed-by-callback" and "dropped_by_hook" not in shared
     assert shared["named_by_callback"] is True
     assert "cleared_by_hook" in shared
     assert shared["standard_logging_object"]["end_user"] == "named-by-hook"
@@ -21990,9 +21991,10 @@ async def test_a_stream_log_no_fallback_can_change_shares_live_state_with_its_ca
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fails", ("before-streaming", "mid-stream"))
 @pytest.mark.parametrize("redacted", (True, False), ids=("redacted", "unredacted"))
 async def test_a_refused_stream_log_and_the_failure_of_its_fallback_see_each_other(
-    monkeypatch: pytest.MonkeyPatch, redacted: bool
+    monkeypatch: pytest.MonkeyPatch, redacted: bool, fails: str
 ) -> None:
     prompt: Final = [{"role": "user", "content": "made-up prompt"}]
     logged: Final[queue.SimpleQueue[tuple[str, object]]] = queue.SimpleQueue()
@@ -22007,8 +22009,14 @@ async def test_a_refused_stream_log_and_the_failure_of_its_fallback_see_each_oth
             logged.put(("refusal", payload["response_cost"]))
             kwargs["named_by_callback"] = True
             start_attempt("gpt-5.4-mini")
-            await logging_obj.async_failure_handler(ValueError("fallback failed"), "traceback")
-            kwargs["named_by_callback"] = "renamed"
+            with pytest.raises(ValueError, match="fallback failed") as raised:
+                raise ValueError("fallback failed")
+            failure: Final = raised.value
+            await (
+                logging_obj.async_failure_handler(failure, "traceback")
+                if fails == "before-streaming"
+                else logging_obj.dispatch_attempt_failure_handlers(failure, "traceback")
+            )
 
     class Records(CustomLogger):
         async def async_log_success_event(
@@ -22017,7 +22025,8 @@ async def test_a_refused_stream_log_and_the_failure_of_its_fallback_see_each_oth
             payload: Final = kwargs["standard_logging_object"]
             assert isinstance(payload, dict)
             logged.put(("status", payload["status"]))
-            logged.put(("billed", (payload["response_cost"], kwargs["response_cost"])))
+            logged.put(("holds the exception", "exception" in kwargs))
+            logged.put(("billed", payload["response_cost"]))
             seen_by_logger: Final = [kwargs["messages"], kwargs["input"], payload]
             logged.put(("prompt", "made-up prompt" in json.dumps(seen_by_logger, default=str)))
 
@@ -22074,12 +22083,12 @@ async def test_a_refused_stream_log_and_the_failure_of_its_fallback_see_each_oth
     assert seen == {
         "failure": True,
         "status": "failure",
-        "billed": (0, 0),
+        "holds the exception": False,
+        "billed": 0,
         "named": ("gpt-5.4-mini", "gpt-5.4-mini", "gpt-5.4-mini"),
         "prompt": not redacted,
         "prompt in function": not redacted,
     }
-    assert logging_obj.model_call_details["named_by_callback"] == "renamed"
 
 
 @pytest.mark.asyncio

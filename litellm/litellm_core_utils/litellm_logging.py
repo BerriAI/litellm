@@ -4281,6 +4281,15 @@ class Logging(LiteLLMLoggingBaseClass):
         )
         self._refusal_log = (log, after)
 
+    def _hand_failure_to_refusal_log(self, failed: Mapping[str, object]) -> None:
+        """A refusal's log that a failed fallback overtakes bills and names that failure, redacted or not."""
+        if self._refusal_log is None:
+            return
+        details: Final = {**failed}
+        _ = details.pop("exception", None)
+        _ = redact_message_input_output_from_logging(model_call_details=details, result=None)
+        self._refusal_log[0].model_call_details.update(details)
+
     def failure_callbacks_blocked_for_attempt(self) -> bool:
         current_marker: Final = self._model_call_details_view.get("current_attempt_api_call_start_time")
         logged_marker: Final = self._model_call_details_view.get("async_failure_logged_attempt")
@@ -4371,6 +4380,7 @@ class Logging(LiteLLMLoggingBaseClass):
     def dispatch_attempt_failure_handlers(
         self, exception: Exception, traceback_exception: str
     ) -> Coroutine[None, None, None]:
+        self._share_refusal_log_changes()
         shared_payload: Final = self.model_call_details.get("standard_logging_object")
         attempt_marker: Final = self.model_call_details.get("current_attempt_api_call_start_time")
         attempt: Final = self.attempt_scoped_copy()
@@ -4384,6 +4394,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 and same_attempt_marker(current_marker, attempt_marker)
             ):
                 self.model_call_details["standard_logging_object"] = attempt_payload
+                self._hand_failure_to_refusal_log(attempt.model_call_details)
 
         attempt._on_failure_payload_built = publish
 
@@ -6811,9 +6822,7 @@ class Logging(LiteLLMLoggingBaseClass):
             if failure_payload is not None and should_redact_message_logging(self.model_call_details)
             else failure_payload
         )
-        # Building the payload redacted the shared details, so without one they may still hold the fallback's request
-        if self._refusal_log is not None and failure_payload is not None:
-            self._refusal_log[0].model_call_details.update(self.model_call_details)
+        self._hand_failure_to_refusal_log(self.model_call_details)
         self.model_call_details = call_details_for_callbacks(self.model_call_details)
         return start_time, end_time
 
