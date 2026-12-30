@@ -1,6 +1,7 @@
 from collections.abc import AsyncIterator, Collection, Iterator, Mapping, Sequence
 from functools import cached_property
 from typing import TYPE_CHECKING, ClassVar, Final
+from urllib.parse import urlsplit
 
 from httpx import Response
 from pydantic import ConfigDict, TypeAdapter, ValidationError, with_config
@@ -14,10 +15,10 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
     inline_remote_image_urls,
     inline_remote_media,
 )
-from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.chat.transformation import ChatCallTarget
 from litellm.llms.ollama.chat.transformation import OllamaChatCompletionResponseIterator, OllamaChatConfig
-from litellm.llms.ollama.common_utils import OllamaModelInfo, convert_image, server_lists_tools_for_model
+from litellm.llms.ollama.common_utils import convert_image, server_lists_tools_for_model
 from litellm.llms.ollama.completion.transformation import OllamaConfig, generate_api_base
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse, ModelResponseStream, generate_id
@@ -145,7 +146,7 @@ class OllamaNativeToolsConfig(OllamaChatConfig):
         litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
-        return join_api_base(OllamaModelInfo.get_server_api_base(api_base), "api/chat")
+        return ensure_api_route(_ollama_server(api_base), "api/chat")
 
     def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
         return OllamaConfig().resolve_chat_call_target(target)
@@ -171,6 +172,11 @@ class OllamaNativeToolsResponseIterator(OllamaChatCompletionResponseIterator):
             _with_tool_call_ids(chunk)
         )
         return parsed.model_copy(update={"id": self.response_id})
+
+
+def _ollama_server(api_base: str | None) -> str:
+    base: Final = generate_api_base(api_base).rstrip("/")
+    return base.removesuffix("/api/generate") if urlsplit(base).path.endswith("/api/generate") else base
 
 
 def _with_tool_call_ids(chunk: dict[str, object]) -> dict[str, object]:  # mutable-ok: base iterator signature
@@ -254,5 +260,4 @@ def native_tools_config(
         return None
     if model in (custom_prompts or litellm.custom_prompt_dict):  # pyright: ignore[reportUnknownMemberType]  # bare dict
         return None
-    server: Final = OllamaModelInfo.get_server_api_base(generate_api_base(api_base))
-    return OllamaNativeToolsConfig() if server_lists_tools_for_model(model, server, bearer) else None
+    return OllamaNativeToolsConfig() if server_lists_tools_for_model(model, _ollama_server(api_base), bearer) else None

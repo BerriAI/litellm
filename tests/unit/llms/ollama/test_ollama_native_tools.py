@@ -376,16 +376,17 @@ def test_the_tool_lookup_and_the_native_request_send_the_deployments_own_credent
     assert chat.calls.last.request.headers.get("authorization") == authorization
 
 
-@pytest.mark.parametrize("suffix", ["", "/", "/api/generate", "/api/generate/", "/api/chat"])
+@pytest.mark.parametrize("prefix", ["", "/prefix", "/v1"])
+@pytest.mark.parametrize("suffix", ["", "/", "/api/generate", "/api/generate/"])
 def test_a_native_request_reaches_the_chat_endpoint_from_any_api_base_the_route_takes(
-    respx_mock: respx.MockRouter, suffix: str
+    respx_mock: respx.MockRouter, prefix: str, suffix: str
 ) -> None:
-    respx_mock.post(f"{_SERVER}/prefix/api/show").respond(json={"capabilities": ["tools"]})
-    chat: Final = respx_mock.post(f"{_SERVER}/prefix/api/chat").respond(
+    respx_mock.post(f"{_SERVER}{prefix}/api/show").respond(json={"capabilities": ["tools"]})
+    chat: Final = respx_mock.post(f"{_SERVER}{prefix}/api/chat").respond(
         json={"model": "m", "message": {"role": "assistant", "content": "hi"}, "done": True}
     )
 
-    litellm.completion(model=_MODEL, messages=[_QUESTION], tools=[_WEATHER_TOOL], api_base=f"{_SERVER}/prefix{suffix}")
+    litellm.completion(model=_MODEL, messages=[_QUESTION], tools=[_WEATHER_TOOL], api_base=f"{_SERVER}{prefix}{suffix}")
 
     assert chat.call_count == 1
 
