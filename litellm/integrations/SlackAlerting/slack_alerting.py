@@ -346,8 +346,10 @@ class SlackAlerting(CustomBatchLogger):
         return list(AlertType)
 
     def _configured_api_base(self, litellm_params: object) -> str | None:
-        request_params: Final = as_str_mapping(litellm_params)
-        request_metadata: Final = as_str_mapping(request_params.get("metadata")) if request_params else None
+        request_params: Final = as_str_mapping(litellm_params) or {}
+        request_metadata: Final = as_str_mapping(request_params.get("metadata")) or as_str_mapping(
+            request_params.get("litellm_metadata")
+        )
         model_info: Final = as_str_mapping(request_metadata.get("model_info")) if request_metadata else None
         deployment_id: Final = model_info.get("id") if model_info else None
         if self.llm_router is None or not isinstance(deployment_id, str):
@@ -355,7 +357,8 @@ class SlackAlerting(CustomBatchLogger):
         deployment: Final = self.llm_router.registry().deployment(deployment_id)
         if deployment is None:
             return None
-        return litellm.get_api_base(model=deployment.litellm_params.model, optional_params=deployment.litellm_params)
+        base_url: Final = (as_str_mapping(deployment.litellm_params.model_extra) or {}).get("base_url")
+        return deployment.litellm_params.api_base or (base_url if isinstance(base_url, str) else None)
 
     def _response_taking_too_long_callback_helper(
         self,
@@ -369,9 +372,8 @@ class SlackAlerting(CustomBatchLogger):
             time_difference_float: Final = time_difference.total_seconds()
             litellm_params: Final = kwargs.get("litellm_params", {})
             model: Final = str(kwargs.get("model") or "")
-            api_base: Final = self._configured_api_base(litellm_params) or litellm.get_api_base(
-                model=model, optional_params=litellm_params
-            )
+            api_base: Final = litellm.get_api_base(model=model, optional_params=litellm_params)
+            digest_api_base: Final = self._configured_api_base(litellm_params) or api_base
             messages = kwargs.get("messages", None)
             # if messages does not exist fallback to "input"
             if messages is None:
@@ -380,7 +382,7 @@ class SlackAlerting(CustomBatchLogger):
             # only use first 100 chars for alerting
             _messages: Final = str(messages)[:100]
 
-            return time_difference_float, model, api_base, _messages
+            return time_difference_float, model, api_base, digest_api_base, _messages
         except Exception as e:
             raise e
 
@@ -430,6 +432,7 @@ class SlackAlerting(CustomBatchLogger):
             time_difference_float,
             model,
             api_base,
+            digest_api_base,
             messages,
         ) = self._response_taking_too_long_callback_helper(
             kwargs=kwargs,
@@ -459,7 +462,7 @@ class SlackAlerting(CustomBatchLogger):
                 alert_type=AlertType.llm_too_slow,
                 alerting_metadata=alerting_metadata,
                 request_model=model,
-                api_base=api_base,
+                api_base=digest_api_base,
             )
 
     async def async_update_daily_reports(self, deployment_metrics: DeploymentMetrics) -> int:

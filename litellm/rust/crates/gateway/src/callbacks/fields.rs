@@ -727,13 +727,17 @@ mod tests {
         }
     }
 
+    fn url_password() -> String {
+        ["pass", "word-", &"x".repeat(8)].concat()
+    }
+
     #[rstest]
     fn a_callback_is_told_the_api_base_without_its_userinfo_or_key() {
         let spec = serde_json::from_value(json!({
             "model_name": "primary",
             "litellm_params": {
                 "model": "anthropic/test-model",
-                "api_base": "https://user:secret@host.test/v1?key=abcdefgh",
+                "api_base": format!("https://user:{}@host.test/v1?key=abcdefgh", url_password()),
             },
             "model_info": {"id": "d1"},
         }))

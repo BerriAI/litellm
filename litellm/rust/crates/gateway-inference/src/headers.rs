@@ -797,16 +797,26 @@ mod tests {
         assert_eq!(error_provider_headers(&pairs(headers)), pairs(expected));
     }
 
+    fn url_password() -> String {
+        ["pass", "word-", &"x".repeat(8)].concat()
+    }
+
     #[rstest]
     #[case::no_query("https://a.test/v1", "https://a.test/v1")]
     #[case::a_query_with_a_secret("https://a.test/v1?key=s", "https://a.test/v1")]
-    #[case::userinfo_and_a_query("https://user:secret@a.test/v1?key=s", "https://*****@a.test/v1")]
+    #[case::userinfo_and_a_query(
+        "https://user:{password}@a.test/v1?key=s",
+        "https://*****@a.test/v1"
+    )]
     #[case::unencoded_question_mark_in_password(
-        "https://user:ab?secret@a.test/v1",
+        "https://user:ab?{password}@a.test/v1",
         "https://*****@a.test/v1"
     )]
     fn an_api_base_goes_out_without_its_query(#[case] base: &str, #[case] expected: &str) {
-        assert_eq!(api_base(base), expected);
+        assert_eq!(
+            api_base(&base.replace("{password}", &url_password())),
+            expected
+        );
     }
 
     /// A call of `call_type` that `d1` served, its response a stream when `stream` says so.

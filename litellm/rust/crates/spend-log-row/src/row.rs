@@ -1228,6 +1228,10 @@ mod tests {
         );
     }
 
+    fn url_password() -> String {
+        ["pass", "word-", &"x".repeat(8)].concat()
+    }
+
     #[rstest]
     fn a_spend_row_stores_the_api_base_without_its_userinfo_or_key(
         row_builder: SpendLogRowBuilder,
@@ -1241,7 +1245,7 @@ mod tests {
                 "end_time": {"utc": "2026-11-02T00:00:00+00:00", "raw": "2026-11-02T00:00:00+00:00"},
                 "now": 1_762_041_600.0,
                 "fallback_session_id": "session-1",
-                "litellm_params": {"api_base": "https://user:secret@host.test/v1?key=abcdefgh"},
+                "litellm_params": {"api_base": format!("https://user:{}@host.test/v1?key=abcdefgh", url_password())},
                 "kwargs": {"model": "gpt-4o-mini", "custom_llm_provider": "openai"},
             })
             .to_string(),

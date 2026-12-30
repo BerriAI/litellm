@@ -939,6 +939,11 @@ _URL_PASSWORD: Final = "pass" + "word-" + "x" * 8
         pytest.param(
             "https://host.test/v1?key=*****efg", "https://host.test/v1?key=*****efg", id="masked_key_without_its_slash"
         ),
+        pytest.param(
+            "https://host.test/v1?key=*****abcdefgh",
+            "https://host.test/v1?key=*****efgh",
+            id="raw_key_starting_with_the_mask",
+        ),
     ],
 )
 def test_mask_api_base_credentials_hides_the_userinfo_and_a_key_query(api_base: str, masked: str) -> None:

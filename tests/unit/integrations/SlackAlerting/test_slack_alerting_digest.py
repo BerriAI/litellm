@@ -105,6 +105,39 @@ class TestDigestMode(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(digested, [("https://*****@gateway.test/v1", 1), ("https://*****@gateway.test/v1", 2)])
         self.assertEqual([url_password in text for text in texts], [False, False])
 
+    async def test_a_slow_response_alert_names_the_url_the_call_went_to(self):
+        router = Router(
+            model_list=[
+                {
+                    "model_name": "gpt",
+                    "litellm_params": {"model": "openai/gpt-5.6", "api_key": "test-key"},
+                    "model_info": {"id": "openai-default"},
+                }
+            ]
+        )
+        slack_alerting = SlackAlerting(alerting=["slack"], alert_types=[AlertType.llm_too_slow], alerting_threshold=1)
+        slack_alerting.update_values(llm_router=router)
+        slack_alerting.periodic_started = True
+        started = datetime(2026, 1, 1)
+
+        await slack_alerting.response_taking_too_long_callback(
+            {
+                "model": "openai/gpt-5.6",
+                "messages": "hi",
+                "litellm_params": {
+                    "api_base": "https://api.openai.com/v1/",
+                    "metadata": {"model_info": {"id": "openai-default"}},
+                },
+            },
+            None,
+            started,
+            started + timedelta(seconds=5),
+        )
+        texts = [item["payload"]["text"] for item in slack_alerting.log_queue]
+
+        self.assertEqual(len(texts), 1)
+        self.assertIn("API Base: `https://api.openai.com/v1/`", texts[0])
+
     async def test_different_models_get_separate_digests(self):
         """Different models should produce separate digest entries."""
         await self.slack_alerting.send_alert(

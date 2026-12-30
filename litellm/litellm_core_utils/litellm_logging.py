@@ -886,6 +886,7 @@ def _prompt_management_hooks_run_without_prompt_id(
 
 
 _HOST_AND_PORT: Final = re.compile(r"(?:\[[^\]]*\]|[^:\[\]]*)(?::[0-9]*)?")
+_MASKED_KEY_VALUE: Final = re.compile(r"\*{5}.{0,4}")
 
 
 def mask_url_userinfo(url: str) -> str:
@@ -903,7 +904,7 @@ def mask_api_base_credentials(api_base: str) -> str:
     if "key=" not in masked:
         return masked
     key_end: Final = masked.find("key=") + 4
-    if masked.startswith("*****", key_end):
+    if _MASKED_KEY_VALUE.fullmatch(masked, key_end):
         return masked
     return masked[:key_end] + "*" * 5 + masked[-4:]
 

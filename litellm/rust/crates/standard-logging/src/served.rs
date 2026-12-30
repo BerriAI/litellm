@@ -73,13 +73,15 @@ fn is_host_and_port(authority: &str) -> bool {
 }
 
 /// `mask_api_base_credentials(api_base)`: the userinfo is masked by [`mask_url_userinfo`], then a
-/// `key=` query value not masked already is cut down to its last four characters.
+/// `key=` query value is cut down to its last four characters, unless it already is `*****` and
+/// at most four more characters, which is what that cut leaves.
 pub fn mask_api_base_credentials(api_base: &str) -> String {
     let masked = mask_url_userinfo(api_base);
     let Some(at) = masked.find("key=") else {
         return masked;
     };
-    if masked[at + 4..].starts_with("*****") {
+    let key_value = &masked[at + 4..];
+    if key_value.starts_with("*****") && key_value.chars().count() <= 9 {
         return masked;
     }
     let tail_start = masked
@@ -198,6 +200,10 @@ mod tests {
         assert_eq!(reconstruct_model_name(model, provider, deployment), logged);
     }
 
+    fn url_password() -> String {
+        ["pass", "word-", &"x".repeat(8)].concat()
+    }
+
     #[rstest]
     #[case::none(None, "")]
     #[case::one_slash(Some("https://api.anthropic.com/"), "https://api.anthropic.com")]
@@ -210,17 +216,17 @@ mod tests {
         Some("https://g.test/v1?key=credential-value"),
         "https://g.test/v1?key=*****alue"
     )]
-    #[case::user_and_password(Some("https://user:secret@h.test/v1"), "https://*****@h.test/v1")]
+    #[case::user_and_password(Some("https://user:{password}@h.test/v1"), "https://*****@h.test/v1")]
     #[case::token_as_username(Some("https://secret@h.test/v1"), "https://*****@h.test/v1")]
     #[case::userinfo_and_a_key(
-        Some("https://user:secret@h.test/v1?key=abcdefgh"),
+        Some("https://user:{password}@h.test/v1?key=abcdefgh"),
         "https://*****@h.test/v1?key=*****efgh"
     )]
     #[case::at_sign_in_the_path(Some("https://h.test/v1/a@b"), "https://h.test/v1/a@b")]
     #[case::ipv6_host_and_port(Some("http://[::1]:8000/v1"), "http://[::1]:8000/v1")]
     #[case::single_label_host_and_port(Some("http://vllm:8000/v1/a@b"), "http://vllm:8000/v1/a@b")]
     #[case::unencoded_slash_in_password(
-        Some("https://user:ab/secret@h.test/v1"),
+        Some("https://user:ab/{password}@h.test/v1"),
         "https://*****@h.test/v1"
     )]
     #[case::empty(Some(""), "")]
@@ -233,11 +239,16 @@ mod tests {
         Some("https://h.test/v1?key=*****efg"),
         "https://h.test/v1?key=*****efg"
     )]
+    #[case::raw_key_starting_with_the_mask(
+        Some("https://h.test/v1?key=*****abcdefgh"),
+        "https://h.test/v1?key=*****efgh"
+    )]
     fn the_api_base_is_masked_then_loses_its_trailing_slash(
         #[case] sent_to: Option<&str>,
         #[case] logged: &str,
     ) {
-        assert_eq!(api_base(sent_to), logged);
+        let sent_to = sent_to.map(|url| url.replace("{password}", &url_password()));
+        assert_eq!(api_base(sent_to.as_deref()), logged);
     }
 
     #[rstest]
