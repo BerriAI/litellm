@@ -1,9 +1,11 @@
 from dataclasses import dataclass
-from typing import TypeAlias
+from importlib.metadata import PackageNotFoundError, version
+from typing import Final, TypeAlias
 
 from typing_extensions import assert_never
 
-from litellm._version import UNKNOWN
+from litellm._version import UNKNOWN, WHEEL_VERSION
+from litellm._version import version as sdk_version
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +29,19 @@ class OtherRelease:
 
 
 Verdict: TypeAlias = SameRelease | UnknownSdkRelease | NoRuntime | OtherRelease
+
+
+def _installed_runtime() -> str | None:
+    try:
+        return version("litellm-runtime")
+    except PackageNotFoundError:
+        return None
+
+
+def check_runtime(runtime_wheel: str | None) -> ImportError | None:
+    use_metadata: Final = WHEEL_VERSION is None and runtime_wheel is None
+    runtime: Final = _installed_runtime() if use_metadata else runtime_wheel
+    return refusal(sdk_version, judge(sdk_version, runtime))
 
 
 def judge(sdk: str, runtime: str | None) -> Verdict:
