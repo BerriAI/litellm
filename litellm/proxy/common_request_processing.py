@@ -113,7 +113,6 @@ from litellm.litellm_core_utils.cloud_storage_security import (
 )
 from litellm.litellm_core_utils.core_helpers import (
     FinishEvidence,
-    as_str_mapping,
     attribute_or_none,
     finish_evidence_of,
     finite_cost,
@@ -249,10 +248,7 @@ from litellm.proxy.common_utils.sse_keepalive import (
     seal_open_sse_frame,
     wrap_sse_stream_with_keepalive_pings,
 )
-from litellm.proxy.container_endpoints.ownership import (
-    CodeInterpreterSandbox,
-    refuse_code_interpreter_containers_the_key_may_not_use,
-)
+from litellm.proxy.container_endpoints.ownership import refuse_code_interpreter_containers_the_key_may_not_use
 from litellm.proxy.dd_span_tagger import DDSpanTagger
 from litellm.proxy.guardrails.auto_router_compression import arm_pre_call as _arm_auto_router_compression
 from litellm.proxy.hooks.model_capacity_native import NativeDynamicRateLimiter
@@ -1545,49 +1541,15 @@ async def refuse_response_vector_stores_the_key_may_not_use(
         await managed_files.check_responses_vector_store_access(data, user_api_key_dict)
 
 
-_FALLBACK_FIELDS: Final = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
-_REROUTING_REQUEST_FIELDS: Final = (*_FALLBACK_FIELDS, "models", "model_list", "user_config")
-
-
-def _active_code_interpreter_sandbox() -> CodeInterpreterSandbox | None:
+def _code_interpreter_tools_sandboxed_on_every_provider() -> bool:
     from litellm.integrations.code_interpreter_interception.handler import CodeInterpreterInterceptionLogger
 
-    interceptions: Final = tuple(
-        callback
+    return any(
+        isinstance(callback, CodeInterpreterInterceptionLogger)
+        and callback.enabled
+        and callback.enabled_providers is None
         for callback in litellm.callbacks
-        if isinstance(callback, CodeInterpreterInterceptionLogger) and callback.enabled
     )
-    if not interceptions:
-        return None
-    if any(interception.enabled_providers is None for interception in interceptions):
-        return CodeInterpreterSandbox(providers=None)
-    return CodeInterpreterSandbox(
-        providers=frozenset(chain.from_iterable(interception.enabled_providers or () for interception in interceptions))
-    )
-
-
-def _request_may_fall_back(data: Mapping[str, object], llm_router: Router | None) -> bool:
-    override: Final = as_str_mapping(data.get("router_settings_override")) or {}
-    router_settings: Final = llm_router.settings() if llm_router is not None else None
-    return (
-        any(data.get(field) for field in _REROUTING_REQUEST_FIELDS)
-        or any(override.get(field) for field in _FALLBACK_FIELDS)
-        or (
-            router_settings is not None
-            and any(_DECODED_JSON.validate_python(getattr(router_settings, field)) for field in _FALLBACK_FIELDS)
-        )
-    )
-
-
-def code_interpreter_sandbox_for(
-    route_type: str, data: Mapping[str, object], llm_router: Router | None
-) -> CodeInterpreterSandbox | None:
-    if route_type not in {"aresponses", "acompletion"}:
-        return None
-    sandbox: Final = _active_code_interpreter_sandbox()
-    if sandbox is None or sandbox.providers is None:
-        return sandbox
-    return None if _request_may_fall_back(data, llm_router) else sandbox
 
 
 async def resolve_per_request_model_group_alias(
@@ -4174,33 +4136,30 @@ class ProxyBaseLLMRequestProcessing:
         if isinstance(prepared_model, str):
             self.data["model"] = global_then_key_alias_target(prepared_model, user_api_key_dict)
 
-        routing_request: Final = _REQUEST_FIELDS.validate_python(self.data)
-        hierarchical_updates: Final[Mapping[str, object]] = (
-            await hierarchical_router_settings_updates(
-                requested_model=routing_request.get("model"),
-                user_api_key_dict=user_api_key_dict,
-                llm_router=llm_router,
-                proxy_config=proxy_config,
-                proxy_logging_obj=proxy_logging_obj,
-                apply_model_group_alias=True,
+        if llm_router is not None and proxy_config is not None:
+            self.data.update(
+                await hierarchical_router_settings_updates(
+                    requested_model=self.data.get("model"),
+                    user_api_key_dict=user_api_key_dict,
+                    llm_router=llm_router,
+                    proxy_config=proxy_config,
+                    proxy_logging_obj=proxy_logging_obj,
+                    apply_model_group_alias=True,
+                )
             )
-            if llm_router is not None and proxy_config is not None
-            else MappingProxyType({})
-        )
-        self.data.update(hierarchical_updates)
 
-        aliased_model: Final = self.data.get("model")
         if route_type in {"aresponses", "_aresponses_websocket", "acompletion"}:
             from litellm.proxy.proxy_server import llm_router as proxy_llm_router
 
-            routing_fields: Final = {**routing_request, **hierarchical_updates}
-            routing_router: Final = llm_router if llm_router is not None else proxy_llm_router
             await refuse_code_interpreter_containers_the_key_may_not_use(
-                routing_fields,
+                _REQUEST_FIELDS.validate_python(self.data),  # pyright: ignore[reportUnknownMemberType]  # the post-alias request
                 user_api_key_dict,
-                routing_router,
-                code_interpreter_sandbox_for(route_type, routing_fields, routing_router),
+                llm_router if llm_router is not None else proxy_llm_router,
+                top_level_tools_sandboxed=route_type in {"aresponses", "acompletion"}
+                and _code_interpreter_tools_sandboxed_on_every_provider(),
             )
+
+        aliased_model: Final = self.data.get("model")
         if llm_router is not None and route_type in ROUTER_SCHEDULED_ROUTE_TYPES and isinstance(aliased_model, str):
             self.data.update(
                 llm_router.health().priority_header_fields(

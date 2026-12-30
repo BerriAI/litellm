@@ -20585,50 +20585,31 @@ async def test_pre_call_refuses_a_code_interpreter_container_the_key_does_not_ow
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("interception", "router_settings", "request_fields", "route_type", "skipped"),
+    ("interception", "router_settings", "route_type", "skipped"),
     [
-        ({}, {}, {}, "aresponses", True),
-        ({}, {}, {}, "acompletion", True),
-        ({}, {}, {}, "_aresponses_websocket", False),
-        ({"enabled_providers": ["openai"]}, {}, {}, "aresponses", True),
-        ({"enabled_providers": ["azure"]}, {}, {}, "aresponses", False),
-        ({"enabled": False}, {}, {}, "aresponses", False),
-        (
-            {"enabled_providers": ["openai"]},
-            {"fallbacks": [{"container-model": ["backup-model"]}]},
-            {},
-            "aresponses",
-            False,
-        ),
-        ({"enabled_providers": ["openai"]}, {}, {"fallbacks": ["backup-model"]}, "aresponses", False),
-        (
-            {"enabled_providers": ["openai"]},
-            {},
-            {"router_settings_override": {"fallbacks": [{"container-model": ["backup-model"]}]}},
-            "aresponses",
-            False,
-        ),
-        ({}, {"fallbacks": [{"container-model": ["backup-model"]}]}, {}, "aresponses", True),
+        ({}, {}, "aresponses", True),
+        ({}, {}, "acompletion", True),
+        ({}, {"fallbacks": [{"container-model": ["backup-model"]}]}, "aresponses", True),
+        ({}, {}, "_aresponses_websocket", False),
+        ({"enabled_providers": ["openai"]}, {}, "aresponses", False),
+        ({"enabled_providers": ["azure"]}, {}, "aresponses", False),
+        ({"enabled": False}, {}, "aresponses", False),
     ],
     ids=[
         "every-provider-on-responses",
         "every-provider-on-chat-completions",
-        "every-provider-on-the-websocket-admission",
-        "the-routed-provider",
-        "another-provider",
-        "disabled",
-        "the-routed-provider-with-router-fallbacks",
-        "the-routed-provider-with-request-fallbacks",
-        "the-routed-provider-with-key-fallbacks",
         "every-provider-with-router-fallbacks",
+        "every-provider-on-the-websocket-admission",
+        "only-the-routed-provider",
+        "only-another-provider",
+        "disabled",
     ],
 )
-async def test_pre_call_skips_top_level_containers_only_where_the_sandbox_replaces_every_reachable_tool(
+async def test_pre_call_skips_top_level_containers_only_when_the_sandbox_replaces_them_on_every_provider(
     monkeypatch: pytest.MonkeyPatch,
     container_owners: ContainerOwners,
     interception: dict[str, object],
     router_settings: dict[str, object],
-    request_fields: dict[str, object],
     route_type: Literal["aresponses", "_aresponses_websocket", "acompletion"],
     skipped: bool,
 ) -> None:
@@ -20641,7 +20622,7 @@ async def test_pre_call_skips_top_level_containers_only_where_the_sandbox_replac
 
     async def outcome(body: dict[str, object]) -> int | None:
         try:
-            await _container_pre_call({**body, **request_fields}, _CONTAINER_STRANGER, route_type, path, router)
+            await _container_pre_call(body, _CONTAINER_STRANGER, route_type, path, router)
         except HTTPException as refusal:
             return refusal.status_code
         return None
