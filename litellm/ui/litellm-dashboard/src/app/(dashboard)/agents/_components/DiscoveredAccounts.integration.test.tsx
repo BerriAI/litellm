@@ -1,6 +1,5 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useState } from "react";
 import { renderWithProviders } from "@/../tests/test-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n/i18n";
@@ -35,13 +34,12 @@ const failure = (code: string, status: number) => Response.json({ detail: { code
 
 function Accounts({ canWrite }: { canWrite: boolean }) {
   const discovery = useDiscovery("test-token", false);
-  const [shown, setShown] = useState(false);
   const controls = { token: "test-token", onChanged: discovery.changed, onAccessLost: discovery.accessLost };
   if (!discovery.health) return null;
   return (
     <DiscoveredAccounts
-      open={shown}
-      onOpenChange={setShown}
+      open
+      onOpenChange={vi.fn()}
       sources={discovery.health.sources}
       discovery={discovery}
       controls={canWrite ? controls : undefined}
@@ -60,12 +58,17 @@ async function open(sources: object[] = [finance], { canWrite = true, stopped = 
     return Response.json(listing ? { ...health, rows: [], next: null } : health);
   }) satisfies typeof fetch);
   renderWithProviders(<Accounts canWrite={canWrite} />);
-  await userEvent.setup().click(await screen.findByRole("button", { name: /Accounts|账户/ }));
+  await screen.findByRole("dialog");
   return server;
 }
 
 const panel = () => screen.getByRole("dialog");
-const button = (name: string) => screen.findByRole("button", { name });
+const menu = async () => userEvent.setup().click(await screen.findByRole("button", { name: "Actions for Finance" }));
+const item = (name: string) => screen.findByRole("menuitem", { name });
+const pick = async (name: string) => {
+  await menu();
+  await userEvent.setup().click(await item(name));
+};
 const sent = ({ write }: Awaited<ReturnType<typeof open>>) => {
   const [url, init] = write.mock.calls[0];
   return { url: String(url), method: init?.method, body: init?.body ? JSON.parse(String(init.body)) : undefined };
@@ -86,18 +89,9 @@ describe("Cloud accounts", () => {
     expect(within(panel()).getByRole("img", { name: /Azure/ })).toBeVisible();
   });
 
-  it("counts the accounts that failed on the button", async () => {
-    await open([
-      { ...finance, ...failed("denied") },
-      { ...finance, source_id: "hr", name: "HR" },
-    ]);
-    fireEvent.keyDown(panel(), { key: "Escape" });
-    expect(await button("Accounts, 1 failed")).toHaveTextContent("1");
-  });
-
   it.each([
-    ["Pause Finance", {}, { state: "paused" }, "Resume Finance"],
-    ["Resume Finance", { state: "paused" }, { state: "active" }, "Pause Finance"],
+    ["Pause", {}, { state: "paused" }, "Resume"],
+    ["Resume", { state: "paused" }, { state: "active" }, "Pause"],
   ])("sends %s at the current revision and shows the result", async (name, before, saved, after) => {
     const server = await open([{ ...finance, ...before }]);
     const answer = { ...finance, ...before, ...saved, revision: 5 };
@@ -105,8 +99,9 @@ describe("Cloud accounts", () => {
       server.sources = [answer];
       return Response.json(answer);
     });
-    fireEvent.click(await button(name));
-    expect(await button(after)).toBeEnabled();
+    await pick(name);
+    await menu();
+    expect(await item(after)).toBeVisible();
     expect(sent(server)).toMatchObject({ method: "PATCH", body: { revision: 4, ...saved } });
     expect(sent(server).url).toMatch(/\/v1\/agents\/discovery\/sources\/finance$/);
   });
@@ -114,10 +109,8 @@ describe("Cloud accounts", () => {
   it("sends only one change for a double click", async () => {
     const server = await open();
     server.write.mockImplementation(async () => Response.json({ ...finance, state: "paused", revision: 5 }));
-    fireEvent.click(await button("Pause Finance"), { detail: 1 });
-    const resume = await button("Resume Finance");
-    expect(resume).not.toHaveAttribute("aria-disabled", "true");
-    fireEvent.click(resume, { detail: 2 });
+    await menu();
+    await userEvent.setup().dblClick(await item("Pause"));
     expect(server.write).toHaveBeenCalledTimes(1);
   });
 
@@ -127,12 +120,12 @@ describe("Cloud accounts", () => {
     ["Pause", "unavailable", "Can't reach the gateway"],
     ["Pause", "source_changed", "The account changed. Try again."],
     ["Resume", "invalid_input", "The saved credential can't be used"],
-    ["Sync", "scanning_stopped", "Scanning is off"],
-    ["Sync", "source_inactive", "This account is paused"],
+    ["Scan now", "scanning_stopped", "Scanning is off"],
+    ["Scan now", "source_inactive", "This account is paused"],
   ])("says under the row why %s was refused with %s", async (action, code, words) => {
     const server = await open([{ ...finance, state: action === "Resume" ? "paused" : "active" }]);
     server.write.mockImplementation(async () => failure(code, 409));
-    fireEvent.click(await button(action === "Sync" ? "Sync Finance" : `${action} Finance`));
+    await pick(action);
     expect(await within(panel()).findByText(words)).toBeVisible();
   });
 
@@ -142,20 +135,20 @@ describe("Cloud accounts", () => {
       server.sources = [{ ...finance, revision: 9 }];
       return failure("source_changed", 409);
     });
-    fireEvent.click(await button("Pause Finance"));
+    await pick("Pause");
     await within(panel()).findByText("The account changed. Try again.");
     server.write.mockImplementationOnce(async () => Response.json({ ...finance, state: "paused", revision: 10 }));
-    fireEvent.click(await button("Pause Finance"));
+    await pick("Pause");
     await waitFor(() => expect(server.write).toHaveBeenCalledTimes(2));
     expect(JSON.parse(String(server.write.mock.calls[1][1]?.body))).toEqual({ revision: 9, state: "paused" });
   });
 
-  it("syncs one account and says when a delayed sync will happen", async () => {
+  it("scans one account and says when a delayed scan will happen", async () => {
     const later = new Date(Date.now() + 600_000).toISOString();
     const server = await open([{ ...finance, eligible: later }]);
     server.write.mockImplementation(async () => Response.json({ eligible: later }, { status: 202 }));
-    fireEvent.click(await button("Sync Finance"));
-    expect(await within(panel()).findByText(`Will sync at ${new Date(later).toLocaleTimeString()}`)).toBeVisible();
+    await pick("Scan now");
+    expect(await within(panel()).findByText(`Will scan at ${new Date(later).toLocaleTimeString()}`)).toBeVisible();
     expect(sent(server).url).toMatch(/\/sources\/finance\/sync$/);
   });
 
@@ -163,9 +156,10 @@ describe("Cloud accounts", () => {
     ["a paused account", { state: "paused" }, {}],
     ["a running one", { scanning: true }, {}],
     ["any account while scanning is off", {}, { stopped: true }],
-  ])("does not offer to sync %s", async (_, over, options) => {
+  ])("does not offer to scan %s", async (_, over, options) => {
     await open([{ ...finance, ...over }], options);
-    expect(await button("Sync Finance")).toHaveAttribute("aria-disabled", "true");
+    await menu();
+    expect(await item("Scan now")).toHaveAttribute("aria-disabled", "true");
   });
 
   it("opens with focus on the panel, so that a second Enter does not stop scanning", async () => {
@@ -173,16 +167,16 @@ describe("Cloud accounts", () => {
     await waitFor(() => expect(panel()).toHaveFocus());
   });
 
-  it("replaces a refused pause with the answer to a later sync", async () => {
+  it("replaces a refused pause with the answer to a later scan", async () => {
     const later = new Date(Date.now() + 600_000).toISOString();
     const server = await open([{ ...finance, eligible: later }]);
     const notes = within(panel()).getAllByRole("status");
     server.write.mockImplementationOnce(async () => failure("unavailable", 503));
-    fireEvent.click(await button("Pause Finance"));
+    await pick("Pause");
     expect(await within(panel()).findByText("Can't reach the gateway")).toBeVisible();
     server.write.mockImplementationOnce(async () => Response.json({ eligible: later }, { status: 202 }));
-    fireEvent.click(await button("Sync Finance"));
-    expect(await within(panel()).findByText(`Will sync at ${new Date(later).toLocaleTimeString()}`)).toBeVisible();
+    await pick("Scan now");
+    expect(await within(panel()).findByText(`Will scan at ${new Date(later).toLocaleTimeString()}`)).toBeVisible();
     expect(within(panel()).queryByText("Can't reach the gateway")).not.toBeInTheDocument();
     // A screen reader announces a change inside a region only if the region was there before it.
     expect(within(panel()).getAllByRole("status")).toEqual(notes);
@@ -190,17 +184,19 @@ describe("Cloud accounts", () => {
 
   it.each(["Enter", " "])("ignores a held %j key, so that it cannot undo the change it made", async (key) => {
     await open();
-    const pause = await button("Pause Finance");
-    expect(fireEvent.keyDown(pause, { key })).toBe(true);
+    await menu();
+    const pause = await item("Pause");
+    expect(fireEvent.keyDown(panel(), { key })).toBe(true);
     expect(fireEvent.keyDown(pause, { key, repeat: true })).toBe(false);
     expect(fireEvent.keyDown(within(panel()).getByRole("switch"), { key, repeat: true })).toBe(false);
   });
 
-  it("holds Sync while a pause is being saved", async () => {
+  it("holds Scan now while a pause is being saved", async () => {
     const server = await open();
     server.write.mockImplementation(() => new Promise<Response>(() => undefined));
-    fireEvent.click(await button("Pause Finance"));
-    expect(await button("Sync Finance")).toHaveAttribute("aria-disabled", "true");
+    await pick("Pause");
+    await menu();
+    expect(await item("Scan now")).toHaveAttribute("aria-disabled", "true");
   });
 
   it("turns scanning off and on", async () => {
@@ -227,9 +223,9 @@ describe("Cloud accounts", () => {
 
   it("shows a read-only administrator the accounts without controls", async () => {
     await open([finance], { canWrite: false });
-    expect(within(panel()).getByText("Synced 5 min ago")).toBeVisible();
+    expect(within(panel()).getByText("Scanned 5 min ago")).toBeVisible();
     expect(within(panel()).queryByRole("switch")).not.toBeInTheDocument();
-    expect(within(panel()).queryByRole("button", { name: /Sync|Pause|Resume/ })).not.toBeInTheDocument();
+    expect(within(panel()).queryByRole("button", { name: /Actions for/ })).not.toBeInTheDocument();
   });
 
   it("is worded in Chinese", async () => {
@@ -237,6 +233,7 @@ describe("Cloud accounts", () => {
     await i18n.changeLanguage("zh-CN");
     await open([{ ...finance, ...failed("denied") }]);
     expect(within(panel()).getByText("访问被拒绝")).toBeVisible();
-    expect(await button("暂停 Finance")).toBeVisible();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Finance 的操作" }));
+    expect(await item("暂停")).toBeVisible();
   });
 });

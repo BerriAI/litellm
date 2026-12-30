@@ -9,10 +9,11 @@ Returns a UserAPIKeyAuth object if the API key is valid
 
 import asyncio
 import base64
+import itertools
 import re
 import secrets
 from collections.abc import Awaitable, Callable, Container, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache, partial, reduce
 from typing import TYPE_CHECKING, Final, Protocol, TypeVar, cast
@@ -122,8 +123,10 @@ from litellm.proxy.auth.auth_object_prefetch import (
 )
 from litellm.proxy.auth.auth_utils import (
     GOOGLE_NATIVE_MODEL_PATH_PARAM,
+    StoredCredentialNameRejected,
     abbreviate_api_key,
     bearer_credential,
+    carries_aws_credential_or_region,
     checks_team_s3_buckets_in_handler,
     enforce_request_key_ip_allowlist,
     fallback_target_model_name,
@@ -138,12 +141,14 @@ from litellm.proxy.auth.auth_utils import (
     log_model_access_denial,
     mark_authentication_failure,
     normalize_request_route,
+    parsed_body_skips_comma_batch,
     pass_through_request_is_open,
     pass_through_serving_entries,
     pre_db_read_auth_checks,
     refusals_fail_authentication,
     request_dispatched_to_pass_through_endpoint,
     request_dispatched_to_provider_pass_through,
+    request_fallback_model_names,
     request_fields_for_body_check,
     route_in_additonal_public_routes,
 )
@@ -178,6 +183,8 @@ from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.trusted_proxy_utils import get_trusted_proxy_cidrs
 from litellm.proxy.common_utils.cache_coordinator import EventDrivenCacheCoordinator
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
+    HandlerDispatch,
+    InferenceModelKind,
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_get_request_query_params,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -186,6 +193,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     can_rewrite_request_model,
     dispatched_url_model,
     get_tags_from_request_body,
+    handler_dispatch,
     is_form_served_from_parsed_body,
     is_opaque_pass_through_request,
     populate_request_with_path_params,
@@ -216,7 +224,7 @@ from litellm.proxy.litellm_pre_call_utils import (
 )
 from litellm.proxy.management.roles.authorize import widened_by_roles, with_role_permissions
 from litellm.proxy.management.roles.feature_flag import roles_enabled
-from litellm.proxy.request_auth_context import REQUEST_AUTH
+from litellm.proxy.request_auth_context import record_request_caller, set_request_auth
 from litellm.proxy.spend_tracking.carried_budget_state import (
     carry_committed_budget_spend,
     carry_team_and_user_budget_state,
@@ -441,6 +449,103 @@ async def budget_served_model(
     )
     group_alias: Final[object] = settings.get("model_group_alias") if isinstance(settings, Mapping) else None
     return request_served_model(model, valid_token, group_alias, llm_router)
+
+
+@dataclass(frozen=True, slots=True)
+class BodyCheckServedModels:
+    models: tuple[str, ...]
+    fallback_models: tuple[str, ...]
+
+
+_IMAGE_DEFAULT_MODEL_KINDS: Final[frozenset[InferenceModelKind]] = frozenset(("image_generation", "image_edit"))
+
+
+def _dispatch_served_models(
+    name: str, dispatch: HandlerDispatch, valid_token: UserAPIKeyAuth, group_alias: object
+) -> tuple[str, ...]:
+    match dispatch.group_alias:
+        case "applied":
+            return (pre_call_served_model(name, valid_token, group_alias),)
+        case "ignored" if dispatch.kind == "image_generation":
+            global_target: Final = litellm.model_alias_map.get(name, name)
+            return (global_target, resolve_model_group_alias(group_alias, global_target) or global_target)
+        case "ignored":
+            return (name,)
+
+
+def _served_image_default(dispatch: HandlerDispatch, settings: Mapping[str, object], cli_model: object) -> object:
+    if dispatch.kind not in _IMAGE_DEFAULT_MODEL_KINDS:
+        return None
+    image_default: Final = settings.get("image_generation_model")
+    handler_pick: Final = resolve_inference_model(
+        None, settings, cli_model if isinstance(cli_model, str) else None, dispatch.url_model, kind=dispatch.kind
+    )
+    return image_default if handler_pick == image_default else None
+
+
+def _handler_served_models(
+    dispatch: HandlerDispatch | None,
+    settings: Mapping[str, object],
+    cli_model: object,
+    valid_token: UserAPIKeyAuth,
+    group_alias: object,
+) -> tuple[str, ...]:
+    if dispatch is None:
+        return ()
+    image_default: Final = _served_image_default(dispatch, settings, cli_model)
+    names: Final = (name for name in (dispatch.url_model, image_default) if isinstance(name, str) and name)
+    return tuple(
+        itertools.chain.from_iterable(
+            _dispatch_served_models(name, dispatch, valid_token, group_alias) for name in names
+        )
+    )
+
+
+_COMPLETION_MODEL_KINDS: Final[frozenset[InferenceModelKind]] = frozenset(("completion", "image_edit"))
+
+
+async def body_check_served_models(
+    request_data: Mapping[str, object],
+    valid_token: UserAPIKeyAuth,
+    llm_router: litellm.Router | None,
+    dispatch: HandlerDispatch | None = None,
+) -> BodyCheckServedModels:
+    from litellm.proxy import proxy_server as proxy
+
+    settings: Final = await proxy.proxy_config.get_hierarchical_router_settings(
+        user_api_key_dict=valid_token, prisma_client=proxy.prisma_client, proxy_logging_obj=proxy.proxy_logging_obj
+    )
+    router_settings: Final[Mapping[str, object]] = settings if isinstance(settings, Mapping) else MappingProxyType({})
+    general_settings: Final = proxy.general_settings_view()
+    cli_model: Final = proxy.user_model_view()
+    selected: Final = (
+        request_data.get("model"),
+        cli_model,
+        general_settings.get("completion_model")
+        if dispatch is None or dispatch.kind in _COMPLETION_MODEL_KINDS
+        else None,
+        general_settings.get("moderation_model")
+        if dispatch is not None and dispatch.kind == "moderation" and not cli_model
+        else None,
+    )
+    group_alias: Final = router_settings.get("model_group_alias")
+    served: Final = (
+        request_served_model(name, valid_token, group_alias, llm_router)
+        for name in selected
+        if isinstance(name, str) and name
+    )
+    served_by_handler: Final = _handler_served_models(dispatch, general_settings, cli_model, valid_token, group_alias)
+    return BodyCheckServedModels(
+        models=tuple(dict.fromkeys((*served, *served_by_handler))),
+        fallback_models=tuple(
+            dict.fromkeys(
+                (
+                    *request_fallback_model_names(request_data),
+                    *request_fallback_model_names(MappingProxyType({"router_settings_override": router_settings})),
+                )
+            )
+        ),
+    )
 
 
 async def _persistent_chat_budget_model(
@@ -2250,6 +2355,7 @@ async def _reject_from_headers_before_reading_body(
         return
     parent_otel_span: Final[Span | None] = getattr(request.state, "parent_otel_span", None)
     if cached_key.blocked is True:
+        record_request_caller(cached_key.model_copy(update={"via_virtual_key": True}))
         request_data: Final = dict(await _preflight_failure_request_data(request, route, cached_key))
         blocked: Final = ProxyException(
             message="Authentication Error, Key is blocked. Update via `/key/unblock` if you're an admin.",
@@ -2289,6 +2395,7 @@ async def _reject_from_headers_before_reading_body(
     except HTTPException as rejection:
         from litellm.proxy.litellm_pre_call_utils import logging_safe_request_headers
 
+        record_request_caller(rate_limited.model_copy(update={"via_virtual_key": True}))
         proxy_server_request: Final = MappingProxyType(
             {
                 "url": str(request.url),
@@ -2396,6 +2503,7 @@ async def _custom_auth_identity(
     route: str,
     parent_otel_span: Span | None,
 ) -> UserAPIKeyAuth:
+    record_request_caller(token)
     if not getattr(litellm, "enable_post_custom_auth_checks", False) and _should_enforce_custom_auth_key_models():
         await normalize_model_for_auth(request_data, token, request, route)
         request.state.requires_key_model_check = True  # rebind-ok: defer until central grants
@@ -2624,8 +2732,12 @@ async def user_api_key_auth_builder(
                 )
         if outcome.is_denied:
             denied_key = outcome.denied_key  # rebind-ok: see above
+            record_request_caller(
+                None if denied_key is None else denied_key.model_copy(update={"via_virtual_key": True})
+            )
             auth_denial.raise_denial(outcome)
         authenticated: Final = await auth_identity.project(outcome, rust_host)
+        record_request_caller(authenticated)
         _set_iap_authenticated(
             request,
             _is_configured_jwt_plan(plan, None if handed_key else custom_litellm_key_header_name, route, auth_settings),
@@ -3011,6 +3123,38 @@ async def _load_team_member_default_model_budget(
     )
 
 
+async def _recheck_request_body_after_key_lookup(
+    user_api_key_auth_obj: UserAPIKeyAuth, request: Request, request_data: Mapping[str, object], route: str
+) -> None:
+    from litellm.proxy.proxy_server import general_settings_view, llm_router
+
+    body: Final = request_fields_for_body_check(request, request_data)
+    carries_aws: Final = carries_aws_credential_or_region(body)
+    if not carries_aws and getattr(request.state, "deferred_model_body_check", False) is not True:
+        return
+    body_model: Final = request_data.get("model")
+    dispatch: Final = handler_dispatch(request)
+    served: Final = (
+        await body_check_served_models(request_data, user_api_key_auth_obj, llm_router, dispatch)
+        if carries_aws
+        else None
+    )
+    is_request_body_safe(
+        request_body=body,
+        general_settings=_GENERAL_SETTINGS_ADAPTER.validate_python(general_settings_view()),
+        llm_router=llm_router,
+        model=body_model if isinstance(body_model, str) else "",
+        route=route,
+        team_id=user_api_key_auth_obj.team_id,
+        defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
+        served_models=served.models if served is not None else None,
+        served_fallback_models=served.fallback_models if served is not None else (),
+        body_skips_batch=parsed_body_skips_comma_batch(request),
+        url_model=dispatch.url_model if dispatch is not None else None,
+        admits_stored_credential_name=user_api_key_auth_obj.user_role == LitellmUserRoles.PROXY_ADMIN,
+    )
+
+
 @tracer.wrap()
 async def run_centralized_common_checks(
     user_api_key_auth_obj: UserAPIKeyAuth,
@@ -3056,17 +3200,12 @@ async def run_centralized_common_checks(
         user_custom_auth,
     )
 
-    if not sub_call and getattr(request.state, "deferred_model_body_check", False) is True:
-        body_model: Final = request_data.get("model")
-        is_request_body_safe(
-            request_body=request_fields_for_body_check(request, request_data),
-            general_settings=_GENERAL_SETTINGS_ADAPTER.validate_python(general_settings),
-            llm_router=llm_router,
-            model=body_model if isinstance(body_model, str) else "",
-            route=route,
-            team_id=user_api_key_auth_obj.team_id,
-            defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
-        )
+    is_proxy_admin: Final = user_api_key_auth_obj.user_role == LitellmUserRoles.PROXY_ADMIN
+    stored_credential_name_rejection: Final = getattr(request.state, "stored_credential_name_rejection", None)
+    if not sub_call and isinstance(stored_credential_name_rejection, str) and not is_proxy_admin:
+        raise StoredCredentialNameRejected(stored_credential_name_rejection)
+    if not sub_call:
+        await _recheck_request_body_after_key_lookup(user_api_key_auth_obj, request, request_data, route)
 
     # Public routes (e.g. /health/liveness) are exempt from
     # auth in the builder — the wrapper must not retroactively apply
@@ -3437,6 +3576,7 @@ async def run_centralized_common_checks(
                 project_object if isinstance(project_object, LiteLLM_ProjectTableCachedObj) else None
             )
             if not route_skips_budget_checks(route=route):
+                model_before_budget_fallback: Final = request_data.get("model")
                 await _check_team_member_model_budget_with_fallback(
                     valid_token=user_api_key_auth_obj,
                     model_max_budget_limiter=model_max_budget_limiter,
@@ -3455,6 +3595,8 @@ async def run_centralized_common_checks(
                     user_api_key_cache=user_api_key_cache,
                     proxy_logging_obj=proxy_logging_obj,
                 )
+                if not sub_call and request_data.get("model") != model_before_budget_fallback:
+                    await _recheck_request_body_after_key_lookup(user_api_key_auth_obj, request, request_data, route)
                 await _check_end_user_model_budget(
                     end_user_id=end_user_id,
                     end_user_model_max_budget=user_api_key_auth_obj.end_user_model_max_budget,
@@ -4029,18 +4171,18 @@ def _seed_request_destinations(user_api_key_dict: UserAPIKeyAuth, request: Reque
     """
     try:
         from litellm.integrations.otel.logger import fan_out_provider
-        from litellm.integrations.otel.plumbing.context import set_request_destinations
-        from litellm.integrations.otel.plumbing.providers import deliverable_destinations
+        from litellm.integrations.otel.plumbing.context import set_request_destinations, set_request_sampled_out
+        from litellm.integrations.otel.plumbing.providers import deliverable_destinations, sampled_out_destinations
         from litellm.proxy.litellm_pre_call_utils import (
             resolve_tenant_otel_destinations,
         )
 
-        set_request_destinations(
-            deliverable_destinations(
-                resolve_tenant_otel_destinations(user_api_key_dict, safe_get_request_headers(request)),
-                fan_out_provider(),
-            )
+        destinations: Final = deliverable_destinations(
+            resolve_tenant_otel_destinations(user_api_key_dict, safe_get_request_headers(request)),
+            fan_out_provider(),
         )
+        set_request_destinations(destinations)
+        set_request_sampled_out(*sampled_out_destinations(destinations, fan_out_provider()))
     except Exception as exc:  # noqa: BLE001  # telemetry routing is best-effort and must never break authentication
         verbose_proxy_logger.debug("OTel V2: tenant destination resolution failed: %s", exc)
 
@@ -4136,6 +4278,7 @@ async def user_api_key_auth(
         request_auth.agent_caller = agent_caller_from_headers(safe_get_request_headers(request), request_auth)
         _seed_request_destinations(request_auth, request)
         _seed_request_user_id(request_auth, request_data, request)
+        record_request_caller(request_auth)
 
         # A body that never parsed is authenticated (so the trace carries identity
         # and this ``auth`` span) but not authorized: there is no model to check it
@@ -4165,7 +4308,7 @@ async def user_api_key_auth(
         model=request_data.get("model"),
     )
     user_api_key_auth_obj.request_route = normalize_request_route(route)
-    REQUEST_AUTH.set(user_api_key_auth_obj)
+    set_request_auth(user_api_key_auth_obj)
 
     if body_parse_exception is not None:
         await _record_unparsable_body_failure(
