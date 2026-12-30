@@ -7,7 +7,7 @@ import re
 import secrets
 import time
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -133,6 +133,7 @@ from litellm.proxy.auth.auth_utils import (
     caller_aws_field_paths,
     get_request_route,
     get_request_route_template,
+    iter_request_fallback_targets,
     reject_unopted_credential_document,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
@@ -515,7 +516,6 @@ from litellm.litellm_core_utils.routing_common_utils import (
     resolve_model_group_alias,
 )
 from litellm.proxy.pricing_currency import (
-    CONVERTED_PRICE_FIELDS,
     PRICING_CURRENCY_FIELD,
     PricingCurrencyRejected,
     ReferenceRateLookup,
@@ -1329,11 +1329,12 @@ def _fallback_entry_without(
             if not drops(key, value)
         }
         return {**kept, **stamps(fields)}
-    return {
+    unnamed: Final = {
         key: value if as_object_list(value) is None else _fallbacks_without(value, drops, stamps, depth + 1)
         for key, value in fields.items()
-        if not drops(key, value) or as_object_list(value) is not None
+        if not drops(key, value)
     }
+    return {**unnamed, **stamps(fields)}
 
 
 def _is_metadata_slot(key: str, _value: object) -> bool:
@@ -1416,7 +1417,7 @@ def _user_config_without_proxy_owned_metadata(user_config: object) -> Mapping[st
 _CLIENT_CALLBACK_CONTROL_FIELDS: Final = frozenset({*_request_blocked_callback_params, TRUSTED_CALLBACK_VARS_FIELD})
 _CLIENT_GUARDRAIL_SELECTOR_FIELDS: Final = ("guardrails", "guardrail_config", "policies", "include_guardrail_response")
 _FALLBACK_ENTRY_INHERITED_FIELDS: Final = frozenset(
-    {*_METADATA_SLOTS, *_CLIENT_GUARDRAIL_SELECTOR_FIELDS, "cache", "litellm_logging_obj", "litellm_call_id"}
+    {*_METADATA_SLOTS, *_CLIENT_GUARDRAIL_SELECTOR_FIELDS, "litellm_logging_obj", "litellm_call_id"}
 )
 _CLIENT_TIMEOUT_FIELDS: Final = ("timeout", "request_timeout", "stream_timeout")
 _ROUTER_SETTINGS_OVERRIDE_FIELD: Final = "router_settings_override"
@@ -1426,12 +1427,18 @@ def _sets_client_timeout(fields: Mapping[str, object]) -> bool:
     return any(fields.get(field) is not None for field in _CLIENT_TIMEOUT_FIELDS)
 
 
+def _fallback_entries(body: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+    return (target for target in iter_request_fallback_targets(body) if isinstance(target, Mapping))
+
+
 @dataclass(frozen=True, slots=True)
-class _ClientControlOptIns:
+class _FallbackEntryRules:
     mock_response: bool
     pricing_override: bool
     message_redaction_opt_out: bool
     user_overwritten: bool
+    key_metadata: Mapping[str, object]
+    allowed_cache_controls: Sequence[object] | None
 
     def drops(self, key: str, value: object) -> bool:
         if key in _FALLBACK_ENTRY_INHERITED_FIELDS or key.startswith("user_api_key_"):
@@ -1447,39 +1454,40 @@ class _ClientControlOptIns:
         return key in _UNTRUSTED_ROOT_CONTROL_FIELDS or key in _CLIENT_CALLBACK_CONTROL_FIELDS
 
     def stamps(self, target: Mapping[str, object]) -> Mapping[str, object]:
-        from litellm.router_rust.invoke.shaping import is_requested_stream_ttft_timeout
-
         return {
-            **({"client_side_timeout": True} if _sets_client_timeout(target) else {}),
-            **(
-                {"client_side_stream_ttft_timeout": True}
-                if is_requested_stream_ttft_timeout(target.get("stream_ttft_timeout"))
-                else {}
-            ),
             **({"tags": _without_system_tags(target["tags"])} if "tags" in target else {}),
+            **({"cache": self._cache(target["cache"])} if "cache" in target else {}),
         }
+
+    def _cache(self, cache: object) -> object:
+        if "cache" in self.key_metadata:
+            return LiteLLMProxyRequestSetup.cache_under_key_controls(
+                cache, self.key_metadata["cache"], self.allowed_cache_controls
+            )
+        controls: Final = as_str_mapping(cache)
+        if controls is None or not self.allowed_cache_controls:
+            return cache
+        return {key: value for key, value in controls.items() if key in self.allowed_cache_controls}
 
 
 def _fallback_fields_without_client_controls(
-    source: Mapping[str, object], opt_ins: _ClientControlOptIns
+    source: Mapping[str, object], rules: _FallbackEntryRules
 ) -> Mapping[str, object]:
     return {
-        field: _fallbacks_without(source[field], opt_ins.drops, opt_ins.stamps)
+        field: _fallbacks_without(source[field], rules.drops, rules.stamps)
         for field in _REQUEST_FALLBACK_KEYS
         if field in source
     }
 
 
-def _client_fallbacks_without_controls(
-    body: Mapping[str, object], opt_ins: _ClientControlOptIns
-) -> Mapping[str, object]:
+def _client_fallbacks_without_controls(body: Mapping[str, object], rules: _FallbackEntryRules) -> Mapping[str, object]:
     override: Final = as_str_mapping(body.get(_ROUTER_SETTINGS_OVERRIDE_FIELD))
     override_fields: Final = (
-        {_ROUTER_SETTINGS_OVERRIDE_FIELD: {**override, **_fallback_fields_without_client_controls(override, opt_ins)}}
+        {_ROUTER_SETTINGS_OVERRIDE_FIELD: {**override, **_fallback_fields_without_client_controls(override, rules)}}
         if override is not None
         else {}
     )
-    return {**_fallback_fields_without_client_controls(body, opt_ins), **override_fields}
+    return {**_fallback_fields_without_client_controls(body, rules), **override_fields}
 
 
 async def _fallbacks_converted(fallbacks: object, convert: _FallbackTargetConversion, depth: int = 0) -> object:
@@ -1501,24 +1509,23 @@ async def _fallback_entry_converted(entry: object, convert: _FallbackTargetConve
         for key, value in fields.items()
         if as_object_list(value) is not None and (key in _FALLBACK_LIST_KEYS or not is_target)
     }
-    return {**(await convert(fields) if is_target else fields), **nested}
+    return {**await convert(fields), **nested}
 
 
 async def _fallback_entry_prices_in_usd(
-    fields: Mapping[str, object], request_currency: object, route: str, rates: ReferenceRateLookup
+    fields: Mapping[str, object], route: str, rates: ReferenceRateLookup
 ) -> Mapping[str, object]:
-    if PRICING_CURRENCY_FIELD not in fields and all(fields.get(field) is None for field in CONVERTED_PRICE_FIELDS):
+    if PRICING_CURRENCY_FIELD not in fields:
         return fields
-    currency: Final = fields.get(PRICING_CURRENCY_FIELD, request_currency)
-    prices: Final = await _usd_request_prices({**fields, PRICING_CURRENCY_FIELD: currency}, route, rates)
+    prices: Final = await _usd_request_prices(fields, route, rates)
     return {**{key: value for key, value in fields.items() if key != PRICING_CURRENCY_FIELD}, **prices}
 
 
 async def _client_fallbacks_in_usd(
-    body: Mapping[str, object], request_currency: object, route: str, rates: ReferenceRateLookup
+    body: Mapping[str, object], route: str, rates: ReferenceRateLookup
 ) -> Mapping[str, object]:
     async def in_usd(fields: Mapping[str, object]) -> Mapping[str, object]:
-        return await _fallback_entry_prices_in_usd(fields, request_currency, route, rates)
+        return await _fallback_entry_prices_in_usd(fields, route, rates)
 
     async def converted_fields(source: Mapping[str, object]) -> Mapping[str, object]:
         return {
@@ -3072,12 +3079,20 @@ class LiteLLMProxyRequestSetup:
         # so this marker (never trusted verbatim from the client; stripped above) must cover
         # every source router_rust.surface.health.RustHealthCallbacks.blocked_failure_exempt needs to
         # distinguish from a real deployment health signal.
-        if header_timeout is not None or header_stream_timeout is not None or _sets_client_timeout(request_data):
+        if (
+            header_timeout is not None
+            or header_stream_timeout is not None
+            or _sets_client_timeout(request_data)
+            or any(_sets_client_timeout(entry) for entry in _fallback_entries(request_data))
+        ):
             data["client_side_timeout"] = True
         # This marker records that the caller chose the value. Cooldown exemption also requires the router's TTFT expiry.
         from litellm.router_rust.invoke.shaping import is_requested_stream_ttft_timeout
 
-        if is_requested_stream_ttft_timeout(request_data.get("stream_ttft_timeout")):
+        if any(
+            is_requested_stream_ttft_timeout(fields.get("stream_ttft_timeout"))
+            for fields in (request_data, *_fallback_entries(request_data))
+        ):
             data["client_side_stream_ttft_timeout"] = True
 
         num_retries: Final = LiteLLMProxyRequestSetup._get_num_retries_from_request(headers)
@@ -3481,6 +3496,20 @@ class LiteLLMProxyRequestSetup:
         }
 
     @staticmethod
+    def cache_under_key_controls(
+        request_cache: object, key_cache: object, allowed_cache_controls: Sequence[object] | None
+    ) -> Mapping[str, object]:
+        if not isinstance(key_cache, dict):
+            return {}
+        key_controls: Final = _request_fields(_DECODED_JSON.validate_python(key_cache))
+        return {
+            **LiteLLMProxyRequestSetup._request_cache_kept_for_key(
+                _request_fields(request_cache), key_controls, allowed_cache_controls
+            ),
+            **{k: v for k, v in key_controls.items() if k in SupportedCacheControls},
+        }
+
+    @staticmethod
     def add_key_level_controls(
         key_metadata: dict | None,
         data: dict,
@@ -3489,17 +3518,12 @@ class LiteLLMProxyRequestSetup:
     ):
         if key_metadata is None:
             return data
-        if "cache" in key_metadata and not isinstance(key_metadata["cache"], dict):
-            data["cache"] = {}  # rebind-ok: data is an out-param
-        elif "cache" in key_metadata:
-            request_cache: Final = _DECODED_JSON.validate_python(data["cache"]) if "cache" in data else None
-            key_cache: Final = _request_fields(_DECODED_JSON.validate_python(key_metadata["cache"]))
-            data["cache"] = {  # rebind-ok: data is an out-param
-                **LiteLLMProxyRequestSetup._request_cache_kept_for_key(
-                    _request_fields(request_cache), key_cache, allowed_cache_controls
-                ),
-                **{k: v for k, v in key_cache.items() if k in SupportedCacheControls},
-            }
+        if "cache" in key_metadata:
+            data["cache"] = LiteLLMProxyRequestSetup.cache_under_key_controls(  # rebind-ok: data is an out-param
+                _DECODED_JSON.validate_python(data["cache"]) if "cache" in data else None,
+                _DECODED_JSON.validate_python(key_metadata["cache"]),
+                allowed_cache_controls,
+            )
 
         ## KEY-LEVEL SPEND LOGS / TAGS
         if "tags" in key_metadata and key_metadata["tags"] is not None:
@@ -4118,12 +4142,14 @@ async def add_litellm_data_to_request(
     _body.update(
         _client_fallbacks_without_controls(
             _body,
-            _ClientControlOptIns(
+            _FallbackEntryRules(
                 mock_response=_allow_client_mock_response,
                 pricing_override=_key_or_team_allows_client_pricing_override(user_api_key_dict),
                 message_redaction_opt_out=_allow_client_message_redaction_opt_out,
                 user_overwritten=litellm.overwrite_user_with_key_hash is True
                 and _stampable_key_hash(user_api_key_dict) is not None,
+                key_metadata=_request_fields(attribute_or_none(user_api_key_dict, "metadata")),
+                allowed_cache_controls=user_api_key_dict.allowed_cache_controls,
             ),
         )
     )
@@ -4361,7 +4387,6 @@ async def add_litellm_data_to_request(
     if not _key_or_team_allows_client_pricing_override(user_api_key_dict):
         _strip_client_pricing_overrides(data)
     _pricing_route: Final = get_request_route_template(request) or get_request_route(request)
-    _request_pricing_currency: Final = _body.get(PRICING_CURRENCY_FIELD)
     if PRICING_CURRENCY_FIELD in data:
         usd_prices: Final = await _usd_request_prices(
             _REQUEST_FIELDS.validate_python(data), _pricing_route, pricing_rates
@@ -4370,7 +4395,7 @@ async def add_litellm_data_to_request(
         for field, price in usd_prices.items():
             data[field] = price  # rebind-ok: data is an out-param
     if _key_or_team_allows_client_pricing_override(user_api_key_dict):
-        _body.update(await _client_fallbacks_in_usd(_body, _request_pricing_currency, _pricing_route, pricing_rates))
+        _body.update(await _client_fallbacks_in_usd(_body, _pricing_route, pricing_rates))
     strip_client_guardrail_information(data)
     _strip_router_reserved_metadata(data)
     sanitized_user_config: Final = _user_config_without_proxy_owned_metadata(

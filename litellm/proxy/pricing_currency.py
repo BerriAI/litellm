@@ -41,9 +41,9 @@ CHAT_COMPLETION_ROUTES: Final = frozenset(
         "/openai/deployments/{model:path}/chat/completions",
     }
 )
-CONVERTED_PRICE_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")
+_CONVERTED_PRICE_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")
 _PRICING_FIELDS: Final = frozenset(CustomPricingLiteLLMParams.model_fields)
-_UNCONVERTED_PRICING_FIELDS: Final = tuple(sorted(_PRICING_FIELDS - frozenset(CONVERTED_PRICE_FIELDS)))
+_UNCONVERTED_PRICING_FIELDS: Final = tuple(sorted(_PRICING_FIELDS - frozenset(_CONVERTED_PRICE_FIELDS)))
 _CURRENCY_CODE: Final = re.compile(r"[A-Z]{3}")
 _STR_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _FAILED_REFRESH_COOLDOWN_SECONDS: Final = 60.0
@@ -152,9 +152,9 @@ def _validated_request(
     mixed: Final = _mixed_pricing_field(data)
     if mixed is not None:
         return PricingCurrencyRejected(f"{PRICING_CURRENCY_FIELD} cannot be combined with {mixed}", 400)
-    supplied: Final = tuple(field for field in CONVERTED_PRICE_FIELDS if data.get(field) is not None)
+    supplied: Final = tuple(field for field in _CONVERTED_PRICE_FIELDS if data.get(field) is not None)
     if not supplied:
-        return PricingCurrencyRejected(f"{PRICING_CURRENCY_FIELD} requires {' or '.join(CONVERTED_PRICE_FIELDS)}", 400)
+        return PricingCurrencyRejected(f"{PRICING_CURRENCY_FIELD} requires {' or '.join(_CONVERTED_PRICE_FIELDS)}", 400)
     prices: Final = MappingProxyType({field: _price(data[field]) for field in supplied})
     invalid: Final = next((field for field, price in prices.items() if price is None), None)
     if invalid is not None:

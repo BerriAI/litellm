@@ -2331,7 +2331,6 @@ _FALLBACK_ENTRY_NEVER_KEPT: Final[dict[str, object]] = {
     "include_guardrail_response": True,
     "client_side_timeout": True,
     "client_side_stream_ttft_timeout": True,
-    "cache": {"no-cache": True},
 }
 
 
@@ -2389,6 +2388,11 @@ _CLIENT_ENTRY: Final = _entry(**_FALLBACK_ENTRY_OPT_IN_FIELDS, **_FALLBACK_ENTRY
             id="nested-entry",
         ),
         pytest.param(
+            {"fallbacks": [{key: value for key, value in _CLIENT_ENTRY.items() if key != "model"}]},
+            {"fallbacks": [{"temperature": 0.2}]},
+            id="entry-without-model",
+        ),
+        pytest.param(
             {"fallbacks": ["fallback-a", {"model": "fallback-b"}]},
             {"fallbacks": ["fallback-a", {"model": "fallback-b"}]},
             id="entries-without-controls",
@@ -2425,28 +2429,26 @@ async def test_fallback_entry_keeps_message_logging_turned_off() -> None:
 
 
 @pytest.mark.asyncio
-async def test_fallback_entry_timeout_is_marked_caller_chosen_for_that_entry_only() -> None:
-    updated: Final = await _pre_call_body(
-        {
-            "fallbacks": [
-                _entry(timeout=0.01),
-                _entry(request_timeout=0.01),
-                _entry(stream_timeout=0.01),
-                _entry(stream_ttft_timeout=2),
-                _entry(stream_ttft_timeout=0),
-                _entry(),
-            ]
-        }
-    )
+@pytest.mark.parametrize(
+    ("entry", "marker"),
+    [
+        pytest.param({"timeout": 0.01}, "client_side_timeout", id="timeout"),
+        pytest.param({"request_timeout": 0.01}, "client_side_timeout", id="request_timeout"),
+        pytest.param({"stream_timeout": 0.01}, "client_side_timeout", id="stream_timeout"),
+        pytest.param({"stream_ttft_timeout": 2}, "client_side_stream_ttft_timeout", id="stream_ttft_timeout"),
+    ],
+)
+async def test_fallback_entry_timeout_marks_the_request_as_caller_timed(entry: dict[str, object], marker: str) -> None:
+    updated: Final = await _pre_call_body({"fallbacks": [_entry(), {"primary": [_entry(**entry)]}]})
 
-    assert updated["fallbacks"] == [
-        _entry(timeout=0.01, client_side_timeout=True),
-        _entry(request_timeout=0.01, client_side_timeout=True),
-        _entry(stream_timeout=0.01, client_side_timeout=True),
-        _entry(stream_ttft_timeout=2, client_side_stream_ttft_timeout=True),
-        _entry(stream_ttft_timeout=0),
-        _entry(),
-    ]
+    assert updated.get(marker) is True
+    assert updated["fallbacks"] == [_entry(), {"primary": [_entry(**entry)]}]
+
+
+@pytest.mark.asyncio
+async def test_fallback_entries_without_a_caller_timeout_leave_the_request_unmarked() -> None:
+    updated: Final = await _pre_call_body({"fallbacks": [_entry(stream_ttft_timeout=0), _entry(timeout=None)]})
+
     assert "client_side_timeout" not in updated
     assert "client_side_stream_ttft_timeout" not in updated
 
@@ -2477,8 +2479,8 @@ async def test_fallback_entry_user_is_dropped_only_when_the_key_hash_overwrites_
         ),
         pytest.param(
             {"pricing_currency": "EUR", "input_cost_per_token": 0.5, "fallbacks": [_entry(output_cost_per_token=0.5)]},
-            {"input_cost_per_token": 0.625, "fallbacks": [_entry(output_cost_per_token=0.625)]},
-            id="request-currency",
+            {"input_cost_per_token": 0.625, "fallbacks": [_entry(output_cost_per_token=0.5)]},
+            id="entry-without-currency-stays-usd",
         ),
         pytest.param(
             {
@@ -2495,15 +2497,8 @@ async def test_fallback_entry_user_is_dropped_only_when_the_key_hash_overwrites_
             id="entry-null-currency",
         ),
         pytest.param(
-            {
-                "pricing_currency": "EUR",
-                "input_cost_per_token": 0.5,
-                "router_settings_override": {"fallbacks": [_entry(input_cost_per_token=0.5)]},
-            },
-            {
-                "input_cost_per_token": 0.625,
-                "router_settings_override": {"fallbacks": [_entry(input_cost_per_token=0.625)]},
-            },
+            {"router_settings_override": {"fallbacks": [{"input_cost_per_token": 0.5, "pricing_currency": "EUR"}]}},
+            {"router_settings_override": {"fallbacks": [{"input_cost_per_token": 0.625}]}},
             id="router-settings-override",
         ),
         pytest.param(
@@ -2531,6 +2526,35 @@ async def test_fallback_entry_currency_without_a_price_is_refused_like_the_top_l
 
     assert refused.value.code == "400"
     assert refused.value.param == "pricing_currency"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key_fields", "entry_cache", "kept_cache"),
+    [
+        pytest.param({}, {"no-cache": True, "ttl": 600}, {"no-cache": True, "ttl": 600}, id="no-key-controls"),
+        pytest.param(
+            {"metadata": {"cache": {"no-cache": True, "no-store": True}}},
+            {"use-cache": True, "ttl": 600},
+            {"no-cache": True, "no-store": True},
+            id="key-opts-out",
+        ),
+        pytest.param(
+            {"allowed_cache_controls": ["no-cache"]},
+            {"no-cache": True, "ttl": 600},
+            {"no-cache": True},
+            id="allowed-controls",
+        ),
+    ],
+)
+async def test_fallback_entry_cache_gets_the_keys_cache_controls_like_the_top_level(
+    key_fields: dict[str, object], entry_cache: dict[str, object], kept_cache: dict[str, object]
+) -> None:
+    key: Final = UserAPIKeyAuth.model_validate({"api_key": "hashed-key", **key_fields})
+
+    updated: Final = await _pre_call_body({"fallbacks": [_entry(cache=entry_cache)]}, user_api_key_dict=key)
+
+    assert updated["fallbacks"] == [_entry(cache=kept_cache)]
 
 
 @pytest.mark.asyncio
