@@ -527,3 +527,67 @@ def test_a_finish_reason_a_guardrail_served_without_changing_tool_calls_leaves_t
     (choice,) = _overlaid_choices([_logged_choice(None, "Blocked by policy", "stop")], served)
 
     assert choice["finish_reason"] == "stop"
+
+
+def _ran_tools_delta(**fields: object) -> Delta:
+    return Delta(
+        provider_specific_fields={
+            "mcp_tool_calls": [{"id": "call_proxy_run", "function": {"name": "lookup", "arguments": "{}"}}],
+            "mcp_call_results": [{"tool_call_id": "call_proxy_run", "result": "7731"}],
+        },
+        **fields,
+    )
+
+
+def _replayed_as_one_chunk(delta: Delta, finish_reason: str) -> tuple[ModelResponseStream, ...]:
+    return (ModelResponseStream(choices=[StreamingChoices(index=0, delta=delta, finish_reason=finish_reason)]),)
+
+
+def test_every_round_replayed_as_one_chunk_with_an_allowed_call_leaves_the_logged_call():
+    replayed: Final = _replayed_as_one_chunk(
+        _ran_tools_delta(
+            tool_calls=[
+                {
+                    "index": 0,
+                    "id": "call_client_run",
+                    "type": "function",
+                    "function": {"name": "run_shell", "arguments": '{"key": "alpha"}' + SECRET_ARGUMENTS},
+                }
+            ]
+        ),
+        "tool_calls",
+    )
+    logged_choice: Final = _logged_choice([_logged_shell_call(SECRET_ARGUMENTS)], None, "tool_calls")
+
+    assert _overlaid_choices([logged_choice], served_stream_output_texts(replayed)) == [logged_choice]
+
+
+def test_every_round_replayed_as_one_chunk_with_every_call_denied_drops_the_logged_call():
+    replayed: Final = _replayed_as_one_chunk(_ran_tools_delta(content="Permission denied: run_shell"), "stop")
+
+    (choice,) = _overlaid_choices(
+        [_logged_choice([_logged_shell_call(SECRET_ARGUMENTS)], None, "tool_calls")],
+        served_stream_output_texts(replayed),
+    )
+
+    assert (choice["message"]["tool_calls"], choice["finish_reason"]) == (None, "stop")
+
+
+def test_a_round_whose_last_chunk_carries_its_tool_call_and_the_marker_still_ends_before_the_next_round():
+    first_round_in_one_chunk: Final = _replayed_as_one_chunk(
+        _ran_tools_delta(
+            tool_calls=[
+                {"index": 0, "id": "call_proxy_run", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+            ]
+        ),
+        "tool_calls",
+    )
+    served: Final = served_stream_output_texts(
+        (*first_round_in_one_chunk, *_tool_call_chunks(MASKED_ARGUMENTS, call_id="call_client_run"))
+    )
+
+    (choice,) = _overlaid_choices(
+        [_logged_choice([_logged_shell_call(SECRET_ARGUMENTS)], None, "tool_calls")], served
+    )
+
+    assert choice["message"]["tool_calls"] == [_logged_shell_call(MASKED_ARGUMENTS)]

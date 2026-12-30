@@ -200,8 +200,11 @@ def _with_served_tool_calls(served: ServedChoiceText, choices: Sequence[Streamin
         combined_stream_tool_calls,
     )
 
+    last_round: Final = _last_model_round(choices)
     return served._replace(
-        tool_calls=tuple(call.model_dump() for call in combined_stream_tool_calls(_last_model_round(choices))),
+        tool_calls=(
+            None if last_round is None else tuple(call.model_dump() for call in combined_stream_tool_calls(last_round))
+        ),
         finish_reason=next(
             (choice.finish_reason for choice in reversed(choices) if choice.finish_reason is not None), None
         ),
@@ -213,11 +216,18 @@ def _ran_proxy_tools(choice: StreamingChoices) -> bool:
     return isinstance(fields, Mapping) and any(field in fields for field in _PROXY_TOOL_RUN_FIELDS)
 
 
-def _last_model_round(choices: Sequence[StreamingChoices]) -> Sequence[StreamingChoices]:
+def _last_model_round(choices: Sequence[StreamingChoices]) -> Sequence[StreamingChoices] | None:
     """When the proxy runs MCP tools itself inside a streamed chat call, each model call streams in turn and the chunk
-    that ends a round marks the tools it ran, while the logged reply holds only the last model call."""
-    start: Final = max((position + 1 for position, choice in enumerate(choices) if _ran_proxy_tools(choice)), default=0)
-    return choices[start:]
+    that ends a round marks the tools it ran, while the logged reply holds only the last model call. A marked chunk
+    that carries tool calls and ends the stream is every round replayed as one chunk, which no longer tells the last
+    call's tool calls apart, so it yields None and the logged ones stay."""
+    marked: Final = tuple(position for position, choice in enumerate(choices) if _ran_proxy_tools(choice))
+    if not marked:
+        return choices
+    last: Final = marked[-1]
+    if last == len(choices) - 1 and choices[last].delta.tool_calls:
+        return None
+    return choices[last + 1 :]
 
 
 def _chat_chunk_texts(chunk: ModelResponseStream) -> tuple[tuple[int, ServedChoiceText], ...]:
