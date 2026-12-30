@@ -1172,6 +1172,17 @@ def _litellm_model_supports_stream_options(litellm_model: str) -> bool:
     return supported_params is not None and "stream_options" in supported_params
 
 
+def _candidate_litellm_models(model: str, llm_router: Router | None, team_id: str | None) -> tuple[str, ...]:
+    deployment_models: Final = (
+        llm_router.registry().names(model, kind="litellm_models", team_id=team_id) if llm_router is not None else ()
+    )
+    return tuple(deployment_models) if deployment_models else (model,)
+
+
+def _model_name(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
 def model_deployments_support_stream_options(
     model: object,
     llm_router: Router | None,
@@ -1179,11 +1190,19 @@ def model_deployments_support_stream_options(
 ) -> bool:
     if not isinstance(model, str):
         return False
-    deployment_models: Final = (
-        llm_router.registry().names(model, kind="litellm_models", team_id=team_id) if llm_router is not None else ()
+    return all(_litellm_model_supports_stream_options(m) for m in _candidate_litellm_models(model, llm_router, team_id))
+
+
+def model_deployments_lack_stream_options(
+    model: object,
+    llm_router: Router | None,
+    team_id: str | None,
+) -> bool:
+    if not isinstance(model, str):
+        return False
+    return not any(
+        _litellm_model_supports_stream_options(m) for m in _candidate_litellm_models(model, llm_router, team_id)
     )
-    candidate_models: Final = deployment_models if deployment_models else (model,)
-    return all(_litellm_model_supports_stream_options(m) for m in candidate_models)
 
 
 _STREAM_USAGE_FLAGS: Final = ("_litellm_strip_stream_usage", STREAM_USAGE_INJECTED_FIELD)
@@ -1232,19 +1251,29 @@ def stream_usage_tracking_updates(
     general_settings: Mapping[str, object],
     route_type: str,
     supports_stream_options: Callable[[], bool],
+    lacks_stream_options: Callable[[], bool] = lambda: False,
 ) -> Mapping[str, object]:
     for_top_level: Final = sent_body_stream_usage_updates(data, general_settings, route_type, supports_stream_options)
     extra_body: Final = as_str_mapping(data.get("extra_body"))
     if route_type not in _STREAM_USAGE_TRACKED_ROUTES or extra_body is None or "stream_options" not in extra_body:
         return for_top_level
-    if _drops_like_an_unsupported_param(data, general_settings, extra_body["stream_options"], supports_stream_options):
+    if _drops_like_an_unsupported_param(data, general_settings, extra_body["stream_options"], lacks_stream_options):
         return {**for_top_level, "extra_body": _without_usage_opt_out(extra_body)}
+    sent: Final = extra_body["stream_options"]
+    asked: Final = _stream_options_the_caller_asked_for(data.get("stream_options"), sent)
     for_extra_body: Final = sent_body_stream_usage_updates(
-        {**data, "stream_options": extra_body["stream_options"]}, general_settings, route_type, supports_stream_options
+        {**data, "stream_options": sent}, general_settings, route_type, supports_stream_options
     )
-    flags: Final = {key: value for key, value in for_extra_body.items() if key != "stream_options"}
+    for_caller: Final = (
+        for_extra_body
+        if asked is sent
+        else sent_body_stream_usage_updates(
+            {**data, "stream_options": asked}, general_settings, route_type, supports_stream_options
+        )
+    )
+    flags: Final = {key: value for key, value in for_caller.items() if key != "stream_options"}
     proxy_set_top_level_usage: Final = for_top_level.get(STREAM_USAGE_INJECTED_FIELD) is True and not _asks_for_usage(
-        extra_body["stream_options"]
+        asked
     )
     extra_body_stream_options: Final = _stream_options_update(for_extra_body)
     return {
@@ -1259,7 +1288,7 @@ def _drops_like_an_unsupported_param(
     data: Mapping[str, object],
     general_settings: Mapping[str, object],
     sent_stream_options: object,
-    supports_stream_options: Callable[[], bool],
+    lacks_stream_options: Callable[[], bool],
 ) -> bool:
     always_include: Final = general_settings.get("always_include_stream_usage")
     return (
@@ -1267,18 +1296,27 @@ def _drops_like_an_unsupported_param(
         and always_include is not True
         and always_include is not False
         and not _asks_for_usage(sent_stream_options)
-        and not supports_stream_options()
+        and lacks_stream_options()
     )
 
 
 def _without_usage_opt_out(extra_body: Mapping[str, object]) -> Mapping[str, object]:
     stream_options: Final = as_str_mapping(extra_body["stream_options"])
-    if stream_options is None:
-        return {key: value for key, value in extra_body.items() if key != "stream_options"}
-    return {
-        **extra_body,
-        "stream_options": {key: value for key, value in stream_options.items() if key != "include_usage"},
-    }
+    kept_options: Final = (
+        {key: value for key, value in stream_options.items() if key != "include_usage"} if stream_options else {}
+    )
+    without_stream_options: Final = {key: value for key, value in extra_body.items() if key != "stream_options"}
+    return {**without_stream_options, "stream_options": kept_options} if kept_options else without_stream_options
+
+
+def _stream_options_the_caller_asked_for(top_level: object, in_extra_body: object) -> object:
+    extra_body_options: Final = as_str_mapping(in_extra_body)
+    if extra_body_options is None or "include_usage" in extra_body_options:
+        return in_extra_body
+    top_level_options: Final = as_str_mapping(top_level)
+    if top_level_options is None or "include_usage" not in top_level_options:
+        return in_extra_body
+    return {**extra_body_options, "include_usage": top_level_options["include_usage"]}
 
 
 def _asks_for_usage(stream_options: object) -> bool:
@@ -4218,15 +4256,17 @@ class ProxyBaseLLMRequestProcessing:
         )
 
         ### AUTO STREAM USAGE TRACKING ###
+        stream_model: Final = _model_name(self.data.get("model"))
         self.data.update(
             stream_usage_tracking_updates(
                 data=self.data,
                 general_settings=general_settings,
                 route_type=route_type,
                 supports_stream_options=lambda: model_deployments_support_stream_options(
-                    model=self.data.get("model"),
-                    llm_router=llm_router,
-                    team_id=user_api_key_dict.team_id,
+                    model=stream_model, llm_router=llm_router, team_id=user_api_key_dict.team_id
+                ),
+                lacks_stream_options=lambda: model_deployments_lack_stream_options(
+                    model=stream_model, llm_router=llm_router, team_id=user_api_key_dict.team_id
                 ),
             )
         )
