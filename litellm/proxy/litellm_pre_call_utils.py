@@ -2970,7 +2970,7 @@ class LiteLLMProxyRequestSetup:
             logged_api_key is None
             and user_api_key_dict.user_id is None
             and user_api_key_dict.team_id is None
-            and user_api_key_dict.end_user_id is None
+            and (user_api_key_dict.end_user_id is None or litellm.disable_end_user_cost_tracking)
         )
         return {
             "user_api_key": logged_api_key,

@@ -4905,6 +4905,20 @@ def test_callbacks_see_the_sign_in_flag_only_for_a_caller_that_names_no_one(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("via_sidecar", [False, True], ids=["in_process", "sidecar"])
+async def test_a_jwt_caller_naming_only_an_end_user_gets_a_spend_row_while_end_user_cost_tracking_is_off(
+    via_sidecar: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_end_user_cost_tracking", True)
+    caller: Final = UserAPIKeyAuth(api_key=None, end_user_id="customer-1", jwt_claims={"sub": "svc-customer"})
+
+    row, counted, _ = await _spend_row_written_by(lambda: _log_success(_kwargs_stamped_for(caller), via_sidecar))
+
+    assert row["spend"] == 0.0125
+    assert counted["end_user_id"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("via_sidecar", [False, True], ids=["in_process", "sidecar"])
 async def test_a_success_from_a_caller_who_never_signed_in_and_has_no_key_writes_no_spend_row(
     via_sidecar: bool,
 ) -> None:
