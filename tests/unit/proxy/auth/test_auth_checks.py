@@ -12,6 +12,7 @@ load_dotenv()
 from collections import UserDict
 from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import reduce
 from types import SimpleNamespace
@@ -57,6 +58,7 @@ from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.utils import CallInfo, InternalUsageCache, PrismaClient, ProxyLogging
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.cache_invalidation import CacheInvalidation
+from litellm.router_api import RouterRegistry
 from litellm.types.mcp import MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
@@ -2147,6 +2149,101 @@ async def test_a_teamless_users_group_is_left_to_routing_while_a_window_holds_ba
         )
         is True
     )
+
+
+@pytest.mark.asyncio
+async def test_a_teamless_key_is_left_to_routing_when_routing_finds_no_deployment_for_the_name():
+    windowed_team_row: Final = {
+        "model_name": "reserved",
+        "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "k"},
+        "model_info": {
+            "id": "reserved-team-b",
+            "team_id": "team-b",
+            "access_groups": ["team-group"],
+            "access_windows": [_access_window_for_team_x(active=True)],
+        },
+    }
+
+    assert (
+        await can_key_call_model(
+            model="reserved",
+            llm_model_list=None,
+            valid_token=UserAPIKeyAuth(api_key="hashed-key", models=["team-group"]),
+            llm_router=litellm.Router(model_list=[windowed_team_row]),
+        )
+        is True
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _RegistryRejectingRoutingRequests:
+    wrapped: RouterRegistry
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self.wrapped, name)
+
+    def deployments(self, model_name: str, *, source: str = "group", **query: object) -> object:
+        if source == "routable":
+            raise litellm.BadRequestError(message="Invalid router request fields", model=model_name, llm_provider="")
+        return self.wrapped.deployments(model_name, source=source, **query)
+
+
+@dataclass(frozen=True, slots=True)
+class _RouterRejectingRoutingRequests:
+    router: litellm.Router
+
+    def registry(self) -> _RegistryRejectingRoutingRequests:
+        return _RegistryRejectingRoutingRequests(self.router.registry())
+
+
+@pytest.mark.asyncio
+async def test_a_teamless_key_is_left_to_routing_when_the_router_rejects_the_request_fields():
+    assert (
+        await can_key_call_model(
+            model=_TEAM_B_INTERNAL_NAME,
+            llm_model_list=None,
+            valid_token=UserAPIKeyAuth(api_key="hashed-key", models=["nova-group"]),
+            llm_router=_RouterRejectingRoutingRequests(_router_where_team_b_shares_access_groups()),
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "allowed"), [("nova", True), (_TEAM_B_INTERNAL_NAME, False)])
+async def test_a_teamless_keys_access_group_ids_grant_only_deployments_no_team_owns(model: str, allowed: bool):
+    from litellm.proxy._types import LiteLLM_AccessGroupTable
+    from litellm.proxy.auth.auth_checks import cache_access_object, delete_cache_access_object
+    from litellm.proxy.proxy_server import user_api_key_cache
+
+    group_id: Final = f"ag-{uuid.uuid4()}"
+    await cache_access_object(
+        access_group_id=group_id,
+        access_group_table=LiteLLM_AccessGroupTable(
+            access_group_id=group_id, access_group_name=group_id, access_model_names=["nova-group"]
+        ),
+        user_api_key_cache=user_api_key_cache,
+    )
+    key: Final = UserAPIKeyAuth(api_key="hashed-key", models=["other-model"], access_group_ids=[group_id])
+
+    async def run_key_check() -> bool:
+        return await can_key_call_model(
+            model=model,
+            llm_model_list=None,
+            valid_token=key,
+            llm_router=_router_where_team_b_shares_access_groups(),
+            prisma_client=MagicMock(spec=PrismaClient),
+        )
+
+    try:
+        if allowed:
+            assert await run_key_check() is True
+            return
+        with pytest.raises(ProxyException) as refused:
+            await run_key_check()
+        assert refused.value.code == "403"
+    finally:
+        await delete_cache_access_object(access_group_id=group_id, user_api_key_cache=user_api_key_cache)
 
 
 # ---------------------------------------------------------------------------

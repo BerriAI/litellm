@@ -4046,6 +4046,23 @@ async def test_health_endpoint_keeps_an_unrestricted_non_admin_key_to_its_own_te
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "allowed"), [("bedrock-nova", True), ("bedrock-nova_team-b_9f2c", False)])
+async def test_health_scope_lets_a_teamless_key_owners_access_group_reach_only_deployments_no_team_owns(
+    model: str, allowed: bool
+):
+    from litellm.proxy.health_endpoints._health_endpoints import _key_may_call_model
+
+    may_call: Final = await _key_may_call_model(
+        model,
+        UserAPIKeyAuth(api_key="hashed-test-key", models=[], user_id="health-scope-owner"),
+        LiteLLM_UserTable(user_id="health-scope-owner", models=["bedrock-group"]),
+        _router_for(_TEAM_MODEL_LIST),
+    )
+
+    assert may_call is allowed
+
+
+@pytest.mark.asyncio
 async def test_health_endpoint_lets_a_proxy_admin_probe_every_teams_deployment():
     probed = await _live_probed_model_ids(
         _TEAM_MODEL_LIST,
