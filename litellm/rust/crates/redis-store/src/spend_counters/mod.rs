@@ -1,5 +1,6 @@
 mod keys;
 mod types;
+mod writers;
 
 use std::{
     collections::HashMap,
@@ -15,7 +16,7 @@ use tokio::sync::{Mutex, MutexGuard};
 
 use futures_util::future::join_all;
 use litellm_python_compat::repr::to_str;
-use litellm_redis_client::{Declared, Expiry, RedisBatch, commands};
+use litellm_redis_client::{Declared, Expiry, RedisBatch, RedisClient, Ttl, commands};
 
 pub use self::keys::{NotASpendCounter, SpendCounter};
 pub use self::types::{LostSeed, Reading};
@@ -104,6 +105,7 @@ pub struct SpendCounters {
     /// `SpendCounterReseed._get_lock`'s per counter locks, striped: a seed in this process holds
     /// its counter's lock from the cold read to the write, and a memory-only increment waits for it.
     seed_locks: Box<[Mutex<()>]>,
+    writers: Arc<writers::Writers>,
 }
 
 impl SpendCounters {
@@ -113,6 +115,7 @@ impl SpendCounters {
 
     pub fn with_clock(remote: Option<Remote>, now: Clock) -> Self {
         Self {
+            writers: writers::Writers::new(Arc::clone(&now)),
             cache: DualCache::new(
                 Arc::new(RemoteSlot::new(remote)),
                 MemorySettings::default(),
@@ -318,6 +321,7 @@ impl SpendCounters {
             let _seeding = self.lock_seeds(std::slice::from_ref(counter)).await;
             return self.increment_local(counter, amount);
         };
+        self.keep_beating_for(remote, std::slice::from_ref(counter));
         let key = counter.stored_key();
         let increment = commands::incr_by_float(
             &key,
@@ -351,6 +355,8 @@ impl SpendCounters {
                 .map(|(counter, amount)| self.increment_local(counter, *amount))
                 .collect();
         };
+        let counters: Vec<SpendCounter> = increments.iter().map(|(c, _)| c.clone()).collect();
+        self.keep_beating_for(remote, &counters);
         let pipeline = RedisBatch::pipelined(remote.client.clone());
         let totals = increments.iter().map(|(counter, amount)| {
             pipeline.add(commands::incr_by_float(
@@ -401,6 +407,9 @@ impl SpendCounters {
         let charges_committed_spend = increments
             .iter()
             .any(|(counter, _)| matches!(counter, SpendCounter::Committed(_)));
+        if charges_committed_spend {
+            self.writers.keep_beating(&remote.client);
+        }
         let mirror = async move {
             for (counter, total) in declared {
                 match total.await_reply().await {
@@ -528,6 +537,9 @@ impl SpendCounters {
             Some(twin) => types::decode(twin.resolve().await?)?,
             None => None,
         };
+        let committed = self
+            .owed(client, counter, committed, spend, *default_ttl)
+            .await;
         let target = seed_target(spend, committed, cap);
         let current = if won {
             match target {
@@ -567,14 +579,73 @@ impl SpendCounters {
         let Some(twin) = counter.clone().committed_twin() else {
             return Ok(None);
         };
-        let Some(Remote { client, .. }) = self.cache.redis().get() else {
+        let Some(Remote {
+            client,
+            default_ttl,
+        }) = self.cache.redis().get()
+        else {
             return Ok(None);
         };
-        Ok(types::decode(
+        let committed = types::decode(
             client
                 .send(commands::get::<Vec<u8>>(&twin.stored_key()))
                 .await?,
-        )?)
+        )?;
+        Ok(self
+            .owed(client, counter, committed, Number::Int(0), *default_ttl)
+            .await)
+    }
+
+    /// One writer heartbeat now, standing in for the ones this store sends on its own every few
+    /// seconds once it charges committed twins.
+    pub async fn beat_writers(&self) -> Result<(), Error> {
+        let Some(remote) = self.cache.redis().get() else {
+            return Ok(());
+        };
+        self.writers.beat(&remote.client).await
+    }
+
+    /// A worker charging a committed twin keeps a heartbeat in Redis while it runs, so a twin whose
+    /// every writer has stopped can be told apart from one whose charges are still on their way.
+    fn keep_beating_for(&self, remote: &Remote, counters: &[SpendCounter]) {
+        if counters
+            .iter()
+            .any(|counter| matches!(counter, SpendCounter::Committed(_)))
+        {
+            self.writers.keep_beating(&remote.client);
+        }
+    }
+
+    /// `committed`, what `counter`'s twin holds, unless it is above `spend` and every worker that
+    /// was running at the twin's last charge has stopped: those charges then never reach the DB,
+    /// and a spend reset Redis refused for the twin is never sent again. Kept when that cannot be
+    /// told.
+    async fn owed(
+        &self,
+        client: &RedisClient,
+        counter: &SpendCounter,
+        committed: Option<Number>,
+        spend: Number,
+        default_ttl: Duration,
+    ) -> Option<Number> {
+        let committed = committed?;
+        self.writers.keep_beating(client);
+        let twin = counter.clone().committed_twin()?;
+        if committed.as_f64() <= spend.as_f64() || !self.writers.ready() {
+            return Some(committed);
+        }
+        let Ok(Ttl::Expires(left)) = client.send(commands::ttl(&twin.stored_key())).await else {
+            return Some(committed);
+        };
+        let since_charge = self.ttl(&twin, default_ttl).saturating_sub(left);
+        match self.writers.all_stopped_since(client, since_charge).await {
+            Ok(true) => None,
+            Ok(false) => Some(committed),
+            Err(error) => {
+                tracing::debug!(%error, "reading the spend counter writers' heartbeats failed");
+                Some(committed)
+            }
+        }
     }
 
     /// A spend reset: memory, then Redis, each for `ttl` or its own default. Redis takes the reset's

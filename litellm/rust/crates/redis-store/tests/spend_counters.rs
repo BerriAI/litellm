@@ -1065,6 +1065,185 @@ async fn a_cold_counter_seeds_no_lower_than_its_committed_twin(
     }
 }
 
+/// A worker's wall clock, moved by the test.
+#[derive(Clone)]
+struct WallClock(Arc<std::sync::atomic::AtomicU64>);
+
+impl WallClock {
+    fn at(at: Duration) -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicU64::new(
+            u64::try_from(at.as_millis()).unwrap(),
+        )))
+    }
+
+    fn move_to(&self, at: Duration) {
+        self.0.store(
+            u64::try_from(at.as_millis()).unwrap(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+
+    fn worker(&self, deployment: &RedisDeployment) -> Arc<SpendCounters> {
+        let now = Arc::clone(&self.0);
+        let worker = Arc::new(SpendCounters::with_clock(
+            Some(remote(connect(deployment))),
+            Arc::new(move || Duration::from_millis(now.load(std::sync::atomic::Ordering::SeqCst))),
+        ));
+        worker.set_committed_ttl(COMMITTED_TTL);
+        worker
+    }
+}
+
+const STARTED: Duration = Duration::from_secs(1_800_000_000);
+const A_MINUTE_LATER: Duration = Duration::from_secs(1_800_000_060);
+
+/// A worker started at [`STARTED`] charges `twin`, whose TTL then tells a reader its last charge
+/// was a minute before [`A_MINUTE_LATER`].
+async fn charged_a_minute_ago(
+    deployment: &RedisDeployment,
+    twin: &SpendCounter,
+) -> (WallClock, Arc<SpendCounters>) {
+    let clock = WallClock::at(STARTED);
+    let writer = clock.worker(deployment);
+    writer.beat_writers().await.unwrap();
+    writer.increment(twin, Number::Float(20.0)).await.unwrap();
+    assert!(
+        connect(deployment)
+            .send(commands::expire(
+                &twin.key(),
+                COMMITTED_TTL - Duration::from_secs(60)
+            ))
+            .await
+            .unwrap()
+    );
+    (clock, writer)
+}
+
+/// Every worker that charged a twin has stopped, so its charges never reach the DB and a reset
+/// Redis refused for the twin is never sent again: a worker started after the twin's last charge
+/// seeds the cold counter from its row, and finds no twin under a counter without one.
+#[rstest]
+#[tokio::test]
+async fn a_twin_whose_every_writer_stopped_no_longer_holds_a_cold_counter_up(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let counter = team("t");
+    drop(charged_a_minute_ago(&deployment, &committed(counter.clone())).await);
+    let restarted = WallClock::at(A_MINUTE_LATER).worker(&deployment);
+    restarted.beat_writers().await.unwrap();
+    restarted.beat_writers().await.unwrap();
+
+    assert_eq!(restarted.committed_spend(&counter).await.unwrap(), None);
+    assert_eq!(
+        restarted
+            .seed(&counter, Number::Float(5.0), LostSeed::ReturnSeed)
+            .await
+            .unwrap()
+            .as_f64(),
+        5.0
+    );
+}
+
+/// A worker that was running at the twin's last charge still beats, so its charges may still be on
+/// their way to the DB. A reader that has not seen two of its own heartbeats reach Redis in a row,
+/// the last one recent, cannot tell a stopped worker from one Redis refused. Both keep the twin.
+#[rstest]
+#[case::its_writer_still_runs(true, 2, Duration::ZERO)]
+#[case::the_reader_beat_once(false, 1, Duration::ZERO)]
+#[case::the_readers_last_beat_is_old(false, 2, Duration::from_secs(30))]
+#[tokio::test]
+async fn a_twin_holds_a_cold_counter_up_unless_every_writer_is_known_to_have_stopped(
+    #[case] writer_still_runs: bool,
+    #[case] reader_beats: usize,
+    #[case] since_readers_last_beat: Duration,
+) {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let counter = team("t");
+    let (writer_clock, writer) =
+        charged_a_minute_ago(&deployment, &committed(counter.clone())).await;
+    let reader_clock = WallClock::at(A_MINUTE_LATER - since_readers_last_beat);
+    let reader = reader_clock.worker(&deployment);
+    for _ in 0..reader_beats {
+        reader.beat_writers().await.unwrap();
+    }
+    reader_clock.move_to(A_MINUTE_LATER);
+    if writer_still_runs {
+        writer_clock.move_to(A_MINUTE_LATER);
+        writer.beat_writers().await.unwrap();
+    }
+
+    assert_eq!(
+        reader
+            .committed_spend(&counter)
+            .await
+            .unwrap()
+            .map(Number::as_f64),
+        Some(20.0)
+    );
+    assert_eq!(
+        reader
+            .seed(&counter, Number::Float(5.0), LostSeed::ReturnSeed)
+            .await
+            .unwrap()
+            .as_f64(),
+        20.0
+    );
+}
+
+/// A worker that charges a twin keeps its own heartbeat in Redis, so a reader can tell it still runs.
+#[tokio::test]
+async fn a_worker_charging_a_twin_keeps_a_heartbeat_in_redis_on_its_own() {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let raw = connect(&deployment);
+    let pod = store(Some(connect(&deployment)));
+
+    pod.increment(&committed(team("t")), Number::Float(1.0))
+        .await
+        .unwrap();
+
+    litellm_redis_testing::eventually(async || {
+        let writers: i64 = raw
+            .send(commands::eval_source(
+                "return redis.call('ZCARD', KEYS[1])",
+                &["spend_counter_writers"],
+                0,
+            ))
+            .await
+            .unwrap();
+        (writers == 1).then_some(())
+    })
+    .await;
+}
+
+/// A heartbeat Redis refused means the next ones may be refused too, so the reader keeps the twin
+/// until two in a row reach Redis again.
+#[tokio::test]
+async fn a_refused_heartbeat_keeps_the_twin_until_two_beats_in_a_row_reach_redis_again() {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let counter = team("t");
+    drop(charged_a_minute_ago(&deployment, &committed(counter.clone())).await);
+    let reader = WallClock::at(A_MINUTE_LATER).worker(&deployment);
+    reader.beat_writers().await.unwrap();
+    reader.beat_writers().await.unwrap();
+    deployment
+        .cli_on_every_node(&["ACL", "SETUSER", "default", "-eval"])
+        .await
+        .unwrap();
+    let refused = reader.beat_writers().await;
+    deployment
+        .cli_on_every_node(&["ACL", "SETUSER", "default", "+eval"])
+        .await
+        .unwrap();
+    let after_the_refusal = reader.committed_spend(&counter).await.unwrap();
+    reader.beat_writers().await.unwrap();
+    reader.beat_writers().await.unwrap();
+
+    assert!(refused.is_err());
+    assert_eq!(after_the_refusal.map(Number::as_f64), Some(20.0));
+    assert_eq!(reader.committed_spend(&counter).await.unwrap(), None);
+}
+
 /// A twin whose reset left a known spend is set to it rather than dropped, so it goes on counting
 /// from there, and a Redis that refuses only deletes still takes it while the counter's drop fails.
 /// Only the refused drop is sent again, so the twin keeps the charges that follow the reset.
