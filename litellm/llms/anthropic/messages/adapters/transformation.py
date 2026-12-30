@@ -547,6 +547,36 @@ def single_toolset_attribution(
     )
 
 
+def _kwargs_with_claude_toolsets_checked(kwargs: Mapping[str, object], *, drop_params: bool) -> Mapping[str, object]:
+    from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+
+    from .handler import carries_claude_toolsets, model_info_with_request_base_model, tools_with_claude_toolsets_checked
+
+    tools: Final = as_object_list(kwargs.get("tools"))
+    model: Final = kwargs.get("model")
+    caller_provider: Final = kwargs.get("custom_llm_provider")
+    if not tools or not isinstance(model, str):
+        return kwargs
+    try:
+        provider_model, provider, _, _ = get_llm_provider(
+            model=model, custom_llm_provider=caller_provider if isinstance(caller_provider, str) else None
+        )
+    except litellm.BadRequestError:
+        return kwargs
+    checked_tools: Final = tools_with_claude_toolsets_checked(
+        tools,
+        provider_model,
+        provider,
+        drop_params=drop_params,
+        carries_claude_toolsets=carries_claude_toolsets(
+            provider_model, provider, model_info_with_request_base_model(kwargs)
+        ),
+    )
+    if checked_tools:
+        return {**kwargs, "tools": list(checked_tools)}
+    return {key: value for key, value in kwargs.items() if key not in ("tools", "tool_choice")}
+
+
 class AnthropicAdapter:
     def __init__(self) -> None:
         pass
@@ -563,13 +593,12 @@ class AnthropicAdapter:
         """
         from litellm.responses.bridge_check import empty_user_turn_for_model_turn_end
 
-        route_params: Final = MappingProxyType({**kwargs})
+        drop_params: Final = litellm.drop_params is True or normalize_drop_params(kwargs.get("drop_params")) is True
+        checked_kwargs: Final = _kwargs_with_claude_toolsets_checked(kwargs, drop_params=drop_params)
+        route_params: Final = MappingProxyType({**checked_kwargs})
         caller_messages: Final = as_object_list(route_params.get("messages"))
         custom_llm_provider: Final = route_params.get("custom_llm_provider")
-        result, _ = self.translate_completion_input_params_with_tool_mapping(
-            kwargs,
-            drop_params=litellm.drop_params is True or normalize_drop_params(kwargs.get("drop_params")) is True,
-        )
+        result, _ = self.translate_completion_input_params_with_tool_mapping({**route_params}, drop_params=drop_params)
         if result is None:
             return None
         return {

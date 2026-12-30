@@ -1289,6 +1289,13 @@ def _names_claude(model: str) -> bool:
     return named_model.startswith("anthropic") or named_model in litellm.anthropic_models
 
 
+def _names_a_known_model(model: str) -> bool:
+    from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+
+    named_model: Final = get_bedrock_base_model(model)
+    return BaseAWSLLM.get_bedrock_invoke_provider(named_model) is not None or _model_cost_entry(named_model) is not None
+
+
 def bedrock_deployment_may_serve_claude(model: str, base_model: object) -> bool:
     model_id: Final = _bedrock_model_id_without_region(without_bedrock_route_prefix(model))
     if _names_claude(model_id):
@@ -1298,7 +1305,7 @@ def bedrock_deployment_may_serve_claude(model: str, base_model: object) -> bool:
         return False
     if not isinstance(base_model, str) or not base_model:
         return True
-    return _names_claude(base_model)
+    return _names_claude(base_model) or not _names_a_known_model(base_model)
 
 
 def bedrock_capability_model(model: str, base_model: object) -> str:

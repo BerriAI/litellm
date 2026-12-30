@@ -168,7 +168,7 @@ def _is_claude_on_bedrock_converse(
 _ToolT = TypeVar("_ToolT")
 
 
-def _carries_claude_toolsets(
+def carries_claude_toolsets(
     model: str, target_provider: str | None, deployment_model_info: Mapping[str, object] | None
 ) -> bool:
     route_model: Final = model.removeprefix("bedrock/")
@@ -181,7 +181,7 @@ def _carries_claude_toolsets(
     )
 
 
-def _tools_with_claude_toolsets_checked(
+def tools_with_claude_toolsets_checked(
     tools: Sequence[_ToolT] | None,
     model: str,
     route: str,
@@ -992,12 +992,12 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             if strips_mcp_servers
             else tools
         )
-        request_tools: Final = _tools_with_claude_toolsets_checked(
+        request_tools: Final = tools_with_claude_toolsets_checked(
             mcp_checked_tools,
             model,
             str(target_provider),
             drop_params=drop_params,
-            carries_claude_toolsets=_carries_claude_toolsets(model, target_provider, deployment_model_info),
+            carries_claude_toolsets=carries_claude_toolsets(model, target_provider, deployment_model_info),
         )
 
         request_data: Final[dict[str, object]] = {

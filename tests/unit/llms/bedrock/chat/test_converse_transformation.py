@@ -18,6 +18,7 @@ import respx
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 import litellm.llms.bedrock.common_utils as bedrock_common_utils
 from litellm import ModelResponse, Router, completion
 from litellm._logging import verbose_logger
@@ -4661,6 +4662,51 @@ async def test_anthropic_messages_on_converse_names_no_toolset_on_a_call_to_a_to
     assert [
         (block["name"], block.get("toolset_name")) for block in dict(response)["content"] if block["type"] == "tool_use"
     ] == [(called_tool, None)]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_on_converse_names_no_toolset_on_a_call_to_a_long_named_tool_of_the_caller(
+    respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    long_name: Final = "look_up_the_current_weather_report_for_the_city_the_user_is_asking_about"
+    respx_mock.post(url__regex=r"https://.*/converse$").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "output": {
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "toolUse": {
+                                    "toolUseId": "tooluse_wx",
+                                    "name": truncate_tool_name(long_name),
+                                    "input": {"city": "Paris"},
+                                }
+                            }
+                        ],
+                    }
+                },
+                "stopReason": "tool_use",
+                "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+            },
+        )
+    )
+
+    response: Final = await litellm.anthropic_messages(
+        model=_CLAUDE_ON_CONVERSE,
+        max_tokens=256,
+        messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+        tools=[_COMPUTER_TOOLSET, {**_ANTHROPIC_WEATHER_TOOL, "name": long_name}],
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+    )
+
+    assert [
+        (block["name"], block.get("toolset_name")) for block in dict(response)["content"] if block["type"] == "tool_use"
+    ] == [(long_name, None)]
 
 
 @pytest.mark.asyncio

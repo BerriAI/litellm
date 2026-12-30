@@ -394,6 +394,10 @@ _NOVA_BASE_MODEL: Final = {"base_model": "us.amazon.nova-2-lite-v1:0"}
         ),
         ("us-west-2/arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/agent", _CLAUDE_BASE_MODEL),
         ("converse/us-west-2/arn:aws:bedrock:us-west-2:123456789012:provisioned-model/agent", {}),
+        (
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent",
+            {"base_model": "claude-opus-4-1"},
+        ),
     ],
     ids=[
         "converse-application-profile",
@@ -406,6 +410,7 @@ _NOVA_BASE_MODEL: Final = {"base_model": "us.amazon.nova-2-lite-v1:0"}
         "application-profile-with-anthropic-style-base-model",
         "region-path-application-profile-of-claude",
         "region-path-provisioned-throughput",
+        "application-profile-with-unlisted-claude-base-model",
     ],
 )
 def test_claude_toolsets_reach_a_bedrock_arn_that_may_serve_claude(
@@ -433,6 +438,8 @@ def test_claude_toolsets_reach_a_bedrock_arn_that_may_serve_claude(
         ("llama/arn:aws:bedrock:us-east-1:123456789012:imported-model/agent", {}),
         ("converse/arn:aws:bedrock:us-east-1:123456789012:default-prompt-router/amazon.nova:1", {}),
         ("us-west-2/arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/agent", _NOVA_BASE_MODEL),
+        ("arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent", {"base_model": "gpt-4o"}),
+        ("invoke/us.anthropic.claude-sonnet-5-5", {}),
     ],
     ids=[
         "system-profile-of-nova",
@@ -444,6 +451,8 @@ def test_claude_toolsets_reach_a_bedrock_arn_that_may_serve_claude(
         "imported-llama",
         "default-router-of-nova",
         "region-path-application-profile-of-nova",
+        "application-profile-of-a-listed-openai-model",
+        "claude-on-invoke",
     ],
 )
 def test_claude_toolsets_to_a_bedrock_arn_of_another_model_answer_400(
