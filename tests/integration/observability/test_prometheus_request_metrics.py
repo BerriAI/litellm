@@ -330,7 +330,11 @@ def test_a_stream_cut_after_its_first_chunk_reports_the_fallbacks_own_time_to_fi
     response: Final = rig.gateway.request(
         "POST",
         "/chat/completions",
-        {"model": _CUT_AFTER_ROLE, "messages": [{"role": "user", "content": f"cut {uuid.uuid4().hex}"}], "stream": True},
+        {
+            "model": _CUT_AFTER_ROLE,
+            "messages": [{"role": "user", "content": f"cut {uuid.uuid4().hex}"}],
+            "stream": True,
+        },
     )
     assert response.status_code == 200, response.text
     assert "token" in response.text and response.text.rstrip().endswith("data: [DONE]"), response.text

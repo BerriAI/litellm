@@ -13,7 +13,7 @@ import time
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, cast
 
@@ -289,15 +289,23 @@ _RESPONSES_CONTINUATION: Final = MappingProxyType(
 )
 
 
+def _retried_first_token(attempt: StreamAttempt, cut: BaseException) -> object:
+    retried: Final = asyncio.run(attempt.retry(cut))
+    assert isinstance(retried, tuple)
+    return retried[0]
+
+
 @pytest.mark.parametrize(
-    ("recover", "attempt_request", "client_saw_output"),
+    ("recover", "attempt_request", "failed_call_started_seconds", "client_saw_output"),
     [
-        (lambda attempt, cut: asyncio.run(attempt.fallback(cut)), _PRIMARY_REQUEST, False),
-        (lambda attempt, cut: asyncio.run(attempt.retry(cut)), _PRIMARY_REQUEST, False),
-        (lambda attempt, cut: asyncio.run(attempt.fallback(cut, _CHAT_CONTINUATION)), _PRIMARY_REQUEST, True),
-        (lambda attempt, cut: asyncio.run(attempt.fallback(cut, _RESPONSES_CONTINUATION)), _PRIMARY_REQUEST, True),
-        (lambda attempt, cut: asyncio.run(attempt.fallback(cut)), _CHAT_CONTINUATION, True),
-        (lambda attempt, cut: asyncio.run(attempt.retry(cut)), _RESPONSES_CONTINUATION, True),
+        (lambda attempt, cut: asyncio.run(attempt.fallback(cut)), _PRIMARY_REQUEST, 0.5, False),
+        (_retried_first_token, _PRIMARY_REQUEST, 0.5, False),
+        (lambda attempt, cut: asyncio.run(attempt.fallback(cut, _CHAT_CONTINUATION)), _PRIMARY_REQUEST, 0.5, True),
+        (lambda attempt, cut: asyncio.run(attempt.fallback(cut, _RESPONSES_CONTINUATION)), _PRIMARY_REQUEST, 0.5, True),
+        (lambda attempt, cut: asyncio.run(attempt.fallback(cut)), _CHAT_CONTINUATION, 0.5, True),
+        (_retried_first_token, _RESPONSES_CONTINUATION, 0.5, True),
+        (lambda attempt, cut: asyncio.run(attempt.fallback(cut)), _PRIMARY_REQUEST, 2.0, True),
+        (_retried_first_token, _PRIMARY_REQUEST, 2.0, True),
     ],
     ids=[
         "fallback",
@@ -306,14 +314,18 @@ _RESPONSES_CONTINUATION: Final = MappingProxyType(
         "responses_continuation",
         "fallback_after_a_continuation",
         "retry_after_a_continuation",
+        "fallback_after_an_earlier_stream_of_the_request_sent_text",
+        "retry_after_an_earlier_stream_of_the_request_sent_text",
     ],
 )
 def test_the_next_attempt_keeps_the_first_token_only_when_the_client_saw_it(
     recover: Callable[[StreamAttempt, BaseException], object],
     attempt_request: Mapping[str, object],
+    failed_call_started_seconds: float,
     client_saw_output: bool,
 ) -> None:
     request_start: Final = datetime(2026, 1, 1, 12, 0, 0)
+    first_token: Final = request_start + timedelta(seconds=1)
     logging_obj: Final = Logging(
         model="gpt-4o-mini",
         messages=[{"role": "user", "content": "Hey"}],
@@ -323,7 +335,10 @@ def test_the_next_attempt_keeps_the_first_token_only_when_the_client_saw_it(
         litellm_call_id="cut-stream",
         function_id="f",
     )
-    logging_obj.update_completion_start_time(request_start)
+    logging_obj.update_completion_start_time(first_token)
+    logging_obj.model_call_details["api_call_start_time"] = request_start + timedelta(
+        seconds=failed_call_started_seconds
+    )
 
     class _NextAttempt:
         async def recover_stream(
@@ -345,9 +360,16 @@ def test_the_next_attempt_keeps_the_first_token_only_when_the_client_saw_it(
             origin: Mapping[str, object],
             failure: BaseException,
             *,
+            pod_scope: object = None,
             caller_key_origin: str | None = None,
         ) -> object:
-            return logging_obj.completion_start_time
+            return (logging_obj.completion_start_time, 1, 1)
+
+        def called_pod(self, deployment_id: str | None, kwargs: Mapping[str, object], *, sync: bool) -> None:
+            return None
+
+        def pod_scope(self, pod: object, *, sync: bool) -> None:
+            return None
 
     attempt: Final = StreamAttempt(
         core=cast("RustCore", _NextAttempt()),
@@ -365,7 +387,7 @@ def test_the_next_attempt_keeps_the_first_token_only_when_the_client_saw_it(
         message="upstream reset after role chunk", model="gpt-4o-mini", llm_provider="openai"
     )
 
-    assert recover(attempt, cut) == (request_start if client_saw_output else None)
+    assert recover(attempt, cut) == (first_token if client_saw_output else None)
 
 
 @pytest.mark.asyncio
