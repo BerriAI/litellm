@@ -13420,19 +13420,25 @@ async def test_early_rate_limit_check_still_refuses_other_limits_when_the_team_i
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "strict, blocked, team, expected",
+    "strict, blocked, team_id, teams_organization, expected",
     [
-        pytest.param(True, False, LiteLLM_TeamTableCachedObj(team_id="team-a", organization_id="org-b"), None, id="team-in-another-organization"),
-        pytest.param(True, False, None, None, id="team-not-cached"),
-        pytest.param(True, False, LiteLLM_TeamTableCachedObj(team_id="team-a", organization_id="org-a"), ("429", "org-a"), id="team-in-the-limited-organization"),
-        pytest.param(False, False, LiteLLM_TeamTableCachedObj(team_id="team-a", organization_id="org-b"), ("429", "org-a"), id="setting-off"),
-        pytest.param(False, False, None, ("429", "org-a"), id="setting-off-team-not-cached"),
-        pytest.param(True, True, LiteLLM_TeamTableCachedObj(team_id="team-a", organization_id="org-b"), ("401", "org-b"), id="blocked-key"),
-        pytest.param(False, True, LiteLLM_TeamTableCachedObj(team_id="team-a", organization_id="org-b"), ("401", "org-a"), id="blocked-key-setting-off"),
+        pytest.param(True, False, "team-a", "org-b", None, id="team-in-another-organization"),
+        pytest.param(True, False, "team-a", "org-a", ("429", "org-a"), id="team-in-the-limited-organization"),
+        pytest.param(True, False, "team-a", None, None, id="team-not-cached"),
+        pytest.param(True, False, None, None, ("429", "org-a"), id="key-with-no-team"),
+        pytest.param(True, False, "litellm-dashboard", None, ("429", "org-a"), id="dashboard-login-key"),
+        pytest.param(False, False, "team-a", "org-b", ("429", "org-a"), id="setting-off"),
+        pytest.param(False, False, "team-a", None, ("429", "org-a"), id="setting-off-team-not-cached"),
+        pytest.param(True, True, "team-a", "org-b", ("401", "org-b"), id="blocked-key"),
+        pytest.param(False, True, "team-a", "org-b", ("401", "org-a"), id="blocked-key-setting-off"),
     ],
 )
 async def test_a_refusal_before_the_body_uses_the_teams_organization_under_strict_membership(
-    strict: bool, blocked: bool, team: LiteLLM_TeamTableCachedObj | None, expected: tuple[str, str] | None
+    strict: bool,
+    blocked: bool,
+    team_id: str | None,
+    teams_organization: str | None,
+    expected: tuple[str, str] | None,
 ) -> None:
     from litellm.proxy.auth.user_api_key_auth import _reject_from_headers_before_reading_body
     from litellm.proxy.request_auth_context import RequestAuthSlot, capture_request_auth
@@ -13447,15 +13453,18 @@ async def test_a_refusal_before_the_body_uses_the_teams_organization_under_stric
         "acompletion",
     )
     user_api_key_cache: Final = UserApiKeyCache()
-    if team is not None:
+    if team_id is not None and teams_organization is not None:
         await cache_team_object(
-            team_id=team.team_id, team_table=team, user_api_key_cache=user_api_key_cache, proxy_logging_obj=None
+            team_id=team_id,
+            team_table=LiteLLM_TeamTableCachedObj(team_id=team_id, organization_id=teams_organization),
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=None,
         )
     await cache_key_object(
         hashed_token=hash_token(api_key),
         user_api_key_obj=UserAPIKeyAuth(
             token=hash_token(api_key),
-            team_id="team-a",
+            team_id=team_id,
             org_id="org-a",
             organization_rpm_limit=1,
             blocked=blocked,
