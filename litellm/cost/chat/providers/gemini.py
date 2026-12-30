@@ -62,8 +62,10 @@ def _generated_songs(response: object | None) -> int:
         )
     if isinstance(response, InteractionsAPIResponse):
         streamed: Final = response.hidden_params.get("generated_audio_outputs", 0)
-        return sum(_audio_blocks(step) for step in response.steps or ()) or (
-            streamed if isinstance(streamed, int) else 0
+        return (
+            sum(_audio_blocks(step) for step in response.steps or ())
+            or sum(1 for block in response.outputs or () if block.get("type") == "audio")
+            or (streamed if isinstance(streamed, int) else 0)
         )
     return 0
 
