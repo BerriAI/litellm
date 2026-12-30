@@ -343,10 +343,17 @@ def _signal_proxy(pid: int, sig: int, *, whole_group: bool) -> None:
     """Signal the process group pid leads, so the proxy's workers get it even after the proxy itself died.
 
     A pid that leads no group (a proxy recorded before launch_proxy started its own session) is signalled alone.
+    A group macOS refuses with EPERM holds only exited processes, like the proxy a `lite autoroute start` in another
+    terminal has not reaped yet, so it counts as gone.
     """
     if whole_group:
-        with contextlib.suppress(ProcessLookupError):
+        try:
             os.killpg(pid, sig)
+        except PermissionError as refused:
+            raise ProcessLookupError(refused.errno, "the proxy's process group holds no live process") from refused
+        except ProcessLookupError:
+            pass
+        else:
             return
     os.kill(pid, sig)
 

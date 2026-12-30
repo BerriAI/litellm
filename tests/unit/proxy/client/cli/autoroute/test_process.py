@@ -611,6 +611,45 @@ def test_terminate_does_not_escalate_once_the_proxy_has_stopped(monkeypatch):
     assert [sig for sig in sent if sig != 0] == [signal.SIGTERM]
 
 
+class _ProxyHeldUnreapedByAnotherLite:
+    """What `lite autoroute stop` sees while a `lite autoroute start` in another terminal still holds the proxy: SIGTERM
+    makes it exit, and from then on macOS refuses its group with EPERM while its zombie still accepts a signal by pid."""
+
+    def __init__(self) -> None:
+        self.pid: Final = 4242
+        self.received: Final[list[tuple[str, int]]] = []
+        self._exited = False
+
+    def getsid(self, pid: int) -> int:
+        if self._exited:
+            raise ProcessLookupError
+        return pid
+
+    def killpg(self, _pgid: int, sig: int) -> None:
+        if self._exited:
+            raise PermissionError
+        if sig != 0:
+            self.received.append(("group", sig))
+        if sig == signal.SIGTERM:
+            self._exited = True
+
+    def kill(self, _pid: int, sig: int) -> None:
+        if sig != 0:
+            self.received.append(("pid", sig))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
+def test_stop_from_another_terminal_treats_a_group_macos_refuses_after_sigterm_as_stopped(monkeypatch):
+    proxy = _ProxyHeldUnreapedByAnotherLite()
+    monkeypatch.setattr(process_module.os, "getsid", proxy.getsid)
+    monkeypatch.setattr(process_module.os, "killpg", proxy.killpg)
+    monkeypatch.setattr(process_module.os, "kill", proxy.kill)
+
+    terminate(proxy.pid, 4321, grace_period=5)
+
+    assert proxy.received == [("group", signal.SIGTERM)]
+
+
 class _ProxyThatExitsOnSigterm:
     """A launched proxy that exits on SIGTERM and stays a zombie until polled, with the group answers the OS gives."""
 
