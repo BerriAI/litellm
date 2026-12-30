@@ -6828,12 +6828,9 @@ def spend_log_writer(request: pytest.FixtureRequest) -> Iterator[None]:
 
 
 @pytest.mark.usefixtures("spend_log_writer")
-@pytest.mark.parametrize(
-    ("client_provider", "expected_provider"),
-    [(123, "123"), (1.5, "1.5"), (["anthropic"], "openai"), ({"name": "anthropic"}, "openai")],
-)
-def test_get_logging_payload_stores_a_client_provider_that_is_not_a_string_as_text(
-    client_provider: object, expected_provider: str
+@pytest.mark.parametrize("client_provider", [123, 1.5, True, 0, False, ["anthropic"], {"name": "anthropic"}])
+def test_get_logging_payload_attributes_a_client_provider_that_is_not_a_string_to_the_model_group(
+    client_provider: object,
 ):
     payload: Final = get_logging_payload(
         kwargs={
@@ -6849,7 +6846,7 @@ def test_get_logging_payload_stores_a_client_provider_that_is_not_a_string_as_te
         llm_router=_openai_and_anthropic_router(),
     )
 
-    assert payload["custom_llm_provider"] == expected_provider
+    assert payload["custom_llm_provider"] == "openai"
 
 
 _RERANK_CONTENT: Final = MappingProxyType(
@@ -10390,11 +10387,12 @@ def test_a_list_in_a_request_field_is_written_as_an_empty_optional_column(where:
 
 @patch("litellm.proxy.proxy_server.master_key", None)
 @pytest.mark.usefixtures("spend_log_writer")
-def test_a_list_client_provider_is_written_like_a_missing_one() -> None:
-    listed: Final = _logged_field_payload(_kwargs_carrying_field("kwargs", "custom_llm_provider", _LIST_OF_DICTS))
+@pytest.mark.parametrize("client_provider", [123, _LIST_OF_DICTS])
+def test_a_client_provider_that_is_not_a_string_is_written_like_a_missing_one(client_provider: object) -> None:
+    sent: Final = _logged_field_payload(_kwargs_carrying_field("kwargs", "custom_llm_provider", client_provider))
     missing: Final = _logged_field_payload(_kwargs_carrying_field("kwargs", "x", None))
 
-    assert listed["custom_llm_provider"] == missing["custom_llm_provider"] == ""
+    assert sent["custom_llm_provider"] == missing["custom_llm_provider"] == ""
 
 
 @patch("litellm.proxy.proxy_server.master_key", None)
