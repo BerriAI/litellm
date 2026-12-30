@@ -2802,6 +2802,12 @@ def test_anthropic_chat_request_keeps_an_effort_level_the_name_supports_over_a_n
         pytest.param(
             "house-alias", {"drop_params": True, "base_model": "deepseek-chat"}, id="base_model_listed_elsewhere"
         ),
+        pytest.param(
+            "house-alias", {"drop_params": True, "base_model": "kimi-latest"}, id="base_model_is_an_alias_listed_elsewhere"
+        ),
+        pytest.param(
+            "house-alias", {"drop_params": True, "base_model": "zai.glm-5"}, id="base_model_listed_for_bedrock"
+        ),
     ],
 )
 @pytest.mark.parametrize(
