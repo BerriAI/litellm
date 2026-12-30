@@ -158,6 +158,43 @@ def _uses_provider_oauth(params: Mapping[str, object]) -> bool:
     return credential is not None and credential.credential_values.get("oauth_client_credentials") is True
 
 
+def _resolved_provider(model: str, custom_llm_provider: object, api_base: object) -> str | None:
+    from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+
+    try:
+        return get_llm_provider(
+            model=model,
+            custom_llm_provider=custom_llm_provider if isinstance(custom_llm_provider, str) else None,
+            api_base=api_base if isinstance(api_base, str) else None,
+        )[1]
+    except BadRequestError:
+        return None
+
+
+def _caller_endpoint(request_kwargs: Mapping[str, object]) -> str | None:
+    endpoints: Final = (request_kwargs.get(key) for key in _ENDPOINT_KEYS)
+    return next((endpoint for endpoint in endpoints if isinstance(endpoint, str) and endpoint), None)
+
+
+def sends_configured_key_to_another_provider(
+    request_kwargs: Mapping[str, object], deployment_params: Mapping[str, object], *defaults: Mapping[str, object]
+) -> bool:
+    from litellm.litellm_core_utils.get_llm_provider_logic import is_openai_compatible_endpoint
+
+    caller_endpoint: Final = _caller_endpoint(request_kwargs)
+    model: Final = deployment_params.get("model")
+    if caller_endpoint is None or not isinstance(model, str) or not is_openai_compatible_endpoint(caller_endpoint):
+        return False
+    if not is_blank_credential(request_kwargs.get("api_key")) or not configures_credential(
+        "api_key", request_kwargs, deployment_params, *defaults
+    ):
+        return False
+    provider: Final = deployment_params.get("custom_llm_provider")
+    return _resolved_provider(model, provider, caller_endpoint) != _resolved_provider(
+        model, provider, deployment_params.get("api_base")
+    )
+
+
 def get_dynamic_litellm_params(litellm_params: dict, request_kwargs: Mapping[str, object]) -> dict[str, object]:
     """
     Generate a unique model_id for the deployment.
