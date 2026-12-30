@@ -1121,7 +1121,7 @@ def _resolve_opt_in_groups(
         if aws_fields_reach_provider
         else (),
         team_id=team_id,
-        reachable=tuple(sorted(reachable | _silent_model_groups(reachable, llm_router, team_id))),
+        reachable=_reachable_with_shadow_fallbacks(reachable, llm_router, team_id),
     )
 
 
@@ -1149,6 +1149,16 @@ def _silent_model_groups(
         _deployment_silent_models(deployment["litellm_params"]) for deployment in deployments
     )
     return frozenset(registry.resolve(name, kind="alias") or name for name in silent_models)
+
+
+def _reachable_with_shadow_fallbacks(
+    model_groups: frozenset[str], llm_router: Router | None, team_id: str | None
+) -> tuple[str, ...]:
+    shadows: Final = _silent_model_groups(model_groups, llm_router, team_id)
+    shadow_reach: Final = (
+        _opt_in_model_groups(tuple(sorted(shadows)), llm_router, team_id) if shadows else frozenset[str]()
+    )
+    return tuple(sorted(model_groups | shadow_reach))
 
 
 _ClientSideAllowlistSetting: TypeAlias = Literal[
@@ -1318,7 +1328,7 @@ def _caller_endpoint_levels(
     )
     yield root_endpoints, root_key
     nested_levels: Final = (_coerce_metadata_to_dict(request_body.get(key)) for key in _CALLER_ENDPOINT_CONFIG_KEYS)
-    yield from ((level, root_key or _sends_caller_key(level)) for level in nested_levels if level is not None)
+    yield from ((level, _sends_caller_key(level)) for level in nested_levels if level is not None)
     targets: Final = tuple(
         target for target in iter_request_fallback_targets(request_body) if isinstance(target, Mapping)
     )

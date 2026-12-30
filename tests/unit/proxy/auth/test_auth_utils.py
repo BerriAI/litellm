@@ -4786,6 +4786,16 @@ def test_only_an_admin_pinned_api_base_gets_the_deployment_key(
             False,
             id="embedding_config_with_whitespace_root_api_key",
         ),
+        pytest.param(
+            {"api_key": "caller-key", "litellm_embedding_config": {"api_base": _CALLER_HOST}},
+            False,
+            id="embedding_config_with_only_the_root_api_key",
+        ),
+        pytest.param(
+            {"litellm_embedding_config": {"api_base": _CALLER_HOST, "api_key": "caller-key"}},
+            True,
+            id="embedding_config_with_own_api_key",
+        ),
         pytest.param({"metadata": {"api_base": _CALLER_HOST}}, True, id="metadata_that_never_routes"),
         pytest.param({"metadata[api_base]": _CALLER_HOST}, True, id="form_metadata_that_never_routes"),
         pytest.param(
@@ -4942,6 +4952,50 @@ def test_a_silent_model_on_another_api_base_makes_the_own_api_base_need_a_caller
             },
         ],
         model_group_alias={"shadow-alias": "gpt-5.6-shadow"},
+    )
+    _assert_gpt_request({"api_base": _CONFIGURED_HOST}, {}, router, error)
+
+
+@pytest.mark.parametrize(
+    ("backup_api_base", "error"),
+    [
+        pytest.param(_CALLER_HOST, _NEEDS_OWN_KEY, id="shadow_fallback_on_another_api_base"),
+        pytest.param(_CONFIGURED_HOST, None, id="shadow_fallback_on_the_same_api_base"),
+    ],
+)
+def test_a_silent_model_fallback_on_another_api_base_makes_the_own_api_base_need_a_caller_key(
+    backup_api_base: str, error: str | None
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-5.6",
+                "litellm_params": {
+                    "model": "openai/gpt-5.6",
+                    "api_key": "server-held-key",
+                    "api_base": _CONFIGURED_HOST,
+                    "configurable_clientside_auth_params": ["api_base"],
+                    "silent_model": "gpt-5.6-shadow",
+                },
+            },
+            {
+                "model_name": "gpt-5.6-shadow",
+                "litellm_params": {
+                    "model": "openai/gpt-5.6",
+                    "api_key": "shadow-server-key",
+                    "api_base": _CONFIGURED_HOST,
+                },
+            },
+            {
+                "model_name": "gpt-5.6-shadow-backup",
+                "litellm_params": {
+                    "model": "openai/gpt-5.6",
+                    "api_key": "backup-server-key",
+                    "api_base": backup_api_base,
+                },
+            },
+        ],
+        fallbacks=[{"gpt-5.6-shadow": ["gpt-5.6-shadow-backup"]}],
     )
     _assert_gpt_request({"api_base": _CONFIGURED_HOST}, {}, router, error)
 
