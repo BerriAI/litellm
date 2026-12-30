@@ -149,7 +149,9 @@ from litellm.router_rust.invoke.endpoints import (
 )
 from litellm.router_rust.invoke.shaping import (
     Shaping,
+    attempt_base_request,
     attempt_inherited_request,
+    attempt_target_params,
     client_header_forwarding_admits,
     deployment_provider,
     non_stream_timeout,
@@ -601,14 +603,14 @@ def _context_chain(error: BaseException, links_left: int = _LONGEST_CONTEXT_CHAI
 
 def _raised_before_provider(error: BaseException) -> bool:
     """A request litellm refused before it reached the provider (a parameter the provider does not
-    take, a malformed priority, a rejection flagged so): neither a failure nor a request of the
-    deployment it picked."""
-    from litellm.exceptions import UnsupportedParamsError
+    take, a malformed request field or priority, a rejection flagged so): neither a failure nor a
+    request of the deployment it picked."""
+    from litellm.exceptions import MalformedRequestFieldError, UnsupportedParamsError
 
     body: Final = getattr(error, "body", None)
     return (
         getattr(error, PROXY_REJECTED_BEFORE_ROUTING_KEY, False) is True
-        or isinstance(error, UnsupportedParamsError)
+        or isinstance(error, (UnsupportedParamsError, MalformedRequestFieldError))
         or (not getattr(error, "llm_provider", "") and isinstance(body, Mapping) and body.get("param") == "priority")
     )
 
@@ -5602,8 +5604,9 @@ class _Driver:
                 **deployment,
                 "litellm_params": with_cache_lock(params, self._cache_lock),
             }
+        target_params: Final = attempt_target_params(as_str_mapping(step.get("params")), deployment)
         request: Final = self._attempt_request(
-            step, self._inherited_request(step, deployment, shape, requested), deployment
+            target_params, self._inherited_request(target_params, deployment, shape, requested), deployment
         )
         call: Final = attempt_call(
             self._core._port,  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
@@ -6084,11 +6087,10 @@ class _Driver:
         return None
 
     def _attempt_request(
-        self, step: Mapping[str, object], request: Mapping[str, object], deployment: Mapping[str, object]
+        self, target: Mapping[str, object] | None, request: Mapping[str, object], deployment: Mapping[str, object]
     ) -> Mapping[str, object]:
         """The request as the attempt sends it: with the params a fallback's dict target sets (``kwargs.update``),
         less the AWS or Vertex fields the caller set in a fallback target that the deployment does not opt in to."""
-        target: Final = as_str_mapping(step.get("params"))
         if target is None:
             return request
         params: Final = (
@@ -6105,7 +6107,11 @@ class _Driver:
         return {**request, **params, "cache": cache}
 
     def _inherited_request(
-        self, step: Mapping[str, object], deployment: Mapping[str, object], shape: "AttemptShape", group: str
+        self,
+        target: Mapping[str, object] | None,
+        deployment: Mapping[str, object],
+        shape: "AttemptShape",
+        group: str,
     ) -> Mapping[str, object]:
         """The caller's request for this attempt, before a dict fallback target's params: an attempt off the
         requested group leaves behind the caller credentials and forwarded headers that belong to it."""
@@ -6113,8 +6119,8 @@ class _Driver:
         if not shape.is_fallback and self._caller_key_origin is None:
             self._caller_key_origin = deployment_provider(params)
         return attempt_inherited_request(
-            self._request,
-            target_params=as_str_mapping(step.get("params")) or {},
+            attempt_base_request(self._request, deployment),
+            target_params=target or {},
             owner_provider=partial(self._caller_key_owner, deployment),
             deployment_params=params,
             router_defaults=self._core._port.shaping.default_litellm_params,  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core

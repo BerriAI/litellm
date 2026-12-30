@@ -610,7 +610,6 @@ async def acompletion_with_mcp(
                     logging_obj=original_wrapper.logging_obj,
                     custom_llm_provider=getattr(original_wrapper, "custom_llm_provider", None),
                     stream_options=getattr(original_wrapper, "stream_options", None),
-                    make_call=getattr(original_wrapper, "make_call", None),
                     _response_headers=getattr(original_wrapper, "_response_headers", None),
                 )
                 self._original_wrapper = original_wrapper
