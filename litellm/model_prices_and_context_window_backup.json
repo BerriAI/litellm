@@ -454,7 +454,8 @@
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "ai21.j2-mid-v1": {
         "input_cost_per_token": 1.25e-05,
