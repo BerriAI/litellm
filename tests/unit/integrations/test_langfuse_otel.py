@@ -34,6 +34,7 @@ from litellm.integrations.opentelemetry import LITELLM_PROXY_REQUEST_SPAN_NAME, 
 from litellm.integrations.otel.model.destination import OtelDestination
 from litellm.integrations.otel.plumbing.context import set_request_destinations
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.rerank import RerankResponse
 from litellm.types.utils import Choices, Message, ModelResponse, StandardCallbackDynamicParams
@@ -1083,6 +1084,63 @@ class TestLangfuseOtelResponsesAPI:
             assert output_data[0]["arguments"]["location"] == "San Francisco"
             assert output_data[0]["arguments"]["unit"] == "celsius"
 
+    @pytest.mark.parametrize(
+        ("namespace", "arguments", "expected_arguments", "expected_namespace"),
+        [
+            ("diagnostics", '{"value": "hello"}', {"value": "hello"}, {"namespace": "diagnostics"}),
+            ("", '{"value": "hello"}', {"value": "hello"}, {"namespace": ""}),
+            (None, '{"value": "hello"}', {"value": "hello"}, {}),
+            ("diagnostics", REDACTED_BY_LITELLM, {}, {}),
+        ],
+    )
+    def test_responses_api_function_call_keeps_its_namespace(
+        self,
+        namespace: str | None,
+        arguments: str,
+        expected_arguments: dict[str, str],
+        expected_namespace: dict[str, str],
+    ) -> None:
+        from litellm.types.integrations.langfuse_otel import LangfuseSpanAttributes
+
+        response_obj: Final = ResponsesAPIResponse(
+            id="response-789",
+            created_at=1625247700,
+            output=[
+                ResponseFunctionToolCall(
+                    id="fc-123",
+                    type="function_call",
+                    name="echo",
+                    namespace=namespace,
+                    call_id="call-abc",
+                    arguments=arguments,
+                    status="completed",
+                )
+            ],
+        )
+        kwargs: Final = {
+            "call_type": "responses",
+            "messages": [{"role": "user", "content": "Call diagnostics.echo"}],
+            "model": "gpt-4o",
+            "optional_params": {},
+        }
+        span: Final = TracerProvider().get_tracer(__name__).start_span("litellm_request")
+
+        LangfuseOtelLogger._set_langfuse_specific_attributes(span, kwargs, response_obj)
+
+        assert isinstance(span, ReadableSpan)
+        output: Final = (span.attributes or {})[LangfuseSpanAttributes.OBSERVATION_OUTPUT.value]
+        assert isinstance(output, str)
+        assert json.loads(output) == [
+            {
+                "id": "fc-123",
+                "name": "echo",
+                "call_id": "call-abc",
+                "type": "function_call",
+                "arguments": expected_arguments,
+                **expected_namespace,
+            }
+        ]
+
     def test_responses_api_function_call_with_redacted_arguments(self):
         """Sentinel arguments (invalid JSON) must not kill the whole observation output."""
         from openai.types.responses import ResponseFunctionToolCall
@@ -1286,6 +1344,45 @@ class TestDerivedTraceFields:
             }
         ]
 
+    @pytest.mark.parametrize(
+        ("content", "expected"),
+        [
+            pytest.param(
+                [
+                    {"type": "output_text", "text": "Part one. ", "annotations": []},
+                    {"type": "output_text", "text": "Part two.", "annotations": []},
+                ],
+                {"role": "assistant", "content": "Part one. Part two."},
+                id="every_output_text_part_is_joined",
+            ),
+            pytest.param(
+                [{"type": "refusal", "refusal": "I can't help with that."}],
+                {"role": "assistant", "content": "", "refusal": "I can't help with that."},
+                id="refusal_only_message_keeps_its_refusal",
+            ),
+            pytest.param(
+                [
+                    {"type": "output_text", "text": "Partial answer. ", "annotations": []},
+                    {"type": "refusal", "refusal": "I can't continue."},
+                ],
+                {"role": "assistant", "content": "Partial answer. ", "refusal": "I can't continue."},
+                id="refusal_after_text_keeps_both",
+            ),
+            pytest.param([], {"role": "assistant", "content": ""}, id="empty_content_logs_an_empty_message"),
+        ],
+    )
+    def test_responses_api_message_output_keeps_every_content_part(
+        self, content: list[dict[str, object]], expected: dict[str, str]
+    ) -> None:
+        response_obj: Final = ResponsesAPIResponse(
+            id="response-parts",
+            created_at=1625247700,
+            output=[{"type": "message", "id": "msg-1", "status": "completed", "role": "assistant", "content": content}],
+        )
+        attributes: Final = _emitted({"call_type": "aresponses", "litellm_params": {"metadata": {}}}, response_obj)
+
+        assert json.loads(str(attributes["langfuse.observation.output"])) == [expected]
+
     def test_tags_merge_caller_request_and_default_tags_in_order(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(litellm, "langfuse_default_tags", ["cache_hit", "user_api_key_alias"])
         attributes: Final = _emitted(
@@ -1304,6 +1401,16 @@ class TestDerivedTraceFields:
             "cache_hit:True",
             "user_api_key_alias:k1",
         ]
+
+    def test_default_tags_leave_out_key_and_team_identity_when_redaction_is_on(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(litellm, "langfuse_default_tags", ["user_api_key_alias", "team_alias", "environment"])
+        monkeypatch.setattr(litellm, "redact_user_api_key_info", True)
+        metadata: Final = {"user_api_key_alias": "k1", "team_alias": "team-a", "environment": "prod"}
+        attributes: Final = _emitted({"call_type": "acompletion", "litellm_params": {"metadata": metadata}})
+
+        assert json.loads(str(attributes["langfuse.trace.tags"])) == ["environment:prod"]
 
     @pytest.mark.parametrize(
         ("metadata", "expected"),
@@ -1915,7 +2022,9 @@ def _exported_calls(
 
     def log() -> None:
         for litellm_params in calls:
-            own_copy: Final = {key: dict(value) if isinstance(value, dict) else value for key, value in litellm_params.items()}
+            own_copy: Final = {
+                key: dict(value) if isinstance(value, dict) else value for key, value in litellm_params.items()
+            }
             logger.log_success_event({**CHAT_KWARGS, "litellm_params": own_copy}, _chat_response("ok"), at, at)  # pyright: ignore[reportUnknownMemberType]  # the v1 logger hooks are untyped
 
     try:
@@ -2058,6 +2167,114 @@ def test_a_call_in_a_named_trace_derives_trace_input_and_output_unless_it_only_c
 def test_calls_are_logged_and_grouped_without_the_langfuse_sdk_installed() -> None:
     named: Final = {"metadata": {"trace_id": "order-1234"}}
     not_installed: Final = {name: None for name in sys.modules if name == "langfuse" or name.startswith("langfuse.")}
-    with patch.dict(sys.modules, {**not_installed, "langfuse": None, "litellm.integrations.langfuse.langfuse_sdk": None}):
+    with patch.dict(
+        sys.modules, {**not_installed, "langfuse": None, "litellm.integrations.langfuse.langfuse_sdk": None}
+    ):
         assert _trace_ids_of_calls(named, named) == (resolve_trace_id("order-1234"),) * 2
         assert len(set(_trace_ids_of_calls({}, {}))) == 2
+
+
+_CHART_QUESTION: Final = {"type": "text", "text": "What does this chart show?"}
+_CHART_IMAGE: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
+_CHART_TOOL_NOTE: Final = {"type": "text", "text": "Rendered the chart."}
+_CHART_TOOL_IMAGE: Final = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
+_MESSAGES_WITH_ATTACHMENTS: Final = [
+    {
+        "role": "user",
+        "content": [
+            _CHART_QUESTION,
+            _CHART_IMAGE,
+            {"type": "tool_result", "tool_use_id": "toolu_chart", "content": [_CHART_TOOL_NOTE, _CHART_TOOL_IMAGE]},
+        ],
+    }
+]
+_MESSAGES_WITHOUT_ATTACHMENTS: Final = [
+    {
+        "role": "user",
+        "content": [
+            _CHART_QUESTION,
+            {"type": "tool_result", "tool_use_id": "toolu_chart", "content": [_CHART_TOOL_NOTE]},
+        ],
+    }
+]
+_STRIP_SETTING_CASES: Final = pytest.mark.parametrize(
+    ("strip", "exported_messages"),
+    [(True, _MESSAGES_WITHOUT_ATTACHMENTS), (False, _MESSAGES_WITH_ATTACHMENTS)],
+    ids=["strip_on", "strip_off"],
+)
+
+
+@_STRIP_SETTING_CASES
+def test_observation_and_trace_input_drop_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool, exported_messages: list[dict[str, object]]
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+
+    attributes: Final = _emitted(
+        {"call_type": "acompletion", "messages": _MESSAGES_WITH_ATTACHMENTS, "litellm_params": {"metadata": {}}}
+    )
+
+    assert {
+        key: json.loads(str(attributes[key])) for key in ("langfuse.observation.input", "langfuse.trace.input")
+    } == {"langfuse.observation.input": exported_messages, "langfuse.trace.input": exported_messages}
+
+
+@_STRIP_SETTING_CASES
+def test_observation_input_messages_drop_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool, exported_messages: list[dict[str, object]]
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    span: Final = _TRACER.start_span("litellm_request")
+
+    LangfuseLLMObsOTELAttributes.set_messages(span, {"messages": _MESSAGES_WITH_ATTACHMENTS})
+
+    assert json.loads(str(span.attributes["langfuse.observation.input"])) == {"messages": exported_messages}
+
+
+_SYSTEMONE_ANSWERS: Final = {"is_allowed": {"type": "noul", "noul": 0.91}}
+_SYSTEMONE_DECISION: Final = DecisionsResponse.model_validate(
+    {"answers": _SYSTEMONE_ANSWERS, "usage": {"input_tokens": 12, "output_tokens": 0}}
+)
+_OPENAI_ANSWERS: Final = [{"type": "predicate", "name": "is_allowed", "probability": 0.91}]
+_OPENAI_DECISION: Final = OpenAIDecisionResponse.model_validate(
+    {
+        "model": "decision-model",
+        "answers": _OPENAI_ANSWERS,
+        "usage": {"input_tokens": 12, "output_tokens": 0, "total_tokens": 12},
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("response", "answers"),
+    [(_SYSTEMONE_DECISION, _SYSTEMONE_ANSWERS), (_OPENAI_DECISION, _OPENAI_ANSWERS)],
+    ids=["systemone_format", "openai_format"],
+)
+@pytest.mark.parametrize(
+    ("capture_message_content", "answers_are_exported"),
+    [("span_only", True), ("span_and_event", True), ("event_only", False), ("no_content", False)],
+)
+def test_a_decisions_response_exports_its_token_counts_and_its_answers_only_when_span_content_is_captured(
+    response: DecisionsResponse | OpenAIDecisionResponse,
+    answers: object,
+    capture_message_content: str,
+    answers_are_exported: bool,
+) -> None:
+    provider: Final = TracerProvider()
+    logger: Final = LangfuseOtelLogger(
+        config=OpenTelemetryConfig(skip_set_global=True, capture_message_content=capture_message_content),
+        callback_name="langfuse_otel",
+        tracer_provider=provider,
+    )
+    span: Final = provider.get_tracer(__name__).start_span("litellm_request")
+
+    logger.set_attributes(span, {"call_type": "adecisions", "standard_logging_object": {"metadata": {}}}, response)
+
+    attributes: Final = dict(getattr(span, "attributes", None) or {})
+    output: Final = attributes.get("langfuse.observation.output")
+    assert (
+        json.loads(output) if isinstance(output, str) else output,
+        attributes.get(SpanAttributes.LLM_TOKEN_COUNT_PROMPT),
+        attributes.get(SpanAttributes.LLM_TOKEN_COUNT_COMPLETION),
+        attributes.get(SpanAttributes.LLM_TOKEN_COUNT_TOTAL),
+    ) == (answers if answers_are_exported else None, 12, 0, 12)

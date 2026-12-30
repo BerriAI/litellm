@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Final
 
 from pydantic import ConfigDict, JsonValue, TypeAdapter, field_validator
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.proxy.db.db_span import db_span
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -89,7 +89,7 @@ async def fetch_latest_health_checks(prisma_client: PrismaClient) -> tuple[Lates
     try:
         return await query_latest_health_checks(prisma_client)
     except Exception as query_err:  # noqa: BLE001  # health decorates other reads; a driver error must not fail them
-        verbose_proxy_logger.error("Error getting all latest health checks: %s", query_err)
+        verbose_db_logger.error("Error getting all latest health checks: %s", query_err)
         return ()
 
 
@@ -105,7 +105,7 @@ async def fetch_latest_health_checks_for_models(
             rows: Final = await query_raw_rows(prisma_client.db, LATEST_HEALTH_CHECKS_FOR_MODELS_SQL, list(model_names))
         return _ROWS_ADAPTER.validate_python(rows)
     except Exception as query_err:  # noqa: BLE001  # a paged model list must not fail on its health decoration
-        verbose_proxy_logger.error("Error getting latest health checks for models: %s", query_err)
+        verbose_db_logger.error("Error getting latest health checks for models: %s", query_err)
         return ()
 
 

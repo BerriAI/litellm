@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict
 
 import litellm
 from litellm.constants import NON_LLM_CONNECTION_TIMEOUT, OPENAI_CHAT_COMPLETION_PARAMS
+from litellm.litellm_core_utils.prompt_templates.common_utils import with_text_offsets_beside_thinking_blocks
 from litellm.secret_managers.main import get_secret_bool, get_secret_str
 from litellm.types.router import LiteLLM_Params
 from litellm.utils import add_path_to_api_base
@@ -151,7 +152,7 @@ class LiteLLMProxyChatConfig(OpenAIGPTConfig):
         # don't transform the request
         return {
             "model": model,
-            "messages": messages,
+            "messages": [with_text_offsets_beside_thinking_blocks(message) for message in messages],
             **optional_params,
         }
 
@@ -166,6 +167,6 @@ class LiteLLMProxyChatConfig(OpenAIGPTConfig):
         # don't transform the request
         return {
             "model": model,
-            "messages": messages,
+            "messages": [with_text_offsets_beside_thinking_blocks(message) for message in messages],
             **optional_params,
         }

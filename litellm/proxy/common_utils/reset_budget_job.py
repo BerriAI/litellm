@@ -57,7 +57,6 @@ from litellm.proxy.common_utils.timezone_utils import (
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
 from litellm.proxy.db.budget_window_spend_writer import (
-    roll_window_spend_row,
     roll_window_spend_rows,
 )
 from litellm.proxy.db.db_span import db_span, db_spanned
@@ -2184,43 +2183,6 @@ class ResetBudgetJob:
         return compute_budget_reset_at(
             budget_duration=budget_duration, settings=reset_settings, now=now, previous_reset=saved_reset_at
         )
-
-    @staticmethod
-    async def _roll_window_spend_row(
-        prisma_client: PrismaClient,
-        entity_type: Litellm_EntityType,
-        entity_id: str,
-        budget_duration: str,
-        next_reset_at: datetime,
-        reset_settings: BudgetResetSettings | None = None,
-    ) -> None:
-        """Move this window's LiteLLM_BudgetWindowSpend row onto the window
-        that just started, so the maintained total the read path uses starts
-        from zero alongside the counter.
-
-        Best effort for standalone callers.
-        """
-        window_start: Final = _window_spend_start(
-            budget_duration, next_reset_at, reset_settings or get_budget_reset_settings()
-        )
-        if window_start is None:
-            return
-        try:
-            await roll_window_spend_row(
-                prisma_client=prisma_client,
-                entity_type=entity_type.value,
-                entity_id=entity_id,
-                window_duration=budget_duration,
-                new_window_start=window_start,
-            )
-        except Exception as e:  # noqa: BLE001  # the row is best effort; counter resets must still land
-            verbose_proxy_logger.warning(
-                "Failed to roll budget window spend row for %s=%s window=%s: %s",
-                entity_type.value,
-                entity_id,
-                budget_duration,
-                e,
-            )
 
     @staticmethod
     @with_service_target(SPEND_COUNTERS_TARGET)

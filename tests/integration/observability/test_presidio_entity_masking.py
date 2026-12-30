@@ -195,6 +195,69 @@ def test_pre_call_masks_only_the_configured_entities_before_the_provider_sees_th
         )
 
 
+def _responses_provider(request: Request) -> Reply:
+    assert request.target == "/v1/responses", request.target
+    message: Final = {
+        "type": "message",
+        "id": f"msg_{uuid.uuid4().hex}",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "Sent.", "annotations": []}],
+    }
+    response: Final = {
+        "id": f"resp_{uuid.uuid4().hex}",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "model": "gpt-4o-mini",
+        "output": [message],
+        "usage": {"input_tokens": 11, "output_tokens": 2, "total_tokens": 13},
+    }
+    return Reply(body=json.dumps(response).encode())
+
+
+def test_pre_call_masks_an_earlier_responses_tool_call_before_the_provider_sees_it(gateway: Gateway) -> None:
+    with (
+        _presidio(gateway, "pre_call", {"EMAIL_ADDRESS": "MASK", "PHONE_NUMBER": "MASK"}) as presidio,
+        wire_server(_responses_provider) as provider,
+        gateway.scenario() as scenario,
+    ):
+        response: Final = gateway.request(
+            "POST",
+            "/v1/responses",
+            {
+                "model": scenario.model(api_base=f"{provider.url}/v1"),
+                "guardrails": [presidio.name],
+                "input": [
+                    {"role": "user", "content": f"Email {EMAIL} the agenda"},
+                    {
+                        "type": "function_call",
+                        "call_id": "call_1",
+                        "name": "send_email",
+                        "arguments": json.dumps({"to": EMAIL, "body": f"Call me on {PHONE}"}),
+                    },
+                    {"type": "function_call_output", "call_id": "call_1", "output": f"Sent to {EMAIL}"},
+                    {
+                        "type": "tool_search_call",
+                        "id": "ts_1",
+                        "call_id": "ts_1",
+                        "status": "completed",
+                        "arguments": {"query": f"contacts for {EMAIL}"},
+                    },
+                    {"role": "user", "content": "Who did you send it to?"},
+                ],
+            },
+        )
+        assert response.status_code == 200, response.text
+        sent: Final = [json.loads(request.body)["input"] for request in provider.drain()]
+        assert len(sent) == 1, sent
+        assert sent[0][0]["content"] == "Email <EMAIL_ADDRESS> the agenda", sent
+        assert sent[0][2]["output"] == "Sent to <EMAIL_ADDRESS>", sent
+        assert json.loads(sent[0][1]["arguments"]) == {"to": "<EMAIL_ADDRESS>", "body": "Call me on <PHONE_NUMBER>"}
+        tool_searches: Final = [item for item in sent[0] if item.get("type") == "tool_search_call"]
+        assert [item["arguments"] for item in tool_searches] == [{"query": "contacts for <EMAIL_ADDRESS>"}], sent
+
+
 @pytest.mark.parametrize("entities", [None, {}])
 def test_apply_guardrail_with_the_default_config_masks_every_detected_entity(
     gateway: Gateway, entities: Mapping[str, str] | None

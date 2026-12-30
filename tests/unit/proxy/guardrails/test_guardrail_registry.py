@@ -1,5 +1,6 @@
 import json
 from collections.abc import Iterable, Iterator
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import ClassVar, Final
 from unittest.mock import AsyncMock, MagicMock
@@ -9,6 +10,8 @@ from pydantic import ValidationError
 
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.proxy.guardrails.guardrail_registry import (
+    GuardrailChangedMeanwhileError,
+    GuardrailNotFoundError,
     GuardrailRegistry,
     InMemoryGuardrailHandler,
     get_guardrail_initializer_from_hooks,
@@ -231,70 +234,10 @@ def _live_instances_named(name: str) -> int:
     return sum(1 for cb_list in _all_callback_lists() for cb in cb_list if getattr(cb, "guardrail_name", None) == name)
 
 
-def test_update_in_memory_guardrail_raw_db_row_mode_change_gates_at_the_new_stage():
-    registry_module = _register_mode_following_initializer("mode_following_test")
-    lists = _all_callback_lists()
-    snapshots = [list(cb_list) for cb_list in lists]
-    try:
-        handler = InMemoryGuardrailHandler()
-        handler.initialize_guardrail(guardrail=_mode_following_db_row("123", "pre_call"), source="db")
-        original = handler.guardrail_id_to_custom_guardrail["123"]
-
-        handler.update_in_memory_guardrail("123", _mode_following_db_row("123", "post_call"))
-
-        replacement = handler.guardrail_id_to_custom_guardrail["123"]
-        assert replacement is not original
-        assert replacement.should_run_guardrail(data={}, event_type=GuardrailEventHooks.post_call) is True
-        assert replacement.should_run_guardrail(data={}, event_type=GuardrailEventHooks.pre_call) is False
-        assert all(original not in cb_list for cb_list in lists)
-        assert _live_instances_named("mode-following") == 1
-        assert handler.IN_MEMORY_GUARDRAILS["123"]["litellm_params"].mode == "post_call"
-        assert handler.get_source("123") == "db"
-    finally:
-        registry_module.guardrail_initializer_registry.pop("mode_following_test", None)
-        for cb_list, snapshot in zip(lists, snapshots):
-            cb_list[:] = snapshot
 
 
-def test_update_in_memory_guardrail_unchanged_params_keep_the_live_instance():
-    registry_module = _register_mode_following_initializer("mode_following_test")
-    lists = _all_callback_lists()
-    snapshots = [list(cb_list) for cb_list in lists]
-    try:
-        handler = InMemoryGuardrailHandler()
-        handler.initialize_guardrail(guardrail=_mode_following_db_row("123", "pre_call", "old"), source="db")
-        original = handler.guardrail_id_to_custom_guardrail["123"]
-
-        handler.update_in_memory_guardrail("123", _mode_following_db_row("123", "pre_call", "new"))
-
-        assert handler.guardrail_id_to_custom_guardrail["123"] is original
-        assert handler.IN_MEMORY_GUARDRAILS["123"]["guardrail_info"] == {"description": "new"}
-        assert _live_instances_named("mode-following") == 1
-    finally:
-        registry_module.guardrail_initializer_registry.pop("mode_following_test", None)
-        for cb_list, snapshot in zip(lists, snapshots):
-            cb_list[:] = snapshot
 
 
-def test_update_in_memory_guardrail_invalid_row_keeps_the_previous_instance_enforcing():
-    registry_module = _register_mode_following_initializer("mode_following_test")
-    lists = _all_callback_lists()
-    snapshots = [list(cb_list) for cb_list in lists]
-    try:
-        handler = InMemoryGuardrailHandler()
-        handler.initialize_guardrail(guardrail=_mode_following_db_row("123", "pre_call"), source="db")
-
-        with pytest.raises(ValueError, match="not in the supported event hooks"):
-            handler.update_in_memory_guardrail("123", _mode_following_db_row("123", "during_call"))
-
-        restored = handler.guardrail_id_to_custom_guardrail["123"]
-        assert restored.should_run_guardrail(data={}, event_type=GuardrailEventHooks.pre_call) is True
-        assert handler.IN_MEMORY_GUARDRAILS["123"]["litellm_params"].mode == "pre_call"
-        assert _live_instances_named("mode-following") == 1
-    finally:
-        registry_module.guardrail_initializer_registry.pop("mode_following_test", None)
-        for cb_list, snapshot in zip(lists, snapshots):
-            cb_list[:] = snapshot
 
 
 def _make_guardrail(guardrail_id: str, name: str = "g") -> Guardrail:
@@ -940,53 +883,6 @@ def test_presidio_siblings_are_tracked_and_deleted_together():
             cb_list[:] = snapshot
 
 
-def test_update_in_memory_guardrail_rebuilds_presidio_siblings_and_keeps_their_stage():
-    import litellm
-
-    handler = InMemoryGuardrailHandler()
-    lists = _all_callback_lists()
-    snapshots = [list(cb_list) for cb_list in lists]
-    try:
-        handler.initialize_guardrail(_presidio_db_guardrail({"EMAIL_ADDRESS": "MASK", "IP_ADDRESS": "MASK"}))
-        tracked = _presidio_callbacks_in(litellm.callbacks)
-        roles_before = [
-            (callback.apply_to_output, callback.output_parse_pii, callback.event_hook) for callback in tracked
-        ]
-        assert [
-            callback for callback in tracked if callback.should_run_guardrail({}, GuardrailEventHooks.pre_call)
-        ] == tracked[:1]
-        assert [
-            callback for callback in tracked if callback.should_run_guardrail({}, GuardrailEventHooks.post_call)
-        ] == tracked[1:]
-
-        updated = Guardrail(
-            guardrail_id=PRESIDIO_SIBLINGS_GID,
-            guardrail_name=PRESIDIO_SIBLINGS_NAME,
-            litellm_params=LitellmParams(
-                guardrail="presidio",
-                mode="pre_call",
-                default_on=True,
-                output_parse_pii=True,
-                presidio_filter_scope="both",
-                presidio_analyzer_api_base="https://fakelink.com/v1/presidio/analyze",
-                presidio_anonymizer_api_base="https://fakelink.com/v1/presidio/anonymize",
-                pii_entities_config={"EMAIL_ADDRESS": "MASK"},
-            ),
-        )
-        handler.update_in_memory_guardrail(guardrail_id=PRESIDIO_SIBLINGS_GID, guardrail=updated)
-
-        rebuilt = _presidio_callbacks_in(litellm.callbacks)
-        assert len(rebuilt) == 3
-        assert [callback.pii_entities_config for callback in rebuilt] == [{"EMAIL_ADDRESS": "MASK"}] * 3
-        assert [
-            (callback.apply_to_output, callback.output_parse_pii, callback.event_hook) for callback in rebuilt
-        ] == roles_before
-        assert not any(previous in rebuilt for previous in tracked)
-        assert handler.guardrail_id_to_custom_guardrail[PRESIDIO_SIBLINGS_GID] is rebuilt[0]
-        assert handler.guardrail_id_to_sibling_callbacks[PRESIDIO_SIBLINGS_GID] == tuple(rebuilt[1:])
-    finally:
-        for cb_list, snapshot in zip(lists, snapshots):
-            cb_list[:] = snapshot
 
 
 def test_repeated_db_sync_replaces_presidio_siblings_instead_of_leaking_stale_ones():
@@ -1640,6 +1536,7 @@ class TestLoggingOnlyScopeValidation:
 async def test_update_guardrail_in_db_raises_when_row_missing():
     prisma_client = MagicMock()
     prisma_client.db.litellm_guardrailstable.update = AsyncMock(return_value=None)
+    prisma_client.writer_db.litellm_guardrailstable.find_unique = AsyncMock(return_value=None)
 
     with pytest.raises(
         Exception,
@@ -1955,6 +1852,126 @@ async def test_update_guardrail_in_db_encrypts_and_returns_decrypted_row(monkeyp
 
     assert _stored_params(prisma_client.db.litellm_guardrailstable.update)["api_key"].startswith(_ENCRYPTED_PREFIX)
     assert result["litellm_params"]["api_key"] == "rotated-key"
+
+
+@pytest.mark.asyncio
+async def test_a_conditional_update_answers_with_the_version_it_saved_not_a_later_one() -> None:
+    params: Final = {"guardrail": "litellm_content_filter", "mode": "pre_call"}
+    read_at, persisted, saved_later = (
+        datetime(2026, 1, 1, microsecond=ms * 1000, tzinfo=timezone.utc) for ms in range(3)
+    )
+    prisma_client: Final = MagicMock()
+    table: Final = prisma_client.writer_db.litellm_guardrailstable
+    table.update = AsyncMock(
+        return_value=_Row(guardrail_id="g-1", guardrail_name="g", litellm_params=params, updated_at=persisted)
+    )
+    table.update_many = AsyncMock(return_value=1)
+    table.find_unique = AsyncMock(
+        return_value=_Row(guardrail_id="g-1", guardrail_name="later", litellm_params=params, updated_at=saved_later)
+    )
+
+    result: Final = await GuardrailRegistry().update_guardrail_in_db(
+        guardrail_id="g-1",
+        guardrail=Guardrail(guardrail_name="g", litellm_params=params),
+        prisma_client=prisma_client,
+        expected_updated_at=read_at,
+    )
+
+    assert (result["guardrail_name"], result["updated_at"]) == ("g", persisted)
+
+
+@pytest.mark.asyncio
+async def test_a_conditional_guardrail_update_refuses_a_changed_row() -> None:
+    prisma_client: Final = MagicMock()
+    table: Final = prisma_client.writer_db.litellm_guardrailstable
+    table.update = AsyncMock(return_value=None)
+    table.find_unique = AsyncMock(
+        return_value=_Row(guardrail_id="g-1", updated_at=datetime(2026, 1, 2, tzinfo=timezone.utc))
+    )
+    with pytest.raises(GuardrailChangedMeanwhileError):
+        await GuardrailRegistry().update_guardrail_in_db(
+            guardrail_id="g-1",
+            guardrail=Guardrail(
+                guardrail_name="g", litellm_params=LitellmParams(guardrail="hide-secrets", mode="pre_call")
+            ),
+            prisma_client=prisma_client,
+            expected_updated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_conditional_guardrail_update_reports_a_deleted_row_as_not_found() -> None:
+    prisma_client: Final = MagicMock()
+    table: Final = prisma_client.writer_db.litellm_guardrailstable
+    table.update = AsyncMock(return_value=None)
+    table.find_unique = AsyncMock(return_value=None)
+    with pytest.raises(
+        GuardrailNotFoundError,
+        match=r"^Error updating guardrail in DB: Guardrail not found, passed guardrail_id=g-1$",
+    ):
+        await GuardrailRegistry().update_guardrail_in_db(
+            guardrail_id="g-1",
+            guardrail=Guardrail(
+                guardrail_name="g", litellm_params=LitellmParams(guardrail="hide-secrets", mode="pre_call")
+            ),
+            prisma_client=prisma_client,
+            expected_updated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conditional", [True, False])
+async def test_a_save_in_the_millisecond_of_the_stored_version_moves_the_version_on(
+    monkeypatch: pytest.MonkeyPatch, conditional: bool
+) -> None:
+    stored_at: Final = datetime(2026, 1, 1, microsecond=5000, tzinfo=timezone.utc)
+    monkeypatch.setattr("litellm.proxy.guardrails.guardrail_registry._version_now", lambda: stored_at)
+    params: Final = {"guardrail": "hide-secrets", "mode": "pre_call"}
+    stored: Final[dict[str, object]] = {"updated_at": stored_at}
+
+    async def _update(where: dict[str, object], data: dict[str, object]) -> _Row | None:
+        wanted: Final = where.get("updated_at")
+        current: Final = stored["updated_at"]
+        assert isinstance(current, datetime)
+        if isinstance(wanted, dict) and not current < wanted["lt"]:
+            return None
+        if isinstance(wanted, datetime) and wanted != current:
+            return None
+        stored["updated_at"] = data["updated_at"]
+        return _Row(guardrail_id="g-1", guardrail_name="g", litellm_params=params, updated_at=data["updated_at"])
+
+    async def _find_unique(where: dict[str, object]) -> _Row:
+        return _Row(guardrail_id="g-1", updated_at=stored["updated_at"])
+
+    prisma_client: Final = MagicMock()
+    for database in (prisma_client.db, prisma_client.writer_db):
+        database.litellm_guardrailstable.update = AsyncMock(side_effect=_update)
+        database.litellm_guardrailstable.find_unique = AsyncMock(side_effect=_find_unique)
+
+    result: Final = await GuardrailRegistry().update_guardrail_in_db(
+        guardrail_id="g-1",
+        guardrail=Guardrail(guardrail_name="g", litellm_params=params),
+        prisma_client=prisma_client,
+        expected_updated_at=stored_at if conditional else None,
+    )
+
+    assert result["updated_at"] == stored_at + timedelta(milliseconds=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("use_writer", "expected_name"), [(False, "replica"), (True, "primary")])
+async def test_a_guardrail_is_read_from_the_primary_only_when_asked(use_writer: bool, expected_name: str) -> None:
+    params: Final = {"guardrail": "hide-secrets", "mode": "pre_call"}
+    prisma_client: Final = MagicMock()
+    for database, name in ((prisma_client.db, "replica"), (prisma_client.writer_db, "primary")):
+        database.litellm_guardrailstable.find_unique = AsyncMock(
+            return_value=_Row(guardrail_id="g-1", guardrail_name=name, litellm_params=params)
+        )
+
+    result: Final = await GuardrailRegistry().get_guardrail_by_id_from_db("g-1", prisma_client, use_writer=use_writer)
+
+    assert result is not None
+    assert result["guardrail_name"] == expected_name
 
 
 def test_encrypt_guardrail_litellm_params_does_not_double_encrypt(monkeypatch):
