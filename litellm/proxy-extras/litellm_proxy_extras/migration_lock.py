@@ -42,6 +42,11 @@ PRISMA_LOCK: Final = AdvisoryLock(
     "Prisma migration lock",
     "another Prisma migration",
 )
+DB_PUSH_LOCK: Final = AdvisoryLock(
+    MIGRATION_LOCK_KEY,
+    "migration coordinator lock",
+    "another replica's migration or request-log index build",
+)
 
 if TYPE_CHECKING:
     import psycopg
@@ -208,6 +213,19 @@ def prisma_migration_lock(database_url: str) -> Generator[None, None, None]:
         return
     with migration_lock(database_url, PRISMA_LOCK) as coordinator:
         coordinator.release_statement_snapshot()
+        yield
+
+
+@contextmanager
+def db_push_lock(database_url: str) -> Generator[None, None, None]:
+    """Hold the migration coordinator lock from db push's read of which request-log indexes exist until db
+    push ends. An index build that started in between would be in the database but not in db push's schema,
+    and db push would drop it with a plain DROP INDEX that stalls the table. Holds nothing without psycopg,
+    since no index build runs without it."""
+    if _psycopg_import_error() is not None:
+        yield
+        return
+    with migration_lock(database_url, DB_PUSH_LOCK):
         yield
 
 

@@ -75,6 +75,7 @@ MIGRATION_JOB_SECONDS: Final = 300
 INDEXES_IN_PLACE: Final = "Request-log indexes are all in place"
 INDEX_BUILD_LINES: Final = ("Building index", "Attached index")
 BUILD_SECONDS: Final = 60
+DB_PUSH_WAIT_SECONDS: Final = 15
 SPEND_LOGS_INDEXES: Final = (
     "LiteLLM_SpendLogs_api_key_startTime_idx",
     "LiteLLM_SpendLogs_litellm_call_id_idx",
@@ -552,10 +553,14 @@ def test_a_db_push_proxy_builds_the_spend_logs_indexes_on_a_table_too_big_to_che
 
 @DB_PUSH_DEPLOYMENTS
 def test_a_db_push_deployment_that_cannot_build_the_spend_logs_indexes_yet_leaves_them_unbuilt(
-    gateway: Gateway, tmp_path: Path, deploy: Callable[[str, Gateway], subprocess.CompletedProcess[str]]
+    gateway: Gateway,
+    tmp_path: Path,
+    deploy: Callable[[str, Gateway], subprocess.CompletedProcess[str]],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """While another replica holds the migration lock the concurrent build skips them, and prisma db push
-    must not build them with a plain CREATE INDEX in its place."""
+    """While another replica holds the migration lock past LITELLM_MIGRATION_LOCK_TIMEOUT the deployment stops
+    without them, and prisma db push must not build them with a plain CREATE INDEX in their place."""
+    monkeypatch.setenv("LITELLM_MIGRATION_LOCK_TIMEOUT", "5")
     with scratch_database() as database_url:
         earlier: Final = db_push(database_url, schema_without_the_spend_logs_request_log_indexes(tmp_path / "earlier"))
         assert earlier.returncode == 0, earlier.stdout + earlier.stderr
@@ -584,12 +589,13 @@ def ticks_until_done(job: "Future[subprocess.CompletedProcess[str]]", seconds: f
 
 
 @DB_PUSH_DEPLOYMENTS
-def test_a_db_push_deployment_leaves_another_replicas_unfinished_index_build_alone(
+def test_a_db_push_deployment_waits_for_another_replicas_index_build_and_keeps_it(
     gateway: Gateway, tmp_path: Path, deploy: Callable[[str, Gateway], subprocess.CompletedProcess[str]]
 ) -> None:
     """Another replica's CREATE INDEX CONCURRENTLY shows as an invalid index until it finishes. A db push whose
     schema left that index out would drop it with a plain DROP INDEX, which queues behind the build and stalls
-    every spend log read and write queued behind it."""
+    every spend log read and write queued behind it, so db push waits for the build's migration lock and then
+    keeps the index."""
     index: Final = next(
         index for index in REQUEST_LOG_INDEXES if index.table == "LiteLLM_SpendLogs" and index.predicate is None
     )
@@ -616,12 +622,16 @@ def test_a_db_push_deployment_leaves_another_replicas_unfinished_index_build_alo
             assert parent_index_validity(database_url)[index.name] is False
             job: Final = pool.submit(deploy, database_url, gateway)
             waits: Final = (
-                access_exclusive_waits_on_spend_logs(database_url) for _ in ticks_until_done(job, MIGRATION_JOB_SECONDS)
+                access_exclusive_waits_on_spend_logs(database_url) for _ in ticks_until_done(job, DB_PUSH_WAIT_SECONDS)
             )
             stalled: Final = next((count for count in waits if count), 0)
+            waited: Final = not job.done()
             writer.commit()
             build.result(timeout=BUILD_SECONDS)
+            other_replica.execute("SELECT pg_advisory_unlock(%s)", (MIGRATION_LOCK_KEY,))
             finished: Final = job.result(timeout=MIGRATION_JOB_SECONDS)
         assert stalled == 0, finished.stdout + finished.stderr
+        assert waited, finished.stdout + finished.stderr
+        assert finished.returncode == 0, finished.stdout + finished.stderr
         assert index_oids(database_url)[index.name] == building[index.name], finished.stdout + finished.stderr
-        assert parent_index_validity(database_url)[index.name] is True
+        assert parent_index_validity(database_url) == {name: True for name in SPEND_LOGS_INDEXES}

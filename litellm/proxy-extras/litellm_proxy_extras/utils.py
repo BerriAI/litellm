@@ -21,7 +21,7 @@ from litellm_proxy_extras._redaction import _redact_credentials
 from litellm_proxy_extras.migration_data_checks import NO_MIGRATION_DATA_CHECK_TIMEOUT
 from litellm_proxy_extras.migration_dry_run import dry_run
 from litellm_proxy_extras.migration_dry_run import report as dry_run_report
-from litellm_proxy_extras.migration_lock import held_migration_lock
+from litellm_proxy_extras.migration_lock import db_push_lock, held_migration_lock
 from litellm_proxy_extras.prisma_toolchain import (
     PRISMA_COMMAND_TIMEOUT_ENV_VAR,
     PRISMA_MIGRATE_DEPLOY_TIMEOUT_ENV_VAR,
@@ -1663,12 +1663,14 @@ class ProxyExtrasDBManager:
     @contextmanager
     def db_push_arguments(schema_path: Path) -> Iterator[tuple[str, ...]]:
         """The extra `prisma db push` arguments that leave the request-log indexes to the
-        concurrent index build, so db push never builds one with a blocking CREATE INDEX."""
+        concurrent index build, so db push never builds one with a blocking CREATE INDEX. The
+        migration coordinator lock is held until db push ends, so no index build starts after
+        the schema copy is made, which db push would then drop with a plain DROP INDEX."""
         writer: Final = ProxyExtrasDBManager._request_log_index_writer()
         if writer is None:
             yield ()
             return
-        with db_push_schema_arguments(schema_path, *writer) as arguments:
+        with db_push_lock(writer[0]), db_push_schema_arguments(schema_path, *writer) as arguments:
             yield arguments
 
     @staticmethod
