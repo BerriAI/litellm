@@ -20,6 +20,11 @@ admin configures it on the deployment or on a stored credential."
         kind: ServerOwnedKind,
     },
     #[error(
+        "Rejected Request: user_config.{setting} is not allowed in the request body, since the proxy connects \
+only to a Redis its admin configures."
+    )]
+    UserConfigRedis { setting: String },
+    #[error(
         "Rejected Request: api_key holds an oidc/ secret reference, which only a deployment or credential a proxy \
 admin configures can carry."
     )]
