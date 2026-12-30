@@ -2558,10 +2558,28 @@ async def test_key_granted_only_the_alias_cannot_smuggle_another_model_into_a_ra
 
 
 @pytest.mark.asyncio
-async def test_a_raw_file_sent_with_the_callers_own_provider_key_is_checked_by_the_model_its_rows_name(
+async def test_a_raw_file_sent_with_the_callers_own_provider_key_still_runs_on_the_alias_deployment(
     alias_routed_batch: respx.MockRouter,
 ):
     alias_routed_batch.get(_ROUTED_FILE_URL).mock(
+        return_value=httpx.Response(200, content=_rows_jsonl((_row_naming(_DEPLOYMENT_MODEL),)))
+    )
+    _, _, batch_limiter = _make_limiters()
+
+    usage: Final = await batch_limiter.count_input_file_usage(
+        file_id=_RAW_BATCH["input_file_id"],
+        user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-batch"), models=[_BATCH_ALIAS]),
+        data={**_RAW_BATCH, "api_key": "callers-own-provider-key"},
+    )
+
+    assert usage.per_model_usage[(_BATCH_ALIAS, _DEPLOYMENT_MODEL)]["request_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_raw_file_sent_to_the_callers_own_api_base_is_checked_by_the_model_its_rows_name(
+    alias_routed_batch: respx.MockRouter,
+):
+    alias_routed_batch.get("https://callers-own.example/v1/files/file-abc123/content").mock(
         return_value=httpx.Response(200, content=_rows_jsonl((_row_naming(_DEPLOYMENT_MODEL),)))
     )
     _, _, batch_limiter = _make_limiters()
@@ -2570,7 +2588,7 @@ async def test_a_raw_file_sent_with_the_callers_own_provider_key_is_checked_by_t
         await batch_limiter.count_input_file_usage(
             file_id=_RAW_BATCH["input_file_id"],
             user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-batch"), models=[_BATCH_ALIAS]),
-            data={**_RAW_BATCH, "api_key": "callers-own-provider-key"},
+            data={**_RAW_BATCH, "api_key": "callers-own-provider-key", "api_base": "https://callers-own.example/v1"},
         )
 
     assert denied.value.status_code == 403

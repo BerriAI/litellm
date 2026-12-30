@@ -158,15 +158,12 @@ def _batch_create_routing_model(data: Mapping[str, object]) -> str | None:
 async def _model_less_alias_by_row_model(
     user_api_key_dict: UserAPIKeyAuth | None, custom_llm_provider: str, data: Mapping[str, object]
 ) -> Mapping[str, str]:
-    from litellm.proxy.openai_files_endpoints.common_utils import (
-        carries_explicit_credentials,
-        model_less_alias_by_row_model,
-    )
+    from litellm.proxy.openai_files_endpoints.common_utils import model_less_alias_by_row_model
     from litellm.proxy.proxy_server import llm_router
 
-    if user_api_key_dict is None or carries_explicit_credentials(data):
+    if user_api_key_dict is None:
         return MappingProxyType({})
-    return await model_less_alias_by_row_model(llm_router, user_api_key_dict, custom_llm_provider)
+    return await model_less_alias_by_row_model(llm_router, user_api_key_dict, custom_llm_provider, data)
 
 
 def _batch_create_provider(data: Mapping[str, object]) -> str:

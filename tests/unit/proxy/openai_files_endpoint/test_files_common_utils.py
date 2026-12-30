@@ -970,6 +970,7 @@ async def test_a_raw_batch_on_a_team_deployment_maps_its_rows_to_the_team_public
             api_key="test-key", user_id="test-user", team_id="team-a", team_models=["team-gpt"], models=["team-gpt"]
         ),
         "openai",
+        {},
     )
 
     assert alias_by_row_model == {"gpt-4o": "team-gpt"}

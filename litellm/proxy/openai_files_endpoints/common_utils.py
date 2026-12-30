@@ -73,6 +73,7 @@ BATCH_CREATE_PROVIDER_HIDDEN_PARAM: Final = "batch_create_provider"
 BATCH_CREATE_MODEL_HIDDEN_PARAM: Final = "batch_create_model"
 LITELLM_EXECUTED_BATCH_ID_PREFIX: Final = "litellm_batch_"
 EXPLICIT_CREDENTIAL_KEYS: Final = frozenset({"api_key", "api_base", "litellm_credential_name"})
+_EXPLICIT_ENDPOINT_KEYS: Final = frozenset({"api_base", "litellm_credential_name"})
 
 
 def validate_file_list_limit(limit: int | None) -> None:
@@ -629,12 +630,16 @@ async def model_less_alias_by_row_model(
     llm_router: Optional["Router"],
     user_api_key_dict: "UserAPIKeyAuth",
     custom_llm_provider: str,
+    request: Mapping[str, object],
 ) -> Mapping[str, str]:
     """
     Map the model a batch row names for the deployment ``model_less_provider_credentials``
     sends a call that names no model to, back to that deployment's public model name, so
-    the rows of a raw batch run there are checked and charged as that model.
+    the rows of a raw batch run there are checked and charged as that model. A request
+    that names its own ``api_base`` or stored credential runs somewhere else, so it maps nothing.
     """
+    if any(_non_blank_string(request.get(key)) is not None for key in _EXPLICIT_ENDPOINT_KEYS):
+        return MappingProxyType({})
     deployment: Final = await _model_less_deployment(llm_router, user_api_key_dict, custom_llm_provider)
     if deployment is None or llm_router is None:
         return MappingProxyType({})
