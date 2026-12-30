@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 import httpx
 from httpx._models import Headers
 
-from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix, is_aws_host
+from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix, is_aws_service_host
 from litellm.litellm_core_utils.logging_utils import track_llm_api_timing
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -140,7 +140,7 @@ class SagemakerChatConfig(OpenAIGPTConfig, BaseAWSLLM):
             model=model,
             stream=stream,
             fake_stream=fake_stream,
-            supports_bearer_token=not is_aws_host(api_base),
+            supports_bearer_token=not is_aws_service_host(api_base, "sagemaker"),
         )
 
     @property

@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, NoReturn
 
 import httpx
 
-from litellm.litellm_core_utils.aws_partition import is_aws_host
+from litellm.litellm_core_utils.aws_partition import is_aws_service_host
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.vector_store.transformation import (
     BaseQueryEmbeddingVectorStoreConfig,
@@ -210,7 +210,7 @@ class S3VectorsVectorStoreConfig(BaseQueryEmbeddingVectorStoreConfig, BaseAWSLLM
             optional_params=optional_params,
             request_data=request_data,
             api_base=api_base,
-            supports_bearer_token=not is_aws_host(api_base),
+            supports_bearer_token=not is_aws_service_host(api_base, "s3vectors"),
         )
 
     def transform_search_vector_store_response(

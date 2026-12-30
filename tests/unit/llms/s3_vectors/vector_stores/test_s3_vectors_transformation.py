@@ -349,12 +349,17 @@ S3_VECTORS_GATEWAY_URL = "https://vectors-gateway.example.internal/QueryVectors"
 
 
 @pytest.mark.parametrize(
+    "gateway_url",
+    [S3_VECTORS_GATEWAY_URL, "https://abc123.execute-api.us-west-2.amazonaws.com/prod/QueryVectors"],
+    ids=["private_gateway", "aws_hosted_api_gateway"],
+)
+@pytest.mark.parametrize(
     ("call_credentials", "expected_authorization"),
     [({}, "Bearer env-token"), (CALLER_AWS_KEYS, "AWS4-HMAC-SHA256 Credential=caller-key-id/")],
     ids=["call_carries_none", "call_carries_keys"],
 )
 def test_sign_request_to_a_gateway_keeps_the_env_bearer_token_unless_the_call_names_aws_keys(
-    monkeypatch: pytest.MonkeyPatch, call_credentials: Mapping[str, str], expected_authorization: str
+    monkeypatch: pytest.MonkeyPatch, gateway_url: str, call_credentials: Mapping[str, str], expected_authorization: str
 ):
     monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "env-token")
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "host-key-id")
@@ -364,7 +369,7 @@ def test_sign_request_to_a_gateway_keeps_the_env_bearer_token_unless_the_call_na
         headers={},
         optional_params={"aws_region_name": "us-west-2", **call_credentials},
         request_data={"indexName": "test-index"},
-        api_base=S3_VECTORS_GATEWAY_URL,
+        api_base=gateway_url,
     )
 
     assert headers["Authorization"].startswith(expected_authorization)

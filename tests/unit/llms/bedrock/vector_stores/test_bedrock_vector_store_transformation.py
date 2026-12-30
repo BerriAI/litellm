@@ -562,8 +562,18 @@ KB_VPC_ENDPOINT_URL: Final = (
         (KB_GATEWAY_URL, {}, "Bearer env-token"),
         (KB_GATEWAY_URL, CALLER_AWS_KEYS, "AWS4-HMAC-SHA256 Credential=caller-key-id/"),
         (KB_VPC_ENDPOINT_URL, {}, "AWS4-HMAC-SHA256 Credential=host-key-id/"),
+        (
+            "https://abc123.execute-api.us-east-1.amazonaws.com/prod/knowledgebases/T37J8R4WTM/retrieve",
+            {},
+            "Bearer env-token",
+        ),
     ],
-    ids=["gateway_call_carries_none", "gateway_call_carries_keys", "aws_vpc_endpoint_call_carries_none"],
+    ids=[
+        "gateway_call_carries_none",
+        "gateway_call_carries_keys",
+        "aws_vpc_endpoint_call_carries_none",
+        "aws_hosted_api_gateway_call_carries_none",
+    ],
 )
 def test_search_sent_to_a_gateway_keeps_the_env_bearer_token_unless_the_call_names_aws_keys(
     monkeypatch: pytest.MonkeyPatch, api_base: str, call_credentials: Mapping[str, str], expected_authorization: str

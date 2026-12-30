@@ -59,9 +59,10 @@ _AWS_DNS_SUFFIXES: Final = frozenset(
 )
 
 
-def is_aws_host(url: str) -> bool:
+def is_aws_service_host(url: str, service: str) -> bool:
     host: Final = urllib.parse.urlparse(url).hostname or ""
-    return any(host.endswith(f".{suffix}") for suffix in _AWS_DNS_SUFFIXES)
+    names_the_service: Final = not {service, f"{service}-fips"}.isdisjoint(host.split("."))
+    return names_the_service and any(host.endswith(f".{suffix}") for suffix in _AWS_DNS_SUFFIXES)
 
 
 def get_bedrock_arn_region(value: str) -> str | None:
