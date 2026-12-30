@@ -7,6 +7,7 @@ import { CredentialIdentity } from "@/components/shared/CredentialIdentity";
 import { Copy, Info, Loader2, Pencil, RefreshCw, Trash2 } from "lucide-react";
 
 import { ProviderLogo } from "@/components/molecules/models/ProviderLogo";
+import { ModelPricingSummary } from "@/components/molecules/models/ModelPricingSummary";
 import { ModelData } from "@/components/model_dashboard/types";
 import { DataTableSortHeader } from "@/components/shared/DataTable";
 import { CellTooltip, DateCell, formatCellDate, IdCell, StatusBadge } from "@/components/shared/table_cells";
@@ -255,7 +256,8 @@ function CostRow({ label, value }: { label: string; value: string }) {
 function CostsCell({ model }: { model: ModelData }) {
   const { t } = useTranslation();
   const { inputCost, outputCost, inputPerSecond, outputPerSecond } = shownCosts(model);
-  const hasPerSecond = inputPerSecond != null || outputPerSecond != null;
+  const tiers = model.output_cost_per_second_tiers ?? [];
+  const hasPerSecond = inputPerSecond != null || outputPerSecond != null || tiers.length > 0;
 
   if (inputCost == null && outputCost == null && !hasPerSecond) {
     return <span className="text-sm text-muted-foreground">-</span>;
@@ -263,13 +265,9 @@ function CostsCell({ model }: { model: ModelData }) {
 
   return (
     <CellTooltip
-      content={
-        hasPerSecond
-          ? t("modelsAndEndpoints.modelsTableColumns.costs.perSecondTooltip")
-          : t("modelsAndEndpoints.modelsTableColumns.costs.tooltip")
-      }
+      content={<ModelPricingSummary model={model} />}
       trigger={
-        <div className="flex flex-col gap-0.5 whitespace-nowrap">
+        <div tabIndex={0} className="flex cursor-help flex-col gap-0.5 whitespace-nowrap">
           {inputCost != null && (
             <CostRow label={t("modelsAndEndpoints.modelsTableColumns.costs.input")} value={`$${inputCost}`} />
           )}
@@ -280,6 +278,12 @@ function CostsCell({ model }: { model: ModelData }) {
             <CostRow
               label={t("modelsAndEndpoints.modelsTableColumns.costs.input")}
               value={formatInputPerSecondCost(inputPerSecond)}
+            />
+          )}
+          {outputPerSecond == null && tiers.length > 0 && (
+            <CostRow
+              label={t("modelPricingSummary.from")}
+              value={formatPerSecondCost(Math.min(...tiers.map(({ cost }) => cost)))}
             />
           )}
           {outputPerSecond != null && (

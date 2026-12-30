@@ -17,6 +17,8 @@ export interface ModelInfo {
   key?: string;
   mode?: string | null;
   pricing_overrides?: string[];
+  cache_read_input_token_cost?: number | null;
+  cache_creation_input_token_cost?: number | null;
 }
 
 export interface LiteLLMParams {

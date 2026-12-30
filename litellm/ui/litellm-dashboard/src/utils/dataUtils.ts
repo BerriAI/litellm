@@ -89,6 +89,7 @@ export const formatInputPerSecondCost = (cost: number): string => {
 };
 
 interface PricedModel {
+  output_cost_per_second_tiers?: readonly { cost: number }[];
   input_cost: string | null;
   output_cost: string | null;
   input_cost_per_second?: number | null;
@@ -102,8 +103,8 @@ export const shownCosts = (model: PricedModel) => {
     Number(model.input_cost) > 0
       ? null
       : billedInputPerSecond(model.input_cost_per_second, outputPerSecond, model.model_info?.mode);
-  const hidesZeroInput = inputPerSecond != null || outputPerSecond != null;
-  const hidesZeroOutput = outputPerSecond != null;
+  const hidesZeroOutput = outputPerSecond != null || !!model.output_cost_per_second_tiers?.length;
+  const hidesZeroInput = inputPerSecond != null || hidesZeroOutput;
   return {
     inputCost: model.input_cost != null && (!hidesZeroInput || Number(model.input_cost) > 0) ? model.input_cost : null,
     outputCost:
