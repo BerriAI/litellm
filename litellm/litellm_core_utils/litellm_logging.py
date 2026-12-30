@@ -4502,11 +4502,13 @@ class Logging(LiteLLMLoggingBaseClass):
         breakdown: Final = price.cost_breakdown
         priced_by_breakdown: Final = breakdown is not None and math.isclose(breakdown.get("total_cost", 0.0), cost)
         fee: Final = min(_fixed_margin(breakdown), cost) if priced_by_breakdown else 0.0
-        listed_price: Final = breakdown is not None and (
-            breakdown.get("original_cost", 0.0) > 0
-            or get_base_model_from_metadata(model_call_details=self.model_call_details) is not None
+        listed_cost: Final = 0.0 if breakdown is None else breakdown.get("original_cost", 0.0)
+        has_own_price: Final = (
+            cost > fee
+            or listed_cost > 0
+            or self.custom_pricing_for(discarded.response)
+            or _lists_a_price(get_base_model_from_metadata(model_call_details=self.model_call_details))
         )
-        has_own_price: Final = cost > fee or listed_price or self.custom_pricing_for(discarded.response)
         return _DiscardedRound(usage, cost if has_own_price else cost + (discarded.upstream_charge or 0.0), fee)
 
     def _discarded_rounds(self, replies: tuple[_ServedReply, ...]) -> tuple[ServedRound, ...]:
@@ -4539,7 +4541,11 @@ class Logging(LiteLLMLoggingBaseClass):
         if content_policy_fallback:
             self.bridged_model_response = None
             self._route_priced_cost = None
+            self.cost_breakdown = None
             self.model_call_details.pop("response_cost", None)
+            self.litellm_params = {
+                key: value for key, value in self._litellm_params_view.items() if key not in _CUSTOM_PRICING_KEYS
+            }
             self._owes_discarded_success = True
         if not served:
             return True
@@ -9469,6 +9475,11 @@ def _get_custom_logger_settings_from_proxy_server(callback_name: str) -> dict:
     if litellm.callback_settings:
         return dict(litellm.callback_settings.get(callback_name, {}))
     return {}
+
+
+def _lists_a_price(model: str | None) -> bool:
+    row: Final = as_str_mapping(model_cost_table.published().get(model)) if model is not None else None
+    return row is not None and any(row.get(key) is not None for key in _CUSTOM_PRICING_KEYS)
 
 
 def use_custom_pricing_for_model(litellm_params: object) -> bool:

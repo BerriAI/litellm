@@ -12229,31 +12229,51 @@ def test_a_discarded_reply_on_a_deployment_with_its_own_price_pays_that_price_an
         ("listed-model", 0.001, 1.0, 0.0),
         ("listed-model", 0.001, 0.2, 0.0104),
         ("unlisted-model", 0.001, 0.0, 0.03),
+        (None, 0.001, 0.0, 0.03),
     ],
 )
-def test_a_discarded_reply_priced_through_its_base_model_pays_the_stated_cost_only_when_that_model_is_unknown(
-    monkeypatch: pytest.MonkeyPatch, base_model: str, price: float, discount: float, owed: float
+def test_a_discarded_reply_pays_the_stated_cost_only_when_its_own_deployment_lists_no_price(
+    monkeypatch: pytest.MonkeyPatch,
+    base_model: str | None,
+    price: float,
+    discount: float,
+    owed: float,
 ) -> None:
     from litellm.utils import _schedule_async_success_logging
 
     monkeypatch.setattr(litellm, "cost_discount_config", {"edenai": discount})
     rates: Final = {"input_cost_per_token": price, "output_cost_per_token": price}
     monkeypatch.setitem(litellm.model_cost, "listed-model", {**rates, "litellm_provider": "edenai", "mode": "chat"})
+    monkeypatch.setitem(litellm.model_cost, "based-deployment", {})
+    earlier_rates: Final = {"input_cost_per_token": 0.5, "output_cost_per_token": 0.5}
+    monkeypatch.setitem(litellm.model_cost, "earlier-deployment", {**earlier_rates, "litellm_provider": "edenai"})
+    model_info: Final = {"id": "based-deployment", "base_model": base_model}
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "refusing",
+                "litellm_params": {"model": "edenai/unpriced-model", "api_key": "unused"},
+                "model_info": model_info,
+            }
+        ]
+    )
     now: Final = datetime.datetime.now()
     refused: Final = _upstream_messages_reply({"input_tokens": 11, "output_tokens": 2})
     logging_obj: Final = _logging_obj_answered_by(refused, False, "edenai")
-    logging_obj.update_from_kwargs(
-        kwargs={},
-        optional_params={},
-        litellm_params={"metadata": {"model_info": {"id": "based-deployment", "base_model": base_model}}},
-    )
     logging_obj.stream = False
     logging_obj.defer_async_logging = True
-    logging_obj.record_upstream_charge(0.03)
-    _schedule_async_success_logging(logging_obj, refused, now, now, False)
-    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+    if base_model is None:
+        monkeypatch.delitem(litellm.model_cost, "based-deployment")
+    earlier: Final = {**earlier_rates, "metadata": {"model_info": {"id": "earlier-deployment"}}}
+    for litellm_params in (earlier, {"metadata": {"model_info": model_info}}):
+        logging_obj.update_from_kwargs(kwargs={}, optional_params={}, litellm_params=litellm_params)
+        logging_obj.response_cost_calculator(result=refused)
+        logging_obj.record_upstream_charge(0.03)
+        _schedule_async_success_logging(logging_obj, refused, now, now, False)
+        logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
 
-    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == [pytest.approx(owed)]
+    earlier_owed: Final = 13 * 0.5 * (1 - discount)
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx([earlier_owed, owed])
 
 
 def test_a_tool_loop_an_ordinary_error_ended_is_not_charged_for_a_later_refusal() -> None:
