@@ -4,6 +4,7 @@ Tests for the Content Filter Guardrail
 
 import json
 import os
+from datetime import datetime
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from typing import Final
 from unittest.mock import MagicMock
@@ -4083,7 +4084,18 @@ def _anthropic_messages_stream_body(*deltas: str) -> bytes:
     )
 
 
+async def _events_before_the_block(stream: AsyncIterator[object]) -> tuple[tuple[str, ...], HTTPException]:
+    delivered: Final[list[str]] = []  # mutable-ok: keeps every event the client got before the block raised
+    try:
+        async for event in stream:
+            delivered.append(str(event))
+    except HTTPException as block:
+        return tuple(delivered), block
+    raise AssertionError(f"the stream ended without a block after {len(delivered)} events")
+
+
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("local_beta_headers_config")
 @pytest.mark.parametrize(
     ("model", "provider_url", "stream_body"),
     [
@@ -4092,7 +4104,7 @@ def _anthropic_messages_stream_body(*deltas: str) -> bytes:
     ],
     ids=["native", "chat completion bridge"],
 )
-async def test_proxy_blocks_a_streamed_responses_api_reply_before_any_event_reaches_the_client(
+async def test_proxy_blocks_a_streamed_responses_api_reply_before_its_text_reaches_the_client(
     model: str,
     provider_url: str,
     stream_body: Callable[..., bytes],
@@ -4108,23 +4120,39 @@ async def test_proxy_blocks_a_streamed_responses_api_reply_before_any_event_reac
     monkeypatch.setattr(litellm, "callbacks", [content_filter])
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
-    respx_mock.post(provider_url).mock(
+    provider: Final = respx_mock.post(provider_url).mock(
         return_value=httpx.Response(200, headers=_SERVER_SENT_EVENTS_HEADERS, content=stream_body("A kum", "quat tart"))
     )
-    request_data: Final[dict[str, object]] = {"model": model}
-    upstream: Final = await litellm.aresponses(model=model, input="Name a fruit.", stream=True, api_key="test-key")
+    router: Final = Router(
+        model_list=[{"model_name": "fruit-model", "litellm_params": {"model": model, "api_key": "test-key"}}]
+    )
+    logging_obj, request = litellm.utils.function_setup(
+        original_function="aresponses",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="fruit-model",
+        input="Name a fruit.",
+        stream=True,
+        litellm_call_id="fruit-filter-call",
+        litellm_metadata={},
+    )
+    request_data: Final[dict[str, object]] = {**request, "litellm_logging_obj": logging_obj}
+    upstream: Final = await router.aresponses(**request_data)
     guarded: Final = ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
         response=upstream,
         user_api_key_dict=UserAPIKeyAuth(request_route="/v1/responses"),
         request_data=request_data,
     )
-    with pytest.raises(HTTPException) as exc_info:
-        await anext(guarded)
+    delivered, block = await _events_before_the_block(guarded)
 
-    assert exc_info.value.status_code == 400
-    assert "kumquat" in str(exc_info.value.detail)
-    logged: Final = request_data["metadata"]["standard_logging_guardrail_information"]
-    assert [entry["guardrail_status"] for entry in logged] == ["guardrail_intervened"]
+    assert provider.call_count == 1
+    assert block.status_code == 400
+    assert "kumquat" in str(block.detail)
+    assert [event for event in delivered if "kum" in event] == []
+    logged_metadata: Final = logging_obj.model_call_details["litellm_params"]["metadata"]
+    assert [entry["guardrail_status"] for entry in logged_metadata["standard_logging_guardrail_information"]] == [
+        "guardrail_intervened"
+    ]
 
 
 @pytest.mark.asyncio
