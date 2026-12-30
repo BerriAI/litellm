@@ -1,6 +1,7 @@
 import json
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Protocol, TypeAlias
 
 from fastapi import HTTPException
@@ -366,23 +367,43 @@ def _explicit_container_id(tool: object) -> str | None:
     return container if isinstance(container, str) else None
 
 
-def _explicit_code_interpreter_container_ids(data: Mapping[str, object]) -> frozenset[str]:
-    tools: Final = (
-        *(as_object_list(data.get("tools")) or ()),
-        *configuration_update_tool_definitions(data.get("input")),
-    )
+@dataclass(frozen=True, slots=True)
+class CodeInterpreterSandbox:
+    providers: frozenset[str] | None
+
+
+def _container_ids_in(tools: Iterable[object]) -> frozenset[str]:
     return frozenset(container_id for container_id in map(_explicit_container_id, tools) if container_id is not None)
 
 
-def _container_provider_candidates(model: object, team_id: str | None, llm_router: "Router | None") -> tuple[str, ...]:
-    if not isinstance(model, str):
-        return (_DEFAULT_CONTAINER_PROVIDER,)
-    upstreams: Final = (
-        llm_router.registry().resolve(model, kind="upstreams", team_id=team_id) if llm_router is not None else ()
+def _tools_no_sandbox_replaces(data: Mapping[str, object]) -> tuple[object, ...]:
+    extra_body: Final = as_str_mapping(data.get("extra_body")) or {}
+    return (
+        *configuration_update_tool_definitions(data.get("input")),
+        *(as_object_list(extra_body.get("tools")) or ()),
+        *configuration_update_tool_definitions(extra_body.get("input")),
     )
-    routed: Final = tuple(provider for _, provider in upstreams if provider)
-    declared: Final = declared_provider(model)
-    preferred: Final = routed or ((declared,) if declared else ())
+
+
+def _routed_providers(model: object, team_id: str | None, llm_router: "Router | None") -> tuple[str | None, ...]:
+    if not isinstance(model, str) or llm_router is None:
+        return ()
+    return tuple(provider for _, provider in llm_router.registry().resolve(model, kind="upstreams", team_id=team_id))
+
+
+def _sandbox_replaces_every_routed_tool(
+    sandbox: CodeInterpreterSandbox | None, routed_providers: Sequence[str | None]
+) -> bool:
+    if sandbox is None:
+        return False
+    if sandbox.providers is None:
+        return True
+    return bool(routed_providers) and all(provider in sandbox.providers for provider in routed_providers)
+
+
+def _container_provider_candidates(model: object, routed_providers: Sequence[str | None]) -> tuple[str, ...]:
+    declared: Final = declared_provider(model) if isinstance(model, str) else None
+    preferred: Final = tuple(provider for provider in routed_providers if provider) or ((declared,) if declared else ())
     return tuple(dict.fromkeys((*preferred, _DEFAULT_CONTAINER_PROVIDER)))
 
 
@@ -397,13 +418,24 @@ async def _key_may_use_container(
 
 
 async def refuse_code_interpreter_containers_the_key_may_not_use(
-    data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth, llm_router: "Router | None"
+    data: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+    llm_router: "Router | None",
+    sandbox: CodeInterpreterSandbox | None = None,
 ) -> None:
-    container_ids: Final = _explicit_code_interpreter_container_ids(data)
-    if not container_ids or is_proxy_admin(user_api_key_dict):
+    top_level_ids: Final = _container_ids_in(as_object_list(data.get("tools")) or ())
+    always_checked_ids: Final = _container_ids_in(_tools_no_sandbox_replaces(data))
+    if not (top_level_ids or always_checked_ids) or is_proxy_admin(user_api_key_dict):
         return
-    providers: Final = _container_provider_candidates(data.get("model"), user_api_key_dict.team_id, llm_router)
-    for container_id in sorted(container_ids):
+    model: Final = data.get("model")
+    routed_providers: Final = _routed_providers(model, user_api_key_dict.team_id, llm_router)
+    checked_ids: Final = (
+        always_checked_ids
+        if _sandbox_replaces_every_routed_tool(sandbox, routed_providers)
+        else top_level_ids | always_checked_ids
+    )
+    providers: Final = _container_provider_candidates(model, routed_providers)
+    for container_id in sorted(checked_ids):
         if not await _key_may_use_container(container_id, providers, user_api_key_dict):
             raise HTTPException(status_code=403, detail="Forbidden")
 

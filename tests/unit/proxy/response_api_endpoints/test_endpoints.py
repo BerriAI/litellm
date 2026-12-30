@@ -4578,10 +4578,18 @@ class TestResponsesWSFirstFrameModelAuth:
         assert json.loads(owned.frame) == json.loads(frame)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("sandboxed", [False, True], ids=["no-sandbox", "sandbox-for-every-provider"])
+    @pytest.mark.parametrize("carrier", ["tools", "extra_body"])
     @pytest.mark.parametrize("nested", [True, False])
     async def test_frame_guard_refuses_a_code_interpreter_container_of_another_user(
-        self, monkeypatch: pytest.MonkeyPatch, container_owners: ContainerOwners, nested: bool
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        container_owners: ContainerOwners,
+        nested: bool,
+        carrier: str,
+        sandboxed: bool,
     ):
+        from litellm.integrations.code_interpreter_interception.handler import CodeInterpreterInterceptionLogger
         from litellm.proxy import proxy_server
         from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
         from litellm.responses.streaming_iterator import ResponsesWsFrameRejection
@@ -4589,7 +4597,10 @@ class TestResponsesWSFirstFrameModelAuth:
         owner: Final = UserAPIKeyAuth(api_key="key-a", user_id="user-a")
         await container_owners.record("cntr_owned_by_a", owner)
         monkeypatch.setattr(proxy_server, "llm_router", None)
-        body: Final = {"input": "list /mnt/data", "tools": [{"type": "code_interpreter", "container": "cntr_owned_by_a"}]}
+        monkeypatch.setattr(litellm, "callbacks", [CodeInterpreterInterceptionLogger()] if sandboxed else [])
+        tools: Final = [{"type": "code_interpreter", "container": "cntr_owned_by_a"}]
+        carried: Final = {"tools": tools} if carrier == "tools" else {"extra_body": {"tools": tools}}
+        body: Final = {"input": "list /mnt/data", **carried}
         frame: Final = json.dumps(
             {"type": "response.create", "response": body} if nested else {"type": "response.create", **body}
         )

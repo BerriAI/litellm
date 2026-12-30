@@ -6,6 +6,7 @@ from fastapi import HTTPException
 
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.container_endpoints.ownership import (
+    CodeInterpreterSandbox,
     assert_user_can_access_container,
     record_container_owners_from_responses_response,
     refuse_code_interpreter_containers_the_key_may_not_use,
@@ -25,14 +26,17 @@ def _code_interpreter(container: object) -> dict[str, object]:
     return {"type": "code_interpreter", "container": container}
 
 
+def _carrying(tool: Mapping[str, object], slot: str) -> dict[str, object]:
+    if slot == "tools":
+        return {"input": "run it", "tools": [tool]}
+    return {"input": [{"type": "configuration_update", "tools": {slot: [{"definition": tool}]}}]}
+
+
 def _naming(container: object, placement: str = "tools", model: str | None = "gpt-4o") -> dict[str, object]:
-    tool: Final = _code_interpreter(container)
-    turn: Final = (
-        {"input": "run it", "tools": [tool]}
-        if placement == "tools"
-        else {"input": [{"type": "configuration_update", "tools": {placement: [{"definition": tool}]}}]}
-    )
-    return turn if model is None else {**turn, "model": model}
+    carrier, _, slot = placement.rpartition(".")
+    turn: Final = _carrying(_code_interpreter(container), slot)
+    carried: Final = {"input": "run it", "extra_body": turn} if carrier == "extra_body" else turn
+    return carried if model is None else {**carried, "model": model}
 
 
 def _router(*upstream_models: str) -> Router:
@@ -53,17 +57,22 @@ def _router(*upstream_models: str) -> Router:
 
 
 async def _refusal(
-    data: Mapping[str, object], caller: UserAPIKeyAuth, llm_router: Router | None = None
+    data: Mapping[str, object],
+    caller: UserAPIKeyAuth,
+    llm_router: Router | None = None,
+    sandbox: CodeInterpreterSandbox | None = None,
 ) -> tuple[int, object] | None:
     try:
-        await refuse_code_interpreter_containers_the_key_may_not_use(data, caller, llm_router)
+        await refuse_code_interpreter_containers_the_key_may_not_use(data, caller, llm_router, sandbox)
     except HTTPException as refusal:
         return refusal.status_code, refusal.detail
     return None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("placement", ["tools", "add", "replace"])
+@pytest.mark.parametrize(
+    "placement", ["tools", "add", "replace", "extra_body.tools", "extra_body.add", "extra_body.replace"]
+)
 async def test_only_the_owner_may_name_a_container_wherever_the_turn_names_it(
     container_owners: ContainerOwners, placement: str
 ) -> None:
@@ -215,6 +224,47 @@ async def test_the_owner_keeps_its_container_after_another_permitted_caller_reco
     assert await _refusal(_naming(CONTAINER), owner) is None
     assert await assert_user_can_access_container(CONTAINER, owner, "openai") == (CONTAINER, "openai")
     assert await _refusal(_naming(CONTAINER), OTHER) == FORBIDDEN
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sandboxed_providers", "upstream_models", "skipped"),
+    [
+        (None, (), True),
+        (None, ("openai/gpt-5",), True),
+        (frozenset({"openai"}), ("openai/gpt-5",), True),
+        (frozenset({"openai", "azure"}), ("openai/gpt-5", "azure/gpt-5"), True),
+        (frozenset({"azure"}), ("openai/gpt-5",), False),
+        (frozenset({"openai"}), ("openai/gpt-5", "azure/gpt-5"), False),
+        (frozenset({"openai"}), ("gpt-5",), False),
+        (frozenset({"openai"}), (), False),
+    ],
+    ids=[
+        "every-provider-without-a-router",
+        "every-provider",
+        "the-routed-provider",
+        "both-routed-providers",
+        "another-provider",
+        "one-of-two-routed-providers",
+        "an-undeclared-provider",
+        "nothing-routes",
+    ],
+)
+async def test_a_sandbox_that_replaces_every_routed_top_level_tool_skips_only_those_tools(
+    container_owners: ContainerOwners,
+    sandboxed_providers: frozenset[str] | None,
+    upstream_models: Sequence[str],
+    skipped: bool,
+) -> None:
+    sandbox: Final = CodeInterpreterSandbox(providers=sandboxed_providers)
+    llm_router: Final = _router(*upstream_models) if upstream_models else None
+    model: Final = "container-model" if upstream_models else "gpt-5"
+
+    assert await _refusal(_naming("cntr_sandbox", model=model), OTHER, llm_router, sandbox) == (
+        None if skipped else FORBIDDEN
+    )
+    for placement in ("add", "extra_body.tools", "extra_body.add"):
+        assert await _refusal(_naming("cntr_sandbox", placement, model), OTHER, llm_router, sandbox) == FORBIDDEN
 
 
 @pytest.mark.asyncio

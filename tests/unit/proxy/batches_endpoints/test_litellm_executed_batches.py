@@ -1405,16 +1405,30 @@ async def test_responses_row_cannot_claim_another_keys_semantic_cache_scope() ->
         ("/v1/responses", {"input": "list /mnt/data"}, "aresponses"),
     ],
 )
+@pytest.mark.parametrize("sandboxed", [False, True], ids=["no-sandbox", "sandbox-for-every-provider"])
+@pytest.mark.parametrize("carrier", ["tools", "extra_body"])
 async def test_a_row_naming_another_users_code_interpreter_container_fails_without_a_provider_call(
-    container_owners: ContainerOwners, endpoint: BatchEndpoint, body: Mapping[str, object], method: str
+    monkeypatch: pytest.MonkeyPatch,
+    container_owners: ContainerOwners,
+    endpoint: BatchEndpoint,
+    body: Mapping[str, object],
+    method: str,
+    carrier: str,
+    sandboxed: bool,
 ) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [CodeInterpreterInterceptionLogger()] if sandboxed else [])
     owner: Final = UserAPIKeyAuth(api_key="key-a", user_id="user-a")
     await container_owners.record("cntr_owned_by_a", owner)
+    tools: Final = [{"type": "code_interpreter", "container": "cntr_owned_by_a"}]
     row: Final = {
         "custom_id": "a",
         "method": "POST",
         "url": endpoint,
-        "body": {"model": "row-model", "tools": [{"type": "code_interpreter", "container": "cntr_owned_by_a"}], **body},
+        "body": {
+            "model": "row-model",
+            **({"tools": tools} if carrier == "tools" else {"extra_body": {"tools": tools}}),
+            **body,
+        },
     }
 
     stranger: Final = make_runner(content=jsonl(row), user=UserAPIKeyAuth(api_key="key-b", user_id="user-b"))
