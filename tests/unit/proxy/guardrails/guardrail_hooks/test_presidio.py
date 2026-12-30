@@ -8110,19 +8110,25 @@ async def test_latest_role_message_only_scans_every_text_before_a_reasoning_item
     assert data["input"][0]["content"] == "card <CREDIT_CARD>"
 
 
+@pytest.mark.parametrize(
+    "latest_content",
+    [[{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}], "", "  "],
+)
 @pytest.mark.asyncio
-async def test_latest_role_message_only_scans_every_text_when_the_latest_user_message_has_no_text() -> None:
+async def test_latest_role_message_only_scans_every_text_when_the_latest_user_message_has_no_text(
+    latest_content: object,
+) -> None:
     data: Final = {
         "model": "gpt-4o",
         "messages": [
             {"role": "user", "content": f"my card {_CARD_NUMBER}"},
-            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]},
+            {"role": "user", "content": latest_content},
         ],
     }
     async with _latest_only_guardrail(PiiAction.MASK) as (guardrail, analyzed):
         await OpenAIChatCompletionsHandler().process_input_messages(data, guardrail, _logging_obj_for("acompletion"))
 
-    assert analyzed == [f"my card {_CARD_NUMBER}"]
+    assert f"my card {_CARD_NUMBER}" in analyzed
     assert data["messages"][0]["content"] == "my card <CREDIT_CARD>"
 
 

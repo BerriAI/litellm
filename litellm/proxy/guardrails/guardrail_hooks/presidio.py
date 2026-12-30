@@ -2542,9 +2542,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             ),
             roles=("user",),
         )
-        if not indices:
+        if indices is None or not any(texts[index].strip() for index in indices):
             verbose_proxy_logger.debug(
-                "Presidio: cannot tell which texts come from the latest user message, scanning every text instead"
+                "Presidio: no text found to scan in the latest user message, scanning every text instead"
             )
             return None
         return indices
