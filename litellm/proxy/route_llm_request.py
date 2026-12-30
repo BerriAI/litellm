@@ -28,6 +28,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
 )
 from litellm.litellm_core_utils.fallback_utils import without_global_fallbacks_around
+from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request, provider_for_generic_call
 from litellm.litellm_core_utils.routing_metrics import invalid_routing_metrics
@@ -388,7 +389,12 @@ def _unmatched_local_mode_model(
 
     if not is_local_mode_enabled() or default_deployment is not None or not isinstance(requested_model, str):
         return None
-    if any(re.match(pattern, requested_model) for pattern in _extract_str_keys(patterns)):
+    provider: Final = inferred_provider(requested_model)
+    prefixed_model: Final = f"{provider}/{requested_model}" if provider else requested_model
+    if any(
+        re.match(pattern, requested_model) or re.match(pattern, prefixed_model)
+        for pattern in _extract_str_keys(patterns)
+    ):
         return None
     return requested_model
 
