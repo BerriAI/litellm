@@ -21966,6 +21966,32 @@ def test_logged_provider_request_masks_forwarded_credential_headers_while_the_pr
     assert body["extra_headers"] == sent
 
 
+
+def test_logged_outgoing_headers_mask_forwarded_credential_headers_while_the_provider_keeps_them(
+    logging_obj: LitellmLogging, proxy_logged_header_redactor: None
+) -> None:
+    headers: Final = _forwarded_headers()
+    sent: Final = dict(headers)
+    body: Final = {"model": "gpt-4.1-mini", "messages": [{"role": "user", "content": "hi"}]}
+
+    logging_obj.pre_call(
+        input=body["messages"], api_key="", additional_args={"headers": headers, "complete_input_dict": body}
+    )
+
+    logged: Final = logging_obj.model_call_details["additional_args"]
+    assert logged["headers"] == _MASKED_FORWARDED_HEADERS
+    assert logged["complete_input_dict"] is body
+    assert headers == sent
+
+    logging_obj.post_call(
+        original_response="{}",
+        input=body["messages"],
+        api_key="",
+        additional_args={"headers": headers, "complete_input_dict": body},
+    )
+
+    assert logging_obj.model_call_details["additional_args"]["headers"] == _MASKED_FORWARDED_HEADERS
+
 def test_logged_provider_request_is_the_request_itself_without_an_installed_redactor(
     logging_obj: LitellmLogging,
 ) -> None:

@@ -391,14 +391,17 @@ class _LoggedExtraHeaders(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.logged: Final[list[object]] = []
+        self.logged_args: Final[list[str]] = []
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
         self.logged.append(kwargs["additional_args"]["complete_input_dict"].get("extra_headers"))
+        self.logged_args.append(json.dumps(kwargs["additional_args"], default=str))
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
 async def test_raw_request_span_and_callbacks_mask_forwarded_credential_headers_the_provider_still_gets(
-    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    streaming: bool, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.delenv("OTEL_SEMCONV_STABILITY_OPT_IN", raising=False)
@@ -411,7 +414,11 @@ async def test_raw_request_span_and_callbacks_mask_forwarded_credential_headers_
         "callbacks",
         [OpenTelemetry(config=OpenTelemetryConfig(exporter=exporter), tracer_provider=tracer_provider), capture],
     )
-    route: Final = respx_mock.post(_OPENAI_URL).mock(return_value=httpx.Response(200, json=_COMPLETION))
+    route: Final = respx_mock.post(_OPENAI_URL).mock(
+        return_value=httpx.Response(200, text=_STREAM, headers={"content-type": "text/event-stream"})
+        if streaming
+        else httpx.Response(200, json=_COMPLETION)
+    )
     forwarded: Final = {
         "x-api-key": secrets.token_hex(16),
         "x-amz-security-token": secrets.token_hex(16),
@@ -419,13 +426,16 @@ async def test_raw_request_span_and_callbacks_mask_forwarded_credential_headers_
     }
     previous: Final = install_logged_header_redactor(redact_credential_headers)
     try:
-        await litellm.acompletion(
+        response: Final = await litellm.acompletion(
             model="gpt-4.1-mini",
             messages=[{"role": "user", "content": "hi"}],
             user=_USER,
             api_key="sk-unit-test",
             extra_headers=forwarded,
+            stream=streaming,
         )
+        if streaming:
+            assert [chunk async for chunk in response]
         await asyncio.wait_for(exporter.request_span_exported.wait(), timeout=10)
         await GLOBAL_LOGGING_WORKER.flush()
     finally:
@@ -446,3 +456,6 @@ async def test_raw_request_span_and_callbacks_mask_forwarded_credential_headers_
     assert capture.logged == [
         {"x-api-key": REDACTED_HEADER_VALUE, "x-amz-security-token": REDACTED_HEADER_VALUE, "x-team-tag": "blue"}
     ]
+    logged_args: Final = "".join(capture.logged_args)
+    assert forwarded["x-api-key"] not in logged_args
+    assert forwarded["x-amz-security-token"] not in logged_args
