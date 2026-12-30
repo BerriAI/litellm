@@ -588,7 +588,8 @@ describe("Anthropic credentials", () => {
     fill("Credential Name:", "personal-claude");
     fill("API Key", "previous-key");
     fill("Upstream API Base", "https://example.org");
-    await chooseOption(user, /^Authentication:/, "Claude Code per user");
+    await chooseOption(user, /^Authentication:/, "Claude subscription (each user signs in)");
+    expect(screen.getByText(/LiteLLM stores no Claude login for this credential/)).toBeInTheDocument();
     expect(screen.queryByLabelText(/Subscription OAuth token/)).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Add Credential" }));
     expect(onSubmit).toHaveBeenCalledWith(
@@ -608,7 +609,12 @@ describe("Anthropic credentials", () => {
     fill("Credential Name:", "personal-claude");
     fill("API Key", "previous-key");
     fill("Upstream API Base", "https://example.org");
-    await chooseOption(user, /^Authentication:/, "Claude subscription OAuth");
+    await chooseOption(user, /^Authentication:/, "Claude subscription (stored token)");
+    expect(
+      screen.getByText(
+        /uses it for every caller of the models on this credential.*choose Claude subscription \(each user signs in\)/,
+      ),
+    ).toBeInTheDocument();
     expect(screen.queryByLabelText("Upstream API Base")).not.toBeInTheDocument();
     expect(screen.getByText(/^lite --base-url \S+ claude connect personal-claude$/)).toBeInTheDocument();
     fill("Credential Name:", "");
@@ -643,7 +649,7 @@ describe("Anthropic credentials", () => {
       },
     });
     expect(await screen.findByLabelText("Upstream API Base")).toHaveValue("https://gateway.example.com");
-    await chooseOption(user, /^Authentication:/, "Claude subscription OAuth");
+    await chooseOption(user, /^Authentication:/, "Claude subscription (stored token)");
     expect(screen.queryByLabelText("Upstream API Base")).not.toBeInTheDocument();
     fill(/Subscription OAuth token/, "os.environ/CLAUDE_SUBSCRIPTION_TOKEN");
     await user.click(screen.getByRole("button", { name: "Update Credential" }));
@@ -671,7 +677,7 @@ describe("Anthropic credentials", () => {
       },
     });
     expect(await screen.findByRole("combobox", { name: /^Authentication:/ })).toHaveTextContent(
-      "Claude subscription OAuth",
+      "Claude subscription (stored token)",
     );
     await chooseOption(user, /^Authentication:/, "API key");
     fill("API Key", "replacement");

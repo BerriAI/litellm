@@ -19778,9 +19778,9 @@
         "description": "Use an Anthropic API key or forward the caller’s key."
       },
       "claudeSubscription": {
-        "label": "Claude subscription OAuth",
+        "label": "Claude subscription (stored token)",
         "token": "Subscription OAuth token",
-        "description": "Use your own Claude Code setup token. Turn off extra usage in Claude to prevent overage charges."
+        "description": "LiteLLM stores one Claude Code setup token, encrypted, and uses it for every caller of the models on this credential. Anthropic requires each person to sign in with their own Claude account, so use it only for your own traffic. For a team, choose $t(modelAdd.userConnectionsPanel.claudeCode). Turn off extra usage in Claude to prevent overage charges."
       },
       "sharedDeviceLogin": {
         "label": "Shared device login",
@@ -21137,10 +21137,14 @@
       "addSubmit": "Add Credential"
     },
     "userConnectionsPanel": {
-      "claudeCode": "Claude Code per user",
-      "markerHelp": "Use a name with letters, digits, underscores, or hyphens. Each user connects in Your connections and signs in to their own Claude Code client. No shared key is needed.",
+      "claudeCode": "Claude subscription (each user signs in)",
+      "markerHelp": "LiteLLM stores no Claude login for this credential. Each user chooses Connect in Your connections and signs in to Claude Code on their own computer, so their requests use their own subscription. Use a name with letters, digits, underscores, or hyphens.",
       "granted": "Gateway access enabled",
-      "instructions": "Sign in with claude auth login. Set the base URL and put both headers on separate lines in ANTHROPIC_CUSTOM_HEADERS. Remove API keys, auth tokens, and apiKeyHelper overrides. Copy the connection token now. To replace it, disconnect and reconnect.",
+      "stepSignIn": "Sign in to Claude Code with your own subscription by running claude auth login. Remove API keys, auth tokens, and apiKeyHelper overrides.",
+      "stepBaseUrl": "Point Claude Code at this gateway route.",
+      "stepHeaders": "Put both headers below on separate lines in ANTHROPIC_CUSTOM_HEADERS.",
+      "keyHelp": "Your LiteLLM virtual key. It identifies you for spend and model access. If you sign in to LiteLLM with SSO, create a virtual key first, because an SSO token is not accepted here.",
+      "tokenHelp": "Shown once, so copy it now. It ties your virtual key to the Claude Code client you connected, so a leaked virtual key alone cannot use this route. To replace it, disconnect and reconnect.",
       "issueFailed": "Could not enable Claude Code access.",
       "done": "Done",
       "claudeConnected": "Linked to Claude Code",

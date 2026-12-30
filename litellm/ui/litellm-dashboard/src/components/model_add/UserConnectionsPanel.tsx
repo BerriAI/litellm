@@ -116,20 +116,30 @@ export default function UserConnectionsPanel() {
       </div>
       {grant && grant.owner === accessToken && (
         <div className="space-y-2 rounded-md border p-3">
-          <p>{t("modelAdd.userConnectionsPanel.instructions")}</p>
-          <code className="block break-all">ANTHROPIC_BASE_URL=&lt;gateway&gt;{grant.base_path}</code>
-          <code className="block">x-litellm-api-key: &lt;your LiteLLM key&gt;</code>
-          <label className="block">
-            x-litellm-claude-connection-token
-            <input
-              type="password"
-              autoComplete="off"
-              readOnly
-              className="block w-full"
-              value={grant.connection_token}
-              onFocus={(event) => event.target.select()}
-            />
-          </label>
+          <ol className="list-decimal space-y-3 pl-5 text-sm">
+            <li>{t("modelAdd.userConnectionsPanel.stepSignIn")}</li>
+            <li>
+              {t("modelAdd.userConnectionsPanel.stepBaseUrl")}
+              <code className="block break-all">ANTHROPIC_BASE_URL=&lt;gateway&gt;{grant.base_path}</code>
+            </li>
+            <li className="space-y-2">
+              {t("modelAdd.userConnectionsPanel.stepHeaders")}
+              <code className="block">x-litellm-api-key: &lt;your LiteLLM key&gt;</code>
+              <p className="text-muted-foreground">{t("modelAdd.userConnectionsPanel.keyHelp")}</p>
+              <label className="block">
+                x-litellm-claude-connection-token
+                <input
+                  type="password"
+                  autoComplete="off"
+                  readOnly
+                  className="block w-full"
+                  value={grant.connection_token}
+                  onFocus={(event) => event.target.select()}
+                />
+              </label>
+              <p className="text-muted-foreground">{t("modelAdd.userConnectionsPanel.tokenHelp")}</p>
+            </li>
+          </ol>
           <Button variant="outline" onClick={() => setGrant(null)}>
             {t("modelAdd.userConnectionsPanel.done")}
           </Button>

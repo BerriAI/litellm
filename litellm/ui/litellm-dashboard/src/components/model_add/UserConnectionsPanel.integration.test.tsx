@@ -96,6 +96,8 @@ it("issues a gateway token once and keeps Claude sign-in in the client", async (
   expect(await screen.findByText("Gateway access enabled")).toBeInTheDocument();
   expect(screen.getByLabelText("x-litellm-claude-connection-token")).toHaveValue(token);
   expect(screen.getByText(/claude auth login/)).toBeInTheDocument();
+  expect(screen.getByText(/an SSO token is not accepted here/)).toBeInTheDocument();
+  expect(screen.getByText(/a leaked virtual key alone cannot use this route/)).toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "Done" }));
   expect(screen.queryByLabelText("x-litellm-claude-connection-token")).not.toBeInTheDocument();
 });
