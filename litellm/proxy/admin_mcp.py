@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mappi
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 from urllib.parse import quote, unquote, urlsplit
@@ -16,7 +17,7 @@ from cachetools import TTLCache
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
 from pydantic import JsonValue, TypeAdapter
-from starlette.datastructures import Headers
+from starlette.datastructures import Headers, QueryParams
 from starlette.responses import JSONResponse
 from starlette.routing import Mount
 from starlette.types import Receive, Scope, Send
@@ -33,6 +34,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
     hash_token,
 )
+from litellm.proxy.admin_mcp_connector_names import CONNECTOR_TOOL_ROUTES
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.management.roles.authorize import WITHOUT_ROLES_SCOPE_KEY
 from litellm.proxy.middleware.admission_control_middleware import ADMISSION_LEASE_SCOPE_KEY
@@ -112,6 +114,11 @@ _SECRET: Final = re.compile(
     r"(?:^|_)(?:api_key|password|secret|token|authorization|headers|credentials|credential_values|env_vars|private_key|litellm_params)$",
     re.I,
 )
+_MCP_SECRET: Final = frozenset(
+    {"auth_value", "static_headers", "env", "args", "command", "aws_secret_access_key", "health_check_error"}
+)
+_MCP_LOCATION: Final = ("url", "uri", "endpoint", "issuer", "spec_path")
+_KEY_ID: Final = re.compile(r"[a-f0-9]{64}")
 _ARGUMENTS: Final[TypeAdapter[Mapping[str, JsonValue]]] = TypeAdapter(Mapping[str, JsonValue])
 _JSON: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _SETTINGS: Final = TypeAdapter(Mapping[str, object])
@@ -223,38 +230,46 @@ async def get_admin_mcp_permissions(
     *,
     scoped: bool = False,
     org_admin: bool = False,
+    connector_names: bool = True,
 ) -> AdminMCPPermissions:
     app: Final = _scope_app(request.scope)
     if isinstance(app, FastAPI):
         await load_lazy_features(app, _ADMIN_FEATURES)
     routes: Final = dict(_admin_routes(app))
     operations: Final = _operations(routes)
-    allowed: Final = tuple(
-        operation.name
-        for operation in operations.values()
-        if (route := routes.get((operation.method, operation.path))) is not None
-        and _admin_tool_visible(auth, request, operation.method, route)
+    native: Final = {(operation.method, operation.path): operation for operation in operations.values()}
+    # The hosted server lists its own names only: a connector name can match a hosted tool on another route
+    aliases: Final = connector_names and QueryParams(request.url.query).get("mcp_names") != "native"
+    connector: Final = tuple(
+        replace(native[target], name=name)
+        for name, target in (CONNECTOR_TOOL_ROUTES.items() if aliases else ())
+        if target in native
+    )
+    usable: Final = tuple(
+        operation
+        for operation in dict.fromkeys((*operations.values(), *connector))
+        if _admin_tool_visible(auth, request, operation.method, route := routes[(operation.method, operation.path)])
         and (not scoped or _role_can_use_tool(auth, request, operation.method, route, org_admin))
     )
+    allowed: Final = tuple(dict.fromkeys(operation.name for operation in usable))
     if tool is None:
         return AdminMCPPermissions(tools=allowed)
-    requested: Final = operations.get(tool)
-    if requested is None or tool not in allowed:
+    requested: Final = tuple(operation for operation in usable if operation.name == tool)
+    if not requested:
         return AdminMCPPermissions(tools=allowed, action_allowed=False)
     if path is None:
         return AdminMCPPermissions(tools=allowed, action_allowed=True)
-    registered: Final = routes[(requested.method, requested.path)]
     decoded_path: Final = unquote(path)
-    matched: Final = next(
-        (
-            candidate
-            for (verb, _), candidate in routes.items()
-            if verb == requested.method and candidate.path_regex.fullmatch(decoded_path)
-        ),
-        None,
-    )
-    action_allowed: Final = matched is registered and _admin_route_allowed(
-        auth, request, requested.method, decoded_path
+    methods: Final = {operation.method for operation in requested}
+    matched: Final = {
+        verb: candidate
+        for (verb, _), candidate in reversed(routes.items())
+        if verb in methods and candidate.path_regex.fullmatch(decoded_path)
+    }
+    action_allowed: Final = any(
+        matched.get(operation.method) is routes[(operation.method, operation.path)]
+        and _admin_route_allowed(auth, request, operation.method, decoded_path)
+        for operation in requested
     )
     return AdminMCPPermissions(tools=allowed, action_allowed=action_allowed)
 
@@ -357,7 +372,7 @@ async def _authorize_hosted_caller(
             )
         )
         permissions: Final = await get_admin_mcp_permissions(
-            auth, request, tool, path, scoped=tool is None, org_admin=is_org_admin
+            auth, request, tool, path, scoped=tool is None, org_admin=is_org_admin, connector_names=False
         )
         if tool is not None and permissions.action_allowed is not True:
             raise AdminError("This credential cannot access this operation.", 403)
@@ -480,7 +495,8 @@ def _create_http_app(
             if result.structured_content is not None
             else [block.model_dump(mode="json") for block in result.content]
         )
-        output: Final = json.dumps(json.loads(json.dumps(value), object_hook=_redacted)).replace(
+        redact: Final = partial(_redacted, mcp=operations[name].path.startswith("/v1/mcp/"))
+        output: Final = json.dumps(json.loads(json.dumps(value), object_hook=redact)).replace(
             caller.get().headers["authorization"].partition(" ")[2], "[redacted]"
         )
         view: Final = _SETTINGS.validate_python(args.get("response", {})).get(
@@ -524,8 +540,34 @@ def _arguments(args: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
     )
 
 
-def _redacted(fields: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
-    return {key: "[redacted]" if _SECRET.search(key) else item for key, item in fields.items()}
+def _has_embedded_secret(name: str, item: JsonValue) -> bool:
+    return isinstance(item, str) and name.endswith(_MCP_LOCATION) and any(mark in item for mark in "@?#")
+
+
+def _is_number(item: JsonValue) -> bool:
+    return isinstance(item, (int, float)) and not isinstance(item, bool)
+
+
+def _redacted(fields: Mapping[str, JsonValue], mcp: bool = False) -> Mapping[str, JsonValue]:
+    def safe(key: str, item: JsonValue) -> JsonValue:
+        name: Final = key.lower()
+        if name == "litellm_params":
+            try:
+                params: Final = json.loads(item, object_hook=_redacted) if isinstance(item, str) else item
+            except ValueError:
+                return "[redacted]"
+            if not isinstance(params, dict):
+                return "[redacted]"
+            return {field: params[field] for field in ("model", "litellm_credential_name") if field in params}
+        if mcp and (name in _MCP_SECRET or _has_embedded_secret(name, item)):
+            return "[redacted]"
+        if not _SECRET.search(key) or item is None or _is_number(item):
+            return item
+        if name in {"api_key", "token"} and isinstance(item, str) and _KEY_ID.fullmatch(item):
+            return item
+        return "[redacted]"
+
+    return {key: safe(key, item) for key, item in fields.items()}
 
 
 def _profile(response: "httpx2.Response", tool: str | None) -> Authorization:
@@ -665,7 +707,12 @@ async def admin_mcp_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             reset: Final = invoked.set("")
             try:
                 response: Final = await client.get(
-                    "/user/info", params={"admin_mcp": "true", **({"mcp_tool": tool, "mcp_path": path} if tool else {})}
+                    "/user/info",
+                    params={
+                        "admin_mcp": "true",
+                        "mcp_names": "native",
+                        **({"mcp_tool": tool, "mcp_path": path} if tool else {}),
+                    },
                 )
             finally:
                 invoked.reset(reset)
