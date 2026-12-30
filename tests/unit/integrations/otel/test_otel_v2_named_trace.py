@@ -1370,9 +1370,9 @@ async def test_a_gzip_body_kept_for_the_app_stays_in_the_budget_until_the_app_re
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ignoring, spare", [("false", 0), ("true", 1)], ids=["flag_off", "no_room_left"])
-async def test_a_gzip_body_is_not_kept_for_the_app_with_the_flag_off_or_without_room_for_another_lookahead(
-    monkeypatch: pytest.MonkeyPatch, ignoring: str, spare: int
+@pytest.mark.parametrize("ignoring, short", [("false", 0), ("true", 1)], ids=["flag_off", "no_room_left"])
+async def test_a_gzip_body_is_not_kept_for_the_app_with_the_flag_off_or_without_room_for_it(
+    monkeypatch: pytest.MonkeyPatch, ignoring: str, short: int
 ):
     import gzip
 
@@ -1382,17 +1382,37 @@ async def test_a_gzip_body_is_not_kept_for_the_app_with_the_flag_off_or_without_
     monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", ignoring)
     body: Final = _named_body()
     sent: Final = {"type": "http.request", "body": gzip.compress(body), "more_body": False}
-    cap: Final = 10 * len(body)
-    limit: Final = min(cap, len(sent["body"]) * constants.MAX_REQUEST_BODY_DECOMPRESSION_RATIO)
+    limit: Final = min(10 * len(body), len(sent["body"]) * constants.MAX_REQUEST_BODY_DECOMPRESSION_RATIO)
     keeps: Final = len(sent["body"]) + limit + len(body)
-    budget: Final = named_trace.LookaheadBudget(max_bytes=keeps + 2 * cap - spare) if spare else named_trace.LookaheadBudget()
+    budget: Final = named_trace.LookaheadBudget(max_bytes=keeps - short) if short else named_trace.LookaheadBudget()
     scope: Final = {**GZIP_JSON_POST}
 
-    async with named_trace.read_named_trace(scope, _sends(sent), budget, cap) as (named, replay):
+    async with named_trace.read_named_trace(scope, _sends(sent), budget, 10 * len(body)) as (named, replay):
         assert named == NAMED
         assert budget.held_bytes == len(sent["body"])
         assert "state" not in scope
         assert await replay() == sent
+
+
+@pytest.mark.asyncio
+async def test_a_gzip_body_kept_for_the_app_gives_its_room_to_a_later_request(monkeypatch: pytest.MonkeyPatch):
+    import gzip
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", "true")
+    body: Final = _named_body()
+    sent: Final = {"type": "http.request", "body": gzip.compress(body), "more_body": False}
+    budget: Final = named_trace.LookaheadBudget()
+    scope: Final = {**GZIP_JSON_POST}
+
+    async with named_trace.read_named_trace(scope, _sends(sent), budget) as (named, replay):
+        assert named == NAMED
+        assert "litellm_request_body_decoded_ahead" in scope["state"]
+        assert budget.try_hold(budget.max_bytes - len(sent["body"]))
+        assert budget.held_bytes == budget.max_bytes
+        assert "litellm_request_body_decoded_ahead" not in scope["state"]
+        assert await replay() == sent
+        assert budget.held_bytes == budget.max_bytes - len(sent["body"])
 
 
 @pytest.mark.asyncio

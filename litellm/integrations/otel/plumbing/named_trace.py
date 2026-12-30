@@ -112,14 +112,20 @@ _DECODED_BODY: Final = TypeAdapter(object)
 
 class LookaheadBudget:
     """The bytes all of a worker's lookaheads hold at once, bodies read and bodies decoded alike. A request that
-    finds it spent names no trace instead of waiting, so no request queues behind another before auth."""
+    finds it spent names no trace instead of waiting, so no request queues behind another before auth. Decoded
+    bodies kept for the app are given back, oldest first, whenever another request needs their room."""
 
     def __init__(self, max_bytes: int = _MAX_LOOKAHEAD_BYTES_IN_FLIGHT) -> None:
         self.max_bytes: Final = max_bytes
         self.held_bytes = 0
+        self.keeping: Final[dict[_Hold, None]] = {}  # mutable-ok: kept bodies join and leave as requests come and go
 
-    def try_hold(self, size: int, spare: int = 0) -> bool:
-        if self.held_bytes + size + spare > self.max_bytes:
+    def try_hold(self, size: int) -> bool:
+        for keeper in tuple(self.keeping):
+            if self.held_bytes + size <= self.max_bytes:
+                break
+            keeper.give_back_kept()
+        if self.held_bytes + size > self.max_bytes:
             return False
         self.held_bytes += size
         return True
@@ -134,16 +140,40 @@ class _Hold:
     def __init__(self, budget: LookaheadBudget) -> None:
         self.budget: Final = budget
         self.size = 0
+        self.kept_size = 0
+        self.drop_kept: Callable[[], None] | None = None
 
-    def grow(self, size: int, spare: int = 0) -> bool:
-        if not self.budget.try_hold(size, spare):
+    def grow(self, size: int) -> bool:
+        if not self.budget.try_hold(size):
             return False
         self.size += size
         return True
 
+    def keep(self, size: int, drop: Callable[[], None]) -> bool:
+        """Hold ``size`` bytes the request can do without, which ``drop`` frees when another request needs them."""
+        if not self.grow(size):
+            return False
+        self.kept_size = size
+        self.drop_kept = drop
+        self.budget.keeping[self] = None
+        return True
+
+    def give_back_kept(self) -> None:
+        drop: Final = self.drop_kept
+        if drop is not None:
+            drop()
+        self.budget.keeping.pop(self, None)
+        self.budget.release(self.kept_size)
+        self.size -= self.kept_size
+        self.kept_size = 0
+        self.drop_kept = None
+
     def release(self) -> None:
+        self.budget.keeping.pop(self, None)
         self.budget.release(self.size)
         self.size = 0
+        self.kept_size = 0
+        self.drop_kept = None
 
 
 class NamedTraceSpanProcessor(SpanProcessor):
@@ -593,10 +623,14 @@ async def _read_named_trace(
         if isinstance(decoded, str):
             return _unread(headers, route, decoded), replay
         body, whole = decoded
-        if whole and ignores_context_propagation() and hold.grow(len(body), spare=2 * cap):
-            from litellm.proxy.middleware.request_body_decompression_middleware import keep_decoded_ahead
+        if whole and ignores_context_propagation():
+            from litellm.proxy.middleware.request_body_decompression_middleware import (
+                drop_decoded_ahead,
+                keep_decoded_ahead,
+            )
 
-            keep_decoded_ahead(scope, sent, body)
+            if hold.keep(len(body), lambda: drop_decoded_ahead(scope)):
+                keep_decoded_ahead(scope, sent, body)
         return await _body_named(kind, scope, headers, body), replay
     finally:
         hold.budget.release(limit)

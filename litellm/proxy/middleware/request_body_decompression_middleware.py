@@ -294,6 +294,11 @@ def keep_decoded_ahead(scope: Scope, sent: bytes, decoded: bytes) -> None:
         scope.setdefault("state", {})[_DECODED_AHEAD] = _DecodedAhead(codec, sent, decoded)
 
 
+def drop_decoded_ahead(scope: Scope) -> None:
+    """Forget a body ``keep_decoded_ahead`` handed over, so this middleware decodes the request itself."""
+    scope.get("state", {}).pop(_DECODED_AHEAD, None)
+
+
 def _decoded_ahead(scope: Scope, codec: Codec, data: bytes, limits: _Limits) -> _Body | None:
     """The body an outer reader decoded from ``data``, when it is the body ``_decode`` returns for it."""
     ahead: Final[object] = scope.get("state", {}).pop(_DECODED_AHEAD, None)
