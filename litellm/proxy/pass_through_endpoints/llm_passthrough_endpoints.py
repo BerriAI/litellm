@@ -4144,7 +4144,7 @@ async def _relay_vertex_call(
 
     vertex_credentials: Final = (
         route.credentials
-        or passthrough_endpoint_router.get_vertex_interaction_credentials(
+        or await passthrough_endpoint_router.get_vertex_interaction_credentials(
             routed_project, routed_location, user_api_key_dict.team_id
         )
         if route is not None

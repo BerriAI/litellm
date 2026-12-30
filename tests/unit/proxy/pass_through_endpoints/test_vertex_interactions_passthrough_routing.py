@@ -66,9 +66,22 @@ def proxy(monkeypatch: pytest.MonkeyPatch, httpx_transport: None) -> Iterator[Te
         ],
     )
     params: Final = {"model": f"vertex_ai/{_MODEL}", "use_in_pass_through": True}
+    revoked: Final = {**params, **origin, "vertex_credentials": '{"type":"disabled"}'}
     router: Final = litellm.Router(
         model_list=[
             {"model_name": _MODEL, "litellm_params": {**params, **origin}},
+            {
+                "model_name": "poll-paused",
+                "model_info": {"blocked": True},
+                "litellm_params": {**revoked, "vertex_project": "paused"},
+            },
+            {"model_name": "poll-paused", "litellm_params": {**params, **origin, "vertex_project": "paused"}},
+            {
+                "model_name": "poll-cooling",
+                "model_info": {"id": "cold-poll"},
+                "litellm_params": {**revoked, "vertex_project": "cooling"},
+            },
+            {"model_name": "poll-cooling", "litellm_params": {**params, **origin, "vertex_project": "cooling"}},
             {"model_name": "cooling", "model_info": {"id": "cold"}, "litellm_params": {**params, **origin}},
             {"model_name": "paused", "model_info": {"blocked": True}, "litellm_params": {**params, **origin}},
             {"model_name": "paused", "litellm_params": {**params, **origin, "vertex_project": "other"}},
@@ -101,6 +114,7 @@ def proxy(monkeypatch: pytest.MonkeyPatch, httpx_transport: None) -> Iterator[Te
             {"model_name": "shared", "litellm_params": {**params, **origin}},
         ]
     )
+    router.health().cooldowns.add_deployment_to_cooldown("cold-poll", ValueError("busy"), 429, 600)
     router.health().cooldowns.add_deployment_to_cooldown("cold", ValueError("busy"), 429, 600)
     monkeypatch.setattr(proxy_server, "llm_router", router)
     client: Final = TestClient(proxy_server.app)
@@ -671,3 +685,18 @@ def test_unavailable_vertex_deployment_is_not_forwarded(
 
 def test_mixed_group_selects_only_vertex(proxy: TestClient, respx_mock: respx.MockRouter) -> None:
     _create(proxy, respx_mock, model="mixed")
+
+
+@pytest.mark.parametrize("project", ["paused", "cooling"])
+def test_poll_skips_unavailable_credentials_at_the_same_origin(
+    proxy: TestClient, respx_mock: respx.MockRouter, project: str
+) -> None:
+    collection: Final = _UPSTREAM.replace("/origin/", f"/{project}/")
+    respx_mock.post(collection).respond(json={"id": _RAW})
+    create: Final = proxy.post(_SHORT, json={"model": f"poll-{project}", "input": "new"})
+    assert create.status_code == 200, create.text
+    upstream: Final = respx_mock.get(f"{collection}/{_RAW}").respond(json={"id": _RAW})
+    poll: Final = proxy.get(f"{_SHORT}/{create.json()['id']}")
+    assert poll.status_code == 200, poll.text
+    assert poll.json() == create.json()
+    assert upstream.calls.last.request.headers["authorization"] == " ".join(("Bearer", _TOKEN))
