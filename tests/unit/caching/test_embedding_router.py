@@ -71,7 +71,7 @@ def test_build_metadata_handles_none_and_does_not_mutate_input():
 
 def test_build_metadata_drops_log_record_ids_and_keeps_trace_and_identity():
     kept: Final = {
-        "user_api_key": "sk-x",
+        "user_api_key": "hashed-key-1",
         "user_api_key_team_id": "team-1",
         "trace_id": "t-1",
         "existing_trace_id": "t-0",
