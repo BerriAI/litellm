@@ -309,6 +309,26 @@ def test_perplexity_keeps_references_whose_written_out_schema_would_explode() ->
     assert json.loads(billed)["properties"]["x"] == {"$ref": "#/$defs/D0"}
 
 
+_LARGE_DEFINITION: Final = {"type": "object", "properties": {"note": {"type": "string", "description": "d" * 40_000}}}
+
+
+@pytest.mark.parametrize(("references", "written_out"), [(2, True), (10, False)])
+def test_perplexity_writes_out_a_large_shared_definition_only_while_the_written_out_schema_stays_small(
+    references: int, written_out: bool
+) -> None:
+    sent: Final = {
+        "type": "object",
+        "properties": {f"copy_{index}": {"$ref": "#/$defs/Large"} for index in range(references)},
+        "$defs": {"Large": _LARGE_DEFINITION},
+    }
+
+    billed: Final = json.loads(_perplexity_parameters(sent))
+
+    assert ("$defs" not in billed) is written_out
+    assert len(json.dumps(billed)) < (references + 2) * len(json.dumps(_LARGE_DEFINITION))
+    assert (billed["properties"]["copy_0"] == {"$ref": "#/$defs/Large"}) is not written_out
+
+
 # Measured on 2026-12-30: with strict false Perplexity billed the $ref under additionalProperties written out (446)
 @pytest.mark.parametrize(("strict", "written_out"), [({}, False), ({"strict": False}, True)])
 def test_perplexity_writes_out_a_reference_under_additional_properties_only_where_it_keeps_them(

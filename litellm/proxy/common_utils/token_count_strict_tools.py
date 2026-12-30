@@ -1,3 +1,4 @@
+import re
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import partial, reduce
 from itertools import chain
@@ -11,8 +12,8 @@ _EMPTY_PARAMETERS: Final[Mapping[str, object]] = MappingProxyType({"type": "obje
 _DEFINITION_KEYS: Final = ("$defs", "definitions")
 _NAMED_SUBSCHEMAS: Final = ("properties", *_DEFINITION_KEYS)
 _LISTED_SUBSCHEMAS: Final = ("anyOf", "oneOf", "allOf")
-_REF_PREFIXES: Final = tuple(f"#/{key}/" for key in _DEFINITION_KEYS)
-_MAX_INLINED_SCHEMA_NODES: Final = 2048
+_DEFINITION_REF: Final = re.compile(r"#/(?:\$defs|definitions)/(.+)", re.DOTALL)
+_MAX_WRITTEN_OUT_SCHEMA_CHARS: Final = 131_072
 _MAX_REF_EXPANSIONS: Final = 2
 
 
@@ -43,9 +44,8 @@ def _lists_object_among_types(schema: object) -> bool:
 
 def _ref_name(node: Mapping[str, object]) -> str | None:
     ref: Final = node.get("$ref")
-    if not isinstance(ref, str):
-        return None
-    return next((ref.removeprefix(prefix) for prefix in _REF_PREFIXES if ref.startswith(prefix)), None)
+    matched: Final = _DEFINITION_REF.fullmatch(ref) if isinstance(ref, str) else None
+    return None if matched is None else matched[1]
 
 
 def _mapped_subschemas(schema: Mapping[str, object], walk: Callable[[object], object]) -> Mapping[str, object]:
@@ -97,15 +97,22 @@ def _with_inlined_item(
     return None if child is None else ((*items, child[0]), child[1])
 
 
+def _written_size(node: Mapping[str, object] | None, value: object) -> int:
+    if node is not None:
+        return 2 + sum(len(key) + 4 for key in node)
+    return 2 if as_object_list(value) is not None else len(str(value)) + 2
+
+
 def _inlined(value: object, definitions: Mapping[str, object], path: tuple[str, ...], budget: int) -> _Inlined:
     node: Final = as_str_mapping(value)
     listed: Final = as_object_list(value) if node is None else None
-    if node is None and listed is None:
-        return value, budget
-    if budget <= 0:
+    left: Final = budget - _written_size(node, value)
+    if left < 0:
         return None
+    if node is None and listed is None:
+        return value, left
     if node is None:
-        no_items: Final[_InlinedItems] = ((), budget - 1)
+        no_items: Final[_InlinedItems] = ((), left)
         items: Final = reduce(partial(_with_inlined_item, definitions, path), listed or (), no_items)
         return None if items is None else (list(items[0]), items[1])
     name: Final = _ref_name(node)
@@ -113,8 +120,8 @@ def _inlined(value: object, definitions: Mapping[str, object], path: tuple[str, 
     target_schema: Final = as_str_mapping(target)
     if name is not None and target_schema is not None:
         resolved: Final = {**target_schema, **{key: child for key, child in node.items() if key != "$ref"}}
-        return _inlined(resolved, definitions, (*path, name), budget - 1)
-    no_pairs: Final[_InlinedPairs] = ((), budget - 1)
+        return _inlined(resolved, definitions, (*path, name), budget)
+    no_pairs: Final[_InlinedPairs] = ((), left)
     pairs: Final = reduce(partial(_with_inlined_pair, definitions, path), node.items(), no_pairs)
     return None if pairs is None else (dict(pairs[0]), pairs[1])
 
@@ -128,7 +135,7 @@ def _with_refs_inlined(schema: Mapping[str, object]) -> Mapping[str, object]:
     if not definitions:
         return schema
     without_definitions: Final = {key: value for key, value in schema.items() if key not in _DEFINITION_KEYS}
-    inlined: Final = _inlined(without_definitions, definitions, (), _MAX_INLINED_SCHEMA_NODES)
+    inlined: Final = _inlined(without_definitions, definitions, (), _MAX_WRITTEN_OUT_SCHEMA_CHARS)
     written_out: Final = None if inlined is None else as_str_mapping(inlined[0])
     if written_out is None:
         return schema
