@@ -814,7 +814,7 @@ class TestListToolRestApiWithToolSearch:
 class TestCallToolRestApiVirtualTools:
     def _make_request(self, body: dict[str, Any]) -> MagicMock:
         mock_request = MagicMock()
-        mock_request.json = AsyncMock(return_value=body)
+        mock_request.body = AsyncMock(return_value=json.dumps(body).encode())
         mock_request.headers = {}
         mock_request.url = MagicMock()
         mock_request.url.path = "/mcp-rest/tools/call"
