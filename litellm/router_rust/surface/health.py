@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from litellm.router_rust.steps.callbacks import OptionalChecks
     from litellm.router_rust.surface.registry import HostRegistry
     from litellm.router_utils.cooldown_cache import CooldownCache
+    from litellm.router_utils.kubernetes_pod_discovery import KubernetesPod, KubernetesPodDiscovery, PodScope
     from litellm.rust_bridge._rust import (
         RouterCall,
         RouterCoreHandle,
@@ -179,6 +180,9 @@ class RustHealthCallbacks:
     def _sync_allowed_fails(self) -> None:
         raise NotImplementedError
 
+    def _pick_discovery(self, *, sync: bool) -> "KubernetesPodDiscovery | None":
+        raise NotImplementedError
+
     def _core_get_allowed_fails_from_policy(self, exception: Exception) -> int | None:
         """The router ``allowed_fails_policy``'s allowance for this exception, decided by router-core."""
         from litellm.router_rust.core import attempt_failure
@@ -189,6 +193,52 @@ class RustHealthCallbacks:
         # RustCore sets `_hosted` as an attribute in its constructor.
         hosted: Final[HostRegistry] = self.__dict__["_hosted"]  # pyright: ignore[reportAny]  # RustCore's own attribute
         return hosted._core_get_deployment(model_id=deployment_id) if isinstance(deployment_id, str) else None  # pyright: ignore[reportPrivateUsage]  # the host registry's id lookup
+
+    def called_pod(self, deployment_id: object, call_litellm_params: object, *, sync: bool) -> "KubernetesPod | None":
+        discovery: Final = self._pick_discovery(sync=sync)
+        if discovery is None or not isinstance(deployment_id, str):
+            return None
+        hosted: Final[HostRegistry] = self.__dict__["_hosted"]  # pyright: ignore[reportAny]  # RustCore's own attribute
+        return discovery.pod_for_call(hosted._core_get_model_info(id=deployment_id), call_litellm_params)  # pyright: ignore[reportPrivateUsage]  # the host registry's id lookup
+
+    def pod_scope(self, pod: "KubernetesPod | None", *, sync: bool) -> "PodScope":
+        discovery: Final = self._pick_discovery(sync=sync)
+        if pod is None or discovery is None:
+            return {}
+        return discovery.pod_scope(pod)
+
+    async def count_pod_success(self, pod: "KubernetesPod | None", callbacks: Mapping[str, bool] | None = None) -> None:
+        if pod is not None:
+            _ = await self._drive_cache_steps(self._handle.count_success(pod.counter_id, callbacks))
+
+    def count_pod_success_sync(self, pod: "KubernetesPod | None", callbacks: Mapping[str, bool] | None = None) -> None:
+        if pod is not None:
+            _ = self._drive_sync_steps(self._handle.count_success(pod.counter_id, callbacks))
+
+    def _logged_pod_scope(self, kwargs: Mapping[str, object], *, sync: bool) -> "PodScope":
+        return self.pod_scope(
+            self.called_pod(_logged_deployment_id(kwargs), kwargs.get("litellm_params"), sync=sync), sync=sync
+        )
+
+    def pod_cooled_down(self, deployment_id: object, pod: object, seconds: object, exception_status: object) -> None:
+        from litellm._logging import verbose_router_logger
+        from litellm.router_utils.cooldown_callbacks import pod_cooldown_event
+
+        if not isinstance(pod, str):
+            return
+        verbose_router_logger.info(
+            "Kubernetes pod %s is out of rotation for %ss, its deployment %s stays up", pod, seconds, deployment_id
+        )
+        deployment: Final = self._deployment_of(deployment_id)
+        if deployment is None:
+            return
+        try:
+            pod_cooldown_event(deployment, exception_status if isinstance(exception_status, str | int) else "")
+        except Exception as e:  # noqa: BLE001  # best effort, as the deployment's cooldown event never fails its request
+            verbose_router_logger.debug("pod cooldown event not recorded: %s", e)
+
+    def _reported_pod_cooldown(self, done: Mapping[str, object], deployment_id: object, error: object) -> None:
+        self.pod_cooled_down(deployment_id, done.get("cooled_pod"), done.get("cooldown_time"), raised_status(error))
 
     def deployment_tracks_usage(self, deployment_id: object, model_group: object) -> bool:
         """``_cached_deployment_tracks_usage``. A deployment whose model is not mapped raises there,
@@ -396,18 +446,24 @@ class RustHealthCallbacks:
         if blocked is None or not isinstance(exception, Exception):
             return
         try:
-            call: Final = self._fallback_failure_call(kwargs, exception, blocked.model_call_details, generic)
-            if call is not None:
-                _ = self.cooled_down(
-                    self._drive_sync_steps(call),
-                    getattr(exception, "failed_deployment_id", None),
-                    raised_status(exception),
-                    own_loop=own_loop,
-                    configured=_fallback_cooldown(
-                        self._deployment_of(getattr(exception, "failed_deployment_id", None))
-                    ),
-                    error=exception,
-                )
+            failed_deployment_id: Final[object] = getattr(exception, "failed_deployment_id", None)
+            scope: Final = self.pod_scope(
+                self.called_pod(failed_deployment_id, blocked.model_call_details.get("litellm_params"), sync=own_loop),
+                sync=own_loop,
+            )
+            call: Final = self._fallback_failure_call(kwargs, exception, blocked.model_call_details, generic, scope)
+            if call is None:
+                return
+            done: Final = self._drive_sync_steps(call)
+            self._reported_pod_cooldown(done, failed_deployment_id, exception)
+            _ = self.cooled_down(
+                done,
+                failed_deployment_id,
+                raised_status(exception),
+                own_loop=own_loop,
+                configured=_fallback_cooldown(self._deployment_of(failed_deployment_id)),
+                error=exception,
+            )
         except Exception as e:  # noqa: BLE001  # best effort, as the Python helper: it never breaks the fallback response
             verbose_router_logger.debug("Error triggering cooldown for fallback deployment: %s", e)
 
@@ -417,6 +473,7 @@ class RustHealthCallbacks:
         exception: Exception,
         model_call_details: Mapping[str, object],
         generic: bool,
+        pod_scope: "PodScope",
     ) -> "RouterCall[_FailureReportSteps] | None":
         """The Rust call recording a failed hop, or None past the exits of
         ``_trigger_cooldown_for_failed_deployment``: another list than ``failure_exits``, checked per
@@ -468,6 +525,7 @@ class RustHealthCallbacks:
                 **attempt_failure(exception),
                 "status": failure_status(exception_status),
                 "caller_scoped": _is_per_user_provider_request(kwargs) or self.per_user_deployment(deployment_id),
+                **pod_scope,
             },
             deployment_cooldown=True,
             count_only=exception_status == "",
@@ -484,9 +542,14 @@ class RustHealthCallbacks:
     ) -> bool:
         """Count the failure and cool the deployment down when the rules say so."""
         litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
-        call: Final = self._failure_call(kwargs, sent=litellm_params)
-        return call is not None and self.cooled_down(
-            self._drive_sync_steps(call),
+        scope: Final = self._logged_pod_scope(kwargs, sync=True)
+        call: Final = self._failure_call(kwargs, sent=litellm_params, pod_scope=scope)
+        if call is None:
+            return False
+        done: Final = self._drive_sync_steps(call)
+        self._reported_pod_cooldown(done, _logged_deployment_id(kwargs), kwargs.get("exception"))
+        return self.cooled_down(
+            done,
             _logged_deployment_id(kwargs),
             raised_status(kwargs.get("exception")),
             configured=first_cooldown(as_str_mapping(litellm_params.get("model_info")), litellm_params),
@@ -501,9 +564,12 @@ class RustHealthCallbacks:
         (``async_deployment_callback_on_failure``). No cooldown event: the stream logs its failure
         through ``dispatch_failure_handlers``, whose sync callbacks run in an executor thread, where
         ``set_cooldown_deployments`` has no loop to schedule one on."""
-        call: Final = self._failure_call(kwargs, counts_request=True, callbacks=callbacks, sent=sent)
+        scope: Final = self._logged_pod_scope(kwargs, sync=False)
+        call: Final = self._failure_call(kwargs, counts_request=True, callbacks=callbacks, sent=sent, pod_scope=scope)
         if call is not None:
-            _ = await self._drive_cache_steps(call)
+            self._reported_pod_cooldown(
+                await self._drive_cache_steps(call), _logged_deployment_id(kwargs), kwargs.get("exception")
+            )
 
     def report_stream_failure_sync(
         self, kwargs: Mapping[str, object], callbacks: Mapping[str, bool] | None = None, *, sent: Mapping[str, object]
@@ -511,9 +577,12 @@ class RustHealthCallbacks:
         """``report_stream_failure`` for a sync stream: a sync call's failure callback counts no request.
         No cooldown event: the stream logs its failure in a ``threading.Thread`` of its own, which
         has no running loop whatever the consumer's thread has."""
-        call: Final = self._failure_call(kwargs, callbacks=callbacks, sent=sent)
+        scope: Final = self._logged_pod_scope(kwargs, sync=True)
+        call: Final = self._failure_call(kwargs, callbacks=callbacks, sent=sent, pod_scope=scope)
         if call is not None:
-            _ = self._drive_sync_steps(call)
+            self._reported_pod_cooldown(
+                self._drive_sync_steps(call), _logged_deployment_id(kwargs), kwargs.get("exception")
+            )
 
     def _failure_call(
         self,
@@ -522,6 +591,7 @@ class RustHealthCallbacks:
         callbacks: Mapping[str, bool] | None = None,
         *,
         sent: Mapping[str, object],
+        pod_scope: "PodScope",
     ) -> "RouterCall[_FailureReportSteps] | None":
         """The Rust call recording a logged failure, or None when it records nothing: one the Python
         router does not hold against the deployment is still a request of the minute
@@ -545,7 +615,7 @@ class RustHealthCallbacks:
         described: Final[Mapping[str, object]] = (
             attempt_failure(exception) if isinstance(exception, BaseException) else {"ok": False, "kind": "APIError"}
         )
-        failure: Final = {**described, **exits, "status": failure_status(exception_status)}
+        failure: Final = {**described, **exits, "status": failure_status(exception_status), **pod_scope}
         metadata: Final[object] = core_helpers.get_litellm_metadata_from_kwargs(dict(kwargs))  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # an untyped helper's dict
         group: Final = (as_str_mapping(metadata) or {}).get("model_group")  # pyright: ignore[reportUnknownArgumentType]  # read as a mapping
         usage_model: Final = (as_str_mapping(metadata) or {}).get("deployment")  # pyright: ignore[reportUnknownArgumentType]  # see above
@@ -585,6 +655,7 @@ class RustHealthCallbacks:
         if target is None:
             return None
         counted: Final = self._drive_sync_steps(self._handle.count_success(target[0], callbacks)).get("counted")
+        self.count_pod_success_sync(self.called_pod(target[0], kwargs.get("litellm_params"), sync=True), callbacks)
         return deployment_successes_key(target[0]) if counted is True else None
 
     async def repin_after_success(self, kwargs: Mapping[str, object], completion_response: object) -> None:
@@ -658,6 +729,7 @@ class RustHealthCallbacks:
                 float(cache_read_tokens(kwargs, completion_response) if cached_tokens is None else cached_tokens),
             )
         )
+        await self.count_pod_success(self.called_pod(target[0], kwargs.get("litellm_params"), sync=False), callbacks)
         key: Final = finished.get("key")
         return key if isinstance(key, str) else None
 
@@ -678,11 +750,18 @@ class RustHealthCallbacks:
         from litellm._logging import verbose_router_logger
 
         try:
-            call: Final = self._failure_call(kwargs, counts_request=True, callbacks=callbacks, sent=sent)
+            scope: Final = self._logged_pod_scope(kwargs, sync=False)
+            call: Final = self._failure_call(
+                kwargs, counts_request=True, callbacks=callbacks, sent=sent, pod_scope=scope
+            )
             litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
             refusal: Final = kwargs.get("exception")
-            _ = call is not None and self.cooled_down(
-                await self._drive_cache_steps(call),
+            if call is None:
+                return
+            done: Final = await self._drive_cache_steps(call)
+            self._reported_pod_cooldown(done, _logged_deployment_id(kwargs), refusal)
+            _ = self.cooled_down(
+                done,
                 _logged_deployment_id(kwargs),
                 raised_status(refusal),
                 configured=first_cooldown(as_str_mapping(litellm_params.get("model_info")), litellm_params),

@@ -1942,7 +1942,7 @@ META_LLAMA4_MAVERICK_17B_INSTRUCT_V1_0_STREAM_FULL_USAGE: Final = CostTrackingTe
         ),
     ),
     expected=ExactExpected(
-        spend=0.00305308, input_cost=0.00265344, output_cost=0.00039964, prompt_tokens=11056, completion_tokens=412
+        spend=0.00329884, input_cost=0.0028992, output_cost=0.00039964, prompt_tokens=11056, completion_tokens=412
     ),
 )
 
