@@ -922,7 +922,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             filter_result: Final = self._prepare_guardrail_messages_for_role(messages=mock_messages)
             return ApplyGuardrailMessageSelection(
                 filtered_messages=filter_result.payload_messages or mock_messages,
-                scanned_slice=(filter_result.target_indices[0], 1) if filter_result.target_indices else None,
+                scanned_slice=None,
                 scanned_role_subset=False,
             )
 

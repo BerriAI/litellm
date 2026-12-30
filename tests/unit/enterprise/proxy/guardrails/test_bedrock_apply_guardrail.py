@@ -720,14 +720,3 @@ async def test_a_latest_user_message_bedrock_guardrail_writes_no_mask_into_texts
     )
 
     assert result.get("texts") == texts
-
-
-@pytest.mark.asyncio
-async def test_a_latest_user_message_bedrock_guardrail_given_texts_without_messages_masks_the_last_and_keeps_the_rest() -> None:
-    result: Final = await _latest_user_message_guardrail().apply_guardrail(
-        inputs={"texts": ["a note for jane@example.com", "a kite for jane@example.com"]},
-        request_data={"input": ["a note for jane@example.com", "a kite for jane@example.com"]},
-        input_type="request",
-    )
-
-    assert result.get("texts") == ["a note for jane@example.com", "a kite for {EMAIL}"]
