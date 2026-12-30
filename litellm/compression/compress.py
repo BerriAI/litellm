@@ -307,6 +307,7 @@ def get_protected_indices(messages: Sequence[Mapping[str, object]]) -> tuple[int
 
 
 _ALWAYS_KEPT_REQUEST_SHARE_OF_LIMIT: Final = 0.02
+_ENVIRONMENT_DETAILS_MARKERS: Final[MarkerPairs] = (("<environment_details>", "</environment_details>"),)
 # The local token count reads up to 40% below Claude 5.x's own tokenizer, so a request whose local count passes
 # half the window can already be over it.
 COUNTED_SHARE_OF_CONTEXT_WINDOW: Final = 0.5
@@ -350,14 +351,22 @@ def _request_kept_whole(
     model: str,
     sent_beside_kept_rows: int,
     limit: int,
+    compression_trigger: int,
 ) -> tuple[int, ...]:
-    """When the last user message is not the request, as mid tool loop, the request is kept whole while it fits under
-    ``limit`` beside everything else sent whole. A request under 2% of ``limit`` is kept anyway, since its stub would
-    save almost nothing and the rest of the prompt decides whether it overflows. A request typed beside a tool result
-    needs nothing more, since a left-out tool exchange keeps its text and stubs only the result."""
-    if request is None or request in kept_indices or _holds_tool_result(messages[request].get("content")):
+    """When the last user message is not the request, as mid tool loop, the request is kept whole while it is no
+    bigger than ``compression_trigger`` and fits under ``limit`` beside everything else sent whole. A request under 2%
+    of ``limit`` is kept anyway, since its stub would save almost nothing and the rest of the prompt decides whether it
+    overflows. A request typed beside a tool result needs nothing more, since a left-out tool exchange keeps its text
+    and stubs only the result, and one holding an image or document is left to the attachment rules, since the count
+    cannot see its size."""
+    if request is None or request in kept_indices:
+        return ()
+    content: Final = messages[request].get("content")
+    if _holds_tool_result(content) or _has_attachment(content):
         return ()
     request_tokens: Final = token_counter(model=model, messages=[dict(messages[request])])
+    if request_tokens > compression_trigger:
+        return ()
     if request_tokens <= limit * _ALWAYS_KEPT_REQUEST_SHARE_OF_LIMIT:
         return (request,)
     kept_rows: Final = [dict(messages[index]) for index in sorted(kept_indices)]
@@ -964,8 +973,9 @@ def compress(
             model's context window, so a left-out message holding an image or document is
             stubbed too, as is a left-out tool result holding one, though only their text can
             be read back. Below it they are sent whole. It also caps the user's request once a
-            tool result follows it: the request stays whole while it and everything else sent
-            whole fit under it, or while it is under 2% of it. Without it the cap is half the
+            tool result follows it: the request stays whole while it is no bigger than
+            ``compression_trigger`` and it and everything else sent whole fit under this cap, or
+            while it is under 2% of the cap. Without it the cap is half the
             model's context window from the cost map, or ``compression_trigger`` for a model the
             cost map lacks.
         drops_left_out_tool_exchanges: Compress the way this function did before it kept
@@ -978,7 +988,7 @@ def compress(
             last user message and only that message is kept whole, as before.
         harness_markers: The marker pairs around text a coding agent adds to a user turn
             that its user never typed, such as ``<system-reminder>`` blocks, which are never
-            taken for the request.
+            taken for the request. ``<environment_details>`` blocks are never taken for it either.
 
     Returns:
         A ``CompressedResult`` dict containing compressed messages, token
@@ -1053,10 +1063,11 @@ def compress(
         )
 
     # Extract query for relevance scoring
+    request_markers: Final = (*harness_markers, *_ENVIRONMENT_DETAILS_MARKERS)
     request_index: Final = (
-        _request_index(original_messages, harness_markers) if reads_request_past_tool_results else None
+        _request_index(original_messages, request_markers) if reads_request_past_tool_results else None
     )
-    query: Final = _ranking_query(original_messages, request_index, harness_markers)
+    query: Final = _ranking_query(original_messages, request_index, request_markers)
 
     # Score each message
     bm25_scores: Final = bm25_score_messages(query, normalized_messages)
@@ -1148,6 +1159,7 @@ def compress(
             model,
             sent_beside_kept_rows=sum(left_out for _whole, left_out in tool_exchange_costs),
             limit=_request_limit(model, stub_attachments_past_tokens, compression_trigger),
+            compression_trigger=compression_trigger,
         )
     )
     kept_indices, truncated_overrides = _select_kept_indices_for_budget(

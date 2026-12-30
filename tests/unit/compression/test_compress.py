@@ -308,7 +308,7 @@ def test_the_users_request_is_sent_whole_while_the_agent_calls_tools(
         messages,
         model="gpt-4o",
         call_type=CallTypes.anthropic_messages,
-        compression_trigger=_tokens(_REQUEST),
+        compression_trigger=_tokens(_REQUEST) * 2,
         compression_target=_tokens(_REQUEST),
         stub_attachments_past_tokens=_tokens(_REQUEST) * 2,
     )["messages"]
@@ -331,7 +331,7 @@ def test_a_harness_reminder_beside_a_tool_result_is_not_taken_for_the_users_requ
         messages,
         model="gpt-4o",
         call_type=CallTypes.anthropic_messages,
-        compression_trigger=_tokens(_REQUEST),
+        compression_trigger=_tokens(_REQUEST) * 2,
         compression_target=_tokens(_REQUEST),
         stub_attachments_past_tokens=_tokens(_REQUEST) * 2,
     )["messages"]
@@ -389,7 +389,7 @@ def test_a_request_is_kept_whole_only_while_it_fits_beside_the_rows_already_kept
         messages,
         model="gpt-4o",
         call_type=CallTypes.anthropic_messages,
-        compression_trigger=_tokens(_REQUEST),
+        compression_trigger=_tokens(_REQUEST) * 2,
         compression_target=_tokens(_REQUEST),
         stub_attachments_past_tokens=limit,
     )["messages"]
@@ -465,7 +465,7 @@ def test_tool_calls_sent_with_stubbed_results_count_against_the_request_limit() 
         messages,
         model="gpt-4o",
         call_type=CallTypes.anthropic_messages,
-        compression_trigger=_tokens(_REQUEST),
+        compression_trigger=_tokens(_REQUEST) * 2,
         compression_target=_tokens(_REQUEST),
         stub_attachments_past_tokens=token_counter(model="gpt-4o", messages=[dict(m) for m in request_and_latest])
         + 100,
@@ -515,13 +515,87 @@ def test_a_search_result_kept_whole_counts_once_against_the_request_limit() -> N
         messages,
         model="gpt-4o",
         call_type=CallTypes.anthropic_messages,
-        compression_trigger=_tokens(_REQUEST),
+        compression_trigger=_tokens(_REQUEST) * 2,
         compression_target=_tokens(_REQUEST),
         stub_attachments_past_tokens=token_counter(model="gpt-4o", messages=[dict(m) for m in messages]) + 100,
     )["messages"]
 
     assert sent[3] == search_result
     assert sent[4]["content"] == _REQUEST
+
+
+def test_a_request_bigger_than_the_trigger_is_compressed_as_before() -> None:
+    messages: Final = (
+        {"role": "user", "content": _document("old notes")},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": _REQUEST},
+        _SEARCH_CALL,
+        {"role": "user", "content": [_SEARCH_RESULT]},
+    )
+
+    sent: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=_tokens(_REQUEST) // 2,
+        compression_target=_tokens(_REQUEST) // 2,
+        stub_attachments_past_tokens=_tokens(_REQUEST) * 10,
+    )["messages"]
+
+    assert sent[2]["content"] != _REQUEST
+    assert sent[4] == messages[4]
+
+
+def test_a_request_holding_an_image_is_left_to_the_attachment_rules() -> None:
+    request: Final = {"role": "user", "content": [{"type": "text", "text": _REQUEST}, _SCREENSHOT]}
+    messages: Final = (
+        {"role": "user", "content": _document("old notes")},
+        {"role": "assistant", "content": "ok"},
+        request,
+        _SEARCH_CALL,
+        {"role": "user", "content": [_SEARCH_RESULT]},
+    )
+    request_and_latest: Final = token_counter(model="gpt-4o", messages=[dict(m) for m in messages[2:]])
+
+    sent: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=_tokens(_REQUEST) * 2,
+        compression_target=_tokens(_REQUEST),
+        stub_attachments_past_tokens=request_and_latest + 100,
+    )["messages"]
+
+    assert sent[2] != request
+
+
+def test_environment_details_beside_tool_results_are_not_taken_for_the_users_request() -> None:
+    def details(listing: str) -> Mapping[str, object]:
+        return {"type": "text", "text": f"<environment_details>\n{listing}\n</environment_details>"}
+
+    request: Final = {
+        "role": "user",
+        "content": [{"type": "text", "text": _REQUEST}, details("Current time: 09:00")],
+    }
+    messages: Final = (
+        {"role": "user", "content": _document("kubernetes ingress certificate")},
+        {"role": "assistant", "content": "ok"},
+        request,
+        _SEARCH_CALL,
+        {"role": "user", "content": [_SEARCH_RESULT, details("Current time: 09:01")]},
+    )
+
+    sent: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=_tokens(_REQUEST) * 2,
+        compression_target=_tokens(_REQUEST),
+        stub_attachments_past_tokens=_tokens(_REQUEST) * 10,
+    )["messages"]
+
+    assert sent[2] == request
+    assert sent[0]["content"] != messages[0]["content"]
 
 
 def test_text_beside_an_earlier_tool_result_stays_while_that_result_is_stubbed() -> None:
