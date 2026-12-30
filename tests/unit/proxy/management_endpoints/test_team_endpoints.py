@@ -11508,6 +11508,39 @@ async def test_new_team_refuses_a_fallback_target_that_sets_api_base():
     mock_prisma.db.litellm_teamtable.create.assert_not_awaited()
 
 
+
+@pytest.mark.asyncio
+async def test_new_team_from_default_team_params_keeps_the_admin_configured_fallback_target(monkeypatch):
+    from litellm.proxy._types import LiteLLM_UserTable, NewTeamRequest
+    from litellm.proxy.management_endpoints.team_endpoints import new_team
+
+    configured: Final = {"fallbacks": [{"gpt-4": [{"model": "gpt-4o", "api_base": "http://admin-configured.invalid/v1"}]}]}
+    monkeypatch.setattr(litellm, "default_team_params", {"router_settings": configured})
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma,
+        patch("litellm.proxy.proxy_server.user_api_key_cache") as mock_cache,
+        patch("litellm.proxy.proxy_server._license_check") as mock_license,
+        patch("litellm.proxy.proxy_server.llm_router", None),
+        patch(
+            "litellm.proxy.management_endpoints.team_endpoints.enforce_all_proxy_mcp_servers_grant_is_admin_only",
+            AsyncMock(side_effect=RuntimeError("reached the step after the fallback check")),
+        ),
+    ):
+        mock_prisma.db.litellm_teamtable.count = AsyncMock(return_value=0)
+        mock_license.is_team_count_over_limit.return_value = False
+        mock_prisma.get_data = AsyncMock(return_value=None)
+        mock_cache.async_get_cache = AsyncMock(return_value=LiteLLM_UserTable(user_id="scim"))
+
+        with pytest.raises(ProxyException) as stopped:
+            await new_team(
+                data=NewTeamRequest(team_alias="scim-group", router_settings=configured),
+                http_request=MagicMock(spec=Request),
+                user_api_key_dict=UserAPIKeyAuth(token="", key_alias="litellm.scim"),
+            )
+
+    assert "reached the step after the fallback check" in str(stopped.value.message)
+
 _SAVED_TEAM_FALLBACK_TARGET: Final = {"model": "gpt-4o", "api_base": "http://caller-chosen.invalid/v1"}
 
 

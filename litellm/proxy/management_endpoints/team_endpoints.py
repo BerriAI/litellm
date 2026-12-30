@@ -2282,6 +2282,7 @@ async def new_team(
         )
         reject_unsafe_router_settings_fallbacks(
             data.router_settings,
+            stored_row={"router_settings": _get_default_team_param("router_settings")},
             team_id=data.team_id,
             admits_stored_credential_name=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
             general_settings=_general_settings(),

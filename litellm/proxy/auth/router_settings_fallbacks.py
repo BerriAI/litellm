@@ -244,7 +244,7 @@ def router_settings_with_safe_fallbacks(
 def router_settings_fallback_refusal(
     router_settings: BaseModel | Mapping[str, object] | None,
     *,
-    stored_row: BaseModel | None = None,
+    stored_row: BaseModel | Mapping[str, object] | None = None,
     team_id: str | None,
     admits_stored_credential_name: bool,
     general_settings: Mapping[str, object],
@@ -272,7 +272,7 @@ def router_settings_fallback_refusal(
 def reject_unsafe_router_settings_fallbacks(
     router_settings: BaseModel | Mapping[str, object] | None,
     *,
-    stored_row: BaseModel | None = None,
+    stored_row: BaseModel | Mapping[str, object] | None = None,
     team_id: str | None,
     admits_stored_credential_name: bool,
     general_settings: Mapping[str, object],
