@@ -1279,6 +1279,197 @@ class TestModelManagementAuthChecks:
                 )
             mock_update.assert_awaited_once()
 
+    @pytest.mark.parametrize("holder_team", [None, "another_team"])
+    def test_team_admin_cannot_name_a_team_model_after_a_group_a_model_outside_the_team_is_in(
+        self, holder_team: str | None
+    ):
+        with pytest.raises(ProxyException) as exc_info:
+            ModelManagementAuthChecks.can_user_name_team_model(
+                public_name="my-tag",
+                team_id="test_team",
+                user_api_key_dict=self.team_admin_user,
+                llm_router=_router_with_access_groups(holder_team, ["my-tag"]),
+            )
+        assert exc_info.value.code == "403"
+        assert exc_info.value.param == "model_name"
+
+    @pytest.mark.parametrize(
+        ("holder_info", "public_name"),
+        [
+            ({"id": "holder", "access_groups": ["my-tag"]}, "my-tag"),
+            ({"id": "holder", "team_id": "another_team", "access_groups": "ab"}, "a"),
+        ],
+    )
+    def test_team_admin_cannot_name_a_team_model_after_a_group_a_saved_model_outside_the_team_is_in(
+        self, holder_info: object, public_name: str
+    ):
+        with pytest.raises(ProxyException) as exc_info:
+            ModelManagementAuthChecks.can_user_name_team_model(
+                public_name=public_name,
+                team_id="test_team",
+                user_api_key_dict=self.team_admin_user,
+                stored_model_infos=(holder_info,),
+            )
+        assert exc_info.value.code == "403"
+
+    @pytest.mark.parametrize(
+        ("public_name", "holder_team", "caller"),
+        [
+            ("qa-plain-name", None, "team_admin_user"),
+            ("team-only", "test_team", "team_admin_user"),
+            ("my-tag", None, "admin_user"),
+        ],
+    )
+    def test_team_model_names_that_widen_no_outside_limit_are_allowed(
+        self, public_name: str, holder_team: str | None, caller: str
+    ):
+        assert (
+            ModelManagementAuthChecks.can_user_name_team_model(
+                public_name=public_name,
+                team_id="test_team",
+                user_api_key_dict=getattr(self, caller),
+                llm_router=_router_with_access_groups(holder_team, ["my-tag", "team-only"]),
+            )
+            is True
+        )
+
+    def test_team_admin_may_move_a_model_named_after_a_group_only_that_model_is_in(self):
+        assert (
+            ModelManagementAuthChecks.can_user_name_team_model(
+                public_name="own-tag",
+                team_id="destination_team",
+                user_api_key_dict=self.team_admin_user,
+                stored_model_infos=({"id": "m", "team_id": "test_team", "access_groups": ["own-tag"]},),
+                written_model_id="m",
+            )
+            is True
+        )
+
+    @pytest.mark.asyncio
+    async def test_add_new_model_refuses_a_team_admin_naming_a_team_model_after_an_access_group(self):
+        from litellm.proxy.management_endpoints.model_management_endpoints import (
+            add_new_model,
+        )
+
+        mock_prisma = MagicMock()
+        mock_prisma.writer_db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
+        mock_prisma.writer_db.litellm_proxymodeltable.find_many = AsyncMock(
+            return_value=[MagicMock(model_info={"id": "holder", "access_groups": ["my-tag"]})]
+        )
+        with (
+            patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch("litellm.proxy.proxy_server.llm_router", None),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch("litellm.proxy.proxy_server.store_model_in_db", True),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch("litellm.proxy.proxy_server.premium_user", True),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch(  # test-quality-ok: prior auth check needs a live DB; only the model name check is under test
+                "litellm.proxy.management_endpoints.model_management_endpoints.ModelManagementAuthChecks.can_user_make_model_call",
+                new=AsyncMock(return_value=None),
+            ),
+        ):
+            with pytest.raises(ProxyException) as exc_info:
+                await add_new_model(
+                    model_params=Deployment(
+                        model_name="my-tag",
+                        litellm_params=LiteLLM_Params(model="openai/gpt-5.4-nano"),
+                        model_info={"id": "team-model-name-create-test", "team_id": "test_team"},
+                    ),
+                    user_api_key_dict=self.team_admin_user,
+                )
+            assert exc_info.value.code == "403"
+            assert exc_info.value.param == "model_name"
+            mock_prisma.db.litellm_proxymodeltable.create.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("stored_name", "patch_data"),
+        [
+            ("qa-plain-name", {"model_name": "my-tag"}),
+            ("my-tag", {"model_info": {"id": "team-model-name-patch-test", "team_id": "another_admin_team"}}),
+        ],
+    )
+    async def test_patch_model_refuses_a_team_admin_renaming_or_moving_a_team_model_onto_an_access_group(
+        self, stored_name: str, patch_data: dict[str, object]
+    ):
+        from litellm.proxy.management_endpoints.model_management_endpoints import (
+            patch_model,
+        )
+
+        model_id = "team-model-name-patch-test"
+        db_model = Deployment(
+            model_name="model_name_test_team_1",
+            litellm_params=LiteLLM_Params(model="openai/gpt-5.4-nano"),
+            model_info={"id": model_id, "team_id": "test_team", "team_public_model_name": stored_name},
+        )
+        mock_prisma = MagicMock()
+        mock_prisma.writer_db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
+        with (
+            patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch("litellm.proxy.proxy_server.llm_router", _router_with_access_groups(None, ["my-tag"])),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch("litellm.proxy.proxy_server.store_model_in_db", True),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch("litellm.proxy.proxy_server.premium_user", True),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch(  # test-quality-ok: stubs the DB row fetch; only the model name check is under test
+                "litellm.proxy.management_endpoints.model_management_endpoints.get_db_model",
+                new=AsyncMock(return_value=db_model),
+            ),
+            patch(  # test-quality-ok: prior auth check needs a live DB; only the model name check is under test
+                "litellm.proxy.management_endpoints.model_management_endpoints.ModelManagementAuthChecks.can_user_make_model_call",
+                new=AsyncMock(return_value=None),
+            ),
+            patch(  # test-quality-ok: asserts the DB write is never reached on rejection
+                "litellm.proxy.management_endpoints.model_management_endpoints._update_team_model_in_db",
+                new=AsyncMock(),
+            ) as mock_update,
+        ):
+            with pytest.raises(ProxyException) as exc_info:
+                await patch_model(
+                    model_id=model_id,
+                    patch_data=updateDeployment.model_validate(patch_data),
+                    user_api_key_dict=self.team_admin_user,
+                )
+            assert exc_info.value.code == "403"
+            assert exc_info.value.param == "model_name"
+            mock_update.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_patch_model_lets_a_team_admin_edit_a_team_model_whose_name_became_an_access_group(self):
+        from litellm.proxy.management_endpoints.model_management_endpoints import (
+            patch_model,
+        )
+
+        model_id = "team-model-name-keep-test"
+        db_model = Deployment(
+            model_name="model_name_test_team_2",
+            litellm_params=LiteLLM_Params(model="openai/gpt-5.4-nano"),
+            model_info={"id": model_id, "team_id": "test_team", "team_public_model_name": "my-tag"},
+        )
+        mock_prisma = MagicMock()
+        mock_prisma.writer_db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
+        with (
+            patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch("litellm.proxy.proxy_server.llm_router", _router_with_access_groups(None, ["my-tag"])),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch("litellm.proxy.proxy_server.store_model_in_db", True),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch("litellm.proxy.proxy_server.premium_user", True),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch(  # test-quality-ok: stubs the DB row fetch; only the model name check is under test
+                "litellm.proxy.management_endpoints.model_management_endpoints.get_db_model",
+                new=AsyncMock(return_value=db_model),
+            ),
+            patch(  # test-quality-ok: prior auth check needs a live DB; only the model name check is under test
+                "litellm.proxy.management_endpoints.model_management_endpoints.ModelManagementAuthChecks.can_user_make_model_call",
+                new=AsyncMock(return_value=None),
+            ),
+            patch(  # test-quality-ok: the DB write is the boundary; reaching it means the check let the request through
+                "litellm.proxy.management_endpoints.model_management_endpoints._update_team_model_in_db",
+                new=AsyncMock(side_effect=RuntimeError("reached the model write")),
+            ) as mock_update,
+        ):
+            with pytest.raises(Exception, match="reached the model write"):
+                await patch_model(
+                    model_id=model_id,
+                    patch_data=updateDeployment(model_name="my-tag", litellm_params=updateLiteLLMParams(tpm=1000)),
+                    user_api_key_dict=self.team_admin_user,
+                )
+            mock_update.assert_awaited_once()
+
     def test_can_user_attach_credential_internal_user_fails(self):
         with pytest.raises(Exception, match="Only a proxy admin can attach a stored credential") as exc_info:
             ModelManagementAuthChecks.can_user_attach_credential(
@@ -10164,7 +10355,10 @@ class TestTeamMemberAutoRouterWrites:
             litellm_proxymodeltable=table,
             tx=MagicMock(return_value=context),
         )
-        return MagicMock(db=db, writer_db=MagicMock(litellm_uisettings=MagicMock(find_unique=AsyncMock(return_value=None))), transaction=transaction)
+        writer_db: Final = MagicMock(
+            litellm_uisettings=MagicMock(find_unique=AsyncMock(return_value=None)), litellm_proxymodeltable=table
+        )
+        return MagicMock(db=db, writer_db=writer_db, transaction=transaction)
 
     @staticmethod
     def _catalog() -> Router:
