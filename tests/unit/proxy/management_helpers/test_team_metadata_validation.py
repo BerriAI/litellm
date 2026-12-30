@@ -451,6 +451,10 @@ async def _drive_update(kind, existing_metadata, payload):
         pc.db.litellm_teamtable.update = AsyncMock(
             return_value=LiteLLM_TeamTable(team_id=team_id, team_alias="matrix")
         )
+        pc.db.execute_raw = AsyncMock(return_value=1)
+        pc.writer_db.litellm_teamtable.find_unique = AsyncMock(
+            return_value=LiteLLM_TeamTable(team_id=team_id, team_alias="matrix")
+        )
         pc.jsonify_team_object = MagicMock(side_effect=lambda db_data: db_data)
 
         req = Mock(spec=Request)
