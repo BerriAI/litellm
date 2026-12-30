@@ -1,17 +1,16 @@
-import asyncio
 import base64
 import copy
 import hashlib
 import hmac
 import json
 import logging
-import time
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Final, Literal
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+import time_machine
 from fastapi import FastAPI, HTTPException
 from pydantic import JsonValue
 from starlette.types import Message, Scope
@@ -116,7 +115,6 @@ def _word_guardrail(
 
 @pytest.fixture(autouse=True)
 def _route_on(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    monkeypatch.setattr(time, "time", lambda: float(_NOW))
     settings: Final = AnthropicInferenceHooksSettings(signing_secret=_SECRET, max_request_size_mb=1)
     monkeypatch.setattr(INFERENCE_HOOKS_REGISTRY, "_settings", settings)
     monkeypatch.setattr(proxy_server, "general_settings", {})
@@ -124,12 +122,16 @@ def _route_on(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(litellm, "callbacks", [])
     monkeypatch.setattr(litellm, "_async_success_callback", [])
     monkeypatch.setattr(litellm, "_async_failure_callback", [])
-    yield
+    with time_machine.travel(_NOW, tick=False):
+        yield
 
 
 @pytest.fixture
 def _policy_for_every_request() -> Iterator[None]:
-    pipeline: Final = {"mode": "pre_call", "steps": [{"guardrail": "step-only", "on_pass": "allow", "on_fail": "block"}]}
+    pipeline: Final = {
+        "mode": "pre_call",
+        "steps": [{"guardrail": "step-only", "on_pass": "allow", "on_fail": "block"}],
+    }
     get_policy_registry().load_policies(
         {
             "company-wide": {"guardrails": {"add": ["words", "policy-only"]}},
@@ -309,10 +311,15 @@ async def test_an_answered_frame_is_never_alerted_as_hanging(
     monkeypatch.setattr(litellm, "callbacks", [_word_guardrail(), *callbacks])
 
     assert (await _send(text)).status_code == status
-    await asyncio.sleep(0.01)
-    await alerts.slack_alerting_instance.hanging_request_check.send_alerts_for_hanging_requests()
-    sent: Final = [call.kwargs["alert_type"] for call in send_alert.await_args_list]
-    assert AlertType.llm_requests_hanging not in sent
+    check: Final = alerts.slack_alerting_instance.hanging_request_check
+    await check.add_request_to_hanging_request_check({"litellm_call_id": "unfinished", "model": "still-running"})
+    await check.send_alerts_for_hanging_requests()
+    hanging: Final = tuple(
+        call.kwargs["request_model"]
+        for call in send_alert.await_args_list
+        if call.kwargs["alert_type"] == AlertType.llm_requests_hanging
+    )
+    assert hanging == ("still-running",)
 
 
 @pytest.mark.asyncio
