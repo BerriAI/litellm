@@ -451,8 +451,8 @@ impl<'a, C: RouterCache> Health<'a, C> {
         &self,
         ids: &[String],
     ) -> Result<Vec<(String, CooldownValue)>, Error> {
-        let values = self.cache.get_cooldowns(ids).await?;
         let now = self.now();
+        let values = self.cache.get_cooldowns(ids).await?;
         Ok(ids
             .iter()
             .zip(values)

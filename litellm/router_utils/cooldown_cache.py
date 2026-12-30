@@ -68,7 +68,12 @@ class ProbeClaims:
     async def gate(
         self, model_ids: Sequence[str], found: Mapping[str, CooldownCacheValue]
     ) -> Mapping[str, CooldownCacheValue]:
-        cooling: Final = {model_id: found[model_id] for model_id in model_ids if model_id in found}
+        now: Final = self._clock()
+        cooling: Final = {
+            model_id: found[model_id]
+            for model_id in model_ids
+            if model_id in found and found[model_id]["timestamp"] + found[model_id]["cooldown_time"] > now
+        }
         windows: Final = {
             model_id: found[half_open_id(model_id)] for model_id in model_ids if half_open_id(model_id) in found
         }

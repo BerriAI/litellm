@@ -340,6 +340,21 @@ async def test_two_workers_that_each_wrote_their_own_cooldown_claim_one_probe() 
     assert seen == [{}, {"bad": {**windows[1], "status_code": PROBE_HOLD}}]
 
 
+@pytest.mark.asyncio
+async def test_a_cooldown_that_ended_after_it_was_read_still_lets_only_one_probe_through() -> None:
+    shared: Final = RouterCooldownStore(connect(None).router_cooldowns())
+    now: Final = time.time()
+    window: Final = _window_opened_at(now - 0.01)
+    ended: Final[CooldownCacheValue] = {**window, "timestamp": now - 5.01, "cooldown_time": 5.0}
+
+    seen: Final = [
+        await ProbeClaims(shared, lambda: now).gate(["bad", "good"], {"bad": ended, half_open_id("bad"): window})
+        for _ in range(2)
+    ]
+
+    assert seen == [{}, {"bad": {**window, "status_code": PROBE_HOLD}}]
+
+
 class _DownRedis(RouterCooldownStore):
     async def async_claim_probe(self, model_id: str, ttl: float) -> int | None:
         raise ConnectionError("redis is down")

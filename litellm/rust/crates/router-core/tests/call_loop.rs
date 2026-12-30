@@ -3,7 +3,10 @@
 
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -111,6 +114,8 @@ struct RecordingCache {
     cooldown_reads: Mutex<Vec<Vec<String>>>,
     held: Mutex<HashMap<String, CooldownValue>>,
     health_reads: Mutex<u32>,
+    /// A clock every cooldown read moves on by a minute.
+    slows: Mutex<Option<Arc<AtomicU64>>>,
 }
 
 impl RecordingCache {
@@ -150,6 +155,9 @@ impl RouterCache for RecordingCache {
     ) -> Result<Vec<Option<CooldownValue>>, litellm_cache::Error> {
         self.cooldown_reads.lock().push(ids.to_vec());
         let stored = self.inner.get_cooldowns(ids).await?;
+        if let Some(clock) = self.slows.lock().as_ref() {
+            clock.fetch_add(60, Ordering::Relaxed);
+        }
         let held = self.held.lock();
         Ok(ids
             .iter()
@@ -6548,6 +6556,42 @@ impl litellm_router_core::health::Clock for StoppedClock {
     fn now(&self) -> std::time::SystemTime {
         std::time::UNIX_EPOCH + Duration::from_secs(self.0)
     }
+}
+
+struct SharedClock(Arc<AtomicU64>);
+
+impl litellm_router_core::health::Clock for SharedClock {
+    fn now(&self) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + Duration::from_secs(self.0.load(Ordering::Relaxed))
+    }
+}
+
+#[tokio::test]
+async fn a_cooldown_that_ends_while_it_is_read_still_counts() {
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "chat", "litellm_params": {"model": "openai/a"}, "model_info": {"id": "a"}},
+            {"model_name": "chat", "litellm_params": {"model": "openai/b"}, "model_info": {"id": "b"}},
+        ]
+    }))
+    .unwrap();
+    let now = Arc::new(AtomicU64::new(utc_hour(10)));
+    let host = ScriptedHost::default();
+    *host.cache.slows.lock() = Some(now.clone());
+    for id in ["a", "b"] {
+        host.cache.hold_cooldown(id, utc_hour(10) as f64, 30.0);
+    }
+    let router = Router::builder(config, RouterDynamicConfig::default())
+        .randomness(Arc::new(SeededRandomness::new(7)))
+        .clock(Arc::new(SharedClock(now)))
+        .build()
+        .unwrap();
+
+    let picked = router
+        .select(&host, &Op::from("acompletion"), &request_for("chat"))
+        .await;
+
+    assert!(picked.is_err());
 }
 
 fn utc_hour(hour: u64) -> u64 {
