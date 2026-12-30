@@ -392,6 +392,7 @@ async def vector_store_create(
                     route_type="avector_store_create",
                 )
             )
+            processor.route_type_sent_to_provider = "avector_store_create"
             return await managed_create(create_request=decoded_json_object(prepared_request))
         return await processor.base_process_llm_request(
             request=request,

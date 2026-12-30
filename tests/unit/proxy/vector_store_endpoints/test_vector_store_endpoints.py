@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -3938,6 +3939,69 @@ async def test_managed_vector_store_create_never_registers_a_callback_the_client
     registered: Final = tuple(chain.from_iterable(getattr(litellm, name) for name in callback_lists))
     assert upstream.call_count == 1
     assert [callback for callback in registered if isinstance(callback, AnthropicCacheControlHook)] == []
+
+
+class _RecordingSuccessLogger(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.model_ids: list[object] = []
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.model_ids.append(kwargs["standard_logging_object"]["model_id"])
+
+
+@pytest.mark.asyncio
+async def test_managed_vector_store_create_logs_each_model_under_its_own_deployment(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    from fastapi import Response
+    from litellm_enterprise.proxy.hooks.managed_vector_stores import _PROXY_LiteLLMManagedVectorStores
+
+    from litellm import Router
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.proxy.vector_store_endpoints.endpoints import vector_store_create
+
+    success_logger: Final = _RecordingSuccessLogger()
+    monkeypatch.setattr(litellm, "callbacks", [success_logger])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://api.openai.com/v1/vector_stores").mock(
+        side_effect=lambda request: httpx.Response(
+            200,
+            json={
+                "id": f"vs_{request.headers['authorization'].removeprefix('Bearer test-key-')}",
+                "object": "vector_store",
+                "created_at": 0,
+            },
+        )
+    )
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_managedvectorstoretable.create = AsyncMock()
+    managed: Final = _PROXY_LiteLLMManagedVectorStores(
+        internal_usage_cache=MagicMock(async_set_cache=AsyncMock()), prisma_client=prisma_client
+    )
+    llm_router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"model": "openai/text-embedding-3-small", "api_key": f"test-key-{name}"},
+                "model_info": {"id": f"deployment-{name}"},
+            }
+            for name in ("embed-a", "embed-b")
+        ]
+    )
+    _install_managed_vector_stores(monkeypatch, managed, llm_router)
+
+    await vector_store_create(
+        request=_vector_store_create_request({"name": "docs", "target_model_names": "embed-a,embed-b"}),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+    )
+    async with asyncio.timeout(10):
+        while len(success_logger.model_ids) < 2:
+            await GLOBAL_LOGGING_WORKER.flush()
+            await asyncio.sleep(0.05)
+
+    assert sorted(map(str, success_logger.model_ids)) == ["deployment-embed-a", "deployment-embed-b"]
 
 
 @pytest.mark.asyncio
