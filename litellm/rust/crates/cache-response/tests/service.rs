@@ -9,8 +9,8 @@ use std::{
 use litellm_cache::ExactCacheContext;
 use litellm_cache_memory::InMemoryCache;
 use litellm_cache_response::{
-    CacheEntry, CacheKeyInput, ResponseCache, ResponseCacheConfig, ResponseCacheRequest,
-    ResponseCacheService,
+    CacheEntry, CacheKeyInput, CachedResponse, ResponseCache, ResponseCacheConfig,
+    ResponseCacheRequest, ResponseCacheService,
 };
 use rstest::rstest;
 use serde_json::json;
@@ -40,7 +40,10 @@ async fn service_honors_per_call_expiry_and_freshness() {
         .unwrap();
     assert_eq!(
         cache.lookup(&request, Duration::ZERO).await.unwrap(),
-        Some(json!({"answer":7}))
+        Some(CachedResponse {
+            response: json!({"answer":7}),
+            age: Some(Duration::ZERO),
+        })
     );
     let stale_request = ResponseCacheRequest {
         max_age: Some(Duration::from_secs(1)),
@@ -54,12 +57,13 @@ async fn service_honors_per_call_expiry_and_freshness() {
             .unwrap(),
         None
     );
-    assert!(
+    assert_eq!(
         cache
             .lookup(&request, Duration::from_secs(2))
             .await
             .unwrap()
-            .is_some()
+            .and_then(|hit| hit.age),
+        Some(Duration::from_secs(2))
     );
     clock.store(6, Ordering::SeqCst);
     assert_eq!(
@@ -114,7 +118,11 @@ async fn entry_limit_applies_to_sync_async_and_batch_writes() {
     }
     for key in ["batch-small", "service"] {
         assert_eq!(
-            service.lookup(&request(key), Duration::ZERO).await.unwrap(),
+            service
+                .lookup(&request(key), Duration::ZERO)
+                .await
+                .unwrap()
+                .map(|hit| hit.response),
             Some(small.clone())
         );
     }

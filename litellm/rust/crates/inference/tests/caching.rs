@@ -354,13 +354,17 @@ impl ResponseCacheService for InvalidEntryCache {
         &'a self,
         request: &'a litellm_cache_response::ResponseCacheRequest,
         now: Duration,
-    ) -> futures_util::future::BoxFuture<'a, Result<Option<Value>, litellm_cache::Error>> {
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<Option<litellm_cache_response::CachedResponse>, litellm_cache::Error>,
+    > {
         Box::pin(async move {
-            Ok(self
-                .0
-                .async_lookup(request, now)
-                .await?
-                .or_else(|| Some(self.1.clone())))
+            Ok(self.0.async_lookup_aged(request, now).await?.or_else(|| {
+                Some(litellm_cache_response::CachedResponse {
+                    response: self.1.clone(),
+                    age: None,
+                })
+            }))
         })
     }
 
@@ -472,7 +476,7 @@ struct CacheHitAccounting {
 impl Interceptors<Error> for CacheHitAccounting {
     async fn result_ready(&self, facts: ExecutionFacts) -> Result<(), Error> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let ResultSource::Cache { key } = facts.source else {
+        let ResultSource::Cache { key, .. } = facts.source else {
             panic!("expected cache source")
         };
         assert_eq!(
@@ -584,7 +588,7 @@ async fn cache_hits_notify_accounting_once_and_propagate_its_failure(
     assert!(!key.is_empty());
     assert!(matches!(
         events.try_recv().unwrap(),
-        CallEvent::Execution(ExecutionEvent::ResultReady { facts }) if facts.source == ResultSource::Cache { key: key.clone() }
+        CallEvent::Execution(ExecutionEvent::ResultReady { facts }) if matches!(&facts.source, ResultSource::Cache { key: hit, .. } if hit == key)
     ));
     assert!(events.try_recv().is_err());
 }

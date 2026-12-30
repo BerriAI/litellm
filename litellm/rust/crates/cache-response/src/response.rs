@@ -8,7 +8,8 @@ use litellm_cache::{
 use serde_json::Value;
 
 use crate::{
-    CacheControls, CacheEntry, CacheKeyInput, PartialHits, ResponseCacheConfig, cache_key,
+    CacheControls, CacheEntry, CacheKeyInput, CachedResponse, PartialHits, ResponseCacheConfig,
+    cache_key,
 };
 
 #[derive(Clone)]
@@ -125,6 +126,15 @@ where
         request: &ResponseCacheRequest<B::Context>,
         now: Duration,
     ) -> Result<Option<Value>, Error> {
+        let hit = self.async_lookup_aged(request, now).await?;
+        Ok(hit.map(|hit| hit.response))
+    }
+
+    pub async fn async_lookup_aged(
+        &self,
+        request: &ResponseCacheRequest<B::Context>,
+        now: Duration,
+    ) -> Result<Option<CachedResponse>, Error> {
         if !request.controls.reads() {
             return Ok(None);
         }
@@ -137,7 +147,12 @@ where
             Err(Error::InvalidEntry(_)) => None,
             Err(error) => return Err(error),
         };
-        Ok(Self::fresh_or_miss(entry, now, request.max_age))
+        Ok(entry
+            .filter(|entry| entry.fresh(now, request.max_age))
+            .map(|entry| CachedResponse {
+                age: entry.age(now),
+                response: entry.response,
+            }))
     }
 
     /// `lookup` plus the similarity the semantic backend reports. Freshness applies to the

@@ -5,7 +5,8 @@ use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use bytes::Bytes;
 use futures_util::{StreamExt, future::BoxFuture};
 use litellm_cache_response::{
-    CacheScope, ResponseCacheConfig, ResponseCacheRequest, ResponseCacheService, ScopedCache,
+    CacheScope, CachedResponse, ResponseCacheConfig, ResponseCacheRequest, ResponseCacheService,
+    ScopedCache,
 };
 use litellm_host::{machine::HostServices, protocol::Reply};
 use serde_json::Value;
@@ -243,13 +244,20 @@ impl ResponseCacheService for HostCache {
         &'a self,
         _: &'a ResponseCacheRequest,
         _: Duration,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<Value>, litellm_cache::Error>> + Send + 'a>>
-    {
+    ) -> Pin<
+        Box<dyn Future<Output = Result<Option<CachedResponse>, litellm_cache::Error>> + Send + 'a>,
+    > {
         Box::pin(async move {
             self.services
                 .call(|reply| MessagesHostCall::Cache(CacheCall::Lookup { reply }))
                 .await
                 .map_err(litellm_cache::Error::unavailable)?
+                .map(|hit| {
+                    hit.map(|response| CachedResponse {
+                        response,
+                        age: None,
+                    })
+                })
         })
     }
 

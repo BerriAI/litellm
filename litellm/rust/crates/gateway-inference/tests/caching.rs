@@ -57,11 +57,19 @@ async fn messages_share_rust_cache(
     let first = support::post(app.clone(), path, request.clone()).await;
     assert_eq!(first.status(), 200);
     assert!(!first.headers().contains_key("x-litellm-cache-key"));
+    let first_age = first.headers().contains_key("x-litellm-cache-age");
     let first = to_bytes(first.into_body(), 4096).await.unwrap();
     let second = support::post(app.clone(), path, request.clone()).await;
     assert_eq!(second.status(), 200);
     let cache_key = second.headers().get("x-litellm-cache-key").unwrap().clone();
     assert!(!cache_key.as_bytes().is_empty());
+    assert!(!first_age, "a miss has no cached entry to tell the age of");
+    let age: f64 = second.headers()["x-litellm-cache-age"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((0.0..60.0).contains(&age), "{age}");
     let stored = cache
         .lookup(
             &ResponseCacheRequest::new(CacheKeyInput {

@@ -243,7 +243,7 @@ mod tests {
             headers[header::ACCESS_CONTROL_EXPOSE_HEADERS],
             "x-litellm-semantic-filter,x-litellm-semantic-filter-tools,x-litellm-adaptive-router-model,\
              x-litellm-applied-guardrails,x-litellm-guardrail-scan-id,x-litellm-guardrail-scan-metadata,\
-             x-litellm-cache-key"
+             x-litellm-cache-key,x-litellm-cache-age"
         );
     }
 }

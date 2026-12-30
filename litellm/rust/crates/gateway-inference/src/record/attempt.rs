@@ -76,7 +76,15 @@ impl AttemptRecord {
 
     pub fn cache_key(&self) -> Option<&str> {
         match self.source.as_ref()? {
-            ResultSource::Cache { key } => Some(key),
+            ResultSource::Cache { key, .. } => Some(key),
+            ResultSource::Provider | ResultSource::Host => None,
+        }
+    }
+
+    /// How long ago the cached response the attempt was served from was first written.
+    pub fn cache_age(&self) -> Option<Duration> {
+        match self.source.as_ref()? {
+            ResultSource::Cache { age, .. } => *age,
             ResultSource::Provider | ResultSource::Host => None,
         }
     }
@@ -116,6 +124,7 @@ impl AttemptRecord {
         Self {
             source: Some(ResultSource::Cache {
                 key: key.to_owned(),
+                age: None,
             }),
             ..Self::on(test_deployment("d1"))
         }
@@ -283,7 +292,7 @@ mod tests {
     #[case::a_cache_hit(
         false,
         false,
-        ResultSource::Cache { key: "k1".to_owned() },
+        ResultSource::Cache { key: "k1".to_owned(), age: None },
         (None, false, Vec::new(), Some("k1".to_owned()))
     )]
     #[tokio::test]

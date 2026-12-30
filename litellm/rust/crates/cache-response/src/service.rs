@@ -24,6 +24,14 @@ impl Default for ResponseCacheConfig {
     }
 }
 
+/// A response the cache served and how long ago its entry was first written, `None` when the entry
+/// does not say.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CachedResponse {
+    pub response: Value,
+    pub age: Option<Duration>,
+}
+
 pub trait ResponseCacheService: Send + Sync {
     fn config(&self) -> &ResponseCacheConfig;
 
@@ -35,7 +43,7 @@ pub trait ResponseCacheService: Send + Sync {
         &'a self,
         request: &'a ResponseCacheRequest,
         now: Duration,
-    ) -> CacheFuture<'a, Option<Value>>;
+    ) -> CacheFuture<'a, Option<CachedResponse>>;
 
     fn store<'a>(
         &'a self,
@@ -57,8 +65,8 @@ where
         &'a self,
         request: &'a ResponseCacheRequest,
         now: Duration,
-    ) -> CacheFuture<'a, Option<Value>> {
-        Box::pin(self.async_lookup(request, now))
+    ) -> CacheFuture<'a, Option<CachedResponse>> {
+        Box::pin(self.async_lookup_aged(request, now))
     }
 
     fn store<'a>(

@@ -144,4 +144,36 @@ impl CacheEntry {
                 && max_age.is_none_or(|age| now.as_secs_f64() - timestamp <= age.as_secs_f64())
         })
     }
+
+    /// How long before `now` the entry was first written, zero for one a host with a faster clock
+    /// wrote. `None` without a usable timestamp.
+    pub fn age(&self, now: Duration) -> Option<Duration> {
+        let written = self.timestamp.filter(|timestamp| timestamp.is_finite())?;
+        Duration::try_from_secs_f64((now.as_secs_f64() - written).max(0.0)).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::written_earlier(Some(50.0), Some(Duration::from_secs(52)))]
+    #[case::written_by_a_host_with_a_faster_clock(Some(110.0), Some(Duration::ZERO))]
+    #[case::without_a_timestamp(None, None)]
+    #[case::not_a_number(Some(f64::NAN), None)]
+    #[case::infinitely_old(Some(f64::NEG_INFINITY), None)]
+    #[case::older_than_a_duration_holds(Some(f64::MIN), None)]
+    fn an_entry_is_as_old_as_its_first_write_says(
+        #[case] timestamp: Option<f64>,
+        #[case] age: Option<Duration>,
+    ) {
+        let entry = CacheEntry {
+            timestamp,
+            response: Value::Null,
+        };
+        assert_eq!(entry.age(Duration::from_secs(102)), age);
+    }
 }
