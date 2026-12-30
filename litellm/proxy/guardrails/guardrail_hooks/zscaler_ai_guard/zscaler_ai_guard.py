@@ -69,7 +69,7 @@ class ZscalerAIGuard(CustomGuardrail):
             "ZSCALER_AI_GUARD_URL",
             "https://api.us1.zseclipse.net/v1/detection/execute-policy",
         )
-        self.policy_id = policy_id if policy_id is not None else int(os.getenv("ZSCALER_AI_GUARD_POLICY_ID", -1))
+        self.policy_id = policy_id if policy_id is not None else int(os.getenv("ZSCALER_AI_GUARD_POLICY_ID") or "-1")
         self.api_key = api_key or os.getenv("ZSCALER_AI_GUARD_API_KEY")
         self.send_user_api_key_alias = (
             send_user_api_key_alias

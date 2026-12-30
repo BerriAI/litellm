@@ -1075,3 +1075,29 @@ async def test_dashboard_lists_the_streaming_settings_for_zscaler() -> None:
 
     assert isinstance(zscaler, dict)
     assert set(zscaler["optional_params"]["fields"]) == _STREAMING_SETTINGS
+
+
+@pytest.mark.parametrize(
+    ("env_value", "explicit_policy_id", "expected_policy_id"),
+    [
+        (None, None, -1),
+        ("", None, -1),
+        ("42", None, 42),
+        ("42", 0, 0),
+    ],
+    ids=["unset", "empty", "numeric", "explicit_zero_overrides_env"],
+)
+def test_policy_id_env_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+    env_value: str | None,
+    explicit_policy_id: int | None,
+    expected_policy_id: int,
+) -> None:
+    if env_value is None:
+        monkeypatch.delenv("ZSCALER_AI_GUARD_POLICY_ID", raising=False)
+    else:
+        monkeypatch.setenv("ZSCALER_AI_GUARD_POLICY_ID", env_value)
+
+    guardrail: Final = ZscalerAIGuard(api_key="test_api_key", policy_id=explicit_policy_id)
+
+    assert guardrail.policy_id == expected_policy_id
