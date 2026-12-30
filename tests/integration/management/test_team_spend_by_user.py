@@ -2,23 +2,28 @@ import json
 import os
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final
 
 import httpx
 import jwt
+import psycopg
 import pytest
 import yaml
 from cryptography.hazmat.primitives.asymmetric import rsa
 from pydantic import JsonValue
+from redis import Redis
 
-from litellm.constants import PTU_SENTINEL_API_KEY
+from litellm.constants import PTU_SENTINEL_API_KEY, REDIS_DAILY_TEAM_SPEND_UPDATE_BUFFER_KEY
 from litellm.proxy._types import LiteLLM_UserTable
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
+from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, build_bulk_upsert, merge_by_conflict_key
 from litellm.proxy.management_endpoints.team_endpoints import OLD_DAYS_READ_TIMEOUT
 from tests.integration._support.actors import Actor
 from tests.integration._support.client import (
@@ -47,7 +52,8 @@ from tests.integration._support.daily_activity import (
 )
 from tests.integration._support.database import read_rows, write_rows
 from tests.integration._support.openai_wire import answering_model_discovery, chat_reply
-from tests.integration._support.process import owned_proxy
+from tests.integration._support.process import OwnedState, owned_proxy
+from tests.integration._support.redis_process import owned_redis
 from tests.integration._support.timing import assert_enforced_within, timed
 from tests.integration._support.wire import Reply, Request, wire_server
 
@@ -167,6 +173,11 @@ STORE_NO_USER_LIKE_AN_OLDER_RELEASE: Final = (
     'UPDATE "LiteLLM_DailyTeamSpend" SET sole_user_id = NULL WHERE team_id = %s'
 )
 ROWS_OF_TEAM: Final = 'SELECT COUNT(*)::int AS rows FROM "LiteLLM_DailyTeamSpend" WHERE team_id = %s'
+STORED_USERS: Final = (
+    'SELECT model, sole_user_id, SUM(api_requests)::int AS requests FROM "LiteLLM_DailyTeamSpend"'
+    " WHERE team_id = %s GROUP BY model, sole_user_id ORDER BY model"
+)
+DELIVERIES: Final = 'SELECT COUNT(*)::int AS deliveries FROM "LiteLLM_SpendLogDelivery"'
 LOG_REQUESTS: Final = (
     'INSERT INTO "LiteLLM_SpendLogs" (request_id, call_type, api_key, "startTime", "endTime", team_id, "user", spend,'
     " prompt_tokens, completion_tokens, total_tokens, status)"
@@ -255,6 +266,14 @@ def _insert_rows_storing_a_user(rows: Sequence[DailyRow], user: str = "") -> Non
 
 def _daily_total(team: str, key: str, day: str, requests: int, model: str = "gpt-4o-mini") -> DailyRow:
     return replace(_requests_of_key(TEAM_SPEND, "team_id", team, key, requests), date=day, model=model)
+
+
+def _store_savings_like_the_proxy(team: str, key: str, day: str) -> None:
+    savings: Final = {"team_id": team, "date": day, "api_key": key, "model": "router", "autorouter_savings_spend": 0.5}
+    table: Final = DAILY_SPEND_TABLES["team"]
+    statement, params = build_bulk_upsert(table, merge_by_conflict_key(table, (savings,)))
+    with psycopg.connect(os.environ["DATABASE_URL"]) as connection:
+        psycopg.RawCursor(connection).execute(statement.encode(), params)
 
 
 def _log_requests(
@@ -629,12 +648,33 @@ def test_spend_of_users_who_sign_in_without_a_key_is_reported_under_each_user(
     assert own == [pytest.approx(_served(team, once, 1))]
 
 
-def _config_with_mapped_users(directory: Path) -> Path:
+def _config_with_mapped_users(directory: Path, extra: Mapping[str, JsonValue] = MappingProxyType({})) -> Path:
     shipped: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
     path: Final = directory / "shared_key_team_spend_by_user.yaml"
-    settings: Final = {**shipped["general_settings"], "user_header_mappings": USER_HEADER_MAPPINGS}
+    settings: Final = {**shipped["general_settings"], "user_header_mappings": USER_HEADER_MAPPINGS, **extra}
     path.write_text(yaml.safe_dump({**shipped, "general_settings": settings}))
     return path
+
+
+@contextmanager
+def _private_proxy(
+    gateway: Gateway, directory: Path, environment: pytest.MonkeyPatch, settings: Mapping[str, JsonValue]
+) -> Iterator[tuple[Gateway, Redis]]:
+    with (
+        owned_redis(directory) as cache,
+        Redis(host=cache.host, port=cache.port) as redis,
+        owned_proxy(
+            gateway,
+            directory,
+            {"REDIS_HOST": cache.host, "REDIS_PORT": str(cache.port), "PROXY_BATCH_WRITE_AT": "2"},
+            config=_config_with_mapped_users(directory, settings),
+            state=OwnedState.PRIVATE,
+        ) as owned,
+        environment.context() as patched,
+    ):
+        assert owned.database_url is not None
+        patched.setenv("DATABASE_URL", owned.database_url)
+        yield owned, redis
 
 
 def _chat_as(proxy: Gateway, model: str, key: str, user: str) -> None:
@@ -796,7 +836,7 @@ def test_old_usage_without_a_spend_log_stays_under_the_key_owner(
     "logged,expected",
     [
         pytest.param({"first": 2, "second": 3}, {"first": 2, "second": 3}, id="logs_kept"),
-        pytest.param({"second": 1}, {"first": 3, "second": 1, "owner": 1}, id="logs_partly_deleted"),
+        pytest.param({"second": 1}, {"first": 3, "owner": 2}, id="logs_partly_deleted"),
         pytest.param({}, {"first": 3, "owner": 2}, id="logs_deleted"),
     ],
 )
@@ -817,46 +857,46 @@ def test_a_key_both_releases_wrote_on_the_upgrade_day_is_split_from_its_spend_lo
 
 
 @pytest.mark.parametrize(
-    "logged,shown",
+    "named_by_a_row,logged,shown",
     [
         pytest.param(
+            ("alice", "bob"),
             {"alice": (10, 0), "bob": (1, 3)},
-            {"alice": (10, 0, 10, 0.5), "bob": (4, 1, 3, 1.0), "owner": (10, 9, 1, 8.5)},
-            id="stored_rows_hold_as_many_requests",
-        ),
-        pytest.param(
-            {"alice": (9, 0), "bob": (1, 0)},
             {"alice": (10, 0, 10, 0.5), "bob": (2, 2, 0, 0.5), "owner": (12, 8, 4, 9.0)},
-            id="stored_rows_hold_more_requests",
+            id="rows_that_name_users_stay_as_they_are",
         ),
         pytest.param(
+            ("alice", "bob"),
             {"alice": (3, 8), "carol": (12, 0)},
-            {"alice": (11, 3, 8, 2.75), "bob": (2, 2, 0, 0.5), "carol": (12, 12, 0, 3.0), "owner": (0, 0, 0, 3.75)},
-            id="each_source_for_some_users",
+            {"alice": (10, 0, 10, 0.5), "bob": (2, 2, 0, 0.5), "owner": (12, 8, 4, 9.0)},
+            id="the_logs_name_nobody_next_to_them",
+        ),
+        pytest.param(
+            (),
+            {"alice": (9, 0), "carol": (1, 0)},
+            {"alice": (9, 9, 0, 2.25), "carol": (1, 1, 0, 0.25), "owner": (2, 0, 2, 6.5)},
+            id="the_logs_name_users_when_no_row_does",
         ),
     ],
 )
 def test_partly_deleted_logs_show_only_results_that_fit_together(
     gateway: Gateway,
     scenario: Scenario,
+    named_by_a_row: tuple[str, ...],
     logged: Mapping[str, tuple[int, int]],
     shown: Mapping[str, tuple[int, int, int, float]],
 ) -> None:
     team: Final = _team_with_old_usage(scenario)
     members: Final = {name: _member(scenario, team) for name in ("owner", "alice", "bob", "carol")}
     key: Final = members["owner"].stored_key
-    of_nobody, of_alice, of_bob = (
-        replace(
-            _daily_total(team, key, OLD_DAY, succeeded + failed, model),
-            successful_requests=succeeded,
-            failed_requests=failed,
-            spend=spend,
-        )
-        for model, succeeded, failed, spend in (("nobody", 8, 4, 9.0), ("alice", 0, 10, 0.5), ("bob", 2, 0, 0.5))
-    )
-    insert_daily_rows((of_nobody,))
-    _insert_rows_storing_a_user((of_alice,), members["alice"].user)
-    _insert_rows_storing_a_user((of_bob,), members["bob"].user)
+    of_nobody: Final = _daily_total(team, key, OLD_DAY, 12, "nobody")
+    insert_daily_rows((replace(of_nobody, successful_requests=8, failed_requests=4, spend=9.0),))
+    results_of_row: Final = {"alice": (0, 10), "bob": (2, 0)}
+    for name in named_by_a_row:
+        succeeded, failed = results_of_row[name]
+        row: DailyRow = _daily_total(team, key, OLD_DAY, succeeded + failed, name)
+        results: DailyRow = replace(row, successful_requests=succeeded, failed_requests=failed, spend=0.5)
+        _insert_rows_storing_a_user((results,), members[name].user)
     for name, (succeeded, failed) in logged.items():
         _log_requests(team, key, OLD_DAY, {members[name].user: succeeded})
         _log_requests(team, key, OLD_DAY, {members[name].user: failed}, status="failure")
@@ -865,6 +905,57 @@ def test_partly_deleted_logs_show_only_results_that_fit_together(
         row["user_id"]: tuple(row[name] for name in ("api_requests", "successful_requests", "failed_requests", "spend"))
         for row in rows
     } == {members[name].user: pytest.approx(counters) for name, counters in shown.items()}
+
+
+def test_partly_deleted_logs_never_count_a_request_twice(gateway: Gateway, scenario: Scenario) -> None:
+    team: Final = _team_with_old_usage(scenario)
+    owner: Final = _member(scenario, team)
+    alice: Final = _member(scenario, team)
+    bob: Final = _member(scenario, team)
+    insert_daily_rows((_daily_total(team, owner.stored_key, UPGRADE_DAY, 4, "only-bob"),))
+    alices_five_and_two_an_old_pod_added_for_bob: Final = _daily_total(team, owner.stored_key, UPGRADE_DAY, 7, "both")
+    _insert_rows_storing_a_user((alices_five_and_two_an_old_pod_added_for_bob,), alice.user)
+    _log_requests(team, owner.stored_key, UPGRADE_DAY, {alice.user: 2, bob.user: 6})
+    rows: Final = _reported(_spend_by_user(gateway, (team,), UPGRADE_DAY, UPGRADE_DAY))
+    assert rows == [
+        pytest.approx(_seeded(team, alice.user, alice.email, 7)),
+        pytest.approx(_seeded(team, owner.user, owner.email, 4)),
+    ]
+
+
+def test_a_row_that_only_holds_savings_shows_nobody(gateway: Gateway, scenario: Scenario) -> None:
+    team: Final = _team_with_old_usage(scenario)
+    team_with_savings_only: Final = _team_with_old_usage(scenario)
+    owner: Final = _member(scenario, team)
+    user: Final = _member(scenario, team)
+    _insert_rows_storing_a_user((_daily_total(team, owner.stored_key, NEW_DAY, 2),), user.user)
+    insert_daily_rows((_daily_total(team, "", OLD_DAY, 1),))
+    for saving_team in (team, team_with_savings_only):
+        _store_savings_like_the_proxy(saving_team, owner.stored_key, NEW_DAY)
+    answers: Final = tuple(
+        _reported(_spend_by_user(gateway, (asked,), start, NEW_DAY))
+        for asked, start in ((team, NEW_DAY), (team, OLD_DAY), (team_with_savings_only, OLD_DAY))
+    )
+    assert answers == (
+        [pytest.approx(_seeded(team, user.user, user.email, 2))],
+        [pytest.approx(_seeded(team, user.user, user.email, 2)), pytest.approx(_seeded(team, "", None, 1))],
+        [],
+    )
+
+
+def test_a_row_with_any_kind_of_usage_stays_on_the_card(gateway: Gateway, scenario: Scenario) -> None:
+    team: Final = _team_with_old_usage(scenario)
+    member: Final = _member(scenario, team)
+    nothing: Final = _daily_total(team, member.stored_key, NEW_DAY, 0)
+    rows_of_one_kind: Final = (
+        replace(nothing, successful_requests=1),
+        replace(nothing, prompt_tokens=10),
+        replace(nothing, completion_tokens=5),
+        replace(nothing, spend=SPEND_OF_A_SEEDED_ROW),
+    )
+    _insert_rows_storing_a_user(tuple(replace(row, model=f"kind-{i}") for i, row in enumerate(rows_of_one_kind)))
+    rows: Final = _reported(_spend_by_user(gateway, (team,), NEW_DAY, NEW_DAY))
+    assert rows == [pytest.approx(_seeded(team, member.user, member.email, 1))]
 
 
 def test_a_rounding_difference_between_logs_and_daily_usage_shows_no_row(gateway: Gateway, scenario: Scenario) -> None:
@@ -979,3 +1070,177 @@ def test_old_days_stay_under_the_key_owner_when_the_spend_logs_do_not_answer_in_
     ]
     assert _older_usage_by_key_owner(answer.value) is True
     assert_enforced_within(answer.seconds, configured=OLD_DAYS_READ_TIMEOUT.total_seconds(), slack=10)
+
+
+@pytest.mark.parametrize(
+    "settings,through_redis,deliveries",
+    [
+        pytest.param({"use_redis_transaction_buffer": True}, True, 0, id="redis_buffer"),
+        pytest.param({"use_spend_logs_ledger": True}, False, 4, id="spend_logs_ledger"),
+    ],
+)
+def test_each_way_to_store_team_usage_names_a_user_until_another_one_shares_the_row(
+    gateway: Gateway,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    settings: Mapping[str, JsonValue],
+    through_redis: bool,
+    deliveries: int,
+) -> None:
+    with (
+        wire_server(answering_model_discovery(_answer)) as wire,
+        _private_proxy(gateway, tmp_path, monkeypatch, settings) as (owned, redis),
+        owned.scenario() as scenario,
+        redis.pubsub() as buffer_events,
+    ):
+        redis.config_set("notify-keyspace-events", "Kl")
+        buffer_events.subscribe(f"__keyspace@0__:{REDIS_DAILY_TEAM_SPEND_UPDATE_BUFFER_KEY}")
+        shared_model: Final = _priced_model(scenario, wire.url)
+        own_model: Final = _priced_model(scenario, wire.url, "openai/gpt-4o")
+        team: Final = scenario.team(models=[shared_model, own_model])
+        owner: Final = _member(scenario, team)
+        first: Final = _member(scenario, team)
+        second: Final = _member(scenario, team)
+        _chat_as(owned, shared_model, owner.key, first.user)
+        _rolled_up(team, 1)
+        _chat_as(owned, shared_model, owner.key, second.user)
+        _chat_as(owned, own_model, owner.key, first.user)
+        _chat_as(owned, own_model, owner.key, first.user)
+        _rolled_up(team, 4)
+        _delete_spend_logs_once_logged(team, 4)
+        answer: Final = _spend_by_user(owned, (team,), *_around_today())
+        assert sorted(_reported(answer), key=lambda row: str(row["user_id"])) == [
+            pytest.approx(_served(team, member, 2)) for member in sorted((owner, first), key=lambda member: member.user)
+        ]
+        stored: Final = {(row["sole_user_id"], row["requests"]) for row in read_rows(STORED_USERS, (team,))}
+        delivered: Final = read_rows(DELIVERIES, ())
+        events: Final = frozenset(
+            message["data"] for message in iter(lambda: buffer_events.get_message(timeout=1), None)
+        )
+    assert _older_usage_by_key_owner(answer) is False
+    assert stored == {("", 2), (first.user, 2)}
+    assert (b"rpush" in events, delivered) == (through_redis, [{"deliveries": deliveries}])
+
+
+def test_usage_an_older_pod_queued_in_redis_is_counted_once_and_named_after_nobody(
+    gateway: Gateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with (
+        _private_proxy(gateway, tmp_path, monkeypatch, {"use_redis_transaction_buffer": True}) as (owned, redis),
+        owned.scenario() as scenario,
+    ):
+        team: Final = scenario.team()
+        owner: Final = _member(scenario, team)
+        user: Final = _member(scenario, team)
+        today: Final = datetime.now(UTC).strftime("%Y-%m-%d")
+        queued_by_an_older_pod: Final = {
+            "team_id": team,
+            "date": today,
+            "api_key": owner.stored_key,
+            "model": "gpt-4o-mini",
+            "model_group": "gpt-4o-mini",
+            "custom_llm_provider": "openai",
+            "mcp_namespaced_tool_name": "",
+            "endpoint": "/chat/completions",
+            "prompt_tokens": 20,
+            "completion_tokens": 10,
+            "spend": 0.5,
+            "api_requests": 2,
+            "successful_requests": 2,
+            "failed_requests": 0,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+        }
+        _log_requests(team, owner.stored_key, today, {user.user: 2})
+        redis.rpush(REDIS_DAILY_TEAM_SPEND_UPDATE_BUFFER_KEY, json.dumps({"older-key": queued_by_an_older_pod}))
+        _rolled_up(team, 2)
+        answer: Final = _spend_by_user(owned, (team,), *_around_today())
+        assert _reported(answer) == [pytest.approx(_seeded(team, owner.user, owner.email, 2))]
+        stored: Final = read_rows(STORED_USERS, (team,))
+    assert _older_usage_by_key_owner(answer) is False
+    assert stored == [{"model": "gpt-4o-mini", "sole_user_id": "", "requests": 2}]
+
+
+def test_a_spend_log_read_that_fails_shows_old_days_under_the_key_owner_until_it_works_again(
+    gateway: Gateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _private_proxy(gateway, tmp_path, monkeypatch, {}) as (owned, _redis), owned.scenario() as scenario:
+        team: Final = scenario.team()
+        owner: Final = _member(scenario, team)
+        user: Final = _member(scenario, team)
+        insert_daily_rows((_daily_total(team, owner.stored_key, OLD_DAY, 3), _daily_total(team, "", OLD_DAY, 2)))
+        _log_requests(team, owner.stored_key, OLD_DAY, {user.user: 3})
+        _log_requests(team, "", OLD_DAY, {user.user: 2})
+        write_rows('ALTER TABLE "LiteLLM_SpendLogs" RENAME COLUMN prompt_tokens TO moved_prompt_tokens', ())
+        try:
+            failed: Final = _spend_by_user(owned, (team,), OLD_DAY, OLD_DAY)
+        finally:
+            write_rows('ALTER TABLE "LiteLLM_SpendLogs" RENAME COLUMN moved_prompt_tokens TO prompt_tokens', ())
+        works_again: Final = _spend_by_user(owned, (team,), OLD_DAY, OLD_DAY)
+    assert _reported(failed) == [
+        pytest.approx(_seeded(team, owner.user, owner.email, 3)),
+        pytest.approx(_seeded(team, "", None, 2)),
+    ]
+    assert _older_usage_by_key_owner(failed) is True
+    assert _reported(works_again) == [pytest.approx(_seeded(team, user.user, user.email, 5))]
+    assert _older_usage_by_key_owner(works_again) is False
+
+
+def test_a_plain_member_never_reads_teammates_while_old_days_show_under_the_key_owner(
+    gateway: Gateway, scenario: Scenario
+) -> None:
+    team: Final = _team_with_old_usage(scenario)
+    owner: Final = _member(scenario, team)
+    member: Final = _member(scenario, team)
+    insert_daily_rows((_daily_total(team, owner.stored_key, OLD_DAY, 3), _daily_total(team, "", OLD_DAY, 2)))
+    _log_requests(team, owner.stored_key, OLD_DAY, {member.user: 3})
+    _log_requests(team, "", OLD_DAY, {member.user: 2})
+    with locked_table(SPEND_LOGS_TABLE):
+        of_member: Final = _spend_by_user(gateway, (team,), OLD_DAY, OLD_DAY, key=member.key)
+        of_owner: Final = _spend_by_user(gateway, (team,), OLD_DAY, OLD_DAY, key=owner.key)
+    assert _reported(of_member) == []
+    assert _older_usage_by_key_owner(of_member) is True
+    assert _reported(of_owner) == [pytest.approx(_seeded(team, owner.user, owner.email, 3))]
+    assert _older_usage_by_key_owner(of_owner) is True
+
+
+def test_old_days_of_several_teams_that_used_one_key_are_split_per_team(gateway: Gateway, scenario: Scenario) -> None:
+    first_team: Final = _team_with_old_usage(scenario)
+    second_team: Final = _team_with_old_usage(scenario)
+    owner: Final = _member(scenario, first_team)
+    alice: Final = _member(scenario, first_team)
+    bob: Final = _member(scenario, second_team)
+    insert_daily_rows(
+        (
+            _daily_total(first_team, owner.stored_key, OLD_DAY, 3),
+            _daily_total(first_team, "", OLD_DAY, 2),
+            _daily_total(second_team, owner.stored_key, OLD_DAY, 2),
+        )
+    )
+    _insert_rows_storing_a_user((_daily_total(second_team, "", OLD_DAY, 4),))
+    _log_requests(first_team, owner.stored_key, OLD_DAY, {alice.user: 2, owner.user: 1})
+    _log_requests(first_team, "", OLD_DAY, {bob.user: 2})
+    _log_requests(second_team, owner.stored_key, OLD_DAY, {bob.user: 1})
+    _log_requests(second_team, "", OLD_DAY, {alice.user: 4})
+    answer: Final = _spend_by_user(gateway, (first_team, second_team), OLD_DAY, OLD_DAY)
+    assert _requests_per_user(_reported(answer)) == {
+        (first_team, alice.user): 2,
+        (first_team, owner.user): 1,
+        (first_team, bob.user): 2,
+        (second_team, bob.user): 1,
+        (second_team, owner.user): 1,
+        (second_team, ""): 4,
+    }
+    assert _older_usage_by_key_owner(answer) is False
+
+
+@pytest.mark.parametrize("logged_user", ["", None], ids=["empty_user", "null_user"])
+def test_old_usage_of_a_key_whose_logs_name_nobody_has_no_user(
+    gateway: Gateway, scenario: Scenario, logged_user: str | None
+) -> None:
+    team: Final = _team_with_old_usage(scenario)
+    owner: Final = _member(scenario, team)
+    insert_daily_rows((_daily_total(team, owner.stored_key, OLD_DAY, 2),))
+    _log_requests(team, owner.stored_key, OLD_DAY, {logged_user: 2})
+    rows: Final = _reported(_spend_by_user(gateway, (team,), OLD_DAY, OLD_DAY))
+    assert rows == [pytest.approx(_seeded(team, "", None, 2))]

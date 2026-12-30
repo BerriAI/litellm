@@ -20054,9 +20054,11 @@ export interface paths {
          *     Usage that names no user, or that several users of one key share on the same day and model, goes to the key's
          *     current owner. Without an owner it shares one row with an empty user id.
          *
-         *     Days recorded before the user was stored are split per request from the spend logs that still exist. The rest of
-         *     those days goes to the key's current owner, and so do the whole days when the spend logs take too long to read,
-         *     which `older_usage_by_key_owner` reports.
+         *     For days recorded before the proxy stored users, the card uses the spend logs to name each request's user.
+         *     A request without a user in the logs keeps an empty user id. If only some logs remain for a key and day and a
+         *     daily row already names a user, the card keeps the daily rows to avoid counting requests twice. Otherwise,
+         *     usage missing from the logs goes to the key's current owner. If the log query fails or times out, the card
+         *     uses the daily rows and sets `older_usage_by_key_owner`.
          *
          *     Proxy admins may query any team. Team admins and members holding the
          *     `/team/daily/activity` permission see every user of the requested teams;

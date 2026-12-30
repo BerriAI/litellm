@@ -18788,11 +18788,11 @@ async def test_get_team_spend_by_user_names_the_users_of_old_days_from_the_spend
     _team_spend_by_user_database(
         mock_db_client, teams=[alpha], key_spend=(), keys=[_team_spend_by_user_key("sk-shared", "olga")]
     )
-    of_keys = [
+    with_logs = [
         _team_key_spend("team-alpha", "", 0.5, 2, user_id="alice"),
         _team_key_spend("team-alpha", "sk-shared", 0.25, 1),
+        _team_key_spend("team-alpha", "", 0.375, 1, user_id="bob"),
     ]
-    of_no_key = [_team_key_spend("team-alpha", "", 0.375, 1, user_id="bob")]
 
     async def answer(sql: str, teams: tuple[str, ...], start: str, end: str, *keys: object) -> list[dict[str, object]]:
         record_db_io()
@@ -18801,7 +18801,7 @@ async def test_get_team_spend_by_user_names_the_users_of_old_days_from_the_spend
         reads_every_old_day = "'2026-09-01'" in sql and "'2026-09-03'" in sql
         if not reads_every_old_day or (teams, start, end) != (("team-alpha",), "2026-09-01", "2026-09-04"):
             return []
-        return of_keys if keys == (("sk-shared",),) else of_no_key
+        return with_logs if keys == (("sk-shared",),) else []
 
     mock_db_client.read_db.tx = MagicMock(
         side_effect=lambda **_: RecordingReadTransaction(AsyncMock(side_effect=answer))
@@ -18820,7 +18820,6 @@ async def test_get_team_spend_by_user_names_the_users_of_old_days_from_the_spend
     assert response.older_usage_by_key_owner is False
     assert sorted(await postgres_span_names()) == [
         "postgres.select LiteLLM_DailyTeamSpend",
-        "postgres.select LiteLLM_SpendLogs",
         "postgres.select LiteLLM_SpendLogs",
     ]
 

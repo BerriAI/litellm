@@ -8081,12 +8081,10 @@ def aggregated_date_range_error(start_date: str | None, end_date: str | None) ->
     return None
 
 
-_FROM_AN_OLD_RELEASE_SQL: Final = """
-    sole_user_id IS NULL AND (api_requests > 0 OR prompt_tokens > 0 OR completion_tokens > 0 OR spend > 0)
-"""
 _TEAM_DAILY_ROWS_SQL: Final = f"""
     FROM "LiteLLM_DailyTeamSpend"
     WHERE team_id = ANY($1::text[]) AND date >= $2 AND date <= $3 AND api_key <> '{PTU_SENTINEL_API_KEY}'
+        AND (api_requests > 0 OR prompt_tokens > 0 OR completion_tokens > 0 OR spend > 0)
 """
 _TEAM_USER_SPEND_SQL: Final = f"""
     SELECT
@@ -8099,8 +8097,8 @@ _TEAM_USER_SPEND_SQL: Final = f"""
         SUM(api_requests)::bigint AS api_requests,
         SUM(successful_requests)::bigint AS successful_requests,
         SUM(failed_requests)::bigint AS failed_requests,
-        MIN(date) FILTER (WHERE {_FROM_AN_OLD_RELEASE_SQL}) AS first_old_day,
-        MAX(date) FILTER (WHERE {_FROM_AN_OLD_RELEASE_SQL}) AS last_old_day
+        MIN(date) FILTER (WHERE sole_user_id IS NULL) AS first_old_day,
+        MAX(date) FILTER (WHERE sole_user_id IS NULL) AS last_old_day
     {_TEAM_DAILY_ROWS_SQL}
     GROUP BY 1, 2, 3
 """
@@ -8119,54 +8117,63 @@ def _each_counter(expression: str, name: str = "{0}") -> str:
     return ", ".join(f"{expression.format(counter)} AS {name.format(counter)}" for counter in _COUNTERS)
 
 
-def _team_user_spend_with_logs_sql(first: date, last: date, daily_keys: str, logged_keys: str) -> str:
-    """
-    The rows of _TEAM_USER_SPEND_SQL, where the logs name the users of each day and key an old release wrote to. When
-    logs are missing, a user has the logged or the stored counters, whichever hold more requests. What the daily rows
-    hold beyond that stays with the key.
-
-    Dates and the empty key are no parameters, since the plan Postgres caches without them skips the key index.
-    """
+def _logged_usage_sql(first: date, last: date, api_key: str) -> str:
     return f"""
-    WITH usage AS (
-        SELECT
-            team_id, date, api_key, user_id,
-            BOOL_OR(NOT is_log) AS is_stored,
-            BOOL_OR(BOOL_OR(from_old_release)) OVER key_and_day AS from_logs,
-            SUM(SUM(api_requests) FILTER (WHERE is_log)) OVER key_and_day
-                >= SUM(SUM(api_requests) FILTER (WHERE NOT is_log)) OVER key_and_day AS all_logged,
-            {_each_counter("COALESCE(SUM({0}::float) FILTER (WHERE NOT is_log), 0)")},
-            {_each_counter("COALESCE(SUM({0}::float) FILTER (WHERE is_log), 0)", "logged_{0}")}
-        FROM (
-            SELECT
-                team_id, date, api_key, COALESCE(sole_user_id, '') AS user_id,
-                {_FROM_AN_OLD_RELEASE_SQL} AS from_old_release, FALSE AS is_log, {", ".join(_COUNTERS)}
-            {_TEAM_DAILY_ROWS_SQL} AND {daily_keys}
             UNION ALL
             SELECT
-                team_id, to_char("startTime", 'YYYY-MM-DD'), api_key, COALESCE("user", ''), FALSE, TRUE,
+                team_id COLLATE "C", to_char("startTime"::date, 'YYYY-MM-DD') COLLATE "C", api_key COLLATE "C",
+                COALESCE("user", '') COLLATE "C", FALSE, TRUE,
                 SUM(spend), SUM(prompt_tokens), SUM(completion_tokens), COUNT(*),
                 COUNT(*) FILTER (WHERE status IS DISTINCT FROM 'failure'), COUNT(*) FILTER (WHERE status = 'failure')
             FROM "LiteLLM_SpendLogs"
             WHERE team_id = ANY($1::text[])
                 AND "startTime" >= '{first.isoformat()}'::timestamp
                 AND "startTime" < '{last.isoformat()}'::timestamp + INTERVAL '1 day'
-                AND api_key {logged_keys}
-            GROUP BY 1, 2, 3, 4
+                AND api_key {api_key}
+            GROUP BY api_key COLLATE "C", "startTime"::date, COALESCE("user", '') COLLATE "C", team_id COLLATE "C"
+    """
+
+
+def _team_user_spend_with_logs_sql(first: date, last: date, api_keys: Sequence[str]) -> str:
+    """
+    The rows of _TEAM_USER_SPEND_SQL, where the logs name the users of each day and key an old release wrote to. What
+    the daily rows hold beyond the logs stays with the key. When logs are missing and a daily row names a user, the
+    daily rows stay as they are, since that row can hold requests of somebody else that the logs count again.
+
+    Each of ``api_keys`` is read on its own, since one read of keyed and keyless logs would scan the whole table.
+    Dates and the empty key are no parameters, since the plan Postgres caches without them skips the key index.
+    Sorting is most of the work, so it uses the "C" collation and starts with the key, which differs the most.
+    """
+    return f"""
+    WITH usage AS (
+        SELECT
+            *,
+            BOOL_OR(from_old_release) OVER key_and_day AND (
+                NOT BOOL_OR(NOT is_log AND user_id <> '') OVER key_and_day
+                OR SUM(CASE WHEN is_log THEN -api_requests ELSE api_requests END) OVER key_and_day <= 0
+            ) AS from_logs,
+            ROW_NUMBER() OVER key_and_day AS place,
+            {_each_counter("SUM(CASE WHEN is_log THEN -{0} ELSE {0} END) OVER key_and_day", "unlogged_{0}")}
+        FROM (
+            SELECT
+                team_id COLLATE "C" AS team_id, date COLLATE "C" AS date, api_key COLLATE "C" AS api_key,
+                COALESCE(sole_user_id, '') COLLATE "C" AS user_id,
+                sole_user_id IS NULL AS from_old_release, FALSE AS is_log, {_each_counter("{0}::float")}
+            {_TEAM_DAILY_ROWS_SQL}
+            {"".join(_logged_usage_sql(first, last, api_key) for api_key in api_keys)}
         ) AS daily_and_logged
-        GROUP BY 1, 2, 3, 4
-        WINDOW key_and_day AS (PARTITION BY team_id, date, api_key)
-    ), chosen AS (
-        SELECT *, from_logs AND (user_id = '' OR all_logged OR logged_api_requests > api_requests) AS use_logs
+        WINDOW key_and_day AS (
+            PARTITION BY api_key, date, team_id
+            ORDER BY is_log ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+        )
+    ), shown AS (
+        SELECT
+            team_id, from_logs AND NOT is_log AS is_left_over,
+            CASE WHEN from_logs AND NOT is_log THEN '' ELSE user_id END AS user_id,
+            CASE WHEN is_log OR (user_id <> '' AND NOT from_logs) THEN '' ELSE api_key END AS api_key,
+            {_each_counter("CASE WHEN from_logs AND NOT is_log THEN GREATEST(unlogged_{0}, 0) ELSE {0} END")}
         FROM usage
-    ), named AS (
-        SELECT *, {_each_counter("CASE WHEN use_logs THEN logged_{0} ELSE {0} END", "named_{0}")}
-        FROM chosen
-    ), left_over AS (
-        SELECT team_id, api_key, {_each_counter("GREATEST(SUM({0}) - SUM(named_{0}), 0)")}
-        FROM named
-        WHERE from_logs
-        GROUP BY team_id, api_key, date
+        WHERE is_log = from_logs OR (from_logs AND place = 1)
     )
     SELECT
         team_id, user_id, api_key,
@@ -8174,23 +8181,14 @@ def _team_user_spend_with_logs_sql(first: date, last: date, daily_keys: str, log
         SUM(prompt_tokens)::bigint AS prompt_tokens,
         SUM(completion_tokens)::bigint AS completion_tokens,
         SUM(api_requests)::bigint AS api_requests,
-        SUM(successful_requests)::bigint AS successful_requests,
-        SUM(failed_requests)::bigint AS failed_requests
-    FROM (
-        SELECT
-            team_id, user_id, CASE WHEN user_id = '' AND NOT from_logs THEN api_key ELSE '' END AS api_key,
-            named_spend AS spend, named_prompt_tokens AS prompt_tokens, named_completion_tokens AS completion_tokens,
-            named_api_requests AS api_requests, named_successful_requests AS successful_requests,
-            named_failed_requests AS failed_requests
-        FROM named
-        WHERE CASE WHEN use_logs THEN logged_api_requests > 0 ELSE is_stored END
-        UNION ALL
-        SELECT
-            team_id, '', api_key, spend, prompt_tokens, completion_tokens, api_requests,
-            api_requests - LEAST(failed_requests, api_requests), LEAST(failed_requests, api_requests)
-        FROM left_over
-        WHERE spend > 0.000001 OR prompt_tokens > 0 OR completion_tokens > 0 OR api_requests > 0
-    ) AS spend_of_users
+        SUM(
+            CASE WHEN is_left_over THEN GREATEST(api_requests - failed_requests, 0) ELSE successful_requests END
+        )::bigint AS successful_requests,
+        SUM(
+            CASE WHEN is_left_over THEN LEAST(failed_requests, api_requests) ELSE failed_requests END
+        )::bigint AS failed_requests
+    FROM shown
+    WHERE NOT is_left_over OR spend > 0.000001 OR prompt_tokens > 0 OR completion_tokens > 0 OR api_requests > 0
     GROUP BY 1, 2, 3
     """
 
@@ -8225,30 +8223,22 @@ async def _spend_with_old_days(
     days: Final = tuple(filter(None, chain.from_iterable((row["first_old_day"], row["last_old_day"]) for row in old)))
     keys: Final = tuple(sorted(frozenset(row["api_key"] for row in old if row["api_key"])))
     has_keyless: Final = any(not row["api_key"] for row in old)
-
-    async def read(daily_keys: str, logged_keys: str, *params: object) -> Sequence[Mapping[str, object]]:
-        async with db_span("daily_activity_query", "LiteLLM_SpendLogs"):
-            return await query_raw_within_statement_timeout(
-                prisma_client,
-                _team_user_spend_with_logs_sql(min(days), max(days), daily_keys, logged_keys),
-                teams,
-                start_date,
-                end_date,
-                *params,
-                what="Users of older days",
-                timeout=OLD_DAYS_READ_TIMEOUT,
-            )
-
+    api_keys: Final = (*(("= ANY($4::text[])",) if keys else ()), *(("= ''",) if has_keyless else ()))
     try:
-        # One read of both would scan the whole table for the keyed usage too, since no index helps an empty key.
-        answers: Final = await asyncio.gather(
-            *((read("api_key <> ''" if has_keyless else "TRUE", "= ANY($4::text[])", keys),) if keys else ()),
-            *((read("api_key = ''" if keys else "TRUE", "= ''"),) if has_keyless else ()),
-        )
-        return (
-            *(row for row in rollup if row["team_id"] not in teams),
-            *_TEAM_USER_SPEND_ROWS.validate_python(tuple(chain.from_iterable(answers))),
-        )
+        async with db_span("daily_activity_query", "LiteLLM_SpendLogs"):
+            with_logs: Final = _TEAM_USER_SPEND_ROWS.validate_python(
+                await query_raw_within_statement_timeout(
+                    prisma_client,
+                    _team_user_spend_with_logs_sql(min(days), max(days), api_keys),
+                    teams,
+                    start_date,
+                    end_date,
+                    *((keys,) if keys else ()),
+                    what="Users of older days",
+                    timeout=OLD_DAYS_READ_TIMEOUT,
+                )
+            )
+        return (*(row for row in rollup if row["team_id"] not in teams), *with_logs)
     except Exception as exc:  # noqa: BLE001  # no failure of this optional read may fail the card
         verbose_proxy_logger.warning("Showing older team usage under the key owners: %s", exc)
         return None
@@ -8304,9 +8294,11 @@ async def get_team_spend_by_user(
     Usage that names no user, or that several users of one key share on the same day and model, goes to the key's
     current owner. Without an owner it shares one row with an empty user id.
 
-    Days recorded before the user was stored are split per request from the spend logs that still exist. The rest of
-    those days goes to the key's current owner, and so do the whole days when the spend logs take too long to read,
-    which `older_usage_by_key_owner` reports.
+    For days recorded before the proxy stored users, the card uses the spend logs to name each request's user.
+    A request without a user in the logs keeps an empty user id. If only some logs remain for a key and day and a
+    daily row already names a user, the card keeps the daily rows to avoid counting requests twice. Otherwise,
+    usage missing from the logs goes to the key's current owner. If the log query fails or times out, the card
+    uses the daily rows and sets `older_usage_by_key_owner`.
 
     Proxy admins may query any team. Team admins and members holding the
     `/team/daily/activity` permission see every user of the requested teams;
