@@ -10,15 +10,16 @@ GET /router/fields - Get router settings field definitions without values (for U
 import inspect
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Final, Protocol, get_args
+from typing import Annotated, Final, Protocol, get_args
 
-from fastapi import APIRouter, Depends
-from pydantic import Field
+from fastapi import APIRouter, Depends, Request
+from pydantic import ConfigDict, Field
 
 from litellm._logging import verbose_proxy_logger
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import ConfigYAML, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.config_resolvers import FieldSource, SettingsStore, source_for
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.router import Router
 from litellm.router_api import SETTING_FIELDS
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -27,6 +28,7 @@ from litellm.types.management_endpoints import (
     ROUTING_STRATEGY_DESCRIPTIONS,
     RouterSettingsField,
 )
+from litellm.types.router import UpdateRouterConfig
 
 router: Final = APIRouter()
 
@@ -91,6 +93,33 @@ def _get_routing_strategies_from_router_class() -> list[str]:
             return list(literal_values)
 
     raise ValueError("Unable to extract routing strategies from Router class")
+
+
+class RouterSettingsUpdateRequest(LiteLLMBaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    router_settings: UpdateRouterConfig = Field(description="Router settings to merge into the saved configuration")
+
+
+@router.patch(
+    "/router/settings",
+    tags=["Router Settings"],
+    operation_id="update_router_settings_router_settings_patch",
+    openapi_extra={**route_category(RouteCategory.DATAPLANE_LOCAL), "x-litellm-admin-mcp": True},
+)
+async def update_router_settings(
+    data: RouterSettingsUpdateRequest,
+    request: Request,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+) -> Mapping[str, str]:
+    """Update saved router settings as a proxy admin. Omitted settings stay unchanged."""
+    from litellm.proxy.proxy_server import update_config
+
+    return await update_config(
+        config_info=ConfigYAML.model_validate({"router_settings": data.router_settings}),
+        request=request,
+        user_api_key_dict=user_api_key_dict,
+    )
 
 
 @router.get(

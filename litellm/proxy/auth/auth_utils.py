@@ -42,8 +42,11 @@ from litellm.constants import (
 from litellm.litellm_core_utils.clientside_credential_handler import (
     _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE,  # pyright: ignore[reportPrivateUsage]  # one canonical list of deployment credential fields
     clientside_credential_keys,
+    is_blank_credential,
+    is_credential_string,
 )
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS, STORED_S3_BUCKET_PARAM
+from litellm.litellm_core_utils.core_helpers import prompt_management_callback_names
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, reject_api_key_secret_reference
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
@@ -61,6 +64,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     ResolvedModelTarget,
     dispatched_url_model,
     extract_nested_form_metadata,
+    handler_url_model,
     read_request_path_params,
     resolve_inference_model,
     safe_get_request_parsed_body,
@@ -75,6 +79,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
 )
 from litellm.types.router import (
     CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS,
+    ConfigurableClientsideParamsCustomAuth,
     Deployment,
     DeploymentTypedDict,
     LiteLLMParamsTypedDict,
@@ -258,20 +263,52 @@ def _is_address_in_entry(client_address: IPv4Address | IPv6Address, entry: objec
 
 
 @cache
+def _forwarded_allow_ips_at_server_start() -> str | None:
+    return os.environ.get("FORWARDED_ALLOW_IPS")
+
+
+def record_forwarded_allow_ips_at_server_start() -> None:
+    """Remember the FORWARDED_ALLOW_IPS the server is about to resolve the forwarders it trusts from.
+
+    Runs at import and again once the CLI has decrypted KMS environment variables, both before the config file or the
+    database can add environment_variables to os.environ. A value set after that changes nothing in the server.
+    """
+    _forwarded_allow_ips_at_server_start.cache_clear()
+    _forwarded_allow_ips_at_server_start()
+
+
+record_forwarded_allow_ips_at_server_start()
+
+
+@cache
 def _warn_ip_allowlist_trusts_loopback_forwarders() -> None:
     verbose_proxy_logger.warning(
         "allowed_ips is set and FORWARDED_ALLOW_IPS is not, so uvicorn and gunicorn take the client address from "
         "X-Forwarded-For on connections from 127.0.0.1, and anything that connects from this host can pick the "
         "address allowed_ips sees. Set FORWARDED_ALLOW_IPS=127.0.0.1,::1 if a reverse proxy on this host fronts "
-        "LiteLLM, or set it to an empty value to trust no forwarder."
+        "LiteLLM, or set it to an empty value to trust no forwarder. Set it in the environment LiteLLM starts with: "
+        "under environment_variables in the config file it is applied after the server has started and changes nothing."
     )
 
 
-def warn_if_ip_allowlist_trusts_loopback_forwarders(
-    environ: Mapping[str, str], use_x_forwarded_for: bool | None
+@cache
+def _warn_ip_allowlist_trusts_every_forwarder() -> None:
+    verbose_proxy_logger.warning(
+        "allowed_ips is set and FORWARDED_ALLOW_IPS is *, so uvicorn and gunicorn take the client address from "
+        "X-Forwarded-For on every connection, and anything that can send LiteLLM a request can pick the address "
+        "allowed_ips sees. Set FORWARDED_ALLOW_IPS to the addresses of the reverse proxies that front LiteLLM."
+    )
+
+
+def warn_if_ip_allowlist_trusts_forwarders_it_should_not(
+    forwarded_allow_ips: str | None, use_x_forwarded_for: bool | None
 ) -> None:
-    if use_x_forwarded_for is not True and "FORWARDED_ALLOW_IPS" not in environ:
+    if use_x_forwarded_for is True:
+        return
+    if forwarded_allow_ips is None:
         _warn_ip_allowlist_trusts_loopback_forwarders()
+    elif "*" in (entry.strip() for entry in forwarded_allow_ips.split(",")):
+        _warn_ip_allowlist_trusts_every_forwarder()
 
 
 def enforce_key_ip_allowlist(
@@ -282,7 +319,7 @@ def enforce_key_ip_allowlist(
     if not allowed_ips:
         return
 
-    warn_if_ip_allowlist_trusts_loopback_forwarders(os.environ, use_x_forwarded_for)
+    warn_if_ip_allowlist_trusts_forwarders_it_should_not(_forwarded_allow_ips_at_server_start(), use_x_forwarded_for)
     client_ip: Final = get_request_ip_address(request, use_x_forwarded_for)
     try:
         client_address: Final = _parse_client_address(client_ip)
@@ -314,7 +351,7 @@ def _check_valid_ip(
     if allowed_ips is None:  # if not set, assume true
         return True, None
 
-    warn_if_ip_allowlist_trusts_loopback_forwarders(os.environ, use_x_forwarded_for)
+    warn_if_ip_allowlist_trusts_forwarders_it_should_not(_forwarded_allow_ips_at_server_start(), use_x_forwarded_for)
     # if general_settings.get("use_x_forwarded_for") is True then use x-forwarded-for
     client_ip: Final = get_request_ip_address(request=request, use_x_forwarded_for=use_x_forwarded_for)
 
@@ -446,24 +483,83 @@ _VERTEX_TARGET_READING_PROVIDERS: Final[frozenset[str]] = frozenset(
         LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value,
     )
 )
+_AWS_CREDENTIAL_READING_PROVIDERS: Final[frozenset[str]] = frozenset(
+    (
+        LlmProviders.BEDROCK.value,
+        LlmProviders.BEDROCK_MANTLE.value,
+        LlmProviders.SAGEMAKER.value,
+        LlmProviders.SAGEMAKER_CHAT.value,
+        LlmProviders.SAGEMAKER_NOVA.value,
+        LlmProviders.AWS_POLLY.value,
+        LlmProviders.AWS_TEXTRACT.value,
+        LlmProviders.STRANDS_DECIDER.value,
+    )
+)
+_AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS: Final = _AWS_CREDENTIAL_READING_PROVIDERS | frozenset(
+    (LlmProviders.AUTO_ROUTER.value,)
+)
 
 
-def _deployment_provider(litellm_params: LiteLLMParamsTypedDict) -> str | None:
+def _is_prompt_management_prefix(prefix: str) -> bool:
+    known: Final = litellm._known_custom_logger_compatible_callbacks  # pyright: ignore[reportPrivateUsage]  # the router picks prompt-management deployments from this same list
+    return prefix in prompt_management_callback_names(known)
+
+
+def _wrapped_model(model: str) -> str:
+    prefix, separator, wrapped = model.partition("/")
+    return wrapped if separator and _is_prompt_management_prefix(prefix) else model
+
+
+def _deployment_provider(litellm_params: Mapping[str, object]) -> str | None:
     match litellm_params:
-        case {"custom_llm_provider": str(declared)} if declared:
+        case {"custom_llm_provider": str(declared)} if declared and not _is_prompt_management_prefix(declared):
             return declared
         case {"model": str(model)}:
-            return inferred_provider(model)
+            return inferred_provider(_wrapped_model(model))
         case _:
             return None
 
 
-def _model_group_reads_vertex_target(model: str, llm_router: Router | None, team_id: str | None = None) -> bool:
+def _model_group_reads(
+    reading_providers: frozenset[str], model: str, llm_router: Router | None, team_id: str | None = None
+) -> bool:
     if llm_router is None:
         return True
     deployments: Final = _model_group_deployments(model, llm_router, team_id)
     providers: Final = frozenset(_deployment_provider(deployment["litellm_params"]) for deployment in deployments)
-    return not deployments or None in providers or bool(providers & _VERTEX_TARGET_READING_PROVIDERS)
+    return not deployments or None in providers or bool(providers & reading_providers)
+
+
+def _leaves_aws_region_to_caller(litellm_params: Mapping[str, object]) -> bool:
+    return (
+        _deployment_provider(litellm_params) in _AWS_CREDENTIAL_READING_PROVIDERS
+        and litellm_params.get("aws_region_name") is None
+        and litellm_params.get("litellm_credential_name") is None
+    )
+
+
+def _deployment_allows(param: str, request_body_value: object, litellm_params: LiteLLMParamsTypedDict) -> bool:
+    return (param == "aws_region_name" and _leaves_aws_region_to_caller(litellm_params)) or _is_param_allowed(
+        param=param,
+        request_body_value=request_body_value,
+        configurable_clientside_auth_params=deployment_clientside_auth_params(litellm_params),
+    )
+
+
+UnresolvedModel: TypeAlias = Literal["reads", "deferred"]
+
+
+def _model_group_reads_aws(
+    model: str, llm_router: Router | None, team_id: str | None, unresolved: UnresolvedModel
+) -> bool:
+    deployments: Final = _model_group_deployments(model, llm_router, team_id) if llm_router is not None else ()
+    if deployments:
+        providers: Final = frozenset(_deployment_provider(deployment["litellm_params"]) for deployment in deployments)
+        return None in providers or bool(providers & _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS)
+    provider: Final = inferred_provider(model)
+    if provider is not None:
+        return provider in _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS
+    return llm_router is None or not model or unresolved == "reads"
 
 
 def _allow_model_level_clientside_configurable_parameters(
@@ -478,12 +574,7 @@ def _allow_model_level_clientside_configurable_parameters(
         return False
     deployments: Final = _model_group_deployments(model, llm_router, team_id)
     return bool(deployments) and all(
-        _is_param_allowed(
-            param=param,
-            request_body_value=request_body_value,
-            configurable_clientside_auth_params=deployment_clientside_auth_params(deployment["litellm_params"]),
-        )
-        for deployment in deployments
+        _deployment_allows(param, request_body_value, deployment["litellm_params"]) for deployment in deployments
     )
 
 
@@ -566,6 +657,12 @@ def route_manages_mcp_servers(route: str | None) -> bool:
 VERTEX_TARGET_PARAMS: Final[frozenset[str]] = frozenset(
     ("vertex_project", "vertex_location", "vertex_ai_project", "vertex_ai_location")
 )
+AWS_CREDENTIAL_AND_REGION_PARAMS: Final[tuple[str, ...]] = (
+    "aws_access_key_id",
+    "aws_secret_access_key",
+    "aws_session_token",
+    "aws_region_name",
+)
 _ROUTES_THAT_NAME_THEIR_VERTEX_TARGET: Final[frozenset[str]] = frozenset(
     ("/vertex_ai/live", "/rag/ingest", "/v1/rag/ingest")
 )
@@ -595,9 +692,12 @@ _TRANSCRIPTION_SESSION_ROUTES: Final[frozenset[str]] = frozenset(
 )
 _TRANSCRIPTION_SESSION_FIELDS: Final[frozenset[str]] = frozenset(("client_secret",))
 _TOKEN_INTROSPECTION_ROUTE: Final = "/introspect"
+_RAG_INGEST_ROUTES: Final[frozenset[str]] = frozenset(("/v1/rag/ingest", "/rag/ingest"))
+_AWS_CREDENTIAL_AND_REGION_FIELDS: Final = frozenset(AWS_CREDENTIAL_AND_REGION_PARAMS)
+_RAG_INGEST_VECTOR_STORE_FIELDS: Final[frozenset[str]] = frozenset(("aws_region_name",))
 STORED_CREDENTIAL_PARAM: Final = "litellm_credential_name"
 _BANNED_PARAMS_ALLOWED_IN_METADATA: Final[frozenset[str]] = VERTEX_TARGET_PARAMS | frozenset(
-    (*_AZURE_ENTRA_CREDENTIAL_PARAMS, STORED_CREDENTIAL_PARAM)
+    (*_AZURE_ENTRA_CREDENTIAL_PARAMS, *AWS_CREDENTIAL_AND_REGION_PARAMS, STORED_CREDENTIAL_PARAM)
 )
 _VECTOR_STORE_REGISTRATION_ROUTES: Final[frozenset[str]] = frozenset(("/vector_store/new", "/vector_store/update"))
 
@@ -605,6 +705,8 @@ _VECTOR_STORE_REGISTRATION_ROUTES: Final[frozenset[str]] = frozenset(("/vector_s
 def _params_owned_by_route(route: str | None) -> frozenset[str]:
     if route in _TRANSCRIPTION_SESSION_ROUTES:
         return _TRANSCRIPTION_SESSION_FIELDS
+    if route in _RAG_INGEST_ROUTES:
+        return _RAG_INGEST_VECTOR_STORE_FIELDS
     if route_manages_mcp_servers(route) or route == _TOKEN_INTROSPECTION_ROUTE:
         return _MCP_OAUTH_CLIENT_FORM_FIELDS
     if route_manages_deployments(route) or route in _VECTOR_STORE_REGISTRATION_ROUTES:
@@ -703,6 +805,7 @@ _BANNED_REQUEST_BODY_PARAMS: Final[tuple[str, ...]] = (
     "aws_session_name",
     "aws_external_id",
     "aws_session_tags",
+    *AWS_CREDENTIAL_AND_REGION_PARAMS,
     "vertex_credentials",
     "vertex_location",
     "vertex_project",
@@ -747,6 +850,7 @@ _BANNED_REQUEST_BODY_PARAMS: Final[tuple[str, ...]] = (
     "allow_legacy_cloud_file_ids",
     "sagemaker_base_url",
     "deployment_url",
+    "gigachat_auth_url",
     # NVIDIA Riva fields consumed by the audio-transcription handler
     # via ``optional_params``. Banned for the same reason as the
     # provider-specific entries above: a caller-supplied value retargets
@@ -836,9 +940,9 @@ def _routed_opt_in_hop(
 
 
 def _opt_in_model_groups(
-    model: str, also_requested_models: tuple[str, ...], llm_router: Router | None, team_id: str | None = None
+    requested_models: tuple[str, ...], llm_router: Router | None, team_id: str | None = None
 ) -> frozenset[str]:
-    requested: Final = frozenset((model, *also_requested_models))
+    requested: Final = frozenset(requested_models)
     if llm_router is None:
         return requested
     registry: Final = llm_router.registry()
@@ -855,21 +959,61 @@ def _opt_in_model_groups(
 _MAX_OPT_IN_FALLBACK_MODELS: Final = 100
 
 
+def runs_as_comma_batch(route: str | None, body_skips_batch: bool) -> bool:
+    return not body_skips_batch and (
+        route is None or (route.endswith("/chat/completions") and not route.startswith("/queue/"))
+    )
+
+
+def body_skips_comma_batch(route: str | None, request_fields: Mapping[str, object]) -> bool:
+    from litellm.proxy.litellm_pre_call_utils import is_cursor_responses_request
+
+    return (
+        not is_blank_credential(request_fields.get("api_key"))
+        or not is_blank_credential(request_fields.get("api_base"))
+        or (route is not None and is_cursor_responses_request(route, request_fields))
+    )
+
+
+def parsed_body_skips_comma_batch(request: Request) -> bool:
+    body: Final = safe_get_request_parsed_body(request)
+    return body is not None and body_skips_comma_batch(get_request_route(request), body)
+
+
+def _batch_members(models: tuple[str, ...], runs_as_batch: bool) -> tuple[str, ...]:
+    if not runs_as_batch:
+        return models
+    return tuple(
+        chain.from_iterable(
+            tuple(member.strip() for member in model.split(",")) if "," in model else (model,) for model in models
+        )
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _OptInGroups:
     every: tuple[str, ...]
     vertex_target: tuple[str, ...]
+    aws: tuple[str, ...]
     team_id: str | None = None
+
+    def checked_for(self, param: str) -> tuple[str, ...]:
+        if param in VERTEX_TARGET_PARAMS:
+            return self.vertex_target
+        if param in AWS_CREDENTIAL_AND_REGION_PARAMS:
+            return self.aws
+        return self.every
 
 
 _OptInKey = tuple[str | tuple[str, str | None], ...]
 
 
 def _opt_in_key(litellm_params: LiteLLMParamsTypedDict) -> _OptInKey:
-    return tuple(
+    declared: Final = tuple(
         item if isinstance(item, str) else ("api_base", item.get("api_base"))
         for item in deployment_clientside_auth_params(litellm_params) or ()
     )
+    return (*declared, "aws_region_name") if _leaves_aws_region_to_caller(litellm_params) else declared
 
 
 def _same_answer_key(
@@ -896,19 +1040,43 @@ def _distinct_opt_in_groups(
 
 
 def _resolve_opt_in_groups(
-    model: str, also_requested_models: tuple[str, ...], llm_router: Router | None, team_id: str | None = None
+    models: tuple[str, ...],
+    fallback_models: tuple[str, ...],
+    llm_router: Router | None,
+    team_id: str | None = None,
+    *,
+    served_models: tuple[str, ...] | None = None,
+    served_fallback_models: tuple[str, ...] = (),
+    unresolved: UnresolvedModel = "reads",
+    aws_fields_reach_provider: bool = True,
+    runs_as_batch: bool = True,
 ) -> _OptInGroups:
-    if len(frozenset(also_requested_models)) > _MAX_OPT_IN_FALLBACK_MODELS:
+    requested: Final = (*_batch_members(models, runs_as_batch), *fallback_models)
+    if len(frozenset(requested[1:])) > _MAX_OPT_IN_FALLBACK_MODELS:
         raise ValueError(
             f"Rejected Request: the request names more than {_MAX_OPT_IN_FALLBACK_MODELS} fallback models, "
             "too many to check against configurable_clientside_auth_params."
         )
-    every: Final = _distinct_opt_in_groups(
-        _opt_in_model_groups(model, also_requested_models, llm_router, team_id), llm_router, team_id
+    every: Final = _distinct_opt_in_groups(_opt_in_model_groups(requested, llm_router, team_id), llm_router, team_id)
+    served: Final = (
+        every
+        if served_models is None
+        else _distinct_opt_in_groups(
+            _opt_in_model_groups(
+                (*_batch_members(served_models, runs_as_batch), *served_fallback_models) or ("",), llm_router, team_id
+            ),
+            llm_router,
+            team_id,
+        )
     )
     return _OptInGroups(
         every=every,
-        vertex_target=tuple(group for group in every if _model_group_reads_vertex_target(group, llm_router, team_id)),
+        vertex_target=tuple(
+            group for group in every if _model_group_reads(_VERTEX_TARGET_READING_PROVIDERS, group, llm_router, team_id)
+        ),
+        aws=tuple(group for group in served if _model_group_reads_aws(group, llm_router, team_id, unresolved))
+        if aws_fields_reach_provider
+        else (),
         team_id=team_id,
     )
 
@@ -1070,9 +1238,7 @@ def _check_banned_params(
                 team_id=opt_in_groups().team_id,
             )
             is True
-            for model_group in (
-                opt_in_groups().vertex_target if param in VERTEX_TARGET_PARAMS else opt_in_groups().every
-            )
+            for model_group in opt_in_groups().checked_for(param)
         ):
             # Per-param opt-in: only THIS param is permitted by the
             # deployment's ``configurable_clientside_auth_params``. Skip
@@ -1230,6 +1396,75 @@ def _reject_url_valued_fallback_target(value: str) -> None:
         )
 
 
+_OWN_GIGACHAT_CREDENTIALS: Final[tuple[str, ...]] = ("api_key", "gigachat_access_token")
+
+
+def _sends_own_gigachat_credential(params: Mapping[str, object]) -> bool:
+    return any(is_credential_string(params.get(key)) for key in _OWN_GIGACHAT_CREDENTIALS)
+
+
+def _sets_unusable_gigachat_credential(params: Mapping[str, object]) -> bool:
+    return any(key in params and not is_credential_string(params.get(key)) for key in _OWN_GIGACHAT_CREDENTIALS)
+
+
+_GigachatLevel: TypeAlias = tuple[Mapping[str, object], tuple[Mapping[str, object], ...]]
+
+
+def _with_nested_gigachat_levels(
+    level: Mapping[str, object], inherited: tuple[Mapping[str, object], ...]
+) -> Iterator[_GigachatLevel]:
+    sources: Final = (level, *inherited)
+    yield level, sources
+    yield from ((nested, (nested, *sources)) for nested in _nested_configs(level))
+
+
+def _user_config_gigachat_levels(request_body: Mapping[str, object]) -> Iterator[_GigachatLevel]:
+    user_config: Final = _coerce_metadata_to_dict(request_body.get("user_config"))
+    if user_config is None:
+        return
+    defaults: Final = _coerce_metadata_to_dict(user_config.get("default_litellm_params"))
+    if defaults is not None:
+        yield from _with_nested_gigachat_levels(defaults, ())
+    inherited: Final = () if defaults is None else (defaults,)
+    for target in _iter_user_config_fallback_targets(user_config):
+        yield from _with_nested_gigachat_levels(target, inherited)
+    entries: Final = _mappings_in(user_config.get("model_list"))
+    deployments: Final = (_coerce_metadata_to_dict(entry.get("litellm_params")) for entry in entries)
+    for params in (deployment for deployment in deployments if deployment is not None):
+        yield from _with_nested_gigachat_levels(params, inherited)
+
+
+def _gigachat_levels(request_body: Mapping[str, object]) -> Iterator[_GigachatLevel]:
+    yield from _with_nested_gigachat_levels(request_body, ())
+    fallback_targets: Final = iter_request_fallback_targets(request_body)
+    for target in (target for target in fallback_targets if isinstance(target, Mapping)):
+        yield from _with_nested_gigachat_levels(target, ())
+    yield from _user_config_gigachat_levels(request_body)
+
+
+def _sets_gigachat_auth_url(params: Mapping[str, object]) -> bool:
+    return not is_blank_credential(params.get("gigachat_auth_url"))
+
+
+def _leaves_gigachat_auth_url_without_own_credential(level: _GigachatLevel) -> bool:
+    params, sources = level
+    return _sets_gigachat_auth_url(params) and not any(map(_sends_own_gigachat_credential, sources))
+
+
+def _reject_gigachat_auth_url_without_own_credential(request_body: Mapping[str, object]) -> None:
+    levels: Final = tuple(_gigachat_levels(request_body))
+    if not any(_sets_gigachat_auth_url(params) for params, _ in levels):
+        return
+    if any(_sets_unusable_gigachat_credential(params) for params, _ in levels) or any(
+        map(_leaves_gigachat_auth_url_without_own_credential, levels)
+    ):
+        raise ValueError(
+            "Rejected Request: a request that sets gigachat_auth_url must also send its own api_key or "
+            "gigachat_access_token, and every api_key or gigachat_access_token it sets must be a non-empty string, "
+            "so the model's own GigaChat credentials are never sent to a token URL the request chose."
+        )
+
+
 def is_request_body_safe(
     request_body: Mapping[str, object],
     general_settings: Mapping[str, object],
@@ -1240,6 +1475,12 @@ def is_request_body_safe(
     team_id: str | None = None,
     defer_model_checks: bool = False,
     defer_s3_buckets: bool = False,
+    served_models: tuple[str, ...] | None = None,
+    served_fallback_models: tuple[str, ...] = (),
+    unresolved: UnresolvedModel = "reads",
+    aws_fields_reach_provider: bool = True,
+    body_skips_batch: bool = False,
+    url_model: str | None = None,
     admits_stored_credential_name: bool = False,
 ) -> bool:
     """
@@ -1271,13 +1512,20 @@ def is_request_body_safe(
         raise ValueError("Rejected Request: model_list is not allowed in the request body.")
     manages_deployments: Final = route_manages_deployments(route)
     root_body: Final = _without_route_named_vertex_target(request_body, route)
-    route_model: Final = _model_from_route_path(route) if route is not None else None
-    also_requested_models: Final = (
-        *request_fallback_model_names(root_body),
-        *((route_model,) if route_model else ()),
-    )
+    route_model: Final = url_model or (_model_from_route_path(route) if route is not None else None)
+    route_models: Final = (route_model,) if route_model else ()
     opt_in_groups: Final = cache(
-        lambda: _resolve_opt_in_groups(model or route_model or "", also_requested_models, llm_router, team_id)
+        lambda: _resolve_opt_in_groups(
+            (model or route_model or "", *route_models),
+            request_fallback_model_names(root_body),
+            llm_router,
+            team_id,
+            served_models=None if served_models is None else (*served_models, *(() if url_model else route_models)),
+            served_fallback_models=served_fallback_models,
+            unresolved=unresolved,
+            aws_fields_reach_provider=aws_fields_reach_provider,
+            runs_as_batch=runs_as_comma_batch(route, body_skips_batch),
+        )
     )
     _check_banned_params(
         root_body,
@@ -1387,6 +1635,7 @@ def is_request_body_safe(
     for user_config_params in _user_config_litellm_params(request_body):
         reject_api_key_secret_reference(user_config_params)
         _reject_user_config_secret_references(user_config_params)
+    _reject_gigachat_auth_url_without_own_credential(request_body)
     return True
 
 
@@ -1509,7 +1758,145 @@ def _mappings_in(value: object) -> tuple[Mapping[str, object], ...]:
     return tuple(mapping for entry in entries if (mapping := _coerce_metadata_to_dict(entry)) is not None)
 
 
-def carries_client_side_overrides(request_body: object) -> bool:
+def carries_aws_credential_or_region(request_body: Mapping[str, object]) -> bool:
+    fallback_targets: Final = tuple(
+        target for target in iter_request_fallback_targets(request_body) if isinstance(target, Mapping)
+    )
+    bodies: Final = (request_body, *_nested_configs(request_body), *fallback_targets)
+    return any(not _AWS_CREDENTIAL_AND_REGION_FIELDS.isdisjoint(body) for body in bodies)
+
+
+def _iter_carried_aws_fields(request_body: Mapping[str, object]) -> Iterator[tuple[str, object]]:
+    for body in (request_body, *_nested_configs(request_body)):
+        for param in AWS_CREDENTIAL_AND_REGION_PARAMS:
+            if param in body:
+                yield param, body[param]
+
+
+def carried_aws_fields(request_body: Mapping[str, object]) -> tuple[tuple[str, object], ...]:
+    return tuple(_iter_carried_aws_fields(request_body))
+
+
+def unopted_aws_field_error(
+    fields: tuple[tuple[str, object], ...],
+    served_model: str,
+    general_settings: Mapping[str, object],
+    llm_router: Router | None,
+    team_id: str | None,
+    *,
+    runs_as_batch: bool,
+) -> ValueError | None:
+    if not fields or general_settings.get("allow_client_side_credentials") is True:
+        return None
+    aws_groups: Final = _resolve_opt_in_groups(
+        (served_model,), (), llm_router, team_id, runs_as_batch=runs_as_batch
+    ).aws
+    unopted: Final = next(
+        (
+            param
+            for param, value in fields
+            if not all(
+                _allow_model_level_clientside_configurable_parameters(group, param, value, llm_router, team_id)
+                for group in aws_groups
+            )
+        ),
+        None,
+    )
+    return _banned_param_error(unopted) if unopted is not None else None
+
+
+_ClientsideAuthParams: TypeAlias = list[str | ConfigurableClientsideParamsCustomAuth] | None
+_CLIENTSIDE_AUTH_PARAMS: Final[TypeAdapter[_ClientsideAuthParams]] = TypeAdapter(_ClientsideAuthParams)
+
+
+def _deployment_opt_ins(deployment_params: Mapping[str, object]) -> _ClientsideAuthParams:
+    try:
+        return _CLIENTSIDE_AUTH_PARAMS.validate_python(deployment_params.get("configurable_clientside_auth_params"))
+    except ValidationError:
+        return None
+
+
+def _unopted_aws_fields(body: Mapping[str, object], opt_ins: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS) -> frozenset[str]:
+    return frozenset(
+        param
+        for param in AWS_CREDENTIAL_AND_REGION_PARAMS
+        if param in body and not _is_param_allowed(param, body[param], opt_ins)
+    )
+
+
+def _iter_aws_field_paths(request_body: Mapping[str, object]) -> Iterator[str]:
+    yield from (param for param in AWS_CREDENTIAL_AND_REGION_PARAMS if param in request_body)
+    for key in _NESTED_CONFIG_KEYS:
+        nested = _coerce_metadata_to_dict(request_body.get(key))
+        if nested is not None:
+            yield from (f"{key}.{param}" for param in AWS_CREDENTIAL_AND_REGION_PARAMS if param in nested)
+
+
+def caller_aws_field_paths(request_body: Mapping[str, object]) -> tuple[str, ...]:
+    return tuple(_iter_aws_field_paths(request_body))
+
+
+def _caller_sent(path: str, caller_paths: frozenset[str] | None) -> bool:
+    return caller_paths is None or path in caller_paths
+
+
+def _nested_without_unopted_aws_fields(
+    key: str, value: object, opt_ins: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS, caller_paths: frozenset[str] | None
+) -> Mapping[str, object] | None:
+    body: Final = _coerce_metadata_to_dict(value)
+    unopted: Final = (
+        frozenset(param for param in _unopted_aws_fields(body, opt_ins) if _caller_sent(f"{key}.{param}", caller_paths))
+        if body is not None
+        else frozenset[str]()
+    )
+    if body is None or not unopted:
+        return None
+    return MappingProxyType({name: item for name, item in body.items() if name not in unopted})
+
+
+def without_unopted_aws_fields(
+    request: Mapping[str, object],
+    deployment_params: Mapping[str, object],
+    general_settings: Mapping[str, object],
+    caller_paths: frozenset[str] | None,
+) -> Mapping[str, object]:
+    provider: Final = _deployment_provider(deployment_params)
+    if general_settings.get("allow_client_side_credentials") is True or (
+        provider is not None and provider not in _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS
+    ):
+        return request
+    declared: Final = _deployment_opt_ins(deployment_params)
+    opt_ins: Final = (
+        [*(declared or ()), "aws_region_name"] if _leaves_aws_region_to_caller(deployment_params) else declared
+    )
+    unopted: Final = frozenset(
+        param for param in _unopted_aws_fields(request, opt_ins) if _caller_sent(param, caller_paths)
+    )
+    nested: Final = {
+        key: stripped
+        for key in _NESTED_CONFIG_KEYS
+        if (stripped := _nested_without_unopted_aws_fields(key, request.get(key), opt_ins, caller_paths)) is not None
+    }
+    if not unopted and not nested:
+        return request
+    return MappingProxyType(
+        {
+            **{key: value for key, value in request.items() if key not in unopted},
+            **{k: dict(v) for k, v in nested.items()},
+        }
+    )
+
+
+def deployment_reads_aws_fields(deployment: Deployment | None) -> bool:
+    if deployment is None:
+        return True
+    provider: Final = _deployment_provider(
+        {"custom_llm_provider": deployment.litellm_params.custom_llm_provider, "model": deployment.litellm_params.model}
+    )
+    return provider is None or provider in _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS
+
+
+def carries_client_side_overrides(request_body: object, *, serving_deployment: Deployment | None) -> bool:
     if not isinstance(request_body, dict):
         return False
     try:
@@ -1518,6 +1905,7 @@ def carries_client_side_overrides(request_body: object) -> bool:
             general_settings={},
             llm_router=None,
             model="",
+            aws_fields_reach_provider=deployment_reads_aws_fields(serving_deployment),
         )
     except ValueError:
         return True
@@ -1642,6 +2030,9 @@ async def pre_db_read_auth_checks(
         route=route,
         defer_model_checks=defer_model_checks,
         defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
+        unresolved="deferred" if defer_team_checks else "reads",
+        body_skips_batch=parsed_body_skips_comma_batch(request),
+        url_model=handler_url_model(request),
     )
     try:
         check_body()
@@ -1765,6 +2156,14 @@ def route_in_additonal_public_routes(current_route: str):
         return False
 
 
+def route_without_root_path(path: str, root_path: str) -> str:
+    # Starlette's get_route_path: auth must see the route the request is dispatched to, so root_path
+    # comes off only as written and on a whole segment.
+    if root_path and (path == root_path or path.startswith(root_path + "/")):
+        return path[len(root_path) :] or "/"
+    return path
+
+
 def get_request_route(request: Request) -> str:
     """
     Resolve the request route from the ASGI scope, with ``root_path`` stripped.
@@ -1785,16 +2184,10 @@ def get_request_route(request: Request) -> str:
         if not isinstance(scope, dict):
             return str(request.url.path)
         scope_fields: Final[Mapping[str, object]] = MappingProxyType(scope)
-        raw_path: Final[str] = str(scope_fields.get("path", request.url.path))
-        root_path: Final[str] = str(scope_fields.get("app_root_path", scope_fields.get("root_path", "")))
-        if not isinstance(raw_path, str):
-            return str(request.url.path)
-        # Starlette's get_route_path: auth must see the route the request is dispatched to, so root_path
-        # comes off only as written and on a whole segment.
-        if root_path and (raw_path == root_path or raw_path.startswith(root_path + "/")):
-            stripped: Final = raw_path[len(root_path) :]
-            return stripped or "/"
-        return raw_path
+        return route_without_root_path(
+            str(scope_fields.get("path", request.url.path)),
+            str(scope_fields.get("app_root_path", scope_fields.get("root_path", ""))),
+        )
     except Exception as e:
         verbose_proxy_logger.debug(
             "error on get_request_route: %s, defaulting to request.url.path=%s", e, request.url.path

@@ -892,6 +892,7 @@ class TestOpenTelemetryCostBreakdown(unittest.TestCase):
         otel.set_attributes(span=mock_span, kwargs=kwargs, response_obj=response_obj)
 
         mock_span.set_attribute.assert_any_call("litellm.cache_hit", True)
+        mock_span.set_attribute.assert_any_call("gen_ai.response.cached", True)
         mock_span.set_attribute.assert_any_call("litellm.saved_cache_cost", 0.003)
         mock_span.set_attribute.assert_any_call("gen_ai.cost.total_cost", 0.0)
         mock_span.set_attribute.assert_any_call("gen_ai.cost.input_cost", 0.0)
@@ -925,6 +926,7 @@ class TestOpenTelemetryCostBreakdown(unittest.TestCase):
 
         call_args_list: Final = [call[0] for call in mock_span.set_attribute.call_args_list]
         assert ("litellm.cache_hit", False) in call_args_list
+        assert all(key != "gen_ai.response.cached" for key, _value in call_args_list)
         assert all(key != "litellm.saved_cache_cost" for key, _value in call_args_list)
         assert all(not key.startswith("gen_ai.cost.") for key, _value in call_args_list)
 
@@ -1546,14 +1548,14 @@ class TestOpenTelemetrySemconvStability(unittest.TestCase):
         self.assertNotIn("gen_ai.usage.cache_creation.input_tokens", keys)
         self.assertNotIn("gen_ai.usage.cache_read.input_tokens", keys)
 
-    def _set_attributes_keys(self, h):
+    def _set_attributes_keys(self, h: OpenTelemetry, provider: str | None = "openai") -> dict[str, object]:
         """Run set_attributes with a minimal chat payload; return {key: value}."""
         span = MagicMock()
         kwargs = {
             "model": "gpt-4",
             "messages": [{"role": "user", "content": "hi"}],
             "optional_params": {},
-            "litellm_params": {"custom_llm_provider": "openai"},
+            "litellm_params": {"custom_llm_provider": provider},
             "standard_logging_object": {
                 "id": "test-id",
                 "call_type": "completion",
@@ -1572,6 +1574,20 @@ class TestOpenTelemetrySemconvStability(unittest.TestCase):
         keys = self._set_attributes_keys(self._make(env="gen_ai_latest_experimental"))
         self.assertEqual(keys.get("gen_ai.provider.name"), "openai")
         self.assertNotIn("gen_ai.system", keys)
+
+    def test_a_request_with_no_resolved_provider_is_labelled_unknown(self) -> None:
+        self.assertEqual(self._set_attributes_keys(self._make(), provider=None).get("gen_ai.system"), "Unknown")
+        span: Final = MagicMock()
+        self._make().set_raw_request_attributes(
+            span,
+            {
+                "litellm_params": {"custom_llm_provider": None},
+                "additional_args": {"complete_input_dict": {"model": "gpt-4"}},
+            },
+            {},
+        )
+        names: Final = {c.args[0] for c in span.set_attribute.call_args_list if c.args}
+        self.assertIn("llm.Unknown.model", names)
 
     def test_legacy_mode_emits_system_not_provider_name(self):
         keys = self._set_attributes_keys(self._make())
@@ -2299,6 +2315,59 @@ class TestOpenTelemetry(unittest.TestCase):
         )
 
         mock_tracer.start_span.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("no_log_mode", "client_fields", "dynamic_params", "prompt_is_exported"),
+    [
+        pytest.param(
+            "redact", {"no-log": True}, {"turn_off_message_logging": True}, False, id="redacted-no-log-request"
+        ),
+        pytest.param(
+            "redact", {}, {"turn_off_message_logging": True}, True, id="request-without-no-log-keeps-the-span"
+        ),
+        pytest.param("redact", {}, {}, True, id="plain-request-keeps-the-span"),
+        pytest.param(
+            "skip", {"no-log": True}, {"turn_off_message_logging": True}, True, id="skip-mode-keeps-the-span-as-before"
+        ),
+    ],
+)
+def test_raw_provider_span_is_left_out_for_a_no_log_request_that_redact_mode_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    no_log_mode: str,
+    client_fields: dict[str, object],
+    dynamic_params: dict[str, object],
+    prompt_is_exported: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    spans: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(spans))
+    otel: Final = OpenTelemetry()
+    otel.message_logging = True
+    otel.tracer = provider.get_tracer(__name__)
+    messages: Final = [{"role": "user", "content": "VERMILION-42"}]
+
+    otel._maybe_log_raw_request(
+        {
+            "litellm_params": {
+                "metadata": {},
+                "custom_llm_provider": "openai",
+                "proxy_server_request": {"body": {"model": "gpt-5.6", "messages": messages, **client_fields}},
+            },
+            "standard_callback_dynamic_params": dynamic_params,
+            "additional_args": {"complete_input_dict": {"messages": messages}},
+        },
+        {},
+        datetime(2026, 1, 1),
+        datetime(2026, 1, 1),
+        otel.tracer.start_span("litellm_request"),
+    )
+
+    exported: Final = json.dumps([dict(span.attributes or {}) for span in spans.get_finished_spans()], default=str)
+    assert ("VERMILION-42" in exported) is prompt_is_exported
 
 
 class TestOpenTelemetryToNs(unittest.TestCase):
@@ -9343,3 +9412,63 @@ async def test_otel_legacy_completion_events_describe_each_choice_of_a_chat_resu
         ),
     )
     assert logged.errors == ()
+
+
+def _llm_span_models(span_exporter: InMemorySpanExporter) -> list[tuple[object, object, object]]:
+    return sorted(
+        (
+            (
+                span.attributes.get("litellm.cache_hit"),
+                span.attributes.get("gen_ai.response.cached"),
+                span.attributes.get("gen_ai.request.model"),
+            )
+            for span in span_exporter.get_finished_spans()
+            if "litellm.cache_hit" in (span.attributes or {})
+        ),
+        key=str,
+    )
+
+
+@pytest.fixture
+def cached_otel_spans(monkeypatch: pytest.MonkeyPatch) -> InMemorySpanExporter:
+    from litellm.caching.caching import Cache
+
+    span_exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(span_exporter))
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "input_callback", [])
+    monkeypatch.setattr(litellm, "callbacks", [OpenTelemetry(tracer_provider=provider)])
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    return span_exporter
+
+
+def test_sync_cache_hit_span_reports_the_same_request_model_as_the_miss(
+    cached_otel_spans: InMemorySpanExporter,
+) -> None:
+    for _ in range(2):
+        litellm.completion(model="openai/gpt-4o-mini", messages=[{"role": "user", "content": "hi"}], mock_response="x")
+
+    deadline: Final = time.monotonic() + 10
+    while len(_llm_span_models(cached_otel_spans)) < 2 and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    assert _llm_span_models(cached_otel_spans) == [(False, None, "gpt-4o-mini"), (True, True, "gpt-4o-mini")]
+
+
+@pytest.mark.asyncio
+async def test_async_cache_hit_span_keeps_a_model_name_that_starts_with_its_provider(
+    cached_otel_spans: InMemorySpanExporter,
+) -> None:
+    for _ in range(2):
+        await litellm.acompletion(
+            model="openrouter/openrouter/auto", messages=[{"role": "user", "content": "hi"}], mock_response="x"
+        )
+        await asyncio.sleep(0.5)
+
+    deadline: Final = time.monotonic() + 10
+    while len(_llm_span_models(cached_otel_spans)) < 2 and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+
+    assert _llm_span_models(cached_otel_spans) == [(False, None, "openrouter/auto"), (True, True, "openrouter/auto")]
