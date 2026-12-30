@@ -99,11 +99,11 @@ WINDOWS_PATH_FOLDER: Final = (
     rf"""|{WINDOWS_PATH_WORD}(?P=separator))"""
 )
 WINDOWS_PATH_ROOT: Final = (
-    r"""(?:(?:(?<=\\[nrt])|\b)[A-Za-z]:|(?<![\w%\\])%[A-Za-z_][\w()]*%"""
-    r"""|(?<![\\\w])(?=(?P<unc>\\{1,2})(?P=unc)(?![nrt])[\w$-])(?P=unc))"""
+    r"""(?:(?:(?<=\\[nrt])|\b)[A-Za-z]:|(?:(?<=\\[nrt])|(?<![\w%\\]))%[A-Za-z_][\w()]*%"""
+    r"""|(?:(?<=\\[nrt])|(?<![\\\w]))(?=(?P<unc>\\{1,2})(?P=unc)(?![nrt])[\w$-])(?P=unc))"""
 )
 WINDOWS_PATH: Final = re.compile(
-    rf"""{WINDOWS_PATH_ROOT}(?P<separator>\\{{1,4}})(?:{WINDOWS_PATH_FOLDER})*{WINDOWS_PATH_NAME}"""
+    rf"""{WINDOWS_PATH_ROOT}(?P<separator>\\{{1,4}})(?:{WINDOWS_PATH_FOLDER})*{WINDOWS_PATH_NAME}(?!:\\)"""
 )
 WINDOWS_PATH_HINT: Final = re.compile(r"""%\\|\\\\|:\\(?<=\b[A-Za-z]:\\)|:\\(?<=\\[nrt][A-Za-z]:\\)""")
 
