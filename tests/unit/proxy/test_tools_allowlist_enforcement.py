@@ -117,6 +117,8 @@ class TestExtractRequestToolNames:
                 ["deepwiki"],
                 id="openai_mcp_tool_runs_as_its_server_label",
             ),
+            pytest.param({"type": "web_search"}, ["web_search"], id="unnamed_openai_web_search_tool"),
+            pytest.param({"type": "web_search_preview"}, ["web_search"], id="unnamed_openai_web_search_preview_tool"),
         ],
     )
     def test_openai_chat_claude_typed_tools_count_under_the_name_they_run_as(
@@ -144,6 +146,13 @@ class TestExtractRequestToolNames:
     def test_openai_chat_web_search_options_count_as_web_search(self) -> None:
         data: Final = {"tools": [{"type": "function", "function": {"name": "get_weather"}}], "web_search_options": {}}
         assert extract_request_tool_names("/v1/chat/completions", data) == ["get_weather", "web_search"]
+
+    def test_openai_chat_top_level_mcp_servers_count_under_their_name(self) -> None:
+        data: Final = {
+            "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+            "mcp_servers": [{"type": "url", "url": "https://mcp.deepwiki.com/mcp", "name": "deepwiki"}],
+        }
+        assert extract_request_tool_names("/v1/chat/completions", data) == ["get_weather", "deepwiki"]
 
     def test_openai_chat_typed_tools_keep_their_place_before_legacy_functions(self) -> None:
         data: Final = {
@@ -367,6 +376,7 @@ class TestCheckToolsAllowlist:
                 "deepwiki",
                 id="openai_mcp_tool",
             ),
+            pytest.param({"type": "web_search_preview"}, "web_search", id="unnamed_openai_web_search_tool"),
         ],
     )
     async def test_claude_typed_tool_outside_the_allowlist_raises_on_chat_route(
@@ -427,6 +437,20 @@ class TestCheckToolsAllowlist:
                 route="/v1/chat/completions",
             )
         assert exc_info.value.message == "Tool(s) ['web_search'] are not in the allowed tools list for this key/team."
+
+    @pytest.mark.asyncio
+    async def test_top_level_mcp_server_outside_the_allowlist_raises_on_chat_route(self) -> None:
+        with pytest.raises(ProxyException) as exc_info:
+            await check_tools_allowlist(
+                request_body={
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "mcp_servers": [{"type": "url", "url": "https://mcp.deepwiki.com/mcp", "name": "deepwiki"}],
+                },
+                valid_token=_token(metadata={"allowed_tools": ["get_weather"]}),
+                team_object=None,
+                route="/v1/chat/completions",
+            )
+        assert exc_info.value.message == "Tool(s) ['deepwiki'] are not in the allowed tools list for this key/team."
 
     @pytest.mark.asyncio
     async def test_disallowed_openai_format_tool_raises_on_messages_route(self):
