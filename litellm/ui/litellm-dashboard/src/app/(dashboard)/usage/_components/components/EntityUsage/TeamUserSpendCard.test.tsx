@@ -3,7 +3,7 @@ import { render, screen } from "@testing-library/react";
 import React from "react";
 import { describe, expect, it, vi } from "vitest";
 
-import { teamSpendByUserCall } from "@/components/networking";
+import { teamSpendByUserCall, type TeamUserSpendResponse } from "@/components/networking";
 
 import TeamUserSpendCard from "./TeamUserSpendCard";
 
@@ -35,5 +35,23 @@ describe("TeamUserSpendCard", () => {
 
     expect(await screen.findByText(timeoutMessage)).toBeInTheDocument();
     expect(screen.queryByText("No user spend in this range")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["says when older usage shows under the key owners", true, 1],
+    ["says nothing about older usage when every day is named", false, 0],
+  ])("%s", async (_title, olderUsageByKeyOwner, notes) => {
+    const response: TeamUserSpendResponse = {
+      start_date: "2026-09-01",
+      end_date: "2026-09-30",
+      results: [],
+      older_usage_by_key_owner: olderUsageByKeyOwner,
+    };
+    vi.mocked(teamSpendByUserCall).mockResolvedValueOnce(response);
+
+    renderCard();
+
+    expect(await screen.findByText("No user spend in this range")).toBeInTheDocument();
+    expect(screen.queryAllByText(/^Reading the spend logs of older days took too long\./)).toHaveLength(notes);
   });
 });

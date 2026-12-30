@@ -107,6 +107,9 @@ const TeamUserSpendCard: React.FC<TeamUserSpendCardProps> = ({ accessToken, star
       }
     >
       <p className="mb-3 text-xs text-muted-foreground">{t("usage.teamUserSpend.attributionNote")}</p>
+      {data?.older_usage_by_key_owner && (
+        <p className="mb-3 text-xs text-muted-foreground">{t("usage.teamUserSpend.olderUsageNote")}</p>
+      )}
       <DataTable
         columns={columns}
         data={rows}
