@@ -10374,7 +10374,6 @@ def _logged_field_payload(kwargs: Mapping[str, object], response_obj: object = N
     [
         ("kwargs", "agent_id", "agent_id"),
         ("metadata", "agent_id", "agent_id"),
-        ("kwargs", "custom_llm_provider", "custom_llm_provider"),
         ("litellm_params", "api_base", "api_base"),
         ("metadata", "billing_agent_id", "billing_agent_id"),
         ("metadata", "user_api_key_team_id", "team_id"),
@@ -10387,6 +10386,15 @@ def test_a_list_in_a_request_field_is_written_as_an_empty_optional_column(where:
     payload: Final = _logged_field_payload(_kwargs_carrying_field(where, field, _LIST_OF_DICTS))
 
     assert payload[column] is None
+
+
+@patch("litellm.proxy.proxy_server.master_key", None)
+@pytest.mark.usefixtures("spend_log_writer")
+def test_a_list_client_provider_is_written_like_a_missing_one() -> None:
+    listed: Final = _logged_field_payload(_kwargs_carrying_field("kwargs", "custom_llm_provider", _LIST_OF_DICTS))
+    missing: Final = _logged_field_payload(_kwargs_carrying_field("kwargs", "x", None))
+
+    assert listed["custom_llm_provider"] == missing["custom_llm_provider"] == ""
 
 
 @patch("litellm.proxy.proxy_server.master_key", None)
