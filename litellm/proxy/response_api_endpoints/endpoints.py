@@ -680,6 +680,17 @@ async def cursor_model_list(
     return await model_list(user_api_key_dict=user_api_key_dict)
 
 
+_STREAM_USAGE_REQUESTED: Final = MappingProxyType({"include_usage": True})
+_JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
+
+
+def _asks_for_stream_usage(body: Mapping[str, object]) -> bool:
+    stream_options: Final = body.get("stream_options")
+    if not isinstance(stream_options, dict):
+        return False
+    return _JSON_OBJECT.validate_python(stream_options).get("include_usage") is True
+
+
 def _dispatched_prompt_token_counter(logging_obj: LiteLLMLoggingObj) -> Callable[[], int]:
     return lambda: count_request_input_tokens(
         model=usage_tokenizer_model(
@@ -775,6 +786,7 @@ async def cursor_chat_completions(
     # cached parsed-body dict itself, and removing keys from it corrupts the
     # cache's key snapshot so later readers get an empty body
     body_without_stream_options: Final = {key: value for key, value in raw_body.items() if key != "stream_options"}
+    client_asked_for_stream_usage: Final = _asks_for_stream_usage(_JSON_OBJECT.validate_python(raw_body))
 
     data: Final = _normalize_tool_dialect(body_without_stream_options, to_chat=False)
 
@@ -812,6 +824,8 @@ async def cursor_chat_completions(
             )
             # Wrap in CustomStreamWrapper to get the async generator
             logging_obj: Final = request_data.get("litellm_logging_obj")
+            if client_asked_for_stream_usage and isinstance(logging_obj, LiteLLMLoggingObj):
+                logging_obj.stream_options = _STREAM_USAGE_REQUESTED
             streamwrapper: Final = CustomStreamWrapper(
                 completion_stream=completion_stream,
                 model=request_data.get("model", ""),

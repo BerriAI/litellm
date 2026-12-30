@@ -6483,6 +6483,116 @@ async def test_a_cursor_stream_the_client_hangs_up_on_closes_the_provider_stream
     assert provider_stream.closed.is_set(), "the provider keeps generating while its stream stays open"
 
 
+def _cursor_upstream_stream_that_completes() -> bytes:
+    message: Final = {
+        "id": "msg_cursor_usage",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "Once upon a time", "annotations": []}],
+    }
+    response: Final = {
+        "id": "gen-cursor-usage",
+        "object": "response",
+        "created_at": 1700000000,
+        "model": "deepseek/deepseek-r1-0528",
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+    }
+    events: Final = (
+        {"type": "response.created", "sequence_number": 0, "response": {**response, "status": "in_progress", "output": []}},
+        {
+            "type": "response.output_text.delta",
+            "sequence_number": 1,
+            "item_id": "msg_cursor_usage",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": "Once upon a time",
+        },
+        {
+            "type": "response.completed",
+            "sequence_number": 2,
+            "response": {
+                **response,
+                "status": "completed",
+                "output": [message],
+                "usage": {"input_tokens": 11, "output_tokens": 4, "total_tokens": 15},
+            },
+        },
+    )
+    return b"".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in events)
+
+
+@pytest.mark.parametrize(
+    ("stream_options", "expected_usage"),
+    [
+        ({"include_usage": True}, {"prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 15}),
+        (None, None),
+    ],
+    ids=["client_asked_for_usage", "client_did_not_ask"],
+)
+def test_a_cursor_stream_ends_with_the_usage_chunk_only_when_the_client_asks_for_it(
+    monkeypatch: pytest.MonkeyPatch,
+    stream_options: Mapping[str, object] | None,
+    expected_usage: Mapping[str, int] | None,
+) -> None:
+    import litellm.proxy.proxy_server as ps
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    monkeypatch.setattr(
+        ps,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "r1-0528-openrouter",
+                    "litellm_params": {
+                        "model": "openrouter/deepseek/deepseek-r1-0528",
+                        "api_base": _CURSOR_UPSTREAM,
+                        "api_key": "fixture-key",
+                    },
+                }
+            ],
+            num_retries=0,
+        ),
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, _auth_override)
+    body: Final = {
+        "model": "r1-0528-openrouter",
+        "input": [{"role": "user", "content": "tell me a story"}],
+        "stream": True,
+        **({"stream_options": stream_options} if stream_options is not None else {}),
+    }
+    with respx.mock(assert_all_called=True) as transport:
+        transport.post(_CURSOR_UPSTREAM + "/responses").mock(
+            return_value=httpx.Response(
+                200, content=_cursor_upstream_stream_that_completes(), headers={"content-type": "text/event-stream"}
+            )
+        )
+        response: Final = TestClient(app).post(
+            "/cursor/chat/completions", json=body, headers={"Authorization": "Bearer sk-test-cursor"}
+        )
+
+    assert response.status_code == 200, response.text
+    chunks: Final = [
+        json.loads(line.removeprefix("data: "))
+        for line in response.text.splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+    assert "".join(choice["delta"].get("content") or "" for chunk in chunks for choice in chunk["choices"]) == (
+        "Once upon a time"
+    )
+    usage_chunks: Final = [chunk for chunk in chunks if chunk.get("usage")]
+    if expected_usage is None:
+        assert usage_chunks == []
+        return
+    assert len(usage_chunks) == 1
+    assert usage_chunks[0]["choices"] == []
+    assert {key: usage_chunks[0]["usage"][key] for key in expected_usage} == dict(expected_usage)
+
+
 def test_cursor_models_route_delegates_to_model_list():
     """Clients pointed at <proxy>/cursor as an OpenAI-compatible base URL resolve and
     verify keys via GET {base}/models (the OpenAI SDK contract). Without a dedicated

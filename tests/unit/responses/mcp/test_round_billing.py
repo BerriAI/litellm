@@ -204,7 +204,7 @@ _ROUND_WITH_A_FIXED_MARGIN: Final[CostBreakdown] = {
 }
 
 
-def test_the_summed_usage_cost_shows_the_request_bill_with_the_fixed_margin_once():
+def test_the_summed_usage_cost_shows_the_request_bill_with_the_fixed_margin_once() -> None:
     billed: Final = billed_for_every_round(
         first=_round("resp_first", 0.0032, usage_cost=0.0032),
         first_breakdown=_ROUND_WITH_A_FIXED_MARGIN,
@@ -217,7 +217,7 @@ def test_the_summed_usage_cost_shows_the_request_bill_with_the_fixed_margin_once
     assert billed.usage.cost == pytest.approx(billed.hidden_params["response_cost"])
 
 
-def test_rounds_whose_usage_carries_no_cost_merge_into_usage_with_no_cost():
+def test_rounds_whose_usage_carries_no_cost_merge_into_usage_with_no_cost() -> None:
     billed: Final = billed_for_every_round(
         first=_round("resp_first", 0.0032), first_breakdown=None, final=_round("resp_final", 0.0098), final_breakdown=None
     )
@@ -226,7 +226,7 @@ def test_rounds_whose_usage_carries_no_cost_merge_into_usage_with_no_cost():
     assert billed.usage.cost is None
 
 
-def test_chat_rounds_keep_the_providers_own_usage_cost_summed():
+def test_chat_rounds_keep_the_providers_own_usage_cost_summed() -> None:
     def chat_round(response_id: str, provider_cost: float, bill: float) -> ModelResponse:
         response: Final = ModelResponse(
             id=response_id,

@@ -14,7 +14,7 @@ Coverage:
 import asyncio
 import base64
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from importlib import import_module
 from typing import Any, Dict, Final, List, Optional
@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import respx
 from httpx import Response
+from pydantic import BaseModel, ConfigDict
 
 import litellm
 from litellm.caching.caching import Cache, LiteLLMCacheType
@@ -37,6 +38,7 @@ from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfi
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.responses.streaming_iterator import partial_responses_incomplete_event_on_disconnect
+from litellm.types.llms.openai import OutputTextDeltaEvent
 from litellm.types.utils import StandardLoggingPayload
 from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
 
@@ -1205,18 +1207,30 @@ class _RowRecorder(CustomLogger):
         return self.logged
 
 
-def _round_cost(round_body: Mapping[str, Any]) -> float:
+class _RoundUsage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    input_tokens: int
+    output_tokens: int
+
+
+_RoundBody = Mapping[str, object]
+_ServeRounds = Callable[[Sequence[_RoundBody]], None]
+
+
+def _round_cost(round_body: _RoundBody) -> float:
+    usage: Final = _RoundUsage.model_validate(round_body["usage"])
     prompt_cost, completion_cost = litellm.cost_per_token(
         model="claude-haiku-5-5",
         custom_llm_provider="anthropic",
-        prompt_tokens=round_body["usage"]["input_tokens"],
-        completion_tokens=round_body["usage"]["output_tokens"],
+        prompt_tokens=usage.input_tokens,
+        completion_tokens=usage.output_tokens,
     )
     return prompt_cost + completion_cost
 
 
 @pytest.fixture
-def anthropic_rounds(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch):
+def anthropic_rounds(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> _ServeRounds:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     litellm.in_memory_llm_clients_cache.flush_cache()
@@ -1238,7 +1252,7 @@ def anthropic_rounds(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPat
         return_value=Response(200, json=_FS_SEARCH_PAGE)
     )
 
-    def serve(rounds: Sequence[Mapping[str, Any]]) -> None:
+    def serve(rounds: Sequence[_RoundBody]) -> None:
         respx_mock.post("https://api.anthropic.com/v1/messages").mock(
             side_effect=[Response(200, json=round_body) for round_body in rounds]
         )
@@ -1246,15 +1260,15 @@ def anthropic_rounds(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPat
     return serve
 
 
-def _streamed_text(events: Sequence[Any]) -> str:
-    return "".join(event.delta for event in events if event.type == "response.output_text.delta")
+def _streamed_text(events: Sequence[object]) -> str:
+    return "".join(event.delta for event in events if isinstance(event, OutputTextDeltaEvent))
 
 
-async def _emulated_file_search_row(stream: bool, call_id: str, **kwargs: Any) -> StandardLoggingPayload:
+async def _emulated_file_search_row(stream: bool, call_id: str, **kwargs: object) -> StandardLoggingPayload:
     return (await _logged_emulated_file_search(stream, call_id, **kwargs)).logged[0]
 
 
-async def _logged_emulated_file_search(stream: bool, call_id: str, **kwargs: Any) -> _RowRecorder:
+async def _logged_emulated_file_search(stream: bool, call_id: str, **kwargs: object) -> _RowRecorder:
     recorder: Final = _RowRecorder()
     response = await litellm.aresponses(
         model=_FS_MODEL,
@@ -1289,7 +1303,9 @@ async def _logged_emulated_file_search(stream: bool, call_id: str, **kwargs: Any
     [(_FS_SEARCH_ROUND, _FS_ANSWER_ROUND), (_FS_ANSWER_ROUND,)],
     ids=["model_searched", "model_answered_without_searching"],
 )
-async def test_streamed_emulated_file_search_streams_the_answer_and_completes(anthropic_rounds, rounds):
+async def test_streamed_emulated_file_search_streams_the_answer_and_completes(
+    anthropic_rounds: _ServeRounds, rounds: tuple[_RoundBody, ...]
+) -> None:
     anthropic_rounds(rounds)
 
     stream = await litellm.aresponses(
@@ -1309,7 +1325,7 @@ async def test_streamed_emulated_file_search_streams_the_answer_and_completes(an
     assert output[1]["content"][0]["text"] == _FS_ANSWER
 
 
-def test_sync_streamed_emulated_file_search_streams_the_answer_and_completes(anthropic_rounds):
+def test_sync_streamed_emulated_file_search_streams_the_answer_and_completes(anthropic_rounds: _ServeRounds) -> None:
     anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
 
     stream = litellm.responses(
@@ -1329,7 +1345,7 @@ def test_sync_streamed_emulated_file_search_streams_the_answer_and_completes(ant
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [True, False], ids=["streamed", "not_streamed"])
-async def test_emulated_file_search_logs_one_row_billing_both_rounds(anthropic_rounds, stream):
+async def test_emulated_file_search_logs_one_row_billing_both_rounds(anthropic_rounds: _ServeRounds, stream: bool) -> None:
     anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
     row: Final = await _emulated_file_search_row(stream, f"fs-rounds-{stream}")
 
@@ -1341,7 +1357,9 @@ async def test_emulated_file_search_logs_one_row_billing_both_rounds(anthropic_r
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [True, False], ids=["streamed", "not_streamed"])
-async def test_emulated_file_search_charges_a_fixed_margin_once_per_request(anthropic_rounds, monkeypatch, stream):
+async def test_emulated_file_search_charges_a_fixed_margin_once_per_request(
+    anthropic_rounds: _ServeRounds, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
     monkeypatch.setattr(litellm, "cost_margin_config", {"anthropic": {"fixed_amount": 0.01}})
     anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
 
@@ -1354,7 +1372,9 @@ async def test_emulated_file_search_charges_a_fixed_margin_once_per_request(anth
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [True, False], ids=["streamed", "not_streamed"])
-async def test_emulated_file_search_served_from_the_cache_bills_nothing(anthropic_rounds, monkeypatch, stream):
+async def test_emulated_file_search_served_from_the_cache_bills_nothing(
+    anthropic_rounds: _ServeRounds, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
     monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
     anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
     await _emulated_file_search_row(False, f"fs-cache-warm-{stream}", caching=True)
@@ -1365,7 +1385,7 @@ async def test_emulated_file_search_served_from_the_cache_bills_nothing(anthropi
 
 
 @pytest.mark.asyncio
-async def test_streamed_emulated_file_search_text_deltas_point_at_the_message_item(anthropic_rounds):
+async def test_streamed_emulated_file_search_text_deltas_point_at_the_message_item(anthropic_rounds: _ServeRounds) -> None:
     anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
 
     stream = await litellm.aresponses(
@@ -1386,8 +1406,8 @@ async def test_streamed_emulated_file_search_text_deltas_point_at_the_message_it
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [True, False], ids=["streamed", "not_streamed"])
 async def test_emulated_file_search_answer_stays_out_of_callbacks_with_message_logging_off(
-    anthropic_rounds, monkeypatch, stream
-):
+    anthropic_rounds: _ServeRounds, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
     monkeypatch.setattr(litellm, "turn_off_message_logging", True)
     anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
 
@@ -1403,8 +1423,8 @@ async def test_emulated_file_search_answer_stays_out_of_callbacks_with_message_l
 
 @pytest.mark.asyncio
 async def test_streamed_emulated_file_search_bills_every_round_when_the_client_leaves_before_reading(
-    anthropic_rounds,
-):
+    anthropic_rounds: _ServeRounds,
+) -> None:
     anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
 
     stream = await litellm.aresponses(
@@ -1423,7 +1443,9 @@ async def test_streamed_emulated_file_search_bills_every_round_when_the_client_l
 
 
 @pytest.mark.asyncio
-async def test_streamed_emulated_file_search_read_to_the_end_leaves_nothing_to_bill_on_disconnect(anthropic_rounds):
+async def test_streamed_emulated_file_search_read_to_the_end_leaves_nothing_to_bill_on_disconnect(
+    anthropic_rounds: _ServeRounds,
+) -> None:
     anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
 
     stream = await litellm.aresponses(
@@ -1440,7 +1462,9 @@ async def test_streamed_emulated_file_search_read_to_the_end_leaves_nothing_to_b
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", ["true", 1], ids=["string_true", "int_one"])
-async def test_emulated_file_search_with_a_non_boolean_stream_answers_in_one_response(anthropic_rounds, stream):
+async def test_emulated_file_search_with_a_non_boolean_stream_answers_in_one_response(
+    anthropic_rounds: _ServeRounds, stream: str | int
+) -> None:
     anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
 
     response = await litellm.aresponses(
@@ -1457,7 +1481,9 @@ async def test_emulated_file_search_with_a_non_boolean_stream_answers_in_one_res
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [True, False], ids=["streamed", "not_streamed"])
-async def test_emulated_file_search_answer_cut_off_by_max_output_tokens_reports_incomplete(anthropic_rounds, stream):
+async def test_emulated_file_search_answer_cut_off_by_max_output_tokens_reports_incomplete(
+    anthropic_rounds: _ServeRounds, stream: bool
+) -> None:
     anthropic_rounds((_FS_SEARCH_ROUND, {**_FS_ANSWER_ROUND, "stop_reason": "max_tokens"}))
 
     response = await litellm.aresponses(
@@ -1479,7 +1505,9 @@ async def test_emulated_file_search_answer_cut_off_by_max_output_tokens_reports_
 
 
 @pytest.mark.asyncio
-async def test_streamed_emulated_file_search_reports_the_search_progress_like_native_file_search(anthropic_rounds):
+async def test_streamed_emulated_file_search_reports_the_search_progress_like_native_file_search(
+    anthropic_rounds: _ServeRounds,
+) -> None:
     anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
 
     stream = await litellm.aresponses(
