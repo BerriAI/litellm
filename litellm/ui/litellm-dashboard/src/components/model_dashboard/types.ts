@@ -16,6 +16,13 @@ export interface ModelInfo {
   team_public_model_name?: string;
   key?: string;
   mode?: string | null;
+  input_cost_per_image?: number | null;
+  output_cost_per_image?: number | null;
+  input_cost_per_image_token?: number | null;
+  output_cost_per_image_token?: number | null;
+  input_cost_per_token?: number | null;
+  output_cost_per_token?: number | null;
+  provider_specific_entry?: { volcengine_image?: { free_input_images?: number } };
   pricing_overrides?: string[];
 }
 
