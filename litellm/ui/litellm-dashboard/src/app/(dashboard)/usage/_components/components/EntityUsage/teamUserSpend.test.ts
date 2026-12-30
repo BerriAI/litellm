@@ -45,6 +45,7 @@ const response: TeamUserSpendResponse = {
   start_date: "2026-09-01",
   end_date: "2026-09-04",
   results: [row(aliceInBeta), row({}), row(bobInAlpha)],
+  older_usage_by_key_owner: false,
 };
 
 describe("teamUserSpend", () => {

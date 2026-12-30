@@ -41,6 +41,7 @@ from litellm.proxy._types import (
     UpdateTeamRequest,
     UserAPIKeyAuth,  # Import UserAPIKeyAuth
 )
+from litellm.proxy.db.log_db_metrics import record_db_io
 from litellm.proxy.db.prisma_query_span import sql_relation
 from litellm.proxy.hooks.model_max_budget_limiter import RoutedModels, routed_models_of
 from litellm.proxy.management.teams.authz import TeamAccess
@@ -18343,6 +18344,8 @@ def _team_key_spend(
         "api_requests": requests,
         "successful_requests": requests - 1,
         "failed_requests": 1,
+        "from_old_release": False,
+        "from_new_release": True,
     }
 
 
@@ -18756,6 +18759,209 @@ async def test_get_team_spend_by_user_statement_timeout_returns_503(mock_db_clie
 
     assert exc_info.value.status_code == 503
     assert "longer than 30s" in str(exc_info.value.detail)
+
+
+def _day_usage(
+    date: str, api_key: str, requests: int, user_id: str = "", team_id: str = "team-alpha", old: bool = False
+) -> dict[str, object]:
+    return {
+        **_team_key_spend(team_id, api_key, 0.25 * requests, requests),
+        "user_id": user_id,
+        "successful_requests": requests,
+        "failed_requests": 0,
+        "date": date,
+        "from_old_release": old,
+        "from_new_release": not old,
+    }
+
+
+def _requests_shown(rows: Sequence[Mapping[str, object]]) -> dict[tuple[object, ...], int]:
+    keys: Final = {(row["team_id"], row["user_id"], "" if row["user_id"] else row["api_key"]) for row in rows}
+    return {
+        key: sum(
+            row["api_requests"]
+            for row in rows
+            if (row["team_id"], row["user_id"], "" if row["user_id"] else row["api_key"]) == key
+        )
+        for key in keys
+    }
+
+
+def test_old_team_days_are_the_days_an_old_release_wrote_and_each_teams_first_day_with_a_stored_user():
+    from litellm.proxy.management_endpoints.team_endpoints import old_team_days
+
+    daily = (
+        _day_usage("2026-09-05", "sk-a", 1),
+        _day_usage("2026-09-03", "sk-a", 1),
+        _day_usage("2026-09-01", "sk-a", 1, old=True),
+        _day_usage("2026-09-02", "sk-b", 1, old=True),
+        _day_usage("2026-09-04", "", 1, team_id="team-beta", old=True),
+        _day_usage("2026-09-05", "", 1, team_id="team-beta"),
+        _day_usage("2026-09-06", "", 1, team_id="team-beta"),
+    )
+
+    assert old_team_days(daily) == {
+        ("team-alpha", "2026-09-01"),
+        ("team-alpha", "2026-09-02"),
+        ("team-alpha", "2026-09-03"),
+        ("team-beta", "2026-09-04"),
+        ("team-beta", "2026-09-05"),
+    }
+
+
+def test_spend_with_users_from_logs_splits_only_the_unnamed_usage_of_old_days():
+    from litellm.proxy.management_endpoints.team_endpoints import spend_with_users_from_logs
+
+    old, upgrade, new = "2026-09-01", "2026-09-02", "2026-09-03"
+    daily = (
+        _day_usage(old, "sk-shared", 5, old=True),
+        _day_usage(old, "", 4, old=True),
+        _day_usage(upgrade, "sk-shared", 3),
+        _day_usage(upgrade, "sk-alice", 2, "alice"),
+        _day_usage(new, "sk-shared", 7),
+    )
+    logged = (
+        _day_usage(old, "sk-shared", 2, "alice"),
+        _day_usage(old, "sk-shared", 1, "bob"),
+        _day_usage(old, "", 3, "dana"),
+        _day_usage(old, "", 2),
+        _day_usage(upgrade, "sk-shared", 3, "bob"),
+        _day_usage(upgrade, "sk-alice", 9, "bob"),
+        _day_usage(new, "sk-shared", 7, "bob"),
+        _day_usage(old, "sk-of-no-daily-row", 6, "bob"),
+    )
+
+    assert _requests_shown(spend_with_users_from_logs(daily, logged)) == {
+        ("team-alpha", "alice", ""): 4,
+        ("team-alpha", "bob", ""): 4,
+        ("team-alpha", "dana", ""): 3,
+        ("team-alpha", "", ""): 2,
+        ("team-alpha", "", "sk-shared"): 9,
+    }
+
+
+@pytest.mark.parametrize(
+    "logged,shown",
+    [
+        ({"alice": 2, "bob": 4}, {"alice": 2, "bob": 4}),
+        ({"alice": 1, "bob": 2}, {"alice": 3, "bob": 2, "": 1}),
+        ({"alice": 5}, {"alice": 5, "": 1}),
+        ({"alice": 9}, {"alice": 9}),
+        ({}, {"alice": 3, "": 3}),
+    ],
+    ids=["every_log", "some_logs", "logs_of_one_user", "more_logs_than_daily_usage", "no_logs"],
+)
+def test_spend_with_users_from_logs_keeps_stored_users_and_never_shows_less_than_the_daily_usage(
+    logged: Mapping[str, int], shown: Mapping[str, int]
+):
+    from litellm.proxy.management_endpoints.team_endpoints import spend_with_users_from_logs
+
+    day = "2026-09-01"
+    daily = (_day_usage(day, "sk-shared", 3, old=True), _day_usage(day, "sk-shared", 3, "alice"))
+
+    rows = spend_with_users_from_logs(
+        daily, tuple(_day_usage(day, "sk-shared", requests, user) for user, requests in logged.items())
+    )
+
+    assert {row["user_id"]: row["api_requests"] for row in rows} == shown
+    assert sum(row["spend"] for row in rows) == 0.25 * max(6, sum(logged.values()))
+
+
+def test_spend_with_users_from_logs_shows_no_row_for_a_rounding_difference():
+    from litellm.proxy.management_endpoints.team_endpoints import spend_with_users_from_logs
+
+    day = "2026-09-01"
+    daily = {**_day_usage(day, "sk-shared", 3, old=True), "spend": 0.1 + 0.2}
+    logged = {**_day_usage(day, "sk-shared", 3, "alice"), "spend": 0.3}
+
+    assert [row["user_id"] for row in spend_with_users_from_logs((daily,), (logged,))] == ["alice"]
+
+
+def _spend_with_an_old_day() -> list[dict[str, object]]:
+    return [
+        {**_team_key_spend("team-alpha", "sk-shared", 0.75, 3), "from_old_release": True},
+        {**_team_key_spend("team-alpha", "", 0.25, 1), "from_old_release": True},
+        _team_key_spend("team-beta", "", 0.0625, 1, user_id="bob"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_get_team_spend_by_user_names_the_users_of_old_days_from_the_spend_logs(
+    mock_db_client, postgres_span_names: Callable[[], Awaitable[tuple[str, ...]]]
+):
+    from litellm.proxy.management_endpoints.team_endpoints import get_team_spend_by_user
+
+    admin = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    alpha = _team_spend_by_user_team("team-alpha", "Team Alpha", Member(user_id="alice", role="admin"), [])
+    _team_spend_by_user_database(
+        mock_db_client, teams=[alpha], key_spend=(), keys=[_team_spend_by_user_key("sk-shared", "olga")]
+    )
+    old, day = "2026-09-01", "2026-09-02"
+    daily = [
+        _day_usage(old, "sk-shared", 2, old=True),
+        _day_usage(day, "sk-shared", 1),
+        _day_usage(old, "", 1, old=True),
+    ]
+    logs = {
+        (("sk-shared",),): [_day_usage(old, "sk-shared", 2, "alice"), _day_usage(day, "sk-shared", 1, "bob")],
+        (): [_day_usage(old, "", 1, "bob")],
+    }
+
+    async def answer(sql: str, *params: object) -> list[dict[str, object]]:
+        record_db_io()
+        if sql_relation(sql) == "LiteLLM_SpendLogs":
+            teams, *keys = params
+            return logs[tuple(keys)] if teams == ("team-alpha",) and old in sql and day in sql else []
+        return daily if "date," in sql.split("FROM")[0] else _spend_with_an_old_day()
+
+    mock_db_client.read_db.tx = MagicMock(
+        side_effect=lambda **_: RecordingReadTransaction(AsyncMock(side_effect=answer))
+    )
+
+    response = await get_team_spend_by_user(
+        user_api_key_dict=admin, team_ids="team-alpha", start_date="2026-09-01", end_date="2026-09-04"
+    )
+
+    assert _reported_team_user_spend(response) == [
+        ("team-alpha", "alice", 0.5, 2),
+        ("team-alpha", "bob", 0.5, 2),
+        ("team-beta", "bob", 0.0625, 1),
+    ]
+    assert response.older_usage_by_key_owner is False
+    assert sorted(await postgres_span_names()) == [
+        "postgres.select LiteLLM_DailyTeamSpend",
+        "postgres.select LiteLLM_DailyTeamSpend",
+        "postgres.select LiteLLM_SpendLogs",
+        "postgres.select LiteLLM_SpendLogs",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure", [statement_timeout_error(), RuntimeError("the read lost its lock")], ids=["timeout", "other"]
+)
+async def test_get_team_spend_by_user_keeps_old_days_under_the_key_owner_when_the_spend_logs_fail(
+    mock_db_client, failure: Exception
+):
+    from litellm.proxy.management_endpoints.team_endpoints import get_team_spend_by_user
+
+    admin = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    alpha = _team_spend_by_user_team("team-alpha", "Team Alpha", Member(user_id="alice", role="admin"), [])
+    _team_spend_by_user_database(
+        mock_db_client, teams=[alpha], key_spend=(), keys=[_team_spend_by_user_key("sk-shared", "olga")]
+    )
+    statement_timeout_reads(mock_db_client, AsyncMock(side_effect=[_spend_with_an_old_day(), failure]))
+
+    response = await get_team_spend_by_user(
+        user_api_key_dict=admin, team_ids="team-alpha", start_date="2026-09-01", end_date="2026-09-04"
+    )
+
+    assert _reported_team_user_spend(response) == [
+        ("team-alpha", "olga", 0.75, 3),
+        ("team-alpha", "", 0.25, 1),
+        ("team-beta", "bob", 0.0625, 1),
+    ]
+    assert response.older_usage_by_key_owner is True
 
 
 class _TeamRowWithOrganization(LiteLLM_TeamTable):

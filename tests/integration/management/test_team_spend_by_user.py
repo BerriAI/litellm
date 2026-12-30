@@ -2,7 +2,7 @@ import json
 import os
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -19,6 +19,7 @@ from pydantic import JsonValue
 from litellm.constants import PTU_SENTINEL_API_KEY
 from litellm.proxy._types import LiteLLM_UserTable
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
+from litellm.proxy.management_endpoints.team_endpoints import OLD_DAYS_READ_TIMEOUT
 from tests.integration._support.actors import Actor
 from tests.integration._support.client import (
     Gateway,
@@ -47,6 +48,7 @@ from tests.integration._support.daily_activity import (
 from tests.integration._support.database import read_rows, write_rows
 from tests.integration._support.openai_wire import answering_model_discovery, chat_reply
 from tests.integration._support.process import owned_proxy
+from tests.integration._support.timing import assert_enforced_within, timed
 from tests.integration._support.wire import Reply, Request, wire_server
 
 # GET /team/spend/by_user shares the team-scope resolver with
@@ -157,6 +159,19 @@ LOGGED: Final = 'SELECT COUNT(*)::int AS logged FROM "LiteLLM_SpendLogs" WHERE t
 KEYS_ROLLED_UP: Final = 'SELECT DISTINCT api_key FROM "LiteLLM_DailyTeamSpend" WHERE team_id = %s'
 DELETE_SPEND_LOGS_OF_TEAM: Final = 'DELETE FROM "LiteLLM_SpendLogs" WHERE team_id = %s'
 DELETE_ROLLUP_OF_TEAM: Final = 'DELETE FROM "LiteLLM_DailyTeamSpend" WHERE team_id = %s'
+STORE_USER_OF_ROWS: Final = (
+    'UPDATE "LiteLLM_DailyTeamSpend" SET sole_user_id = %s'
+    " WHERE team_id = %s AND api_key = %s AND date = %s AND model = %s"
+)
+LOG_REQUESTS: Final = (
+    'INSERT INTO "LiteLLM_SpendLogs" (request_id, call_type, api_key, "startTime", "endTime", team_id, "user", spend,'
+    " prompt_tokens, completion_tokens, total_tokens, status)"
+    " SELECT 'integration-' || gen_random_uuid(), 'acompletion', %s, %s::timestamp, %s::timestamp, %s, %s, %s, %s, %s, %s, %s"
+    " FROM generate_series(1, %s)"
+)
+OLD_DAY: Final = DAY
+UPGRADE_DAY: Final = "2026-02-04"
+NEW_DAY: Final = "2026-02-05"
 DELETE_USER_ROLLUP_OF_USER: Final = 'DELETE FROM "LiteLLM_DailyUserSpend" WHERE user_id = %s'
 
 
@@ -226,6 +241,52 @@ def _requests_of_users(key: str, requests_of_user: Mapping[str | None, int]) -> 
     return tuple(
         _requests_of_key(USER_SPEND, "user_id", user, key, requests) for user, requests in requests_of_user.items()
     )
+
+
+def _insert_rows_storing_a_user(rows: Sequence[DailyRow], user: str = "") -> None:
+    insert_daily_rows(rows)
+    for row in rows:
+        write_rows(STORE_USER_OF_ROWS, (user, row.entity, row.api_key, row.date, row.model))
+
+
+def _daily_total(team: str, key: str, day: str, requests: int, model: str = "gpt-4o-mini") -> DailyRow:
+    return replace(_requests_of_key(TEAM_SPEND, "team_id", team, key, requests), date=day, model=model)
+
+
+def _log_requests(
+    team: str, key: str, day: str, requests_of_user: Mapping[str | None, int], status: str = "success"
+) -> None:
+    for user, requests in requests_of_user.items():
+        write_rows(
+            LOG_REQUESTS,
+            (
+                key,
+                f"{day} 23:59:59",
+                f"{day} 23:59:59",
+                team,
+                user,
+                SPEND_OF_A_SEEDED_ROW,
+                PROMPT_TOKENS_OF_A_SEEDED_ROW,
+                COMPLETION_TOKENS_OF_A_SEEDED_ROW,
+                PROMPT_TOKENS_OF_A_SEEDED_ROW + COMPLETION_TOKENS_OF_A_SEEDED_ROW,
+                status,
+                requests,
+            ),
+        )
+
+
+def _team_with_old_usage(scenario: Scenario) -> str:
+    team, _ = _team_with_rollup_rows(scenario, 0)
+    scenario.cleanups.callback(write_rows, DELETE_SPEND_LOGS_OF_TEAM, (team,))
+    return team
+
+
+def _requests_per_user(rows: Sequence[Mapping[str, JsonValue]]) -> dict[tuple[JsonValue, JsonValue], JsonValue]:
+    return {(row["team_id"], row["user_id"]): row["api_requests"] for row in rows}
+
+
+def _older_usage_by_key_owner(response: httpx.Response) -> JsonValue:
+    return object_value(response.json())["older_usage_by_key_owner"]
 
 
 def _around_today() -> tuple[str, str]:
@@ -330,17 +391,18 @@ def test_spend_per_user_is_read_from_the_daily_rollup_once_the_spend_logs_are_go
 def test_spend_per_user_answers_while_the_spend_logs_table_is_locked(gateway: Gateway, scenario: Scenario) -> None:
     team, _ = _team_with_rollup_rows(scenario, 0)
     member: Final = _member(scenario, team)
-    insert_daily_rows((seeded_row(TEAM_SPEND, "team_id", team, member.stored_key, DAY),))
+    _insert_rows_storing_a_user((seeded_row(TEAM_SPEND, "team_id", team, member.stored_key, DAY),))
     with locked_table(SPEND_LOGS_TABLE):
-        rows: Final = _reported(_spend_by_user(gateway, (team,), DAY, DAY))
-    assert rows == [pytest.approx(_seeded(team, member.user, member.email, 1))]
+        answer: Final = _spend_by_user(gateway, (team,), DAY, DAY)
+    assert _reported(answer) == [pytest.approx(_seeded(team, member.user, member.email, 1))]
+    assert _older_usage_by_key_owner(answer) is False
 
 
 def test_a_key_named_only_by_a_spend_log_stays_unattributed(gateway: Gateway, scenario: Scenario) -> None:
     team, _ = _team_with_rollup_rows(scenario, 0)
     named_by_the_log: Final = scenario.user()
     purged_key: Final = digest_no_key_table_holds()
-    insert_daily_rows((seeded_row(TEAM_SPEND, "team_id", team, purged_key, DAY),))
+    _insert_rows_storing_a_user((seeded_row(TEAM_SPEND, "team_id", team, purged_key, DAY),))
     with spend_logs_of_key(purged_key, (SpendLogRow(started_at(0), {}, team_id=team, user=named_by_the_log),)):
         rows: Final = _reported(_spend_by_user(gateway, (team,), DAY, DAY))
     assert rows == [pytest.approx(_seeded(team, "", None, 1))]
@@ -660,3 +722,151 @@ def test_a_row_of_no_key_is_never_shown_as_the_user_its_daily_user_spend_names(
     insert_daily_rows((*_requests_of_teams(key, {team: 1}), *_requests_of_users(key, {user: 1})))
     rows: Final = _reported(_spend_by_user(gateway, (team,), DAY, DAY))
     assert rows == [pytest.approx(_seeded(team, "", None, 1))] * unattributed
+
+
+def test_days_before_the_upgrade_are_split_per_request_from_their_spend_logs(
+    gateway: Gateway, scenario: Scenario
+) -> None:
+    team: Final = _team_with_old_usage(scenario)
+    other_team: Final = _team_with_old_usage(scenario)
+    owner: Final = _member(scenario, team)
+    alice: Final = _member(scenario, team)
+    signed_in: Final = f"integration-jwt-{uuid.uuid4().hex}"
+    keyless: Final = replace(_daily_total(team, "", OLD_DAY, 9), successful_requests=7, failed_requests=2)
+    insert_daily_rows(
+        (_daily_total(team, owner.stored_key, OLD_DAY, 3), keyless, _daily_total(other_team, "", OLD_DAY, 5))
+    )
+    _log_requests(team, owner.stored_key, OLD_DAY, {alice.user: 2, owner.user: 1})
+    _log_requests(team, "", OLD_DAY, {alice.user: 2, signed_in: 4, "": 1})
+    _log_requests(team, "", OLD_DAY, {signed_in: 2}, status="failure")
+    _log_requests(other_team, "", OLD_DAY, {alice.user: 5})
+    rows: Final = _reported(_spend_by_user(gateway, (team,), OLD_DAY, OLD_DAY))
+    assert rows[:2] == [
+        pytest.approx({**_seeded(team, signed_in, None, 6), "successful_requests": 4, "failed_requests": 2}),
+        pytest.approx(_seeded(team, alice.user, alice.email, 4)),
+    ]
+    assert _requests_per_user(rows[2:]) == {(team, ""): 1, (team, owner.user): 1}
+
+
+def test_a_plain_member_reads_their_own_usage_from_before_the_upgrade(gateway: Gateway, scenario: Scenario) -> None:
+    team: Final = _team_with_old_usage(scenario)
+    owner: Final = _member(scenario, team)
+    member: Final = _member(scenario, team)
+    insert_daily_rows((_daily_total(team, owner.stored_key, OLD_DAY, 3), _daily_total(team, "", OLD_DAY, 6)))
+    _log_requests(team, owner.stored_key, OLD_DAY, {member.user: 2, owner.user: 1})
+    _log_requests(team, "", OLD_DAY, {member.user: 1, owner.user: 4, "": 1})
+    rows: Final = _reported(_spend_by_user(gateway, (team,), OLD_DAY, OLD_DAY, key=member.key))
+    assert rows == [pytest.approx(_seeded(team, member.user, member.email, 3))]
+
+
+@pytest.mark.parametrize(
+    "logged,named,left_to_the_owner",
+    [
+        pytest.param({}, 0, 6, id="every_log_deleted"),
+        pytest.param({OLD_DAY: 1, UPGRADE_DAY: 1}, 2, 4, id="some_logs_deleted_on_each_day"),
+        pytest.param({OLD_DAY: 5, UPGRADE_DAY: 1}, 6, 2, id="a_day_with_extra_logs_covers_no_other_day"),
+    ],
+)
+def test_old_usage_without_a_spend_log_stays_under_the_key_owner(
+    gateway: Gateway, scenario: Scenario, logged: Mapping[str, int], named: int, left_to_the_owner: int
+) -> None:
+    team: Final = _team_with_old_usage(scenario)
+    owner: Final = _member(scenario, team)
+    user: Final = _member(scenario, team)
+    insert_daily_rows(tuple(_daily_total(team, owner.stored_key, day, 3) for day in (OLD_DAY, UPGRADE_DAY)))
+    for day, requests in logged.items():
+        _log_requests(team, owner.stored_key, day, {user.user: requests})
+    rows: Final = _reported(_spend_by_user(gateway, (team,), OLD_DAY, UPGRADE_DAY))
+    expected: Final = (
+        _seeded(team, user.user, user.email, named),
+        _seeded(team, owner.user, owner.email, left_to_the_owner),
+    )
+    assert rows == [
+        pytest.approx(row) for row in sorted(expected, key=lambda row: -float(str(row["spend"]))) if row["api_requests"]
+    ]
+
+
+@pytest.mark.parametrize(
+    "logged,expected",
+    [
+        pytest.param({"first": 2, "second": 3}, {"first": 2, "second": 3}, id="logs_kept"),
+        pytest.param({"second": 1}, {"first": 3, "second": 1, "owner": 1}, id="logs_partly_deleted"),
+        pytest.param({}, {"first": 3, "owner": 2}, id="logs_deleted"),
+    ],
+)
+def test_a_key_both_releases_wrote_on_the_upgrade_day_is_split_from_its_spend_logs(
+    gateway: Gateway, scenario: Scenario, logged: Mapping[str, int], expected: Mapping[str, int]
+) -> None:
+    team: Final = _team_with_old_usage(scenario)
+    members: Final = {name: _member(scenario, team) for name in ("owner", "first", "second")}
+    key: Final = members["owner"].stored_key
+    insert_daily_rows((_daily_total(team, "", OLD_DAY, 1),))
+    _insert_rows_storing_a_user((_daily_total(team, key, UPGRADE_DAY, 2, "both-releases-wrote"),))
+    _insert_rows_storing_a_user((_daily_total(team, key, UPGRADE_DAY, 3, "stored-user"),), members["first"].user)
+    _log_requests(team, key, UPGRADE_DAY, {members[name].user: requests for name, requests in logged.items()})
+    rows: Final = _reported(_spend_by_user(gateway, (team,), OLD_DAY, UPGRADE_DAY))
+    assert _requests_per_user(rows) == {
+        (team, ""): 1,
+        **{(team, members[name].user): requests for name, requests in expected.items()},
+    }
+
+
+def test_days_after_the_upgrade_keep_shared_usage_under_the_key_owner_next_to_old_days(
+    gateway: Gateway, scenario: Scenario
+) -> None:
+    team: Final = _team_with_old_usage(scenario)
+    team_without_old_days: Final = _team_with_old_usage(scenario)
+    team_idle_over_the_upgrade: Final = _team_with_old_usage(scenario)
+    owner: Final = _member(scenario, team)
+    owner_without_old_days: Final = _member(scenario, team_without_old_days)
+    user: Final = _member(scenario, team)
+    insert_daily_rows(
+        (
+            _daily_total(team, owner.stored_key, OLD_DAY, 2),
+            _daily_total(team, "", OLD_DAY, 6),
+            _daily_total(team_idle_over_the_upgrade, "", OLD_DAY, 1),
+        )
+    )
+    _insert_rows_storing_a_user((_daily_total(team, owner.stored_key, UPGRADE_DAY, 1),), owner.user)
+    _insert_rows_storing_a_user(
+        (
+            _daily_total(team, owner.stored_key, NEW_DAY, 4),
+            _daily_total(team_idle_over_the_upgrade, "", NEW_DAY, 1),
+            _daily_total(team_without_old_days, owner_without_old_days.stored_key, OLD_DAY, 3),
+            _daily_total(team_without_old_days, "", OLD_DAY, 7),
+        )
+    )
+    _log_requests(team, owner.stored_key, OLD_DAY, {user.user: 2})
+    _log_requests(team, "", OLD_DAY, {user.user: 6})
+    _log_requests(team_without_old_days, "", OLD_DAY, {user.user: 7})
+    _log_requests(team, owner.stored_key, NEW_DAY, {user.user: 4})
+    _log_requests(team_without_old_days, owner_without_old_days.stored_key, OLD_DAY, {user.user: 3})
+    teams: Final = (team, team_without_old_days, team_idle_over_the_upgrade)
+    answer: Final = _spend_by_user(gateway, teams, OLD_DAY, NEW_DAY)
+    assert _older_usage_by_key_owner(answer) is False
+    assert _reported(answer) == [
+        pytest.approx(_seeded(team, user.user, user.email, 8)),
+        pytest.approx(_seeded(team_without_old_days, "", None, 7)),
+        pytest.approx(_seeded(team, owner.user, owner.email, 5)),
+        pytest.approx(_seeded(team_without_old_days, owner_without_old_days.user, owner_without_old_days.email, 3)),
+        pytest.approx(_seeded(team_idle_over_the_upgrade, "", None, 2)),
+    ]
+
+
+def test_old_days_stay_under_the_key_owner_when_the_spend_logs_do_not_answer_in_time(
+    gateway: Gateway, scenario: Scenario
+) -> None:
+    team: Final = _team_with_old_usage(scenario)
+    owner: Final = _member(scenario, team)
+    user: Final = _member(scenario, team)
+    insert_daily_rows((_daily_total(team, owner.stored_key, OLD_DAY, 3), _daily_total(team, "", OLD_DAY, 2)))
+    _log_requests(team, owner.stored_key, OLD_DAY, {user.user: 3})
+    _log_requests(team, "", OLD_DAY, {user.user: 2})
+    with locked_table(SPEND_LOGS_TABLE):
+        answer: Final = timed(lambda: _spend_by_user(gateway, (team,), OLD_DAY, OLD_DAY))
+    assert _reported(answer.value) == [
+        pytest.approx(_seeded(team, owner.user, owner.email, 3)),
+        pytest.approx(_seeded(team, "", None, 2)),
+    ]
+    assert _older_usage_by_key_owner(answer.value) is True
+    assert_enforced_within(answer.seconds, configured=OLD_DAYS_READ_TIMEOUT.total_seconds(), slack=20)

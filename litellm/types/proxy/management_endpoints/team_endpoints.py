@@ -277,3 +277,10 @@ class TeamUserSpendResponse(LiteLLMBaseModel):
     start_date: str
     end_date: str
     results: tuple[TeamUserSpendRow, ...]
+    older_usage_by_key_owner: bool = Field(
+        default=False,
+        description=(
+            "True when the spend logs of days recorded before the user was stored took too long to read, "
+            "so usage of those days is under the key's current owner."
+        ),
+    )

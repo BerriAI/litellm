@@ -20051,9 +20051,12 @@ export interface paths {
         /**
          * Get Team Spend By User
          * @description Spend per user within the given teams, read from the daily team rollup, which stores the user of each request.
-         *     Usage that names no user, that several users of one key share on the same day and model, or that was recorded
-         *     before the user was stored goes to the key's current owner. Without an owner it shares one row with an empty
-         *     user id.
+         *     Usage that names no user, or that several users of one key share on the same day and model, goes to the key's
+         *     current owner. Without an owner it shares one row with an empty user id.
+         *
+         *     Days recorded before the user was stored are split per request from the spend logs that still exist. The rest of
+         *     those days goes to the key's current owner, and so do the whole days when the spend logs take too long to read,
+         *     which `older_usage_by_key_owner` reports.
          *
          *     Proxy admins may query any team. Team admins and members holding the
          *     `/team/daily/activity` permission see every user of the requested teams;
@@ -55873,6 +55876,12 @@ export interface components {
         TeamUserSpendResponse: {
             /** End Date */
             end_date: string;
+            /**
+             * Older Usage By Key Owner
+             * @description True when the spend logs of days recorded before the user was stored took too long to read, so usage of those days is under the key's current owner.
+             * @default false
+             */
+            older_usage_by_key_owner: boolean;
             /** Results */
             results: components["schemas"]["TeamUserSpendRow"][];
             /** Start Date */
