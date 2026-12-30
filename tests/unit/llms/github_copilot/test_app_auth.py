@@ -617,6 +617,32 @@ def test_sync_messages_call_on_an_app_deployment_never_starts_the_shared_device_
     assert device_login.call_count == 0
 
 
+@pytest.mark.parametrize("model", ["gpt-4.1", "claude-sonnet-5.5"])
+@pytest.mark.parametrize(
+    "malformed_fields",
+    [
+        pytest.param({"messages": [{"role": "user", "content": [{"type": "text", "text": 7}]}]}, id="non-string-text"),
+        pytest.param({"system": [{"type": "text", "text": 7}]}, id="non-string-system"),
+    ],
+)
+def test_sync_malformed_messages_call_on_an_app_deployment_answers_400_without_the_shared_device_login(
+    private_key: str,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    tmp_path: Path,
+    model: str,
+    malformed_fields: Mapping[str, object],
+) -> None:
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    device_login: Final = respx_mock.post("https://github.com/login/device/code").respond(503)
+    call_args: Final = {**_app_messages_call(private_key, monkeypatch, respx_mock, model, {}), **malformed_fields}
+
+    with pytest.raises(BadRequestError):
+        litellm.anthropic.messages.create(**call_args)
+
+    assert device_login.call_count == 0
+
+
 @pytest.mark.parametrize("async_call", [False, True])
 @pytest.mark.parametrize(("model", "request_fields"), _BRIDGED_MESSAGES_CASES)
 async def test_messages_call_on_an_app_deployment_never_reads_a_stored_shared_login(

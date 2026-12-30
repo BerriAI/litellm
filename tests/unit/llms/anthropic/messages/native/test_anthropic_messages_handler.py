@@ -5518,13 +5518,21 @@ async def test_messages_passthrough_keeps_dropping_disabled_thinking_when_only_b
     assert "thinking" not in sent, sent
 
 
-def test_provider_after_pre_request_hooks_names_github_copilot_without_starting_its_device_login(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, respx_mock: respx.MockRouter
+@pytest.mark.parametrize(
+    ("model", "provider_name"), [("github_copilot/gpt-4.1", "github_copilot"), ("chatgpt/gpt-5.5", "chatgpt")]
+)
+def test_provider_after_pre_request_hooks_names_an_oauth_provider_without_starting_its_device_login(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, respx_mock: respx.MockRouter, model: str, provider_name: str
 ) -> None:
-    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
-    device_login: Final = respx_mock.post("https://github.com/login/device/code").respond(503)
+    from litellm.llms.chatgpt.common_utils import CHATGPT_DEVICE_CODE_URL
 
-    provider: Final = python_messages.provider_after_pre_request_hooks("github_copilot/gpt-4.1", None, {})
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path / "copilot"))
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path / "chatgpt"))
+    copilot_login: Final = respx_mock.post("https://github.com/login/device/code").respond(503)
+    chatgpt_login: Final = respx_mock.post(CHATGPT_DEVICE_CODE_URL).respond(503)
 
-    assert provider == "github_copilot"
-    assert device_login.call_count == 0
+    provider: Final = python_messages.provider_after_pre_request_hooks(model, None, {})
+
+    assert provider == provider_name
+    assert copilot_login.call_count == 0
+    assert chatgpt_login.call_count == 0
