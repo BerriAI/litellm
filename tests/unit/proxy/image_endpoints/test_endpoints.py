@@ -1721,6 +1721,57 @@ def test_image_prompt_masked_by_pre_call_guardrails_reaches_the_provider_masked(
     assert (sent_to_provider["prompt"], "messages" in sent_to_provider) == (expected_prompt, False), sent_to_provider
 
 
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        pytest.param(
+            {"prompt": [{"type": "text", "text": "card for jane@example.com"}]},
+            (200, "card for <EMAIL_ADDRESS>"),
+            id="text_parts_prompt",
+        ),
+        pytest.param(
+            {"messages": [{"role": "user", "content": "card for jane@example.com"}]},
+            (400, None),
+            id="messages_without_prompt",
+        ),
+    ],
+)
+def test_only_guarded_prompt_text_reaches_the_image_generation_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    body: dict[str, object],
+    expected: tuple[int, str | None],
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_EmailMaskingGuardrail()])
+    with _streaming_image_client(monkeypatch, respx_mock, "generation") as client:
+        upstream: Final = respx_mock.post("https://openai.test/v1/images/generations").mock(
+            return_value=httpx.Response(200, json={"created": 1, "data": [{"url": "https://images.example/card.png"}]})
+        )
+        response: Final = client.post("/v1/images/generations", json={"model": "image-model", **body})
+
+    sent_prompt: Final = meteorjson.loads(upstream.calls.last.request.content)["prompt"] if upstream.called else None
+    assert (response.status_code, sent_prompt) == expected, response.text
+
+
+def test_image_edit_text_parts_prompt_reaches_the_provider_as_the_guarded_text(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_EmailMaskingGuardrail()])
+    with _streaming_image_client(monkeypatch, respx_mock, "edit") as client:
+        upstream: Final = respx_mock.post("https://openai.test/v1/images/edits").mock(
+            return_value=httpx.Response(200, json={"created": 1, "data": [{"url": "https://images.example/card.png"}]})
+        )
+        response: Final = client.post(
+            "/v1/images/edits",
+            json={"model": "image-model", "prompt": [{"type": "text", "text": "card for jane@example.com"}]},
+        )
+
+    assert response.status_code == 200, response.text
+    assert httpx.QueryParams(upstream.calls.last.request.content.decode()).get_list("prompt") == [
+        "card for <EMAIL_ADDRESS>"
+    ]
+
+
 class _TextPartsPromptHook(CustomLogger):
     async def async_pre_call_hook(
         self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str

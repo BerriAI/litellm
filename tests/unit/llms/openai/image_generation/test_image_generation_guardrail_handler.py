@@ -279,6 +279,50 @@ async def test_image_edit_prompt_is_scanned_even_when_the_caller_sends_benign_me
         )
 
 
+class _EmailMaskingGuardrail(CustomGuardrail):
+    async def apply_guardrail(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, inputs: Mapping[str, list[str]], **_: object
+    ) -> dict[str, list[str]]:
+        return {"texts": [text.replace("jane@example.com", "[EMAIL]") for text in inputs["texts"]]}
+
+
+_TEXT_PARTS_PROMPT: Final = [{"type": "text", "text": "card for "}, {"type": "text", "text": "jane@example.com"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "data", "expected"),
+    [
+        pytest.param(
+            CallTypes.aimage_generation,
+            {"prompt": _TEXT_PARTS_PROMPT, "messages": [{"role": "user", "content": _TEXT_PARTS_PROMPT}]},
+            {"prompt": "card for [EMAIL]", "messages": [{"role": "user", "content": "card for [EMAIL]"}]},
+            id="generation_text_parts_prompt",
+        ),
+        pytest.param(
+            CallTypes.aimage_generation,
+            {"messages": [{"role": "user", "content": "card for jane@example.com"}]},
+            {"prompt": "card for [EMAIL]", "messages": [{"role": "user", "content": "card for [EMAIL]"}]},
+            id="generation_messages_without_prompt",
+        ),
+        pytest.param(
+            CallTypes.aimage_edit,
+            {"prompt": _TEXT_PARTS_PROMPT},
+            {"prompt": "card for [EMAIL]"},
+            id="edit_text_parts_prompt",
+        ),
+    ],
+)
+async def test_prompt_text_in_any_shape_is_replaced_by_the_guarded_text(
+    call_type: CallTypes, data: dict[str, object], expected: dict[str, object]
+) -> None:
+    result: Final = await get_guardrail_translation_mapping(call_type)().process_input_messages(
+        data, _EmailMaskingGuardrail(guardrail_name="mask-email")
+    )
+
+    assert {key: result[key] for key in ("prompt", "messages") if key in result} == expected
+
+
 @pytest.mark.asyncio
 async def test_a_blocked_word_a_hook_splits_across_messages_is_still_blocked() -> None:
     with pytest.raises(ValueError, match="blocked"):
