@@ -57,6 +57,29 @@ describe("provider_info_helpers", () => {
     expect(getProviderModels("PERPLEXITY_ORCHESTRATOR", BUNDLED_MODEL_MAP).sort()).toEqual(orchestratorModels.sort());
   });
 
+  it("lists Spark MaaS in Add Model with its logo and both X2.6 models", () => {
+    const metadata = PROVIDER_CREATE_FIELDS.filter((entry) => entry.litellm_provider === "sparkmaas");
+    expect(metadata).toMatchObject([
+      {
+        provider: "SparkMaaS",
+        provider_display_name: "Spark MaaS",
+        default_model_placeholder: getPlaceholder(Providers.SparkMaaS),
+        credential_fields: [
+          { key: "api_key", field_type: "password", required: true },
+          { key: "api_base", field_type: "text", required: false, default_value: null },
+        ],
+      },
+    ]);
+    expect(getProviderLogoAndName("sparkmaas")).toEqual({
+      displayName: "Spark MaaS",
+      logo: providerLogoMap[Providers.SparkMaaS],
+    });
+    expect(providerLogoMap[Providers.SparkMaaS]).toContain("sparkmaas");
+    expect(getProviderModels("SparkMaaS", BUNDLED_MODEL_MAP)).toEqual(
+      expect.arrayContaining(["sparkmaas/spark-x2.6", "sparkmaas/spark-x2.6-4b"]),
+    );
+  });
+
   it("lists both CoreWeave routes and keeps their model prefixes separate", () => {
     const metadata = PROVIDER_CREATE_FIELDS.find((provider) => provider.provider === "COREWEAVE");
     expect(getProviderLogoAndName("coreweave").displayName).toBe(metadata?.provider_display_name);

@@ -748,6 +748,7 @@ streamlake_models: Final[Set[str]] = set()
 resetdata_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 wally_models: Final[Set[str]] = set()
 huawei_maas_models: Final[Set[str]] = set()
+sparkmaas_models: Final[set[str]] = set()  # mutable-ok: the shared model catalog updates this set in place
 lyceum_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 coreweave_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 zerogpu_models: Final[Set[str]] = set()
@@ -946,6 +947,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "resetdata": resetdata_models,
             "wally": wally_models,
             "huawei_maas": huawei_maas_models,
+            "sparkmaas": sparkmaas_models,
             "lyceum": lyceum_models,
             "coreweave": coreweave_models,
             "zerogpu": zerogpu_models,
@@ -1297,6 +1299,7 @@ def _known_models() -> frozenset[str]:
         | resetdata_models
         | wally_models
         | huawei_maas_models
+        | sparkmaas_models
         | lyceum_models
         | coreweave_models
         | zerogpu_models
@@ -1453,6 +1456,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "resetdata": resetdata_models,
         "wally": wally_models,
         "huawei_maas": huawei_maas_models,
+        "sparkmaas": sparkmaas_models,
         "lyceum": lyceum_models,
         "coreweave": coreweave_models,
         "zerogpu": zerogpu_models,

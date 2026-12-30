@@ -472,5 +472,23 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "sparkmaas": {
+    "base_url": "https://maas-api.cn-huabei-1.xf-yun.com/v2",
+    "api_key_env": "SPARKMAAS_API_KEY",
+    "api_base_env": "SPARKMAAS_API_BASE",
+    "extra_supported_params": ["thinking"],
+    "accepted_values": {"n": [1]},
+    "special_handling": {
+      "round_reasoning_effort_to_declared_levels": true
+    },
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_tool_choice": true,
+      "supports_reasoning": true
+    },
+    "supported_endpoints": [
+      "/v1/chat/completions"
+    ]
   }
 }
