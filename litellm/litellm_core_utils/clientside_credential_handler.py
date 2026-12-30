@@ -21,6 +21,7 @@ from urllib.parse import urlsplit, urlunsplit
 from pydantic import TypeAdapter
 
 from litellm.exceptions import BadRequestError
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, sends_api_key_secret_reference
 from litellm.types.litellm_params import REQUEST_CHOSE_API_BASE_FIELD
 from litellm.types.utils import LlmProviders, server_owned_wif_litellm_params
@@ -140,6 +141,31 @@ def redirects_api_base(request_kwargs: Mapping[str, object], *configured: Mappin
     own: Final = _configured_endpoints(configured)
     sent: Final = (request_kwargs.get(key) for key in _ENDPOINT_KEYS)
     return any(not is_blank_credential(value) and _endpoint(value) not in own for value in sent)
+
+
+def provider_of(params: Mapping[str, object]) -> object:
+    return params.get("custom_llm_provider") or str(params.get("model") or "").partition("/")[0]
+
+
+def vouches_for_proxy_credentials(deployment: object) -> bool:
+    stored: Final = as_str_mapping(deployment) or {}
+    params: Final = as_str_mapping(stored.get("litellm_params")) or {}
+    return (
+        not (as_str_mapping(stored.get("model_info")) or {}).get("team_id")
+        and params.get(REQUEST_CHOSE_API_BASE_FIELD) is not True
+        and not params.get("api_key")
+    )
+
+
+def _vouching_params(deployment: object) -> Mapping[str, object] | None:
+    if not vouches_for_proxy_credentials(deployment):
+        return None
+    return as_str_mapping((as_str_mapping(deployment) or {}).get("litellm_params"))
+
+
+def vouching_litellm_params(deployments: Iterable[object], provider: object) -> tuple[Mapping[str, object], ...]:
+    candidates: Final = (_vouching_params(deployment) for deployment in deployments)
+    return tuple(params for params in candidates if params is not None and provider_of(params) == provider)
 
 
 def client_chose_api_base(litellm_params: Mapping[str, object] | None) -> bool:

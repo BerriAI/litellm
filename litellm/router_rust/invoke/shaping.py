@@ -35,8 +35,10 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     is_blank_credential,
     is_clientside_credential,
     is_whitespace_only,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
+    provider_of,
     redirects_api_base,
     uses_claude_subscription,
+    vouching_litellm_params,
 )
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping, without
@@ -122,7 +124,7 @@ class Shaping:
     stream_timeout: object
     cache_responses: bool
     host: "PythonHost"
-    admin_litellm_params: Callable[[], tuple[Mapping[str, object], ...]] = lambda: ()
+    served_deployments: Callable[[], Iterable[object]] = lambda: ()
 
 
 def as_dict(value: object) -> dict[str, object]:  # mutable-ok: a fresh dict of a request mapping
@@ -806,17 +808,6 @@ def serves_caller_credentials(kwargs: Mapping[str, object], deployment: Mapping[
     )
 
 
-def _provider_of(params: Mapping[str, object]) -> object:
-    return params.get("custom_llm_provider") or str(params.get("model") or "").partition("/")[0]
-
-
-def _same_provider_params(
-    configured: tuple[Mapping[str, object], ...], deployment_params: Mapping[str, object]
-) -> tuple[Mapping[str, object], ...]:
-    provider: Final = _provider_of(deployment_params)
-    return tuple(params for params in configured if _provider_of(params) == provider)
-
-
 def _matches_admin_pattern(value: object, patterns: tuple[str, ...]) -> bool:
     if not isinstance(value, str):
         return False
@@ -851,7 +842,9 @@ def _request_chose_api_base(
     )
     if patterns and all(_matches_admin_pattern(value, patterns) for value in sent):
         return False
-    return redirects_api_base(kwargs, *_same_provider_params(shaping.admin_litellm_params(), deployment_params))
+    return redirects_api_base(
+        kwargs, *vouching_litellm_params(shaping.served_deployments(), provider_of(deployment_params))
+    )
 
 
 def update_kwargs_with_deployment(
