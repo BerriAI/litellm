@@ -4683,6 +4683,66 @@ class TestValidateConfigFlag:
         assert result.exit_code == 1, f"exit_code={result.exit_code}, output={result.output}"
         assert "per_server_oauth_discovery must be a boolean" in result.output
 
+    @pytest.mark.parametrize(
+        ("default_internal_user_params", "expected_error"),
+        [
+            ({"budget_duration": "1 day"}, "Invalid budget_duration '1 day'"),
+            ({"budget_limits": [{"budget_duration": "banana", "max_budget": 5}]}, "Invalid budget_duration 'banana'"),
+            ([], "default_internal_user_params: Input should be an object"),
+        ],
+        ids=["scalar", "window", "not-an-object"],
+    )
+    def test_validate_config_refuses_a_default_user_budget_user_new_refuses(
+        self, tmp_path, monkeypatch, default_internal_user_params, expected_error
+    ):
+        from click.testing import CliRunner
+
+        from litellm.proxy.proxy_cli import run_server
+
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        monkeypatch.delenv("DIRECT_URL", raising=False)
+        config_path: Final = tmp_path / "config.yaml"
+        config_path.write_text(
+            yaml.safe_dump(
+                {"model_list": [], "litellm_settings": {"default_internal_user_params": default_internal_user_params}}
+            )
+        )
+
+        result: Final = CliRunner().invoke(run_server, ["--config", str(config_path), "--validate_config"])
+
+        assert result.exit_code == 1, f"exit_code={result.exit_code}, output={result.output}"
+        assert expected_error in result.output
+
+    @pytest.mark.parametrize("config_source", ["flag", "env"])
+    @patch("uvicorn.run")
+    def test_start_refuses_a_default_user_budget_user_new_refuses_before_any_worker_starts(
+        self, mock_uvicorn_run, tmp_path, monkeypatch, config_source
+    ):
+        from click.testing import CliRunner
+
+        from litellm.proxy.proxy_cli import run_server
+
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        monkeypatch.delenv("DIRECT_URL", raising=False)
+        monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+        config_path: Final = tmp_path / "config.yaml"
+        config_path.write_text(
+            yaml.safe_dump(
+                {"model_list": [], "litellm_settings": {"default_internal_user_params": {"budget_duration": "24H"}}}
+            )
+        )
+        if config_source == "env":
+            monkeypatch.setenv("CONFIG_FILE_PATH", str(config_path))
+        else:
+            monkeypatch.delenv("CONFIG_FILE_PATH", raising=False)
+        args: Final = ["--config", str(config_path)] if config_source == "flag" else []
+
+        result: Final = CliRunner().invoke(run_server, args)
+
+        assert result.exit_code == 1, f"exit_code={result.exit_code}, output={result.output}"
+        assert "Invalid budget_duration '24H'" in result.output
+        mock_uvicorn_run.assert_not_called()
+
     def test_validate_config_without_config_is_usage_error(self, monkeypatch):
         from click.testing import CliRunner
 

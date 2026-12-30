@@ -7746,18 +7746,7 @@ class ProxyConfig:
                     if litellm.max_internal_user_budget is None:
                         litellm.max_internal_user_budget = litellm.default_max_internal_user_budget
                 elif key == "default_internal_user_params":
-                    if (
-                        value is not None
-                        and (budget_error := default_internal_user_params_error(_UNTYPED_VALUE.validate_python(value)))
-                        is not None
-                    ):
-                        if isinstance(value, dict):
-                            raise ValueError(budget_error)
-                        verbose_proxy_logger.error(
-                            "litellm_settings.default_internal_user_params is not an object, so /user/new and SSO "
-                            "sign-in cannot use it. It still applies as before: %s",
-                            budget_error,
-                        )
+                    self._log_refused_default_user_params(key, _UNTYPED_VALUE.validate_python(value))
                     litellm.default_internal_user_params = (
                         (
                             {**value, "max_budget": float(value["max_budget"])}
