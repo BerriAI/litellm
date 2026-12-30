@@ -1243,8 +1243,9 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         return self._get_sanitized_content(armor_response)
 
     def _blocks_unmaskable_response(self, armor_response: _ModelArmorResponse) -> bool:
+        rewrite: Final = self._get_sanitized_content(armor_response) or ""
         return self._should_block_content(armor_response, allow_sanitization=self.mask_response_content) or (
-            not self._get_sanitized_content(armor_response) and self._has_deidentify_match(armor_response)
+            not rewrite.strip("\n") and self._has_deidentify_match(armor_response)
         )
 
     @staticmethod

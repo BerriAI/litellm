@@ -7289,6 +7289,22 @@ async def test_post_call_masks_each_copy_of_a_repeated_messages_text_block_by_it
 
 
 @pytest.mark.asyncio
+async def test_post_call_blocks_a_messages_reply_whose_every_text_block_masks_to_nothing():
+    guardrail, _ = _messages_guardrail([{"sanitizationResult": _armor_redaction("\n")}], mask_response_content=True)
+    reply: Final = _messages_reply(
+        {"type": "thinking", "thinking": "", "signature": "sig"},
+        {"type": "text", "text": "jane@example.com"},
+        {"type": "text", "text": "jane.doe@example.com"},
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _run_messages_post_call(guardrail, reply)
+
+    assert exc_info.value.status_code == 400
+    assert "jane" in json.dumps(reply)
+
+
+@pytest.mark.asyncio
 async def test_post_call_puts_a_messages_redaction_that_no_longer_lines_up_on_the_first_text_block():
     guardrail, handler = _messages_guardrail(
         [{"sanitizationResult": _armor_redaction("Mail [EMAIL_ADDRESS] or call [PHONE]")}],
