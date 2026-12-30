@@ -1609,7 +1609,6 @@ async def test_paths_under_a_config_subpath_parent_keep_its_target_through_a_sav
 ) -> None:
     import respx
 
-    from litellm.proxy._types import ConfigFieldInfo
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
         _registered_pass_through_routes,
         delete_pass_through_endpoints,
@@ -1626,17 +1625,22 @@ async def test_paths_under_a_config_subpath_parent_keep_its_target_through_a_sav
     }
     config_child: Final = {"id": "config-child", "path": "/team-a/fam/models", "target": "https://config.example/child"}
     saved_parent: Final = {**config_parent, "id": "team-a-fam", "target": "https://saved.example/fam"}
+
+    async def the_saved_row(**_: object) -> types.SimpleNamespace:
+        return types.SimpleNamespace(
+            param_name="general_settings", param_value={"pass_through_endpoints": [dict(saved_parent)]}
+        )
+
     prisma: Final = MagicMock()
-    prisma.writer_db.litellm_config.find_first = AsyncMock(
-        side_effect=[
-            types.SimpleNamespace(param_name="general_settings", param_value={"pass_through_endpoints": saved})
-            for saved in ([saved_parent], [])
-        ]
-    )
+    prisma.writer_db.litellm_config.find_first = AsyncMock(side_effect=the_saved_row)
+    prisma.db.litellm_config.find_first = AsyncMock(side_effect=the_saved_row)
+    prisma.db.litellm_config.upsert = AsyncMock()
+    admin: Final = UserAPIKeyAuth(api_key="sk-virtual", user_role=LitellmUserRoles.PROXY_ADMIN)
     worker_config: Final = proxy_server_module.ProxyConfig()
     worker_app: Final = FastAPI()
-    worker_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key="sk-virtual")
+    worker_app.dependency_overrides[user_api_key_auth] = lambda: admin
     monkeypatch.setattr(proxy_server_module, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server_module, "proxy_config", worker_config)
     monkeypatch.setattr(proxy_server_module, "app", worker_app)
     monkeypatch.setattr(proxy_server_module, "config_passthrough_endpoints", [config_parent, config_child])
     monkeypatch.setattr(proxy_server_module, "general_settings", {})
@@ -1651,31 +1655,20 @@ async def test_paths_under_a_config_subpath_parent_keep_its_target_through_a_sav
             await initialize_pass_through_endpoints(pass_through_endpoints=[config_parent, config_child])
             await worker_config.reload_pass_through_endpoints_from_db()
             while_replaced: Final = client.get("/team-a/fam/models").json()
-            monkeypatch.setattr(
-                proxy_server_module,
-                "get_config_general_settings",
-                AsyncMock(
-                    return_value=ConfigFieldInfo(field_name="pass_through_endpoints", field_value=[dict(saved_parent)])
-                ),
-            )
-
-            async def serve_what_the_delete_saved(**_: object) -> None:
-                await worker_config.reload_pass_through_endpoints_from_db()
-
-            monkeypatch.setattr(
-                proxy_server_module,
-                "update_config_general_settings",
-                AsyncMock(side_effect=serve_what_the_delete_saved),
-            )
-            await delete_pass_through_endpoints(
-                endpoint_id=str(saved_parent["id"]), user_api_key_dict=UserAPIKeyAuth(api_key="sk-virtual")
-            )
+            await delete_pass_through_endpoints(endpoint_id=str(saved_parent["id"]), user_api_key_dict=admin)
             after_its_delete: Final = client.get("/team-a/fam/models").json()
     finally:
         _registered_pass_through_routes.clear()
         _registered_pass_through_routes.update(saved_registry)
 
-    assert (while_replaced, after_its_delete) == ({"from": "config parent"}, {"from": "config parent"})
+    saved_by_the_delete: Final = json.loads(
+        prisma.db.litellm_config.upsert.await_args.kwargs["data"]["update"]["param_value"]
+    )
+    assert (while_replaced, after_its_delete, saved_by_the_delete["pass_through_endpoints"]) == (
+        {"from": "config parent"},
+        {"from": "config parent"},
+        [],
+    )
 
 
 _ROUTE_A: Final = {"id": "route-a", "path": "/team-p/a", "target": "https://child.example/a"}
@@ -5581,30 +5574,19 @@ async def test_write_config_to_file(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_write_config_to_file_when_store_model_in_db_false(monkeypatch, tmp_path):
-    """
-    Test that config IS written to file when store_model_in_db is False
-    """
+async def test_write_config_to_file_when_store_model_in_db_false(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     from litellm.proxy.proxy_server import ProxyConfig
 
-    # Set store_model_in_db to False
+    test_config_path: Final = str(tmp_path / "test_config.yaml")
     monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
-
-    # Mock prisma_client to be None (so file path is taken)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
-
-    # Mock general_settings
-    mock_general_settings = {"store_model_in_db": False}
-    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", mock_general_settings)
-
-    # Mock user_config_file_path
-    test_config_path = str(tmp_path / "test_config.yaml")
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"store_model_in_db": False})
     monkeypatch.setattr("litellm.proxy.proxy_server.user_config_file_path", test_config_path)
+    test_config: Final = {"key": "value", "other_key": "other_value"}
 
-    proxy_config = ProxyConfig()
-    test_config = {"key": "value", "other_key": "other_value"}
-
-    await proxy_config.save_config(new_config=test_config)
+    await ProxyConfig().save_config(new_config=test_config)
 
     assert yaml.safe_load(Path(test_config_path).read_text()) == test_config
 
