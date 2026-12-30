@@ -18,11 +18,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of, iter_items, require_get
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.guardrails.usage_tracking import (
-    counted_latency,
-    guardrail_status_to_action,
-    latency_columns_are_missing,
-)
+from litellm.proxy.guardrails.usage_tracking import guardrail_status_to_action, latency_columns_are_missing
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
 from litellm.repositories.table_repositories import (
@@ -877,9 +873,9 @@ def _usage_log_entry_from_row(
     reason_val = None
     if entry_for_guardrail:
         action_val = guardrail_status_to_action(entry_for_guardrail.get("guardrail_status"))
-        latency: Final = counted_latency(entry_for_guardrail)
-        if latency is not None:
-            latency_val = round(float_of(latency) * 1000, 0)
+        duration: Final = entry_for_guardrail.get("duration")
+        if duration is not None:
+            latency_val = round(float_of(duration) * 1000, 0)
         raw_score: Final = entry_for_guardrail.get("confidence_score") or entry_for_guardrail.get("risk_score")
         score_val = None if raw_score is None else round(float_of(raw_score), 2)
         resp: Final = entry_for_guardrail.get("guardrail_response")

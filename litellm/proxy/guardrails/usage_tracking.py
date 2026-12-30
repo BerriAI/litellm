@@ -19,7 +19,7 @@ from typing_extensions import ReadOnly, TypedDict
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import SPEND_LOG_WRITE_BATCH_MAX_BYTES, SPEND_LOG_WRITE_BATCH_MAX_ROWS
 from litellm.cost.shared.guardrail_cost import billed_guardrail_cost_by_unit
-from litellm.litellm_core_utils.core_helpers import SupportsGet, require_attributes
+from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.proxy._types import DB_RETRY_SAFE_ERROR_TYPES
 from litellm.proxy.db.spend_log_batching import spend_log_write_batches
 from litellm.proxy.utils import PrismaClient
@@ -231,7 +231,7 @@ def guardrail_status_to_action(status: object) -> str:
     return "passed"
 
 
-def counted_latency(entry: SupportsGet) -> object:
+def _counted_latency(entry: Mapping[str, object]) -> object:
     added: Final = entry.get("latency_added")
     return entry.get("duration") if added is None else added
 
@@ -481,7 +481,7 @@ async def _record_guardrail_usage(
                     daily_guardrail[key]["blocked_count"] += 1
                 else:
                     daily_guardrail[key]["flagged_count"] += 1
-                latency = counted_latency(entry)
+                latency = _counted_latency(entry)
                 if isinstance(latency, int | float) and 0 <= latency <= _MAX_TIMED_DURATION_SECONDS:
                     daily_guardrail[key]["total_latency_ms"] += latency * 1000
                     daily_guardrail[key]["latency_count"] += 1
