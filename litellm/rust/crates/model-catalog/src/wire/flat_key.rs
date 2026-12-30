@@ -287,6 +287,14 @@ mod tests {
             None
         )
     )]
+    #[case::lowercase_image_label(
+        "output_cost_per_image_2k",
+        key(
+            Meter::Output(OutputUnit::Image(ImageSize::new("2k"))),
+            Band::Base,
+            None
+        )
+    )]
     #[case::billable_unit(
         "output_cost_per_billable_unit",
         key(Meter::Output(OutputUnit::BillableUnit), Band::Base, None)
