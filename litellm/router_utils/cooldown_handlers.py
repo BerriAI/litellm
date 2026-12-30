@@ -1049,7 +1049,8 @@ def _model_info_key(model: str, provider: str) -> object:
     from litellm.utils import ProviderConfigManager
 
     info: Final = ProviderConfigManager.get_provider_model_info(model=model, provider=LlmProviders(provider))
-    return None if info is None else info.get_api_key(None)
+    # A lookup the provider inherits reads another provider's variable (OpenCode's reads ``OPENAI_API_KEY``).
+    return info.get_api_key(None) if info is not None and "get_api_key" in vars(type(info)) else None
 
 
 def is_caller_credential_failure(

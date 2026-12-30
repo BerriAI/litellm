@@ -371,11 +371,21 @@ def test_a_sync_target_whose_stream_breaks_is_counted_past_a_logged_401(
     assert core.health().failures_this_minute("b") == 1
 
 
-@pytest.mark.parametrize("provider", ["openai", "sambanova", "gemini"])
+@pytest.mark.parametrize(
+    ("provider", "unrelated_key"),
+    [("openai", None), ("sambanova", None), ("gemini", None), ("opencode", "OPENAI_API_KEY")],
+)
 async def test_a_keyless_request_leaves_a_retry_target_that_takes_caller_keys_up(
-    provider: str, make_core: MakeCore, host: SharedLoggingHost, monkeypatch: pytest.MonkeyPatch
+    provider: str,
+    unrelated_key: str | None,
+    make_core: MakeCore,
+    host: SharedLoggingHost,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENCODE_API_KEY", raising=False)
+    if unrelated_key is not None:
+        monkeypatch.setenv(unrelated_key, "another-provider's-key")
     monkeypatch.delenv("SAMBANOVA_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
@@ -405,6 +415,7 @@ async def test_a_keyless_request_leaves_a_retry_target_that_takes_caller_keys_up
         ("gemini", "GOOGLE_API_KEY"),
         ("cohere", "CO_API_KEY"),
         ("sambanova", "SAMBANOVA_API_KEY"),
+        ("opencode", "OPENCODE_API_KEY"),
     ],
 )
 async def test_a_keyless_request_cools_a_retry_target_whose_shared_environment_key_is_rejected(
