@@ -114,6 +114,8 @@ from litellm.litellm_core_utils.cloud_storage_security import (
 )
 from litellm.litellm_core_utils.core_helpers import (
     FinishEvidence,
+    as_object_list,
+    as_str_mapping,
     attribute_or_none,
     finish_evidence_of,
     finite_cost,
@@ -193,6 +195,7 @@ from litellm.proxy.auth.auth_utils import (
     client_side_s3_bucket_check,
     get_request_route,
     is_request_body_safe,
+    iter_request_fallback_targets,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.bug_report_config import build_proxy_bug_report
@@ -280,6 +283,7 @@ from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     routes_through_apply_guardrail,
     run_hook_subscribers,
 )
+from litellm.responses.additional_tools import additional_tools_in_input
 from litellm.responses.mcp.parked_stream_dispatch import ParkedSuccess, in_flight_round_biller, parked_success
 from litellm.responses.streaming_iterator import (
     OutlivesItsConsumer,
@@ -297,6 +301,7 @@ from litellm.types.llms.openai import ResponseIncompleteEvent
 from litellm.types.router import RouterRateLimitError
 from litellm.types.router_weights import RouterWeights, validate_router_weights
 from litellm.types.semantic_cache import semantic_cache_policy
+from litellm.vector_stores.vector_store_registry import listed_vector_store_ids, vector_store_ids_in_tool
 
 _LateResponseT = TypeVar("_LateResponseT")
 _LlmCallT = TypeVar("_LlmCallT")
@@ -1476,39 +1481,58 @@ def proxy_exception_from_route_error(exc: Exception) -> ProxyException:
     )
 
 
-def _collect_response_file_search_vector_store_ids(data: Mapping[str, object]) -> set[str]:
-    vector_store_ids: Final[set[str]] = set()
-    top_level_tools: Final = data.get("tools")
+_STORE_ID_LIST: Final = TypeAdapter(list[str], config=ConfigDict(strict=True))
+
+
+def _malformed_vector_store_ids(field: str) -> HTTPException:
+    return HTTPException(status_code=400, detail={"error": f"{field} must be a list of strings"})
+
+
+def _file_search_vector_store_ids(store_ids: object) -> tuple[str, ...]:
+    try:
+        ids: Final = tuple(_STORE_ID_LIST.validate_python(store_ids or []))
+    except ValidationError:
+        raise _malformed_vector_store_ids("file_search.vector_store_ids") from None
+    if not all(store_id and "\x00" not in store_id for store_id in ids):
+        raise _malformed_vector_store_ids("file_search.vector_store_ids")
+    return ids
+
+
+def _tool_vector_store_ids(tool: object) -> tuple[str, ...]:
+    fields: Final = as_str_mapping(tool)
+    if fields is not None and fields.get("type") == "file_search":
+        return _file_search_vector_store_ids(fields.get("vector_store_ids"))
+    return vector_store_ids_in_tool(tool)
+
+
+def _vector_store_ids_named_by(request: Mapping[str, object]) -> Iterator[str]:
+    request_input: Final = request.get("input")
     tools: Final = (
-        *(top_level_tools if isinstance(top_level_tools, list) else ()),
-        *configuration_update_tool_definitions(data.get("input")),
+        *(as_object_list(request.get("tools")) or ()),
+        *additional_tools_in_input(request_input),
+        *configuration_update_tool_definitions(request_input),
+    )
+    return chain(
+        listed_vector_store_ids(request.get("vector_store_ids")),
+        chain.from_iterable(map(_tool_vector_store_ids, tools)),
     )
 
-    for tool in tools:
-        if not isinstance(tool, Mapping) or tool.get("type") != "file_search":
-            continue
-        ids = tool.get("vector_store_ids") or []
-        if not isinstance(ids, list):
-            raise HTTPException(
-                status_code=400,
-                detail={"error": "file_search.vector_store_ids must be a list of strings"},
-            )
-        for vector_store_id in ids:
-            if not isinstance(vector_store_id, str) or not vector_store_id or "\x00" in vector_store_id:
-                raise HTTPException(
-                    status_code=400,
-                    detail={"error": "file_search.vector_store_ids must be a list of strings"},
-                )
-            vector_store_ids.add(vector_store_id)
 
+def _requested_vector_store_ids(data: Mapping[str, object]) -> frozenset[str]:
+    fallback_requests: Final = (target for target in iter_request_fallback_targets(data) if isinstance(target, Mapping))
+    vector_store_ids: Final = frozenset(
+        chain.from_iterable(map(_vector_store_ids_named_by, (data, *fallback_requests)))
+    )
+    if any("\x00" in vector_store_id for vector_store_id in vector_store_ids):
+        raise _malformed_vector_store_ids("vector_store_ids")
     return vector_store_ids
 
 
-async def _authorize_response_file_search_vector_stores(
+async def _authorize_requested_vector_stores(
     data: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
 ) -> None:
-    vector_store_ids: Final = _collect_response_file_search_vector_store_ids(data)
+    vector_store_ids: Final = _requested_vector_store_ids(data)
     if not vector_store_ids:
         return
 
@@ -1536,7 +1560,7 @@ async def refuse_response_vector_stores_the_key_may_not_use(
 ) -> None:
     if names_vector_stores(data):
         await vector_store_access_check_for_request(data, user_api_key_dict)
-    await _authorize_response_file_search_vector_stores(data, user_api_key_dict)
+    await _authorize_requested_vector_stores(data, user_api_key_dict)
     if isinstance(managed_files, _ResponsesVectorStoreAccessChecker):
         await managed_files.check_responses_vector_store_access(data, user_api_key_dict)
 
@@ -4071,11 +4095,7 @@ class ProxyBaseLLMRequestProcessing:
                 }
         if not general_settings.get("expose_fallback_errors_to_caller"):
             self.data.pop("include_fallback_errors", None)
-        if route_type in {"aresponses", "_aresponses_websocket"}:
-            await _authorize_response_file_search_vector_stores(
-                data=self.data,
-                user_api_key_dict=user_api_key_dict,
-            )
+        await _authorize_requested_vector_stores(data=self.data, user_api_key_dict=user_api_key_dict)
         # Calculate request queue time after add_litellm_data_to_request
         # which sets arrival_time in proxy_server_request. Ends at start_time
         # (not a freshly captured time.time() here) so this window is exactly

@@ -6,13 +6,24 @@ import pytest
 from fastapi import HTTPException, Request, Response
 
 import litellm
-from litellm.proxy._types import LiteLLM_ManagedVectorStoresTable, UserAPIKeyAuth
+from litellm.proxy._types import (
+    LiteLLM_ManagedVectorStoresTable,
+    LiteLLM_ObjectPermissionTable,
+    LitellmUserRoles,
+    UserAPIKeyAuth,
+)
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.proxy_server import ProxyConfig
+from litellm.proxy.utils import ProxyLogging
+from litellm.router import Router
 from litellm.types.utils import SpecialEnums
 from litellm.types.vector_store_files import (
     VectorStoreFileListResponse,
     VectorStoreFileObject,
     VectorStoreFileStatus,
 )
+from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
 
@@ -398,7 +409,178 @@ def test_rag_payload_scan_ignores_primitive_list_beyond_depth_limit():
     assert _collect_vector_store_ids_from_payload(payload) == set()
 
 
-_OTHER_TEAM_FILE_SEARCH = {"type": "file_search", "vector_store_ids": ["vs_other_team"]}
+_OTHER_TEAMS_STORE: Final = "vs_other_team"
+_OTHER_TEAM_FILE_SEARCH = {"type": "file_search", "vector_store_ids": [_OTHER_TEAMS_STORE]}
+_HELLO: Final = [{"role": "user", "content": "what is in the handbook?"}]
+
+
+def _registry_holding_another_teams_store() -> VectorStoreRegistry:
+    return VectorStoreRegistry(
+        vector_stores=[{"vector_store_id": _OTHER_TEAMS_STORE, "custom_llm_provider": "openai", "team_id": "team-b"}]
+    )
+
+
+async def _send_through_the_proxy(route_type: str, path: str, body: dict[str, object]) -> object:
+    router: Final = Router(
+        model_list=[
+            {"model_name": "gpt-test", "litellm_params": {"model": "openai/gpt-test", "mock_response": "hi"}}
+        ]
+    )
+    return await ProxyBaseLLMRequestProcessing(data={"model": "gpt-test", **body}).base_process_llm_request(
+        request=Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": path,
+                "query_string": b"",
+                "headers": [(b"content-type", b"application/json")],
+            }
+        ),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-team-a", team_id="team-a"),
+        route_type=route_type,
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        general_settings={},
+        proxy_config=ProxyConfig(),
+        llm_router=router,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_type", "path", "body"),
+    [
+        pytest.param(
+            "acompletion",
+            "/v1/chat/completions",
+            {"messages": _HELLO, "vector_store_ids": [_OTHER_TEAMS_STORE]},
+            id="chat-vector-store-ids",
+        ),
+        pytest.param(
+            "acompletion",
+            "/v1/chat/completions",
+            {"messages": _HELLO, "vector_store_ids": [_OTHER_TEAMS_STORE], "stream": True},
+            id="chat-streaming",
+        ),
+        pytest.param(
+            "acompletion",
+            "/v1/chat/completions",
+            {"messages": _HELLO, "tools": [_OTHER_TEAM_FILE_SEARCH]},
+            id="chat-file-search-tool",
+        ),
+        pytest.param(
+            "acompletion",
+            "/v1/chat/completions",
+            {
+                "messages": _HELLO,
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {"name": "lookup", "parameters": {"type": "object"}},
+                        "vector_store_ids": [_OTHER_TEAMS_STORE],
+                    }
+                ],
+            },
+            id="chat-function-tool-carrying-a-store",
+        ),
+        pytest.param(
+            "acompletion",
+            "/v1/chat/completions",
+            {"messages": _HELLO, "tools": [{"type": "function", "vector_store_ids": _OTHER_TEAMS_STORE}]},
+            id="chat-tool-carrying-a-store-id-string",
+        ),
+        pytest.param(
+            "acompletion",
+            "/v1/chat/completions",
+            {"messages": _HELLO, "fallbacks": [{"model": "gpt-test", "vector_store_ids": [_OTHER_TEAMS_STORE]}]},
+            id="chat-fallback-target",
+        ),
+        pytest.param(
+            "acompletion",
+            "/v1/chat/completions",
+            {
+                "messages": _HELLO,
+                "router_settings_override": {
+                    "context_window_fallbacks": [{"model": "gpt-test", "tools": [_OTHER_TEAM_FILE_SEARCH]}]
+                },
+            },
+            id="chat-router-settings-override-fallback-target",
+        ),
+        pytest.param(
+            "atext_completion",
+            "/v1/completions",
+            {"prompt": "what is in the handbook?", "vector_store_ids": [_OTHER_TEAMS_STORE]},
+            id="text-completion",
+        ),
+        pytest.param(
+            "anthropic_messages",
+            "/v1/messages",
+            {"messages": _HELLO, "max_tokens": 16, "vector_store_ids": [_OTHER_TEAMS_STORE]},
+            id="anthropic-messages",
+        ),
+        pytest.param(
+            "aresponses",
+            "/v1/responses",
+            {"input": "what is in the handbook?", "vector_store_ids": [_OTHER_TEAMS_STORE]},
+            id="responses-vector-store-ids",
+        ),
+        pytest.param(
+            "aresponses",
+            "/v1/responses",
+            {"input": [{"type": "additional_tools", "role": "developer", "tools": [_OTHER_TEAM_FILE_SEARCH]}]},
+            id="responses-additional-tools-item",
+        ),
+    ],
+)
+async def test_a_request_naming_another_teams_registered_vector_store_is_refused_on_every_route(
+    route_type: str, path: str, body: dict[str, object]
+):
+    with (
+        patch.object(litellm, "vector_store_registry", _registry_holding_another_teams_store()),
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        await _send_through_the_proxy(route_type, path, body)
+
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller", "request_body"),
+    [
+        pytest.param(
+            UserAPIKeyAuth(team_id="team-b"), {"vector_store_ids": [_OTHER_TEAMS_STORE]}, id="the-owning-team"
+        ),
+        pytest.param(
+            UserAPIKeyAuth(team_id="team-a", user_role=LitellmUserRoles.PROXY_ADMIN),
+            {"vector_store_ids": [_OTHER_TEAMS_STORE]},
+            id="a-proxy-admin",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(
+                team_id="team-a",
+                object_permission=LiteLLM_ObjectPermissionTable(
+                    object_permission_id="key-grant", vector_stores=[_OTHER_TEAMS_STORE]
+                ),
+            ),
+            {"tools": [{"type": "function", "vector_store_ids": [_OTHER_TEAMS_STORE]}]},
+            id="a-key-granted-the-store",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(team_id="team-a"),
+            {"vector_store_ids": ["vs_provider_native"]},
+            id="a-store-the-proxy-does-not-register",
+        ),
+        pytest.param(UserAPIKeyAuth(team_id="team-a"), {"vector_store_ids": [""]}, id="an-empty-store-id"),
+    ],
+)
+async def test_callers_allowed_to_read_a_vector_store_are_let_through(
+    caller: UserAPIKeyAuth, request_body: dict[str, object]
+):
+    from litellm.proxy.common_request_processing import _authorize_requested_vector_stores
+
+    with patch.object(litellm, "vector_store_registry", _registry_holding_another_teams_store()):
+        assert await _authorize_requested_vector_stores(data=request_body, user_api_key_dict=caller) is None
 
 
 @pytest.mark.asyncio
@@ -412,9 +594,7 @@ _OTHER_TEAM_FILE_SEARCH = {"type": "file_search", "vector_store_ids": ["vs_other
     ids=["top-level-tools", "configuration-update-add", "configuration-update-replace"],
 )
 async def test_responses_file_search_denies_other_team_vector_store(request_body):
-    from litellm.proxy.common_request_processing import (
-        _authorize_response_file_search_vector_stores,
-    )
+    from litellm.proxy.common_request_processing import _authorize_requested_vector_stores
 
     mock_registry = MagicMock()
     mock_registry.get_litellm_managed_vector_store_from_registry.return_value = {
@@ -425,7 +605,7 @@ async def test_responses_file_search_denies_other_team_vector_store(request_body
 
     with patch.object(litellm, "vector_store_registry", mock_registry):
         with pytest.raises(HTTPException) as exc_info:
-            await _authorize_response_file_search_vector_stores(
+            await _authorize_requested_vector_stores(
                 data=request_body,
                 user_api_key_dict=UserAPIKeyAuth(team_id="team-a"),
             )
@@ -440,9 +620,7 @@ def _configuration_update_adding(vector_store_ids: list[str]) -> dict[str, objec
 
 @pytest.mark.asyncio
 async def test_a_hundred_configuration_update_vector_store_ids_are_authorized_in_one_store_round_trip():
-    from litellm.proxy.common_request_processing import (
-        _authorize_response_file_search_vector_stores,
-    )
+    from litellm.proxy.common_request_processing import _authorize_requested_vector_stores
 
     vector_store_ids = [f"vs_native_{index:03d}" for index in range(100)]
     other_teams_store = LiteLLM_ManagedVectorStoresTable(
@@ -470,7 +648,7 @@ async def test_a_hundred_configuration_update_vector_store_ids_are_authorized_in
         patch("litellm.proxy.auth.auth_checks.get_managed_vector_store_rows_by_uuids", read_stores),
         pytest.raises(HTTPException) as exc_info,
     ):
-        await _authorize_response_file_search_vector_stores(
+        await _authorize_requested_vector_stores(
             data=_configuration_update_adding(vector_store_ids),
             user_api_key_dict=UserAPIKeyAuth(team_id="team-a"),
         )
@@ -478,19 +656,57 @@ async def test_a_hundred_configuration_update_vector_store_ids_are_authorized_in
     assert (exc_info.value.status_code, round_trips) == (403, [vector_store_ids])
 
 
+_MALFORMED_FILE_SEARCH: Final = {"error": "file_search.vector_store_ids must be a list of strings"}
+_MALFORMED_IDS: Final = {"error": "vector_store_ids must be a list of strings"}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "request_body",
+    ("request_body", "detail"),
     [
-        {"tools": [{"type": "file_search", "vector_store_ids": ["vs_\x00abc"]}]},
-        _configuration_update_adding(["vs_\x00abc"]),
+        pytest.param(
+            {"tools": [{"type": "file_search", "vector_store_ids": ["vs_\x00abc"]}]},
+            _MALFORMED_FILE_SEARCH,
+            id="file-search-nul-byte",
+        ),
+        pytest.param(_configuration_update_adding(["vs_\x00abc"]), _MALFORMED_FILE_SEARCH, id="configuration-update-add"),
+        pytest.param(
+            {"tools": [{"type": "file_search", "vector_store_ids": "vs_abc"}]},
+            _MALFORMED_FILE_SEARCH,
+            id="file-search-string",
+        ),
+        pytest.param(
+            {"tools": [{"type": "file_search", "vector_store_ids": ["vs_abc", 7]}]},
+            _MALFORMED_FILE_SEARCH,
+            id="file-search-non-string-id",
+        ),
+        pytest.param(
+            {"tools": [{"type": "file_search", "vector_store_ids": [""]}]},
+            _MALFORMED_FILE_SEARCH,
+            id="file-search-empty-id",
+        ),
+        pytest.param(
+            {"tools": [{"type": "file_search", "vector_store_ids": 5}]},
+            _MALFORMED_FILE_SEARCH,
+            id="file-search-number",
+        ),
+        pytest.param({"vector_store_ids": ["vs_\x00abc"]}, _MALFORMED_IDS, id="top-level-nul-byte"),
+        pytest.param(
+            {"tools": [{"type": "function", "vector_store_ids": ["vs_\x00abc"]}]},
+            _MALFORMED_IDS,
+            id="other-tool-nul-byte",
+        ),
+        pytest.param(
+            {"fallbacks": [{"model": "gpt-test", "vector_store_ids": ["vs_\x00abc"]}]},
+            _MALFORMED_IDS,
+            id="fallback-target-nul-byte",
+        ),
     ],
-    ids=["top-level-tools", "configuration-update-add"],
 )
-async def test_a_nul_byte_vector_store_id_is_a_400_and_never_reaches_the_store_lookup(request_body):
-    from litellm.proxy.common_request_processing import (
-        _authorize_response_file_search_vector_stores,
-    )
+async def test_an_unreadable_vector_store_id_is_a_400_and_never_reaches_the_store_lookup(
+    request_body: dict[str, object], detail: dict[str, str]
+):
+    from litellm.proxy.common_request_processing import _authorize_requested_vector_stores
 
     lookup = AsyncMock(return_value=[])
 
@@ -500,16 +716,12 @@ async def test_a_nul_byte_vector_store_id_is_a_400_and_never_reaches_the_store_l
         patch("litellm.proxy.auth.auth_checks.get_managed_vector_store_rows_by_uuids", lookup),
     ):
         with pytest.raises(HTTPException) as exc_info:
-            await _authorize_response_file_search_vector_stores(
+            await _authorize_requested_vector_stores(
                 data=request_body,
                 user_api_key_dict=UserAPIKeyAuth(team_id="team-a"),
             )
 
-    assert (exc_info.value.status_code, exc_info.value.detail, lookup.await_count) == (
-        400,
-        {"error": "file_search.vector_store_ids must be a list of strings"},
-        0,
-    )
+    assert (exc_info.value.status_code, exc_info.value.detail, lookup.await_count) == (400, detail, 0)
 
 
 @pytest.mark.asyncio
