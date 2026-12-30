@@ -450,7 +450,7 @@ class TestToolPermissionGuardrail:
         assert isinstance(choice, Choices)
         assert not choice.message.tool_calls
         assert isinstance(choice.message.content, str)
-        assert "berri" in choice.message.content
+        assert "'allow_mail'" in choice.message.content
 
     @staticmethod
     def _post_call_guardrail(
@@ -519,6 +519,33 @@ class TestToolPermissionGuardrail:
         assert isinstance(choice.message.content, str)
         assert not self._quotes_any_part_of(denied_command, choice.message.content)
         assert all(part in choice.message.content for part in ("'command'", "'ls_only'", "'run_shell'"))
+
+    @pytest.mark.asyncio
+    async def test_param_pattern_denial_does_not_quote_a_pattern_that_spells_out_the_value(self):
+        excluded_command: Final = "echo blockme"
+        shell_guard: Final = {
+            "id": "shell_guard",
+            "tool_name": "run_shell",
+            "decision": "allow",
+            "allowed_param_patterns": {"command": rf"^(?!{excluded_command}$).*$"},
+        }
+
+        message: Final = await self._blocked_message(
+            self._post_call_guardrail([shell_guard]),
+            self._tool_call_response("run_shell", {"command": excluded_command}),
+        )
+
+        assert not self._quotes_any_part_of(excluded_command, message)
+        assert all(part in message for part in ("'command'", "'shell_guard'", "'run_shell'"))
+
+    @pytest.mark.asyncio
+    async def test_param_pattern_denial_for_a_missing_argument_names_path_rule_and_tool(self):
+        message: Final = await self._blocked_message(
+            self._post_call_guardrail([self._LS_ONLY]),
+            self._tool_call_response("run_shell", {"cwd": "/tmp"}),
+        )
+
+        assert all(part in message for part in ("'command'", "'ls_only'", "'run_shell'"))
 
     @pytest.mark.asyncio
     async def test_param_pattern_denial_never_offers_a_deny_rules_pattern_as_the_allowed_shape(self):
