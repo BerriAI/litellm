@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import functools
 import json
-import os
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
@@ -43,10 +42,9 @@ from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
 from litellm.integrations.langfuse.trace_id import resolve_trace_id
-from litellm.integrations.otel.model.config import is_otel_v2_enabled
+from litellm.integrations.otel.model.config import ignores_context_propagation
 from litellm.integrations.otel.model.semconv import LiteLLM
 from litellm.integrations.otel.model.utils import as_str_mapping
-from litellm.secret_managers.main import str_to_bool
 
 if TYPE_CHECKING:
     from opentelemetry.context import Context
@@ -320,12 +318,6 @@ class _ArrivalTimedTracer(Tracer):
 
 def _arrival(kind: SpanKind, start_time: int | None) -> int | None:
     return _request_started_ns.get() if kind is SpanKind.SERVER and start_time is None else start_time
-
-
-def ignores_context_propagation() -> bool:
-    """Whether OTel V2 is on and ``OTEL_IGNORE_CONTEXT_PROPAGATION`` is ``true``, so each request starts a new trace
-    whatever trace context its caller sends."""
-    return is_otel_v2_enabled() and str_to_bool(os.getenv("OTEL_IGNORE_CONTEXT_PROPAGATION")) is True
 
 
 def _server_span_context(kind: SpanKind, context: Context | None) -> Context | None:

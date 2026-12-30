@@ -178,8 +178,8 @@ def _agent_request_headers(
         **(agent_extra_headers or {}),
     }
     try:
+        from litellm.integrations.otel.model.config import ignores_context_propagation
         from litellm.integrations.otel.plumbing.context import inject_trace_context
-        from litellm.integrations.otel.plumbing.named_trace import ignores_context_propagation
     except ImportError:
         return headers
     if any(name.lower() in _W3C_TRACE_HEADERS for name in headers) and not ignores_context_propagation():

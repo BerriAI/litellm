@@ -363,8 +363,8 @@ class _MCPHTTPClient(httpx2.AsyncClient):
         follow_redirects: bool | UseClientDefault = httpx2.USE_CLIENT_DEFAULT,
     ) -> httpx2.Response:
         try:
+            from litellm.integrations.otel.model.config import ignores_context_propagation
             from litellm.integrations.otel.plumbing.context import mcp_trace_headers
-            from litellm.integrations.otel.plumbing.named_trace import ignores_context_propagation
         except ImportError:
             pass
         else:
