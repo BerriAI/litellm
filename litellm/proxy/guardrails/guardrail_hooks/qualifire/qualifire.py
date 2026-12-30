@@ -22,6 +22,7 @@ from litellm.integrations.custom_guardrail import (
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, iter_items
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.common_utils import anthropic_server_tool_call_params
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -214,6 +215,8 @@ class QualifireGuardrail(CustomGuardrail):
                 if api_tool_calls:
                     api_message["tool_calls"] = api_tool_calls
 
+            if commentary := message_commentary(msg):
+                api_messages.append({"role": role, "content": commentary})
             api_messages.append(api_message)
 
         return api_messages
@@ -484,7 +487,7 @@ class QualifireGuardrail(CustomGuardrail):
         if input_type == "response":
             # For post_call, extract output from texts
             if texts:
-                output = texts[-1] if isinstance(texts, list) else str(texts)
+                output = "\n\n".join(texts) if isinstance(texts, list) else str(texts)
 
             # If no structured messages available, construct from texts
             if not messages and texts:

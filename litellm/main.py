@@ -38,7 +38,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, Union, cast, get_args
+from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, Union, cast
 
 from litellm._internal_context import is_resent_failure, resent_on
 from litellm._logging import redact_string
@@ -155,6 +155,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     message_without_gemini_slices,
     messages_have_pdf_file_part,
     messages_have_user_turn,
+    messages_with_commentary_in_content,
     messages_without_pdf_file_parts,
 )
 from litellm.litellm_core_utils.prompt_templates.tool_call_json_repair import (
@@ -6125,7 +6126,7 @@ def completion(
             logging=logging,
             max_retries=max_retries,
             max_tokens=max_tokens,
-            messages=messages,
+            messages=messages_with_commentary_in_content(messages),
             metadata=metadata,
             model=model,
             model_response=model_response,

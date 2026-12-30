@@ -7,6 +7,7 @@ export type MessageRole = "system" | "user" | "assistant" | "tool";
 export interface ParsedMessage {
   role: MessageRole;
   content: string;
+  commentary?: string;
   toolCalls?: ToolCall[];
   toolCallId?: string;
 }

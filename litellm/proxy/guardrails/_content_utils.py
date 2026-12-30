@@ -25,7 +25,12 @@ from litellm.llms.anthropic.common_utils import (
     changed_server_tool_call_arguments,
     write_request_hosted_web_call_arguments,
 )
-from litellm.llms.base_llm.guardrail_translation.utils import part_with_speech_style, speech_style
+from litellm.llms.base_llm.guardrail_translation.utils import (
+    message_commentary,
+    part_with_speech_style,
+    speech_style,
+    write_message_commentary,
+)
 from litellm.responses.litellm_completion_transformation.compaction_items import (
     compaction_summary,
     input_items,
@@ -377,6 +382,8 @@ def iter_message_text(data: Mapping[str, object]) -> Iterator[str]:
     for message in _iter_inspection_messages(data):
         if not is_str_keyed_dict(message):
             continue
+        if commentary := message_commentary(message):
+            yield commentary
         yield from _iter_text_parts_in_content(message.get("content"))
 
 
@@ -496,6 +503,9 @@ def walk_user_text(
     for message in messages:
         if (skip_tool_message and _is_tool_message(message)) or not is_str_keyed_dict(message):
             continue
+        if commentary := message_commentary(message):
+            write_message_commentary(message, visit(commentary))
+            visited += 1
         if "content" in message:
             message["content"] = _rewrite_content(message["content"])
         _rewrite_call_arguments(message.get("tool_calls"))
@@ -557,7 +567,9 @@ def is_string_batch_input(data: Mapping[str, object]) -> bool:
     return isinstance(input_value, list) and bool(input_value) and all(isinstance(item, str) for item in input_value)
 
 
-def apply_redacted_messages_back(data: dict[str, object], redacted_messages: Sequence[object]) -> bool:
+def apply_redacted_messages_back(
+    data: dict[str, object], redacted_messages: Sequence[object], *, include_commentary: bool = False
+) -> bool:
     """Write redacted messages back to whichever field(s) the caller used.
 
     Mask/anonymize paths take a synthesised messages list (from
@@ -589,7 +601,40 @@ def apply_redacted_messages_back(data: dict[str, object], redacted_messages: Seq
             for idx, text in zip(inspected_indices, redacted_texts):
                 input_value[idx] = text
         return True
-    if "messages" in data:
+    original_messages: Final = _object_list(data.get("messages")) or ()
+    if include_commentary and any(message_commentary(message) for message in original_messages):
+        if (
+            input_value is not None
+            or has_non_string_content(data)
+            or len(redacted_messages) != len(build_inspection_messages(data, include_commentary=True))
+        ):
+            return False
+        if any(not isinstance(item, Mapping) or not isinstance(item.get("content"), str) for item in redacted_messages):
+            return False
+        replacements: Final = iter(redacted_messages)
+
+        def restored(message: object) -> object:
+            fields: Final = _text_object(message)
+            if fields is None:
+                return message
+            commentary: Final = message_commentary(message)
+            note: Final = _text_object(next(replacements)) if commentary else None
+            content: Final = "\n".join(_iter_text_parts_in_content(fields.get("content")))
+            answer: Final = _text_object(next(replacements)) if content else None
+            original_fields: Final = _text_object(fields.get("provider_specific_fields")) or {}
+            provider_fields: Final = {
+                key: value
+                for key, value in original_fields.items()
+                if key != "commentary_annotations" or note is None or note["content"] == commentary
+            }
+            return {
+                **fields,
+                **({"content": answer["content"]} if answer is not None else {}),
+                **({"provider_specific_fields": {**provider_fields, "commentary": note["content"]}} if note else {}),
+            }
+
+        data["messages"] = list(map(restored, original_messages))
+    elif "messages" in data:
         data["messages"] = redacted_messages
     if isinstance(input_value, str):
         text_parts: Final[list[str]] = []
@@ -621,7 +666,7 @@ def has_non_string_content(data: Mapping[str, object]) -> bool:
     return False
 
 
-def build_inspection_messages(data: dict[str, object]) -> list[dict[str, str]]:
+def build_inspection_messages(data: dict[str, object], *, include_commentary: bool = False) -> list[dict[str, str]]:
     """Synthesize a chat-style messages list for posting to a guardrail API.
 
     Each returned message has a plain-string ``content`` — multimodal text
@@ -636,9 +681,79 @@ def build_inspection_messages(data: dict[str, object]) -> list[dict[str, str]]:
     for message in _iter_inspection_messages(data):
         if not isinstance(message, dict):
             continue
+        if include_commentary and (commentary := message_commentary(message)):
+            flattened.append({"role": message.get("role", "assistant") or "assistant", "content": commentary})
         text = "\n".join(_iter_text_parts_in_content(message.get("content")))
         if not text:
             continue
         role = message.get("role", "user") or "user"
         flattened.append({"role": role, "content": text})
     return flattened
+
+
+def project_message_commentary(messages: object) -> object:
+    originals: Final = _object_list(messages) or ()
+    notes: Final = tuple(
+        {"role": "assistant", "content": note} for message in originals if (note := message_commentary(message))
+    )
+    return [*originals, *notes] if notes else messages
+
+
+def restore_message_commentary(messages: object, redacted: object) -> list[object] | None:
+    originals: Final = _object_list(messages) or ()
+    replacements: Final = _object_list(redacted)
+    notes: Final = tuple(message for message in originals if message_commentary(message))
+    if replacements is None or len(replacements) != len(originals) + len(notes):
+        return None
+    note_rows: Final = tuple(_text_object(item) for item in replacements[len(originals) :])
+    if any(row is None or not isinstance(row.get("content"), str) for row in note_rows):
+        return None
+    note_texts: Final = iter(row["content"] for row in note_rows if row is not None)
+
+    def restore(original: object, replacement: object) -> object:
+        if not message_commentary(original):
+            return replacement
+        original_fields: Final = _text_object(original) or {}
+        replacement_fields: Final = _text_object(replacement)
+        if replacement_fields is None:
+            return None
+        restored: Final = {
+            **original_fields,
+            **replacement_fields,
+            "provider_specific_fields": {
+                **(_text_object(original_fields.get("provider_specific_fields")) or {}),
+                **(_text_object(replacement_fields.get("provider_specific_fields")) or {}),
+            },
+        }
+        if isinstance(note := next(note_texts), str):
+            write_message_commentary(restored, note)
+        return restored
+
+    restored_messages: Final = tuple(
+        restore(original, replacement) for original, replacement in zip(originals, replacements[: len(originals)])
+    )
+    return None if any(message is None for message in restored_messages) else list(restored_messages)
+
+
+def project_response_commentary(response: Mapping[str, object]) -> Mapping[str, object]:
+    choices: Final = _object_list(response.get("choices"))
+    if choices is None:
+        return response
+    projected: Final = tuple(_commentary_inspection_choice(choice) for choice in choices)
+    if all(original is replacement for original, replacement in zip(choices, projected)):
+        return response
+    return {**response, "choices": list(projected)}
+
+
+def _commentary_inspection_choice(choice: object) -> object:
+    fields: Final = _text_object(choice)
+    message: Final = _text_object(fields.get("message")) if fields is not None else None
+    commentary: Final = message_commentary(message)
+    if fields is None or message is None or not commentary:
+        return choice
+    content: Final = message.get("content")
+    if isinstance(content, str) or content is None:
+        return {**fields, "message": {**message, "content": f"{commentary}\n\n{content}" if content else commentary}}
+    if isinstance(content, list):
+        return {**fields, "message": {**message, "content": [{"type": "text", "text": commentary}, *content]}}
+    return choice

@@ -48,6 +48,7 @@ from litellm.llms.anthropic.messages.utils import (
     thinking_off_switch,
     unset_reasoning_effort,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
 from litellm.llms.bedrock.common_utils import (
     bedrock_capability_model,
     get_bedrock_base_model,
@@ -455,6 +456,7 @@ def _thinking_and_text_content(
     """
     thinking_blocks: Final = _anthropic_thinking_blocks(message)
     server_tool_blocks: Final = tuple(dict(block) for block in _server_tool_blocks(message))
+    commentary_blocks: Final = _text_content(message_commentary(message) or "")
     written: Final = text_split_at_thinking_blocks(message.content, thinking_blocks)
     if written is not None:
         return (
@@ -463,6 +465,7 @@ def _thinking_and_text_content(
                 for text, block in written[:-1]
             ),
             *server_tool_blocks,
+            *commentary_blocks,
             *_text_content(written[-1][0]),
         )
     reasoning_content: Final = getattr(message, "reasoning_content", None)
@@ -484,7 +487,7 @@ def _thinking_and_text_content(
         if message.content is not None and (message.content != "" or not has_compaction)
         else ()
     )
-    return (*thinking, *server_tool_blocks, *text)
+    return (*thinking, *server_tool_blocks, *commentary_blocks, *text)
 
 
 def _streamed_thinking_blocks(delta: object) -> tuple[Mapping[str, object], ...]:

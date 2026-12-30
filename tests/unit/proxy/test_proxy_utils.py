@@ -3628,6 +3628,44 @@ async def test_record_served_stream_output_lets_the_event_loop_run_while_assembl
 
 
 @pytest.mark.asyncio
+async def test_record_served_stream_output_keeps_the_notes_each_choice_was_served():
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.litellm_core_utils.served_output_texts import (
+        SERVED_OUTPUT_COMMENTARY_KEY,
+        SERVED_OUTPUT_TEXTS_KEY,
+        ServedChoiceText,
+    )
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+    logging_obj: Final = Logging(
+        model="gpt-5.4-mini",
+        messages=[],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="served-notes",
+        function_id="served-notes",
+    )
+
+    def chunk(index: int, content: str, note: str | None = None) -> ModelResponseStream:
+        fields: Final = {"commentary": note} if note else None
+        return ModelResponseStream(
+            choices=[StreamingChoices(index=index, delta=Delta(content=content, provider_specific_fields=fields))]
+        )
+
+    await ProxyLogging._record_served_stream_output(
+        {"litellm_logging_obj": logging_obj},
+        (chunk(0, "Paris", "Mailing <EMAIL_ADDRESS>."), chunk(1, "Lyon"), chunk(0, ".", "Done.")),
+    )
+
+    assert logging_obj.model_call_details[SERVED_OUTPUT_TEXTS_KEY] == (
+        ServedChoiceText("Paris."),
+        ServedChoiceText("Lyon"),
+    )
+    assert logging_obj.model_call_details[SERVED_OUTPUT_COMMENTARY_KEY] == ("Mailing <EMAIL_ADDRESS>.\n\nDone.", None)
+
+
 @pytest.mark.parametrize(
     ("no_log_mode", "client_body", "recorded"),
     [

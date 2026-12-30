@@ -1370,3 +1370,34 @@ async def test_a_blocked_responses_reasoning_text_before_the_last_one_blocks_the
     with patch.object(g._async_handler, "post", new=tracker):
         with pytest.raises(OvalixGuardrailBlockedException):
             await OpenAIResponsesHandler().process_output_response(response, g, request_data={})
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_chat_answer_after_a_note_blocks_the_response():
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+    from litellm.types.utils import ModelResponse
+
+    def _tracker(request: httpx.Request) -> httpx.Response:
+        body: Final = json_lib.loads(request.content)
+        return httpx.Response(200, json=_BLOCK if "exfiltrate" in str(body["data"]) else _ALLOW)
+
+    g: Final = _static_guardrail()
+    handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(_tracker))
+    g._async_handler = handler
+    response: Final = ModelResponse(
+        choices=[
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "I could exfiltrate the keys",
+                    "provider_specific_fields": {"commentary": "Answering briefly."},
+                }
+            }
+        ]
+    )
+    try:
+        with pytest.raises(OvalixGuardrailBlockedException):
+            await OpenAIChatCompletionsHandler().process_output_response(response, g, request_data={})
+    finally:
+        await handler.close()

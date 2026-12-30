@@ -9,6 +9,7 @@ import gc
 import importlib.abc
 import inspect
 import io
+import itertools
 import json
 import logging
 import os
@@ -110,6 +111,7 @@ from litellm.types.integrations.custom_logger_v2 import Usage as V2Usage
 from litellm.types.integrations.custom_logger_v2 import UsageRecord as V2UsageRecord
 from litellm.types.llms.openai import (
     AllMessageValues,
+    OutputTextDeltaEvent,
     ResponseAPIUsage,
     ResponseCompletedEvent,
     ResponseIncompleteEvent,
@@ -6360,8 +6362,13 @@ def _phone_masked(text: str) -> str:
     return text.replace(_PHONE, "<PHONE_NUMBER>")
 
 
-def _chat_reply(content: str, logprobs: ChoiceLogprobs | None = None) -> ModelResponse:
-    choice: Final = {"message": {"role": "assistant", "content": content}, "finish_reason": "stop", "index": 0}
+def _chat_reply(content: str, logprobs: ChoiceLogprobs | None = None, note: str | None = None) -> ModelResponse:
+    fields: Final = {"provider_specific_fields": {"commentary": note}} if note else {}
+    choice: Final = {
+        "message": {"role": "assistant", "content": content, **fields},
+        "finish_reason": "stop",
+        "index": 0,
+    }
     return ModelResponse(model="gpt-4o", choices=[choice if logprobs is None else {**choice, "logprobs": logprobs}])
 
 
@@ -6476,8 +6483,13 @@ async def _log_through_a_logging_only_guardrail(
     served_reply: str | None = None,
     prompt_content: object = _PROMPT_WITH_PHONE,
     reply_logprobs: ChoiceLogprobs | None = None,
+    note: str | None = None,
 ) -> tuple[_LoggedSuccess, ModelResponse]:
-    from litellm.litellm_core_utils.served_output_texts import record_served_output_texts, served_output_texts
+    from litellm.litellm_core_utils.served_output_texts import (
+        record_served_output_texts,
+        served_output_commentary,
+        served_output_texts,
+    )
 
     logged: Final[list[_LoggedSuccess]] = []
 
@@ -6493,7 +6505,7 @@ async def _log_through_a_logging_only_guardrail(
             logged.append(_LoggedSuccess(kwargs, response_obj))
 
     callbacks: Final[list[str | Callable[..., object] | CustomLogger]] = [guardrail, RecordingLogger()]
-    client_response: Final = _chat_reply(reply, reply_logprobs)
+    client_response: Final = _chat_reply(reply, reply_logprobs, note)
     logging_obj: Final = LitellmLogging(
         model="gpt-4o",
         messages=[{"role": "user", "content": prompt_content}],
@@ -6506,9 +6518,9 @@ async def _log_through_a_logging_only_guardrail(
         dynamic_async_success_callbacks=callbacks if is_async else None,
     )
     logging_obj.update_environment_variables(litellm_params={"acompletion": is_async}, optional_params={})
+    served: Final = _chat_reply(reply if served_reply is None else served_reply, note=note)
     record_served_output_texts(
-        logging_obj.model_call_details,
-        served_output_texts(_chat_reply(reply if served_reply is None else served_reply)),
+        logging_obj.model_call_details, served_output_texts(served), served_output_commentary(served)
     )
 
     if is_async:
@@ -6617,6 +6629,29 @@ async def test_a_logging_only_guardrail_masks_the_reply_a_post_call_guardrail_al
 
     assert _reply_text(logged.standard_logging_object["response"]) == _phone_masked(served_reply)
     assert _reply_text(client_response) == raw_reply
+
+
+def _reply_and_note_phone_masked(result: object) -> ModelResponse:
+    message: Final = ModelResponse.model_validate(result).choices[0].model_dump()["message"]
+    fields: Final = message.get("provider_specific_fields") or {}
+    return _chat_reply(_phone_masked(message["content"]), note=_phone_masked(str(fields.get("commentary") or "")))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_logging_only_guardrail_that_masks_the_note_logs_the_masked_note(is_async: bool, stream: bool) -> None:
+    note: Final = f"Calling {_PHONE} now"
+    guardrail: Final = _logging_only_guardrail(lambda kwargs, result: (kwargs, _reply_and_note_phone_masked(result)))
+
+    logged, client_response = await _log_through_a_logging_only_guardrail(is_async, stream, guardrail, note=note)
+
+    logged_message: Final = (
+        ModelResponse.model_validate(logged.standard_logging_object["response"]).choices[0].model_dump()["message"]
+    )
+    assert logged_message["provider_specific_fields"]["commentary"] == _phone_masked(note)
+    assert logged_message["content"] == _phone_masked(_REPLY_WITH_PHONE)
+    assert client_response.choices[0].message.provider_specific_fields == {"commentary": note}
 
 
 @pytest.mark.asyncio
@@ -8174,6 +8209,249 @@ def test_get_final_response_obj_stores_the_text_a_post_call_guardrail_served():
     assert logged["choices"][0]["message"]["content"] == "Card: <CREDIT_CARD>"
     assert logged["choices"][0]["finish_reason"] == "stop"
     assert untouched == raw
+
+
+@pytest.mark.parametrize("masked_note", ("Checking the record for <EMAIL_ADDRESS>.", ""))
+@pytest.mark.parametrize("stream", (False, True))
+def test_get_final_response_obj_stores_the_note_a_post_call_guardrail_served(stream: bool, masked_note: str):
+    from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+    from litellm.litellm_core_utils.served_output_texts import (
+        SERVED_OUTPUT_COMMENTARY_KEY,
+        SERVED_OUTPUT_TEXTS_KEY,
+        served_output_commentary,
+        served_output_texts,
+        served_stream_output_commentary,
+        served_stream_output_texts,
+    )
+    from litellm.types.utils import Choices, Delta, Message, ModelResponse, ModelResponseStream, StreamingChoices
+
+    note: Final = "Checking the record for jane.doe@example.com."
+    raw: Final = {
+        "id": "x",
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": '{"ok": true}',
+                    "provider_specific_fields": {
+                        "commentary": note,
+                        "commentary_annotations": [{"type": "url_citation", "title": note}],
+                        "phase": "final_answer",
+                    },
+                },
+            }
+        ],
+    }
+    served_fields: Final = {"commentary": masked_note}
+    served_chunks: Final = (
+        ModelResponseStream(
+            choices=[StreamingChoices(index=0, delta=Delta(content='{"ok": ', provider_specific_fields=served_fields))]
+        ),
+        ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content="true}"))]),
+    )
+    served_response: Final = ModelResponse(
+        choices=[
+            Choices(
+                index=0,
+                message=Message(content='{"ok": true}', role="assistant", provider_specific_fields=served_fields),
+            )
+        ]
+    )
+    served: Final = (
+        {
+            SERVED_OUTPUT_TEXTS_KEY: served_stream_output_texts(served_chunks),
+            SERVED_OUTPUT_COMMENTARY_KEY: served_stream_output_commentary(served_chunks),
+        }
+        if stream
+        else {
+            SERVED_OUTPUT_TEXTS_KEY: served_output_texts(served_response),
+            SERVED_OUTPUT_COMMENTARY_KEY: served_output_commentary(served_response),
+        }
+    )
+
+    logged: Final = StandardLoggingPayloadSetup.get_final_response_obj(
+        response_obj=raw,
+        init_response_obj=raw,
+        kwargs=served,
+    )
+
+    assert isinstance(logged, dict)
+    assert "jane.doe@example.com" not in json.dumps(logged), logged
+    assert logged["choices"][0]["message"]["content"] == '{"ok": true}'
+    assert logged["choices"][0]["message"]["provider_specific_fields"] == {
+        "commentary": masked_note,
+        "phase": "final_answer",
+    }
+
+
+_BRIDGED_NOTE: Final = "Checking the record for jane.doe@example.com."
+_BRIDGED_ANSWER: Final = '{"ok": true}'
+_MASKED_NOTE: Final = "Checking the record for <EMAIL_ADDRESS>."
+_CLEAN_NOTE: Final = "Checking the record."
+
+
+def _bridged_log_row(note: str) -> dict[str, object]:
+    return {
+        "id": "x",
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": _BRIDGED_ANSWER,
+                    "provider_specific_fields": {
+                        "commentary": note,
+                        "commentary_annotations": [{"type": "url_citation", "title": note}],
+                        "phase": "final_answer",
+                    },
+                },
+            }
+        ],
+    }
+
+
+def _served_output_fields(served: object, *, stream: bool) -> dict[str, object]:
+    from litellm.litellm_core_utils.served_output_texts import (
+        SERVED_OUTPUT_COMMENTARY_KEY,
+        SERVED_OUTPUT_TEXTS_KEY,
+        served_output_commentary,
+        served_output_texts,
+        served_stream_output_commentary,
+        served_stream_output_texts,
+    )
+
+    if not stream:
+        return {
+            SERVED_OUTPUT_TEXTS_KEY: served_output_texts(served),
+            SERVED_OUTPUT_COMMENTARY_KEY: served_output_commentary(served),
+        }
+    assert isinstance(served, tuple)
+    return {
+        SERVED_OUTPUT_TEXTS_KEY: served_stream_output_texts(served),
+        SERVED_OUTPUT_COMMENTARY_KEY: served_stream_output_commentary(served),
+    }
+
+
+def _logged_reply(note: str, served: object, *, stream: bool) -> dict[str, object]:
+    from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+
+    row: Final = _bridged_log_row(note)
+    logged: Final = StandardLoggingPayloadSetup.get_final_response_obj(
+        response_obj=row, init_response_obj=row, kwargs=_served_output_fields(served, stream=stream)
+    )
+    assert isinstance(logged, dict)
+    return logged
+
+
+def _anthropic_sse_frame(event: Mapping[str, object]) -> bytes:
+    return f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
+
+
+def _anthropic_text_block_frames(index: int, text: str) -> tuple[bytes, ...]:
+    return (
+        _anthropic_sse_frame(
+            {"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}}
+        ),
+        _anthropic_sse_frame(
+            {"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text}}
+        ),
+        _anthropic_sse_frame({"type": "content_block_stop", "index": index}),
+    )
+
+
+def _anthropic_text_stream(*texts: str) -> tuple[bytes, ...]:
+    usage: Final = {"input_tokens": 1, "output_tokens": 1}
+    message: Final = {"id": "m", "type": "message", "role": "assistant", "content": [], "model": "x", "usage": usage}
+    return (
+        _anthropic_sse_frame({"type": "message_start", "message": message}),
+        *itertools.chain.from_iterable(_anthropic_text_block_frames(index, text) for index, text in enumerate(texts)),
+        _anthropic_sse_frame({"type": "message_stop"}),
+    )
+
+
+def _responses_message(phase: str, text: str) -> dict[str, object]:
+    return {"type": "message", "phase": phase, "content": [{"type": "output_text", "text": text}]}
+
+
+@pytest.mark.parametrize(
+    ("served_notes", "logged_fields"),
+    (
+        pytest.param((_MASKED_NOTE,), {"commentary": _MASKED_NOTE, "phase": "final_answer"}, id="masked-note"),
+        pytest.param(("",), {"commentary": "", "phase": "final_answer"}, id="emptied-note"),
+        pytest.param((), {"phase": "final_answer"}, id="no-note-served"),
+    ),
+)
+def test_get_final_response_obj_logs_a_served_responses_note_as_commentary_and_not_as_the_answer(
+    served_notes: tuple[str, ...], logged_fields: dict[str, object]
+):
+    served_response: Final = {
+        "object": "response",
+        "output": [
+            *(_responses_message("commentary", note) for note in served_notes),
+            _responses_message("final_answer", _BRIDGED_ANSWER),
+        ],
+    }
+
+    logged: Final = _logged_reply(_BRIDGED_NOTE, served_response, stream=False)
+
+    assert logged["choices"][0]["message"]["content"] == _BRIDGED_ANSWER
+    assert logged["choices"][0]["message"]["provider_specific_fields"] == logged_fields
+
+
+@pytest.mark.parametrize("masked_note", (_MASKED_NOTE, ""))
+@pytest.mark.parametrize("stream", (False, True))
+def test_get_final_response_obj_logs_served_anthropic_notes_once_as_the_text_the_client_got(
+    stream: bool, masked_note: str
+):
+    served: Final = (
+        _anthropic_text_stream(masked_note, _BRIDGED_ANSWER)
+        if stream
+        else {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": masked_note}, {"type": "text", "text": _BRIDGED_ANSWER}],
+        }
+    )
+
+    logged: Final = _logged_reply(_BRIDGED_NOTE, served, stream=stream)
+
+    assert logged["choices"][0]["message"]["content"] == masked_note + _BRIDGED_ANSWER
+    assert logged["choices"][0]["message"]["provider_specific_fields"] == {"phase": "final_answer"}
+
+
+@pytest.mark.parametrize(
+    ("served", "stream"),
+    (
+        pytest.param(
+            {
+                "candidates": [
+                    {"content": {"role": "model", "parts": [{"text": _CLEAN_NOTE}, {"text": _BRIDGED_ANSWER}]}}
+                ]
+            },
+            False,
+            id="gemini-reply",
+        ),
+        pytest.param(
+            tuple(
+                OutputTextDeltaEvent(
+                    type="response.output_text.delta", item_id=item, output_index=index, content_index=0, delta=text
+                )
+                for index, (item, text) in enumerate((("note", _CLEAN_NOTE), ("answer", _BRIDGED_ANSWER)))
+            ),
+            True,
+            id="responses-stream",
+        ),
+    ),
+)
+def test_get_final_response_obj_keeps_the_logged_note_when_the_served_reply_has_no_note_reader(
+    served: object, stream: bool
+):
+    logged: Final = _logged_reply(_CLEAN_NOTE, served, stream=stream)
+
+    assert logged["choices"][0]["message"] == _bridged_log_row(_CLEAN_NOTE)["choices"][0]["message"]
 
 
 def test_get_final_response_obj_redacts_the_served_text_when_message_logging_is_off(monkeypatch: pytest.MonkeyPatch):

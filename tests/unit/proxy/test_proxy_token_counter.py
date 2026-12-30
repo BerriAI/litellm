@@ -11644,6 +11644,53 @@ async def test_utils_token_counter_counts_a_bare_prompt_with_a_tool_choice_like_
     assert (with_choice.error, with_choice.total_tokens) == (False, prompt_alone.total_tokens)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["chat", "responses"])
+async def test_local_estimate_counts_a_saved_note_once_on_every_route(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.completion_extras.litellm_responses_transformation.history import replay_fields
+
+    note: Final = "Checking the request carefully. " * 10
+    message: Final = {"role": "assistant", "content": "Paris", "provider_specific_fields": {"commentary": note}}
+    output: Final = tuple(
+        {
+            "type": "message",
+            "role": "assistant",
+            "phase": phase,
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        }
+        for phase, text in (("commentary", note), ("final_answer", "Paris"))
+    )
+    messages: Final = [
+        {
+            **message,
+            "provider_specific_fields": {
+                "commentary": note,
+                **replay_fields(output, message, completed=True, first_message_only=False),
+            },
+        }
+    ]
+    model: Final = "openai/gpt-6.2-sol"
+    router: Final = Router(
+        model_list=[
+            {"model_name": "notes", "litellm_params": {"model": model, "api_key": "test"}, "model_info": {"mode": mode}}
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    result: Final = await token_counter(
+        request=TokenCountRequest(model="notes", messages=messages),
+        http_request=_json_request({}, "python-httpx/0.28.1"),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(),
+    )
+    expected: Final = litellm.token_counter(
+        model=model,
+        messages=[{"role": "assistant", "content": "Paris", "reasoning_content": note}],
+    )
+    assert result.total_tokens == expected
+
+
 def _v41_deployment() -> CountedDeployment:
     return CountedDeployment(
         model="deepseek-v4-1-flash-1017",

@@ -39,6 +39,7 @@ from litellm.integrations.custom_guardrail import (
 )
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, iter_items, redact_nested_match_and_regex_keys
 from litellm.litellm_core_utils.sensitive_data_masker import mask_credentials_in_payload
+from litellm.llms.base_llm.guardrail_translation.utils import choice_payload, message_commentary
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -437,8 +438,9 @@ class XecGuardGuardrail(CustomGuardrail):
         """Flatten multimodal content to a plain string for XecGuard."""
         role: Final = message.get("role") or "user"
         content: Final = message.get("content")
+        notes: Final = (commentary,) if (commentary := message_commentary(message)) else ()
         if isinstance(content, str):
-            return {"role": role, "content": content}
+            return {"role": role, "content": "\n".join((*notes, content))}
         if isinstance(content, list):
             parts: Final[list[str]] = []
             for item in content:
@@ -446,8 +448,8 @@ class XecGuardGuardrail(CustomGuardrail):
                     text = item.get("text")
                     if isinstance(text, str):
                         parts.append(text)
-            return {"role": role, "content": "\n".join(parts)}
-        return {"role": role, "content": ""}
+            return {"role": role, "content": "\n".join((*notes, *parts))}
+        return {"role": role, "content": "\n".join(notes)}
 
     @staticmethod
     def _synthesize_user_from_inputs(inputs: object) -> dict[str, object] | None:
@@ -485,6 +487,8 @@ class XecGuardGuardrail(CustomGuardrail):
             return None
         text_parts: Final[list[str]] = []
         for choice in iter_items(choices):
+            if commentary := message_commentary(choice_payload(choice)):
+                text_parts.append(commentary)
             content = XecGuardGuardrail._extract_choice_content(choice)
             text = XecGuardGuardrail._content_to_text(content)
             if text:

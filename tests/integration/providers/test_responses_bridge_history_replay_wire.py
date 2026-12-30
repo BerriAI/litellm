@@ -131,15 +131,20 @@ def _assistant_messages(items: Sequence[tuple[JsonValue, ...]]) -> list[tuple[Js
 @pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
 def test_chat_next_turn_replays_responses_items_in_the_order_openai_produced(gateway: Gateway, stream: bool) -> None:
     prompt: Final = f"Pick a city and check whether it is raining there {uuid.uuid4().hex}"
-    with wire_server(responses_upstream(WEATHER_TURN)) as wire, gateway.scenario() as scenario:
+    empty: Final[dict[str, JsonValue]] = {**WEATHER_TURN[0], "id": "msg_empty", "content": []}
+    with wire_server(responses_upstream((empty, *WEATHER_TURN))) as wire, gateway.scenario() as scenario:
         model: Final = scenario.model(model=f"openai/responses/{MODEL}", api_base=wire.url, api_key=_API_KEY)
         message: Final = _first_turn(gateway, model, prompt, [WEATHER_TOOL], stream=stream)
         response: Final = _next_turn(gateway, model, prompt, [WEATHER_TOOL], message)
         inputs: Final = posted_inputs(wire)
     assert response.status_code == 200, response.text
-    assert message["content"] == PLAN + PICK, message
+    assert message["content"] == f"{PLAN}\n\n{PICK}", message
     assert object_value(message["provider_specific_fields"])["phase"] == "commentary", message
-    assert inputs[1] == (("message", "user", None, prompt), *WEATHER_REPLAY), inputs
+    assert inputs[1] == (
+        ("message", "user", None, prompt),
+        ("message", "assistant", "commentary", ""),
+        *WEATHER_REPLAY,
+    ), inputs
 
 
 def test_chat_next_turn_sends_the_phase_the_app_set_on_the_assistant_message(gateway: Gateway) -> None:

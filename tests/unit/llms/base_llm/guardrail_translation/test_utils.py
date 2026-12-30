@@ -9,9 +9,12 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     blocked_responses_stream_usage,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
+    message_commentary,
+    messages_with_commentary_rows,
 )
 from litellm.proxy.guardrails.guardrail_hooks.lakera_ai_v2 import LakeraAIGuardrail
 from litellm.types.llms.openai import ResponseAPIUsage
+from litellm.types.utils import Message
 
 
 @pytest.mark.parametrize(
@@ -76,3 +79,14 @@ def test_blocked_responses_stream_usage_reads_the_terminal_event_of_a_blocked_st
     ]
 
     assert blocked_responses_stream_usage(events_before_the_block) == upstream_usage
+
+
+def test_commentary_rows_split_a_litellm_message_with_a_note() -> None:
+    noted: Final = Message(role="assistant", content="2", provider_specific_fields={"commentary": "Noting"})
+
+    rows: Final = messages_with_commentary_rows([noted])
+
+    assert [(row["role"], row.get("content"), message_commentary(row)) for row in rows] == [
+        ("assistant", "Noting", None),
+        ("assistant", "2", None),
+    ]

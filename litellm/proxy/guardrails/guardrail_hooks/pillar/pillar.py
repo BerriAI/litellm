@@ -38,6 +38,7 @@ from litellm.proxy.common_utils.callback_utils import (
     add_guardrail_to_applied_guardrails_header,
     get_metadata_variable_name_from_kwargs,
 )
+from litellm.proxy.guardrails._content_utils import project_message_commentary, restore_message_commentary
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import LLMResponseTypes
 
@@ -696,7 +697,7 @@ class PillarGuardrail(CustomGuardrail):
         Returns:
             Formatted payload for Pillar API
         """
-        messages: Final[object] = data.get("messages", [])
+        messages: Final[object] = project_message_commentary(data.get("messages", []))
         tools: Final[object] = data.get("tools", [])
         metadata: Final = {
             "source": "litellm",
@@ -807,7 +808,15 @@ class PillarGuardrail(CustomGuardrail):
                 verbose_proxy_logger.info("Pillar Guardrail: Masking mode - masking flagged content")
                 masked_messages: Final = pillar_response.get("masked_session_messages", [])
                 if masked_messages:
-                    original_data["messages"] = masked_messages
+                    originals: Final = original_data.get("messages")
+                    restored: Final = (
+                        restore_message_commentary(originals, masked_messages)
+                        if project_message_commentary(originals) is not originals
+                        else masked_messages
+                    )
+                    if restored is None:
+                        raise HTTPException(status_code=400, detail="Pillar returned an invalid masked message batch")
+                    original_data["messages"] = restored
                 else:
                     verbose_proxy_logger.warning(
                         "Pillar Guardrail: Masking requested but no masked_session_messages in response"

@@ -234,8 +234,11 @@ from litellm.litellm_core_utils.redact_messages import (
     with_own_containers,
 )
 from litellm.litellm_core_utils.served_output_texts import (
+    SERVED_OUTPUT_COMMENTARY_KEY,
     SERVED_OUTPUT_TEXTS_KEY,
+    overlay_served_output_commentary,
     overlay_served_output_texts,
+    served_output_commentary,
     served_output_texts,
     with_served_output_texts,
 )
@@ -1278,6 +1281,12 @@ def _loggable_messages(messages: object) -> _LoggableMessages | ValidationError:
         return error
 
 
+_SERVED_OUTPUT_READERS: Final = (
+    (SERVED_OUTPUT_TEXTS_KEY, served_output_texts),
+    (SERVED_OUTPUT_COMMENTARY_KEY, served_output_commentary),
+)
+
+
 @dataclass(frozen=True, slots=True)
 class _LoggedReply:
     reply: object
@@ -1288,12 +1297,12 @@ def _with_logged_reply(
 ) -> dict[str, object]:  # mutable-ok: legacy logging hooks take and return the live call details
     # Handlers that log this call later rebuild the reply from the provider's chunks, so they still need the text
     # the caller was served, as the guardrail left it
-    masked_served_texts: Final = (
-        served_output_texts(logged.reply) if details.get(SERVED_OUTPUT_TEXTS_KEY) is not None else None
-    )
+    masked_served_output: Final = {
+        key: read(logged.reply) for key, read in _SERVED_OUTPUT_READERS if details.get(key) is not None
+    }
     return {
-        **{key: value for key, value in details.items() if key != SERVED_OUTPUT_TEXTS_KEY},
-        **({} if masked_served_texts is None else {SERVED_OUTPUT_TEXTS_KEY: masked_served_texts}),
+        **{key: value for key, value in details.items() if key not in masked_served_output},
+        **{key: value for key, value in masked_served_output.items() if value is not None},
         **{
             key: logged.reply
             for key in (*_SYNC_STREAMED_REPLY_KEYS, *_ASYNC_STREAMED_REPLY_KEYS)
@@ -9742,7 +9751,10 @@ class StandardLoggingPayloadSetup:
         modified_final_response_obj: Final = _REDACTED_RESULT.validate_python(
             redact_message_input_output_from_logging(
                 model_call_details=kwargs,
-                result=overlay_served_output_texts(final_response_obj, kwargs.get(SERVED_OUTPUT_TEXTS_KEY)),
+                result=overlay_served_output_commentary(
+                    overlay_served_output_texts(final_response_obj, kwargs.get(SERVED_OUTPUT_TEXTS_KEY)),
+                    kwargs.get(SERVED_OUTPUT_COMMENTARY_KEY),
+                ),
             )
         )
 

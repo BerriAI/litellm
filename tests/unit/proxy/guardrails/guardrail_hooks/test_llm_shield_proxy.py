@@ -131,6 +131,51 @@ def _shielded(vault: dict[str, str]) -> tuple[LLMShieldProxyGuardrail, _FakeShie
     return guardrail, shield
 
 
+@pytest.mark.asyncio
+async def test_commentary_redacts_and_restores_without_changing_answer_or_cached_response() -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    redactor: Final = _guardrail()
+    sent: Final = _redacting_shield(redactor, {"Contact ops@example.com": "[EMAIL_1]"})
+    data: Final = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": "Paris",
+                "provider_specific_fields": {
+                    "commentary": "Contact ops@example.com",
+                    "commentary_annotations": [{"start_index": 0}],
+                },
+            }
+        ]
+    }
+    await redactor.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(), cache=None, data=data, call_type="completion"
+    )
+    assert sent == [["Contact ops@example.com", "Paris"]]
+    assert data["messages"][0]["provider_specific_fields"] == {"commentary": "[EMAIL_1]"}
+    restorer, _ = _shielded({"[EMAIL_1]": "Contact ops@example.com"})
+    response: Final = ModelResponse(choices=[{"message": data["messages"][0]}])
+    restored: Final = await restorer.async_post_call_success_hook(
+        data=data, user_api_key_dict=UserAPIKeyAuth(), response=response
+    )
+    assert restored.choices[0].message.content == "Paris"
+    assert restored.choices[0].message.provider_specific_fields["commentary"] == "Contact ops@example.com"
+    assert response.choices[0].message.provider_specific_fields["commentary"] == "[EMAIL_1]"
+    chunks: Final = [
+        ModelResponseStream(
+            choices=[
+                StreamingChoices(
+                    index=0, finish_reason="stop", delta=Delta(provider_specific_fields={"commentary": "[EMAIL_1]"})
+                )
+            ]
+        )
+    ]
+    streamed: Final = await _restore_stream(restorer, chunks)
+    assert streamed[0].choices[0].delta.provider_specific_fields["commentary"] == "Contact ops@example.com"
+    assert chunks[0].choices[0].delta.provider_specific_fields["commentary"] == "[EMAIL_1]"
+
+
 def _sse(event: dict) -> bytes:
     return f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
 

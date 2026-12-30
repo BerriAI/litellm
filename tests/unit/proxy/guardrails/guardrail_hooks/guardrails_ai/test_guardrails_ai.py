@@ -1,4 +1,5 @@
 import json
+from typing import Final
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -256,6 +257,26 @@ async def test_guardrails_ai_api_request_returns_the_passing_verdict(monkeypatch
     assert result == verdict
     assert client.posts[0]["url"] == "http://guardrails.test/guards/gibberish_guard/validate"
     assert json.loads(client.posts[0]["data"]) == {"llmOutput": "hello"}
+
+
+@pytest.mark.asyncio
+async def test_post_call_sends_commentary_to_guardrails_ai(monkeypatch: pytest.MonkeyPatch) -> None:
+    client: Final = _RecordingGuardrailsClient(200, {"validationPassed": True})
+    monkeypatch.setattr(litellm, "module_level_aclient", client)
+    guardrail: Final = GuardrailsAI(guardrail_name="note-guard", guard_name="notes", event_hook="post_call", default_on=True)
+    response: Final = ModelResponse(
+        choices=[
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "Paris",
+                    "provider_specific_fields": {"commentary": "Checking."},
+                }
+            }
+        ]
+    )
+    await guardrail.async_post_call_success_hook(data={}, user_api_key_dict=UserAPIKeyAuth(), response=response)
+    assert json.loads(client.posts[0]["data"]) == {"llmOutput": "Checking.\nParis"}
 
 
 @pytest.mark.asyncio
