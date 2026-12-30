@@ -6,7 +6,6 @@ scoring, message stubbing, and retrieval tool injection.
 import json
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass, replace
 from functools import cache, partial, reduce
 from itertools import chain
 from types import MappingProxyType
@@ -45,7 +44,6 @@ _SUPPORTED_CALL_TYPES: Final = frozenset(
 )
 _THINKING_BLOCK_TYPES: Final = frozenset({"thinking", "redacted_thinking"})
 _ATTACHMENT_BLOCK_TYPES: Final = frozenset({"image", "document"})
-_MEDIA_BLOCK_TYPES: Final = _ATTACHMENT_BLOCK_TYPES | frozenset({"image_url", "input_audio", "file"})
 _MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MAPPING_LIST: Final = TypeAdapter(list[Mapping[str, object]])
 
@@ -480,174 +478,6 @@ def _combine_scores(
     return [bm25_weight * b + emb_weight * e for b, e in zip(norm_bm25, norm_emb)]
 
 
-_TRUNCATION_ATTEMPTS: Final = 3
-_TRUNCATION_FILL_PERCENT: Final = 98
-_MIN_TRUNCATION_TOKENS: Final = 100
-
-
-@dataclass(frozen=True, slots=True)
-class _Truncation:
-    message: Mapping[str, object]
-    tokens: int
-
-
-def _chars_for_budget(budget: int, chars: int, tokens: int) -> int:
-    return chars * budget * _TRUNCATION_FILL_PERCENT // (max(tokens, 1) * 100)
-
-
-def _truncate_within_budget(
-    original_message: Mapping[str, object],
-    max_chars: int,
-    budget: int,
-    model: str,
-    notes_removed_parts: bool,
-    attempts_left: int,
-) -> _Truncation | None:
-    message: Final = truncate_message(original_message, max_chars, notes_removed_parts=notes_removed_parts)
-    tokens: Final = token_counter(model=model, messages=[message])
-    if tokens <= budget:
-        return _Truncation(message=message, tokens=tokens)
-    if attempts_left <= 1:
-        return None
-    text: Final = _content_to_text(message.get("content", ""))
-    text_tokens: Final = token_counter(model=model, text=text)
-    return _truncate_within_budget(
-        original_message,
-        max_chars=_chars_for_budget(budget - (tokens - text_tokens), chars=len(text), tokens=text_tokens),
-        budget=budget,
-        model=model,
-        notes_removed_parts=notes_removed_parts,
-        attempts_left=attempts_left - 1,
-    )
-
-
-def _text_tokens(normalized_messages: Sequence[Mapping[str, object]], model: str, index: int) -> int:
-    return token_counter(model=model, text=str(normalized_messages[index].get("content", "") or ""))
-
-
-def _stub_tokens(original_messages: Sequence[Mapping[str, object]], model: str, index: int) -> int:
-    return token_counter(model=model, messages=[stub_message(dict(original_messages[index]), f"message_{index}")])
-
-
-@dataclass(frozen=True, slots=True)
-class _MessageCosts:
-    text: Callable[[int], int]
-    stub: Callable[[int], int]
-
-
-def _message_costs(
-    original_messages: Sequence[Mapping[str, object]], normalized_messages: Sequence[Mapping[str, object]], model: str
-) -> _MessageCosts:
-    return _MessageCosts(
-        text=cache(partial(_text_tokens, normalized_messages, model)),
-        stub=cache(partial(_stub_tokens, original_messages, model)),
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class _HeldRoom:
-    kept_whole: frozenset[int]
-    whole_tokens: int
-    stub_tokens: int
-    hint_tokens: int
-
-
-def _room_held_for_left_out_messages(
-    original_messages: Sequence[Mapping[str, object]],
-    index: int,
-    left_out_indices: Sequence[int],
-    costs: _MessageCosts,
-    model: str,
-) -> _HeldRoom:
-    """
-    Once a cut fills the room, every other message left out is sent as a stub
-    and the cut's marker becomes a read-back hint. A message no bigger than its
-    stub is kept whole instead, unless it holds an image or document, whose
-    size its text does not show, and the rest are held back from the cut as
-    stubs, so the request ends at the target.
-    """
-    small: Final = frozenset(
-        i
-        for i in left_out_indices
-        if not _has_attachment(original_messages[i].get("content"), _MEDIA_BLOCK_TYPES)
-        and costs.text(i) <= costs.stub(i)
-    )
-    return _HeldRoom(
-        kept_whole=small,
-        whole_tokens=sum(costs.text(i) for i in small),
-        stub_tokens=sum(costs.stub(i) for i in left_out_indices if i not in small),
-        hint_tokens=token_counter(model=model, text=with_retrieval_hint(TRUNCATION_MARKER, f"message_{index}"))
-        - token_counter(model=model, text=TRUNCATION_MARKER),
-    )
-
-
-def _truncate_leaving_room_for_stubs(
-    original_messages: Sequence[Mapping[str, object]],
-    normalized_messages: Sequence[Mapping[str, object]],
-    index: int,
-    remaining: int,
-    left_out_indices: Callable[[], Sequence[int]],
-    costs: _MessageCosts,
-    model: str,
-    notes_removed_parts: bool,
-) -> tuple[_Truncation, frozenset[int]] | None:
-    """
-    When the stubs alone leave the cut less than _MIN_TRUNCATION_TOKENS, the
-    cut takes the room they would have had, as before this hold, since a cut
-    message reads better than a stub of it.
-    """
-    if remaining < _MIN_TRUNCATION_TOKENS:
-        return None
-    held: Final = _room_held_for_left_out_messages(original_messages, index, left_out_indices(), costs, model)
-    with_stubs: Final = remaining - held.whole_tokens - held.stub_tokens - held.hint_tokens
-    budget: Final = (
-        with_stubs if with_stubs >= _MIN_TRUNCATION_TOKENS else remaining - held.whole_tokens - held.hint_tokens
-    )
-    if budget < _MIN_TRUNCATION_TOKENS:
-        return None
-    truncation: Final = _truncate_within_budget(
-        original_messages[index],
-        max_chars=_chars_for_budget(
-            budget, chars=len(str(normalized_messages[index].get("content", "") or "")), tokens=costs.text(index)
-        ),
-        budget=budget,
-        model=model,
-        notes_removed_parts=notes_removed_parts,
-        attempts_left=_TRUNCATION_ATTEMPTS,
-    )
-    if truncation is None:
-        return None
-    return (
-        replace(truncation, tokens=truncation.tokens + remaining - budget),
-        held.kept_whole,
-    )
-
-
-def _attachment_stays_stub_after_cut(
-    original_messages: Sequence[Mapping[str, object]], indices: tuple[int, ...], cut_made: bool
-) -> bool:
-    """
-    After a cut, a left-out message with an image or document stays a stub,
-    since its text does not show its size and the room the cut leaves would
-    let it through whole.
-    """
-    return (
-        cut_made
-        and len(indices) == 1
-        and _has_attachment(original_messages[indices[0]].get("content"), _MEDIA_BLOCK_TYPES)
-    )
-
-
-def _left_out_single_messages(
-    candidate_units: Sequence[tuple[float, tuple[int, ...], bool, int | None]],
-    kept_indices: AbstractSet[int],
-    index: int,
-) -> tuple[int, ...]:
-    return tuple(
-        unit[1][0] for unit in candidate_units if unit[2] and unit[1][0] != index and unit[1][0] not in kept_indices
-    )
-
-
 def _select_kept_indices_for_budget(
     normalized_messages: Sequence[Mapping[str, object]],
     original_messages: Sequence[dict[str, object]],
@@ -659,7 +489,7 @@ def _select_kept_indices_for_budget(
     tool_exchange_costs: Sequence[tuple[int, int]],
     notes_removed_parts: bool = True,
     kept_whole_for_content: AbstractSet[int] = frozenset(),
-) -> tuple[set[int], dict[int, Mapping[str, object]]]:
+) -> tuple[set[int], dict[int, dict[str, object]]]:
     kept_indices: Final = set(initial_kept_indices)
     current_tokens = sum(
         left_out
@@ -678,7 +508,7 @@ def _select_kept_indices_for_budget(
     # A unit is either:
     # 1) a single message index, or
     # 2) an Anthropic tool-exchange span that must be kept/dropped atomically.
-    truncated_overrides: Final[dict[int, Mapping[str, object]]] = {}  # idx -> truncated message dict
+    truncated_overrides: Final[dict[int, dict[str, object]]] = {}  # idx -> truncated message dict
     span_id_by_index: Final[dict[int, int]] = {}
     for span_id, span in enumerate(tool_exchange_spans):
         for idx in span:
@@ -701,14 +531,18 @@ def _select_kept_indices_for_budget(
 
     # Sort by descending relevance score.
     candidate_units.sort(key=lambda item: item[0], reverse=True)
-    costs: Final = _message_costs(original_messages, normalized_messages, model)
 
     for _score, indices, can_truncate, extra_tokens in candidate_units:
         if any(idx in kept_indices for idx in indices):
             continue
-        if _attachment_stays_stub_after_cut(original_messages, indices, cut_made=bool(truncated_overrides)):
-            continue
-        msg_tokens = extra_tokens if extra_tokens is not None else sum(costs.text(idx) for idx in indices)
+        msg_tokens = (
+            extra_tokens
+            if extra_tokens is not None
+            else sum(
+                token_counter(model=model, text=cast(str, normalized_messages[idx].get("content", "") or ""))
+                for idx in indices
+            )
+        )
         remaining = compression_target - current_tokens
 
         if remaining <= 0:
@@ -718,27 +552,19 @@ def _select_kept_indices_for_budget(
             # Fits entirely
             kept_indices.update(indices)
             current_tokens += msg_tokens
-        elif (
-            can_truncate
-            and len(indices) == 1
-            and (
-                cut := _truncate_leaving_room_for_stubs(
-                    original_messages,
-                    normalized_messages,
-                    index=indices[0],
-                    remaining=remaining,
-                    left_out_indices=partial(_left_out_single_messages, candidate_units, kept_indices, indices[0]),
-                    costs=costs,
-                    model=model,
-                    notes_removed_parts=notes_removed_parts,
-                )
-            )
-            is not None
-        ):
+        elif can_truncate and len(indices) == 1 and remaining >= 100:
             # Too large to fit whole single message, but we have budget — truncate it.
-            truncated_overrides[indices[0]] = cut[0].message
-            kept_indices.update((indices[0], *cut[1]))
-            current_tokens += cut[0].tokens
+            idx = indices[0]
+            truncated = truncate_message(
+                original_messages[idx], remaining, notes_removed_parts=notes_removed_parts, text_tokens=msg_tokens
+            )
+            truncated_tokens = token_counter(
+                model=model,
+                text=truncated.get("content", "") or "",
+            )
+            truncated_overrides[idx] = truncated
+            kept_indices.add(idx)
+            current_tokens += truncated_tokens
 
     return kept_indices, truncated_overrides
 
@@ -996,12 +822,12 @@ def _message_as_sent(
     return _left_out_message(message, index=index, normalized=normalized, taken_keys=taken_keys)
 
 
-def _has_attachment(content: object, block_types: AbstractSet[str] = _ATTACHMENT_BLOCK_TYPES) -> bool:
+def _has_attachment(content: object) -> bool:
     try:
         blocks: Final = _MAPPING_LIST.validate_python(content)
     except ValidationError:
         return False
-    return any(block.get("type") in block_types for block in blocks)
+    return any(block.get("type") in _ATTACHMENT_BLOCK_TYPES for block in blocks)
 
 
 def _left_out_message(

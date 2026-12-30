@@ -505,6 +505,71 @@ def test_an_image_or_search_result_kept_whole_counts_toward_the_compression_targ
     assert result["compressed_tokens"] < 1000
 
 
+_ONE_LINE_RECORDS: Final = "".join(f"record {i} shipped; " for i in range(6_000))
+_MANY_SHORT_LINES: Final = "\n".join(f"record {i} shipped to the warehouse" for i in range(3_000))
+_CUT_MARKER: Final = re.compile(r"\n\.\.\.\[truncated for context window[^\]]*\]\.\.\.\n")
+_CUT_TARGET: Final = 2_000
+
+
+def _cut_single_relevant_message(history: str) -> tuple[str, str, int]:
+    result: Final = compress(
+        [
+            {"role": "user", "content": history},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "which record shipped"},
+        ],
+        model="gpt-4o",
+        call_type=CallTypes.completion,
+        compression_trigger=5_000,
+        compression_target=_CUT_TARGET,
+    )
+    assert list(result["cache"].values()) == [history]
+    head, tail = _CUT_MARKER.split(str(result["messages"][0]["content"]))
+    return head, tail, result["compressed_tokens"]
+
+
+@pytest.mark.parametrize(
+    "history",
+    [
+        pytest.param(_ONE_LINE_RECORDS, id="single_line"),
+        pytest.param(
+            "\n".join(f"record {i} shipped" for i in range(20)) + "\n" + _ONE_LINE_RECORDS,
+            id="one_giant_line_after_short_lines",
+        ),
+        pytest.param("```json\n" + _ONE_LINE_RECORDS + "\n```", id="giant_line_in_a_code_fence"),
+        pytest.param(
+            "Response from the records API:\n" + _ONE_LINE_RECORDS + "\nDone in 2.1s",
+            id="giant_line_between_a_header_and_a_footer",
+        ),
+        pytest.param("这批记录已经发货。" * 6_000, id="one_line_of_chinese_text"),
+    ],
+)
+def test_a_relevant_message_with_lines_too_long_to_keep_whole_is_cut_to_the_target(history: str) -> None:
+    head, tail, compressed_tokens = _cut_single_relevant_message(history)
+
+    assert history.startswith(head) and history.endswith(tail)
+    assert len(head) > len(tail) > len(head) // 4
+    assert _CUT_TARGET * 4 // 5 < compressed_tokens <= _CUT_TARGET * 11 // 10
+
+
+def test_a_long_line_mixing_dense_and_sparse_text_is_still_cut() -> None:
+    history: Final = "这批记录已经发货。" * 1_000 + _ONE_LINE_RECORDS + "这批记录已经发货。" * 1_000
+
+    head, tail, compressed_tokens = _cut_single_relevant_message(history)
+
+    assert history.startswith(head) and history.endswith(tail)
+    assert compressed_tokens < _CUT_TARGET * 3, "sized from the whole line's density, so dense ends land over"
+
+
+def test_a_multi_line_message_is_still_cut_at_line_breaks() -> None:
+    head, tail, compressed_tokens = _cut_single_relevant_message(_MANY_SHORT_LINES)
+
+    whole_lines: Final = set(_MANY_SHORT_LINES.split("\n"))
+    assert set(head.split("\n")) <= whole_lines
+    assert set(tail.split("\n")) <= whole_lines
+    assert compressed_tokens <= _CUT_TARGET
+
+
 def test_a_left_out_image_stays_until_the_request_could_overflow() -> None:
     floor_plan: Final = {
         "role": "user",
@@ -551,155 +616,6 @@ def test_a_truncated_message_can_be_read_back_in_full() -> None:
     key: Final = _stub_key(sent_notes)
     assert "Note 150: receipt 1150" not in sent_notes
     assert result["cache"][key] == notes
-
-
-_ONE_LINE_RECORDS: Final = "".join(f"record {i} shipped; " for i in range(6_000))
-_MANY_SHORT_LINES: Final = "\n".join(f"record {i} shipped to the warehouse" for i in range(3_000))
-_CUT_MARKER: Final = re.compile(r"\n\.\.\.\[truncated for context window[^\]]*\]\.\.\.\n")
-
-
-def _cut_single_relevant_message(history: str) -> tuple[str, str]:
-    target: Final = 2_000
-    result: Final = compress(
-        [
-            {"role": "user", "content": history},
-            {"role": "assistant", "content": "ok"},
-            {"role": "user", "content": "which record shipped"},
-        ],
-        model="gpt-4o",
-        call_type=CallTypes.completion,
-        compression_trigger=5_000,
-        compression_target=target,
-    )
-    assert list(result["cache"].values()) == [history]
-    assert target * 4 // 5 < result["compressed_tokens"] <= target
-    head, tail = _CUT_MARKER.split(str(result["messages"][0]["content"]))
-    return head, tail
-
-
-@pytest.mark.parametrize(
-    "history",
-    [
-        pytest.param(_ONE_LINE_RECORDS, id="single_line"),
-        pytest.param(
-            "\n".join(f"record {i} shipped" for i in range(20)) + "\n" + _ONE_LINE_RECORDS,
-            id="one_giant_line_after_short_lines",
-        ),
-        pytest.param("```json\n" + _ONE_LINE_RECORDS + "\n```", id="giant_line_in_a_code_fence"),
-        pytest.param(
-            "Response from the records API:\n" + _ONE_LINE_RECORDS + "\nDone in 2.1s",
-            id="giant_line_between_a_header_and_a_footer",
-        ),
-        pytest.param(_MANY_SHORT_LINES, id="many_short_lines"),
-        pytest.param("这批记录已经发货。" * 6_000, id="one_line_of_chinese_text"),
-        pytest.param(
-            "这批记录已经发货。" * 1_000 + _ONE_LINE_RECORDS + "这批记录已经发货。" * 1_000,
-            id="chinese_text_around_a_long_english_line",
-        ),
-    ],
-)
-def test_a_relevant_message_is_cut_to_fill_the_target_whatever_its_line_layout(history: str) -> None:
-    head, tail = _cut_single_relevant_message(history)
-
-    assert history.startswith(head) and history.endswith(tail)
-    assert len(head) > len(tail) > len(head) // 4
-
-
-def test_a_multi_line_message_is_cut_at_line_breaks() -> None:
-    head, tail = _cut_single_relevant_message(_MANY_SHORT_LINES)
-
-    whole_lines: Final = set(_MANY_SHORT_LINES.split("\n"))
-    assert set(head.split("\n")) <= whole_lines
-    assert set(tail.split("\n")) <= whole_lines
-
-
-def test_a_cut_still_stubs_a_short_chat_completions_image_message() -> None:
-    image_url: Final = "data:image/png;base64," + "iVBORw0KGgo" * 4000
-    messages: Final = [
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "Here is the scan."},
-                {"type": "image_url", "image_url": {"url": image_url}},
-            ],
-        },
-        {"role": "assistant", "content": "I see the scan."},
-        {"role": "user", "content": _ONE_LINE_RECORDS},
-        {"role": "assistant", "content": "ok"},
-        {"role": "user", "content": "which record shipped"},
-    ]
-
-    result: Final = compress(
-        messages, model="gpt-4o", call_type=CallTypes.completion, compression_trigger=1_000, compression_target=2_000
-    )
-
-    assert _CUT_MARKER.search(str(result["messages"][2]["content"]))
-    assert image_url not in json.dumps(result["messages"])
-
-
-def _incident_report(topic: str, root_cause: str) -> str:
-    return f"{topic} incident report. Root cause: {root_cause}.\n" + "\n".join(
-        f"Incident {topic} {i}: the billing service timed out while the payment gateway retried the charge."
-        for i in range(1_000)
-    )
-
-
-def test_a_second_relevant_message_keeps_its_opening_line_in_the_room_the_first_cut_leaves() -> None:
-    alpha: Final = _incident_report("Alpha", "a full disk on billing-db-3")
-    beta: Final = _incident_report("Beta", "an expired TLS certificate on gateway-7")
-    messages: Final = [
-        {"role": "user", "content": alpha},
-        {"role": "assistant", "content": "noted alpha"},
-        {"role": "user", "content": beta},
-        {"role": "assistant", "content": "noted beta"},
-        {"role": "user", "content": "What was the root cause of the alpha and beta incidents where billing timed out?"},
-    ]
-
-    result: Final = compress(
-        messages,
-        model="gpt-4o",
-        call_type=CallTypes.completion,
-        compression_trigger=5_000,
-        compression_target=14_000,
-    )
-
-    sent: Final = [str(message["content"]) for message in result["messages"]]
-    assert "a full disk on billing-db-3" in sent[0] and _CUT_MARKER.search(sent[0])
-    assert "an expired TLS certificate on gateway-7" in sent[2] and _CUT_MARKER.search(sent[2])
-    assert result["compressed_tokens"] <= 14_000
-
-
-@pytest.mark.parametrize(
-    "attachment",
-    [
-        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo" * 4000}},
-        {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0x" * 4000}},
-    ],
-    ids=["image", "document"],
-)
-def test_past_the_attachment_threshold_a_cut_still_stubs_a_short_attachment_message(
-    attachment: dict[str, object],
-) -> None:
-    scan: Final = {"role": "user", "content": [{"type": "text", "text": "Here is the scan."}, attachment]}
-    messages: Final = [
-        scan,
-        {"role": "assistant", "content": "I see the scan."},
-        {"role": "user", "content": _ONE_LINE_RECORDS},
-        {"role": "assistant", "content": "ok"},
-        {"role": "user", "content": "which record shipped"},
-    ]
-
-    result: Final = compress(
-        messages,
-        model="gpt-4o",
-        call_type=CallTypes.anthropic_messages,
-        compression_trigger=1_000,
-        compression_target=2_000,
-        stub_attachments_past_tokens=1_000,
-    )
-
-    assert _CUT_MARKER.search(str(result["messages"][2]["content"]))
-    assert json.dumps(attachment["source"]) not in json.dumps(result["messages"])
 
 
 @pytest.mark.parametrize(

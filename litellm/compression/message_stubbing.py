@@ -3,7 +3,6 @@ Replace messages with compact stubs and extract human-readable keys.
 """
 
 import re
-from collections.abc import Mapping
 from typing import Final
 
 from litellm.compression.content_detection import detect_content_type
@@ -106,6 +105,24 @@ NON_TEXT_REMOVED_NOTE: Final = (
 )
 
 
+_LINE_CUT_TOLERANCE: Final = 2
+
+
+def _shortened_by_lines(content: str, target_chars: int) -> str:
+    lines: Final = content.split("\n")
+
+    # Estimate target line count from character budget
+    avg_line_len: Final = max(1, len(content) // max(1, len(lines)))
+    target_lines: Final = max(2, target_chars // avg_line_len)
+
+    if len(lines) <= target_lines:
+        return content
+
+    first_count: Final = (target_lines * 7) // 10
+    last_count: Final = target_lines - first_count
+    return "\n".join(lines[:first_count]) + f"\n{TRUNCATION_MARKER}\n" + "\n".join(lines[-last_count:])
+
+
 def _cut_head_at_line_break(head: str) -> str:
     line_break: Final = head.rfind("\n")
     return head[:line_break] if line_break >= len(head) * 4 // 5 else head
@@ -116,35 +133,60 @@ def _cut_tail_at_line_break(tail: str) -> str:
     return tail[line_break + 1 :] if 0 <= line_break < len(tail) // 5 else tail
 
 
-def _shortened_text(content: str, max_chars: int) -> str:
-    if len(content) <= max_chars:
-        return content
+def _shortened_by_chars(content: str, target_chars: int) -> str:
     marker: Final = f"\n{TRUNCATION_MARKER}\n"
-    kept_chars: Final = max(0, max_chars - len(marker))
+    kept_chars: Final = max(0, target_chars - len(marker))
     head_chars: Final = kept_chars * 7 // 10
     head: Final = _cut_head_at_line_break(content[:head_chars])
     tail: Final = _cut_tail_at_line_break(content[len(content) - (kept_chars - head_chars) :])
     return head + marker + tail
 
 
-def truncate_message(
-    message: Mapping[str, object], max_chars: int, notes_removed_parts: bool = True
-) -> dict[str, object]:
+def _shortened_text(content: str, max_tokens: int, text_tokens: int | None) -> str:
     """
-    Truncate a message's text to at most max_chars characters by keeping a 70%
-    head and a 30% tail around a marker, cutting by characters so a message on
-    one long line is cut too, and moving each cut to a nearby line break when
-    there is one.
+    Keep whole lines when that lands near the target. When lines are too long
+    or too few for it, as with minified JSON, a one-line log, or a code fence
+    around one, cut by characters near a line break instead, sized from the
+    text's own characters per token when its token count is known.
+    """
+    # Rough conversion: 1 token ≈ 3 characters
+    target_chars: Final = max(100, max_tokens * 3)
+
+    if len(content) <= target_chars:
+        return content
+
+    by_lines: Final = _shortened_by_lines(content, target_chars)
+    if (
+        by_lines != content
+        and target_chars // _LINE_CUT_TOLERANCE <= len(by_lines) <= target_chars * _LINE_CUT_TOLERANCE
+    ):
+        return by_lines
+    return _shortened_by_chars(
+        content, max(100, len(content) * max_tokens // text_tokens) if text_tokens else target_chars
+    )
+
+
+def truncate_message(
+    message: dict, max_tokens: int, notes_removed_parts: bool = True, text_tokens: int | None = None
+) -> dict:
+    """
+    Truncate a message's content to approximately max_tokens by keeping
+    the first 70% and last 30% of lines with a separator in between.
+
+    Uses line-based splitting to preserve code structure (function
+    boundaries, indentation) rather than word-based splitting which
+    mangles code, and cuts by characters when lines are too long for it.
+    text_tokens is the text's own token count, which sizes that cut.
 
     Used when a message is too large to fit entirely in the budget but
     too relevant to fully stub out.
     """
     content: Final = message.get("content", "")
     if not isinstance(content, list):
-        return {**message, "content": _shortened_text(str(content), max_chars)}
+        return {**message, "content": _shortened_text(content, max_tokens, text_tokens)}
 
     text: Final = " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
-    shortened: Final = _shortened_text(text, max_chars)
+    shortened: Final = _shortened_text(text, max_tokens, text_tokens)
     drops_non_text: Final = notes_removed_parts and any(
         isinstance(p, dict) and p.get("type") != "text" for p in content
     )
