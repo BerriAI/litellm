@@ -10,6 +10,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, ClassVar, Final
 
 from litellm._logging import verbose_proxy_logger
+from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.prompt_templates.common_utils import convert_content_list_to_str
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.types.llms.openai import AllMessageValues
@@ -38,6 +39,17 @@ def _text_messages(messages: Sequence[AllMessageValues]) -> Sequence[Mapping[str
     if len(placed) == len(roles_and_texts):
         return placed
     return [{"role": "user", "content": "".join(text for _, text in roles_and_texts)}]
+
+
+def _readable_text_messages(messages: Sequence[AllMessageValues], model: str | None) -> Sequence[Mapping[str, str]]:
+    try:
+        return _text_messages(messages)
+    except (AttributeError, TypeError) as error:
+        raise BadRequestError(
+            message="Invalid prompt: send a string or a list of text parts whose text is a string",
+            model=model,
+            llm_provider=None,
+        ) from error
 
 
 class OpenAIImageGenerationHandler(BaseTranslation):
@@ -71,14 +83,16 @@ class OpenAIImageGenerationHandler(BaseTranslation):
             Modified data with guardrails applied to prompt
         """
         prompt: Final = data.get("prompt")
-        messages: Final = data.get("messages") if self.prompt_is_mirrored_in_messages else None
-        prompt_is_rebuilt_from_messages: Final = isinstance(messages, list) and messages != []
-        if prompt is None and not prompt_is_rebuilt_from_messages:
+        if prompt is None:
             verbose_proxy_logger.debug("OpenAI Image Generation: No prompt found in request data")
             return data
 
-        guarded_messages: Final[Sequence[Mapping[str, str]]] = _text_messages(
-            messages if prompt_is_rebuilt_from_messages else [{"role": "user", "content": prompt}]  # pyright: ignore[reportArgumentType]  # untyped request fields, read the way the endpoint rebuilds its prompt
+        messages: Final = data.get("messages") if self.prompt_is_mirrored_in_messages else None
+        prompt_is_rebuilt_from_messages: Final = isinstance(messages, list) and messages != []
+        model: Final = data.get("model")
+        guarded_messages: Final = _readable_text_messages(
+            messages if prompt_is_rebuilt_from_messages else [{"role": "user", "content": prompt}],  # pyright: ignore[reportArgumentType]  # untyped request fields, read the way the endpoint rebuilds its prompt
+            model if isinstance(model, str) else None,
         )
         text: Final = "".join(message["content"] for message in guarded_messages)
         guarded_request: Final = (
@@ -88,7 +102,6 @@ class OpenAIImageGenerationHandler(BaseTranslation):
         )
         request_before: Final = dict(guarded_request)
         inputs: Final = GenericGuardrailAPIInputs(texts=[text])
-        model: Final = data.get("model")
         if isinstance(model, str) and model:
             inputs["model"] = model
         guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
