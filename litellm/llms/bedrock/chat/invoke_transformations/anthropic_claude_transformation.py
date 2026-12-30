@@ -10,7 +10,7 @@ from litellm.anthropic_beta_gated_fields import strip_beta_gated_request_body
 from litellm.anthropic_beta_headers_manager import filter_and_transform_beta_headers
 from litellm.constants import DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS
 from litellm.cost.shared.guardrail_cost import object_mapping
-from litellm.litellm_core_utils.core_helpers import as_object_list, drops_unsupported_params
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.prompt_templates.factory import (
     convert_to_anthropic_image_obj,
 )
@@ -74,10 +74,18 @@ _LITELLM_PARAMS: Final = TypeAdapter(Mapping[str, object])
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
-def _beta_values(betas: object) -> tuple[str, ...]:
-    if isinstance(betas, str):
-        return (betas,)
-    return tuple(beta for beta in as_object_list(betas) or () if isinstance(beta, str))
+_BETA_ITEMS: Final = TypeAdapter(tuple[object, ...])
+
+
+def _client_betas(betas: object) -> tuple[str, ...] | None:
+    if not isinstance(betas, list | tuple):
+        return None
+    items: Final = _BETA_ITEMS.validate_python(betas)
+    return (
+        tuple(item for item in items if isinstance(item, str) and item.strip())
+        if all(isinstance(item, str) for item in items)
+        else None
+    )
 
 
 def _anthropic_config_max_tokens() -> int | None:
@@ -289,12 +297,16 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
             ),
         )
         if beta_list:
-            _anthropic_request["anthropic_beta"] = sorted(
-                {
-                    *_beta_values(OBJECT_MAPPING_ADAPTER.validate_python(_anthropic_request).get("anthropic_beta")),
-                    *beta_list,
-                }
+            client_betas: Final = (
+                _client_betas(OBJECT_MAPPING_ADAPTER.validate_python(_anthropic_request).get("anthropic_beta")) or ()
             )
+            dangerous_tool_use: Final = ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value
+            kept_client_betas: Final = (
+                client_betas
+                if "safeguards" in optional_params
+                else tuple(beta for beta in client_betas if beta != dangerous_tool_use)
+            )
+            _anthropic_request["anthropic_beta"] = sorted({*kept_client_betas, *beta_list})
 
         return dict(
             strip_beta_gated_request_body(
@@ -317,10 +329,14 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         unguarded: Final = AnthropicConfig.transform_extra_body(
             self, extra_body=extra_body, request=request, model=model, litellm_params=litellm_params
         )
-        betas_asked: Final = sorted(
-            {*_beta_values(request.get("anthropic_beta")), *_beta_values(unguarded.get("anthropic_beta"))}
-        )
-        sent: Final = {**request, **unguarded, **({"anthropic_beta": betas_asked} if betas_asked else {})}
+        extra_betas: Final = _client_betas(unguarded.get("anthropic_beta"))
+        keeps_malformed_betas: Final = "anthropic_beta" in unguarded and extra_betas is None
+        betas_asked: Final = sorted({*(_client_betas(request.get("anthropic_beta")) or ()), *(extra_betas or ())})
+        sent: Final = {
+            **request,
+            **unguarded,
+            **({"anthropic_beta": betas_asked} if betas_asked and not keeps_malformed_betas else {}),
+        }
         serves_resumption: Final = requests_resumption(sent) and self._serves_resumption(model, litellm_params)
         stripped: Final = strip_beta_gated_request_body(
             self._without_unserved_resumption(sent, serves_resumption, litellm_params),
@@ -331,11 +347,21 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
             supports_per_turn_effort=bedrock_supports_per_turn_effort(model, litellm_params),
         )
         resumption: Final = ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value
-        served: Final = (resumption,) if serves_resumption and requests_resumption(unguarded) else ()
-        betas: Final = (
-            {"anthropic_beta": sorted({*betas_asked, *served})} if served or "anthropic_beta" in unguarded else {}
+        served: Final = (
+            (resumption,) if serves_resumption and requests_resumption(unguarded) and not keeps_malformed_betas else ()
         )
-        return {**{key: stripped[key] for key in unguarded if key in stripped}, **betas}
+        merged_betas: Final = sorted({*betas_asked, *served})
+        betas: Final = (
+            {"anthropic_beta": merged_betas}
+            if merged_betas and not keeps_malformed_betas and (served or "anthropic_beta" in unguarded)
+            else {}
+        )
+        kept: Final = {
+            key: stripped[key]
+            for key in unguarded
+            if key in stripped and (keeps_malformed_betas or key != "anthropic_beta")
+        }
+        return {**kept, **betas}
 
     def _serves_resumption(self, model: str, params: Mapping[str, object]) -> bool:
         return bedrock_supports_resumption(

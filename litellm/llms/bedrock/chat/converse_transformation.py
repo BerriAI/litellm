@@ -351,32 +351,34 @@ def _effort_outranks_output_config(request_params: object, *, drop_params: bool)
     return thinking is not None and _effort_block_thinking_effort(thinking, drop_params=drop_params) is not None
 
 
-_FIELDS_ONLY_INVOKE_MODEL_SERVES: Final = frozenset({"resumption", "server_timeout_minutes"})
+_RESUMPTION_FIELDS_NOT_SENT_ON_CONVERSE: Final = frozenset({"resumption", "server_timeout_minutes"})
 
 
-def _invoke_model_only_fields_message(fields: Sequence[str], model: str) -> str:
+def _resumption_fields_on_converse_message(fields: Sequence[str], model: str) -> str:
     return (
-        f"Bedrock serves {', '.join(fields)} only for Claude models through InvokeModel, not Converse. For a Claude "
-        f"model, send resumption requests to bedrock/invoke/{without_bedrock_route_prefix(model)}."
+        f"LiteLLM sends {', '.join(fields)} to Bedrock only through InvokeModel, not Converse. For a Claude model, "
+        f"send resumption requests to bedrock/invoke/{without_bedrock_route_prefix(model)}."
     )
 
 
-def _without_fields_only_invoke_model_serves(
+def _without_resumption_fields_on_converse(
     params: Mapping[str, object], model: str, drop_params: bool
 ) -> Mapping[str, object]:
-    requested: Final = sorted(field for field in _FIELDS_ONLY_INVOKE_MODEL_SERVES if params.get(field) is not None)
+    requested: Final = sorted(
+        field for field in _RESUMPTION_FIELDS_NOT_SENT_ON_CONVERSE if params.get(field) is not None
+    )
     if requested and not drop_params:
         raise litellm.utils.UnsupportedParamsError(
-            message=f"{_invoke_model_only_fields_message(requested, model)} {DROP_UNSUPPORTED_PARAMS_HINT}",
+            message=f"{_resumption_fields_on_converse_message(requested, model)} {DROP_UNSUPPORTED_PARAMS_HINT}",
             status_code=400,
             model=model,
             llm_provider="bedrock",
         )
     if requested:
         verbose_logger.warning(
-            "%s Dropping them because drop_params is set.", _invoke_model_only_fields_message(requested, model)
+            "%s Dropping them because drop_params is set.", _resumption_fields_on_converse_message(requested, model)
         )
-    return {key: value for key, value in params.items() if key not in _FIELDS_ONLY_INVOKE_MODEL_SERVES}
+    return {key: value for key, value in params.items() if key not in _RESUMPTION_FIELDS_NOT_SENT_ON_CONVERSE}
 
 
 def _with_extra_body_fields(params: Mapping[str, object], drop_params: bool) -> Mapping[str, object]:
@@ -3366,7 +3368,7 @@ class AmazonConverseConfig(BaseConfig):
     ) -> dict[str, object]:  # mutable-ok: the tool block and thinking checks edit the params they are given
         drop_params: Final = drops_unsupported_params(litellm_params.get("drop_params"))
         request_params: Final = dict(
-            _without_fields_only_invoke_model_serves(
+            _without_resumption_fields_on_converse(
                 _with_extra_body_fields(optional_params, drop_params), model, drop_params
             )
         )

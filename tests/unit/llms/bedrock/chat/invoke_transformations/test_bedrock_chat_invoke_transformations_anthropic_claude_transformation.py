@@ -2823,3 +2823,57 @@ def test_bedrock_chat_invoke_keeps_the_client_betas_beside_the_resumption_beta(
     sent: Final = json.loads(respond.call_args.args[0].content)
     assert set(sent["anthropic_beta"]) == {"context-1m-2025-08-07", "resumption-2026-10-08"}
     assert sent["resumption"] == {"type": "enabled"}
+
+
+@pytest.mark.parametrize(
+    ("request_fields", "sent_betas"),
+    (
+        (
+            {"extra_body": {"anthropic_beta": ("context-1m-2025-08-07",)}, "resumption": {"type": "enabled"}},
+            ["context-1m-2025-08-07", "resumption-2026-10-08"],
+        ),
+        (
+            {"anthropic_beta": "", "extra_headers": {"anthropic-beta": "context-1m-2025-08-07"}},
+            ["context-1m-2025-08-07"],
+        ),
+        (
+            {"anthropic_beta": ["", "context-1m-2025-08-07"], "resumption": {"type": "enabled"}},
+            ["context-1m-2025-08-07", "resumption-2026-10-08"],
+        ),
+        ({"extra_body": {"anthropic_beta": 5}, "resumption": {"type": "enabled"}}, 5),
+        (
+            {
+                "anthropic_beta": ["dangerous-tool-use-2026-09-03", "context-1m-2025-08-07"],
+                "resumption": {"type": "enabled"},
+            },
+            ["context-1m-2025-08-07", "resumption-2026-10-08"],
+        ),
+    ),
+    ids=(
+        "tuple_in_extra_body",
+        "blank_string_beside_a_header_beta",
+        "blank_entry_in_a_list",
+        "malformed_value_left_for_bedrock",
+        "dangerous_tool_use_without_safeguards",
+    ),
+)
+def test_bedrock_chat_invoke_reads_client_beta_lists_the_way_bedrock_would(
+    local_model_cost_map, local_beta_headers_config, request_fields: dict[str, object], sent_betas: object
+) -> None:
+    respond: Final = MagicMock(wraps=_claude_text_answer)
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond)))
+    try:
+        litellm.completion(
+            model="bedrock/invoke/us.anthropic.claude-sonnet-5-5",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=16,
+            aws_access_key_id="test-access-key-id",
+            aws_secret_access_key="test-secret",
+            aws_region_name="us-east-1",
+            client=client,
+            **request_fields,
+        )
+    finally:
+        client.close()
+
+    assert json.loads(respond.call_args.args[0].content)["anthropic_beta"] == sent_betas
