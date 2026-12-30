@@ -1148,7 +1148,7 @@ def _deployment_callbacks(deployment: "GuardrailTypedDict") -> tuple[CustomGuard
 
     target: Final = deployment.get("callback")
     if target is None:
-        raise ValueError(f"No callback found for guardrail: {deployment['guardrail_name']}")
+        return ()
     deployment_id: Final = deployment.get("id")
     siblings: Final = (
         IN_MEMORY_GUARDRAIL_HANDLER.guardrail_id_to_sibling_callbacks.get(deployment_id, ())
