@@ -597,6 +597,28 @@ def test_worker_pids_are_the_supervisors_spawned_workers_and_not_the_supervisor(
         assert owned.process.pid not in owned.worker_pids()
 
 
+def test_a_child_whose_command_line_read_fails_inside_psutil_is_neither_a_worker_nor_prisma(
+    process_module: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dying: Final = MagicMock(spec=psutil.Process)
+    dying.pid = 41
+    dying.status.return_value = psutil.STATUS_RUNNING
+    dying.cmdline.side_effect = SystemError("<built-in function proc_cmdline> returned NULL without setting an exception")
+    serving: Final = MagicMock(spec=psutil.Process)
+    serving.pid = 42
+    serving.status.return_value = psutil.STATUS_RUNNING
+    serving.cmdline.return_value = ["python", "-c", "from multiprocessing.spawn import spawn_main; spawn_main()"]
+    supervisor: Final = MagicMock(spec=psutil.Process)
+    supervisor.children.return_value = [dying, serving]
+    monkeypatch.setattr(psutil, "Process", lambda pid: supervisor)
+    parent: Final = MagicMock()
+    parent.pid = 40
+    with httpx.Client(base_url="http://127.0.0.1:9") as client:
+        owned: Final = OwnedProxy(Gateway(client, "sk-unit", "http://127.0.0.1:9"), parent, tmp_path / "proxy.log")
+        assert owned.worker_pids() == frozenset((42,))
+    assert not process_module._prisma_running(process_module._Launch(parent, 8123, tmp_path / "unused.log", 0.0))
+
+
 def test_only_a_serving_worker_of_this_proxy_can_be_killed(tmp_path: Path) -> None:
     with _supervised(tmp_path, WorkerHealthcheck.STRICT) as (owned, worker):
         with pytest.raises(AssertionError, match="not a serving worker"):
