@@ -580,6 +580,30 @@ async def test_a_db_model_saved_under_the_id_a_config_model_moves_back_to_takes_
     assert _served_models(registry, "azure-chat") == ((config_id, "openai/gpt-3.5-turbo"),)
 
 
+@pytest.mark.parametrize("deleted_on_this_worker", [False, True], ids=["other-worker", "deleting-worker"])
+@pytest.mark.asyncio
+async def test_a_config_model_serves_again_once_the_db_model_under_the_id_it_moved_back_to_is_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deleted_on_this_worker: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    proxy_config, registry, config_id, db_row = await _config_model_shadowed_by_a_db_row(tmp_path, monkeypatch, "")
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-02-01-preview")
+    await proxy_config._delete_deployment(db_models=[])
+    proxy_config._add_deployment(db_models=[db_row])
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    await proxy_config._delete_deployment(db_models=[db_row])
+    proxy_config._add_deployment(db_models=[db_row])
+    assert _served_models(registry, "azure-chat") == ((config_id, "openai/gpt-3.5-turbo"),)
+
+    if deleted_on_this_worker:
+        proxy_server.llm_router.apply(ChangeSet(delete=[config_id]))
+    await proxy_config._delete_deployment(db_models=[])
+    proxy_config._add_deployment(db_models=[])
+
+    assert _served_models(registry, "azure-chat") == ((config_id, "azure/gpt-chat"),)
+
+
 @_OWN_ID_CASES
 @pytest.mark.parametrize("changed_version", ["2025-02-01-preview", ""], ids=["changed", "blanked"])
 @pytest.mark.asyncio

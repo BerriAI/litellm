@@ -36,6 +36,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from pydantic import BaseModel
 from typing_extensions import TypedDict
 
+import litellm
 import litellm.proxy.proxy_server as ps
 from litellm.proxy.management_helpers.audit_logs import track_audit_task
 from litellm.proxy.proxy_server import (
@@ -739,7 +740,8 @@ async def test_the_db_sync_keeps_a_config_model_as_loaded_when_only_the_proxy_wr
         "      api_base: https://azure.invalid\n"
         "      api_version: os.environ/AZURE_API_VERSION\n"
     )
-    monkeypatch.delenv("AZURE_API_VERSION", raising=False)
+    monkeypatch.setenv("AZURE_API_VERSION", "")
+    monkeypatch.delenv("AZURE_API_VERSION")
     await _initialize_without_a_database(monkeypatch, config_file=str(config_file), api_version=None)
     assert ps.llm_router is not None
     registry: Final = ps.llm_router.registry()
@@ -753,6 +755,39 @@ async def test_the_db_sync_keeps_a_config_model_as_loaded_when_only_the_proxy_wr
     served: Final = registry.deployment(served_id)
     assert served is not None
     assert served.litellm_params.api_version is None
+
+
+@pytest.mark.asyncio
+async def test_the_db_sync_gives_config_models_an_api_version_saved_in_the_db_that_equals_the_default(
+    tmp_path, monkeypatch
+):
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        "  - model_name: azure-chat\n"
+        "    litellm_params:\n"
+        "      model: azure/gpt-chat\n"
+        "      api_base: https://azure.invalid\n"
+        "      api_version: os.environ/AZURE_API_VERSION\n"
+    )
+    monkeypatch.setenv("AZURE_API_VERSION", "")
+    monkeypatch.delenv("AZURE_API_VERSION")
+    await _initialize_without_a_database(monkeypatch, config_file=str(config_file), api_version=None)
+    assert ps.llm_router is not None
+    registry: Final = ps.llm_router.registry()
+
+    ps.proxy_config._apply_db_environment_variables(
+        {"AZURE_API_VERSION": litellm.AZURE_DEFAULT_API_VERSION},
+        revision=None,
+        environment_before_db=dict(os.environ),
+        read=2**31,
+    )
+    await ps.proxy_config._delete_deployment(db_models=[])
+
+    (served_id,) = registry.names("azure-chat", kind="ids")
+    served: Final = registry.deployment(served_id)
+    assert served is not None
+    assert served.litellm_params.api_version == litellm.AZURE_DEFAULT_API_VERSION
 
 
 async def _initialize_without_a_database(

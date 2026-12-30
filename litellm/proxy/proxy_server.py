@@ -9056,8 +9056,15 @@ class ProxyConfig:
     ) -> tuple[str | None, ...]:
         raw_entries: Final = _aligned_raw_config_model_entries(config)
         environment_at_start: Final = self._environment_before_db or MappingProxyType({})
+        written_by_proxy: Final = MappingProxyType(
+            {
+                name: value
+                for name, value in self._environment_written_by_proxy.items()
+                if name not in self._db_environment_keys
+            }
+        )
         entries: Final = tuple(
-            _as_a_restart_resolves(raw_entry, entry, environment_at_start, self._environment_written_by_proxy)
+            _as_a_restart_resolves(raw_entry, entry, environment_at_start, written_by_proxy)
             for entry, raw_entry in zip(_config_model_entries(config.get("model_list")), raw_entries)
         )
         fingerprints: Final = tuple(map(_explicit_config_model_fingerprint, entries))
@@ -9091,7 +9098,7 @@ class ProxyConfig:
                 ]
             )
         self._config_model_ids_held_by_db_rows = db_model_ids & (
-            _ids_of(loaded_ids) | _ids_of(pair[0] for pair in fingerprints if pair is not None)
+            _ids_of(loaded_ids) | _ids_of(served_ids) | _ids_of(pair[0] for pair in fingerprints if pair is not None)
         )
         self._loaded_config_model_ids = MappingProxyType(
             {
