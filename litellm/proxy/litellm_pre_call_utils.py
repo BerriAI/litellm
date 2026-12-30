@@ -10,6 +10,7 @@ from collections import OrderedDict
 from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -3776,18 +3777,18 @@ class LiteLLMProxyRequestSetup:
         )
 
 
-_HEADER_DICT_PARAMS: Final = frozenset({"extra_headers", "default_headers", "headers"})
+_HEADER_DICT_PARAMS: Final = frozenset({"extra_headers", "default_headers"})
 _URL_PARAMS: Final = frozenset({"api_base", "base_url"})
 _URL_SECRET_QUERY_NAMES: Final = frozenset({"sig", "signature", "code"})
-_TOOL_LIST_PARAMS: Final = frozenset({"tools", "mcp_servers"})
+
+
+@lru_cache(maxsize=4096)
+def _is_logged_secret_name(name: str) -> bool:
+    return CALLER_CREDENTIAL_LOG_MASKER.is_sensitive_key(name)
 
 
 def _is_logged_credential_header(name: str, custom: str | None) -> bool:
-    return (
-        _is_credential_header(name)
-        or matches_proxy_key_header(name, custom)
-        or CALLER_CREDENTIAL_LOG_MASKER.is_sensitive_key(name)
-    )
+    return _is_credential_header(name) or matches_proxy_key_header(name, custom) or _is_logged_secret_name(name)
 
 
 def _logged_header_dict(headers: Mapping[str, object]) -> Mapping[str, object]:
@@ -3800,33 +3801,26 @@ def _logged_header_dict(headers: Mapping[str, object]) -> Mapping[str, object]:
 
 
 def _is_secret_query_name(name: str) -> bool:
-    return name.lower() in _URL_SECRET_QUERY_NAMES or CALLER_CREDENTIAL_LOG_MASKER.is_sensitive_key(name)
+    return name.lower() in _URL_SECRET_QUERY_NAMES or _is_logged_secret_name(name)
 
 
 def _logged_url(url: str) -> str:
     parts: Final = urlsplit(url)
     query: Final = parse_qsl(parts.query, keep_blank_values=True)
-    if parts.password is None and not any(_is_secret_query_name(name) for name, _ in query):
+    if parts.username is None and not any(_is_secret_query_name(name) for name, _ in query):
         return url
+    host: Final = parts.netloc.rsplit("@", 1)[-1]
     netloc: Final = (
-        parts.netloc
+        host
+        if parts.username is None
+        else f"{REDACTED_HEADER_VALUE}@{host}"
         if parts.password is None
-        else f"{parts.username or ''}:{REDACTED_HEADER_VALUE}@{parts.netloc.rsplit('@', 1)[1]}"
+        else f"{parts.username}:{REDACTED_HEADER_VALUE}@{host}"
     )
     logged_query: Final = urlencode(
         [(name, REDACTED_HEADER_VALUE if _is_secret_query_name(name) else value) for name, value in query], safe="*"
     )
     return urlunsplit((parts.scheme, netloc, parts.path, logged_query, parts.fragment))
-
-
-def _logged_tool(entry: object) -> object:
-    fields: Final = as_str_mapping(entry)
-    return entry if fields is None else _with_caller_credentials_masked(fields, nested=True)
-
-
-def _logged_tool_list(entries: Sequence[object]) -> object:
-    logged: Final = [_logged_tool(entry) for entry in entries]
-    return entries if all(after is before for after, before in zip(logged, entries)) else logged
 
 
 def _logged_param(name: str, value: object, nested: bool) -> object:
@@ -3835,11 +3829,9 @@ def _logged_param(name: str, value: object, nested: bool) -> object:
         return value if fields is None else _logged_header_dict(fields)
     if name == "extra_body" and not nested:
         return value if fields is None else _with_caller_credentials_masked(fields, nested=True)
-    if name in _TOOL_LIST_PARAMS and not nested and isinstance(value, list):
-        return _logged_tool_list(_OBJECT_LIST_ADAPTER.validate_python(value))
     if name in _URL_PARAMS and isinstance(value, str):
         return _logged_url(value)
-    if not CALLER_CREDENTIAL_LOG_MASKER.is_sensitive_key(name):
+    if not _is_logged_secret_name(name):
         return value
     return (as_str_mapping(mask_credentials_in_payload({name: value}, CALLER_CREDENTIAL_LOG_MASKER)) or {}).get(name)
 

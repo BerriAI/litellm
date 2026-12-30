@@ -49,7 +49,6 @@ class SensitiveDataMasker:
         mask_short_values: bool = True,
         extra_sensitive_patterns: AbstractSet[str] | None = None,
         split_camel_case: bool = False,
-        partial_mask_min_length: int = 0,
     ):
         self.sensitive_patterns = (sensitive_patterns or _DEFAULT_SENSITIVE_PATTERNS) | (
             extra_sensitive_patterns or frozenset()
@@ -66,7 +65,6 @@ class SensitiveDataMasker:
         self.mask_char = mask_char
         self.mask_short_values = mask_short_values
         self.split_camel_case = split_camel_case
-        self.partial_mask_min_length = partial_mask_min_length
 
     def mask_value(self, value: str) -> str:
         value_str: Final = str(value)
@@ -74,8 +72,6 @@ class SensitiveDataMasker:
             return value
         if len(value_str) <= (self.visible_prefix + self.visible_suffix):
             return self.mask_char * len(value_str) if self.mask_short_values else value_str
-        if len(value_str) < self.partial_mask_min_length:
-            return self.mask_char * len(value_str)
 
         masked_length: Final = len(value_str) - (self.visible_prefix + self.visible_suffix)
 
@@ -186,9 +182,10 @@ CALLER_CREDENTIAL_LOG_MASKER: Final = SensitiveDataMasker(
             *("type", "method", "url", "endpoint", "scope", "audience", "profile", "file"),
         )
     ),
+    visible_prefix=0,
+    visible_suffix=0,
     extra_sensitive_patterns=frozenset({"apikey"}),
     split_camel_case=True,
-    partial_mask_min_length=32,
 )
 _error_masker: Final = SensitiveDataMasker(visible_prefix=4, visible_suffix=0)
 

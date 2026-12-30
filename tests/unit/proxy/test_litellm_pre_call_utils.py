@@ -1464,13 +1464,13 @@ async def test_body_snapshot_masks_the_provider_credentials_a_caller_sends_but_t
     )
 
 
-def test_body_snapshot_keeps_non_secret_names_and_hides_short_secrets_url_secrets_tool_auth_and_gateway_auth() -> None:
+def test_body_snapshot_keeps_non_secret_names_and_hides_short_secrets_url_secrets_and_gateway_auth() -> None:
     from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
 
     url_password: Final = "-".join(("caller", "url", "password", "0123456789"))
     url_signature: Final = "-".join(("caller", "url", "sig", "0123456789abcdef"))
     gateway_auth: Final = " ".join(("Bearer", "-".join(("caller", "gateway", "0123456789abcdef"))))
-    mcp_token: Final = "-".join(("caller", "mcp", "token", "0123456789abcdef"))
+    url_user_token: Final = "-".join(("caller", "url", "user", "token", "0123456789"))
     camel_case_secret: Final = "-".join(("caller", "camel", "token", "0123456789abcdef"))
     short_password: Final = "".join(("Summer", "2026!!"))
     not_secret: Final = {
@@ -1488,14 +1488,14 @@ def test_body_snapshot_keeps_non_secret_names_and_hides_short_secrets_url_secret
         "api_base": sent_api_base,
         "extra_headers": {"Helicone-Auth": gateway_auth, "Idempotency-Key": "request-0001", "x-routing-key": "eu-1"},
         "extra_body": {"accessToken": camel_case_secret},
-        "tools": [{"type": "mcp", "server_url": "https://mcp.example", "authorization": mcp_token}],
+        "base_url": f"https://{url_user_token}@example.com/v1",
         "proxy_server_request": {"body": None},
     }
 
     refresh_proxy_server_request_body_snapshot(data)
 
     body: Final = data["proxy_server_request"]["body"]
-    secrets: Final = (url_password, url_signature, gateway_auth, mcp_token, camel_case_secret, short_password)
+    secrets: Final = (url_password, url_signature, url_user_token, gateway_auth, camel_case_secret, short_password)
     assert [value for value in secrets if value in json.dumps(body)] == []
     assert body["azure_password"] == "*" * len(short_password)
     assert {name: body[name] for name in not_secret} == not_secret
@@ -1505,12 +1505,8 @@ def test_body_snapshot_keeps_non_secret_names_and_hides_short_secrets_url_secret
         "Idempotency-Key": "request-0001",
         "x-routing-key": "eu-1",
     }
-    assert body["tools"][0]["server_url"] == "https://mcp.example"
-    assert (data["azure_password"], data["api_base"], data["tools"][0]["authorization"]) == (
-        short_password,
-        sent_api_base,
-        mcp_token,
-    )
+    assert body["base_url"] == "https://***REDACTED***@example.com/v1"
+    assert (data["azure_password"], data["api_base"]) == (short_password, sent_api_base)
 
 
 def test_body_snapshot_of_a_deeply_nested_extra_body_keeps_it_as_sent() -> None:
