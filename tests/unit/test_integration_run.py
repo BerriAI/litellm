@@ -63,7 +63,7 @@ def test_a_schema_template_is_pushed_only_for_a_group_whose_owned_proxies_can_co
 def test_a_run_started_inside_another_run_reuses_its_schema_template_instead_of_pushing_one() -> None:
     root: Final = Path(__file__).resolve().parents[2]
     inherited: Final = {
-        "DATABASE_URL": "postgresql://nobody:nothing@127.0.0.1:1/unreachable",
+        "DATABASE_URL": "postgresql://127.0.0.1:1/unreachable",
         "INTEGRATION_SCHEMA_TEMPLATE": "template_of_the_outer_run",
     }
     with _schema_template("database", root, root, inherited) as added:
