@@ -8,7 +8,7 @@ through its OVER_BUDGET entry naming the open ticket that fixes it, and an entry
 the fix deletes it.
 
 Usage: python sql_work_budget.py            (needs DATABASE_URL pointing at a migrated, empty database)
-       python sql_work_budget.py measure    (one size, called by the run above)
+       python sql_work_budget.py measure <anchor>    (one size, called by the run above)
 """
 
 from __future__ import annotations
