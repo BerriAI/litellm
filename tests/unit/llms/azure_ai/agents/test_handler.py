@@ -306,7 +306,11 @@ _URL_CITATION: Final = {
     "text": "[1]",
     "start_index": 35,
     "end_index": 38,
-    "url_citation": {"url": "https://example.com/lighthouse", "title": "Lighthouse"},
+    "url_citation": {
+        "url": "https://example.com/lighthouse",
+        "title": "Lighthouse",
+        "content": "first lit on 14 March 1887",
+    },
 }
 _FILE_CITATION: Final = {
     "type": "file_citation",
@@ -353,6 +357,7 @@ async def test_a_reply_citing_files_keeps_url_citations_on_the_message_and_the_r
             "url_citation": {
                 "url": "https://example.com/lighthouse",
                 "title": "Lighthouse",
+                "content": "first lit on 14 March 1887",
                 "start_index": 35,
                 "end_index": 38,
             },
