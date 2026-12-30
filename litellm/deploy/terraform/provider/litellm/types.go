@@ -373,6 +373,7 @@ type MCPServerResponse struct {
 
 	ForwardClientMeta    *bool                           `json:"forward_client_meta"`
 	OAuthIdentityBinding optionalMCPOAuthIdentityBinding `json:"oauth_identity_binding"`
+	AuthProfiles         json.RawMessage                 `json:"auth_profiles"`
 }
 
 // CredentialRequest represents a request to create or update a credential.

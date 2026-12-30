@@ -1693,6 +1693,52 @@ func TestMCPServerAdditionalAuthWO(t *testing.T) {
 			t.Errorf("additional_auth_wo_version = 1 failed validation: %v", diags)
 		}
 	})
+	t.Run("reads_auth_profiles_and_handles_unreadable", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			payload string
+			wantLen int
+		}{
+			{
+				name:    "profiles_list",
+				payload: `{"server_id":"srv-1","server_name":"crm","url":"https://mcp.example.com/mcp","transport":"http","auth_profiles":[{"id":"bot-a","auth_type":"bearer_token"},{"id":"bot-b","auth_type":"oauth2","oauth2_flow":"client_credentials","token_url":"https://idp.example.com/token","scopes":["read"],"token_endpoint_auth_method":"client_secret_basic"}]}`,
+				wantLen: 2,
+			},
+			{
+				name:    "unreadable_sentinel",
+				payload: `{"server_id":"srv-1","server_name":"crm","url":"https://mcp.example.com/mcp","transport":"http","auth_profiles":"unreadable"}`,
+				wantLen: 0,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(tc.payload))
+				}))
+				defer srv.Close()
+
+				d := schema.TestResourceDataRaw(t, resourceLiteLLMMCPServer().Schema, map[string]interface{}{
+					"server_name": "crm",
+					"url":         "https://mcp.example.com/mcp",
+					"transport":   "http",
+				})
+				d.SetId("srv-1")
+				if err := resourceLiteLLMMCPServerRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+					t.Fatalf("read failed: %v", err)
+				}
+				profiles := d.Get("auth_profiles").([]interface{})
+				if len(profiles) != tc.wantLen {
+					t.Fatalf("auth_profiles len = %d, want %d (%v)", len(profiles), tc.wantLen, profiles)
+				}
+				if tc.wantLen == 2 {
+					p1 := profiles[1].(map[string]interface{})
+					if p1["id"] != "bot-b" || p1["oauth2_flow"] != "client_credentials" || p1["token_url"] != "https://idp.example.com/token" {
+						t.Errorf("unexpected second auth_profile: %v", p1)
+					}
+				}
+			})
+		}
+	})
 }
 
 func intPtr(v int) *int {

@@ -267,6 +267,7 @@ In addition to all arguments above, the following attributes are exported:
 * `status` - Current status of the MCP server.
 * `last_health_check` - Timestamp of the last health check.
 * `health_check_error` - Error message from the last health check, if any.
+* `auth_profiles` - Read-only list of named authentication accounts returned by the proxy for admins (each item exports `id`, `auth_type`, `oauth2_flow`, `token_url`, `scopes`, and `token_endpoint_auth_method`; secrets and client IDs are never included).
 
 ## Import
 

@@ -274,6 +274,10 @@ func updateSchemaFromResponse(d *schema.ResourceData, resp *MCPServerResponse) e
 		d.Set("mcp_info", mcpInfoList)
 	}
 
+	if err := d.Set("auth_profiles", flattenMCPAuthProfiles(resp.AuthProfiles)); err != nil {
+		return err
+	}
+
 	return nil
 }
 

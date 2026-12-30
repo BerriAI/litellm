@@ -31,6 +31,7 @@ type keyInfoDetail struct {
 	MaxParallelRequests *int                   `json:"max_parallel_requests"`
 	BudgetDuration      string                 `json:"budget_duration"`
 	Metadata            map[string]interface{} `json:"metadata"`
+	ObjectPermission    map[string]interface{} `json:"object_permission"`
 	Blocked             *bool                  `json:"blocked"`
 	Expires             string                 `json:"expires"`
 	CreatedAt           string                 `json:"created_at"`
@@ -81,6 +82,16 @@ func dataSourceLiteLLMKey() *schema.Resource {
 			},
 			"allowed_ips": {
 				Type:     schema.TypeList,
+				Computed: true,
+				Elem:     &schema.Schema{Type: schema.TypeString},
+			},
+			"mcp_servers": {
+				Type:     schema.TypeList,
+				Computed: true,
+				Elem:     &schema.Schema{Type: schema.TypeString},
+			},
+			"mcp_auth_profiles": {
+				Type:     schema.TypeMap,
 				Computed: true,
 				Elem:     &schema.Schema{Type: schema.TypeString},
 			},
@@ -179,6 +190,8 @@ func dataSourceLiteLLMKeyRead(d *schema.ResourceData, m interface{}) error {
 	d.Set("key_alias", info.KeyAlias)
 	d.Set("models", info.Models)
 	d.Set("allowed_ips", info.AllowedIPs)
+	d.Set("mcp_servers", keyMCPServers(info.ObjectPermission))
+	d.Set("mcp_auth_profiles", keyMCPAuthProfiles(info.ObjectPermission))
 	d.Set("spend", info.Spend)
 	if info.MaxBudget != nil {
 		d.Set("max_budget", *info.MaxBudget)
@@ -282,23 +295,25 @@ func dataSourceLiteLLMKeys() *schema.Resource {
 				Computed: true,
 				Elem: &schema.Resource{
 					Schema: map[string]*schema.Schema{
-						"token_id":        {Type: schema.TypeString, Computed: true},
-						"key_name":        {Type: schema.TypeString, Computed: true},
-						"key_alias":       {Type: schema.TypeString, Computed: true},
-						"spend":           {Type: schema.TypeFloat, Computed: true},
-						"max_budget":      {Type: schema.TypeFloat, Computed: true},
-						"models":          {Type: schema.TypeList, Computed: true, Elem: &schema.Schema{Type: schema.TypeString}},
-						"allowed_ips":     {Type: schema.TypeList, Computed: true, Elem: &schema.Schema{Type: schema.TypeString}},
-						"user_id":         {Type: schema.TypeString, Computed: true},
-						"team_id":         {Type: schema.TypeString, Computed: true},
-						"organization_id": {Type: schema.TypeString, Computed: true},
-						"tpm_limit":       {Type: schema.TypeInt, Computed: true},
-						"rpm_limit":       {Type: schema.TypeInt, Computed: true},
-						"budget_duration": {Type: schema.TypeString, Computed: true},
-						"blocked":         {Type: schema.TypeBool, Computed: true},
-						"expires":         {Type: schema.TypeString, Computed: true},
-						"created_at":      {Type: schema.TypeString, Computed: true},
-						"updated_at":      {Type: schema.TypeString, Computed: true},
+						"token_id":          {Type: schema.TypeString, Computed: true},
+						"key_name":          {Type: schema.TypeString, Computed: true},
+						"key_alias":         {Type: schema.TypeString, Computed: true},
+						"spend":             {Type: schema.TypeFloat, Computed: true},
+						"max_budget":        {Type: schema.TypeFloat, Computed: true},
+						"models":            {Type: schema.TypeList, Computed: true, Elem: &schema.Schema{Type: schema.TypeString}},
+						"allowed_ips":       {Type: schema.TypeList, Computed: true, Elem: &schema.Schema{Type: schema.TypeString}},
+						"mcp_servers":       {Type: schema.TypeList, Computed: true, Elem: &schema.Schema{Type: schema.TypeString}},
+						"mcp_auth_profiles": {Type: schema.TypeMap, Computed: true, Elem: &schema.Schema{Type: schema.TypeString}},
+						"user_id":           {Type: schema.TypeString, Computed: true},
+						"team_id":           {Type: schema.TypeString, Computed: true},
+						"organization_id":   {Type: schema.TypeString, Computed: true},
+						"tpm_limit":         {Type: schema.TypeInt, Computed: true},
+						"rpm_limit":         {Type: schema.TypeInt, Computed: true},
+						"budget_duration":   {Type: schema.TypeString, Computed: true},
+						"blocked":           {Type: schema.TypeBool, Computed: true},
+						"expires":           {Type: schema.TypeString, Computed: true},
+						"created_at":        {Type: schema.TypeString, Computed: true},
+						"updated_at":        {Type: schema.TypeString, Computed: true},
 					},
 				},
 			},
@@ -347,23 +362,25 @@ func dataSourceLiteLLMKeysRead(d *schema.ResourceData, m interface{}) error {
 	for _, k := range envelope.Keys {
 		ids = append(ids, k.Token)
 		keys = append(keys, map[string]interface{}{
-			"token_id":        k.Token,
-			"key_name":        k.KeyName,
-			"key_alias":       k.KeyAlias,
-			"spend":           k.Spend,
-			"max_budget":      keyDerefFloat(k.MaxBudget),
-			"models":          k.Models,
-			"allowed_ips":     k.AllowedIPs,
-			"user_id":         k.UserID,
-			"team_id":         k.TeamID,
-			"organization_id": k.OrgID,
-			"tpm_limit":       keyDerefInt(k.TPMLimit),
-			"rpm_limit":       keyDerefInt(k.RPMLimit),
-			"budget_duration": k.BudgetDuration,
-			"blocked":         k.Blocked != nil && *k.Blocked,
-			"expires":         k.Expires,
-			"created_at":      k.CreatedAt,
-			"updated_at":      k.UpdatedAt,
+			"token_id":          k.Token,
+			"key_name":          k.KeyName,
+			"key_alias":         k.KeyAlias,
+			"spend":             k.Spend,
+			"max_budget":        keyDerefFloat(k.MaxBudget),
+			"models":            k.Models,
+			"allowed_ips":       k.AllowedIPs,
+			"mcp_servers":       keyMCPServers(k.ObjectPermission),
+			"mcp_auth_profiles": keyMCPAuthProfiles(k.ObjectPermission),
+			"user_id":           k.UserID,
+			"team_id":           k.TeamID,
+			"organization_id":   k.OrgID,
+			"tpm_limit":         keyDerefInt(k.TPMLimit),
+			"rpm_limit":         keyDerefInt(k.RPMLimit),
+			"budget_duration":   k.BudgetDuration,
+			"blocked":           k.Blocked != nil && *k.Blocked,
+			"expires":           k.Expires,
+			"created_at":        k.CreatedAt,
+			"updated_at":        k.UpdatedAt,
 		})
 	}
 
@@ -390,4 +407,28 @@ func keyDerefInt(v *int) int {
 		return 0
 	}
 	return *v
+}
+
+func keyMCPServers(permission map[string]interface{}) []string {
+	if permission == nil {
+		return []string{}
+	}
+	return toStringSlice(permission["mcp_servers"])
+}
+
+func keyMCPAuthProfiles(permission map[string]interface{}) map[string]string {
+	profiles := map[string]string{}
+	if permission == nil {
+		return profiles
+	}
+	raw, ok := permission["mcp_auth_profiles"].(map[string]interface{})
+	if !ok {
+		return profiles
+	}
+	for k, v := range raw {
+		if s, ok := v.(string); ok {
+			profiles[k] = s
+		}
+	}
+	return profiles
 }

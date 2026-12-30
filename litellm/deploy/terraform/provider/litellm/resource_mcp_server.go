@@ -350,6 +350,7 @@ func resourceLiteLLMMCPServer() *schema.Resource {
 				Computed:    true,
 				Description: "Error message from the last health check, if any",
 			},
+			"auth_profiles": mcpAuthProfilesSchema(),
 		},
 	}
 }

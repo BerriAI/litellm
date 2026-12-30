@@ -55,6 +55,7 @@ In addition to all arguments above, the following attributes are exported:
 
 * `forward_client_meta` - Whether MCP request metadata from the client is forwarded upstream.
 * `oauth_identity_binding` - OAuth identity binding block, when returned by the proxy. See the [resource](../resources/mcp_server.md) for the block fields.
+* `auth_profiles` - Read-only list of named authentication accounts returned by the proxy for admins (`id`, `auth_type`, `oauth2_flow`, `token_url`, `scopes`, and `token_endpoint_auth_method`). Secrets and client IDs are never included.
 
 ## Security Note
 

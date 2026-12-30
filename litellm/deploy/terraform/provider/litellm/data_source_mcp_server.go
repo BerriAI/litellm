@@ -14,6 +14,7 @@ import (
 type mcpServerDetail struct {
 	ForwardClientMeta    bool                     `json:"forward_client_meta"`
 	OAuthIdentityBinding *mcpOAuthIdentityBinding `json:"oauth_identity_binding"`
+	AuthProfiles         json.RawMessage          `json:"auth_profiles"`
 	ServerID             string                   `json:"server_id"`
 	ServerName           string                   `json:"server_name"`
 	Alias                string                   `json:"alias"`
@@ -44,6 +45,7 @@ func dataSourceLiteLLMMCPServer() *schema.Resource {
 		Schema: map[string]*schema.Schema{
 			"forward_client_meta":    {Type: schema.TypeBool, Computed: true},
 			"oauth_identity_binding": mcpOAuthIdentityBindingSchema(true),
+			"auth_profiles":          mcpAuthProfilesSchema(),
 			"server_id": {
 				Type:        schema.TypeString,
 				Required:    true,
@@ -169,6 +171,9 @@ func dataSourceLiteLLMMCPServerRead(d *schema.ResourceData, m interface{}) error
 	if err := d.Set("oauth_identity_binding", server.OAuthIdentityBinding.state()); err != nil {
 		return err
 	}
+	if err := d.Set("auth_profiles", flattenMCPAuthProfiles(server.AuthProfiles)); err != nil {
+		return err
+	}
 	d.Set("mcp_access_groups", server.MCPAccessGroups)
 	d.Set("allowed_tools", server.AllowedTools)
 	d.Set("extra_headers", server.ExtraHeaders)
@@ -218,6 +223,7 @@ func dataSourceLiteLLMMCPServers() *schema.Resource {
 						"auth_type":              {Type: schema.TypeString, Computed: true},
 						"forward_client_meta":    {Type: schema.TypeBool, Computed: true},
 						"oauth_identity_binding": mcpOAuthIdentityBindingSchema(true),
+						"auth_profiles":          mcpAuthProfilesSchema(),
 						"allow_all_keys":         {Type: schema.TypeBool, Computed: true},
 						"status":                 {Type: schema.TypeString, Computed: true},
 						"created_at":             {Type: schema.TypeString, Computed: true},
@@ -267,6 +273,7 @@ func dataSourceLiteLLMMCPServersRead(d *schema.ResourceData, m interface{}) erro
 			"auth_type":              server.AuthType,
 			"forward_client_meta":    server.ForwardClientMeta,
 			"oauth_identity_binding": server.OAuthIdentityBinding.state(),
+			"auth_profiles":          flattenMCPAuthProfiles(server.AuthProfiles),
 			"allow_all_keys":         server.AllowAllKeys,
 			"status":                 server.Status,
 			"created_at":             server.CreatedAt,
@@ -280,4 +287,57 @@ func dataSourceLiteLLMMCPServersRead(d *schema.ResourceData, m interface{}) erro
 
 	log.Printf("[INFO] Successfully listed %d MCP servers", len(servers))
 	return nil
+}
+
+type mcpAuthProfileView struct {
+	ID                      string   `json:"id"`
+	AuthType                string   `json:"auth_type"`
+	OAuth2Flow              string   `json:"oauth2_flow"`
+	TokenURL                string   `json:"token_url"`
+	Scopes                  []string `json:"scopes"`
+	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
+}
+
+func mcpAuthProfilesSchema() *schema.Schema {
+	return &schema.Schema{
+		Type:        schema.TypeList,
+		Computed:    true,
+		Description: "Read-only named authentication accounts returned by the proxy for admins (never includes secrets or client IDs).",
+		Elem: &schema.Resource{
+			Schema: map[string]*schema.Schema{
+				"id":                         {Type: schema.TypeString, Computed: true},
+				"auth_type":                  {Type: schema.TypeString, Computed: true},
+				"oauth2_flow":                {Type: schema.TypeString, Computed: true},
+				"token_url":                  {Type: schema.TypeString, Computed: true},
+				"scopes":                     {Type: schema.TypeList, Computed: true, Elem: &schema.Schema{Type: schema.TypeString}},
+				"token_endpoint_auth_method": {Type: schema.TypeString, Computed: true},
+			},
+		},
+	}
+}
+
+func flattenMCPAuthProfiles(raw json.RawMessage) []map[string]interface{} {
+	if len(raw) == 0 {
+		return []map[string]interface{}{}
+	}
+	var profiles []mcpAuthProfileView
+	if err := json.Unmarshal(raw, &profiles); err != nil {
+		return []map[string]interface{}{}
+	}
+	result := make([]map[string]interface{}, 0, len(profiles))
+	for _, p := range profiles {
+		scopes := p.Scopes
+		if scopes == nil {
+			scopes = []string{}
+		}
+		result = append(result, map[string]interface{}{
+			"id":                         p.ID,
+			"auth_type":                  p.AuthType,
+			"oauth2_flow":                p.OAuth2Flow,
+			"token_url":                  p.TokenURL,
+			"scopes":                     scopes,
+			"token_endpoint_auth_method": p.TokenEndpointAuthMethod,
+		})
+	}
+	return result
 }
