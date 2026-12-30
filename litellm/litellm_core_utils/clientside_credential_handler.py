@@ -22,7 +22,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm.constants import INTERNAL_KWARG_PREFIX
 from litellm.exceptions import BadRequestError
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, sends_api_key_secret_reference
 from litellm.types.litellm_params import REQUEST_CHOSE_API_BASE_FIELD
 from litellm.types.router import CredentialLiteLLMParams
@@ -273,6 +273,38 @@ def _vouching_params(deployment: object) -> Mapping[str, object] | None:
 def vouching_litellm_params(deployments: Iterable[object], provider: object) -> tuple[Mapping[str, object], ...]:
     candidates: Final = (_vouching_params(deployment) for deployment in deployments)
     return tuple(params for params in candidates if params is not None and provider_of(params) == provider)
+
+
+FALLBACK_LIST_SETTINGS: Final = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
+
+
+def _group_targets(fallback_list: object) -> Iterable[object]:
+    groups: Final = (as_str_mapping(group) or {} for group in as_object_list(fallback_list) or ())
+    return chain.from_iterable(
+        chain.from_iterable(as_object_list(targets) or () for targets in group.values()) for group in groups
+    )
+
+
+def fallback_entry_targets(*fallback_lists: object) -> tuple[Mapping[str, object], ...]:
+    entries: Final = (as_str_mapping(entry) for entry in chain.from_iterable(map(_group_targets, fallback_lists)))
+    return tuple(entry for entry in entries if entry is not None)
+
+
+def _target_providers(target: Mapping[str, object], deployments: tuple[Mapping[str, object], ...]) -> frozenset[object]:
+    group: Final = (
+        as_str_mapping(stored.get("litellm_params")) or {}
+        for stored in deployments
+        if stored.get("model_name") == target.get("model")
+    )
+    return frozenset((provider_of(target), *map(provider_of, group)))
+
+
+def vouching_fallback_targets(
+    targets: Iterable[Mapping[str, object]], deployments: Iterable[object], provider: object
+) -> tuple[Mapping[str, object], ...]:
+    stored: Final = tuple(as_str_mapping(deployment) or {} for deployment in deployments)
+    keyless: Final = (target for target in targets if vouches_for_proxy_credentials({"litellm_params": target}))
+    return tuple(target for target in keyless if provider in _target_providers(target, stored))
 
 
 def client_chose_api_base(litellm_params: Mapping[str, object] | None) -> bool:

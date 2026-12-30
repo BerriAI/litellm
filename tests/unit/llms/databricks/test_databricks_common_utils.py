@@ -495,6 +495,59 @@ async def test_a_request_api_base_never_gets_the_proxys_litellm_wide_key(
     assert not caller.called
 
 
+_SECOND_ADMIN_WORKSPACE: Final = "https://second-admin-workspace.example"
+
+
+def _router_with_fallback_entry(fallback_api_base: str) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {"model_name": "chat", "litellm_params": {"model": "databricks/databricks-claude-sonnet-5-5"}},
+            {"model_name": "backup", "litellm_params": {"model": "databricks/databricks-claude-sonnet-5-5"}},
+        ],
+        fallbacks=[{"chat": [{"model": "backup", "api_base": fallback_api_base}]}],
+        num_retries=0,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=False)
+async def test_an_admin_fallback_entry_api_base_still_runs_on_the_env_oauth_token(
+    _env_oauth_m2m: responses.RequestsMock, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _env_oauth_m2m.post(
+        f"{_SECOND_ADMIN_WORKSPACE}/oidc/v1/token",
+        json={"access_token": f"minted-at-{_SECOND_ADMIN_WORKSPACE}", "expires_in": 3600},
+    )
+    respx_mock.post(f"{_ADMIN_WORKSPACE}/serving-endpoints/chat/completions").respond(500, json={"error": "down"})
+    backup: Final = respx_mock.post(f"{_SECOND_ADMIN_WORKSPACE}/serving-endpoints/chat/completions").respond(
+        json=_CHAT_RESPONSE
+    )
+
+    await _ROUTES["chat"](_router_with_fallback_entry(f"{_SECOND_ADMIN_WORKSPACE}/serving-endpoints"), {})
+
+    assert backup.calls.last.request.headers["Authorization"] == f"Bearer minted-at-{_SECOND_ADMIN_WORKSPACE}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=False)
+async def test_a_request_fallback_entry_api_base_never_gets_the_proxys_databricks_oauth_credentials(
+    _env_oauth_m2m: responses.RequestsMock, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post(f"{_ADMIN_WORKSPACE}/serving-endpoints/chat/completions").respond(500, json={"error": "down"})
+    caller: Final = respx_mock.route(host="caller.example").respond(json=_CHAT_RESPONSE)
+
+    with pytest.raises(litellm.InternalServerError, match="chose its own api_base"):
+        await _ROUTES["chat"](
+            _router_with_fallback_entry(f"{_SECOND_ADMIN_WORKSPACE}/serving-endpoints"),
+            {"fallbacks": [{"model": "backup", "api_base": _CALLER_BASE}]},
+        )
+
+    assert f"{_CALLER_HOST}/oidc/v1/token" not in [call.request.url for call in _env_oauth_m2m.calls]
+    assert not caller.called
+
+
 @pytest.mark.parametrize("_env_databricks_token", ["DATABRICKS_API_KEY"], indirect=True)
 def test_a_request_without_its_own_api_base_still_runs_on_the_env_databricks_token(
     _env_databricks_token: None, respx_mock: respx.MockRouter

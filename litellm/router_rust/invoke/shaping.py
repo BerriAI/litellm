@@ -39,6 +39,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     provider_of,
     redirects_api_base,
     uses_claude_subscription,
+    vouching_fallback_targets,
     vouching_litellm_params,
     without_credential_and_endpoint_params,
     without_fallback_entry_holdings,
@@ -128,6 +129,7 @@ class Shaping:
     cache_responses: bool
     host: "PythonHost"
     served_deployments: Callable[[], Iterable[object]] = lambda: ()
+    fallback_targets: tuple[Mapping[str, object], ...] = ()
 
 
 def as_dict(value: object) -> dict[str, object]:  # mutable-ok: a fresh dict of a request mapping
@@ -866,8 +868,12 @@ def _request_chose_api_base(
     )
     if patterns and all(_matches_admin_pattern(value, patterns) for value in sent):
         return False
+    served: Final = tuple(shaping.served_deployments())
+    provider: Final = provider_of(deployment_params)
     return redirects_api_base(
-        kwargs, *vouching_litellm_params(shaping.served_deployments(), provider_of(deployment_params))
+        kwargs,
+        *vouching_litellm_params(served, provider),
+        *vouching_fallback_targets(shaping.fallback_targets, served, provider),
     )
 
 

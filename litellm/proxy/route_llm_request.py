@@ -19,6 +19,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import AIOHTTP_KEEPALIVE_TIMEOUT, ROUTE_CALL_TYPE_METADATA_KEY
 from litellm.litellm_core_utils.clientside_credential_handler import (
+    FALLBACK_LIST_SETTINGS,
     is_blank_credential,
     provider_of,
     redirects_api_base,
@@ -168,13 +169,48 @@ def _marking_caller_api_bases(
     if deployments is None:
         return router_config
     defaults: Final = _without_chose_api_base_flag(as_str_mapping(router_config.get("default_litellm_params")) or {})
+    fallback_lists: Final = {
+        name: _marked_fallback_list(router_config[name], admin_deployments)
+        for name in FALLBACK_LIST_SETTINGS
+        if name in router_config
+    }
     return {
         **router_config,
         **({"default_litellm_params": defaults} if "default_litellm_params" in router_config else {}),
+        **fallback_lists,
         "model_list": [
             _marked_if_caller_api_base(deployment, defaults, admin_deployments) for deployment in deployments
         ],
     }
+
+
+def _marked_fallback_list(fallback_list: object, admin_deployments: tuple[object, ...]) -> object:
+    groups: Final = as_object_list(fallback_list)
+    if groups is None:
+        return fallback_list
+    return [_marked_fallback_group(group, admin_deployments) for group in groups]
+
+
+def _marked_fallback_group(group: object, admin_deployments: tuple[object, ...]) -> object:
+    targets_by_group: Final = as_str_mapping(group)
+    if targets_by_group is None:
+        return group
+    return {name: _marked_fallback_targets(targets, admin_deployments) for name, targets in targets_by_group.items()}
+
+
+def _marked_fallback_targets(targets: object, admin_deployments: tuple[object, ...]) -> object:
+    entries: Final = as_object_list(targets)
+    if entries is None:
+        return targets
+    return [_marked_fallback_target(entry, admin_deployments) for entry in entries]
+
+
+def _marked_fallback_target(entry: object, admin_deployments: tuple[object, ...]) -> object:
+    params: Final = as_str_mapping(entry)
+    if params is None:
+        return entry
+    marked: Final = as_str_mapping(_marked_if_caller_api_base({"litellm_params": params}, {}, admin_deployments))
+    return (marked or {}).get("litellm_params", entry)
 
 
 def _without_chose_api_base_flag(params: Mapping[str, object]) -> Mapping[str, object]:
