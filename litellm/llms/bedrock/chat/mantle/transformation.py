@@ -160,8 +160,11 @@ class AmazonMantleConfig(AmazonAnthropicClaudeConfig):
     ) -> Mapping[str, object]:
         profile_fields: Final = {"user_profile_id": request["user_profile_id"]} if "user_profile_id" in request else {}
         return {
-            **AnthropicConfig.transform_extra_body(
-                self, extra_body=extra_body, request=request, model=model, litellm_params=litellm_params
+            **self._with_cache_ttl_opt_out(
+                AnthropicConfig.transform_extra_body(
+                    self, extra_body=extra_body, request=request, model=model, litellm_params=litellm_params
+                ),
+                litellm_params,
             ),
             **profile_fields,
         }

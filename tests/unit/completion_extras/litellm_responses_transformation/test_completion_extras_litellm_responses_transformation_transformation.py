@@ -8645,6 +8645,29 @@ def test_bedrock_system_prompt_that_changed_since_the_last_turn_leaves_the_cache
     ] == ["system" if in_input else "user" for in_input in expected_in_input]
 
 
+_LONG_RULES: Final = "Never round a part count. " * 400
+
+
+@pytest.mark.parametrize(
+    ("systems", "expected_in_input"),
+    [
+        (tuple(f"{_LONG_RULES}Current time: {minute}." for minute in range(5)), (True,) * 5),
+        (tuple(f"You are agent {'AB'[turn % 2]}. {_LONG_RULES}" for turn in range(6)), (True,) * 6),
+        (tuple(f"Time {minute}. " + "Be brief. " * 33 for minute in range(5)), (True, True, True, False, False)),
+    ],
+    ids=["long_prompt_with_a_changing_end", "long_prompts_of_two_agents_taking_turns", "prompt_the_chat_outgrows"],
+)
+def test_bedrock_system_prompt_longer_than_the_conversation_keeps_its_cached_place_in_input(
+    systems: tuple[str, ...], expected_in_input: tuple[bool, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "bedrock/qa-native", {"supported_endpoints": ["/v1/responses"]})
+    first_question: Final = f"question for a chat of {len(systems)} turns whose prompt starts {systems[0][:40]}"
+    requests: Final = [_bedrock_turn(system, turn, first_question) for turn, system in enumerate(systems, 1)]
+    assert [request.get("instructions") for request in requests] == [
+        None if in_input else system for system, in_input in zip(systems, expected_in_input, strict=True)
+    ]
+
+
 def test_bedrock_chats_that_share_their_history_keep_their_own_stable_system_prompts_in_input(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

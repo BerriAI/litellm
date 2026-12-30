@@ -762,6 +762,49 @@ async def test_admin_mcp_preserves_http_prefix_grants(permissions_request: Reque
     assert other.action_allowed is False
 
 
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+@pytest.mark.parametrize(
+    "tool,path",
+    [
+        ("create_key", "/key/generate"),
+        ("create_team", "/team/new"),
+        ("get_user", "/user/info"),
+        ("list_budgets", "/budget/list"),
+    ],
+)
+async def test_standalone_connector_tool_names_stay_authorized(
+    tool: str, path: str, permissions_request: Request
+) -> None:
+    auth: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    own: Final = await get_admin_mcp_permissions(auth, permissions_request, tool, path)
+    other: Final = await get_admin_mcp_permissions(auth, permissions_request, tool, "/model/new")
+    assert tool in own.tools
+    assert own.action_allowed is True
+    assert other.action_allowed is False
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+async def test_standalone_connector_tool_names_follow_the_route_grant(permissions_request: Request) -> None:
+    auth: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, allowed_routes=["/user/info", "/team/new"])
+    permissions: Final = await get_admin_mcp_permissions(auth, permissions_request, "create_key", "/key/generate")
+    assert {"create_team", "new_team"} <= set(permissions.tools)
+    assert "create_key" not in permissions.tools
+    assert permissions.action_allowed is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+async def test_hosted_server_lists_only_its_own_tool_names(permissions_request: Request) -> None:
+    auth: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, allowed_routes=["/budget/list"])
+    hosted_query: Final = Request({**permissions_request.scope, "query_string": b"admin_mcp=true&mcp_names=native"})
+    connector: Final = await get_admin_mcp_permissions(auth, permissions_request)
+    in_process: Final = await get_admin_mcp_permissions(auth, permissions_request, connector_names=False)
+    over_http: Final = await get_admin_mcp_permissions(auth, hosted_query)
+    assert "list_budgets" in connector.tools
+    assert "list_budgets" not in in_process.tools
+    assert in_process.tools == over_http.tools
+
+
 @pytest.mark.asyncio
 async def test_permissions_available_without_mcp_server(permissions_request: Request, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "fastmcp", None)

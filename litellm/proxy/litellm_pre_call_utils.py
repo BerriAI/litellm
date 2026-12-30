@@ -132,6 +132,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_utils import (
     caller_aws_field_paths,
+    coerce_user_id_to_str,
     get_request_route,
     get_request_route_template,
     is_valid_anthropic_user_profile_id,
@@ -512,7 +513,10 @@ def sanitize_for_log(value: object) -> str:
     return _sanitize_for_log(value)
 
 
-from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
+from litellm.litellm_core_utils.routing_common_utils import (
+    metadata_defaults_under_request,
+    resolve_model_group_alias,
+)
 from litellm.proxy.pricing_currency import (
     PRICING_CURRENCY_FIELD,
     PricingCurrencyRejected,
@@ -1224,6 +1228,12 @@ def _strip_client_callback_credentials(
         )
 
 
+def strip_queued_request_callback_credentials(
+    data: dict[str, object],  # mutable-ok: strips in place on the queued request body before it is scheduled
+) -> None:
+    _strip_client_callback_credentials(data)
+
+
 async def _usd_request_prices(
     data: Mapping[str, object], route: str, rates: ReferenceRateLookup
 ) -> Mapping[str, float]:
@@ -1341,6 +1351,130 @@ def _strip_router_reserved_metadata(
             verbose_proxy_logger.debug(
                 "Stripped router-reserved metadata field from request body: %s.%s", metadata_key, field
             )
+
+
+_METADATA_SLOTS: Final = ("metadata", "litellm_metadata")
+_FALLBACK_LIST_KEYS: Final = ("fallbacks", "default_fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
+_CALLER_UNSETTABLE_METADATA_FIELDS: Final = ROUTER_RESERVED_METADATA_FIELDS | frozenset(
+    {"standard_logging_guardrail_information", "user_api_end_user_max_budget", "headers", "requester_metadata"}
+)
+
+
+def _is_proxy_or_router_owned_metadata_key(key: str) -> bool:
+    return _is_proxy_owned_metadata_key(key) or key in _CALLER_UNSETTABLE_METADATA_FIELDS
+
+
+def _without_system_tags(tags: object) -> object:
+    entries: Final = as_object_list(tags)
+    if entries is None:
+        return tags
+    return [tag for tag in entries if not is_system_tag(tag)]
+
+
+def _caller_settable_metadata(metadata: object) -> object:
+    fields: Final = as_str_mapping(metadata)
+    if fields is None:
+        return metadata
+    return {
+        key: _without_system_tags(value) if key == "tags" else value
+        for key, value in fields.items()
+        if not _is_proxy_or_router_owned_metadata_key(key)
+    }
+
+
+def _fallbacks_without_target_metadata(fallbacks: object, depth: int = 0) -> object:
+    entries: Final = as_object_list(fallbacks)
+    if entries is None:
+        return fallbacks
+    if depth > 2 * litellm.ROUTER_MAX_FALLBACKS:
+        return []
+    return [_fallback_entry_without_target_metadata(entry, depth) for entry in entries]
+
+
+def _fallback_entry_without_target_metadata(entry: object, depth: int) -> object:
+    fields: Final = as_str_mapping(entry)
+    if fields is None:
+        return entry
+    if isinstance(fields.get("model"), str):
+        return {
+            key: _fallbacks_without_target_metadata(value, depth + 1) if key in _FALLBACK_LIST_KEYS else value
+            for key, value in fields.items()
+            if key not in _METADATA_SLOTS
+        }
+    return {
+        key: value if as_object_list(value) is None else _fallbacks_without_target_metadata(value, depth + 1)
+        for key, value in fields.items()
+        if key not in _METADATA_SLOTS or as_object_list(value) is not None
+    }
+
+
+def _caller_settable_param(key: str, value: object) -> object:
+    if key in _METADATA_SLOTS:
+        return _caller_settable_metadata(value)
+    if key == "tags":
+        return _without_system_tags(value)
+    if key in _FALLBACK_LIST_KEYS:
+        return _fallbacks_without_target_metadata(value)
+    return value
+
+
+def _with_litellm_metadata_under_metadata(params: Mapping[str, object]) -> Mapping[str, object]:
+    litellm_metadata: Final = as_str_mapping(params.get("litellm_metadata"))
+    if litellm_metadata is None:
+        return params
+    metadata: Final = as_str_mapping(params.get("metadata")) or {}
+    merged: Final = {
+        **metadata,
+        **metadata_defaults_under_request(defaults=litellm_metadata, request_metadata=metadata),
+    }
+    return {**{key: value for key, value in params.items() if key != "litellm_metadata"}, "metadata": merged}
+
+
+def _default_params_without_proxy_owned_metadata(default_params: object) -> object:
+    params: Final = as_str_mapping(default_params)
+    if params is None:
+        return default_params
+    return {
+        key: _caller_settable_param(key, value) for key, value in _with_litellm_metadata_under_metadata(params).items()
+    }
+
+
+def _deployment_without_proxy_owned_metadata(deployment: object) -> object:
+    fields: Final = as_str_mapping(deployment)
+    params: Final = as_str_mapping(fields.get("litellm_params")) if fields is not None else None
+    if fields is None or params is None:
+        return deployment
+    return {
+        **fields,
+        "litellm_params": {
+            key: _caller_settable_param(key, value) for key, value in params.items() if key != "litellm_metadata"
+        },
+    }
+
+
+def _user_config_entry_without_proxy_owned_metadata(key: str, value: object) -> object:
+    if key == "default_litellm_params":
+        return _default_params_without_proxy_owned_metadata(value)
+    if key in _FALLBACK_LIST_KEYS:
+        return _fallbacks_without_target_metadata(value)
+    deployments: Final = as_object_list(value) if key == "model_list" else None
+    if deployments is None:
+        return value
+    return [_deployment_without_proxy_owned_metadata(deployment) for deployment in deployments]
+
+
+def _user_config_without_proxy_owned_metadata(user_config: object) -> Mapping[str, object] | None:
+    """The router fills request metadata from a client ``user_config``'s defaults, deployments and fallback targets
+    after the request's own metadata strip, so the names, guardrail results and system tags that strip drops are
+    dropped from those slots too. A default ``litellm_metadata`` folds under the default ``metadata`` as the request's
+    own does. A deployment's ``litellm_metadata`` is dropped and its ``metadata`` filtered, since the former reaches
+    nothing but a second logging bucket. A fallback target's metadata is dropped, since it replaces the request's own.
+    Like the auth check's walk, an entry with a string ``model`` is a target and any other entry also maps groups to
+    nested target lists through its list values."""
+    fields: Final = as_str_mapping(user_config)
+    if fields is None:
+        return None
+    return {key: _user_config_entry_without_proxy_owned_metadata(key, value) for key, value in fields.items()}
 
 
 def get_metadata_variable_name(request: Request, data: Mapping[str, object] | None = None) -> str:
@@ -3880,6 +4014,25 @@ def guardrail_request_context(
     }
 
 
+async def _validated_header_end_user_id(header_user: str, user_api_key_dict: UserAPIKeyAuth) -> str | None:
+    from litellm.proxy.auth.auth_checks import get_key_end_user_budget_id, resolve_and_validate_end_user_id
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    end_user_id: Final = coerce_user_id_to_str(header_user) if litellm.validate_end_user_id_in_db else header_user
+    if end_user_id is None:
+        return None
+    return await resolve_and_validate_end_user_id(
+        raw_end_user_id=end_user_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        parent_otel_span=user_api_key_dict.parent_otel_span,
+        proxy_logging_obj=proxy_logging_obj,
+        key_end_user_budget_id=get_key_end_user_budget_id(
+            user_api_key_dict.metadata  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # untyped base field
+        ),
+    )
+
+
 async def add_litellm_data_to_request(
     data: dict,
     request: Request,
@@ -4075,7 +4228,7 @@ async def add_litellm_data_to_request(
     user: Final = LiteLLMProxyRequestSetup.get_user_from_headers(_headers, general_settings)
     if user is not None:
         if user_api_key_dict.end_user_id is None:
-            user_api_key_dict.end_user_id = user
+            user_api_key_dict.end_user_id = await _validated_header_end_user_id(user, user_api_key_dict)
         if "user" not in data:
             data["user"] = user
 
@@ -4197,6 +4350,11 @@ async def add_litellm_data_to_request(
             data[field] = price  # rebind-ok: data is an out-param
     strip_client_guardrail_information(data)
     _strip_router_reserved_metadata(data)
+    sanitized_user_config: Final = _user_config_without_proxy_owned_metadata(
+        _DECODED_JSON.validate_python(data["user_config"]) if "user_config" in data else None
+    )
+    if sanitized_user_config is not None:
+        data["user_config"] = sanitized_user_config  # rebind-ok: data is an out-param
 
     # Same reason as the strips above: runs after the metadata string-to-dict parse
     # so JSON-string metadata cannot smuggle callback credentials past the dict guard.
