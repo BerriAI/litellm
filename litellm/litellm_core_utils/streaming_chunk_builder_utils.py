@@ -1,5 +1,6 @@
 import base64
 import builtins
+import json
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -799,8 +800,10 @@ class ChunkProcessor:
         """Pair each tool call delta with the call it belongs to.
 
         An upstream that leaves `index` out, as Gemini's OpenAI-compatible endpoint does, sends every parallel call
-        on index 0, so a named delta with a new id starts another call on that index.
+        on index 0. A function delta with a name and a new id starts another call on that index only once the
+        arguments so far are complete JSON, since a call that is still mid-arguments is being re-announced.
         """
+        pending_arguments: Final[dict[tuple[int, int], str]] = {}  # mutable-ok: filled while walking the deltas
         last_ids: Final[dict[tuple[int, int], object]] = {}  # mutable-ok: filled while walking the deltas
         call_counts: Final[dict[tuple[int, int], int]] = {}  # mutable-ok: filled while walking the deltas
         for chunk in tool_call_chunks:
@@ -820,9 +823,17 @@ class ChunkProcessor:
                     )
                     delta_id = _field_of(tool_call, "id")
                     if delta_id:
-                        if next(_iter_name_pieces(tool_call), None) and last_ids.get(slot) not in (None, delta_id):
+                        if (
+                            any(name_kind == "name" for name_kind, _ in _iter_name_pieces(tool_call))
+                            and last_ids.get(slot) not in (None, delta_id)
+                            and _is_complete_json(pending_arguments.get(slot, ""))
+                        ):
                             call_counts[slot] = call_counts.get(slot, 0) + 1
+                            pending_arguments[slot] = ""
                         last_ids[slot] = delta_id
+                    delta_arguments = _field_of(_field_of(tool_call, "function"), "arguments")
+                    if isinstance(delta_arguments, str):
+                        pending_arguments[slot] = pending_arguments.get(slot, "") + delta_arguments
                     yield (*slot, call_counts.get(slot, 0)), tool_call
 
     @staticmethod
@@ -874,7 +885,16 @@ class ChunkProcessor:
             if index not in tool_call_map:
                 tool_call_map[index] = _ToolCallAccumulator()
 
-            for name_kind, piece in _iter_name_pieces(tool_call):
+            delta_names = tuple(_iter_name_pieces(tool_call))
+            if (
+                delta_names
+                and (delta_id := _field_of(tool_call, "id"))
+                and tool_call_map[index].id not in (None, delta_id)
+            ):
+                name_pieces.pop((index, "name"), None)
+                name_pieces.pop((index, "custom_name"), None)
+                tool_call_map[index] = replace(tool_call_map[index], type=None, caller=None)
+            for name_kind, piece in delta_names:
                 name_pieces.setdefault((index, name_kind), []).append(piece)
 
             if isinstance(tool_call, dict):
@@ -1802,6 +1822,14 @@ def stamp_streaming_usage_cost(usage: Usage, response: ModelResponse, logging_ob
         or logging_obj.is_usage_explicitly_free(response)
     ):
         stamp_litellm_bill_on_usage(response, usage, float(computed_cost))
+
+
+def _is_complete_json(text: str) -> bool:
+    try:
+        json.loads(text)
+    except ValueError:
+        return False
+    return True
 
 
 def _field_of(value: object, name: str) -> object:
