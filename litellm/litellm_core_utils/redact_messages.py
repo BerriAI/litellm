@@ -1406,11 +1406,11 @@ def _hidden_params_carry_text(hidden_params: Mapping[str, object]) -> bool:
 
 def _metadata_with_redacted_hidden_params(details: Mapping[str, object]) -> Mapping[str, object]:
     return {
-        key: {**metadata, "hidden_params": _redacted_hidden_params(hidden_params)}
+        key: {**metadata, "hidden_params": redacted}
         for key in ("metadata", "litellm_metadata")
         if (metadata := _as_mapping(details.get(key))) is not None
         and (hidden_params := _as_mapping(metadata.get("hidden_params"))) is not None
-        and _hidden_params_carry_text(hidden_params)
+        and (redacted := _redacted_hidden_params(hidden_params)) != hidden_params
     }
 
 
