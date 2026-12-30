@@ -3643,8 +3643,6 @@ def test_mark_logging_complete_flags_by_stream_and_event(
         assert "async_failure_logged_attempt" not in logging_obj.model_call_details
 
 
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("concurrent", [False, True])
@@ -6714,9 +6712,7 @@ async def test_the_s3_callback_of_a_stream_logs_the_served_reply_a_logging_only_
 
     await logging_obj.dispatch_success_handlers(_chat_reply(_REPLY_WITH_PHONE), start_time=start, end_time=start)
 
-    stored: Final = TypeAdapter(dict[str, object]).validate_json(
-        await asyncio.to_thread(stored_bodies.get, timeout=10)
-    )
+    stored: Final = TypeAdapter(dict[str, object]).validate_json(await asyncio.to_thread(stored_bodies.get, timeout=10))
     assert _reply_text(stored["response"]) == _phone_masked(served_reply)
 
 
@@ -12009,6 +12005,46 @@ async def test_refused_tool_rounds_stay_on_the_row_but_out_of_the_answering_depl
     minute: Final = UsageCounter.for_deployment("answering", deployment, "tpm", "12-00")
     minute_tokens: Final = 145 + 19 if counts_cached_tokens else 105 + 19
     assert (routing.get_local(minute), limits.get_local(minute)) == (minute_tokens, minute_tokens)
+
+
+@pytest.mark.parametrize("bridged", [False, True])
+def test_a_refused_tool_loop_priced_per_second_pays_for_the_time_it_took(
+    monkeypatch: pytest.MonkeyPatch, bridged: bool
+) -> None:
+    from litellm.litellm_core_utils import litellm_logging as logging_module
+    from litellm.utils import _schedule_async_success_logging
+
+    started: Final = datetime.datetime(2026, 1, 1, 12, 0, tzinfo=datetime.timezone.utc)
+    rates: Final = {"input_cost_per_second": 0.01, "output_cost_per_second": 0.0}
+    monkeypatch.setitem(litellm.model_cost, "priced-deployment", {**rates, "litellm_provider": "anthropic"})
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.start_time = started
+    logging_obj.update_from_kwargs(
+        kwargs={},
+        optional_params={},
+        litellm_params={"metadata": {"model_info": {"id": "priced-deployment", **rates}}},
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    refused: Final = _upstream_messages_reply({"input_tokens": 100, "output_tokens": 5})
+    for elapsed_seconds in (1, 3, 4):
+        monkeypatch.setattr(
+            logging_module, "time", types.SimpleNamespace(time=lambda now=started.timestamp() + elapsed_seconds: now)
+        )
+        logging_obj.set_response_timing_metrics({"_response_ms": elapsed_seconds * 1000.0})
+        if bridged:
+            logging_obj.bridged_model_response = ModelResponse(
+                usage=Usage(prompt_tokens=100, completion_tokens=5, total_tokens=105),
+                _response_ms=elapsed_seconds * 1000.0,
+            )
+            logging_obj.bridged_model_response._hidden_params = {"response_cost": elapsed_seconds * 0.01}
+        _schedule_async_success_logging(logging_obj, refused, started, started, False)
+        logging_obj.record_tool_loop_reply(refused)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx([0.01, 0.02, 0.01])
+    assert logging_obj.discarded_reply_ms is None
 
 
 @pytest.mark.parametrize("custom_price_wins", [False, True])

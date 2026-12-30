@@ -433,6 +433,7 @@ class _ServedReply(NamedTuple):
     bridged: ModelResponse | None
     httpx_response: object
     cache_hit: bool
+    elapsed_ms: float
 
 
 class _DiscardedRound(NamedTuple):
@@ -1805,6 +1806,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._route_priced_cost: float | None = None
         self._upstream_charge: float | None = None
         self._tool_loop_replies: tuple[_ServedReply, ...] = ()
+        self.discarded_reply_ms: float | None = None
         self._route_prices: bool = False
 
         # Init Caching related details
@@ -4440,6 +4442,7 @@ class Logging(LiteLLMLoggingBaseClass):
             bridged=self.bridged_model_response,
             httpx_response=self._model_call_details_view.get("httpx_response"),
             cache_hit=self._model_call_details_view.get("cache_hit") is True,
+            elapsed_ms=(time.time() - (_timestamp_seconds(self.start_time) or time.time())) * 1000,
         )
 
     def record_tool_loop_reply(self, response: object) -> None:
@@ -4455,7 +4458,24 @@ class Logging(LiteLLMLoggingBaseClass):
             return None
         return None if usage is None else usage_with_service_tier(usage, served_service_tier(response, None))
 
-    def _discarded_round(self, discarded: _ServedReply) -> _DiscardedRound | None:
+    def _discarded_price(self, discarded: _ServedReply, reply_ms: float | None) -> UncachedPrice:
+        """Every other price ignores the time, so a price that moves with it is one per second."""
+        served_at: Final = self._price_without_recording(
+            discarded.response, cache_hit=discarded.cache_hit, ignore_stamped_cost=False
+        )
+        if reply_ms is None or discarded.cache_hit:
+            return served_at
+        timed: Final = self._price_for_duration(discarded.response, reply_ms)
+        return served_at if timed.cost == self._price_for_duration(discarded.response, 0.0).cost else timed
+
+    def _price_for_duration(self, response: object, reply_ms: float) -> UncachedPrice:
+        self.discarded_reply_ms = reply_ms
+        try:
+            return self._price_without_recording(response, cache_hit=False, ignore_stamped_cost=True)
+        finally:
+            self.discarded_reply_ms = None
+
+    def _discarded_round(self, discarded: _ServedReply, reply_ms: float | None) -> _DiscardedRound | None:
         usage: Final = self._discarded_usage(
             discarded.response if discarded.bridged is None or discarded.cache_hit else discarded.bridged
         )
@@ -4471,17 +4491,20 @@ class Logging(LiteLLMLoggingBaseClass):
             self.model_call_details["httpx_response"] = discarded.httpx_response
         with self.pricing_left_unrecorded():
             self.cost_breakdown = discarded.breakdown
-            price: Final = self._price_without_recording(
-                discarded.response, cache_hit=discarded.cache_hit, ignore_stamped_cost=False
-            )
+            price: Final = self._discarded_price(discarded, reply_ms)
         cost: Final = price.cost or 0.0
         breakdown: Final = price.cost_breakdown
         priced_by_breakdown: Final = breakdown is not None and math.isclose(breakdown.get("total_cost", 0.0), cost)
         return _DiscardedRound(usage, cost, min(_fixed_margin(breakdown), cost) if priced_by_breakdown else 0.0)
 
     def _discarded_rounds(self, replies: tuple[_ServedReply, ...]) -> tuple[ServedRound, ...]:
-        """The fixed margin is a per-request fee, so a tool loop pays it once however many replies it took."""
-        rounds: Final = tuple(each for each in map(self._discarded_round, replies) if each is not None)
+        """The fixed margin is a per-request fee, so a tool loop pays it once however many replies it took. A price per
+        second charges each reply the time since the one before it, so the loop pays for the time it took."""
+        ends: Final = tuple(reply.elapsed_ms for reply in replies)
+        durations: Final[tuple[float | None, ...]] = (
+            (None,) if len(ends) == 1 else tuple(max(0.0, end - start) for start, end in zip((0.0, *ends), ends))
+        )
+        rounds: Final = tuple(each for each in map(self._discarded_round, replies, durations) if each is not None)
         fee_payer: Final = next((index for index, each in enumerate(rounds) if each.fixed_margin), None)
         return tuple(
             (each.usage, each.cost if index == fee_payer else each.cost - each.fixed_margin)
