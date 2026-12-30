@@ -19,9 +19,11 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.clientside_credential_handler import UPSTREAM_BOUND_PARAMS
 from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
     filter_internal_params,
     prompt_management_callback_names,
     safe_deep_copy,
+    without,
 )
 from litellm.types.litellm_params import PROMPT_MANAGEMENT_APPLIED_FIELD
 from litellm.types.utils import CallTypes, CustomPricingLiteLLMParams
@@ -297,3 +299,37 @@ def completion_with_fallbacks(**kwargs: object) -> object:
                 verbose_logger.exception("Fallback attempt failed for model %s: %s", attempt.model, fallback_error)
                 last_error = fallback_error
         raise _all_attempts_failed(last_error) from last_error
+
+
+def context_window_fallback_target(request_kwargs: Mapping[str, object], model: object) -> str | None:
+    targets: Final = as_str_mapping(request_kwargs.get("context_window_fallback_dict"))
+    target: Final = targets.get(model) if targets is not None and isinstance(model, str) else None
+    return target if isinstance(target, str) else None
+
+
+def _context_window_fallback(
+    call: Callable[..., object], args: tuple[object, ...], request_kwargs: Mapping[str, object], target: str
+) -> tuple[_FallbackPlan, _FallbackAttempt]:
+    positional: Final[Mapping[str, object]] = inspect.signature(call).bind_partial(*args).arguments
+    plan: Final = _fallback_plan({**positional, **without(request_kwargs, "context_window_fallback_dict")})
+    request: Final = filter_internal_params(_REQUEST_KWARGS.validate_python(safe_deep_copy(dict(plan.base_kwargs))))
+    return plan, _FallbackAttempt(
+        model=target,
+        kwargs={**request, "model": target, "litellm_logging_obj": plan.logging_obj, FALLBACK_ATTEMPT_KWARG: True},
+    )
+
+
+async def acompletion_with_context_window_fallback(
+    call: Callable[..., object], args: tuple[object, ...], request_kwargs: Mapping[str, object], target: str
+) -> object:
+    plan, attempt = _context_window_fallback(call, args, request_kwargs, target)
+    return add_fallback_headers_to_response(response=await _fallback_response(plan, attempt), attempted_fallbacks=1)
+
+
+def completion_with_context_window_fallback(
+    call: Callable[..., object], args: tuple[object, ...], request_kwargs: Mapping[str, object], target: str
+) -> object:
+    _, attempt = _context_window_fallback(call, args, request_kwargs, target)
+    return add_fallback_headers_to_response(
+        response=_completion_with_pre_call_hooks(attempt.kwargs), attempted_fallbacks=1
+    )
