@@ -407,6 +407,8 @@ async def _with_outputs_a_reachable_route_returns(
         return tuple(reachable_bodies)
     if not _router_serves(route) or _gets_a_session_id(request, request_body):
         return tuple(reachable_bodies)
+    if _proxy_sets_the_endpoint(models, request_body, valid_token, llm_router):
+        return tuple(reachable_bodies)
     from litellm.proxy.hooks.parallel_request_limiter_v3 import resolve_returned_outputs
     from litellm.proxy.litellm_pre_call_utils import caller_alias_target
     from litellm.proxy.proxy_server import proxy_config
@@ -443,6 +445,29 @@ async def _with_outputs_a_reachable_route_returns(
     ):
         return tuple(reachable_bodies)
     return tuple(_with_one_output(body, outputs) for body in reachable_bodies)
+
+
+def _proxy_sets_the_endpoint(
+    models: Sequence[object], request_body: Mapping[str, object], valid_token: UserAPIKeyAuth, llm_router: Router
+) -> bool:
+    from litellm.proxy.litellm_pre_call_utils import caller_alias_target, model_config_credential_name
+    from litellm.proxy.proxy_server import user_api_base
+
+    if user_api_base:
+        return True
+    credential_names: Final = (
+        model_config_credential_name(
+            {**request_body, "model": caller_alias_target(model, valid_token, llm_router)},
+            valid_token,
+            model,
+            llm_router,
+        )
+        for model in models
+        if isinstance(model, str)
+    )
+    return any(
+        bool(CredentialAccessor.get_credential_values(name).get("api_base")) for name in credential_names if name
+    )
 
 
 def _path_models(path_params: Mapping[str, object] | None) -> tuple[str, ...]:

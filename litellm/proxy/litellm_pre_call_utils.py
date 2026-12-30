@@ -5131,56 +5131,12 @@ def _apply_credential_overrides_from_model_config(
     5. Team default override (defaultconfig)
     6. Deployment default (no action needed)
     """
-    # Feature flag gate — disabled by default, opt in with litellm.enable_model_config_credential_overrides = True
-    if not litellm.enable_model_config_credential_overrides:
-        return
-
-    # Respect clientside credentials — highest precedence
-    fields: Final = _REQUEST_FIELDS.validate_python(data)
-    caller_api_key: Final = fields.get("api_key")
-    if not is_blank_credential(fields.get("api_base")):
-        return
-    if not is_blank_credential(caller_api_key) and not is_whitespace_only(caller_api_key):
-        return
-
-    model_name: Final = data.get("model")
-    if not model_name:
-        return
-
-    project_metadata: Final = user_api_key_dict.project_metadata or {}
-    team_metadata: Final = user_api_key_dict.team_metadata or {}
-
-    project_model_config: Final = project_metadata.get("model_config")
-    team_model_config: Final = team_metadata.get("model_config")
-
-    if not project_model_config and not team_model_config:
-        return
-
-    # Extract provider hint from model name (e.g. "azure/gpt-4" -> "azure").
-    # When the user-facing name has no provider prefix, fall back to the
-    # deployment's litellm_params so multi-provider defaultconfig entries
-    # don't silently match the first dict key (#27516).
-    provider: str | None = None
-    if "/" in model_name:
-        provider = model_name.split("/", 1)[0]
-    elif llm_router is not None:
-        provider = _resolve_provider_from_deployment(
-            llm_router=llm_router,
-            model_name=model_name,
-            pre_alias_model_name=pre_alias_model_name,
-        )
-
-    credential_name: Final = _resolve_credential_from_model_config(
-        model_name=model_name,
-        project_model_config=project_model_config,
-        team_model_config=team_model_config,
-        pre_alias_model_name=pre_alias_model_name,
-        provider=provider,
-    )
-
+    credential_name: Final = model_config_credential_name(data, user_api_key_dict, pre_alias_model_name, llm_router)
     if not credential_name:
         return
 
+    fields: Final = _REQUEST_FIELDS.validate_python(data)
+    caller_api_key: Final = fields.get("api_key")
     credential_values: Final = CredentialAccessor.get_credential_values(credential_name)
     if not credential_values:
         _safe_cred = str(credential_name).replace("\n", "").replace("\r", "")
@@ -5207,13 +5163,69 @@ def _apply_credential_overrides_from_model_config(
         if key in credential_values and is_blank_credential(fields.get(key)):
             data[key] = credential_values[key]
 
-    _safe_model: Final = str(model_name).replace("\n", "").replace("\r", "")
+    _safe_model: Final = str(data.get("model")).replace("\n", "").replace("\r", "")
     _safe_cred = str(credential_name).replace("\n", "").replace("\r", "")
     verbose_proxy_logger.debug(
         "Applied credential override '%s' for model '%s'",
         _safe_cred,
         _safe_model,
     )
+
+
+def model_config_credential_name(
+    data: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+    pre_alias_model_name: str | None = None,
+    llm_router: Router | None = None,
+) -> str | None:
+    # Feature flag gate — disabled by default, opt in with litellm.enable_model_config_credential_overrides = True
+    if not litellm.enable_model_config_credential_overrides:
+        return None
+
+    # Respect clientside credentials — highest precedence
+    fields: Final = _REQUEST_FIELDS.validate_python(data)
+    caller_api_key: Final = fields.get("api_key")
+    if not is_blank_credential(fields.get("api_base")):
+        return None
+    if not is_blank_credential(caller_api_key) and not is_whitespace_only(caller_api_key):
+        return None
+
+    model_name: Final = data.get("model")
+    if not isinstance(model_name, str) or not model_name:
+        return None
+
+    project_metadata: Final = user_api_key_dict.project_metadata or {}
+    team_metadata: Final = user_api_key_dict.team_metadata or {}
+
+    project_model_config: Final = project_metadata.get("model_config")
+    team_model_config: Final = team_metadata.get("model_config")
+
+    if not project_model_config and not team_model_config:
+        return None
+
+    # Extract provider hint from model name (e.g. "azure/gpt-4" -> "azure").
+    # When the user-facing name has no provider prefix, fall back to the
+    # deployment's litellm_params so multi-provider defaultconfig entries
+    # don't silently match the first dict key (#27516).
+    provider: str | None = None
+    if "/" in model_name:
+        provider = model_name.split("/", 1)[0]
+    elif llm_router is not None:
+        provider = _resolve_provider_from_deployment(
+            llm_router=llm_router,
+            model_name=model_name,
+            pre_alias_model_name=pre_alias_model_name,
+        )
+
+    credential_name: Final = _resolve_credential_from_model_config(
+        model_name=model_name,
+        project_model_config=project_model_config,
+        team_model_config=team_model_config,
+        pre_alias_model_name=pre_alias_model_name,
+        provider=provider,
+    )
+
+    return credential_name or None
 
 
 def _resolve_provider_from_deployment(
