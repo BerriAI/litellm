@@ -131,6 +131,24 @@ def _embedding_item(response: _SupportsEmbeddingData, index: int) -> object:
     return response.data[index]
 
 
+def _embedding_index(row: object) -> object:
+    fields: Final = as_str_mapping(row)
+    return fields.get("index") if fields is not None else getattr(row, "index", None)
+
+
+def embedding_row_positions(response: _SupportsEmbeddingData) -> Sequence[int]:
+    """Map each input to its response row when the provider supplies a complete permutation of indices."""
+    order: Final = range(len(response.data))
+    positions: Final = {
+        index: position
+        for position, row in enumerate(response.data)
+        if type(index := _embedding_index(row)) is int and index in order
+    }
+    if len(positions) != len(order):
+        return order
+    return tuple(positions[index] for index in order)
+
+
 def _embedding_fields(embedding_response: object) -> _SupportsFieldLookup:
     mapping: Final = as_str_mapping(embedding_response)
     if mapping is not None and isinstance(embedding_response, dict):
@@ -1517,8 +1535,11 @@ class Cache:
         input: str,
         kwargs: dict[str, object],
         idx_in_result_data: int = 0,
+        *,
+        input_index: int | None = None,
     ) -> tuple[str, dict[str, object], dict[str, object]]:
-        preset_cache_key: Final = self.get_cache_key(**kwargs_for_input(kwargs, input, idx_in_result_data))
+        position: Final = idx_in_result_data if input_index is None else input_index
+        preset_cache_key: Final = self.get_cache_key(**kwargs_for_input(kwargs, input, position))
         kwargs["cache_key"] = preset_cache_key
         embedding_response: Final = _embedding_item(result, idx_in_result_data)
 
@@ -1570,6 +1591,7 @@ class Cache:
                     )
                     return
 
+                rows: Final = embedding_row_positions(result)
                 # set default ttl if not set
                 if self.ttl is not None:
                     kwargs["ttl"] = self.ttl
@@ -1581,7 +1603,7 @@ class Cache:
                             cache_key,
                             cached_data,
                             kwargs,
-                        ) = self.add_embedding_response_to_cache(result, i, kwargs, idx)
+                        ) = self.add_embedding_response_to_cache(result, i, kwargs, rows[idx], input_index=idx)
                         cache_list.append((cache_key, cached_data))
                 elif isinstance(kwargs["input"], str):
                     cache_key, cached_data, kwargs = self.add_embedding_response_to_cache(

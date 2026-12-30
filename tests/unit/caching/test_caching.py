@@ -3451,6 +3451,29 @@ async def test_multi_input_embedding_with_litellm_params_caches_each_input_under
 
 
 @pytest.mark.asyncio
+async def test_reordered_rows_keep_their_usage_and_the_input_specific_embedding_options() -> None:
+    cache: Final = Cache(type="local")
+    model: Final = "gemini/gemini-embedding-001"
+    settings: Final = [{"outputDimensionality": 1}, {"outputDimensionality": 2}]
+    response: Final = EmbeddingResponse(
+        model=model,
+        data=[
+            Embedding(embedding=[2.0, 3.0], index=1, object="embedding"),
+            Embedding(embedding=[1.0], index=0, object="embedding"),
+        ],
+        item_usage=(Usage(prompt_tokens=8), Usage(prompt_tokens=3)),
+    )
+    await cache.async_add_cache_pipeline(
+        response, model=model, input=["same", "same"], extra_body={"requests": settings}
+    )
+
+    entries: Final = [
+        await cache.async_get_cache(model=model, input="same", extra_body={"requests": [item]}) for item in settings
+    ]
+    assert [(entry["embedding"], entry["prompt_tokens"]) for entry in entries] == [([1.0], 3), ([2.0, 3.0], 8)]
+
+
+@pytest.mark.asyncio
 async def test_local_embedding_cache_refresh_restarts_entry_lifetime_from_request_ttl() -> None:
     clock: Final = _ManualClock(1_000_000.0)
     cache: Final = Cache(type="local")

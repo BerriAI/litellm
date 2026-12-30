@@ -66,7 +66,13 @@ from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm import CustomLLM
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.types.caching import EMBEDDING_CACHE_FORMAT_VERSION
-from litellm.types.utils import ChatCompletionTokenLogprob, Choices, Message, PromptTokensDetailsWrapper, RebuiltStreamLogprobs
+from litellm.types.utils import (
+    ChatCompletionTokenLogprob,
+    Choices,
+    Message,
+    PromptTokensDetailsWrapper,
+    RebuiltStreamLogprobs,
+)
 from litellm.utils import token_counter
 from types import MappingProxyType
 from litellm.litellm_core_utils.hidden_params import served_from_cache
@@ -2870,6 +2876,41 @@ async def test_partial_embedding_cache_hit_sends_only_misses_and_keeps_input_ord
     assert [item["embedding"] for item in repeat.data] == [[float(len(text))] for text in mixed_input]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("permutation", [True, False], ids=["reversed", "duplicate-index"])
+async def test_embedding_cache_matches_out_of_order_rows_by_input_index(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, permutation: bool
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        texts: Final = json.loads(request.content)["input"]
+        rows: Final = [
+            {"object": "embedding", "index": i if permutation else 0, "embedding": [float(len(text))]}
+            for i, text in enumerate(texts)
+        ]
+        return httpx.Response(200, json={"model": "m", "object": "list", "data": rows[::-1] if permutation else rows})
+
+    route: Final = respx_mock.post("https://example.test/v1/embeddings").mock(side_effect=respond)
+
+    async def embed(texts: list[str]) -> EmbeddingResponse:
+        result: Final = await aembedding(
+            model="openai_like/m", input=texts, api_base="https://example.test/v1", api_key="<API_KEY>"
+        )
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        return result
+
+    await embed(["aa", "bbbb"])
+    mixed: Final = await embed(["bbbb", "c", "ddd", "aa"])
+    repeated: Final = await embed(["ddd", "c", "aa", "bbbb"])
+
+    assert [json.loads(call.request.content)["input"] for call in route.calls] == [["aa", "bbbb"], ["c", "ddd"]]
+    assert [(row["index"], row["embedding"]) for row in mixed.data] == [(0, [4.0]), (1, [1.0]), (2, [3.0]), (3, [2.0])]
+    assert [row["embedding"] for row in repeated.data] == [[3.0], [1.0], [2.0], [4.0]]
+
+
 def _gemini_echoes_output_dimensionality(respx_mock: respx.MockRouter) -> respx.Route:
     """Gemini answers each request with that request's ``outputDimensionality`` as its embedding."""
 
@@ -3116,6 +3157,23 @@ def _rewrite_stored_embeddings(
         "cache_dict",
         {key: {**entry, "response": rewrite(dict(entry["response"]))} for key, entry in store.items()},
     )
+
+
+@pytest.mark.asyncio
+async def test_async_embedding_refetches_a_misassigned_version_two_vector(
+    length_embedder: _LengthEmbedder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await litellm.aembedding(model=_EMBEDDER_MODEL, input=["aa", "bbbb"])
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    _rewrite_stored_embeddings(monkeypatch, lambda entry: {**entry, "format_version": 2, "embedding": [2.0]})
+
+    refreshed: Final = await litellm.aembedding(model=_EMBEDDER_MODEL, input=["bbbb"])
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    repeated: Final = await litellm.aembedding(model=_EMBEDDER_MODEL, input=["bbbb"])
+
+    assert [item["embedding"] for item in refreshed.data] == [[4.0]]
+    assert [item["embedding"] for item in repeated.data] == [[4.0]]
+    assert length_embedder.provider_calls == (["aa", "bbbb"], ["bbbb"])
 
 
 _KNOWN_STORED_ENTRY: Final = MappingProxyType(

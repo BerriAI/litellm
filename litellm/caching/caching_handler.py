@@ -32,6 +32,7 @@ from litellm.caching import InMemoryCache
 from litellm.caching.caching import (
     S3Cache,
     SerializedResponse,
+    embedding_row_positions,
     has_per_input_extra_body,
     kwargs_for_input,
     prompt_is_filled_after_the_cache_lookup,
@@ -1119,7 +1120,7 @@ class LLMCachingHandler:
             return embedding_response
 
         cached: Final = _caching_handler_response.final_embedding_cached_response
-        fresh_items: Final = iter(embedding_response.data or ())
+        fresh_rows: Final = iter(embedding_row_positions(embedding_response))
         merged_usage: Final = (
             self.combine_usage(usage1=cached.usage, usage2=embedding_response.usage)
             if cached.usage is not None and embedding_response.usage is not None
@@ -1131,7 +1132,9 @@ class LLMCachingHandler:
             data=[
                 item
                 if item is not None
-                else Embedding(embedding=next(fresh_items)["embedding"], index=position, object="embedding")
+                else Embedding(
+                    embedding=embedding_response.data[next(fresh_rows)]["embedding"], index=position, object="embedding"
+                )
                 for position, item in enumerate(cached.data)
             ],
             usage=merged_usage,
