@@ -4,21 +4,19 @@ from functools import partial
 from typing import Final
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from litellm.constants import IMAGE_CALL_TYPES
 from litellm.exceptions import (
     ContentPolicyViolationError,
     UnprocessableEntityError,
     error_response_without_credentials,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, map_finish_reason
-from litellm.types.utils import ImageResponse, Usage
+from litellm.types.utils import ImageResponse
 
 _REASONS_WITHOUT_A_POLICY_VERDICT: Final = frozenset({"NO_IMAGE", "IMAGE_OTHER", "OTHER", "LANGUAGE"})
 _REFUSALS_GOOGLE_DOES_NOT_CHARGE: Final = frozenset({"IMAGE_RECITATION"})
 _ERROR_DOCS_URL: Final = "https://docs.litellm.ai/docs"
-_ATTEMPT_USAGES: Final = TypeAdapter(tuple[tuple[Usage, float], ...])
 
 
 class UnservedImageError(UnprocessableEntityError):
@@ -84,14 +82,6 @@ def billed_deployment_tokens(kwargs: Mapping[str, object]) -> BilledDeploymentTo
     if deployment_name is None or not isinstance(deployment_id, (str, int)):
         return None
     return BilledDeploymentTokens(str(deployment_id), deployment_name, tokens)
-
-
-def tokens_of_image_answers_billed_on_failure(kwargs: object) -> int:
-    fields: Final = as_str_mapping(kwargs) or {}
-    if fields.get("call_type") not in IMAGE_CALL_TYPES:
-        return 0
-    carried: Final = _ATTEMPT_USAGES.validate_python(fields.get("failed_attempts_billed_on_success", ()))
-    return sum(usage.total_tokens for usage, _ in carried)
 
 
 class _Candidate(BaseModel):
