@@ -8,7 +8,7 @@ import logging
 import time
 import traceback
 from collections.abc import Callable, Iterator, Mapping
-from functools import partial
+from functools import partial, reduce
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, Optional
 from unittest.mock import MagicMock, patch
@@ -5130,6 +5130,62 @@ def test_gigachat_auth_url_with_the_requests_own_credentials_is_admitted_under_t
         )
         is True
     )
+
+
+def _fallback_chain(length: int, tail: Mapping[str, object]) -> Mapping[str, object]:
+    return reduce(
+        lambda target, _: {"model": "openai/backup", "fallbacks": [target]},
+        range(length - 1),
+        {"model": "openai/backup", **tail},
+    )
+
+
+def _fallback_chains_in_stages(stages: int, length: int, tail: Mapping[str, object]) -> Mapping[str, object]:
+    return reduce(
+        lambda inner, _: {
+            "model_list": [
+                {
+                    "model_name": "backup",
+                    "litellm_params": {"model": "openai/backup", "fallbacks": [_fallback_chain(length, inner)]},
+                }
+            ]
+        },
+        range(stages - 1),
+        tail,
+    )
+
+
+@pytest.mark.timeout(10, method="thread")
+@pytest.mark.parametrize(
+    ("tail", "admitted"),
+    ((MappingProxyType({}), True), (MappingProxyType({"gigachat_auth_url": _CALLER_TOKEN_URL}), False)),
+    ids=("no token URL", "token URL at the deepest fallback without its own key"),
+)
+def test_deeply_nested_user_config_fallbacks_get_their_gigachat_verdict_promptly(
+    tail: Mapping[str, object], admitted: bool
+) -> None:
+    deployment: Final = {
+        "model": "openai/backup",
+        "api_key": "caller-credentials",
+        "fallbacks": [_fallback_chain(8, _fallback_chains_in_stages(3, 8, tail))],
+    }
+    request_body: Final = {
+        "model": "backup",
+        "user_config": {"model_list": [{"model_name": "backup", "litellm_params": deployment}]},
+    }
+    check: Final = partial(
+        is_request_body_safe,
+        request_body=request_body,
+        general_settings={"allow_client_side_credentials": True},
+        llm_router=None,
+        model="backup",
+    )
+
+    if admitted:
+        assert check() is True
+        return
+    with pytest.raises(ValueError, match="gigachat_auth_url must also send its own api_key or gigachat_access_token"):
+        _ = check()
 
 
 @pytest.mark.parametrize("allow_client_side_credentials", [False, True])

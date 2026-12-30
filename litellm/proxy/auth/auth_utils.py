@@ -1482,10 +1482,16 @@ def _with_nested_gigachat_levels(
     sources: Final = (level, *inherited)
     yield level, sources
     yield from ((nested, (nested, *sources)) for nested in _nested_configs(level))
-    for target in _fallback_target_params_in(level):
-        yield from _with_nested_gigachat_levels(target, (), depth + 1)
     for deployment in _deployment_params_in(level.get("model_list")):
-        yield from _with_nested_gigachat_levels(deployment, sources, depth + 1)
+        yield from _gigachat_call_levels(deployment, sources, depth + 1)
+
+
+def _gigachat_call_levels(
+    call: Mapping[str, object], inherited: tuple[Mapping[str, object], ...], depth: int = 0
+) -> Iterator[_GigachatLevel]:
+    yield from _with_nested_gigachat_levels(call, inherited, depth)
+    for target in _fallback_target_params_in(call):
+        yield from _with_nested_gigachat_levels(target, (), depth + 1)
 
 
 def _user_config_gigachat_levels(request_body: Mapping[str, object]) -> Iterator[_GigachatLevel]:
@@ -1494,16 +1500,16 @@ def _user_config_gigachat_levels(request_body: Mapping[str, object]) -> Iterator
         return
     defaults: Final = _coerce_metadata_to_dict(user_config.get("default_litellm_params"))
     if defaults is not None:
-        yield from _with_nested_gigachat_levels(defaults, ())
+        yield from _gigachat_call_levels(defaults, ())
     inherited: Final = () if defaults is None else (defaults,)
     for target in _iter_user_config_fallback_targets(user_config):
         yield from _with_nested_gigachat_levels(target, inherited)
     for params in _deployment_params_in(user_config.get("model_list")):
-        yield from _with_nested_gigachat_levels(params, inherited)
+        yield from _gigachat_call_levels(params, inherited)
 
 
 def _gigachat_levels(request_body: Mapping[str, object]) -> Iterator[_GigachatLevel]:
-    yield from _with_nested_gigachat_levels(request_body, ())
+    yield from _gigachat_call_levels(request_body, ())
     override: Final = _coerce_metadata_to_dict(request_body.get("router_settings_override"))
     for target in () if override is None else _fallback_target_params_in(override):
         yield from _with_nested_gigachat_levels(target, (), 1)
