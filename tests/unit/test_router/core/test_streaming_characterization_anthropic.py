@@ -192,13 +192,20 @@ async def test_an_error_frame_after_content_is_forwarded_without_fallback(
     assert host.deployments_called() == ["a"]
 
 
+@pytest.mark.parametrize(
+    "error_type,message",
+    (
+        ("invalid_request_error", "bad request"),
+        ("request_too_large", "Request bodies must be at most 64 MiB."),
+    ),
+)
 async def test_a_non_retriable_error_frame_is_forwarded_even_with_a_fallback(
-    make_core: MakeCore, host: ScriptedHost
+    make_core: MakeCore, host: ScriptedHost, error_type: str, message: str
 ) -> None:
-    frame = error_frame("invalid_request_error", "bad request")
+    frame = error_frame(error_type, message)
     host.answer("openai/a", anthropic_stream(MESSAGE_START, frame))
     host.answer("openai/b", fallback_ok())
-    core = make_core(model_list=GROUPS_AB, fallbacks=[{"a": ["b"]}], num_retries=0)
+    core = make_core(model_list=GROUPS_AB, fallbacks=[{"a": ["b"]}], num_retries=2)
     frames = await collect_bytes(await open_stream(core))
     assert frames == [MESSAGE_START, frame]
     assert host.deployments_called() == ["a"]

@@ -47,6 +47,7 @@ from litellm.responses.streaming_iterator import (
     ResponsesWebSocketStreaming,
     SyncResponsesAPIStreamingIterator,
     _status_code_for_error_fields,
+    stream_error_status_and_message,
 )
 from litellm.utils import ProviderConfigManager
 from litellm.types.utils import StandardLoggingPayload
@@ -153,6 +154,61 @@ async def test_streamed_flex_outage_raises_rate_limit_like_the_non_streamed_path
     assert raised.value.status_code == 429, raised.value
     assert isinstance(raised.value.original_exception, litellm.RateLimitError), raised.value.original_exception
     assert "Flex processing is temporarily unavailable" in str(raised.value.original_exception)
+
+
+REQUEST_BODY_SIZE_MESSAGE: Final = (
+    "Request bodies must be at most 64 MiB. Please reduce the length of the messages or attachments, or run compaction."
+)
+CONTEXT_WINDOW_MESSAGE: Final = "Your input exceeds the context window of this model. Please adjust your input and try again."
+
+
+def _single_failed_event_sse(error: Mapping[str, str]) -> str:
+    event: Final = {
+        "type": "response.failed",
+        "sequence_number": 0,
+        "response": {"id": "resp_body_size", "object": "response", "status": "failed", "error": dict(error)},
+    }
+    return f"event: response.failed\ndata: {json.dumps(event, separators=(',', ':'))}\n\n"
+
+
+@pytest.mark.asyncio
+async def test_streamed_request_body_size_failure_is_a_413_not_a_context_window_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An OpenAI-compatible provider that rejects a request body over its byte limit with a response.failed
+    event coded context_length_exceeded must not raise ContextWindowExceededError, since a model with a larger
+    context window cannot take that body either (litellm#60584)."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    sse: Final = _single_failed_event_sse({"code": "context_length_exceeded", "message": REQUEST_BODY_SIZE_MESSAGE})
+    async_client: Final = AsyncHTTPHandler(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, headers={"content-type": "text/event-stream"}, text=sse)
+        )
+    )
+    try:
+        stream: Final = await litellm.aresponses(
+            model="openai/gpt-5", input="hi", stream=True, api_key="sk-test", client=async_client
+        )
+        with pytest.raises(litellm.BadRequestError) as raised:
+            _ = [event async for event in stream]
+    finally:
+        await async_client.close()
+    assert not isinstance(raised.value, (litellm.ContextWindowExceededError, MidStreamFallbackError)), raised.value
+    assert raised.value.status_code == 413
+    assert raised.value.code == "context_length_exceeded"
+    assert REQUEST_BODY_SIZE_MESSAGE in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "message,status",
+    ((REQUEST_BODY_SIZE_MESSAGE, 413), (CONTEXT_WINDOW_MESSAGE, 400)),
+)
+def test_stream_error_status_for_context_length_code_follows_the_message(message: str, status: int) -> None:
+    assert stream_error_status_and_message({"code": "context_length_exceeded", "message": message}) == (
+        status,
+        message,
+    )
 
 
 @pytest.mark.parametrize("provider", ("openai", "azure", "bedrock"))

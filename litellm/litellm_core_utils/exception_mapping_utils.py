@@ -476,8 +476,12 @@ _REQUEST_BODY_SIZE_ERROR_MARKERS: Final = (
     "request body too large",
     "request entity too large",
     "payload too large",
-    "content too large",
 )
+
+
+def is_request_body_size_error_message(error_str: str) -> bool:
+    lowered: Final = error_str.lower()
+    return any(marker in lowered for marker in _REQUEST_BODY_SIZE_ERROR_MARKERS)
 
 
 def _is_http_413_request_body_size_error(original_exception: object, error_str: str) -> bool:
@@ -487,10 +491,7 @@ def _is_http_413_request_body_size_error(original_exception: object, error_str: 
     was not exceeded (litellm#60584). Such a byte-size rejection must not be mapped to
     ContextWindowExceededError, which would trigger context_window_fallbacks.
     """
-    if getattr(original_exception, "status_code", None) != 413:
-        return False
-    lowered: Final = error_str.lower()
-    return any(marker in lowered for marker in _REQUEST_BODY_SIZE_ERROR_MARKERS)
+    return getattr(original_exception, "status_code", None) == 413 and is_request_body_size_error_message(error_str)
 
 
 def _map_openai_exception(
@@ -733,7 +734,7 @@ def _map_openai_exception(
             response=_upstream_reply(response, 500),
         )
     elif hasattr(original_exception, "status_code"):
-        if original_exception.status_code == 400:
+        if original_exception.status_code == 400 or _is_http_413_request_body_size_error(original_exception, error_str):
             raise BadRequestError(
                 message=f"{exception_provider} - {message}",
                 llm_provider=custom_llm_provider,

@@ -65,7 +65,11 @@ from litellm.litellm_core_utils.core_helpers import (
     set_response_cost_in_hidden_params,
     stamp_litellm_bill_on_usage,
 )
-from litellm.litellm_core_utils.exception_mapping_utils import mapped_stream_exception, with_deployment_debug_info
+from litellm.litellm_core_utils.exception_mapping_utils import (
+    is_request_body_size_error_message,
+    mapped_stream_exception,
+    with_deployment_debug_info,
+)
 from litellm.litellm_core_utils.internal_call_metadata import (
     is_background_response,
     requests_background,
@@ -385,9 +389,15 @@ def _status_code_for_error_fields(error_type: str | None, error_code: str | None
     return next((status for status in map(_status_code_for_error_field, fields) if status is not None), 500)
 
 
+def _status_code_for_error_event(message: str, error_type: str | None, error_code: str | None) -> int:
+    if is_request_body_size_error_message(message):
+        return 413
+    return _status_code_for_error_fields(error_type, error_code)
+
+
 def stream_error_status_and_message(error_obj: object) -> tuple[int, str]:
     message, error_type, error_code = _error_event_fields(error_obj)
-    return _status_code_for_error_fields(error_type, error_code), message
+    return _status_code_for_error_event(message, error_type, error_code), message
 
 
 def _provider_error_fields(error_obj: object) -> Mapping[str, object]:
@@ -406,7 +416,7 @@ def map_stream_error_to_exception(
     from litellm.llms.base_llm.chat.transformation import BaseLLMException
 
     error_message, error_type, error_code = _error_event_fields(error_obj)
-    status_code: Final = _status_code_for_error_fields(error_type, error_code)
+    status_code: Final = _status_code_for_error_event(error_message, error_type, error_code)
     error_fields: Final = {"message": error_message, "type": error_type, "code": error_code}
     provider_exception: Final = BaseLLMException(
         status_code=status_code,
