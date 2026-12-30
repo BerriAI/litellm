@@ -198,7 +198,6 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     ModifyResponseException,
     is_guardrail_intervention,
-    is_user_defined_guardrail,
     merged_guardrail_entries,
     own_hooks_read_request_text,
     runs_through_apply_guardrail,
@@ -1142,10 +1141,10 @@ def _listed_from_the_request(
 ) -> bool:
     if runs_through_apply_guardrail(guardrail, call_type):
         return guardrail.records_own_guardrail_information or (
-            (not guardrail.use_native_during_call_hook or is_user_defined_guardrail(guardrail))
+            (not guardrail.use_native_during_call_hook or not _ships_with_litellm(type(guardrail)))
             and guardrail.should_run_guardrail(data=data, event_type=GuardrailEventHooks.during_call) is True
         )
-    return is_user_defined_guardrail(guardrail) or (
+    return not _ships_with_litellm(type(guardrail)) or (
         guardrail.use_native_lifecycle_hooks
         and own_hooks_read_request_text(guardrail, call_type)
         and _scans_requests(guardrail, data)

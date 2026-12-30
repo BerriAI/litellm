@@ -132,13 +132,6 @@ _STATE_CALL_TYPES: Final[frozenset[str]] = frozenset(
 _DECISION_INPUT_CALL_TYPES: Final[frozenset[str]] = frozenset((CallTypes.decisions.value, CallTypes.adecisions.value))
 
 
-_SHIPPED_GUARDRAIL_MODULES: Final = ("litellm.", "litellm_enterprise.")
-
-
-def is_user_defined_guardrail(guardrail: "CustomGuardrail") -> bool:
-    return not type(guardrail).__module__.startswith(_SHIPPED_GUARDRAIL_MODULES)
-
-
 def own_hooks_read_request_text(guardrail: "CustomGuardrail", call_type: str | None) -> bool:
     if call_type in _STATE_CALL_TYPES:
         return not guardrail.own_hooks_skip_state
