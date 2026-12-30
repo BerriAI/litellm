@@ -267,7 +267,7 @@ def _gemini_assistant_image_file_ids(value: object) -> Iterator[str]:
             yield url
 
 
-def _gemini_responses_input_file_id(fields: Mapping[str, object]) -> str | None:
+def _responses_input_media_file_id(fields: Mapping[str, object]) -> str | None:
     from litellm.responses.litellm_completion_transformation.transformation import decode_responses_media
 
     if fields.get("type") == "input_file" and isinstance(fields.get("file_id"), str) and fields.get("file_id"):
@@ -276,11 +276,10 @@ def _gemini_responses_input_file_id(fields: Mapping[str, object]) -> str | None:
         part: Final = decode_responses_media(fields)
     except ValidationError:
         return None
-    file_id: Final = _chat_message_file_id(part, "user")
-    return file_id if file_id is not None and file_id.startswith(GEMINI_FILES_API_URI_PREFIXES) else None
+    return _chat_message_file_id(part, "user")
 
 
-def _gemini_file_ids_from_responses_input(input_data: object) -> Iterator[str]:
+def _media_file_ids_from_responses_input(input_data: object) -> Iterator[str]:
     from litellm.responses.litellm_completion_transformation.transformation import (
         TOOL_CALL_OUTPUT_ITEM_TYPES,
         tool_output_to_chat_content,
@@ -292,12 +291,12 @@ def _gemini_file_ids_from_responses_input(input_data: object) -> Iterator[str]:
     for item in items:
         if (fields := as_str_mapping(item)) is None:
             continue
-        if (file_id := _gemini_responses_input_file_id(fields)) is not None:
+        if (file_id := _responses_input_media_file_id(fields)) is not None:
             yield file_id
         if (content := as_object_list(fields.get("content"))) is not None:
             for content_part in content:
                 if (part_fields := as_str_mapping(content_part)) is not None and (
-                    file_id := _gemini_responses_input_file_id(part_fields)
+                    file_id := _responses_input_media_file_id(part_fields)
                 ) is not None:
                     yield file_id
         if (
@@ -316,6 +315,72 @@ def _gemini_file_ids_from_responses_input(input_data: object) -> Iterator[str]:
                 file_id = _chat_message_file_id(part, "tool")
                 if file_id is not None:
                     yield file_id
+
+
+_GENERATE_CONTENT_CALL_TYPES: Final = (CallTypes.agenerate_content.value, CallTypes.agenerate_content_stream.value)
+_GENERATE_CONTENT_FIELDS: Final = ("contents", "systemInstruction", "system_instruction")
+_GENAI_FILE_DATA_FIELDS: Final = ("fileData", "file_data")
+_GENAI_FILE_URI_FIELDS: Final = ("fileUri", "file_uri")
+_GENAI_FUNCTION_RESPONSE_FIELDS: Final = ("functionResponse", "function_response")
+_ANTHROPIC_SOURCE_BLOCK_TYPES: Final = ("image", "document")
+
+
+def _one_or_many(value: object) -> Sequence[object]:
+    single: Final = as_str_mapping(value)
+    return (single,) if single is not None else as_object_list(value) or ()
+
+
+def _child_items(value: object, field: str) -> Sequence[object]:
+    return _one_or_many((as_str_mapping(value) or {}).get(field))
+
+
+def _genai_file_data_uris(part: Mapping[str, object]) -> Iterator[str]:
+    file_data: Final = tuple(map(as_str_mapping, map(part.get, _GENAI_FILE_DATA_FIELDS)))
+    uris: Final = chain.from_iterable(map((data or {}).get, _GENAI_FILE_URI_FIELDS) for data in file_data)
+    return (uri for uri in uris if isinstance(uri, str) and uri)
+
+
+def _genai_part_file_uris(part: object) -> Iterator[str]:
+    fields: Final = as_str_mapping(part) or {}
+    response_parts: Final = chain.from_iterable(
+        _child_items(fields.get(field), "parts") for field in _GENAI_FUNCTION_RESPONSE_FIELDS
+    )
+    return chain.from_iterable(map(_genai_file_data_uris, (fields, *filter(None, map(as_str_mapping, response_parts)))))
+
+
+def _generate_content_file_ids(request: Mapping[str, object]) -> tuple[str, ...]:
+    contents: Final = chain.from_iterable(_one_or_many(request.get(field)) for field in _GENERATE_CONTENT_FIELDS)
+    parts: Final = chain.from_iterable(_child_items(content, "parts") for content in contents)
+    return tuple(chain.from_iterable(map(_genai_part_file_uris, parts)))
+
+
+def _interaction_parts(interaction_input: object) -> tuple[object, ...]:
+    items: Final = _one_or_many(interaction_input)
+    return (*items, *chain.from_iterable(_child_items(item, "content") for item in items))
+
+
+def _uri_of(part: object) -> str | None:
+    uri: Final = (as_str_mapping(part) or {}).get("uri")
+    return uri if isinstance(uri, str) and uri else None
+
+
+def _anthropic_source_url(block: Mapping[str, object]) -> str | None:
+    source: Final = as_str_mapping(block.get("source")) if block.get("type") in _ANTHROPIC_SOURCE_BLOCK_TYPES else None
+    url: Final = source.get("url") if source is not None and source.get("type") == "url" else None
+    return url if isinstance(url, str) and url else None
+
+
+def _anthropic_message_blocks(message: object) -> Iterator[Mapping[str, object]]:
+    blocks: Final = tuple(filter(None, map(as_str_mapping, _child_items(message, "content"))))
+    tool_result_blocks: Final = chain.from_iterable(
+        _child_items(block, "content") for block in blocks if block.get("type") == "tool_result"
+    )
+    return chain(blocks, filter(None, map(as_str_mapping, tool_result_blocks)))
+
+
+def _anthropic_messages_file_ids(messages: object) -> tuple[str, ...]:
+    blocks: Final = chain.from_iterable(map(_anthropic_message_blocks, as_object_list(messages) or ()))
+    return tuple(filter(None, map(_anthropic_source_url, blocks)))
 
 
 _MAX_IMAGE_EDIT_FILE_IDS: Final = 64
@@ -2402,7 +2467,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             input_data = data.get("input")
             if input_data:
                 await self.check_file_ids_access(
-                    list(_gemini_file_ids_from_responses_input(_keyed_get(data, "input"))),
+                    list(_media_file_ids_from_responses_input(_keyed_get(data, "input"))),
                     user_api_key_dict,
                     include_gemini_files_api_uris=True,
                 )
@@ -2428,6 +2493,28 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             create_request: Final = _REQUEST_FIELDS.validate_python(data)
             if _is_streamed_background_create(create_request):
                 return _with_managed_background_marker(create_request)
+        elif call_type in _GENERATE_CONTENT_CALL_TYPES:
+            await self.check_file_ids_access(
+                _generate_content_file_ids(data), user_api_key_dict, include_gemini_files_api_uris=True
+            )
+        elif call_type == CallTypes.acreate_interaction.value:
+            interaction_parts: Final = _interaction_parts(data.get("input"))
+            interaction_input: Final[list[dict[str, object]]] = [{"role": "user", "content": list(interaction_parts)}]
+            await self.check_file_ids_access(
+                (
+                    *self.get_file_ids_from_responses_input(interaction_input),
+                    *_media_file_ids_from_responses_input(interaction_input),
+                    *filter(None, map(_uri_of, interaction_parts)),
+                ),
+                user_api_key_dict,
+                include_gemini_files_api_uris=True,
+            )
+        elif call_type == CallTypes.anthropic_messages.value:
+            await self.check_file_ids_access(
+                _anthropic_messages_file_ids(data.get("messages")),
+                user_api_key_dict,
+                include_gemini_files_api_uris=True,
+            )
         elif call_type == CallTypes.afile_content.value:
             retrieve_file_id = cast(Optional[str], data.get("file_id"))
             potential_file_id = _is_base64_encoded_unified_file_id(retrieve_file_id) if retrieve_file_id else False
