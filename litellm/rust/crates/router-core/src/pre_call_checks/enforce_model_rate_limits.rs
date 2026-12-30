@@ -240,7 +240,7 @@ impl Window {
     fn rate_limit_error(&self, deployment: &Deployment, limit: f64, usage: f64) -> Error {
         let name: &'static str = self.kind.into();
         Error::Attempt {
-            failure: AttemptError {
+            failure: Box::new(AttemptError {
                 num_retries: deployment.num_retries(),
                 detail: Some(
                     format!(
@@ -252,7 +252,7 @@ impl Window {
                     .into(),
                 ),
                 ..AttemptError::new(FailureKind::RateLimit, Some(429))
-            },
+            }),
             raised_by: RaisedBy::PreCallCheck(Box::new(Refused {
                 deployment_id: deployment.id.clone(),
                 resets_in: self.resets_in,

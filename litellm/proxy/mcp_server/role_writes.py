@@ -58,7 +58,7 @@ if TYPE_CHECKING:
 
 _TIME: Final = TypeAdapter(datetime)
 # Deciding takes the time the submission was last changed, which only reading it gives.
-_DECIDES: Final = NeedsPermissions(frozenset({Permission.MCP_SUBMISSION_READ, Permission.MCP_SUBMISSION_DECIDE}))
+_DECIDES: Final = NeedsPermissions(frozenset({Permission.MCP_SUBMISSION_READ, Permission.MCP_SUBMISSION_APPROVE}))
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,7 +186,7 @@ async def _name_is_claimed(prisma_client: "PrismaClient", names: Sequence[str], 
             server.server_id,
             server.alias,
             server.server_name,
-            compute_short_server_prefix(server.server_id),
+            *((compute_short_server_prefix(server.server_id),) if server.server_id else ()),
             *(server.mcp_access_groups or ()),
         )
         for server in stored
