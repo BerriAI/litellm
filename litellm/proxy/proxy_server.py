@@ -17194,14 +17194,15 @@ class CountRoute:
     async def usable_deployment_where(
         self, keep: Callable[[Mapping[str, object]], bool]
     ) -> Mapping[str, object] | None:
-        usable: Final = self.usable_deployment()
-        if usable is not None and keep(usable) and not _is_paused_deployment(usable):
-            return usable
-        allowed: Final = tuple(
+        routed: Final = self.deployment
+        if routed is not None and keep(routed) and not _is_paused_deployment(routed):
+            return routed
+        candidates: Final = tuple(
             deployment
             for deployment in await _caller_allowed_deployments(self.served, self.select_request, self.routable)
             if keep(deployment) and not _is_paused_deployment(deployment)
         )
+        allowed: Final = await _routing_callback_allowed_deployments(self.served, candidates, self.select_request)
         if not allowed:
             return None
         cooling_down: Final = await _cooling_down_ids(allowed)
@@ -17882,6 +17883,27 @@ async def _cooling_down_ids(deployments: tuple[Mapping[str, object], ...]) -> fr
     model_ids: Final = tuple(model_id for model_id in map(deployment_model_id, deployments) if model_id is not None)
     active: Final = await llm_router.health().cooldowns.async_get_active_cooldowns(model_ids, None)
     return frozenset(model_id for model_id, _ in active)
+
+
+_FILTERED_DEPLOYMENTS: Final = TypeAdapter(list[Mapping[str, object]])
+
+
+async def _routing_callback_allowed_deployments(
+    served: str, deployments: tuple[Mapping[str, object], ...], select_request: Mapping[str, object]
+) -> tuple[Mapping[str, object], ...]:
+    if llm_router is None or not deployments:
+        return deployments
+    kept: Final = _FILTERED_DEPLOYMENTS.validate_python(
+        await llm_router.async_callback_filter_deployments(
+            model=served,
+            healthy_deployments=[dict(deployment) for deployment in deployments],
+            messages=select_request.get("messages"),
+            parent_otel_span=None,
+            request_kwargs=dict(select_request),
+        )
+    )
+    kept_ids: Final = frozenset(map(deployment_model_id, kept))
+    return tuple(deployment for deployment in deployments if deployment_model_id(deployment) in kept_ids)
 
 
 async def _caller_allowed_deployments(

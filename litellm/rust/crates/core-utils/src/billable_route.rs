@@ -63,6 +63,7 @@ const LLM_ROUTE_EXACT: [&str; 7] = [
 const OPENSEARCH: &str = "/opensearch";
 const TOKEN_COUNT_SEGMENTS: [&str; 2] = ["count_tokens", "count-tokens"];
 const TOKEN_COUNT_ACTION: &str = "countTokens";
+const RESPONSES_INPUT_TOKENS: &str = "/responses/input_tokens";
 
 /// `LiteLLMRoutes.mapped_pass_through_routes` without `/langfuse`, which forwards observability
 /// traffic rather than inference, and `/opensearch`, which counts only an index search. A path
@@ -169,12 +170,15 @@ fn a2a_route(path: &str) -> Option<&'static str> {
     .then_some("/a2a")
 }
 
-/// A token count writes no SpendLogs row, so `{prefix}/.../count-tokens` under a pass-through and
-/// a `:countTokens` action never count, the same calls the proxy's `is_unbilled_route` exempts.
+/// A token count runs no inference, so `{prefix}/.../count-tokens`, a `:countTokens` action and
+/// `{prefix}/.../responses/input_tokens` never count, as `/v1/messages/count_tokens` never did and
+/// as the proxy's `is_unbilled_route` exempts them from budgets.
 fn is_token_count(path: &str) -> bool {
     let segment = path.rsplit('/').next().unwrap_or(path);
     let (operation, action) = segment.split_once(':').unwrap_or((segment, ""));
-    TOKEN_COUNT_SEGMENTS.contains(&operation) || action == TOKEN_COUNT_ACTION
+    TOKEN_COUNT_SEGMENTS.contains(&operation)
+        || action == TOKEN_COUNT_ACTION
+        || path.ends_with(RESPONSES_INPUT_TOKENS)
 }
 
 fn llm_route(path: &str) -> Option<&'static str> {
@@ -267,6 +271,8 @@ mod tests {
     )]
     #[case::gemini_native_count_tokens("/v1beta/models/gemini-pro:countTokens", None)]
     #[case::messages_count_tokens("/v1/messages/count_tokens", None)]
+    #[case::openai_passthrough_input_tokens("/openai/v1/responses/input_tokens", None)]
+    #[case::responses_still_count("/openai/v1/responses", Some((Category::Llm, "/responses")))]
     #[case::bedrock_model_named_like_a_count(
         "/bedrock/model/count-tokens-model/invoke",
         Some((Category::Llm, "/bedrock"))

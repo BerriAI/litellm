@@ -54,6 +54,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import OPENAI_LATE_SSE_FRAMING, ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_utils.token_count_log import deployment_model_id
 from litellm.proxy.proxy_server import UserApiKeyCache
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     BaseOpenAIPassThroughHandler,
@@ -9728,6 +9729,86 @@ async def test_bedrock_native_count_tokens_skips_a_paused_bedrock_deployment_whe
 
     assert result == {"inputTokens": 12}
     assert [line["model_id"] for line in token_count_log_lines()] == ["healthy-bedrock-deployment"]
+
+
+class _ExcludeDeployment(CustomLogger):
+    def __init__(self, excluded_id: str) -> None:
+        super().__init__()
+        self.excluded_id: Final = excluded_id
+
+    async def async_filter_deployments(
+        self,
+        model: str,
+        healthy_deployments: list[dict[str, object]],  # mutable-ok: CustomLogger deployment-list contract
+        messages: object,
+        request_kwargs: dict[str, object] | None = None,  # mutable-ok: CustomLogger takes the request dict
+        parent_otel_span: object = None,
+    ) -> list[dict[str, object]]:  # mutable-ok: CustomLogger deployment-list contract
+        return [deployment for deployment in healthy_deployments if deployment_model_id(deployment) != self.excluded_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("bedrock_siblings", "counted_on"),
+    (
+        ((), None),
+        (("healthy-bedrock-deployment",), "healthy-bedrock-deployment"),
+    ),
+    ids=("only-the-excluded-one", "beside-an-allowed-one"),
+)
+async def test_bedrock_native_count_tokens_never_counts_on_a_deployment_a_routing_callback_excluded(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    token_count_log_lines: Callable[[], tuple[dict[str, object], ...]],
+    bedrock_siblings: tuple[str, ...],
+    counted_on: str | None,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_ExcludeDeployment("excluded-bedrock-deployment")])
+    model_list: Final = (
+        _ordered(
+            _bedrock_count_deployment(
+                _BEDROCK_COUNT_ALIAS, "anthropic/claude-sonnet-4-6", {"id": "anthropic-api-deployment"}
+            ),
+            1,
+        ),
+        _ordered(
+            _bedrock_count_deployment(
+                _BEDROCK_COUNT_ALIAS, _BEDROCK_COUNT_MODEL, {"id": "excluded-bedrock-deployment"}
+            ),
+            2,
+            weight=1000,
+        ),
+        *(
+            _ordered(_bedrock_count_deployment(_BEDROCK_COUNT_ALIAS, _BEDROCK_COUNT_MODEL, {"id": sibling}), 2)
+            for sibling in bedrock_siblings
+        ),
+    )
+
+    if counted_on is None:
+        with pytest.raises(HTTPException) as exc_info:
+            await _bedrock_native_count(
+                monkeypatch,
+                respx_mock,
+                httpx.Response(200, json={"inputTokens": 12}),
+                Response(),
+                request_body={"input": _AWS_SDK_CONVERSE_INPUT},
+                model_list=model_list,
+            )
+        assert exc_info.value.status_code == 400
+        assert len(respx_mock.calls) == 0
+        return
+
+    result: Final = await _bedrock_native_count(
+        monkeypatch,
+        respx_mock,
+        httpx.Response(200, json={"inputTokens": 12}),
+        Response(),
+        request_body={"input": _AWS_SDK_CONVERSE_INPUT},
+        model_list=model_list,
+    )
+    assert result == {"inputTokens": 12}
+    assert [line["model_id"] for line in token_count_log_lines()] == [counted_on]
 
 
 @pytest.mark.asyncio
