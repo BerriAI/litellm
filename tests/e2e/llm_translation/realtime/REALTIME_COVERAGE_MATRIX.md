@@ -44,13 +44,15 @@ is served from the Vertex `eu` endpoint. It is covered by the unit tests in
 (`test_gemini_video_*`, `test_gemini_avatar_*`).
 
 Gemini Live context window compression (`context_window_compression` on the
-session), `litellm.session.go_away`, and `litellm.function_call.cancelled` have
-no e2e here yet. Google sends `goAway` only near the end of a connection and
-`toolCallCancellation` only when a user interrupts a tool call, so neither event
-can be triggered on demand. Compression could be, and still needs a live test.
-All three are covered by the unit tests in
+session), `litellm.session.go_away`, and `litellm.function_call.cancelled` (sent
+only to a session that lists them in `litellm_events`) have no e2e here yet.
+Google sends `goAway` about 50 seconds before it ends a connection, which is
+about 9 minutes in on the 10-minute Live models, and sends
+`toolCallCancellation` when the user speaks over a pending tool call on
+gemini-2.5-flash-native-audio, while the newer Live models never sent one in
+QA. All three are covered by the unit tests in
 `tests/unit/llms/gemini/realtime/test_gemini_realtime_transformation.py`
-(`*compression*`, `*go_away*`, `*cancellation*`).
+(`*compression*`, `*go_away*`, `*cancellation*`, `*litellm_events*`).
 
 ## Provisioning
 

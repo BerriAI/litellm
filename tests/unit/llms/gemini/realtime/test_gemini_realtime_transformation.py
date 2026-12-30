@@ -3850,6 +3850,19 @@ def test_session_update_without_context_window_compression_leaves_it_out_of_the_
             {"contextWindowCompression": {"slidingWindow": {"targetTokens": 1.5}}},
             "session.contextWindowCompression.slidingWindow.targetTokens",
         ),
+        ({"context_window_compression": {"trigger_tokens": 2**63}}, "session.context_window_compression.trigger_tokens"),
+        (
+            {"context_window_compression": {"trigger_tokens": "9" * 20}},
+            "session.context_window_compression.trigger_tokens",
+        ),
+        (
+            {"context_window_compression": {"trigger_tokens": 5000, "sliding_window": {"target_tokens": 9000}}},
+            "session.context_window_compression.sliding_window.target_tokens",
+        ),
+        (
+            {"contextWindowCompression": {"triggerTokens": "5000", "slidingWindow": {"targetTokens": "05001"}}},
+            "session.contextWindowCompression.slidingWindow.targetTokens",
+        ),
     ],
 )
 def test_session_update_with_a_malformed_context_window_compression_is_rejected(
@@ -3870,6 +3883,10 @@ def test_session_update_with_a_malformed_context_window_compression_is_rejected(
         {"sliding_window": {}},
         {"triggerTokens": "25600"},
         {"trigger_tokens": 25600, "slidingWindow": {"targetTokens": 1}},
+        {"trigger_tokens": 5000, "sliding_window": {"target_tokens": 5000}},
+        {"trigger_tokens": 2**63 - 1},
+        {"trigger_tokens": 5000.0},
+        {"sliding_window": {"target_tokens": 0}},
     ],
 )
 def test_session_update_with_a_well_formed_context_window_compression_is_not_rejected(
@@ -3886,12 +3903,31 @@ def test_session_update_with_a_null_context_window_compression_is_not_rejected()
     assert GeminiRealtimeConfig().setup_session_update_rejection(_NATIVE_AUDIO_MODEL, session, setup_sent=False) is None
 
 
-def test_a_token_count_too_long_for_int_is_forwarded_without_crashing() -> None:
-    trigger_tokens: Final = "1" * 5000
-    session: Final = {"context_window_compression": {"trigger_tokens": trigger_tokens}}
+def test_a_token_count_with_thousands_of_digits_is_rejected_without_crashing() -> None:
+    session: Final = {"context_window_compression": {"trigger_tokens": "1" * 5000}}
+    rejection: Final = GeminiRealtimeConfig().setup_session_update_rejection(
+        _NATIVE_AUDIO_MODEL, session, setup_sent=False
+    )
 
-    assert GeminiRealtimeConfig().setup_session_update_rejection(_NATIVE_AUDIO_MODEL, session, setup_sent=False) is None
-    assert _setup_for(session)["contextWindowCompression"] == {"triggerTokens": trigger_tokens, "slidingWindow": {}}
+    assert rejection is not None
+    assert (rejection.code, rejection.param) == ("invalid_value", "session.context_window_compression.trigger_tokens")
+    assert _setup_for(session, GeminiRealtimeConfig(drop_params=True))["contextWindowCompression"] == {
+        "slidingWindow": {}
+    }
+
+
+@pytest.mark.parametrize(
+    ("compression", "expected"),
+    [
+        ({"trigger_tokens": 5000.0}, {"triggerTokens": 5000, "slidingWindow": {}}),
+        ({"sliding_window": {"target_tokens": 0}}, {"slidingWindow": {"targetTokens": 0}}),
+        ({"trigger_tokens": 5000, "sliding_window": {"target_tokens": 5000}}, {"triggerTokens": 5000, "slidingWindow": {"targetTokens": 5000}}),
+    ],
+)
+def test_session_update_forwards_the_token_counts_google_accepts(
+    compression: Mapping[str, object], expected: dict[str, object]
+) -> None:
+    assert _setup_for({"context_window_compression": compression})["contextWindowCompression"] == expected
 
 
 @pytest.mark.parametrize(
@@ -3901,6 +3937,7 @@ def test_a_token_count_too_long_for_int_is_forwarded_without_crashing() -> None:
         ({"trigger_tokens": 25600, "sliding_window": []}, {"triggerTokens": 25600, "slidingWindow": {}}),
         ({"sliding_window": {"target_tokens": True}}, {"slidingWindow": {}}),
         ({"window": {}, "trigger_tokens": 25600}, {"triggerTokens": 25600, "slidingWindow": {}}),
+        ({"trigger_tokens": 5000, "sliding_window": {"target_tokens": 9000}}, {"triggerTokens": 5000, "slidingWindow": {}}),
     ],
 )
 def test_drop_params_forwards_only_the_well_formed_compression_keys(
@@ -3922,6 +3959,82 @@ def _without_event_id(events: Sequence[OpenAIRealtimeEvents]) -> list[dict[str, 
     return [{key: value for key, value in event.items() if key != "event_id"} for event in events]
 
 
+_GO_AWAY_EVENT: Final = "litellm.session.go_away"
+_CANCELLED_EVENT: Final = "litellm.function_call.cancelled"
+_GO_AWAY_FRAME: Final = {"goAway": {"timeLeft": "50s"}}
+_CANCELLATION_FRAME: Final = {"toolCallCancellation": {"ids": ["call_weather"]}}
+
+
+def _config_asking_for(*events: object, drop_params: bool = False) -> GeminiRealtimeConfig:
+    config: Final = GeminiRealtimeConfig(drop_params=drop_params)
+    config.record_accepted_session_update({"litellm_events": list(events)})
+    return config
+
+
+def test_go_away_and_cancellation_reach_no_client_that_did_not_ask_for_them() -> None:
+    assert _events_per_frame(GeminiRealtimeConfig(), [_GO_AWAY_FRAME, _CANCELLATION_FRAME]) == ([], [])
+
+
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [
+        ((_GO_AWAY_EVENT,), ([_GO_AWAY_EVENT], [])),
+        ((_CANCELLED_EVENT,), ([], [_CANCELLED_EVENT])),
+        ((_GO_AWAY_EVENT, _CANCELLED_EVENT), ([_GO_AWAY_EVENT], [_CANCELLED_EVENT])),
+        ((), ([], [])),
+    ],
+)
+def test_a_client_gets_only_the_litellm_events_it_asked_for(
+    requested: tuple[str, ...], expected: tuple[list[str], list[str]]
+) -> None:
+    go_away_events, cancellation_events = _events_per_frame(
+        _config_asking_for(*requested), [_GO_AWAY_FRAME, _CANCELLATION_FRAME]
+    )
+
+    assert ([event["type"] for event in go_away_events], [event["type"] for event in cancellation_events]) == expected
+
+
+def test_a_later_session_update_keeps_the_litellm_events_until_it_names_them_again() -> None:
+    config: Final = _config_asking_for(_GO_AWAY_EVENT)
+    config.record_accepted_session_update({"instructions": "Be brief."})
+    (kept,) = _events_per_frame(config, [_GO_AWAY_FRAME])
+    config.record_accepted_session_update({"litellm_events": []})
+    (turned_off,) = _events_per_frame(config, [_GO_AWAY_FRAME])
+
+    assert ([event["type"] for event in kept], turned_off) == ([_GO_AWAY_EVENT], [])
+
+
+@pytest.mark.parametrize(
+    "litellm_events",
+    ["all", {"litellm.session.go_away": True}, [_GO_AWAY_EVENT, "litellm.session.resumed"], [None], [7]],
+)
+def test_session_update_with_malformed_litellm_events_is_rejected(litellm_events: object) -> None:
+    rejection: Final = GeminiRealtimeConfig().setup_session_update_rejection(
+        _NATIVE_AUDIO_MODEL, {"litellm_events": litellm_events}, setup_sent=False
+    )
+
+    assert rejection is not None
+    assert (rejection.code, rejection.param) == ("invalid_value", "session.litellm_events")
+
+
+@pytest.mark.parametrize("litellm_events", [[], [_GO_AWAY_EVENT], [_CANCELLED_EVENT, _GO_AWAY_EVENT], None])
+def test_session_update_with_well_formed_litellm_events_is_not_rejected(litellm_events: object) -> None:
+    session: Final = {"litellm_events": litellm_events}
+
+    assert GeminiRealtimeConfig().setup_session_update_rejection(_NATIVE_AUDIO_MODEL, session, setup_sent=False) is None
+
+
+def test_drop_params_keeps_only_the_litellm_events_it_knows() -> None:
+    config: Final = _config_asking_for(_GO_AWAY_EVENT, "litellm.session.resumed", 7, drop_params=True)
+    go_away_events, cancellation_events = _events_per_frame(config, [_GO_AWAY_FRAME, _CANCELLATION_FRAME])
+
+    assert ([event["type"] for event in go_away_events], cancellation_events) == ([_GO_AWAY_EVENT], [])
+
+
+def test_litellm_events_stay_out_of_the_setup_sent_to_google() -> None:
+    assert "litellm_events" not in json.dumps(_setup_for({"litellm_events": [_GO_AWAY_EVENT, _CANCELLED_EVENT]}))
+
+
 @pytest.mark.parametrize(
     ("go_away", "time_left_ms"),
     [
@@ -3937,13 +4050,15 @@ def _without_event_id(events: Sequence[OpenAIRealtimeEvents]) -> list[dict[str, 
 def test_go_away_reaches_the_client_with_the_time_left_in_ms(
     go_away: Mapping[str, object], time_left_ms: int | None
 ) -> None:
-    (events,) = _events_per_frame(GeminiRealtimeConfig(), [{"goAway": go_away}])
+    (events,) = _events_per_frame(_config_asking_for(_GO_AWAY_EVENT), [{"goAway": go_away}])
 
     assert _without_event_id(events) == [{"type": "litellm.session.go_away", "time_left_ms": time_left_ms}]
 
 
 def test_tool_call_cancellation_reaches_the_client_once_per_call_id_in_order() -> None:
-    (events,) = _events_per_frame(GeminiRealtimeConfig(), [{"toolCallCancellation": {"ids": ["call_a", 7, "call_b"]}}])
+    (events,) = _events_per_frame(
+        _config_asking_for(_CANCELLED_EVENT), [{"toolCallCancellation": {"ids": ["call_a", 7, "call_b"]}}]
+    )
 
     assert _without_event_id(events) == [
         {"type": "litellm.function_call.cancelled", "call_id": "call_a"},
@@ -3962,7 +4077,8 @@ def test_a_go_away_or_cancellation_after_a_tool_call_does_not_end_another_respon
     notice: Mapping[str, object], notice_type: str
 ) -> None:
     _, notice_events, turn_complete_events = _events_per_frame(
-        GeminiRealtimeConfig(), [_WEATHER_TOOL_CALL, notice, {"serverContent": {"turnComplete": True}}]
+        _config_asking_for(_GO_AWAY_EVENT, _CANCELLED_EVENT),
+        [_WEATHER_TOOL_CALL, notice, {"serverContent": {"turnComplete": True}}],
     )
 
     assert [event["type"] for event in notice_events] == [notice_type]
@@ -3971,7 +4087,7 @@ def test_a_go_away_or_cancellation_after_a_tool_call_does_not_end_another_respon
 
 def test_a_go_away_that_releases_a_held_response_done_reaches_the_client_after_it() -> None:
     *_, go_away_events = _events_per_frame(
-        GeminiRealtimeConfig(),
+        _config_asking_for(_GO_AWAY_EVENT),
         [
             _spoken_turn("Let me check the current weather"),
             _GENERATION_COMPLETE,
@@ -3991,7 +4107,7 @@ def test_a_go_away_that_releases_a_held_response_done_reaches_the_client_after_i
 
 def test_usage_sent_beside_a_go_away_is_billed_on_the_next_response_done() -> None:
     go_away_events, *_, turn_end_events = _events_per_frame(
-        GeminiRealtimeConfig(),
+        _config_asking_for(_GO_AWAY_EVENT),
         [
             {"goAway": {"timeLeft": "50s"}, "usageMetadata": _HOLDING_TURN_USAGE},
             _spoken_turn("Goodbye."),
