@@ -3141,6 +3141,84 @@ def test_completion_with_prompt_caching_anthropic_model(
     assert response.usage.cache_creation_input_tokens == 1545
 
 
+def _cache_write_usage(write_5m: int, write_1h: int, reports_split: bool) -> dict[str, object]:
+    split: Final = (
+        {"cache_creation": {"ephemeral_5m_input_tokens": write_5m, "ephemeral_1h_input_tokens": write_1h}}
+        if reports_split
+        else {}
+    )
+    return {
+        "cache_read_input_tokens": 0,
+        "completion_tokens": 20,
+        "prompt_tokens": 11 + write_5m + write_1h,
+        "total_tokens": 31 + write_5m + write_1h,
+        "cache_creation_input_tokens": write_5m + write_1h,
+        **split,
+    }
+
+
+def _usage_frame(usage: dict[str, object], delta: dict[str, object], finish_reason: str | None) -> bytes:
+    chunk: Final = {
+        "id": "msg_1",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": "databricks-claude-haiku-5-5",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+        "usage": usage,
+    }
+    return f"data: {json.dumps(chunk)}\n\n".encode()
+
+
+def _billed_response(respx_mock: respx.MockRouter, usage: dict[str, object], stream: bool) -> litellm.ModelResponse:
+    request: Final[dict[str, object]] = {
+        "model": "databricks/databricks-claude-haiku-5-5",
+        "messages": [
+            {
+                "role": "system",
+                "content": [{"type": "text", "text": "Facts.", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+            },
+            {"role": "user", "content": "Say hi."},
+        ],
+        "api_base": DATABRICKS_API_BASE,
+        "api_key": DATABRICKS_API_KEY,
+    }
+    if not stream:
+        respx_mock.post(DATABRICKS_CHAT_COMPLETIONS_URL).mock(
+            return_value=httpx.Response(200, json=_databricks_chat_response("databricks-claude-haiku-5-5", usage))
+        )
+        return litellm.completion(**request)
+    opening_usage: Final = {**usage, "completion_tokens": None, "total_tokens": None}
+    body: Final = b"".join(
+        (
+            _usage_frame(opening_usage, {"role": "assistant", "content": "Hi"}, None),
+            _usage_frame(usage, {"content": ""}, "stop"),
+            b"data: [DONE]\n\n",
+        )
+    )
+    respx_mock.post(DATABRICKS_CHAT_COMPLETIONS_URL).mock(
+        return_value=httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+    )
+    chunks: Final = list(litellm.completion(**request, stream=True, stream_options={"include_usage": True}))
+    return litellm.stream_chunk_builder(chunks)
+
+
+@pytest.mark.usefixtures("_databricks_httpx_transport", "_use_local_model_cost_map")
+@pytest.mark.parametrize("stream", [False, True], ids=["non-stream", "stream"])
+@pytest.mark.parametrize(("write_5m", "write_1h"), [(0, 24628), (4000, 9000)], ids=["all-1h", "mixed"])
+def test_claude_one_hour_cache_writes_bill_at_the_one_hour_rate(
+    respx_mock: respx.MockRouter, stream: bool, write_5m: int, write_1h: int
+) -> None:
+    rates: Final = litellm.get_model_info("databricks/databricks-claude-haiku-5-5")
+    split_response: Final = _billed_response(respx_mock, _cache_write_usage(write_5m, write_1h, True), stream)
+    unsplit_response: Final = _billed_response(respx_mock, _cache_write_usage(write_5m, write_1h, False), stream)
+
+    split_details: Final = split_response.usage.prompt_tokens_details.cache_creation_token_details
+    assert (split_details.ephemeral_5m_input_tokens, split_details.ephemeral_1h_input_tokens) == (write_5m, write_1h)
+    assert litellm.completion_cost(split_response) - litellm.completion_cost(unsplit_response) == pytest.approx(
+        write_1h * (rates["cache_creation_input_token_cost_above_1hr"] - rates["cache_creation_input_token_cost"])
+    )
+
+
 def test_get_optional_params_keeps_service_tier_for_databricks() -> None:
     optional_params: Final = litellm.utils.get_optional_params(
         model="databricks-claude-opus-5",

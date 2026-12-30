@@ -146,6 +146,12 @@ class DualCache(BaseCache):
         ttl: Final = self.default_redis_ttl if self.default_redis_ttl is not None else self.default_in_memory_ttl
         return kwargs if ttl is None else {**kwargs, "ttl": ttl}
 
+    def _redis_reply_write_kwargs(self, key: str, kwargs: Mapping[str, _KwargT]) -> Mapping[str, _KwargT | float]:
+        redis_kwargs: Final = self._redis_write_kwargs(kwargs)
+        if redis_kwargs.get("ttl") is None and self.in_memory_cache.skipped_for_size(key):
+            return {**redis_kwargs, "ttl": self.in_memory_cache.default_ttl}
+        return redis_kwargs
+
     def set_cache(self, key, value: object, local_only: bool = False, **kwargs: object):
         # Update both Redis and in-memory cache
         try:
@@ -153,7 +159,8 @@ class DualCache(BaseCache):
                 self.in_memory_cache.set_cache(key, value, **self._backfill_kwargs(kwargs))
 
             if self.redis_cache is not None and local_only is False:
-                self.redis_cache.set_cache(key, value, **self._redis_write_kwargs(kwargs))
+                redis_kwargs: Final = self._redis_reply_write_kwargs(key, kwargs)  # pyright: ignore[reportUnknownArgumentType]  # key is untyped legacy state
+                self.redis_cache.set_cache(key, value, **redis_kwargs)
         except Exception as e:
             print_verbose(e)
 
@@ -482,7 +489,7 @@ class DualCache(BaseCache):
                 await self.in_memory_cache.async_set_cache(key, value, **self._backfill_kwargs(kwargs))
 
             if self.redis_cache is not None and local_only is False:
-                await self.redis_cache.async_set_cache(key, value, **self._redis_write_kwargs(kwargs))
+                await self.redis_cache.async_set_cache(key, value, **self._redis_reply_write_kwargs(key, kwargs))
         except Exception as e:
             log_redis_failure(
                 verbose_logger, logging.ERROR, "LiteLLM Cache: exception in async add_cache", e, with_traceback=True

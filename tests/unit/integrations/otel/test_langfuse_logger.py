@@ -866,6 +866,34 @@ def test_a_litellm_sub_call_keeps_the_caller_tags_on_the_root(monkeypatch: pytes
     )
 
 
+@pytest.mark.parametrize("sub_call_params", [{}, {"litellm_metadata": {"team": "red"}}], ids=["bare", "identity"])
+@pytest.mark.parametrize("sub_call_first", [False, True])
+@pytest.mark.parametrize("caller_tags", [["caller-tag"], []], ids=["tagged", "untagged"])
+def test_an_unmarked_sub_call_keeps_the_request_tags_on_the_root(
+    monkeypatch: pytest.MonkeyPatch,
+    sub_call_params: Mapping[str, object],
+    sub_call_first: bool,
+    caller_tags: list[str],
+) -> None:
+    monkeypatch.setattr(litellm, "langfuse_default_tags", ["proxy_base_url", "team", "app"])
+    monkeypatch.setenv("PROXY_BASE_URL", "http://proxy.test")
+    logger, _ = _logger()
+    root: Final = _start_root(logger)
+    request_params: Final = {"metadata": {"tags": caller_tags, "team": "red", "app": "web"}}
+
+    calls: Final = (sub_call_params, request_params) if sub_call_first else (request_params, sub_call_params)
+    for index, litellm_params in enumerate(calls):
+        logger.log_pre_api_call(
+            model="gpt-5.4-mini",
+            messages=[],
+            kwargs={"litellm_call_id": f"call_{index}", "litellm_params": litellm_params, "call_type": "acompletion"},
+        )
+    root.end()
+
+    tags: Final = tuple(dict(root.attributes or {})["langfuse.trace.tags"])
+    assert sorted(tags) == sorted((*caller_tags, "proxy_base_url:http://proxy.test", "team:red", "app:web"))
+
+
 def test_caller_metadata_cannot_override_proxy_values_in_langfuse_default_tags(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "langfuse_default_tags", ["model_group", "environment"])
     logger, exporter = _logger(capture="no_content")

@@ -126,6 +126,25 @@ impl SpendCounter {
         .then(|| Self::Committed(Box::new(self)))
     }
 
+    /// The key Redis and memory hold this counter under. A team member whose user id has no `:`
+    /// or `%` is held under the unescaped key every release before the escaped `key` wrote, so
+    /// pods on both sides of an upgrade count that member's spend in one place. That key splits
+    /// back into its ids at the first `:`, so no two members share it. Any other user id would
+    /// make it ambiguous, so that member is held with both ids escaped, which always puts a `%`
+    /// before the first `:` and so never matches an unescaped key. `key` stays the form that
+    /// parses back to its ids.
+    pub fn stored_key(&self) -> String {
+        match self {
+            Self::TeamMember { user_id, team_id } if user_id.contains([':', '%']) => {
+                format!("spend:team_member:{}:{}", escape(user_id), escape(team_id))
+            }
+            Self::TeamMember { user_id, team_id } => {
+                format!("spend:team_member:{user_id}:{team_id}")
+            }
+            _ => self.key(),
+        }
+    }
+
     /// `spend_db_floor:{key}`, where a process keeps the spend it last read from the counter's
     /// row for a few seconds.
     pub fn floor_key(&self) -> String {
@@ -211,6 +230,10 @@ impl SpendCounter {
         })
     }
 }
+fn escape(id: &str) -> String {
+    id.replace('%', "%25").replace(':', "%3A")
+}
+
 #[cfg(test)]
 mod tests {
     use super::SpendCounter;
@@ -265,6 +288,41 @@ mod tests {
         if let Some(twin) = twin {
             assert_eq!(SpendCounter::parse(twin).ok(), committed);
         }
+    }
+
+    #[rstest]
+    #[case::plain("u", "team", "spend:team_member:u:team")]
+    #[case::colon_team("u", "idp:group", "spend:team_member:u:idp:group")]
+    #[case::percent_team("u", "a%3Ab", "spend:team_member:u:a%3Ab")]
+    #[case::colon_user("u:idp", "group", "spend:team_member:u%3Aidp:group")]
+    #[case::colon_user_and_team("u:a", "b:c", "spend:team_member:u%3Aa:b%3Ac")]
+    #[case::percent_user("u%3Aidp", "group", "spend:team_member:u%253Aidp:group")]
+    fn team_member_counters_are_stored_under_the_key_older_releases_wrote(
+        #[case] user_id: &str,
+        #[case] team_id: &str,
+        #[case] stored: &str,
+    ) {
+        let counter = SpendCounter::TeamMember {
+            user_id: user_id.to_owned(),
+            team_id: team_id.to_owned(),
+        };
+        assert_eq!(counter.stored_key(), stored);
+    }
+
+    #[rstest]
+    #[case::colon_moves_between_ids(("u:a", "b"), ("u", "a:b"))]
+    #[case::escaped_looking_user(("u:a", "b"), ("u%3Aa", "b"))]
+    #[case::escaped_looking_team(("u", "a:b"), ("u", "a%3Ab"))]
+    #[case::percent_user(("u%3Aa", "b"), ("u%253Aa", "b"))]
+    fn no_two_team_members_are_stored_under_one_key(
+        #[case] one: (&str, &str),
+        #[case] other: (&str, &str),
+    ) {
+        let [one, other] = [one, other].map(|(user_id, team_id)| SpendCounter::TeamMember {
+            user_id: user_id.to_owned(),
+            team_id: team_id.to_owned(),
+        });
+        assert_ne!(one.stored_key(), other.stored_key());
     }
 
     #[rstest]
