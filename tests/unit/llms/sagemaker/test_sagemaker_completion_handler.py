@@ -997,6 +997,40 @@ async def test_a_key_in_the_models_message_is_masked_without_losing_the_containe
     assert "SECRETVALUE" not in exc_info.value.message
 
 
+_SESSION_TOKEN: Final = "-".join(("unit", "session", "token", "value"))
+
+
+def _signature_rejection(request: httpx.Request) -> httpx.Response:
+    echoed: Final = request.headers.get("x-amz-security-token", "")
+    return _sagemaker_error_response(
+        403,
+        "InvalidSignatureException",
+        {
+            "message": "The request signature we calculated does not match the signature you provided. "
+            f"The Canonical String for this request should have been 'POST\nx-amz-security-token:{echoed}\n'"
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+@pytest.mark.parametrize(("sync_mode", "dropped_connection"), [(True, False), (False, False), (False, True)])
+async def test_a_signature_rejection_never_returns_the_session_token_it_echoes(
+    respx_mock: respx.MockRouter, sync_mode: bool, dropped_connection: bool
+) -> None:
+    rejections: Final = (httpx.ConnectError("connection reset by peer"),) if dropped_connection else ()
+    route: Final = respx_mock.post(_ENDPOINT_URL).mock(side_effect=[*rejections, _signature_rejection])
+
+    with pytest.raises(litellm.PermissionDeniedError) as exc_info:
+        await _complete_sagemaker(sync_mode, aws_session_token=_SESSION_TOKEN)
+
+    assert route.calls.last.request.headers["x-amz-security-token"] == _SESSION_TOKEN
+    assert exc_info.value.status_code == 403
+    assert "The request signature we calculated does not match" in exc_info.value.message
+    assert _SESSION_TOKEN not in exc_info.value.message
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("httpx_transport")
 @pytest.mark.usefixtures("fake_provider_credentials")

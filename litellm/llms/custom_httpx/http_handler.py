@@ -926,7 +926,9 @@ def _with_utf8_charset(content_type: str) -> str:
     return "; ".join((parts[0], *kept_params, "charset=utf-8"))
 
 
-_CREDENTIAL_HEADERS: Final = frozenset(("authorization", "api-key", "x-api-key", "x-goog-api-key"))
+_CREDENTIAL_HEADERS: Final = frozenset(
+    ("authorization", "api-key", "x-api-key", "x-goog-api-key", "x-amz-security-token")
+)
 _CREDENTIAL_QUERY_PARAMS: Final = frozenset(("key", "api_key", "api-key"))
 _MIN_ECHOED_SECRET_LENGTH: Final = 8
 _MIN_LETTERS_ONLY_SECRET_LENGTH: Final = 20

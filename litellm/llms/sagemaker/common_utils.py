@@ -15,7 +15,12 @@ from litellm import verbose_logger
 from litellm.constants import AWS_ERROR_TYPE_HEADER
 from litellm.litellm_core_utils.aws_event_stream import EventStreamTally
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.llms.custom_httpx.http_handler import MaskedHTTPStatusError, mask_sensitive_info
+from litellm.llms.custom_httpx.http_handler import (
+    MaskedHTTPStatusError,
+    credential_header_values,
+    mask_echoed_credentials,
+    mask_sensitive_info,
+)
 from litellm.types.utils import GenericStreamingChunk as GChunk
 from litellm.types.utils import LlmProviders, StreamingChatCompletionChunk
 
@@ -332,7 +337,11 @@ def client_error_details(error: Exception) -> tuple[int, str]:
                 error.response.status_code, error.response.headers, error.response.text or masked_body
             )
         case httpx.HTTPStatusError() if body := _read_body(error.response):
-            return http_error_details(error.response.status_code, error.response.headers, body)
+            return http_error_details(
+                error.response.status_code,
+                error.response.headers,
+                mask_echoed_credentials(body, credential_header_values(error.request.headers)),
+            )
         case httpx.HTTPStatusError():
             return _caller_status(
                 error.response.status_code, _error_type(error.response.headers), None, None, None
