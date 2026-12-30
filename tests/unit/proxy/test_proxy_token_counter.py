@@ -5367,6 +5367,41 @@ async def test_a_thinking_row_counts_the_thinking_prompt_once_while_the_host_thi
     assert 0 <= counted - billed_prompt_tokens <= _MAX_TOKENS_OVER_A_FLAT_HOST_BILL
 
 
+# usage.prompt_tokens each host billed on 2026-12-26 for a one-line user turn: Baseten 33 by default and 7 with
+# chat_template_args off, Sail 32 and 6 with reasoning_effort minimal, Fireworks 32 and 6 with reasoning_effort false.
+# Sail billed 32 with chat_template_args off and Baseten billed 33 with reasoning_effort minimal
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "switches", "thinks"),
+    [
+        ("baseten", {"chat_template_args": {"enable_thinking": False}}, False),
+        ("baseten", {"chat_template_args": {"thinking": False}}, False),
+        ("baseten", {"extra_body": {"chat_template_args": {"enable_thinking": False}}}, False),
+        ("baseten", {"chat_template_args": {"enable_thinking": True}}, True),
+        ("baseten", {"reasoning_effort": "minimal"}, True),
+        ("sail", {"reasoning_effort": "minimal"}, False),
+        ("sail", {"reasoning_effort": "low"}, True),
+        ("sail", {"chat_template_args": {"enable_thinking": False}}, True),
+        ("fireworks", {"reasoning_effort": False}, False),
+        ("fireworks", {"reasoning_effort": True}, True),
+        ("fireworks", {"reasoning_effort": "minimal"}, True),
+    ],
+)
+async def test_a_chat_count_leaves_the_thinking_prompt_out_for_each_way_a_host_reads_thinking_as_off(
+    monkeypatch: pytest.MonkeyPatch, model: str, switches: Mapping[str, JsonValue], thinks: bool
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _thinking_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    thinking_on: Final = await _chat_route_thinking_count(model, {}, ())
+    thinking_off: Final = await _chat_route_thinking_count(model, {"reasoning_effort": "none"}, ())
+    counted: Final = await _chat_route_thinking_count(model, switches, ())
+
+    assert thinking_off < thinking_on
+    assert counted == (thinking_on if thinks else thinking_off)
+
+
 def _baseten_router_with_deployment_framing(model_info: Mapping[str, JsonValue]) -> Router:
     return Router(
         model_list=[

@@ -275,6 +275,7 @@ from litellm.utils import (
     cost_map_omits_token_price,
     model_cost_registration_batch,
     native_structured_output_support,
+    ollama_routed_model,
     with_named_credential,
 )
 
@@ -401,6 +402,7 @@ from litellm._logging import (
     verbose_proxy_logger,
     verbose_router_logger,
 )
+from litellm._logging_facilities import configure_logging_facilities
 from litellm.caching.caching import DualCache, RedisCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_batch import drain_post_call_redis_batches
@@ -431,6 +433,7 @@ from litellm.constants import (
     PROXY_BUDGET_RESCHEDULER_MIN_TIME,
     PROXY_CONFIG_RELOAD_INTERVAL_SECONDS,
     REALTIME_SESSION_FAILURE_LOGGED_KEY,
+    REALTIME_SESSION_SLOT_RELEASED_KEY,
     REALTIME_SESSION_SUCCESS_LOGGED_KEY,
     ROUTER_SETTINGS_MANAGED_OUTSIDE_CONFIG,
     SCHEDULED_JOB_POLL_INTERVAL_SECONDS,
@@ -447,7 +450,7 @@ from litellm.integrations.lens.proxy.adapter import router as lens_router
 from litellm.integrations.lens.proxy.collection_endpoints import router as lens_collection_router
 from litellm.integrations.lens.proxy.pages import router as lens_pages_router
 from litellm.integrations.lens.proxy.privacy_endpoints import router as lens_privacy_router
-from litellm.integrations.otel.runtime import background_job_span, traced_background_job
+from litellm.integrations.otel.runtime import background_job_span, stamp_server_span_metadata, traced_background_job
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.litellm_core_utils.agentic_loop_settings import (
     validated_max_agentic_loops,
@@ -519,6 +522,7 @@ from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.messages.dispatch import messages_target
 from litellm.proxy._lazy_features import attach_lazy_features, reserve_lazy_slot
 from litellm.proxy._types import *
+from litellm.proxy.agent_discovery.flag import resource_discovery_enabled
 from litellm.proxy.agent_endpoints.auth.agent_access_groups import CeilingResolver, resolve_agent_access_group_ceiling
 from litellm.proxy.agent_endpoints.change_request_routes import router as change_request_router
 from litellm.proxy.alerting_endpoints.alerts import router as alerts_router
@@ -667,6 +671,7 @@ from litellm.proxy.common_utils.html_forms.default_credentials_hint import shoul
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF100  # legacy module exports
     check_file_size_under_limit,
     decode_form_routing_fields,
+    dispatches_model_kind,
     dispatches_url_model,
     get_form_data,
     parse_json_route_body,
@@ -678,7 +683,11 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF10
 from litellm.proxy.common_utils.http_parsing_utils import (
     resolve_realtime_route_model as _resolve_realtime_route_model,
 )
-from litellm.proxy.common_utils.load_config_utils import BucketReadErrorLog, get_config_from_bucket
+from litellm.proxy.common_utils.load_config_utils import (
+    BucketReadErrorLog,
+    config_file_text,
+    get_config_from_bucket,
+)
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse, rendered_model_response
 from litellm.proxy.common_utils.model_deprecation import collect_model_deprecations
 from litellm.proxy.common_utils.model_listing_utils import (
@@ -1074,11 +1083,13 @@ from litellm.integrations.lens.config import LensController
 from litellm.integrations.lens.proxy import tracing_endpoints
 from litellm.integrations.lens.proxy.tracing_runtime import manage_tracing
 from litellm.litellm_core_utils.on_end_byte_stream import OnEndAsyncByteStream
+from litellm.proxy.middleware.access_log_middleware import AccessLogMiddleware
 from litellm.proxy.middleware.admission_control_middleware import (
     AdmissionControlMiddleware,
     admission_control_state,
     get_admission_control_settings,
 )
+from litellm.proxy.middleware.google_client_agents_not_found_middleware import GoogleClientAgentsNotFoundMiddleware
 from litellm.proxy.middleware.gzip_middleware import GZipBufferedResponseMiddleware
 from litellm.proxy.middleware.in_flight_requests_middleware import (
     InFlightRequestsMiddleware,
@@ -1852,7 +1863,7 @@ def _forget_prisma_client() -> None:
 
 @asynccontextmanager
 async def proxy_startup_event(app: FastAPI) -> AsyncGenerator[ProxyLifespanState, None]:
-    with GracefulShutdownManager.capture_sigterm():
+    with GracefulShutdownManager.drain_sse_responses_on_exit_signal():
         async with AsyncExitStack() as resources:
             try:
                 state: Final = await resources.enter_async_context(_proxy_lifespan(app, resources))
@@ -1932,6 +1943,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     existing_database: Final = await _own_database(resources, prisma_client)
 
     init_verbose_loggers()
+    configure_logging_facilities(None)
 
     running_loop: Final = asyncio.get_running_loop()
     _bind_lens_callback_loop(resources, running_loop)
@@ -2396,10 +2408,16 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         if telemetry_start is not None:
             telemetry_start.add_done_callback(_log_telemetry_start_failure)
         startup_callbacks: Final = tuple(litellm.logging_callback_manager.get_all_callbacks())
+        discovery: asyncio.Task[None] | None = None  # rebind-ok: set only when discovery starts
         try:
             async with AsyncExitStack() as admin_mcp_stack:
                 try:
                     await admin_mcp_stack.enter_async_context(admin_mcp_lifespan(app))
+                    if resource_discovery_enabled():
+                        from litellm.proxy.agent_discovery.startup import lifespan as discovery_lifespan
+
+                        started: Final = discovery_lifespan(app, lambda: prisma_client)
+                        discovery = await admin_mcp_stack.enter_async_context(started)  # rebind-ok: started here
                     await setup_proxy_callbacks(app, startup_callbacks)
                     gc.freeze()
                     verbose_proxy_logger.warning("gc.freeze pinned %d startup objects", gc.get_freeze_count())
@@ -2415,6 +2433,8 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
                     # Shutdown event - stop starting scheduled jobs; the ones already running keep the drain window
                     if scheduler is not None:
                         pause_scheduled_jobs(scheduler)
+                    if discovery is not None:
+                        discovery.cancel()
 
                     # Shutdown event - drain in-flight requests before tearing down dependencies
                     # so SIGTERM (rolling update, scale-down, liveness kill) doesn't drop them.
@@ -2693,9 +2713,9 @@ def _build_openapi_schema(inputs: _OpenAPIInputs) -> OpenAPISchema:
     openapi_schema = CustomOpenAPISpec.add_llm_api_request_schema_body(openapi_schema)
 
     # Stub unloaded lazy features so they appear as Swagger sections.
-    from litellm.proxy._lazy_features import inject_lazy_stubs
+    from litellm.proxy._lazy_features import inject_lazy_stubs, lazy_path_filter
 
-    openapi_schema = inject_lazy_stubs(openapi_schema, inputs.loaded_lazy_modules)
+    openapi_schema = inject_lazy_stubs(openapi_schema, inputs.loaded_lazy_modules, serves=lazy_path_filter(app))
     openapi_schema = ensure_unique_openapi_operation_ids(openapi_schema)
 
     # Fix Swagger UI execute path error when server_root_path is set
@@ -2728,9 +2748,9 @@ def _build_docs_filtered_openapi_schema(inputs: _OpenAPIInputs) -> OpenAPISchema
     openapi_schema = CustomOpenAPISpec.add_llm_api_request_schema_body(openapi_schema)
 
     # Stub unloaded lazy features so they appear as Swagger sections.
-    from litellm.proxy._lazy_features import inject_lazy_stubs
+    from litellm.proxy._lazy_features import inject_lazy_stubs, lazy_path_filter
 
-    openapi_schema = inject_lazy_stubs(openapi_schema, inputs.loaded_lazy_modules)
+    openapi_schema = inject_lazy_stubs(openapi_schema, inputs.loaded_lazy_modules, serves=lazy_path_filter(app))
     openapi_schema = ensure_unique_openapi_operation_ids(openapi_schema)
 
     # Fix Swagger UI execute path error when server_root_path is set
@@ -3125,6 +3145,7 @@ app.add_middleware(
     get_max_request_size_mb=lambda: configured_max_request_size_mb() if premium_user is True else None,
     route_max_request_size_mb=_ROUTE_MAX_REQUEST_SIZE_MB,
 )
+app.add_middleware(GoogleClientAgentsNotFoundMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
@@ -5112,6 +5133,7 @@ def _resolve_coordination_redis_env_refs(raw_params: Mapping[str, object]) -> di
 
 
 _CACHE_PARAMS: Final = TypeAdapter(Mapping[str, object])
+_NO_LOG_MODE: Final[TypeAdapter[Literal["skip", "redact"]]] = TypeAdapter(Literal["skip", "redact"])
 _REDIS_BLOCK_OF_SECTION: Final = MappingProxyType(
     {"litellm_settings": "cache_params", "general_settings": "coordination_redis"}
 )
@@ -5693,6 +5715,7 @@ _GENERAL_SETTINGS_READ_AT_STARTUP: Final = frozenset(
         "disable_reset_budget",
         "enable_health_check_routing",
         "enable_jwt_auth",
+        "enable_resource_discovery",
         "fail_startup_on_invalid_guardrail",
         "health_check_concurrency",
         "health_check_details",
@@ -6711,8 +6734,8 @@ class ProxyConfig:
         Load and parse a YAML file
         """
         try:
-            with open(file_path, "r") as file:
-                return yaml.safe_load(file) or {}
+            with open(file_path, "rb") as file:
+                return yaml.safe_load(config_file_text(file)) or {}
         except Exception as e:
             raise Exception(f"Error loading yaml file {file_path}: {e}")
 
@@ -6732,8 +6755,8 @@ class ProxyConfig:
         # Load existing config
         ## Yaml
         if os.path.exists(f"{file_path}"):
-            with open(f"{file_path}", "r") as config_file:
-                config = yaml.safe_load(config_file)
+            with open(f"{file_path}", "rb") as config_file:
+                config = yaml.safe_load(config_file_text(config_file))
         elif file_path is not None:
             raise Exception(f"Config file not found: {file_path}")
         else:
@@ -7573,6 +7596,8 @@ class ProxyConfig:
             environment_first=not self._bucket_config_accepted and ProxyStartupEvent.bucket_config_reload_enabled(),
         )
         self._bucket_config_unresolved = _unresolved_secret_names(self._bucket_config_read, config)
+        logging_settings: Final = _GENERAL_SETTINGS_VIEW.validate_python(config).get("logging_settings")
+        configure_logging_facilities(logging_settings)
 
         self._warn_on_misplaced_jwt_keys(config=config)
 
@@ -7923,6 +7948,8 @@ class ProxyConfig:
                     setattr(litellm, key, value)
                 elif key == "drop_params":
                     litellm.drop_params = parse_litellm_settings_drop_params(value)
+                elif key == "no_log_mode":
+                    litellm.no_log_mode = _NO_LOG_MODE.validate_python(value)
                 elif key == "suppress_startup_output":
                     continue
                 elif key == "model_fallbacks":
@@ -7951,6 +7978,8 @@ class ProxyConfig:
 
                         reset_audit_log_callback_cache()
                         _in_memory_loggers[:] = [cb for cb in _in_memory_loggers if not isinstance(cb, S3V2Logger)]
+
+        configure_logging_facilities(logging_settings)
 
         if redis_usage_cache is None:
             env_coordination_redis_cache: Final = await self._init_coordination_redis_env_fallback(
@@ -12451,6 +12480,7 @@ async def async_data_generator(
             # The iterator-wrap path fires deferred logging itself; fire it
             # here for the no-wrap fast path so non-callback deployments
             # still flush their post-stream logging.
+            stamp_server_span_metadata(request_data)
             ProxyLogging.fire_deferred_stream_logging(request_data)
 
         if raw_sse_buffer:
@@ -12588,7 +12618,7 @@ def get_litellm_model_info(model: Mapping[str, object] = MappingProxyType({})) -
         provider_base_model_key(priced_base_model, own_model, litellm_params.get("custom_llm_provider"))
         or priced_base_model
         if "azure" in own_model or priced_base_model
-        else own_model
+        else ollama_routed_model(own_model, litellm_params.get("custom_llm_provider"))
     )
     if model_to_lookup is None:
         return {}
@@ -15395,6 +15425,7 @@ def _embedding_block_exception(block: ModifyResponseException) -> HTTPException:
     response_class=MeteorJSONResponse,
     tags=["moderations"],
 )
+@dispatches_model_kind("moderation")
 async def moderations(
     request: Request,
     fastapi_response: Response,
@@ -15761,6 +15792,7 @@ def _transcription_failure_headers(
         }
     },
 )
+@dispatches_model_kind("moderation")
 async def audio_transcriptions(
     request: Request,
     fastapi_response: Response,
@@ -16026,6 +16058,27 @@ async def _release_realtime_max_parallel_slot(user_api_key_dict: UserAPIKeyAuth)
     await release_like_http_disconnect(user_api_key_dict)
 
 
+async def _release_realtime_holds(user_api_key_dict: UserAPIKeyAuth, *, holds: bool = True) -> None:
+    if holds:
+        await _release_realtime_budget_reservation(user_api_key_dict)
+        await _release_realtime_max_parallel_slot(user_api_key_dict)
+
+
+async def _release_realtime_holds_its_logging_kept(
+    user_api_key_dict: UserAPIKeyAuth, model_call_details: Mapping[str, object], *, holds: bool
+) -> None:
+    if not holds or model_call_details.get(REALTIME_SESSION_SUCCESS_LOGGED_KEY):
+        return
+    await _release_realtime_budget_reservation(user_api_key_dict)
+    if not model_call_details.get(REALTIME_SESSION_FAILURE_LOGGED_KEY):
+        await _release_realtime_max_parallel_slot(user_api_key_dict)
+
+
+def _mark_realtime_session_holding_no_slot(logging_obj: LiteLLMLoggingObj, *, holds: bool) -> None:
+    if not holds:
+        logging_obj.model_call_details[REALTIME_SESSION_SLOT_RELEASED_KEY] = True  # rebind-ok: it took no slot
+
+
 class _RealtimeErrorBody(TypedDict):
     type: ReadOnly[str]
     message: ReadOnly[str]
@@ -16046,6 +16099,7 @@ async def _reject_realtime_session(
     error_message: str | None = None,
     error_type: str = "guardrail_error",
     error_code: str | None = None,
+    holds: bool = True,
 ) -> None:
     try:
         if error_message is not None:
@@ -16061,8 +16115,7 @@ async def _reject_realtime_session(
                 verbose_proxy_logger.debug("Could not send realtime pre-call error event to client; closing anyway")
         await websocket.close(code=code, reason=reason)
     finally:
-        await _release_realtime_budget_reservation(user_api_key_dict)
-        await _release_realtime_max_parallel_slot(user_api_key_dict)
+        await _release_realtime_holds(user_api_key_dict, holds=holds)
 
 
 @app.websocket("/openai/v1/realtime")
@@ -16132,6 +16185,7 @@ async def _route_realtime_websocket_session(
     live_attach: LiveAttach | None = None,
     pinned_deployment_id: str | None = None,
     live_client_frame_gate: LiveProviderFrameGate | None = None,
+    limits_apply: bool = True,
 ) -> None:
     # Only use explicit parameters, not all query params
     query_model: Final = route_model if is_translation else model
@@ -16208,6 +16262,7 @@ async def _route_realtime_websocket_session(
             user_max_tokens=user_max_tokens,
             user_api_base=user_api_base,
             route_type="_arealtime",
+            guardrails_only=not limits_apply,
         )
     except Exception as e:
         if sideband_call_id is None and live_attach is None:
@@ -16221,12 +16276,13 @@ async def _route_realtime_websocket_session(
             reason="Pre-call error",
             error_message=str(e),
             error_code=None if sideband_call_id is None and live_attach is None else SESSION_NOT_ADMITTED_CODE,
+            holds=limits_apply,
         )
         return
     except BaseException:
-        await _release_realtime_budget_reservation(user_api_key_dict)
-        await _release_realtime_max_parallel_slot(user_api_key_dict)
+        await _release_realtime_holds(user_api_key_dict, holds=limits_apply)
         raise
+    _mark_realtime_session_holding_no_slot(litellm_logging_obj, holds=limits_apply)
 
     # Phase 2: route to upstream LLM.
     try:
@@ -16256,10 +16312,9 @@ async def _route_realtime_websocket_session(
         except Exception:  # noqa: BLE001  # the lower layer may have closed the socket already; closing twice is not an error
             verbose_proxy_logger.debug("Could not close realtime client websocket; it is already gone")
     finally:
-        if not litellm_logging_obj.model_call_details.get(REALTIME_SESSION_SUCCESS_LOGGED_KEY):
-            await _release_realtime_budget_reservation(user_api_key_dict)
-            if not litellm_logging_obj.model_call_details.get(REALTIME_SESSION_FAILURE_LOGGED_KEY):
-                await _release_realtime_max_parallel_slot(user_api_key_dict)
+        await _release_realtime_holds_its_logging_kept(
+            user_api_key_dict, litellm_logging_obj.model_call_details, holds=limits_apply
+        )
 
 
 async def _reject_invalid_live_session_start(
@@ -16506,7 +16561,6 @@ def _get_provider_token_counter(
             api_key=deployment.get("litellm_params", {}).get("api_key"),
         )
 
-        # Switch case pattern using get_provider_token_counter_model_info
         from litellm.utils import ProviderConfigManager
 
         # Convert string provider to LlmProviders enum
@@ -18639,6 +18693,7 @@ async def transform_request(
             llm_router=llm_router,
             model=request.request_body.get("model", ""),
             team_id=user_api_key_dict.team_id,
+            admits_stored_credential_name=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail={"error": str(e)})
@@ -23346,6 +23401,7 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "apply_user_budget_to_team_keys": "Boolean",
         "agent_access_default_deny": "Boolean",
         "enable_change_requests": "Boolean",
+        "enable_custom_roles": "Boolean",
         "user_api_key_cache_max_size": "Integer",
         "transcribe_media_buckets": "List",
     }
@@ -25333,6 +25389,7 @@ app.add_middleware(
     get_settings=lambda: get_admission_control_settings(general_settings),
     state=admission_control_state,
 )
+app.add_middleware(AccessLogMiddleware)
 app.add_middleware(LiteLLMResponseHeadersMiddleware, include_litellm_headers=_include_litellm_headers)
 
 # Added last on purpose - last-added is outermost, and the client-visible URL
@@ -25366,6 +25423,7 @@ async def _stream_mcp_asgi_response(
 
     headers_ready: Final[asyncio.Future] = asyncio.get_running_loop().create_future()
     body_queue: Final[asyncio.Queue] = asyncio.Queue(maxsize=1024)
+    eof_sent: Final = asyncio.Event()
 
     async def bridging_send(message: Mapping[str, object]) -> None:
         if message["type"] == "http.response.start":
@@ -25377,10 +25435,11 @@ async def _stream_mcp_asgi_response(
                 await body_queue.put(chunk)
             if not message.get("more_body", False):
                 await body_queue.put(None)  # EOF sentinel
+                eof_sent.set()
 
     handler_task: Final = asyncio.create_task(handle_fn(scope, receive, bridging_send))
 
-    # If the handler task dies (exception or cancellation) without sending the EOF
+    # If the handler task ends (return, exception or cancellation) without sending the EOF
     # sentinel, body_iter() would block forever on body_queue.get().  The callback
     # below guarantees the queue gets unblocked regardless of how the task ends.
     # When this happens before response headers, propagate the original exception
@@ -25391,9 +25450,9 @@ async def _stream_mcp_asgi_response(
             return
 
         task_exception: Final = task.exception()
-        if task_exception is not None:
-            if not headers_ready.done():
-                headers_ready.set_exception(task_exception)
+        if task_exception is not None and not headers_ready.done():
+            headers_ready.set_exception(task_exception)
+        if task_exception is not None or not eof_sent.is_set():
             body_queue.put_nowait(None)
 
     handler_task.add_done_callback(_ensure_eof)

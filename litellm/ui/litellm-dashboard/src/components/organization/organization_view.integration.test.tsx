@@ -7,9 +7,12 @@ import { NuqsTestingAdapter, type OnUrlUpdateFunction } from "nuqs/adapters/test
 import { vi, test, expect, beforeEach, describe, type Mock } from "vitest";
 import { renderWithProviders, testQueryClient } from "../../../tests/test-utils";
 import OrganizationInfoView from "./organization_view";
+import { organizationMemberAddCall, userFilterUICall } from "../networking";
 import { useOrganization } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
 import { useUserLookup } from "@/app/(dashboard)/hooks/users/useUsers";
 import i18n from "@/i18n/i18n";
+import { ApiError } from "@/lib/http/client";
+import { toast } from "@/lib/toast";
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn() }),
@@ -233,6 +236,43 @@ test("labels the default and available roles in Add Organization Member", async 
   await user.click(role);
   expect(screen.getByRole("option", { name: /^Org Admin/ })).toBeInTheDocument();
   expect(screen.getByRole("option", { name: /^Internal User Viewer/ })).toBeInTheDocument();
+});
+
+const alreadyMember = new ApiError("User is already a member of this organization", 400, {
+  error: { type: "organization_member_already_in_organization", code: "400" },
+});
+
+test.each([
+  { name: "the proxy's own error when a member is refused", error: alreadyMember, shown: alreadyMember },
+  {
+    name: "the generic error when the proxy fails",
+    error: new ApiError("Internal Server Error, connection lost", 500, {}),
+    shown: "Failed to add organization member",
+  },
+  {
+    name: "the generic error when a gateway refuses with its own page",
+    error: new ApiError("<html>403 Forbidden</html>", 403, "<html>403 Forbidden</html>"),
+    shown: "Failed to add organization member",
+  },
+  {
+    name: "the generic error when the proxy is unreachable",
+    error: new TypeError("Failed to fetch"),
+    shown: "Failed to add organization member",
+  },
+])("shows $name on adding a member", async ({ error, shown }) => {
+  mockUseOrganization.mockReturnValue({ data: mockOrg, isLoading: false } as ReturnType<typeof useOrganization>);
+  vi.mocked(userFilterUICall).mockResolvedValueOnce([{ user_id: "u-1", user_email: "picked@example.com" }] as never);
+  vi.mocked(organizationMemberAddCall).mockRejectedValueOnce(error);
+  const user = userEvent.setup();
+  renderWithProviders(renderOrgView({ is_proxy_admin: true }), { searchParams: "?org=org_123&org_tab=members" });
+
+  await user.click(screen.getByRole("button", { name: /add member/i }));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.type(within(dialog.getByTestId("member-email-search")).getByRole("combobox"), "pick");
+  await user.click(await screen.findByRole("option", { name: "picked@example.com" }, { timeout: 3000 }));
+  await user.click(dialog.getByRole("button", { name: /add member/i }));
+
+  await waitFor(() => expect(toast.fromError).toHaveBeenLastCalledWith(shown));
 });
 
 test("keeps the members pager on its page when an admin opens a member's edit dialog", async () => {

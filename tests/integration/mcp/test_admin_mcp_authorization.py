@@ -141,7 +141,7 @@ def test_scoped_team_tool_returns_the_same_resource_as_the_native_api(gateway: G
         )
         assert listed.status_code == 200
         names: Final = {tool["name"] for tool in listed.json()["result"]["tools"]}
-        assert "create_key" in names
+        assert "generate_key_fn" in names
         assert "block_key" not in names
         grant: Final = {"team_id": own, "allowed_routes": ["/team/info"]}
         service: Final = str(candidate.post("/key/service-account/generate", grant)["key"])
@@ -157,7 +157,7 @@ def test_scoped_team_tool_returns_the_same_resource_as_the_native_api(gateway: G
                         "jsonrpc": "2.0",
                         "id": 1,
                         "method": "tools/call",
-                        "params": {"name": "get_team", "arguments": {"query": {"team_id": team}}},
+                        "params": {"name": "team_info", "arguments": {"query": {"team_id": team}}},
                     },
                     key=key,
                     headers={"Accept": "application/json, text/event-stream"},
