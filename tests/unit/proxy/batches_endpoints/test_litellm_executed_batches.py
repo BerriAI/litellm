@@ -1154,7 +1154,11 @@ class RoutedResponsesRow:
     harness: Harness
 
 
-async def run_responses_row_through_a_router(body: Mapping[str, object], success_log: SuccessLog) -> RoutedResponsesRow:
+async def run_responses_row_through_a_router(
+    body: Mapping[str, object],
+    success_log: SuccessLog,
+    general_settings: Mapping[str, object] = MappingProxyType({}),
+) -> RoutedResponsesRow:
     router: Final = Router(
         model_list=[
             {
@@ -1168,7 +1172,7 @@ async def run_responses_row_through_a_router(body: Mapping[str, object], success
         ]
     )
     line: Final = {"custom_id": "row-1", "method": "POST", "url": "/v1/responses", "body": body}
-    harness: Final = make_runner(content=jsonl(line))
+    harness: Final = make_runner(content=jsonl(line), general_settings=general_settings)
     harness.router.aresponses.side_effect = router.aresponses
     with respx.mock() as upstream:
         route: Final = upstream.post(f"{UPSTREAM_BASE}/responses").mock(
@@ -1843,3 +1847,24 @@ async def test_rows_on_every_endpoint_hand_the_router_none_of_the_trusted_callba
 
     assert finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
     assert "litellm_trusted_callback_vars" not in getattr(harness.router, method).await_args.kwargs
+
+
+@pytest.mark.parametrize("as_json_string", [False, True], ids=["object-metadata", "json-string-metadata"])
+async def test_responses_rows_send_no_client_callback_credentials_from_their_metadata(
+    as_json_string: bool, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    success_log: Final = SuccessLog()
+    monkeypatch.setattr(litellm, "callbacks", [success_log])
+    row_metadata: Final = {"dd_site": "caller.example", "gcs_bucket_name": "caller-bucket", "order": "row-1"}
+    body: Final = {
+        "model": "row-model",
+        "input": "hi",
+        "metadata": json.dumps(row_metadata) if as_json_string else row_metadata,
+    }
+
+    row: Final = await run_responses_row_through_a_router(
+        body, success_log, general_settings={"allow_client_side_credentials": True}
+    )
+
+    assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert row.upstream_body["metadata"] == {"order": "row-1"}

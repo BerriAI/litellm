@@ -165,6 +165,13 @@ def _without_client_pricing(body: Mapping[str, object], user: UserAPIKeyAuth) ->
     return {**_without_fields(body, client_pricing_fields_stripped_for(user)), **stripped_claim}
 
 
+def _with_object_provider_metadata(body: Mapping[str, object], endpoint: BatchEndpoint) -> Mapping[str, object]:
+    metadata: Final = body.get("metadata")
+    if not isinstance(metadata, str) or metadata_variable_name_for_route(endpoint) == "metadata":
+        return body
+    return {**body, "metadata": normalized_metadata_object("metadata", metadata)}
+
+
 def _caller_tags(fields: Mapping[str, object]) -> tuple[str, ...]:
     tags: Final = as_object_list(fields.get("tags")) or ()
     return tuple(tag for tag in tags if isinstance(tag, str) and not is_system_tag(tag))
@@ -738,7 +745,9 @@ class LiteLLMExecutedBatchRunner:
         return RowOutcome(custom_id=line.custom_id, status_code=200, body=body, succeeded=True)
 
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
-        body: Final = without_client_callback_credentials(_without_client_pricing(line.body, run.user_api_key_dict))
+        body: Final = without_client_callback_credentials(
+            _with_object_provider_metadata(_without_client_pricing(line.body, run.user_api_key_dict), run.endpoint)
+        )
         params: Final = MappingProxyType(
             {
                 **_without_proxy_owned_metadata(body),
