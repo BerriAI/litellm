@@ -2354,11 +2354,47 @@ def test_model_group_info_totals_a_tpm_given_as_a_numeric_string_with_the_others
     assert _built_group(router, model_group).tpm == 12
 
 
-def test_model_group_info_does_not_keep_a_fractional_tpm() -> None:
-    model_group: Final = _named_group("local-coder")
-    router: Final = Router(model_list=[_group_deployment(model_group, f"hosted_vllm/{model_group}", {"tpm": 5.5})])
+def _chat_catalog_model_with_usage_limits() -> str:
+    rows: Final = GetModelCostMap.loaded_model_cost_map()
+    return next(
+        name
+        for name, row in rows.items()
+        if name.startswith("gemini/")
+        and row.get("mode") == "chat"
+        and isinstance(row.get("tpm"), int)
+        and isinstance(row.get("rpm"), int)
+    )
 
-    assert _built_group(router, model_group).tpm is None
+
+_CHAT_CATALOG_MODEL_WITH_USAGE_LIMITS: Final = _chat_catalog_model_with_usage_limits()
+
+
+@pytest.mark.parametrize("field", ["tpm", "rpm"])
+@pytest.mark.parametrize(
+    ("models", "limits"),
+    [
+        (("hosted_vllm/local-coder",), (7000.5,)),
+        (("openai/gpt-4o-mini", _CHAT_CATALOG_MODEL_WITH_USAGE_LIMITS), (3000, 7000.5)),
+        ((_CHAT_CATALOG_MODEL_WITH_USAGE_LIMITS, "openai/gpt-4o-mini"), (7000.5, 3000)),
+    ],
+    ids=["alone", "on-a-later-catalog-model-with-its-own-limit", "on-the-first-catalog-model-with-its-own-limit"],
+)
+def test_model_group_info_adds_a_decimal_usage_limit_as_configured(
+    caplog: pytest.LogCaptureFixture, field: str, models: tuple[str, ...], limits: tuple[float, ...]
+) -> None:
+    model_group: Final = _named_group("limit-coder")
+    router: Final = Router(
+        model_list=[
+            _group_deployment(model_group, model, {field: limit}, index)
+            for index, (model, limit) in enumerate(zip(models, limits, strict=True))
+        ]
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        info: Final = _built_group(router, model_group)
+
+    assert getattr(info, field) == sum(limits)
+    assert _model_info_warnings(caplog) == []
 
 
 @pytest.mark.parametrize(
@@ -2524,6 +2560,26 @@ def test_model_group_info_reads_a_boolean_field_as_model_group_info_validates_it
     )
 
 
+@pytest.mark.parametrize("later_value", ["disabled", "true", False], ids=["unreadable", "true-text", "false"])
+def test_a_later_deployment_turns_a_flag_on_only_with_true(
+    caplog: pytest.LogCaptureFixture, later_value: object
+) -> None:
+    model_group: Final = _named_group("vision-coder")
+    router: Final = Router(
+        model_list=[
+            _group_deployment(model_group, f"hosted_vllm/{model_group}", {}),
+            _group_deployment(model_group, f"openai/{_VISION_CATALOG_MODEL}", {"supports_vision": later_value}, 1),
+        ]
+    )
+    assert GetModelCostMap.loaded_model_cost_map()[_VISION_CATALOG_MODEL]["supports_vision"] is True
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        info: Final = _built_group(router, model_group)
+
+    assert info.supports_vision is False
+    assert _model_info_warnings(caplog) == []
+
+
 def _endpoint_catalog_model() -> str:
     rows: Final = GetModelCostMap.loaded_model_cost_map()
     return next(
@@ -2597,7 +2653,7 @@ def test_model_group_info_warns_once_per_unreadable_field_naming_what_it_reads_i
                 f"openai/{_OTHER_VISION_CATALOG_MODEL}",
                 {"supports_vision": "maybe", "description": {"text": "nested"}},
             ),
-            _group_deployment(local_group, f"hosted_vllm/{local_group}", {"tpm": 5.5}),
+            _group_deployment(local_group, f"hosted_vllm/{local_group}", {"tpm": "many"}),
         ]
     )
 
@@ -2613,7 +2669,7 @@ def test_model_group_info_warns_once_per_unreadable_field_naming_what_it_reads_i
             f"A deployment of {catalog_group} reads an object for model_info.description"
             f" from its model_info or its cost map row, "
             "which the model group cannot read, so it leaves it unset",
-            f"A deployment of {local_group} reads a decimal for model_info.tpm"
+            f"A deployment of {local_group} reads a string for model_info.tpm"
             f" from its model_info or its cost map row, "
             "which the model group cannot read, so it leaves it unset",
         ]

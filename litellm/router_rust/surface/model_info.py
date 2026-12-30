@@ -178,6 +178,29 @@ def _finite(value: object) -> bool:
     return not isinstance(value, float) or math.isfinite(value)
 
 
+def _reads_a_number(field: str) -> bool:
+    if ModelGroupInfo.model_fields[field].annotation is bool:
+        return False
+    try:
+        _group_field_adapter(field).validate_python(0)
+    except ValidationError:
+        return False
+    return True
+
+
+_NUMBER_FIELDS: Final = frozenset(field for field in ModelGroupInfo.model_fields if _reads_a_number(field))
+
+
+def _finite_number_in_number_field(field: str, value: object) -> bool:
+    return field in _NUMBER_FIELDS and isinstance(value, int | float) and _finite(value)
+
+
+def _merges_as_given(field: str, value: object) -> bool:
+    """Whether router-core merges ``value`` as given from any deployment but the group's first, which alone is
+    validated as ``ModelGroupInfo``: it turns a flag on only for ``True``, and adds or compares any finite number."""
+    return ModelGroupInfo.model_fields[field].annotation is bool or _finite_number_in_number_field(field, value)
+
+
 def _already_readable(model_info: Mapping[str, object]) -> bool:
     """Whether every ``ModelGroupInfo`` field of ``model_info`` already holds the value its validation gives,
     checked in one validator call so a clean deployment costs no per-field work."""
@@ -225,7 +248,7 @@ def _warn_ignored_model_info(model_group: str, field: str, value_type: str, outc
 
 
 def _configured_field(field: str, value: object) -> tuple[str, object] | None:
-    if value is None or field not in _NORMALIZED_FIELDS:
+    if value is None or field not in _NORMALIZED_FIELDS or _merges_as_given(field, value):
         return field, value
     readable: Final = _as_group_field(field, value)
     return None if readable is None else (field, readable.value)
@@ -233,7 +256,8 @@ def _configured_field(field: str, value: object) -> tuple[str, object] | None:
 
 def _with_model_info_the_group_reads(deployment: Mapping[str, object]) -> Mapping[str, object]:
     """A stored deployment as router-core reads its usage limits and mode, with each ``ModelGroupInfo`` field of
-    its ``model_info`` validated and one that does not validate left out, as if it were not set."""
+    its ``model_info`` validated and one that does not validate left out, as if it were not set. A value
+    router-core merges as given, like a decimal ``tpm`` it adds to the group's total, is kept."""
     configured: Final = as_str_mapping(deployment.get("model_info")) or {}
     if _already_readable(configured):
         return deployment
@@ -242,13 +266,21 @@ def _with_model_info_the_group_reads(deployment: Mapping[str, object]) -> Mappin
 
 
 def _merged_field(
-    model_group: str, field: str, value: object, unset: Callable[[str], tuple[_Readable | None, str]]
+    model_group: str,
+    field: str,
+    value: object,
+    unset: Callable[[str], tuple[_Readable | None, str]],
+    seeds_group: bool,
 ) -> tuple[str, object] | None:
     if value is None or field not in _NORMALIZED_FIELDS:
+        return field, value
+    if not seeds_group and _merges_as_given(field, value):
         return field, value
     readable: Final = _as_group_field(field, value)
     if readable is not None:
         return field, readable.value
+    if _finite_number_in_number_field(field, value):
+        return None
     replacement, outcome = unset(field)
     _warn_ignored_model_info(
         model_group, field, json_type_description(value), "leaves it unset" if replacement is None else outcome
@@ -727,7 +759,9 @@ class HostModelInfo:
             "model_info": wire.to_wire(
                 None
                 if merged_info is None
-                else self._model_info_the_group_reads(group.model_group, merged_info, litellm_model, llm_provider)
+                else self._model_info_the_group_reads(
+                    group.model_group, merged_info, litellm_model, llm_provider, seeds_group=group.info is None
+                )
             ),
             "mapped": deployment_is_mapped,
             "litellm_model": litellm_model,
@@ -740,12 +774,19 @@ class HostModelInfo:
         return answer
 
     def _model_info_the_group_reads(
-        self, model_group: str, merged_info: Mapping[str, object], litellm_model: str, llm_provider: str
+        self,
+        model_group: str,
+        merged_info: Mapping[str, object],
+        litellm_model: str,
+        llm_provider: str,
+        seeds_group: bool,
     ) -> Mapping[str, object]:
         """A deployment's merged model info with each ``ModelGroupInfo`` field validated. A value that does not
         validate, whether the deployment set it or it reached the deployment through a cost-map row it shares,
         reads as if the deployment had not set it: the loaded catalog's value, the provider's supported params for
-        ``supported_openai_params``, or nothing."""
+        ``supported_openai_params``, or nothing. Only the group's first deployment seeds ``ModelGroupInfo``, so a
+        later one keeps each value router-core merges as given, and the first leaves out a decimal ``tpm`` or
+        ``rpm`` its own model_info adds to the group's total."""
         if _already_readable(merged_info):
             return merged_info
         catalog_key: Final = merged_info.get(COST_MAP_LOOKUP_KEY)
@@ -758,7 +799,9 @@ class HostModelInfo:
             litellm_model=litellm_model,
             llm_provider=llm_provider,
         )
-        readable: Final = (_merged_field(model_group, field, value, fallback) for field, value in merged_info.items())
+        readable: Final = (
+            _merged_field(model_group, field, value, fallback, seeds_group) for field, value in merged_info.items()
+        )
         return dict(entry for entry in readable if entry is not None)
 
     def _unset_group_field(
