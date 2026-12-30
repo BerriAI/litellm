@@ -20472,3 +20472,63 @@ async def test_a_passthrough_block_raised_after_content_went_out_still_ends_a_me
     ]
 
     assert [event["type"] for event in events] == ["message_start", "content_block_start", "error"], frames
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keepalive_seconds", [None, 0.05], ids=["no-keepalive", "keepalive"])
+async def test_an_embeddings_request_that_asks_to_stream_gets_its_embedding_back(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, keepalive_seconds: float | None
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+    from litellm.proxy.proxy_server import select_data_generator
+
+    monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", keepalive_seconds)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    async def embed_after_a_keepalive_interval(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.3)
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+                "model": "text-embedding-3-small",
+                "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            },
+        )
+
+    respx_mock.post("https://api.openai.com/v1/embeddings").mock(side_effect=embed_after_a_keepalive_interval)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "embedder",
+                "litellm_params": {"model": "openai/text-embedding-3-small", "api_key": "<API_KEY>"},
+            }
+        ]
+    )
+
+    response: Final = await ProxyBaseLLMRequestProcessing(
+        data={"model": "embedder", "input": "hello", "stream": True}
+    ).base_process_llm_request(
+        request=Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/embeddings",
+                "query_string": b"",
+                "headers": [(b"content-type", b"application/json")],
+            }
+        ),
+        fastapi_response=Response(),
+        user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+        route_type="aembedding",
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        general_settings={},
+        proxy_config=RealProxyConfig(),
+        select_data_generator=select_data_generator,
+        llm_router=router,
+    )
+
+    assert isinstance(response, litellm.EmbeddingResponse)
+    assert [item["embedding"] for item in response.model_dump()["data"]] == [[0.1, 0.2]]
