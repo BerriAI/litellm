@@ -1885,6 +1885,24 @@ def test_get_combined_tool_content_resets_custom_input_when_an_index_is_reused()
     assert combined[0].custom.input == '{"value":"new"}'
 
 
+def test_get_combined_tool_content_preserves_call_when_only_id_changes() -> None:
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
+    chunks: Final = [
+        _tool_call_delta_chunk(
+            {"index": 0, "id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": '{"city":'}}
+        ),
+        _tool_call_delta_chunk({"index": 0, "id": "call_2", "function": {"arguments": '"Paris"}'}}),
+    ]
+
+    combined: Final = processor.get_combined_tool_content(chunks)
+
+    assert len(combined) == 1
+    assert isinstance(combined[0], ChatCompletionMessageToolCall)
+    assert combined[0].id == "call_2"
+    assert combined[0].function.name == "lookup"
+    assert combined[0].function.arguments == '{"city":"Paris"}'
+
+
 def test_get_combined_tool_content_keeps_the_last_name_when_an_upstream_reuses_an_index_for_another_call() -> None:
     from types import SimpleNamespace
 
