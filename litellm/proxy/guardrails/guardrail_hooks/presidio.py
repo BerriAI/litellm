@@ -11,6 +11,7 @@
 import asyncio
 import copy
 import json
+import math
 import re
 import sys
 import threading
@@ -884,6 +885,7 @@ def _runs_after_no_backslash(text: str, runs: Sequence[tuple[int, int]]) -> tupl
 
 @dataclass(frozen=True, slots=True)
 class _SpanIndex:
+    found: tuple[PresidioAnalyzeResponseItem, ...]
     starts: tuple[int, ...]
     reach: tuple[int, ...]
 
@@ -891,9 +893,19 @@ class _SpanIndex:
         before_its_end: Final = bisect_left(self.starts, _detection_end_offset(item))
         return before_its_end > 0 and self.reach[before_its_end - 1] > _detection_start(item)
 
+    def overlapping(self, item: PresidioAnalyzeResponseItem) -> Iterator[PresidioAnalyzeResponseItem]:
+        before_its_end: Final = bisect_left(self.starts, _detection_end_offset(item))
+        reaching: Final = takewhile(
+            lambda index: self.reach[index] > _detection_start(item), range(before_its_end - 1, -1, -1)
+        )
+        return (
+            self.found[index] for index in reaching if _detection_end_offset(self.found[index]) > _detection_start(item)
+        )
+
 
 def _span_index(same_type: Sequence[PresidioAnalyzeResponseItem]) -> _SpanIndex:
     return _SpanIndex(
+        found=tuple(same_type),
         starts=tuple(map(_detection_start, same_type)),
         reach=tuple(accumulate(map(_detection_end_offset, same_type), max)),
     )
@@ -902,6 +914,67 @@ def _span_index(same_type: Sequence[PresidioAnalyzeResponseItem]) -> _SpanIndex:
 def _span_indexes(items: Sequence[PresidioAnalyzeResponseItem]) -> Mapping[str, _SpanIndex]:
     by_type: Final = groupby(sorted(items, key=_detection_type_and_start), key=_detection_type)
     return MappingProxyType({entity_type: _span_index(tuple(same_type)) for entity_type, same_type in by_type})
+
+
+@dataclass(frozen=True, slots=True)
+class _ChunkView:
+    start: int
+    end: int
+    first_text: float
+    last_text: float
+    found: tuple[PresidioAnalyzeResponseItem, ...]
+    found_by_type: Mapping[str, _SpanIndex]
+
+    def context_around(self, item: PresidioAnalyzeResponseItem) -> float:
+        return min(_detection_start(item) - self.first_text, self.last_text - _detection_end_offset(item))
+
+    def found_with_more_context(self, item: PresidioAnalyzeResponseItem, context: float) -> bool:
+        same_type: Final = self.found_by_type.get(_detection_type(item))
+        return (
+            same_type is not None
+            and self.start <= _detection_start(item)
+            and _detection_end_offset(item) <= self.end
+            and any(self.context_around(other) > context for other in same_type.overlapping(item))
+        )
+
+
+def _chunk_views(
+    text_chunks: Sequence[tuple[int, str]], chunk_results: Sequence[Sequence[PresidioAnalyzeResponseItem]]
+) -> tuple[_ChunkView, ...]:
+    last: Final = len(text_chunks) - 1
+    return tuple(
+        _ChunkView(
+            start=offset,
+            end=offset + len(chunk),
+            first_text=offset if index else -math.inf,
+            last_text=offset + len(chunk) if index < last else math.inf,
+            found=placed,
+            found_by_type=_span_indexes(placed),
+        )
+        for index, ((offset, chunk), placed) in enumerate(zip(text_chunks, map(_placed, chunk_results), strict=True))
+    )
+
+
+def _placed(found: Sequence[PresidioAnalyzeResponseItem]) -> tuple[PresidioAnalyzeResponseItem, ...]:
+    return tuple(filter(_has_a_span, found))
+
+
+def _found_with_context(views: Sequence[_ChunkView], index: int) -> Iterator[PresidioAnalyzeResponseItem]:
+    view: Final = views[index]
+    neighbors: Final = (*views[max(index - 1, 0) : index], *views[index + 1 : index + 2])
+    return (
+        item
+        for item in view.found
+        if not any(neighbor.found_with_more_context(item, view.context_around(item)) for neighbor in neighbors)
+    )
+
+
+def _views_with_context(
+    text_chunks: Sequence[tuple[int, str]], chunk_results: Sequence[Sequence[PresidioAnalyzeResponseItem]]
+) -> Iterator[PresidioAnalyzeResponseItem]:
+    views: Final = _chunk_views(text_chunks, chunk_results)
+    unplaced: Final = (item for item in chain.from_iterable(chunk_results) if not _has_a_span(item))
+    return chain(unplaced, chain.from_iterable(_found_with_context(views, index) for index in range(len(views))))
 
 
 def _runs_inside(
@@ -1617,7 +1690,6 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         Detections of DIFFERENT entity types may still overlap, exactly as in a
         single-call response. The merged list is sorted by position.
         """
-        remapped: Final[list[PresidioAnalyzeResponseItem]] = []
         for (char_offset, _), results in zip(text_chunks, chunk_results, strict=True):
             for item in results:
                 item_start = item.get("start")
@@ -1626,7 +1698,6 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                     item["start"] = item_start + char_offset
                 if item_end is not None:
                     item["end"] = item_end + char_offset
-                remapped.append(item)
 
         def _priority(item: PresidioAnalyzeResponseItem) -> tuple[int, float]:
             span_start: Final = item.get("start") or 0
@@ -1635,7 +1706,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
 
         merged: Final[list[PresidioAnalyzeResponseItem]] = []
         kept_spans_by_type: Final[dict[str, list[tuple[int, int]]]] = {}
-        for item in sorted(remapped, key=_priority):
+        for item in sorted(_views_with_context(text_chunks, chunk_results), key=_priority):
             item_start = item.get("start")
             item_end = item.get("end")
             if item_start is None or item_end is None:
