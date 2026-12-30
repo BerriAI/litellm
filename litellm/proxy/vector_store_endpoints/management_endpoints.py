@@ -33,7 +33,7 @@ from litellm.proxy._types import (
     ResponseLiteLLM_ManagedVectorStore,
     UserAPIKeyAuth,
 )
-from litellm.proxy.auth.auth_utils import names_a_stored_credential
+from litellm.proxy.auth.auth_utils import names_a_stored_credential, reject_non_admin_server_file_key
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
 from litellm.proxy.vector_store_endpoints.utils import (
@@ -338,6 +338,7 @@ async def new_vector_store(
     - vector_store_metadata: Optional[Dict] - Additional metadata for the vector store
     """
     await check_feature_access_for_user(user_api_key_dict, "vector_stores")
+    reject_non_admin_server_file_key(vector_store.get("litellm_params"), user_api_key_dict)
 
     from litellm.proxy.proxy_server import current_general_settings, prisma_client
 

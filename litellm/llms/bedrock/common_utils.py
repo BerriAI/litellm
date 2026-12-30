@@ -1573,6 +1573,38 @@ def bedrock_converse_supports_tool_result_images(model: str) -> bool:
     return all(entry.get("supports_bedrock_converse_tool_result_images") is not False for entry in entries)
 
 
+BEDROCK_NON_PDF_DOCUMENT_CACHE_POINT_FLAG: Final = "bedrock_supports_converse_cache_point_after_non_pdf_document"
+
+
+def bedrock_converse_supports_cache_point_after_non_pdf_document(
+    model: str, model_info: Mapping[str, object] | None = None
+) -> bool:
+    """Whether Converse takes a cachePoint right after a non-PDF document with no earlier cachePoint in its message.
+
+    ``bedrock_supports_converse_cache_point_after_non_pdf_document`` decides, the deployment's ``model_info`` first
+    and then the price map. Where neither states it, only a model whose id names Claude, which answers 400, is taken
+    to refuse it, the way the tool cache point setting falls back on the Nova name, so Nova (checked live), any
+    family nobody checked, and an application inference profile ARN with no base_model keep their request as sent.
+    """
+    deployment: Final = (
+        None if model_info is None else lax_bool(model_info.get(BEDROCK_NON_PDF_DOCUMENT_CACHE_POINT_FLAG))
+    )
+    if deployment is not None:
+        return deployment
+    price_map_keys: Final = _bedrock_price_map_keys(model)
+    keys: Final = (*price_map_keys, *map(get_bedrock_base_model, price_map_keys))
+    rows: Final = (_model_cost_row_as_read(key) for key in keys)
+    mapped: Final = next(
+        (
+            flag
+            for row in rows
+            if row is not None and (flag := lax_bool(row.get(BEDROCK_NON_PDF_DOCUMENT_CACHE_POINT_FLAG))) is not None
+        ),
+        None,
+    )
+    return mapped if mapped is not None else not _is_claude_behind_any_region_prefix(model)
+
+
 _BEDROCK_INVOKE_BODY_FLAGS: Final = frozenset({"supports_bedrock_invoke_messages", "supports_bedrock_invoke_prompt"})
 
 
@@ -2065,6 +2097,27 @@ def is_bedrock_responses_project_access_denial(error: Exception) -> bool:
     )
 
 
+def without_param_bedrock_responses_rejected(
+    error: Exception, optional_params: Mapping[str, object], *, drop_params: bool
+) -> Mapping[str, object] | None:
+    """A bridged chat request without the one param bedrock-runtime's Responses API answered 400 for and Converse
+    served: a ``service_tier`` the model lacks, which Converse callers drop with ``drop_params``, or the ``strict``
+    flag on a tool schema OpenAI's strict mode refuses, which Converse never sent for these models."""
+    if getattr(error, "status_code", None) != 400:
+        return None
+    message: Final = str(error)
+    tier: Final = optional_params.get("service_tier")
+    if (
+        drop_params
+        and isinstance(tier, str)
+        and f"'{tier}' is not supported for 'service_tier' on this model" in message
+    ):
+        return {key: value for key, value in optional_params.items() if key != "service_tier"}
+    if "invalid_function_parameters" in message:
+        return _without_strict_tools(optional_params, supports_strict_tools=True)
+    return None
+
+
 DROP_DISABLED_REASONING_EFFORT_WARNING: Final = (
     "Dropping %s=%r for Bedrock model=%r (drop_params=True) because the model map marks that level unsupported. "
     "Send a level the model supports."
@@ -2438,6 +2491,18 @@ def _bedrock_supports_beta_capability(model: str, model_info: Mapping[str, objec
     return AnthropicModelInfo.supports_model_capability(model, capability, "bedrock")
 
 
+TASK_BUDGET_BETAS: Final = frozenset({ANTHROPIC_BETA_HEADER_VALUES.TASK_BUDGETS_2026_03_13.value})
+
+
+def task_budget_betas(output_config: object) -> frozenset[str]:
+    """Bedrock takes the task budgets beta only next to a task budget and answers 400 "invalid beta flag" to it on
+    a Claude without task budgets such as Opus 4.1, so the beta is forwarded per request and not by the beta table."""
+    config: Final = as_str_mapping(output_config)
+    if config is not None and config.get("task_budget") is not None:
+        return TASK_BUDGET_BETAS
+    return frozenset()
+
+
 def bedrock_supports_per_turn_control(model: str, model_info: Mapping[str, object] | None) -> bool:
     return _bedrock_supports_beta_capability(model, model_info, "supports_per_turn_control")
 
@@ -2532,13 +2597,39 @@ def _bedrock_model_id_without_region(model: str) -> str:
     return regional_id if separator and region in get_all_bedrock_regions() else routed_id
 
 
-def bedrock_model_is_in_catalog(model: str) -> bool:
-    model_id: Final = _bedrock_model_id_without_region(model)
+_CONVERSE_MIN_MAX_TOKENS_FIELD: Final = "bedrock_converse_min_max_tokens"
+
+
+def _bedrock_catalog_keys(model: str) -> tuple[str, ...]:
+    aws_region, routed_id = split_bedrock_region_path(model)
+    model_id: Final = strip_bedrock_routing_prefix(routed_id)
     base: Final = get_bedrock_base_model(model_id)
+    aws_region_rows: Final = () if aws_region is None else (f"bedrock/{aws_region}/{model_id}",)
     regional_ids: Final = (f"{region}.{base}" for region in get_bedrock_cross_region_inference_regions())
-    return any(
-        _cost_map_row_names_a_provider(key) for key in (*_bedrock_model_info_candidates(model_id), *regional_ids)
-    )
+    return tuple(dict.fromkeys((*aws_region_rows, *_bedrock_model_info_candidates(model_id), *regional_ids)))
+
+
+def bedrock_model_is_in_catalog(model: str) -> bool:
+    return any(_cost_map_row_names_a_provider(key) for key in _bedrock_catalog_keys(model))
+
+
+def _converse_min_max_tokens_value(value: object) -> int | None:
+    match value:
+        case bool():
+            return None
+        case int() if value >= 0:
+            return value
+        case float() if value >= 0 and value.is_integer():
+            return int(value)
+        case _:
+            return None
+
+
+def bedrock_converse_min_max_tokens(model: str) -> int | None:
+    entries: Final = (_model_cost_entry(key) for key in _bedrock_catalog_keys(model))
+    values: Final = (entry.get(_CONVERSE_MIN_MAX_TOKENS_FIELD) for entry in entries if entry is not None)
+    floors: Final = (_converse_min_max_tokens_value(value) for value in values)
+    return next((floor for floor in floors if floor is not None), None)
 
 
 def bedrock_model_is_unknown(model: str) -> bool:

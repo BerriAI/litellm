@@ -1421,8 +1421,6 @@ async def _check_org_team_limits(
             pass
         else:
             for m in data.models:
-                if m == SpecialModelNames.no_default_models.value:
-                    continue
                 if isinstance(m, str) and m in org_table.models:
                     continue
                 is_allowed = False

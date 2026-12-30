@@ -63,6 +63,31 @@ async def test_redis_pin_is_shared_its_ttl_slides_and_it_follows_the_retry(
 
 
 @pytest.mark.asyncio
+async def test_redis_overlapping_calls_that_failed_on_the_pinned_pod_all_retry_on_the_pod_the_first_retry_moved_to(
+    caches: tuple[RedisCache, RedisCache],
+) -> None:
+    first_cache, second_cache = caches
+    workers: Final = ((RouterPodSessionStore(), first_cache), (RouterPodSessionStore(), second_cache))
+    first_attempts: Final = tuple(
+        [
+            _reserved(await store.async_reserve("pool", "session", _PODS, 0, f"first-{call}", cache)).ip
+            for call, (store, cache) in enumerate((*workers, workers[0]))
+        ]
+    )
+    retries: Final = tuple(
+        [
+            _reserved(await store.async_reserve("pool", "session", _PODS, 1, f"retry-{call}", cache, failed_ip="a")).ip
+            for call, (store, cache) in enumerate((*workers, workers[0]))
+        ]
+    )
+    second_retry: Final = _reserved(
+        workers[1][0].reserve("pool", "session", _PODS, 2, "again", second_cache, failed_ip="b")
+    )
+
+    assert (first_attempts, retries, second_retry.ip) == (("a", "a", "a"), ("b", "b", "b"), "a")
+
+
+@pytest.mark.asyncio
 async def test_redis_retry_after_the_pinned_pod_left_the_candidates_lands_on_the_new_pin(
     caches: tuple[RedisCache, RedisCache],
 ) -> None:

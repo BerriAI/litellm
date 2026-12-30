@@ -35,6 +35,7 @@ def _stub_key(tool_result_stub: object) -> str:
     assert match is not None, tool_result_stub
     return match.group(1)
 
+
 def test_protects_system_last_user_and_last_assistant():
     messages = [
         {"role": "system", "content": "sys"},
@@ -263,7 +264,11 @@ def test_a_tool_exchange_left_out_of_the_budget_keeps_its_calls_with_retrievable
             "role": "user",
             "content": [
                 {"type": "tool_result", "tool_use_id": "toolu_weather", "content": weather_report},
-                {"type": "tool_result", "tool_use_id": "toolu_time", "content": [{"type": "text", "text": time_report}]},
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_time",
+                    "content": [{"type": "text", "text": time_report}],
+                },
                 reminder,
             ],
         },
@@ -328,16 +333,17 @@ def _tool_exchange(call_id: str, name: str, result: object) -> tuple[dict[str, o
 
 def _compress_anthropic(messages: Sequence[Mapping[str, object]], trigger: int, target: int) -> CompressedResult:
     return compress(
-        messages, model="gpt-4o", call_type=CallTypes.anthropic_messages, compression_trigger=trigger, compression_target=target
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=trigger,
+        compression_target=target,
     )
 
 
 def test_compression_that_would_send_more_tokens_sends_the_session_unchanged() -> None:
     messages: Final = [
-        *(
-            {"role": "user" if turn % 2 == 0 else "assistant", "content": f"Status {turn} ok."}
-            for turn in range(60)
-        ),
+        *({"role": "user" if turn % 2 == 0 else "assistant", "content": f"Status {turn} ok."} for turn in range(60)),
         {"role": "user", "content": "Summarize this log:\n" + "worker restarted cleanly\n" * 1500},
     ]
 
@@ -1049,7 +1055,10 @@ def test_bound_thinking_past_the_trigger_is_dropped_even_when_nothing_is_left_to
 
     result: Final = compress(
         [
-            {"role": "assistant", "content": [{"type": "thinking", "thinking": "Paris.", "signature": "sig"}, tool_use]},
+            {
+                "role": "assistant",
+                "content": [{"type": "thinking", "thinking": "Paris.", "signature": "sig"}, tool_use],
+            },
             tool_result,
         ],
         model="gpt-4o",
@@ -1236,7 +1245,9 @@ class _DeviceFlowStarted(BaseException):
 
 
 @pytest.mark.parametrize("model", ["github_copilot/claude-opus-5.6", "chatgpt/gpt-5.5"])
-def test_binding_check_never_starts_an_interactive_provider_sign_in(monkeypatch: pytest.MonkeyPatch, model: str) -> None:
+def test_binding_check_never_starts_an_interactive_provider_sign_in(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
     def _device_flow_tripwire(model: str, *args: object, **kwargs: object) -> None:
         raise _DeviceFlowStarted(f"get_llm_provider would run the OAuth device flow for {model}")
 
@@ -1287,9 +1298,11 @@ def test_a_route_compressed_as_before_drops_a_left_out_tool_exchange_whole_and_o
     assert result.get("compression_skipped_reason") is None
 
 
-
 def test_tool_calls_that_fill_the_target_leave_the_opening_request_whole() -> None:
-    opening: Final = {"role": "user", "content": "Migrate every billing table. Standing rule: end each reply with ZEBRA."}
+    opening: Final = {
+        "role": "user",
+        "content": "Migrate every billing table. Standing rule: end each reply with ZEBRA.",
+    }
     exchanges: Final = [
         message
         for call in range(40)
@@ -1495,7 +1508,10 @@ def test_search_results_sent_beside_a_stubbed_tool_result_leave_room_for_earlier
 
 
 def test_an_opening_request_kept_whole_leaves_room_for_a_later_user_note() -> None:
-    opening: Final = {"role": "user", "content": "Project brief for the whole session.\n" + "Keep every table tidy.\n" * 900}
+    opening: Final = {
+        "role": "user",
+        "content": "Project brief for the whole session.\n" + "Keep every table tidy.\n" * 900,
+    }
     exchanges: Final = [
         message
         for call in range(12)
@@ -1534,3 +1550,66 @@ def test_an_opening_request_kept_whole_leaves_room_for_a_later_user_note() -> No
     assert result["cache"], "the session was not compressed"
     assert result["messages"][0] == opening
     assert note in result["messages"]
+
+
+def _search_session(opening: Mapping[str, object], answer_lines: int) -> list[Mapping[str, object]]:
+    def search_turn(turn: int) -> list[Mapping[str, object]]:
+        return [
+            {"role": "user", "content": f"Now search for works report {turn}."},
+            *_tool_exchange(
+                f"toolu_{turn}",
+                "search",
+                [
+                    {
+                        "type": "search_result",
+                        "source": f"https://example.com/works/{turn}",
+                        "title": f"Works report {turn}",
+                        "content": [{"type": "text", "text": f"Crews stay on site for report {turn}.\n" * 120}],
+                        "citations": {"enabled": True},
+                    }
+                ],
+            ),
+            {"role": "assistant", "content": f"Works report {turn} says the crews stay on site.\n" * answer_lines},
+        ]
+
+    return [
+        opening,
+        {"role": "assistant", "content": "Sure, send the first topic."},
+        *(message for turn in range(9) for message in search_turn(turn)),
+        {"role": "user", "content": "Is works report 0 on schedule?"},
+    ]
+
+
+def test_search_results_kept_whole_leave_an_opening_request_below_the_target_whole() -> None:
+    opening: Final = {
+        "role": "user",
+        "content": "Help me research city works.\n"
+        + "Background: our office files every memo by section.\n" * 150
+        + "Standing rule: end each reply with ZEBRA.\n"
+        + "Background: our office labels every folder by year.\n" * 150,
+    }
+    messages: Final = _search_session(opening, answer_lines=300)
+
+    result: Final = _compress_anthropic(messages, trigger=10_000, target=7_000)
+
+    assert result["cache"], "the session was not compressed"
+    assert result["messages"][0] == opening
+    assert sum("https://example.com/works/" in json.dumps(message) for message in result["messages"]) == 9
+
+
+def test_search_results_kept_whole_do_not_keep_an_opening_request_above_the_target_whole() -> None:
+    opening: Final = {
+        "role": "user",
+        "content": "Help me research city works.\n" + "Background: our office files every memo by section.\n" * 1200,
+    }
+    messages: Final = _search_session(opening, answer_lines=20)
+
+    result: Final = _compress_anthropic(messages, trigger=10_000, target=7_000)
+
+    assert result["cache"], "the session was not compressed"
+    assert result["messages"][0] != opening
+    assert (
+        result["compressed_tokens"]
+        < result["original_tokens"] - token_counter(model="gpt-4o", text=str(opening["content"])) // 2
+    )
+    assert sum("https://example.com/works/" in json.dumps(message) for message in result["messages"]) == 9

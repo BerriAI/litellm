@@ -101,11 +101,13 @@ from litellm.llms.base_llm.base_utils import (
 )
 from litellm.llms.base_llm.chat.transformation import REQUEST_PARAMS, BaseConfig, BaseLLMException
 from litellm.llms.bedrock.chat.converse_to_openai import as_json_object
+from litellm.llms.bedrock.chat.document_cache_points import place_document_cache_points
 from litellm.llms.bedrock.chat.tool_result_images import place_tool_result_images
 from litellm.llms.bedrock.chat.tool_use_ids import with_mistral_tool_use_ids
 from litellm.llms.bedrock.common_utils import (
     bedrock_chat_uses_native_structured_output,
     bedrock_cleaned_output_schema,
+    bedrock_converse_min_max_tokens,
     bedrock_converse_rejects_assistant_prefill,
     bedrock_model_is_in_catalog,
     bedrock_model_is_unknown,
@@ -172,6 +174,7 @@ from litellm.utils import (
 from ..application_inference_profile import found_claude_profile_model, rejects_budget_thinking
 from ..common_utils import (
     DROP_DISABLED_REASONING_EFFORT_WARNING,
+    TASK_BUDGET_BETAS,
     BedrockError,
     BedrockModelInfo,
     bedrock_cache_point_ttl_supported,
@@ -189,6 +192,7 @@ from ..common_utils import (
     get_bedrock_tool_name,
     is_bedrock_application_inference_profile_arn,
     normalize_bedrock_opus_output_config_effort,
+    task_budget_betas,
 )
 
 if TYPE_CHECKING:
@@ -1139,8 +1143,12 @@ class AmazonConverseConfig(BaseConfig):
         )
 
     @staticmethod
-    def _requires_min_max_tokens(model: str) -> bool:
-        return re.search(r"openai\.gpt-\d|xai\.grok-|moonshotai\.kimi-k3", model) is not None
+    def _min_max_tokens(model: str) -> int | None:
+        floor: Final = bedrock_converse_min_max_tokens(model)
+        if floor is not None:
+            return floor
+        floor_family: Final = re.search(r"openai\.gpt-(?!oss)|xai\.grok-|moonshotai\.kimi-k3", model)
+        return BEDROCK_OPENAI_COMPAT_MIN_MAX_TOKENS if floor_family is not None else None
 
     def _is_nova_2_model(self, model: str) -> bool:
         """
@@ -1877,8 +1885,8 @@ class AmazonConverseConfig(BaseConfig):
                 )
             if param == "max_tokens" or param == "max_completion_tokens":
                 optional_params["maxTokens"] = (
-                    max(value, BEDROCK_OPENAI_COMPAT_MIN_MAX_TOKENS)
-                    if isinstance(value, int) and self._requires_min_max_tokens(model)
+                    max(value, floor)
+                    if isinstance(value, int) and (floor := self._min_max_tokens(model)) is not None
                     else value
                 )
             if param == "stream":
@@ -2866,15 +2874,18 @@ class AmazonConverseConfig(BaseConfig):
 
         base_model: Final = BedrockModelInfo.get_base_model(model)
         header_beta_list: Final = get_anthropic_beta_from_headers(headers or {})
-        client_beta_list: Final = header_beta_list or filter_and_transform_beta_headers(
-            sorted(
-                active_beta_values(
-                    {},
-                    additional_request_params.get("anthropic_beta"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # additional_request_params is a bare dict
-                )
-            ),
-            provider="bedrock_converse",
+        body_beta_values: Final = active_beta_values(
+            {},
+            additional_request_params.get("anthropic_beta"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # additional_request_params is a bare dict
         )
+        outgoing_task_budget_betas: Final = task_budget_betas(additional_request_params.get("output_config"))  # pyright: ignore[reportUnknownMemberType]  # same bare dict
+        other_client_betas: Final = [
+            beta for beta in header_beta_list if beta not in TASK_BUDGET_BETAS
+        ] or filter_and_transform_beta_headers(sorted(body_beta_values), provider="bedrock_converse")
+        client_beta_list: Final = [
+            *other_client_betas,
+            *sorted(outgoing_task_budget_betas & (body_beta_values | frozenset(header_beta_list))),
+        ]
         eager_beta: Final = (
             (ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER,)
             if base_model.startswith("anthropic")
@@ -3284,21 +3295,27 @@ class AmazonConverseConfig(BaseConfig):
 
         try:
             bedrock_messages: Final = list(
-                with_mistral_tool_use_ids(
-                    place_tool_result_images(
-                        await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(
-                            messages=messages,
-                            model=capability_model,
-                            deployment_model=model,
-                            model_info=model_info,
-                            llm_provider="bedrock_converse",
-                            user_continue_message=litellm_params.pop("user_continue_message", None),
-                            base_model=self._deployment_base_model(_DEPLOYMENT_PARAMS.validate_python(litellm_params)),
-                            drop_params=litellm.drop_params is True or litellm_params.get("drop_params") is True,
+                place_document_cache_points(
+                    with_mistral_tool_use_ids(
+                        place_tool_result_images(
+                            await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(
+                                messages=messages,
+                                model=capability_model,
+                                deployment_model=model,
+                                model_info=model_info,
+                                llm_provider="bedrock_converse",
+                                user_continue_message=litellm_params.pop("user_continue_message", None),
+                                base_model=self._deployment_base_model(
+                                    _DEPLOYMENT_PARAMS.validate_python(litellm_params)
+                                ),
+                                drop_params=litellm.drop_params is True or litellm_params.get("drop_params") is True,
+                            ),
+                            capability_model,
                         ),
                         capability_model,
                     ),
                     capability_model,
+                    model_info,
                 )
             )
         except TypeError as error:
@@ -3452,21 +3469,27 @@ class AmazonConverseConfig(BaseConfig):
         ## TRANSFORMATION ##
         try:
             bedrock_messages: Final[list[MessageBlock]] = list(
-                with_mistral_tool_use_ids(
-                    place_tool_result_images(
-                        _bedrock_converse_messages_pt(
-                            messages=messages,
-                            model=capability_model,
-                            deployment_model=model,
-                            model_info=model_info,
-                            llm_provider="bedrock_converse",
-                            user_continue_message=litellm_params.pop("user_continue_message", None),
-                            base_model=self._deployment_base_model(_DEPLOYMENT_PARAMS.validate_python(litellm_params)),
-                            drop_params=litellm.drop_params is True or litellm_params.get("drop_params") is True,
+                place_document_cache_points(
+                    with_mistral_tool_use_ids(
+                        place_tool_result_images(
+                            _bedrock_converse_messages_pt(
+                                messages=messages,
+                                model=capability_model,
+                                deployment_model=model,
+                                model_info=model_info,
+                                llm_provider="bedrock_converse",
+                                user_continue_message=litellm_params.pop("user_continue_message", None),
+                                base_model=self._deployment_base_model(
+                                    _DEPLOYMENT_PARAMS.validate_python(litellm_params)
+                                ),
+                                drop_params=litellm.drop_params is True or litellm_params.get("drop_params") is True,
+                            ),
+                            capability_model,
                         ),
                         capability_model,
                     ),
                     capability_model,
+                    model_info,
                 )
             )
         except TypeError as error:
