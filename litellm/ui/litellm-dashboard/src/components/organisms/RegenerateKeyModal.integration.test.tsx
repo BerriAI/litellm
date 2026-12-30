@@ -311,7 +311,8 @@ describe("RegenerateKeyModal submit payload", () => {
   });
 
   describe("for a member who can only rotate the key", () => {
-    const renderRotationOnly = (token = makeToken()) => {
+    const renderRotationOnly = (overrides: Partial<KeyResponse> = {}) => {
+      const token = makeToken({ max_budget: null, ...overrides });
       const onKeyUpdate = vi.fn();
       renderWithProviders(
         <RegenerateKeyModal selectedToken={token} visible rotationOnly onClose={vi.fn()} onKeyUpdate={onKeyUpdate} />,
@@ -334,7 +335,7 @@ describe("RegenerateKeyModal submit payload", () => {
 
     it("submits even when the key's stored duration would not pass the hidden field's check", async () => {
       const user = userEvent.setup();
-      renderRotationOnly(makeToken({ duration: "bogus" }));
+      renderRotationOnly({ duration: "bogus" });
 
       await regenerate(user);
 
@@ -344,14 +345,25 @@ describe("RegenerateKeyModal submit payload", () => {
 
     it("submits when the key expires while the dialog is open", async () => {
       const user = userEvent.setup();
-      renderRotationOnly(makeToken({ expires: "2020-01-01T00:00:00Z" }));
+      renderRotationOnly({ expires: "2020-01-01T00:00:00Z" });
 
       await regenerate(user);
 
       await waitFor(() => expect(mockRegenerateKeyCall).toHaveBeenCalledOnce());
     });
 
-    it("hands the parent the key's stored limits, since none were submitted", async () => {
+    it("shows changed and cleared limits returned by the proxy when an admin edited the key during rotation", async () => {
+      const user = userEvent.setup();
+      mockRegenerateKeyCall.mockResolvedValueOnce({ key: "sk-new-regenerated-key", tpm_limit: 8000, rpm_limit: null });
+      const { onKeyUpdate } = renderRotationOnly();
+
+      await regenerate(user);
+
+      expect(await screen.findByText("sk-new-regenerated-key")).toBeInTheDocument();
+      expect(onKeyUpdate).toHaveBeenCalledWith(expect.objectContaining({ tpm_limit: 8000, rpm_limit: null }));
+    });
+
+    it("keeps the stored limits when the proxy omits them", async () => {
       const user = userEvent.setup();
       const { onKeyUpdate } = renderRotationOnly();
 
@@ -359,7 +371,7 @@ describe("RegenerateKeyModal submit payload", () => {
 
       expect(await screen.findByText("sk-new-regenerated-key")).toBeInTheDocument();
       expect(onKeyUpdate).toHaveBeenCalledWith(
-        expect.objectContaining({ max_budget: 100, tpm_limit: 5000, rpm_limit: 500 }),
+        expect.objectContaining({ max_budget: null, tpm_limit: 5000, rpm_limit: 500 }),
       );
     });
   });

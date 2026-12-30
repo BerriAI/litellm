@@ -118,19 +118,18 @@ export function RegenerateKeyModal({
       setRegeneratedKey(response.key);
       toast.success(t("regenerateKeyModal.toasts.regenerated"));
 
-      // Build the update payload. Spread the API response first so any new
-      // fields it returns (new token, timestamps, etc.) are captured, then
-      // override with the explicit form values — the user's just-submitted
-      // edits must win over whatever the API echoes back.
-      // expires must come from the API (an ISO string), never the locale-
-      // formatted preview, otherwise downstream expiry parsing breaks.
+      const {
+        max_budget = selectedToken.max_budget,
+        tpm_limit = selectedToken.tpm_limit,
+        rpm_limit = selectedToken.rpm_limit,
+      } = rotationOnly ? response : formValues;
       const updatedKeyData: Partial<KeyResponse> = {
         ...response,
         token: response.token_id || response.token || selectedToken.token,
         key_name: response.key,
-        max_budget: "max_budget" in formValues ? formValues.max_budget : selectedToken.max_budget,
-        tpm_limit: "tpm_limit" in formValues ? formValues.tpm_limit : selectedToken.tpm_limit,
-        rpm_limit: "rpm_limit" in formValues ? formValues.rpm_limit : selectedToken.rpm_limit,
+        max_budget,
+        tpm_limit,
+        rpm_limit,
         expires: response.expires ?? selectedToken.expires,
       };
 
