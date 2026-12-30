@@ -2957,3 +2957,39 @@ async def test_input_audio_row_reserves_size_based_floor():
     assert text_usage.total_tokens < len(text_row_bytes) // 4, (
         "plain-text rows must keep the measured token count, not the size-based floor"
     )
+
+
+@pytest.mark.asyncio
+async def test_batch_file_model_is_judged_by_the_model_the_batch_runs(monkeypatch: pytest.MonkeyPatch):
+    import litellm
+    from litellm.proxy.hooks.batch_rate_limiter import PROXY_BatchRateLimiter
+
+    monkeypatch.setattr(litellm, "model_alias_map", {"gpt-4o-mini": "claude-outside"})
+    router = litellm.Router(
+        model_list=[
+            {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "k"}},
+            {"model_name": "claude-outside", "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "k"}},
+        ]
+    )
+    rate_limiter = PROXY_BatchRateLimiter(
+        internal_usage_cache=MagicMock(),
+        parallel_request_limiter=_mock_parallel_request_limiter(),
+    )
+    wildcard = UserAPIKeyAuth(api_key="sk-wildcard", user_id="alice", models=["openai/*"])
+    alias_target_only = UserAPIKeyAuth(api_key="sk-target", user_id="bob", models=["claude-outside"])
+
+    def lines(model: str) -> list[str]:
+        return _models([{"body": {"model": model, "messages": [{"role": "user", "content": "x"}]}}])
+
+    with patch("litellm.proxy.proxy_server.llm_router", router):
+        await rate_limiter._enforce_batch_file_model_access(user_api_key_dict=wildcard, models=lines("gpt-4o-mini"))
+        with pytest.raises(HTTPException) as outside:
+            await rate_limiter._enforce_batch_file_model_access(
+                user_api_key_dict=wildcard, models=lines("claude-outside")
+            )
+        with pytest.raises(HTTPException) as served_as_written:
+            await rate_limiter._enforce_batch_file_model_access(
+                user_api_key_dict=alias_target_only, models=lines("gpt-4o-mini")
+            )
+
+    assert (outside.value.status_code, served_as_written.value.status_code) == (403, 403)

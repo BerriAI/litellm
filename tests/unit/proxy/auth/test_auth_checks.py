@@ -1945,9 +1945,14 @@ async def test_provider_wildcards_together_grant_an_alias_to_a_group_they_cover_
     ("router_aliases", "allowed"),
     [
         ({"gpt-4": "gpt-4o", "gpt-4o": _OUTSIDE_TARGET}, True),
+        ({"gpt-4": "prod-gpt", "prod-gpt": _OUTSIDE_TARGET}, True),
         ({"gpt-4": "prod-claude", "prod-claude": _INSIDE_TARGET}, False),
     ],
-    ids=["second-alias-not-followed-to-claude", "second-alias-not-followed-from-claude"],
+    ids=[
+        "second-alias-not-followed-to-claude",
+        "second-alias-of-a-custom-group-not-followed-to-claude",
+        "second-alias-not-followed-from-claude",
+    ],
 )
 @pytest.mark.asyncio
 async def test_a_provider_wildcard_is_judged_on_the_group_one_router_alias_reaches(
@@ -1992,6 +1997,37 @@ async def test_an_access_group_on_a_provider_wildcard_is_judged_on_the_group_an_
     key: Final = UserAPIKeyAuth(token="test-token", models=["openai-only"])
 
     assert await _can_call("gpt-5.4-nano", key, router) is allowed
+
+
+@pytest.mark.parametrize(
+    ("key_models", "global_aliases", "router_aliases", "allowed"),
+    [
+        (["openai/*"], {"gpt-4o-mini": _OUTSIDE_TARGET}, {}, True),
+        ([_OUTSIDE_TARGET], {"gpt-4o-mini": _OUTSIDE_TARGET}, {}, False),
+        (["openai/*"], {}, {"gpt-4o-mini": _OUTSIDE_TARGET}, False),
+        ([_OUTSIDE_TARGET], {}, {"gpt-4o-mini": _OUTSIDE_TARGET}, True),
+    ],
+    ids=[
+        "wildcard-covers-the-name-as-written",
+        "global-alias-target-does-not-grant-the-name",
+        "wildcard-judged-on-the-router-alias-target",
+        "router-alias-target-still-grants-the-name",
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_name_served_as_written_is_judged_without_the_global_alias_map(
+    monkeypatch: pytest.MonkeyPatch,
+    key_models: list[str],
+    global_aliases: dict[str, str],
+    router_aliases: dict[str, str],
+    allowed: bool,
+):
+    from litellm.proxy.common_utils.http_parsing_utils import AsWrittenModel
+
+    monkeypatch.setattr(litellm, "model_alias_map", global_aliases)
+    key: Final = UserAPIKeyAuth(token="test-token", models=key_models)
+
+    assert await _can_call(AsWrittenModel("gpt-4o-mini"), key, _rerouting_router(router_aliases)) is allowed
 
 
 def _json_only_provider() -> str:

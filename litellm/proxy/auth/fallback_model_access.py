@@ -25,6 +25,7 @@ from litellm.proxy.auth.auth_checks import (
     dashboard_model_billing_auth,
 )
 from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
+from litellm.proxy.common_utils.http_parsing_utils import AsWrittenModel
 from litellm.proxy.litellm_pre_call_utils import global_then_key_alias_target
 from litellm.router_api import RegistryReader, RoutingContext
 from litellm.search import asearch
@@ -42,7 +43,7 @@ class _FallbackAccessSettings(LiteLLMBaseModel):
 async def is_model_authorized_for_token(*, model: str, valid_token: UserAPIKeyAuth, llm_router: RegistryReader) -> bool:
     try:
         await can_key_call_resolved_model(
-            model=model,
+            model=AsWrittenModel(model),
             llm_model_list=None,
             valid_token=valid_token,
             llm_router=llm_router,

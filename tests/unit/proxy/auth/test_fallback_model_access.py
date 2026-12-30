@@ -232,3 +232,25 @@ async def test_proxy_check_never_falls_back_to_a_model_name_holding_a_newline():
         await router.acompletion(
             model="primary", messages=messages, fallbacks=["openai/gpt-5.4-mini\nfoo"], mock_testing_fallbacks=True
         )
+
+
+@pytest.mark.asyncio
+async def test_is_model_authorized_for_token_judges_a_fallback_by_the_model_it_is_served_as(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "model_alias_map", {"gpt-4o-mini": "claude-outside"})
+    router: Final = Router(
+        model_list=[
+            {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "k"}},
+            {"model_name": "claude-outside", "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "k"}},
+        ]
+    )
+    wildcard: Final = UserAPIKeyAuth(api_key="hashed", models=["openai/*"])
+    alias_target_only: Final = UserAPIKeyAuth(api_key="hashed", models=["claude-outside"])
+
+    assert await is_model_authorized_for_token(model="gpt-4o-mini", valid_token=wildcard, llm_router=router) is True
+    assert await is_model_authorized_for_token(model="claude-outside", valid_token=wildcard, llm_router=router) is False
+    assert (
+        await is_model_authorized_for_token(model="gpt-4o-mini", valid_token=alias_target_only, llm_router=router)
+        is False
+    )

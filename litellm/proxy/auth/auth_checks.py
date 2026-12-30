@@ -5371,10 +5371,11 @@ def _can_object_call_model(
             )
         return True
 
-    from litellm.proxy.common_utils.http_parsing_utils import ResolvedModelTarget
+    from litellm.proxy.common_utils.http_parsing_utils import AsWrittenModel, ResolvedModelTarget
     from litellm.router_strategy.complexity_router.context_compaction import native_compaction_parent
 
     resolved_target: Final = isinstance(model, ResolvedModelTarget)
+    global_aliases_apply: Final = not resolved_target and not isinstance(model, AsWrittenModel)
     compaction_parent: Final = None if resolved_target else native_compaction_parent(model)
     after_team_alias: Final = (
         model if resolved_target or not team_model_aliases else team_model_aliases.get(model, model)
@@ -5384,12 +5385,12 @@ def _can_object_call_model(
         _live_team_alias_target(model, team_aliases_in_scope, team_id, llm_router) if team_aliases_in_scope else model
     )
     global_or_router_alias_target: Final = (
-        _global_or_router_alias_target(model, llm_router, include_global_aliases=not resolved_target)
+        _global_or_router_alias_target(model, llm_router, include_global_aliases=global_aliases_apply)
         if live_team_alias_target == model
         else None
     )
     model_chain: Final = (
-        (model, *_alias_hops(model, llm_router, include_global_aliases=not resolved_target))
+        (model, *_alias_hops(model, llm_router, include_global_aliases=global_aliases_apply))
         if live_team_alias_target == model
         else (model, live_team_alias_target, *_alias_hops(live_team_alias_target, llm_router))
     )
@@ -5407,7 +5408,7 @@ def _can_object_call_model(
         else key_model_aliases.get(after_team_alias, after_team_alias)
     )
     after_global_alias: Final = (
-        after_key_alias if resolved_target else litellm.model_alias_map.get(after_key_alias, after_key_alias)
+        litellm.model_alias_map.get(after_key_alias, after_key_alias) if global_aliases_apply else after_key_alias
     )
     dispatched_model: Final = (
         after_global_alias
@@ -8890,7 +8891,9 @@ def _served_only_within(
     model_group: str, patterns: Sequence[str], llm_router: RegistryReader | None, team_id: str | None
 ) -> bool:
     deployments: Final = (
-        llm_router.registry().deployments(model_group, team_id=team_id) if llm_router is not None else None
+        llm_router.registry().deployments(model_group, source="routed_group", team_id=team_id)
+        if llm_router is not None
+        else None
     )
     return bool(deployments) and all(
         _deployment_model_within(deployment["litellm_params"], patterns) for deployment in deployments or ()
