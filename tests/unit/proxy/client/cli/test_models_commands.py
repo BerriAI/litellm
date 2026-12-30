@@ -784,6 +784,20 @@ def test_models_add_keeps_a_secret_named_param_as_text_so_the_proxy_encrypts_and
     }
 
 
+@pytest.mark.parametrize(("value", "sent"), [("false", False), ("true", True), ("654321", "654321")])
+def test_models_update_sends_a_secret_named_flag_as_a_boolean_and_other_values_as_text(
+    mock_client, cli_runner, value, sent
+):
+    mock_client.return_value.models.update.return_value = {}
+
+    result = cli_runner.invoke(cli, ["models", "update", "model-123", "-p", f"use_clientside_credentials={value}"])
+
+    assert result.exit_code == 0, result.output
+    assert mock_client.return_value.models.update.call_args.kwargs["model_params"] == {
+        "use_clientside_credentials": sent
+    }
+
+
 def test_models_add_keeps_a_double_quoted_value_as_typed_without_its_quotes(mock_client, cli_runner):
     mock_client.return_value.models.new.return_value = {}
 

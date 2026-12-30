@@ -398,6 +398,10 @@ def _undeclared_value(value: str) -> JsonValue:
         return value
 
 
+def _secret_value(value: str) -> JsonValue:
+    return value == "true" if value in ("true", "false") else value
+
+
 def _takes_text_value(name: str) -> bool:
     if name in _ROUTER_TEXT_PARAMS:
         return True
@@ -430,7 +434,7 @@ def _typed_param_value(name: str, value: str) -> JsonValue:
         return value if _admits_text(declared.annotation) else _container_or_text(value)
     chat_params: Final = _chat_params()
     if name not in chat_params:
-        return value if _SECRETS.is_sensitive_key(name) else _undeclared_value(value)
+        return _secret_value(value) if _SECRETS.is_sensitive_key(name) else _undeclared_value(value)
     annotation: Final = chat_params[name]
     kind: Final = _scalar_type(annotation)
     if kind is None:
