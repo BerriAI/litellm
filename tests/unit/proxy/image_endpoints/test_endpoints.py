@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import logging
+import time
 from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime
 from queue import Queue
@@ -1902,3 +1903,60 @@ def test_a_during_call_guardrail_decides_whether_an_image_generation_is_answered
         (200, True) if answered else (400, False)
     ), response.text
     assert answered or f"{guardrail().guardrail_name} blocked the prompt" in response.text
+
+
+class _BlockAfterTheProviderAnswersGuardrail(CustomGuardrail):
+    def __init__(self, provider_answered: Callable[[], bool]) -> None:
+        super().__init__(guardrail_name="slow-during-block", default_on=True, event_hook=GuardrailEventHooks.during_call)
+        self.provider_answered: Final = provider_answered
+
+    async def async_moderation_hook(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, **_: object
+    ) -> None:
+        for _attempt in range(500):
+            if self.provider_answered():
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.2)
+        raise HTTPException(status_code=400, detail={"error": "slow-during-block blocked the prompt"})
+
+
+def test_a_during_call_block_after_the_provider_answered_writes_one_failed_image_generation_spend_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+    spend_writer: Final = MagicMock(update_database=AsyncMock())
+    outcomes: Final = _ImageOutcomeLogger()
+    client, handler = _image_generation_client(monkeypatch, UserAPIKeyAuth(api_key="sk-test"))
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            outcomes,
+            ProxyDBLogger(spend_writer=lambda: spend_writer),
+            _BlockAfterTheProviderAnswersGuardrail(lambda: bool(handler.calls)),
+        ],
+    )
+    try:
+        with client:
+            response: Final = client.post("/v1/images/generations", json={"model": "B", "prompt": "draw a tree"})
+            time.sleep(1)
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert (response.status_code, handler.calls) == (400, ["working"]), response.text
+    assert outcomes.events.empty(), outcomes.events.get_nowait()
+    statuses: Final = [
+        get_logging_payload(
+            kwargs=call.kwargs["kwargs"],
+            response_obj=call.kwargs["completion_response"],
+            start_time=call.kwargs["start_time"],
+            end_time=call.kwargs["end_time"],
+        )["status"]
+        for call in spend_writer.update_database.call_args_list
+    ]
+    assert statuses == ["failure"]

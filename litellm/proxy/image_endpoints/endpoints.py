@@ -283,77 +283,86 @@ async def image_generation(
         request_fields: Final = _REQUEST_FIELDS.validate_python(data)
         request_logging_obj: Final = request_fields.get("litellm_logging_obj")
         guarded_prompt: Final = request_fields.get("prompt")
-        generated: Final = await await_llm_call_beside_during_call_hook(
-            request,
-            proxy_logging_obj.during_call_hook(
-                data={
-                    **request_fields,
-                    **({} if guarded_prompt is None else {"messages": [{"role": "user", "content": guarded_prompt}]}),
-                },
-                user_api_key_dict=user_api_key_dict,
-                call_type="image_generation",
-            ),
-            start_llm_call,
-            watch_disconnect=streams,
-            logging_obj=request_logging_obj if isinstance(request_logging_obj, LiteLLMLoggingObj) else None,
-        )
-
-        ### ALERTING ###
-        asyncio.create_task(proxy_logging_obj.update_request_status(litellm_call_id=litellm_call_id, status="success"))
-
-        async def response_headers(served: object, *, streamed: bool) -> dict[str, str]:
-            hidden_params: Final = getattr(served, "_hidden_params", {}) or {}
-            # Call response headers hook (matches base_process_llm_request behavior)
-            callback_headers: Final = await proxy_logging_obj.post_call_response_headers_hook(
-                data=data,
-                user_api_key_dict=user_api_key_dict,
-                response=served,
-                request_headers=dict(request.headers),
-            )
-            return {
-                **ProxyBaseLLMRequestProcessing.get_custom_headers(
+        with ProxyBaseLLMRequestProcessing.success_logging_held_until_answered(request_logging_obj, hold=not streams):
+            generated: Final = await await_llm_call_beside_during_call_hook(
+                request,
+                proxy_logging_obj.during_call_hook(
+                    data={
+                        **request_fields,
+                        **(
+                            {}
+                            if guarded_prompt is None
+                            else {"messages": [{"role": "user", "content": guarded_prompt}]}
+                        ),
+                    },
                     user_api_key_dict=user_api_key_dict,
-                    model_id=hidden_params.get("model_id", None) or "",
-                    cache_key=hidden_params.get("cache_key", None) or "",
-                    api_base=hidden_params.get("api_base", None) or "",
-                    version=version,
-                    response_cost=(
-                        stream_response_cost_header_value(
-                            isinstance(served, ImageResponse), hidden_params, request_logging_obj
-                        )
-                        if streamed
-                        else response_cost_with_failed_attempts(hidden_params.get("response_cost"), request_logging_obj)
+                    call_type="image_generation",
+                ),
+                start_llm_call,
+                watch_disconnect=streams,
+                logging_obj=request_logging_obj if isinstance(request_logging_obj, LiteLLMLoggingObj) else None,
+            )
+
+            ### ALERTING ###
+            asyncio.create_task(
+                proxy_logging_obj.update_request_status(litellm_call_id=litellm_call_id, status="success")
+            )
+
+            async def response_headers(served: object, *, streamed: bool) -> dict[str, str]:
+                hidden_params: Final = getattr(served, "_hidden_params", {}) or {}
+                # Call response headers hook (matches base_process_llm_request behavior)
+                callback_headers: Final = await proxy_logging_obj.post_call_response_headers_hook(
+                    data=data,
+                    user_api_key_dict=user_api_key_dict,
+                    response=served,
+                    request_headers=dict(request.headers),
+                )
+                return {
+                    **ProxyBaseLLMRequestProcessing.get_custom_headers(
+                        user_api_key_dict=user_api_key_dict,
+                        model_id=hidden_params.get("model_id", None) or "",
+                        cache_key=hidden_params.get("cache_key", None) or "",
+                        api_base=hidden_params.get("api_base", None) or "",
+                        version=version,
+                        response_cost=(
+                            stream_response_cost_header_value(
+                                isinstance(served, ImageResponse), hidden_params, request_logging_obj
+                            )
+                            if streamed
+                            else response_cost_with_failed_attempts(
+                                hidden_params.get("response_cost"), request_logging_obj
+                            )
+                        ),
+                        model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
+                        call_id=hidden_params.get("litellm_call_id", None) or "",
+                        request_data=data,
+                        hidden_params=hidden_params,
                     ),
-                    model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
-                    call_id=hidden_params.get("litellm_call_id", None) or "",
-                    request_data=data,
-                    hidden_params=hidden_params,
-                ),
-                **(callback_headers or {}),
-            }
+                    **(callback_headers or {}),
+                }
 
-        if isinstance(generated, AsyncImageStream) or (streams and isinstance(generated, ImageResponse)):
-            return await create_response(
-                generator=image_event_sse_stream(
-                    response=generated,
-                    user_api_key_dict=user_api_key_dict,
-                    request_data=data,
-                    event_prefix="image_generation",
-                ),
-                media_type="text/event-stream",
-                headers=await response_headers(generated, streamed=True),
-                request=request,
-                general_settings=general_settings,
+            if isinstance(generated, AsyncImageStream) or (streams and isinstance(generated, ImageResponse)):
+                return await create_response(
+                    generator=image_event_sse_stream(
+                        response=generated,
+                        user_api_key_dict=user_api_key_dict,
+                        request_data=data,
+                        event_prefix="image_generation",
+                    ),
+                    media_type="text/event-stream",
+                    headers=await response_headers(generated, streamed=True),
+                    request=request,
+                    general_settings=general_settings,
+                )
+
+            ### CALL HOOKS ### - modify outgoing data (guardrails, otel, etc.)
+            response: Final = await _post_call_success_hook_of(proxy_logging_obj)(
+                data=data, user_api_key_dict=user_api_key_dict, response=generated
             )
 
-        ### CALL HOOKS ### - modify outgoing data (guardrails, otel, etc.)
-        response: Final = await _post_call_success_hook_of(proxy_logging_obj)(
-            data=data, user_api_key_dict=user_api_key_dict, response=generated
-        )
+            fastapi_response.headers.update(await response_headers(response, streamed=False))
 
-        fastapi_response.headers.update(await response_headers(response, streamed=False))
-
-        return response
+            return response
     except Exception as e:
         raise await ProxyBaseLLMRequestProcessing(
             data=data, route_type=CallTypes.aimage_generation.value

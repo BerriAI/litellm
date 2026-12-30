@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Iterator, Mapping
+from queue import Queue
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -557,3 +558,105 @@ def test_a_during_call_guardrail_decides_whether_a_rerank_is_answered(
 
     assert response.status_code == status_code, response.text
     assert status_code == 200 or "during-block-word blocked the query" in response.text
+
+
+class _SuccessRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.successes: Queue[object] = Queue()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.successes.put(kwargs.get("call_type"))
+
+
+class _BlockAfterTheProviderAnswersGuardrail(CustomGuardrail):
+    def __init__(self, provider: respx.Route) -> None:
+        super().__init__(guardrail_name="slow-during-block", default_on=True, event_hook=GuardrailEventHooks.during_call)
+        self.provider: Final = provider
+
+    async def async_moderation_hook(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, **_: object
+    ) -> None:
+        for _attempt in range(500):
+            if self.provider.called:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.2)
+        raise HTTPException(status_code=400, detail={"error": "slow-during-block blocked the query"})
+
+
+def test_a_during_call_block_after_the_provider_answered_writes_one_failed_rerank_spend_row(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    import time
+
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+    from litellm.proxy.proxy_server import ProxyConfig
+    from litellm.proxy.rerank_endpoints.endpoints import router as rerank_router
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+    from litellm.proxy.utils import ProxyLogging
+
+    provider: Final = respx_mock.post(url__startswith="https://rerank-provider.example").respond(
+        200, json={"id": "rerank-1", "results": [{"index": 0, "relevance_score": 0.9}], "meta": {}}
+    )
+    cache: Final = UserApiKeyCache()
+    spend_writer: Final = MagicMock(update_database=AsyncMock())
+    outcomes: Final = _SuccessRecorder()
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [outcomes, ProxyDBLogger(spend_writer=lambda: spend_writer), _BlockAfterTheProviderAnswersGuardrail(provider)],
+    )
+    monkeypatch.setattr(proxy_server_mod, "general_settings", {})
+    monkeypatch.setattr(
+        proxy_server_mod,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "rerank-model",
+                    "litellm_params": {
+                        "model": "cohere/rerank-v3.5",
+                        "api_base": "https://rerank-provider.example",
+                        "api_key": "provider-key",
+                    },
+                }
+            ],
+            num_retries=0,
+        ),
+    )
+    monkeypatch.setattr(proxy_server_mod, "proxy_config", ProxyConfig())
+    monkeypatch.setattr(proxy_server_mod, "proxy_logging_obj", ProxyLogging(user_api_key_cache=cache))
+    monkeypatch.setattr(proxy_server_mod, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server_mod, "user_model", None)
+    monkeypatch.setattr(proxy_server_mod, "version", "1.2.3")
+    app: Final = FastAPI()
+    app.include_router(rerank_router)
+    app.add_exception_handler(ProxyException, proxy_server_mod.openai_exception_handler)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key="sk-test")
+    try:
+        with TestClient(app, raise_server_exceptions=False) as client:
+            response: Final = client.post(
+                "/v1/rerank", json={"model": "rerank-model", "query": "q", "documents": ["a", "b"]}
+            )
+            time.sleep(1)
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert (response.status_code, provider.call_count) == (400, 1), response.text
+    assert outcomes.successes.empty(), outcomes.successes.get_nowait()
+    statuses: Final = [
+        get_logging_payload(
+            kwargs=call.kwargs["kwargs"],
+            response_obj=call.kwargs["completion_response"],
+            start_time=call.kwargs["start_time"],
+            end_time=call.kwargs["end_time"],
+        )["status"]
+        for call in spend_writer.update_database.call_args_list
+    ]
+    assert statuses == ["failure"]

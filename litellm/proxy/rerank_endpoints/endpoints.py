@@ -9,7 +9,6 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import (
@@ -89,14 +88,13 @@ async def rerank(
         data = await proxy_logging_obj.pre_call_hook(user_api_key_dict=user_api_key_dict, data=data, call_type="rerank")
 
         cancel_on_disconnect: Final = bool(general_settings.get("cancel_on_disconnect", False))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # untyped general_settings
-        if cancel_on_disconnect:
-            logging_obj, data = litellm.utils.function_setup(  # rebind-ok: the except block logs this request data
-                original_function=CallTypes.arerank.value,
-                rules_obj=litellm.utils.Rules(),
-                start_time=datetime.now(),  # noqa: DTZ005  # Logging subtracts it from naive end times
-                **data,  # pyright: ignore[reportUnknownArgumentType]  # pre_call_hook returns an untyped dict
-            )
-            data["litellm_logging_obj"] = logging_obj
+        logging_obj, data = litellm.utils.function_setup(  # rebind-ok: the except block logs this request data
+            original_function=CallTypes.arerank.value,
+            rules_obj=litellm.utils.Rules(),
+            start_time=datetime.now(),  # noqa: DTZ005  # Logging subtracts it from naive end times
+            **data,  # pyright: ignore[reportUnknownArgumentType]  # pre_call_hook returns an untyped dict
+        )
+        data["litellm_logging_obj"] = logging_obj
 
         async def start_llm_call() -> "asyncio.Task[object]":
             llm_call: Final = await route_request(
@@ -108,18 +106,17 @@ async def rerank(
             return asyncio.ensure_future(llm_call)
 
         request_fields: Final = _REQUEST_FIELDS.validate_python(data)
-        request_logging_obj: Final = request_fields.get("litellm_logging_obj")
-        response: Final = _DECODED_JSON.validate_python(
-            await await_llm_call_beside_during_call_hook(
+        with ProxyBaseLLMRequestProcessing.success_logging_held_until_answered(logging_obj, hold=True):
+            answered: Final = await await_llm_call_beside_during_call_hook(
                 request,
                 proxy_logging_obj.during_call_hook(
                     data={**request_fields}, user_api_key_dict=user_api_key_dict, call_type="rerank"
                 ),
                 start_llm_call,
                 watch_disconnect=cancel_on_disconnect,
-                logging_obj=request_logging_obj if isinstance(request_logging_obj, LiteLLMLoggingObj) else None,
+                logging_obj=logging_obj,
             )
-        )
+        response: Final = _DECODED_JSON.validate_python(answered)
 
         ### ALERTING ###
         asyncio.create_task(proxy_logging_obj.update_request_status(litellm_call_id=litellm_call_id, status="success"))

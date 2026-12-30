@@ -13,6 +13,7 @@ from collections.abc import (
     Awaitable,
     Callable,
     Coroutine,
+    Generator,
     Iterable,
     Iterator,
     Mapping,
@@ -6000,6 +6001,18 @@ class ProxyBaseLLMRequestProcessing:
             _enqueue_fn()
         except Exception as e:
             verbose_proxy_logger.exception("Error firing deferred logging: %s", e)
+
+    @staticmethod
+    @contextlib.contextmanager
+    def success_logging_held_until_answered(logging_obj: object, *, hold: bool) -> Generator[None]:
+        if hold and isinstance(logging_obj, LiteLLMLoggingObj):
+            logging_obj.defer_async_logging = True  # rebind-ok: the flag the deferred flush below reads
+        try:
+            yield
+        except BaseException:
+            ProxyBaseLLMRequestProcessing._flush_deferred_async_logging(logging_obj=logging_obj, exception_raised=True)
+            raise
+        ProxyBaseLLMRequestProcessing._flush_deferred_async_logging(logging_obj=logging_obj, exception_raised=False)
 
     def _arm_deferred_stream_dispatch(
         self,
