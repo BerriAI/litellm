@@ -144,7 +144,7 @@ def _unstamped(entry: object) -> object:
     return entry
 
 
-def _unstamped_by_id(entries: Iterable[object]) -> dict[int, object]:
+def _unstamped_by_id(entries: Iterable[object]) -> Mapping[int, object]:
     """Each entry unstamped once, so an entry listed in several buckets stays one object and compares by identity."""
     return {id(entry): _unstamped(entry) for entry in entries}
 
@@ -167,21 +167,31 @@ def _stamped(entry: object) -> bool:
     return is_str_keyed_dict(entry) and entry.get("latency_added") is not None
 
 
-def log_guardrail_entry(
+def _stamped_runs(logged: Sequence[object], search: bool) -> list[object]:  # mutable-ok: a sync adds each run it keeps
+    return [_unstamped(kept) for kept in logged if _stamped(kept)] if search else []
+
+
+def log_guardrail_entries(
     logged: list[object],  # mutable-ok: the logged call's own guardrail records, appended to in place
-    entry: object,
+    entries: Sequence[object],
 ) -> None:
-    """Add ``entry`` to ``logged`` unless it holds that guardrail run already. A copy taken before the proxy stamped the
+    """Add to ``logged`` each entry whose guardrail run it does not hold yet. A copy taken before the proxy stamped the
     run's ``latency_added`` is that run, and the stamped record is the one kept."""
-    if entry in logged:
-        return
-    if _stamped(entry):
-        if (copy := _unstamped(entry)) in logged:
-            logged[logged.index(copy)] = entry
-            return
-    elif any(_stamped(kept) and _unstamped(kept) == entry for kept in logged):
-        return
-    logged.append(entry)
+    already_logged: Final = frozenset(map(id, logged))
+    unlogged: Final = [entry for entry in entries if id(entry) not in already_logged]
+    # A copy's stamped original can only be a logged record that ``entries`` does not hold.
+    stamped_runs: Final = _stamped_runs(logged, len(entries) - len(unlogged) < len(already_logged))
+    for entry in unlogged:
+        run = _unstamped(entry)
+        if run is entry:
+            if entry not in stamped_runs and entry not in logged:
+                logged.append(entry)
+            continue
+        if run in logged:
+            logged[logged.index(run)] = entry  # rebind-ok: the stamped record takes its copy's place on the logged call
+        elif entry not in logged:
+            logged.append(entry)
+        stamped_runs.append(run)
 
 
 def _trace_field(response: object, field: str) -> Mapping[str, object] | None:
