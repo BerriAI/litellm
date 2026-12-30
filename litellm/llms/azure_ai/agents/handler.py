@@ -26,10 +26,11 @@ from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeAlias, TypedDict
 
 import httpx
+from pydantic import BaseModel, ConfigDict, ValidationError
 from typing_extensions import ReadOnly
 
 from litellm._logging import verbose_logger
-from litellm.litellm_core_utils.core_helpers import decoded_json_object, subscript
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object, subscript
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
 from litellm.llms.azure_ai.agents.transformation import (
@@ -41,7 +42,7 @@ from litellm.types.llms.openai import (
     ChatCompletionAnnotation,
     ChatCompletionAnnotationURLCitation,
 )
-from litellm.types.utils import ModelResponse, ModelResponseStream
+from litellm.types.utils import ModelResponse, ModelResponseStream, Usage
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
@@ -108,6 +109,90 @@ class _JsonResponse(Protocol):
 
 def _json_body(response: _JsonResponse) -> object:
     return response.json()
+
+
+class _AzureRunPromptTokenDetails(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    cached_tokens: int | None = None
+
+
+class _AzureRunUsage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    prompt_token_details: _AzureRunPromptTokenDetails | None = None
+
+    def as_usage(self) -> Usage:
+        cached_tokens: Final = self.prompt_token_details.cached_tokens if self.prompt_token_details else None
+        return Usage(
+            prompt_tokens=self.prompt_tokens,
+            completion_tokens=self.completion_tokens,
+            total_tokens=self.total_tokens,
+            prompt_tokens_details={"cached_tokens": cached_tokens} if cached_tokens is not None else None,
+        )
+
+
+class _AzureRun(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    model: str | None = None
+    usage: _AzureRunUsage | None = None
+
+
+def _parsed_usage(usage: object) -> _AzureRunUsage | None:
+    try:
+        return _AzureRunUsage.model_validate(usage)
+    except ValidationError:
+        return None
+
+
+def _parsed_run(run: object) -> _AzureRun:
+    fields: Final = as_str_mapping(run)
+    if fields is None:
+        return _AzureRun()
+    model: Final = fields.get("model")
+    return _AzureRun(
+        model=model if isinstance(model, str) and model else None, usage=_parsed_usage(fields.get("usage"))
+    )
+
+
+_FAILED_RUN_STATUSES: Final = frozenset({"failed", "cancelled", "expired"})
+_RUN_SNAPSHOT_EVENTS: Final = frozenset({"thread.run.created", "thread.run.completed", "thread.run.incomplete"})
+_RUN_FAILURE_EVENTS: Final = frozenset(
+    {"thread.run.failed", "thread.run.cancelled", "thread.run.expired", "thread.run.requires_action"}
+)
+
+
+def _run_failure(run: Mapping[str, object]) -> AzureAIAgentsError | None:
+    status: Final = run.get("status")
+    if status == "requires_action":
+        return AzureAIAgentsError(
+            status_code=400,
+            message="Run requires_action: the agent asked for tool outputs, which azure_ai/agents does not support",
+        )
+    if status not in _FAILED_RUN_STATUSES:
+        return None
+    error_msg: Final = decoded_json_object(run.get("last_error") or {}).get("message", "Unknown error")
+    return AzureAIAgentsError(status_code=500, message=f"Run {status}: {error_msg}")
+
+
+def _estimated_usage(messages: Sequence[Mapping[str, object]], content: str) -> Usage | None:
+    try:
+        from litellm.utils import token_counter
+
+        prompt_tokens: Final = token_counter(model="gpt-3.5-turbo", messages=messages)
+        completion_tokens: Final = token_counter(model="gpt-3.5-turbo", text=content, count_response_tokens=True)
+    except Exception as e:
+        verbose_logger.warning("Failed to calculate token usage: %s", e)
+        return None
+    return Usage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=prompt_tokens + completion_tokens,
+    )
 
 
 class AzureAIAgentsHandler:
@@ -215,10 +300,11 @@ class AzureAIAgentsHandler:
         model_response: ModelResponse,
         thread_id: object,
         messages: Sequence[Mapping[str, object]],
+        run: _AzureRun,
         annotations: list[_TransformedAnnotation] | None = None,
     ) -> ModelResponse:
         """Build the ModelResponse from agent output."""
-        from litellm.types.utils import Choices, Message, Usage
+        from litellm.types.utils import Choices, Message
 
         model_response.choices = [
             Choices(
@@ -231,25 +317,12 @@ class AzureAIAgentsHandler:
 
         # Store thread_id for conversation continuity
         set_hidden_param(model_response, "thread_id", thread_id)
+        if run.model:
+            set_hidden_param(model_response, "provider_response_model", run.model)
 
-        # Estimate token usage
-        try:
-            from litellm.utils import token_counter
-
-            prompt_tokens: Final = token_counter(model="gpt-3.5-turbo", messages=messages)
-            completion_tokens: Final = token_counter(model="gpt-3.5-turbo", text=content, count_response_tokens=True)
-            setattr(
-                model_response,
-                "usage",
-                Usage(
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    total_tokens=prompt_tokens + completion_tokens,
-                ),
-            )
-        except Exception as e:
-            verbose_logger.warning("Failed to calculate token usage: %s", e)
-
+        usage: Final = run.usage.as_usage() if run.usage is not None else _estimated_usage(messages, content)
+        if usage is not None:
+            setattr(model_response, "usage", usage)
         return model_response
 
     def _prepare_completion_params(
@@ -290,6 +363,38 @@ class AzureAIAgentsHandler:
                 status_code=response.status_code,
                 message=f"{error_msg}: {response.text}",
             )
+
+    @staticmethod
+    def _completed_run_or_none(response: httpx.Response) -> _AzureRun | None:
+        status_data: Final = decoded_json_object(_json_body(response))
+        status: Final = status_data.get("status")
+        verbose_logger.debug("Run status: %s", status)
+        if status == "completed":
+            return _parsed_run(status_data)
+        failure: Final = _run_failure(status_data)
+        if failure is not None:
+            raise failure
+        return None
+
+    def _poll_run_sync(self, make_request: _SyncAgentRequest, status_url: str) -> _AzureRun:
+        for _ in range(self.config.MAX_POLL_ATTEMPTS):
+            response = make_request("GET", status_url)
+            self._check_response(response, [200], "Failed to get run status")
+            completed = self._completed_run_or_none(response)
+            if completed is not None:
+                return completed
+            time.sleep(self.config.POLL_INTERVAL_SECONDS)
+        raise AzureAIAgentsError(status_code=408, message="Run timed out waiting for completion")
+
+    async def _poll_run_async(self, make_request: _AsyncAgentRequest, status_url: str) -> _AzureRun:
+        for _ in range(self.config.MAX_POLL_ATTEMPTS):
+            response = await make_request("GET", status_url)
+            self._check_response(response, [200], "Failed to get run status")
+            completed = self._completed_run_or_none(response)
+            if completed is not None:
+                return completed
+            await asyncio.sleep(self.config.POLL_INTERVAL_SECONDS)
+        raise AzureAIAgentsError(status_code=408, message="Run timed out waiting for completion")
 
     # -------------------------------------------------------------------------
     # Sync Completion
@@ -332,7 +437,7 @@ class AzureAIAgentsHandler:
             )
 
         # Execute the agent flow
-        thread_id, content, annotations = self._execute_agent_flow_sync(
+        thread_id, content, annotations, run = self._execute_agent_flow_sync(
             make_request=make_request,
             api_base=api_base,
             api_version=api_version,
@@ -342,7 +447,7 @@ class AzureAIAgentsHandler:
             optional_params=optional_params,
         )
 
-        return self._build_model_response(model, content, model_response, thread_id, messages, annotations)
+        return self._build_model_response(model, content, model_response, thread_id, messages, run, annotations)
 
     def _execute_agent_flow_sync(
         self,
@@ -353,8 +458,8 @@ class AzureAIAgentsHandler:
         thread_id: object,
         messages: Sequence[Mapping[str, object]],
         optional_params: dict[str, object],
-    ) -> tuple[object, str, list[_TransformedAnnotation] | None]:
-        """Execute the agent flow synchronously. Returns (thread_id, content, annotations)."""
+    ) -> tuple[object, str, list[_TransformedAnnotation] | None, _AzureRun]:
+        """Execute the agent flow synchronously. Returns (thread_id, content, annotations, completed run)."""
 
         # Step 1: Create thread if not provided
         if not thread_id:
@@ -386,24 +491,7 @@ class AzureAIAgentsHandler:
 
         # Step 4: Poll for completion
         status_url: Final = self._build_run_status_url(api_base, thread_id, run_id, api_version)
-        for _ in range(self.config.MAX_POLL_ATTEMPTS):
-            response = make_request("GET", status_url)
-            self._check_response(response, [200], "Failed to get run status")
-
-            status_data = decoded_json_object(_json_body(response))
-            status = status_data.get("status")
-            verbose_logger.debug("Run status: %s", status)
-
-            if status == "completed":
-                break
-            elif status in ["failed", "cancelled", "expired"]:
-                error_data = decoded_json_object(_json_body(response))
-                error_msg = decoded_json_object(error_data.get("last_error", {})).get("message", "Unknown error")
-                raise AzureAIAgentsError(status_code=500, message=f"Run {status}: {error_msg}")
-
-            time.sleep(self.config.POLL_INTERVAL_SECONDS)
-        else:
-            raise AzureAIAgentsError(status_code=408, message="Run timed out waiting for completion")
+        completed_run: Final = self._poll_run_sync(make_request, status_url)
 
         # Step 5: Get messages
         response = make_request("GET", self._build_list_messages_url(api_base, thread_id, api_version))
@@ -411,7 +499,7 @@ class AzureAIAgentsHandler:
 
         messages_data: Final[_AzureMessagesData] = response.json()
         content, annotations = self._extract_content_from_messages(messages_data)
-        return thread_id, content, annotations
+        return thread_id, content, annotations, completed_run
 
     # -------------------------------------------------------------------------
     # Async Completion
@@ -458,7 +546,7 @@ class AzureAIAgentsHandler:
             )
 
         # Execute the agent flow
-        thread_id, content, annotations = await self._execute_agent_flow_async(
+        thread_id, content, annotations, run = await self._execute_agent_flow_async(
             make_request=make_request,
             api_base=api_base,
             api_version=api_version,
@@ -468,7 +556,7 @@ class AzureAIAgentsHandler:
             optional_params=optional_params,
         )
 
-        return self._build_model_response(model, content, model_response, thread_id, messages, annotations)
+        return self._build_model_response(model, content, model_response, thread_id, messages, run, annotations)
 
     async def _execute_agent_flow_async(
         self,
@@ -479,8 +567,8 @@ class AzureAIAgentsHandler:
         thread_id: object,
         messages: Sequence[Mapping[str, object]],
         optional_params: dict[str, object],
-    ) -> tuple[object, str, list[_TransformedAnnotation] | None]:
-        """Execute the agent flow asynchronously. Returns (thread_id, content, annotations)."""
+    ) -> tuple[object, str, list[_TransformedAnnotation] | None, _AzureRun]:
+        """Execute the agent flow asynchronously. Returns (thread_id, content, annotations, completed run)."""
 
         # Step 1: Create thread if not provided
         if not thread_id:
@@ -512,24 +600,7 @@ class AzureAIAgentsHandler:
 
         # Step 4: Poll for completion
         status_url: Final = self._build_run_status_url(api_base, thread_id, run_id, api_version)
-        for _ in range(self.config.MAX_POLL_ATTEMPTS):
-            response = await make_request("GET", status_url)
-            self._check_response(response, [200], "Failed to get run status")
-
-            status_data = decoded_json_object(_json_body(response))
-            status = status_data.get("status")
-            verbose_logger.debug("Run status: %s", status)
-
-            if status == "completed":
-                break
-            elif status in ["failed", "cancelled", "expired"]:
-                error_data = decoded_json_object(_json_body(response))
-                error_msg = decoded_json_object(error_data.get("last_error", {})).get("message", "Unknown error")
-                raise AzureAIAgentsError(status_code=500, message=f"Run {status}: {error_msg}")
-
-            await asyncio.sleep(self.config.POLL_INTERVAL_SECONDS)
-        else:
-            raise AzureAIAgentsError(status_code=408, message="Run timed out waiting for completion")
+        completed_run: Final = await self._poll_run_async(make_request, status_url)
 
         # Step 5: Get messages
         response = await make_request("GET", self._build_list_messages_url(api_base, thread_id, api_version))
@@ -537,7 +608,7 @@ class AzureAIAgentsHandler:
 
         messages_data: Final[_AzureMessagesData] = response.json()
         content, annotations = self._extract_content_from_messages(messages_data)
-        return thread_id, content, annotations
+        return thread_id, content, annotations, completed_run
 
     # -------------------------------------------------------------------------
     # Streaming Completion (Native SSE)
@@ -622,6 +693,7 @@ class AzureAIAgentsHandler:
         created: Final = int(time.time())
         thread_id = None
         collected_annotations: list[_TransformedAnnotation] | None = None
+        run = _AzureRun()  # rebind-ok: the latest run snapshot the stream has sent
 
         current_event = None
 
@@ -640,7 +712,7 @@ class AzureAIAgentsHandler:
                     final_chunk = ModelResponseStream(
                         id=response_id,
                         created=created,
-                        model=model,
+                        model=run.model or model,
                         object="chat.completion.chunk",
                         choices=[
                             StreamingChoices(
@@ -649,6 +721,7 @@ class AzureAIAgentsHandler:
                                 delta=Delta(content=None, annotations=collected_annotations or None),
                             )
                         ],
+                        usage=run.usage.as_usage() if run.usage is not None else None,
                     )
                     if thread_id:
                         final_chunk.hidden_params = {"thread_id": thread_id}
@@ -664,6 +737,14 @@ class AzureAIAgentsHandler:
                 if current_event == "thread.created" and "id" in data:
                     thread_id = data["id"]
                     verbose_logger.debug("Stream created thread: %s", thread_id)
+
+                if current_event in _RUN_FAILURE_EVENTS:
+                    stream_failure = _run_failure(decoded_json_object(data))
+                    if stream_failure is not None:
+                        raise stream_failure
+
+                if current_event in _RUN_SNAPSHOT_EVENTS:
+                    run = _parsed_run(data)
 
                 # Extract annotations from completed message
                 if current_event == "thread.message.completed":
@@ -686,7 +767,7 @@ class AzureAIAgentsHandler:
                                 chunk = ModelResponseStream(
                                     id=response_id,
                                     created=created,
-                                    model=model,
+                                    model=run.model or model,
                                     object="chat.completion.chunk",
                                     choices=[
                                         StreamingChoices(

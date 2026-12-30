@@ -897,6 +897,57 @@ class _LoggedModels(CustomLogger):
         self.models.put(kwargs["standard_logging_object"]["model"])
 
 
+class _LoggedCosts(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.costs: queue.Queue[object] = queue.Queue()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.costs.put(kwargs["standard_logging_object"]["response_cost"])
+
+
+def _token_cost(model: str) -> float:
+    return litellm.completion_cost(
+        completion_response=litellm.ModelResponse(
+            model=model, usage=litellm.Usage(prompt_tokens=35, completion_tokens=14, total_tokens=49)
+        ),
+        custom_llm_provider="azure_ai",
+    )
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_streamed_agent_named_like_a_catalog_model_is_billed_for_the_model_it_ran_on(monkeypatch):
+    logged: Final = _LoggedCosts()
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+    completed: Final = {
+        **_responses_payload("gpt-4.1"),
+        "usage": {"input_tokens": 35, "output_tokens": 14, "total_tokens": 49},
+    }
+    stream_body: Final = "".join(
+        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
+        for event in (
+            {"type": "response.created", "response": {**completed, "status": "in_progress"}},
+            {"type": "response.completed", "response": completed},
+        )
+    )
+    respx.post(url__regex=r".*/responses(\?.*)?$").mock(
+        return_value=httpx.Response(200, text=stream_body, headers={"content-type": "text/event-stream"})
+    )
+
+    stream: Final = await litellm.aresponses(
+        model="azure_ai/agents/grok-3",
+        input="What is 2+2?",
+        stream=True,
+        api_base=FOUNDRY_PROJECT_BASE,
+        api_key="fake-key",
+    )
+    _ = [event async for event in stream]
+
+    assert _token_cost("gpt-4.1") != _token_cost("grok-3")
+    assert await asyncio.to_thread(logged.costs.get, timeout=10) == pytest.approx(_token_cost("gpt-4.1"))
+
+
 @pytest.mark.asyncio
 @respx.mock
 async def test_a_streamed_model_router_answer_logs_the_routed_model(monkeypatch):

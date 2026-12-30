@@ -44,7 +44,9 @@ from litellm.litellm_core_utils.fallback_generalizations import (
 )
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
+    LiteLLMResponseObjectHandler,
     convert_to_model_response_object,
 )
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import update_response_metadata
@@ -1446,6 +1448,67 @@ def _cost_with_upstream_headers(
         }
     )
     return _price_chat_response(entry_point, _header_cost_chat_response(additional_headers), **overrides)
+
+
+@pytest.mark.parametrize("call_type", ("acompletion", "anthropic_messages", "aresponses"))
+def test_an_azure_ai_agents_own_row_beats_the_model_its_run_names_on_every_call_type(
+    monkeypatch: pytest.MonkeyPatch, call_type: str
+) -> None:
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    litellm.register_model(
+        model_cost={
+            "azure_ai/agents/asst_rowpriced": {
+                "litellm_provider": "azure_ai",
+                "mode": "chat",
+                "input_cost_per_token": 0.001,
+                "output_cost_per_token": 0.002,
+            }
+        }
+    )
+
+    cost: Final = completion_cost(
+        completion_response=litellm.ModelResponse(
+            model="gpt-4.1", usage=litellm.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+        ),
+        model="azure_ai/agents/asst_rowpriced",
+        custom_llm_provider="azure_ai",
+        call_type=call_type,
+    )
+
+    assert cost == pytest.approx(10 * 0.001 + 5 * 0.002)
+
+
+def test_a_text_completion_of_a_classic_azure_ai_agent_run_costs_what_its_chat_response_costs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    chat_response: Final = litellm.ModelResponse(
+        model="agents/asst_textpriced", usage=litellm.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+    )
+    set_hidden_param(chat_response, "provider_response_model", "gpt-4.1")
+    text_response: Final = LiteLLMResponseObjectHandler.convert_chat_to_text_completion(
+        response=chat_response,
+        text_completion_response=litellm.TextCompletionResponse(),
+        custom_llm_provider="azure_ai",
+    )
+
+    chat_cost: Final = completion_cost(
+        completion_response=chat_response,
+        model="azure_ai/agents/asst_textpriced",
+        custom_llm_provider="azure_ai",
+        call_type="acompletion",
+    )
+    text_cost: Final = completion_cost(
+        completion_response=text_response,
+        model="azure_ai/agents/asst_textpriced",
+        custom_llm_provider="azure_ai",
+        call_type="atext_completion",
+    )
+
+    assert chat_cost > 0
+    assert text_cost == pytest.approx(chat_cost)
 
 
 @pytest.mark.parametrize("entry_point", _ENTRY_POINTS)

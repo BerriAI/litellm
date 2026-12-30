@@ -388,7 +388,10 @@ impl<T: CandidateTable + ?Sized> Walk<'_, T> {
         let profile_of_served =
             self.table
                 .is_cross_region_profile_of(requested_model, served_model, provider);
-        if profile_of_served && self.resolves_to_rates(&requested, provider) {
+        let names_an_azure_ai_agent = provider == "azure_ai" && requested.contains("agents/");
+        if (profile_of_served || names_an_azure_ai_agent)
+            && self.resolves_to_rates(&requested, provider)
+        {
             return requested;
         }
         if self.resolves_to_rates(&served, provider) {

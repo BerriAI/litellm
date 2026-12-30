@@ -21,6 +21,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
 )
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
 from litellm.llms.fireworks_ai.common_utils import resolve_fireworks_resource_name
+from litellm.types.llms.base import HiddenParams
 from litellm.types.utils import LlmProvidersSet, ModelInfo, ModelInfoBase, is_server_derived_pricing_key
 from litellm.utils import (
     ModelInfoLookupMiss,
@@ -81,7 +82,7 @@ def get_provider_for_cost_calc(
 
 
 def get_hidden_str_for_cost_calc(hidden_params: object, key: str) -> str | None:
-    if not isinstance(hidden_params, Mapping):
+    if not isinstance(hidden_params, (Mapping, HiddenParams)):
         return None
     value: Final[object] = hidden_params.get(key)
     return value if isinstance(value, str) and value else None
@@ -447,14 +448,22 @@ def _served_or_priced_requested_model(
     if served in (requested, requested.partition("/")[2]):
         return served
     pricing_provider: Final = get_provider_for_cost_calc(requested, custom_llm_provider)
-    requested_sets_the_price: Final = _is_bedrock_cross_region_profile_of(
-        requested_model, served_model, pricing_provider
-    ) or _is_fireworks_router(requested_model, requested, pricing_provider)
+    requested_sets_the_price: Final = (
+        _is_bedrock_cross_region_profile_of(requested_model, served_model, pricing_provider)
+        or _is_fireworks_router(requested_model, requested, pricing_provider)
+        or _is_azure_ai_agent(requested, pricing_provider)
+    )
     if requested_sets_the_price and _resolves_to_rates(requested, pricing_provider):
         return requested
     if _resolves_to_rates(served, pricing_provider):
         return served
     return requested if _resolves_to_rates(requested, pricing_provider) else served
+
+
+def _is_azure_ai_agent(requested_model: str, custom_llm_provider: str | None) -> bool:
+    from litellm.llms.azure_ai.common_utils import AzureFoundryModelInfo
+
+    return custom_llm_provider == "azure_ai" and AzureFoundryModelInfo.get_azure_ai_route(requested_model) == "agents"
 
 
 def _is_fireworks_router(requested_model: str, cost_map_name: str, custom_llm_provider: str | None) -> bool:
