@@ -40,7 +40,7 @@ def _lakera(transport: httpx.MockTransport) -> lakeraAI_Moderation:
         guardrail_name="lakera-v1",
         event_hook=GuardrailEventHooks.pre_call,
         default_on=True,
-        api_key="lk-test",
+        api_key="<API_KEY>",
         api_base="https://lakera.test",
         async_handler=AsyncHTTPHandler(transport=transport),
     )
@@ -63,12 +63,12 @@ async def test_request_without_text_lakera_reads_skips_the_vendor_and_is_not_lis
     guardrail: Final = _lakera(httpx.MockTransport(_refuse_any_request))
     data: Final[dict[str, object]] = {
         "model": "m",
-        "state": "paid with sk-live-1234",
+        "state": "paid with <SENSITIVE_TEXT>",
         "fields": {"total": {"type": "number"}},
     }
 
     await guardrail.async_pre_call_hook(
-        user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"), cache=DualCache(), data=data, call_type="aextraction"
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"), cache=DualCache(), data=data, call_type="aextraction"
     )
 
     assert _applied_guardrails(data) == ()
@@ -86,7 +86,7 @@ async def test_request_without_text_on_a_hook_route_still_reaches_lakera_and_fai
 
     with pytest.raises(Exception, match="lakera unavailable"):
         await guardrail.async_pre_call_hook(
-            user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"),
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
             cache=DualCache(),
             data={"model": "m", "prompt": "draw a refund form"},
             call_type="image_generation",
@@ -105,7 +105,7 @@ async def test_clean_scan_of_string_input_lists_the_guardrail() -> None:
     }
 
     await guardrail.async_pre_call_hook(
-        user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"), cache=DualCache(), data=data, call_type="adecisions"
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"), cache=DualCache(), data=data, call_type="adecisions"
     )
 
     assert _applied_guardrails(data) == ("lakera-v1",)
@@ -125,7 +125,7 @@ async def test_flagged_scan_of_string_input_still_lists_the_guardrail() -> None:
 
     with pytest.raises(HTTPException):
         await guardrail.async_pre_call_hook(
-            user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"), cache=DualCache(), data=data, call_type="adecisions"
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"), cache=DualCache(), data=data, call_type="adecisions"
         )
 
     assert _applied_guardrails(data) == ("lakera-v1",)
@@ -143,7 +143,7 @@ async def test_clean_scan_of_chat_messages_keeps_the_header_as_before() -> None:
     data: Final[dict[str, object]] = {"model": "m", "messages": [{"role": "user", "content": "is this a refund?"}]}
 
     await guardrail.async_pre_call_hook(
-        user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"), cache=DualCache(), data=data, call_type="completion"
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"), cache=DualCache(), data=data, call_type="completion"
     )
 
     assert len(scans) == 1

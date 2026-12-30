@@ -2192,7 +2192,7 @@ async def test_proxy_pre_call_hook_redacts_extraction_state_unless_the_key_opted
     from litellm.proxy.utils import ProxyLogging
 
     monkeypatch.setattr(litellm, "callbacks", [_guardrail()])
-    key: Final = UserAPIKeyAuth(api_key="sk-9876", permissions=permissions)
+    key: Final = UserAPIKeyAuth(api_key="<API_KEY>", permissions=permissions)
     data: Final = {
         "model": "invoice-reader",
         "state": f"my key is {AWS_KEY}",
@@ -2220,7 +2220,7 @@ async def test_proxy_pre_call_hook_redacts_extraction_state_when_the_request_car
     monkeypatch.setattr(litellm, "callbacks", [_guardrail()])
 
     result: Final = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
-        user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
         data={
             "model": "invoice-reader",
             "state": f"my key is {AWS_KEY}",
@@ -2241,7 +2241,7 @@ async def test_proxy_pre_call_hook_redacts_a_systemone_secret_stored_under_a_jso
     from litellm.proxy.utils import ProxyLogging
 
     monkeypatch.setattr(litellm, "callbacks", [_guardrail()])
-    key: Final = UserAPIKeyAuth(api_key="sk-9876")
+    key: Final = UserAPIKeyAuth(api_key="<API_KEY>")
 
     result: Final = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
         user_api_key_dict=key,
@@ -2268,7 +2268,7 @@ async def test_proxy_pre_call_hook_redacts_a_decision_input_json_password_under_
     password: Final = "hunter2-" + "Zq9!xk"
 
     result: Final = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
-        user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
         data={
             "model": "judge",
             "input": [
@@ -2307,7 +2307,7 @@ async def test_proxy_pre_call_hook_lists_a_requested_hide_secrets_on_a_decision_
 
     requested: Final = _ENTERPRISE_SecretDetection(guardrail_name="hide-secrets", event_hook=event_hook)
     monkeypatch.setattr(litellm, "callbacks", [requested])
-    key: Final = UserAPIKeyAuth(api_key="sk-9876", permissions=permissions)
+    key: Final = UserAPIKeyAuth(api_key="<API_KEY>", permissions=permissions)
 
     result: Final = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
         user_api_key_dict=key,

@@ -2176,7 +2176,7 @@ async def test_post_call_success_hook_awaits_only_loggers_whose_class_overrides_
     assert result == {"rewritten_by": "_InheritsSuccessHook"}
 
 
-_SECRET: Final = "sk-live-1234"
+_SECRET: Final = "<SENSITIVE_TEXT>"
 
 
 class _Metadata(BaseModel):
@@ -2267,7 +2267,7 @@ async def test_pre_call_hook_scans_decision_and_extraction_text_with_a_native_ho
     monkeypatch.setattr(litellm, "callbacks", [guardrail])
 
     result: Final[dict[str, object]] = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
-        user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
         data=data,
         call_type=call_type,
     )
@@ -2293,7 +2293,7 @@ async def test_pre_call_hook_keeps_request_tags_where_the_router_reads_them(
     monkeypatch.setattr(litellm, "callbacks", [guardrail])
 
     result: Final[dict[str, object]] = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
-        user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876", key_alias="billing"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", key_alias="billing"),
         data={"model": "m", **request_fields, "metadata": {"tags": ["prod"], "requester_ip_address": "10.0.0.7"}},
         call_type=call_type,
     )
@@ -2348,7 +2348,7 @@ async def test_pre_call_hook_lists_model_armor_only_when_it_answered(
     monkeypatch.setattr(litellm, "callbacks", [guardrail])
 
     result: Final[dict[str, object]] = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
-        user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
         data={"model": "m", **request_fields},
         call_type=call_type,
     )
@@ -2378,7 +2378,7 @@ async def test_blocked_extraction_keeps_every_guardrail_that_ran_after_an_earlie
 
     with pytest.raises(HTTPException):
         await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
-            user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"), data=data, call_type="aextraction"
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"), data=data, call_type="aextraction"
         )
 
     assert set(_applied_guardrails(data)) == {"keeps_native", "applies"}
@@ -2393,7 +2393,7 @@ async def test_during_call_hook_scans_extraction_state_with_a_native_hook_guardr
 
     await ProxyLogging(user_api_key_cache=DualCache()).during_call_hook(
         data={"model": "m", "state": f"paid with {_SECRET}", "fields": {"total": {"type": "number"}}},
-        user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
         call_type="aextraction",
     )
 
@@ -2409,7 +2409,7 @@ async def test_pre_call_hook_keeps_native_hook_guardrail_on_its_own_hook_for_cha
     monkeypatch.setattr(litellm, "callbacks", [guardrail])
 
     await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
-        user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
         data={"model": "m", "messages": [{"role": "user", "content": f"my key is {_SECRET}"}]},
         call_type="acompletion",
     )
@@ -2439,7 +2439,7 @@ async def test_post_call_success_hook_scans_extraction_answers_with_a_native_hoo
     await ProxyLogging(user_api_key_cache=DualCache()).post_call_success_hook(
         data={"model": "m", "state": "s", "fields": {"key": {"type": "text"}}},
         response=response,
-        user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876", request_route="/v1/extraction"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/extraction"),
     )
 
     assert guardrail.native_hooks_ran == []
@@ -2504,7 +2504,7 @@ async def test_requested_user_guardrail_without_apply_guardrail_stays_listed_and
 
     with caplog.at_level("WARNING"):
         result: Final[dict[str, object]] = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
-            user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"),
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
             data={**_REQUEST_WITH_EVERY_TEXT_FIELD, "metadata": {"guardrails": ["requested-native"]}},
             call_type=call_type,
         )
@@ -2535,7 +2535,7 @@ async def test_requested_built_in_guardrail_is_listed_only_where_its_hook_reads_
     monkeypatch.setattr(litellm, "callbacks", [_tool_permission_guardrail()])
 
     result: Final[dict[str, object]] = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
-        user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
         data={**_REQUEST_WITH_EVERY_TEXT_FIELD, "metadata": {"guardrails": ["tool-permission"]}},
         call_type=call_type,
     )
@@ -2555,7 +2555,7 @@ async def test_requested_guardrail_that_records_its_own_scans_stays_listed_on_de
     monkeypatch.setattr(litellm, "callbacks", [_RecordsItsOwnScans(event_hook=GuardrailEventHooks.pre_call)])
 
     result: Final[dict[str, object]] = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
-        user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
         data={**_REQUEST_WITH_EVERY_TEXT_FIELD, "metadata": {"guardrails": ["applies"]}},
         call_type=call_type,
     )
@@ -2595,7 +2595,7 @@ async def test_requested_during_call_guardrail_is_listed_unless_a_shipped_own_ho
     monkeypatch.setattr(litellm, "callbacks", [make_guardrail()])
 
     result: Final[dict[str, object]] = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
-        user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
         data={**_REQUEST_WITH_EVERY_TEXT_FIELD, "metadata": {"guardrails": ["applies"]}},
         call_type=call_type,
     )
@@ -2629,7 +2629,7 @@ async def test_rerouted_request_lists_a_requested_built_in_guardrail_only_where_
     monkeypatch.setattr(litellm, "callbacks", [_tool_permission_guardrail(), _ReroutesToPrivateModel()])
 
     result: Final[dict[str, object]] = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
-        user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
         data={**_REQUEST_WITH_EVERY_TEXT_FIELD, "metadata": {"guardrails": ["tool-permission"]}},
         call_type=call_type,
     )
@@ -2673,7 +2673,7 @@ async def test_post_call_guardrail_leaves_decision_answers_unscanned_and_unliste
     result: Final = await ProxyLogging(user_api_key_cache=DualCache()).post_call_success_hook(
         data=data,
         response=response,
-        user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876", request_route=route),
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route=route),
     )
 
     assert result is response

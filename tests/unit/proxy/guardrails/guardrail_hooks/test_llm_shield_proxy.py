@@ -2107,7 +2107,7 @@ class TestProxyWiring:
         guardrail.async_handler.post = _pseudonymizing_shield("alice@example.com", "[EMAIL_1]")
         monkeypatch.setattr(litellm, "callbacks", [guardrail])
         proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
-        caller: Final = UserAPIKeyAuth(api_key="sk-9876", request_route="/v1/extraction")
+        caller: Final = UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/extraction")
 
         sent: Final = await proxy_logging.pre_call_hook(
             user_api_key_dict=caller,
@@ -2141,7 +2141,7 @@ class TestProxyWiring:
         monkeypatch.setattr(litellm, "callbacks", [guardrail])
 
         sent: Final = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
-            user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"),
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
             data={
                 "model": "m",
                 "state": {"ticket": "Refund alice@example.com"},
@@ -2164,7 +2164,7 @@ class TestProxyWiring:
         monkeypatch.setattr(litellm, "callbacks", [guardrail])
 
         sent: Final = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
-            user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"),
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
             data={
                 "model": "m",
                 "input": [
