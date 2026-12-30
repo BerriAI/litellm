@@ -138,19 +138,25 @@ def launch_legs(
     mode: Mode,
     on: frozenset[LaunchRoute],
     capabilities: tuple[Capability, ...],
-    bugs: Mapping[str, KnownBug] = MappingProxyType({}),
+    bugs: Mapping[str, KnownBug | None] = MappingProxyType({}),
     among: frozenset[str] | None = None,
 ) -> pytest.MarkDecorator:
     """One leg per launch model on each of `on` that it lists, keyed `<model>-<route>` like the suite's own legs, for
-    the models in `among` when it is given."""
+    the models in `among` when it is given. A bug keyed by a route alone covers every model on that route, so a model
+    added to the launch list later gets the mark too, and a `<model>-<route>` key overrides it for that model."""
     return pytest.mark.parametrize(
         ("model", "provider_route", "bug"),
         [
-            _leg(route, mode, model, provider_route, capabilities, bugs.get(f"{model}-{provider_route}"))
+            _leg(route, mode, model, provider_route, capabilities, _bug_for(bugs, model, provider_route))
             for model, provider_route in LAUNCH_MODELS.launches(on)
             if among is None or model in among
         ],
     )
+
+
+def _bug_for(bugs: Mapping[str, KnownBug | None], model: str, provider_route: LaunchRoute) -> KnownBug | None:
+    leg: Final = f"{model}-{provider_route}"
+    return bugs[leg] if leg in bugs else bugs.get(provider_route)
 
 
 def _leg(

@@ -3,14 +3,15 @@ knows the table's count on the turn after, with every cited turn resent.
 
 LiteLLM joins Claude's text blocks into one message, keeps each block's citations in `provider_specific_fields` (one
 citation per stream chunk), and on Bedrock turns Converse's search result citations into `url_citation` annotations.
-/v1/responses has no leg: it drops a `document` part, an `input_file` has no citations switch, and the bridge never
-turns Claude citations into annotations, so no Responses request can produce the shape yet."""
+On /v1/responses the table goes in as a text `input_file`, the shape a Responses client sends a file in."""
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Callable
 from typing import Final
 
+import openai
 import pytest
 from anthropic.types.beta import BetaMessage
 from e2e_metadata import Capability, Mode, Route
@@ -19,6 +20,7 @@ from llm_translation.sdk_clients import SdkClients
 from model_launch.hosted_conversations import (
     CHAT_INVENTORY_TOOL,
     MESSAGES_INVENTORY_TOOL,
+    RESPONSES_INVENTORY_TOOL,
     JsonObject,
     KnownBug,
     Recall,
@@ -29,14 +31,17 @@ from model_launch.hosted_conversations import (
     fresh_units,
     hold_chat,
     hold_messages,
+    hold_responses,
     inventory_output,
     launch_legs,
     messages_inventory_answer,
     provider_fields,
     register_launch,
+    responses_inventory_answer,
 )
 from model_launch.launch_models import LaunchRoute
 from openai.types.chat import ChatCompletion, ChatCompletionMessageFunctionToolCall
+from openai.types.responses import Response
 from proxy_client import ProxyClient
 
 pytestmark = pytest.mark.e2e
@@ -49,6 +54,14 @@ CALL_THE_TOOL: Final = "Now call get_inventory for Graz and then tell me its uni
 RECALL: Final = "Thanks. Now tell me only the number of units the stock table document lists for Linz."
 STOCK_TABLE_TOOL: Final = "get_stock_table"
 STOCK_TABLE_URL: Final = "https://example.com/stock-table"
+RESPONSES_TEXT_FILE_BUG: Final = KnownBug(
+    reason=(
+        "Claude routes answer 400 for a text/plain input_file, since LiteLLM sends every file as base64, which "
+        "Anthropic takes only for PDFs"
+    ),
+    error=openai.BadRequestError,
+    says="document.source.base64.media_type",
+)
 
 
 def _stock_table(linz: int) -> str:
@@ -70,6 +83,22 @@ def _chat_cited(index: int, replies: tuple[ChatCompletion, ...]) -> None:
     fields: Final = tuple(provider_fields(reply) for reply in replies)
     if not any(field.get("citations") or field.get("citation") for field in fields):
         raise ShapeNotProduced(f"turn 1 carried no citation: {fields!r}")
+
+
+def _responses_cited(index: int, replies: tuple[Response, ...]) -> None:
+    if index != 0:
+        return
+    annotations: Final = tuple(
+        annotation
+        for reply in replies
+        for item in reply.output
+        if item.type == "message"
+        for part in item.content
+        if part.type == "output_text"
+        for annotation in part.annotations
+    )
+    if not annotations:
+        raise ShapeNotProduced("turn 1 carried no output_text annotation for the stock table")
 
 
 def _bedrock_cited(index: int, replies: tuple[ChatCompletion, ...]) -> None:
@@ -173,6 +202,50 @@ class TestDocumentCitations:
                 stream=False,
                 answer=_search_result_answer(linz, fresh_units()),
                 checkpoint=_bedrock_cited,
+            )
+            return Recall(last, str(linz))
+
+        assert_case_holds(hold, bug)
+
+    @launch_legs(
+        Route.RESPONSES,
+        Mode.NONSTREAM,
+        frozenset({"azure_ai"}),
+        CAPABILITIES,
+        bugs={"azure_ai": RESPONSES_TEXT_FILE_BUG},
+    )
+    def test_responses_conversation_that_cites_a_text_file(
+        self,
+        proxy: ProxyClient,
+        resources: ResourceManager,
+        sdk: SdkClients,
+        model: str,
+        provider_route: LaunchRoute,
+        bug: KnownBug | None,
+    ) -> None:
+        name: Final = register_launch(proxy, resources, model, provider_route)
+        client: Final = sdk.openai(resources.key())
+        tools: Final = (RESPONSES_INVENTORY_TOOL,)
+
+        def hold() -> Recall:
+            linz: Final = fresh_units()
+            text_file: Final[JsonObject] = {
+                "type": "input_file",
+                "filename": "stock_table.txt",
+                "file_data": f"data:text/plain;base64,{base64.b64encode(_stock_table(linz).encode()).decode()}",
+            }
+            turns: Final = (
+                Turn((text_file, {"type": "input_text", "text": CITE}), tools),
+                Turn(CALL_THE_TOOL, tools),
+                Turn(RECALL, tools),
+            )
+            last: Final = hold_responses(
+                client,
+                name,
+                turns,
+                stream=False,
+                answer=responses_inventory_answer(fresh_units()),
+                checkpoint=_responses_cited,
             )
             return Recall(last, str(linz))
 

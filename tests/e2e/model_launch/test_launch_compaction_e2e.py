@@ -125,7 +125,7 @@ class TestCompactionMidConversation:
         Mode.STREAM,
         CLAUDE_VERTEX,
         CAPABILITIES,
-        bugs=dict.fromkeys(("claude-opus-5-6-vertex_ai", "claude-sonnet-5-6-vertex_ai"), CHAT_STREAM_COMPACTION_BUG),
+        bugs={"vertex_ai": CHAT_STREAM_COMPACTION_BUG},
         among=CLAUDE_MODELS,
     )
     def test_streamed_chat_conversation_that_compacts(
@@ -199,10 +199,7 @@ class TestCompactionMidConversation:
         Mode.NONSTREAM,
         frozenset({"openai"}),
         CAPABILITIES,
-        bugs={
-            "gpt-6.2-sol-openai": OPENAI_MESSAGES_COMPACTION_BUG,
-            "gpt-6.3-astra-openai": OPENAI_MESSAGES_COMPACTION_BUG,
-        },
+        bugs={"openai": OPENAI_MESSAGES_COMPACTION_BUG},
     )
     def test_messages_conversation_on_openai_that_compacts(
         self,

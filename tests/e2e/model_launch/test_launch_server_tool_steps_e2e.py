@@ -3,8 +3,8 @@ in the same turn, then holds three more turns with that turn resent and still kn
 
 LiteLLM keeps Claude's server tool calls and results in `provider_specific_fields` on chat and as output items on
 /v1/responses, puts them back in Claude's order on replay, and pairs OpenAI's MCP calls with their results on
-/v1/messages. The MCP tool is DeepWiki's public server, which needs no credentials. Code execution runs only where the
-provider serves it: Anthropic's own API for Claude, and OpenAI's code interpreter on /v1/responses."""
+/v1/messages. The MCP tool is DeepWiki's public server, which needs no credentials. Code execution runs through OpenAI's
+code interpreter on /v1/responses, and through Anthropic's code execution tool on /v1/messages to OpenAI."""
 
 from __future__ import annotations
 
@@ -73,8 +73,10 @@ CODE_AND_WIKI: Final = (
     "the product, the units and the title of the first wiki section."
 )
 WIKI_ONLY: Final = f"First {WIKI_STEP}. Then call get_inventory for Linz. Then answer with the units and the title of the first wiki section."
+CODE_ONLY: Final = "Use the code tool to compute 17 times 23. Then call get_inventory for Linz. Then answer with the product and the units."
+PRODUCT: Final = "391"
 WHICH_SECTION: Final = "What was the title of the first wiki section? Answer with the title only."
-CLAUDE_CODE_ROUTES: Final = frozenset[LaunchRoute]({"anthropic"})
+WHICH_PRODUCT: Final = "What did the code tool compute? Answer with the number only."
 CLAUDE_MCP_ROUTES: Final = frozenset[LaunchRoute]({"azure_ai"})
 OPENAI_ROUTES: Final = frozenset[LaunchRoute]({"openai"})
 MCP_CHAT_REPLAY_BUG: Final = KnownBug(
@@ -85,6 +87,14 @@ MCP_CHAT_REPLAY_BUG: Final = KnownBug(
     error=openai.BadRequestError,
     says="bound to a different conversation",
 )
+OPENAI_MESSAGES_CODE_BUG: Final = KnownBug(
+    reason=(
+        "/v1/messages to OpenAI sends Anthropic's code execution tool to the model as a function the client has to run, "
+        "so no server code step comes back"
+    ),
+    error=ShapeNotProduced,
+    says="short of a server code step",
+)
 MCP_RESPONSES_BUG: Final = KnownBug(
     reason="/v1/responses drops Claude's MCP connector call and its result, so no mcp_call item comes back",
     error=ShapeNotProduced,
@@ -92,10 +102,10 @@ MCP_RESPONSES_BUG: Final = KnownBug(
 )
 
 
-def _turns(first: str, tools: tuple[JsonObject, ...], extra_body: JsonObject | None = None) -> tuple[Turn, ...]:
-    return tuple(
-        Turn(prompt, tools, extra_body or {}) for prompt in (first, WHICH_SECTION, USER_TURNS[2], USER_TURNS[3])
-    )
+def _turns(
+    first: str, tools: tuple[JsonObject, ...], extra_body: JsonObject | None = None, second: str = WHICH_SECTION
+) -> tuple[Turn, ...]:
+    return tuple(Turn(prompt, tools, extra_body or {}) for prompt in (first, second, USER_TURNS[2], USER_TURNS[3]))
 
 
 def _first_turn(index: int, steps: frozenset[str], needed: frozenset[str]) -> None:
@@ -103,20 +113,16 @@ def _first_turn(index: int, steps: frozenset[str], needed: frozenset[str]) -> No
         raise ShapeNotProduced(f"turn 1 ran {sorted(steps)}, short of {sorted(needed - steps)}")
 
 
-def _chat_steps(code: bool) -> Checkpoint[ChatCompletion]:
-    needed: Final = frozenset({"tool_results", TOOL_NAME, *(("code_interpreter_results",) if code else ())})
-
-    def check(index: int, replies: tuple[ChatCompletion, ...]) -> None:
-        fields: Final = tuple(provider_fields(reply) for reply in replies)
-        calls: Final = frozenset(
-            call.function.name
-            for reply in replies
-            for call in reply.choices[0].message.tool_calls or ()
-            if call.type == "function"
-        )
-        _first_turn(index, frozenset(key for field in fields for key in field if field.get(key)) | calls, needed)
-
-    return check
+def _chat_steps(index: int, replies: tuple[ChatCompletion, ...]) -> None:
+    fields: Final = tuple(provider_fields(reply) for reply in replies)
+    calls: Final = frozenset(
+        call.function.name
+        for reply in replies
+        for call in reply.choices[0].message.tool_calls or ()
+        if call.type == "function"
+    )
+    steps: Final = frozenset(key for field in fields for key in field if field.get(key)) | calls
+    _first_turn(index, steps, frozenset({"tool_results", TOOL_NAME}))
 
 
 def _responses_steps(code: bool) -> Checkpoint[Response]:
@@ -128,6 +134,8 @@ def _responses_steps(code: bool) -> Checkpoint[Response]:
         if index == 0 and failed:
             raise ShapeNotProduced(f"the MCP server answered with an error: {failed[0].error}")
         _first_turn(index, frozenset(item.type for item in items), needed)
+        if index == 0 and code and PRODUCT not in replies[-1].output_text:
+            raise ShapeNotProduced(f"turn 1 never gave the product {PRODUCT}: {replies[-1].output_text!r}")
 
     return check
 
@@ -140,26 +148,27 @@ def _messages_steps(index: int, replies: tuple[BetaMessage, ...]) -> None:
     _first_turn(index, frozenset(block.type for block in blocks) | names, frozenset({"mcp_tool_use", TOOL_NAME}))
 
 
-class TestServerSideToolSteps:
-    @launch_legs(Route.CHAT_COMPLETIONS, Mode.NONSTREAM, CLAUDE_CODE_ROUTES, CAPABILITIES)
-    def test_chat_conversation_with_code_execution_and_an_mcp_tool(
-        self,
-        proxy: ProxyClient,
-        resources: ResourceManager,
-        sdk: SdkClients,
-        model: str,
-        provider_route: LaunchRoute,
-        bug: KnownBug | None,
-    ) -> None:
-        tools: Final = (CLAUDE_CODE_EXECUTION, MCP, CHAT_INVENTORY_TOOL)
-        self._hold_chat(proxy, resources, sdk, model, provider_route, bug, _turns(CODE_AND_WIKI, tools), code=True)
+def _messages_code_step(index: int, replies: tuple[BetaMessage, ...]) -> None:
+    blocks: Final = tuple(block for reply in replies for block in reply.content)
+    ran_code: Final = any(
+        block.type == "server_tool_use" or block.type.endswith("code_execution_tool_result") for block in blocks
+    )
+    called: Final = any(block.type == "tool_use" and block.name == TOOL_NAME for block in blocks)
+    if index == 0 and not (ran_code and called):
+        raise ShapeNotProduced(f"turn 1 ran {sorted(block.type for block in blocks)}, short of a server code step")
 
+
+class TestServerSideToolSteps:
     @launch_legs(
         Route.CHAT_COMPLETIONS,
         Mode.NONSTREAM,
         CLAUDE_MCP_ROUTES,
         CAPABILITIES,
-        bugs={"claude-sonnet-5-6-azure_ai": MCP_CHAT_REPLAY_BUG},
+        bugs={
+            "azure_ai": MCP_CHAT_REPLAY_BUG.on_some_runs(),
+            "claude-sonnet-5-6-azure_ai": MCP_CHAT_REPLAY_BUG,
+            "claude-opus-5-6-azure_ai": None,
+        },
     )
     def test_chat_conversation_with_an_mcp_tool(
         self,
@@ -171,29 +180,14 @@ class TestServerSideToolSteps:
         bug: KnownBug | None,
     ) -> None:
         tools: Final = (MCP, CHAT_INVENTORY_TOOL)
-        self._hold_chat(proxy, resources, sdk, model, provider_route, bug, _turns(WIKI_ONLY, tools), code=False)
-
-    @launch_legs(Route.RESPONSES, Mode.NONSTREAM, CLAUDE_CODE_ROUTES, CAPABILITIES)
-    def test_responses_conversation_with_code_execution_and_an_mcp_tool(
-        self,
-        proxy: ProxyClient,
-        resources: ResourceManager,
-        sdk: SdkClients,
-        model: str,
-        provider_route: LaunchRoute,
-        bug: KnownBug | None,
-    ) -> None:
-        tools: Final = (CLAUDE_CODE_EXECUTION, MCP, RESPONSES_INVENTORY_TOOL)
-        self._hold_responses(
-            proxy, resources, sdk, model, provider_route, bug, _turns(CODE_AND_WIKI, tools), stream=False, code=True
-        )
+        self._hold_chat(proxy, resources, sdk, model, provider_route, bug, _turns(WIKI_ONLY, tools))
 
     @launch_legs(
         Route.RESPONSES,
         Mode.NONSTREAM,
         CLAUDE_MCP_ROUTES,
         CAPABILITIES,
-        bugs=dict.fromkeys(("claude-opus-5-6-azure_ai", "claude-sonnet-5-6-azure_ai"), MCP_RESPONSES_BUG),
+        bugs={"azure_ai": MCP_RESPONSES_BUG},
     )
     def test_responses_conversation_with_an_mcp_tool(
         self,
@@ -253,6 +247,34 @@ class TestServerSideToolSteps:
 
         assert_case_holds(hold, bug)
 
+    @launch_legs(Route.MESSAGES, Mode.STREAM, OPENAI_ROUTES, CAPABILITIES, bugs={"openai": OPENAI_MESSAGES_CODE_BUG})
+    def test_streamed_messages_conversation_with_code_execution(
+        self,
+        proxy: ProxyClient,
+        resources: ResourceManager,
+        sdk: SdkClients,
+        model: str,
+        provider_route: LaunchRoute,
+        bug: KnownBug | None,
+    ) -> None:
+        name: Final = register_launch(proxy, resources, model, provider_route)
+        client: Final = sdk.anthropic(resources.key())
+        tools: Final = (CLAUDE_CODE_EXECUTION, MESSAGES_INVENTORY_TOOL)
+
+        def hold() -> Recall:
+            units: Final = fresh_units()
+            last: Final = hold_messages(
+                client,
+                name,
+                _turns(CODE_ONLY, tools, second=WHICH_PRODUCT),
+                stream=True,
+                answer=messages_inventory_answer(units),
+                checkpoint=_messages_code_step,
+            )
+            return Recall(last, str(units))
+
+        assert_case_holds(hold, bug)
+
     def _hold_chat(
         self,
         proxy: ProxyClient,
@@ -262,8 +284,6 @@ class TestServerSideToolSteps:
         provider_route: LaunchRoute,
         bug: KnownBug | None,
         turns: tuple[Turn, ...],
-        *,
-        code: bool,
     ) -> None:
         name: Final = register_launch(proxy, resources, model, provider_route)
         client: Final = sdk.openai(resources.key())
@@ -276,7 +296,7 @@ class TestServerSideToolSteps:
                 turns,
                 stream=False,
                 answer=chat_inventory_answer(units),
-                checkpoint=_chat_steps(code),
+                checkpoint=_chat_steps,
             )
             return Recall(last, str(units))
 

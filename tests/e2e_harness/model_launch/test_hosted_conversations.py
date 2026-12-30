@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 
@@ -16,11 +17,45 @@ from model_launch.hosted_conversations import (
     plain,
 )
 
+pytest_plugins = ("pytester",)
+
 UNITS: Final = "417"
 HELD: Final = Recall(last_answer=f"{UNITS} units", remembered=UNITS)
 FORGOT: Final = Recall(last_answer="I do not have that number", remembered=UNITS)
 STALL_BUG: Final = KnownBug(reason="drops the search turn", error=ConversationStalled, says="still calling tools")
 SHAPE_BUG: Final = KnownBug(reason="drops the compaction item", error=ShapeNotProduced, says="no compaction")
+E2E_DIR: Final = Path(__file__).resolve().parents[2] / "e2e"
+E2E_PYTEST_INI: Final = E2E_DIR / "pytest.ini"
+LEGS: Final = """
+from e2e_metadata import Mode, Route
+from model_launch.conversations import ConversationStalled
+from model_launch.hosted_conversations import KnownBug, Recall, assert_case_holds, launch_legs
+
+BUG = KnownBug(reason="drops the search turn", error=ConversationStalled, says="still calling tools")
+
+
+def hold_held():
+    return Recall("417 units", "417")
+
+
+def hold_stalled():
+    raise ConversationStalled("the model was still calling tools after 6 requests")
+
+
+@launch_legs(Route.MESSAGES, Mode.STREAM, frozenset({"openai"}), (), bugs={"openai": BUG})
+def test_fixed_bug(model, provider_route, bug):
+    assert_case_holds(hold_held, bug)
+
+
+@launch_legs(Route.MESSAGES, Mode.STREAM, frozenset({"openai"}), (), bugs={"openai": BUG})
+def test_open_bug(model, provider_route, bug):
+    assert_case_holds(hold_stalled, bug)
+
+
+@launch_legs(Route.MESSAGES, Mode.STREAM, frozenset({"openai"}), (), bugs={"openai": BUG.on_some_runs()})
+def test_bug_on_some_runs(model, provider_route, bug):
+    assert_case_holds(hold_stalled, bug)
+"""
 
 
 class ProviderRejected(Exception):
@@ -101,3 +136,18 @@ def test_plain_turns_read_only_tools_and_tuples_into_json() -> None:
         "tools": [{"type": "function", "function": {"name": "get_inventory"}}],
         "content": ["a", "b"],
     }
+
+
+def test_a_known_bug_leg_is_a_strict_xfail_that_turns_red_once_the_bug_is_fixed(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PYTHONPATH", str(E2E_DIR))
+    _ = (pytester.path / "pytest.ini").write_text(E2E_PYTEST_INI.read_text())
+    _ = (pytester.path / "test_legs.py").write_text(LEGS)
+
+    run: Final = pytester.runpytest_subprocess("-p", "no:cacheprovider", "-p", "no:asyncio", "-rA")
+
+    openai_legs: Final = sum(1 for line in run.outlines if line.startswith("FAILED test_legs.py::test_fixed_bug["))
+    assert openai_legs > 0
+    run.assert_outcomes(failed=openai_legs, xfailed=openai_legs, skipped=openai_legs)
+    run.stdout.fnmatch_lines(["*[[]XPASS(strict)[]] drops the search turn*"])

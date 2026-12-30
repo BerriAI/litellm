@@ -42,6 +42,7 @@ from model_launch.launch_models import LaunchRoute
 from openai.types.chat import ChatCompletion
 from openai.types.responses import Response
 from proxy_client import ProxyClient
+from pydantic import TypeAdapter
 
 pytestmark = pytest.mark.e2e
 
@@ -56,11 +57,10 @@ PROMPTS: Final = (
 CHAT_SEARCH: Final[JsonObject] = {"web_search_options": {"search_context_size": "low"}}
 RESPONSES_SEARCH: Final[JsonObject] = {"type": "web_search"}
 MESSAGES_SEARCH: Final[JsonObject] = {"type": "web_search_20250305", "name": "web_search", "max_uses": 5}
-CHAT_SEARCH_FIELDS: Final = ("citations", "web_search_results", "server_tool_calls")
+GROUNDING_METADATA: Final = TypeAdapter(list[dict[str, object]])
 CLAUDE_ROUTES: Final = frozenset[LaunchRoute]({"azure_ai"})
 GEMINI_ROUTES: Final = frozenset[LaunchRoute]({"gemini"})
 OPENAI_ROUTES: Final = frozenset[LaunchRoute]({"openai"})
-CLAUDE_LEGS: Final = ("claude-opus-5-6-azure_ai", "claude-sonnet-5-6-azure_ai")
 CHAT_SEARCH_REPLAY_BUG: Final = KnownBug(
     reason=(
         "chat completions replay the thinking Claude wrote after a web search ahead of that search, so Claude answers "
@@ -101,18 +101,25 @@ def _turns(tools: tuple[JsonObject, ...], extra_body: JsonObject | None = None) 
 
 def _first_turn(index: int, searched: bool, called: bool) -> None:
     if index == 0 and not (searched and called):
-        raise ShapeNotProduced(f"turn 1 ran a hosted search: {searched}, called {TOOL_NAME}: {called}")
+        raise ShapeNotProduced(f"turn 1 cited a hosted search result: {searched}, called {TOOL_NAME}: {called}")
+
+
+def _grounding_supports(reply: ChatCompletion) -> bool:
+    metadata: Final = GROUNDING_METADATA.validate_python(
+        (reply.model_extra or {}).get("vertex_ai_grounding_metadata") or []
+    )
+    return any(entry.get("groundingSupports") for entry in metadata)
 
 
 def _chat_searched(index: int, replies: tuple[ChatCompletion, ...]) -> None:
     fields: Final = tuple(provider_fields(reply) for reply in replies)
-    grounded: Final = any((reply.model_extra or {}).get("vertex_ai_grounding_metadata") for reply in replies)
+    grounded: Final = any(_grounding_supports(reply) for reply in replies)
     called: Final = any(
         call.type == "function" and call.function.name == TOOL_NAME
         for reply in replies
         for call in reply.choices[0].message.tool_calls or ()
     )
-    _first_turn(index, grounded or any(field.get(key) for field in fields for key in CHAT_SEARCH_FIELDS), called)
+    _first_turn(index, grounded or any(field.get("citations") for field in fields), called)
 
 
 def _responses_searched(index: int, replies: tuple[Response, ...]) -> None:
@@ -135,7 +142,7 @@ class TestHostedWebSearchWithClientTool:
         Mode.NONSTREAM,
         CLAUDE_ROUTES | GEMINI_ROUTES,
         CAPABILITIES,
-        bugs=dict.fromkeys(CLAUDE_LEGS, CHAT_SEARCH_REPLAY_BUG),
+        bugs={"azure_ai": CHAT_SEARCH_REPLAY_BUG},
     )
     def test_chat_conversation_that_searches_the_web(
         self,
@@ -153,7 +160,7 @@ class TestHostedWebSearchWithClientTool:
         Mode.STREAM,
         CLAUDE_ROUTES | GEMINI_ROUTES,
         CAPABILITIES,
-        bugs={**dict.fromkeys(CLAUDE_LEGS, CHAT_SEARCH_REPLAY_BUG), "gemini-4-neon-gemini": GEMINI_STREAM_BUG},
+        bugs={"azure_ai": CHAT_SEARCH_REPLAY_BUG, "gemini": GEMINI_STREAM_BUG},
     )
     def test_streamed_chat_conversation_that_searches_the_web(
         self,
@@ -171,7 +178,7 @@ class TestHostedWebSearchWithClientTool:
         Mode.NONSTREAM,
         CLAUDE_ROUTES,
         CAPABILITIES,
-        bugs=dict.fromkeys(CLAUDE_LEGS, RESPONSES_SEARCH_REPLAY_BUG),
+        bugs={"azure_ai": RESPONSES_SEARCH_REPLAY_BUG},
     )
     def test_responses_conversation_that_searches_the_web(
         self,
@@ -189,7 +196,7 @@ class TestHostedWebSearchWithClientTool:
         Mode.STREAM,
         CLAUDE_ROUTES | GEMINI_ROUTES,
         CAPABILITIES,
-        bugs=dict.fromkeys(CLAUDE_LEGS, RESPONSES_SEARCH_REPLAY_BUG),
+        bugs={"azure_ai": RESPONSES_SEARCH_REPLAY_BUG},
     )
     def test_streamed_responses_conversation_that_searches_the_web(
         self,
@@ -207,10 +214,7 @@ class TestHostedWebSearchWithClientTool:
         Mode.NONSTREAM,
         OPENAI_ROUTES,
         CAPABILITIES,
-        bugs={
-            "gpt-6.2-sol-openai": OPENAI_MESSAGES_SEARCH_BUG,
-            "gpt-6.3-astra-openai": OPENAI_MESSAGES_SEARCH_BUG.on_some_runs(),
-        },
+        bugs={"openai": OPENAI_MESSAGES_SEARCH_BUG.on_some_runs(), "gpt-6.2-sol-openai": OPENAI_MESSAGES_SEARCH_BUG},
     )
     def test_messages_conversation_that_searches_the_web(
         self,
@@ -228,10 +232,7 @@ class TestHostedWebSearchWithClientTool:
         Mode.STREAM,
         GEMINI_ROUTES | OPENAI_ROUTES,
         CAPABILITIES,
-        bugs={
-            "gpt-6.2-sol-openai": OPENAI_MESSAGES_SEARCH_BUG,
-            "gpt-6.3-astra-openai": OPENAI_MESSAGES_SEARCH_BUG.on_some_runs(),
-        },
+        bugs={"openai": OPENAI_MESSAGES_SEARCH_BUG.on_some_runs(), "gpt-6.2-sol-openai": OPENAI_MESSAGES_SEARCH_BUG},
     )
     def test_streamed_messages_conversation_that_searches_the_web(
         self,
