@@ -33,7 +33,7 @@ from litellm._logging import verbose_router_logger
 from litellm._uuid import uuid
 from litellm.constants import NO_MAX_TOKENS_TPM_RESERVATION_FRACTION
 from litellm.litellm_core_utils.attempt_settlement import current_attempt_id, release_in_background, released
-from litellm.litellm_core_utils.core_helpers import coerce_token_limit
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, coerce_token_limit
 from litellm.litellm_core_utils.internal_call_metadata import (
     IO_TOKEN_ATTEMPT_KEY,
     IO_TOKEN_RESERVATION_ID_KEY,
@@ -47,10 +47,12 @@ from litellm.litellm_core_utils.token_counter import deployment_openai_model, of
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.redis.stores.router_usage import MAX_INCREMENT, ROUTER_USAGE_TARGET, RouterUsage, UsageCounter
 from litellm.types.router import RouterErrors
+from litellm.types.utils import Usage
 from litellm.utils import get_utc_datetime
 
 _MODEL_INFO_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _STASHED_COUNTER: Final[TypeAdapter[UsageCounter]] = TypeAdapter(UsageCounter)
+_FAILED_ATTEMPT_USAGES: Final = TypeAdapter(tuple[tuple[Usage, float], ...])
 
 RoutingArgsTTL: Final = 60
 
@@ -385,6 +387,13 @@ def _total_holds_the_prompt(usage: object, prompt_tokens: object) -> bool:
 
 def _leaves_cache_reads_out(model_info: object) -> bool:
     return _usage_field(model_info, TPM_COUNTS_CACHED_TOKENS_KEY) is False
+
+
+def tokens_of_failed_attempts_billed_on_success(kwargs: object) -> int:
+    carried: Final = _FAILED_ATTEMPT_USAGES.validate_python(
+        (as_str_mapping(kwargs) or {}).get("failed_attempts_billed_on_success", ())
+    )
+    return sum(usage.total_tokens for usage, _ in carried)
 
 
 def deployment_tpm_tokens(kwargs: Mapping[str, object], response_obj: object, total_tokens: int) -> int:

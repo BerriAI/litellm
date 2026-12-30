@@ -28,6 +28,7 @@ import respx
 
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy.utils import _failure_fields_to_lift
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.types.llms.openai import ResponsesAPIResponse
@@ -1396,6 +1397,72 @@ async def test_emulated_file_search_retry_that_succeeds_also_bills_the_failed_at
         610,
         71,
     )
+
+
+_BACKUP_API_BASE: Final = "https://fs-early-end-backup.example.com"
+
+
+def _router_falling_back_to_a_backup_with_tpm(backup_tpm: int) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "claude-fs",
+                "litellm_params": {
+                    "model": _EARLY_END_MODEL,
+                    "api_key": "fs-early-end-anthropic",
+                    "api_base": _EARLY_END_API_BASE,
+                },
+                "model_info": {"id": "claude-fs"},
+            },
+            {
+                "model_name": "claude-fs-backup",
+                "litellm_params": {
+                    "model": _EARLY_END_MODEL,
+                    "api_key": "fs-early-end-anthropic",
+                    "api_base": _BACKUP_API_BASE,
+                    "tpm": backup_tpm,
+                },
+                "model_info": {"id": "claude-fs-backup"},
+            },
+        ],
+        fallbacks=[{"claude-fs": ["claude-fs-backup"]}],
+        routing_strategy="usage-based-routing-v2",
+        num_retries=0,
+    )
+
+
+async def _file_search_through(router: litellm.Router, model: str, logging_obj: Logging | None = None) -> None:
+    await router.aresponses(
+        model=model,
+        input="What is Zephyr's warehouse code?",
+        tools=[{"type": "file_search", "vector_store_ids": [_EARLY_END_STORE]}],
+        **({} if logging_obj is None else {"litellm_logging_obj": logging_obj}),
+    )
+    await asyncio.sleep(0)
+    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_emulated_file_search_fallback_counts_only_its_own_rounds_toward_the_fallback_deployments_tpm(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    primary: Final = _serve_early_end(respx_mock, monkeypatch, [_search_round("msg_search_1", (610, 71)), _overloaded()])
+    backup: Final = respx_mock.post(f"{_BACKUP_API_BASE}/v1/messages").mock(
+        side_effect=[
+            _search_round("msg_search_2", (640, 80)),
+            _answer_round((900, 40)),
+            _search_round("msg_search_3", (640, 80)),
+            _answer_round((900, 40)),
+        ]
+    )
+    router: Final = _router_falling_back_to_a_backup_with_tpm(1500)
+
+    await _file_search_through(router, "claude-fs", _early_end_logging_obj("fs-early-end-fallback-tpm"))
+    await _file_search_through(router, "claude-fs-backup")
+    with pytest.raises(litellm.RateLimitError):
+        await _file_search_through(router, "claude-fs-backup")
+
+    assert (primary.call_count, backup.call_count) == (2, 4)
 
 
 @pytest.mark.asyncio
