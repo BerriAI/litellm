@@ -341,6 +341,18 @@ class RustHealthCallbacks:
             and self._deployment_of(logged_id) is None
         )
 
+    def missing_caller_api_key(
+        self, exception: BaseException, sent: Mapping[str, object], deployment_id: object
+    ) -> bool:
+        """The deployment authenticates only with an ``api_key`` its callers send, and the request sent
+        none: the failure says nothing about the deployment the callers with a key still reach."""
+        from litellm.router_utils.cooldown_handlers import is_missing_caller_api_key_failure
+
+        defaults: Final = {k: v for k, v in self._resolved.default_litellm_params.items() if v is not None}
+        return is_missing_caller_api_key_failure(
+            self._deployment_of(deployment_id), defaults, {"litellm_params": sent}, raised_status(exception)
+        )
+
     def _caller_credential_failure(self, exception: object, sent: Mapping[str, object], deployment_id: object) -> bool:
         """The call ran under a credential or target the caller sent in place of the deployment's own,
         so the failure is the caller's. ``sent`` holds the request's own values."""

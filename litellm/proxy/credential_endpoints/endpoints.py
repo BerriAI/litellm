@@ -3,10 +3,7 @@ CRUD endpoints for storing reusable credentials.
 """
 
 import asyncio
-import base64
 import re
-import secrets
-import ssl
 import time
 import unicodedata
 from collections.abc import Mapping
@@ -59,6 +56,7 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.auth_utils import reject_non_admin_server_file_key
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.credential_hydration import (
     decrypted_credential,
@@ -72,10 +70,9 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
     encrypt_value_helper,
 )
-from litellm.proxy.common_utils.fips import fips_mode_active
 from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
 from litellm.proxy.route_metadata import RouteCategory, route_category
-from litellm.proxy.utils import handle_exception_on_proxy, hash_token, jsonify_object
+from litellm.proxy.utils import handle_exception_on_proxy, jsonify_object
 from litellm.repositories.base_repository import is_unique_violation
 from litellm.repositories.credentials_repository import CredentialsRepository
 from litellm.types.router import server_owned_wif_fields_named, server_owned_wif_fields_written
@@ -444,6 +441,7 @@ async def create_credential(
             raise HTTPException(400, "Personal Claude Code connections cannot inherit a deployment.")
         _reject_non_admin_wif_fields(server_owned_wif_fields_written(copilot_values), user_api_key_dict)
         _reject_non_admin_environment_references(copilot_values, user_api_key_dict)
+        reject_non_admin_server_file_key(copilot_values, user_api_key_dict)
         normalized_values: Final = _without_keys(copilot_values, blank_app_fields(copilot_values))
         validate_claude_marker(credential_name, normalized_values, credential_info)
         _validate_github_app_values(normalized_values)
@@ -692,12 +690,6 @@ def _per_user_credential_names() -> tuple[str, ...]:
     )
 
 
-def _new_grant_token() -> str:
-    if fips_mode_active():
-        return base64.urlsafe_b64encode(ssl.RAND_bytes(32)).rstrip(b"=").decode()
-    return secrets.token_urlsafe(32)
-
-
 @router.post(
     "/credentials/{credential_name:path}/user_connection",
     openapi_extra={
@@ -715,10 +707,9 @@ def _new_grant_token() -> str:
 async def connect_claude_code(
     credential_name: str,
     request: Request,
-    fastapi_response: Response,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),  # noqa: B008  # FastAPI dependency
 ) -> ClaudeCodeGrant:
-    """Issue a new personal gateway grant. Sign in separately in the official Claude Code client."""
+    """Turn on the calling user's own access to this route. Sign in separately in the official Claude Code client."""
     from litellm.proxy.proxy_server import prisma_client
 
     user_id: Final = claude_owner(user_api_key_dict)
@@ -728,16 +719,14 @@ async def connect_claude_code(
         raise HTTPException(400, "This operation takes no user ID, credentials, or parameters.")
     if prisma_client is None:
         raise HTTPException(503, "Connection storage is unavailable.")
-    token: Final = _new_grant_token()
     await upsert_user_provider_credential(
         prisma_client,
         user_id,
         credential_name,
         "anthropic",
-        ClaudeCodeConnection(user_id=user_id, credential_name=credential_name, grant_hash=hash_token(token)),
+        ClaudeCodeConnection(user_id=user_id, credential_name=credential_name),
     )
-    fastapi_response.headers["Cache-Control"] = "no-store"  # rebind-ok: FastAPI injects response headers here
-    return ClaudeCodeGrant(connection_token=token, base_path=f"/anthropic/claude-code/{credential_name}")
+    return ClaudeCodeGrant(base_path=f"/anthropic/claude-code/{credential_name}")
 
 
 @router.post(
@@ -1251,6 +1240,8 @@ async def update_credential(
             unmasked_values: Final = _without_masked_read_backs(requested_values, _stored_objects(decrypted_values))
             _reject_non_admin_environment_references(decrypted_values, user_api_key_dict)
             _reject_non_admin_environment_references(unmasked_values, user_api_key_dict)
+            reject_non_admin_server_file_key(decrypted_values, user_api_key_dict)
+            reject_non_admin_server_file_key(unmasked_values, user_api_key_dict)
             cleared_app_fields: Final = blank_app_fields(unmasked_values)
             incoming_values: Final = _without_keys(unmasked_values, cleared_app_fields)
             patch: Final = CredentialItem(

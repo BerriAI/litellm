@@ -2669,6 +2669,7 @@ async def test_model_connection(
         "rerank",
         "realtime",
         "responses",
+        "interactions",
         "anthropic_messages",
         "ocr",
         "evaluation",
