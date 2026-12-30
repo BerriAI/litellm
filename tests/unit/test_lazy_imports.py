@@ -146,10 +146,12 @@ def test_kwargs_funnel_and_its_importers_load_first_in_fresh_process(module: str
 
 
 def test_the_otel_trace_context_module_loads_without_the_otel_sdk():
-    """Routes that forward trace headers import it whether or not OTel V2 is on."""
+    """Routes that forward trace headers import it whether or not OTel V2 is on. Pydantic plugins are off because
+    the logfire plugin the ci group installs loads the SDK as soon as litellm is imported."""
     result: Final = run_child_interpreter(
         "import sys, litellm.integrations.otel.plumbing.context\n"
         "print(any(name.startswith('opentelemetry.sdk') for name in sys.modules))\n",
+        env={**os.environ, "PYDANTIC_DISABLE_PLUGINS": "__all__"},
         timeout=120,
     )
     assert result.returncode == 0, result.stderr
