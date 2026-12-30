@@ -5,6 +5,7 @@ import json
 import time
 import uuid
 from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Final
@@ -418,14 +419,24 @@ def test_a_listed_guardrail_that_is_not_loaded_stops_startup_when_invalid_guardr
     assert _SECRET not in log
 
 
-def _answers_over_fresh_connections(proxy: Gateway, text: str) -> frozenset[tuple[int, str | None]]:
-    def answer(_: int) -> tuple[int, str | None]:
+def _expect_on_every_worker(proxy: Gateway, text: str, status: int, action: str | None) -> None:
+    def observe(_: int) -> tuple[str, int, JsonValue]:
         with httpx.Client(base_url=proxy.client.base_url, timeout=15, trust_env=False) as client:
-            response: Final = _send(replace(proxy, client=client), _prompt(text))
-        action: Final = _JSON_OBJECT.validate_json(response.content).get("action")
-        return response.status_code, None if action is None else str(action)
+            pinned: Final = replace(proxy, client=client)
+            ready: Final = pinned.request("GET", "/health/integration-readiness")
+            assert ready.status_code == 200, ready.text
+            response: Final = _send(pinned, _prompt(text))
+            stream: Final = ready.extensions.get("network_stream")
+            assert stream is not None and stream is response.extensions.get("network_stream")
+            verdict: Final = _JSON_OBJECT.validate_json(response.content).get("action")
+            return ready.headers["x-integration-worker-pid"], response.status_code, verdict
 
-    return frozenset(map(answer, range(12)))
+    def all_ready(answers: tuple[tuple[str, int, JsonValue], ...]) -> bool:
+        workers: Final = frozenset(pid for pid, _, _ in answers)
+        return len(workers) == proxy.workers and all((code, result) == (status, action) for _, code, result in answers)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        eventually(lambda: tuple(pool.map(observe, range(4))), all_ready, seconds=90)
 
 
 def test_a_listed_guardrail_stored_in_the_database_checks_frames_on_every_worker_while_it_exists(
@@ -433,22 +444,15 @@ def test_a_listed_guardrail_stored_in_the_database_checks_frames_on_every_worker
 ) -> None:
     name: Final = f"stored-{uuid.uuid4().hex}"
     config: Final = _write_config(tmp_path, {"signing_secret": "os.environ/HOOK_SECRET", "guardrails": [name]}, [], [])
-    unchecked: Final = frozenset({(503, None)})
     with owned_proxy(gateway, tmp_path, {"HOOK_SECRET": _SECRET}, config=config, workers=2) as proxy:
-        assert _answers_over_fresh_connections(proxy, _CLEAN) == unchecked
+        _expect_on_every_worker(proxy, _CLEAN, 503, None)
         stored: Final = _content_filter(name, "pre_call", default_on=False, blocked_words=_word("bluebird"))
         created: Final = proxy.post("/guardrails", {"guardrail": stored})
-        eventually(
-            lambda: _answers_over_fresh_connections(proxy, "about bluebird"),
-            lambda answers: answers == {(200, "deny")},
-            seconds=90,
-        )
-        assert _answers_over_fresh_connections(proxy, _CLEAN) == {(200, "allow")}
+        _expect_on_every_worker(proxy, "about bluebird", 200, "deny")
+        _expect_on_every_worker(proxy, _CLEAN, 200, "allow")
         deleted: Final = proxy.request("DELETE", f"/guardrails/{created['guardrail_id']}")
         assert deleted.status_code == 200, deleted.text
-        eventually(
-            lambda: _answers_over_fresh_connections(proxy, _CLEAN), lambda answers: answers == unchecked, seconds=90
-        )
+        _expect_on_every_worker(proxy, _CLEAN, 503, None)
 
 
 @pytest.mark.parametrize(
