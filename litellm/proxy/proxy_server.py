@@ -6469,25 +6469,23 @@ def _item_at(items: tuple[object, ...], index: int) -> object:
     return items[index] if index < len(items) else None
 
 
-def _as_a_restart_resolves(
-    raw: object,
-    resolved: object,
-    environment_at_start: Mapping[str, str],
-    written_by_proxy: Mapping[str, str],
-    *,
-    depth: int = 0,
-) -> object:
+@dataclass(frozen=True, slots=True)
+class _StartEnvironment:
+    values: Mapping[str, str]
+    written_by_proxy: Mapping[str, str]
+    saved_in_db: frozenset[str]
+
+
+def _as_a_restart_resolves(raw: object, resolved: object, start: _StartEnvironment, *, depth: int = 0) -> object:
     if depth > DEFAULT_MAX_RECURSE_DEPTH:
         return resolved
     if isinstance(raw, str) and _is_env_reference(raw):
-        return _value_at_start(raw, resolved, environment_at_start, written_by_proxy)
+        return _value_at_start(raw, resolved, start)
     raw_mapping: Final = _str_keyed(raw)
     resolved_mapping: Final = _str_keyed(resolved)
     if raw_mapping is not None and resolved_mapping is not None:
         return {
-            key: _as_a_restart_resolves(
-                raw_mapping.get(key), value, environment_at_start, written_by_proxy, depth=depth + 1
-            )
+            key: _as_a_restart_resolves(raw_mapping.get(key), value, start, depth=depth + 1)
             for key, value in resolved_mapping.items()
         }
     resolved_items: Final = _list_items(resolved)
@@ -6495,23 +6493,20 @@ def _as_a_restart_resolves(
         return resolved
     raw_items: Final = _list_items(raw)
     return [
-        _as_a_restart_resolves(
-            _item_at(raw_items, index), item, environment_at_start, written_by_proxy, depth=depth + 1
-        )
+        _as_a_restart_resolves(_item_at(raw_items, index), item, start, depth=depth + 1)
         for index, item in enumerate(resolved_items)
     ]
 
 
-def _value_at_start(
-    reference: str, resolved: object, environment_at_start: Mapping[str, str], written_by_proxy: Mapping[str, str]
-) -> object:
+def _value_at_start(reference: str, resolved: object, start: _StartEnvironment) -> object:
     if secret_manager_would_be_consulted(reference):
         return resolved
     name: Final = reference.removeprefix("os.environ/")
+    written_by_proxy: Final = start.written_by_proxy.get(name)
     if not _is_missing(resolved):
-        return None if written_by_proxy.get(name) == resolved else resolved
-    at_start: Final = environment_at_start.get(name)
-    if _is_missing(at_start) or at_start == written_by_proxy.get(name):
+        return None if name not in start.saved_in_db and written_by_proxy == resolved else resolved
+    at_start: Final = start.values.get(name)
+    if _is_missing(at_start) or at_start == written_by_proxy:
         return resolved
     as_bool: Final = str_to_bool(at_start)
     return at_start if as_bool is None else as_bool
@@ -9055,16 +9050,13 @@ class ProxyConfig:
         self, config: _ConfigWithBaseline, loaded_ids: Sequence[str | None], db_model_ids: frozenset[str]
     ) -> tuple[str | None, ...]:
         raw_entries: Final = _aligned_raw_config_model_entries(config)
-        environment_at_start: Final = self._environment_before_db or MappingProxyType({})
-        written_by_proxy: Final = MappingProxyType(
-            {
-                name: value
-                for name, value in self._environment_written_by_proxy.items()
-                if name not in self._db_environment_keys
-            }
+        start: Final = _StartEnvironment(
+            values=self._environment_before_db or MappingProxyType({}),
+            written_by_proxy=self._environment_written_by_proxy,
+            saved_in_db=self._db_environment_keys,
         )
         entries: Final = tuple(
-            _as_a_restart_resolves(raw_entry, entry, environment_at_start, written_by_proxy)
+            _as_a_restart_resolves(raw_entry, entry, start)
             for entry, raw_entry in zip(_config_model_entries(config.get("model_list")), raw_entries)
         )
         fingerprints: Final = tuple(map(_explicit_config_model_fingerprint, entries))
