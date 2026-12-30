@@ -3264,7 +3264,8 @@ def test_claude_code_adaptive_thinking_reaches_daybreak_blue_on_converse_as_reas
     except for the name, got ``reasoning.effort``; the two must now leave byte-identical.
 
     The body carries a tool, as every Claude Code request does: without one, an unprefixed GPT 5.6+ id such as
-    Red goes to bedrock-runtime's native Chat Completions instead of Converse."""
+    Red goes to bedrock-runtime's native Chat Completions instead of Converse. The Responses bridge is off, as
+    on the sync path, because an unprefixed id that lists ``/v1/responses`` would otherwise bridge there."""
     from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
     from litellm.types.llms.anthropic import AnthropicMessagesRequest
     from litellm.utils import get_optional_params
@@ -3296,7 +3297,12 @@ def test_claude_code_adaptive_thinking_reaches_daybreak_blue_on_converse_as_reas
             for key in ("reasoning_effort", "thinking", "output_config", "tools")
             if key in openai_request
         }
-        optional_params: Final = get_optional_params(model=model, custom_llm_provider="bedrock", **request_kwargs)
+        optional_params: Final = get_optional_params(
+            model=model,
+            custom_llm_provider="bedrock",
+            _litellm_responses_api_bridge_allowed=False,
+            **request_kwargs,
+        )
         _, additional_request_params, _, _ = AmazonConverseConfig()._prepare_request_params(optional_params, model)
         return additional_request_params
 
@@ -7676,6 +7682,75 @@ async def test_bedrock_converse_claude_without_a_thinking_block_gets_only_the_ef
     )
 
     assert _sent_converse_fields(_converse_route).get("output_config") == sent_output_config
+
+
+@pytest.mark.asyncio
+async def test_bedrock_converse_claude_gets_the_task_budget_with_the_beta_that_unlocks_it(_converse_route: respx.Route) -> None:
+    await litellm.anthropic.messages.acreate(
+        model=f"bedrock/converse/{_CONVERSE_EFFORT_MODEL}",
+        max_tokens=2000,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        thinking={"type": "adaptive"},
+        output_config={"effort": "low", "task_budget": _TASK_BUDGET},
+        extra_headers={"anthropic-beta": "task-budgets-2026-03-13"},
+    )
+
+    sent: Final = _sent_converse_fields(_converse_route)
+    assert sent["output_config"] == {"effort": "low", "task_budget": _TASK_BUDGET}
+    assert sent["anthropic_beta"] == ["task-budgets-2026-03-13"]
+
+
+@pytest.mark.asyncio
+async def test_bedrock_converse_claude_drops_the_task_budgets_beta_from_a_request_without_a_task_budget(_converse_route: respx.Route) -> None:
+    await litellm.anthropic.messages.acreate(
+        model=f"bedrock/converse/{_CONVERSE_EFFORT_MODEL}",
+        max_tokens=2000,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        thinking={"type": "adaptive"},
+        output_config={"effort": "low"},
+        extra_headers={"anthropic-beta": "task-budgets-2026-03-13"},
+    )
+
+    assert "task-budgets-2026-03-13" not in _sent_converse_fields(_converse_route).get("anthropic_beta", [])
+
+
+@pytest.mark.asyncio
+async def test_bedrock_converse_claude_keeps_the_body_betas_next_to_a_task_budgets_beta_header(
+    _converse_route: respx.Route,
+) -> None:
+    await litellm.anthropic.messages.acreate(
+        model=f"bedrock/converse/{_CONVERSE_EFFORT_MODEL}",
+        max_tokens=2000,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        thinking={"type": "adaptive"},
+        output_config={"effort": "low", "task_budget": _TASK_BUDGET},
+        extra_headers={"anthropic-beta": "task-budgets-2026-03-13"},
+        anthropic_beta=["context-1m-2025-08-07"],
+    )
+
+    assert sorted(_sent_converse_fields(_converse_route)["anthropic_beta"]) == [
+        "context-1m-2025-08-07",
+        "task-budgets-2026-03-13",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_bedrock_converse_claude_drops_the_task_budgets_beta_with_the_task_budget_drop_params_removes(
+    _converse_route: respx.Route,
+) -> None:
+    await litellm.anthropic.messages.acreate(
+        model=f"bedrock/converse/{_CONVERSE_NO_EFFORT_MODEL}",
+        max_tokens=2000,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        thinking={"type": "enabled", "budget_tokens": 1024},
+        output_config={"effort": "low", "task_budget": _TASK_BUDGET},
+        extra_headers={"anthropic-beta": "task-budgets-2026-03-13"},
+        drop_params=True,
+    )
+
+    sent: Final = _sent_converse_fields(_converse_route)
+    assert "task_budget" not in sent.get("output_config", {})
+    assert "task-budgets-2026-03-13" not in sent.get("anthropic_beta", [])
 
 
 @pytest.mark.asyncio

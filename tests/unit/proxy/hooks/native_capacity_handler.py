@@ -644,9 +644,10 @@ class FakeRedis:
         return _array([_bulk(_float_text(self._incrby(key, float(argv[index * 2])))) for index, key in enumerate(keys)])
 
     def _script(self, command: tuple[bytes, ...]) -> bytes:
-        count: Final = int(command[2])
+        settles: Final = 1 if int(command[2]) > 0 and b":settled:" in command[2 + int(command[2])] else 0
+        count: Final = int(command[2]) - settles
         keys: Final = [key.decode() for key in command[3 : 3 + count]]
-        argv: Final = command[3 + count :]
+        argv: Final = command[3 + count + settles : len(command) - settles]
         if not argv:
             return self._read(keys)
         if not self.emulate:

@@ -58,6 +58,7 @@ attributes! {
     /// What depends on the Anthropic API serving the model.
     anthropic_provider_config: AnthropicProviderCostMapConfig,
     audio_transcription_config: String,
+    bedrock_converse_min_max_tokens: u64 as NumericCount,
     bedrock_converse_reasoning_signer: String,
     bedrock_converse_supports_sampling_params: bool,
     bedrock_converse_supports_strict_tools: bool,
@@ -66,6 +67,8 @@ attributes! {
     bedrock_output_config_effort_ceiling: EffortLevel,
     /// What depends on Amazon Bedrock serving the model.
     bedrock_provider_config: BedrockProviderCostMapConfig,
+    /// Whether Bedrock Converse takes a cachePoint right after a non-PDF document with no earlier cachePoint in its message.
+    bedrock_supports_converse_cache_point_after_non_pdf_document: bool,
     /// Whether Bedrock Converse takes a tool schema `maxItems` above 10000 for this model.
     bedrock_supports_converse_tool_max_items_above_10000: bool,
     /// Whether Bedrock Converse serves the ultrafast service tier for this model.
@@ -74,6 +77,8 @@ attributes! {
     bedrock_supports_converse_unsigned_reasoning_replay: bool,
     /// Native structured output by default when the row has no `supports_bedrock_native_structured_output_by_default`.
     bedrock_supports_native_structured_output_by_default_v2: bool,
+    /// Whether Bedrock takes a ttl on prompt cache_control for this model. Without it, a 1h cache write price means it does.
+    bedrock_supports_prompt_cache_ttl: bool,
     bedrock_supports_tool_call_streaming: bool,
     comment: String,
     /// Reasoning effort the provider applies when the request omits reasoning_effort. Gates whether a non-default temperature or the top_p/logprobs sampling params are accepted, which hold only when the effort resolves to 'none'.
@@ -181,8 +186,10 @@ attributes! {
     /// The request fields this host reads to turn thinking on or off.
     token_count_thinking_switches: Vec<TokenCountThinkingSwitch>,
     token_count_tokenizer: TokenCountTokenizer,
+    token_count_tool_call_framing: u64 as NumericCount,
     token_count_tool_framing: u64 as NumericCount,
     token_count_tool_template: TokenCountToolTemplate,
+    token_count_user_turn_framing: u64 as NumericCount,
     /// Provider default tokens-per-minute limit.
     tpm: u64 as Count,
     use_openai_responses_path: bool,
@@ -373,6 +380,7 @@ provider_config! {
         supports_chat_completions_minimal_reasoning_effort: bool,
         supports_compaction: bool,
         supports_converse_cache_point: bool,
+        supports_converse_cache_point_after_non_pdf_document: bool,
         supports_converse_reasoning_effort_block: bool,
         supports_converse_tool_max_items_above_10000: bool,
         supports_converse_tool_result_images: bool,
@@ -717,12 +725,16 @@ mod tests {
     #[case::routes_to_successor_not_a_flag("routes_to_successor", json!("yes"), false)]
     #[case::web_search_tool_cost_per_query("web_search_tool_cost_per_query", json!({"search_context_size_medium": 0.01}), true)]
     #[case::web_search_tool_cost_per_query_unknown_size("web_search_tool_cost_per_query", json!({"search_context_size_huge": 0.01}), false)]
+    #[case::converse_min_max_tokens("bedrock_converse_min_max_tokens", json!(16), true)]
+    #[case::converse_min_max_tokens_not_a_count("bedrock_converse_min_max_tokens", json!("16"), false)]
     #[case::reasoning_signer("bedrock_converse_reasoning_signer", json!("oai"), true)]
     #[case::reasoning_signer_not_a_name("bedrock_converse_reasoning_signer", json!(["oai"]), false)]
     #[case::invoke_chat_body("bedrock_invoke_takes_openai_chat_body", json!(true), true)]
     #[case::invoke_chat_body_not_a_flag("bedrock_invoke_takes_openai_chat_body", json!("yes"), false)]
     #[case::bedrock_native_output_default_v2("bedrock_supports_native_structured_output_by_default_v2", json!(true), true)]
     #[case::bedrock_native_output_default_v2_not_a_flag("bedrock_supports_native_structured_output_by_default_v2", json!("false"), false)]
+    #[case::prompt_cache_ttl("bedrock_supports_prompt_cache_ttl", json!(false), true)]
+    #[case::prompt_cache_ttl_not_a_flag("bedrock_supports_prompt_cache_ttl", json!("yes"), false)]
     #[case::bedrock_tool_max_items("bedrock_supports_converse_tool_max_items_above_10000", json!(true), true)]
     #[case::bedrock_tool_max_items_not_a_flag("bedrock_supports_converse_tool_max_items_above_10000", json!("yes"), false)]
     #[case::bedrock_tool_max_items_in_provider_config("bedrock_provider_config", json!({"supports_converse_tool_max_items_above_10000": true}), true)]
@@ -916,6 +928,10 @@ mod tests {
     #[case::responses_framing_as_a_flag("token_count_responses_framing", json!(false), false)]
     #[case::responses_tool_framing("token_count_responses_tool_framing", json!(267), true)]
     #[case::responses_tool_framing_written_as_text("token_count_responses_tool_framing", json!("267"), false)]
+    #[case::user_turn_framing("token_count_user_turn_framing", json!(19), true)]
+    #[case::negative_user_turn_framing("token_count_user_turn_framing", json!(-1), false)]
+    #[case::tool_call_framing("token_count_tool_call_framing", json!(21), true)]
+    #[case::tool_call_framing_written_as_text("token_count_tool_call_framing", json!("21"), false)]
     #[case::thinking_framing("token_count_thinking_framing", json!(24), true)]
     #[case::thinking_framing_as_a_flag("token_count_thinking_framing", json!(true), false)]
     #[case::non_thinking_framing("token_count_non_thinking_framing", json!(23), true)]
