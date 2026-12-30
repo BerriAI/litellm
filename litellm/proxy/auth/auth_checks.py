@@ -9355,8 +9355,10 @@ async def _current_key_object_permission_id(caller: UserAPIKeyAuth, prisma_clien
             parent_otel_span=caller.parent_otel_span,
             proxy_logging_obj=proxy_logging_obj,
         )
-    except Exception:  # noqa: BLE001  # a caller with no key row to read (master key, JWT) keeps its own grant
-        return None
+    except ProxyException as e:
+        if e.type == ProxyErrorTypes.token_not_found_in_db:
+            return None
+        raise
     return current_key.object_permission_id
 
 

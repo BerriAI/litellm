@@ -64,7 +64,7 @@ from litellm.types.caching import ExactCacheScope, LiteLLMCacheType
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest, OpenAIFileObject, OpenAIFilesPurpose
 from litellm.types.utils import CallTypes, EmbeddingResponse, LiteLLMBatch, ModelResponse, SpecialEnums
 from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
-from tests.unit.proxy.rust_auth_stores import RustAuthStores
+from tests.unit.proxy.rust_auth_stores import RustAuthStores, native_database_failure
 
 BATCH_MODEL: Final = "batch-model"
 DEPLOYMENT_ID: Final = "deployment-id-1"
@@ -1682,7 +1682,7 @@ def internal_error(message: str) -> dict[str, object]:
     ids=["answers", "stalls-once", "stalls-twice", "never-answers", "another-teams-store"],
 )
 async def test_a_stalled_store_lookup_is_retried_before_the_row_fails_and_a_refusal_is_not(
-    stalls: int, store_team: str | None, lookups: int, status_code: int
+    stalls: int, store_team: str | None, lookups: int, status_code: int, rust_auth_stores: RustAuthStores
 ) -> None:
     lookup: Final = StoreLookup(
         stalls=stalls, rows=() if store_team is None else (stored_vector_store("vs_native", store_team),)
@@ -1772,6 +1772,41 @@ async def test_a_key_given_its_first_allowlist_mid_batch_is_refused_from_the_nex
     second: Final = row_response(harness, "second")
     assert isinstance(second, dict)
     assert (second["status_code"], second["body"]["error"]["type"]) == (401, "key_vector_store_access_denied")
+    harness.router.acompletion.assert_awaited_once()
+
+
+async def test_a_key_table_error_mid_batch_fails_the_row_closed_instead_of_using_the_grant_from_batch_create(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    token: Final = "hashed-batch-key"
+    rust_auth_stores.key.rows[token] = {"token": token}
+    cache: Final = UserApiKeyCache()
+    harness: Final = make_runner(
+        content=jsonl(
+            row_for(CHAT_ENDPOINT, "first"),
+            row_for(CHAT_ENDPOINT, "second", vector_store_ids=["vs_granted"]),
+        ),
+        concurrency=1,
+        user=UserAPIKeyAuth(token=token, user_id="user-1"),
+    )
+
+    async def answer_while_the_key_table_stops_answering(**_: object) -> ModelResponse:
+        rust_auth_stores.key.rows[token] = native_database_failure("unreachable")
+        await delete_cache_key_object(token, cache, None)
+        return chat_response("first")
+
+    harness.router.acompletion.side_effect = answer_while_the_key_table_stops_answering
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", cache),
+    ):
+        _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=1, total=2)
+    second: Final = row_response(harness, "second")
+    assert isinstance(second, dict)
+    assert second["status_code"] >= 500
+    assert [lookup for lookup, _ in rust_auth_stores.key.lookups].count(token) >= 3
     harness.router.acompletion.assert_awaited_once()
 
 
