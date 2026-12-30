@@ -55,7 +55,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     request_user_api_key_auth,
 )
 from litellm.litellm_core_utils.tool_fields import TOOL_FIELDS, drop_policy
-from litellm.llms.databricks.common_utils import may_call_databricks
+from litellm.llms.databricks.common_utils import carries_prompt, may_call_databricks
 from litellm.responses.retrieve_stream_query import requests_streamed_retrieval, without_retrieve_stream_defaults
 from litellm.router_api import deployment_id as generate_deployment_id
 from litellm.router_strategy.tag_based_routing import (
@@ -574,8 +574,8 @@ def configured_databricks_auth_a_caller_overrides(
     when the caller chose the endpoint, and the pair's missing half and the configured ``api_key`` are blanked when
     the caller sent a pair of its own. A stored credential holding any of them is not loaded for the call, keeping its
     other values only when the caller kept the configured endpoint."""
-    if not may_call_databricks(
-        deployment_provider(deployment_params), deployment_params.get("model"), _prompt_integrations(host)
+    if not carries_prompt(kwargs) and not may_call_databricks(
+        deployment_provider(deployment_params), deployment_params, _prompt_integrations(host)
     ):
         return _NO_OVERRIDES
     caller_base: Final = any(_caller_set(key, defaults, kwargs) for key in ("api_base", "base_url"))
@@ -590,7 +590,6 @@ def configured_databricks_auth_a_caller_overrides(
     )
     replaces_key: Final = (
         caller_pair
-        and _renders_to_databricks(deployment_params)
         and not _caller_set("api_key", defaults, kwargs)
         and configures_credential("api_key", kwargs, deployment_params, defaults)
     )
@@ -634,16 +633,6 @@ def _caller_set(key: str, defaults: Mapping[str, object], kwargs: Mapping[str, o
 
 def _prompt_integrations(host: "PythonHost") -> frozenset[str]:
     return frozenset(prompt_management_callback_names(host.dynamic().known_custom_logger_compatible_callbacks))
-
-
-def _renders_to_databricks(deployment_params: Mapping[str, object]) -> bool:
-    """A Databricks deployment, or a prompt deployment whose model names one (``dotprompt/databricks/...``)."""
-    if deployment_provider(deployment_params) in _DATABRICKS_PROVIDERS:
-        return True
-    model: Final = deployment_params.get("model")
-    return (
-        isinstance(model, str) and "/" in model and inferred_provider(model.split("/", 1)[1]) in _DATABRICKS_PROVIDERS
-    )
 
 
 # --- the deployment --------------------------------------------------------------------------

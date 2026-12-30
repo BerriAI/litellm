@@ -14,6 +14,7 @@ import respx
 
 import litellm
 from litellm import Router
+from litellm.integrations.dotprompt.dotprompt_manager import DotpromptManager
 from litellm.types.router import Deployment, LiteLLM_Params
 from litellm.litellm_core_utils import litellm_logging
 from litellm.types.decisions import NoulAnswer
@@ -1123,11 +1124,15 @@ def test_router_chat_completions_use_a_caller_pair_over_a_router_default_api_key
 
 @responses.activate
 @pytest.mark.asyncio
-@pytest.mark.parametrize("entry", ["multi_deployment_group", "text_completion", "sync_completion"])
+@pytest.mark.parametrize("entry", ["chat", "multi_deployment_group", "text_completion", "sync_completion"])
 @pytest.mark.parametrize(
     ("named_model", "template_model"),
-    [("dotprompt/databricks/dbrx-instruct", None), ("dotprompt/openai/gpt-4o-mini", "databricks/dbrx-instruct")],
-    ids=["named_databricks_model", "template_databricks_model"],
+    [
+        ("dotprompt/databricks/dbrx-instruct", None),
+        ("dotprompt/openai/gpt-4o-mini", "databricks/dbrx-instruct"),
+        ("openai/gpt-4o-mini", "databricks/dbrx-instruct"),
+    ],
+    ids=["named_databricks_model", "template_databricks_model", "prompt_id_on_another_provider"],
 )
 @pytest.mark.parametrize(
     "request_kwargs",
@@ -1155,6 +1160,7 @@ async def test_prompt_deployment_outside_the_prompt_hop_never_sends_its_pair_whe
     router: Final = _prompt_router(
         tmp_path, monkeypatch, dict(prompt_deployment["litellm_params"]), template_model=template_model
     )
+    monkeypatch.setattr(litellm, "callbacks", [DotpromptManager(prompt_directory=str(tmp_path))])
     if entry == "multi_deployment_group":
         router.add_deployment(  # pyright: ignore[reportAttributeAccessIssue]  # served by Router.__getattr__
             Deployment.model_validate(prompt_deployment)
@@ -1169,12 +1175,53 @@ async def test_prompt_deployment_outside_the_prompt_hop_never_sends_its_pair_whe
                 router.completion, messages=[{"role": "user", "content": "hi"}], num_retries=0, **request
             )
         else:
-            await router.acompletion(messages=[{"role": "user", "content": "hi"}], num_retries=0, **request)
+            await router.acompletion(
+                messages=[{"role": "user", "content": "hi"}],
+                litellm_logging_obj=_proxy_logging_obj(),
+                num_retries=0,
+                **request,
+            )
 
     assert caller_token.call_count == 0
     assert ("caller-id", "configured-secret") not in [
         _decode_basic_auth(call.request.headers["Authorization"]) for call in workspace_token.calls
     ]
+
+
+@responses.activate
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["chat", "text_completion", "sync_completion"])
+async def test_caller_pair_replaces_the_api_key_of_a_prompt_deployment_whose_template_picks_databricks(
+    entry: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _token_endpoint_accepting(("caller-id", "caller-secret"))
+    chat: Final = respx_mock.post(_CHAT_URL_A).respond(json=_CHAT_RESPONSE_A)
+    completions: Final = respx_mock.post(f"{_BASE_A}/completions").respond(json=_CHAT_RESPONSE_A)
+    router: Final = _prompt_router(
+        tmp_path,
+        monkeypatch,
+        {"model": "dotprompt/openai/gpt-4o-mini", "api_base": _BASE_A, "api_key": "deployment-pat"},
+        template_model="databricks/dbrx-instruct",
+    )
+    request: Final = {
+        "model": "prompt-model",
+        "prompt_variables": {"question": "hi"},
+        "databricks_client_id": "caller-id",
+        "databricks_client_secret": "caller-secret",
+        "num_retries": 0,
+    }
+
+    if entry == "text_completion":
+        await router.atext_completion(prompt="hi", **request)
+    elif entry == "sync_completion":
+        await asyncio.to_thread(router.completion, messages=[{"role": "user", "content": "hi"}], **request)
+    else:
+        await router.acompletion(
+            messages=[{"role": "user", "content": "hi"}], litellm_logging_obj=_proxy_logging_obj(), **request
+        )
+
+    sent: Final = [call.request.headers["Authorization"] for call in (*chat.calls, *completions.calls)]
+    assert sent == ["Bearer token-a"]
 
 
 @responses.activate

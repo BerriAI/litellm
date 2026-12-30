@@ -89,11 +89,21 @@ DATABRICKS_ENDPOINT_PATHS: Final = MappingProxyType(
 DATABRICKS_PROVIDERS: Final = frozenset({"databricks", "databricks_agent"})
 
 
-def may_call_databricks(provider: str | None, model: object, prompt_integrations: Collection[str]) -> bool:
-    """Whether a call can reach Databricks: a Databricks provider, or a prompt deployment (``dotprompt/...``,
-    ``langfuse/...``), since its prompt template picks the model it calls whatever model it names."""
-    if provider in DATABRICKS_PROVIDERS:
+_PROMPT_KEYS: Final = ("prompt_id", "prompt_spec")
+
+
+def carries_prompt(params: Mapping[str, object]) -> bool:
+    return any(params.get(key) for key in _PROMPT_KEYS)
+
+
+def may_call_databricks(
+    provider: str | None, params: Mapping[str, object], prompt_integrations: Collection[str]
+) -> bool:
+    """Whether a call can reach Databricks: a Databricks provider, a prompt deployment (``dotprompt/...``), or any
+    call carrying a prompt, since a prompt template picks the model a call makes, whatever model it names."""
+    if provider in DATABRICKS_PROVIDERS or carries_prompt(params):
         return True
+    model: Final = params.get("model")
     return isinstance(model, str) and model.split("/", 1)[0] in prompt_integrations
 
 

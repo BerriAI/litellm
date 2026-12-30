@@ -25,6 +25,7 @@ from prisma.errors import ClientNotConnectedError, HTTPClientClosedError, Prisma
 
 import litellm
 import litellm.proxy.health_endpoints._health_endpoints as _health_endpoints_module
+from litellm.integrations.dotprompt.dotprompt_manager import DotpromptManager
 from litellm.litellm_core_utils.health_check_helpers import INTERACTIONS_HEALTH_CHECK_PROMPT, TEST_IMAGE_BASE64
 from litellm.models.credentials import CredentialItem
 from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
@@ -622,6 +623,42 @@ async def test_test_model_connection_never_sends_a_stored_pair_from_a_prompt_mod
         dict(_DBX_PAIR),
         {
             "model": "dotprompt/databricks/dbrx-instruct",
+            "prompt_id": "brief",
+            "litellm_credential_name": "dbx-stored",
+            "api_base": _PROBE_BASE,
+        },
+        monkeypatch,
+    )
+
+    assert not [credential for _, credential in traffic if "configured" in credential]
+
+
+@pytest.mark.asyncio
+async def test_test_model_connection_never_completes_a_probe_half_pair_from_a_named_stored_pair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    traffic: Final = await _databricks_probe_traffic(
+        {},
+        {**_DBX_PAIR, "api_base": _DBX_BASE},
+        {"litellm_credential_name": "dbx-stored", "databricks_client_id": "probe-id"},
+        monkeypatch,
+    )
+
+    assert traffic == ()
+
+
+@pytest.mark.asyncio
+async def test_test_model_connection_never_sends_a_stored_pair_from_a_prompt_id_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ = (tmp_path / "brief.prompt").write_text("---\nmodel: databricks/dbrx-instruct\n---\nUser: ping\n")
+    monkeypatch.setattr(litellm, "global_prompt_directory", str(tmp_path))
+    monkeypatch.setattr(litellm, "callbacks", [DotpromptManager(prompt_directory=str(tmp_path))])
+    traffic: Final = await _databricks_probe_traffic(
+        {},
+        dict(_DBX_PAIR),
+        {
+            "model": "openai/gpt-4o-mini",
             "prompt_id": "brief",
             "litellm_credential_name": "dbx-stored",
             "api_base": _PROBE_BASE,

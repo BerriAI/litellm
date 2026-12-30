@@ -285,16 +285,25 @@ def _without_configured_databricks_auth(
 def _without_a_stored_databricks_pair_at_a_probe_endpoint(
     probe_params: Mapping[str, object], request_params: Mapping[str, object], config_base: Mapping[str, object]
 ) -> dict[str, object]:  # mutable-ok: the probe params the health check is built from
-    """A probe that chose its own endpoint never loads a stored credential holding a Databricks pair, whoever named
-    it, since the stored pair would be sent to that endpoint's token URL."""
+    """A probe that chose its own endpoint or sends any part of its own pair never loads a stored credential holding a
+    Databricks pair, whoever named it, since the stored pair would go to that endpoint's token URL or complete the
+    probe's half. The credential's other values stay while the probe keeps the configured endpoint."""
     chose_endpoint: Final = any(not is_blank_credential(request_params.get(key)) for key in ("api_base", "base_url"))
+    sends_pair: Final = any(not is_blank_credential(request_params.get(key)) for key in DATABRICKS_OAUTH_KWARGS_KEYS)
     name: Final = probe_params.get("litellm_credential_name")
-    if not chose_endpoint or not _may_probe_databricks(config_base, probe_params) or not isinstance(name, str):
+    if not (chose_endpoint or sends_pair) or not isinstance(name, str):
+        return dict(probe_params)
+    if not _may_probe_databricks(config_base, probe_params):
         return dict(probe_params)
     stored: Final = CredentialAccessor.get_credential_values(name) if name else {}
     if not any(stored.get(key) for key in DATABRICKS_OAUTH_KWARGS_KEYS):
         return dict(probe_params)
-    return {key: value for key, value in probe_params.items() if key != "litellm_credential_name"}
+    kept: Final = (
+        {}
+        if chose_endpoint
+        else {key: value for key, value in stored.items() if key not in _DATABRICKS_CONFIGURED_AUTH_FIELDS}
+    )
+    return {**kept, **{key: value for key, value in probe_params.items() if key != "litellm_credential_name"}}
 
 
 def _may_probe_databricks(*params: Mapping[str, object]) -> bool:
@@ -303,7 +312,7 @@ def _may_probe_databricks(*params: Mapping[str, object]) -> bool:
             litellm._known_custom_logger_compatible_callbacks  # pyright: ignore[reportPrivateUsage]  # the prompt manager lookup reads this same list
         )
     )
-    return any(may_call_databricks(_declared_provider(each), each.get("model"), integrations) for each in params)
+    return any(may_call_databricks(_declared_provider(each), each, integrations) for each in params)
 
 
 def _declared_provider(params: Mapping[str, object]) -> str | None:
