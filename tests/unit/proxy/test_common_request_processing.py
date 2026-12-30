@@ -15120,6 +15120,73 @@ class TestApplyStreamUsageTracking:
         assert _json_fields_the_openai_sdk_sends(data) == provider_receives
         assert (data.get("_litellm_strip_stream_usage") is True) is strips_usage
 
+    @pytest.mark.parametrize(
+        ("request_fields", "top_level_stream_options"),
+        [
+            pytest.param(
+                {"stream": True, "extra_body": {"stream_options": {"include_usage": True}}},
+                {"include_usage": True},
+                id="extra-body-asks-for-usage",
+            ),
+            pytest.param(
+                {"stream": True, "extra_body": {"stream_options": {"include_usage": False}}},
+                {"include_usage": True},
+                id="extra-body-turns-usage-off",
+            ),
+            pytest.param(
+                {
+                    "stream": True,
+                    "stream_options": {"include_usage": True, "continuous_usage_stats": True},
+                    "extra_body": {"stream_options": {"include_usage": False}},
+                },
+                {"include_usage": True, "continuous_usage_stats": True},
+                id="top-level-keys-kept",
+            ),
+        ],
+    )
+    def test_the_provider_is_still_asked_for_usage_when_extra_body_is_dropped(
+        self, request_fields: dict[str, object], top_level_stream_options: dict[str, object]
+    ):
+        data: Final = dict(request_fields)
+
+        _apply_stream_usage_tracking(data=data, general_settings={}, route_type="acompletion")
+
+        assert data["stream_options"] == top_level_stream_options
+
+    @pytest.mark.parametrize("malformed", [False, "off", 3, ["include_usage"]])
+    def test_a_malformed_extra_body_stream_options_reaches_the_provider_as_sent(self, malformed: object):
+        data: Final = {"stream": True, "extra_body": {"stream_options": malformed}}
+
+        _apply_stream_usage_tracking(data=data, general_settings={}, route_type="acompletion")
+
+        assert data["extra_body"] == {"stream_options": malformed}
+        assert data["stream_options"] == {"include_usage": True}
+        assert data["_litellm_strip_stream_usage"] is True
+
+    @pytest.mark.parametrize("route_type", ["aresponses", "anthropic_messages", "agenerate_content_stream"])
+    def test_extra_body_stream_options_stays_as_sent_on_routes_that_do_not_bill_chat_stream_usage(self, route_type: str):
+        extra_body: Final = {"stream_options": {}}
+        data: Final = {"stream": True, "extra_body": dict(extra_body)}
+
+        _apply_stream_usage_tracking(
+            data=data, general_settings={"always_include_stream_usage": True}, route_type=route_type
+        )
+
+        assert data["extra_body"] == extra_body
+
+    def test_usage_tracking_turned_off_keeps_the_generate_content_opt_out_beside_extra_body_stream_options(self):
+        extra_body: Final = {"stream_options": {"include_usage": True}}
+        data: Final = {"stream": True, "extra_body": dict(extra_body)}
+
+        _apply_stream_usage_tracking(
+            data=data,
+            general_settings={"always_include_stream_usage": False},
+            route_type="agenerate_content_stream",
+        )
+
+        assert data["stream_options"] == {"include_usage": False}
+        assert data["extra_body"] == extra_body
+
 
 def _json_fields_the_openai_sdk_sends(data: Mapping[str, object]) -> Mapping[str, object]:
     # openai-python 2.33.0 _base_client._merge_mappings lays extra_body over the body, top-level keys first (2026-12-30)

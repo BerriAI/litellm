@@ -1233,15 +1233,34 @@ def stream_usage_tracking_updates(
     route_type: str,
     supports_stream_options: Callable[[], bool],
 ) -> Mapping[str, object]:
+    for_top_level: Final = sent_body_stream_usage_updates(data, general_settings, route_type, supports_stream_options)
     extra_body: Final = as_str_mapping(data.get("extra_body"))
-    if extra_body is None or "stream_options" not in extra_body:
-        return sent_body_stream_usage_updates(data, general_settings, route_type, supports_stream_options)
-    updates: Final = sent_body_stream_usage_updates(
+    if (
+        route_type not in _STREAM_USAGE_TRACKED_ROUTES
+        or extra_body is None
+        or not _sets_stream_options_object(extra_body)
+    ):
+        return for_top_level
+    for_extra_body: Final = sent_body_stream_usage_updates(
         {**data, "stream_options": extra_body["stream_options"]}, general_settings, route_type, supports_stream_options
     )
-    if "stream_options" not in updates:
-        return updates
-    return {**updates, "extra_body": {**extra_body, "stream_options": updates["stream_options"]}}
+    flags: Final = {key: value for key, value in for_extra_body.items() if key != "stream_options"}
+    extra_body_stream_options: Final = _stream_options_update(for_extra_body)
+    return {
+        **flags,
+        **_stream_options_update(for_top_level),
+        **({"extra_body": {**extra_body, **extra_body_stream_options}} if extra_body_stream_options else {}),
+    }
+
+
+def _sets_stream_options_object(extra_body: Mapping[str, object]) -> bool:
+    return "stream_options" in extra_body and (
+        extra_body["stream_options"] is None or as_str_mapping(extra_body["stream_options"]) is not None
+    )
+
+
+def _stream_options_update(updates: Mapping[str, object]) -> Mapping[str, object]:
+    return {"stream_options": updates["stream_options"]} if "stream_options" in updates else {}
 
 
 @runtime_checkable
