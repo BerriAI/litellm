@@ -2587,7 +2587,12 @@ async def test_spend_queued_under_a_regenerated_keys_old_hash_is_written_to_its_
     mock_transaction = AsyncMock()
     mock_transaction.__aenter__ = AsyncMock(return_value=mock_transaction)
     mock_transaction.__aexit__ = AsyncMock(return_value=False)
-    mock_transaction.query_raw = AsyncMock(return_value=[{"queued_token": "old-hash", "current_token": "new-hash"}])
+    mock_transaction.query_raw = AsyncMock(
+        side_effect=[
+            [{"token": "new-hash"}, {"token": "other-hash"}],
+            [{"queued_token": "old-hash", "current_token": "new-hash"}],
+        ]
+    )
     mock_transaction.batch_ = MagicMock(
         return_value=AsyncMock(__aenter__=AsyncMock(return_value=mock_batcher), __aexit__=AsyncMock(return_value=False))
     )
@@ -2610,7 +2615,10 @@ async def test_spend_queued_under_a_regenerated_keys_old_hash_is_written_to_its_
         },
     )
 
-    assert mock_transaction.query_raw.await_args.args[1] == ["old-hash", "new-hash", "other-hash"]
+    assert [call.args[1] for call in mock_transaction.query_raw.await_args_list] == [
+        ["old-hash", "new-hash", "other-hash"],
+        ["old-hash"],
+    ]
     assert [
         (call.kwargs["where"], call.kwargs["data"]["spend"], call.kwargs["data"]["total_spend"])
         for call in mock_batcher.litellm_verificationtoken.update_many.call_args_list

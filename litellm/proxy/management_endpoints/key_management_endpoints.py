@@ -7530,12 +7530,6 @@ async def _execute_virtual_key_regeneration(
 
     await evict_and_broadcast(cache_keys=jwt_mapping_cache_keys, user_api_key_cache=user_api_key_cache)
 
-    spend_before_rotation, _ = await proxy_server.read_spend_counter_cache_value(key_counter(hashed_api_key))
-    if spend_before_rotation is not None:
-        await proxy_server.set_spend_counter_with_floor_and_broadcast(
-            counter_key=key_counter(new_token_hash), value=spend_before_rotation
-        )
-
     await repoint_key_owned_managed_resources(
         prisma_client=prisma_client,
         existing_key_row=key_in_db,
