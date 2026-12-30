@@ -788,7 +788,11 @@ class PythonAuthHost:
 
     async def jwt_user_model_budget(self, user: LiteLLM_UserTable, user_id: str, team_id: str | None) -> None:
         """Raises `litellm.BudgetExceededError` for a user over its model budget."""
-        await self._budgets().jwt_user_model(user, user_id, team_id)
+        await self._budgets().jwt_user_model(user, user_id, team_id, self._team_row)
+
+    async def _team_row(self, team_id: str) -> LiteLLM_TeamTable | None:
+        found: Final = await self.team(team_id, upsert=False)
+        return found.row if isinstance(found, FoundTeam) else None
 
     async def key_mapping_hash(self, claim_field: str, claim_value: str, issuer: str | None) -> str | None:
         return await get_jwt_key_mapping_object(

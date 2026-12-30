@@ -13,6 +13,7 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import Request
+from starlette.routing import Route
 
 import litellm
 from litellm import Router
@@ -20,6 +21,7 @@ from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm_enterprise.enterprise_callbacks.send_emails.smtp_email import SMTPEmailLogger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.redis_batch import request_redis_batch_scope
+from litellm.constants import MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY
 from litellm.llms.custom_httpx.httpx_handler import HTTPHandler
 from litellm.models.team import LiteLLM_TeamTableCachedObj, Member
 from litellm.models.user import LiteLLM_UserTable
@@ -810,6 +812,126 @@ async def test_a_jwt_user_over_its_model_budget_is_refused_and_one_within_it_car
         return
     projected: Final = await auth_identity.project(outcome, host)
     assert (projected.user_id, projected.user_model_max_budget) == ("u1", _MODEL_BUDGET)
+
+
+_TEAM_ALIASED_ROW: Final = {
+    "team_id": "team-a",
+    "litellm_model_table": {"model_aliases": {"team-alias": "gpt-a"}, "created_by": "admin", "updated_by": "admin"},
+    "router_settings": {"model_group_alias": {"router-alias": "gpt-a"}},
+}
+
+
+async def _host_with_user_over_its_gpt_a_budget(
+    monkeypatch: pytest.MonkeyPatch,
+    body_model: str | list[str],
+    *,
+    route: str = "/v1/messages",
+    aliases_resolved: bool = False,
+    with_router: bool = True,
+) -> PythonAuthHost:
+    install_rust_auth_stores(monkeypatch, RustAuthStores(team=FakeTeamStore(rows={"team-a": _TEAM_ALIASED_ROW})))
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    await limiter.dual_cache.async_set_cache(
+        key=model_budget_spend_cache_key(Litellm_EntityType.USER, "u1", "gpt-a", "1mo"), value=5.0, ttl=600
+    )
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": route,
+            "headers": [],
+            "query_string": b"",
+            "route": Route(route, endpoint=lambda _: None),
+            MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY: aliases_resolved,
+        }
+    )
+    return replace(
+        _host(route=route),
+        http=HttpCall(request=request, request_data={"model": body_model}, start_time=datetime.now(timezone.utc)),
+        prisma_client=SimpleNamespace(),  # pyright: ignore[reportArgumentType]  # the team read goes through the repository
+        model_max_budget_limiter=limiter,
+        llm_router=Router(
+            model_list=[
+                {"model_name": name, "litellm_params": {"model": f"openai/{name}", "input_cost_per_token": 1e-6}}
+                for name in ("gpt-a", "gpt-b")
+            ]
+        )
+        if with_router
+        else None,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body_model", "route", "refused"),
+    [
+        ("gpt-a", "/v1/messages", True),
+        ("team-alias", "/v1/messages", True),
+        ("router-alias", "/v1/messages", True),
+        ("team-alias", "/v1/chat/completions", True),
+        ("team-alias", "/v1/litellm-chat/vercel-ai/chat", True),
+        (["gpt-b", "gpt-a"], "/v1/messages", True),
+        ("gpt-b", "/v1/messages", False),
+    ],
+    ids=[
+        "budgeted_model",
+        "team_model_alias",
+        "team_router_settings_alias",
+        "team_model_alias_on_chat_completions",
+        "team_model_alias_on_persistent_chat",
+        "several_models_one_budgeted",
+        "other_model",
+    ],
+)
+async def test_a_jwt_user_over_its_model_budget_is_refused_on_every_team_alias_that_serves_that_model(
+    monkeypatch: pytest.MonkeyPatch, body_model: str | list[str], route: str, refused: bool
+) -> None:
+    host: Final = await _host_with_user_over_its_gpt_a_budget(monkeypatch, body_model, route=route)
+    user: Final = LiteLLM_UserTable(user_id="u1", user_role="internal_user", model_max_budget=_MODEL_BUDGET)
+
+    with pytest.raises(litellm.BudgetExceededError, match="model=gpt-a") if refused else nullcontext():
+        await host.jwt_user_model_budget(user, "u1", "team-a")
+
+
+@pytest.mark.asyncio
+async def test_a_jwt_user_over_its_model_budget_is_refused_on_the_model_it_names_without_a_router(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host: Final = await _host_with_user_over_its_gpt_a_budget(monkeypatch, "gpt-a", with_router=False)
+    user: Final = LiteLLM_UserTable(user_id="u1", user_role="internal_user", model_max_budget=_MODEL_BUDGET)
+
+    with pytest.raises(litellm.BudgetExceededError, match="model=gpt-a"):
+        await host.jwt_user_model_budget(user, "u1", "team-a")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body_model", "key_model_max_budget", "refused"),
+    [
+        ("gpt-a", {}, True),
+        ("team-alias", {}, True),
+        ("team-alias", {"gpt-b": {"budget_limit": 1.0, "time_period": "1mo"}}, True),
+        ("gpt-b", {}, False),
+    ],
+    ids=["budgeted_model", "team_model_alias", "team_model_alias_with_a_key_model_budget", "other_model"],
+)
+async def test_a_key_owner_over_its_model_budget_is_refused_on_a_team_model_alias_of_that_model(
+    monkeypatch: pytest.MonkeyPatch, body_model: str, key_model_max_budget: dict[str, object], refused: bool
+) -> None:
+    host: Final = await _host_with_user_over_its_gpt_a_budget(monkeypatch, body_model, aliases_resolved=True)
+    key: Final = UserAPIKeyAuth(
+        token="k1",
+        user_id="u1",
+        team_id="team-a",
+        team_model_aliases={"team-alias": "gpt-a"},
+        model_max_budget=key_model_max_budget,
+    )
+    owner: Final = LiteLLM_UserTable(user_id="u1", user_role="internal_user", model_max_budget=_MODEL_BUDGET)
+
+    with pytest.raises(litellm.BudgetExceededError, match="model=gpt-a") if refused else nullcontext():
+        await host.key_budgets(key, owner, True)
 
 
 @pytest.mark.asyncio
