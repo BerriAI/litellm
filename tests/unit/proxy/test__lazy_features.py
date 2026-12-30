@@ -10,7 +10,7 @@ import pytest
 from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
-from starlette.routing import BaseRoute, Match
+from starlette.routing import Match
 
 from litellm.proxy._lazy_features import (
     LAZY_FEATURES,
@@ -510,13 +510,7 @@ def _proxy_route_table_before_any_feature_loads() -> FastAPI:
     from litellm.proxy.proxy_server import app as proxy_app
 
     owned: Final = lazy_owned_routes(proxy_app)
-    lazy_modules: Final = frozenset(feature.module_path for feature in LAZY_FEATURES)
-
-    def defined_by_the_proxy(route: BaseRoute) -> bool:
-        module: Final = getattr(getattr(route, "endpoint", None), "__module__", None)
-        return id(route) not in owned and module not in lazy_modules
-
-    app: Final = FastAPI(routes=[route for route in proxy_app.router.routes if defined_by_the_proxy(route)])
+    app: Final = FastAPI(routes=[route for route in proxy_app.router.routes if id(route) not in owned])
     app.state.lazy_slots = proxy_app.state.lazy_slots
     app.state.lazy_features = LAZY_FEATURES
     return app
@@ -534,9 +528,7 @@ def _served_by(app: FastAPI, method: str, path: str) -> str:
 
 @pytest.mark.parametrize("builtin_routes_first", ("false", "true"))
 @pytest.mark.parametrize(
-    "load_order",
-    (("llm_passthrough", "live_sessions"), ("live_sessions", "llm_passthrough")),
-    ids=("pt_first", "live_first"),
+    "load_order", (("llm_passthrough", "live_sessions"), ("live_sessions", "llm_passthrough")), ids=("pt_first", "live_first")
 )
 def test_live_routes_under_openai_are_served_by_the_live_handlers_not_the_openai_pass_through(
     monkeypatch: pytest.MonkeyPatch, load_order: tuple[str, str], builtin_routes_first: str
