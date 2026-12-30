@@ -80,6 +80,7 @@ def _budgeted_token() -> UserAPIKeyAuth:
 @pytest.mark.parametrize("route", ["/v1/messages", "/v1/chat/completions", "/anthropic/v1/messages"])
 @pytest.mark.parametrize("oauth,operator,skip", [(True, False, True), (False, False, False), (True, True, False)])
 @pytest.mark.parametrize("api_rates", [False, True])
+@pytest.mark.parametrize("model_name,requested", [("claude", "claude"), ("anthropic/*", "anthropic/claude-sonnet-4-5")])
 @pytest.mark.parametrize(
     "fallback",
     [
@@ -105,6 +106,8 @@ async def test_only_forwarded_subscription_oauth_skips_budget_hold(
     monkeypatch: pytest.MonkeyPatch,
     fallback: str | None,
     api_rates: bool,
+    model_name: str,
+    requested: str,
 ):
     monkeypatch.setattr(litellm, "price_subscriptions_at_api_rates", api_rates)
     credential: Final = "sk-ant-oat-test" if oauth else "sk-ant-api-test"
@@ -118,7 +121,7 @@ async def test_only_forwarded_subscription_oauth_skips_budget_hold(
     router: Final = Router(
         model_list=[
             {
-                "model_name": "claude",
+                "model_name": model_name,
                 "litellm_params": {
                     "model": "anthropic/claude-sonnet-4-5",
                     "api_key": "operator-key",
@@ -128,16 +131,16 @@ async def test_only_forwarded_subscription_oauth_skips_budget_hold(
                 },
             }
         ],
-        fallbacks=[{"claude": ["paid"]}] if fallback == "fallbacks" else None,
-        context_window_fallbacks=[{"claude": ["paid"]}] if fallback == "context_window_fallbacks" else None,
-        content_policy_fallbacks=[{"claude": ["paid"]}] if fallback == "content_policy_fallbacks" else None,
+        fallbacks=[{requested: ["paid"]}] if fallback == "fallbacks" else None,
+        context_window_fallbacks=[{requested: ["paid"]}] if fallback == "context_window_fallbacks" else None,
+        content_policy_fallbacks=[{requested: ["paid"]}] if fallback == "content_policy_fallbacks" else None,
         default_fallbacks=["paid"] if fallback == "default_fallbacks" else None,
     )
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.setattr(proxy_server, "llm_router", router if operator else None)
     identity: Final = _budgeted_token().model_copy(
         update={
-            **({"router_settings": {"fallbacks": [{"claude": ["paid"]}]}} if fallback == "key_settings" else {}),
+            **({"router_settings": {"fallbacks": [{requested: ["paid"]}]}} if fallback == "key_settings" else {}),
             **({"team_id": "oauth-budget-team"} if fallback == "team_settings" else {}),
         }
     )
@@ -147,24 +150,24 @@ async def test_only_forwarded_subscription_oauth_skips_budget_hold(
             key=AuthObject.team("oauth-budget-team"),
             value=LiteLLM_TeamTableCachedObj(
                 team_id="oauth-budget-team",
-                router_settings={"fallbacks": [{"claude": ["paid"]}]},
+                router_settings={"fallbacks": [{requested: ["paid"]}]},
             ),
         )
         monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
         monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
     result: Final = await reserve_budget_for_request(
         request_body={
-            "model": "claude",
+            "model": requested,
             "messages": ANTHROPIC_MESSAGES,
             "max_tokens": 1,
             **({"fallbacks": ["paid"]} if fallback == "request_fallbacks" else {}),
-            **({"models": ["claude", "paid"]} if fallback == "request_models" else {}),
+            **({"models": [requested, "paid"]} if fallback == "request_models" else {}),
             **(
-                {"router_settings_override": {"fallbacks": [{"claude": ["paid"]}]}}
+                {"router_settings_override": {"fallbacks": [{requested: ["paid"]}]}}
                 if fallback == "router_settings_override"
                 else {}
             ),
-            **({"user_config": {"fallbacks": [{"claude": ["paid"]}]}} if fallback == "user_config" else {}),
+            **({"user_config": {"fallbacks": [{requested: ["paid"]}]}} if fallback == "user_config" else {}),
             "metadata": {"used_client_oauth_token": True, "claude_subscription_usage": {"is_overage": False}},
         },
         route=route,
