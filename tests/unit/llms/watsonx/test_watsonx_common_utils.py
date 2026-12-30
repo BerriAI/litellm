@@ -460,6 +460,16 @@ _STORED_CREDENTIALS: Final = (
         credential_values={"watsonx_credentials": {"url": "https://wx.example", "token": "deploy-stored-token"}},
         credential_info={},
     ),
+    CredentialItem(
+        credential_name="wx-stored-zen-credentials",
+        credential_values={"watsonx_credentials": {"zen_api_key": "deploy-stored-zen"}},
+        credential_info={},
+    ),
+    CredentialItem(
+        credential_name="wx-stored-endpoint-token",
+        credential_values={"api_base": "https://wx.example", "token": "deploy-stored-token"},
+        credential_info={},
+    ),
 )
 
 
@@ -556,6 +566,24 @@ def _call_through_router(route: str, deployment_params: dict[str, object], calle
             "wx.example",
             "Bearer deploy-token",
         ),
+        (
+            {"watsonx_credentials": {"url": "https://wx.example", "zen_api_key": "deploy-zen"}},
+            {"api_base": "https://caller.example"},
+            "wx.example",
+            "ZenApiKey deploy-zen",
+        ),
+        (
+            {**_HOST_BASE, "token": "deploy-token"},
+            {"api_base": "https://wx.example/"},
+            "wx.example",
+            "Bearer deploy-token",
+        ),
+        (
+            {"litellm_credential_name": "wx-stored-endpoint-token"},
+            {"api_base": "https://wx.example"},
+            "wx.example",
+            "Bearer deploy-stored-token",
+        ),
     ),
     ids=(
         "caller key over deployment token",
@@ -574,6 +602,9 @@ def _call_through_router(route: str, deployment_params: dict[str, object], calle
         "caller key over stored watsonx_credentials, stored endpoint kept",
         "stored credential token without caller credentials",
         "caller api_base that matches the deployment's keeps its token",
+        "caller api_base beside deployment watsonx_credentials with their own url stays on that url",
+        "caller api_base that matches the deployment's but for a trailing slash keeps its token",
+        "caller api_base that matches the stored credential's keeps its token",
     ),
 )
 def test_a_callers_credential_replaces_the_deployments_through_the_router(
@@ -606,12 +637,23 @@ def test_a_callers_credential_replaces_the_deployments_through_the_router(
         ({**_HOST_BASE, "zen_api_key": "deploy-zen"}, {"base_url": "https://caller.example"}),
         ({**_HOST_BASE, **_STORED_TOKEN}, {"api_base": "https://caller.example"}),
         ({**_HOST_BASE, "token": "deploy-token"}, {"watsonx_credentials": {"url": "https://caller.example"}}),
+        ({"watsonx_credentials": {"zen_api_key": "deploy-zen"}}, {"api_base": "https://caller.example"}),
+        ({"wx_credentials": {"token": "deploy-token"}}, {"base_url": "https://caller.example"}),
+        (
+            {**_HOST_BASE, "litellm_credential_name": "wx-stored-zen-credentials"},
+            {"api_base": "https://caller.example"},
+        ),
+        ({"litellm_credential_name": "wx-stored-endpoint-token"}, {"api_base": "https://caller.example"}),
     ),
     ids=(
         "caller api_base on a deployment token",
         "caller base_url on a deployment zen key",
         "caller api_base on a stored credential token",
         "caller watsonx_credentials url on a deployment token",
+        "caller api_base on a zen key in the deployment's watsonx_credentials",
+        "caller base_url on a token in the deployment's wx_credentials",
+        "caller api_base on a zen key in a stored credential's watsonx_credentials",
+        "caller api_base other than the stored credential's own on its token",
     ),
 )
 def test_a_caller_endpoint_on_a_token_deployment_needs_the_callers_own_credential(
@@ -623,7 +665,7 @@ def test_a_caller_endpoint_on_a_token_deployment_needs_the_callers_own_credentia
 ):
     routes: Final = _router_with_stored_credentials(monkeypatch, respx_mock)
 
-    with pytest.raises(litellm.BadRequestError, match="must also send its own api_key, token, or zen_api_key"):
+    with pytest.raises(litellm.BadRequestError, match="must bring its own api_key, token, or zen_api_key"):
         _call_through_router(route, deployment_params, caller_params)
 
     assert routes["caller.example"].call_count == 0
