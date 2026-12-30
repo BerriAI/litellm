@@ -21,6 +21,7 @@ from model_launch.legs import (
     RESPONSES,
     RESPONSES_PREVIOUS_ID,
     RESPONSES_STREAM,
+    KnownBug,
     Leg,
     anthropic_models,
     launch,
@@ -38,6 +39,14 @@ TURNS: Final = (
 )
 
 
+TOOLS_DROPPED_BUG: Final = KnownBug(
+    anthropic_models,
+    "LiteLLM sends Claude's signed thinking back with a different tools list once a chat or Responses client stops "
+    "sending tools, and Claude 5.6 refuses a block whose tools list changed",
+    ("bound to a different conversation", "`tools` list"),
+)
+
+
 def _not_anthropic(model: str, provider_route: LaunchRoute) -> bool:
     return not anthropic_models(model, provider_route)
 
@@ -45,7 +54,7 @@ def _not_anthropic(model: str, provider_route: LaunchRoute) -> bool:
 def _holds_conversation_without_tools(
     proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute, leg: Leg
 ) -> None:
-    deployment: Final = launch(proxy, resources, sdk, model, provider_route)
+    deployment: Final = launch(proxy, resources, sdk, model, provider_route, TOOLS_DROPPED_BUG)
     assert_agent_finishes(lambda: deployment.hold(leg, TURNS, Stock.uniform()))
 
 

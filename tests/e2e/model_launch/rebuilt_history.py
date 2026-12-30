@@ -10,12 +10,27 @@ from lifecycle import ResourceManager
 from llm_translation.sdk_clients import SdkClients
 from model_launch.conversations import SUITE_TURNS, ChatClient, Rebuild, Stock, as_returned, assert_agent_finishes
 from model_launch.launch_models import LaunchRoute
-from model_launch.legs import Leg, launch
+from model_launch.legs import KnownBug, Leg, anthropic_models, launch
 from openai.types.chat import ChatCompletionMessage, ChatCompletionMessageParam
 from proxy_client import ProxyClient
 from pydantic import TypeAdapter, ValidationError
 
 _BLOCKS: Final = TypeAdapter(list[dict[str, object]])
+
+MOVED_THINKING_REJECTION: Final = ("bound to a different conversation", "Content that preceded this block")
+
+CONTENT_PARTS_BUG: Final = KnownBug(
+    anthropic_models,
+    "LiteLLM replays a Claude turn sent back as content parts with its thinking moved ahead of the text it followed, "
+    "and Claude 5.6 refuses a thinking block whose preceding content changed",
+    MOVED_THINKING_REJECTION,
+)
+NO_TEXT_OFFSET_BUG: Final = KnownBug(
+    anthropic_models,
+    "LiteLLM cannot place Claude's thinking once a chat client drops text_offset, so it replays every block ahead of "
+    "the text, and Claude 5.6 refuses a block written after text that comes back before it",
+    MOVED_THINKING_REJECTION,
+)
 _KEPT_BLOCK_KEYS: Final = frozenset({"type", "thinking", "signature", "data"})
 
 
@@ -93,8 +108,9 @@ def assert_rebuilt_history_holds(
     provider_route: LaunchRoute,
     leg: Leg,
     rebuild: Rebuild,
+    known_bug: KnownBug | None = None,
 ) -> None:
-    deployment: Final = launch(proxy, resources, sdk, model, provider_route)
+    deployment: Final = launch(proxy, resources, sdk, model, provider_route, known_bug)
     assert_agent_finishes(
         lambda: deployment.hold(leg, SUITE_TURNS, Stock.uniform(), chat_client=ChatClient(rebuild=rebuild))
     )

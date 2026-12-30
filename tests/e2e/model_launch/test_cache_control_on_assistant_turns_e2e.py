@@ -2,7 +2,8 @@
 the newest user message of every request.
 
 On chat that turns the assistant's content into a list of parts, which has to go back with its thinking blocks in
-place, and the breakpoint has to stay ahead of thinking written after text."""
+place, and the breakpoint has to stay ahead of thinking written after text. Claude's chat legs share the content parts
+bug of the chat client case."""
 
 from __future__ import annotations
 
@@ -21,7 +22,8 @@ from model_launch.conversations import (
     assert_agent_finishes,
 )
 from model_launch.launch_models import LAUNCH_MODELS, LaunchRoute
-from model_launch.legs import CHAT, CHAT_STREAM, MESSAGES_STREAM, Leg, launch, launches
+from model_launch.legs import CHAT, CHAT_STREAM, MESSAGES_STREAM, KnownBug, Leg, launch, launches
+from model_launch.rebuilt_history import CONTENT_PARTS_BUG
 from proxy_client import ProxyClient
 
 pytestmark = pytest.mark.e2e
@@ -33,14 +35,23 @@ CACHING_MESSAGES_CLIENT: Final = MessagesClient(cache_control=True)
 
 
 def _read_the_cache(transcript: Transcript) -> str | None:
-    cached: Final = max(reply.cached_input_tokens for reply in transcript.turns[-1])
-    return None if cached else "turn 4 read no input tokens from the prompt cache"
+    if any(reply.cached_input_tokens for reply in transcript.turns[-1]):
+        return None
+    sent: Final = ", ".join(str(reply.input_tokens) for reply in transcript.turns[-1])
+    written: Final = ", ".join(str(reply.cache_write_tokens) for replies in transcript.turns for reply in replies)
+    return f"turn 4 read none of its {sent} input tokens from the prompt cache (cache writes per request: {written})"
 
 
 def _holds_cached_conversation(
-    proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute, leg: Leg
+    proxy: ProxyClient,
+    resources: ResourceManager,
+    sdk: SdkClients,
+    model: str,
+    provider_route: LaunchRoute,
+    leg: Leg,
+    known_bug: KnownBug | None = None,
 ) -> None:
-    deployment: Final = launch(proxy, resources, sdk, model, provider_route)
+    deployment: Final = launch(proxy, resources, sdk, model, provider_route, known_bug)
     transcript: Final = assert_agent_finishes(
         lambda: deployment.hold(
             leg,
@@ -60,13 +71,13 @@ class TestCacheControlOnAssistantTurns:
     def test_cache_control_on_assistant_turns_on_streamed_chat(
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
     ) -> None:
-        _holds_cached_conversation(proxy, resources, sdk, model, provider_route, CHAT_STREAM)
+        _holds_cached_conversation(proxy, resources, sdk, model, provider_route, CHAT_STREAM, CONTENT_PARTS_BUG)
 
     @launches(CHAT, capabilities=CAPABILITIES)
     def test_cache_control_on_assistant_turns_on_chat(
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
     ) -> None:
-        _holds_cached_conversation(proxy, resources, sdk, model, provider_route, CHAT)
+        _holds_cached_conversation(proxy, resources, sdk, model, provider_route, CHAT, CONTENT_PARTS_BUG)
 
     @launches(MESSAGES_STREAM, capabilities=CAPABILITIES)
     def test_cache_control_on_assistant_turns_on_streamed_messages(

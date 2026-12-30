@@ -51,6 +51,8 @@ class Reply:
     blocks: tuple[Block, ...]
     capped: bool
     cached_input_tokens: int
+    input_tokens: int = 0
+    cache_write_tokens: int = 0
 
     @property
     def text(self) -> str:
@@ -155,6 +157,7 @@ def responses_reply(response: Response) -> Reply:
         blocks=tuple(block for item in response.output for block in _response_item_blocks(item)),
         capped=response.status == "incomplete" and details is not None and details.reason == "max_output_tokens",
         cached_input_tokens=usage.input_tokens_details.cached_tokens if usage is not None else 0,
+        input_tokens=usage.input_tokens if usage is not None else 0,
     )
 
 
@@ -186,6 +189,11 @@ def chat_written_order(content: str, thinking_blocks: Sequence[Mapping[str, obje
     )
 
 
+def _cache_writes(extra: Mapping[str, object] | None) -> int:
+    written: Final = extra.get("cache_creation_input_tokens") if extra is not None else None
+    return written if isinstance(written, int) else 0
+
+
 def chat_reply(completion: ChatCompletion) -> Reply:
     choice: Final = completion.choices[0]
     message: Final = choice.message
@@ -202,6 +210,8 @@ def chat_reply(completion: ChatCompletion) -> Reply:
         ),
         capped=choice.finish_reason == "length",
         cached_input_tokens=(details.cached_tokens or 0) if details is not None else 0,
+        input_tokens=usage.prompt_tokens if usage is not None else 0,
+        cache_write_tokens=_cache_writes(usage.model_extra if usage is not None else None),
     )
 
 
@@ -224,4 +234,8 @@ def messages_reply(message: Message) -> Reply:
         blocks=tuple(part for block in message.content for part in _message_block(block)),
         capped=message.stop_reason == "max_tokens",
         cached_input_tokens=message.usage.cache_read_input_tokens or 0,
+        input_tokens=message.usage.input_tokens
+        + (message.usage.cache_read_input_tokens or 0)
+        + (message.usage.cache_creation_input_tokens or 0),
+        cache_write_tokens=message.usage.cache_creation_input_tokens or 0,
     )

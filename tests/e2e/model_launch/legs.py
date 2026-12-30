@@ -9,6 +9,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Final, Literal
 
+import anthropic
+import openai
 import pytest
 from e2e_config import unique_marker
 from e2e_metadata import Capability, Domain, Mode, Route, Subject, meta
@@ -93,6 +95,20 @@ def _runs(leg: Leg, provider_route: LaunchRoute) -> bool:
     return not leg.previous_response_id or provider_route in STORES_RESPONSES
 
 
+@dataclass(frozen=True, slots=True)
+class KnownBug:
+    """A LiteLLM bug that makes the provider answer 400 on a leg on main, on the runs where the model writes the shape
+    that triggers it. That 400 is reported as an expected failure naming the bug, and every other outcome still
+    counts: any other error or a lost tool result fails, and a run the bug did not reach has to pass."""
+
+    where: Where
+    reason: str
+    rejection: tuple[str, ...]
+
+    def explains(self, rejection: str) -> bool:
+        return all(phrase in rejection for phrase in self.rejection)
+
+
 def launches(
     leg: Leg,
     *,
@@ -139,8 +155,28 @@ class Launch:
     sdk: SdkClients
     key: str
     name: str
+    known_bug: KnownBug | None = None
 
     def hold(
+        self,
+        leg: Leg,
+        turns: Sequence[Turn],
+        stock: Stock,
+        *,
+        chat_client: ChatClient = PLAIN_CHAT_CLIENT,
+        messages_client: MessagesClient = PLAIN_MESSAGES_CLIENT,
+        summary: bool = True,
+    ) -> Transcript:
+        try:
+            return self._hold(
+                leg, turns, stock, chat_client=chat_client, messages_client=messages_client, summary=summary
+            )
+        except (openai.BadRequestError, anthropic.BadRequestError) as rejected:
+            if self.known_bug is not None and self.known_bug.explains(str(rejected)):
+                pytest.xfail(f"{self.known_bug.reason}: {rejected}")
+            raise
+
+    def _hold(
         self,
         leg: Leg,
         turns: Sequence[Turn],
@@ -177,6 +213,12 @@ class Launch:
 
 
 def launch(
-    proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
+    proxy: ProxyClient,
+    resources: ResourceManager,
+    sdk: SdkClients,
+    model: str,
+    provider_route: LaunchRoute,
+    known_bug: KnownBug | None = None,
 ) -> Launch:
-    return Launch(sdk, resources.key(), register(proxy, resources, model, provider_route))
+    reached: Final = known_bug if known_bug is not None and known_bug.where(model, provider_route) else None
+    return Launch(sdk, resources.key(), register(proxy, resources, model, provider_route), reached)
