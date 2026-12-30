@@ -19,6 +19,7 @@ class ToolChoiceTokens:
 OPENAI_TOOL_CHOICE_TOKENS: Final = ToolChoiceTokens(none=1, required=0, named=7)
 _XAI_GROK_TOOL_CHOICE_TOKENS: Final = ToolChoiceTokens(none=21, required=11, named=12)
 _SERVED_BY_XAI: Final = re.compile(r"^(?:xai/|(?:openrouter/)?x-ai/)?[^/]+$", re.IGNORECASE)
+_BILLS_XAI_TOOL_CHOICE: Final = re.compile(r"^(?:xai/|perplexity/xai/|(?:openrouter/)?x-ai/)?[^/]+$", re.IGNORECASE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +86,7 @@ _HOST_TOOL_TEMPLATES: Final = MappingProxyType(
             _labeled_indented_tool_schemas,
             renders_strict_only_when_true=True,
             xai_tool_choice_tokens=_XAI_GROK_TOOL_CHOICE_TOKENS,
+            off_xai_omits_tools_on_tool_choice_none=True,
             rendered_by_host=True,
         )
     }
@@ -152,4 +154,4 @@ def served_by_xai(model: str) -> bool:
 
 
 def chat_template_tool_choice_tokens(model: str, section: ChatTemplateToolSection) -> ToolChoiceTokens | None:
-    return section.xai_tool_choice_tokens if served_by_xai(model) else None
+    return section.xai_tool_choice_tokens if _BILLS_XAI_TOOL_CHOICE.match(model) is not None else None

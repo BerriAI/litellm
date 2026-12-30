@@ -11616,6 +11616,8 @@ _AZURE_GROK_PARAMS: Final = {"api_base": "https://example.services.ai.azure.com"
             {"litellm_params": {"model": "openai/grok-4.3", "api_base": "https://api.x.ai/v1", "api_key": "sk-test"}},
             True,
         ),
+        ({"litellm_params": {"model": "perplexity/xai/grok-4.3", "api_key": "sk-test"}}, True),
+        ({"litellm_params": {"model": "bedrock_mantle/xai.grok-4.3", "aws_region_name": "us-east-1"}}, False),
         ({"litellm_params": {"model": "openai/grok-4.3", "api_base": "http://[bad", "api_key": "sk-test"}}, False),
         (
             {
@@ -11648,7 +11650,7 @@ _AZURE_GROK_PARAMS: Final = {"api_base": "https://example.services.ai.azure.com"
         ),
     ],
 )
-async def test_utils_token_counter_counts_xai_tool_choice_costs_only_on_grok_that_xai_serves(
+async def test_utils_token_counter_counts_xai_tool_choice_costs_only_on_grok_hosts_that_bill_them(
     monkeypatch: pytest.MonkeyPatch, deployment: dict[str, dict[str, str]], served_by_xai: bool
 ) -> None:
     monkeypatch.setenv("XAI_API_KEY", "xai-env-key")
@@ -11783,8 +11785,10 @@ async def test_tool_choice_none_counts_without_tools_only_where_the_host_drops_t
             False,
         ),
         ({"litellm_params": {"model": "xai/grok-4.3", "api_key": "xai-deployment-key"}}, False),
+        ({"litellm_params": {"model": "bedrock_mantle/xai.grok-4.3", "aws_region_name": "us-east-1"}}, True),
+        ({"litellm_params": {"model": "perplexity/xai/grok-4.3", "api_key": "sk-test"}}, False),
     ],
-    ids=["azure", "azure-dropping-tool-choice", "xai"],
+    ids=["azure", "azure-dropping-tool-choice", "xai", "mantle", "perplexity"],
 )
 async def test_local_tool_choice_none_count_leaves_out_tools_only_where_the_host_drops_them(
     monkeypatch: pytest.MonkeyPatch, deployment: Mapping[str, object], host_drops_tools: bool
