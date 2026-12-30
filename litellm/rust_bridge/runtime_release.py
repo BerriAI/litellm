@@ -1,4 +1,6 @@
 from dataclasses import dataclass
+from importlib.metadata import distributions
+from pathlib import Path
 from typing import TypeAlias
 
 from typing_extensions import assert_never
@@ -29,12 +31,21 @@ class OtherRelease:
 Verdict: TypeAlias = SameRelease | UnknownSdkRelease | NoRuntime | OtherRelease
 
 
-def judge(sdk: str, runtime: str | None) -> Verdict:
+def releases_recorded_beside(package: Path, name: str) -> frozenset[str]:
+    return frozenset(found.version for found in distributions(name=name, path=[str(package.parent)]))
+
+
+def judge(
+    sdk: str,
+    runtime: str | None,
+    sdk_records: frozenset[str] = frozenset(),
+    runtime_records: frozenset[str] = frozenset(),
+) -> Verdict:
     if runtime is None:
         return NoRuntime()
     if sdk == UNKNOWN:
         return UnknownSdkRelease()
-    if runtime == sdk:
+    if runtime == sdk or not sdk_records.isdisjoint(runtime_records):
         return SameRelease()
     return OtherRelease(runtime)
 

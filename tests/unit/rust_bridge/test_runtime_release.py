@@ -1,3 +1,4 @@
+from pathlib import Path
 from typing import Final
 
 import pytest
@@ -12,6 +13,7 @@ from litellm.rust_bridge.runtime_release import (
     Verdict,
     judge,
     refusal,
+    releases_recorded_beside,
 )
 
 SDK: Final = "1.115.1"
@@ -34,6 +36,49 @@ def test_the_sdk_accepts_only_the_runtime_released_at_its_own_version(
     sdk: str, runtime: str | None, verdict: Verdict
 ) -> None:
     assert judge(sdk, runtime) == verdict
+
+
+def _folder_recording(tmp_path: Path, name: str, package: str, *releases: str) -> Path:
+    folder: Final = tmp_path / name
+    for release in releases:
+        record = folder / f"{package}-{release}.dist-info"
+        record.mkdir(parents=True)
+        (record / "METADATA").write_text(
+            f"Metadata-Version: 2.4\nName: {package.replace('_', '-')}\nVersion: {release}\n"
+        )
+    return folder / package
+
+
+@pytest.mark.parametrize(
+    ("sdk_records", "runtime_records", "found_sdk", "found_runtime", "verdict"),
+    [
+        pytest.param(("1.115.1", "1.117.0"), ("1.117.0",), "1.115.1", "1.117.0", SameRelease(), id="old SDK record"),
+        pytest.param(
+            ("1.117.0", "1.118.0"),
+            ("1.117.0", "1.118.0"),
+            "1.117.0",
+            "1.118.0",
+            SameRelease(),
+            id="old SDK and runtime records",
+        ),
+        pytest.param(("1.115.1",), ("1.117.0",), "1.115.1", "1.117.0", OtherRelease("1.117.0"), id="no shared release"),
+        pytest.param((), ("1.117.0",), "1.115.1", "1.117.0", OtherRelease("1.117.0"), id="SDK recorded elsewhere"),
+    ],
+)
+def test_an_upgrade_that_leaves_old_install_records_in_the_folder_still_loads_its_runtime(
+    tmp_path: Path,
+    sdk_records: tuple[str, ...],
+    runtime_records: tuple[str, ...],
+    found_sdk: str,
+    found_runtime: str,
+    verdict: Verdict,
+) -> None:
+    sdk: Final = releases_recorded_beside(_folder_recording(tmp_path, "sdk", "litellm", *sdk_records), "litellm")
+    runtime: Final = releases_recorded_beside(
+        _folder_recording(tmp_path, "runtime", "litellm_runtime", *runtime_records), "litellm-runtime"
+    )
+
+    assert judge(found_sdk, found_runtime, sdk, runtime) == verdict
 
 
 @pytest.mark.parametrize("verdict", [SameRelease(), UnknownSdkRelease()])
