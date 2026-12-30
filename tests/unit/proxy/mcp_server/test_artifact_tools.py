@@ -14,12 +14,16 @@ from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.artifacts import limits, service
+from litellm.proxy.db import tool_registry_writer
+from litellm.proxy.guardrails.guardrail_hooks.tool_policy.tool_policy_guardrail import ToolPolicyGuardrail
+from litellm.proxy.mcp_server.guardrail_translation.handler import MCPGuardrailTranslationHandler
 from litellm.proxy.mcp_server.artifact_tools import (
     ARTIFACTS_MCP_ID,
     artifact_tool_definitions,
     dispatch_artifact_tool,
 )
 from litellm.responses.streaming_iterator import drain_logging_tasks
+from litellm.types.guardrails import GuardrailEventHooks
 from tests.unit.proxy.artifacts.fakes import fake_prisma, published_minutes_apart, stored_pages
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
@@ -49,6 +53,13 @@ def _text(result: CallToolResult | None) -> str:
     assert result is not None
     (content,) = result.content
     return content.text
+
+
+def _returning(rows: Sequence[object]):
+    async def find_many(*args: object, **kwargs: object) -> Sequence[object]:
+        return rows
+
+    return find_many
 
 
 async def _call_gateway_tool(name, arguments, key, **context):
@@ -230,6 +241,42 @@ async def test_a_pre_mcp_call_guardrail_that_blocks_stops_the_page_before_it_is_
         )
 
     assert seen == [("call_mcp_tool", "litellm_publish_artifact", "<p>secret</p>")]
+    assert prisma.db.litellm_artifacttable.rows == {}
+
+
+@pytest.mark.asyncio
+async def test_a_tool_policy_block_on_the_name_an_artifact_call_is_logged_under_stops_the_page(prisma, monkeypatch):
+    logged_name: Final = "litellm_artifacts/litellm_publish_artifact"
+    policy_rows: Final = SimpleNamespace(
+        db=SimpleNamespace(
+            litellm_tooltable=SimpleNamespace(
+                find_many=_returning(
+                    [SimpleNamespace(tool_name=logged_name, input_policy="blocked", output_policy="untrusted")]
+                )
+            ),
+            litellm_objectpermissiontable=SimpleNamespace(find_many=_returning([])),
+        )
+    )
+    registry: Final = tool_registry_writer.ToolPolicyRegistry()
+    await registry.sync_tool_policy_from_db(policy_rows)
+    monkeypatch.setattr(tool_registry_writer, "_tool_policy_registry", registry)
+    guardrail: Final = ToolPolicyGuardrail(
+        guardrail_name="tool-policy", event_hook=["pre_call", "pre_mcp_call"], default_on=True
+    )
+
+    async def tool_policy_hook(user_api_key_dict, data, call_type):
+        if guardrail.should_run_guardrail(data, GuardrailEventHooks.pre_mcp_call):
+            await MCPGuardrailTranslationHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
+        return data
+
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "pre_call_hook", tool_policy_hook)
+
+    with pytest.raises(HTTPException) as refused:
+        await _call_gateway_tool(
+            "litellm_publish_artifact", {"format": "html", "content": "<p>x</p>", "title": "t"}, OWNER_KEY
+        )
+
+    assert refused.value.detail["blocked_tools"] == [logged_name]
     assert prisma.db.litellm_artifacttable.rows == {}
 
 

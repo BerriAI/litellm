@@ -59,7 +59,7 @@ from litellm.constants import (
     MCP_SPEND_LOG_MODEL_PREFIX,
     MCP_TOOL_LISTING_TIMEOUT,
 )
-from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
+from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY, checking_mcp_tool_call
 from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, lens_policy_for_auth
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.provider_affinity import sent_session_kwargs
@@ -183,6 +183,7 @@ from litellm.proxy.mcp_server.utils import (
     normalize_server_name,
     split_server_prefix_from_name,
     strip_known_server_prefix,
+    tool_policy_names,
 )
 from litellm.proxy.mcp_server.utils import (
     server_answers_to as _server_answers_to,
@@ -3322,19 +3323,21 @@ async def call_gateway_native_tool(
         "litellm_logging_obj": logging_obj,
         MCP_SERVER_GUARDRAILS_KEY: list[str](),
     }
+    tool_server: Final = (
+        rate_limit_server
+        if rate_limit_server is not None
+        else MCPServer(server_id=server_name, name=server_name, transport=MCPTransport.http)
+    )
+    policy_names: Final = tuple(dict.fromkeys((*tool_policy_names(name, tool_server), f"{server_name}/{name}")))
     try:
-        await _enforce_mcp_server_rate_limit(
-            user_api_key_auth,
-            rate_limit_server
-            if rate_limit_server is not None
-            else MCPServer(server_id=server_name, name=server_name, transport=MCPTransport.http),
-        )
+        await _enforce_mcp_server_rate_limit(user_api_key_auth, tool_server)
         try:
-            modified: Final = await proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # ProxyLogging returns a bare dict
-                user_api_key_dict=user_api_key_auth,
-                data=pre_call_data,
-                call_type=CallTypes.call_mcp_tool.value,
-            )
+            with checking_mcp_tool_call(policy_names):
+                modified: Final = await proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # ProxyLogging returns a bare dict
+                    user_api_key_dict=user_api_key_auth,
+                    data=pre_call_data,
+                    call_type=CallTypes.call_mcp_tool.value,
+                )
         finally:
             _record_mcp_guardrail_evaluations(pre_call_data, logging_obj)
         guarded_arguments: Final = (
