@@ -478,12 +478,9 @@ def _deployments_serving_litellm_model(
     model: str, llm_router: Router, team_id: str | None
 ) -> Sequence[DeploymentTypedDict]:
     """The deployments the proxy serves a provider model name with when no group or wildcard has that name."""
-    registry: Final = llm_router.registry()
-    if model not in registry.names(kind="deployment_names"):
-        return ()
     return tuple(
         deployment
-        for deployment in registry.deployments(team_id=team_id) or ()
+        for deployment in llm_router.registry().deployments(team_id=team_id) or ()
         if _configured_model(deployment["litellm_params"]) == model
     )
 
