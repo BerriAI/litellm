@@ -7127,6 +7127,68 @@ async def test_ui_view_spend_logs_rehydrates_metadata_jsonb_text(client, monkeyp
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
 
+@pytest.mark.parametrize("route", ["/spend/logs/v2", "/spend/logs/ui", "/spend/logs/session/ui"])
+@pytest.mark.parametrize(
+    "status,error_information,expected",
+    [
+        (
+            "failure",
+            {
+                "error_code": "422",
+                "error_class": "BudgetExceededError",
+                "error_message": "Budget has been exceeded! Current cost: 2.5, Max budget: 2.0",
+                "traceback": "Traceback (most recent call last)",
+            },
+            {
+                "error_code": "422",
+                "error_class": "BudgetExceededError",
+                "error_message": "Budget has been exceeded! Current cost: 2.5, Max budget: 2.0",
+            },
+        ),
+        (
+            "failure",
+            {"error_class": "APIConnectionError"},
+            {"error_code": None, "error_class": "APIConnectionError", "error_message": None},
+        ),
+        ("failure", None, {"error_code": None, "error_class": None, "error_message": None}),
+        ("success", None, {}),
+    ],
+)
+def test_failed_spend_log_rows_carry_error_fields_at_the_top_level(
+    client, monkeypatch, route, status, error_information, expected
+):
+    """#27735: a caller reading failed rows finds the error on the row, without knowing where metadata nests it."""
+    raw_row: Final = {
+        "request_id": "req-1",
+        "api_key": "hashed-key",
+        "session_id": "session-1",
+        "startTime": "2025-01-01T00:00:00Z",
+        "status": status,
+        "metadata": json.dumps({"error_information": error_information}),
+    }
+    mock_prisma: Final = MagicMock()
+    mock_prisma.db.litellm_spendlogs.count = AsyncMock(return_value=1)
+    mock_prisma.db.query_raw = AsyncMock(side_effect=lambda *_: [{**raw_row, "total_count": 1}])
+    statement_timeout_reads(mock_prisma, mock_prisma.db.query_raw)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        ps.user_api_key_auth,
+        lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin_user"),
+    )
+
+    response: Final = client.get(
+        route,
+        params={"session_id": "session-1", "start_date": "2024-12-25 00:00:00", "end_date": "2025-01-02 23:59:59"},
+        headers={"Authorization": "Bearer sk-test"},
+    )
+
+    assert response.status_code == 200, response.text
+    (row,) = response.json()["data"]
+    assert {field: value for field, value in row.items() if field.startswith("error_")} == expected
+    assert row["metadata"] == {"error_information": error_information}
+
+
 @pytest.mark.asyncio
 async def test_ui_view_spend_logs_metadata_invalid_json_falls_back_to_empty_dict(client, monkeypatch):
     """
