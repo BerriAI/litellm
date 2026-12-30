@@ -6410,8 +6410,6 @@ def is_kept_out_of_request_body(name: str, custom_llm_provider: object) -> bool:
         and custom_llm_provider != "sagemaker"
         or name.startswith("vertex_")
         and not _provider_supports_vertex_params(custom_llm_provider)
-        or name == "json_mode"
-        and custom_llm_provider == "ollama"
     )
 
 
@@ -6562,51 +6560,12 @@ def remove_sensitive_keys_from_dict(d: Mapping[str, object]) -> dict[str, object
 _TOOL_LIST: Final = TypeAdapter(list[object])
 
 
-_STRUCTURED_REPLY_IN_PROMPT: Final = re.compile(r"""json|yaml|\{\s*["']""", re.IGNORECASE)
-_ROLES_THE_CALLER_DOES_NOT_WRITE: Final = frozenset({"assistant", "tool", "function"})
-
-
-def _mentions_json_or_yaml(message: Mapping[str, object]) -> bool:
-    from litellm.litellm_core_utils.prompt_templates.common_utils import content_parts
-
-    parts: Final = tuple(as_str_mapping(part) or {} for part in content_parts(message))
-    texts: Final = (message.get("content"), *(part.get("text") for part in parts))
-    return any(isinstance(text, str) and _STRUCTURED_REPLY_IN_PROMPT.search(text) for text in texts)
-
-
-def _caller_wants_json_or_yaml(messages: Sequence[Mapping[str, object]] | None) -> bool:
-    return any(
-        _mentions_json_or_yaml(message)
-        for message in messages or ()
-        if message.get("role") not in _ROLES_THE_CALLER_DOES_NOT_WRITE
-    )
-
-
-def _prompts_json_answers(
-    passed_params: Mapping[str, object],
-    non_default_params: Mapping[str, object],
-    messages: Sequence[AllMessageValues] | None,
-) -> bool:
-    response_format: Final = as_str_mapping(non_default_params.get("response_format"))
-    extra_body: Final = as_str_mapping(passed_params.get("extra_body"))
-    tool_choice: Final = non_default_params.get("tool_choice", non_default_params.get("function_call"))
-    return not (
-        passed_params.get("format")
-        or (extra_body and extra_body.get("format"))
-        or (response_format and response_format.get("type") != "text")
-        or tool_choice == "required"
-        or isinstance(tool_choice, Mapping)
-        or _caller_wants_json_or_yaml(messages)
-    )
-
-
 def pre_process_optional_params(
     passed_params: dict[str, object],
     non_default_params: dict[str, object],
     custom_llm_provider: str,
     model: str,
     drop_params: bool | None,
-    messages: Sequence[AllMessageValues] | None = None,
 ) -> dict[str, object]:
     """For .completion(), preprocess optional params"""
     optional_params: dict[str, object] = {}
@@ -6638,7 +6597,6 @@ def pre_process_optional_params(
     if "functions" in non_default_params or "function_call" in non_default_params or "tools" in non_default_params:
         if tools_go_into_prompt(custom_llm_provider):
             if custom_llm_provider == "ollama":
-                prompts_json_answers: Final = _prompts_json_answers(passed_params, non_default_params, messages)
                 if "tools" in non_default_params:
                     sent_tools: Final = _TOOL_LIST.validate_python(non_default_params.pop("tools"))
                     non_default_params.pop("tool_choice", None)  # causes ollama requests to hang
@@ -6652,8 +6610,6 @@ def pre_process_optional_params(
                     optional_params["functions_unsupported_model"] = non_default_params.pop("functions")
                 # ollama actually supports json output
                 optional_params["format"] = "json"
-                if prompts_json_answers and optional_params.get("functions_unsupported_model"):
-                    optional_params["json_mode"] = True
                 litellm.add_function_to_prompt = True  # so that main.py adds the function call to the prompt
             elif litellm.add_function_to_prompt:  # if user opts to add it to prompt instead
                 optional_params["functions_unsupported_model"] = non_default_params.pop(
@@ -6952,7 +6908,6 @@ def get_optional_params(
         custom_llm_provider=custom_llm_provider,
         model=model,
         drop_params=drop_params,
-        messages=messages,
     )
 
     def _check_valid_arg(supported_params: list[str]):

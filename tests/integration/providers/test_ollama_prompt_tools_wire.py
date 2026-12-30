@@ -26,17 +26,14 @@ pytestmark: Final = pytest.mark.shares_worker_state
 _BACKEND: Final = "llama3-prompt-tools"
 _API_KEY: Final = "synthetic-ollama-key"
 _INSTRUCTION: Final = (
-    'Reply with JSON ONLY. To call a function, reply in this format {"name": "function_name", '
-    '"arguments":{"argument_name": "argument_value"}}. To reply to the user, use this format '
-    '{"reply_to_user": "your whole reply as plain text"}, unless you have been told which format or fields '
-    'to reply with, in which case use only those. Once a function result answers the request, '
-    "reply to the user instead of calling a function again. "
+    'To call a function, reply with JSON ONLY in this format {"name": "function_name", '
+    '"arguments":{"argument_name": "argument_value"}}. Once a function result answers the request, '
+    "reply to the user in plain text instead of calling a function again. "
     "The following functions are available to you:"
 )
 _QUESTION: Final = "What is the weather in Paris?"
 _RESULT: Final = "Paris: 22 degrees Celsius, clear skies"
 _ANSWER: Final = "Paris is 22 degrees Celsius with clear skies."
-_ANSWER_JSON: Final = json.dumps({"reply_to_user": _ANSWER})
 _CALL_ID: Final = "call_prompt_tools_1"
 _ARGUMENTS: Final[dict[str, JsonValue]] = {"city": "Paris"}
 _CALL_JSON: Final = json.dumps({"name": "get_weather", "arguments": _ARGUMENTS})
@@ -298,7 +295,7 @@ def test_openai_sdk_tool_request_reaches_ollama_as_an_instructed_prompt(gateway:
 
 
 def test_openai_sdk_tool_result_turn_gets_a_plain_text_answer(gateway: Gateway) -> None:
-    with _ollama_server(lambda _: _generate_reply(_ANSWER_JSON)) as wire, gateway.scenario() as scenario:
+    with _ollama_server(lambda _: _generate_reply(_ANSWER)) as wire, gateway.scenario() as scenario:
         model: Final = scenario.model(model=f"ollama/{_BACKEND}", api_base=wire.url, api_key=_API_KEY)
         completion: Final = _openai_client(gateway).chat.completions.create(
             model=model,
@@ -342,7 +339,7 @@ async def test_async_openai_sdk_stream_flushes_the_held_tool_call_once(gateway: 
 
 
 async def test_async_openai_sdk_stream_answers_the_tool_result_in_plain_text(gateway: Gateway) -> None:
-    with _ollama_server(lambda _: _streamed_reply(_ANSWER_JSON)) as wire, gateway.scenario() as scenario:
+    with _ollama_server(lambda _: _streamed_reply(_ANSWER)) as wire, gateway.scenario() as scenario:
         model: Final = scenario.model(model=f"ollama/{_BACKEND}", api_base=wire.url, api_key=_API_KEY)
         stream: Final = await _async_openai_client(gateway).chat.completions.create(
             model=model,
@@ -388,7 +385,7 @@ def test_anthropic_sdk_tool_request_comes_back_as_tool_use(gateway: Gateway) -> 
 
 
 def test_anthropic_sdk_tool_result_turn_ends_with_text(gateway: Gateway) -> None:
-    with _ollama_server(lambda _: _generate_reply(_ANSWER_JSON)) as wire, gateway.scenario() as scenario:
+    with _ollama_server(lambda _: _generate_reply(_ANSWER)) as wire, gateway.scenario() as scenario:
         model: Final = scenario.model(model=f"ollama/{_BACKEND}", api_base=wire.url, api_key=_API_KEY)
         message: Final = _anthropic_client(gateway).messages.create(
             model=model,
@@ -430,7 +427,7 @@ async def test_async_anthropic_sdk_stream_emits_the_tool_use_block(gateway: Gate
 
 
 async def test_async_anthropic_sdk_stream_answers_the_tool_result_in_text(gateway: Gateway) -> None:
-    with _ollama_server(lambda _: _streamed_reply(_ANSWER_JSON)) as wire, gateway.scenario() as scenario:
+    with _ollama_server(lambda _: _streamed_reply(_ANSWER)) as wire, gateway.scenario() as scenario:
         model: Final = scenario.model(model=f"ollama/{_BACKEND}", api_base=wire.url, api_key=_API_KEY)
         async with _async_anthropic_client(gateway).messages.stream(
             model=model,
@@ -473,7 +470,7 @@ def test_openai_sdk_responses_tool_request_comes_back_as_a_function_call(gateway
 
 
 def test_openai_sdk_responses_function_output_turn_gets_a_message(gateway: Gateway) -> None:
-    with _ollama_server(lambda _: _generate_reply(_ANSWER_JSON)) as wire, gateway.scenario() as scenario:
+    with _ollama_server(lambda _: _generate_reply(_ANSWER)) as wire, gateway.scenario() as scenario:
         model: Final = scenario.model(model=f"ollama/{_BACKEND}", api_base=wire.url, api_key=_API_KEY)
         response: Final = _openai_client(gateway).responses.create(
             model=model,
@@ -519,7 +516,7 @@ async def test_async_openai_sdk_responses_stream_emits_the_function_call_item(ga
 
 
 async def test_async_openai_sdk_responses_stream_answers_the_function_output_in_text(gateway: Gateway) -> None:
-    with _ollama_server(lambda _: _streamed_reply(_ANSWER_JSON)) as wire, gateway.scenario() as scenario:
+    with _ollama_server(lambda _: _streamed_reply(_ANSWER)) as wire, gateway.scenario() as scenario:
         model: Final = scenario.model(model=f"ollama/{_BACKEND}", api_base=wire.url, api_key=_API_KEY)
         stream: Final = await _async_openai_client(gateway).responses.create(
             model=model,

@@ -25,11 +25,9 @@ _BACKEND: Final = "llama3-prompt-tools-chaos"
 _API_KEY: Final = "synthetic-ollama-key"
 _CONFIG_MODEL: Final = "ollama-prompt-tools-chaos"
 _INSTRUCTION: Final = (
-    'Reply with JSON ONLY. To call a function, reply in this format {"name": "function_name", '
-    '"arguments":{"argument_name": "argument_value"}}. To reply to the user, use this format '
-    '{"reply_to_user": "your whole reply as plain text"}, unless you have been told which format or fields '
-    'to reply with, in which case use only those. Once a function result answers the request, '
-    "reply to the user instead of calling a function again. "
+    'To call a function, reply with JSON ONLY in this format {"name": "function_name", '
+    '"arguments":{"argument_name": "argument_value"}}. Once a function result answers the request, '
+    "reply to the user in plain text instead of calling a function again. "
     "The following functions are available to you:"
 )
 _CALL_ID: Final = "call_prompt_tools_chaos_1"

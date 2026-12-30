@@ -1,13 +1,9 @@
 import base64
-import functools
 import io
-import itertools
 import json
 import logging
 import sys
-import time
-from collections.abc import Mapping, Sequence
-from typing import Final, NamedTuple
+from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -17,14 +13,12 @@ import respx
 import litellm
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
-from litellm.caching.caching import Cache
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.ollama.completion.transformation import (
     OllamaConfig,
     OllamaTextCompletionResponseIterator,
 )
-from litellm.types.caching import LiteLLMCacheType
-from litellm.types.utils import Choices, Message, ModelResponse, ModelResponseStream, StreamingChoices
+from litellm.types.utils import Message, ModelResponse, ModelResponseStream
 
 
 class TestOllamaConfig:
@@ -84,7 +78,9 @@ class TestOllamaConfig:
         # Create mock response with JSON function call format
         raw_response = MagicMock()
         raw_response.json.return_value = {
-            "response": json.dumps({"name": "get_weather", "arguments": {"location": "San Francisco"}})
+            "response": json.dumps(
+                {"name": "get_weather", "arguments": {"location": "San Francisco"}}
+            )
         }
 
         # Create properly structured model response object
@@ -115,10 +111,13 @@ class TestOllamaConfig:
         assert result.choices[0]["finish_reason"] == "tool_calls"
         assert len(result.choices[0]["message"].tool_calls) == 1
         assert result.choices[0]["message"].tool_calls[0]["id"].startswith("call_")
-        assert result.choices[0]["message"].tool_calls[0]["function"]["name"] == "get_weather"
-        assert json.loads(result.choices[0]["message"].tool_calls[0]["function"]["arguments"]) == {
-            "location": "San Francisco"
-        }
+        assert (
+            result.choices[0]["message"].tool_calls[0]["function"]["name"]
+            == "get_weather"
+        )
+        assert json.loads(
+            result.choices[0]["message"].tool_calls[0]["function"]["arguments"]
+        ) == {"location": "San Francisco"}
         # No usage assertions here as we don't need to test them in every case
 
     def test_transform_response_json_function_call_in_code_fence(self):
@@ -150,7 +149,9 @@ class TestOllamaConfig:
         # Create mock response with regular JSON (not function call)
         raw_response = MagicMock()
         raw_response.json.return_value = {
-            "response": json.dumps({"result": "success", "data": {"temperature": 72, "unit": "F"}})
+            "response": json.dumps(
+                {"result": "success", "data": {"temperature": 72, "unit": "F"}}
+            )
         }
 
         # Create properly structured model response object
@@ -177,7 +178,9 @@ class TestOllamaConfig:
         )
 
         # Verify result has JSON content
-        expected_content = json.dumps({"result": "success", "data": {"temperature": 72, "unit": "F"}})
+        expected_content = json.dumps(
+            {"result": "success", "data": {"temperature": 72, "unit": "F"}}
+        )
         assert result.choices[0]["message"].content == expected_content
         assert result.choices[0]["finish_reason"] == "stop"
         # No usage assertions here as we don't need to test them in every case
@@ -219,7 +222,10 @@ class TestOllamaConfig:
         )
 
         # Verify reasoning content is extracted
-        assert result.choices[0]["message"].reasoning_content == "I need to think about this problem step by step"
+        assert (
+            result.choices[0]["message"].reasoning_content
+            == "I need to think about this problem step by step"
+        )
         assert result.choices[0]["message"].content == "Here is my answer"
         assert result.choices[0]["finish_reason"] == "stop"
 
@@ -258,7 +264,10 @@ class TestOllamaConfig:
         )
 
         # Verify reasoning content is extracted
-        assert result.choices[0]["message"].reasoning_content == "Let me analyze this carefully"
+        assert (
+            result.choices[0]["message"].reasoning_content
+            == "Let me analyze this carefully"
+        )
         assert result.choices[0]["message"].content == "The solution is X"
         assert result.choices[0]["finish_reason"] == "stop"
 
@@ -299,7 +308,10 @@ class TestOllamaConfig:
         # Verify multiline reasoning content is extracted
         expected_reasoning = "\nThis is a complex problem.\nI need to break it down:\n1. First step\n2. Second step\n"
         assert result.choices[0]["message"].reasoning_content == expected_reasoning
-        assert result.choices[0]["message"].content == "Based on my analysis, the answer is Y"
+        assert (
+            result.choices[0]["message"].content
+            == "Based on my analysis, the answer is Y"
+        )
         assert result.choices[0]["finish_reason"] == "stop"
 
     def test_transform_response_thinking_only(self):
@@ -337,7 +349,10 @@ class TestOllamaConfig:
         )
 
         # Verify reasoning content is extracted and content is empty
-        assert result.choices[0]["message"].reasoning_content == "Just internal thoughts, no response"
+        assert (
+            result.choices[0]["message"].reasoning_content
+            == "Just internal thoughts, no response"
+        )
         assert result.choices[0]["message"].content == ""
         assert result.choices[0]["finish_reason"] == "stop"
 
@@ -376,7 +391,10 @@ class TestOllamaConfig:
         )
 
         # Verify reasoning content is extracted even in JSON mode when JSON parsing fails
-        assert result.choices[0]["message"].reasoning_content == "Planning my JSON response"
+        assert (
+            result.choices[0]["message"].reasoning_content
+            == "Planning my JSON response"
+        )
         assert result.choices[0]["message"].content == "This is not valid JSON"
         assert result.choices[0]["finish_reason"] == "stop"
 
@@ -416,7 +434,10 @@ class TestOllamaConfig:
 
         # Verify no reasoning content is extracted
         assert result.choices[0]["message"].reasoning_content is None
-        assert result.choices[0]["message"].content == "Regular response without any thinking tags"
+        assert (
+            result.choices[0]["message"].content
+            == "Regular response without any thinking tags"
+        )
         assert result.choices[0]["finish_reason"] == "stop"
 
     def _transform(
@@ -584,13 +605,7 @@ class TestOllamaTextCompletionResponseIterator:
         )
         ollama_chunks: Final = (
             {"model": "qwen3:0.6b", "created_at": "2026-10-07T00:00:00Z", "response": "", "done": False},
-            {
-                "model": "qwen3:0.6b",
-                "created_at": "2026-10-07T00:00:00Z",
-                "response": "",
-                "thinking": "Hm",
-                "done": False,
-            },
+            {"model": "qwen3:0.6b", "created_at": "2026-10-07T00:00:00Z", "response": "", "thinking": "Hm", "done": False},
             {"model": "qwen3:0.6b", "created_at": "2026-10-07T00:00:00Z", "response": "Hel", "done": False},
             {"model": "qwen3:0.6b", "created_at": "2026-10-07T00:00:00Z", "response": "lo", "done": False},
         )
@@ -608,7 +623,9 @@ class TestOllamaTextCompletionResponseIterator:
 
     def test_chunk_parser_with_thinking_field(self):
         """Test that chunks with 'thinking' field and empty 'response' are handled correctly."""
-        iterator = OllamaTextCompletionResponseIterator(streaming_response=iter([]), sync_stream=True, json_mode=False)
+        iterator = OllamaTextCompletionResponseIterator(
+            streaming_response=iter([]), sync_stream=True, json_mode=False
+        )
 
         # Test chunk with thinking field - this is the problematic case from the issue
         chunk_with_thinking = {
@@ -628,7 +645,9 @@ class TestOllamaTextCompletionResponseIterator:
 
     def test_chunk_parser_normal_response(self):
         """Test that normal response chunks still work."""
-        iterator = OllamaTextCompletionResponseIterator(streaming_response=iter([]), sync_stream=True, json_mode=False)
+        iterator = OllamaTextCompletionResponseIterator(
+            streaming_response=iter([]), sync_stream=True, json_mode=False
+        )
 
         # Test normal chunk with response
         normal_chunk = {
@@ -648,7 +667,9 @@ class TestOllamaTextCompletionResponseIterator:
 
     def test_chunk_parser_empty_response_without_thinking(self):
         """Test that empty response chunks without thinking still work."""
-        iterator = OllamaTextCompletionResponseIterator(streaming_response=iter([]), sync_stream=True, json_mode=False)
+        iterator = OllamaTextCompletionResponseIterator(
+            streaming_response=iter([]), sync_stream=True, json_mode=False
+        )
 
         # Test empty response chunk without thinking
         empty_response_chunk = {
@@ -668,7 +689,9 @@ class TestOllamaTextCompletionResponseIterator:
 
     def test_chunk_parser_done_chunk(self):
         """Test that done chunks work correctly."""
-        iterator = OllamaTextCompletionResponseIterator(streaming_response=iter([]), sync_stream=True, json_mode=False)
+        iterator = OllamaTextCompletionResponseIterator(
+            streaming_response=iter([]), sync_stream=True, json_mode=False
+        )
 
         # Test done chunk
         done_chunk = {
@@ -1069,371 +1092,6 @@ def test_ollama_drop_params_keeps_a_hosted_mcp_tool_out_of_the_prompt(
     assert prompt_names_weather or prompt == "### User:\nweather in Paris?\n\n"
 
 
-_USER_TURN: Final = {"role": "user", "content": "weather in Paris and Rome?"}
-_CALL_TURN: Final = {
-    "role": "assistant",
-    "content": None,
-    "tool_calls": [
-        {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}
-    ],
-}
-_RESULT_TURN: Final = {"role": "tool", "tool_call_id": "call_1", "content": "22.50 degrees"}
-_RESULT_HISTORY: Final = (_USER_TURN, _CALL_TURN, _RESULT_TURN)
-_LATER_HISTORY: Final = (
-    *_RESULT_HISTORY,
-    {"role": "assistant", "content": "It is 22.50 degrees."},
-    {"role": "user", "content": "thanks"},
-)
-_ANSWER_SCHEMA: Final = {"type": "object", "properties": {"answer": {"type": "string"}}}
-_WEATHER_CALL: Final = '{"name": "get_weather", "arguments": {"city": "Rome"}}'
-
-
-class _Outcome(NamedTuple):
-    content: str
-    reasoning: str
-    calls: tuple[tuple[str | None, object], ...]
-    finish_reason: str | None
-
-
-def _outcome(choice: Choices | StreamingChoices) -> _Outcome:
-    said: Final = choice.message if isinstance(choice, Choices) else choice.delta
-    return _Outcome(
-        content=said.content or "",
-        reasoning=getattr(said, "reasoning_content", None) or "",
-        calls=tuple(
-            (call.function.name, json.loads(call.function.arguments or "null")) for call in said.tool_calls or ()
-        ),
-        finish_reason=choice.finish_reason,
-    )
-
-
-def _joined(parts: Sequence[_Outcome]) -> _Outcome:
-    return _Outcome(
-        content="".join(part.content for part in parts),
-        reasoning="".join(part.reasoning for part in parts),
-        calls=tuple(itertools.chain.from_iterable(part.calls for part in parts)),
-        finish_reason=next((part.finish_reason for part in reversed(parts) if part.finish_reason), None),
-    )
-
-
-def _generate_lines(reply: str) -> bytes:
-    pieces: Final = tuple({"response": reply[start : start + 5], "done": False} for start in range(0, len(reply), 5))
-    done: Final = {"response": "", "done": True, "prompt_eval_count": 5, "eval_count": 3}
-    return b"".join(json.dumps({"model": "llama3.2", **line}).encode() + b"\n" for line in (*pieces, done))
-
-
-def _generate_reply_to(request: httpx.Request, reply: str) -> httpx.Response:
-    if json.loads(request.content)["stream"]:
-        return httpx.Response(200, content=_generate_lines(reply))
-    return httpx.Response(
-        200,
-        json={"model": "llama3.2", "response": reply, "done": True, "prompt_eval_count": 5, "eval_count": 3},
-    )
-
-
-_CALL_MODES: Final = pytest.mark.parametrize("mode", ["sync", "async", "stream", "async_stream"])
-
-
-async def _ask_ollama(
-    respx_mock: respx.MockRouter,
-    monkeypatch: pytest.MonkeyPatch,
-    mode: str,
-    reply: str,
-    messages: Sequence[Mapping[str, object]] = _RESULT_HISTORY,
-    **params: object,
-) -> tuple[dict[str, object], _Outcome]:
-    monkeypatch.setattr(litellm, "add_function_to_prompt", False)
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    route: Final = respx_mock.post("http://ollama.test:11434/api/generate").mock(
-        side_effect=lambda request: _generate_reply_to(request, reply)
-    )
-    request: Final = {
-        "model": "ollama/llama3.2",
-        "messages": list(messages),
-        "api_base": "http://ollama.test:11434",
-        **params,
-    }
-    match mode:
-        case "sync":
-            replies = [litellm.completion(**request)]
-        case "async":
-            replies = [await litellm.acompletion(**request, client=AsyncHTTPHandler())]
-        case "stream":
-            replies = list(litellm.completion(**request, stream=True))
-        case _:
-            stream: Final = await litellm.acompletion(**request, client=AsyncHTTPHandler(), stream=True)
-            replies = [chunk async for chunk in stream]
-    outcome: Final = _joined([_outcome(part.choices[0]) for part in replies if part.choices])
-    return json.loads(route.calls.last.request.content), outcome
-
-
-@_CALL_MODES
-@pytest.mark.parametrize(
-    ("messages", "params"),
-    [
-        ((_USER_TURN,), {"tools": [_WEATHER_TOOL]}),
-        (_RESULT_HISTORY, {"tools": [_WEATHER_TOOL]}),
-        (_LATER_HISTORY, {"tools": [_WEATHER_TOOL]}),
-        (_RESULT_HISTORY, {"tools": [_WEATHER_TOOL], "tool_choice": "auto"}),
-        (_RESULT_HISTORY, {"tools": [_WEATHER_TOOL], "tool_choice": "none"}),
-        (_RESULT_HISTORY, {"tools": [_WEATHER_TOOL], "response_format": {"type": "text"}}),
-        (_RESULT_HISTORY, {"functions": [_WEATHER_TOOL["function"]]}),
-    ],
-    ids=["first_turn", "tool_result", "later_turn", "auto", "none", "text_format", "legacy_functions"],
-)
-async def test_ollama_json_answer_to_a_prompted_tool_request_reaches_the_caller_as_plain_text(
-    respx_mock: respx.MockRouter,
-    monkeypatch: pytest.MonkeyPatch,
-    mode: str,
-    messages: Sequence[Mapping[str, object]],
-    params: Mapping[str, object],
-) -> None:
-    body, outcome = await _ask_ollama(
-        respx_mock,
-        monkeypatch,
-        mode,
-        '{"reply_to_user": "It is \\"22.50\\u00b0\\"."}',
-        messages,
-        temperature=0.2,
-        **params,
-    )
-
-    assert outcome == _Outcome(content='It is "22.50°".', reasoning="", calls=(), finish_reason="stop")
-    assert '{"reply_to_user": ' in str(body["prompt"])
-    assert body["format"] == "json"
-    assert body["options"] == {"temperature": 0.2}
-
-
-@_CALL_MODES
-@pytest.mark.parametrize(
-    "params",
-    [
-        {},
-        {"tools": [_WEATHER_TOOL], "tool_choice": "required"},
-        {"tools": [_WEATHER_TOOL], "tool_choice": {"type": "function", "function": {"name": "get_weather"}}},
-        {"tools": [_WEATHER_TOOL], "response_format": {"type": "json_object"}},
-        {
-            "tools": [_WEATHER_TOOL],
-            "response_format": {"type": "json_schema", "json_schema": {"name": "reply", "schema": _ANSWER_SCHEMA}},
-        },
-        {"tools": [_WEATHER_TOOL], "format": "json"},
-        {"tools": [_WEATHER_TOOL], "extra_body": {"format": _ANSWER_SCHEMA}},
-        {"json_mode": True},
-        {"tools": [_WEATHER_TOOL], "tool_choice": "required", "json_mode": True},
-        {"functions": [_DEEPWIKI_MCP_TOOL], "drop_params": True},
-        {
-            "functions": [_WEATHER_TOOL["function"]],
-            "function_call": {"name": "get_weather"},
-            "drop_params": True,
-        },
-    ],
-    ids=[
-        "no_tools",
-        "required",
-        "named_tool",
-        "json_object",
-        "json_schema",
-        "format",
-        "extra_body_format",
-        "json_mode_field",
-        "json_mode_field_and_required",
-        "only_a_dropped_hosted_tool",
-        "legacy_named_function",
-    ],
-)
-async def test_ollama_leaves_the_reply_alone_when_it_never_offered_the_json_answer_form(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, mode: str, params: Mapping[str, object]
-) -> None:
-    body, outcome = await _ask_ollama(respx_mock, monkeypatch, mode, '{"reply_to_user": "sunny"}', **params)
-
-    assert outcome == _Outcome(content='{"reply_to_user": "sunny"}', reasoning="", calls=(), finish_reason="stop")
-    assert '{"reply_to_user": ' not in str(body["prompt"])
-
-
-@_CALL_MODES
-@pytest.mark.parametrize(
-    "message",
-    [
-        {"role": "system", "content": "Always answer with a JSON object with the keys answer and confidence."},
-        {"role": "developer", "content": 'Answer in the form { "answer": string }.'},
-        {"role": "user", "content": "Answer in the form {'answer': string}."},
-        {"role": "user", "content": [{"type": "text", "text": "Give me that as json"}]},
-        {"role": "system", "content": "Always reply in YAML."},
-        {"role": "system", "content": [{"text": "Be terse."}, {"text": "Always reply in JSON."}]},
-    ],
-    ids=["system", "developer_example", "user_python_example", "user_text_part", "yaml", "system_untyped_part"],
-)
-async def test_ollama_does_not_ask_for_its_own_reply_form_when_the_caller_talks_about_json_or_yaml(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, mode: str, message: Mapping[str, object]
-) -> None:
-    reply: Final = '{"reply_to_user": "sunny"}'
-    messages: Final = [message, *_RESULT_HISTORY]
-
-    body, outcome = await _ask_ollama(respx_mock, monkeypatch, mode, reply, messages, tools=[_WEATHER_TOOL])
-
-    assert outcome == _Outcome(content=reply, reasoning="", calls=(), finish_reason="stop")
-    assert '{"reply_to_user": ' not in str(body["prompt"])
-    assert body["format"] == "json"
-
-
-async def test_ollama_accepts_deeply_nested_system_content(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    nested: Final = functools.reduce(
-        lambda content, _: [{"type": "tool_result", "content": content}], range(1000), [{"type": "text", "text": "hi"}]
-    )
-    messages: Final = [{"role": "system", "content": nested}, *_RESULT_HISTORY]
-
-    _, outcome = await _ask_ollama(
-        respx_mock, monkeypatch, "sync", '{"reply_to_user": "sunny"}', messages, tools=[_WEATHER_TOOL]
-    )
-
-    assert outcome == _Outcome(content="sunny", reasoning="", calls=(), finish_reason="stop")
-
-
-@pytest.mark.parametrize("role", ["assistant", "tool"])
-async def test_ollama_still_unwraps_when_only_a_model_or_tool_turn_holds_json(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, role: str
-) -> None:
-    messages: Final = [
-        {**turn, "content": '{"sky": "clear json"}'} if turn["role"] == role else turn for turn in _RESULT_HISTORY
-    ]
-
-    _, outcome = await _ask_ollama(
-        respx_mock, monkeypatch, "sync", '{"reply_to_user": "sunny"}', messages, tools=[_WEATHER_TOOL]
-    )
-
-    assert outcome == _Outcome(content="sunny", reasoning="", calls=(), finish_reason="stop")
-
-
-@_CALL_MODES
-@pytest.mark.parametrize("reply", [_WEATHER_CALL, f"```json\n{_WEATHER_CALL}\n```"], ids=["bare", "fenced"])
-async def test_ollama_second_call_after_a_tool_result_comes_back_as_a_tool_call(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, mode: str, reply: str
-) -> None:
-    _, outcome = await _ask_ollama(respx_mock, monkeypatch, mode, reply, tools=[_WEATHER_TOOL])
-
-    assert outcome == _Outcome(
-        content="", reasoning="", calls=(("get_weather", {"city": "Rome"}),), finish_reason="tool_calls"
-    )
-
-
-@_CALL_MODES
-@pytest.mark.parametrize(
-    ("reply", "content"),
-    [
-        ("It is 22.50 degrees.", "It is 22.50 degrees."),
-        ('```json\n{"reply_to_user": "sunny"}\n```', "sunny"),
-        ('{"reply_to_user": "one\ntwo"}', "one\ntwo"),
-        ('{"reply_to_user": "It is 22.', "It is 22."),
-        ('{"reply_to_user": "It is \\', "It is "),
-        ('{"reply_to_user": "It is \\u00', "It is "),
-        ('{"reply_to_user": "Sun \\ud83d\\ude00 \\ud83d', "Sun \N{GRINNING FACE} "),
-        ('{"reply_to_user": "sunny", "city": "Rome"}', '{"reply_to_user": "sunny", "city": "Rome"}'),
-        ('{"reply_to_user": "sunny"} {"reply_to_user": "wet"}', '{"reply_to_user": "sunny"} {"reply_to_user": "wet"}'),
-        ('{"reply_to_user": "bad \\q"}', '{"reply_to_user": "bad \\q"}'),
-        ('{"answer": "sunny"}', '{"answer": "sunny"}'),
-    ],
-    ids=[
-        "plain_text",
-        "fenced",
-        "raw_newline",
-        "cut_in_text",
-        "cut_in_escape",
-        "cut_in_unicode_escape",
-        "cut_in_surrogate_pair",
-        "extra_key",
-        "two_objects",
-        "invalid_escape",
-        "json_the_caller_asked_for",
-    ],
-)
-async def test_ollama_unwraps_only_a_whole_or_cut_off_json_answer(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, mode: str, reply: str, content: str
-) -> None:
-    _, outcome = await _ask_ollama(respx_mock, monkeypatch, mode, reply, tools=[_WEATHER_TOOL])
-
-    assert outcome == _Outcome(content=content, reasoning="", calls=(), finish_reason="stop")
-
-
-@pytest.mark.parametrize(
-    "reply",
-    [
-        '{"reply_to_user": "sunny"' + " " * 100_000 + ",",
-        '{"reply_to_user": "sunny"' + " " * 100_000 + "}" + " " * 100_000 + ",",
-        '```json\n{"reply_to_user": "sunny"}' + " " * 100_000 + ",",
-    ],
-    ids=["before_brace", "after_brace", "in_code_fence"],
-)
-async def test_ollama_reads_a_reply_padded_with_whitespace_in_reasonable_time(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, reply: str
-) -> None:
-    started: Final = time.perf_counter()
-
-    _, outcome = await _ask_ollama(respx_mock, monkeypatch, "sync", reply, tools=[_WEATHER_TOOL])
-
-    assert outcome.content == reply
-    assert time.perf_counter() - started < 5
-
-
-@pytest.mark.parametrize("order", [("plain", "json"), ("json", "plain")], ids=["plain_first", "json_first"])
-def test_ollama_cached_reply_keeps_the_form_each_request_asked_for(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, order: Sequence[str]
-) -> None:
-    monkeypatch.setattr(litellm, "add_function_to_prompt", False)
-    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
-    route: Final = respx_mock.post("http://ollama.test:11434/api/generate").mock(
-        side_effect=lambda request: _generate_reply_to(request, '{"reply_to_user": "sunny"}')
-    )
-    extra: Final[Mapping[str, Mapping[str, object]]] = {"plain": {}, "json": {"format": "json"}}
-
-    contents: Final = [
-        litellm.completion(
-            model="ollama/llama3.2",
-            messages=[_USER_TURN],
-            tools=[_WEATHER_TOOL],
-            api_base="http://ollama.test:11434",
-            caching=True,
-            **extra[form],
-        )
-        .choices[0]
-        .message.content
-        for form in (*order, *order)
-    ]
-
-    expected: Final = {"plain": "sunny", "json": '{"reply_to_user": "sunny"}'}
-    assert contents == [expected[form] for form in (*order, *order)]
-    assert route.call_count == 2
-
-
-@pytest.mark.parametrize(
-    "fields",
-    [
-        {"response": '{"reply_to_user": "sunny"}', "thinking": "Rome is left"},
-        {"response": '<think>Rome is left</think>{"reply_to_user": "sunny"}'},
-    ],
-    ids=["thinking_field", "inline_think_tags"],
-)
-def test_ollama_keeps_the_reasoning_beside_an_unwrapped_answer(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, fields: Mapping[str, str]
-) -> None:
-    monkeypatch.setattr(litellm, "add_function_to_prompt", False)
-    respx_mock.post("http://ollama.test:11434/api/generate").respond(
-        json={"model": "llama3.2", "done": True, "prompt_eval_count": 5, "eval_count": 3, **fields}
-    )
-
-    response: Final = litellm.completion(
-        model="ollama/llama3.2",
-        messages=[_USER_TURN],
-        tools=[_WEATHER_TOOL],
-        api_base="http://ollama.test:11434",
-    )
-
-    assert _outcome(response.choices[0]) == _Outcome(
-        content="sunny", reasoning="Rome is left", calls=(), finish_reason="stop"
-    )
-
-
 def _reasoning_effort_warnings(caplog: pytest.LogCaptureFixture) -> tuple[str, ...]:
     return tuple(
         r.getMessage()
@@ -1479,10 +1137,7 @@ _VOICEMAIL: Final = [
             {"type": "text", "text": "What does the audio say?"},
             {
                 "type": "input_audio",
-                "input_audio": {
-                    "data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=",
-                    "format": "wav",
-                },
+                "input_audio": {"data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=", "format": "wav"},
             },
         ],
     }

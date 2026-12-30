@@ -7724,11 +7724,6 @@ def _content_with_function_prompt(
     )
 
 
-_FUNCTION_CALL_HEADER: Final = """To call a function, reply with JSON ONLY in this format {"name": "function_name", "arguments":{"argument_name": "argument_value"}}. Once a function result answers the request, reply to the user in plain text instead of calling a function again. The following functions are available to you:"""
-PROMPTED_REPLY_KEY: Final = "reply_to_user"
-_FUNCTION_CALL_OR_JSON_ANSWER_HEADER: Final = f"""Reply with JSON ONLY. To call a function, reply in this format {{"name": "function_name", "arguments":{{"argument_name": "argument_value"}}}}. To reply to the user, use this format {{"{PROMPTED_REPLY_KEY}": "your whole reply as plain text"}}, unless you have been told which format or fields to reply with, in which case use only those. Once a function result answers the request, reply to the user instead of calling a function again. The following functions are available to you:"""
-
-
 # Function call template
 def function_call_prompt(
     messages: list[dict[str, object]],
@@ -7737,14 +7732,13 @@ def function_call_prompt(
     model: str,
     llm_provider: str,
     drop_params: bool,
-    json_answers: bool = False,
 ) -> list[dict[str, object]]:
     prompt_functions: Final = tools_without_hosted_mcp(
         functions, model=model, route=llm_provider, drop_params=drop_params
     )
     if not prompt_functions:
         return messages
-    header: Final = _FUNCTION_CALL_OR_JSON_ANSWER_HEADER if json_answers else _FUNCTION_CALL_HEADER
+    header: Final = """To call a function, reply with JSON ONLY in this format {"name": "function_name", "arguments":{"argument_name": "argument_value"}}. Once a function result answers the request, reply to the user in plain text instead of calling a function again. The following functions are available to you:"""
     function_prompt: Final = header + "".join(f"\n{function}\n" for function in prompt_functions)
     if not any(_is_system_message(message) for message in messages):
         return [*messages, {"role": "system", "content": function_prompt}]

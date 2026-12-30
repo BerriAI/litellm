@@ -19,7 +19,6 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_str_from_messages,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import (
-    PROMPTED_REPLY_KEY,
     convert_to_ollama_image,
     ollama_pt,
     render_custom_prompt_template,
@@ -115,30 +114,14 @@ class _OllamaGenerateResponse(TypedDict):
 
 _OLLAMA_GENERATE_RESPONSE: Final = TypeAdapter(_OllamaGenerateResponse)
 _JSON_VALUE: Final = TypeAdapter(object)
-_PROMPTED_ANSWER: Final = re.compile(
-    rf"""\s*\{{\s*"{PROMPTED_REPLY_KEY}"\s*:\s*"((?:[^"\\]|\\u[0-9a-fA-F]{{4}}|\\[^u])*)"""
-    r"""(?:"\s*(?:\}\s*)?|\\(?:u[0-9a-fA-F]{0,3})?)?"""
-)
+_JSON_CODE_FENCE: Final = re.compile(r"^```(?:json)?\s*(.*?)\s*(?:```)?$", re.DOTALL)
 _JSON_OBJECT_START: Final = re.compile(r"(?:```(?:json)?\s*)?\{")
 _JSON_OBJECT_PARTIAL_START: Final = re.compile(r"`{0,3}|```(?:j|js|jso|json)?\s*")
 
 
 def _strip_json_code_fence(text: str) -> str:
-    stripped: Final = text.strip()
-    if not stripped.startswith("```"):
-        return text
-    return stripped.removeprefix("```").removeprefix("json").removesuffix("```").strip()
-
-
-def _prompted_answer(reply: str | None) -> str | None:
-    answer: Final = _PROMPTED_ANSWER.fullmatch(_strip_json_code_fence(reply or ""))
-    if answer is None:
-        return None
-    try:
-        text: Final[object] = json.loads(f'"{answer.group(1)}"', strict=False)
-    except json.JSONDecodeError:
-        return None
-    return text.encode("utf-8", "ignore").decode("utf-8") if isinstance(text, str) else None
+    fenced: Final = _JSON_CODE_FENCE.match(text.strip())
+    return fenced.group(1) if fenced else text
 
 
 class OllamaConfig(BaseConfig):
@@ -352,9 +335,7 @@ class OllamaConfig(BaseConfig):
         response_json: Final = _OLLAMA_GENERATE_RESPONSE.validate_python(raw_response.json())
         ## RESPONSE OBJECT
         model_response.choices[0].finish_reason = "stop"
-        reasoning_content, content = _OllamaGenerateReasoning.from_response(response_json).split()
-        answer: Final = _prompted_answer(content) if json_mode else None
-        if answer is None and request_data.get("format", "") == "json":
+        if request_data.get("format", "") == "json":
             # Check if response field exists and is not empty before parsing JSON
             response_text = response_json.get("response", "")
             thinking: Final = _OllamaGenerateReasoning.from_response(response_json).thinking or None
@@ -404,11 +385,13 @@ class OllamaConfig(BaseConfig):
                         model_response.choices[0].finish_reason = "stop"
                 except json.JSONDecodeError:
                     # If JSON parsing fails, treat as regular text response
+                    reasoning_content, content = _OllamaGenerateReasoning.from_response(response_json).split()
                     message = litellm.Message(content=content, reasoning_content=reasoning_content)
                     model_response.choices[0].message = message
                     model_response.choices[0].finish_reason = "stop"
         else:
-            model_response.choices[0].message.content = content if answer is None else answer
+            reasoning_content, content = _OllamaGenerateReasoning.from_response(response_json).split()
+            model_response.choices[0].message.content = content
             model_response.choices[0].message.reasoning_content = reasoning_content
         model_response.created = int(time.time())
         model_response.model = "ollama/" + model
@@ -548,19 +531,6 @@ class OllamaConfig(BaseConfig):
             json_mode=json_mode,
         )
 
-    def get_model_response_iterator_for_request(
-        self,
-        streaming_response: Iterator[str] | AsyncIterator[str] | ModelResponse,
-        sync_stream: bool,
-        json_mode: bool | None,
-        optional_params: Mapping[str, object],
-        logging_obj: LiteLLMLoggingObj | None = None,
-        litellm_params: Mapping[str, object] | None = None,
-    ) -> "OllamaTextCompletionResponseIterator":
-        return self.get_model_response_iterator(
-            streaming_response=streaming_response, sync_stream=sync_stream, json_mode=json_mode
-        )
-
     def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
         return replace(
             target,
@@ -607,9 +577,6 @@ class OllamaTextCompletionResponseIterator(BaseModelResponseIterator):
     def _flush_held_content(self, usage: ChatCompletionUsageBlock | None) -> GenericStreamingChunk:
         held: Final = self.held_content
         self.held_content = ""
-        answer: Final = _prompted_answer(held) if self.json_mode else None
-        if answer is not None:
-            return GenericStreamingChunk(text=answer, is_finished=True, finish_reason="stop", usage=usage)
         try:
             parsed: Final = _JSON_VALUE.validate_python(json.loads(_strip_json_code_fence(held)))
         except json.JSONDecodeError:
