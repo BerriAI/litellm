@@ -479,27 +479,13 @@ async def _passthrough_hung_up(upstream: PassThroughLiveUpstream, session_id: st
     return live_upstream is not None and await _hung_up(live_upstream, session_id)
 
 
-async def _passthrough_closed_and_billed(session: _PassThroughLiveSession, user_api_key_dict: UserAPIKeyAuth) -> bool:
-    return await end_call(
-        _LIVE_SESSIONS_PATH,
-        lambda client, _metered_seconds: _meter_passthrough(
-            client,
-            session,
-            user_api_key_dict,
-            LiveAttach(session_id=session.session_id, metered=True, closes_session=True, joins_on_session_event=True),
-        ),
-    )
-
-
 async def _unpriceable() -> bool:
     return False
 
 
-async def _end_unmetered_passthrough_session(
-    session_id: str, upstream: PassThroughLiveUpstream, closed_and_billed: Callable[[], Awaitable[bool]]
-) -> None:
+async def _end_unmetered_passthrough_session(session_id: str, upstream: PassThroughLiveUpstream) -> None:
     await _end_unmetered(
-        session_id, "the OpenAI pass-through", closed_and_billed, lambda: _passthrough_hung_up(upstream, session_id)
+        session_id, "the OpenAI pass-through", _unpriceable, lambda: _passthrough_hung_up(upstream, session_id)
     )
 
 
@@ -522,7 +508,7 @@ async def metered_passthrough_live_session(
         return response
     model: Final = _passthrough_session_model(forwarded_body, created[1])
     if model is None:
-        run_detached(_end_unmetered_passthrough_session(created[2], upstream, _unpriceable))
+        run_detached(_end_unmetered_passthrough_session(created[2], upstream))
         raise HTTPException(status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE, detail=_UNMETERED_SESSION_DETAIL)
     session: Final = _PassThroughLiveSession(session_id=created[2], model=model, upstream=upstream)
     if await join_sideband(
@@ -543,12 +529,12 @@ async def metered_passthrough_live_session(
         joins_on_session_event=True,
     ):
         return response
-    run_detached(
-        _end_unmetered_passthrough_session(
-            session.session_id, upstream, lambda: _passthrough_closed_and_billed(session, user_api_key_dict)
-        )
+    verbose_proxy_logger.warning(
+        "The proxy could not join Live session %s, created through the OpenAI pass-through, to meter it, so the "
+        "session runs and its seconds are on no key",
+        session.session_id,
     )
-    raise HTTPException(status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE, detail=_UNMETERED_SESSION_DETAIL)
+    return response
 
 
 @router.websocket("/v1/live/sessions/{session_id}/attach")
