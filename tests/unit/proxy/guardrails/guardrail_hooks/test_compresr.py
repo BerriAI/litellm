@@ -1467,6 +1467,19 @@ async def test_unknown_hash_follow_up_cannot_call_the_retrieve_tool_again(
 
 
 @pytest.mark.asyncio
+async def test_allowed_tools_retrieve_call_is_answered_after_its_originals_were_evicted(
+    guardrail: CompresrGuardrail, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+
+    plan: Final = await _plan_for_hash(guardrail, "e" * 24)
+
+    assert plan.run_agentic_loop is True
+    assert plan.request_patch is not None
+    assert "not found" in plan.request_patch.messages[-1]["content"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("tool_choice", ["auto", None], ids=["plain_auto", "no_tool_choice"])
 async def test_unknown_hash_outside_an_allowed_tools_choice_is_left_to_the_client(
     guardrail: CompresrGuardrail, monkeypatch: pytest.MonkeyPatch, tool_choice: object

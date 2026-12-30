@@ -711,9 +711,6 @@ class CompresrGuardrail(CustomGuardrail):
             verbose_proxy_logger.warning("Compresr: originals-store byte cap hit, evicted hash=%s", key)
         return bounded
 
-    def _issued_for(self, store_key: str | None) -> bool:
-        return bool(store_key) and self._originals_by_call_id.get(store_key or "", ({}, 0.0))[1] > time.monotonic()
-
     def _holds_original(self, store_key: str | None, hash_value: str) -> bool:
         if not store_key:
             return False
@@ -733,11 +730,7 @@ class CompresrGuardrail(CustomGuardrail):
     def _answers_unknown_hashes(
         self, store_key: str | None, tool_calls: Sequence[Mapping[str, object]], tool_choice: object
     ) -> bool:
-        return (
-            is_allowed_tools_tool_choice(tool_choice)
-            and self._issued_for(store_key)
-            and not self._another_compresr_holds(store_key, tool_calls)
-        )
+        return is_allowed_tools_tool_choice(tool_choice) and not self._another_compresr_holds(store_key, tool_calls)
 
     def _retrieve_original(self, store_key: str | None, hash_value: str) -> str | None:
         """Stored original for a marker hash, or None if not issued for this
