@@ -1144,12 +1144,30 @@ class _RequestFields(NamedTuple):
 class _ExtractedInputs(NamedTuple):
     inputs: GenericGuardrailAPIInputs
     task_mappings: tuple[tuple[int, int | None], ...]
-    instructions: str | None
+    instructions: tuple[str, ...]
 
 
-def scannable_instructions(data: Mapping[str, object], *, skip_system: bool = False) -> str | None:
+def _instruction_part_text(part: object) -> str | None:
+    fields: Final = as_str_mapping(part)
+    text: Final = None if fields is None else fields.get(_content_part_text_field(part))
+    return text if isinstance(text, str) else None
+
+
+def _instruction_text_parts(instructions: object) -> tuple[tuple[object, str], ...]:
+    return tuple(
+        (part, text)
+        for part in as_object_list(instructions) or ()
+        if (text := _instruction_part_text(part)) is not None
+    )
+
+
+def scannable_instructions(data: Mapping[str, object], *, skip_system: bool = False) -> tuple[str, ...]:
     instructions: Final = data.get("instructions")
-    return instructions if isinstance(instructions, str) and instructions and not skip_system else None
+    if skip_system:
+        return ()
+    if isinstance(instructions, str):
+        return (instructions,) if instructions else ()
+    return tuple(text for _, text in _instruction_text_parts(instructions))
 
 
 def _is_mcp_exchange(item: object) -> bool:
@@ -1819,13 +1837,15 @@ class OpenAIResponsesHandler(BaseTranslation):
         if not returned_texts:
             return
         rewritten_texts: Final = tuple(returned_texts)
-        offset: Final = 0 if extracted.instructions is None else 1
+        offset: Final = len(extracted.instructions)
         input_texts: Final = rewritten_texts[offset:]
         expected: Final = 1 if isinstance(input_data, str) else len(extracted.task_mappings)
         if len(rewritten_texts) != offset + expected:
             raise unappliable_request_rewrite(guardrail_to_apply.guardrail_name)
         if offset:
-            data["instructions"] = rewritten_texts[0]  # rebind-ok: data is an out-param
+            data["instructions"] = self._guardrailed_instructions(  # rebind-ok: data is an out-param
+                data.get("instructions"), rewritten_texts[:offset]
+            )
         if isinstance(input_data, str):
             data["input"] = input_texts[0]  # rebind-ok: data is an out-param
             return
@@ -1834,6 +1854,14 @@ class OpenAIResponsesHandler(BaseTranslation):
             responses=input_texts,
             task_mappings=extracted.task_mappings,
         )
+
+    @staticmethod
+    def _guardrailed_instructions(instructions: object, texts: Sequence[str]) -> object:
+        if isinstance(instructions, str):
+            return texts[0]
+        for (part, _), text in zip(_instruction_text_parts(instructions), texts, strict=True):
+            OpenAIResponsesHandler._write_content_part_text(part, text)
+        return instructions
 
     def _extract_guardrail_inputs(
         self,
@@ -1846,7 +1874,7 @@ class OpenAIResponsesHandler(BaseTranslation):
         scan_only: bool = False,
     ) -> _ExtractedInputs:
         instructions: Final = scannable_instructions(data, skip_system=skip_system or scan_only)
-        texts_to_check: Final[list[str]] = [] if instructions is None else [instructions]
+        texts_to_check: Final[list[str]] = [*instructions]
         images_to_check: Final[list[str]] = []
         task_mappings: Final[list[tuple[int, int | None]]] = []
         tools_to_check: Final[list[ChatCompletionToolParam]] = list(  # mutable-ok: guardrail inputs want a list

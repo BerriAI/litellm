@@ -5269,10 +5269,17 @@ class TestPanwAirsLatestRoleMessageOnlyEveryRequestShape:
     )
     @pytest.mark.parametrize(
         "instructions",
-        [pytest.param(None, id="no_instructions"), pytest.param("answer briefly", id="instructions")],
+        [
+            pytest.param(None, id="no_instructions"),
+            pytest.param("answer briefly", id="instructions"),
+            pytest.param(
+                [{"type": "input_text", "text": "answer briefly"}, {"type": "input_text", "text": "in English"}],
+                id="instruction_text_parts",
+            ),
+        ],
     )
     async def test_flag_true_reasoning_content_after_latest_user_turn_still_scans_that_turn(
-        self, tail: Sequence[Mapping[str, object]], instructions: str | None
+        self, tail: Sequence[Mapping[str, object]], instructions: str | Sequence[Mapping[str, str]] | None
     ):
         from litellm.llms.openai.responses.guardrail_translation.handler import (
             OpenAIResponsesHandler,
