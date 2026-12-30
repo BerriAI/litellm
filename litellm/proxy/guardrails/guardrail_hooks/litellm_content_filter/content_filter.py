@@ -92,8 +92,10 @@ _JSON_ENTRIES: Final = TypeAdapter(list[object])
 GAP_WORD_TOKENIZER: Final = re.compile(r"\b\w+\b")
 SENTENCE_TERMINATORS: Final = re.compile(r"[.!?]+")
 ESCAPED_LINE_BREAK: Final = re.compile(r"\\[nr]")
+WINDOWS_PATH_NAME: Final = r"""[^\s\\"'`<>|]+"""
 WINDOWS_PATH_OR_ESCAPED_LINE_BREAK: Final = re.compile(
-    r"""(?P<path>(?:(?<=\\[nrt])|\b)[A-Za-z]:(?P<separator>\\+)(?:[^\s\\"'`<>|.]+(?P=separator))*[^\s\\"'`<>|]+)|\\[nr]"""
+    rf"""(?P<path>(?:(?<=\\[nrt])|\b)[A-Za-z]:(?P<separator>\\+)"""
+    rf"""(?:{WINDOWS_PATH_NAME}(?: [A-Z0-9(]{WINDOWS_PATH_NAME}?){{0,3}}(?P=separator))*{WINDOWS_PATH_NAME})|\\[nr]"""
 )
 
 
@@ -399,8 +401,8 @@ def _keyword_scan_views(text: str) -> tuple[str, ...]:
     The views keyword, phrase and conditional category checks scan, which keep a Windows path's backslashes as written.
 
     A keyword match rejects the whole request, so a folder like rman in C:\\oracle\\rman must not read as a line
-    break before "man". A path whose folder names all start with n or r stays ambiguous and is unescaped, and a path
-    ends at a file name with a dot. Masking patterns keep every view, since masking a folder name costs nothing.
+    break before "man". A path whose folder names all start with n or r stays ambiguous and is unescaped. Masking
+    patterns keep every view, since masking a folder name costs nothing.
     """
     if ":\\" not in text:
         return _scan_views(text)
