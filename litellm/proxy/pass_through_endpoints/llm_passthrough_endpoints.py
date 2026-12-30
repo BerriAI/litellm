@@ -257,6 +257,7 @@ if TYPE_CHECKING:
     from litellm.llms.base_llm.vector_store.transformation import BaseVectorStoreConfig
     from litellm.llms.opensearch.vector_stores.index_passthrough import IndexOperation, IndexRefusal
     from litellm.proxy.proxy_server import ProxyConfig as _ProxyConfig
+    from litellm.proxy.realtime_endpoints.live_endpoints import ForwardedLiveCreate
     from litellm.router import Router
     from litellm.vector_stores.fallbacks import VectorStoreTarget
 
@@ -4319,20 +4320,26 @@ def _creates_live_session(method: str, target_url: str) -> bool:
     return method == "POST" and urlsplit(target_url).path.rstrip("/").endswith(_LIVE_SESSIONS_CREATE_PATH)
 
 
+_NOTHING_FORWARDED: Final[Mapping[str, object]] = MappingProxyType({})
+
+
 class _ForwardedBody:
     def __init__(self) -> None:
-        self._bodies: Final[list[Mapping[str, object]]] = []  # mutable-ok: holds the body the pass-through sends
+        self._sent: Final[list[tuple[Mapping[str, object], Mapping[str, object]]]] = []  # mutable-ok: what it sends
 
     def __call__(
-        self, headers: Mapping[str, str], body: Mapping[str, object] | None, _litellm_params: Mapping[str, object]
+        self, headers: Mapping[str, str], body: Mapping[str, object] | None, litellm_params: Mapping[str, object]
     ) -> UpstreamRequest:
-        if body is not None:
-            self._bodies.append(body)
+        self._sent.append((_NOTHING_FORWARDED if body is None else body, litellm_params))
         return headers, body
 
-    @property
-    def body(self) -> Mapping[str, object]:
-        return self._bodies[-1] if self._bodies else MappingProxyType({})
+    def create(self, request_headers: Mapping[str, str]) -> ForwardedLiveCreate:
+        from litellm.proxy.realtime_endpoints.live_endpoints import ForwardedLiveCreate
+
+        body, litellm_params = self._sent[-1] if self._sent else (_NOTHING_FORWARDED, _NOTHING_FORWARDED)
+        return ForwardedLiveCreate(
+            body=body, litellm_params=litellm_params, headers=MappingProxyType(dict(request_headers))
+        )
 
 
 async def _live_sideband_credential(base_target_url: str) -> str | None:
@@ -4403,7 +4410,7 @@ async def openai_proxy_route(
 
     return await metered_passthrough_live_session(
         response,
-        forwarded.body,
+        forwarded.create(request.headers),
         user_api_key_dict,
         PassThroughLiveUpstream(
             sessions_url=sessions_url,

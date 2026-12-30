@@ -444,6 +444,7 @@ class _BilledSessions(CustomLogger):
         self.owners: Final[list[tuple[object, object]]] = []  # mutable-ok: records each logged session's team and user
         self.models: Final[list[tuple[object, object]]] = []  # mutable-ok: records each logged model and group
         self.rows: Final[list[tuple[dict[str, object], object, datetime, datetime]]] = []  # mutable-ok: logged rows
+        self.metadata: Final[list[dict[str, object]]] = []  # mutable-ok: records each logged row's metadata
         self.logged: Final = asyncio.Event()
 
     async def async_log_success_event(
@@ -458,6 +459,7 @@ class _BilledSessions(CustomLogger):
         self.billed.append((metadata.get("user_api_key") if isinstance(metadata, dict) else None, kwargs.get("response_cost")))
         if isinstance(metadata, dict):
             self.owners.append((metadata.get("user_api_key_team_id"), metadata.get("user_api_key_user_id")))
+            self.metadata.append(metadata)
         logged_payload: Final = kwargs.get("standard_logging_object")
         if isinstance(logged_payload, dict):
             self.models.append((logged_payload.get("model"), logged_payload.get("model_group")))
@@ -1181,3 +1183,168 @@ async def test_a_metered_passthrough_live_call_counts_one_request_with_its_bille
     assert sum(transaction["spend"] for transaction in daily if transaction is not None) == pytest.approx(
         _seconds_cost(15)
     )
+
+
+class _CustomerTable:
+    def __init__(self, records: Mapping[str, Mapping[str, object]]) -> None:
+        self._records: Final = records
+
+    async def find_unique(self, *, where: Mapping[str, str], include: object = None) -> Mapping[str, object] | None:
+        return next((self._records.get(value) for value in where.values()), None)
+
+
+class _CustomerDatabase:
+    def __init__(self) -> None:
+        self.litellm_customerorganizationtable: Final = _CustomerTable({"org-a": {"budget": None}})
+        self.litellm_customerteamtable: Final = _CustomerTable({})
+        self.litellm_customermembertable: Final = _CustomerTable({"member-a": {"parent_team_ids": ()}})
+
+
+class _CustomerPrisma:
+    def __init__(self) -> None:
+        self.db: Final = _CustomerDatabase()
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_live_create_naming_a_customer_member_bills_that_member(
+    passthrough_proxy: _BilledSessions, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY
+
+    caller: Final = UserAPIKeyAuth(
+        api_key="caller-key-hash", token="caller-key-hash", metadata={"customer_org_id": "org-a"}
+    )
+    monkeypatch.setitem(proxy_server.app.dependency_overrides, user_api_key_auth, lambda: caller)
+    monkeypatch.setattr(proxy_server, "prisma_client", _CustomerPrisma())
+    respx_mock.post("https://api.openai.com/v1/live/sessions").mock(
+        return_value=httpx.Response(201, json=_passthrough_created())
+    )
+    monkeypatch.setattr("websockets.connect", _ProviderReportsTheSession())
+
+    response: Final = await _create(
+        {**_passthrough_create_body(), "metadata": {"customer_member_id": "member-a"}}, "/openai/v1/live/sessions"
+    )
+    await asyncio.wait_for(passthrough_proxy.logged.wait(), 5)
+
+    assert response.status_code == 201, response.text
+    assert passthrough_proxy.billed == [("caller-key-hash", pytest.approx(_seconds_cost(15)))]
+    (metadata,) = passthrough_proxy.metadata
+    assert json.loads(str(metadata[CUSTOMER_USAGE_METADATA_KEY])) == {
+        "customer_org_id": "org-a",
+        "customer_team_id": None,
+        "customer_member_id": "member-a",
+    }
+
+
+@pytest.fixture
+def generation_name_enforced(passthrough_proxy: _BilledSessions, monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"enforced_params": ["metadata.generation_name"]})
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("generation_name_enforced")
+async def test_a_passthrough_live_create_carrying_an_enforced_param_is_billed(
+    passthrough_proxy: _BilledSessions, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    respx_mock.post("https://api.openai.com/v1/live/sessions").mock(
+        return_value=httpx.Response(201, json=_passthrough_created())
+    )
+    monkeypatch.setattr("websockets.connect", _ProviderReportsTheSession())
+
+    response: Final = await _create(
+        {**_passthrough_create_body(), "metadata": {"generation_name": "front-desk"}}, "/openai/v1/live/sessions"
+    )
+    await asyncio.wait_for(passthrough_proxy.logged.wait(), 5)
+
+    assert response.status_code == 201, response.text
+    assert passthrough_proxy.billed == [("caller-key-hash", pytest.approx(_seconds_cost(15)))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("generation_name_enforced")
+async def test_a_passthrough_live_create_missing_an_enforced_param_is_hung_up_and_answered_503(
+    passthrough_proxy: _BilledSessions,
+    passthrough_session_ended: asyncio.Event,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+    respx_mock.post("https://api.openai.com/v1/live/sessions").mock(
+        return_value=httpx.Response(201, json=_passthrough_created())
+    )
+    hangup: Final = respx_mock.post("https://api.openai.com/v1/live/sessions/live_pt/hangup").mock(
+        return_value=httpx.Response(200)
+    )
+    provider: Final = _ProviderReportsTheSession()
+    monkeypatch.setattr("websockets.connect", provider)
+
+    response: Final = await _create(_passthrough_create_body(), "/openai/v1/live/sessions")
+    await asyncio.wait_for(passthrough_session_ended.wait(), 5)
+    await GLOBAL_LOGGING_WORKER.clear_queue()
+
+    assert response.status_code == 503, response.text
+    assert "v=0 answer" not in response.text
+    assert hangup.call_count == 1, "a session the caller's own request data keeps from being metered must be ended"
+    assert provider.attaches == []
+    assert passthrough_proxy.billed == []
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_live_create_with_a_tags_header_bills_with_that_tag(
+    passthrough_proxy: _BilledSessions, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    respx_mock.post("https://api.openai.com/v1/live/sessions").mock(
+        return_value=httpx.Response(201, json=_passthrough_created())
+    )
+    monkeypatch.setattr("websockets.connect", _ProviderReportsTheSession())
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=proxy_server.app), base_url="http://testserver"
+    ) as client:
+        response: Final = await client.post(
+            "/openai/v1/live/sessions", json=_passthrough_create_body(), headers={"x-litellm-tags": "front-desk"}
+        )
+    await asyncio.wait_for(passthrough_proxy.logged.wait(), 5)
+
+    assert response.status_code == 201, response.text
+    assert passthrough_proxy.billed == [("caller-key-hash", pytest.approx(_seconds_cost(15)))]
+    (metadata,) = passthrough_proxy.metadata
+    assert "front-desk" in metadata["tags"]
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_live_create_cannot_lower_its_own_price_even_on_a_key_that_may_price_requests(
+    passthrough_proxy: _BilledSessions, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    caller: Final = UserAPIKeyAuth(
+        api_key="caller-key-hash", token="caller-key-hash", metadata={"allow_client_pricing_override": True}
+    )
+    monkeypatch.setitem(proxy_server.app.dependency_overrides, user_api_key_auth, lambda: caller)
+    respx_mock.post("https://api.openai.com/v1/live/sessions").mock(
+        return_value=httpx.Response(201, json=_passthrough_created())
+    )
+    monkeypatch.setattr("websockets.connect", _ProviderReportsTheSession(reported_model=None))
+
+    response: Final = await _create(
+        {
+            **_passthrough_create_body(),
+            "input_cost_per_second": 0,
+            "base_model": "gpt-live-transcribe",
+            "metadata": {"model_info": {"input_cost_per_second": 0, "base_model": "gpt-live-transcribe"}},
+        },
+        "/openai/v1/live/sessions",
+    )
+    await asyncio.wait_for(passthrough_proxy.logged.wait(), 5)
+
+    assert response.status_code == 201, response.text
+    assert passthrough_proxy.billed == [("caller-key-hash", pytest.approx(_seconds_cost(15)))]
+    assert passthrough_proxy.models == [(f"openai/{_LIVE_MODEL}", _LIVE_MODEL)]

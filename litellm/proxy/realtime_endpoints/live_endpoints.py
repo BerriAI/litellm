@@ -54,6 +54,8 @@ _LIVE_SESSIONS_PATH: Final = "/v1/live/sessions"
 _HTTP_SCHEMES: Final[Mapping[str, str]] = {"wss": "https", "ws": "http"}
 _DECODED_JSON: Final = TypeAdapter(object)
 _UNMETERED_SESSION_DETAIL: Final = "The proxy could not join this session to meter it, so the session was not started"
+_UNPRICED_METADATA_FIELDS: Final = frozenset({"model_info"})
+_ATTRIBUTION_BODY_FIELDS: Final = frozenset({"user", "metadata"})
 _SIDEBAND_REQUEST_SCOPE: Final[Mapping[str, object]] = MappingProxyType(
     {"type": "http", "method": "POST", "path": _LIVE_SESSIONS_PATH, "query_string": b"", "headers": ()}
 )
@@ -378,10 +380,18 @@ class PassThroughLiveUpstream:
 
 
 @dataclass(frozen=True, slots=True)
+class ForwardedLiveCreate:
+    body: Mapping[str, object]
+    litellm_params: Mapping[str, object]
+    headers: Mapping[str, str]
+
+
+@dataclass(frozen=True, slots=True)
 class _PassThroughLiveSession:
     session_id: str
     model: str
     upstream: PassThroughLiveUpstream
+    attribution: Mapping[str, object]
 
 
 async def _passthrough_upstream(upstream: PassThroughLiveUpstream) -> LiveUpstream | None:
@@ -395,22 +405,80 @@ async def _passthrough_upstream(upstream: PassThroughLiveUpstream) -> LiveUpstre
     )
 
 
-async def _meter_passthrough(
-    client: SidebandClientWebSocket,
-    session: _PassThroughLiveSession,
-    user_api_key_dict: UserAPIKeyAuth,
-    attach: LiveAttach,
-) -> None:
-    """The create already passed the pass-through's own checks, so no guardrail or limit turns this sideband away."""
-    import litellm
+def _sideband_request(create: ForwardedLiveCreate) -> Request:
+    from litellm.proxy.litellm_pre_call_utils import without_credential_headers
+
+    headers: Final = tuple(
+        (name.encode("latin-1"), value.encode("latin-1"))
+        for name, value in without_credential_headers(create.headers).items()
+    )
+    return Request({**_SIDEBAND_REQUEST_SCOPE, "headers": headers})
+
+
+def _create_metadata(create: ForwardedLiveCreate) -> Mapping[str, object]:
+    metadata: Final = as_str_mapping(create.litellm_params.get("metadata")) or {}
+    return {key: value for key, value in metadata.items() if key not in _UNPRICED_METADATA_FIELDS}
+
+
+async def _meter_attribution(
+    create: ForwardedLiveCreate, model: str, user_api_key_dict: UserAPIKeyAuth
+) -> Mapping[str, object]:
     from litellm.proxy.litellm_pre_call_utils import (
         add_litellm_data_to_request,  # pyright: ignore[reportUnknownVariableType]  # untyped dict params
     )
     from litellm.proxy.proxy_server import (
-        _mark_realtime_session_holding_no_slot,  # pyright: ignore[reportPrivateUsage]  # the slot marker Live sidebands set
         general_settings,  # pyright: ignore[reportUnknownVariableType]  # untyped proxy settings dict
         proxy_config,
         version,
+    )
+
+    tags: Final = create.litellm_params.get("tags")
+    attribution: Final = (
+        as_str_mapping(
+            await add_litellm_data_to_request(  # pyright: ignore[reportUnknownArgumentType]  # returns an untyped dict
+                data={
+                    **create.body,
+                    **({} if tags is None else {"tags": tags}),
+                    "metadata": dict(_create_metadata(create)),
+                    "model": model,
+                    "litellm_call_id": str(uuid.uuid4()),
+                },
+                request=_sideband_request(create),
+                general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # untyped proxy settings dict
+                user_api_key_dict=user_api_key_dict.model_copy(update={"budget_reservation": None}),
+                version=version,
+                proxy_config=proxy_config,
+                route_type="_arealtime",
+            )
+        )
+        or {}
+    )
+    return {
+        key: value
+        for key, value in attribution.items()
+        if key in _ATTRIBUTION_BODY_FIELDS or (key not in create.body and key != "tags")
+    }
+
+
+def _caused_by_the_caller(error: Exception) -> bool:
+    match error:
+        case HTTPException(status_code=status_code):
+            return 400 <= status_code < 500
+        case ProxyException(code=code):
+            return code.startswith("4")
+        case ValueError():
+            return True
+        case _:
+            return False
+
+
+async def _meter_passthrough(
+    client: SidebandClientWebSocket, session: _PassThroughLiveSession, attach: LiveAttach
+) -> None:
+    """The create already passed the pass-through's own checks, so no guardrail or limit turns this sideband away."""
+    import litellm
+    from litellm.proxy.proxy_server import (
+        _mark_realtime_session_holding_no_slot,  # pyright: ignore[reportPrivateUsage]  # the slot marker Live sidebands set
     )
 
     upstream: Final = await _passthrough_upstream(session.upstream)
@@ -418,29 +486,16 @@ async def _meter_passthrough(
         await client.close(code=1011, reason="The OpenAI pass-through has no credential to join this session with")
         return
     try:
-        attribution: Final = (
-            as_str_mapping(
-                await add_litellm_data_to_request(  # pyright: ignore[reportUnknownArgumentType]  # returns an untyped dict
-                    data={"model": session.model, "litellm_call_id": str(uuid.uuid4())},
-                    request=Request(dict(_SIDEBAND_REQUEST_SCOPE)),
-                    general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # untyped proxy settings dict
-                    user_api_key_dict=user_api_key_dict.model_copy(update={"budget_reservation": None}),
-                    version=version,
-                    proxy_config=proxy_config,
-                    route_type="_arealtime",
-                )
-            )
-            or {}
-        )
         logging_obj, call_data = litellm.utils.function_setup(
             "_arealtime",
             litellm.utils.Rules(),
             datetime.now(),  # noqa: DTZ005  # naive to match the logging pipeline start_time
             is_async_call=True,
             **{
-                **attribution,
+                **session.attribution,
+                "litellm_call_id": str(uuid.uuid4()),
                 "metadata": {
-                    **(as_str_mapping(attribution.get("metadata")) or {}),
+                    **(as_str_mapping(session.attribution.get("metadata")) or {}),
                     "model_group": session.model,
                     "deployment": f"openai/{session.model}",
                     INTERNAL_CALL_ORIGIN_METADATA_KEY: LIVE_PASSTHROUGH_METER_CALL_ORIGIN,
@@ -489,9 +544,18 @@ async def _end_unmetered_passthrough_session(session_id: str, upstream: PassThro
     )
 
 
+def _left_running(response: Response, session_id: str) -> Response:
+    verbose_proxy_logger.warning(
+        "The proxy could not join Live session %s, created through the OpenAI pass-through, to meter it, so the "
+        "session runs and its seconds are on no key",
+        session_id,
+    )
+    return response
+
+
 async def metered_passthrough_live_session(
     response: Response,
-    forwarded_body: Mapping[str, object],
+    create: ForwardedLiveCreate,
     user_api_key_dict: UserAPIKeyAuth,
     upstream: PassThroughLiveUpstream,
 ) -> Response:
@@ -506,18 +570,32 @@ async def metered_passthrough_live_session(
     created: Final = _created_session(bytes(response.body))
     if created is None:
         return response
-    model: Final = _passthrough_session_model(forwarded_body, created[1])
+    model: Final = _passthrough_session_model(create.body, created[1])
     if model is None:
         run_detached(_end_unmetered_passthrough_session(created[2], upstream))
         raise HTTPException(status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE, detail=_UNMETERED_SESSION_DETAIL)
-    session: Final = _PassThroughLiveSession(session_id=created[2], model=model, upstream=upstream)
+    try:
+        attribution: Final = await _meter_attribution(create, model, user_api_key_dict)
+    except Exception as error:  # noqa: BLE001  # any refusal of the create's own data ends the session below
+        if not _caused_by_the_caller(error):
+            verbose_proxy_logger.exception("The proxy could not attribute Live session %s to its caller", created[2])
+            return _left_running(response, created[2])
+        verbose_proxy_logger.warning(
+            "The proxy refused to meter Live session %s for the caller's own request data: %s", created[2], error
+        )
+        run_detached(_end_unmetered_passthrough_session(created[2], upstream))
+        raise HTTPException(
+            status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE, detail=_UNMETERED_SESSION_DETAIL
+        ) from None
+    session: Final = _PassThroughLiveSession(
+        session_id=created[2], model=model, upstream=upstream, attribution=attribution
+    )
     if await join_sideband(
         _LIVE_SESSIONS_PATH,
         session.session_id,
         lambda client, metered_seconds: _meter_passthrough(
             client,
             session,
-            user_api_key_dict,
             LiveAttach(
                 session_id=session.session_id,
                 metered=True,
@@ -529,12 +607,7 @@ async def metered_passthrough_live_session(
         joins_on_session_event=True,
     ):
         return response
-    verbose_proxy_logger.warning(
-        "The proxy could not join Live session %s, created through the OpenAI pass-through, to meter it, so the "
-        "session runs and its seconds are on no key",
-        session.session_id,
-    )
-    return response
+    return _left_running(response, session.session_id)
 
 
 @router.websocket("/v1/live/sessions/{session_id}/attach")
