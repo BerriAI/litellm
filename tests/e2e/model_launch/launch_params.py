@@ -87,3 +87,10 @@ def register(proxy: ProxyClient, resources: ResourceManager, model: str, provide
     model_id: Final = proxy.create_model(name, deployment_params(model, provider_route))
     resources.defer(lambda: proxy.delete_model(model_id))
     return name
+
+
+def register_switch(proxy: ProxyClient, resources: ResourceManager, switch: Switch) -> tuple[str, str]:
+    return (
+        register(proxy, resources, switch.writer, switch.writer_route),
+        register(proxy, resources, switch.reader, switch.reader_route),
+    )

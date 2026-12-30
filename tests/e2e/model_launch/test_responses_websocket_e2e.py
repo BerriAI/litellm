@@ -14,7 +14,7 @@ from lifecycle import ResourceManager
 from llm_translation.sdk_clients import SdkClients
 from model_launch.conversations import assert_agent_finishes
 from model_launch.launch_models import LAUNCH_MODELS, LAUNCH_ROUTES, LaunchRoute, Switch
-from model_launch.launch_params import launches, register, switches
+from model_launch.launch_params import launches, register, register_switch, switches
 from model_launch.replayed_history import (
     hold_responses_websocket_conversation,
     hold_responses_websocket_conversation_on_a_new_socket,
@@ -51,13 +51,6 @@ def _another_group_on_the_same_socket(_switch: Switch) -> str:
     )
 
 
-def _register_both(proxy: ProxyClient, resources: ResourceManager, switch: Switch) -> tuple[str, str]:
-    return (
-        register(proxy, resources, switch.writer, switch.writer_route),
-        register(proxy, resources, switch.reader, switch.reader_route),
-    )
-
-
 class TestResponsesWebSocket:
     @launches(Route.RESPONSES, Mode.WEBSOCKET, only=MANAGED_SOCKET_ROUTES)
     def test_responses_websocket_conversation_on_previous_response_id(
@@ -70,7 +63,7 @@ class TestResponsesWebSocket:
     def test_responses_websocket_conversation_continues_on_a_socket_for_another_model(
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, switch: Switch
     ) -> None:
-        writer, reader = _register_both(proxy, resources, switch)
+        writer, reader = register_switch(proxy, resources, switch)
         assert_agent_finishes(
             lambda: hold_responses_websocket_conversation_on_a_new_socket(sdk.openai(resources.key()), writer, reader)
         )
@@ -79,7 +72,7 @@ class TestResponsesWebSocket:
     def test_responses_websocket_conversation_switches_model_on_the_same_socket(
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, switch: Switch
     ) -> None:
-        writer, reader = _register_both(proxy, resources, switch)
+        writer, reader = register_switch(proxy, resources, switch)
         assert_agent_finishes(
             lambda: hold_responses_websocket_conversation_on_the_same_socket(
                 sdk.openai(resources.key()), writer, reader
