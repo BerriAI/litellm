@@ -189,13 +189,17 @@ def test_server_span_of_a_request_that_failed_auth_or_parsing_stays_a_proxy_exce
     assert server.get("status_code") == _ERROR
 
 
-def _assert_server_span_describes_the_response(rig: Rig, path: str, model: str, text: str, client_message: str) -> None:
+def _prompt(path: str, text: str) -> Mapping[str, JsonValue]:
+    if path == "/v1/responses":
+        return {"input": text}
+    return {"messages": [{"role": "user", "content": text}], "max_tokens": 16}
+
+
+def _assert_server_span_describes_the_response(
+    rig: Rig, path: str, body: Mapping[str, JsonValue], client_message: str
+) -> None:
     trace_id: Final = uuid.uuid4().hex
-    messages: Final[JsonValue] = [{"role": "user", "content": text}]
-    prompt: Final[Mapping[str, JsonValue]] = (
-        {"input": text} if path == "/v1/responses" else {"messages": messages, "max_tokens": 16}
-    )
-    response: Final = rig.proxy.request("POST", path, {"model": model, **prompt}, headers=_trace_headers(trace_id))
+    response: Final = rig.proxy.request("POST", path, body, headers=_trace_headers(trace_id))
     assert response.status_code == 400, response.text
     assert client_message in response.json()["error"]["message"]
     server: Final = _server_span(
@@ -222,9 +226,15 @@ def _assert_server_span_describes_the_response(rig: Rig, path: str, model: str, 
 def test_server_span_of_a_proxy_refusal_describes_what_the_client_got(
     rig: Rig, path: str, model: str, text: str, client_message: str
 ) -> None:
-    _assert_server_span_describes_the_response(rig, path, model, text, client_message)
+    _assert_server_span_describes_the_response(rig, path, {"model": model, **_prompt(path, text)}, client_message)
 
 
 @pytest.mark.parametrize("path", ("/v1/chat/completions", "/v1/responses"))
 def test_server_span_of_an_error_a_callback_replaced_describes_what_the_client_got(rig: Rig, path: str) -> None:
-    _assert_server_span_describes_the_response(rig, path, "status-429", _REPLACED, "Request blocked by policy")
+    body: Final[Mapping[str, JsonValue]] = {"model": "status-429", **_prompt(path, _REPLACED)}
+    _assert_server_span_describes_the_response(rig, path, body, "Request blocked by policy")
+
+
+def test_server_span_of_a_request_litellm_refused_before_the_provider_does_not_blame_the_provider(rig: Rig) -> None:
+    body: Final[Mapping[str, JsonValue]] = {"model": "status-429", "messages": [{"content": "no role"}]}
+    _assert_server_span_describes_the_response(rig, "/v1/chat/completions", body, "role")

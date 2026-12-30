@@ -22,6 +22,8 @@ from types import MappingProxyType
 from typing import Final, Literal, NoReturn
 from unittest.mock import patch
 
+import httpx
+import openai
 import pytest
 from fastapi import HTTPException
 
@@ -1701,6 +1703,7 @@ def _answered_server_span(
     passed_auth: bool = True,
     replacement: HTTPException | None = None,
     returned_by_route: bool = False,
+    reached_provider: bool = True,
 ) -> tuple[ReadableSpan, ProxyException]:
     """The server span and client-facing error after ``original`` fails a request, through the proxy's real error path."""
     logger, exporter = _logger()
@@ -1709,18 +1712,19 @@ def _answered_server_span(
     auth: Final = UserAPIKeyAuth()
 
     hooks: Final = ProxyLogging(user_api_key_cache=DualCache())
+    data: Final = {"first_api_call_start_time": datetime.now(timezone.utc)} if reached_provider else {}
 
     async def fail() -> ProxyException:
         try:
             raise original
         except Exception as error:
             if returned_by_route:
-                await hooks.post_call_failure_hook(user_api_key_dict=auth, original_exception=error, request_data={})
+                await hooks.post_call_failure_hook(user_api_key_dict=auth, original_exception=error, request_data=data)
                 unraised: Final = ProxyException(message=str(error), type="error", param=None, code=529)
                 logger.record_error_attributes_on_span(server, unraised, 529)
                 return unraised
             with pytest.raises(ProxyException) as raised:
-                await ProxyBaseLLMRequestProcessing(data={}).handle_llm_api_exception(
+                await ProxyBaseLLMRequestProcessing(data=data).handle_llm_api_exception(
                     e=error, user_api_key_dict=auth, proxy_logging_obj=hooks
                 )
         logger.record_error_attributes_on_span(server, raised.value, int(raised.value.code))
@@ -1758,22 +1762,49 @@ def test_server_span_keeps_the_provider_error_class_once_auth_passed(
     assert span.attributes["error.message"] == answered.message
 
 
-def test_server_span_no_hook_stamped_describes_the_error_the_handler_got() -> None:
+def test_server_span_the_hook_did_not_stamp_describes_the_error_the_handler_got() -> None:
     logger, exporter = _logger()
-    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    hooked: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    unstamped: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(hooked)
+    auth: Final = UserAPIKeyAuth()
+    original: Final = BaseLLMException(status_code=429, message="slow down")
     answered: Final = ProxyException(message="slow down", type="error", param=None, code=429)
-    answered.__cause__ = RateLimitError(message="slow down", llm_provider="openai", model="gpt-5.4-nano")
+    answered.__cause__ = original
     with capture_request_auth(RequestAuthSlot()):
-        set_request_auth(UserAPIKeyAuth())
-        logger.record_error_attributes_on_span(server, answered, 429)
-    server.end()
+        set_request_auth(auth)
+        asyncio.run(
+            logger.async_post_call_failure_hook(request_data={}, original_exception=original, user_api_key_dict=auth)
+        )
+        logger.record_error_attributes_on_span(unstamped, answered, 429)
+    unstamped.end()
     (span,) = exporter.get_finished_spans()
     assert (span.attributes["error.type"], span.attributes["error.message"]) == ("ProxyException", "slow down")
 
 
-def test_server_span_keeps_a_provider_error_litellm_did_not_map() -> None:
-    span, _ = _answered_server_span(BaseLLMException(status_code=404, message="no such file"))
-    assert span.attributes["error.type"] == "BaseLLMException"
+@pytest.mark.parametrize(
+    "original",
+    (
+        BaseLLMException(status_code=404, message="no such file"),
+        openai.NotFoundError(
+            "no such file", response=httpx.Response(404, request=httpx.Request("GET", "https://x")), body=None
+        ),
+    ),
+)
+def test_server_span_keeps_a_provider_error_litellm_did_not_map(original: Exception) -> None:
+    span, _ = _answered_server_span(original, reached_provider=False)
+    assert span.attributes["error.type"] == type(original).__name__
+
+
+@pytest.mark.parametrize("returned_by_route", (True, False))
+def test_server_span_of_a_refusal_before_the_provider_call_does_not_blame_the_provider(returned_by_route: bool) -> None:
+    span, answered = _answered_server_span(
+        RateLimitError(message="Model rate limit exceeded", llm_provider="openai", model="gpt-5.4-nano"),
+        returned_by_route=returned_by_route,
+        reached_provider=False,
+    )
+    assert span.attributes["error.type"] == "ProxyException"
+    assert span.attributes["error.message"] == answered.message
 
 
 def _guardrail_block() -> HTTPException:

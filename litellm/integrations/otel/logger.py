@@ -162,18 +162,32 @@ def _span_error_from_exception(
     )
 
 
-def _wraps_provider_error(exception: "Exception | None") -> bool:
-    """Whether ``exception`` answers a provider's error, rather than a proxy refusal or a callback's replacement.
-    A route that returns its error response without raising leaves the original as the exception being handled."""
+_PROVIDER_FAILURE_ATTRIBUTE: Final = "litellm_otel_provider_failure"
+
+
+def _is_provider_failure(exception: Exception, request_data: Mapping[str, object]) -> bool:
+    """Whether the provider itself failed the request. LiteLLM raises its own exception types for its own
+    refusals too, so one of those counts only once the request was handed to a provider."""
     from fastapi import HTTPException
     from openai import OpenAIError
 
+    from litellm.exceptions import LITELLM_EXCEPTION_TYPES
     from litellm.llms.base_llm.chat.transformation import BaseLLMException
 
+    if isinstance(exception, HTTPException) or not isinstance(exception, (OpenAIError, BaseLLMException)):
+        return False
+    return not isinstance(exception, tuple(LITELLM_EXCEPTION_TYPES)) or isinstance(
+        request_data.get("first_api_call_start_time"), datetime
+    )
+
+
+def _answers_provider_failure(exception: "Exception | None") -> bool:
+    """Whether ``exception`` was built around an error the failure hook marked as the provider's.
+    A route that returns its error response without raising leaves that error as the one being handled."""
     if exception is None:
         return False
     answered: Final = exception.__cause__ or exception.__context__ or sys.exc_info()[1]
-    return isinstance(answered, (OpenAIError, BaseLLMException)) and not isinstance(answered, HTTPException)
+    return getattr(answered, _PROVIDER_FAILURE_ATTRIBUTE, False) is True
 
 
 # Any callback whose class belongs to one of these modules is "the OTel
@@ -1035,7 +1049,7 @@ class OpenTelemetryV2(CustomLogger):
         if span is None or not is_recordable_span(span):
             return
         already_stamped: Final = Error.TYPE in (getattr(span, "attributes", None) or ())
-        if already_stamped and REQUEST_AUTH.get() is not None and _wraps_provider_error(exception):
+        if already_stamped and REQUEST_AUTH.get() is not None and _answers_provider_failure(exception):
             span.set_attribute(LiteLLMError.CODE, str(status_code))
             return
         stamp_error(
@@ -1070,6 +1084,8 @@ class OpenTelemetryV2(CustomLogger):
         span: Final = mcp_message_transport_span() or request_root_span() or user_api_key_dict.parent_otel_span
         if span is None or not is_recordable_span(span) or nested_failure_spares_request_span():
             return
+        if _is_provider_failure(original_exception, request_data):
+            setattr(original_exception, _PROVIDER_FAILURE_ATTRIBUTE, True)
         stamp_error(
             span,
             _span_error_from_exception(
