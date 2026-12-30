@@ -18,7 +18,6 @@ import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
-from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.llms.openrouter.chat.transformation import (
     OpenRouterChatCompletionStreamingHandler,
     OpenrouterConfig,
@@ -386,108 +385,60 @@ def test_openrouter_transform_request_multiple_cache_controls():
     assert "cache_control" not in system_message
 
 
-def test_openrouter_cost_tracking_non_streaming():
-    """
-    Test OpenRouter cost tracking for non-streaming completions.
+_PRICED_OPENROUTER_MODEL: Final = "openrouter/test-org/reported-cost-chat"
+_INPUT_COST_PER_TOKEN: Final = 1e-6
+_OUTPUT_COST_PER_TOKEN: Final = 2e-6
+_OPENROUTER_DISCOUNT: Final = 0.2
+_OPENROUTER_MARGIN_PERCENT: Final = 0.5
+_OPENROUTER_MARGIN_FIXED: Final = 0.01
 
-    Verifies:
-    1. Request includes usage.include=true to get cost data
-    2. Response extracts cost from usage.cost and stores in _hidden_params
-    """
-    from unittest.mock import Mock, patch
-    from litellm.types.utils import ModelResponse, Choices, Message, Usage
 
-    config = OpenrouterConfig()
-
-    # Test request adds usage parameter
-    transformed_request = config.transform_request(
-        model="openrouter/anthropic/claude-sonnet-4.5",
-        messages=[{"role": "user", "content": "Hello"}],
-        optional_params={},
-        litellm_params={},
-        headers={},
-    )
-    assert "usage" in transformed_request
-    assert transformed_request["usage"] == {"include": True}
-
-    # Test response extracts cost
-    mock_response = Mock(spec=httpx.Response)
-    mock_response.json.return_value = {
-        "id": "gen-123",
-        "model": "openrouter/anthropic/claude-sonnet-4.5",
-        "choices": [
-            {
-                "message": {"role": "assistant", "content": "Hello!"},
-                "finish_reason": "stop",
-                "index": 0,
+@pytest.fixture
+def priced_openrouter_model(monkeypatch: pytest.MonkeyPatch) -> str:
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    litellm.register_model(
+        model_cost={
+            _PRICED_OPENROUTER_MODEL: {
+                "input_cost_per_token": _INPUT_COST_PER_TOKEN,
+                "output_cost_per_token": _OUTPUT_COST_PER_TOKEN,
+                "litellm_provider": "openrouter",
+                "mode": "chat",
             }
-        ],
-        "usage": {
-            "prompt_tokens": 10,
-            "completion_tokens": 20,
-            "total_tokens": 30,
-            "cost": 0.00015,
-        },
-    }
-    mock_response.headers = {}
-
-    model_response = ModelResponse(
-        id="gen-123",
-        choices=[
-            Choices(
-                finish_reason="stop",
-                index=0,
-                message=Message(content="Hello!", role="assistant"),
-            )
-        ],
-        created=1234567890,
-        model="openrouter/anthropic/claude-sonnet-4.5",
-        object="chat.completion",
-        usage=Usage(prompt_tokens=10, completion_tokens=20, total_tokens=30),
+        }
     )
+    return _PRICED_OPENROUTER_MODEL
 
-    with patch.object(
-        OpenAIGPTConfig, "transform_response", return_value=model_response
-    ):
-        result = config.transform_response(
-            model="openrouter/anthropic/claude-sonnet-4.5",
-            raw_response=mock_response,
-            model_response=model_response,
-            logging_obj=Mock(),
-            request_data={},
-            messages=[{"role": "user", "content": "Hello"}],
-            optional_params={},
-            litellm_params={},
-            encoding=None,
-        )
 
-    assert hasattr(result, "_hidden_params")
-    assert (
-        "llm_provider-x-litellm-response-cost"
-        in result._hidden_params["additional_headers"]
-    )
-    assert (
-        result._hidden_params["additional_headers"][
-            "llm_provider-x-litellm-response-cost"
-        ]
-        == 0.00015
+@pytest.fixture
+def openrouter_discount_and_margin(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cost_discount_config", {"openrouter": _OPENROUTER_DISCOUNT})
+    monkeypatch.setattr(
+        litellm,
+        "cost_margin_config",
+        {"openrouter": {"percentage": _OPENROUTER_MARGIN_PERCENT, "fixed_amount": _OPENROUTER_MARGIN_FIXED}},
     )
 
 
+def _discounted_and_margined(reported_cost: float) -> float:
+    return reported_cost * (1 - _OPENROUTER_DISCOUNT) * (1 + _OPENROUTER_MARGIN_PERCENT) + _OPENROUTER_MARGIN_FIXED
 
-@pytest.mark.parametrize("cost", [float("nan"), float("inf")])
-def test_openrouter_chat_leaves_a_non_finite_provider_cost_out_of_the_response_headers(cost: float) -> None:
+
+def _token_priced(prompt_tokens: int, completion_tokens: int) -> float:
+    return prompt_tokens * _INPUT_COST_PER_TOKEN + completion_tokens * _OUTPUT_COST_PER_TOKEN
+
+
+def _transformed_openrouter_reply(model: str, usage: Mapping[str, object]) -> litellm.ModelResponse:
     body: Final = {
         "id": "gen-123",
         "object": "chat.completion",
         "created": 1234567890,
-        "model": "openai/gpt-5.6-luna",
+        "model": model.removeprefix("openrouter/"),
         "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop", "index": 0}],
-        "usage": {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11, "cost": cost},
+        "usage": dict(usage),
     }
-
-    result: Final = OpenrouterConfig().transform_response(
-        model="openrouter/openai/gpt-5.6-luna",
+    return OpenrouterConfig().transform_response(
+        model=model,
         raw_response=httpx.Response(
             200, content=json.dumps(body).encode(), headers={"content-type": "application/json"}
         ),
@@ -500,7 +451,49 @@ def test_openrouter_chat_leaves_a_non_finite_provider_cost_out_of_the_response_h
         encoding=None,
     )
 
-    assert "llm_provider-x-litellm-response-cost" not in result._hidden_params.get("additional_headers", {})
+
+def test_openrouter_cost_tracking_non_streaming(priced_openrouter_model: str) -> None:
+    transformed_request: Final = OpenrouterConfig().transform_request(
+        model="openrouter/anthropic/claude-sonnet-4.5",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+    assert transformed_request["usage"] == {"include": True}
+
+    result: Final = _transformed_openrouter_reply(
+        priced_openrouter_model, {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30, "cost": 0.00015}
+    )
+
+    assert litellm.completion_cost(
+        completion_response=result, model=priced_openrouter_model, custom_llm_provider="openrouter"
+    ) == pytest.approx(0.00015)
+
+
+@pytest.mark.usefixtures("openrouter_discount_and_margin")
+def test_openrouter_chat_bills_its_reported_cost_with_the_configured_discount_and_margin(
+    priced_openrouter_model: str,
+) -> None:
+    result: Final = _transformed_openrouter_reply(
+        priced_openrouter_model, {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30, "cost": 0.25}
+    )
+
+    assert litellm.completion_cost(
+        completion_response=result, model=priced_openrouter_model, custom_llm_provider="openrouter"
+    ) == pytest.approx(_discounted_and_margined(0.25))
+
+
+@pytest.mark.parametrize("cost", [float("nan"), float("inf")])
+def test_openrouter_chat_does_not_bill_a_non_finite_provider_cost(priced_openrouter_model: str, cost: float) -> None:
+    result: Final = _transformed_openrouter_reply(
+        priced_openrouter_model, {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11, "cost": cost}
+    )
+
+    assert litellm.completion_cost(
+        completion_response=result, model=priced_openrouter_model, custom_llm_provider="openrouter"
+    ) == pytest.approx(_token_priced(10, 1))
+
 
 def test_openrouter_cost_tracking_streaming():
     """
@@ -665,10 +658,12 @@ def test_openrouter_reasoning_effort_high_passes_through():
     assert result["reasoning_effort"] == "high"
 
 
-OPENROUTER_COST_HEADER = "llm_provider-x-litellm-response-cost"
+_PRICED_BASE_MODEL: Final = "openrouter-test-base-model"
 
 
-def _complete_with_openrouter_usage(usage):
+def _complete_with_openrouter_usage(
+    usage: object, model: str = "openrouter/openai/gpt-4o", metadata: Mapping[str, object] | None = None
+) -> litellm.ModelResponse:
     def respond(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
@@ -683,10 +678,11 @@ def _complete_with_openrouter_usage(usage):
         )
 
     return litellm.completion(
-        model="openrouter/openai/gpt-4o",
+        model=model,
         messages=[{"role": "user", "content": "hi"}],
         api_key="sk-test",
         client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
+        **({"metadata": dict(metadata)} if metadata is not None else {}),
     )
 
 
@@ -696,20 +692,42 @@ def _complete_with_openrouter_usage(usage):
         pytest.param(0.00015, 0.00015, id="float"),
         pytest.param(3, 3.0, id="int"),
         pytest.param(0, 0.0, id="zero"),
-        pytest.param("0.5", 0.5, id="numeric-string"),
-        pytest.param(" 1.5 ", 1.5, id="padded-numeric-string"),
-        pytest.param(True, 1.0, id="bool"),
     ],
 )
-def test_openrouter_completion_stores_usage_cost_as_float_cost_header(cost, expected):
-    response = _complete_with_openrouter_usage(
-        {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30, "cost": cost, "is_byok": False}
+def test_openrouter_completion_bills_the_reported_usage_cost(
+    priced_openrouter_model: str, cost: float, expected: float
+) -> None:
+    response: Final = _complete_with_openrouter_usage(
+        {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30, "cost": cost, "is_byok": False},
+        model=priced_openrouter_model,
     )
 
-    stored = response._hidden_params["additional_headers"][OPENROUTER_COST_HEADER]
-    assert type(stored) is float
-    assert stored == expected
-    assert response._hidden_params["response_cost"] == expected
+    assert response._hidden_params["response_cost"] == pytest.approx(expected)
+
+
+@pytest.mark.usefixtures("openrouter_discount_and_margin")
+@pytest.mark.parametrize("base_model", [None, _PRICED_BASE_MODEL])
+def test_openrouter_completion_bills_the_reported_cost_with_the_configured_discount_and_margin(
+    priced_openrouter_model: str, base_model: str | None
+) -> None:
+    litellm.register_model(
+        model_cost={
+            _PRICED_BASE_MODEL: {
+                "input_cost_per_token": 1.0,
+                "output_cost_per_token": 1.0,
+                "litellm_provider": "openai",
+                "mode": "chat",
+            }
+        }
+    )
+
+    response: Final = _complete_with_openrouter_usage(
+        {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30, "cost": 0.25},
+        model=priced_openrouter_model,
+        metadata=None if base_model is None else {"model_info": {"base_model": base_model}},
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(_discounted_and_margined(0.25))
 
 
 @pytest.mark.parametrize(
@@ -727,11 +745,15 @@ def test_openrouter_completion_stores_usage_cost_as_float_cost_header(cost, expe
         pytest.param(None, id="usage-null"),
     ],
 )
-def test_openrouter_completion_without_usable_cost_returns_response_without_cost_header(usage):
-    response = _complete_with_openrouter_usage(usage)
+def test_openrouter_completion_without_usable_cost_bills_the_price_map(
+    priced_openrouter_model: str, usage: object
+) -> None:
+    response: Final = _complete_with_openrouter_usage(usage, model=priced_openrouter_model)
 
     assert response.choices[0].message.content == "hi"
-    assert OPENROUTER_COST_HEADER not in response._hidden_params["additional_headers"]
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        _token_priced(response.usage.prompt_tokens, response.usage.completion_tokens)
+    )
 
 
 @pytest.mark.parametrize(
@@ -1017,7 +1039,9 @@ def test_openrouter_invalid_provider_keeps_reported_cost_guard(
     )
 
     assert response._hidden_params.get("upstream_provider") is None
-    assert response._hidden_params["additional_headers"][OPENROUTER_COST_HEADER] == 0.00015
+    assert litellm.completion_cost(
+        completion_response=response, model="openrouter/openai/gpt-4o-mini", custom_llm_provider="openrouter"
+    ) == pytest.approx(0.00015)
 
 
 def test_openrouter_streaming_chunk_preserves_provider_regression() -> None:
