@@ -32,6 +32,7 @@ cannot drift without a test failure.
 import base64
 import json
 import logging
+import os
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -722,6 +723,45 @@ async def test_create__fallback_body_custom_llm_provider(harness):
 
     payload = harness.acreate_kwargs()
     assert payload["custom_llm_provider"] == "bedrock"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("custom_llm_provider", [123, ["openai"]])
+async def test_create__fallback_non_string_custom_llm_provider_400(harness, custom_llm_provider):
+    set_body(
+        harness,
+        {
+            "input_file_id": "file-plain",
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+            "custom_llm_provider": custom_llm_provider,
+        },
+    )
+
+    with pytest.raises(ProxyException) as exc:
+        await call_create(harness)
+
+    assert exc.value.code == "400"
+    harness.litellm_acreate.assert_not_called()
+    harness.router_acreate.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create__model_route_ignores_a_non_string_custom_llm_provider(harness):
+    set_body(
+        harness,
+        {
+            "input_file_id": "file-plain",
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+            "custom_llm_provider": 123,
+        },
+    )
+
+    await call_create(harness, headers={"x-litellm-model": "vertex-model"})
+
+    harness.creds_resolver.assert_called_once_with("vertex-model", form="with_provider")
+    assert harness.acreate_kwargs()["custom_llm_provider"] == "vertex_ai"
 
 
 # =========================================================================== #
@@ -1463,6 +1503,75 @@ async def test_create__registers_ownership_for_creator(harness, openai_env_creds
     resp = await call_create(harness, user=TEAM_A_KEY)
 
     assert_ownership_registered_for_team_a(prisma_client, resp.id)
+
+
+@pytest.mark.asyncio
+async def test_create__provider_fallback_cancels_the_provider_batch_when_its_row_cannot_be_saved(
+    harness, openai_env_creds, monkeypatch
+):
+    from prisma.errors import DataError
+
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    set_body(harness, {"input_file_id": "file-plain", "endpoint": "/v1/chat/completions", "completion_window": "24h"})
+    prisma_client = install_managed_files_hook(harness)
+    prisma_client.db.litellm_managedobjecttable.upsert.side_effect = DataError(
+        data={"user_facing_error": {"message": "simulated DB write failure"}}
+    )
+    cancel_route = harness.upstream.post("https://api.openai.com/v1/batches/batch-provider-id/cancel").respond(
+        200, json=make_batch(status="cancelling").model_dump()
+    )
+
+    with pytest.raises(ProxyException) as exc:
+        await call_create(harness, user=TEAM_A_KEY)
+
+    assert cancel_route.call_count == 1
+    assert cancel_route.calls.last.request.headers["authorization"] == f"Bearer {os.environ['OPENAI_API_KEY']}"
+    assert (exc.value.code, exc.value.message) == (
+        "500",
+        "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request.",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"input_file_id": encode_file_id_with_model("file-plain", "my-vllm")},
+        {"input_file_id": "file-plain", "model": "my-vllm"},
+    ],
+    ids=["model-encoded-file-id", "model-param"],
+)
+@pytest.mark.parametrize(
+    "provider_batch_id",
+    ["batch-provider-id", encode_file_id_with_model("batch-of-another-model", "azure/gpt-4o", id_type="batch")],
+    ids=["plain-id", "id-encoded-with-another-model"],
+)
+async def test_create__model_routed_batch_is_cancelled_on_its_model_when_its_row_cannot_be_saved(
+    harness, body, provider_batch_id
+):
+    from prisma.errors import DataError
+
+    harness.upstream_files_route.respond(200, json={"object": "list", "data": []})
+    set_body(harness, {**body, "endpoint": "/v1/chat/completions", "completion_window": "24h"})
+    harness.litellm_acreate.return_value = make_batch(id=provider_batch_id)
+    prisma_client = install_managed_files_hook(harness)
+    prisma_client.db.litellm_managedobjecttable.upsert.side_effect = DataError(
+        data={"user_facing_error": {"message": "simulated DB write failure"}}
+    )
+    cancel_route = harness.upstream.post(f"{CREDS['my-vllm']['api_base']}/batches/{provider_batch_id}/cancel").respond(
+        200, json=make_batch(id=provider_batch_id, status="cancelling").model_dump()
+    )
+
+    with pytest.raises(ProxyException) as exc:
+        await call_create(harness)
+
+    assert cancel_route.call_count == 1
+    assert cancel_route.calls.last.request.headers["authorization"] == f"Bearer {CREDS['my-vllm']['api_key']}"
+    assert (exc.value.code, exc.value.message) == (
+        "500",
+        "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request.",
+    )
 
 
 @pytest.mark.asyncio

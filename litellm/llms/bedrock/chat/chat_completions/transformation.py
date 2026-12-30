@@ -48,6 +48,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_row_rejects_sampling_params,
     bedrock_row_rejects_stop_sequences,
     bedrock_runtime_chat_completions_serves_reasoning_inline,
+    bedrock_runtime_chat_completions_service_tiers,
     bedrock_unknown_reasoning_effort_message,
     resolve_bedrock_service_tier,
     split_bedrock_region_path,
@@ -562,7 +563,9 @@ class AmazonBedrockRuntimeChatCompletionsConfig(OpenAILikeChatConfig):
                 drop_params_gated=True,
             )
         rejected_stop: Final = frozenset(("stop",)) if bedrock_rejects_stop_sequences(model) else frozenset[str]()
-        tier: Final = resolve_bedrock_service_tier(mapped.get("service_tier"), model, drop_params)
+        tier: Final = resolve_bedrock_service_tier(
+            mapped.get("service_tier"), model, drop_params, bedrock_runtime_chat_completions_service_tiers(model)
+        )
         return dict(
             without_refused_reasoning_effort(
                 model,

@@ -14,7 +14,7 @@ from pydantic import ConfigDict, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
-from litellm._internal_context import nested_failure_spares_request_span
+from litellm._internal_context import is_tool_error_answered_to_model, nested_failure_spares_request_span
 from litellm._logging import verbose_logger
 from litellm.constants import FAILED_PROMPT_TOKEN_ESTIMATE_KEY, KUBERNETES_POD_ROUTING_KEY, REDACTED_BY_LITELLM
 from litellm.integrations._types.open_inference import (
@@ -36,7 +36,7 @@ from litellm.integrations.otel.mappers.utils import MessageToolCall, drop_none
 from litellm.integrations.otel.model.baggage import promoted_metadata
 from litellm.integrations.otel.model.db_endpoint import db_span_attributes
 from litellm.integrations.otel.model.metadata import flatten_metadata
-from litellm.integrations.otel.model.semconv import LiteLLM, Metric, MetricBuckets
+from litellm.integrations.otel.model.semconv import GenAI, LiteLLM, Metric, MetricBuckets
 from litellm.integrations.otel.model.utils import as_str
 from litellm.integrations.otel.plumbing.histograms import create_histogram
 from litellm.integrations.otel.plumbing.otlp_tls import resolve_otlp_http_tls
@@ -56,6 +56,7 @@ from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.logging_utils import logged_request_messages, logs_provider_request
 from litellm.litellm_core_utils.redact_messages import (
+    is_redacted_no_log_call,
     should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped dict
 )
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
@@ -383,6 +384,19 @@ def resolve_metric_attribute_filter(
 
 
 _resolve_metric_attribute_filter = resolve_metric_attribute_filter
+
+
+def _request_model(kwargs: Mapping[str, object]) -> str | None:
+    """The sync cache-hit path logs ``<provider>/<model>`` while the miss and the
+    async hit log ``<model>``, so a sync hit drops that prefix."""
+    request_model: Final = as_str(kwargs.get("model"))
+    if not request_model or (as_str_mapping(kwargs.get("standard_logging_object")) or {}).get("cache_hit") is not True:
+        return request_model
+    litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+    provider: Final = as_str(litellm_params.get("custom_llm_provider"))
+    if litellm_params.get("acompletion") is not False or not provider:
+        return request_model
+    return request_model.removeprefix(f"{provider}/")
 
 
 def _provider_label(custom_llm_provider: object) -> str | None:
@@ -1743,6 +1757,8 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             return
 
         litellm_params: Final = kwargs.get("litellm_params", {})
+        if is_redacted_no_log_call(litellm_params):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is untyped
+            return
         metadata: Final = litellm_params.get("metadata") or {}
         generation_name: Final = metadata.get("generation_name")
 
@@ -1938,7 +1954,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 self._gen_ai_operation_name(kwargs) if self._gen_ai_semconv_latest_experimental else "chat"
             ),
             "gen_ai.system": provider,
-            "gen_ai.request.model": kwargs.get("model"),
+            "gen_ai.request.model": _request_model(_JSON_OBJECT.validate_python(kwargs)),
             "gen_ai.framework": "litellm",
         }
 
@@ -2519,6 +2535,8 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         )
         self._create_guardrail_span(kwargs=kwargs, context=guardrail_ctx)
         if nested_failure_spares_request_span():
+            if is_tool_error_answered_to_model(kwargs.get("exception")):
+                self._record_metrics(kwargs, response_obj, start_time, end_time)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # _record_metrics and this handler's times are untyped
             return
 
         # Do NOT end parent span - it should be managed by its creator
@@ -2724,6 +2742,15 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
         return kv_pairs
 
+    def _set_messages_attribute(self, span: Span, key: str, messages: Iterable[object] | str) -> None:
+        try:
+            transformed_messages: Final = self._transform_messages_to_otel_semantic_conventions(
+                logged_request_messages(messages)
+            )
+        except AttributeError:
+            return
+        self.safe_set_attribute(span=span, key=key, value=safe_dumps(transformed_messages))
+
     def set_attributes(self, span: Span, kwargs, response_obj: object):
         try:
             if self.callback_name == "langtrace":
@@ -2811,6 +2838,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                         )
             self.safe_set_attribute(span=span, key=LiteLLM.CACHE_HIT, value=cache_hit)
             if cache_hit:
+                self.safe_set_attribute(span=span, key=GenAI.RESPONSE_CACHED, value=True)
                 saved_cache_cost: Final = cache_view.get("saved_cache_cost")
                 if isinstance(saved_cache_cost, (int, float)):
                     self.safe_set_attribute(span=span, key=LiteLLM.SAVED_CACHE_COST, value=saved_cache_cost)
@@ -2819,7 +2847,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             #############################################
 
             # The name of the LLM a request is being made to
-            request_model: Final = as_str(_OPAQUE_VALUE.validate_python(kwargs.get("model")))
+            request_model: Final = _request_model(_JSON_OBJECT.validate_python(kwargs))
             if request_model:
                 self.safe_set_attribute(
                     span=span,
@@ -2835,7 +2863,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             )
 
             # The Generative AI Provider: Azure, OpenAI, etc.
-            provider_name: Final = litellm_params.get("custom_llm_provider", "Unknown")
+            provider_name: Final = litellm_params.get("custom_llm_provider") or "Unknown"
             # Latest-experimental semconv replaced gen_ai.system with
             # gen_ai.provider.name; emit only the conformant key in that mode.
             if self._gen_ai_semconv_latest_experimental:
@@ -2974,14 +3002,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 self.set_tools_attributes(span, tools)
 
             if kwargs.get("messages") and standard_logging_payload["call_type"] not in _A2A_MESSAGE_CALL_TYPES:
-                transformed_messages = self._transform_messages_to_otel_semantic_conventions(
-                    logged_request_messages(kwargs.get("messages"))  # pyright: ignore[reportUnknownArgumentType]  # kwargs is an untyped dict
-                )
-                self.safe_set_attribute(
-                    span=span,
-                    key=SpanAttributes.GEN_AI_INPUT_MESSAGES.value,
-                    value=safe_dumps(transformed_messages),
-                )
+                self._set_messages_attribute(span, SpanAttributes.GEN_AI_INPUT_MESSAGES.value, kwargs.get("messages"))  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # kwargs is an untyped dict
 
             # Coalesce the different kwarg names that carry the system
             # prompt depending on the call path:
@@ -3012,13 +3033,10 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                         value=system_instructions,
                     )
                 else:
-                    transformed_system_instructions: Final = self._transform_messages_to_otel_semantic_conventions(
-                        logged_request_messages(_system_content_blocks_as_message(system_instructions))
-                    )
-                    self.safe_set_attribute(
-                        span=span,
-                        key=SpanAttributes.GEN_AI_SYSTEM_INSTRUCTIONS.value,
-                        value=safe_dumps(transformed_system_instructions),
+                    self._set_messages_attribute(
+                        span,
+                        SpanAttributes.GEN_AI_SYSTEM_INSTRUCTIONS.value,
+                        _system_content_blocks_as_message(system_instructions),
                     )
 
             if self._gen_ai_semconv_latest_experimental:
@@ -3065,10 +3083,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     ]
 
                     if finish_reasons:
-                        self.safe_set_attribute(
-                            span=span,
-                            key=SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS.value,
-                            value=safe_dumps(finish_reasons),
+                        span.set_attribute(
+                            SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS.value,
+                            [str(reason) for reason in finish_reasons],
                         )
 
                     for choice in choice_views:
@@ -3126,11 +3143,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     # Extract finish reason from ResponsesAPIResponse.status
                     status: Final = response_view.get("status")
                     if status:
-                        self.safe_set_attribute(
-                            span=span,
-                            key=SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS.value,
-                            value=safe_dumps([status]),
-                        )
+                        span.set_attribute(SpanAttributes.GEN_AI_RESPONSE_FINISH_REASONS.value, [str(status)])
 
         except Exception as e:
             self.handle_callback_failure(callback_name=self.callback_name or "opentelemetry")
@@ -3319,7 +3332,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             litellm_params: Final = require_attributes(
                 kwargs.get("litellm_params", {}) or {}, _SupportsGetWithDefault, "get"
             )
-            custom_llm_provider: Final = litellm_params.get("custom_llm_provider", "Unknown")
+            custom_llm_provider: Final = litellm_params.get("custom_llm_provider") or "Unknown"
 
             _raw_response = kwargs.get("original_response")
             _additional_args: Final = require_attributes(
