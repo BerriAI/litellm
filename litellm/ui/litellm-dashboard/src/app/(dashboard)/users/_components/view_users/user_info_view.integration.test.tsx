@@ -224,7 +224,7 @@ describe("UserInfoView add-to-team form", () => {
       session.userRole = "Admin";
       session.isViewOnly = false;
       session.controlPlane = null;
-      mockGetUiSettings.mockResolvedValue({ values: {}, enable_roles: true });
+      mockGetUiSettings.mockResolvedValue({ values: {}, enable_custom_roles: true });
       vi.stubGlobal("fetch", async (request: Request) =>
         Response.json(
           new URL(request.url).pathname.endsWith("/users/user-123/roles")
