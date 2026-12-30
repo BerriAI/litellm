@@ -270,6 +270,44 @@ def test_spend_not_yet_written_when_a_key_is_regenerated_still_counts_against_it
         assert denied.json()["error"]["type"] == "budget_exceeded"
 
 
+def _key_hashing_after(key: str) -> str:
+    return next(
+        candidate
+        for candidate in (f"sk-{uuid.uuid4().hex}" for _ in range(200))
+        if sha256(candidate.encode()).hexdigest() > sha256(key.encode()).hexdigest()
+    )
+
+
+def test_a_key_created_with_a_value_that_was_rotated_away_keeps_its_own_spend(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
+        reused: Final = f"sk-{uuid.uuid4().hex}"
+        successor: Final = _key_hashing_after(reused)
+        scenario.cleanups.callback(delete_key_if_present, gateway, reused)
+        scenario.cleanups.callback(delete_key_if_present, gateway, successor)
+        _ = gateway.post("/key/generate", {"key": reused, "models": [model]})
+        assert gateway.post("/key/regenerate", {"key": reused, "new_key": successor})["key"] == successor
+        _ = gateway.post("/key/generate", {"key": reused, "models": [model]})
+        assert (
+            object_value(gateway.chat(model, key=reused, text=f"spend {uuid.uuid4().hex}")["usage"])["total_tokens"]
+            == 40
+        )
+        eventually(
+            lambda: read_rows(
+                'SELECT token, spend FROM "LiteLLM_VerificationToken" WHERE token IN (%s, %s) ORDER BY spend',
+                (sha256(reused.encode()).hexdigest(), sha256(successor.encode()).hexdigest()),
+            ),
+            lambda rows: (
+                [(str(row["token"]), float(str(row["spend"]))) for row in rows]
+                == [
+                    (sha256(successor.encode()).hexdigest(), 0.0),
+                    (sha256(reused.encode()).hexdigest(), pytest.approx(0.06)),
+                ]
+            ),
+            seconds=70,
+        )
+
+
 def test_raising_a_spent_keys_budget_restores_serving(gateway: Gateway) -> None:
     with (
         gateway.scenario() as scenario,
