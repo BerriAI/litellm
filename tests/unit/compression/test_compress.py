@@ -598,6 +598,65 @@ def test_environment_details_beside_tool_results_are_not_taken_for_the_users_req
     assert sent[0]["content"] != messages[0]["content"]
 
 
+def test_a_task_notification_beside_a_tool_result_is_not_taken_for_the_users_request() -> None:
+    notice: Final = {
+        "type": "text",
+        "text": "\n".join(
+            (
+                "<task-notification>",
+                "<status>completed</status>",
+                "<summary>Build finished</summary>",
+                "</task-notification>",
+            )
+        ),
+    }
+    messages: Final = (
+        {"role": "user", "content": _document("kubernetes ingress certificate")},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": _REQUEST},
+        _SEARCH_CALL,
+        {"role": "user", "content": [_SEARCH_RESULT, notice]},
+    )
+
+    sent: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=_tokens(_REQUEST) * 2,
+        compression_target=_tokens(_REQUEST),
+        stub_attachments_past_tokens=_tokens(_REQUEST) * 10,
+    )["messages"]
+
+    assert sent[2] == messages[2]
+    assert sent[0]["content"] != messages[0]["content"]
+
+
+def test_chat_completions_input_keeps_the_last_user_message_as_the_request() -> None:
+    messages: Final = (
+        {"role": "user", "content": _document("billing invoice rounding")},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": _REQUEST},
+        {"role": "assistant", "content": "Can you share a screenshot?"},
+        {
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": "https://example.com/screenshot.png"}}],
+        },
+    )
+
+    def compressed(reads_request_past_tool_results: bool) -> CompressedResult:
+        return compress(
+            messages,
+            model="gpt-4o",
+            call_type=CallTypes.completion,
+            compression_trigger=_tokens(_REQUEST),
+            compression_target=_tokens(_REQUEST),
+            reads_request_past_tool_results=reads_request_past_tool_results,
+        )
+
+    assert compressed(True) == compressed(False)
+    assert compressed(True)["messages"] != list(messages)
+
+
 def test_text_beside_an_earlier_tool_result_stays_while_that_result_is_stubbed() -> None:
     listing: Final = _document("old listing")
     note: Final = {"type": "text", "text": "Also check the rounding"}

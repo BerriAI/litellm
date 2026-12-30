@@ -307,7 +307,10 @@ def get_protected_indices(messages: Sequence[Mapping[str, object]]) -> tuple[int
 
 
 _ALWAYS_KEPT_REQUEST_SHARE_OF_LIMIT: Final = 0.02
-_ENVIRONMENT_DETAILS_MARKERS: Final[MarkerPairs] = (("<environment_details>", "</environment_details>"),)
+_CLIENT_NOTICE_MARKERS: Final[MarkerPairs] = (
+    ("<environment_details>", "</environment_details>"),
+    ("<task-notification>", "</task-notification>"),
+)
 # The local token count reads up to 40% below Claude 5.x's own tokenizer, so a request whose local count passes
 # half the window can already be over it.
 COUNTED_SHARE_OF_CONTEXT_WINDOW: Final = 0.5
@@ -985,10 +988,12 @@ def compress(
         reads_request_past_tool_results: Take the newest text the user typed as the request,
             ranking history against it and keeping it whole while tool results follow it. A
             route with no live proof of that passes False, so history is ranked against the
-            last user message and only that message is kept whole, as before.
+            last user message and only that message is kept whole, as before. Chat completions
+            input keeps that rule too, since its tool results never arrive as user turns.
         harness_markers: The marker pairs around text a coding agent adds to a user turn
             that its user never typed, such as ``<system-reminder>`` blocks, which are never
-            taken for the request. ``<environment_details>`` blocks are never taken for it either.
+            taken for the request. ``<environment_details>`` blocks and ``<task-notification>``
+            turns are never taken for it either.
 
     Returns:
         A ``CompressedResult`` dict containing compressed messages, token
@@ -1063,10 +1068,9 @@ def compress(
         )
 
     # Extract query for relevance scoring
-    request_markers: Final = (*harness_markers, *_ENVIRONMENT_DETAILS_MARKERS)
-    request_index: Final = (
-        _request_index(original_messages, request_markers) if reads_request_past_tool_results else None
-    )
+    request_markers: Final = (*harness_markers, *_CLIENT_NOTICE_MARKERS)
+    reads_request: Final = reads_request_past_tool_results and _is_anthropic_call_type(call_type_str)
+    request_index: Final = _request_index(original_messages, request_markers) if reads_request else None
     query: Final = _ranking_query(original_messages, request_index, request_markers)
 
     # Score each message
