@@ -179,17 +179,20 @@ def _resolved_provider(model: str, custom_llm_provider: object, api_base: object
         return None
 
 
-def _caller_endpoint(request_kwargs: Mapping[str, object]) -> str | None:
+def _endpoint_of(request_kwargs: Mapping[str, object]) -> str | None:
     endpoints: Final = (request_kwargs.get(key) for key in _ENDPOINT_KEYS)
     return next((endpoint for endpoint in endpoints if isinstance(endpoint, str) and endpoint), None)
 
 
-def sends_configured_key_to_another_provider(
-    request_kwargs: Mapping[str, object], deployment_params: Mapping[str, object], *defaults: Mapping[str, object]
+def _sends_configured_key_to_another_provider(
+    request_kwargs: Mapping[str, object],
+    deployment_params: Mapping[str, object],
+    credential_values: Mapping[str, object],
+    *defaults: Mapping[str, object],
 ) -> bool:
     from litellm.litellm_core_utils.get_llm_provider_logic import is_openai_compatible_endpoint
 
-    caller_endpoint: Final = _caller_endpoint(request_kwargs)
+    caller_endpoint: Final = _endpoint_of(request_kwargs)
     model: Final = deployment_params.get("model")
     if caller_endpoint is None or not isinstance(model, str) or not is_openai_compatible_endpoint(caller_endpoint):
         return False
@@ -199,8 +202,19 @@ def sends_configured_key_to_another_provider(
         return False
     provider: Final = deployment_params.get("custom_llm_provider")
     return _resolved_provider(model, provider, caller_endpoint) != _resolved_provider(
-        model, provider, deployment_params.get("api_base")
+        model, provider, _endpoint_of(deployment_params) or _endpoint_of(credential_values)
     )
+
+
+def configured_key_kept_off_another_provider(
+    request_kwargs: Mapping[str, object], deployment_params: Mapping[str, object], *defaults: Mapping[str, object]
+) -> Mapping[str, object]:
+    credential_values: Final = _named_credential_values(request_kwargs, (deployment_params, *defaults))
+    if not _sends_configured_key_to_another_provider(request_kwargs, deployment_params, credential_values, *defaults):
+        return MappingProxyType({})
+    if not credential_values:
+        return MappingProxyType({"api_key": None})
+    return MappingProxyType({"api_key": None, "litellm_credential_name": None})
 
 
 _ENDPOINT_PINS: Final[TypeAdapter[tuple[str | Mapping[str, str], ...] | None]] = TypeAdapter(
