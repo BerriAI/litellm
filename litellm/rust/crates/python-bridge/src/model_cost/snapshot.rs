@@ -7,12 +7,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use litellm_cost::adjust::CostConfig;
 use litellm_model_catalog::wire::Fields;
-use litellm_model_catalog::{CatalogView, CostLookup, LoweredRow, PricingContext, Rows, Store};
+use litellm_model_catalog::{
+    CatalogView, CostLookup, LoweredRow, LoweredRows, PricingContext, Rows, Store,
+};
 
 use super::live::LiveDict;
-
-/// Lowerings kept at once. Past it the cache starts over, so rows no table holds any more are not kept forever
-const LOWERED_ROWS: usize = 4096;
 
 /// What a snapshot's table and rules are valid for: Python's `ModelCostVersion` and the version of the host's
 /// `fallback_generalizations` rules, which moves each time the host installs a rule list
@@ -86,27 +85,6 @@ impl Snapshots {
     /// Drops the current snapshot, so the next call reads the rules, names and config again
     pub(crate) fn forget(&self) {
         *lock(&self.current) = None;
-    }
-}
-
-/// Lowerings by row key and billed provider. A lowering is reused only while the row reads exactly the fields it was
-/// lowered from, so a row Python replaced or edited in place is lowered again. No lock is held while a row is lowered
-#[derive(Default)]
-struct LoweredRows(Mutex<HashMap<(String, String), Arc<LoweredRow>>>);
-
-impl LoweredRows {
-    fn get_or_lower(&self, key: &str, provider: &str, fields: Arc<Fields>) -> Arc<LoweredRow> {
-        let at = (key.to_owned(), provider.to_owned());
-        if let Some(kept) = lock(&self.0).get(&at).filter(|kept| kept.fields == fields) {
-            return Arc::clone(kept);
-        }
-        let lowered = Arc::new(LoweredRow::lower(fields, provider));
-        let mut kept = lock(&self.0);
-        if kept.len() >= LOWERED_ROWS {
-            kept.clear();
-        }
-        kept.insert(at, Arc::clone(&lowered));
-        lowered
     }
 }
 
