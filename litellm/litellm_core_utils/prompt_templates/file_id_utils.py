@@ -21,6 +21,7 @@ from litellm.litellm_core_utils.file_id_codec import (
     is_base64_encoded_unified_file_id,
     is_model_embedded_id,
 )
+from litellm.responses.additional_tools import additional_tools_in_input
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionFileObject,
@@ -241,6 +242,11 @@ def configuration_update_tool_definitions(input: object) -> tuple[Mapping[str, o
     updates: Final = filter(_is_configuration_update, filter(_is_dict, as_object_list(input) or ()))
     entries: Final = chain.from_iterable(map(_tool_update_entries, updates))
     return tuple(definition for definition in map(_definition_of, entries) if definition is not None)
+
+
+def input_tool_definitions(input: object) -> tuple[Mapping[str, object], ...]:
+    """Tool definitions that Responses input items declare: ``additional_tools`` and ``configuration_update`` items."""
+    return (*additional_tools_in_input(input), *configuration_update_tool_definitions(input))
 
 
 def _with_decoded_vector_store_ids(entry: object) -> object:
