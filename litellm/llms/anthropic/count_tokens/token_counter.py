@@ -3,8 +3,9 @@ Anthropic Token Counter implementation using the CountTokens API.
 """
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final
+from typing import Final, Protocol
 
 from pydantic import JsonValue
 
@@ -33,17 +34,60 @@ from litellm.types.utils import CountContextManagement, LlmProviders, TokenCount
 anthropic_count_tokens_handler: Final = AnthropicCountTokensHandler()
 
 
+class AnthropicCountUpstream(Protocol):
+    @property
+    def provider(self) -> str: ...
+
+    async def auth_header_and_api_base(
+        self, litellm_params: Mapping[str, object], model: str, client_oauth_token: str | None
+    ) -> tuple[Mapping[str, str] | None, str | None]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class AnthropicApiCountUpstream:
+    @property
+    def provider(self) -> str:
+        return LlmProviders.ANTHROPIC.value
+
+    async def auth_header_and_api_base(
+        self, litellm_params: Mapping[str, object], model: str, client_oauth_token: str | None
+    ) -> tuple[Mapping[str, str] | None, str | None]:
+        from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+
+        api_base: Final = optional_str(litellm_params.get("api_base"))
+        configured_auth_header: Final = await AnthropicModelInfo.aget_auth_header(
+            api_key=optional_str(litellm_params.get("api_key")) or litellm.anthropic_key or litellm.api_key,
+            api_base=api_base,
+            litellm_params=litellm_params,
+            allow_workload_identity=True,
+        )
+        if configured_auth_header is not None or client_oauth_token is None:
+            return configured_auth_header, api_base
+        return AnthropicModelInfo.get_auth_header(api_key=client_oauth_token, api_base=api_base), api_base
+
+
+ANTHROPIC_API_COUNT_UPSTREAM: Final = AnthropicApiCountUpstream()
+
+
 class AnthropicTokenCounter(BaseTokenCounter):
     """Token counter implementation for Anthropic provider using the CountTokens API."""
 
-    def __init__(self, client_oauth_token: str | None = None) -> None:
+    def __init__(
+        self,
+        client_oauth_token: str | None = None,
+        upstream: AnthropicCountUpstream = ANTHROPIC_API_COUNT_UPSTREAM,
+    ) -> None:
         self.client_oauth_token: Final = client_oauth_token
+        self._upstream: Final = upstream
+
+    def with_client_oauth_token(self, client_oauth_token: str) -> "AnthropicTokenCounter":
+        return AnthropicTokenCounter(client_oauth_token=client_oauth_token, upstream=self._upstream)
 
     def should_use_token_counting_api(
         self,
         custom_llm_provider: str | None = None,
     ) -> bool:
-        return custom_llm_provider == LlmProviders.ANTHROPIC.value
+        return custom_llm_provider == self._upstream.provider
 
     async def count_tokens(
         self,
@@ -134,21 +178,11 @@ class AnthropicTokenCounter(BaseTokenCounter):
         count_options: Mapping[str, JsonValue],
         context_management: CountContextManagement | None,
     ) -> TokenCountResponse | None:
-        from litellm.llms.anthropic.common_utils import AnthropicError, AnthropicModelInfo
-
-        api_base: Final = optional_str(litellm_params.get("api_base"))
+        from litellm.llms.anthropic.common_utils import AnthropicError
 
         try:
-            configured_auth_header: Final = await AnthropicModelInfo.aget_auth_header(
-                api_key=optional_str(litellm_params.get("api_key")) or litellm.anthropic_key or litellm.api_key,
-                api_base=api_base,
-                litellm_params=litellm_params,
-                allow_workload_identity=True,
-            )
-            auth_header: Final = (
-                configured_auth_header
-                if configured_auth_header is not None or self.client_oauth_token is None
-                else AnthropicModelInfo.get_auth_header(api_key=self.client_oauth_token, api_base=api_base)
+            auth_header, api_base = await self._upstream.auth_header_and_api_base(
+                litellm_params, model_to_use, self.client_oauth_token
             )
             if auth_header is None:
                 return TokenCountResponse(

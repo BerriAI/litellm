@@ -55,6 +55,9 @@ def test_get_all_llm_api_params_includes_responses_api():
         "context_management",
         "conversation",
         "safety_identifier",
+        "storage_routing",
+        "background_options",
+        "prompt_cache_options",
     }
     missing = responses_only_params - all_params
     assert (

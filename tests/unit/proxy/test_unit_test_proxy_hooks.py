@@ -10,7 +10,7 @@ import litellm
 @pytest.mark.asyncio
 async def test_disable_spend_logs():
     """
-    With disable_spend_logs the request is queued only for its charge, flagged so no SpendLogs row is written
+    With disable_spend_logs and the ledger on, the request is queued only for its charge, flagged so no SpendLogs row is written
     """
     # Mock the necessary components
 
@@ -22,6 +22,7 @@ async def test_disable_spend_logs():
     with (
         patch("litellm.proxy.proxy_server.disable_spend_logs", True),
         patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client),
+        patch.dict("litellm.proxy.proxy_server.general_settings", {"use_spend_logs_ledger": True}),
     ):
         from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 

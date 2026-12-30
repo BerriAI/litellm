@@ -85,7 +85,7 @@ describe("MemoryView", () => {
 
     expect(screen.getByRole("heading", { name: "Memory" })).toBeInTheDocument();
     expect(screen.getByText("/v1/memory")).toBeInTheDocument();
-    expect(screen.getByText(/Scoped to memories visible to your user \/ team \(admins see all\)/)).toBeInTheDocument();
+    expect(screen.getByText(/MCP facts are separate/)).toBeInTheDocument();
   });
 
   it("opens the create modal from the New memory button", async () => {

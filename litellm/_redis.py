@@ -414,28 +414,6 @@ def _build_azure_credential(
         return DefaultAzureCredential()
 
 
-def _generate_azure_ad_redis_token(
-    azure_client_id: str | None = None,
-    azure_tenant_id: str | None = None,
-    azure_client_secret: str | None = None,
-) -> str:
-    """
-    One-shot helper that builds a credential and fetches a single Azure AD
-    access token for Redis. Each call rebuilds the credential and performs a
-    network round-trip, so it should not be used in steady-state Redis flows
-    — the sync (``create_azure_ad_redis_connect_func``) and async paths
-    (``AzureADCredentialProvider``) keep the credential alive across
-    connections so the Azure SDK's internal cache + silent refresh apply.
-    """
-    credential: Final = _build_azure_credential(
-        azure_client_id=azure_client_id,
-        azure_tenant_id=azure_tenant_id,
-        azure_client_secret=azure_client_secret,
-    )
-    token: Final = credential.get_token(AZURE_REDIS_SCOPE)
-    return token.token
-
-
 def create_azure_ad_redis_connect_func(
     azure_client_id: str | None = None,
     azure_tenant_id: str | None = None,
@@ -705,6 +683,13 @@ def _password_can_appear_later(configured_password: object) -> bool:
     return configured_password is None and _default_password_is_named()
 
 
+def _cluster_clients_would_drop_the_url_s_tls(merged: Mapping[str, object]) -> bool:
+    url: Final = _setting_text(merged, "url")
+    if url is None or not merged.get("startup_nodes"):
+        return False
+    return urlsplit(url).scheme.lower() == "rediss" and not _coerces_to_true(merged.get("ssl"))
+
+
 def _with_refreshing_password(
     merged: Mapping[str, object], configured_password: object, configured_url: object
 ) -> Mapping[str, object] | None:
@@ -714,6 +699,14 @@ def _with_refreshing_password(
     url_username, url_password = _url_credentials(merged)
     username: Final = _setting_text(merged, "username") or url_username
     has_url: Final = _setting_text(merged, "url") is not None
+    if url_password and _cluster_clients_would_drop_the_url_s_tls(merged):
+        _warn_once(
+            "Redis password_refresh is on, but this Redis Cluster config holds a password in its url, a rediss:// url "
+            "that only the sync cluster client reads. Without `ssl: true` the other cluster clients would send that "
+            "password without TLS, so no password of this cluster is re-read. To have it re-read over TLS, leave the "
+            "url out and give the password in the `password` setting with `ssl: true`."
+        )
+        return None
     if has_url and url_password:
         url_secret: Final = _refreshed_secret_name(configured_url, _DEFAULT_URL_SECRET, "Redis url with a password")
         if url_secret is None:

@@ -3,6 +3,7 @@ import base64
 import json
 import logging
 import threading
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from itertools import chain
@@ -129,6 +130,7 @@ async def _complete(
     backend: Callable[[httpx.Request], httpx.Response],
     is_async: bool,
     stream: bool,
+    litellm_call_id: str | None = None,
 ) -> str:
     kwargs: Final = {
         "model": MODEL,
@@ -136,6 +138,7 @@ async def _complete(
         "tools": list(TOOLS),
         "stream": stream,
         "api_key": "unit-test-key",
+        **({} if litellm_call_id is None else {"litellm_call_id": litellm_call_id}),
     }
     response: Final = (
         await litellm.acompletion(**kwargs, client=AsyncHTTPHandler(transport=httpx.MockTransport(backend)))
@@ -510,22 +513,30 @@ class _RecoveredErrorCallback(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.events: list[dict[str, object]] = []
-        self._received = threading.Event()
+        self._received = threading.Condition()
+
+    def _record(self, kwargs: Mapping[str, object]) -> None:
+        with self._received:
+            self.events.append(dict(kwargs))
+            self._received.notify_all()
 
     def log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
-        self.events.append(dict(kwargs))
-        self._received.set()
+        self._record(kwargs)
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
-        self.events.append(dict(kwargs))
-        self._received.set()
+        self._record(kwargs)
 
-    async def wait_for_event(self) -> dict[str, object]:
+    def _events_for(self, litellm_call_id: str) -> list[dict[str, object]]:
+        return [event for event in self.events if event.get("litellm_call_id") == litellm_call_id]
+
+    async def wait_for_event(self, litellm_call_id: str) -> dict[str, object]:
         await asyncio.sleep(0)
         await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10.0)
-        assert self._received.wait(timeout=5.0), "timed out waiting for success callback"
-        assert len(self.events) == 1
-        return self.events[0]
+        with self._received:
+            events: Final = self._received.wait_for(lambda: self._events_for(litellm_call_id), timeout=5.0)
+        assert events, "timed out waiting for success callback"
+        assert len(events) == 1
+        return events[0]
 
 
 def _logged_request_dict(event: Mapping[str, object]) -> dict[str, object]:
@@ -549,6 +560,7 @@ async def test_thought_signature_retry_reports_recovered_error_preserves_pre_cal
     is_async: bool,
     stream: bool,
 ) -> None:
+    call_id: Final = str(uuid.uuid4())
     recorder: Final = _RecoveredErrorCallback()
     monkeypatch.setattr(litellm, "callbacks", [recorder])
     sent: Final[list[dict[str, object]]] = []
@@ -558,10 +570,11 @@ async def test_thought_signature_retry_reports_recovered_error_preserves_pre_cal
             _replay((_rejected(AI_STUDIO_REJECTION), _answer(stream)), sent),
             is_async,
             stream,
+            litellm_call_id=call_id,
         )
 
     assert answer == "Berlin is 12C."
-    event: Final = await recorder.wait_for_event()
+    event: Final = await recorder.wait_for_event(call_id)
     standard_logging_object: Final = event["standard_logging_object"]
     assert isinstance(standard_logging_object, Mapping)
     recovered: Final = standard_logging_object["recovered_provider_errors"]
@@ -610,6 +623,7 @@ async def test_thought_signature_two_step_retry_records_both_recovered_errors(
     is_async: bool,
     stream: bool,
 ) -> None:
+    call_id: Final = str(uuid.uuid4())
     recorder: Final = _RecoveredErrorCallback()
     monkeypatch.setattr(litellm, "callbacks", [recorder])
     generated: Final[list[dict[str, object]]] = []
@@ -619,10 +633,11 @@ async def test_thought_signature_two_step_retry_records_both_recovered_errors(
             _google_ai_studio(stream, generated),
             is_async,
             stream,
+            litellm_call_id=call_id,
         )
 
     assert answer == "Berlin is 12C."
-    event: Final = await recorder.wait_for_event()
+    event: Final = await recorder.wait_for_event(call_id)
     standard_logging_object: Final = event["standard_logging_object"]
     assert isinstance(standard_logging_object, Mapping)
     recovered: Final = standard_logging_object["recovered_provider_errors"]
@@ -663,6 +678,7 @@ async def test_native_generate_content_retry_reports_recovered_error_and_preserv
     is_async: bool,
     stream: bool,
 ) -> None:
+    call_id: Final = str(uuid.uuid4())
     recorder: Final = _RecoveredErrorCallback()
     monkeypatch.setattr(litellm, "callbacks", [recorder])
     sent: Final[list[dict[str, object]]] = []
@@ -672,13 +688,14 @@ async def test_native_generate_content_retry_reports_recovered_error_and_preserv
         stream=stream,
         call_type="agenerate_content" if is_async else "generate_content",
         start_time=datetime.now(),
-        litellm_call_id="call-native-retry",
+        litellm_call_id=call_id,
         function_id="fn-native-retry",
     )
     kwargs: dict[str, object] = {
         "model": MODEL,
         "contents": _native_contents("thoughtSignature"),
         "api_key": "unit-test-key",
+        "litellm_call_id": call_id,
     }
     if stream:
         kwargs["litellm_logging_obj"] = logging_obj
@@ -703,7 +720,7 @@ async def test_native_generate_content_retry_reports_recovered_error_and_preserv
         recovered = logging_obj.recovered_provider_errors
         header_logging_obj: object = logging_obj
     else:
-        event: Final = await recorder.wait_for_event()
+        event: Final = await recorder.wait_for_event(call_id)
         details = event
         standard_logging_object: Final = event["standard_logging_object"]
         assert isinstance(standard_logging_object, Mapping)
@@ -750,6 +767,7 @@ async def test_cache_creation_thought_signature_fallback_preserves_original_pre_
     is_async: bool,
     stream: bool,
 ) -> None:
+    call_id: Final = str(uuid.uuid4())
     recorder: Final = _RecoveredErrorCallback()
     monkeypatch.setattr(litellm, "callbacks", [recorder])
     created: Final[list[dict[str, object]]] = []
@@ -760,10 +778,11 @@ async def test_cache_creation_thought_signature_fallback_preserves_original_pre_
         _backend_validating_cached_signatures(stream, created, generated),
         is_async,
         stream,
+        litellm_call_id=call_id,
     )
     assert answer == "Berlin is 12C."
 
-    event: Final = await recorder.wait_for_event()
+    event: Final = await recorder.wait_for_event(call_id)
     standard_logging_object: Final = event["standard_logging_object"]
     assert isinstance(standard_logging_object, Mapping)
     recovered: Final = standard_logging_object["recovered_provider_errors"]

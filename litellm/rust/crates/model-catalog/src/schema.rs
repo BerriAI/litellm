@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use litellm_cost::money::{Multiplier, UnitPrice};
+use litellm_cost::money::{DiscountMultiplier, Multiplier, UnitPrice};
 use schemars::{JsonSchema, Schema};
 use serde_json::{Map, Value, json};
 
@@ -32,6 +32,10 @@ struct PriceBlocks {
     regional_processing_uplift_multiplier_us: Option<Multiplier>,
     /// Multiplier applied to all token costs when served from the OpenAI FedRAMP endpoint (e.g. 1.10 = +10%).
     fedramp_uplift_multiplier: Option<Multiplier>,
+    /// Multiplier applied to all token costs of an OpenAI background request with a 2-hour completion window on Standard processing (e.g. 0.70 = -30%).
+    background_completion_window_discount_multiplier_2h: Option<DiscountMultiplier>,
+    /// Multiplier applied to all token costs of an OpenAI background request with an 8-hour completion window on Standard processing (e.g. 0.60 = -40%).
+    background_completion_window_discount_multiplier_8h: Option<DiscountMultiplier>,
     /// USD cost per web search query, keyed by search context size.
     search_context_cost_per_query: Option<SearchContextCostPerQuery>,
     /// Context-length or result-count tiered rates; each tier's costs apply within its range.
@@ -80,7 +84,7 @@ struct RegistryDocument {
 pub(crate) const FLAT_KEY_PATTERN: &str = concat!(
     r"^(",
     r"input_cost_per_((audio_|image_|video_)?token|character|image|pixel|query|request|second|text_message|audio_per_second|video_per_second(_above_\d+s_interval)?)",
-    r"|output_cost_per_((audio_|image_|video_|reasoning_)?token|character|image(_\d+(\.\d+)?K?)?|pixel|second(_\d+[pk])?|video|video_per_second|billable_unit)",
+    r"|output_cost_per_((audio_|image_|video_|reasoning_)?token|character|image(_\d+(\.\d+)?[Kk]?)?|pixel|second(_\d+[pk])?|video|video_per_second|billable_unit)",
     r"|cache_read_input_(audio_|image_|video_)?token_cost",
     r"|explicit_cache_read_input_token_cost",
     r"|cache_creation_input_(audio_|image_|video_)?token_cost(_above_1hr|_above_12hr)?",
@@ -302,6 +306,7 @@ mod tests {
         "cache_creation_input_token_cost_above_1hr_above_200k_tokens"
     )]
     #[case::image_label("output_cost_per_image_0.5K")]
+    #[case::lowercase_image_label("output_cost_per_image_2k")]
     #[case::resolution_tier("output_cost_per_second_4k_flex")]
     #[case::feature_batch("annotation_cost_per_page_batches")]
     #[case::video_interval("input_cost_per_video_per_second_above_8s_interval")]

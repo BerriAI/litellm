@@ -225,7 +225,7 @@ def _fstring_literals(root: Path) -> Iterator[tuple[str, str]]:
                     yield relative, part.value
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def fstring_literals() -> tuple[tuple[str, str], ...]:
     return tuple(_fstring_literals(Path(litellm.__file__).parent))
 

@@ -27,6 +27,7 @@ from litellm.repositories.tag_repository import TagRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
+from litellm.types.proxy.auth.user_api_key_auth import is_own_jwt_session_key
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -231,7 +232,7 @@ class ManagedObjectCreatorAttribution:
 
     async def batch_metadata(self, job: ManagedObjectRow, object_id: str) -> Mapping[str, object]:
         rows: Final = await self._rows(job, object_id)
-        return {"user_api_key_user_id": job.created_by, **_shared_metadata(job, rows)}
+        return {"user_api_key_user_id": job.created_by, **_shared_metadata(job, rows), **_end_user_metadata(job)}
 
     async def response_creator(self, job: ManagedObjectRow, object_id: str) -> ResponseCreator:
         try:
@@ -374,7 +375,7 @@ class ManagedObjectCreatorAttribution:
     async def _live_key_row(
         self, api_key: str | None, created_by: str | None
     ) -> prisma_models.LiteLLM_VerificationToken | None:
-        if not api_key or _is_cli_session_key(api_key, created_by):
+        if not api_key or _is_cli_session_key(api_key, created_by) or _is_jwt_session_key(api_key, created_by):
             return None
         return await _token_table(self._prisma_client).find_unique(
             where={"token": api_key},
@@ -403,12 +404,16 @@ class ManagedObjectCreatorAttribution:
         return team
 
 
-def _response_creator_metadata(job: ManagedObjectRow, rows: _CreatorRows) -> Mapping[str, object]:
+def _end_user_metadata(job: ManagedObjectRow) -> Mapping[str, object]:
     end_user_id: Final = getattr(job, "end_user_id", None)
+    return {"user_api_key_end_user_id": end_user_id} if end_user_id else {}
+
+
+def _response_creator_metadata(job: ManagedObjectRow, rows: _CreatorRows) -> Mapping[str, object]:
     return {
         "user_api_key_user_id": _creator_user_id(job.created_by),
         **_shared_metadata(job, rows),
-        **({"user_api_key_end_user_id": end_user_id} if end_user_id else {}),
+        **_end_user_metadata(job),
         **_key_budget_fields(rows.key),
         **_budget_fields(
             rows.team,
@@ -492,6 +497,10 @@ def _names_a_key_row(api_key: object) -> TypeGuard[str]:
 
 def _is_cli_session_key(api_key: str, created_by: str | None) -> bool:
     return bool(created_by) and api_key == f"{CLI_SESSION_KEY_PREFIX}-{created_by}"
+
+
+def _is_jwt_session_key(api_key: str, created_by: str | None) -> bool:
+    return is_own_jwt_session_key(api_key, created_by)
 
 
 def _key_alias(

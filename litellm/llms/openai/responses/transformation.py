@@ -133,6 +133,7 @@ _COMPACT_REJECTED_PARAMS: Final = frozenset(
         "partial_images",
         "prompt",
         "safety_identifier",
+        "storage_routing",
         "store",
         "stream_options",
         "temperature",
@@ -1616,9 +1617,3 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         response.hidden_params["headers"] = raw_response_headers
 
         return response
-
-
-def __getattr__(name: str) -> object:
-    from litellm._lazy_imports import resolve_lazy_attribute
-
-    return resolve_lazy_attribute(__name__, name)
