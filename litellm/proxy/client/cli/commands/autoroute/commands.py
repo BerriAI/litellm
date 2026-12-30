@@ -37,6 +37,7 @@ from .process import (
     poll_liveliness,
     read_pid_record,
     secure_create,
+    stop_launched_proxy,
     stream_log,
     terminate,
     write_pid_record,
@@ -202,12 +203,12 @@ def start(port: int) -> None:
         write_claude_settings(CLAUDE_SETTINGS_PATH, merged)
         _on_stop_signals(_handle_signal)
     except (ProcessLaunchError, ClaudeSettingsError) as e:
-        terminate(process.pid, port)
+        stop_launched_proxy(process)
         clear_pid_record()
         raise click.ClickException(str(e))
     except KeyboardInterrupt:
         _on_stop_signals(_handle_signal)
-        terminate(process.pid, port)
+        stop_launched_proxy(process)
         clear_pid_record()
         _restore_claude_settings_or_report()
         raise
@@ -220,7 +221,7 @@ def start(port: int) -> None:
     def _teardown() -> None:
         if not restored.acquire(blocking=False):
             return
-        terminate(process.pid, port)
+        stop_launched_proxy(process)
         clear_pid_record()
         if not _restore_claude_settings_or_report():
             return

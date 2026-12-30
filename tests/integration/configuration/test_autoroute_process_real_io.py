@@ -1,7 +1,9 @@
 import os
 import secrets
+import signal
+import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from pathlib import Path
 
@@ -9,10 +11,16 @@ import psutil
 import pytest
 
 from litellm.proxy.client.cli.commands.autoroute import process as process_module
-from litellm.proxy.client.cli.commands.autoroute.process import launch_proxy, poll_liveliness, terminate
+from litellm.proxy.client.cli.commands.autoroute.process import (
+    launch_proxy,
+    poll_liveliness,
+    stop_launched_proxy,
+    terminate,
+)
 from tests._process_helpers import process_is_gone
 from tests.integration._support.ports import allocate_port
 from tests.integration._support.process import stop_processes
+from tests.integration._support.timing import assert_cut_short, timed
 
 
 def _still_alive(pids: list[int]) -> Iterator[psutil.Process]:
@@ -21,9 +29,16 @@ def _still_alive(pids: list[int]) -> Iterator[psutil.Process]:
             yield psutil.Process(pid)
 
 
+_STOPPERS: dict[str, Callable[["subprocess.Popen[bytes]", int], None]] = {
+    "stop_by_recorded_pid": lambda proxy, port: terminate(proxy.pid, port, grace_period=0.4),
+    "start_teardown_by_launched_process": lambda proxy, _port: stop_launched_proxy(proxy, grace_period=0.4),
+}
+
+
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="process groups are POSIX only")
+@pytest.mark.parametrize("stopper", list(_STOPPERS))
 @pytest.mark.parametrize("proxy_already_dead", [False, True], ids=["proxy_ignoring_sigterm", "proxy_already_dead"])
-def test_terminate_stops_a_worker_that_outlives_the_launched_proxy(tmp_path, monkeypatch, proxy_already_dead):
+def test_terminate_stops_a_worker_that_outlives_the_launched_proxy(tmp_path, monkeypatch, proxy_already_dead, stopper):
     ready_path = tmp_path / "ready"
     port = allocate_port()
     worker = tmp_path / "worker.py"
@@ -52,12 +67,30 @@ def test_terminate_stops_a_worker_that_outlives_the_launched_proxy(tmp_path, mon
             stop_processes(_still_alive([proxy.pid]), grace_seconds=0)
             proxy.wait()
 
-        terminate(proxy.pid, port, grace_period=0.4)
+        _STOPPERS[stopper](proxy, port)
 
-        assert process_is_gone(worker_pid, within_seconds=10), "worker survived terminate() of its proxy"
+        assert process_is_gone(worker_pid, within_seconds=10), "worker survived stopping its proxy"
         assert process_is_gone(proxy.pid, within_seconds=10)
     finally:
         stop_processes(_still_alive(started), grace_seconds=1)
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="process groups are POSIX only")
+def test_stopping_the_launched_proxy_returns_as_soon_as_it_exits_on_sigterm(tmp_path, monkeypatch):
+    fake_python = tmp_path / "fake_python"
+    fake_python.write_text("#!/bin/sh\nexec sleep 300\n")
+    fake_python.chmod(0o700)
+    monkeypatch.setattr(process_module.sys, "executable", str(fake_python))
+    grace_period = 60.0
+
+    proxy = launch_proxy(tmp_path / "config.yaml", allocate_port(), tmp_path / "proxy.log")
+    try:
+        stopping = timed(lambda: stop_launched_proxy(proxy, grace_period=grace_period))
+
+        assert proxy.returncode == -signal.SIGTERM
+        assert_cut_short(stopping.seconds, injected_delay=grace_period)
+    finally:
+        stop_processes(_still_alive([proxy.pid]), grace_seconds=1)
 
 
 def _plant_module(module_path: Path, marker: Path) -> None:

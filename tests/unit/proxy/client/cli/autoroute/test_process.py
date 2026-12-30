@@ -27,6 +27,7 @@ from litellm.proxy.client.cli.commands.autoroute.process import (
     missing_proxy_runtime_modules,
     poll_liveliness,
     read_pid_record,
+    stop_launched_proxy,
     terminate,
     write_pid_record,
 )
@@ -608,6 +609,157 @@ def test_terminate_does_not_escalate_once_the_proxy_has_stopped(monkeypatch):
     terminate(4242, 4321, grace_period=5)
 
     assert [sig for sig in sent if sig != 0] == [signal.SIGTERM]
+
+
+class _ProxyThatExitsOnSigterm:
+    """A launched proxy that exits on SIGTERM and stays a zombie until polled, with the group answers the OS gives."""
+
+    def __init__(
+        self,
+        zombie_group_answer: Optional[type[OSError]],
+        reaped_group_answer: type[OSError],
+        worker_outlives_it_for: int = 0,
+    ) -> None:
+        self.pid: Final = 4242
+        self.received: Final[list[int]] = []
+        self._zombie_group_answer: Final = zombie_group_answer
+        self._reaped_group_answer: Final = reaped_group_answer
+        self._worker_probes_left = worker_outlives_it_for
+        self._state = "running"
+
+    def poll(self) -> Optional[int]:
+        if self._state == "running":
+            return None
+        self._state = "reaped"
+        return -signal.SIGTERM
+
+    def killpg(self, pgid: int, sig: int) -> None:
+        assert pgid == self.pid
+        if self._state == "reaped" and self._worker_probes_left > 0:
+            self._worker_probes_left -= 1
+            if sig != 0:
+                self.received.append(sig)
+            return
+        if self._state == "reaped":
+            raise self._reaped_group_answer
+        if self._state == "exited" and self._zombie_group_answer is not None:
+            raise self._zombie_group_answer
+        if sig != 0:
+            self.received.append(sig)
+        if sig == signal.SIGTERM:
+            self._state = "exited"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
+@pytest.mark.parametrize(
+    ("zombie_group_answer", "reaped_group_answer"),
+    [(PermissionError, ProcessLookupError), (None, ProcessLookupError), (PermissionError, PermissionError)],
+    ids=[
+        "macos_refuses_a_group_holding_only_the_zombie",
+        "linux_signals_a_group_holding_only_the_zombie",
+        "macos_refuses_a_group_holding_only_exited_workers_after_the_reap",
+    ],
+)
+def test_stopping_the_launched_proxy_neither_raises_nor_waits_out_the_grace_period_once_it_exits(
+    monkeypatch, zombie_group_answer, reaped_group_answer
+):
+    proxy = _ProxyThatExitsOnSigterm(zombie_group_answer, reaped_group_answer)
+    monkeypatch.setattr(process_module.os, "killpg", proxy.killpg)
+
+    stop_launched_proxy(proxy, grace_period=5)
+
+    assert proxy.received == [signal.SIGTERM]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
+@pytest.mark.parametrize(
+    ("worker_outlives_it_for", "grace_period", "expected"),
+    [(2, 5.0, [signal.SIGTERM]), (1_000_000, 0.0, [signal.SIGTERM, signal.SIGKILL])],
+    ids=["worker_exits_within_the_grace_period", "worker_ignores_sigterm"],
+)
+def test_stopping_the_launched_proxy_keeps_after_a_worker_still_in_its_group_once_the_proxy_exits(
+    monkeypatch, worker_outlives_it_for, grace_period, expected
+):
+    proxy = _ProxyThatExitsOnSigterm(None, ProcessLookupError, worker_outlives_it_for=worker_outlives_it_for)
+    monkeypatch.setattr(process_module.os, "killpg", proxy.killpg)
+
+    stop_launched_proxy(proxy, grace_period=grace_period)
+
+    assert proxy.received == expected
+
+
+class _ProxyThatAlreadyExited:
+    def __init__(self) -> None:
+        self.pid: Final = 4242
+        self.attempted: Final[list[int]] = []
+
+    def poll(self) -> Optional[int]:
+        return 1
+
+    def killpg(self, _pgid: int, sig: int) -> None:
+        self.attempted.append(sig)
+        raise ProcessLookupError
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
+def test_stopping_a_launched_proxy_that_already_exited_with_no_workers_left_sends_no_signal(monkeypatch):
+    proxy = _ProxyThatAlreadyExited()
+    monkeypatch.setattr(process_module.os, "killpg", proxy.killpg)
+
+    stop_launched_proxy(proxy, grace_period=5)
+
+    assert [sig for sig in proxy.attempted if sig != 0] == []
+
+
+class _ProxyWithoutItsOwnSession:
+    def __init__(self) -> None:
+        self.pid: Final = 4242
+        self.received: Final[list[int]] = []
+        self._returncode: Optional[int] = None
+
+    def poll(self) -> Optional[int]:
+        return self._returncode
+
+    def send_signal(self, sig: int) -> None:
+        self.received.append(sig)
+        self._returncode = 1
+
+
+def test_stopping_a_launched_proxy_that_has_no_session_of_its_own_signals_only_that_process(monkeypatch):
+    proxy = _ProxyWithoutItsOwnSession()
+    monkeypatch.setattr(process_module, "_STARTS_OWN_SESSION", False)
+    monkeypatch.setattr(process_module.os, "killpg", lambda *_: pytest.fail("signalled a group"), raising=False)
+
+    stop_launched_proxy(proxy, grace_period=5)
+
+    assert proxy.received == [signal.SIGTERM]
+
+
+class _ProxyThatExitsRightAfterTheFirstPoll:
+    def __init__(self) -> None:
+        self.pid: Final = 4242
+        self.attempted: Final[list[int]] = []
+        self._polls = 0
+
+    def poll(self) -> Optional[int]:
+        self._polls += 1
+        return None if self._polls == 1 else -signal.SIGTERM
+
+    def killpg(self, _pgid: int, sig: int) -> None:
+        self.attempted.append(sig)
+        raise PermissionError if self._polls == 1 else ProcessLookupError
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
+def test_stopping_the_launched_proxy_shrugs_off_the_refusal_when_it_exits_between_the_check_and_the_signal(
+    monkeypatch,
+):
+    proxy = _ProxyThatExitsRightAfterTheFirstPoll()
+    monkeypatch.setattr(process_module.os, "killpg", proxy.killpg)
+
+    stop_launched_proxy(proxy, grace_period=5)
+
+    assert signal.SIGKILL not in proxy.attempted
 
 
 class TestPidRecordRoundTrip:

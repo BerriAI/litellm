@@ -8,7 +8,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -57,6 +57,7 @@ def missing_proxy_runtime_modules() -> tuple[str, ...]:
 
 
 DEFAULT_AUTOROUTE_PORT: Final = 5483
+_STARTS_OWN_SESSION: Final = os.name != "nt"
 
 
 def is_port_available(port: int) -> bool:
@@ -268,7 +269,7 @@ def launch_proxy(config_path: Path, port: int, log_path: Path) -> "subprocess.Po
             env=environment,
             stdout=log_file,
             stderr=subprocess.STDOUT,
-            start_new_session=os.name != "nt",
+            start_new_session=_STARTS_OWN_SESSION,
         )
 
 
@@ -364,18 +365,56 @@ def is_running(pid: int, port: int) -> bool:
     return _responds(pid, whole_group=_leads_proxy_session(pid, port))
 
 
+def _stop(running: Callable[[], bool], send: Callable[[int], None], grace_period: float) -> None:
+    if not running():
+        return
+    send(signal.SIGTERM)
+    deadline: Final = time.monotonic() + grace_period
+    while time.monotonic() < deadline and running():
+        time.sleep(0.2)
+    if running():
+        send(signal.SIGKILL)
+
+
 def terminate(pid: int, port: int, grace_period: float = 5.0) -> None:
     """Terminate the proxy serving port and its workers by pid, escalating from SIGTERM to SIGKILL if needed."""
     whole_group: Final = _leads_proxy_session(pid, port)
-    if not _responds(pid, whole_group=whole_group):
-        return
     with contextlib.suppress(ProcessLookupError):
-        _signal_proxy(pid, signal.SIGTERM, whole_group=whole_group)
-        deadline: Final = time.monotonic() + grace_period
-        while time.monotonic() < deadline and _responds(pid, whole_group=whole_group):
-            time.sleep(0.2)
-        if _responds(pid, whole_group=whole_group):
-            _signal_proxy(pid, signal.SIGKILL, whole_group=whole_group)
+        _stop(
+            lambda: _responds(pid, whole_group=whole_group),
+            lambda sig: _signal_proxy(pid, sig, whole_group=whole_group),
+            grace_period,
+        )
+
+
+def _group_has_live_member(pgid: int) -> bool:
+    """A group holding only exited processes counts as empty, since macOS refuses a signal to it with EPERM."""
+    try:
+        os.killpg(pgid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
+
+
+def _launched_proxy_running(process: "subprocess.Popen[bytes]") -> bool:
+    return process.poll() is None or (_STARTS_OWN_SESSION and _group_has_live_member(process.pid))
+
+
+def _signal_launched_proxy(process: "subprocess.Popen[bytes]", sig: int) -> None:
+    if not _STARTS_OWN_SESSION:
+        process.send_signal(sig)
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(process.pid, sig)
+
+
+def stop_launched_proxy(process: "subprocess.Popen[bytes]", grace_period: float = 5.0) -> None:
+    """Stop the proxy launch_proxy started and its workers, escalating from SIGTERM to SIGKILL if needed.
+
+    Polling reaps the proxy as soon as it exits. Until then its group holds its zombie, which Linux keeps accepting
+    signals for, so the wait ran out the whole grace period, and which macOS answers with EPERM.
+    """
+    _stop(lambda: _launched_proxy_running(process), lambda sig: _signal_launched_proxy(process, sig), grace_period)
 
 
 def stream_log(log_path: Path, stop_event: threading.Event) -> None:
@@ -409,6 +448,7 @@ __all__ = [
     "poll_liveliness",
     "read_pid_record",
     "secure_create",
+    "stop_launched_proxy",
     "stream_log",
     "terminate",
     "write_pid_record",
