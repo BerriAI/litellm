@@ -23,6 +23,7 @@ from starlette.types import Receive, Scope, Send
 
 from litellm.constants import STANDARD_CUSTOMER_ID_HEADERS
 from litellm.models.user import LiteLLM_UserTable
+from litellm.proxy.admin_mcp_connector_names import CONNECTOR_TOOL_ROUTES
 from litellm.proxy._lazy_features import LAZY_FEATURES, load_lazy_features
 from litellm.proxy._types import (
     AdminMCPPermissions,
@@ -229,32 +230,35 @@ async def get_admin_mcp_permissions(
         await load_lazy_features(app, _ADMIN_FEATURES)
     routes: Final = dict(_admin_routes(app))
     operations: Final = _operations(routes)
-    allowed: Final = tuple(
-        operation.name
-        for operation in operations.values()
-        if (route := routes.get((operation.method, operation.path))) is not None
-        and _admin_tool_visible(auth, request, operation.method, route)
+    native: Final = {(operation.method, operation.path): operation for operation in operations.values()}
+    connector: Final = tuple(
+        replace(native[target], name=name) for name, target in CONNECTOR_TOOL_ROUTES.items() if target in native
+    )
+    usable: Final = tuple(
+        operation
+        for operation in dict.fromkeys((*operations.values(), *connector))
+        if _admin_tool_visible(auth, request, operation.method, route := routes[(operation.method, operation.path)])
         and (not scoped or _role_can_use_tool(auth, request, operation.method, route, org_admin))
     )
+    allowed: Final = tuple(dict.fromkeys(operation.name for operation in usable))
     if tool is None:
         return AdminMCPPermissions(tools=allowed)
-    requested: Final = operations.get(tool)
-    if requested is None or tool not in allowed:
+    requested: Final = tuple(operation for operation in usable if operation.name == tool)
+    if not requested:
         return AdminMCPPermissions(tools=allowed, action_allowed=False)
     if path is None:
         return AdminMCPPermissions(tools=allowed, action_allowed=True)
-    registered: Final = routes[(requested.method, requested.path)]
     decoded_path: Final = unquote(path)
-    matched: Final = next(
-        (
-            candidate
-            for (verb, _), candidate in routes.items()
-            if verb == requested.method and candidate.path_regex.fullmatch(decoded_path)
-        ),
-        None,
-    )
-    action_allowed: Final = matched is registered and _admin_route_allowed(
-        auth, request, requested.method, decoded_path
+    methods: Final = {operation.method for operation in requested}
+    matched: Final = {
+        verb: candidate
+        for (verb, _), candidate in reversed(routes.items())
+        if verb in methods and candidate.path_regex.fullmatch(decoded_path)
+    }
+    action_allowed: Final = any(
+        matched.get(operation.method) is routes[(operation.method, operation.path)]
+        and _admin_route_allowed(auth, request, operation.method, decoded_path)
+        for operation in requested
     )
     return AdminMCPPermissions(tools=allowed, action_allowed=action_allowed)
 
