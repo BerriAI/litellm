@@ -672,24 +672,51 @@ class TestPostCallHook:
         from litellm.types.guardrails import GuardrailEventHooks
         from litellm.types.utils import CallTypes
 
-        guardrail: Final = _make_guardrail(event_hook=GuardrailEventHooks.post_call)
+        sent: Final[list[httpx.Request]] = []
+        guardrail: Final = self._recording_guardrail(sent)
         request_data: Final = {
             "guardrails": ["test-purview"],
             "metadata": {"user_api_key_user_id": "user-123", "user_api_key_request_route": "/v1/extraction"},
             "litellm_metadata": {"model_group": "extract-purview"},
         }
 
-        with patch.object(guardrail, "_check_content", new_callable=AsyncMock) as mock_check:
-            with pytest.raises(HTTPException) as exc_info:
-                await guardrail.async_post_call_success_deployment_hook(
-                    request_data=request_data, response=self._extraction_reply(), call_type=CallTypes.aextraction
-                )
+        with pytest.raises(HTTPException) as exc_info:
+            await guardrail.async_post_call_success_deployment_hook(
+                request_data=request_data, response=self._extraction_reply(), call_type=CallTypes.aextraction
+            )
 
         assert exc_info.value.status_code == 400
         assert exc_info.value.detail["error"] == (
-            "Microsoft Purview DLP: cannot check ExtractionResponse replies, so a guardrail set on this model blocks them"
+            "Microsoft Purview DLP: cannot check /v1/extraction replies, so a guardrail set on this model blocks them"
         )
-        mock_check.assert_not_called()
+        assert sent == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("shape", ("dict", "model"))
+    async def test_per_model_post_call_returns_a_google_refusal_with_no_candidates(self, shape: str):
+        from litellm.types.google_genai.main import GenerateContentResponse
+        from litellm.types.utils import CallTypes
+
+        sent: Final[list[httpx.Request]] = []
+        guardrail: Final = self._recording_guardrail(sent)
+        refusal: Final = {"promptFeedback": {"blockReason": "SAFETY"}}
+        reply: Final = refusal if shape == "dict" else GenerateContentResponse.model_validate(refusal)
+
+        returned: Final = await guardrail.async_post_call_success_deployment_hook(
+            request_data={
+                "guardrails": ["test-purview"],
+                "metadata": {
+                    "user_api_key_user_id": "user-123",
+                    "user_api_key_request_route": "/v1beta/models/gemini-purview:generateContent",
+                },
+                "litellm_metadata": {"model_group": "gemini-purview"},
+            },
+            response=reply,
+            call_type=CallTypes.agenerate_content,
+        )
+
+        assert returned is reply
+        assert sent == []
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

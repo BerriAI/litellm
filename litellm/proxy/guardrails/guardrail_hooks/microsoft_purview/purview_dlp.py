@@ -104,6 +104,11 @@ def _reads_reply(result: object) -> bool:
     return isinstance(result, (*_CHECKED_REPLY_TYPES, *_TEXTLESS_REPLY_TYPES)) or is_generate_content_response(result)
 
 
+def _reply_label(request_data: Mapping[str, object], response: object) -> str:
+    route: Final = (as_str_mapping(request_data.get("metadata")) or {}).get("user_api_key_request_route")
+    return route if isinstance(route, str) and route else type(response).__name__
+
+
 def _caller_identity_only_in_proxy_metadata(request_data: Mapping[str, object]) -> bool:
     router_metadata: Final = as_str_mapping(request_data.get("litellm_metadata"))
     proxy_metadata: Final = as_str_mapping(request_data.get("metadata")) or {}
@@ -567,7 +572,7 @@ class MicrosoftPurviewDLPGuardrail(PurviewGuardrailBase, CustomGuardrail):
                 status_code=400,
                 detail={
                     "error": (
-                        f"Microsoft Purview DLP: cannot check {type(response).__name__} replies, "
+                        f"Microsoft Purview DLP: cannot check {_reply_label(request_data, response)} replies, "
                         "so a guardrail set on this model blocks them"
                     ),
                 },

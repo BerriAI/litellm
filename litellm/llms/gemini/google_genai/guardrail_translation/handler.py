@@ -349,7 +349,7 @@ def _response_part_slots(response: object) -> tuple[_TextSlot, ...]:
 
 
 def is_generate_content_response(response: object) -> bool:
-    return _field(response, "candidates") is not None
+    return any(_field(response, name) is not None for name in ("candidates", "promptFeedback", "prompt_feedback"))
 
 
 def generate_content_response_texts(response: object) -> tuple[str, ...]:
