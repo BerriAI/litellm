@@ -762,7 +762,10 @@ mod tests {
             },
             token_redactor(),
         );
-        assert_eq!(builder.sanitize_body(&body, true, Keep::NOTHING), Value::Dict(body));
+        assert_eq!(
+            builder.sanitize_body(&body, true, Keep::NOTHING),
+            Value::Dict(body)
+        );
     }
 
     #[rstest]
