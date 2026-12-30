@@ -29,6 +29,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     install_model_cost_map,
 )
 from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
+from litellm.litellm_core_utils.stream_cost_injection import inject_cost_into_usage_dict
 from litellm.litellm_core_utils.prompt_templates.factory import (
     _bedrock_converse_messages_pt,
     _bedrock_tools_pt,
@@ -16776,6 +16777,52 @@ async def test_a_fake_streamed_converse_reply_is_billed_at_the_latency_bedrock_s
 
     assert chunks[-1].usage.cost == pytest.approx(
         9 * row["input_cost_per_token_latency_optimized"] + 12 * row["output_cost_per_token_latency_optimized"]
+    )
+
+
+@pytest.mark.parametrize(("served_latency", "rate_suffix"), [("optimized", "_latency_optimized"), ("standard", "")])
+def test_a_streamed_messages_usage_event_shows_the_price_of_the_latency_bedrock_served(
+    monkeypatch: pytest.MonkeyPatch, served_latency: str, rate_suffix: str
+) -> None:
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIATEST")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
+    reply: Final = httpx.Response(
+        200,
+        json={
+            "output": {"message": {"role": "assistant", "content": [{"text": '{"answer": "hi"}'}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 9, "outputTokens": 12, "totalTokens": 21},
+            "performanceConfig": {"latency": served_latency},
+        },
+    )
+    stream: Final = completion(
+        model=f"bedrock/{LATENCY_PRICED_PROFILE}",
+        messages=[{"role": "user", "content": "hi"}],
+        aws_region_name="us-east-1",
+        stream=True,
+        performanceConfig={"latency": "optimized"},
+        response_format={
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "schema": {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]},
+            },
+        },
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(lambda request: reply))),
+    )
+    list(stream)
+    message_delta: Final = {
+        "type": "message_delta",
+        "delta": {"stop_reason": "end_turn"},
+        "usage": {"input_tokens": 9, "output_tokens": 12},
+    }
+    row: Final = litellm.model_cost[LATENCY_PRICED_PROFILE]
+
+    priced: Final = inject_cost_into_usage_dict(message_delta, f"bedrock/{LATENCY_PRICED_PROFILE}", stream.logging_obj)
+
+    assert priced is not None
+    assert priced["usage"]["cost"] == pytest.approx(
+        9 * row[f"input_cost_per_token{rate_suffix}"] + 12 * row[f"output_cost_per_token{rate_suffix}"]
     )
 
 

@@ -2569,6 +2569,9 @@ class CustomStreamWrapper:
             ),
             delta=prebuilt_delta,
         )
+        served_latency: Final = _provider_specific_hidden_fields(chunk).get(PERFORMANCE_CONFIG_LATENCY_FIELD)
+        if isinstance(served_latency, str) and served_latency:
+            self.logging_obj.record_served_performance_latency(served_latency)
         response_obj: Mapping[str, object] = {}
         try:
             # return this for all models

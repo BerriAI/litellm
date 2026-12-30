@@ -4,7 +4,8 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
 
-from litellm.types.utils import ServiceTier, StandardLoggingPayload, Usage
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
+from litellm.types.utils import ModelResponse, ServiceTier, StandardLoggingPayload, Usage
 
 # Tiers a caller may name in a request, across the providers that accept the
 # parameter: OpenAI ("auto", "default", "flex", "priority", "scale"), Bedrock
@@ -25,6 +26,14 @@ PERFORMANCE_CONFIG_LATENCY_FIELD: Final = "performance_config_latency"
 OPTIMIZED_LATENCY: Final = "optimized"
 LATENCY_OPTIMIZED_SERVICE_TIER: Final = "latency_optimized"
 BILLING_ONLY_PROVIDER_FIELDS: Final = frozenset({PERFORMANCE_CONFIG_LATENCY_FIELD})
+
+
+def with_logged_served_latency(response: ModelResponse, logging_obj: object) -> ModelResponse:
+    latency: Final = getattr(logging_obj, "served_performance_latency", None)
+    if not isinstance(latency, str) or not latency:
+        return response
+    set_hidden_param(response, "provider_specific_fields", {PERFORMANCE_CONFIG_LATENCY_FIELD: latency})
+    return response
 
 
 def _json_object(value: object) -> Mapping[str, object] | None:

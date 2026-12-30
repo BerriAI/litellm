@@ -1672,6 +1672,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.passthrough_stream: bool | None = None
         self.applied_timeout: float | Timeout | None = None
         self.service_tier_dropped_before_sending: bool = False
+        self.served_performance_latency: str | None = None
         self.start_time = start_time  # log the call start time
         self.call_type = call_type
         self.recorded_batch_cost: RecordedBatchCost | None = None
@@ -2203,6 +2204,7 @@ class Logging(LiteLLMLoggingBaseClass):
         params_provider: Final = _text(self._litellm_params_view.get("custom_llm_provider"))
         self.optional_params = optional_params
         self.service_tier_dropped_before_sending = False
+        self.served_performance_latency = None
         if model is not None:
             self.model = model
         self.user = user
@@ -2293,6 +2295,9 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def record_service_tier_dropped_before_sending(self) -> None:
         self.service_tier_dropped_before_sending = True
+
+    def record_served_performance_latency(self, latency: str) -> None:
+        self.served_performance_latency = latency
 
     def record_client_disconnect(self) -> None:
         litellm_params: Final[object] = self.model_call_details.get("litellm_params")

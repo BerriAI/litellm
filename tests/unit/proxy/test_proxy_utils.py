@@ -4995,3 +4995,52 @@ async def test_refused_messages_stream_logs_only_the_refusal_when_the_client_han
     assert reservation_settled_before_the_failure_report == [False], (
         "the failure report settles the reservation at the row's cost, so a hangup must not settle it at input cost first"
     )
+
+
+
+@pytest.mark.parametrize(("served_latency", "rate_suffix"), [("optimized", "_latency_optimized"), (None, "")])
+def test_a_cut_off_responses_stream_bills_the_latency_bedrock_served(served_latency: str | None, rate_suffix: str):
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.types.llms.openai import (
+        ResponseAPIUsage,
+        ResponseIncompleteEvent,
+        ResponsesAPIResponse,
+        ResponsesAPIStreamEvents,
+    )
+
+    model: Final = "bedrock/us.amazon.nova-pro-v1:0"
+    cut_off: Final = ResponseIncompleteEvent(
+        type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
+        response=ResponsesAPIResponse(
+            id="resp_1",
+            created_at=0,
+            model=model,
+            object="response",
+            output=[],
+            parallel_tool_calls=False,
+            tool_choice="auto",
+            tools=[],
+            usage=ResponseAPIUsage(input_tokens=9, output_tokens=12, total_tokens=21),
+        ),
+    )
+    logging_obj: Final = Logging(
+        model=model,
+        messages=[],
+        stream=True,
+        call_type="aresponses",
+        start_time=datetime.now(),
+        litellm_call_id="cut-off-responses",
+        function_id="test",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={"custom_llm_provider": "bedrock"}, optional_params={}, model=model, custom_llm_provider="bedrock"
+    )
+    if served_latency is not None:
+        logging_obj.record_served_performance_latency(served_latency)
+
+    ProxyLogging._bill_cut_off_responses_stream(cut_off, logging_obj)
+
+    row: Final = litellm.model_cost["us.amazon.nova-pro-v1:0"]
+    assert logging_obj.model_call_details["response_cost"] == pytest.approx(
+        9 * row[f"input_cost_per_token{rate_suffix}"] + 12 * row[f"output_cost_per_token{rate_suffix}"]
+    )

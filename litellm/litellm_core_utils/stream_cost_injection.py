@@ -11,6 +11,7 @@ from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.core_helpers import claude_subscription_usage, stream_cost_injection_requested
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+from litellm.litellm_core_utils.service_tier_utils import with_logged_served_latency
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.types.utils import ModelResponse, Usage
 
@@ -223,7 +224,9 @@ def inject_cost_into_usage_dict(
         return None
     service_tier: Final = obj.get("service_tier")
     served_model: Final = litellm_logging_obj.model if litellm_logging_obj is not None else None
-    response: Final = ModelResponse(model=served_model, usage=stream_usage)
+    response: Final = with_logged_served_latency(
+        ModelResponse(model=served_model, usage=stream_usage), litellm_logging_obj
+    )
     delta: Final = obj.get("delta") if obj.get("type") == "message_delta" else None
     refusal: Final = delta if is_str_keyed_dict(delta) and delta.get("stop_reason") == "refusal" else None
     if (

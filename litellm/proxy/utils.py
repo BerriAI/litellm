@@ -276,7 +276,7 @@ from litellm.litellm_core_utils.served_output_texts import (
     record_served_output_texts,
     served_stream_output_texts,
 )
-from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tier
+from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tier, with_logged_served_latency
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.token_counter import offload_token_count, usage_tokenizer_model
 from litellm.litellm_core_utils.total_deadline import TotalTimeoutExpired
@@ -7200,10 +7200,13 @@ class ProxyLogging:
             return
         served_tier: Final[object] = getattr(cut_off.response, "service_tier", None)
         logging_obj.record_assembled_response_for_failure(
-            ModelResponse(
-                model=cut_off.response.model,
-                usage=ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage),
-                service_tier=served_tier if isinstance(served_tier, str) else None,
+            with_logged_served_latency(
+                ModelResponse(
+                    model=cut_off.response.model,
+                    usage=ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage),
+                    service_tier=served_tier if isinstance(served_tier, str) else None,
+                ),
+                logging_obj,
             ),
             bill=usage.cost if UPSTREAM_USAGE_COST in cut_off.response.hidden_params else None,
         )
