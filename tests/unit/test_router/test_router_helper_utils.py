@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import respx
+import time_machine
 from pydantic import BaseModel
 
 import litellm
@@ -1520,7 +1521,6 @@ def _weighted_group(used: tuple[int, int]) -> Router:
                 "model_info": {"id": "weighted-2", "weighted_tpm": 400},
             },
         ],
-        optional_pre_call_checks=["enforce_model_rate_limits"],
     )
     usage: Final = router._core._usage  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # the store the router counts io tokens in
     minute: Final = datetime.now(timezone.utc).strftime("%H-%M")
@@ -1531,32 +1531,30 @@ def _weighted_group(used: tuple[int, int]) -> Router:
     return router
 
 
-_WEIGHTED_HEADERS: Final = (
-    "x-ratelimit-limit-weighted-tokens",
-    "x-ratelimit-remaining-weighted-tokens",
-    "x-ratelimit-reset-weighted-tokens",
-)
+def _weighted_headers(remaining: int) -> dict[str, int]:
+    return {
+        "x-ratelimit-limit-weighted-tokens": 1000,
+        "x-ratelimit-remaining-weighted-tokens": remaining,
+        "x-ratelimit-reset-weighted-tokens": 43,
+    }
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("router_minute_pinned")
+@time_machine.travel("2026-01-01T12:00:17Z", tick=False)
 @pytest.mark.parametrize(("used", "remaining"), [((30, 70), 900), ((0, 1200), 0)], ids=["within", "past-the-limit"])
 async def test_a_groups_weighted_token_headers_sum_its_deployments(used: tuple[int, int], remaining: int) -> None:
     headers: Final = await _weighted_group(used).get_remaining_model_group_usage("weighted")
 
-    assert tuple(headers) == _WEIGHTED_HEADERS
-    assert (headers[_WEIGHTED_HEADERS[0]], headers[_WEIGHTED_HEADERS[1]]) == (1000, remaining)
-    assert headers[_WEIGHTED_HEADERS[2]] == 30
+    assert headers == _weighted_headers(remaining)
 
 
-@pytest.mark.usefixtures("router_minute_pinned")
+@time_machine.travel("2026-01-01T12:00:17Z", tick=False)
 def test_a_sync_response_carries_the_weighted_token_headers() -> None:
     response: Final = _weighted_group((30, 70)).completion(
         model="weighted", messages=[{"role": "user", "content": "ping"}], max_tokens=5, mock_response="pong"
     )
 
-    headers: Final = response._hidden_params["additional_headers"]
-    assert (headers[_WEIGHTED_HEADERS[0]], headers[_WEIGHTED_HEADERS[1]]) == (1000, 900)
+    assert _ratelimit_headers(response) == _weighted_headers(900)
 
 
 class _HeaderlessResponse(BaseModel):
