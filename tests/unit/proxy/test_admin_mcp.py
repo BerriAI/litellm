@@ -762,6 +762,49 @@ async def test_admin_mcp_preserves_http_prefix_grants(permissions_request: Reque
     assert other.action_allowed is False
 
 
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+@pytest.mark.parametrize(
+    "tool,path",
+    [
+        ("create_key", "/key/generate"),
+        ("create_team", "/team/new"),
+        ("get_user", "/user/info"),
+        ("list_budgets", "/budget/list"),
+    ],
+)
+async def test_standalone_connector_tool_names_stay_authorized(
+    tool: str, path: str, permissions_request: Request
+) -> None:
+    auth: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    own: Final = await get_admin_mcp_permissions(auth, permissions_request, tool, path)
+    other: Final = await get_admin_mcp_permissions(auth, permissions_request, tool, "/model/new")
+    assert tool in own.tools
+    assert own.action_allowed is True
+    assert other.action_allowed is False
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+async def test_standalone_connector_tool_names_follow_the_route_grant(permissions_request: Request) -> None:
+    auth: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, allowed_routes=["/user/info", "/team/new"])
+    permissions: Final = await get_admin_mcp_permissions(auth, permissions_request, "create_key", "/key/generate")
+    assert {"create_team", "new_team"} <= set(permissions.tools)
+    assert "create_key" not in permissions.tools
+    assert permissions.action_allowed is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+async def test_hosted_server_lists_only_its_own_tool_names(permissions_request: Request) -> None:
+    auth: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, allowed_routes=["/budget/list"])
+    hosted_query: Final = Request({**permissions_request.scope, "query_string": b"admin_mcp=true&mcp_names=native"})
+    connector: Final = await get_admin_mcp_permissions(auth, permissions_request)
+    in_process: Final = await get_admin_mcp_permissions(auth, permissions_request, connector_names=False)
+    over_http: Final = await get_admin_mcp_permissions(auth, hosted_query)
+    assert "list_budgets" in connector.tools
+    assert "list_budgets" not in in_process.tools
+    assert in_process.tools == over_http.tools
+
+
 @pytest.mark.asyncio
 async def test_permissions_available_without_mcp_server(permissions_request: Request, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "fastmcp", None)
@@ -850,6 +893,88 @@ def test_embedded_management_tool_dispatch(management_app: FastAPI, monkeypatch:
             "model": "provider/model", "type": "general",
         }
         assert invoke("search", {"query": "github"}) == {"query": "github", "items": [{"api_key": "[redacted]"}]}
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+def test_hosted_results_keep_identifiers_and_prices_and_hide_stored_server_settings(
+    management_app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_ADMIN_TOOLS", "key_details,model_details,list_servers")
+    key_id: Final = "ab" * 32
+
+    def with_login(path: str) -> str:
+        return "https://" + ":".join(("user", "private")) + "@example.com" + path
+
+    @management_app.get("/key/details", openapi_extra=route_category(RouteCategory.MANAGEMENT))
+    async def key_details() -> dict[str, object]:
+        return {"token": key_id, "api_key": key_id, "access_token": key_id, "token_count": 3, "password": "private"}
+
+    @management_app.get("/model/details", openapi_extra=route_category(RouteCategory.MANAGEMENT))
+    async def model_details() -> dict[str, object]:
+        return {
+            "model_info": {"input_cost_per_token": 0.25, "id": "m-1"},
+            "litellm_params": {"model": "provider/model", "litellm_credential_name": "shared", "api_key": "private"},
+            "url": with_login("/v1"),
+        }
+
+    @management_app.get("/v1/mcp/server", openapi_extra=route_category(RouteCategory.MANAGEMENT))
+    async def list_servers() -> list[dict[str, object]]:
+        return [
+            {
+                "server_id": "s-1",
+                "url": with_login("/mcp"),
+                "spec_path": "https://example.com/spec?sig=private",
+                "authorization_url": "https://example.com/authorize",
+                "auth_value": "private",
+                "env": {"UPSTREAM": "private"},
+                "args": ["--flag=private"],
+                "command": "npx",
+                "static_headers": {"X-Upstream": "private"},
+                "health_check_error": "401 for private",
+            }
+        ]
+
+    with TestClient(management_app, base_url="http://localhost:4000") as client:
+
+        def invoke(name: str) -> object:
+            response: Final = client.post(
+                "/admin/mcp",
+                headers={"Authorization": "Bearer " + "admin-a", "Accept": "application/json, text/event-stream"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": {}}},
+            )
+            assert response.status_code == 200, response.text
+            result: Final = response.json()["result"]
+            assert not result["isError"], result
+            return json.loads(result["content"][0]["text"])
+
+        assert invoke("key_details") == {
+            "token": key_id,
+            "api_key": key_id,
+            "access_token": "[redacted]",
+            "token_count": 3,
+            "password": "[redacted]",
+        }
+        assert invoke("model_details") == {
+            "model_info": {"input_cost_per_token": 0.25, "id": "m-1"},
+            "litellm_params": {"model": "provider/model", "litellm_credential_name": "shared"},
+            "url": with_login("/v1"),
+        }
+        assert invoke("list_servers") == {
+            "result": [
+                {
+                    "server_id": "s-1",
+                    "url": "[redacted]",
+                    "spec_path": "[redacted]",
+                    "authorization_url": "https://example.com/authorize",
+                    "auth_value": "[redacted]",
+                    "env": "[redacted]",
+                    "args": "[redacted]",
+                    "command": "[redacted]",
+                    "static_headers": "[redacted]",
+                    "health_check_error": "[redacted]",
+                }
+            ]
+        }
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")

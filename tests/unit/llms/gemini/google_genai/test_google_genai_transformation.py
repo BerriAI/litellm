@@ -508,3 +508,45 @@ def test_generate_content_drop_params_sends_one_candidate_model_no_candidate_cou
     )
 
     assert _JSON_OBJECT.validate_json(route.calls.last.request.content)["generationConfig"] == {"temperature": 0.5}
+
+
+_REQUIRED_NAME_IN_BRANCHES: Final = {
+    "type": "object",
+    "anyOf": [{"properties": {"name": {"const": "People"}}}, {"properties": {"name": {"const": "Email"}}}],
+    "required": ["name"],
+}
+
+
+def test_normalize_response_schema_declares_required_names_from_branches() -> None:
+    config_dict: Final = {"responseSchema": _REQUIRED_NAME_IN_BRANCHES}
+
+    GoogleGenAIConfig._normalize_response_schema(config_dict, "gemini-2.5-flash")
+
+    assert config_dict == {
+        "responseJsonSchema": {
+            **_REQUIRED_NAME_IN_BRANCHES,
+            "properties": {"name": {"enum": ["People", "Email"], "type": "string"}},
+        }
+    }
+
+
+def test_normalize_response_schema_sends_a_callers_response_json_schema_as_is() -> None:
+    config_dict: Final = {"responseJsonSchema": _REQUIRED_NAME_IN_BRANCHES}
+
+    GoogleGenAIConfig._normalize_response_schema(config_dict, "gemini-2.5-flash")
+
+    assert config_dict == {"responseJsonSchema": _REQUIRED_NAME_IN_BRANCHES}
+
+
+def test_normalize_response_schema_declares_required_names_from_google_genai_any_of_branches() -> None:
+    sdk_schema: Final = {
+        "type": "OBJECT",
+        "any_of": [{"properties": {"name": {"enum": ["People"]}}}, {"properties": {"name": {"enum": ["Email"]}}}],
+        "required": ["name"],
+    }
+    config_dict: Final = {"response_schema": sdk_schema}
+
+    GoogleGenAIConfig._normalize_response_schema(config_dict, "gemini-2.5-flash")
+
+    assert config_dict["response_json_schema"]["properties"] == {"name": {"enum": ["People", "Email"]}}
+
