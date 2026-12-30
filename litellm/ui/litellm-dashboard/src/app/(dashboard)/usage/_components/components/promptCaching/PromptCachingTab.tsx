@@ -17,13 +17,15 @@ import { ChartSkeleton, Panel, Segmented } from "../overview/Primitives";
 import { BarMetric, ModelBarChart } from "./ModelBarChart";
 import { ModelDiagnosticDialog } from "./ModelDiagnosticDialog";
 import { PromptCachingKpiStrip } from "./PromptCachingKpiStrip";
-import type { ModelPromptCachingRow, PromptCachingAnalytics } from "./promptCachingData";
+import type { ModelPromptCachingRow, PromptCachingAnalytics, PromptCachingDimension } from "./promptCachingData";
 
 interface PromptCachingTabProps {
   analytics: PromptCachingAnalytics;
   loading: boolean;
   thresholdPct: number;
   onThresholdChange: (next: number) => void;
+  dimension?: PromptCachingDimension;
+  claudeSettingsAccessToken?: string | null;
 }
 
 enum FilterMode {
@@ -244,6 +246,8 @@ export default function PromptCachingTab({
   loading,
   thresholdPct,
   onThresholdChange,
+  dimension = "model_groups",
+  claudeSettingsAccessToken,
 }: PromptCachingTabProps) {
   const { t } = useTranslation();
   const [barMetric, setBarMetric] = useState<BarMetric>(BarMetric.HitRate);
@@ -739,6 +743,8 @@ export default function PromptCachingTab({
 
       <ModelDiagnosticDialog
         model={inspectedModel}
+        dimension={dimension}
+        claudeSettingsAccessToken={claudeSettingsAccessToken}
         thresholdPct={thresholdPct}
         onClose={() => setInspectedModelName(null)}
       />

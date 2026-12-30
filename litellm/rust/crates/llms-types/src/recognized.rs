@@ -100,7 +100,7 @@ where
 }
 
 impl<T> Recognized<T> {
-    pub fn known(&self) -> Option<&T> {
+    pub fn as_known(&self) -> Option<&T> {
         match self {
             Self::Known(value) => Some(value),
             Self::Unrecognized(_) => None,

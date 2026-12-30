@@ -10,11 +10,12 @@ use serde_json::{Value, json};
 use crate::{
     Error, ErrorDetail,
     anthropic::common_utils::{
+        drop_non_string_system_texts, drop_non_string_user_texts, drop_raw_non_string_user_texts,
         fill_empty_raw_tool_use_ids, fill_empty_tool_use_ids,
         flatten_unencrypted_raw_web_search_results, flatten_unencrypted_web_search_results,
-        map_messages, non_string_system_text_path, non_string_user_text_path,
-        sanitize_raw_tool_use_ids, sanitize_tool_use_ids, strip_empty_content_blocks,
-        strip_empty_raw_content_blocks, strip_provider_specific_fields,
+        map_messages, map_messages_rejecting_emptied, non_string_system_text_path,
+        non_string_user_text_path, sanitize_raw_tool_use_ids, sanitize_tool_use_ids,
+        strip_empty_content_blocks, strip_empty_raw_content_blocks, strip_provider_specific_fields,
         strip_raw_provider_specific_fields,
     },
     base_llm::messages::context::MessagesShapeOptions,
@@ -69,7 +70,7 @@ fn shape_messages_request(
             |message| sanitize_raw_anthropic_message(message, rewrites_tool_use_ids),
         )
     };
-    Ok(MessagesRequest {
+    let shaped = MessagesRequest {
         messages,
         params: MessagesOptionalParams {
             metadata: request
@@ -82,6 +83,26 @@ fn shape_messages_request(
                 request.params.thinking,
                 options.reasoning_auto_summary,
             ),
+            ..request.params
+        },
+        ..request
+    };
+    if options.drops_unsupported_params && !options.presanitized {
+        without_non_string_texts(shaped)
+    } else {
+        Ok(shaped)
+    }
+}
+
+pub(super) fn without_non_string_texts(request: MessagesRequest) -> Result<MessagesRequest, Error> {
+    Ok(MessagesRequest {
+        messages: map_messages_rejecting_emptied(
+            request.messages,
+            drop_non_string_user_texts,
+            drop_raw_non_string_user_texts,
+        )?,
+        params: MessagesOptionalParams {
+            system: request.params.system.and_then(drop_non_string_system_texts),
             ..request.params
         },
         ..request
@@ -399,7 +420,6 @@ mod tests {
         false,
         json!([
             {"role": "user", "content": "hi"},
-            {"role": "user", "content": [{"type": "text", "text": 5}]},
             {"role": "assistant", "content": [
                 {"type": "tool_use", "id": "functions_Bash_0", "name": "Bash", "input": {}}
             ]}

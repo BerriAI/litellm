@@ -285,6 +285,7 @@ fn transformations_feed_each_other_and_notifications_share_final_values(
             secret_fields: vec![],
             api_key: None,
             host_transport: false,
+            prompt_cache: Default::default(),
         };
         let wire = Box::new(WireRequest {
             url: "url".into(),

@@ -18,8 +18,8 @@ pub struct Reply<A> {
 
 impl<A> Reply<A> {
     /// An answer the yield no longer awaits is discarded.
-    pub fn send(self, answer: A) {
-        let _ = self.slot.send(answer);
+    pub fn send(self, value: A) {
+        let _ = self.slot.send(value);
     }
 
     /// Alive until this reply is sent or dropped.
@@ -35,26 +35,26 @@ impl<A> fmt::Debug for Reply<A> {
 }
 
 /// The waiting end of a [`Reply`].
-pub struct Answer<A> {
+pub struct PendingReply<A> {
     slot: oneshot::Receiver<A>,
 }
 
-impl<A> Future for Answer<A> {
+impl<A> Future for PendingReply<A> {
     type Output = Result<A, Abandoned>;
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         Pin::new(&mut self.slot)
             .poll(context)
-            .map(|answer| answer.map_err(|_| Abandoned))
+            .map(|received| received.map_err(|_| Abandoned))
     }
 }
 
 /// A reply outside any coroutine, for answering a host operation directly.
-pub fn reply<A>() -> (Reply<A>, Answer<A>) {
-    let (slot, answer) = oneshot::channel();
+pub fn reply<A>() -> (Reply<A>, PendingReply<A>) {
+    let (slot, receiver) = oneshot::channel();
     let reply = Reply {
         slot,
         outstanding: Arc::new(()),
     };
-    (reply, Answer { slot: answer })
+    (reply, PendingReply { slot: receiver })
 }

@@ -1,5 +1,6 @@
 import { queryClient } from "@/contexts/ReactQueryProvider";
 import { backgroundFetchClient } from "@/lib/http/api";
+import { hasControlPlaneProxySession } from "@/lib/http/controlPlaneProxy";
 import type { components } from "@/lib/http/schema";
 
 export type UiEvent = components["schemas"]["UIEventBody"];
@@ -16,9 +17,11 @@ export const pageNavigationQuery = {
   retry: false,
 } as const;
 
-export const recordUiEvent = (event: UiEvent): Promise<void> =>
-  queryClient
+export const recordUiEvent = (event: UiEvent): Promise<void> => {
+  if (hasControlPlaneProxySession()) return Promise.resolve();
+  return queryClient
     .fetchQuery(pageNavigationQuery)
     .then((enabled) => (enabled ? backgroundFetchClient.POST("/telemetry/ui_events", { body: event }) : undefined))
     .then(() => undefined)
     .catch(() => undefined);
+};

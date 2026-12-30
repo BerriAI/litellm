@@ -251,7 +251,7 @@ def _sign_in(ctx: click.Context, base_url: str, sign_in: BrowserSignIn) -> str:
             f"and used this sign-in for `{ctx.command_path}` only."
         )
         return credential.access_token
-    stored: Final = replace_stored_token(
+    stored, _ = replace_stored_token(
         pkce_token_record(base_url, credential), requests.Session(), context_secret_vault(ctx)
     )
     _echo_to_stderr(storage_notice(stored))

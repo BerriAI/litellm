@@ -1,6 +1,6 @@
 import os
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
@@ -23,7 +23,7 @@ from litellm.llms.vertex_ai.gemini_image_params import (
     raise_unsupported_image_param,
     vertex_gemini_image_config,
 )
-from litellm.llms.vertex_ai.request_labels import caller_labels_header_names, vertex_request_label_fields
+from litellm.llms.vertex_ai.request_labels import caller_labels_header_names
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.images.main import IMAGE_CONFIG_FIELDS, UnsupportedImageParam
 from litellm.types.llms.openai import AllMessageValues
@@ -81,6 +81,9 @@ class VertexAIGeminiImageGenerationConfig(BaseImageGenerationConfig, VertexLLM):
 
     def get_request_count(self, model: str, optional_params: Mapping[str, object]) -> int:
         return image_request_count(optional_params.get("n"), model=model, llm_provider="vertex_ai")
+
+    def get_native_response_format(self, model: str) -> Literal["b64_json"]:
+        return "b64_json"
 
     def map_openai_params(
         self,
@@ -226,9 +229,7 @@ class VertexAIGeminiImageGenerationConfig(BaseImageGenerationConfig, VertexLLM):
         optional_fields: Final = {
             "tools": params.get("tools"),
             "toolConfig": params.get("toolConfig"),
-            "labels": pop_vertex_request_labels(optional_params, litellm_params)
-            if vertex_request_label_fields()
-            else None,
+            "labels": pop_vertex_request_labels(optional_params, litellm_params),
         }
         return {**request_body, **{key: value for key, value in optional_fields.items() if value}}
 

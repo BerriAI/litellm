@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::num::NonZeroU64;
 
-use litellm_cost::call::{InferenceGeo, Speed};
+use litellm_cost::call::{CompletionWindow, InferenceGeo, Speed};
 use litellm_cost::money::{Multiplier, UnitPrice};
 use litellm_cost::price::{
     Adjustments, Band, BandEdge, Billing, CacheReadFallback, CacheReadMode, CacheTtl,
@@ -22,7 +22,7 @@ impl TryFrom<&EntryWire> for Prices {
     type Error = Vec<Error>;
 
     fn try_from(wire: &EntryWire) -> Result<Self, Self::Error> {
-        let (prices, problems) = lowered(wire, &wire.prices, Tiers::Priced);
+        let (prices, problems) = lower_prices(wire, &wire.prices, Tiers::Priced);
         if problems.is_empty() {
             Ok(prices)
         } else {
@@ -42,7 +42,7 @@ pub enum BilledPrices {
         /// The tiers as prompt bands, beside the flat prices they do not replace
         tiers: Prices,
         /// The flat prices alone. An empty prompt picks no tier and reads these
-        empty_prompt: Prices,
+        empty_prompt: Box<Prices>,
     },
 }
 
@@ -70,8 +70,8 @@ pub fn billed_prices(wire: &EntryWire) -> BilledPrices {
         .cloned()
         .chain(unparsable_modality_prices(wire))
         .collect();
-    let empty_prompt = lowered(wire, &flat, Tiers::Unread).0;
-    if !tiers_price(wire, &TEXT_INPUT) {
+    let empty_prompt = lower_prices(wire, &flat, Tiers::Unread).0;
+    if !wire.token_tiers_price_input() {
         return BilledPrices::Flat(empty_prompt);
     }
     let beside_tiers: Vec<FlatPrice> = flat
@@ -79,8 +79,8 @@ pub fn billed_prices(wire: &EntryWire) -> BilledPrices {
         .filter(|flat| !replaced_by_tiers(wire, &flat.flat))
         .collect();
     BilledPrices::Tiered {
-        tiers: lowered(wire, &beside_tiers, Tiers::WholeCall).0,
-        empty_prompt,
+        tiers: lower_prices(wire, &beside_tiers, Tiers::WholeCall).0,
+        empty_prompt: Box::new(empty_prompt),
     }
 }
 
@@ -103,11 +103,21 @@ fn unparsable_modality_prices(wire: &EntryWire) -> impl Iterator<Item = FlatPric
     })
 }
 
+impl EntryWire {
+    /// Whether the billing reader uses this row's prompt-token tiers.
+    pub fn token_tiers_price_input(&self) -> bool {
+        tiers_price(self, &TEXT_INPUT)
+    }
+}
+
 fn tiers_price(wire: &EntryWire, meter: &Meter) -> bool {
-    wire.tier_rows
-        .iter()
-        .flatten()
-        .any(|row| row.range.is_some() && row.prices.iter().any(|price| price.flat.meter == *meter))
+    wire.tier_rows.iter().flatten().any(|row| {
+        row.range.is_some()
+            && row
+                .prices
+                .iter()
+                .any(|price| price.flat.meter == *meter && !price.flat.is_latency_optimized())
+    })
 }
 
 /// Whether Python ignores a flat price because the row has token tiers. A tier supplies input and
@@ -151,12 +161,29 @@ enum Tiers {
     Unread,
 }
 
-fn lowered(wire: &EntryWire, flat: &[FlatPrice], tiers: Tiers) -> (Prices, Vec<Error>) {
+fn lower_prices(wire: &EntryWire, flat: &[FlatPrice], tiers: Tiers) -> (Prices, Vec<Error>) {
     let mut problems = Vec::new();
-    let tiered = match tiers {
-        Tiers::Priced => tier_prices(wire, &mut problems),
-        Tiers::WholeCall => with_tier_fallbacks(tier_prices(wire, &mut problems)),
-        Tiers::Unread => Vec::new(),
+    let (tiered, registered_text_output_from) = match tiers {
+        Tiers::Priced => {
+            problems.extend(
+                wire.tier_rows
+                    .iter()
+                    .flatten()
+                    .filter(|row| row.use_registered_text_output.is_some())
+                    .map(|row| {
+                        Error::new(
+                            pointer_child(&row.path, "_use_registered_text_output"),
+                            Repr::UnknownBlockKey,
+                        )
+                    }),
+            );
+            (tier_prices(wire, &mut problems).0, None)
+        }
+        Tiers::WholeCall => {
+            let (rates, registered_text_output_from) = tier_prices(wire, &mut problems);
+            (with_tier_fallbacks(rates), registered_text_output_from)
+        }
+        Tiers::Unread => (Vec::new(), None),
     };
     let sourced = flat_prices(flat)
         .chain(tiered)
@@ -166,9 +193,13 @@ fn lowered(wire: &EntryWire, flat: &[FlatPrice], tiers: Tiers) -> (Prices, Vec<E
     let off_peak = wire
         .off_peak
         .as_ref()
-        .and_then(|block| off_peak(block, &mut problems));
+        .and_then(|block| off_peak(block, tiers != Tiers::Priced, &mut problems));
     let billing = billing(wire, &rates);
-    (Prices::new(rates, off_peak, billing), problems)
+    (
+        Prices::new(rates, off_peak, billing)
+            .with_registered_text_output_from(registered_text_output_from),
+        problems,
+    )
 }
 
 /// Python fills a tier's missing cache-read and cache-write rates with that tier's input rate and its
@@ -279,6 +310,14 @@ impl From<&EntryWire> for Adjustments {
                 (Uplift::Residency(Residency::Eu), wire.residency_uplift_eu),
                 (Uplift::Residency(Residency::Us), wire.residency_uplift_us),
                 (Uplift::FedrampEndpoint, wire.fedramp_uplift),
+                (
+                    Uplift::CompletionWindow(CompletionWindow::TwoHours),
+                    wire.completion_window_discount_2h.map(Multiplier::from),
+                ),
+                (
+                    Uplift::CompletionWindow(CompletionWindow::EightHours),
+                    wire.completion_window_discount_8h.map(Multiplier::from),
+                ),
             ]
             .into_iter()
             .filter_map(|(uplift, factor)| Some((uplift, factor?)))
@@ -406,9 +445,9 @@ fn tier_basis(row: &TierRow) -> Result<(TierBasis, [u64; 2]), Error> {
     }
 }
 
-fn tier_prices(wire: &EntryWire, problems: &mut Vec<Error>) -> Vec<Sourced> {
+fn tier_prices(wire: &EntryWire, problems: &mut Vec<Error>) -> (Vec<Sourced>, Option<Band>) {
     let Some(rows) = wire.tier_rows.as_deref().filter(|rows| !rows.is_empty()) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let based: Vec<_> = rows
         .iter()
@@ -421,11 +460,11 @@ fn tier_prices(wire: &EntryWire, problems: &mut Vec<Error>) -> Vec<Sourced> {
         })
         .collect();
     let Some(&(basis, ..)) = based.first() else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     if based.iter().any(|(other, ..)| *other != basis) {
         problems.push(Error::from_key("tiered_pricing", Repr::MixedTierBasis));
-        return Vec::new();
+        return (Vec::new(), None);
     }
     if basis == TierBasis::PromptTokens {
         problems.extend(
@@ -438,10 +477,20 @@ fn tier_prices(wire: &EntryWire, problems: &mut Vec<Error>) -> Vec<Sourced> {
     let mut ordered = based;
     ordered.sort_by_key(|(_, [start, _], _)| *start);
     problems.extend(ladder_problems(basis, &ordered));
-    let floors = std::iter::once(0).chain(ordered.iter().map(|(_, [_, end], _)| *end));
-    ordered
+    let floors = || std::iter::once(0).chain(ordered.iter().map(|(_, [_, end], _)| *end));
+    let registered_text_output_from = if basis == TierBasis::PromptTokens {
+        ordered
+            .iter()
+            .zip(floors())
+            .filter(|((.., row), _)| row.use_registered_text_output == Some(true))
+            .map(|(_, floor)| Band::over_prompt_tokens(floor))
+            .min()
+    } else {
+        None
+    };
+    let rates = ordered
         .iter()
-        .zip(floors)
+        .zip(floors())
         .flat_map(|((basis, [start, _], row), floor)| {
             let over = match basis {
                 TierBasis::PromptTokens => floor,
@@ -456,7 +505,8 @@ fn tier_prices(wire: &EntryWire, problems: &mut Vec<Error>) -> Vec<Sourced> {
                 None
             }
         })
-        .collect()
+        .collect();
+    (rates, registered_text_output_from)
 }
 
 fn ladder_problems(basis: TierBasis, ordered: &[(TierBasis, [u64; 2], &TierRow)]) -> Vec<Error> {
@@ -572,10 +622,27 @@ fn guardrail_prices(wire: &EntryWire) -> impl Iterator<Item = Sourced> + '_ {
     })
 }
 
-fn off_peak(block: &OffPeakBlock, problems: &mut Vec<Error>) -> Option<OffPeak> {
+fn off_peak(block: &OffPeakBlock, runtime: bool, problems: &mut Vec<Error>) -> Option<OffPeak> {
     let rates = off_peak_rates(&block.prices, problems);
+    let reasoning_by_tier = match &block.registered_reasoning_by_tier {
+        Some(_) if !runtime => {
+            problems.push(Error::from_key(
+                "off_peak_pricing._registered_reasoning_by_tier",
+                Repr::NotAnOffPeakRate,
+            ));
+            BTreeMap::new()
+        }
+        Some(registered) if rates.reasoning.is_some() => registered.clone(),
+        _ => BTreeMap::new(),
+    };
     let schedule = schedule(block, problems)?;
-    let off_peak = OffPeak::new(schedule, rates);
+    let off_peak = OffPeak::new(
+        schedule,
+        OffPeakRates {
+            reasoning_by_tier,
+            ..rates
+        },
+    );
     if off_peak.is_none() {
         problems.push(Error::from_key("off_peak_pricing", Repr::NoOffPeakPrices));
     }
@@ -703,6 +770,10 @@ mod tests {
     #[case::batch(
         json!({"input_cost_per_token_batches": 1e-6}),
         Price { meter: TEXT_INPUT, channel: Channel::Batch, when: When::default() }
+    )]
+    #[case::latency_optimized(
+        json!({"input_cost_per_token_latency_optimized": 1e-6}),
+        online(TEXT_INPUT, ServiceTier::LatencyOptimized, Band::Base)
     )]
     #[case::first_token_tier_is_the_base_band(
         json!({"tiered_pricing": [{"range": [0.0, 256000.0], "input_cost_per_token": 1e-6}]}),
@@ -961,6 +1032,42 @@ mod tests {
     }
 
     #[rstest]
+    fn a_tier_that_prices_input_only_at_latency_optimized_keeps_the_flat_prices() {
+        use ServiceTier::Standard;
+
+        assert_eq!(
+            billed(json!({
+                "input_cost_per_token": 8e-7,
+                "output_cost_per_token": 3.2e-6,
+                "tiered_pricing": [{"range": [0, 256000], "input_cost_per_token_latency_optimized": 1e-6}]
+            })),
+            [
+                (TEXT_INPUT, Standard, Band::Base, 8e-7),
+                (TEXT_OUTPUT, Standard, Band::Base, 3.2e-6),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn a_tier_that_prices_output_only_at_latency_optimized_keeps_the_flat_output() {
+        use ServiceTier::Standard;
+
+        assert_eq!(
+            billed(json!({
+                "input_cost_per_token": 8e-7,
+                "output_cost_per_token": 3.2e-6,
+                "tiered_pricing": [
+                    {"range": [0, 256000], "input_cost_per_token": 1e-6, "output_cost_per_token_latency_optimized": 9e-6}
+                ]
+            }))
+            .into_iter()
+            .filter(|(meter, ..)| *meter == TEXT_OUTPUT)
+            .collect::<Vec<_>>(),
+            [(TEXT_OUTPUT, Standard, Band::Base, 3.2e-6)]
+        );
+    }
+
+    #[rstest]
     fn tiers_that_price_no_output_keep_the_standard_flat_output_and_reasoning() {
         use ServiceTier::Standard;
 
@@ -1212,6 +1319,58 @@ mod tests {
     }
 
     #[rstest]
+    #[case::billable_window(json!(2), UnitPrice::new(4.0))]
+    #[case::omitted_rate(Value::Null, None)]
+    fn registered_reasoning_only_applies_to_billable_windows(
+        #[case] scheduled_rate: Value,
+        #[case] priority_rate: Option<UnitPrice>,
+    ) {
+        let wire = wire(json!({
+            "off_peak_pricing": {
+                "hours_utc": "01:00-02:00",
+                "input_cost_per_token": 1,
+                "output_cost_per_reasoning_token": scheduled_rate,
+                "_registered_reasoning_by_tier": {"priority": 4}
+            }
+        }));
+        assert!(Prices::try_from(&wire).is_err());
+        let billed = billed_prices(&wire);
+        let rates = billed.for_prompt(1).off_peak().unwrap().rates();
+        assert_eq!(
+            rates
+                .reasoning_by_tier
+                .get(&litellm_cost::price::ServiceTier::Priority)
+                .copied(),
+            priority_rate
+        );
+    }
+
+    #[rstest]
+    fn a_registered_reasoning_map_naming_the_latency_tier_is_left_out_as_before_the_tier_existed() {
+        let Value::Object(fields) = json!({
+            "off_peak_pricing": {
+                "hours_utc": "01:00-02:00",
+                "input_cost_per_token": 1,
+                "output_cost_per_reasoning_token": 2,
+                "_registered_reasoning_by_tier": {"priority": 4, "latency_optimized": 9}
+            }
+        }) else {
+            panic!("entry must be an object")
+        };
+        let wire = EntryWire::read(&fields);
+
+        assert_eq!(wire.problems.len(), 1, "{:?}", wire.problems);
+        assert!(
+            wire.problems[0]
+                .path()
+                .ends_with("_registered_reasoning_by_tier")
+        );
+        let billed = billed_prices(&wire);
+        let rates = billed.for_prompt(1).off_peak().unwrap().rates();
+        assert!(rates.reasoning_by_tier.is_empty());
+    }
+
+    #[rstest]
     fn uplifts_are_adjustments_not_prices() {
         let wire = wire(json!({
             "regional_endpoint_uplift_multiplier": 1.1,
@@ -1239,6 +1398,24 @@ mod tests {
                 .get(&Uplift::FedrampEndpoint)
                 .map(Multiplier::get),
             Some(1.1)
+        );
+    }
+
+    #[rstest]
+    #[case::two_hours(CompletionWindow::TwoHours, Some(0.7))]
+    #[case::eight_hours_not_on_the_row(CompletionWindow::EightHours, None)]
+    fn a_completion_window_discount_is_an_adjustment_not_a_price(
+        #[case] window: CompletionWindow,
+        #[case] expected: Option<f64>,
+    ) {
+        let wire = wire(json!({"background_completion_window_discount_multiplier_2h": 0.7}));
+
+        assert_eq!(Prices::try_from(&wire).unwrap().iter().count(), 0);
+        assert_eq!(
+            Adjustments::from(&wire)
+                .get(&Uplift::CompletionWindow(window))
+                .map(Multiplier::get),
+            expected
         );
     }
 
@@ -1341,6 +1518,10 @@ mod tests {
     )]
     #[case::image_generation_is_never_wall_clock(
         json!({"litellm_provider": "openai", "mode": "image_generation"}),
+        Billing { wall_clock: WallClock::Never, ..Billing::default() }
+    )]
+    #[case::three_d_generation_is_never_wall_clock(
+        json!({"litellm_provider": "tripo", "mode": "3d_generation", "output_cost_per_second": 0.1}),
         Billing { wall_clock: WallClock::Never, ..Billing::default() }
     )]
     #[case::gemini_per_query_search(

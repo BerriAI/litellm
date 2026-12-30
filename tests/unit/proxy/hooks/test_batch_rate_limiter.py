@@ -25,7 +25,12 @@ from litellm import DualCache
 from litellm.batches.batch_utils import estimate_batch_entry_tokens
 from litellm.constants import BATCH_TPD_WINDOW_SECONDS
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.hooks.batch_rate_limiter import BatchFileUsage, PROXY_BatchRateLimiter
+from litellm.proxy.hooks.batch_rate_limiter import (
+    BatchFileUsage,
+    PROXY_BatchRateLimiter,
+    batch_pool_group_of,
+    wildcard_route_of,
+)
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     PROJECT_ITPM_DESCRIPTOR_KEY,
     PROXY_MaxParallelRequestsHandler_v3,
@@ -1523,3 +1528,27 @@ async def test_batch_routed_by_a_model_missing_from_the_proxy_is_counted_under_t
     )
 
     assert set(usage.per_model_usage) == {(_DEPLOYMENT_MODEL,)}
+
+
+@pytest.mark.parametrize(
+    ("model", "pool_group"),
+    [
+        ("openai/gpt-5.5", "openai/*"),
+        ("openai/gpt-5.4-nano", "openai/gpt-5.4-nano"),
+        ("batch-gpt", "batch-gpt"),
+        ("openai/*", "openai/*"),
+    ],
+    ids=["served only by the wildcard", "a named entry wins", "a named alias", "the wildcard route itself"],
+)
+def test_a_model_draws_from_the_wildcard_routes_pool_only_when_no_named_entry_serves_it(model, pool_group):
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*", "api_key": "sk-wildcard"}},
+            {
+                "model_name": "openai/gpt-5.4-nano",
+                "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "sk-named"},
+            },
+            {"model_name": "batch-gpt", "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "sk-alias"}},
+        ]
+    )
+    assert batch_pool_group_of(model, str, lambda name: wildcard_route_of(router, name)) == pool_group

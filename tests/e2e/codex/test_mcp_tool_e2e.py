@@ -11,7 +11,7 @@ from e2e_config import unique_marker
 
 pytestmark = pytest.mark.e2e
 
-MCP_SERVER: Final = Path(__file__).with_name("mcp_server.py")
+MCP_SERVER: Final = Path(__file__).parents[1] / "cli_harness" / "mcp_server.py"
 
 
 @pytest.mark.parametrize("deployment", SETUPS)

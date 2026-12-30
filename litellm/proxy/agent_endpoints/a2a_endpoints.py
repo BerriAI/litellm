@@ -10,25 +10,30 @@ Allows clients to invoke agents through LiteLLM using the A2A protocol.
 The A2A SDK can point to LiteLLM's URL and invoke agents registered with LiteLLM.
 """
 
+import hashlib
 import json
 from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping
+from contextlib import aclosing
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_proxy_logger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, keyword_arguments, require_get
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
+from litellm.integrations.custom_guardrail import GUARDRAIL_REFUSAL_ERRORS, guardrail_request_data_with_streaming
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, http_response_status, keyword_arguments, require_get
+from litellm.litellm_core_utils.safe_json_dumps import jsonable_or_str
 from litellm.litellm_core_utils.url_utils import SSRFError, validate_url
 from litellm.llms.a2a.common_utils import resolve_a2a_hop_auth_header
 from litellm.llms.azure.common_utils import caused_by_entra_rejection
+from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.a2a.agent_card import point_agent_card_at_proxy
@@ -47,12 +52,18 @@ from litellm.proxy.agent_endpoints.databricks_oauth import (
 from litellm.proxy.agent_endpoints.utils import merge_agent_headers
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
-from litellm.proxy.common_utils.openai_error_payload import status_typed_proxy_exception
+from litellm.proxy.common_utils.http_parsing_utils import form_labelled_body_error
+from litellm.proxy.common_utils.openai_error_payload import (
+    proxy_exception_for,
+    sendable_headers,
+    status_typed_proxy_exception,
+)
 from litellm.proxy.common_utils.sse_keepalive import (
     SSE_COMMENT_PING,
     coerce_keepalive_interval,
     wrap_sse_stream_with_keepalive_pings,
 )
+from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import a2a_jsonrpc_error_chunk
 from litellm.proxy.utils import ProxyLogging, get_custom_url
 from litellm.types.utils import all_litellm_params
 
@@ -124,6 +135,11 @@ _PASCAL_TO_WIRE: Final[Mapping[str, str]] = {
 
 
 _DECODED_JSON: Final = TypeAdapter(object)
+_STREAMING_METHODS: Final = frozenset({"message/stream", "tasks/resubscribe"})
+
+
+def _without_client_stream_flag(body: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType({key: value for key, value in body.items() if key != "stream"})
 
 
 def _httpx_url(url: object) -> str | httpx.URL:
@@ -132,9 +148,14 @@ def _httpx_url(url: object) -> str | httpx.URL:
     return httpx.URL(url)  # pyright: ignore[reportArgumentType]  # httpx.URL raises its own TypeError
 
 
+def _post_url(url: object) -> str:
+    target: Final = _httpx_url(url)
+    return target if isinstance(target, str) else str(target)
+
+
 def _sse_event(payload: object) -> str:
     """Frame a JSON-RPC object as a single A2A SSE event (``data: <json>\\n\\n``)."""
-    return f"data: {json.dumps(payload)}\n\n"
+    return f"data: {json.dumps(payload, default=jsonable_or_str)}\n\n"
 
 
 def _to_jsonrpc_object(chunk: object) -> object:
@@ -218,6 +239,22 @@ def _caller_identity_headers(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, 
     )
 
 
+def _bridge_session_principal(auth: UserAPIKeyAuth, method: str | None, provider: object, model: object) -> str | None:
+    from litellm.a2a_protocol.providers.config_manager import is_bedrock_agentcore
+
+    key: Final = auth.api_key
+    user_id: Final = auth.user_id if auth.authenticated_by_custom_auth else None
+    if method in ("message/send", "message/stream") and user_id and is_bedrock_agentcore(provider, model):
+        principal: Final = json.dumps(["custom_auth", key or None, user_id]).encode("utf-8")
+        digest: Final = hashlib.sha256(principal).hexdigest()
+        if not key:
+            from litellm.a2a_protocol.providers.bedrock_agentcore.transformation import KeylessAgentCoreSessionPrincipal
+
+            return KeylessAgentCoreSessionPrincipal(digest)
+        return digest
+    return key
+
+
 async def _resolve_backend_auth(
     litellm_params: dict[str, object],
     custom_llm_provider: object,
@@ -299,6 +336,22 @@ def _jsonrpc_error(
     )
 
 
+def _jsonrpc_stream_error(request_id: object, error: ProxyException) -> Mapping[str, object]:
+    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": error.message}}
+
+
+def _jsonrpc_stream_guardrail_error(request_id: object, error: ProxyException) -> Mapping[str, object]:
+    return {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "error": {
+            "code": -32000 if int(error.code) < 500 else -32603,
+            "message": error.message,
+            "data": {"type": error.type, "param": error.param, "code": error.code},
+        },
+    }
+
+
 class _JsonRpcRequestId(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -308,29 +361,41 @@ class _JsonRpcRequestId(BaseModel):
 async def _jsonrpc_request_id(request: Request) -> str | int | None:
     try:
         return _JsonRpcRequestId.model_validate_json(await request.body()).id
-    except ValidationError:
+    except (ValidationError, RuntimeError):
         return None
 
 
 async def _jsonrpc_refusal(request: Request, refusal: ProxyException | HTTPException) -> JSONResponse:
+    return _jsonrpc_refusal_with_id(request, await _jsonrpc_request_id(request), refusal)
+
+
+def _jsonrpc_refusal_with_id(
+    request: Request, request_id: object, refusal: ProxyException | HTTPException
+) -> JSONResponse:
     from litellm.proxy.proxy_server import (
         _close_dangling_otel_server_span,  # pyright: ignore[reportPrivateUsage]  # proxy_server keeps the span-close helper private; a route that answers an error itself must stamp the OTel server span like the global ProxyException handler does
     )
 
     error: Final = refusal if isinstance(refusal, ProxyException) else status_typed_proxy_exception(refusal)
-    _close_dangling_otel_server_span(request, int(error.code), exc=refusal)
+    raised_status: Final = http_response_status(error.code)
+    status_code: Final = raised_status or status.HTTP_500_INTERNAL_SERVER_ERROR
+    _close_dangling_otel_server_span(request, status_code, exc=refusal)
     return JSONResponse(
         content={
             "jsonrpc": "2.0",
-            "id": await _jsonrpc_request_id(request),
+            "id": request_id,
             "error": {
                 "code": -32000,
                 "message": error.message,
-                "data": {"type": error.type, "param": error.param, "code": error.code},
+                "data": {
+                    "type": error.type,
+                    "param": error.param,
+                    "code": error.code if raised_status is not None else str(status_code),
+                },
             },
         },
-        status_code=int(error.code),
-        headers=error.headers if isinstance(refusal, ProxyException) else refusal.headers,
+        status_code=status_code,
+        headers=sendable_headers(error.headers),
     )
 
 
@@ -386,7 +451,7 @@ def _jsonrpc_body(response: _JsonRpcResponse) -> dict[str, object]:
 
 
 async def _forward_jsonrpc(
-    agent_url: str,
+    agent_url: object,
     body: dict[str, object],
     extra_headers: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
@@ -398,7 +463,7 @@ async def _forward_jsonrpc(
         llm_provider=httpxSpecialProvider.A2A,
         params={"timeout": 60.0},
     )
-    resp: Final = await handler.post(agent_url, json=body, headers=headers)
+    resp: Final = await handler.post(_post_url(agent_url), json=body, headers=headers)
     try:
         result: Final = _jsonrpc_body(resp)
     except Exception:
@@ -473,7 +538,19 @@ async def _a2a_sse_event_source(
         await resp.aclose()
 
 
-def _sse_streaming_response(generator: AsyncGenerator[str, None]) -> StreamingResponse:
+async def _refusals_as_jsonrpc_errors(
+    frames: AsyncGenerator[str, None], request_id: str | int | None
+) -> AsyncGenerator[str, None]:
+    async with aclosing(frames):
+        try:
+            async for frame in frames:
+                yield frame
+        except HTTPException as refusal:
+            yield _sse_event(a2a_jsonrpc_error_chunk(refusal, request_id))
+
+
+def _sse_streaming_response(generator: AsyncGenerator[str, None], request_id: str | int | None) -> StreamingResponse:
+    frames: Final = _refusals_as_jsonrpc_errors(generator, request_id)
     # The upstream agent is only contacted once this generator is first pulled, so
     # a slow first event leaves the response body idle for its whole
     # time-to-first-token and an intermediary with an idle read timeout drops a
@@ -481,9 +558,9 @@ def _sse_streaming_response(generator: AsyncGenerator[str, None]) -> StreamingRe
     # buffering hint only goes out when there are keepalives to protect.
     keepalive_interval: Final = coerce_keepalive_interval(litellm.sse_keepalive_ping_interval_seconds)
     if keepalive_interval is None:
-        return StreamingResponse(generator, media_type="text/event-stream")
+        return StreamingResponse(frames, media_type="text/event-stream")
     return StreamingResponse(
-        wrap_sse_stream_with_keepalive_pings(generator, keepalive_interval, ping_chunk=SSE_COMMENT_PING),
+        wrap_sse_stream_with_keepalive_pings(frames, keepalive_interval, ping_chunk=SSE_COMMENT_PING),
         media_type="text/event-stream",
         headers=_SSE_KEEPALIVE_HEADERS,
     )
@@ -507,24 +584,11 @@ async def _forward_jsonrpc_sse(
         served_version=served_version,
     )
 
-    def _serialize_chunk(chunk: object) -> str:
-        return f"data: {json.dumps(chunk)}\n\n"
+    def _serialize_error(proxy_exc: ProxyException) -> str:
+        return _sse_event(_jsonrpc_stream_error(request_id, proxy_exc))
 
-    def _serialize_error(proxy_exc: object) -> str:
-        return (
-            "data: "
-            + json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": request_id,
-                    "error": {
-                        "code": -32603,
-                        "message": getattr(proxy_exc, "message", str(proxy_exc)),
-                    },
-                }
-            )
-            + "\n\n"
-        )
+    def _serialize_guardrail_error(proxy_exc: ProxyException) -> str:
+        return _sse_event(_jsonrpc_stream_guardrail_error(request_id, proxy_exc))
 
     if proxy_logging_obj is not None and user_api_key_dict is not None and request_data is not None:
         # Route streamed events through the shared streaming generator so the
@@ -539,18 +603,19 @@ async def _forward_jsonrpc_sse(
             user_api_key_dict=user_api_key_dict,
             request_data=request_data,
             proxy_logging_obj=proxy_logging_obj,
-            serialize_chunk=_serialize_chunk,
+            serialize_chunk=_sse_event,
             serialize_error=_serialize_error,
+            serialize_guardrail_error=_serialize_guardrail_error,
         )
     else:
 
         async def _passthrough() -> AsyncGenerator[str, None]:
             async for chunk in event_source:
-                yield _serialize_chunk(chunk)
+                yield _sse_event(chunk)
 
         generator = _passthrough()
 
-    return _sse_streaming_response(generator)
+    return _sse_streaming_response(generator, request_id)
 
 
 async def _handle_stream_message(
@@ -599,7 +664,9 @@ async def _handle_stream_message(
 
     from a2a.compat.v0_3.types import SendStreamingMessageRequest
 
-    use_proxy_hooks = user_api_key_dict is not None and request_data is not None and proxy_logging_obj is not None
+    use_proxy_hooks: Final = (
+        user_api_key_dict is not None and request_data is not None and proxy_logging_obj is not None
+    )
 
     try:
         message_send_params: Final = _build_message_send_params(params)
@@ -650,21 +717,11 @@ async def _handle_stream_message(
                     ProxyBaseLLMRequestProcessing,
                 )
 
-                def _sse_error(proxy_exc: object) -> str:
-                    return _sse_event(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": request_id,
-                            "error": {
-                                "code": -32603,
-                                "message": getattr(
-                                    proxy_exc,
-                                    "message",
-                                    f"Streaming error: {proxy_exc}",
-                                ),
-                            },
-                        }
-                    )
+                def _sse_error(proxy_exc: ProxyException) -> str:
+                    return _sse_event(_jsonrpc_stream_error(request_id, proxy_exc))
+
+                def _sse_guardrail_error(proxy_exc: ProxyException) -> str:
+                    return _sse_event(_jsonrpc_stream_guardrail_error(request_id, proxy_exc))
 
                 async for line in ProxyBaseLLMRequestProcessing.async_streaming_data_generator(
                     response=a2a_stream,
@@ -673,6 +730,7 @@ async def _handle_stream_message(
                     proxy_logging_obj=proxy_logging_obj,
                     serialize_chunk=_sse_chunk,
                     serialize_error=_sse_error,
+                    serialize_guardrail_error=_sse_guardrail_error,
                 ):
                     yield line
             else:
@@ -706,7 +764,7 @@ async def _handle_stream_message(
                 }
             )
 
-    return _sse_streaming_response(stream_response())
+    return _sse_streaming_response(stream_response(), request_id)
 
 
 @router.get(
@@ -830,7 +888,13 @@ async def invoke_agent_a2a(
     body: dict[str, Any] = {}
     request_data: dict[str, object] = body
     try:
-        body = await request.json()
+        try:
+            body = await request.json()
+        except RuntimeError as error:
+            refusal: Final = form_labelled_body_error(request, error)
+            if not isinstance(refusal, ProxyException):
+                raise
+            return await _jsonrpc_refusal(request, refusal)
         request_data = body
 
         verbose_proxy_logger.debug("A2A request for agent '%s': %s", agent_id, body)
@@ -915,18 +979,16 @@ async def invoke_agent_a2a(
         litellm_params: dict[str, object] = agent.litellm_params or {}
         custom_llm_provider: Final = litellm_params.get("custom_llm_provider")
 
-        # Hand the authenticated key hash to the completion bridge so provider
-        # configs can scope provider-side session state per key (e.g. LangFlow
-        # session memory) instead of trusting the client-supplied A2A contextId.
-        if custom_llm_provider and user_api_key_dict.api_key:
+        if custom_llm_provider:
             from litellm.a2a_protocol.litellm_completion_bridge.handler import (
                 A2A_USER_API_KEY_HASH_PARAM,
             )
 
-            litellm_params = {
-                **litellm_params,
-                A2A_USER_API_KEY_HASH_PARAM: user_api_key_dict.api_key,
-            }
+            session_principal: Final = _bridge_session_principal(
+                user_api_key_dict, method, custom_llm_provider, litellm_params.get("model")
+            )
+            if session_principal:
+                litellm_params = {**litellm_params, A2A_USER_API_KEY_HASH_PARAM: session_principal}
 
         # URL is required unless using completion bridge with a provider that derives endpoint from model
         # (e.g., bedrock/agentcore derives endpoint from ARN in model string)
@@ -969,7 +1031,10 @@ async def invoke_agent_a2a(
         )
 
         caller_identity: Final = _caller_identity_headers(user_api_key_dict)
-        processor: Final = ProxyBaseLLMRequestProcessing(data=body)
+        request_data = guardrail_request_data_with_streaming(
+            _without_client_stream_flag(body), is_streaming=method in _STREAMING_METHODS
+        )
+        processor: Final = ProxyBaseLLMRequestProcessing(data=request_data)
         data, logging_obj = await processor.common_processing_pre_call_logic(
             request=request,
             general_settings=general_settings,
@@ -1018,7 +1083,13 @@ async def invoke_agent_a2a(
             agent_extra_headers=merged_agent_headers,
             backend_auth_header=backend_auth.header,
         )
-        forwarded_litellm_params: Final = backend_auth.litellm_params
+        from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import bind_caller_token
+
+        forwarded_litellm_params: Final = bind_caller_token(
+            request,
+            backend_auth.litellm_params,
+            proxy_config.agentcore_caller_token_runtime_arns,
+        )
 
         # Merge agent-level guardrails into data so post_call_success_hook and
         # _handle_stream_message both pick them up.  A2A agents use model
@@ -1109,7 +1180,7 @@ async def invoke_agent_a2a(
                 agent_extra_headers=agent_extra_headers,
                 agent_name=str(agent_name),
                 user_api_key_dict=user_api_key_auth_for_call,
-                request_data=data,
+                request_data=guardrail_request_data_with_streaming(data, is_streaming=True),
                 proxy_logging_obj=proxy_logging_obj,
                 served_version=served_version,
             )
@@ -1123,7 +1194,8 @@ async def invoke_agent_a2a(
             "tasks/pushNotificationConfig/delete",
             "agent/getAuthenticatedExtendedCard",
         }:
-            if not agent_url:
+            task_url: Final[object] = agent_url
+            if not task_url:
                 return _jsonrpc_error(request_id, -32000, f"Agent '{agent_id}' has no URL configured", 500)
             if is_str_keyed_dict(params):
                 params = normalize_request_params(params, served_version, method=method)
@@ -1154,7 +1226,7 @@ async def invoke_agent_a2a(
                 "method": method,
                 "params": params,
             }
-            result = await _forward_jsonrpc(agent_url, forward_body, extra_headers=agent_extra_headers)
+            result = await _forward_jsonrpc(task_url, forward_body, extra_headers=agent_extra_headers)
             if method == "agent/getAuthenticatedExtendedCard":
                 card: Final = result.get("result")
                 if isinstance(card, dict):
@@ -1222,6 +1294,10 @@ async def invoke_agent_a2a(
             )
         except Exception:
             pass
+        if isinstance(e, UnappliableRequestRewrite):
+            return _jsonrpc_error(body.get("id"), -32000, str(e), 400)
+        if isinstance(e, GUARDRAIL_REFUSAL_ERRORS):
+            return _jsonrpc_refusal_with_id(request, body.get("id"), proxy_exception_for(e, 500))
         if isinstance(e, litellm.BadRequestError):
             return _jsonrpc_error(body.get("id"), -32602, e.message, 400)
         if isinstance(e, litellm.AuthenticationError) and caused_by_entra_rejection(e):

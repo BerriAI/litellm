@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use litellm_s3::S3Uri;
 use url::Url;
 
@@ -9,6 +11,7 @@ pub enum Location {
     Http(Url),
     S3(S3Uri),
     Gcs(GcsUri),
+    File(PathBuf),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +48,12 @@ impl Location {
             "http" | "https" => Ok(Self::Http(parsed)),
             "s3" => Ok(Self::S3(S3Uri::try_from(url)?)),
             "gs" => Ok(Self::Gcs(GcsUri::try_from(url)?)),
+            "file" => url
+                .split_once(':')
+                .filter(|(_, path)| path.starts_with('/') && parsed.host().is_none())
+                .and_then(|_| parsed.to_file_path().ok())
+                .map(Self::File)
+                .ok_or_else(Error::invalid_file_url),
             scheme => Err(Error::unsupported_scheme(scheme.to_owned())),
         }
     }
@@ -97,12 +106,26 @@ mod tests {
     }
 
     #[rstest]
+    #[case::absolute("file:///srv/prices/cost.json", "/srv/prices/cost.json")]
+    #[case::localhost("file://localhost/srv/cost.json", "/srv/cost.json")]
+    #[case::percent_encoded("file:///srv/my%20prices.json", "/srv/my prices.json")]
+    #[case::single_slash("file:/srv/cost.json", "/srv/cost.json")]
+    fn file_urls_name_a_local_path(#[case] url: &str, #[case] path: &str) {
+        assert_eq!(
+            Location::parse(url).unwrap(),
+            Location::File(PathBuf::from(path))
+        );
+    }
+
+    #[rstest]
     #[case::s3_without_a_key("s3://bucket/")]
     #[case::gs_without_an_object("gs://bucket/")]
     #[case::gs_without_a_path("gs://bucket")]
     #[case::gs_without_a_bucket("gs:///cost.json")]
     #[case::unsupported("ftp://example.com/cost.json")]
-    #[case::file("file:///tmp/cost.json")]
+    #[case::file_on_another_host("file://fileserver/cost.json")]
+    #[case::relative_file("file:cost.json")]
+    #[case::dot_relative_file("file:./cost.json")]
     #[case::not_a_url("not a url")]
     fn other_urls_are_refused(#[case] url: &str) {
         assert!(Location::parse(url).is_err());

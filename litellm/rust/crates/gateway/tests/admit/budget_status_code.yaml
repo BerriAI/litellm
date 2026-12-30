@@ -1,4 +1,4 @@
-# The status Python answers an over-budget caller with, which the native app always answers 422,
+# The status Python answers an over-budget caller with, which the Rust app always answers 422,
 # sends every request to Python when the config sets it.
 config:
   model_list:

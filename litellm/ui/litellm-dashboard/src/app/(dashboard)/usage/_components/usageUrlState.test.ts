@@ -16,6 +16,7 @@ import {
   entitySelectionPatch,
   selectedEntitiesFromParams,
   usageHrefForUser,
+  userRecordHref,
   usageTabFromParams,
   usageTabPatch,
   usageUrlParsers,
@@ -82,17 +83,30 @@ describe("usage view and tab", () => {
     expect(usageViewFromParams(load(query))).toBe("user-agent-activity");
   });
 
-  it.each(["users", "errors"] as const)("round-trips the %s tab", (tab) => {
+  it.each(["users", "errors", "reconciliation"] as const)("round-trips the %s tab", (tab) => {
     const query = applyPatch("", usageTabPatch(tab));
 
     expect(query).toBe(`?tab=${tab}`);
     expect(usageTabFromParams(load(query))).toBe(tab);
   });
 
-  it("falls back from the admin-only Errors tab for an internal user", () => {
-    expect(usageTabFromParams(load("?tab=errors"), false)).toBe("cost");
-    expect(clean("?tab=errors", internalUserAccess)).toEqual({ query: "", deniedAccess: false });
-  });
+  it.each(["prompt-caching", "reconciliation"] as const)(
+    "falls back from the %s tab only while that tab is disabled",
+    (tab) => {
+      const other = tab === "reconciliation" ? "prompt-caching" : "reconciliation";
+      expect(usageTabFromParams(load(`?tab=${tab}`), true, true, [tab])).toBe("cost");
+      expect(usageTabFromParams(load(`?tab=${tab}`), true, true, [other])).toBe(tab);
+      expect(usageTabFromParams(load(`?tab=${tab}`), true, true, [])).toBe(tab);
+    },
+  );
+
+  it.each(["errors", "reconciliation"] as const)(
+    "falls back from the admin-only %s tab for an internal user",
+    (tab) => {
+      expect(usageTabFromParams(load(`?tab=${tab}`), false)).toBe("cost");
+      expect(clean(`?tab=${tab}`, internalUserAccess)).toEqual({ query: "", deniedAccess: false });
+    },
+  );
 
   it("keeps the default tab out of the URL", () => {
     expect(applyPatch("?tab=models", usageTabPatch("cost"))).toBe("");
@@ -138,7 +152,7 @@ describe("entity selection", () => {
 
 describe("date range", () => {
   it("stores a preset as a rolling range key", () => {
-    const lastThirtyDays = { from: moment().subtract(30, "days").startOf("day").toDate(), to: new Date() };
+    const lastThirtyDays = { from: moment().subtract(29, "days").startOf("day").toDate(), to: new Date() };
 
     expect(applyPatch("?from=a&to=b", dateRangePatch(lastThirtyDays, "30d"))).toBe("?range=30d");
   });
@@ -195,7 +209,7 @@ describe("date range", () => {
   it("re-resolves a rolling range against the current day", () => {
     const range = dateRangeFromParams(load("?range=7d"));
 
-    expect(moment(range?.from).isSame(moment().subtract(7, "days"), "day")).toBe(true);
+    expect(moment(range?.from).isSame(moment().subtract(6, "days"), "day")).toBe(true);
     expect(moment(range?.to).isSame(moment(), "day")).toBe(true);
   });
 
@@ -263,6 +277,16 @@ describe("cleanUsageUrl", () => {
 });
 
 describe("cross-page links", () => {
+  it("encodes a space in the user detail URL as %20", () => {
+    const href = userRecordHref("John Doe");
+    expect(href).toMatch(/\/users\?user=John%20Doe$/);
+    expect(href).not.toContain("+");
+  });
+
+  it("leaves a user id without special characters unchanged in the user detail URL", () => {
+    expect(userRecordHref("user-1")).toMatch(/\/users\?user=user-1$/);
+  });
+
   it("encodes the user id so it survives the round trip into the usage URL", () => {
     const href = usageHrefForUser("alice+ops@example.com");
     const params: UsageUrlParams = load(href.slice(href.indexOf("?")));
@@ -385,16 +409,6 @@ describe("configured Usage default", () => {
     });
   });
 
-  it("preserves the rolling seven-day range when explicitly configured", () => {
-    vi.useFakeTimers();
-    const now = new Date(2026, 9, 24, 12, 34, 56, 789);
-    vi.setSystemTime(now);
-    expect(defaultUsageDateRange("last_7_days")).toEqual({
-      value: { from: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000), to: now },
-      preset: null,
-    });
-  });
-
   it.each([
     ["America/Los_Angeles", 2, 9],
     ["Europe/London", 2, 30],
@@ -437,8 +451,12 @@ describe("configured Usage default", () => {
             value: { from: new Date(year, month, day), to: end },
             preset: "today",
           });
+          expect(defaultUsageDateRange("last_7_days")).toEqual({
+            value: { from: new Date(year, month, day - 6), to: end },
+            preset: "7d",
+          });
           expect(defaultUsageDateRange("last_30_days")).toEqual({
-            value: { from: new Date(year, month, day - 30), to: end },
+            value: { from: new Date(year, month, day - 29), to: end },
             preset: "30d",
           });
         }

@@ -1,7 +1,7 @@
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import List
 
-from pydantic import Field
+from pydantic import Field, JsonValue
 
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -16,8 +16,8 @@ class AuditLogResponse(LiteLLMBaseModel):
     action: str
     table_name: str
     object_id: str
-    before_value: Optional[Dict[str, object]] = None
-    updated_values: Optional[Dict[str, object]] = None
+    before_value: JsonValue = None
+    updated_values: JsonValue = None
 
 
 class PaginatedAuditLogResponse(LiteLLMBaseModel):
