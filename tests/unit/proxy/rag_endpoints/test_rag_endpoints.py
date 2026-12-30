@@ -2356,6 +2356,7 @@ def test_rag_ingest_naming_an_unloaded_credential_answers_400_naming_it(client_i
 
     with (
         respx.mock(assert_all_mocked=False, assert_all_called=False) as upstream,
+        patch.dict("litellm.proxy.proxy_server.general_settings", {"allow_client_side_credentials": True}),
         patch("litellm.vector_store_registry", None),  # test-quality-ok: proxy module global, no injection seam
         patch(
             "litellm.proxy.proxy_server.prisma_client", None
