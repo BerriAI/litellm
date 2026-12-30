@@ -875,7 +875,13 @@ def test_a_key_both_releases_wrote_on_the_upgrade_day_is_split_from_its_spend_lo
             (),
             {"alice": (9, 0), "carol": (1, 0)},
             {"alice": (9, 9, 0, 2.25), "carol": (1, 1, 0, 0.25), "owner": (2, 0, 2, 6.5)},
-            id="the_logs_name_users_when_no_row_does",
+            id="logged_successes_exceed_the_daily_count",
+        ),
+        pytest.param(
+            (),
+            {"alice": (2, 0), "carol": (0, 8)},
+            {"alice": (2, 2, 0, 0.5), "carol": (8, 0, 8, 2.0), "owner": (2, 2, 0, 6.5)},
+            id="logged_failures_exceed_the_daily_count",
         ),
     ],
 )
@@ -889,8 +895,17 @@ def test_partly_deleted_logs_show_only_results_that_fit_together(
     team: Final = _team_with_old_usage(scenario)
     members: Final = {name: _member(scenario, team) for name in ("owner", "alice", "bob", "carol")}
     key: Final = members["owner"].stored_key
-    of_nobody: Final = _daily_total(team, key, OLD_DAY, 12, "nobody")
-    insert_daily_rows((replace(of_nobody, successful_requests=8, failed_requests=4, spend=9.0),))
+    insert_daily_rows(
+        (
+            _daily_total(team, key, OLD_DAY, 8, "first-model"),
+            replace(
+                _daily_total(team, key, OLD_DAY, 4, "second-model"),
+                successful_requests=0,
+                failed_requests=4,
+                spend=7.0,
+            ),
+        )
+    )
     results_of_row: Final = {"alice": (0, 10), "bob": (2, 0)}
     for name in named_by_a_row:
         succeeded, failed = results_of_row[name]
@@ -905,6 +920,23 @@ def test_partly_deleted_logs_show_only_results_that_fit_together(
         row["user_id"]: tuple(row[name] for name in ("api_requests", "successful_requests", "failed_requests", "spend"))
         for row in rows
     } == {members[name].user: pytest.approx(counters) for name, counters in shown.items()}
+
+
+def test_spend_without_a_request_stays_with_the_owner_when_the_logs_name_every_request(
+    gateway: Gateway, scenario: Scenario
+) -> None:
+    team: Final = _team_with_old_usage(scenario)
+    owner: Final = _member(scenario, team)
+    user: Final = _member(scenario, team)
+    key: Final = owner.stored_key
+    _insert_rows_storing_a_user((_daily_total(team, key, UPGRADE_DAY, 1, "chat"),), user.user)
+    insert_daily_rows((replace(_daily_total(team, key, UPGRADE_DAY, 0, "storage"), spend=0.5),))
+    _log_requests(team, key, UPGRADE_DAY, {user.user: 1})
+    rows: Final = _reported(_spend_by_user(gateway, (team,), UPGRADE_DAY, UPGRADE_DAY))
+    assert rows == [
+        pytest.approx(_row(team, owner.user, owner.email, spend=0.5, prompt=0, completion=0, requests=0)),
+        pytest.approx(_seeded(team, user.user, user.email, 1)),
+    ]
 
 
 def test_partly_deleted_logs_never_count_a_request_twice(gateway: Gateway, scenario: Scenario) -> None:
