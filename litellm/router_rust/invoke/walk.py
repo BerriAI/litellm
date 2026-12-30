@@ -116,6 +116,7 @@ def _breadcrumb(
             {
                 "exception_cause_type": _timeout_cause_type(provider_failure),
                 "stream_ttft_expired": is_stream_ttft_expiry(provider_failure),
+                "llm_provider": provider_failure.llm_provider or None,
             }
             if isinstance(provider_failure, Timeout)
             else {}

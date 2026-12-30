@@ -1765,6 +1765,9 @@ _PROVIDERS_UNBILLED_FOR_A_STREAM_CLOSED_BEFORE_OUTPUT: Final = frozenset({"opena
 
 
 def _record_provider(model_call_details: Mapping[str, object], record: Mapping[str, object]) -> str | None:
+    recorded: Final = record.get("llm_provider")
+    if isinstance(recorded, str) and recorded:
+        return recorded
     pricing_details, _ = _record_pricing(model_call_details, record, None)
     declared: Final = pricing_details.get("custom_llm_provider")
     if isinstance(declared, str) and declared:

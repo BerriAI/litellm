@@ -4684,6 +4684,52 @@ def test_an_earlier_stream_ttft_timeout_expiry_is_billed_only_where_the_provider
         assert attempts[0].response_cost == pytest.approx(24 * 0.25)
 
 
+def test_an_earlier_ttft_expiry_keeps_its_own_provider_after_a_fallback_to_another_model() -> None:
+    from litellm.exceptions import MidStreamFallbackError
+    from litellm.proxy.utils import _billed_earlier_attempts
+    from litellm.router_rust.invoke.walk import log_retry_into
+
+    unlisted_model: Final = "unlisted-openai-compatible-model"
+    expiry: Final = litellm.Timeout(
+        message="No model output within stream_ttft_timeout=1.0s", model=unlisted_model, llm_provider="openai"
+    )
+    expiry.stream_ttft_expired = True  # pyright: ignore[reportAttributeAccessIssue]  # the router's own expiry marker
+    retry_kwargs: dict[str, object] = {
+        "model": "primary",
+        "metadata": {"model_info": {"id": "dep-unlisted-openai"}, "attempted_retries": 0, "deployment": unlisted_model},
+    }
+    log_retry_into(
+        retry_kwargs,
+        MidStreamFallbackError(
+            message=str(expiry),
+            model=unlisted_model,
+            llm_provider="openai",
+            original_exception=expiry,
+            is_pre_first_chunk=True,
+        ),
+        lambda _model_id: None,
+    )
+    metadata = retry_kwargs["metadata"]
+    assert isinstance(metadata, dict)
+    (record,) = metadata["previous_models"]
+
+    attempts = _billed_earlier_attempts(
+        model_call_details={"model": "claude-haiku-4-5", "custom_llm_provider": "anthropic"},
+        litellm_params={
+            "metadata": {
+                "attempted_retries": 0,
+                "model_info": {"id": "dep-anthropic-fallback"},
+                "previous_models": (record,),
+            }
+        },
+        estimated_usage=litellm.Usage(prompt_tokens=24, completion_tokens=0, total_tokens=24),
+        base_model=None,
+        deployment_id="dep-anthropic-fallback",
+    )
+
+    assert attempts == ()
+
+
 def _failed_fallback_metadata() -> dict[str, object]:  # mutable-ok: the router's metadata dict
     """What the router leaves when group ``lit45-primary`` timed out twice and its fallback
     ``lit45-fallback`` then timed out twice: the client gets the primary's last error, which the
