@@ -6402,6 +6402,10 @@ def _replaced_with(target: str, contents: str) -> bool:
     try:
         with os.fdopen(staged_fd, "w") as staged:
             staged.write(contents)
+    except OSError:
+        os.unlink(staged_path)
+        raise
+    try:
         if current is not None:
             _match_file_metadata(staged_path, target, current)
         os.replace(staged_path, target)

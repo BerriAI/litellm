@@ -5461,6 +5461,39 @@ async def test_an_admin_save_keeps_config_yaml_extended_attributes(
     ) == (b"kept", {"drop_params": False})
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="needs a per-process file size limit")
+def test_a_settings_save_that_cannot_be_written_leaves_config_yaml_whole(tmp_path):
+    import subprocess
+    import textwrap
+
+    config_file = tmp_path / "config.yaml"
+    kept_route = {"path": "/keep", "target": "https://keep.example"}
+    original = yaml.safe_dump({"general_settings": {"pass_through_endpoints": [kept_route]}})
+    config_file.write_text(original)
+    script = textwrap.dedent(
+        f"""
+        import asyncio, resource, signal
+        from litellm.proxy import proxy_server
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        proxy_server.user_config_file_path = {str(config_file)!r}
+        proxy_server.prisma_client = None
+        resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
+        try:
+            asyncio.run(proxy_server.ProxyConfig().save_config(new_config={{"model_list": ["x" * 100] * 200}}))
+        except OSError:
+            print("refused")
+        """
+    )
+
+    result = subprocess.run([sys.executable, "-P", "-c", script], capture_output=True, text=True, timeout=600)
+
+    assert (result.stdout.strip(), config_file.read_text(), sorted(path.name for path in tmp_path.iterdir())) == (
+        "refused",
+        original,
+        ["config.yaml"],
+    )
+
+
 @pytest.mark.asyncio
 async def test_an_admin_save_keeps_a_symlinked_config_yaml_a_symlink_with_its_file_mode(
     worker_serving_a_saved_open_pass_through, monkeypatch
