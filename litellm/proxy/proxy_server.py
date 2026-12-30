@@ -11422,29 +11422,20 @@ class ProxyConfig:
         credential_object.credential_values = decrypted_credential_values
         return credential_object
 
+    async def config_credentials(self) -> Mapping[str, CredentialItem]:
+        if ProxyStartupEvent.bucket_config_reload_enabled():
+            return MappingProxyType({cred.credential_name: cred for cred in self._bucket_credentials_accepted})
+        config: Final = await self.get_config(config_file_path=user_config_file_path)
+        return MappingProxyType({cred.credential_name: cred for cred in self.load_credential_list(config=config)})
+
     async def delete_credentials(self, db_credentials: list[CredentialItem]):
         """
-        Create all-up list of db credentials + local credentials
-        Compare to the litellm.credential_list
-        Delete any from litellm.credential_list that are not in the all-up list
+        Keep the in-memory credentials the DB or the config still defines, and put a config credential
+        back once the DB no longer stores a credential of the same name
         """
-        ## CONFIG credentials ##
-        reloads_from_bucket: Final = ProxyStartupEvent.bucket_config_reload_enabled()
-        config: Final = (
-            dict(self._bucket_config_accepted)
-            if reloads_from_bucket
-            else await self.get_config(config_file_path=user_config_file_path)
-        )
-        credential_list: Final = self.load_credential_list(config=config)
-
-        names_to_keep: Final = (
-            frozenset(cred.credential_name for cred in db_credentials + credential_list)
-            | self._bucket_credentials_kept_in_use
-        )
+        from_config: Final = await self.config_credentials()
         stored_names: Final = frozenset(cred.credential_name for cred in db_credentials)
-        from_config: Final = (
-            {cred.credential_name: cred for cred in self._bucket_credentials_accepted} if reloads_from_bucket else {}
-        )
+        names_to_keep: Final = stored_names | frozenset(from_config) | self._bucket_credentials_kept_in_use
         litellm.credential_list[:] = tuple(
             from_config.get(cred.credential_name, cred)
             if cred.source == "db" and cred.credential_name not in stored_names

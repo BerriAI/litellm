@@ -44,6 +44,7 @@ from litellm._logging import turn_on_json
 from litellm.constants import DEFAULT_SSL_CIPHERS
 from litellm.integrations.custom_secret_manager import CustomSecretManager
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.models.credentials import CredentialSource
 from litellm.proxy._types import CommonProxyErrors, ConfigGeneralSettings
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 from litellm.proxy.common_utils.load_config_utils import get_config_from_bucket
@@ -3388,6 +3389,56 @@ async def test_bucket_config_reload_sends_the_files_key_again_once_the_db_no_lon
         await router.acompletion(model="luna-vault", messages=list(_HI))
 
     assert (key_once_the_db_dropped_it, authorizations) == ("luna-file-key", ["Bearer luna-file-key-edited"])
+
+
+@pytest.mark.asyncio
+async def test_db_credential_refresh_sends_the_config_files_key_again_once_the_db_no_longer_stores_that_credential(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from litellm.proxy import proxy_server
+
+    with _luna_upstream() as (api_base, authorizations):
+        monkeypatch.setenv("LUNA_FILE_KEY", "luna-file-key")
+        monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+        monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
+        config_file: Final = tmp_path / "config.yaml"
+        _ = config_file.write_text(
+            yaml.safe_dump(
+                {
+                    "credential_list": [
+                        {**_LUNA_CREDENTIAL, "credential_values": {"api_key": "os.environ/LUNA_FILE_KEY"}}
+                    ],
+                    "model_list": [
+                        {
+                            "model_name": "luna-vault",
+                            "litellm_params": {
+                                "model": "openai/gpt-6-luna",
+                                "api_base": api_base,
+                                "litellm_credential_name": "luna-vault",
+                            },
+                        }
+                    ],
+                }
+            )
+        )
+        monkeypatch.setattr(proxy_server, "prisma_client", None)
+        monkeypatch.setattr(proxy_server, "store_model_in_db", False)
+        monkeypatch.setattr(proxy_server, "general_settings", {})
+        monkeypatch.setattr(proxy_server, "user_config_file_path", str(config_file))
+        monkeypatch.setattr(proxy_server, "master_key", "sk-master")
+        monkeypatch.setattr(litellm, "credential_list", [])
+        proxy_config: Final = ProxyConfig()
+        router, _, _ = await proxy_config.load_config(router=None, config_file_path=str(config_file))
+        await proxy_config.get_credentials(
+            prisma_client=_fake_prisma_with_encrypted_credential("luna-vault", "luna-db-key")
+        )
+        await router.acompletion(model="luna-vault", messages=list(_HI))
+        emptied_db: Final = MagicMock()
+        emptied_db.db.litellm_credentialstable.find_many = AsyncMock(return_value=[])
+        await proxy_config.get_credentials(prisma_client=emptied_db)
+        await router.acompletion(model="luna-vault", messages=list(_HI))
+
+    assert authorizations == ["Bearer luna-db-key", "Bearer luna-file-key"]
 
 
 @pytest.mark.asyncio
@@ -7641,9 +7692,9 @@ class _CountedName(str):
     __hash__ = str.__hash__
 
 
-def _loaded_credential(name: str, api_key: str) -> CredentialItem:
+def _loaded_credential(name: str, api_key: str, source: CredentialSource = "db") -> CredentialItem:
     return CredentialItem.model_construct(
-        credential_name=name, credential_values={"api_key": api_key}, credential_info={}
+        credential_name=name, credential_values={"api_key": api_key}, credential_info={}, source=source
     )
 
 
@@ -7700,7 +7751,9 @@ async def test_ProxyConfig_get_credentials_syncs_the_loaded_list_in_place(
     config_names: tuple[str, ...],
     expected: tuple[tuple[str, str], ...],
 ) -> None:
-    credential_list: Final = [_loaded_credential(name, api_key) for name, api_key in loaded]
+    credential_list: Final = [
+        _loaded_credential(name, api_key, "config" if name in config_names else "db") for name, api_key in loaded
+    ]
     monkeypatch.setattr(litellm, "credential_list", credential_list)
     pc: Final = _proxy_config_reading_credential_names_from_file(monkeypatch, tmp_path, config_names)
 
