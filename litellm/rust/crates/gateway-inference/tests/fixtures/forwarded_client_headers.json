@@ -203,6 +203,7 @@
     "x-api-key",
     "x-goog-api-key",
     "x-litellm-api-key",
+    "x-litellm-claude-connection-token",
     "x-mcp-access-groups",
     "x-mcp-auth",
     "x-mcp-servers"

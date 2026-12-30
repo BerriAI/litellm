@@ -47,7 +47,7 @@ def test_get_supported_openai_params_excludes_unsupported_and_includes_reasoning
     params: Final = FriendliaiChatConfig().get_supported_openai_params(model="zai-org/GLM-5.4")
 
     assert "web_search_options" not in params
-    assert "prompt_cache_key" not in params
+    assert "prompt_cache_key" in params
     assert "reasoning_effort" in params
 
 
@@ -73,4 +73,4 @@ def test_map_openai_params_forwards_reasoning_effort_and_drops_unsupported_param
         drop_params=True,
     )
 
-    assert mapped == {"reasoning_effort": "low"}
+    assert mapped == {"reasoning_effort": "low", "prompt_cache_key": "cache-key-1"}

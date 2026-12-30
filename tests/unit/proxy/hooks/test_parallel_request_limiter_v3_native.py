@@ -1140,11 +1140,99 @@ async def test_a_responses_websocket_frame_is_held_to_key_and_team_io_limits_and
         await side.limiter.enforce_project_io_token_quota_for_frame(auth, "gpt-4o", 30, 60)
     after_refusal: Final = _io_tokens(side)
     assert refund is not None
-    await refund()
+    await refund(0, 0)
 
     assert refusing in str(refused.value.detail)
     assert after_refusal[built : built + 2] == [30, 60]
     assert _io_tokens(side)[built : built + 2] == [0, 0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("limited", "built"), [("metadata", 0), ("team_metadata", 2)], ids=["key", "team"])
+async def test_a_responses_websocket_frame_hold_settles_to_the_usage_its_turn_reports(
+    backend: int | None, limited: str, built: int
+) -> None:
+    side: Final = _side(_clock(backend), port=backend)
+    auth: Final = _auth(
+        team_id="t1", **{limited: {"model_itpm_limit": {"gpt-4o": 400}, "model_otpm_limit": {"gpt-4o": 100}}}
+    )
+
+    settle: Final = await side.limiter.enforce_project_io_token_quota_for_frame(auth, "gpt-4o", 30, 60)
+    held: Final = _io_tokens(side)
+    assert settle is not None
+    await settle(18, 9)
+
+    assert held[built : built + 2] == [30, 60]
+    assert _io_tokens(side)[built : built + 2] == [18, 9]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("held_input", "used"),
+    [(30, 5), (30, 80), (0, 80)],
+    ids=["under-its-hold", "over-its-hold", "no-input-held"],
+)
+async def test_a_responses_websocket_turn_that_outlives_its_minute_leaves_the_next_minute_as_it_found_it(
+    held_input: int,
+    used: int,
+) -> None:
+    clock: Final = _clock(None)
+    side: Final = _side(clock)
+    auth: Final = _auth(metadata={"model_itpm_limit": {"gpt-4o": 400}, "model_otpm_limit": {"gpt-4o": 100}})
+
+    settle: Final = await side.limiter.enforce_project_io_token_quota_for_frame(auth, "gpt-4o", held_input, 60)
+    clock.advance(side.limiter.window_size + 1)
+    await side.limiter.enforce_project_io_token_quota_for_frame(auth, "gpt-4o", 20, 10)
+    next_minute: Final = _io_tokens(side)
+    assert settle is not None
+    await settle(used, used)
+
+    assert next_minute[:2] == [20, 10]
+    assert _io_tokens(side)[:2] == [20, 10]
+
+
+@pytest.mark.asyncio
+async def test_a_responses_websocket_turn_with_a_negative_estimate_settles_only_the_tokens_it_used() -> None:
+    side: Final = _side(_clock(None))
+    auth: Final = _auth(metadata={"model_itpm_limit": {"gpt-4o": 400}, "model_otpm_limit": {"gpt-4o": 1000}})
+
+    settle: Final = await side.limiter.enforce_project_io_token_quota_for_frame(auth, "gpt-4o", -50, -200000)
+    assert settle is not None
+    await settle(1, 1)
+
+    assert _io_tokens(side)[:2] == [1, 1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("held", "used", "frames_already_admitted", "admitted_while_settling"),
+    [
+        pytest.param(30, 30, 2, False, id="never-sees-room-the-turn-has-not-freed"),
+        pytest.param(60, 30, 0, True, id="never-refused-for-the-turn-counted-twice"),
+    ],
+)
+async def test_a_frame_checked_while_another_turn_settles_sees_that_turn_counted_once(
+    backend: int | None, held: int, used: int, frames_already_admitted: int, admitted_while_settling: bool
+) -> None:
+    side: Final = _side(_clock(backend), port=backend)
+    models: Final = tuple(f"gpt-4o-{attempt}" for attempt in range(20))
+    auth: Final = _auth(metadata={"model_itpm_limit": dict.fromkeys(models, 100)})
+
+    async def frame_admitted(model: str) -> bool:
+        try:
+            await side.limiter.enforce_project_io_token_quota_for_frame(auth, model, 30, 0)
+        except HTTPException:
+            return False
+        return True
+
+    async def admitted_while_a_turn_settles(model: str) -> bool:
+        settle: Final = await side.limiter.enforce_project_io_token_quota_for_frame(auth, model, held, 0)
+        assert settle is not None
+        assert [await frame_admitted(model) for _ in range(frames_already_admitted)] == [True] * frames_already_admitted
+        _, admitted = await asyncio.gather(settle(used, 0), frame_admitted(model))
+        return admitted
+
+    assert [await admitted_while_a_turn_settles(model) for model in models] == [admitted_while_settling] * len(models)
 
 
 @pytest.mark.asyncio
@@ -1194,7 +1282,7 @@ async def test_a_responses_websocket_frame_is_held_only_to_the_key_io_limits_whe
         await side.limiter.enforce_project_io_token_quota_for_frame(auth, "gpt-4o", 30, 60)
     after_refusal: Final = _io_tokens_by_counter(side)
     assert refund is not None
-    await refund()
+    await refund(0, 0)
 
     assert "model_per_key_otpm" in str(refused.value.detail)
     assert after_refusal == {

@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
+import { useRolesEnabled } from "@/app/(dashboard)/hooks/uiSettings/useRolesEnabled";
 import { Search, ArrowLeft, ChevronRight, Wrench, CheckCircle, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -158,6 +159,12 @@ const AVATAR_COLORS = [
   "#faad14",
 ];
 
+// A role adds servers to the plain list that the person cannot call. The connected app view leaves them out.
+const useCallableOnly = (connectMode?: boolean): boolean => {
+  const rolesEnabled = useRolesEnabled();
+  return Boolean(connectMode) || rolesEnabled;
+};
+
 function getAvatarColor(name: string): string {
   let hash = 0;
   for (let i = 0; i < name.length; i++) hash = name.charCodeAt(i) + ((hash << 5) - hash);
@@ -191,6 +198,7 @@ const MCPAppsPanel: React.FC<Props> = ({
   const [oauthConnected, setOauthConnected] = useState<Set<string>>(new Set());
   const [oauthChecking, setOauthChecking] = useState<Set<string>>(new Set());
 
+  const callableOnly = useCallableOnly(connectMode);
   const serversRef = useRef<MCPServer[]>([]);
   const commitServers = useCallback((next: MCPServer[]) => {
     serversRef.current = next;
@@ -276,7 +284,7 @@ const MCPAppsPanel: React.FC<Props> = ({
     let current = true;
     const isCurrentLoad = () => current;
 
-    fetchMCPServers(accessToken, undefined, connectMode)
+    fetchMCPServers(accessToken, undefined, callableOnly)
       .then(async (serverData) => {
         if (!isCurrentLoad()) return;
         const list: MCPServer[] = Array.isArray(serverData) ? serverData : serverData?.data ?? [];
@@ -309,7 +317,7 @@ const MCPAppsPanel: React.FC<Props> = ({
     return () => {
       current = false;
     };
-  }, [accessToken, connectMode, commitServers, fetchToolCount, checkOauthCredential]);
+  }, [accessToken, callableOnly, connectMode, commitServers, fetchToolCount, checkOauthCredential]);
 
   useEffect(() => {
     if (oauthConnected.size === 0) return;
