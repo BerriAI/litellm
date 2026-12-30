@@ -38,7 +38,6 @@ import litellm
 from litellm.constants import (
     EMPTY_MAPPING,
     LITELLM_MAX_STREAMING_DURATION_SECONDS,
-    PROXY_REJECTED_BEFORE_ROUTING_KEY,
     RESPONSES_API_DISCONNECT_DRAIN_TIMEOUT_SECONDS,
     RESPONSES_API_UNCLAIMED_STREAM_CLOSE_GRACE_SECONDS,
     RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY,
@@ -4978,8 +4977,6 @@ class ManagedResponsesWebSocketHandler:
                 give_back_turn_reservations(verdict.reservation.values()),
                 task_name="Responses WebSocket failed turn reservation give-back",
             )
-            if guarded.bill_refusal is not None and attribute_or_none(exc, PROXY_REJECTED_BEFORE_ROUTING_KEY) is True:
-                await guarded.bill_refusal(exc)
             await self._send_frame(_turn_failure_frame(_as_the_client_sent(exc, client_input)))
             await _settle_frame_quota(quota_settlements)
             return
