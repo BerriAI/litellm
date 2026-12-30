@@ -28,6 +28,16 @@ _THREAD_UNSUPPORTED: Final = (
     "serve it without a server-side thread"
 )
 _THREAD_UNSUPPORTED_DETAILS: Final[Mapping[str, JsonValue]] = {"error_code": "thread_unsupported_request"}
+_THREAD_UNSUPPORTED_ENVELOPE: Final = json.dumps(
+    {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": _THREAD_UNSUPPORTED,
+            "details": _THREAD_UNSUPPORTED_DETAILS,
+        },
+    }
+)
 _WEATHER_TOOL: Final[Mapping[str, JsonValue]] = {
     "name": "get_weather",
     "description": "Look up the current weather for a city.",
@@ -47,6 +57,13 @@ def _forwarded(provider_request: Mapping[str, JsonValue]) -> ParamContract:
 
 def _rejected_unless_dropped(error_message: str) -> ParamContract:
     return ParamContract(drop_params_off=Rejected(error_message), drop_params_on=Forwarded({}))
+
+
+def _unsupported_by_provider(param: str) -> ParamContract:
+    return _rejected_unless_dropped(
+        f"litellm.UnsupportedParamsError: {param} is not supported for provider bedrock. Send the request without "
+        f"{param}, or set drop_params to drop it"
+    )
 
 
 def _unsupported_by_model(reason: str) -> ParamContract:
@@ -107,11 +124,8 @@ CLAUDE_OPUS_5_5_PARAM_CONTRACTS: Final[Mapping[str, ParamContract]] = {
         ),
         drop_params_on=Forwarded({"tools": [_WEATHER_TOOL], "tool_choice": {"type": "auto"}}),
     ),
-    "mcp_servers": _forwarded({}),
-    "container": _rejected_unless_dropped(
-        "litellm.UnsupportedParamsError: container is not supported for provider bedrock. Send the request without "
-        "container, or set drop_params to drop it"
-    ),
+    "mcp_servers": _unsupported_by_provider("mcp_servers"),
+    "container": _unsupported_by_provider("container"),
     "context_management": _forwarded(
         {
             "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]},
@@ -119,25 +133,42 @@ CLAUDE_OPUS_5_5_PARAM_CONTRACTS: Final[Mapping[str, ParamContract]] = {
         }
     ),
     "compaction": _forwarded({"compaction": {"type": "summarize"}, "anthropic_beta": ["compact-2026-09-04"]}),
-    "cache_control": _forwarded({}),
-    "service_tier": _forwarded({}),
+    "cache_control": _unsupported_by_provider("cache_control"),
+    "service_tier": _unsupported_by_provider("service_tier"),
     "speed": _unsupported_by_model(f"speed='fast'. {_HOW_TO_DROP}"),
-    "inference_geo": _forwarded({}),
+    "inference_geo": _unsupported_by_provider("inference_geo"),
     "safeguards": _forwarded(
         {"safeguards": [{"type": "dangerous_tool_use"}], "anthropic_beta": ["dangerous-tool-use-2026-09-03"]}
     ),
-    "thread": ParamContract(drop_params_off=Rejected(_THREAD_UNSUPPORTED), drop_params_on=Forwarded({})),
-    "resumption": _forwarded({}),
-    "server_timeout_minutes": _forwarded({}),
-    "diagnostics": _rejected_unless_dropped(
-        "litellm.UnsupportedParamsError: diagnostics is not supported for provider bedrock. Send the request without "
-        "diagnostics, or set drop_params to drop it"
+    "thread": ParamContract(
+        drop_params_off=Rejected(
+            f"litellm.BadRequestError: BedrockException - {_THREAD_UNSUPPORTED_ENVELOPE}", _THREAD_UNSUPPORTED_DETAILS
+        ),
+        drop_params_on=Forwarded({}),
     ),
+    "resumption": _unsupported_by_provider("resumption"),
+    "server_timeout_minutes": _unsupported_by_provider("server_timeout_minutes"),
+    "diagnostics": _unsupported_by_provider("diagnostics"),
 }
 
+_SILENTLY_DROPPED: Final = (
+    "is removed from the Bedrock request with drop_params unset or off, and the caller gets a 200 with no sign it "
+    "was ignored"
+)
 KNOWN_BUGS: Final[Mapping[str, str]] = {
+    **{
+        param: f"`{param}` {_SILENTLY_DROPPED}"
+        for param in (
+            "mcp_servers",
+            "cache_control",
+            "service_tier",
+            "inference_geo",
+            "resumption",
+            "server_timeout_minutes",
+        )
+    },
     "tool_choice": "a forced tool_choice reaches Bedrock unchanged with or without drop_params, and Claude Opus 5.5 "
-    "answers 400 `tool_choice: type \"tool\" and \"any\" are not supported for this model.`. Chat Completions "
+    'answers 400 `tool_choice: type "tool" and "any" are not supported for this model.`. Chat Completions '
     "rejects it before the provider call and downgrades it to auto under drop_params",
     "container": "`container` is stripped while its `code_execution_20250825` tool still reaches Bedrock with or "
     "without drop_params, and Bedrock answers 400 `tool type 'code_execution_20250825' is not supported for this "
@@ -153,44 +184,6 @@ def test_param_table_covers_every_messages_param_on_bedrock_invoke() -> None:
     )
 
 
-def _assert_thread_rejected_with_error_code(
-    drop_params: bool | None, gateway: Gateway, provider: SharedProvider
-) -> None:
-    model: Final = CLAUDE_OPUS_5_5_PARAMS_BASE.litellm_request["model"]
-    response: Final = gateway.request(
-        "POST",
-        CLAUDE_OPUS_5_5_PARAMS_BASE.litellm_endpoint,
-        {
-            **CLAUDE_OPUS_5_5_PARAMS_BASE.litellm_request,
-            **MESSAGES_PARAMS["thread"],
-            **({} if drop_params is None else {"drop_params": drop_params}),
-        },
-    )
-    upstream_error: Final = json.dumps(
-        {
-            "type": "error",
-            "error": {
-                "type": "invalid_request_error",
-                "message": _THREAD_UNSUPPORTED,
-                "details": _THREAD_UNSUPPORTED_DETAILS,
-            },
-        }
-    )
-    assert provider.received() == ()
-    assert (response.status_code, response.json()) == (
-        400,
-        {
-            "type": "error",
-            "error": {
-                "type": "invalid_request_error",
-                "message": f"litellm.BadRequestError: BedrockException - {upstream_error}\n\nLiteLLM: model group "
-                f"'{model}' failed with the error above. No fallback was attempted.",
-                "details": _THREAD_UNSUPPORTED_DETAILS,
-            },
-        },
-    )
-
-
 @pytest.mark.parametrize("drop_params", DROP_PARAMS_SETTINGS, ids=lambda value: f"drop_params-{value}")
 @pytest.mark.parametrize("param", MESSAGES_PARAMS)
 def test_messages_params_bedrock_invoke_claude_opus_5_5(
@@ -198,9 +191,6 @@ def test_messages_params_bedrock_invoke_claude_opus_5_5(
 ) -> None:
     if param in KNOWN_BUGS:
         pytest.skip(f"BUG: {KNOWN_BUGS[param]}")
-    if param == "thread" and not drop_params:
-        _assert_thread_rejected_with_error_code(drop_params, gateway, provider)
-        return
     assert_param_contract(
         CLAUDE_OPUS_5_5_PARAMS_BASE, param, CLAUDE_OPUS_5_5_PARAM_CONTRACTS[param], drop_params, gateway, provider
     )
