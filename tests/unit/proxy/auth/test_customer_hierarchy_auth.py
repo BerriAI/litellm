@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType, SimpleNamespace
@@ -11,7 +12,9 @@ import litellm
 import litellm.proxy.proxy_server as ps
 from litellm.caching.dual_cache import DualCache
 from litellm.models.budget import BudgetLimit
+from fastapi import Request
 from litellm.proxy._types import JWTIssuerConfig, LiteLLM_JWTAuth, ProxyException, UserAPIKeyAuth
+from litellm.proxy.auth.user_api_key_auth import _authorize_customer_request
 from litellm.proxy.auth.auth_checks import can_key_call_resolved_model, teamless_caller_auth
 from litellm.proxy.auth.customer_hierarchy_auth import (
     resolve_bound_customer_team_or_member,
@@ -35,6 +38,7 @@ from litellm.proxy.auth.customer_hierarchy_auth import (
     resolve_customer_hierarchy,
     select_customer_team,
 )
+from litellm.proxy.common_utils.realtime_utils import FIXED_MODEL_WEBSOCKET_SCOPE_KEY, mark_native_websocket_connection
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management_helpers.customer_hierarchy import ErrorCode, Failure
 from litellm.proxy.spend_tracking.budget_reservation import customer_window_counters
@@ -1359,3 +1363,59 @@ async def test_customer_window_floor_checks_reuse_main_cache_and_one_mget_per_re
     assert backend.redis == {counter.counter_key: 4.0 for counter in counters}
     assert len(backend.commands) == 2
     assert all(command.startswith("MGET ") for command in backend.commands)
+
+
+class _EmptyTable:
+    async def find_unique(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    async def find_first(self, *args: object, **kwargs: object) -> None:
+        return None
+
+    async def find_many(self, *args: object, **kwargs: object) -> list[object]:
+        return []
+
+
+class _DbWithEmptyTables(_Db):
+    """The customer tables, and an empty table for every other one the proxy reads, such as the app tables."""
+
+    def __getattr__(self, name: str) -> _EmptyTable:
+        return _EmptyTable()
+
+
+class _PrismaWithEmptyTables:
+    def __init__(self, table: _MemberTable, organizations: _OrganizationTable) -> None:
+        self.db = _DbWithEmptyTables(table, organizations)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("binding", [{"customer_member_id": "member-1"}, {"customer_org_id": "org-1"}])
+@pytest.mark.parametrize(
+    ("team_id", "model", "allowed"),
+    [(None, "nova", True), (None, "model_name_team-b_1234", False), ("team-b", "model_name_team-b_1234", True)],
+)
+async def test_the_native_socket_lets_a_key_bound_customer_reach_another_teams_deployment_only_for_that_team(
+    monkeypatch: pytest.MonkeyPatch, binding: Mapping[str, object], team_id: str | None, model: str, allowed: bool
+) -> None:
+    members: Final = _MemberTable({"member-1": _row(template={"allowed_models": ["nova-group"]})})
+    organizations: Final = _OrganizationTable(
+        ({"customer_org_id": "org-1", "alias": "Org", "spend": 0.0, "budget": {"allowed_models": ["nova-group"]}},)
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _PrismaWithEmptyTables(members, organizations))
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", _router_with_a_team_deployment_in_a_shared_group())
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
+    key: Final = UserAPIKeyAuth(api_key="hashed-key", models=[], team_id=team_id, metadata=dict(binding))
+    upgrade: Final = Request(
+        {"type": "http", "method": "GET", "path": "/soniox", "headers": [], FIXED_MODEL_WEBSOCKET_SCOPE_KEY: True}
+    )
+
+    async def admit_on_its_own_connection() -> None:
+        mark_native_websocket_connection()
+        await _authorize_customer_request(key, upgrade, {"model": model}, "/soniox", {})
+
+    if allowed:
+        await asyncio.create_task(admit_on_its_own_connection())
+        return
+    with pytest.raises(ProxyException) as exc:
+        await asyncio.create_task(admit_on_its_own_connection())
+    assert exc.value.code == "403"
