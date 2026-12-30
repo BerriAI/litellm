@@ -794,6 +794,7 @@ async def _rust_input_failure_row(
     ("request_route", "logged_bucket"),
     [
         ("/v1/messages", "litellm_metadata"),
+        ("/claude_code_gateway/v1/messages", "litellm_metadata"),
         ("/v1/responses", "litellm_metadata"),
         ("/chat/completions", "metadata"),
         ("/v1/batches", "metadata"),

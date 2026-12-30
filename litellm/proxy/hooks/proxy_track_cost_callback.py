@@ -49,7 +49,7 @@ from litellm.litellm_core_utils.redact_messages import (
 )
 from litellm.litellm_core_utils.service_tier_utils import normalize_requested_service_tier
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
-from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import CLAUDE_CODE_GATEWAY_PREFIX, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import (
     get_key_object,
     get_team_object,
@@ -244,7 +244,7 @@ def _failure_row_bucket(
 ) -> Literal["metadata", "litellm_metadata"]:
     if request_route is None:
         return "metadata"
-    route_call_types: Final = get_call_types_for_route(request_route) or ()
+    route_call_types: Final = get_call_types_for_route(request_route.removeprefix(CLAUDE_CODE_GATEWAY_PREFIX)) or ()
     provider_owned: Final = is_cursor_responses_request(request_route, request_data) or any(
         is_provider_owned_metadata_call_type(call_type.value) for call_type in route_call_types
     )
