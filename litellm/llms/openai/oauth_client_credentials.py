@@ -1,4 +1,6 @@
+import asyncio
 from collections.abc import Mapping
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final
 
@@ -12,6 +14,13 @@ from litellm.llms.base_llm.auth.provider_oauth import oauth_credential_free_head
 _OAUTH_PROVIDERS: Final = frozenset({"openai", "custom_openai"})
 _HEADER_PARAMS: Final = ("extra_headers", "headers")
 _EMPTY: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+@dataclass(frozen=True, slots=True)
+class _OAuthTarget:
+    provider: str
+    model: str
+    api_base: str | None
 
 
 def openai_sdk_client_with_provider_bearer(
@@ -52,6 +61,20 @@ def _provider(params: Mapping[str, object], model: str, api_base: str | None) ->
         return None
 
 
+def _oauth_target(params: Mapping[str, object], model: object) -> _OAuthTarget | None:
+    if params.get("oauth_client_credentials") is not True:
+        return None
+    call_model: Final = params.get("model") if model is None else model
+    model_name: Final = call_model if isinstance(call_model, str) else ""
+    api_base: Final = _api_base(params)
+    provider: Final = _provider(params, model_name, api_base)
+    return _OAuthTarget(provider, model_name, api_base) if provider in _OAUTH_PROVIDERS else None
+
+
+def _token(params: Mapping[str, object], target: _OAuthTarget) -> str | None:
+    return provider_oauth_token(params, api_base=target.api_base, provider=target.provider, model=target.model)
+
+
 def _credential_free_headers(params: Mapping[str, object]) -> Mapping[str, object]:
     return {
         name: oauth_credential_free_headers(headers)
@@ -60,29 +83,30 @@ def _credential_free_headers(params: Mapping[str, object]) -> Mapping[str, objec
     }
 
 
-def _bearer_client(params: Mapping[str, object], api_base: str | None, token: str, model: str) -> Mapping[str, object]:
+def _bearer_client(params: Mapping[str, object], target: _OAuthTarget, token: str) -> Mapping[str, object]:
     client: Final = params.get("client")
     if not isinstance(client, (openai.OpenAI, openai.AsyncOpenAI)):
         return _EMPTY
-    return {"client": openai_sdk_client_with_provider_bearer(client, api_base, token, model)}
+    return {"client": openai_sdk_client_with_provider_bearer(client, target.api_base, token, target.model)}
 
 
-def openai_oauth_credential_updates(params: Mapping[str, object], model: object = None) -> Mapping[str, object]:
-    call_model: Final = params.get("model") if model is None else model
-    model_name: Final = call_model if isinstance(call_model, str) else ""
-    api_base: Final = _api_base(params)
-    provider: Final = _provider(params, model_name, api_base)
-    if provider not in _OAUTH_PROVIDERS:
-        return _EMPTY
-    token: Final = provider_oauth_token(params, api_base=api_base, provider=provider, model=model_name)
+def _bearer_updates(params: Mapping[str, object], target: _OAuthTarget, token: str | None) -> Mapping[str, object]:
     return (
         _EMPTY
         if token is None
         else MappingProxyType(
-            {
-                "api_key": token,
-                **_credential_free_headers(params),
-                **_bearer_client(params, api_base, token, model_name),
-            }
+            {"api_key": token, **_credential_free_headers(params), **_bearer_client(params, target, token)}
         )
     )
+
+
+def openai_oauth_credential_updates(params: Mapping[str, object], model: object = None) -> Mapping[str, object]:
+    target: Final = _oauth_target(params, model)
+    return _EMPTY if target is None else _bearer_updates(params, target, _token(params, target))
+
+
+async def aopenai_oauth_credential_updates(params: Mapping[str, object], model: object = None) -> Mapping[str, object]:
+    target: Final = _oauth_target(params, model)
+    if target is None:
+        return _EMPTY
+    return _bearer_updates(params, target, await asyncio.to_thread(_token, params, target))

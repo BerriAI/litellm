@@ -2,7 +2,7 @@ import base64
 import copy
 import json
 import pickle
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from typing import Final
 
 import httpx
@@ -11,8 +11,12 @@ import pytest
 import respx
 
 import litellm
+from litellm.caching.caching import Cache
+from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.llms.base_llm.auth import provider_oauth
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.utils import load_credentials_from_list
+from tests.unit.llms.base_llm.auth.test_token_exchange import FakeClock
 from tests.unit.proxy.conftest import httpx_transport
 
 pytestmark: Final = pytest.mark.usefixtures(httpx_transport.__name__)
@@ -58,11 +62,38 @@ _EMBEDDING_BODY: Final = {
     "usage": {"prompt_tokens": 1, "total_tokens": 1},
 }
 _IMAGE_BODY: Final = {"created": 1761600000, "data": [{"b64_json": base64.b64encode(_PNG).decode()}]}
+_CHAT_BODY: Final = {
+    "id": "chatcmpl-oauth",
+    "object": "chat.completion",
+    "created": 1761600000,
+    "model": "gpt-6.3-astra",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+}
+_FILE_BODY: Final = {
+    "id": "file-oauth",
+    "object": "file",
+    "bytes": 12,
+    "created_at": 1761600000,
+    "filename": "batch.jsonl",
+    "purpose": "batch",
+    "status": "processed",
+}
+_BATCH_BODY: Final = {
+    "id": "batch_oauth",
+    "object": "batch",
+    "endpoint": "/v1/chat/completions",
+    "input_file_id": "file-oauth",
+    "completion_window": "24h",
+    "status": "validating",
+    "created_at": 1761600000,
+}
+_DEPLOYMENT_ID: Final = "oauth-deployment"
 
 
 @pytest.fixture
 def upstream(monkeypatch: pytest.MonkeyPatch) -> Iterator[respx.MockRouter]:
     monkeypatch.setenv("OPENAI_API_KEY", _AMBIENT_KEY)
+    monkeypatch.setattr(provider_oauth, "_TOKENS", InMemoryCache())
     with respx.mock(assert_all_called=False) as router:
         router.post(_TOKEN_URL, name="token").mock(
             return_value=httpx.Response(200, json={"access_token": _MINTED_TOKEN})
@@ -345,3 +376,282 @@ def test_call_kwargs_carrying_the_minted_token_survive_copy_and_pickle(upstream:
 
     assert copy.deepcopy(kwargs)["api_key"] == _MINTED_TOKEN
     assert pickle.loads(pickle.dumps(kwargs))["api_key"] == _MINTED_TOKEN
+
+
+def _oauth_router() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "oauth-model",
+                "litellm_params": {"model": _RESPONSES_MODEL, **_OAUTH},
+                "model_info": {"id": _DEPLOYMENT_ID},
+            }
+        ],
+        num_retries=0,
+    )
+
+
+_LIFECYCLE_CALLS: Final[tuple[tuple[str, str, Callable[[], Awaitable[object]], dict[str, object]], ...]] = (
+    (
+        "GET",
+        "/responses/resp_oauth",
+        lambda: litellm.aget_responses(response_id="resp_oauth", custom_llm_provider="openai", **_OAUTH),
+        _RESPONSE_BODY,
+    ),
+    (
+        "DELETE",
+        "/responses/resp_oauth",
+        lambda: litellm.adelete_responses(response_id="resp_oauth", custom_llm_provider="openai", **_OAUTH),
+        {"id": "resp_oauth", "object": "response", "deleted": True},
+    ),
+    (
+        "POST",
+        "/responses/resp_oauth/cancel",
+        lambda: litellm.acancel_responses(response_id="resp_oauth", custom_llm_provider="openai", **_OAUTH),
+        _RESPONSE_BODY,
+    ),
+    (
+        "GET",
+        "/responses/resp_oauth/input_items",
+        lambda: litellm.alist_input_items(response_id="resp_oauth", custom_llm_provider="openai", **_OAUTH),
+        {"object": "list", "data": [], "first_id": None, "last_id": None, "has_more": False},
+    ),
+    (
+        "POST",
+        "/responses/compact",
+        lambda: litellm.acompact_responses(input="Hello", model=_RESPONSES_MODEL, **_OAUTH),
+        _RESPONSE_BODY,
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "call", "body"),
+    _LIFECYCLE_CALLS,
+    ids=("retrieve", "delete", "cancel", "input-items", "compact"),
+)
+@pytest.mark.asyncio
+async def test_responses_lifecycle_calls_send_the_minted_token(
+    method: str,
+    path: str,
+    call: Callable[[], Awaitable[object]],
+    body: dict[str, object],
+    upstream: respx.MockRouter,
+) -> None:
+    route: Final = upstream.route(method=method, url=f"{_API_BASE}{path}").mock(
+        return_value=httpx.Response(200, json=body)
+    )
+
+    await call()
+
+    assert _sent_authorization(route) == (_MINTED_BEARER,)
+
+
+@pytest.mark.asyncio
+async def test_file_create_and_retrieve_with_the_deployment_credentials_send_the_minted_token(
+    upstream: respx.MockRouter,
+) -> None:
+    created: Final = upstream.post(f"{_API_BASE}/files").mock(return_value=httpx.Response(200, json=_FILE_BODY))
+    retrieved: Final = upstream.get(f"{_API_BASE}/files/file-oauth").mock(
+        return_value=httpx.Response(200, json=_FILE_BODY)
+    )
+    credentials: Final = _oauth_router().registry().credentials(_DEPLOYMENT_ID, form="with_provider")
+    assert credentials is not None
+
+    await litellm.acreate_file(
+        file=("batch.jsonl", b'{"custom_id": "1"}', "application/jsonl"), purpose="batch", **credentials
+    )
+    await litellm.afile_retrieve(file_id="file-oauth", **credentials)
+
+    assert _sent_authorization(created) + _sent_authorization(retrieved) == (_MINTED_BEARER, _MINTED_BEARER)
+
+
+@pytest.mark.asyncio
+async def test_batch_create_and_retrieve_with_the_deployment_credentials_send_the_minted_token(
+    upstream: respx.MockRouter,
+) -> None:
+    created: Final = upstream.post(f"{_API_BASE}/batches").mock(return_value=httpx.Response(200, json=_BATCH_BODY))
+    retrieved: Final = upstream.get(f"{_API_BASE}/batches/batch_oauth").mock(
+        return_value=httpx.Response(200, json=_BATCH_BODY)
+    )
+    credentials: Final = _oauth_router().registry().credentials(_DEPLOYMENT_ID, form="with_provider")
+    assert credentials is not None
+
+    await litellm.acreate_batch(
+        completion_window="24h", endpoint="/v1/chat/completions", input_file_id="file-oauth", **credentials
+    )
+    await litellm.aretrieve_batch(batch_id="batch_oauth", **credentials)
+
+    assert _sent_authorization(created) + _sent_authorization(retrieved) == (_MINTED_BEARER, _MINTED_BEARER)
+
+
+@pytest.mark.asyncio
+async def test_router_batch_cancel_by_deployment_id_sends_the_minted_token(upstream: respx.MockRouter) -> None:
+    route: Final = upstream.post(f"{_API_BASE}/batches/batch_oauth/cancel").mock(
+        return_value=httpx.Response(200, json={**_BATCH_BODY, "status": "cancelling"})
+    )
+
+    await _oauth_router().acancel_batch(model=_DEPLOYMENT_ID, batch_id="batch_oauth")
+
+    assert _sent_authorization(route) == (_MINTED_BEARER,)
+    assert _token_requests(upstream) == 1
+
+
+@pytest.mark.asyncio
+async def test_embedding_health_check_sends_the_minted_token(upstream: respx.MockRouter) -> None:
+    route: Final = upstream.post(f"{_API_BASE}/embeddings").mock(return_value=httpx.Response(200, json=_EMBEDDING_BODY))
+
+    result: Final = await litellm.ahealth_check(
+        model_params={"model": "openai/text-embedding-3-large", **_OAUTH}, mode="embedding"
+    )
+
+    assert "error" not in result
+    assert _sent_authorization(route) == (_MINTED_BEARER,)
+
+
+@pytest.mark.asyncio
+async def test_realtime_health_check_sends_the_minted_token(upstream: respx.MockRouter) -> None:
+    import websockets
+
+    authorizations: Final[list[str | None]] = []  # mutable-ok: collects what the loopback realtime peer receives
+
+    async def realtime_peer(connection: websockets.ServerConnection) -> None:
+        authorizations.append(None if connection.request is None else connection.request.headers.get("Authorization"))
+        await connection.send(json.dumps({"type": "session.created", "session": {}}))
+        await connection.wait_closed()
+
+    async with websockets.serve(realtime_peer, "127.0.0.1", 0) as server:
+        port: Final = next(iter(server.sockets)).getsockname()[1]
+        result: Final = await litellm.ahealth_check(
+            model_params={"model": "openai/gpt-realtime", **_OAUTH, "api_base": f"http://127.0.0.1:{port}/v1"},
+            mode="realtime",
+        )
+
+    assert "error" not in result
+    assert authorizations == [_MINTED_BEARER]
+
+
+@pytest.mark.asyncio
+async def test_responses_input_token_count_sends_the_minted_token(
+    upstream: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import TokenCountRequest
+
+    route: Final = upstream.post(f"{_API_BASE}/responses/input_tokens").mock(
+        return_value=httpx.Response(200, json={"object": "response.input_tokens", "input_tokens": 9})
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", _oauth_router())
+
+    result: Final = await proxy_server.count_request_tokens(
+        request=TokenCountRequest(model="oauth-model", messages=[{"role": "user", "content": "Hello"}]),
+        call_endpoint=True,
+        responses_request={"model": "oauth-model", "input": "Hello"},
+    )
+
+    assert (result.error, result.total_tokens) == (False, 9)
+    assert _sent_authorization(route) == (_MINTED_BEARER,)
+
+
+@pytest.mark.asyncio
+async def test_image_variation_sends_the_minted_token(upstream: respx.MockRouter) -> None:
+    route: Final = upstream.post(f"{_API_BASE}/images/variations").mock(
+        return_value=httpx.Response(200, json=_IMAGE_BODY)
+    )
+
+    await litellm.aimage_variation(image=("square.png", _PNG, "image/png"), model="openai/dall-e-2", **_OAUTH)
+
+    assert _sent_authorization(route) == (_MINTED_BEARER,)
+
+
+def _cached_answer(call: str) -> object:
+    if call == "chat":
+        return (
+            litellm.completion(
+                model=_RESPONSES_MODEL, messages=[{"role": "user", "content": "Hello"}], caching=True, **_OAUTH
+            )
+            .choices[0]
+            .message.content
+        )
+    return litellm.embedding(model="openai/text-embedding-3-large", input=["Hello"], caching=True, **_OAUTH).data[0][
+        "embedding"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("call", "path", "body"),
+    (("chat", "/chat/completions", _CHAT_BODY), ("embedding", "/embeddings", _EMBEDDING_BODY)),
+    ids=("chat", "embedding"),
+)
+def test_a_cached_answer_needs_no_token_while_the_token_endpoint_is_down(
+    call: str, path: str, body: dict[str, object], upstream: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache())
+    route: Final = upstream.post(f"{_API_BASE}{path}").mock(return_value=httpx.Response(200, json=body))
+    first: Final = _cached_answer(call)
+    upstream.routes["token"].mock(return_value=httpx.Response(503))
+
+    second: Final = _cached_answer(call)
+
+    assert second == first
+    assert route.call_count == 1
+    assert _token_requests(upstream) == 1
+
+
+_MOCKED_CALLS: Final[tuple[Callable[[], Awaitable[object]], ...]] = (
+    lambda: litellm.acompletion(
+        model=_RESPONSES_MODEL, messages=[{"role": "user", "content": "Hello"}], mock_response="OK", **_OAUTH
+    ),
+    lambda: litellm.aembedding(
+        model="openai/text-embedding-3-large", input=["Hello"], mock_response=[0.1, 0.2], **_OAUTH
+    ),
+    lambda: litellm.aresponses(input="Hello", model=_RESPONSES_MODEL, mock_response="OK", **_OAUTH),
+)
+
+
+@pytest.mark.parametrize("call", _MOCKED_CALLS, ids=("chat", "embedding", "responses"))
+@pytest.mark.asyncio
+async def test_a_mocked_call_asks_no_token_while_the_token_endpoint_is_down(
+    call: Callable[[], Awaitable[object]], upstream: respx.MockRouter
+) -> None:
+    upstream.routes["token"].mock(return_value=httpx.Response(503))
+
+    result: Final = await call()
+
+    assert result is not None
+    assert _token_requests(upstream) == 0
+
+
+def test_a_mocked_sync_chat_asks_no_token_while_the_token_endpoint_is_down(upstream: respx.MockRouter) -> None:
+    upstream.routes["token"].mock(return_value=httpx.Response(503))
+
+    response: Final = litellm.completion(
+        model=_RESPONSES_MODEL, messages=[{"role": "user", "content": "Hello"}], mock_response="OK", **_OAUTH
+    )
+
+    assert response.choices[0].message.content == "OK"
+    assert _token_requests(upstream) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_nested_call_mints_a_fresh_token_once_the_first_has_expired(
+    upstream: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock: Final = FakeClock(start=0.0)
+    monkeypatch.setattr(provider_oauth, "monotonic", clock)
+    monkeypatch.setattr(provider_oauth, "_TOKENS", InMemoryCache(clock=clock))
+    issued: Final = iter(("first-token", "second-token"))
+
+    def issue_a_token_that_expires_during_the_exchange(request: httpx.Request) -> httpx.Response:
+        clock.advance(61)
+        return httpx.Response(200, json={"access_token": next(issued), "expires_in": 60})
+
+    upstream.routes["token"].mock(side_effect=issue_a_token_that_expires_during_the_exchange)
+    route: Final = upstream.post(f"{_API_BASE}/responses").mock(return_value=httpx.Response(200, json=_RESPONSE_BODY))
+
+    await litellm.anthropic_messages(
+        model=_RESPONSES_MODEL, messages=[{"role": "user", "content": "Hello"}], max_tokens=16, **_OAUTH
+    )
+
+    assert _sent_authorization(route) == ("Bearer second-token",)
+    assert _token_requests(upstream) == 2

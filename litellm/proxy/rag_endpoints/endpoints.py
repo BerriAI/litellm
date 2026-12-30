@@ -59,6 +59,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     model_less_team_deployment,
     provider_file_id_from_managed_id,
     team_deployment_as_the_caller_reaches_it,
+    with_request_credentials,
 )
 from litellm.proxy.rag_endpoints.upload_security import (
     MAX_UPLOAD_SIZE_BYTES,
@@ -409,7 +410,7 @@ def _with_request_credentials(
 ) -> Mapping[str, object]:
     if not team_credentials:
         return team_credentials
-    return MappingProxyType({**team_credentials, **explicit_request_credentials(request_data)})
+    return with_request_credentials(team_credentials, request_data)
 
 
 async def _team_provider_deployment(

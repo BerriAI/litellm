@@ -1106,6 +1106,64 @@ async def test_the_team_key_only_goes_to_the_team_host_unless_the_request_brings
     assert (data.get("api_key"), data.get("api_base")) == (sent_api_key, sent_api_base)
 
 
+@pytest.mark.parametrize(
+    "request_credentials, sent_url, sent_authorization, token_requests",
+    [
+        ({}, "https://team.example/v1/files", "Bearer team-oauth-token", 1),
+        (
+            {"api_key": "caller-provider-key", "api_base": "https://caller.example/v1"},
+            "https://caller.example/v1/files",
+            "Bearer caller-provider-key",
+            0,
+        ),
+    ],
+    ids=["team-oauth-deployment", "request-brings-its-own-key"],
+)
+@pytest.mark.asyncio
+async def test_a_team_oauth_deployment_mints_its_token_only_for_its_own_host(
+    request_credentials: dict[str, object],
+    sent_url: str,
+    sent_authorization: str,
+    token_requests: int,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    data: Final[dict[str, object]] = dict(request_credentials)
+    with respx.mock(assert_all_called=False) as upstream:
+        token_route: Final = upstream.post("https://idp.example/oauth2/token").mock(
+            return_value=httpx.Response(200, json={"access_token": "team-oauth-token"})
+        )
+        listed: Final = upstream.get(url__regex=r"https://(team|caller)\.example/v1/files.*").mock(
+            return_value=httpx.Response(200, json={"object": "list", "data": [], "has_more": False})
+        )
+        await apply_team_provider_credentials(
+            data=data,
+            llm_router=Router(
+                model_list=[
+                    {
+                        "model_name": "openai/*",
+                        "litellm_params": {
+                            "model": "openai/*",
+                            "api_base": "https://team.example/v1",
+                            "oauth_client_credentials": True,
+                            "oauth_token_url": "https://idp.example/oauth2/token",
+                            "oauth_client_id": "team-client",
+                            "oauth_client_secret": "team-secret",
+                        },
+                        "model_info": {"id": "team-a-openai", "team_id": "team-a"},
+                    }
+                ]
+            ),
+            user_api_key_dict=_team_a_caller(["gpt-4o"], ["openai/*"]),
+            custom_llm_provider="openai",
+        )
+        await litellm.afile_list(custom_llm_provider="openai", **data)
+
+    sent: Final = listed.calls.last.request
+    assert (str(sent.url).split("?")[0], sent.headers.get("authorization")) == (sent_url, sent_authorization)
+    assert token_route.call_count == token_requests
+
+
 @pytest.mark.parametrize("api_key", ["sk-forwarded\n", " sk-forwarded", "\u200b", "sk-forwarded\u00a0"])
 @pytest.mark.asyncio
 async def test_a_request_key_that_cannot_be_an_http_header_is_a_bad_request(api_key: str):

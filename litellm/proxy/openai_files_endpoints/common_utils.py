@@ -52,7 +52,7 @@ from litellm.repositories.table_repositories import (
 )
 from litellm.router_api import RoutingContext
 from litellm.types.llms.openai import OpenAIFilesPurpose
-from litellm.types.utils import CallTypes, SpecialEnums
+from litellm.types.utils import CallTypes, SpecialEnums, provider_oauth_litellm_params
 
 if TYPE_CHECKING:
     from fastapi import Request
@@ -1095,6 +1095,16 @@ def explicit_request_credentials(data: Mapping[str, object]) -> Mapping[str, str
     return MappingProxyType({"api_key": api_key, "api_base": api_base})
 
 
+def with_request_credentials(credentials: Mapping[str, object], data: Mapping[str, object]) -> Mapping[str, object]:
+    request_credentials: Final = explicit_request_credentials(data)
+    deployment_credentials: Final = (
+        {name: value for name, value in credentials.items() if name not in provider_oauth_litellm_params}
+        if request_credentials
+        else credentials
+    )
+    return MappingProxyType({**deployment_credentials, **request_credentials})
+
+
 async def apply_team_provider_credentials(
     data: dict,  # mutable-ok: credentials are merged into the request payload in place, same contract as prepare_data_with_credentials
     llm_router: Optional["Router"],
@@ -1117,7 +1127,7 @@ async def apply_team_provider_credentials(
         return
     prepare_data_with_credentials(
         data=data,
-        credentials={**credentials, **explicit_request_credentials(data)},
+        credentials={**with_request_credentials(credentials, data)},
         keep_request_buckets=keep_request_buckets,
     )
 

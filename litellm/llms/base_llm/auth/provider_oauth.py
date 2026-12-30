@@ -201,7 +201,7 @@ def provider_oauth_token(
     with _LOCKS[int(cache_key[:2], 16) % len(_LOCKS)]:
         cached: Final = _TOKENS.get_cache(cache_key)
         if isinstance(cached, str):
-            return _MintedToken(cached, cache_key)
+            return cached
         started: Final = monotonic()
         token: Final = _require_token(_fetch_token(token_url, client_id, client_secret, scope), provider, model)
         lifetime: Final = token.expires_in
@@ -211,4 +211,4 @@ def provider_oauth_token(
         ttl: Final = remaining - min(30.0, lifetime * 0.1)
         if ttl > 0:
             _TOKENS.set_cache(cache_key, json.dumps(token.access_token), ttl=ttl)
-        return _MintedToken(token.access_token, cache_key)
+        return token.access_token

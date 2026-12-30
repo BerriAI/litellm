@@ -1077,9 +1077,56 @@ def load_credentials_from_list(
     reference for the secret it points to, read now so a rotated token is used on the next call, then swaps in an
     OpenAI OAuth client credentials bearer when the deployment asks for one
     """
-    kwargs.update(_credential_updates(kwargs, _named_credential_values(kwargs), call_type=call_type))
-    if kwargs.get("oauth_client_credentials") is True:
-        kwargs.update(_openai_oauth_updates(kwargs, model))
+    kwargs.update(_sync_named_credential_updates(kwargs, call_type))
+    kwargs.update(_openai_oauth_updates(kwargs, model))
+
+
+def _sync_named_credential_updates(kwargs: Mapping[str, object], call_type: str | None) -> Mapping[str, object]:
+    return _credential_updates(kwargs, _named_credential_values(kwargs), call_type=call_type)
+
+
+def _sync_call_oauth_credential_updates(
+    function: Callable[..., object], args: tuple[object, ...], kwargs: Mapping[str, object], call_type: str
+) -> Mapping[str, object]:
+    if _served_by_mock(kwargs, call_type):
+        return MappingProxyType({})
+    return _openai_oauth_updates(kwargs, _call_model(function, args, kwargs))
+
+
+async def _call_oauth_credential_updates(
+    function: Callable[..., object], args: tuple[object, ...], kwargs: Mapping[str, object], call_type: str
+) -> Mapping[str, object]:
+    if _served_by_mock(kwargs, call_type):
+        return MappingProxyType({})
+    return await _aopenai_oauth_updates(kwargs, _call_model(function, args, kwargs))
+
+
+_CHAT_MOCK_CALL_TYPES: Final = frozenset(
+    {
+        CallTypes.completion.value,
+        CallTypes.acompletion.value,
+        CallTypes.text_completion.value,
+        CallTypes.atext_completion.value,
+    }
+)
+_PRESENT_MOCK_CALL_TYPES: Final = frozenset(
+    {
+        CallTypes.embedding.value,
+        CallTypes.aembedding.value,
+        CallTypes.image_generation.value,
+        CallTypes.aimage_generation.value,
+    }
+)
+_TEXT_MOCK_CALL_TYPES: Final = frozenset({CallTypes.responses.value, CallTypes.aresponses.value})
+
+
+def _served_by_mock(kwargs: Mapping[str, object], call_type: str) -> bool:
+    mock_response: Final = kwargs.get("mock_response")
+    if call_type in _CHAT_MOCK_CALL_TYPES:
+        return should_run_mock_completion(mock_response, kwargs.get("mock_tool_calls"), kwargs.get("mock_timeout"))
+    if call_type in _PRESENT_MOCK_CALL_TYPES:
+        return mock_response is not None
+    return call_type in _TEXT_MOCK_CALL_TYPES and isinstance(mock_response, str) and bool(mock_response)
 
 
 _POSITIONAL_PARAMETER_KINDS: Final = frozenset(
@@ -1105,10 +1152,16 @@ def _call_model(function: Callable[..., object], args: tuple[object, ...], kwarg
     return model if isinstance(model, str) else None
 
 
-def _openai_oauth_updates(merged: Mapping[str, object], model: str | None) -> Mapping[str, object]:
+def _openai_oauth_updates(kwargs: Mapping[str, object], model: str | None) -> Mapping[str, object]:
     from litellm.llms.openai.oauth_client_credentials import openai_oauth_credential_updates
 
-    return openai_oauth_credential_updates(merged, model)
+    return openai_oauth_credential_updates(kwargs, model)
+
+
+async def _aopenai_oauth_updates(kwargs: Mapping[str, object], model: str | None) -> Mapping[str, object]:
+    from litellm.llms.openai.oauth_client_credentials import aopenai_oauth_credential_updates
+
+    return await aopenai_oauth_credential_updates(kwargs, model)
 
 
 def resolved_api_key_update(kwargs: Mapping[str, object], call_type: str | None = None) -> Mapping[str, object]:
@@ -1137,20 +1190,17 @@ def _api_key_update(secret: str | None, credential_values: Mapping[str, object])
 async def acredential_updates(
     kwargs: Mapping[str, object], call_type: str | None = None, model: str | None = None
 ) -> Mapping[str, object]:
+    updates: Final = await _named_credential_updates(kwargs, call_type)
+    oauth_updates: Final = await _aopenai_oauth_updates({**kwargs, **updates} if updates else kwargs, model)
+    return MappingProxyType({**updates, **oauth_updates}) if oauth_updates else updates
+
+
+async def _named_credential_updates(kwargs: Mapping[str, object], call_type: str | None) -> Mapping[str, object]:
     credential_values: Final = _named_credential_values(kwargs)
-    updates: Final = await _resolved_off_the_event_loop(
+    return await _resolved_off_the_event_loop(
         partial(_credential_updates, kwargs, credential_values, call_type=call_type),
         _api_key_after_credentials(kwargs, credential_values),
     )
-    oauth_requested: Final = (
-        updates["oauth_client_credentials"]
-        if "oauth_client_credentials" in updates
-        else kwargs.get("oauth_client_credentials")
-    )
-    if oauth_requested is not True:
-        return updates
-    oauth_updates: Final = await asyncio.to_thread(_openai_oauth_updates, {**kwargs, **updates}, model)
-    return MappingProxyType({**updates, **oauth_updates})
 
 
 def _api_key_after_credentials(kwargs: Mapping[str, object], credential_values: Mapping[str, object]) -> object:
@@ -2827,7 +2877,7 @@ def client(original_function):
                 kwargs["messages"] = signature_free_messages
 
             ## LOAD CREDENTIALS
-            load_credentials_from_list(kwargs, call_type, _call_model(original_function, args, kwargs))  # pyright: ignore[reportUnknownArgumentType]  # the wrapped function and its arguments are untyped
+            kwargs.update(_sync_named_credential_updates(kwargs, call_type))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # kwargs is the untyped request dict
             from litellm.llms.github_copilot.per_user_auth import attach_github_copilot_user_session
 
             attach_github_copilot_user_session(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
@@ -2879,6 +2929,7 @@ def client(original_function):
                     return caching_handler_response.cached_result
 
             clamp_max_tokens(model, args, kwargs, call_type)
+            kwargs.update(_sync_call_oauth_credential_updates(original_function, args, kwargs, call_type))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # kwargs is the untyped request dict
             # MODEL CALL
             try:
                 with retrying_call(retries_itself=retries_itself):
@@ -3110,7 +3161,7 @@ def client(original_function):
 
             kwargs["litellm_logging_obj"] = logging_obj
             ## LOAD CREDENTIALS
-            kwargs.update(await acredential_updates(kwargs, call_type, _call_model(original_function, args, kwargs)))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # kwargs is the untyped request dict
+            kwargs.update(await _named_credential_updates(kwargs, call_type))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # kwargs is the untyped request dict
             from litellm.llms.github_copilot.per_user_auth import (
                 aattach_github_copilot_user_session,
                 github_copilot_shared_login_api_base,
@@ -3164,6 +3215,7 @@ def client(original_function):
                 logging_obj.litellm_params["preset_cache_key"] = _llm_caching_handler.preset_cache_key
 
             clamp_max_tokens(model, args, kwargs, call_type)
+            kwargs.update(await _call_oauth_credential_updates(original_function, args, kwargs, call_type))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # kwargs is the untyped request dict
 
             # MODEL CALL
             call_kwargs: Final = (
