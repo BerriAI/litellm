@@ -1539,6 +1539,7 @@ class LLMCachingHandler:
                 create_cache_write_task(
                     lambda: cache.async_add_cache(
                         _with_bridged_model_prefix(result, new_kwargs.get("litellm_logging_obj")),
+                        dynamic_cache_object=self.dual_cache,
                         **_CacheCallKwargs(**new_kwargs, **lookup_cache_key),
                     )
                 )
