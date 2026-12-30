@@ -30,7 +30,7 @@ import litellm.caching.redis_cache as redis_cache_module
 from litellm import CustomLLM, acompletion, aembedding, completion, embedding
 from litellm._internal_context import current_service_target
 from litellm.caching.caching import Cache, CacheMode, enable_cache, response_cache_phase, update_cache
-from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+from litellm.caching.caching_handler import _PENDING_CACHE_WRITES, _drop_logging_obj_from_kwargs
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache, RedisTimeoutLogThrottle
@@ -975,19 +975,22 @@ def test_default_embedding_cache_key_tells_apart_provider_params_that_change_the
     assert key_of(**{param: None}) == unset_key
 
 
-@pytest.mark.parametrize("call_type", ["embedding", "aembedding"])
-def test_embedding_cache_key_without_a_logging_object_matches_the_one_the_call_path_stores(
-    monkeypatch: pytest.MonkeyPatch, call_type: str
+@pytest.mark.parametrize(
+    ("call_type", "title_is_keyed"),
+    [("embedding", True), ("aembedding", True), ("aresponses", False), ("acompletion", False)],
+)
+def test_the_key_from_the_kwargs_the_caching_handler_keeps_matches_the_key_of_the_request(
+    monkeypatch: pytest.MonkeyPatch, call_type: str, title_is_keyed: bool
 ) -> None:
     monkeypatch.setattr(litellm, "enable_caching_on_provider_specific_optional_params", False)
     cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    request: Final = {"model": "gpt-5.4-nano", "input": "same question", "stream": True}
+    logged: Final = {**request, "litellm_logging_obj": _LoggedCall(call_type)}
 
-    stored_key: Final = cache.get_cache_key(
-        **_EMBEDDING_REQUEST, task_type="RETRIEVAL_QUERY", litellm_logging_obj=_LoggedCall(call_type)
-    )
+    request_key: Final = cache.get_cache_key(**logged, title="Fruit")
 
-    assert cache.get_cache_key(**_EMBEDDING_REQUEST, task_type="RETRIEVAL_QUERY") == stored_key
-    assert cache.get_cache_key(**_EMBEDDING_REQUEST, task_type="RETRIEVAL_DOCUMENT") != stored_key
+    assert cache.get_cache_key(**_drop_logging_obj_from_kwargs({**logged, "title": "Fruit"})) == request_key
+    assert (request_key != cache.get_cache_key(**logged)) is title_is_keyed
 
 
 @pytest.mark.parametrize(

@@ -154,11 +154,19 @@ class _SupportsCallType(Protocol):
     def call_type(self) -> object: ...
 
 
-def _is_embedding_call(kwargs: Mapping[str, object]) -> bool:
+CACHE_CALL_TYPE_KWARG: Final = "_litellm_cache_call_type"
+
+
+def logged_call_type(kwargs: Mapping[str, object]) -> object:
     logging_obj: Final = kwargs.get("litellm_logging_obj")
     if has_attributes(logging_obj, _SupportsCallType, "call_type"):
-        return logging_obj.call_type in _EMBEDDING_CALL_TYPES
-    return "input" in kwargs and "messages" not in kwargs
+        return logging_obj.call_type
+    return kwargs.get(CACHE_CALL_TYPE_KWARG)
+
+
+def _is_embedding_call(kwargs: Mapping[str, object]) -> bool:
+    call_type: Final = logged_call_type(kwargs)
+    return isinstance(call_type, str) and call_type in _EMBEDDING_CALL_TYPES
 
 
 def _keys_provider_param(param: str, value: object, embedding_call: bool) -> bool:
