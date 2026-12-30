@@ -44,6 +44,7 @@ from litellm.types.responses.main import OutputCodeInterpreterCall
 from litellm.types.router import RetryPolicy
 from litellm.types.utils import ChatCompletionDeltaToolCall, ChatCompletionMessageToolCall, Choices, ModelResponseStream
 from tests.unit.llms.anthropic.anthropic_docs_refusal import ANTHROPIC_DOCS_REFUSAL_MESSAGE
+from tests.unit.llms.conftest import HostThatRejectsThenHangs
 
 
 def _text_delta_stream(text: str) -> bytes:
@@ -5992,36 +5993,8 @@ async def test_anthropic_chat_raises_the_timeout_when_the_guessed_resend_times_o
     assert [_sent_assistant_block_types(call.request) for call in route.calls] == [["thinking", "tool_use"], ["tool_use"]]
 
 
-def _host_that_rejects_thinking_then_hangs(
-    rejection: str, resend_arrived: threading.Event, release: threading.Event
-) -> ThreadingHTTPServer:
-    class Host(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def log_message(self, format: str, *args: object) -> None:
-            return
-
-        def do_POST(self) -> None:
-            sent: Final = json.loads(self.rfile.read(int(self.headers.get("content-length", "0"))))
-            carries_thinking: Final = any(
-                isinstance(message.get("content"), list)
-                and any(block.get("type") == "thinking" for block in message["content"])
-                for message in sent["messages"]
-            )
-            if not carries_thinking:
-                resend_arrived.set()
-                _ = release.wait(timeout=10)
-                return
-            body: Final = json.dumps(
-                {"type": "error", "error": {"type": "invalid_request_error", "message": rejection}}
-            ).encode()
-            self.send_response(400)
-            self.send_header("content-type", "application/json")
-            self.send_header("content-length", str(len(body)))
-            self.end_headers()
-            _ = self.wfile.write(body)
-
-    return ThreadingHTTPServer(("127.0.0.1", 0), Host)
+def _carries_thinking(sent: Mapping[str, object]) -> bool:
+    return '"type": "thinking"' in json.dumps(sent.get("messages"))
 
 
 @pytest.mark.asyncio
@@ -6031,29 +6004,28 @@ def _host_that_rejects_thinking_then_hangs(
     "rejection", [_IMAGE_REJECTION, _MISSING_SIGNATURE_REJECTION], ids=["guessed-resend", "named-rejection"]
 )
 async def test_anthropic_chat_bills_a_resend_that_times_out_over_the_default_transport(
-    monkeypatch: pytest.MonkeyPatch, is_async: bool, stream: bool, rejection: str
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    host_that_rejects_then_hangs: HostThatRejectsThenHangs,
+    is_async: bool,
+    stream: bool,
+    rejection: str,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", False)
-    resend_arrived: Final = threading.Event()
-    release: Final = threading.Event()
-    host: Final = _host_that_rejects_thinking_then_hangs(rejection, resend_arrived, release)
-    host.daemon_threads = True
-    threading.Thread(target=host.serve_forever, daemon=True).start()
+    host: Final = host_that_rejects_then_hangs(
+        _carries_thinking, {"type": "error", "error": {"type": "invalid_request_error", "message": rejection}}
+    )
     request: Final = {
-        **_unsigned_reasoning_request(f"http://127.0.0.1:{host.server_port}", stream),
+        **_unsigned_reasoning_request(host.url, stream),
         "timeout": 0.5,
         "client": AsyncHTTPHandler(timeout=0.5) if is_async else HTTPHandler(timeout=0.5),
     }
-    try:
-        with pytest.raises(litellm.Timeout) as caught:
-            _ = await _replies(request, is_async=is_async, stream=stream)
-    finally:
-        release.set()
-        host.shutdown()
-        host.server_close()
+    with pytest.raises(litellm.Timeout) as caught, caplog.at_level(logging.INFO, logger="LiteLLM"):
+        _ = await _replies(request, is_async=is_async, stream=stream)
 
-    assert resend_arrived.is_set()
+    assert host.resend_arrived.is_set()
     assert _provider_billed_the_failure(caught.value)
+    assert any(rejection in record.getMessage() for record in caplog.records)
 
 
 @pytest.mark.asyncio

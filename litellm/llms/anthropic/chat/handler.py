@@ -21,7 +21,7 @@ import litellm
 import litellm.litellm_core_utils
 import litellm.types
 import litellm.types.utils
-from litellm._logging import verbose_logger
+from litellm._logging import redact_string, verbose_logger
 from litellm.anthropic_beta_gated_fields import strip_beta_gated_request_body
 from litellm.anthropic_beta_headers_manager import (
     update_request_with_filtered_beta,
@@ -645,6 +645,16 @@ def _log_failed_guess(target: _RequestTarget, error: AnthropicError, failure: An
     )
 
 
+def _log_resend(target: _RequestTarget, rejection: AnthropicError | Timeout) -> None:
+    verbose_logger.info(
+        "%s at %s answered %s, so LiteLLM sends the request once more with a repair. The host said: %.500s",
+        target.model,
+        urlparse(target.api_base).hostname,
+        rejection.status_code,
+        redact_string(str(rejection)),
+    )
+
+
 def _send_repairing_rejected_requests(
     send: Callable[[Mapping[str, object]], "ModelResponse | CustomStreamWrapper"],
     request: Mapping[str, object],
@@ -666,6 +676,7 @@ def _send_repairing_rejected_requests(
                 raise
             _log_failed_guess(target, error_if_send_fails, failure)
             raise error_if_send_fails from failure
+        _log_resend(target, failure)
     else:
         _remember_unsigned_thinking_acceptance(request, target)
         return response
@@ -700,6 +711,7 @@ async def _asend_repairing_rejected_requests(
                 raise
             _log_failed_guess(target, error_if_send_fails, failure)
             raise error_if_send_fails from failure
+        _log_resend(target, failure)
     else:
         _remember_unsigned_thinking_acceptance(request, target)
         return response
