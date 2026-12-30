@@ -22,13 +22,16 @@ use super::{
         shape_anthropic_messages_request_keeping_tool_use_ids, with_sanitized_tool_use_ids,
         without_non_string_texts,
     },
-    thinking::{drop_unsupported_effort, translate_thinking, without_dropped_thinking},
+    thinking::{
+        drop_unsupported_effort, dropping_mismatched_thinking, translate_thinking,
+        without_dropped_thinking,
+    },
 };
 use crate::anthropic::{
     beta_gated_fields::strip_beta_gated_request, beta_headers::accepted_or_unlisted,
 };
 use crate::base_llm::messages::{
-    context::{MessagesShapeOptions, MessagesTransformContext},
+    context::{MessagesModelCapabilities, MessagesShapeOptions, MessagesTransformContext},
     tools::ToolCustomField,
 };
 use crate::{
@@ -148,6 +151,14 @@ impl MessagesDialect for AnthropicMessagesConfig {
         context: &MessagesTransformContext,
     ) -> MessagesRequest {
         without_dropped_thinking(request, &context.thinking)
+    }
+
+    fn dropping_mismatched_thinking(
+        &self,
+        request: MessagesRequest,
+        capabilities: &MessagesModelCapabilities,
+    ) -> MessagesRequest {
+        dropping_mismatched_thinking(request, capabilities)
     }
 
     fn shape_request(

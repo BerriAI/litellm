@@ -209,7 +209,12 @@ pub(super) async fn provider_call(
         fast: effective.params.speed == Some(Recognized::Known(Speed::Fast)),
         inject_stream_cost: false,
     };
-    let trimmed = without_additional_drop_params(effective, &remaining_paths)?;
+    let bound = if shaping.settings.litellm_runs_a_tool {
+        config.dropping_mismatched_thinking(effective, &shaping.capabilities)
+    } else {
+        effective
+    };
+    let trimmed = without_additional_drop_params(bound, &remaining_paths)?;
 
     let auth_services = credentials.auth;
     let AuthenticatedCall {

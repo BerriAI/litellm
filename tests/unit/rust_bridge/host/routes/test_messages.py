@@ -130,7 +130,53 @@ def test_settings_project_caller_configuration_without_resolving_a_model(monkeyp
         "detached_drain_limit": None,
         "connect_retry": False,
         "pricing": None,
+        "litellm_runs_a_tool": False,
     }
+
+
+@pytest.mark.parametrize(
+    ("tools", "runs_a_tool"),
+    [
+        pytest.param([{"name": "litellm_web_search", "input_schema": {"type": "object"}}], True, id="web-search"),
+        pytest.param([{"name": "Bash", "input_schema": {"type": "object"}}], False, id="client-tool"),
+        pytest.param(None, False, id="no-tools"),
+    ],
+)
+def test_call_settings_tell_the_route_when_litellm_runs_a_tool_the_request_carries(
+    tools: Sequence[Mapping[str, object]] | None, runs_a_tool: bool
+) -> None:
+    configured: Final = messages_host.MessagesSettings(
+        drop_params=False,
+        reasoning_auto_summary=False,
+        additional_drop_params=(),
+        request_timeout=None,
+        drops_unsupported_params=False,
+    )
+
+    settled: Final = messages_host._with_call_settings(
+        configured, {"model": "anthropic/claude-fable-5-2", "tools": tools}, None
+    )
+
+    assert settled.litellm_runs_a_tool is runs_a_tool
+
+
+def test_call_settings_tell_the_route_when_litellm_built_the_history() -> None:
+    from litellm._internal_context import litellm_built_history
+
+    configured: Final = messages_host.MessagesSettings(
+        drop_params=False,
+        reasoning_auto_summary=False,
+        additional_drop_params=(),
+        request_timeout=None,
+        drops_unsupported_params=False,
+    )
+
+    with litellm_built_history():
+        settled: Final = messages_host._with_call_settings(
+            configured, {"model": "anthropic/claude-fable-5-2", "tools": None}, None
+        )
+
+    assert settled.litellm_runs_a_tool is True
 
 
 @pytest.mark.parametrize(
