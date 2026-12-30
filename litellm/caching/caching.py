@@ -41,7 +41,7 @@ from litellm.constants import (
     SEMANTIC_CACHE_POLICY_KEY,
 )
 from litellm.integrations.otel.runtime import phase_span
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes, require_attributes
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes, require_attributes
 from litellm.litellm_core_utils.hidden_params import recorded_model_prefix
 from litellm.litellm_core_utils.model_param_helper import (
     ModelParamHelper,
@@ -527,6 +527,11 @@ def has_per_input_extra_body(kwargs: Mapping[str, object]) -> bool:
     except litellm.BadRequestError:
         return False
     return provider in _PER_INPUT_EXTRA_BODY_PROVIDERS
+
+
+def is_embedding_token_array(value: object) -> bool:
+    items: Final = as_object_list(value)
+    return items is not None and len(items) > 0 and all(type(item) is int for item in items)
 
 
 def kwargs_for_input(
@@ -1514,7 +1519,7 @@ class Cache:
     def add_embedding_response_to_cache(
         self,
         result: EmbeddingResponse,
-        input: str,
+        input: object,
         kwargs: dict[str, object],
         idx_in_result_data: int = 0,
     ) -> tuple[str, dict[str, object], dict[str, object]]:
@@ -1561,7 +1566,9 @@ class Cache:
                 return
 
             with response_cache_phase("set"):
-                input_count: Final = len(kwargs["input"]) if isinstance(kwargs["input"], list) else 1
+                value: Final = kwargs["input"]
+                inputs: Final = (value,) if is_embedding_token_array(value) else as_object_list(value)
+                input_count: Final = len(inputs) if inputs is not None else 1
                 if len(result.data) != input_count:
                     verbose_logger.debug(
                         "LiteLLM Cache: skipping embedding cache write, %d inputs but %d embeddings in the response",
@@ -1575,8 +1582,8 @@ class Cache:
                     kwargs["ttl"] = self.ttl
 
                 cache_list: Final = []
-                if isinstance(kwargs["input"], list):
-                    for idx, i in enumerate(kwargs["input"]):
+                if inputs is not None:
+                    for idx, i in enumerate(inputs):
                         (
                             cache_key,
                             cached_data,

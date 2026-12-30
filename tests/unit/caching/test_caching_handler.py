@@ -66,7 +66,13 @@ from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm import CustomLLM
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.types.caching import EMBEDDING_CACHE_FORMAT_VERSION
-from litellm.types.utils import ChatCompletionTokenLogprob, Choices, Message, PromptTokensDetailsWrapper, RebuiltStreamLogprobs
+from litellm.types.utils import (
+    ChatCompletionTokenLogprob,
+    Choices,
+    Message,
+    PromptTokensDetailsWrapper,
+    RebuiltStreamLogprobs,
+)
 from litellm.utils import token_counter
 from types import MappingProxyType
 from litellm.litellm_core_utils.hidden_params import served_from_cache
@@ -3008,7 +3014,7 @@ class _LengthEmbedder(CustomLLM):
 
     def _respond(self, model: str, input: Sequence[object]) -> EmbeddingResponse:
         self.provider_calls = (*self.provider_calls, input)
-        items: Final = input if isinstance(input, list) else [input]
+        items: Final = input if isinstance(input, list) and input and not isinstance(input[0], int) else [input]
         return EmbeddingResponse(
             model=model,
             data=[
@@ -3318,6 +3324,47 @@ async def test_sync_embedding_serves_a_single_token_array_from_its_per_input_ent
         expected_tokens,
         0,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "warm, tokens",
+    [
+        pytest.param([11], [11, 22], id="overlapping-token"),
+        pytest.param([11], [11, 22, 33], id="multiple-new-tokens"),
+        pytest.param([11], [11, 11], id="repeated-token"),
+        pytest.param(["11", "22"], [11, 22], id="numeric-text"),
+    ],
+)
+async def test_async_embedding_cache_keeps_a_token_array_whole(
+    length_embedder: _LengthEmbedder, warm: list[int] | list[str], tokens: list[int]
+) -> None:
+    await litellm.aembedding(model=_EMBEDDER_MODEL, input=warm)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    first: Final = await litellm.aembedding(model=_EMBEDDER_MODEL, input=tokens)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    repeated: Final = await litellm.aembedding(model=_EMBEDDER_MODEL, input=tokens)
+
+    expected: Final = [(0, [float(len(tokens))])]
+    assert [(item["index"], item["embedding"]) for item in first.data] == expected
+    assert [(item["index"], item["embedding"]) for item in repeated.data] == expected
+    assert length_embedder.provider_calls == (warm, tokens)
+
+
+@pytest.mark.asyncio
+async def test_embedding_cache_reuses_a_token_array_alone_and_in_a_batch(length_embedder: _LengthEmbedder) -> None:
+    await litellm.aembedding(model=_EMBEDDER_MODEL, input=[[1, 2, 3], [4, 5]])
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    single: Final = await litellm.aembedding(model=_EMBEDDER_MODEL, input=[4, 5])
+    await litellm.aembedding(model=_EMBEDDER_MODEL, input=[6])
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    mixed: Final = await litellm.aembedding(model=_EMBEDDER_MODEL, input=[[6], [7, 8], [1, 2, 3]])
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    assert [item["embedding"] for item in single.data] == [[2.0]]
+    assert [item["embedding"] for item in mixed.data] == [[1.0], [2.0], [3.0]]
+    assert length_embedder.provider_calls == ([[1, 2, 3], [4, 5]], [6], [[7, 8]])
 
 
 @pytest.mark.asyncio

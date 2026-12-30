@@ -27,6 +27,10 @@ litellm/caching/
 ├── s3_cache.py
 ```
 
+## Tokenized embedding inputs
+
+The async cache treats a flat list of token IDs such as `[11, 22]` as one document. The batch `[[11, 22], [33]]` holds two documents. A cached vector for `[11, 22]` works both alone and in a batch.
+
 ## Embeddings and shared Redis memory
 
 The response cache stores embeddings per input item. A batched embeddings request with N inputs writes N keys, each holding a full vector. A batch job over unique texts gets almost no cache hits, yet it can fill a Redis instance. Once Redis reaches `maxmemory`, a `volatile-lru` policy evicts any key with a TTL, and that includes the proxy's rate limit counters, spend and budget state, and auth cache entries when they share the instance. A shorter cache TTL does not prevent this, since the cache can still fill memory before keys expire.
