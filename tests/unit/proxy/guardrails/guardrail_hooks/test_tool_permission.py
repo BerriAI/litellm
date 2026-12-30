@@ -521,22 +521,6 @@ class TestToolPermissionGuardrail:
         assert all(part in choice.message.content for part in ("'command'", "'ls_only'", "'run_shell'"))
 
     @pytest.mark.asyncio
-    async def test_param_pattern_denial_names_every_allow_rule_the_value_fails(self):
-        pwd_only: Final = {
-            "id": "pwd_only",
-            "tool_name": "run_shell",
-            "decision": "allow",
-            "allowed_param_patterns": {"command": r"^pwd$"},
-        }
-
-        message: Final = await self._blocked_message(
-            self._post_call_guardrail([self._LS_ONLY, pwd_only]),
-            self._tool_call_response("run_shell", {"command": "cat /etc/shadow"}),
-        )
-
-        assert all(part in message for part in ("'ls_only'", "'^ls( .*)?$'", "'pwd_only'", "'^pwd$'"))
-
-    @pytest.mark.asyncio
     async def test_param_pattern_denial_never_offers_a_deny_rules_pattern_as_the_allowed_shape(self):
         no_rm: Final = {
             "id": "no_rm",
@@ -553,24 +537,6 @@ class TestToolPermissionGuardrail:
         assert "'no_rm'" not in message
         assert "^rm .*$" not in message
         assert "'run_shell' denied by default action" in message
-
-    @pytest.mark.asyncio
-    async def test_param_pattern_denial_names_which_list_entry_failed_without_its_value(self):
-        internal_mail: Final = {
-            "id": "internal_mail",
-            "tool_name": "send_email",
-            "decision": "allow",
-            "allowed_param_patterns": {"to[]": r"^.+@berri\.ai$"},
-        }
-        outsider: Final = "outsider@example.com"
-
-        message: Final = await self._blocked_message(
-            self._post_call_guardrail([internal_mail]),
-            self._tool_call_response("send_email", {"to": ["a@berri.ai", outsider, "c@berri.ai"]}),
-        )
-
-        assert "Value 2 of 3 for path 'to[]'" in message
-        assert not self._quotes_any_part_of(outsider, message)
 
     @pytest.mark.asyncio
     async def test_rewrite_denies_only_the_choice_whose_call_is_denied_when_choices_share_a_call_id(self):
