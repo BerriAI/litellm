@@ -1,7 +1,6 @@
 import asyncio
 import hashlib
 import json
-import re
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -63,9 +62,8 @@ _REMEMBERED_SECONDS: Final = 86400
 _NO_SUCH_ROUTE_STATUSES: Final = frozenset({404, 405, 410})
 _SHARE_OF_CALL_TIMEOUT: Final = 0.25
 _PER_REQUEST_HEADERS: Final = frozenset({"traceparent", "tracestate", "baggage", "x-request-id"})
-_REFUSED_DROP_PARAMS: Final = re.compile(
-    r"(?:Unknown parameter|Unrecognized request argument supplied):\s*'?drop_params\b"
-)
+_DROP_PARAMS: Final = "drop_params"
+_LITELLM_DROP_PARAMS_HINT: Final = "litellm.drop_params"
 _Slotted = TypeVar("_Slotted")
 
 
@@ -399,7 +397,8 @@ class _LiteLLMProxyHop(BaseDecisionsConfig):
         return (
             isinstance(error, BaseLLMException)
             and error.status_code == 400
-            and _REFUSED_DROP_PARAMS.search(error.message) is not None
+            and _DROP_PARAMS in error.message
+            and _LITELLM_DROP_PARAMS_HINT not in error.message
         )
 
     def supports_box_questions(

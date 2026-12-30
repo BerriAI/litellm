@@ -1280,27 +1280,48 @@ _NEXT_PROXY_UNSUPPORTED_PARAM: Final = {
 }
 
 
+_STRICT_SERVER_REFUSAL: Final = {
+    "detail": [{"type": "extra_forbidden", "loc": ["body", "drop_params"], "msg": "Extra inputs are not permitted"}]
+}
+
+
+def _refusing_drop_params_with(refusal: dict[str, object]) -> Callable[[httpx.Request], httpx.Response]:
+    def reply(request: httpx.Request) -> httpx.Response:
+        if "drop_params" in json.loads(request.content):
+            return httpx.Response(400, json=refusal, request=request)
+        return httpx.Response(200, json=_OPENAI_PREDICATE_RESPONSE, request=request)
+
+    return reply
+
+
+def _needing_drop_params(request: httpx.Request) -> httpx.Response:
+    if "drop_params" in json.loads(request.content):
+        return httpx.Response(200, json=_OPENAI_PREDICATE_RESPONSE, request=request)
+    return httpx.Response(400, json=_NEXT_PROXY_UNSUPPORTED_PARAM, request=request)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("scope", "refusal"),
+    ("scope", "refusal", "sent"),
     [
-        pytest.param("call", _REFUSED_DROP_PARAMS_BODY, id="per_call_to_a_server_refusing_the_field"),
-        pytest.param("global", _NEXT_PROXY_PASSING_ON_THE_REFUSAL, id="global_through_a_proxy_that_forwards_it"),
+        pytest.param("call", _REFUSED_DROP_PARAMS_BODY, [True, None, True, None], id="per_call_is_sent_every_time"),
+        pytest.param(
+            "global", _NEXT_PROXY_PASSING_ON_THE_REFUSAL, [True, None, None], id="global_is_then_left_off"
+        ),
+        pytest.param("global", _STRICT_SERVER_REFUSAL, [True, None, None], id="global_to_a_strict_server"),
     ],
 )
-async def test_a_hop_whose_next_server_refuses_drop_params_by_name_is_resent_once_and_then_sent_without_it(
-    scope: str, refusal: dict[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+async def test_a_hop_whose_next_server_refuses_drop_params_is_resent_without_it(
+    scope: str,
+    refusal: dict[str, object],
+    sent: list[bool | None],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", scope == "global")
     root: Final = _unique_proxy_root()
     _mock_liveness(respx_mock, root, _LITELLM_LIVENESS)
-    route: Final = respx_mock.post(f"{root}/v1/decisions").mock(
-        side_effect=[
-            httpx.Response(400, json=refusal),
-            httpx.Response(200, json=_OPENAI_PREDICATE_RESPONSE),
-            httpx.Response(200, json=_OPENAI_PREDICATE_RESPONSE),
-        ]
-    )
+    route: Final = respx_mock.post(f"{root}/v1/decisions").mock(side_effect=_refusing_drop_params_with(refusal))
 
     for _ in range(2):
         response = await litellm.adecisions(
@@ -1313,7 +1334,33 @@ async def test_a_hop_whose_next_server_refuses_drop_params_by_name_is_resent_onc
         )
         assert response.answers
 
-    assert [json.loads(call.request.content).get("drop_params") for call in route.calls] == [True, None, None]
+    assert [json.loads(call.request.content).get("drop_params") for call in route.calls] == sent
+
+
+@pytest.mark.asyncio
+async def test_a_per_call_drop_params_still_reaches_a_route_that_needs_it_after_another_route_refused_it(
+    respx_mock: respx.MockRouter,
+) -> None:
+    root: Final = _unique_proxy_root()
+    route: Final = respx_mock.post(f"{root}/v1/decisions").mock(
+        side_effect=[
+            httpx.Response(400, json=_NEXT_PROXY_PASSING_ON_THE_REFUSAL),
+            httpx.Response(200, json=_OPENAI_PREDICATE_RESPONSE),
+            _needing_drop_params,
+        ]
+    )
+
+    for _ in range(2):
+        await litellm.adecisions(
+            model="litellm_proxy/gpt-6-luna",
+            input="review",
+            questions=[{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+            api_base=root,
+            api_key="proxy-key",
+            drop_params=True,
+        )
+
+    assert [json.loads(call.request.content).get("drop_params") for call in route.calls] == [True, None, True]
 
 
 @pytest.mark.asyncio
@@ -1418,10 +1465,16 @@ def _refusing_drop_params_for(header: str, refused: str) -> Callable[[httpx.Requ
         ),
     ],
 )
-async def test_a_refused_drop_params_is_remembered_only_for_the_caller_that_was_refused(
-    header: str, refused: str, callers: tuple[dict[str, object], dict[str, object]], respx_mock: respx.MockRouter
+async def test_a_refused_global_drop_params_is_remembered_only_for_the_caller_that_was_refused(
+    header: str,
+    refused: str,
+    callers: tuple[dict[str, object], dict[str, object]],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
     root: Final = _unique_proxy_root()
+    _mock_liveness(respx_mock, root, _LITELLM_LIVENESS)
     route: Final = respx_mock.post(f"{root}/v1/decisions").mock(side_effect=_refusing_drop_params_for(header, refused))
     refused_caller, other_caller = callers
 
@@ -1431,7 +1484,6 @@ async def test_a_refused_drop_params_is_remembered_only_for_the_caller_that_was_
             input="review",
             questions=[{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
             api_base=root,
-            drop_params=True,
             **caller,
         )
 
@@ -1440,10 +1492,12 @@ async def test_a_refused_drop_params_is_remembered_only_for_the_caller_that_was_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("per_request_header", ("x-request-id", "traceparent"))
-async def test_a_header_that_changes_on_every_call_keeps_a_refused_drop_params_remembered(
-    per_request_header: str, respx_mock: respx.MockRouter
+async def test_a_header_that_changes_on_every_call_keeps_a_refused_global_drop_params_remembered(
+    per_request_header: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
     root: Final = _unique_proxy_root()
+    _mock_liveness(respx_mock, root, _LITELLM_LIVENESS)
     route: Final = respx_mock.post(f"{root}/v1/decisions").mock(
         side_effect=_refusing_drop_params_for("authorization", "Bearer proxy-key")
     )
@@ -1456,7 +1510,6 @@ async def test_a_header_that_changes_on_every_call_keeps_a_refused_drop_params_r
             api_base=root,
             api_key="proxy-key",
             extra_headers={per_request_header: uuid.uuid4().hex},
-            drop_params=True,
         )
 
     assert [json.loads(call.request.content).get("drop_params") for call in route.calls] == [True, None, None, None]
