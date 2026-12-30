@@ -167,8 +167,10 @@ def test_a_false_strict_on_perplexity_closes_every_object_without_touching_requi
     )
 
 
+# Measured on 2026-12-30: an object whose additionalProperties is a $ref to a five-property schema billed 316 sent as
+# is, 316 with additionalProperties false, and 316 with it left out, while Azure bills an open object as sent
 @pytest.mark.parametrize("open_value", [True, {"type": "string"}])
-def test_perplexity_requires_every_property_of_an_object_left_open_where_azure_bills_it_as_sent(
+def test_perplexity_closes_and_requires_every_property_of_an_object_left_open_where_azure_bills_it_as_sent(
     open_value: object,
 ) -> None:
     sent: Final = {
@@ -195,7 +197,7 @@ def test_perplexity_requires_every_property_of_an_object_left_open_where_azure_b
                     "items": {
                         "type": "object",
                         "properties": {"k": {"type": "string"}},
-                        "additionalProperties": open_value,
+                        "additionalProperties": False,
                         "required": ["k"],
                     },
                 }
@@ -272,9 +274,9 @@ def test_perplexity_bills_a_referenced_definition_as_if_it_were_written_out(defi
     assert _perplexity_parameters(referenced) == _perplexity_parameters(written_out)
 
 
-# Measured on 2026-12-30: a category tree whose Node $refs itself billed 494 sent as is and 494 normalized with its
-# $defs and $refs kept, against 553 with one level written out
-def test_perplexity_keeps_a_recursive_definition_and_its_references_and_closes_every_object_in_it() -> None:
+# Measured on 2026-12-30: a category tree whose Node $refs itself billed 494, which the count matches within 1% with
+# the Node written out twice along the path and the $defs kept for the reference left at the bottom
+def test_perplexity_writes_a_recursive_definition_out_twice_and_keeps_the_definition_for_the_reference_left() -> None:
     node_ref: Final = {"$ref": "#/$defs/Node"}
     sent: Final = {
         "type": "object",
@@ -284,13 +286,9 @@ def test_perplexity_keeps_a_recursive_definition_and_its_references_and_closes_e
 
     billed: Final = json.loads(_perplexity_parameters(sent))
 
-    assert billed["properties"]["root"] == node_ref
-    assert billed["$defs"]["Node"] == {
-        "type": "object",
-        "properties": {"children": {"type": "array", "items": node_ref}},
-        "required": ["children"],
-        "additionalProperties": False,
-    }
+    second: Final = billed["properties"]["root"]["properties"]["children"]["items"]
+    assert second["properties"]["children"]["items"] == node_ref
+    assert billed["$defs"]["Node"]["additionalProperties"] is False
 
 
 def test_perplexity_keeps_references_whose_written_out_schema_would_explode() -> None:
@@ -311,17 +309,22 @@ def test_perplexity_keeps_references_whose_written_out_schema_would_explode() ->
     assert json.loads(billed)["properties"]["x"] == {"$ref": "#/$defs/D0"}
 
 
-def test_perplexity_writes_out_a_reference_under_additional_properties() -> None:
+# Measured on 2026-12-30: with strict false Perplexity billed the $ref under additionalProperties written out (446)
+@pytest.mark.parametrize(("strict", "written_out"), [({}, False), ({"strict": False}, True)])
+def test_perplexity_writes_out_a_reference_under_additional_properties_only_where_it_keeps_them(
+    strict: Mapping[str, bool], written_out: bool
+) -> None:
     sent: Final = {
         "type": "object",
         "properties": {"items": {"type": "object", "additionalProperties": {"$ref": "#/$defs/Meta"}}},
         "$defs": {"Meta": _ADDRESS_SCHEMA},
     }
 
-    billed: Final = json.loads(_perplexity_parameters(sent))
+    billed: Final = json.loads(_perplexity_parameters(sent, **strict))
+    extras: Final = billed["properties"]["items"]["additionalProperties"]
 
     assert "$defs" not in billed
-    assert billed["properties"]["items"]["additionalProperties"]["properties"] == _ADDRESS_SCHEMA["properties"]
+    assert (extras is not False and extras["properties"] == _ADDRESS_SCHEMA["properties"]) is written_out
 
 
 # Measured on 2026-12-30: a Pydantic-style schema billed 427 with its title keywords and 427 without them

@@ -1,9 +1,8 @@
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import partial, reduce
-from graphlib import CycleError, TopologicalSorter
 from itertools import chain
 from types import MappingProxyType
-from typing import Final
+from typing import Final, TypeAlias
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.llms.anthropic.messages.utils import fits_openai_strict_mode, openai_strict_json_schema
@@ -14,6 +13,7 @@ _NAMED_SUBSCHEMAS: Final = ("properties", *_DEFINITION_KEYS)
 _LISTED_SUBSCHEMAS: Final = ("anyOf", "oneOf", "allOf")
 _REF_PREFIXES: Final = tuple(f"#/{key}/" for key in _DEFINITION_KEYS)
 _MAX_INLINED_SCHEMA_NODES: Final = 2048
+_MAX_REF_EXPANSIONS: Final = 2
 
 
 def _subschemas(schema: Mapping[str, object]) -> Iterable[object]:
@@ -72,43 +72,51 @@ def _ref_names(value: object) -> Iterator[str]:
     yield from chain.from_iterable(map(_ref_names, listed or ()))
 
 
-def _expanded_nodes(value: object, sizes: Mapping[str, int]) -> int:
+_Inlined: TypeAlias = tuple[object, int] | None
+_InlinedPairs: TypeAlias = tuple[tuple[tuple[str, object], ...], int] | None
+_InlinedItems: TypeAlias = tuple[tuple[object, ...], int] | None
+
+
+def _with_inlined_pair(
+    definitions: Mapping[str, object], path: tuple[str, ...], done: _InlinedPairs, pair: tuple[str, object]
+) -> _InlinedPairs:
+    if done is None:
+        return None
+    pairs, budget = done
+    child: Final = _inlined(pair[1], definitions, path, budget)
+    return None if child is None else ((*pairs, (pair[0], child[0])), child[1])
+
+
+def _with_inlined_item(
+    definitions: Mapping[str, object], path: tuple[str, ...], done: _InlinedItems, item: object
+) -> _InlinedItems:
+    if done is None:
+        return None
+    items, budget = done
+    child: Final = _inlined(item, definitions, path, budget)
+    return None if child is None else ((*items, child[0]), child[1])
+
+
+def _inlined(value: object, definitions: Mapping[str, object], path: tuple[str, ...], budget: int) -> _Inlined:
     node: Final = as_str_mapping(value)
     listed: Final = as_object_list(value) if node is None else None
-    if node is None:
-        return sum(_expanded_nodes(item, sizes) for item in listed or ())
-    name: Final = _ref_name(node)
-    if name is not None and name in sizes:
-        return sizes[name]
-    return 1 + sum(_expanded_nodes(child, sizes) for child in node.values())
-
-
-def _definition_order(definitions: Mapping[str, object]) -> tuple[str, ...] | None:
-    graph: Final = {name: frozenset(_ref_names(schema)) & definitions.keys() for name, schema in definitions.items()}
-    try:
-        return tuple(TopologicalSorter(graph).static_order())
-    except CycleError:
+    if node is None and listed is None:
+        return value, budget
+    if budget <= 0:
         return None
-
-
-def _with_definition_size(definitions: Mapping[str, object], sizes: Mapping[str, int], name: str) -> Mapping[str, int]:
-    return MappingProxyType({**sizes, name: _expanded_nodes(definitions[name], sizes)})
-
-
-def _definition_sizes(order: Iterable[str], definitions: Mapping[str, object]) -> Mapping[str, int]:
-    no_sizes: Final[Mapping[str, int]] = MappingProxyType({})
-    return reduce(partial(_with_definition_size, definitions), order, no_sizes)
-
-
-def _inlined_schema(value: object, definitions: Mapping[str, object]) -> object:
-    node: Final = as_str_mapping(value)
     if node is None:
-        return value
+        no_items: Final[_InlinedItems] = ((), budget - 1)
+        items: Final = reduce(partial(_with_inlined_item, definitions, path), listed or (), no_items)
+        return None if items is None else (list(items[0]), items[1])
     name: Final = _ref_name(node)
-    target: Final = None if name is None else as_str_mapping(definitions.get(name))
-    if target is not None:
-        return _inlined_schema({**target, **{key: child for key, child in node.items() if key != "$ref"}}, definitions)
-    return _mapped_subschemas(node, lambda child: _inlined_schema(child, definitions))
+    target: Final = None if name is None or path.count(name) >= _MAX_REF_EXPANSIONS else definitions.get(name)
+    target_schema: Final = as_str_mapping(target)
+    if name is not None and target_schema is not None:
+        resolved: Final = {**target_schema, **{key: child for key, child in node.items() if key != "$ref"}}
+        return _inlined(resolved, definitions, (*path, name), budget - 1)
+    no_pairs: Final[_InlinedPairs] = ((), budget - 1)
+    pairs: Final = reduce(partial(_with_inlined_pair, definitions, path), node.items(), no_pairs)
+    return None if pairs is None else (dict(pairs[0]), pairs[1])
 
 
 def _definition_entries(schema: Mapping[str, object]) -> Iterable[tuple[str, object]]:
@@ -117,14 +125,16 @@ def _definition_entries(schema: Mapping[str, object]) -> Iterable[tuple[str, obj
 
 def _with_refs_inlined(schema: Mapping[str, object]) -> Mapping[str, object]:
     definitions: Final = MappingProxyType(dict(_definition_entries(schema)))
-    order: Final = _definition_order(definitions) if definitions else None
-    if order is None:
+    if not definitions:
         return schema
     without_definitions: Final = {key: value for key, value in schema.items() if key not in _DEFINITION_KEYS}
-    if _expanded_nodes(without_definitions, _definition_sizes(order, definitions)) > _MAX_INLINED_SCHEMA_NODES:
+    inlined: Final = _inlined(without_definitions, definitions, (), _MAX_INLINED_SCHEMA_NODES)
+    written_out: Final = None if inlined is None else as_str_mapping(inlined[0])
+    if written_out is None:
         return schema
-    inlined: Final = as_str_mapping(_inlined_schema(without_definitions, definitions))
-    return schema if inlined is None or next(_ref_names(inlined), None) is not None else inlined
+    if next(_ref_names(written_out), None) is None:
+        return written_out
+    return {key: schema[key] if key in _DEFINITION_KEYS else written_out[key] for key in schema}
 
 
 def _without_strict(tool: Mapping[str, object]) -> Mapping[str, object]:
@@ -143,7 +153,8 @@ def _perplexity_schema(schema: Mapping[str, object], requires_every_property: bo
         return walked
     properties: Final = as_str_mapping(walked.get("properties"))
     required: Final = {"required": list(properties)} if requires_every_property and properties is not None else {}
-    closing: Final = {} if "additionalProperties" in walked else {"additionalProperties": False}
+    keeps_sent_extras: Final = not requires_every_property and "additionalProperties" in walked
+    closing: Final = {} if keeps_sent_extras else {"additionalProperties": False}
     return {**walked, **required, **closing}
 
 
