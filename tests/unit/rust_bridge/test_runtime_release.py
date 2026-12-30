@@ -1,3 +1,5 @@
+import hashlib
+from base64 import urlsafe_b64encode
 from pathlib import Path
 from typing import Final
 
@@ -13,7 +15,7 @@ from litellm.rust_bridge.runtime_release import (
     Verdict,
     judge,
     refusal,
-    releases_recorded_beside,
+    release_on_disk,
 )
 
 SDK: Final = "1.115.1"
@@ -52,47 +54,76 @@ def test_a_bundle_stripped_of_install_records_loads_the_runtime_it_carries(
     assert judge(sdk, None, runtime_importable=importable) == verdict
 
 
-def _folder_recording(tmp_path: Path, name: str, package: str, *releases: str) -> Path:
+def _sha256(content: str) -> str:
+    return urlsafe_b64encode(hashlib.sha256(content.encode()).digest()).rstrip(b"=").decode()
+
+
+def _folder(tmp_path: Path, name: str, package: str, on_disk: str | None, *recorded: str) -> Path:
     folder: Final = tmp_path / name
-    for release in releases:
+    for release in recorded:
         record = folder / f"{package}-{release}.dist-info"
         record.mkdir(parents=True)
         (record / "METADATA").write_text(
             f"Metadata-Version: 2.4\nName: {package.replace('_', '-')}\nVersion: {release}\n"
         )
+        (record / "RECORD").write_text(
+            f"{package}/__init__.py,sha256={_sha256('')},0\n"
+            f"{package}/code.py,sha256={_sha256(release)},{len(release)}\n"
+            f"{package}-{release}.dist-info/METADATA,sha256={_sha256(release)},1\n"
+        )
+    (folder / package).mkdir(parents=True)
+    (folder / package / "__init__.py").write_text("")
+    if on_disk is not None:
+        (folder / package / "code.py").write_text(on_disk)
     return folder / package
 
 
 @pytest.mark.parametrize(
-    ("sdk_records", "runtime_records", "found_sdk", "found_runtime", "verdict"),
+    ("on_disk", "recorded", "release"),
     [
-        pytest.param(("1.115.1", "1.117.0"), ("1.117.0",), "1.115.1", "1.117.0", SameRelease(), id="old SDK record"),
-        pytest.param(
-            ("1.117.0", "1.118.0"),
-            ("1.117.0", "1.118.0"),
-            "1.117.0",
-            "1.118.0",
-            SameRelease(),
-            id="old SDK and runtime records",
-        ),
-        pytest.param(("1.115.1",), ("1.117.0",), "1.115.1", "1.117.0", OtherRelease("1.117.0"), id="no shared release"),
-        pytest.param((), ("1.117.0",), "1.115.1", "1.117.0", OtherRelease("1.117.0"), id="SDK recorded elsewhere"),
+        pytest.param("1.117.0", ("1.117.0",), "1.117.0", id="one record"),
+        pytest.param("1.117.0", ("1.115.1", "1.117.0"), "1.117.0", id="upgraded over an older release"),
+        pytest.param("1.115.1", ("1.115.1", "1.117.0"), "1.115.1", id="downgraded over a newer release"),
+        pytest.param("1.116.0", ("1.115.1", "1.117.0"), None, id="files match neither record"),
+        pytest.param(None, ("1.115.1", "1.117.0"), None, id="recorded file missing"),
+        pytest.param("1.117.0", (), None, id="no record"),
     ],
 )
-def test_an_upgrade_that_leaves_old_install_records_in_the_folder_still_loads_its_runtime(
+def test_the_release_on_disk_is_the_record_whose_files_are_in_the_folder(
+    tmp_path: Path, on_disk: str | None, recorded: tuple[str, ...], release: str | None
+) -> None:
+    assert release_on_disk(_folder(tmp_path, "sdk", "litellm", on_disk, *recorded), "litellm") == release
+
+
+@pytest.mark.parametrize(
+    ("sdk_recorded", "runtime_on_disk", "runtime_recorded", "verdict"),
+    [
+        pytest.param(("1.115.1", "1.117.0"), "1.117.0", ("1.117.0",), SameRelease(), id="old SDK record"),
+        pytest.param(
+            ("1.115.1", "1.117.0"), "1.117.0", ("1.115.1", "1.117.0"), SameRelease(), id="old SDK and runtime records"
+        ),
+        pytest.param(
+            ("1.117.0",), "1.118.0", ("1.117.0", "1.118.0"), OtherRelease("1.118.0"), id="only the runtime upgraded"
+        ),
+        pytest.param(
+            ("1.115.1", "1.117.0"), "1.115.1", ("1.115.1",), OtherRelease("1.115.1"), id="only the SDK upgraded"
+        ),
+    ],
+)
+def test_an_upgrade_that_leaves_old_install_records_compares_the_releases_on_disk(
     tmp_path: Path,
-    sdk_records: tuple[str, ...],
-    runtime_records: tuple[str, ...],
-    found_sdk: str,
-    found_runtime: str,
+    sdk_recorded: tuple[str, ...],
+    runtime_on_disk: str,
+    runtime_recorded: tuple[str, ...],
     verdict: Verdict,
 ) -> None:
-    sdk: Final = releases_recorded_beside(_folder_recording(tmp_path, "sdk", "litellm", *sdk_records), "litellm")
-    runtime: Final = releases_recorded_beside(
-        _folder_recording(tmp_path, "runtime", "litellm_runtime", *runtime_records), "litellm-runtime"
+    sdk: Final = release_on_disk(_folder(tmp_path, "sdk", "litellm", "1.117.0", *sdk_recorded), "litellm")
+    runtime: Final = release_on_disk(
+        _folder(tmp_path, "runtime", "litellm_runtime", runtime_on_disk, *runtime_recorded), "litellm-runtime"
     )
 
-    assert judge(found_sdk, found_runtime, sdk, runtime) == verdict
+    assert sdk is not None
+    assert judge(sdk, runtime) == verdict
 
 
 @pytest.mark.parametrize("verdict", [SameRelease(), UnknownSdkRelease()])
