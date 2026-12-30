@@ -92,6 +92,9 @@ _JSON_ENTRIES: Final = TypeAdapter(list[object])
 GAP_WORD_TOKENIZER: Final = re.compile(r"\b\w+\b")
 SENTENCE_TERMINATORS: Final = re.compile(r"[.!?]+")
 ESCAPED_LINE_BREAK: Final = re.compile(r"\\[nr]")
+WINDOWS_PATH_OR_ESCAPED_LINE_BREAK: Final = re.compile(
+    r"""(?P<path>(?:(?<=\\[nrt])|\b)[A-Za-z]:(?P<separator>\\+)[^\s\\"'`<>|]+(?:(?P=separator)[^\s\\"'`<>|]+)*)|\\[nr]"""
+)
 
 
 WORD_NUMBER_MAP: Final = {
@@ -377,9 +380,28 @@ class CategoryFileData(TypedDict, total=False):
     match_whole_words: ReadOnly[bool]
 
 
+def _unescape_line_breaks_outside_windows_paths(match: re.Match[str]) -> str:
+    path: Final = match["path"]
+    if path is None:
+        return " \n"
+    folders: Final = path.split(match["separator"])[1:]
+    return path if any(folder[0] not in "nr" for folder in folders) else ESCAPED_LINE_BREAK.sub(" \n", path)
+
+
 def _scan_views(text: str) -> tuple[str, ...]:
-    """The text as written, then a same-length copy whose escaped line breaks are whitespace, when they differ."""
-    unescaped: Final = ESCAPED_LINE_BREAK.sub(" \n", text)
+    """
+    The text as written, then a same-length copy whose escaped line breaks are whitespace, when they differ.
+
+    A Windows drive path with a folder name that does not start with n or r keeps its backslashes as written, so
+    C:\\oracle\\rman never reads as a line break before "man".
+    """
+    if "\\n" not in text and "\\r" not in text:
+        return (text,)
+    unescaped: Final = (
+        WINDOWS_PATH_OR_ESCAPED_LINE_BREAK.sub(_unescape_line_breaks_outside_windows_paths, text)
+        if ":\\" in text
+        else ESCAPED_LINE_BREAK.sub(" \n", text)
+    )
     return (text,) if unescaped == text else (text, unescaped)
 
 
