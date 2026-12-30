@@ -107,7 +107,7 @@ from litellm.types.utils import (
     LlmProviders,
     StandardLoggingUserAPIKeyMetadata,
 )
-from litellm.utils import ProviderConfigManager, is_explicitly_disabled_factory
+from litellm.utils import ProviderConfigManager, supports_function_calling
 
 if TYPE_CHECKING:
     from aiohttp import ClientSession
@@ -600,8 +600,8 @@ def _model_can_call_the_search_tool(kwargs: Mapping[str, object], model: str, cu
     model_info: Final = str_keyed_mapping(kwargs.get("model_info"))
     deployment_base_model: Final = model_info.get("base_model") if model_info is not None else None
     cost_map_model: Final = _optional_str(kwargs.get("base_model")) or _optional_str(deployment_base_model) or model
-    return _model_accepts_param("tools", kwargs, model, custom_llm_provider) and not is_explicitly_disabled_factory(
-        cost_map_model, custom_llm_provider, "supports_function_calling"
+    return _model_accepts_param("tools", kwargs, model, custom_llm_provider) and supports_function_calling(
+        cost_map_model, custom_llm_provider
     )
 
 

@@ -1061,7 +1061,11 @@ async def test_a_streamed_web_search_options_request_stays_refused_on_a_model_th
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("model", "custom_llm_provider"),
-    [*((model, "bedrock") for model in _TOOLLESS_BEDROCK_MODELS), ("watsonx/ibm/granite-13b-chat-v2", "watsonx")],
+    [
+        *((model, "bedrock") for model in _TOOLLESS_BEDROCK_MODELS),
+        ("bedrock/converse/mistral.mistral-7b-instruct-v0:2", "bedrock"),
+        ("watsonx/ibm/granite-13b-chat-v2", "watsonx"),
+    ],
 )
 async def test_a_model_that_cannot_call_tools_keeps_its_live_stream_when_drop_params_drops_web_search_options(
     model: str, custom_llm_provider: str
