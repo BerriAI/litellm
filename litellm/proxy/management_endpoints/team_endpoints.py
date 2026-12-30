@@ -2762,14 +2762,18 @@ async def _strict_new_team_request(
     data: NewTeamRequest, user_api_key_dict: UserAPIKeyAuth, prisma_client: PrismaClient
 ) -> NewTeamRequest:
     """The request with its listed members made members of the team's organization and resolved to user ids"""
-    _refuse_members_naming_nobody(data.members_with_roles)
+    deprecated_list_members: Final = (
+        *(Member(user_id=user_id, role="admin") for user_id in data.admins),
+        *(Member(user_id=user_id, role="user") for user_id in data.members),
+    )
+    _refuse_members_naming_nobody((*data.members_with_roles, *deprecated_list_members))
     listed_members: Final = tuple(member.model_copy() for member in data.members_with_roles)
     for member in listed_members:
         await _validate_and_populate_member_user_info(member=member, prisma_client=prisma_client)
     members: Final = await _members_resolved_by_email(listed_members, prisma_client)
     await _enforce_strict_org_membership_for_team_add(
         organization_id=data.organization_id,
-        members=members,
+        members=(*members, *deprecated_list_members),
         user_api_key_dict=user_api_key_dict,
         prisma_client=prisma_client,
     )

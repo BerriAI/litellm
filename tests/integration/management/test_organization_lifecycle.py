@@ -617,6 +617,30 @@ def test_strict_new_team_in_org_makes_a_listed_member_an_org_member(
 
 
 @_STRICT_GROUP
+@pytest.mark.parametrize("deprecated_list", ("admins", "members"))
+def test_strict_new_team_in_org_makes_a_user_in_a_deprecated_list_an_org_member(
+    gateway: Gateway, strict_membership_gateway: Gateway, deprecated_list: str
+) -> None:
+    with gateway.scenario() as scenario:
+        organization: Final = scenario.organization()
+        newcomer: Final = scenario.user(user_role="internal_user")
+        response: Final = strict_membership_gateway.request(
+            "POST",
+            "/team/new",
+            {
+                "team_alias": f"integration-{uuid.uuid4().hex}",
+                "organization_id": organization,
+                deprecated_list: [newcomer],
+            },
+        )
+        assert response.status_code == 200, response.text
+        scenario.cleanups.callback(scenario.delete_team, string_value(response.json()["team_id"]))
+        assert [row for row in _membership_rows(organization) if row["user_id"] == newcomer] == [
+            {"user_id": newcomer, "user_role": "internal_user"}
+        ]
+
+
+@_STRICT_GROUP
 def test_strict_bulk_create_into_an_org_team_adds_the_org_membership(
     gateway: Gateway, strict_membership_gateway: Gateway
 ) -> None:
