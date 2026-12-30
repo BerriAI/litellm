@@ -1445,6 +1445,41 @@ STREAMED_ANSWER: Final = (
 )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", (False, True), ids=("sync", "async"))
+async def test_gemini_stream_http_rejection_uses_sdk_fallback(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, async_mode: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _ = respx_mock.post(url__regex=r"https://gemini\.test/.*:streamGenerateContent(?:\?.*)?$").mock(
+        return_value=httpx.Response(
+            503, json={"error": {"code": 503, "status": "UNAVAILABLE", "message": "Gemini temporarily unavailable"}}
+        )
+    )
+    _ = respx_mock.post("https://backup.test/v1/chat/completions").mock(
+        return_value=httpx.Response(200, text=STREAMED_ANSWER, headers={"content-type": "text/event-stream"})
+    )
+    request: Final = {
+        "model": "gemini/gemini-3.8-flash",
+        "messages": [{"role": "user", "content": "hello"}],
+        "api_base": "https://gemini.test",
+        "api_key": "<API_KEY>",
+        "stream": True,
+        "fallbacks": [{"model": "openai/gpt-5.4-mini", "api_base": "https://backup.test/v1", "api_key": "<API_KEY>"}],
+    }
+
+    answer: Final[str]
+    if async_mode:
+        async_stream: Final = await python_acompletion(**request)
+        answer = "".join([chunk.choices[0].delta.content or "" async for chunk in async_stream])
+    else:
+        sync_stream: Final = python_completion(**request)
+        answer = "".join(chunk.choices[0].delta.content or "" for chunk in sync_stream)
+
+    assert answer == "streamed answer"
+    assert tuple(call.request.url.host for call in respx_mock.calls) == ("gemini.test", "backup.test")
+
+
 @pytest.mark.timeout(30, method="thread")
 def test_completion_streams_through_the_global_model_fallbacks(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch

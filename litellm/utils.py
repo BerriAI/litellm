@@ -126,6 +126,7 @@ from litellm.litellm_core_utils.fallback_generalizations import (
     match_fill_missing_generalizations,
 )
 from litellm.litellm_core_utils.fallback_utils import (
+    FALLBACK_ATTEMPT_KWARG,
     checked_fallback_attempt,
     report_failed_sync_fallback_attempt,
     uses_fallbacks,
@@ -1455,6 +1456,21 @@ def _returns_requested_stream(kwargs: dict[str, object], call_type: CallTypes | 
 
         return isinstance(result, (ImageStream, AsyncImageStream))
     return _is_streaming_request(kwargs=kwargs, call_type=call_type)
+
+
+def _fallback_attempt_stream(
+    result: object, request_kwargs: Mapping[str, object], call_type: str
+) -> CustomStreamWrapper | None:
+    if request_kwargs.get(FALLBACK_ATTEMPT_KWARG) is not True:
+        return None
+    if call_type == CallTypes.completion.value and request_kwargs.get("acompletion") is True:
+        return None
+    if call_type not in (CallTypes.completion.value, CallTypes.acompletion.value):
+        return None
+
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+
+    return result if isinstance(result, CustomStreamWrapper) else None
 
 
 def _transcription_runs_unstreamed(
@@ -2838,6 +2854,13 @@ def client(original_function):
             try:
                 with retrying_call(retries_itself=retries_itself):
                     result = original_function(*args, **kwargs)
+                    fallback_stream: Final = _fallback_attempt_stream(
+                        cast(object, result),  # cast-ok: the decorated endpoint has an untyped return value
+                        cast(Mapping[str, object], kwargs),  # cast-ok: the decorator accepts untyped request kwargs
+                        call_type,
+                    )
+                    if fallback_stream is not None:
+                        fallback_stream.fetch_sync_stream()
             except Exception as deployment_error:
                 attempt_error: Final = first_output_miss_or(deployment_error)
                 report_failed_sync_fallback_attempt(kwargs, call_type, attempt_error)
@@ -3139,6 +3162,15 @@ def client(original_function):
                 async with github_copilot_shared_login_api_base(kwargs, model, call_type):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
                     with retrying_call(retries_itself=retries_itself):
                         result = await original_function(*args, **call_kwargs)
+                        fallback_stream: Final = _fallback_attempt_stream(
+                            cast(object, result),  # cast-ok: the decorated endpoint has an untyped return value
+                            cast(
+                                Mapping[str, object], call_kwargs
+                            ),  # cast-ok: the decorator accepts untyped request kwargs
+                            call_type,
+                        )
+                        if fallback_stream is not None:
+                            await fallback_stream.fetch_stream()
             except Exception as deployment_error:
                 _deployment_call_end_time = datetime.datetime.now()  # noqa: DTZ005  # matches the naive datetimes this whole function already times start_time/end_time with
                 try:
