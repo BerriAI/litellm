@@ -158,6 +158,7 @@ from litellm.proxy.spend_tracking.ptu_feature_flag import (
 )
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.chunked_in import find_many_in
+from litellm.repositories.config_repository import ConfigParam, ConfigRepository
 from litellm.repositories.credentials_repository import CredentialsRepository
 from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.prisma_protocols import TableActions
@@ -3108,6 +3109,26 @@ def _proxy_alias_names(llm_router: Router | None) -> frozenset[str]:
     return router_aliases | frozenset(litellm.model_alias_map or ())
 
 
+def _saved_alias_keys(param: ConfigParam | None, key: str) -> frozenset[str]:
+    if param is None:
+        return frozenset()
+    try:
+        settings: Final = _STR_OBJECT_DICT.validate_python(param.param_value)
+        aliases: Final = _STR_OBJECT_DICT.validate_python(settings.get(key) or {})
+    except ValidationError:
+        return frozenset()
+    return frozenset(aliases)
+
+
+async def _saved_alias_names(prisma_client: PrismaClient) -> frozenset[str]:
+    config: Final = ConfigRepository(prisma_client, use_writer=True)
+    router_settings: Final = await config.get_param("router_settings")
+    litellm_settings: Final = await config.get_param("litellm_settings")
+    return _saved_alias_keys(router_settings, "model_group_alias") | _saved_alias_keys(
+        litellm_settings, "model_alias_map"
+    )
+
+
 class ModelManagementAuthChecks:
     """
     Common auth checks for model management endpoints
@@ -3282,12 +3303,14 @@ class ModelManagementAuthChecks:
         llm_router: Router | None = None,
         stored_model_infos: Sequence[object] = (),
         written_model_id: str | None = None,
+        saved_alias_names: frozenset[str] = frozenset(),
     ) -> Literal[True]:
         """A team model's public name joins its team's model list, where a reserved name, a proxy alias, or an access
         group name grants models outside the team."""
         if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN or not public_name or not team_id:
             return True
-        if public_name not in _GRANTING_MODEL_NAMES | _proxy_alias_names(llm_router) and public_name not in (
+        granting_names: Final = _GRANTING_MODEL_NAMES | _proxy_alias_names(llm_router) | saved_alias_names
+        if public_name not in granting_names and public_name not in (
             _access_groups_held_outside_team(llm_router, stored_model_infos, team_id, written_model_id)
         ):
             return True
@@ -3321,6 +3344,7 @@ class ModelManagementAuthChecks:
             llm_router=llm_router,
             stored_model_infos=await _writer_model_infos(prisma_client) if checked else (),
             written_model_id=written_model_id,
+            saved_alias_names=await _saved_alias_names(prisma_client) if checked else frozenset(),
         )
 
     @staticmethod
@@ -3869,7 +3893,7 @@ async def add_new_model(
             llm_router=llm_router,
         )
         await ModelManagementAuthChecks.authorize_team_model_name(
-            public_name=model_params.model_name,
+            public_name=model_params.model_name or model_params.model_info.team_public_model_name,
             team_id=model_params.model_info.team_id,
             user_api_key_dict=user_api_key_dict,
             prisma_client=prisma_client,
