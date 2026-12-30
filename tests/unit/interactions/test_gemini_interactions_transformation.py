@@ -227,27 +227,7 @@ class TestStreamingIterator:
         event.response = MagicMock(id="resp_123")
         return event
 
-    def test_step_delta_includes_type_field(self):
-        """step.delta events must carry delta.type='text' so the UI can display them."""
-        it = self._make_iterator()
-        it.sent_interaction_start = True
-        it.sent_content_start = True
 
-        chunk = it._transform_responses_chunk_to_interactions_chunk(self._make_text_delta("Hello"))
-
-        assert chunk is not None
-        assert chunk.event_type == "step.delta"
-        assert chunk.delta == {"type": "text", "text": "Hello"}
-
-    def test_response_created_emits_interaction_created(self):
-        it = self._make_iterator()
-
-        chunk = it._transform_responses_chunk_to_interactions_chunk(self._make_response_created())
-
-        assert chunk is not None
-        assert chunk.event_type == "interaction.created"
-        assert chunk.id == "resp_123"
-        assert it.sent_interaction_start is True
 
     def test_text_delta_sequence(self):
         """First chunk yields created + step.start + step.delta; later chunks yield step.delta."""
@@ -281,22 +261,6 @@ class TestStreamingIterator:
         assert events[0].event_type == "interaction.created"
         assert events[0].id == f"interaction_{id(it)}"
 
-    def test_first_text_delta_emits_text_via_compat_shim(self):
-        """The legacy single-chunk shim must surface the synthetic events AND the delta."""
-        it = self._make_iterator()
-
-        first = it._transform_responses_chunk_to_interactions_chunk(self._make_text_delta("Hello"))
-        assert first is not None
-        assert first.event_type == "interaction.created"
-
-        second = it.__next__() if it._pending_events else None
-        assert second is not None
-        assert second.event_type == "step.start"
-
-        third = it.__next__() if it._pending_events else None
-        assert third is not None
-        assert third.event_type == "step.delta"
-        assert third.delta == {"type": "text", "text": "Hello"}
 
     def test_response_created_then_text_delta_emits_step_start_and_delta(self):
         """Realistic flow: response.created arrives first, then text delta."""

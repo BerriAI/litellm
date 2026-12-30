@@ -16,7 +16,10 @@ from litellm.exceptions import (
     Timeout,
     UnsupportedEndpointError,
 )
-from litellm.litellm_core_utils.error_normalization import is_proxy_model_access_denial
+from litellm.litellm_core_utils.error_normalization import (
+    is_proxy_model_access_denial,
+    proxy_denial_readable_text,
+)
 from litellm.types.router import RetryPolicy
 
 _RETRIES_BY_EXCEPTION_TYPE: Final[Mapping[type, Callable[[RetryPolicy], int | None]]] = MappingProxyType(
@@ -34,7 +37,7 @@ _RETRIES_BY_EXCEPTION_TYPE: Final[Mapping[type, Callable[[RetryPolicy], int | No
 
 def _retries_for_a_404_answer(exception: Exception, policy: RetryPolicy) -> int | None:
     status_code: Final = getattr(exception, "status_code", None)
-    if status_code != 404 or is_proxy_model_access_denial(str(exception)):
+    if status_code != 404 or is_proxy_model_access_denial(proxy_denial_readable_text(exception)):
         return None
     return policy.NotFoundErrorRetries
 

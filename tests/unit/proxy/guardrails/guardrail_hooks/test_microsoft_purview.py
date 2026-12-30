@@ -2218,6 +2218,36 @@ class TestCompletionResponseTextPartsToolCalls:
         parts = guardrail._completion_response_text_parts(response)
         assert any('{"secret": "hunter2"}' in p for p in parts)
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streaming", (False, True), ids=("non-streaming", "streaming"))
+    async def test_responses_api_custom_tool_call_input_is_scanned(self, streaming: bool) -> None:
+        from litellm.types.llms.openai import ResponseCompletedEvent, ResponsesAPIResponse
+
+        guardrail: Final = _make_guardrail()
+        key: Final = UserAPIKeyAuth(api_key="test", user_id="user-123")
+        call: Final = {
+            "type": "custom_tool_call",
+            "id": "ctc-1",
+            "call_id": "call-1",
+            "name": "exec",
+            "input": "echo 123-45-6789",
+        }
+        response: Final = ResponsesAPIResponse(id="resp-ctc-1", created_at=0, output=[call])
+
+        async def events():
+            yield ResponseCompletedEvent(type="response.completed", response=response)
+
+        with patch.object(guardrail, "_check_content", new_callable=AsyncMock) as mock_check:
+            if streaming:
+                stream: Final = guardrail.async_post_call_streaming_iterator_hook(
+                    user_api_key_dict=key, response=events(), request_data={}
+                )
+                assert len([event async for event in stream]) == 1
+            else:
+                await guardrail.async_post_call_success_hook(data={}, user_api_key_dict=key, response=response)
+
+        assert [call.kwargs["text"] for call in mock_check.call_args_list] == ["echo 123-45-6789"]
+
     def test_responses_api_claude_hosted_web_fetch_url_included(self):
         from openai.types.responses import ResponseFunctionWebSearch
         from openai.types.responses.response_function_web_search import ActionOpenPage

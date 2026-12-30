@@ -168,10 +168,6 @@ class Scheduler:
 
         return False
 
-    def get_queue_status(self):
-        """Get the status of items in the queue"""
-        return self.queue
-
     @with_service_target(SCHEDULER_QUEUE_TARGET)
     async def get_queue(self, model_name: str) -> list[QueueEntry]:
         """

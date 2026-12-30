@@ -19,6 +19,7 @@ export const PAGE_TABS = [
   "network-settings",
   "submitted",
   "connections",
+  "activity",
 ] as const;
 export type McpPageTab = (typeof PAGE_TABS)[number];
 
@@ -28,6 +29,8 @@ export type McpServerTab = (typeof SERVER_TABS)[number];
 export interface McpPageAccess {
   isAdmin: boolean;
   canViewLiveConnections: boolean;
+  canViewActivity?: boolean;
+  canReadSubmissions?: boolean;
 }
 
 export interface McpServerAccess {
@@ -43,8 +46,9 @@ const PAGE_TAB_GATES: Record<McpPageTab, (access: McpPageAccess) => boolean> = {
   "semantic-filter": ({ isAdmin }) => isAdmin,
   "tool-search": ({ isAdmin }) => isAdmin,
   "network-settings": ({ isAdmin }) => isAdmin,
-  submitted: ({ isAdmin }) => isAdmin,
+  submitted: ({ canReadSubmissions }) => canReadSubmissions === true,
   connections: ({ canViewLiveConnections }) => canViewLiveConnections,
+  activity: ({ canViewActivity }) => canViewActivity === true,
 };
 
 const SERVER_TAB_GATES: Record<McpServerTab, (access: McpServerAccess) => boolean> = {

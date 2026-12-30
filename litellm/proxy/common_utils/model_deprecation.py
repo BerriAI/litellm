@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
-from itertools import groupby
+from functools import reduce
+from itertools import chain, groupby
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeAlias
 
@@ -39,6 +40,7 @@ class _ResolvedDeprecation:
     copied_from_another_row: bool = False
     successor_model: str | None = None
     deprecation_source: str | None = None
+    listed_under_deployment_model: bool = False
 
 
 def _parse_deprecation_date(raw_value: object) -> date | None:
@@ -148,6 +150,22 @@ def _mapping_field(deployment: Mapping[str, object], key: str) -> Mapping[str, o
     return value if value is not None else _NO_MODEL_METADATA
 
 
+def _billed_under_the_deployment_model(
+    regional: _ResolvedDeprecation | None, model_name: str | None
+) -> _ResolvedDeprecation | None:
+    """Spend rows record a Bedrock call under the model the deployment is configured with, so usage is looked up by it
+
+    That model carries the region only when the deployment wrote it there, and a route such as converse when it has one.
+    """
+    if regional is None or regional.litellm_model is None:
+        return regional
+    return replace(
+        regional,
+        litellm_model=model_name or regional.litellm_model.rsplit("/", 1)[-1],
+        listed_under_deployment_model=True,
+    )
+
+
 def _resolve_deployment_deprecation(
     deployment: Mapping[str, object], catalog: Mapping[str, object]
 ) -> _ResolvedDeprecation | None:
@@ -165,7 +183,7 @@ def _resolve_deployment_deprecation(
         if key is not None
     )
     candidates: Final = (
-        tuple(_cost_map_lookup(key, catalog) for key in regional_keys)
+        tuple(_billed_under_the_deployment_model(_cost_map_lookup(key, catalog), model_name) for key in regional_keys)
         if regional_keys
         else (
             _first_own_row(_schedule_keys(provider, base_model), catalog),
@@ -265,6 +283,7 @@ def _build_info(
             deprecation_source=resolved.deprecation_source,
         ),
         configured_successor=configured is not None,
+        own_usage_model=resolved.litellm_model if resolved.listed_under_deployment_model else None,
     )
 
 
@@ -272,6 +291,7 @@ def _build_info(
 class _DeploymentInfo:
     info: ModelDeprecationInfo
     configured_successor: bool
+    own_usage_model: str | None = None
 
 
 def _merge_group(group: Sequence[_DeploymentInfo], successor_log_level: int) -> ModelDeprecationInfo:
@@ -308,15 +328,53 @@ def _merge_group(group: Sequence[_DeploymentInfo], successor_log_level: int) -> 
     )
 
 
+def _usage_is_looked_up_together(deployment: _DeploymentInfo, earlier: _DeploymentInfo) -> bool:
+    if deployment.own_usage_model is None and earlier.own_usage_model is None:
+        return True
+    return (deployment.info.litellm_provider, deployment.info.litellm_model) == (
+        earlier.info.litellm_provider,
+        earlier.info.litellm_model,
+    )
+
+
+def _listed_unless_usage_is_answered(
+    listed: tuple[_DeploymentInfo, ...], deployment: _DeploymentInfo
+) -> tuple[_DeploymentInfo, ...]:
+    if any(_usage_is_looked_up_together(deployment, earlier) for earlier in listed):
+        return listed
+    return (*listed, deployment)
+
+
+def _listed_once_per_usage_model(group: Sequence[_DeploymentInfo]) -> tuple[_DeploymentInfo, ...]:
+    """The group's deployments in config order, without those whose usage an earlier one already answers for"""
+    return reduce(_listed_unless_usage_is_answered, group, ())
+
+
+def _merge_whole_group(group: Sequence[_DeploymentInfo], successor_log_level: int) -> tuple[ModelDeprecationInfo, ...]:
+    return tuple(
+        _merge_group((entry, *(other for other in group if other is not entry)), successor_log_level)
+        for entry in _listed_once_per_usage_model(group)
+    )
+
+
 def _dedupe(
     models: Sequence[_DeploymentInfo],
     successor_log_level: int,
 ) -> tuple[ModelDeprecationInfo, ...]:
-    """Report a model group carrying the same date on several deployments once"""
-    ordered: Final = sorted(models, key=lambda model: (model.info.model_name, model.info.deprecation_date))
+    """Report a model group carrying the same date on several deployments once
+
+    Regional Bedrock deployments whose spend is recorded under different models stay apart, so each one's usage is found,
+    and every entry still names a successor any deployment of the group and date names.
+    """
+
+    def reported_once(model: _DeploymentInfo) -> tuple[str, date]:
+        return (model.info.model_name, model.info.deprecation_date)
+
     return tuple(
-        _merge_group(tuple(group), successor_log_level)
-        for _, group in groupby(ordered, key=lambda model: (model.info.model_name, model.info.deprecation_date))
+        chain.from_iterable(
+            _merge_whole_group(tuple(group), successor_log_level)
+            for _, group in groupby(sorted(models, key=reported_once), key=reported_once)
+        )
     )
 
 

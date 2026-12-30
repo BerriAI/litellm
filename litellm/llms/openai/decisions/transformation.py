@@ -385,6 +385,7 @@ def ir_to_openai_response(
 class OpenAIDecisionsConfig(BaseDecisionsConfig):
     path = "/v1/decisions"
     supports_safety_identifier = True
+    safety_identifier_max_length = 128
     supports_prompt_cache = True
     supports_developer_and_system_messages = True
     supports_images = True

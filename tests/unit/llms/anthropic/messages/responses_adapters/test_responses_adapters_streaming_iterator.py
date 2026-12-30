@@ -20,6 +20,7 @@ from unittest.mock import Mock
 import anyio
 import httpx
 import pytest
+import respx
 from openai.types.responses import ResponseFunctionWebSearch
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
@@ -29,6 +30,7 @@ import litellm
 from litellm.exceptions import MidStreamFallbackError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     encrypted_reasoning_signature,
@@ -50,7 +52,9 @@ from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
 
 
 def _process_all(events: list, web_search_requested: bool = False) -> list:
-    wrapper = AnthropicResponsesStreamWrapper(responses_stream=None, model="m", web_search_requested=web_search_requested)
+    wrapper = AnthropicResponsesStreamWrapper(
+        responses_stream=None, model="m", web_search_requested=web_search_requested
+    )
     for event in events:
         wrapper._process_event(event)
     return list(wrapper._chunk_queue)
@@ -1738,7 +1742,9 @@ def test_a_search_relayed_from_the_chat_completions_bridge_comes_back_as_search_
             responses_stream=provider_stream, model="m", web_search_requested=True
         ).async_anthropic_sse_wrapper()
         frames: Final = b"".join([frame async for frame in sse]).decode()
-        return tuple(json.loads(line.removeprefix("data: ")) for line in frames.splitlines() if line.startswith("data: "))
+        return tuple(
+            json.loads(line.removeprefix("data: ")) for line in frames.splitlines() if line.startswith("data: ")
+        )
 
     events: Final = asyncio.run(_relayed_events())
     block_types: Final = [event["content_block"]["type"] for event in events if event["type"] == "content_block_start"]
@@ -2331,3 +2337,70 @@ def test_messages_stream_bridged_to_the_responses_api_carries_the_provider_heade
     wrapper: Final = AnthropicResponsesStreamWrapper(responses_stream=responses_stream, model="m")
 
     assert get_hidden_params_dict(wrapper.async_anthropic_sse_wrapper()) == {"additional_headers": provider_headers}
+
+
+_PER_SECOND_API_BASE: Final = "http://upstream.test/v1"
+_PER_SECOND_RESPONSE: Final = {
+    "id": "resp_1",
+    "object": "response",
+    "created_at": 1,
+    "model": "gpt-5.4-mini",
+    "status": "in_progress",
+    "output": [],
+}
+_PER_SECOND_MESSAGE: Final = {
+    "id": "msg_1",
+    "type": "message",
+    "role": "assistant",
+    "status": "completed",
+    "content": [{"type": "output_text", "text": "144", "annotations": []}],
+}
+_PER_SECOND_EVENTS: Final[tuple[Mapping[str, object], ...]] = (
+    {"type": "response.created", "sequence_number": 0, "response": _PER_SECOND_RESPONSE},
+    {
+        "type": "response.output_text.delta",
+        "sequence_number": 1,
+        "item_id": "msg_1",
+        "output_index": 0,
+        "content_index": 0,
+        "delta": "144",
+    },
+    {
+        "type": "response.completed",
+        "sequence_number": 2,
+        "response": {
+            **_PER_SECOND_RESPONSE,
+            "status": "completed",
+            "output": [_PER_SECOND_MESSAGE],
+            "usage": {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7},
+        },
+    },
+)
+
+
+@pytest.mark.asyncio
+async def test_streamed_messages_on_the_responses_bridge_priced_per_second_reports_no_cost_before_it_is_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    deployment: Final = {
+        "model": "openai/gpt-5.4-mini",
+        "api_base": _PER_SECOND_API_BASE,
+        "api_key": "local",
+        "input_cost_per_second": 1.0,
+    }
+    router: Final = litellm.Router(model_list=[{"model_name": "per-second", "litellm_params": deployment}])
+    sse: Final = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in _PER_SECOND_EVENTS)
+    with respx.mock() as upstream:
+        upstream.post(f"{_PER_SECOND_API_BASE}/responses").respond(
+            text=sse, headers={"content-type": "text/event-stream"}
+        )
+        stream: Final = await router.aanthropic_messages(
+            model="per-second", messages=[{"role": "user", "content": "12 * 12"}], max_tokens=16, stream=True
+        )
+        at_open: Final = dict(get_hidden_params(stream) or {})
+        frames: Final = [frame async for frame in stream]
+
+    assert any(b"144" in frame for frame in frames)
+    assert "response_cost" not in at_open
+    assert "callback_duration_ms" not in at_open
