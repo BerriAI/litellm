@@ -143,12 +143,12 @@ def _calls_the_tool_then_fails_once(turns: Iterator[int]) -> Callable[[Request],
     return respond
 
 
-def _spend_of(first_group: str, second_group: str) -> float:
+def _spend_of(first_group: str, second_group: str, settles_at: float) -> float:
     rows: Final = eventually(
         lambda: read_rows(
             'SELECT spend FROM "LiteLLM_SpendLogs" WHERE model_group IN (%s, %s)', (first_group, second_group)
         ),
-        lambda values: len(values) >= 1,
+        lambda values: sum(float(str(row["spend"])) for row in values) >= settles_at * (1 - 1e-6),
         seconds=70,
     )
     return sum(float(str(row["spend"])) for row in rows)
@@ -189,4 +189,8 @@ def test_an_ordinary_error_after_an_mcp_tool_round_bills_the_paid_tool_round_onc
         assert (recovered.status_code, unfailed.status_code) == (200, 200), recovered.text + unfailed.text
         assert "tools/call" in str(peer.drain())
 
-        assert _spend_of(failing, answering) == pytest.approx(2 * float(str(_row_of(direct)["spend"])))
+        both_paid_calls: Final = 2 * float(str(_row_of(direct)["spend"]))
+        assert _spend_of(failing, answering, both_paid_calls) == pytest.approx(both_paid_calls)
+        assert float(str(_row_of(failing if recovery == "retry" else answering)["spend"])) == pytest.approx(
+            both_paid_calls
+        )
