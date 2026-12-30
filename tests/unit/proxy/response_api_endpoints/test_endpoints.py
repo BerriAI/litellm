@@ -1411,14 +1411,14 @@ async def test_a_finished_read_never_bills_a_response_already_billed_or_billed_b
     assert table.rows == stored
 
 
-def _configured_deployment_router(fetched: ResponsesAPIResponse) -> MagicMock:
+def _configured_deployment_router(fetched: ResponsesAPIResponse, model: str = "openai/gpt-5.6") -> MagicMock:
     from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 
     router: Final = MagicMock()
     router.get_deployment = MagicMock(
         return_value=Deployment(
             model_name="gpt-5.6",
-            litellm_params=LiteLLM_Params(model="openai/gpt-5.6"),
+            litellm_params=LiteLLM_Params(model=model),
             model_info=ModelInfo(id="deployment-read"),
         )
     )
@@ -1505,12 +1505,14 @@ def _request_for(method: str, path: str, body: bytes):
     [("get_response", "completed"), ("cancel_response", "cancelled")],
 )
 @pytest.mark.parametrize(
-    "read_body, billed_input_tokens, deployment_fetches",
+    "read_body, deployment_model, billed_input_tokens, deployment_fetches",
     [
-        (b"", 1000, 0),
-        (b'{"litellm_credential_name": "team-b-key"}', 1000, 0),
-        (b'{"extra_body": {"litellm_credential_name": "team-b-key"}}', 1000, 0),
-        (b'{"api_base": "https://caller.example/v1"}', 100, 1),
+        (b"", "openai/gpt-5.6", 1000, 0),
+        (b'{"litellm_credential_name": "team-b-key"}', "openai/gpt-5.6", 1000, 0),
+        (b'{"extra_body": {"litellm_credential_name": "team-b-key"}}', "openai/gpt-5.6", 1000, 0),
+        (b'{"api_base": "https://caller.example/v1"}', "openai/gpt-5.6", 100, 1),
+        (b'{"aws_region_name": "eu-west-1"}', "openai/gpt-5.6", 1000, 0),
+        (b'{"aws_region_name": "eu-west-1"}', "bedrock/us.anthropic.claude-haiku-5-5", 100, 1),
     ],
 )
 async def test_a_finished_read_or_cancel_bills_usage_only_the_configured_deployment_reported(
@@ -1518,12 +1520,13 @@ async def test_a_finished_read_or_cancel_bills_usage_only_the_configured_deploym
     endpoint_name: str,
     finished_status: str,
     read_body: bytes,
+    deployment_model: str,
     billed_input_tokens: int,
     deployment_fetches: int,
 ):
     """A read or cancel the caller sends to its own endpoint returns whatever usage that endpoint
     claims, so it bills from a fetch through the configured deployment instead, and either way the
-    response reports the cost it billed."""
+    response reports the cost it billed. AWS fields redirect only a deployment that reads them."""
     from fastapi import Response as FastAPIResponse
 
     from litellm.integrations.custom_logger import CustomLogger
@@ -1536,7 +1539,9 @@ async def test_a_finished_read_or_cancel_bills_usage_only_the_configured_deploym
     spend_events: Final = _CapturingLogger()
     monkeypatch.setattr(litellm, "_async_success_callback", [spend_events])
     stored: Final = _one_pending_background_response()
-    router: Final = _configured_deployment_router(_background_response(stored.response_id, finished_status, 100))
+    router: Final = _configured_deployment_router(
+        _background_response(stored.response_id, finished_status, 100), deployment_model
+    )
     processor: Final = MagicMock()
     processor.base_process_llm_request = AsyncMock(
         return_value=_background_response(stored.response_id, finished_status, 1000)
@@ -3748,6 +3753,42 @@ class TestResponsesWSFirstFrameModelAuth:
         assert refusal["status"] == litellm.budget_exceeded_status_code
         assert "Budget has been exceeded" in refusal["error"]["message"]
         assert upstream_calls == 1
+
+    def test_managed_websocket_alias_turns_are_not_refused_for_the_budget_the_socket_itself_holds(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm.proxy.proxy_server as ps
+
+        priced_alias: Final = "ws-alias-named-like-a-priced-model"
+        monkeypatch.setitem(
+            litellm.model_cost,
+            priced_alias,
+            {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "max_input_tokens": 1000,
+                "max_output_tokens": 1000,
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.01,
+            },
+        )
+        _serve_managed_fallback(
+            monkeypatch,
+            UserAPIKeyAuth(api_key="ws-alias-own-hold-key", max_budget=1.5, aliases={priced_alias: "managed-group"}),
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-haiku-5-5"),
+        )
+        monkeypatch.setattr(ps, "master_key", MASTER_KEY)
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            with TestClient(app).websocket_connect("/v1/responses") as websocket:
+                turn_endings: Final = tuple(_turn_ending(websocket, priced_alias, word) for word in ("one", "two"))
+            upstream_calls: Final = len(transport.calls)
+
+        assert turn_endings == ("response.completed", "response.completed")
+        assert upstream_calls == 2
 
     def test_managed_websocket_alias_turns_under_enforce_user_param_follow_the_turns_own_user(
         self, monkeypatch: pytest.MonkeyPatch

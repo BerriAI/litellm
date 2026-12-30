@@ -653,6 +653,19 @@ def _with_web_search_options_as_a_web_search_tool(
     }
 
 
+def _uses_native_messages_streaming(
+    model: str,
+    kwargs: Mapping[str, object],
+    call_type: CallTypes | None,
+    custom_llm_provider: str,
+) -> bool:
+    if call_type != CallTypes.anthropic_messages:
+        return False
+    from litellm.llms.anthropic.messages.native.handler import serves_messages_natively
+
+    return serves_messages_natively(model, {**kwargs, "custom_llm_provider": custom_llm_provider})
+
+
 class WebSearchInterceptionLogger(CustomLogger):
     """
     CustomLogger that intercepts WebSearch tool calls for models that don't
@@ -666,6 +679,7 @@ class WebSearchInterceptionLogger(CustomLogger):
     """
 
     wants_chat_completion_hooks_on_bridged_chat: ClassVar[bool] = True
+    server_fulfilled_tool_names: ClassVar[frozenset[str]] = frozenset({LITELLM_WEB_SEARCH_TOOL_NAME})
 
     def __init__(
         self,
@@ -1015,7 +1029,12 @@ class WebSearchInterceptionLogger(CustomLogger):
             converted_request if call_type == CallTypes.acompletion else self._with_max_agentic_loops(converted_request)
         )
 
-        if kwargs.get("stream"):
+        if kwargs.get("stream") and not _uses_native_messages_streaming(
+            model=call_kwargs_view["model"],
+            kwargs=converted_kwargs,
+            call_type=call_type,
+            custom_llm_provider=custom_llm_provider,
+        ):
             verbose_logger.debug("WebSearchInterception: deployment hook converting stream=True to stream=False")
             return as_converted_stream(converted_kwargs, WEBSEARCH_INTERCEPTION_PREFIX)
 
@@ -1202,8 +1221,12 @@ class WebSearchInterceptionLogger(CustomLogger):
         if "tool_choice" in kwargs:
             kwargs["tool_choice"] = self._sync_forced_tool_choice(kwargs.get("tool_choice"), converted_tools)
 
-        # Also convert here for direct callers that bypass the deployment hook.
-        if kwargs.get("stream"):
+        if kwargs.get("stream") and not _uses_native_messages_streaming(
+            model=model,
+            kwargs=kwargs,  # pyright: ignore[reportUnknownArgumentType]  # async_pre_request_hook receives untyped dict kwargs
+            call_type=CallTypes.anthropic_messages,
+            custom_llm_provider=custom_llm_provider,
+        ):
             verbose_logger.debug("WebSearchInterception: Converting stream=True to stream=False")
             kwargs["stream"] = False
             kwargs[WEBSEARCH_CONVERTED_STREAM_KEY] = True
@@ -1477,7 +1500,7 @@ class WebSearchInterceptionLogger(CustomLogger):
 
     async def async_build_agentic_loop_plan(
         self,
-        tools: dict,
+        tools: dict[str, Any],
         model: str,
         messages: list[dict],
         response: object,
@@ -1570,7 +1593,18 @@ class WebSearchInterceptionLogger(CustomLogger):
         native_blocks: Final = metadata_view["websearch_native_blocks"]
         if not native_blocks:
             return response
-        return self._inject_native_blocks(response, native_blocks)
+        if isinstance(response, AsyncIterator):
+            from litellm.llms.anthropic.messages.native.agentic_streaming_iterator import (
+                prepend_blocks_to_anthropic_stream,
+            )
+
+            async_stream: Final[AsyncIterator[object]] = response  # pyright: ignore[reportUnknownVariableType]  # AsyncIterator element type is narrowed at runtime in prepend_blocks_to_anthropic_stream
+            return prepend_blocks_to_anthropic_stream(async_stream, native_blocks)
+        return self._inject_native_blocks(
+            response,
+            native_blocks,
+            append=bool(plan.terminate and kwargs.get("stream")),
+        )
 
     @staticmethod
     def _build_native_result_blocks(
@@ -1614,17 +1648,28 @@ class WebSearchInterceptionLogger(CustomLogger):
         )
 
     @staticmethod
-    def _inject_native_blocks(response: _ResponseT, native_blocks: Sequence[Mapping[str, object]]) -> _ResponseT:
-        """Prepend native blocks to response content, dict or object form."""
+    def _inject_native_blocks(
+        response: _ResponseT,
+        native_blocks: Sequence[Mapping[str, object]],
+        *,
+        append: bool = False,
+    ) -> _ResponseT:
+        """Inject native blocks into response content, dict or object form."""
         if not native_blocks:
             return response
         if isinstance(response, dict):
             existing = response.get(_RESPONSE_CONTENT_FIELD) or []
-            response[_RESPONSE_CONTENT_FIELD] = list(native_blocks) + list(existing)
+            response[_RESPONSE_CONTENT_FIELD] = (
+                list(existing) + list(native_blocks) if append else list(native_blocks) + list(existing)  # pyright: ignore[reportUnknownArgumentType]  # untyped response content list
+            )
             return response
         existing = getattr(response, _RESPONSE_CONTENT_FIELD, None) or []
         try:
-            setattr(response, _RESPONSE_CONTENT_FIELD, list(native_blocks) + list(existing))
+            setattr(
+                response,
+                _RESPONSE_CONTENT_FIELD,
+                list(existing) + list(native_blocks) if append else list(native_blocks) + list(existing),  # pyright: ignore[reportUnknownArgumentType]  # untyped response content list
+            )
         except (AttributeError, TypeError):
             # Object refused write — fall through and leave the response
             # untouched rather than crash the request.

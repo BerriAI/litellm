@@ -9,7 +9,7 @@ from tests.integration._support.client import Gateway, Scenario, eventually
 USER_AGENT: Final = "opencode/1.2.3"
 TAG_ROLLUP: Final = (
     'SELECT tag, SUM(api_requests)::int AS requests FROM "LiteLLM_DailyTagSpend" '
-    "WHERE api_key = %s GROUP BY tag ORDER BY tag"
+    'WHERE api_key = %s GROUP BY tag ORDER BY tag COLLATE "C"'
 )
 USER_ROLLUP: Final = 'SELECT SUM(api_requests)::int AS requests FROM "LiteLLM_DailyUserSpend" WHERE user_id = %s'
 

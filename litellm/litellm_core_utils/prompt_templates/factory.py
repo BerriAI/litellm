@@ -32,7 +32,12 @@ import litellm.types
 import litellm.types.llms
 from litellm import verbose_logger
 from litellm._uuid import uuid
-from litellm.constants import MAX_IMAGE_URL_DOWNLOAD_SIZE_MB, REDACTED_BY_LITELLM
+from litellm.constants import (
+    LITELLM_TRUNCATED_PAYLOAD_FIELD,
+    LITELLM_TRUNCATION_MARKER_PATTERN,
+    MAX_IMAGE_URL_DOWNLOAD_SIZE_MB,
+    REDACTED_BY_LITELLM,
+)
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.cloud_storage_security import is_s3_uri
 from litellm.litellm_core_utils.core_helpers import (
@@ -5080,6 +5085,19 @@ def parse_mime_type(base64_data: str) -> str | None:
 _parse_mime_type = parse_mime_type
 
 
+_STORED_CUT_MARKER: Final = re.compile(LITELLM_TRUNCATION_MARKER_PATTERN)
+_STORED_CUT_DATA_URL_MESSAGE: Final = (
+    "Bedrock Converse cannot send this file or image, because LiteLLM stored it in its spend logs cut to the "
+    "MAX_STRING_LENGTH_PROMPT_IN_DB limit. Send the file again, which for a previous_response_id follow-up means "
+    "sending the whole conversation in input without previous_response_id, or ask the proxy admin to raise "
+    "MAX_STRING_LENGTH_PROMPT_IN_DB."
+)
+_UNREADABLE_DATA_URL_MESSAGE: Final = (
+    "Bedrock Converse cannot read this base64 data URL. "
+    "Send it as `data:<media type>;base64,<data>`, with exactly one comma, right before the data."
+)
+
+
 class BedrockImageProcessor:
     """Handles both sync and async image processing for Bedrock conversations."""
 
@@ -5132,19 +5150,16 @@ class BedrockImageProcessor:
             raise e
 
     @staticmethod
-    def _is_inline_base64(image_url: str) -> bool:
-        data_uri: Final = parse_data_uri(image_url)
-        if data_uri is not None and data_uri.is_base64:
-            return True
-        return "base64" in image_url and image_url.count(",") == 1 and not image_url.startswith(("http://", "https://"))
-
-    @staticmethod
     def _parse_base64_image(image_url: str) -> tuple[str, str, str]:
         """Parse base64 encoded image data."""
+        if LITELLM_TRUNCATED_PAYLOAD_FIELD in image_url and _STORED_CUT_MARKER.search(image_url):
+            raise litellm.BadRequestError(message=_STORED_CUT_DATA_URL_MESSAGE, model="", llm_provider="bedrock")
+        image_metadata, separator, img_without_base_64 = image_url.partition(",")
+        if not separator or "," in img_without_base_64:
+            raise litellm.BadRequestError(message=_UNREADABLE_DATA_URL_MESSAGE, model="", llm_provider="bedrock")
         parsed: Final = parse_data_uri(image_url)
         if parsed is not None and parsed.is_base64 and parsed.media_type:
             return parsed.data, parsed.media_type, parsed.media_type.rpartition("/")[2]
-        image_metadata, img_without_base_64 = image_url.split(",")
         mime_type_match: Final = re.match(r"data:(.*?);base64", image_metadata)
         mime_type: Final = mime_type_match.group(1).split(";")[0] if mime_type_match else "image/jpeg"
         return img_without_base_64, mime_type, mime_type.split("/")[1]
@@ -5328,7 +5343,7 @@ class BedrockImageProcessor:
 
         if is_s3_uri(image_url):
             return cls._create_s3_block(image_url, format, bucket_owner)
-        if cls._is_inline_base64(image_url):
+        if "base64" in image_url and not image_url.startswith(("http://", "https://")):
             img_bytes, mime_type, image_format = cls._parse_base64_image(image_url)
         elif "http://" in image_url or "https://" in image_url:
             img_bytes, mime_type = BedrockImageProcessor.get_image_details(image_url)
@@ -5351,7 +5366,7 @@ class BedrockImageProcessor:
 
         if is_s3_uri(image_url):
             return cls._create_s3_block(image_url, format, bucket_owner)
-        if cls._is_inline_base64(image_url):
+        if "base64" in image_url and not image_url.startswith(("http://", "https://")):
             img_bytes, mime_type, image_format = cls._parse_base64_image(image_url)
         elif "http://" in image_url or "https://" in image_url:
             img_bytes, mime_type = await BedrockImageProcessor.get_image_details_async(image_url)
