@@ -13,14 +13,15 @@ with TemporaryDirectory() as directory:
         for member in archive.namelist():
             if member.startswith("litellm_runtime/"):
                 archive.extract(member, directory)
-    sys.path.insert(0, directory)
+    sys.path.insert(0, directory)  # test-quality-ok: shadow only the runtime package and retain its stale metadata
     try:
         from litellm._version import version
     except ImportError as error:
-        assert (
+        if (
             str(error)
-            == f"Incompatible litellm-runtime {runtime}. Run 'python -m pip install litellm-runtime==={sdk}'."
-        )
-        assert "litellm_runtime._rust" not in sys.modules
+            != f"Incompatible litellm-runtime {runtime}. Run 'python -m pip install litellm-runtime==={sdk}'."
+        ):
+            raise
     else:
         raise AssertionError(f"SDK {version} accepted runtime {runtime} with stale matching metadata")
+    assert "litellm_runtime._rust" not in sys.modules

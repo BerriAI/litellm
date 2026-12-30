@@ -1,7 +1,7 @@
 import importlib.metadata
 from typing import TYPE_CHECKING, Final
 
-if TYPE_CHECKING:
+if TYPE_CHECKING or __spec__ is None:
     WHEEL_VERSION: Final[str | None] = None
 else:
     try:
@@ -28,4 +28,4 @@ if _legacy_version is not None and _core_version is not None:
 
 UNKNOWN: Final = "unknown"
 
-version = WHEEL_VERSION or _legacy_version or _core_version or UNKNOWN
+version: Final = WHEEL_VERSION or _legacy_version or _core_version or UNKNOWN
