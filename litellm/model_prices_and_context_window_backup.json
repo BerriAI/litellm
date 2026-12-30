@@ -114573,6 +114573,9 @@
         "litellm_provider": "fal_ai",
         "mode": "image_generation",
         "output_cost_per_image": 0.04,
+        "output_cost_per_image_1K": 0.04,
+        "output_cost_per_image_2K": 0.12,
+        "output_cost_per_image_4K": 0.12,
         "source": "https://fal.ai/models/bria/fibo-2/edit",
         "supported_endpoints": [
             "/v1/images/edits",
