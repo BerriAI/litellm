@@ -957,26 +957,27 @@ def test_redact_internal_details_leaves_public_hostnames_and_routes_alone():
         assert redact_internal_details(text) == text
 
 
-def _internal_redaction_cost(text: str) -> float:
-    def once() -> float:
-        started = time.perf_counter()
-        redact_internal_details(text)
-        return time.perf_counter() - started
-
-    return min(once() for _ in range(3))
+def _internal_redaction_seconds(text: str) -> float:
+    started = time.perf_counter()
+    redact_internal_details(text)
+    return time.perf_counter() - started
 
 
 @pytest.mark.parametrize("piece", ("a.", "a-"), ids=("dotted", "hyphenated"))
 @pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
-def test_redact_internal_details_stays_linear_on_a_long_run_of_name_pieces(
+def test_redact_internal_details_costs_a_long_run_of_name_pieces_what_plain_text_costs(
     monkeypatch: pytest.MonkeyPatch, native: bool, piece: str
 ) -> None:
-    """Client errors echo caller text through this pass, so an 8x longer run of hostname pieces must
-    not cost anywhere near 64x more. The pattern this replaced cost 0.13 s at 2 KB and 5.7 s at 16 KB."""
+    """Client errors echo caller text through this pass, so a 16 KB run of hostname pieces must cost about what
+    16 KB of plain letters costs. Each is timed in the same rounds so machine load hits both alike. The pattern
+    this replaced took 5.7 s for the run of pieces and 25 ms for the letters."""
     monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
-    growth: Final = _internal_redaction_cost(piece * 8 * 1024) / _internal_redaction_cost(piece * 1024)
+    run: Final = piece * 8 * 1024
+    letters: Final = "x" * len(run)
+    rounds: Final = tuple((_internal_redaction_seconds(run), _internal_redaction_seconds(letters)) for _ in range(5))
+    slowdown: Final = min(run_seconds for run_seconds, _ in rounds) / min(seconds for _, seconds in rounds)
 
-    assert growth < 24.0, f"cost grew {growth:.1f}x for 8x the run length"
+    assert slowdown < 10.0, f"the run cost {slowdown:.1f}x what plain letters of its length cost"
 
 
 def test_redact_internal_details_layers_on_top_of_credential_redaction():
