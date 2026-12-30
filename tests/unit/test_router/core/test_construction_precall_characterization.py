@@ -708,7 +708,7 @@ def test_without_cache_responses_the_host_response_cache_is_untouched(make_core:
         ("least-busy", ["LeastBusyLoggingHandler"], ["LeastBusyLoggingHandler"]),
         ("usage-based-routing", ["LowestTPMLoggingHandler"], []),
         ("usage-based-routing-v2", ["LowestTPMLoggingHandler_v2"], []),
-        ("latency-based-routing", ["LowestLatencyLoggingHandler"], []),
+        ("latency-based-routing", ["LowestLatencyLoggingHandler"], ["LowestLatencyLoggingHandler"]),
         ("cost-based-routing", ["LowestCostLoggingHandler"], []),
     ],
 )

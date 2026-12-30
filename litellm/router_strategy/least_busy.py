@@ -453,6 +453,20 @@ class LeastBusyLoggingHandler(CustomLogger):
         reserve: bool,
         call_id: str | None,
     ) -> Mapping[str, object] | None:
+        return self._select_with_counts(
+            healthy_deployments, deployment_ids, keys, shared, reserve, call_id, _least_busy_index
+        )
+
+    def _select_with_counts(
+        self,
+        healthy_deployments: Sequence[Mapping[str, object]],
+        deployment_ids: tuple[str, ...],
+        keys: tuple[str, ...],
+        shared: tuple[int, ...] | None,
+        reserve: bool,
+        call_id: str | None,
+        select_index: Callable[[tuple[int, ...]], int | None],
+    ) -> Mapping[str, object] | None:
         if not healthy_deployments:
             return None
         with _RESERVATIONS_LOCK:
@@ -461,13 +475,60 @@ class LeastBusyLoggingHandler(CustomLogger):
                 self._this_workers_counts(keys) if shared is None else self._at_least_this_workers(keys, shared)
             )
             live: Final = tuple(self._live_reservations(deployment_id, now) for deployment_id in deployment_ids)
-            index: Final = _least_busy_index(tuple(count + len(r) for count, r in zip(counts, live, strict=True)))
+            in_flight: Final = tuple(count + len(r) for count, r in zip(counts, live, strict=True))
+            index: Final = select_index(in_flight)
+            if index is None:
+                return None
             if reserve:
                 tag: Final = call_id if call_id is not None else _PICK_OWNER.get()
                 self._store_reservations(deployment_ids[index], (*live[index], (now, tag)))
                 if tag is not None:
                     self._record_pick(tag, deployment_ids[index])
         return healthy_deployments[index]
+
+    def select_with_in_flight(
+        self,
+        model_group: str,
+        healthy_deployments: Sequence[Mapping[str, object]],
+        shared: tuple[int, ...] | None,
+        reserve: bool,
+        call_id: str | None,
+        select_index: Callable[[tuple[int, ...]], int | None],
+    ) -> Mapping[str, object] | None:
+        refs: Final = _deployment_refs(model_group, healthy_deployments)
+        deployment_ids: Final = tuple(deployment_id for _, deployment_id in refs)
+        keys: Final = tuple(_request_count_key(*ref) for ref in refs)
+        return self._select_with_counts(
+            healthy_deployments, deployment_ids, keys, shared, reserve, call_id, select_index
+        )
+
+    def shared_counts(
+        self, model_group: str, healthy_deployments: Sequence[Mapping[str, object]]
+    ) -> tuple[int, ...] | None:
+        redis_cache: Final = self.router_cache.redis_cache
+        if redis_cache is None or not healthy_deployments:
+            return None
+        refs: Final = _deployment_refs(model_group, healthy_deployments)
+        try:
+            return _deployment_totals(redis_cache.batch_get_counts(list(self._shared_keys(refs))), len(refs))
+        except Exception as e:
+            _warn_unreadable(model_group, e)
+            return None
+
+    async def async_shared_counts(
+        self, model_group: str, healthy_deployments: Sequence[Mapping[str, object]]
+    ) -> tuple[int, ...] | None:
+        redis_cache: Final = self.router_cache.redis_cache
+        if redis_cache is None or not healthy_deployments:
+            return None
+        refs: Final = _deployment_refs(model_group, healthy_deployments)
+        try:
+            return _deployment_totals(
+                await redis_cache.async_batch_get_counts(list(self._shared_keys(refs))), len(refs)
+            )
+        except Exception as e:
+            _warn_unreadable(model_group, e)
+            return None
 
     def _bucket(self) -> int:
         return int(self._wall_clock() // IN_FLIGHT_BUCKET_SECONDS)

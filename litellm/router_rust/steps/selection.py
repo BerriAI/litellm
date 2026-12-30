@@ -88,7 +88,9 @@ def build_selector(
         case "usage-based-routing-v2":
             return LowestTPMLoggingHandler_v2(usage=usage, routing_args=routing_args)
         case "latency-based-routing":
-            return LowestLatencyLoggingHandler(router_cache=cache, routing_args=routing_args)
+            return LowestLatencyLoggingHandler(
+                router_cache=cache, routing_args=routing_args, reservation_store=reservations
+            )
         case "cost-based-routing":
             return LowestCostLoggingHandler(router_cache=cache, routing_args={})
         case _:
@@ -124,9 +126,9 @@ class StrategySelectors:
     # -- building ------------------------------------------------------------------------------
 
     def _register(self, selector: CustomLogger) -> None:
-        """``_register_router_selector``: least-busy also counts calls as they start."""
+        """``_register_router_selector``: least-busy and latency-based routing also count calls as they start."""
         host: Final = self._host
-        if isinstance(selector, LeastBusyLoggingHandler):
+        if isinstance(selector, (LeastBusyLoggingHandler, LowestLatencyLoggingHandler)):
             if isinstance(host.callback_list("input_callback"), list):  # pyright: ignore[reportUnnecessaryIsInstance]  # a process list a user may have reassigned
                 host.callbacks.add_litellm_input_callback(selector)
             else:
@@ -314,6 +316,8 @@ async def pick_async(
                 messages=messages,  # pyright: ignore[reportArgumentType]  # same
                 input=input,  # pyright: ignore[reportArgumentType]  # same
                 request_kwargs=request_kwargs,
+                reserve=reserve,
+                call_id=call_id_of(CALL_IDENTITY.validate_python(request_kwargs or {})),
             )
         case _:
             return None
@@ -361,6 +365,8 @@ def pick_sync(
                 messages=messages,  # pyright: ignore[reportArgumentType]  # same
                 input=input,  # pyright: ignore[reportArgumentType]  # same
                 request_kwargs=request_kwargs,
+                reserve=reserve,
+                call_id=call_id_of(CALL_IDENTITY.validate_python(request_kwargs or {})),
             )
         case _:
             return None
