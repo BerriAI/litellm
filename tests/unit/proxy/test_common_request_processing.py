@@ -21080,37 +21080,156 @@ async def test_a_passthrough_block_raised_after_content_went_out_still_ends_a_me
     assert [event["type"] for event in events] == ["message_start", "content_block_start", "error"], frames
 
 
-@pytest.mark.parametrize(
-    ("key_metadata", "keeps_prompt_text"),
-    [({}, False), ({"allow_client_prompt_text_params": True}, True)],
-    ids=["no_opt_in", "key_opt_in"],
-)
-@pytest.mark.asyncio
-async def test_key_router_settings_fallback_targets_carry_no_prompt_text_without_the_opt_in(
-    key_metadata: dict[str, object], keeps_prompt_text: bool
-) -> None:
-    from litellm.proxy.common_request_processing import hierarchical_router_settings_updates
-    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+_PROMPT_TEXT_PRIMARY_API_BASE: Final = "https://prompt-text-primary.example/v1"
+_PROMPT_TEXT_FALLBACK_API_BASE: Final = "https://prompt-text-fallback.example/v1"
+_CLIENT_CONTINUE: Final = {"role": "assistant", "content": "zebracorn"}
+_TWO_USER_TURNS: Final = ({"role": "user", "content": "hi"}, {"role": "user", "content": "again"})
 
-    continue_message: Final = {"role": "assistant", "content": "zebracorn"}
-    target: Final = {"model": "gpt-b", "assistant_continue_message": continue_message}
-    updates: Final = await hierarchical_router_settings_updates(
-        requested_model="gpt-a",
-        user_api_key_dict=ProxyUserAPIKeyAuth(
-            api_key="hash",
-            metadata=key_metadata,
-            router_settings={"fallbacks": [{"gpt-a": [target]}], "num_retries": 1},
-        ),
-        llm_router=litellm.Router(
-            model_list=[
-                {"model_name": "gpt-a", "litellm_params": {"model": "openai/gpt-5.4-mini"}},
-                {"model_name": "gpt-b", "litellm_params": {"model": "openai/gpt-5.4-nano"}},
-            ]
-        ),
-        proxy_config=RealProxyConfig(),
-        proxy_logging_obj=MagicMock(spec=ProxyLogging),
-        apply_model_group_alias=False,
+
+class _DefaultOnInputGuardrail(CustomGuardrail):
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        return data
+
+
+async def _outbound_messages(
+    monkeypatch: pytest.MonkeyPatch, *, guarded: bool, caller: ProxyUserAPIKeyAuth, body: Mapping[str, object]
+) -> tuple[str, str]:
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_DefaultOnInputGuardrail(guardrail_name="input-filter", event_hook=GuardrailEventHooks.pre_call, default_on=True)]
+        if guarded
+        else [],
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "prompt-text-primary",
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-mini",
+                    "api_key": "<API_KEY>",
+                    "api_base": _PROMPT_TEXT_PRIMARY_API_BASE,
+                },
+            },
+            {
+                "model_name": "prompt-text-fallback",
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-mini",
+                    "api_key": "<API_KEY>",
+                    "api_base": _PROMPT_TEXT_FALLBACK_API_BASE,
+                    "ensure_alternating_roles": True,
+                    "assistant_continue_message": {"role": "assistant", "content": "deployment continue"},
+                },
+            },
+        ],
+        num_retries=0,
+    )
+    with respx.mock(assert_all_called=True) as respx_mock:
+        primary: Final = respx_mock.post(f"{_PROMPT_TEXT_PRIMARY_API_BASE}/chat/completions").mock(
+            return_value=httpx.Response(500, json={"error": {"message": "primary down", "type": "server_error"}})
+        )
+        fallback: Final = respx_mock.post(f"{_PROMPT_TEXT_FALLBACK_API_BASE}/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "gpt-5.4-mini",
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                    ],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                },
+            )
+        )
+        await ProxyBaseLLMRequestProcessing(data={"model": "prompt-text-primary", **body}).base_process_llm_request(
+            request=Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/v1/chat/completions",
+                    "query_string": b"",
+                    "headers": [(b"content-type", b"application/json")],
+                }
+            ),
+            fastapi_response=Response(),
+            user_api_key_dict=caller,
+            route_type="acompletion",
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+            general_settings={},
+            proxy_config=RealProxyConfig(),
+            llm_router=router,
+        )
+    return (
+        json.dumps(json.loads(primary.calls.last.request.content)["messages"]),
+        json.dumps(json.loads(fallback.calls.last.request.content)["messages"]),
     )
 
-    applied_target: Final = target if keeps_prompt_text else {"model": "gpt-b"}
-    assert updates["router_settings_override"] == {"fallbacks": [{"gpt-a": [applied_target]}], "num_retries": 1}
+
+_CLIENT_CONTINUE_BODY: Final = {
+    "messages": list(_TWO_USER_TURNS),
+    "ensure_alternating_roles": True,
+    "assistant_continue_message": _CLIENT_CONTINUE,
+    "fallbacks": [{"model": "prompt-text-fallback", "assistant_continue_message": _CLIENT_CONTINUE}],
+}
+
+
+@pytest.mark.asyncio
+async def test_a_guarded_request_never_sends_the_callers_continue_message_while_the_deployments_still_applies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary, fallback = await _outbound_messages(
+        monkeypatch, guarded=True, caller=ProxyUserAPIKeyAuth(api_key="hashed-key"), body=_CLIENT_CONTINUE_BODY
+    )
+
+    assert "zebracorn" not in primary
+    assert json.loads(fallback) == [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "deployment continue"},
+        {"role": "user", "content": "again"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("guarded", "caller"),
+    [
+        (False, ProxyUserAPIKeyAuth(api_key="hashed-key")),
+        (True, ProxyUserAPIKeyAuth(api_key="hashed-key", metadata={"allow_client_prompt_text_params": True})),
+        (True, ProxyUserAPIKeyAuth(api_key="hashed-key", team_metadata={"allow_client_prompt_text_params": True})),
+    ],
+    ids=["no_guardrail", "key_opt_in", "team_opt_in"],
+)
+@pytest.mark.asyncio
+async def test_the_callers_continue_message_still_applies_without_a_guardrail_or_with_the_opt_in(
+    monkeypatch: pytest.MonkeyPatch, guarded: bool, caller: ProxyUserAPIKeyAuth
+) -> None:
+    primary, fallback = await _outbound_messages(monkeypatch, guarded=guarded, caller=caller, body=_CLIENT_CONTINUE_BODY)
+
+    assert "zebracorn" in primary
+    assert "zebracorn" in fallback
+
+
+@pytest.mark.asyncio
+async def test_a_guarded_request_drops_prompt_text_from_the_keys_router_settings_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    caller: Final = ProxyUserAPIKeyAuth(
+        api_key="hashed-key",
+        router_settings={
+            "fallbacks": [
+                {"prompt-text-primary": [{"model": "prompt-text-fallback", "assistant_continue_message": _CLIENT_CONTINUE}]}
+            ]
+        },
+    )
+
+    _, fallback = await _outbound_messages(
+        monkeypatch, guarded=True, caller=caller, body={"messages": list(_TWO_USER_TURNS)}
+    )
+
+    assert "zebracorn" not in fallback
+    assert "deployment continue" in fallback

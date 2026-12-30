@@ -440,13 +440,13 @@ from litellm.proxy.litellm_pre_call_utils import (
     bind_v2_request_scope,
     check_customer_request_model_access,
     customer_request_auth,
+    drop_unguarded_client_prompt_text,
     get_metadata_variable_name,
     global_then_key_alias_target,
     is_custom_guardrail_billing_prepared,
     pre_call_served_model,
     refresh_proxy_server_request_body_snapshot,
     reject_url_valued_destination,
-    router_settings_the_caller_may_apply,
     sanitize_for_log,
 )
 from litellm.proxy.policy_engine.response_retrieval import attach_post_call_pipelines_to_retrieval
@@ -1626,7 +1626,7 @@ async def hierarchical_router_settings_updates(
         else None
     )
     settings_updates: Final[Mapping[str, object]] = {
-        "router_settings_override": router_settings_the_caller_may_apply(router_settings, user_api_key_dict),
+        "router_settings_override": router_settings,
         "_router_weights": router_weights,
         **({"model": alias_target} if alias_target is not None else {}),
     }
@@ -4216,6 +4216,11 @@ class ProxyBaseLLMRequestProcessing:
         prefetch_model = self.data.get("model")
         if llm_router is not None and isinstance(prefetch_model, str):
             RoutingContext(llm_router).arm_read_prefetch(prefetch_model, self.data)
+        drop_unguarded_client_prompt_text(
+            cast("MutableMapping[str, object]", self.data),  # cast-ok: the request body is an untyped JSON dict
+            user_api_key_dict,
+            proxy_logging_obj.request_has_pre_call_guardrails,
+        )
         messages_before_hooks: Final = _messages_beside_responses_input(
             cast("Mapping[str, object]", self.data),  # cast-ok: the request body is an untyped JSON dict
             route_type,

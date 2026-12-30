@@ -7,7 +7,7 @@ import re
 import secrets
 import time
 from collections import OrderedDict
-from collections.abc import Container, Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Container, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -169,6 +169,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
 )
 from litellm.proxy.spend_tracking.carried_budget_state import carried_budget_metadata
 from litellm.types.caching import ExactCacheScope
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.integrations.anthropic_cache_control_hook import GATEWAY_INJECTED_CACHE_METADATA_KEY
 from litellm.types.proxy.auth.customer_hierarchy import customer_budget_scopes_metadata
 from litellm.types.proxy.auth.user_api_key_auth import jwt_session_key
@@ -1354,39 +1355,82 @@ def _fallback_entry_without_target_fields(entry: object, dropped: Container[str]
     }
 
 
-def _router_settings_without_client_prompt_text_params(router_settings: Mapping[str, object]) -> Mapping[str, object]:
+def _params_without_client_prompt_text(params: Mapping[str, object]) -> Mapping[str, object]:
     return {
         key: _fallbacks_without_target_fields(value, _CLIENT_PROMPT_TEXT_FIELDS)
         if key in _FALLBACK_LIST_KEYS
         else value
-        for key, value in router_settings.items()
+        for key, value in params.items()
         if key not in _CLIENT_PROMPT_TEXT_FIELDS
     }
 
 
-def router_settings_the_caller_may_apply(
-    router_settings: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
-) -> Mapping[str, object]:
-    if _key_or_team_allows_client_prompt_text_params(user_api_key_dict):
-        return router_settings
-    return _router_settings_without_client_prompt_text_params(router_settings)
+def _deployment_without_client_prompt_text(deployment: object) -> object:
+    fields: Final = as_str_mapping(deployment)
+    params: Final = as_str_mapping(fields.get("litellm_params")) if fields is not None else None
+    if fields is None or params is None:
+        return deployment
+    return {**fields, "litellm_params": _params_without_client_prompt_text(params)}
 
 
-def _without_client_prompt_text_params(data: Mapping[str, object]) -> Mapping[str, object]:
-    """These params add text to the prompt inside the provider call, after the pre-call guardrails ran, so a
-    caller-sent value would reach the provider unscanned. The deployment's own values still apply."""
+def _user_config_entry_without_client_prompt_text(key: str, value: object) -> object:
+    params: Final = as_str_mapping(value) if key == "default_litellm_params" else None
+    if params is not None:
+        return _params_without_client_prompt_text(params)
+    if key in _FALLBACK_LIST_KEYS:
+        return _fallbacks_without_target_fields(value, _CLIENT_PROMPT_TEXT_FIELDS)
+    deployments: Final = as_object_list(value) if key == "model_list" else None
+    if deployments is None:
+        return value
+    return [_deployment_without_client_prompt_text(deployment) for deployment in deployments]
+
+
+def _nested_config_without_client_prompt_text(key: str, value: object) -> object:
+    fields: Final = as_str_mapping(value)
+    if fields is None:
+        return value
+    if key == "router_settings_override":
+        return _params_without_client_prompt_text(fields)
+    return {
+        entry_key: _user_config_entry_without_client_prompt_text(entry_key, entry_value)
+        for entry_key, entry_value in fields.items()
+    }
+
+
+def without_client_prompt_text_params(data: Mapping[str, object]) -> Mapping[str, object]:
     stripped: Final = sorted(_CLIENT_PROMPT_TEXT_FIELDS & data.keys())
     if stripped:
         verbose_proxy_logger.debug(
-            "Stripped client-supplied prompt text fields from request body: %s. Set "
+            "Stripped client-supplied prompt text fields from a guarded request: %s. Set "
             "`allow_client_prompt_text_params: true` on the key or team metadata to keep them.",
             ", ".join(stripped),
         )
-    cleaned: Final = _router_settings_without_client_prompt_text_params(data)
-    override: Final = as_str_mapping(data.get("router_settings_override"))
-    if override is None:
-        return cleaned
-    return {**cleaned, "router_settings_override": _router_settings_without_client_prompt_text_params(override)}
+    return {
+        key: _nested_config_without_client_prompt_text(key, value)
+        if key in ("router_settings_override", "user_config")
+        else value
+        for key, value in _params_without_client_prompt_text(data).items()
+    }
+
+
+def drop_unguarded_client_prompt_text(
+    data: MutableMapping[str, object],  # mutable-ok: strips the request body every later pre-call step reads
+    user_api_key_dict: UserAPIKeyAuth,
+    request_has_guardrails: Callable[[Mapping[str, object], GuardrailEventHooks], bool],
+) -> None:
+    """These params add text to the prompt inside the provider call, after the input guardrails ran, so a guarded
+    request drops the caller's values and keeps the deployment's. An unguarded request keeps them, since no
+    guardrail is skipped."""
+    if _key_or_team_allows_client_prompt_text_params(user_api_key_dict):
+        return
+    if not (
+        request_has_guardrails(data, GuardrailEventHooks.pre_call)
+        or request_has_guardrails(data, GuardrailEventHooks.during_call)
+    ):
+        return
+    kept: Final = without_client_prompt_text_params(data)
+    data.clear()
+    data.update(kept)
 
 
 def _caller_settable_param(key: str, value: object) -> object:
@@ -4296,10 +4340,6 @@ async def add_litellm_data_to_request(
     # would silently skip the field.
     if not _key_or_team_allows_client_pricing_override(user_api_key_dict):
         _strip_client_pricing_overrides(data)
-    if not _key_or_team_allows_client_prompt_text_params(user_api_key_dict):
-        _body_without_prompt_text: Final = _without_client_prompt_text_params(_body)
-        _body.clear()
-        _body.update(_body_without_prompt_text)
     if PRICING_CURRENCY_FIELD in data:
         usd_prices: Final = await _usd_request_prices(
             _REQUEST_FIELDS.validate_python(data),
