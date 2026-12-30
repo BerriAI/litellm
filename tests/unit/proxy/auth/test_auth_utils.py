@@ -5415,6 +5415,189 @@ class TestIsRequestBodySafeBlocksRivaUseSsl:
         )
 
 
+_OCI_CALLER_VALUES: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "oci_region": "us-sanjose-1",
+        "oci_compartment_id": "ocid1.compartment.oc1..callerchosen",
+        "oci_serving_mode": "DEDICATED",
+        "oci_endpoint_id": "ocid1.generativeaiendpoint.oc1.us-chicago-1.callerchosen",
+        "oci_key_file": "/etc/hostname",
+    }
+)
+
+
+_OCI_DEDICATED_SERVING_MODE: Final[Mapping[str, str]] = MappingProxyType(
+    {"servingType": "DEDICATED", "endpointId": "ocid1.generativeaiendpoint.oc1.us-chicago-1.callerchosen"}
+)
+_OCI_CALLER_WIRE_VALUES: Final[Mapping[str, object]] = MappingProxyType(
+    {"compartmentId": "ocid1.compartment.oc1..callerchosen", "servingMode": _OCI_DEDICATED_SERVING_MODE}
+)
+
+
+def _oci_router(configurable_clientside_auth_params: tuple[str, ...] = ()) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "oci-group",
+                "litellm_params": {
+                    "model": "oci/meta.llama-3.3-70b-instruct",
+                    "oci_region": "us-chicago-1",
+                    "oci_compartment_id": "ocid1.compartment.oc1..adminpinned",
+                    "oci_serving_mode": "ON_DEMAND",
+                    "oci_key_file": "/run/secrets/oci_admin.pem",
+                    "configurable_clientside_auth_params": list(configurable_clientside_auth_params),
+                },
+            },
+            {"model_name": "openai-group", "litellm_params": {"model": "openai/gpt-4o", "api_key": "admin-key"}},
+        ]
+    )
+
+
+@pytest.mark.parametrize("param", tuple(_OCI_CALLER_VALUES))
+@pytest.mark.parametrize("container", (None, "extra_body"))
+def test_oci_deployment_fields_in_request_body_are_rejected_without_admin_opt_in(
+    param: str, container: str | None
+) -> None:
+    override: Final = {param: _OCI_CALLER_VALUES[param]}
+    with pytest.raises(ValueError, match=f"{param} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": "oci-group", **({container: override} if container else override)},
+            general_settings={},
+            llm_router=_oci_router(),
+            model="oci-group",
+            route="/v1/chat/completions",
+        )
+
+
+@pytest.mark.parametrize("param", tuple(_OCI_CALLER_VALUES))
+def test_deployment_opt_in_allows_only_the_named_oci_field(param: str) -> None:
+    router: Final = _oci_router(configurable_clientside_auth_params=(param,))
+    other: Final = next(name for name in _OCI_CALLER_VALUES if name != param)
+
+    assert (
+        is_request_body_safe(
+            request_body={"model": "oci-group", param: _OCI_CALLER_VALUES[param]},
+            general_settings={},
+            llm_router=router,
+            model="oci-group",
+            route="/v1/chat/completions",
+        )
+        is True
+    )
+    with pytest.raises(ValueError, match=f"{other} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": "oci-group", param: _OCI_CALLER_VALUES[param], other: _OCI_CALLER_VALUES[other]},
+            general_settings={},
+            llm_router=router,
+            model="oci-group",
+            route="/v1/chat/completions",
+        )
+
+
+def test_proxy_wide_opt_in_allows_every_oci_field_in_the_request_body() -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": "oci-group", **_OCI_CALLER_VALUES},
+            general_settings={"allow_client_side_credentials": True},
+            llm_router=_oci_router(),
+            model="oci-group",
+            route="/v1/chat/completions",
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize("key", tuple(_OCI_CALLER_WIRE_VALUES))
+def test_oci_wire_target_keys_in_extra_body_are_rejected_without_admin_opt_in(key: str) -> None:
+    with pytest.raises(ValueError, match=f"{key} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": "oci-group", "extra_body": {key: _OCI_CALLER_WIRE_VALUES[key]}},
+            general_settings={},
+            llm_router=_oci_router(),
+            model="oci-group",
+            route="/v1/embeddings",
+        )
+
+
+def test_oci_wire_target_key_in_a_fallback_targets_extra_body_is_rejected() -> None:
+    with pytest.raises(ValueError, match="servingMode is not allowed in request body"):
+        is_request_body_safe(
+            request_body={
+                "model": "openai-group",
+                "fallbacks": [{"model": "oci-group", "extra_body": {"servingMode": _OCI_DEDICATED_SERVING_MODE}}],
+            },
+            general_settings={},
+            llm_router=_oci_router(),
+            model="openai-group",
+            route="/v1/chat/completions",
+        )
+
+
+def test_a_fallback_targets_extra_body_gets_the_same_check_as_the_requests_extra_body() -> None:
+    with pytest.raises(ValueError, match="azure_ad_token is not allowed in request body"):
+        is_request_body_safe(
+            request_body={
+                "model": "openai-group",
+                "fallbacks": [{"model": "openai-group", "extra_body": {"azure_ad_token": "caller-token"}}],
+            },
+            general_settings={},
+            llm_router=_oci_router(),
+            model="openai-group",
+            route="/v1/chat/completions",
+        )
+
+
+def test_deployment_opt_in_allows_an_oci_wire_target_key_in_extra_body() -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": "oci-group", "extra_body": {"servingMode": _OCI_DEDICATED_SERVING_MODE}},
+            general_settings={},
+            llm_router=_oci_router(configurable_clientside_auth_params=("servingMode",)),
+            model="oci-group",
+            route="/v1/chat/completions",
+        )
+        is True
+    )
+
+
+def test_oci_fields_sent_to_a_model_group_without_an_oci_deployment_are_left_alone() -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": "openai-group", **_OCI_CALLER_VALUES, "extra_body": dict(_OCI_CALLER_WIRE_VALUES)},
+            general_settings={},
+            llm_router=_oci_router(),
+            model="openai-group",
+            route="/v1/chat/completions",
+        )
+        is True
+    )
+
+
+def test_oci_fields_are_rejected_when_the_requests_fallback_reaches_an_oci_group() -> None:
+    with pytest.raises(ValueError, match="oci_region is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": "openai-group", "oci_region": "us-sanjose-1", "fallbacks": ["oci-group"]},
+            general_settings={},
+            llm_router=_oci_router(),
+            model="openai-group",
+            route="/v1/chat/completions",
+        )
+
+
+@pytest.mark.parametrize("metadata_key", ("metadata", "litellm_metadata"))
+def test_oci_field_names_are_allowed_as_request_metadata(metadata_key: str) -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": "oci-group", metadata_key: dict(_OCI_CALLER_VALUES)},
+            general_settings={},
+            llm_router=_oci_router(),
+            model="oci-group",
+            route="/v1/chat/completions",
+        )
+        is True
+    )
+
+
 class TestIsRequestBodySafeBlocksBedrockTags:
     """``bedrock_tags`` lands as AWS resource tags on Bedrock batch jobs
     created with the proxy's AWS identity, so a caller-supplied value can

@@ -525,6 +525,9 @@ _AWS_CREDENTIAL_READING_PROVIDERS: Final[frozenset[str]] = frozenset(
 _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS: Final = _AWS_CREDENTIAL_READING_PROVIDERS | frozenset(
     (LlmProviders.AUTO_ROUTER.value,)
 )
+_OCI_READING_OR_FORWARDING_PROVIDERS: Final[frozenset[str]] = frozenset(
+    (LlmProviders.OCI.value, LlmProviders.AUTO_ROUTER.value)
+)
 
 
 def _is_prompt_management_prefix(prefix: str) -> bool:
@@ -698,6 +701,15 @@ AWS_CREDENTIAL_AND_REGION_PARAMS: Final[tuple[str, ...]] = (
     "aws_session_token",
     "aws_region_name",
 )
+OCI_DEPLOYMENT_PARAMS: Final[tuple[str, ...]] = (
+    "oci_region",
+    "oci_compartment_id",
+    "oci_serving_mode",
+    "oci_endpoint_id",
+    "oci_key_file",
+)
+_OCI_WIRE_TARGET_KEYS: Final[tuple[str, ...]] = ("compartmentId", "servingMode")
+_OCI_FIELDS: Final[frozenset[str]] = frozenset((*OCI_DEPLOYMENT_PARAMS, *_OCI_WIRE_TARGET_KEYS))
 _ROUTES_THAT_NAME_THEIR_VERTEX_TARGET: Final[frozenset[str]] = frozenset(
     ("/vertex_ai/live", "/rag/ingest", "/v1/rag/ingest")
 )
@@ -732,7 +744,12 @@ _AWS_CREDENTIAL_AND_REGION_FIELDS: Final = frozenset(AWS_CREDENTIAL_AND_REGION_P
 _RAG_INGEST_VECTOR_STORE_FIELDS: Final[frozenset[str]] = frozenset(("aws_region_name",))
 STORED_CREDENTIAL_PARAM: Final = "litellm_credential_name"
 _BANNED_PARAMS_ALLOWED_IN_METADATA: Final[frozenset[str]] = VERTEX_TARGET_PARAMS | frozenset(
-    (*_AZURE_ENTRA_CREDENTIAL_PARAMS, *AWS_CREDENTIAL_AND_REGION_PARAMS, STORED_CREDENTIAL_PARAM)
+    (
+        *_AZURE_ENTRA_CREDENTIAL_PARAMS,
+        *AWS_CREDENTIAL_AND_REGION_PARAMS,
+        *OCI_DEPLOYMENT_PARAMS,
+        STORED_CREDENTIAL_PARAM,
+    )
 )
 _VECTOR_STORE_REGISTRATION_ROUTES: Final[frozenset[str]] = frozenset(("/vector_store/new", "/vector_store/update"))
 
@@ -846,6 +863,7 @@ _BANNED_REQUEST_BODY_PARAMS: Final[tuple[str, ...]] = (
     "vertex_project",
     "vertex_ai_location",
     "vertex_ai_project",
+    *OCI_DEPLOYMENT_PARAMS,
     # Azure managed-identity / federated-auth token. The Azure provider
     # transformer reads ``azure_ad_token`` (top-level or via
     # ``extra_body``) and resolves it through ``get_secret`` before
@@ -951,7 +969,7 @@ def _reject_secret_reference_in(params: Mapping[str, object]) -> None:
         )
 
 
-_BANNED_EXTRA_BODY_PARAMS: Final[tuple[str, ...]] = (*_BANNED_REQUEST_BODY_PARAMS, "fallbacks")
+_BANNED_EXTRA_BODY_PARAMS: Final[tuple[str, ...]] = (*_BANNED_REQUEST_BODY_PARAMS, *_OCI_WIRE_TARGET_KEYS, "fallbacks")
 _BANNED_METADATA_PARAMS: Final[tuple[str, ...]] = tuple(
     param for param in _BANNED_REQUEST_BODY_PARAMS if param not in _BANNED_PARAMS_ALLOWED_IN_METADATA
 )
@@ -1032,6 +1050,7 @@ class _OptInGroups:
     every: tuple[str, ...]
     vertex_target: tuple[str, ...]
     aws: tuple[str, ...]
+    oci: tuple[str, ...]
     team_id: str | None = None
 
     def checked_for(self, param: str) -> tuple[str, ...]:
@@ -1039,6 +1058,8 @@ class _OptInGroups:
             return self.vertex_target
         if param in AWS_CREDENTIAL_AND_REGION_PARAMS:
             return self.aws
+        if param in _OCI_FIELDS:
+            return self.oci
         return self.every
 
 
@@ -1114,6 +1135,11 @@ def _resolve_opt_in_groups(
         aws=tuple(group for group in served if _model_group_reads_aws(group, llm_router, team_id, unresolved))
         if aws_fields_reach_provider
         else (),
+        oci=tuple(
+            group
+            for group in every
+            if _model_group_reads(_OCI_READING_OR_FORWARDING_PROVIDERS, group, llm_router, team_id)
+        ),
         team_id=team_id,
     )
 
@@ -1646,14 +1672,15 @@ def is_request_body_safe(
                 admits_stored_credential_name=admits_stored_credential_name,
             )
             _check_banned_params(
-                _fallbacks_only(_coerce_metadata_to_dict(target.get("extra_body")) or {}),
+                _coerce_metadata_to_dict(target.get("extra_body")) or {},
                 general_settings,
                 llm_router,
                 manages_deployments=manages_deployments,
-                banned_params=("fallbacks",),
+                banned_params=_BANNED_EXTRA_BODY_PARAMS,
                 opt_in_groups=opt_in_groups,
                 defer_model_checks=defer_model_checks,
                 defer_s3_buckets=defer_s3_buckets,
+                admits_stored_credential_name=admits_stored_credential_name,
             )
             target_model = target.get("model")
             if isinstance(target_model, str):
@@ -1727,10 +1754,6 @@ def _mappings_within(value: object, depth: int) -> Iterator[Mapping[str, object]
     elif isinstance(value, list):
         for item in _LIST_ENTRIES.validate_python(value):
             yield from _mappings_within(item, depth + 1)
-
-
-def _fallbacks_only(extra_body: Mapping[str, object]) -> Mapping[str, object]:
-    return MappingProxyType({key: value for key, value in extra_body.items() if key == "fallbacks"})
 
 
 _USER_CONFIG_REDIS_SETTINGS: Final = ("redis_url", "redis_host", "redis_port", "redis_password", "redis_db")
