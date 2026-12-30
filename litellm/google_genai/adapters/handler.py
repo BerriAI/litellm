@@ -180,7 +180,7 @@ class GenerateContentToCompletionHandler:
                 )
                 if transformed_stream is not None:
                     bridged: Final = fireworks_provider_headers_hidden_params(completion_response)
-                    return GoogleGenAISSEStream(transformed_stream, bridged)
+                    return GoogleGenAISSEStream(transformed_stream, bridged, completion_response)
                 raise ValueError("Failed to transform streaming response")
         else:
             # Transform completion response back to generate_content format
@@ -241,6 +241,7 @@ class GenerateContentToCompletionHandler:
             return GoogleGenAISyncSSEStream(
                 GOOGLE_GENAI_ADAPTER.translate_completion_output_params_sync_streaming(completion_response),
                 fireworks_provider_headers_hidden_params(completion_response),
+                completion_response,
             )
         else:
             # Transform completion response back to generate_content format

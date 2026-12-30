@@ -426,8 +426,11 @@ def _is_single_content(contents: object) -> bool:
 
 
 class GoogleGenAISSEStream(AsyncGenerator[bytes, None], PricedAtStreamEnd):
-    def __init__(self, byte_stream: AsyncGenerator[bytes, None], bridged: Mapping[str, object]) -> None:
+    def __init__(
+        self, byte_stream: AsyncGenerator[bytes, None], bridged: Mapping[str, object], completion_stream: object
+    ) -> None:
         self._byte_stream: Final = byte_stream
+        self._completion_stream: Final = completion_stream
         self._hidden_params: Final[dict[str, object]] = dict(bridged)  # mutable-ok: the proxy tags it
 
     async def __anext__(self) -> bytes:
@@ -450,11 +453,15 @@ class GoogleGenAISSEStream(AsyncGenerator[bytes, None], PricedAtStreamEnd):
 
     async def aclose(self) -> None:
         await self._byte_stream.aclose()
+        await aclose_if_supported(self._completion_stream)
 
 
 class GoogleGenAISyncSSEStream(Iterator[bytes], PricedAtStreamEnd):
-    def __init__(self, byte_stream: Generator[bytes, None, None], bridged: Mapping[str, object]) -> None:
+    def __init__(
+        self, byte_stream: Generator[bytes, None, None], bridged: Mapping[str, object], completion_stream: object
+    ) -> None:
         self._byte_stream: Final = byte_stream
+        self._completion_stream: Final = completion_stream
         self._hidden_params: Final[dict[str, object]] = dict(bridged)  # mutable-ok: the router tags it
 
     def __next__(self) -> bytes:
@@ -462,6 +469,7 @@ class GoogleGenAISyncSSEStream(Iterator[bytes], PricedAtStreamEnd):
 
     def close(self) -> None:
         self._byte_stream.close()
+        close_if_supported(self._completion_stream)
 
 
 class GoogleGenAIStreamWrapper(AdapterCompletionStreamWrapper):

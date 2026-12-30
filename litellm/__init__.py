@@ -1779,10 +1779,8 @@ no_log_mode: Literal["skip", "redact"] = "skip"
 
 ### PASSTHROUGH ###
 from .passthrough import allm_passthrough_route, llm_passthrough_route
-from .google_genai import agenerate_content as agenerate_content
-from .google_genai import agenerate_content_stream as agenerate_content_stream  # pyright: ignore[reportUnknownVariableType]  # native request types require the optional google-genai SDK
+from .google_genai import agenerate_content
 from .google_genai import generate_content as generate_content  # pyright: ignore[reportUnknownVariableType]  # native request types require the optional google-genai SDK
-from .google_genai import generate_content_stream as generate_content_stream  # pyright: ignore[reportUnknownVariableType]  # native request types require the optional google-genai SDK
 
 ### GLOBAL CONFIG ###
 global_bitbucket_config: Optional[Mapping[str, object]] = None

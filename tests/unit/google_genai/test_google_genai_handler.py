@@ -15,6 +15,7 @@ import pytest
 import respx
 
 import litellm
+from litellm.google_genai import agenerate_content_stream, generate_content_stream
 from litellm.google_genai.adapters.handler import GenerateContentToCompletionHandler
 from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter, GoogleGenAIStreamWrapper
 from litellm.integrations.custom_logger import CustomLogger
@@ -781,7 +782,7 @@ def _sync_generate_content_stream(
                 model="chat", contents=_WEATHER_CONTENTS, tools=_WEATHER_TOOLS, **options
             )
         case _:
-            return litellm.generate_content_stream(
+            return generate_content_stream(
                 contents=_WEATHER_CONTENTS, tools=_WEATHER_TOOLS, **deployment, **options
             )
 
@@ -796,7 +797,7 @@ async def _async_generate_content_stream(
                 model="chat", contents=_WEATHER_CONTENTS, tools=_WEATHER_TOOLS, **options
             )
         case _:
-            return await litellm.agenerate_content_stream(
+            return await agenerate_content_stream(
                 contents=_WEATHER_CONTENTS, tools=_WEATHER_TOOLS, **deployment, **options
             )
 
@@ -916,31 +917,35 @@ _LONG_CHAT_SSE: Final = "".join(
 )
 
 
+@pytest.mark.parametrize("frames_read", [0, 1])
 @pytest.mark.parametrize("is_async", [False, True])
-def test_closing_a_generate_content_stream_early_closes_the_provider_stream(_httpx_transport: None, is_async: bool):
+def test_closing_a_generate_content_stream_early_closes_the_provider_stream(
+    _httpx_transport: None, is_async: bool, frames_read: int
+):
     upstream_body: Final = _RecordingUpstream(_LONG_CHAT_SSE.encode())
     request: Final = dict(
         model="openai/gpt-5.4-mini", contents=_WEATHER_CONTENTS, api_base="http://upstream.test/v1", api_key="k"
     )
 
-    async def read_one_async_frame() -> bytes:
-        stream: Final = await litellm.agenerate_content_stream(**request)
-        first: Final = await stream.__anext__()
+    async def read_async_frames() -> list[bytes]:
+        stream: Final = await agenerate_content_stream(**request)
+        frames: Final = [await stream.__anext__() for _ in range(frames_read)]
         await stream.aclose()
-        return first
+        return frames
+
+    def read_sync_frames() -> list[bytes]:
+        stream: Final = generate_content_stream(**request)
+        frames: Final = [next(stream) for _ in range(frames_read)]
+        stream.close()
+        return frames
 
     with respx.mock() as upstream:
         upstream.post("http://upstream.test/v1/chat/completions").mock(
             return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=upstream_body)
         )
-        if is_async:
-            first_frame = asyncio.run(read_one_async_frame())
-        else:
-            sync_stream: Final = litellm.generate_content_stream(**request)
-            first_frame = next(sync_stream)
-            sync_stream.close()
+        frames: Final = asyncio.run(read_async_frames()) if is_async else read_sync_frames()
 
-    assert first_frame.startswith(b"data: ")
+    assert all(frame.startswith(b"data: ") for frame in frames) and len(frames) == frames_read
     assert upstream_body.closed
 
 
