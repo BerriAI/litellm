@@ -163,8 +163,9 @@ fn token_tiers_billed(wire: &EntryWire) -> Option<TierBilled> {
 }
 
 /// Whether a flat price bills beside the token tiers. As on main, only a standard, unbanded flat
-/// price does, apart from flat reasoning in any service tier while the first tier bills none and
-/// banded reasoning while no tier names an output or reasoning price. A tier with a plain input
+/// price does, apart from flat reasoning, which stands in any service tier or band while no tier
+/// names an output or reasoning price, and at the standard unbanded rate while the first tier
+/// bills none. A tier with a plain input
 /// price supplies the input and cache rates of its band and every band above it, and its output
 /// when it prices one. Below the first such tier Python billed from the flat prices, so while the
 /// first tier has no plain input the flat input and cache rates stand, and while it prices no
@@ -206,7 +207,7 @@ fn kept_beside_tiers(flat: &FlatKey, tiers: &TierBilled) -> bool {
             standard_and_unbanded && !first_tier_bills(&flat.meter)
         }
         Meter::Output(OutputUnit::ReasoningToken) if flat.band == Band::Base => {
-            !first_tier_bills(&flat.meter)
+            !first_tier_bills(&flat.meter) && (flat.tier.is_none() || !tiers.names_output)
         }
         Meter::Output(OutputUnit::ReasoningToken) => !tiers.names_output,
         _ => true,
@@ -1404,8 +1405,32 @@ mod tests {
         );
     }
     #[rstest]
-    fn tiers_that_price_output_only_with_a_suffix_keep_the_flat_output_and_reasoning() {
+    fn flat_reasoning_stands_in_every_service_tier_while_no_tier_names_an_output_or_reasoning_price()
+     {
         use ServiceTier::{Priority, Standard};
+
+        assert_eq!(
+            billed(json!({
+                "input_cost_per_token": 9e-6,
+                "output_cost_per_token": 5e-6,
+                "output_cost_per_reasoning_token": 6e-6,
+                "output_cost_per_reasoning_token_priority": 7e-6,
+                "tiered_pricing": [{"range": [0, 256000], "input_cost_per_token": 1e-6}]
+            })),
+            [
+                (TEXT_INPUT, Standard, Band::Base, 1e-6),
+                (TEXT_OUTPUT, Standard, Band::Base, 5e-6),
+                (REASONING, Standard, Band::Base, 6e-6),
+                (REASONING, Priority, Band::Base, 7e-6),
+                (CACHE_READ, Standard, Band::Base, 1e-6),
+                (CACHE_WRITE, Standard, Band::Base, 1e-6),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn tiers_that_price_output_only_with_a_suffix_keep_the_flat_output_and_reasoning() {
+        use ServiceTier::Standard;
 
         assert_eq!(
             billed(json!({
@@ -1425,7 +1450,6 @@ mod tests {
                 (TEXT_INPUT, Standard, Band::Base, 1e-6),
                 (TEXT_OUTPUT, Standard, Band::Base, 5e-6),
                 (REASONING, Standard, Band::Base, 6e-6),
-                (REASONING, Priority, Band::Base, 7e-6),
                 (CACHE_READ, Standard, Band::Base, 1e-6),
                 (CACHE_WRITE, Standard, Band::Base, 1e-6),
             ]
