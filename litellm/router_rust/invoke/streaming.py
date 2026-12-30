@@ -247,7 +247,7 @@ class StreamAttempt:
     def should_retry_status(self, status_code: int) -> bool:
         return bool(self.core._host.invoke("should_retry")(status_code))  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]  # the wrapper serves its own core's host
 
-    def _drop_first_token(self, sent: Mapping[str, object]) -> None:
+    def drop_first_token(self, sent: Mapping[str, object]) -> None:
         from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 
         logging_obj: Final = self.kwargs.get("litellm_logging_obj")
@@ -257,7 +257,7 @@ class StreamAttempt:
     async def fallback(self, trigger: BaseException, request: Mapping[str, object] | None = None) -> object:
         """The fallback walk for this stream's failure; raises when no fallback answers."""
         sent: Final = request or self.request
-        self._drop_first_token(sent)
+        self.drop_first_token(sent)
         await self.release_stream_resources()
         return await self.core.recover_stream(
             "fallback",
@@ -280,7 +280,7 @@ class StreamAttempt:
 
     async def retry(self, trigger: BaseException) -> "tuple[object, int, int] | BaseException":
         """A same-group retry: the retried response with the retry count and budget, or the newest failure."""
-        self._drop_first_token(self.request)
+        self.drop_first_token(self.request)
         await self.release_stream_resources()
         return await self.core.retry_stream(
             self.op, self.request, self.origin(), trigger, caller_key_origin=self.caller_key_origin
@@ -3211,6 +3211,7 @@ async def _open_attempt_stream(
                         raise _mid_stream_retry_trigger(expired())
                 return await _aread_first_chunk(stream, chat_deadline, expired)
             except BaseException:
+                attempt.drop_first_token(attempt.request)
                 with anyio.CancelScope(shield=True), contextlib.suppress(BaseException):
                     await stream.aclose()
                 raise

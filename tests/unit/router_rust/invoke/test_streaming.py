@@ -54,6 +54,7 @@ from litellm.router_config import build_router_config
 from litellm.router_python_host import python_host
 from litellm.router_rust.core import RustCore
 from litellm.router_rust.invoke.streaming import (
+    FirstOutputDeadline,
     StreamAttempt,
     _chat_cache_read_tokens,
     _chat_total_tokens,
@@ -277,6 +278,50 @@ def test_the_next_attempt_keeps_the_first_token_only_when_the_client_saw_it(
     )
 
     assert recover(attempt, cut) == (request_start if client_saw_output else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("attempt_request", "client_saw_output"),
+    [(_PRIMARY_REQUEST, False), (_CHAT_CONTINUATION, True)],
+    ids=["first_attempt", "continuation"],
+)
+async def test_a_timed_attempt_that_fails_before_text_keeps_the_first_token_only_when_the_client_saw_it(
+    stream_attempt: StreamAttempt, attempt_request: Mapping[str, object], client_saw_output: bool
+) -> None:
+    request_start: Final = datetime(2026, 1, 1, 12, 0, 0)
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=request_start,
+        litellm_call_id="timed-attempt",
+        function_id="f",
+    )
+    logging_obj.update_completion_start_time(request_start)
+
+    async def role_chunk_then_error() -> AsyncIterator[ModelResponseStream]:
+        yield ModelResponseStream(choices=[StreamingChoices(delta=Delta(role="assistant"))])
+        raise litellm.InternalServerError("upstream overloaded", llm_provider="openai", model="gpt-4o-mini")
+
+    source: Final = CustomStreamWrapper(
+        completion_stream=role_chunk_then_error(),
+        model="gpt-4o-mini",
+        custom_llm_provider="cached_response",
+        logging_obj=logging_obj,
+    )
+    attempt: Final = replace(
+        stream_attempt,
+        op="acompletion",
+        request=attempt_request,
+        kwargs=MappingProxyType({"stream": True, "litellm_logging_obj": logging_obj}),
+    )
+
+    with pytest.raises(litellm.InternalServerError):
+        await open_attempt_stream(attempt, source, FirstOutputDeadline(seconds=30, at=anyio.current_time() + 30))
+
+    assert (logging_obj.completion_start_time is not None) is client_saw_output
 
 
 def test_generic_sync_iterator_owns_its_pod_lease(stream_attempt: StreamAttempt) -> None:
