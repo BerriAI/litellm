@@ -1974,7 +1974,7 @@ class CustomGuardrail(CustomLogger):
             collector.add(slg)
         _, metadata_bucket = get_or_create_metadata_bucket(request_data)
         _append_guardrail_info(metadata_bucket)
-        _sync_guardrail_info_to_logging_obj(request_data, request_data.get("litellm_logging_obj"))
+        _sync_guardrail_info_to_logging_obj(request_data, request_data.get("litellm_logging_obj"), fresh=slg)
 
         _guardrail_self_recorded.set(True)
 
@@ -2223,13 +2223,13 @@ class CustomGuardrail(CustomLogger):
         return None
 
 
-def _append_slg_to_litellm_params(lp: object, entries: Sequence[object]) -> None:
+def _append_slg_to_litellm_params(lp: object, entries: Sequence[object], fresh: object = None) -> None:
     """Merge guardrail entries into a single litellm_params dict."""
     if not isinstance(lp, dict):
         return
     if lp.get("metadata") is None:
         lp["metadata"] = {}
-    log_guardrail_entries(lp["metadata"].setdefault("standard_logging_guardrail_information", []), entries)
+    log_guardrail_entries(lp["metadata"].setdefault("standard_logging_guardrail_information", []), entries, fresh)
 
 
 def _guardrail_log_in(metadata: object) -> list[object] | None:
@@ -2352,7 +2352,7 @@ def fold_guardrail_log_entries(
     return folded
 
 
-def _sync_guardrail_info_to_logging_obj(request_data: dict, logging_obj: object) -> None:
+def _sync_guardrail_info_to_logging_obj(request_data: dict, logging_obj: object, fresh: object = None) -> None:
     """Copy standard_logging_guardrail_information from request_data into logging_obj.
 
     The @log_guardrail_information decorator writes guardrail info to
@@ -2371,8 +2371,8 @@ def _sync_guardrail_info_to_logging_obj(request_data: dict, logging_obj: object)
         return
     entries: Final[list[object]] = slg_info if isinstance(slg_info, list) else [slg_info]
     mcd: Final = getattr(logging_obj, "model_call_details", None) or {}
-    _append_slg_to_litellm_params(getattr(logging_obj, "litellm_params", None), entries)
-    _append_slg_to_litellm_params(mcd.get("litellm_params"), entries)
+    _append_slg_to_litellm_params(getattr(logging_obj, "litellm_params", None), entries, fresh)
+    _append_slg_to_litellm_params(mcd.get("litellm_params"), entries, fresh)
 
 
 _PRE_CALL_CONTENT_KEYS: Final = frozenset(

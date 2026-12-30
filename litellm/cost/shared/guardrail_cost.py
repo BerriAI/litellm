@@ -167,6 +167,10 @@ def _stamped(entry: object) -> bool:
     return is_str_keyed_dict(entry) and entry.get("latency_added") is not None
 
 
+def _awaiting_stamp(entry: object) -> bool:
+    return is_str_keyed_dict(entry) and "latency_added" in entry and entry["latency_added"] is None
+
+
 def _stamped_runs(logged: Sequence[object], search: bool) -> list[object]:  # mutable-ok: a sync adds each run it keeps
     return [_unstamped(kept) for kept in logged if _stamped(kept)] if search else []
 
@@ -174,13 +178,17 @@ def _stamped_runs(logged: Sequence[object], search: bool) -> list[object]:  # mu
 def log_guardrail_entries(
     logged: list[object],  # mutable-ok: the logged call's own guardrail records, appended to in place
     entries: Sequence[object],
+    fresh: object = None,
 ) -> None:
     """Add to ``logged`` each entry whose guardrail run it does not hold yet. A copy taken before the proxy stamped the
-    run's ``latency_added`` is that run, and the stamped record is the one kept."""
+    run's ``latency_added`` is that run, and the stamped record is the one kept. ``fresh`` is a record made just now,
+    so no copy of it exists yet."""
     already_logged: Final = frozenset(map(id, logged))
     unlogged: Final = [entry for entry in entries if id(entry) not in already_logged]
-    # A copy's stamped original can only be a logged record that ``entries`` does not hold.
-    stamped_runs: Final = _stamped_runs(logged, len(entries) - len(unlogged) < len(already_logged))
+    copy_possible: Final = any(
+        entry is not fresh and _awaiting_stamp(entry) and entry not in logged for entry in unlogged
+    )
+    stamped_runs: Final = _stamped_runs(logged, copy_possible)
     for entry in unlogged:
         run = _unstamped(entry)
         if run is entry:

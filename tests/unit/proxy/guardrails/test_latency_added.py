@@ -645,13 +645,16 @@ async def test_a_copy_a_fallback_took_before_the_run_was_stamped_is_the_same_run
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("copy_logged_first", [True, False])
-async def test_the_logged_call_keeps_one_stamped_record_of_a_run_and_its_copy(copy_logged_first: bool) -> None:
+@pytest.mark.parametrize("sync", ["copy logged first", "stamped logged first", "both synced"])
+async def test_the_logged_call_keeps_one_stamped_record_of_a_run_and_its_copy(sync: str) -> None:
     stamped, copied = await _stamped_and_a_copy_taken_before()
-    first, then = (copied, stamped) if copy_logged_first else (stamped, copied)
-    logged: Final[list[object]] = [first]
+    logged, synced = {
+        "copy logged first": ([copied], [stamped]),
+        "stamped logged first": ([stamped], [copied]),
+        "both synced": ([stamped], [stamped, copied]),
+    }[sync]
 
-    _append_slg_to_litellm_params({"metadata": {"standard_logging_guardrail_information": logged}}, [then])
+    _append_slg_to_litellm_params({"metadata": {"standard_logging_guardrail_information": logged}}, synced)
 
     assert len(logged) == 1
     assert logged[0] is stamped
