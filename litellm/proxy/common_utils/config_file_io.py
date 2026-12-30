@@ -56,11 +56,16 @@ def write_config_file(path: str, config: Mapping[str, object]) -> None:
         os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT, 0o666), "wb") as config_file,
         _file_lock(config_file, path, exclusive=True),
     ):
+        old_size: Final = os.fstat(config_file.fileno()).st_size
         _reserve_space(config_file.fileno(), len(data))
-        config_file.write(data)
-        config_file.truncate()
+        config_file.write(data + blank_padding(old_size - len(data)))
+        config_file.truncate(len(data))
         config_file.flush()
         os.fsync(config_file.fileno())
+
+
+def blank_padding(length: int) -> bytes:
+    return b" " * max(length, 0)
 
 
 def _reserve_space(fd: int, size: int) -> None:

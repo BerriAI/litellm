@@ -7,7 +7,7 @@ from typing import Final
 import pytest
 import yaml
 
-from litellm.proxy.common_utils.config_file_io import open_config_file, write_config_file
+from litellm.proxy.common_utils.config_file_io import blank_padding, open_config_file, write_config_file
 from litellm.proxy.common_utils.load_config_utils import config_file_text
 
 _SAVED: Final = {"general_settings": {"max_parallel_requests": 7}, "model_list": []}
@@ -40,6 +40,18 @@ def test_a_save_shorter_than_the_old_file_leaves_none_of_the_old_text(tmp_path: 
     write_config_file(str(config_file), _SAVED)
 
     assert yaml.safe_load(config_file.read_text()) == _SAVED
+
+
+@pytest.mark.parametrize("old_bytes_past_the_new_end", [0, 1, 2, 500])
+def test_a_save_stopped_before_it_cuts_the_old_tail_leaves_the_new_config_on_disk(
+    old_bytes_past_the_new_end: int,
+) -> None:
+    data: Final = yaml.dump(_SAVED, default_flow_style=False).encode()
+
+    on_disk_before_the_cut: Final = data + blank_padding(old_bytes_past_the_new_end)
+
+    assert len(on_disk_before_the_cut) == len(data) + old_bytes_past_the_new_end
+    assert yaml.safe_load(on_disk_before_the_cut) == _SAVED
 
 
 def test_a_save_through_a_symlinked_config_file_keeps_the_link(tmp_path: Path) -> None:
