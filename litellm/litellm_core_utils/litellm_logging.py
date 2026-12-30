@@ -2223,7 +2223,6 @@ class Logging(LiteLLMLoggingBaseClass):
             self.litellm_params["custom_llm_provider"] = params_provider
         self.litellm_request_debug = litellm_params.get("litellm_request_debug", False)
         self.logger_fn = litellm_params.get("logger_fn", None)
-        self.model_call_details.pop("model_id", None)
         self.model_call_details.update(
             {
                 "model": self.model,
