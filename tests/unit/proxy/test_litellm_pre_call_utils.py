@@ -16686,6 +16686,64 @@ async def test_a_user_config_price_is_billed_when_the_key_or_team_allows_client_
     assert await _user_config_call_spend(recorder, caller, priced_user_config) == 2.0 * _PRICED_CALL_TOKENS
 
 
+async def _user_config_search_spend(
+    recorder: _SpendRowRecorder, caller: UserAPIKeyAuth, search_tool_params: Mapping[str, object]
+) -> object:
+    user_config: Final = {
+        "search_tools": [
+            {
+                "search_tool_name": "user-config-search",
+                "litellm_params": {"search_provider": "tavily", "api_key": "<API_KEY>", **search_tool_params},
+            }
+        ]
+    }
+    updated: Final = await add_litellm_data_to_request(
+        data={
+            "model": "user-config-search",
+            "search_tool_name": "user-config-search",
+            "query": "litellm release notes",
+            "user_config": user_config,
+        },
+        request=_make_request_mock("/v1/search", {"content-type": "application/json"}),
+        user_api_key_dict=caller,
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+    logged_before: Final = len(recorder.spend)
+    recorder.logged.clear()
+    try:
+        with respx.mock(assert_all_called=True) as respx_mock:
+            respx_mock.post("https://api.tavily.com/search").mock(
+                return_value=httpx.Response(200, json={"query": "litellm release notes", "results": []})
+            )
+            await (await route_request(updated, None, None, "asearch"))
+            await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+    finally:
+        user_config_routers.clear()
+    assert len(recorder.spend) == logged_before + 1
+    return recorder.spend[-1]
+
+
+@pytest.mark.asyncio
+async def test_a_user_config_search_tool_price_is_billed_only_with_the_keys_client_pricing_permission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorder: Final = _spend_row_recorder(monkeypatch)
+    denied: Final = UserAPIKeyAuth(api_key="hashed-caller-key")
+    allowed: Final = UserAPIKeyAuth(api_key="hashed-caller-key", metadata={"allow_client_pricing_override": True})
+    caller_price: Final = {"input_cost_per_query": 1.0}
+
+    denied_priced: Final = await _user_config_search_spend(recorder, denied, caller_price)
+    unpriced: Final = await _user_config_search_spend(recorder, denied, {})
+    allowed_priced: Final = await _user_config_search_spend(recorder, allowed, caller_price)
+
+    assert isinstance(unpriced, float)
+    assert 0 < unpriced < 1.0
+    assert denied_priced == unpriced
+    assert allowed_priced == 1.0
+
+
 def test_clean_headers_never_forwards_the_claude_code_connection_token():
     headers = Headers({"x-litellm-claude-connection-token": "grant", "content-type": "application/json"})
     result = clean_headers(
