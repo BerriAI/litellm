@@ -10,7 +10,7 @@ const account = { provider: "aws_agentcore", name: "Production", account: "1111"
 const source = account as Source;
 
 const row = (name: string, status: string, reason: string | null, ...linked: string[]): AgentRow => {
-  const agents = linked.map((agent) => ({ name: agent, version: "2" }));
+  const agents = linked.map((agent) => ({ name: agent, version: "2", kind: "agent" }));
   const seen = { first_seen: "2026-01-01T00:00:00Z", last_seen: "2026-01-01T00:00:00Z", missing_since: null };
   const registration = { status, reason, agents } as Registration;
   return { agent: { source_id: "aws", external_id: `id-${name}`, name, version: null, ...seen, registration }, source };
@@ -41,10 +41,10 @@ const rowOf = (name: string) => screen.getAllByRole("row").find((tr) => within(t
 describe("Discovered agent columns", () => {
   it.each([
     ["matched", "billing"],
-    ["possible", "forecasterPossible"],
-    ["none", "None found"],
+    ["possible", "Not added"],
+    ["none", "Not added"],
     ["unchecked", "Couldn't check"],
-    ["outdated", "None found"],
+    ["outdated", "Not added"],
     ["twins", "first+1"],
   ])("shows the LiteLLM agent of a %s row as %s", (name, words) => {
     open();
@@ -74,5 +74,23 @@ describe("Discovered agent columns", () => {
   it("offers no Add to someone who cannot register agents", () => {
     open({ canAdd: false });
     expect(screen.queryByRole("button", { name: /^Add / })).not.toBeInTheDocument();
+  });
+});
+
+describe("a match that is a model", () => {
+  it.each([
+    ["is plain text with a Model badge, never the agent of that name", "registered", null, "billingModel"],
+    ["is only Not added while the match is not certain", "unknown", "unresolved_registration", "Not added"],
+  ] as const)("%s", (_, status, reason, words) => {
+    const seen = { first_seen: "2026-01-01T00:00:00Z", last_seen: "2026-01-01T00:00:00Z", missing_since: null };
+    const agents = [{ name: "billing", version: null, kind: "model" }];
+    const registration = { status, reason, agents } as Registration;
+    const agent = { source_id: "aws", external_id: "id", name: "cloud", version: null, ...seen, registration };
+    const agentId = () => "agent-1";
+    const deps = { now: Date.parse("2026-01-01T02:00:00Z"), agentId, onOpenAgent: vi.fn() };
+    renderWithProviders(<DataTable data={[{ agent, source }]} columns={getAgentColumns(deps)} />);
+
+    expect(rowOf("cloud")).toHaveTextContent(words);
+    expect(screen.queryByRole("button", { name: "billing" })).not.toBeInTheDocument();
   });
 });

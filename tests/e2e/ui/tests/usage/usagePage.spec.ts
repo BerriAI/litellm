@@ -212,7 +212,7 @@ test.describe("Usage page", () => {
     await expect(row).toHaveCount(1, { timeout: 10_000 });
 
     // The alias is already in the row behind the modal, so match the panel's own controls.
-    await row.getByRole("button", { name: token }).click();
+    await row.getByRole("button", { name: alias, exact: true }).click();
     const keyInfo = page.getByRole("tab", { name: "Overview", exact: true });
     await expect(keyInfo, "key info panel did not open").toBeVisible({
       timeout: 20_000,
