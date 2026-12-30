@@ -3,6 +3,7 @@ import datetime
 import hashlib
 from collections.abc import Awaitable, Callable
 from typing import ClassVar, Final, TypeAlias
+from unittest.mock import MagicMock
 
 import pytest
 from pydantic import BaseModel, model_validator
@@ -11,7 +12,7 @@ from litellm.caching.redis_batch import request_redis_batch_scope
 from litellm.constants import DEFAULT_MANAGEMENT_OBJECT_IN_MEMORY_CACHE_TTL
 from litellm.models.team import Member
 from litellm.proxy._types import LiteLLM_TeamTableCachedObj, LiteLLM_UserTable, UserAPIKeyAuth
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, get_management_object_ttl
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, cache_audit, get_management_object_ttl
 from litellm.proxy.proxy_server import UserAPIKeyCacheTTLEnum
 from litellm.redis.stores.auth_cache import AuthCacheSettings, AuthCacheStore, AuthObject
 from litellm.rust_bridge._rust import RedisStoreError
@@ -756,3 +757,62 @@ async def test_one_entry_read_as_two_models_returns_each_model() -> None:
 
     assert type(as_team) is LiteLLM_TeamTableCachedObj
     assert as_counted == _CountedValidation(spend=1.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_cache", [_memory_only, _with_redis_auth_cache])
+async def test_an_audit_sees_each_payload_its_context_writes_as_memory_holds_it(new_cache: _NewCache) -> None:
+    cache: Final = new_cache()
+    audit: Final = MagicMock()
+    await cache.async_set_cache(AuthObject.customer_member("before"), {"spend": 1.0})
+    auditing: Final = cache_audit.set(audit)
+    try:
+        await cache.async_set_cache(AuthObject.customer_member("a"), {"spend": 2.0})
+        cache.set_cache(AuthObject.customer_member("s"), {"spend": 3.0})
+        assert await cache.async_set_leased(await cache.lease(_MEMBER), {"spend": 4.0}, ttl=60) is True
+    finally:
+        cache_audit.reset(auditing)
+    await cache.async_set_cache(AuthObject.customer_member("after"), {"spend": 5.0})
+    seen: Final = tuple(written.args for written in audit.wrote.call_args_list)
+    assert [wire_key for wire_key, _ in seen] == [AuthObject.customer_member(name).key for name in ("a", "s", "m")]
+    assert [payload for _, payload in seen] == [cache.get_local_by_key(wire_key) for wire_key, _ in seen]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_cache", [_memory_only, _with_redis_auth_cache])
+async def test_a_read_the_audit_refuses_is_a_miss(new_cache: _NewCache) -> None:
+    cache: Final = new_cache()
+    refused: Final = AuthObject.customer_member("refused")
+    served: Final = AuthObject.customer_member("served")
+    await cache.async_set_cache(refused, {"spend": 1.0})
+    await cache.async_set_cache(served, {"spend": 2.0})
+    audit: Final = MagicMock()
+    audit.serves.side_effect = lambda wire_key, _payload: wire_key == served.key
+    auditing: Final = cache_audit.set(audit)
+    try:
+        reads: Final = (
+            await cache.async_get_cache(refused),
+            cache.get_cache(refused),
+            await cache.async_get_cache(served),
+            cache.get_cache(served),
+        )
+    finally:
+        cache_audit.reset(auditing)
+    assert reads == (None, None, {"spend": 2.0}, {"spend": 2.0})
+    assert audit.serves.call_args_list[0].args == (refused.key, {"spend": 1.0})
+    assert await cache.async_get_cache(refused) == {"spend": 1.0}
+
+
+@pytest.mark.asyncio
+async def test_an_audit_sees_no_payload_the_store_failed_to_write() -> None:
+    cache: Final = UserApiKeyCache(auth_cache=lambda _settings: AuthCacheStore(_Refusing()))
+    audit: Final = MagicMock()
+    auditing: Final = cache_audit.set(audit)
+    try:
+        await cache.async_set_cache(AuthObject.customer_member("a"), {"spend": 1.0})
+        await cache.async_set_cache(AuthObject.customer_member("al"), {"spend": 2.0}, local_only=True)
+        cache.set_cache(AuthObject.customer_member("s"), {"spend": 3.0})
+        cache.set_cache(AuthObject.customer_member("sl"), {"spend": 4.0}, local_only=True)
+    finally:
+        cache_audit.reset(auditing)
+    assert audit.wrote.call_args_list == []

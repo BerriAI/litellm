@@ -1,5 +1,5 @@
 from collections.abc import Mapping
-from typing import Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 
 import httpx2
 from mcp.client.session import ClientRequestContext
@@ -19,12 +19,16 @@ from litellm.proxy.mcp_server.client_meta import client_meta_for_upstream
 from litellm.proxy.mcp_server.contracts import OperationContext
 from litellm.proxy.mcp_server.mcp_context import get_active_mcp_request_ctx
 from litellm.proxy.mcp_server.scope_challenge import (
+    FORWARDED_TOKEN_METHODS,
     LISTING_METHODS,
     OAuthScopeResponse,
-    is_tool_call_request,
+    request_method,
     scope_response_from_request,
 )
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+if TYPE_CHECKING:
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import RequestRateLimiterStash
 
 
 class SamplingCallback(Protocol):
@@ -46,6 +50,7 @@ def create_sampling_callback(
     raw_headers: Mapping[str, str] | None = None,
     client_ip: str | None = None,
     operation_context: OperationContext | None = None,
+    slot_lender: "RequestRateLimiterStash | None" = None,
 ) -> SamplingCallback:
     from litellm.proxy.mcp_server.server import get_active_auth_context
 
@@ -73,6 +78,7 @@ def create_sampling_callback(
             user_api_key_auth=captured.user_api_key_auth,
             raw_headers=dict(captured.raw_headers) if captured.raw_headers is not None else None,
             client_ip=captured.client_ip,
+            slot_lender=slot_lender,
         )
 
     return callback
@@ -131,8 +137,8 @@ async def record_upstream_tool_authorization(response: httpx2.Response, *, pendi
     if pending is None or not pending.pending or not response.is_success or response.request.method != "POST":
         return
     try:
-        is_tool_call: Final = is_tool_call_request(response.request.content)
+        method: Final = request_method(response.request.content)
     except httpx2.RequestNotRead:
         return
-    if is_tool_call:
+    if method in FORWARDED_TOKEN_METHODS:
         pending.allow()

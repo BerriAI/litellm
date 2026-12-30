@@ -1,3 +1,4 @@
+import re
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Annotated, Final, Literal, TypeAlias
@@ -35,6 +36,10 @@ class EntraIdentityConfig(LiteLLMBaseModel):
 
 OKTA_CUSTOM_ISSUER_PATTERN: Final = r"^https://[^\s/?#]+/oauth2/[^\s/?#]+$"
 OKTA_ISSUER_PATTERN: Final = r"^https://[^\s/?#]+(/oauth2/[^\s/?#]+)?$"
+
+
+def is_okta_custom_issuer(issuer: str) -> bool:
+    return re.fullmatch(OKTA_CUSTOM_ISSUER_PATTERN, issuer) is not None
 
 
 class OktaIdentityConfig(LiteLLMBaseModel):

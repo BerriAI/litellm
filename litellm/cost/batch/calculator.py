@@ -3,18 +3,19 @@ from typing import Final, Literal
 
 import litellm
 from litellm import verbose_logger
-from litellm.cost.shared.utils import (
-    calculate_cache_writing_cost,
+from litellm.cost.shared.batch_rates import own_batch_rates, with_batch_rates
+from litellm.cost.shared.rate_keys import (
     get_batch_cost_rates,
-    get_billable_input_tokens,
     get_cost_per_unit,
-    get_fedramp_uplift_multiplier,
     get_modality_token_cost_key,
-    get_regional_uplift_multiplier,
-    get_service_tier_cost_key,
-    get_vertex_regional_endpoint_uplift,
-    parse_prompt_tokens_details,
     uses_inclusive_token_thresholds,
+)
+from litellm.cost.shared.token_cost import calculate_cache_writing_cost
+from litellm.cost.shared.token_details import parse_prompt_tokens_details
+from litellm.cost.shared.uplifts import (
+    get_fedramp_uplift_multiplier,
+    get_regional_uplift_multiplier,
+    get_vertex_regional_endpoint_uplift,
 )
 from litellm.types.utils import ModelInfo, Usage
 
@@ -54,14 +55,6 @@ def _batch_rate(
     return fallback if rate is None else rate
 
 
-def _batch_or_half(batch_rate: float | None, standard_rate: float | None, default: float = 0.0) -> float:
-    if batch_rate is not None:
-        return batch_rate
-    if standard_rate is not None:
-        return standard_rate / 2
-    return default
-
-
 def _completion_image_tokens(usage: Usage) -> int:
     details: Final = usage.completion_tokens_details
     image_tokens: Final = (details.image_tokens or 0) if details is not None else 0
@@ -97,7 +90,7 @@ def batch_cost_calculator(
 
     if model_info is None:
         try:
-            model_info = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+            model_info = litellm.utils.get_model_info_for_call(model, custom_llm_provider, None, None)
         except Exception:
             model_info = None
     elif not any(
@@ -111,10 +104,11 @@ def batch_cost_calculator(
     ):
         deployment_info: Final = model_info
         try:
-            global_info: Final = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+            global_info: Final = litellm.utils.get_model_info_for_call(model, custom_llm_provider, None, None)
             if global_info:
                 model_info = {
                     **global_info,
+                    **{field: rate.rate for field, rate in own_batch_rates(deployment_info, global_info).items()},
                     **{key: value for key, value in deployment_info.items() if value is not None},
                 }
         except Exception:
@@ -123,15 +117,16 @@ def batch_cost_calculator(
     if not model_info:
         return 0.0, 0.0
 
-    batch_rates: Final = get_batch_cost_rates(model_info, usage, custom_llm_provider)
-    input_cost_per_token: Final = model_info.get("input_cost_per_token")
-    output_cost_per_token: Final = model_info.get("output_cost_per_token")
-    total_prompt_cost = 0.0
-    total_completion_cost = 0.0
-    if batch_rates.input is not None:
-        total_prompt_cost = _batch_prompt_cost(
+    priced: Final = with_batch_rates(
+        model_info,
+        input_rate_is_set=get_batch_cost_rates(model_info, usage, custom_llm_provider).input is not None,
+    )
+    batch_rates: Final = get_batch_cost_rates(priced, usage, custom_llm_provider)
+    total_prompt_cost: Final = (
+        _batch_prompt_cost(
             usage,
             model_info,
+            priced,
             batch_rates.input,
             batch_rates.cache_read,
             batch_rates.cache_read_image,
@@ -139,29 +134,22 @@ def batch_cost_calculator(
             batch_rates.cache_creation_rates_by_ttl,
             threshold_is_inclusive=uses_inclusive_token_thresholds(custom_llm_provider),
         )
-    elif input_cost_per_token is not None:
-        total_prompt_cost = _half_price_prompt_cost(
-            usage, model_info, input_cost_per_token, batch_rates.cache_read_image
-        )
-    text_rate: Final = _batch_or_half(batch_rates.output, output_cost_per_token)
-    image_rate: Final = _batch_or_half(
-        model_info.get("output_cost_per_image_token_batches"),
-        model_info.get("output_cost_per_image_token"),
-        default=text_rate,
+        if batch_rates.input is not None
+        else 0.0
     )
+    text_rate: Final = batch_rates.output or 0.0
+    image_rate: Final = priced.get("output_cost_per_image_token_batches")
     image_tokens: Final = _completion_image_tokens(usage)
     text_tokens: Final = usage.completion_tokens - image_tokens
-    total_completion_cost = text_tokens * text_rate + image_tokens * image_rate
+    total_completion_cost: Final = text_tokens * text_rate + image_tokens * (
+        text_rate if image_rate is None else image_rate
+    )
 
     uplift: Final = get_regional_uplift_multiplier(model_info, data_residency) * get_fedramp_uplift_multiplier(
         model_info, data_residency
     )
-    if uplift != 1.0:
-        total_prompt_cost *= uplift
-        total_completion_cost *= uplift
-
     vertex_uplift: Final = get_vertex_regional_endpoint_uplift(model_info, vertex_location)
-    return total_prompt_cost * vertex_uplift, total_completion_cost * vertex_uplift
+    return total_prompt_cost * uplift * vertex_uplift, total_completion_cost * uplift * vertex_uplift
 
 
 def _standard_rate(
@@ -189,42 +177,9 @@ def _cached_modality_rate(
     return cache_read_rate if standard_modality_rate is None else standard_modality_rate
 
 
-def _half_price_prompt_cost(
-    usage: Usage, model_info: ModelInfo, input_cost_per_token: float, batch_cache_read_image_rate: float | None
-) -> float:
-    details: Final = parse_prompt_tokens_details(usage)
-    cache_creation_tokens: Final = details["cache_creation_tokens"]
-    base_input_tokens: Final = get_billable_input_tokens(usage) - cache_creation_tokens
-    cache_read_cost_key: Final = get_service_tier_cost_key("cache_read_input_token_cost", None)
-    half_cache_read_rate: Final = (get_cost_per_unit(model_info, cache_read_cost_key, 0.0) or 0.0) / 2
-    cached_audio_rate: Final = _batch_or_half(
-        _optional_batch_rate(model_info, "cache_read_input_audio_token_cost_batches", usage.prompt_tokens),
-        _standard_rate(model_info, "cache_read_input_audio_token_cost", usage.prompt_tokens),
-        default=half_cache_read_rate,
-    )
-    cached_image_rate: Final = _batch_or_half(
-        batch_cache_read_image_rate,
-        _standard_rate(model_info, "cache_read_input_image_token_cost", usage.prompt_tokens),
-        default=half_cache_read_rate,
-    )
-    cached_audio_tokens: Final = details["cache_hit_audio_tokens"]
-    cached_image_tokens: Final = details["cached_image_tokens"]
-    cached_text_tokens: Final = max(details["cache_hit_tokens"] - cached_audio_tokens - cached_image_tokens, 0)
-    configured_cache_creation_cost: Final = model_info.get("cache_creation_input_token_cost")
-    cache_creation_cost: Final = (
-        input_cost_per_token if configured_cache_creation_cost is None else configured_cache_creation_cost
-    )
-    return (
-        base_input_tokens * input_cost_per_token / 2
-        + cached_text_tokens * half_cache_read_rate
-        + cached_audio_tokens * cached_audio_rate
-        + cached_image_tokens * cached_image_rate
-        + cache_creation_tokens * cache_creation_cost / 2
-    )
-
-
 def _batch_prompt_cost(
     usage: Usage,
+    row: ModelInfo,
     model_info: ModelInfo,
     input_rate: float,
     batch_cache_read_rate: float | None,
@@ -274,29 +229,20 @@ def _batch_prompt_cost(
     text_tokens: Final = max(
         (usage.prompt_tokens or 0) - audio_tokens - image_tokens - video_tokens - cached_tokens - written_tokens, 0
     )
-    audio_batch_rate: Final = _optional_batch_rate(
-        model_info, "input_cost_per_audio_token_batches", usage.prompt_tokens
+    set_audio_rate: Final = _optional_batch_rate(row, "input_cost_per_audio_token_batches", usage.prompt_tokens)
+    audio_rate: Final = (
+        _optional_batch_rate(
+            model_info,
+            "input_cost_per_audio_token_batches",
+            usage.prompt_tokens,
+            threshold_is_inclusive=threshold_is_inclusive,
+        )
+        if set_audio_rate is None
+        else set_audio_rate
     )
     return (
         text_tokens * input_rate
-        + audio_tokens
-        * _batch_or_half(
-            _optional_batch_rate(
-                model_info,
-                "input_cost_per_audio_token_batches",
-                usage.prompt_tokens,
-                threshold_is_inclusive=threshold_is_inclusive,
-            )
-            if audio_batch_rate is None and threshold_is_inclusive
-            else audio_batch_rate,
-            _standard_rate(
-                model_info,
-                "input_cost_per_audio_token",
-                usage.prompt_tokens,
-                threshold_is_inclusive=threshold_is_inclusive,
-            ),
-            default=input_rate,
-        )
+        + audio_tokens * (input_rate if audio_rate is None else audio_rate)
         + image_tokens * _batch_rate(model_info, "input_cost_per_image_token_batches", input_rate)
         + video_tokens * _batch_rate(model_info, "input_cost_per_video_token_batches", input_rate)
         + cached_text_tokens * (cache_read_rate or 0.0)

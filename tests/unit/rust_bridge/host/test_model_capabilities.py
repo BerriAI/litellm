@@ -1,11 +1,14 @@
 import datetime
+import gc
+import weakref
 from typing import Final
 
 import pytest
 
 import litellm
 from litellm.litellm_core_utils.fallback_generalizations import get_fallback_generalization_rules
-from litellm.litellm_core_utils.model_cost_table import changed_in_place
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish
 from litellm.rust_bridge.host.model_capabilities import anthropic_model_capabilities, model_cost_document
 
 pytestmark = pytest.mark.usefixtures("local_model_cost_map")
@@ -91,6 +94,30 @@ def test_default_thinking_capability_is_projected(model: str, expected: bool) ->
     assert capabilities["thinking_on_by_default"] is expected
 
 
+@pytest.mark.parametrize("supports_reasoning", [False, True])
+def test_known_non_reasoning_is_projected_from_a_registered_row(
+    monkeypatch: pytest.MonkeyPatch, supports_reasoning: bool
+) -> None:
+    model: Final = "claude-test-known-non-reasoning"
+    _flag_model(monkeypatch, model, supports_reasoning=supports_reasoning)
+
+    assert anthropic_model_capabilities(model, "anthropic")["known_non_reasoning"] is not supports_reasoning
+
+
+def test_a_catalog_row_without_reasoning_is_known_non_reasoning() -> None:
+    model: Final = next(
+        name
+        for name, row in GetModelCostMap.loaded_model_cost_map().items()
+        if row.get("litellm_provider") == "deepseek" and row.get("supports_reasoning") is not True
+    )
+
+    assert anthropic_model_capabilities(model, "deepseek")["known_non_reasoning"] is True
+
+
+def test_an_unmapped_model_is_not_known_non_reasoning() -> None:
+    assert anthropic_model_capabilities("anthropic/not-a-real-model", None)["known_non_reasoning"] is False
+
+
 def test_capabilities_are_probed_once_per_model_map_state(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 
@@ -156,8 +183,36 @@ def test_the_cache_key_holds_the_entries_it_names(monkeypatch: pytest.MonkeyPatc
     _flag_model(monkeypatch, model, supports_reasoning=True)
     same_content: Final = _fingerprint(model, "anthropic", model, "anthropic")
 
-    assert any(h.value is entry for h in held[5])
+    assert any(h.value is entry for h in held[4])
     assert held != same_content
+
+
+class _Collectable(dict[str, object]):
+    pass
+
+
+def test_a_reloaded_model_map_frees_the_maps_and_rows_it_replaced(monkeypatch: pytest.MonkeyPatch) -> None:
+    model: Final = "claude-test-reloaded-map"
+    monkeypatch.setattr(litellm, "model_cost", litellm.model_cost)
+    tables: list[weakref.ref[_Collectable]] = []
+    rows: list[weakref.ref[_Collectable]] = []
+    answers: list[object] = []
+    reasoning_per_reload: Final = (True, False, True, False)
+
+    for supports_reasoning in reasoning_per_reload:
+        row = _Collectable(litellm_provider="anthropic", mode="chat", supports_reasoning=supports_reasoning)
+        table = _Collectable({model: row})
+        tables.append(weakref.ref(table))
+        rows.append(weakref.ref(row))
+        publish(table)
+        del table, row
+        answers.append(anthropic_model_capabilities(model, "anthropic")["supports_reasoning"])
+
+    _ = gc.collect()
+
+    assert answers == list(reasoning_per_reload)
+    assert [ref() is not None for ref in tables] == [False, False, False, True]
+    assert [ref() is not None for ref in rows] == [False, False, False, True]
 
 
 def test_model_cost_document_carries_the_live_rows_and_the_active_rules(monkeypatch: pytest.MonkeyPatch) -> None:

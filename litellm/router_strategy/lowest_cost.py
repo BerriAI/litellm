@@ -15,6 +15,7 @@ from litellm.litellm_core_utils.core_helpers import require_get, subscript
 from litellm.litellm_core_utils.deployment_pricing import deployment_pricing_models, str_keyed
 from litellm.litellm_core_utils.token_counter import deployment_input_tokens_async
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import response_tpm_tokens
 
 
 def _deployment_cost_map_rates(deployment: object) -> tuple[float | None, float | None]:
@@ -52,7 +53,7 @@ class LowestCostLoggingHandler(CustomLogger):
     def log_success_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ):
-        if is_batch_retrieve_call_type(kwargs.get("call_type")):
+        if is_batch_retrieve_call_type(kwargs.get("call_type")) or kwargs.get("cache_hit") is True:
             return
         try:
             """
@@ -64,7 +65,7 @@ class LowestCostLoggingHandler(CustomLogger):
             else:
                 model_group: Final = require_get(subscript(litellm_params, "metadata")).get("model_group", None)
 
-                id = require_get(require_get(litellm_params).get("model_info", {})).get("id", None)
+                id = require_get(require_get(litellm_params).get("model_info") or {}).get("id", None)
                 if model_group is None or id is None:
                     return
                 elif isinstance(id, int):
@@ -93,7 +94,7 @@ class LowestCostLoggingHandler(CustomLogger):
                 if isinstance(response_obj, ModelResponse):
                     _usage: Final = getattr(response_obj, "usage", None)
                     if _usage is not None and isinstance(_usage, litellm.Usage):
-                        total_tokens = _usage.total_tokens
+                        total_tokens = response_tpm_tokens(kwargs, response_obj, _usage.total_tokens)
 
                 # ------------
                 # Update usage
@@ -131,7 +132,7 @@ class LowestCostLoggingHandler(CustomLogger):
     async def async_log_success_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ):
-        if is_batch_retrieve_call_type(kwargs.get("call_type")):
+        if is_batch_retrieve_call_type(kwargs.get("call_type")) or kwargs.get("cache_hit") is True:
             return
         try:
             """
@@ -143,7 +144,7 @@ class LowestCostLoggingHandler(CustomLogger):
             else:
                 model_group: Final = require_get(subscript(litellm_params, "metadata")).get("model_group", None)
 
-                id = require_get(require_get(litellm_params).get("model_info", {})).get("id", None)
+                id = require_get(require_get(litellm_params).get("model_info") or {}).get("id", None)
                 if model_group is None or id is None:
                     return
                 elif isinstance(id, int):
@@ -173,7 +174,7 @@ class LowestCostLoggingHandler(CustomLogger):
                 if isinstance(response_obj, ModelResponse):
                     _usage: Final = getattr(response_obj, "usage", None)
                     if _usage is not None and isinstance(_usage, litellm.Usage):
-                        total_tokens = _usage.total_tokens
+                        total_tokens = response_tpm_tokens(kwargs, response_obj, _usage.total_tokens)
 
                 # ------------
                 # Update usage
@@ -203,7 +204,7 @@ class LowestCostLoggingHandler(CustomLogger):
                     self.logged_success += 1
         except Exception as e:
             verbose_logger.exception(
-                "litellm.proxy.hooks.prompt_injection_detection.py::async_pre_call_hook(): Exception occured - %s", e
+                "litellm.router_strategy.lowest_cost.py::async_log_success_event(): Exception occured - %s", e
             )
 
     @with_service_target(ROUTER_USAGE_TARGET)

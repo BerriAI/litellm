@@ -73,9 +73,9 @@ def _failure_view(data: dict[str, object], auth: object, error: Exception) -> Fi
 
 
 def _context(
-    hook: Hook, data: dict[str, object], call_type: str | None, auth: object, endpoint_type: str
+    hook: Hook, data: dict[str, object], call_type: str | None, auth: object, endpoint_type: str, state: object = None
 ) -> CallContext[object]:
-    return CallContext(hook=hook, call=proxy_call_facts(data, call_type, auth, endpoint_type), state=None)
+    return CallContext(hook=hook, call=proxy_call_facts(data, call_type, auth, endpoint_type), state=state)
 
 
 def _raise(outcome: object) -> None:
@@ -163,6 +163,8 @@ class RustParallelRequestLimiter(ParallelRequestLimiterHook):
         data: dict,  # pyright: ignore[reportMissingTypeArgument]  # the legacy hook's signature
         call_type: str,
         endpoint_type: EndpointType = EndpointType.GENERIC,
+        *,
+        request_state: object = None,
     ) -> Exception | str | dict[str, object] | None:
         self._proxy_call_id(data, call_type)
         with PreCallAuthScope(user_api_key_dict):
@@ -170,7 +172,7 @@ class RustParallelRequestLimiter(ParallelRequestLimiterHook):
                 Hook.pre_call,
                 declared_reads(self.native_logger, Hook.pre_call),
                 _view(data, user_api_key_dict, call_type, PRE_CALL_SOURCES),
-                _context(Hook.pre_call, data, call_type, user_api_key_dict, endpoint_type.value),
+                _context(Hook.pre_call, data, call_type, user_api_key_dict, endpoint_type.value, request_state),
             )
         _raise(outcome)
         return None

@@ -1,5 +1,4 @@
 from collections.abc import Mapping
-from enum import Enum
 from typing import Final, Literal
 
 from typing_extensions import Required, TypedDict
@@ -13,35 +12,6 @@ from .vertex_ai import (
 )
 
 GEMINI_SEARCH_TOOL_ID_PREFIX: Final = "gsearch_"
-
-
-class GeminiFilesState(Enum):
-    STATE_UNSPECIFIED = "STATE_UNSPECIFIED"
-    PROCESSING = "PROCESSING"
-    ACTIVE = "ACTIVE"
-    FAILED = "FAILED"
-
-
-class GeminiFilesSource(Enum):
-    SOURCE_UNSPECIFIED = "SOURCE_UNSPECIFIED"
-    UPLOADED = "UPLOADED"
-    GENERATED = "GENERATED"
-
-
-class GeminiCreateFilesResponseObject(TypedDict):
-    name: str
-    displayName: str
-    mimeType: str
-    sizeBytes: str
-    createTime: str
-    updateTime: str
-    expirationTime: str
-    sha256Hash: str
-    uri: str
-    state: GeminiFilesState
-    source: GeminiFilesSource
-    error: dict
-    metadata: dict
 
 
 class BidiGenerateContentTranscription(TypedDict):

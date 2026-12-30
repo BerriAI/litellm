@@ -260,6 +260,9 @@ async fn run_on(
 
 const SEARCH_COUNTER_TOTAL_AFTER: f64 = 6.0;
 
+/// A tag the proxy finds was created after the request finished.
+const TAG_CREATED_LATER: &str = "created-later";
+
 /// The proxy's answer to a host call, with nothing cached or stored.
 fn host_response(call: &str, request: &Json, chains: bool) -> Json {
     match call {
@@ -271,6 +274,9 @@ fn host_response(call: &str, request: &Json, chains: bool) -> Json {
             "committed_tracked": [],
             "customer_entities": [],
             "chains_through_db": chains,
+            "counted_tags": request["tags"].as_array().map(|tags| {
+                tags.iter().filter(|tag| *tag != TAG_CREATED_LATER).collect::<Vec<_>>()
+            }),
         }),
         "increment_search_free_tier" => json!(SEARCH_COUNTER_TOTAL_AFTER),
         "enrich_key_identity" => {
@@ -412,6 +418,34 @@ async fn a_priced_success_queues_one_ledger_row_under_the_typed_request_id(golde
 
 #[rstest]
 #[tokio::test]
+async fn a_tag_created_after_the_request_finished_is_not_charged(golden: (Json, Json)) {
+    let (config, mut row) = golden;
+    row["standard_logging_object"]["request_tags"] = json!(["created-earlier", TAG_CREATED_LATER]);
+    let harness = harness(Store::default());
+
+    run(
+        &harness,
+        input(
+            Hook::AttemptEnded,
+            success(&config, row),
+            priced(0.25),
+            None,
+        ),
+        false,
+    )
+    .await;
+
+    assert_eq!(
+        (
+            counter(&harness, "spend:tag:created-earlier"),
+            counter(&harness, "spend:tag:created-later"),
+        ),
+        (Some(0.25), None)
+    );
+}
+
+#[rstest]
+#[tokio::test]
 async fn spend_logs_off_queue_only_the_charge(golden: (Json, Json)) {
     let (config, row) = golden;
     let harness = harness(Store::default());
@@ -428,6 +462,47 @@ async fn spend_logs_off_queue_only_the_charge(golden: (Json, Json)) {
     let stored = row_json(&queued(&harness)[0]);
     assert_eq!(stored["accounting_log_disabled"], json!(true));
     assert!(stored.get("metadata").is_none());
+}
+
+#[rstest]
+#[case::free_read_under_the_creation_id("aget_responses", true, 0.0, false)]
+#[case::free_cancel_under_the_creation_id("acancel_responses", true, 0.0, false)]
+#[case::free_read_under_its_own_id("aget_responses", false, 0.0, true)]
+#[case::billed_read_under_the_creation_id("aget_responses", true, 0.25, true)]
+#[case::creation("aresponses", true, 0.0, true)]
+#[tokio::test]
+async fn a_free_response_read_under_the_creation_id_queues_only_its_charge(
+    golden: (Json, Json),
+    #[case] call_type: &str,
+    #[case] security_disabled: bool,
+    #[case] cost: f64,
+    #[case] logged: bool,
+) {
+    let (config, mut row) = golden;
+    row["call_type"] = json!(call_type);
+    let harness = harness(Store::default());
+    let mut request = success(&config, row);
+    request["settings"]["disable_responses_id_security"] = json!(security_disabled);
+
+    let ran = run(
+        &harness,
+        input(Hook::AttemptEnded, request, priced(cost), None),
+        false,
+    )
+    .await;
+
+    let rows = queued(&harness);
+    assert_eq!(rows.len(), 1);
+    let stored = row_json(&rows[0]);
+    assert_eq!(stored["accounting_log_disabled"], json!(!logged));
+    assert_eq!(stored["request_id"] == json!(REQUEST_ID), logged);
+    assert!(stored["accounting_payload"].is_object());
+    assert_eq!(stored.get("metadata").is_some(), logged);
+    assert!(call(&ran.calls, "accounting_context")["built"].is_object());
+    assert_eq!(
+        call(&ran.calls, "after_write")["spend_logs_kept"],
+        json!(logged)
+    );
 }
 
 #[rstest]

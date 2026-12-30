@@ -3,10 +3,8 @@
 
 import asyncio
 import hashlib
-import json
 import uuid
 
-import traceback
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -14,6 +12,8 @@ load_dotenv()
 from collections import UserDict
 from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from functools import reduce
 from types import SimpleNamespace
 from typing import Final, Literal
@@ -23,35 +23,27 @@ import pytest
 from fastapi import HTTPException, Request, status
 
 import litellm
-from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
-from tests.unit.redis.stores.cache_invalidation_double import FakeChannel
-from litellm.redis.stores.cache_invalidation import CacheInvalidation
-import httpx
-from prisma import Prisma
 from litellm._service_logger import ServiceTypes
-from tests.unit.proxy.rust_auth_stores import RustAuthStores
 from litellm.caching.caching import DualCache
-from litellm.types.mcp import MCPTransport
-from litellm.types.mcp_server.mcp_server_manager import MCPServer
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.redis.stores.auth_cache import AuthObject
-from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.proxy._types import (
     LiteLLM_BudgetTable,
-    LiteLLM_TeamMembership,
-    LiteLLM_ProjectTableCachedObj,
     LiteLLM_EndUserTable,
     Litellm_EntityType,
     LiteLLM_OrganizationTable,
+    LiteLLM_ProjectTableCachedObj,
+    LiteLLM_TeamMembership,
     LiteLLM_TeamTable,
     LiteLLM_UserTable,
     LitellmUserRoles,
+    ProxyErrorTypes,
     ProxyException,
     UserAPIKeyAuth,
 )
-from litellm.proxy.utils import PrismaClient
 from litellm.proxy.auth.auth_checks import (
     _team_soft_budget_check,
+    can_agent_call_model,
+    can_customer_access_model,
+    can_key_call_model,
     can_team_access_model,
     check_opaque_inference_controls,
     common_checks,
@@ -62,8 +54,17 @@ from litellm.proxy.auth.auth_checks import (
     is_model_cost_zero,
     virtual_key_soft_budget_check,
 )
-from litellm.proxy.utils import CallInfo, InternalUsageCache, ProxyLogging
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.utils import CallInfo, InternalUsageCache, PrismaClient, ProxyLogging
+from litellm.redis.stores.auth_cache import AuthObject
+from litellm.redis.stores.cache_invalidation import CacheInvalidation
+from litellm.router_api import RouterRegistry
+from litellm.types.mcp import MCPTransport
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
+from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
+from tests.unit.redis.stores.cache_invalidation_double import FakeChannel
 
 
 @pytest.mark.parametrize("container", ["mapping", "list"])
@@ -840,52 +841,6 @@ async def test_can_key_call_model(model, expect_to_work):
         print(e)
 
 
-@pytest.mark.parametrize(
-    "model, expect_to_work",
-    [("openai/gpt-4o", False), ("openai/gpt-4o-mini", True)],
-)
-@pytest.mark.asyncio
-async def test_can_team_call_model(model, expect_to_work):
-
-    from litellm.proxy.auth.auth_checks import model_in_access_group
-
-    llm_model_list = [
-        {
-            "model_name": "openai/*",
-            "litellm_params": {
-                "model": "openai/*",
-                "api_key": "test-api-key",
-            },
-            "model_info": {
-                "id": "e6e7006f83029df40ebc02ddd068890253f4cd3092bcb203d3d8e6f6f606f30f",
-                "db_model": False,
-                "access_groups": ["public-openai-models"],
-            },
-        },
-        {
-            "model_name": "openai/gpt-4o",
-            "litellm_params": {
-                "model": "openai/gpt-4o",
-                "api_key": "test-api-key",
-            },
-            "model_info": {
-                "id": "0cfcd87f2cb12a783a466888d05c6c89df66db23e01cecd75ec0b83aed73c9ad",
-                "db_model": False,
-                "access_groups": ["private-openai-models"],
-            },
-        },
-    ]
-    router = litellm.Router(model_list=llm_model_list)
-
-    args = {
-        "model": model,
-        "team_models": ["public-openai-models"],
-        "llm_router": router,
-    }
-    if expect_to_work:
-        assert model_in_access_group(**args)
-    else:
-        assert not model_in_access_group(**args)
 
 
 @pytest.mark.parametrize(
@@ -984,6 +939,7 @@ def shipped_routing_rules() -> Iterator[None]:
     [
         (["typesafe/*"], "jev-latest", True),
         (["typesafe/*"], "jev-1.14.0", True),
+        (["typesafe/*"], "jev-1.16.0", True),
         (["jev-latest"], "jev-latest", True),
         (["openai/*"], "jev-latest", False),
         (["typesafe/*"], "foo/jev-latest", False),
@@ -1572,6 +1528,724 @@ async def test_can_key_call_model_with_aliases(model, alias_map, expect_to_work)
             )
 
 
+_TEAM_ALIAS: Final = "team-alias"
+_TEAM_ALIAS_TARGET: Final = "openai/model-a"
+_TEAM_MODELS: Final = ("model-x", _TEAM_ALIAS_TARGET)
+
+
+def _deployment(model_name: str, model_info: Mapping[str, object] | None = None) -> dict[str, object]:
+    return {
+        "model_name": model_name,
+        "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "test-api-key"},
+        "model_info": dict(model_info or {}),
+    }
+
+
+def _team_alias_router(
+    extra_deployments: Sequence[dict[str, object]] = (), model_group_alias: Mapping[str, str] | None = None
+) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            _deployment("model-x"),
+            _deployment(_TEAM_ALIAS_TARGET, {"access_groups": ["group-a"]}),
+            *extra_deployments,
+        ],
+        model_group_alias=dict(model_group_alias or {}),
+    )
+
+
+def _team_key(
+    models: Sequence[str],
+    team_models: Sequence[str] = _TEAM_MODELS,
+    team_alias_target: str = _TEAM_ALIAS_TARGET,
+    access_group_ids: Sequence[str] = (),
+) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(
+        token="test-token",
+        team_id="team-1",
+        models=list(models),
+        team_models=list(team_models),
+        team_model_aliases={_TEAM_ALIAS: team_alias_target},
+        access_group_ids=list(access_group_ids),
+    )
+
+
+async def _key_denial(model: str | list[str], key: UserAPIKeyAuth, router: litellm.Router) -> tuple[object, object]:
+    from litellm.proxy.auth.auth_checks import can_key_call_model
+
+    with pytest.raises(ProxyException) as exc_info:
+        await can_key_call_model(model=model, llm_model_list=None, valid_token=key, llm_router=router)
+    return exc_info.value.type, exc_info.value.code
+
+
+@pytest.mark.asyncio
+async def test_can_key_call_model_denies_a_team_alias_like_its_target_when_the_key_models_exclude_both():
+    from litellm.proxy._types import ProxyErrorTypes
+
+    router: Final = _team_alias_router()
+    key: Final = _team_key(models=["model-x"])
+
+    alias_denial: Final = await _key_denial(_TEAM_ALIAS, key, router)
+
+    assert alias_denial == await _key_denial(_TEAM_ALIAS_TARGET, key, router)
+    assert alias_denial[0] == ProxyErrorTypes.key_model_access_denied
+
+
+@pytest.mark.asyncio
+async def test_can_key_call_model_denies_a_model_list_naming_a_team_alias_outside_the_key_models():
+    from litellm.proxy._types import ProxyErrorTypes
+
+    denial: Final = await _key_denial(["model-x", _TEAM_ALIAS], _team_key(models=["model-x"]), _team_alias_router())
+
+    assert denial[0] == ProxyErrorTypes.key_model_access_denied
+
+
+@pytest.mark.parametrize(
+    ("key_models", "team_models"),
+    [
+        ([_TEAM_ALIAS_TARGET], _TEAM_MODELS),
+        ([_TEAM_ALIAS], _TEAM_MODELS),
+        ([], _TEAM_MODELS),
+        (["all-team-models"], ("model-x",)),
+        (["openai/*"], _TEAM_MODELS),
+        (["group-a"], _TEAM_MODELS),
+        (["all-proxy-models"], _TEAM_MODELS),
+    ],
+    ids=["target", "alias-name", "empty", "all-team-models", "wildcard", "access-group", "all-proxy-models"],
+)
+@pytest.mark.asyncio
+async def test_can_key_call_model_allows_a_team_alias_the_key_models_cover(
+    key_models: list[str], team_models: tuple[str, ...]
+):
+    from litellm.proxy.auth.auth_checks import can_key_call_model
+
+    assert (
+        await can_key_call_model(
+            model=_TEAM_ALIAS,
+            llm_model_list=None,
+            valid_token=_team_key(models=key_models, team_models=team_models),
+            llm_router=_team_alias_router(),
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    ("extra_deployments", "model_group_alias", "team_alias_target", "allowed_key_models"),
+    [
+        (
+            [_deployment("model_name_team-1_abc", {"team_id": "team-1", "team_public_model_name": "team-model"})],
+            {},
+            "model_name_team-1_abc",
+            ["team-model"],
+        ),
+        ([], {"group-alias": _TEAM_ALIAS_TARGET}, "group-alias", [_TEAM_ALIAS_TARGET]),
+        ([], {}, "model_name_team-1_deleted", [_TEAM_ALIAS]),
+    ],
+    ids=["team-deployment-target", "router-alias-target", "deleted-team-deployment-target"],
+)
+@pytest.mark.asyncio
+async def test_can_key_call_model_checks_the_team_alias_where_it_dispatches(
+    extra_deployments: list[dict[str, object]],
+    model_group_alias: dict[str, str],
+    team_alias_target: str,
+    allowed_key_models: list[str],
+):
+    from litellm.proxy.auth.auth_checks import can_key_call_model
+
+    router: Final = _team_alias_router(extra_deployments, model_group_alias)
+    allowed_key: Final = _team_key(models=allowed_key_models, team_alias_target=team_alias_target)
+    denied_key: Final = _team_key(models=["model-x"], team_alias_target=team_alias_target)
+
+    assert (
+        await can_key_call_model(model=_TEAM_ALIAS, llm_model_list=None, valid_token=allowed_key, llm_router=router)
+        is True
+    )
+    with pytest.raises(ProxyException):
+        await can_key_call_model(model=_TEAM_ALIAS, llm_model_list=None, valid_token=denied_key, llm_router=router)
+
+
+def _sibling_alias_key(models: Sequence[str]) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(
+        token="test-token",
+        team_id="team-1",
+        models=list(models),
+        team_models=list(_TEAM_MODELS),
+        team_model_aliases={"alias-1": "model_name_team-1_abc", "alias-2": "model_name_team-1_abc"},
+    )
+
+
+def _sibling_alias_router() -> litellm.Router:
+    return _team_alias_router(
+        [_deployment("model_name_team-1_abc", {"team_id": "team-1", "team_public_model_name": "team-model"})]
+    )
+
+
+@pytest.mark.parametrize("key_models", [["alias-1"], ["team-model"], ["model_name_team-1_abc"]])
+@pytest.mark.asyncio
+async def test_can_key_call_model_allows_a_team_alias_by_its_own_name_or_its_target(key_models: list[str]):
+    from litellm.proxy.auth.auth_checks import can_key_call_model
+
+    assert (
+        await can_key_call_model(
+            model="alias-1",
+            llm_model_list=None,
+            valid_token=_sibling_alias_key(key_models),
+            llm_router=_sibling_alias_router(),
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_can_key_call_model_does_not_accept_a_sibling_team_alias_for_the_requested_one():
+    from litellm.proxy._types import ProxyErrorTypes
+
+    denial: Final = await _key_denial("alias-1", _sibling_alias_key(["alias-2"]), _sibling_alias_router())
+
+    assert denial[0] == ProxyErrorTypes.key_model_access_denied
+
+
+@pytest.mark.parametrize(
+    ("model_group_alias", "model_alias_map"),
+    [({_TEAM_ALIAS: "model-x"}, {}), ({}, {_TEAM_ALIAS: "model-x"})],
+    ids=["router-alias", "global-alias"],
+)
+@pytest.mark.asyncio
+async def test_can_key_call_model_ignores_a_proxy_wide_alias_the_team_alias_overrides(
+    monkeypatch: pytest.MonkeyPatch, model_group_alias: dict[str, str], model_alias_map: dict[str, str]
+):
+    from litellm.proxy._types import ProxyErrorTypes
+
+    monkeypatch.setattr(litellm, "model_alias_map", model_alias_map)
+
+    denial: Final = await _key_denial(
+        _TEAM_ALIAS, _team_key(models=["model-x"]), _team_alias_router(model_group_alias=model_group_alias)
+    )
+
+    assert denial[0] == ProxyErrorTypes.key_model_access_denied
+
+
+@pytest.mark.parametrize(
+    ("model_group_alias", "model_alias_map"),
+    [({_TEAM_ALIAS: _TEAM_ALIAS_TARGET}, {}), ({}, {_TEAM_ALIAS: _TEAM_ALIAS_TARGET})],
+    ids=["router-alias", "global-alias"],
+)
+@pytest.mark.asyncio
+async def test_can_key_call_model_checks_the_proxy_wide_alias_a_deleted_team_alias_falls_back_to(
+    monkeypatch: pytest.MonkeyPatch, model_group_alias: dict[str, str], model_alias_map: dict[str, str]
+):
+    from litellm.proxy.auth.auth_checks import can_key_call_model
+
+    monkeypatch.setattr(litellm, "model_alias_map", model_alias_map)
+    router: Final = _team_alias_router(model_group_alias=model_group_alias)
+
+    assert (
+        await can_key_call_model(
+            model=_TEAM_ALIAS,
+            llm_model_list=None,
+            valid_token=_team_key(models=[_TEAM_ALIAS_TARGET], team_alias_target="model_name_team-1_deleted"),
+            llm_router=router,
+        )
+        is True
+    )
+    with pytest.raises(ProxyException):
+        await can_key_call_model(
+            model=_TEAM_ALIAS,
+            llm_model_list=None,
+            valid_token=_team_key(models=["model-x"], team_alias_target="model_name_team-1_deleted"),
+            llm_router=router,
+        )
+
+
+@pytest.mark.parametrize(("group_models", "allowed"), [([_TEAM_ALIAS_TARGET], True), (["model-y"], False)])
+@pytest.mark.asyncio
+async def test_can_key_call_model_access_group_fallback_bounds_a_team_alias(group_models: list[str], allowed: bool):
+    from litellm.proxy._types import LiteLLM_AccessGroupTable
+    from litellm.proxy.auth.auth_checks import cache_access_object, can_key_call_model, delete_cache_access_object
+    from litellm.proxy.proxy_server import user_api_key_cache
+
+    group_id: Final = f"ag-{uuid.uuid4()}"
+    await cache_access_object(
+        access_group_id=group_id,
+        access_group_table=LiteLLM_AccessGroupTable(
+            access_group_id=group_id, access_group_name=group_id, access_model_names=group_models
+        ),
+        user_api_key_cache=user_api_key_cache,
+    )
+    key: Final = _team_key(models=["model-x"], access_group_ids=[group_id])
+    try:
+        if allowed:
+            assert (
+                await can_key_call_model(
+                    model=_TEAM_ALIAS,
+                    llm_model_list=None,
+                    valid_token=key,
+                    llm_router=_team_alias_router(),
+                    prisma_client=MagicMock(spec=PrismaClient),
+                )
+                is True
+            )
+        else:
+            with pytest.raises(ProxyException):
+                await can_key_call_model(
+                    model=_TEAM_ALIAS,
+                    llm_model_list=None,
+                    valid_token=key,
+                    llm_router=_team_alias_router(),
+                    prisma_client=MagicMock(spec=PrismaClient),
+                )
+    finally:
+        await delete_cache_access_object(access_group_id=group_id, user_api_key_cache=user_api_key_cache)
+
+
+@pytest.mark.asyncio
+async def test_can_team_access_model_still_allows_its_own_team_alias():
+    assert (
+        await can_team_access_model(
+            model=_TEAM_ALIAS,
+            team_object=LiteLLM_TeamTable(team_id="team-1", models=["model-x"]),
+            llm_router=_team_alias_router(),
+            team_model_aliases={_TEAM_ALIAS: _TEAM_ALIAS_TARGET},
+        )
+        is True
+    )
+
+
+def _team_config_wildcard(team_id: str, access_group: str) -> dict[str, object]:
+    return {
+        "model_name": "vendor/*",
+        "litellm_params": {"model": "openai/*", "api_key": "test-api-key"},
+        "model_info": {"id": f"vendor-{team_id}", "team_id": team_id, "access_groups": [access_group]},
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_team_model_limit_reads_only_the_config_wildcards_the_team_may_use():
+    router: Final = litellm.Router(
+        model_list=[_team_config_wildcard("team-x", "other-tag"), _team_config_wildcard("team-y", "my-tag")]
+    )
+
+    assert (
+        await can_team_access_model(
+            model="vendor/gpt-4o-mini",
+            team_object=LiteLLM_TeamTable(team_id="team-y", models=["my-tag"]),
+            llm_router=router,
+        )
+        is True
+    )
+    with pytest.raises(ProxyException) as exc_info:
+        await can_team_access_model(
+            model="vendor/gpt-4o-mini",
+            team_object=LiteLLM_TeamTable(team_id="team-x", models=["my-tag"]),
+            llm_router=router,
+        )
+    assert exc_info.value.type == ProxyErrorTypes.team_model_access_denied
+
+
+_TEAM_B_INTERNAL_NAME: Final = "model_name_team-b_1234"
+
+
+def _router_where_team_b_shares_access_groups() -> litellm.Router:
+    def deployment(
+        model_name: str, model_id: str, groups: list[str | int], team_id: str | None = None
+    ) -> dict[str, object]:
+        team_info: Final = {} if team_id is None else {"team_id": team_id, "team_public_model_name": "nova"}
+        return {
+            "model_name": model_name,
+            "litellm_params": {"model": "openai/*" if "*" in model_name else "openai/gpt-5.4-nano", "api_key": "k"},
+            "model_info": {"id": model_id, "access_groups": groups, **team_info},
+        }
+
+    return litellm.Router(
+        model_list=[
+            deployment("nova", "nova-global", ["nova-group"]),
+            deployment(_TEAM_B_INTERNAL_NAME, "nova-team-b", ["nova-group"], team_id="team-b"),
+            deployment("wild/*", "wild-global", ["wild-group"]),
+            deployment("teamwild/*", "wild-team-b", ["wild-group"], team_id="team-b"),
+            deployment("mixed", "mixed-team-b", ["mixed-group"], team_id="team-b"),
+            deployment("mixed", "mixed-global", ["other-group"]),
+            deployment("numbered", "numbered-global", [2024]),
+        ],
+        model_group_alias={"alias-to-internal": _TEAM_B_INTERNAL_NAME, "alias-to-global": "nova"},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_id", "role", "group", "model", "allowed"),
+    [
+        (None, LitellmUserRoles.INTERNAL_USER, "nova-group", "nova", True),
+        (None, LitellmUserRoles.INTERNAL_USER, "nova-group", _TEAM_B_INTERNAL_NAME, False),
+        (None, LitellmUserRoles.INTERNAL_USER, "nova-group", "alias-to-global", True),
+        (None, LitellmUserRoles.INTERNAL_USER, "nova-group", "alias-to-internal", False),
+        (None, LitellmUserRoles.INTERNAL_USER, "wild-group", "wild/gpt-5.4-nano", True),
+        (None, LitellmUserRoles.INTERNAL_USER, "wild-group", "teamwild/gpt-5.4-nano", False),
+        (None, LitellmUserRoles.INTERNAL_USER, "other-group", "mixed", True),
+        (None, LitellmUserRoles.INTERNAL_USER, "mixed-group", "mixed", False),
+        (None, LitellmUserRoles.INTERNAL_USER, "2024", "numbered", True),
+        (None, LitellmUserRoles.PROXY_ADMIN, "nova-group", _TEAM_B_INTERNAL_NAME, True),
+        ("team-b", LitellmUserRoles.INTERNAL_USER, "nova-group", _TEAM_B_INTERNAL_NAME, True),
+        ("team-b", LitellmUserRoles.INTERNAL_USER, "nova-group", "alias-to-internal", True),
+        ("team-b", LitellmUserRoles.INTERNAL_USER, "wild-group", "teamwild/gpt-5.4-nano", True),
+        ("team-b", LitellmUserRoles.INTERNAL_USER, "mixed-group", "mixed", True),
+    ],
+)
+async def test_a_key_access_group_grants_another_teams_deployment_only_to_that_team(
+    team_id: str | None, role: LitellmUserRoles, group: str, model: str, allowed: bool
+):
+    router: Final = _router_where_team_b_shares_access_groups()
+    key: Final = UserAPIKeyAuth(api_key="hashed-key", models=[group], team_id=team_id, user_role=role)
+
+    if allowed:
+        assert await can_key_call_model(model=model, llm_model_list=None, valid_token=key, llm_router=router) is True
+        return
+    with pytest.raises(ProxyException) as exc_info:
+        await can_key_call_model(model=model, llm_model_list=None, valid_token=key, llm_router=router)
+    assert exc_info.value.code == "403"
+    assert exc_info.value.type == ProxyErrorTypes.key_model_access_denied
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("role", "group", "model", "allowed"),
+    [
+        (LitellmUserRoles.INTERNAL_USER, "nova-group", "nova", True),
+        (LitellmUserRoles.INTERNAL_USER, "nova-group", _TEAM_B_INTERNAL_NAME, False),
+        (LitellmUserRoles.INTERNAL_USER, "mixed-group", "mixed", True),
+        (LitellmUserRoles.PROXY_ADMIN, "nova-group", _TEAM_B_INTERNAL_NAME, True),
+    ],
+)
+async def test_a_teamless_key_owners_access_group_grants_another_teams_deployment_only_to_admins(
+    role: LitellmUserRoles, group: str, model: str, allowed: bool
+):
+    router: Final = _router_where_team_b_shares_access_groups()
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": [], "query_string": b""}
+    )
+
+    async def run_common_checks() -> bool:
+        return await common_checks(
+            request_body={"model": model},
+            team_object=None,
+            user_object=LiteLLM_UserTable(user_id="key-owner", models=[group], user_role=role),
+            end_user_object=None,
+            global_proxy_spend=None,
+            general_settings={},
+            route="/v1/chat/completions",
+            llm_router=router,
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+            valid_token=UserAPIKeyAuth(api_key="hashed-key", user_id="key-owner", models=[], user_role=role),
+            request=request,
+            skip_budget_checks=True,
+        )
+
+    if allowed:
+        assert await run_common_checks() is True
+        return
+    with pytest.raises(ProxyException) as exc_info:
+        await run_common_checks()
+    assert exc_info.value.code == "403"
+
+
+@pytest.mark.parametrize(("model", "allowed"), [("nova", True), (_TEAM_B_INTERNAL_NAME, False)])
+def test_a_teamless_end_users_access_group_grants_only_deployments_no_team_owns(model: str, allowed: bool):
+    router: Final = _router_where_team_b_shares_access_groups()
+    end_user: Final = LiteLLM_EndUserTable(user_id="end-user", blocked=False, models=["nova-group"])
+    key: Final = UserAPIKeyAuth(api_key="hashed-key", models=[])
+
+    if allowed:
+        assert can_customer_access_model(model=model, end_user_object=end_user, llm_router=router, valid_token=key)
+        return
+    with pytest.raises(ProxyException) as exc_info:
+        can_customer_access_model(model=model, end_user_object=end_user, llm_router=router, valid_token=key)
+    assert exc_info.value.code == "403"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_id", "model", "allowed"),
+    [(None, "nova", True), (None, _TEAM_B_INTERNAL_NAME, False), ("team-b", _TEAM_B_INTERNAL_NAME, True)],
+)
+async def test_a_managed_agents_access_group_grants_another_teams_deployment_only_to_that_team(
+    team_id: str | None, model: str, allowed: bool
+):
+    from litellm.types.agents import AgentResponse
+
+    agent_key: Final = UserAPIKeyAuth(api_key="hashed-key", models=[], agent_id="agent-1", team_id=team_id)
+    agent_key.managed_agent_policy = AgentResponse(
+        agent_id="agent-1",
+        agent_name="Agent",
+        agent_card_params={},
+        object_permission={"object_permission_id": "grant-1", "models": ["nova-group"]},
+    )
+
+    async def run_agent_check() -> None:
+        await can_agent_call_model(
+            model=model,
+            valid_token=agent_key,
+            llm_router=_router_where_team_b_shares_access_groups(),
+            prisma_client=None,
+            user_api_key_cache=UserApiKeyCache(),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        )
+
+    if allowed:
+        await run_agent_check()
+        return
+    with pytest.raises(ProxyException) as exc_info:
+        await run_agent_check()
+    assert exc_info.value.code == "403"
+
+
+def _router_where_a_team_and_a_global_deployment_share_generated_ids() -> litellm.Router:
+    params: Final = {"model": "openai/gpt-5.4-nano", "api_key": "k"}
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "twin",
+                "litellm_params": dict(params),
+                "model_info": {"team_id": "team-b", "access_groups": ["twin-team"]},
+            },
+            {"model_name": "twin", "litellm_params": dict(params), "model_info": {"access_groups": ["twin-global"]}},
+        ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_teamless_key_keeps_a_global_deployment_that_shares_a_team_deployments_generated_id():
+    key: Final = UserAPIKeyAuth(api_key="hashed-key", models=["twin-team", "twin-global"])
+
+    assert (
+        await can_key_call_model(
+            model="twin",
+            llm_model_list=None,
+            valid_token=key,
+            llm_router=_router_where_a_team_and_a_global_deployment_share_generated_ids(),
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_teamless_users_group_keeps_a_global_deployment_that_shares_a_team_deployments_generated_id():
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": [], "query_string": b""}
+    )
+
+    assert (
+        await common_checks(
+            request_body={"model": "twin"},
+            team_object=None,
+            user_object=LiteLLM_UserTable(user_id="key-owner", models=["twin-team"]),
+            end_user_object=None,
+            global_proxy_spend=None,
+            general_settings={},
+            route="/v1/chat/completions",
+            llm_router=_router_where_a_team_and_a_global_deployment_share_generated_ids(),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+            valid_token=UserAPIKeyAuth(api_key="hashed-key", user_id="key-owner", models=[]),
+            request=request,
+            skip_budget_checks=True,
+        )
+        is True
+    )
+
+
+def _access_window_for_team_x(*, active: bool) -> Mapping[str, object]:
+    now: Final = datetime.now(timezone.utc)
+    start: Final = now - timedelta(hours=1) if active else now + timedelta(hours=2)
+    return {
+        "start": start.strftime("%H:%M"),
+        "end": (start + timedelta(hours=3 if active else 1)).strftime("%H:%M"),
+        "timezone": "UTC",
+        "team_ids": ["team-x"],
+    }
+
+
+def _router_with_a_windowed_global_deployment(
+    *, global_group: str, window_active: bool, with_team_deployment: bool
+) -> litellm.Router:
+    params: Final = {"model": "openai/gpt-5.4-nano", "api_key": "k"}
+    global_row: Final = {
+        "model_name": "reserved",
+        "litellm_params": dict(params),
+        "model_info": {
+            "id": "reserved-global",
+            "access_groups": [global_group],
+            "access_windows": [_access_window_for_team_x(active=window_active)],
+        },
+    }
+    team_row: Final = {
+        "model_name": "reserved",
+        "litellm_params": dict(params),
+        "model_info": {"id": "reserved-team-b", "team_id": "team-b", "access_groups": ["team-group"]},
+    }
+    return litellm.Router(model_list=[global_row, team_row] if with_team_deployment else [global_row])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_team_deployment", [True, False])
+async def test_a_teamless_key_is_left_to_routing_while_another_teams_window_holds_back_the_global_deployment(
+    with_team_deployment: bool,
+):
+    router: Final = _router_with_a_windowed_global_deployment(
+        global_group="team-group", window_active=True, with_team_deployment=with_team_deployment
+    )
+
+    assert (
+        await can_key_call_model(
+            model="reserved",
+            llm_model_list=None,
+            valid_token=UserAPIKeyAuth(api_key="hashed-key", models=["team-group"]),
+            llm_router=router,
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_teamless_keys_group_is_refused_when_an_inactive_window_sits_on_a_global_deployment_outside_it():
+    router: Final = _router_with_a_windowed_global_deployment(
+        global_group="other-group", window_active=False, with_team_deployment=True
+    )
+
+    with pytest.raises(ProxyException) as refused:
+        await can_key_call_model(
+            model="reserved",
+            llm_model_list=None,
+            valid_token=UserAPIKeyAuth(api_key="hashed-key", models=["team-group"]),
+            llm_router=router,
+        )
+
+    assert refused.value.code == "403"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("window_active", [True, False])
+async def test_a_teamless_users_group_is_left_to_routing_while_a_window_holds_back_a_global_deployment_outside_it(
+    window_active: bool,
+):
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": [], "query_string": b""}
+    )
+
+    assert (
+        await common_checks(
+            request_body={"model": "reserved"},
+            team_object=None,
+            user_object=LiteLLM_UserTable(user_id="key-owner", models=["team-group"]),
+            end_user_object=None,
+            global_proxy_spend=None,
+            general_settings={},
+            route="/v1/chat/completions",
+            llm_router=_router_with_a_windowed_global_deployment(
+                global_group="other-group", window_active=window_active, with_team_deployment=True
+            ),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+            valid_token=UserAPIKeyAuth(api_key="hashed-key", user_id="key-owner", models=[]),
+            request=request,
+            skip_budget_checks=True,
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_teamless_key_is_left_to_routing_when_routing_finds_no_deployment_for_the_name():
+    windowed_team_row: Final = {
+        "model_name": "reserved",
+        "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "k"},
+        "model_info": {
+            "id": "reserved-team-b",
+            "team_id": "team-b",
+            "access_groups": ["team-group"],
+            "access_windows": [_access_window_for_team_x(active=True)],
+        },
+    }
+
+    assert (
+        await can_key_call_model(
+            model="reserved",
+            llm_model_list=None,
+            valid_token=UserAPIKeyAuth(api_key="hashed-key", models=["team-group"]),
+            llm_router=litellm.Router(model_list=[windowed_team_row]),
+        )
+        is True
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _RegistryRejectingRoutingRequests:
+    wrapped: RouterRegistry
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self.wrapped, name)
+
+    def deployments(self, model_name: str, *, source: str = "group", **query: object) -> object:
+        if source == "routable":
+            raise litellm.BadRequestError(message="Invalid router request fields", model=model_name, llm_provider="")
+        return self.wrapped.deployments(model_name, source=source, **query)
+
+
+@dataclass(frozen=True, slots=True)
+class _RouterRejectingRoutingRequests:
+    router: litellm.Router
+
+    def registry(self) -> _RegistryRejectingRoutingRequests:
+        return _RegistryRejectingRoutingRequests(self.router.registry())
+
+
+@pytest.mark.asyncio
+async def test_a_teamless_key_is_left_to_routing_when_the_router_rejects_the_request_fields():
+    assert (
+        await can_key_call_model(
+            model=_TEAM_B_INTERNAL_NAME,
+            llm_model_list=None,
+            valid_token=UserAPIKeyAuth(api_key="hashed-key", models=["nova-group"]),
+            llm_router=_RouterRejectingRoutingRequests(_router_where_team_b_shares_access_groups()),
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "allowed"), [("nova", True), (_TEAM_B_INTERNAL_NAME, False)])
+async def test_a_teamless_keys_access_group_ids_grant_only_deployments_no_team_owns(model: str, allowed: bool):
+    from litellm.proxy._types import LiteLLM_AccessGroupTable
+    from litellm.proxy.auth.auth_checks import cache_access_object, delete_cache_access_object
+    from litellm.proxy.proxy_server import user_api_key_cache
+
+    group_id: Final = f"ag-{uuid.uuid4()}"
+    await cache_access_object(
+        access_group_id=group_id,
+        access_group_table=LiteLLM_AccessGroupTable(
+            access_group_id=group_id, access_group_name=group_id, access_model_names=["nova-group"]
+        ),
+        user_api_key_cache=user_api_key_cache,
+    )
+    key: Final = UserAPIKeyAuth(api_key="hashed-key", models=["other-model"], access_group_ids=[group_id])
+
+    async def run_key_check() -> bool:
+        return await can_key_call_model(
+            model=model,
+            llm_model_list=None,
+            valid_token=key,
+            llm_router=_router_where_team_b_shares_access_groups(),
+            prisma_client=MagicMock(spec=PrismaClient),
+        )
+
+    try:
+        if allowed:
+            assert await run_key_check() is True
+            return
+        with pytest.raises(ProxyException) as refused:
+            await run_key_check()
+        assert refused.value.code == "403"
+    finally:
+        await delete_cache_access_object(access_group_id=group_id, user_api_key_cache=user_api_key_cache)
+
+
 # ---------------------------------------------------------------------------
 # Access group cache helpers (_cache_access_object, _delete_cache_access_object)
 # ---------------------------------------------------------------------------
@@ -1621,6 +2295,30 @@ async def test_delete_cache_access_object():
     await delete_cache_access_object(access_group_id=ag_id, user_api_key_cache=cache)
     cached = await cache.async_get_cache(key=AuthObject.access_group(ag_id))
     assert cached is None
+
+
+@pytest.mark.asyncio
+async def test_delete_cache_access_object_drops_the_group_on_a_peer_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_AccessGroupTable
+    from litellm.proxy.auth.auth_checks import delete_cache_access_object
+    from tests.unit.redis.stores.cache_invalidation_double import Worker, channel
+
+    handling: Final = UserApiKeyCache()
+    peer: Final = UserApiKeyCache()
+    key: Final = AuthObject.access_group("ag-peer")
+    for cache in (handling, peer):
+        await cache.async_set_cache(
+            key=key, value=LiteLLM_AccessGroupTable(access_group_id="ag-peer", access_group_name="peer"), ttl=60
+        )
+    invalidation, fake = channel(Worker(peer))
+    monkeypatch.setattr(proxy_server.proxy_config, "cache_invalidation", invalidation)
+
+    await delete_cache_access_object(access_group_id="ag-peer", user_api_key_cache=handling)
+
+    assert fake.published == [(key.key, None, None)]
+    assert await handling.async_get_cache(key=key) is None
+    assert await peer.async_get_cache(key=key) is None
 
 
 # ---------------------------------------------------------------------------
@@ -1753,6 +2451,79 @@ async def test_can_team_access_model_access_group_ids_denied():
                 llm_router=None,
                 team_model_aliases=None,
             )
+
+
+def _router_with_one_shared_name_per_team_tag() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "dup-name",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "fake"},
+                "model_info": {"id": f"dup-name-{team_id}", "access_groups": [tag], "team_id": team_id},
+            }
+            for team_id, tag in (("team-x", "other-tag"), ("team-y", "my-tag"))
+        ],
+        model_group_alias={"dup-alias": "dup-name"},
+    )
+
+
+@pytest.mark.parametrize("model", ["dup-name", "dup-alias"])
+@pytest.mark.asyncio
+async def test_can_team_access_model_denies_alias_when_only_another_teams_deployment_has_the_tag(model: str) -> None:
+    team_object: Final = LiteLLM_TeamTable(team_id="team-x", models=["my-tag"])
+
+    with pytest.raises(ProxyException) as denied:
+        await can_team_access_model(
+            model=model,
+            team_object=team_object,
+            llm_router=_router_with_one_shared_name_per_team_tag(),
+        )
+
+    assert denied.value.type == ProxyErrorTypes.team_model_access_denied
+
+
+@pytest.mark.parametrize("model", ["dup-name", "dup-alias"])
+@pytest.mark.asyncio
+async def test_can_team_access_model_allows_alias_when_the_teams_own_deployment_has_the_tag(model: str) -> None:
+    team_object: Final = LiteLLM_TeamTable(team_id="team-y", models=["my-tag"])
+
+    assert (
+        await can_team_access_model(
+            model=model,
+            team_object=team_object,
+            llm_router=_router_with_one_shared_name_per_team_tag(),
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize("model", ["another-teams-model", "openai/alias-to-another-teams-model"])
+@pytest.mark.asyncio
+async def test_can_team_access_model_denies_alias_to_another_teams_model_despite_a_wildcard_tag(model: str) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "fake"},
+                "model_info": {"id": "wildcard", "access_groups": ["wildcard-tag"]},
+            },
+            {
+                "model_name": "another-teams-model",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "fake"},
+                "model_info": {"id": "another-teams", "access_groups": ["other-tag"], "team_id": "team-x"},
+            },
+        ],
+        model_group_alias={"openai/alias-to-another-teams-model": "another-teams-model"},
+    )
+
+    with pytest.raises(ProxyException) as denied:
+        await can_team_access_model(
+            model=model,
+            team_object=LiteLLM_TeamTable(team_id="team-y", models=["wildcard-tag"]),
+            llm_router=router,
+        )
+
+    assert denied.value.type == ProxyErrorTypes.team_model_access_denied
 
 
 # ---------------------------------------------------------------------------

@@ -49,16 +49,21 @@ fn every_messages_provider_retries_like_the_python_base_config(
             let mut body = table["request"].clone();
             body["thinking"] = case["thinking"].clone();
             let status = u16::try_from(case["status"].as_u64().unwrap()).unwrap();
+            let final_retry = case["final_retry"].as_bool().unwrap_or(false);
             let expected = case["retried"].as_bool().unwrap().then(|| {
                 if case["stripped"].as_bool().unwrap() {
+                    let mut stripped = table["stripped_request"].clone();
+                    stripped["thinking"] = case["thinking"].clone();
                     RetriedRequest {
                         reasons: vec![RetryReason::ThinkingSignature],
-                        body: table["stripped_request"].clone(),
+                        body: stripped,
+                        recovered_error: None,
                     }
                 } else {
                     RetriedRequest {
                         reasons: Vec::new(),
                         body: body.clone(),
+                        recovered_error: None,
                     }
                 }
             });
@@ -66,7 +71,10 @@ fn every_messages_provider_retries_like_the_python_base_config(
                 status,
                 case["error_text"].as_str().unwrap(),
                 &body,
-                &MessagesTransformContext::default(),
+                &MessagesTransformContext {
+                    final_http_error_retry: final_retry,
+                    ..MessagesTransformContext::default()
+                },
             ) != expected
         })
         .map(|case| case["name"].as_str().unwrap())
@@ -109,7 +117,9 @@ fn every_messages_provider_drops_rejected_strict_tools_like_the_python_base_conf
                 let mut reasons = Vec::new();
                 let mut expected = if case["stripped"].as_bool().unwrap() {
                     reasons.push(RetryReason::ThinkingSignature);
-                    replay["stripped_request"].clone()
+                    let mut stripped = replay["stripped_request"].clone();
+                    stripped["thinking"] = case["thinking"].clone();
+                    stripped
                 } else {
                     body.clone()
                 };
@@ -124,6 +134,7 @@ fn every_messages_provider_drops_rejected_strict_tools_like_the_python_base_conf
                 RetriedRequest {
                     reasons,
                     body: expected,
+                    recovered_error: None,
                 }
             });
             config.retry_after_http_error(
@@ -192,6 +203,7 @@ fn every_messages_provider_keeps_thinking_for_a_clear_thinking_edit_like_the_pyt
                 .then_some(RetriedRequest {
                     reasons: vec![RetryReason::ThinkingSignature],
                     body: expected,
+                    recovered_error: None,
                 })
         })
         .map(|case| case["name"].as_str().unwrap())
@@ -237,8 +249,9 @@ fn every_messages_provider_renames_rejected_tool_use_ids_like_the_python_base_co
                 let mut renamed = body.clone();
                 renamed["messages"] = table["renamed_messages"].clone();
                 RetriedRequest {
-                    reasons: Vec::new(),
+                    reasons: vec![RetryReason::ToolUseIdRename],
                     body: renamed,
+                    recovered_error: None,
                 }
             });
             config.retry_after_http_error(

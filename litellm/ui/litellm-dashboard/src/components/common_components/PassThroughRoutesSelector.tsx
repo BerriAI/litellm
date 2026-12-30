@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { MultiSelect, type MultiSelectOption } from "@/components/shared/MultiSelect";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { getPassThroughEndpointsCall } from "../networking";
 import i18n from "@/i18n/i18n";
 
@@ -34,12 +35,14 @@ const PassThroughRoutesSelector: React.FC<PassThroughRoutesSelectorProps> = ({
   teamId,
 }) => {
   const { t } = useTranslation();
+  const unavailable = Boolean(useControlPlane());
+  const unavailableId = useId();
   const [passThroughRoutes, setPassThroughRoutes] = useState<MultiSelectOption[]>([]);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
     const fetchPassThroughRoutes = async () => {
-      if (!accessToken) return;
+      if (!accessToken || unavailable) return;
 
       setLoading(true);
       try {
@@ -55,20 +58,28 @@ const PassThroughRoutesSelector: React.FC<PassThroughRoutesSelectorProps> = ({
     };
 
     fetchPassThroughRoutes();
-  }, [accessToken, teamId]);
+  }, [accessToken, teamId, unavailable]);
 
   return (
-    <MultiSelect
-      options={passThroughRoutes}
-      value={value}
-      onValueChange={(routes) => onChange?.(routes)}
-      placeholder={placeholder}
-      emptyText={t("passThroughRoutesSelector.empty")}
-      loading={loading}
-      allowCustomValues
-      disabled={disabled}
-      className={className}
-    />
+    <>
+      <MultiSelect
+        aria-describedby={unavailable ? unavailableId : undefined}
+        options={passThroughRoutes}
+        value={value}
+        onValueChange={(routes) => onChange?.(routes)}
+        placeholder={placeholder}
+        emptyText={t("passThroughRoutesSelector.empty")}
+        loading={loading}
+        allowCustomValues
+        disabled={disabled || unavailable}
+        className={className}
+      />
+      {unavailable && (
+        <p id={unavailableId} className="text-sm text-muted-foreground">
+          {t("controlPlane.actionUnavailable")}
+        </p>
+      )}
+    </>
   );
 };
 

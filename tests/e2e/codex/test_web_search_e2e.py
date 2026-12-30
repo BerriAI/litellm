@@ -9,7 +9,11 @@ from codex.setups import ModelSetup, require_feature, with_expected_failures
 pytestmark = pytest.mark.e2e
 
 LIVE_WEB_SEARCH: Final = ("--config", 'web_search="live"')
-IDENTITY_MAY_NOT_SEARCH: Final = "not authorized for this identity"
+IDENTITY_MAY_NOT_SEARCH: Final = (
+    "not authorized for this identity",
+    "Access denied for action bedrock-websearch:",
+    '"code": "access_denied"',
+)
 SETUPS_WITHOUT_WEB_SEARCH: Final = with_expected_failures(
     {
         "bedrock_runtime": (
@@ -33,7 +37,7 @@ class TestCodexWebSearch:
             cwd=codex.new_workspace(files={}),
             flags=LIVE_WEB_SEARCH,
         )
-        if any(IDENTITY_MAY_NOT_SEARCH in error.message for error in run.errors):
+        if any(denial in error.message for error in run.errors for denial in IDENTITY_MAY_NOT_SEARCH):
             pytest.skip("The gateway's AWS identity lacks the bedrock-websearch:InvokeSearch permission.")
         assert run.exit_code == 0, run
         require_feature(run.web_searches > 0, run)

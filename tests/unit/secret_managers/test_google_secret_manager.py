@@ -2,7 +2,9 @@ import asyncio
 import base64
 import binascii
 import json
+import threading
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Final
 
@@ -566,3 +568,47 @@ def test_get_secret_returns_none_when_the_response_is_unusable_and_the_environme
     respx.get(ACCESS_URL).mock(return_value=_access_response(body))
 
     assert get_secret(SECRET_NAME) is None
+
+
+@respx.mock
+def test_a_read_that_started_before_a_secret_was_forgotten_does_not_cache_the_old_value(
+    manager: GoogleSecretManager,
+) -> None:
+    release, first_request = threading.Event(), threading.Event()
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if first_request.is_set():
+            return _access_response({"payload": {"data": base64.b64encode(b"after-rotation").decode("ascii")}})
+        first_request.set()
+        release.wait(timeout=5)
+        return _access_response({"payload": {"data": base64.b64encode(b"before-rotation").decode("ascii")}})
+
+    respx.get(ACCESS_URL).mock(side_effect=answer)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        in_flight = pool.submit(manager.get_secret_from_google_secret_manager, SECRET_NAME)
+        assert first_request.wait(timeout=5), "the first read never reached Google"
+        manager.forget_cached_secret(SECRET_NAME)
+        release.set()
+        old_read = in_flight.result(timeout=5)
+
+    assert (old_read, manager.get_secret_from_google_secret_manager(SECRET_NAME)) == (
+        "before-rotation",
+        "after-rotation",
+    )
+
+
+@respx.mock
+def test_a_forgotten_secret_is_read_from_google_again(manager: GoogleSecretManager) -> None:
+    route: Final = respx.get(ACCESS_URL).mock(
+        side_effect=[
+            _access_response({"payload": {"data": base64.b64encode(b"before-rotation").decode("ascii")}}),
+            _access_response({"payload": {"data": base64.b64encode(b"after-rotation").decode("ascii")}}),
+        ]
+    )
+
+    first: Final = manager.get_secret_from_google_secret_manager(SECRET_NAME)
+    cached: Final = manager.get_secret_from_google_secret_manager(SECRET_NAME)
+    manager.forget_cached_secret(SECRET_NAME)
+    reread: Final = manager.get_secret_from_google_secret_manager(SECRET_NAME)
+
+    assert (first, cached, reread, route.call_count) == ("before-rotation", "before-rotation", "after-rotation", 2)

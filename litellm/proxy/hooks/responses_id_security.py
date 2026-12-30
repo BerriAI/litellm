@@ -62,6 +62,12 @@ _UNMANAGED_RESPONSE_ID_DETAIL: Final = (
 _PROXY_ADMIN_ROLES: Final = frozenset({LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN.value})
 
 
+def _response_owner_id(user_api_key_dict: "UserAPIKeyAuth") -> str | None:
+    if user_api_key_dict.user_id == "":
+        return resolve_resource_owner_id(user_api_key_dict.model_copy(update={"user_id": None}))
+    return resolve_resource_owner_id(user_api_key_dict)
+
+
 def _proxy_general_settings() -> Mapping[str, object]:
     from litellm.proxy.proxy_server import general_settings
 
@@ -282,7 +288,7 @@ class ResponsesIDSecurity(CustomLogger):
                 return True
             raise HTTPException(status_code=403, detail="Forbidden. This response id has no associated owner")
 
-        if response_id_user_id and response_id_user_id != resolve_resource_owner_id(user_api_key_dict):
+        if response_id_user_id and response_id_user_id != _response_owner_id(user_api_key_dict):
             if general_settings.get("disable_responses_id_security", False):
                 verbose_proxy_logger.debug(
                     "Responses ID Security is disabled. User %s is accessing response id %s which is not associated with them.",
@@ -400,7 +406,7 @@ class ResponsesIDSecurity(CustomLogger):
 
             managed_id: Final = SpecialEnums.LITELLM_MANAGED_RESPONSE_API_RESPONSE_ID_COMPLETE_STR.value.format(
                 original_id,
-                resolve_resource_owner_id(user_api_key_dict) or "",
+                _response_owner_id(user_api_key_dict) or "",
                 user_api_key_dict.team_id or "",
             )
             encrypted_id: Final = f"resp_{encrypt_value_helper(value=managed_id)}"

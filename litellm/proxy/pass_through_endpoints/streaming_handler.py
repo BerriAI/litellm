@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from typing import Final, Literal, Protocol
 
 import httpx
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.asyncify import asyncify
@@ -34,6 +34,9 @@ from .background_response_creator import (
 )
 from .llm_provider_handlers.anthropic_passthrough_logging_handler import (
     AnthropicPassthroughLoggingHandler,
+)
+from .llm_provider_handlers.fal_ai_passthrough_logging_handler import (
+    FalAIPassthroughLoggingHandler,
 )
 from .llm_provider_handlers.gemini_passthrough_logging_handler import (
     GeminiPassthroughLoggingHandler,
@@ -93,6 +96,13 @@ def _interactions_provider(
     return VertexPassthroughLoggingHandler.interactions_provider(
         url_route, _custom_llm_provider_of(litellm_logging_obj)
     )
+
+
+def _fal_ai_response_body(raw_bytes: Sequence[bytes]) -> Mapping[str, object] | None:
+    try:
+        return _REQUEST_FIELDS.validate_json(b"".join(raw_bytes))
+    except ValidationError:
+        return None
 
 
 class PassThroughStreamingHandler:
@@ -403,6 +413,20 @@ class PassThroughStreamingHandler:
         start_time: datetime,
     ) -> None:
         if response.status_code >= 400 or not raw_bytes:
+            return
+        custom_llm_provider: Final = _custom_llm_provider_of(litellm_logging_obj)
+        if FalAIPassthroughLoggingHandler.is_fal_ai_route(url_route, custom_llm_provider):
+            if response.request.method != "POST":
+                return
+            GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
+                async_coroutine=passthrough_success_handler_obj.register_fal_ai_job(
+                    create_request=response.request,
+                    response_body=_fal_ai_response_body(raw_bytes),
+                    logging_obj=litellm_logging_obj,
+                    start_time=start_time,
+                    custom_llm_provider=custom_llm_provider,
+                )
+            )
             return
         if not (
             OpenAIPassthroughLoggingHandler.creates_in_background(url_route, request_body)
@@ -763,6 +787,16 @@ class PassThroughStreamingHandler:
             kwargs = (  # rebind-ok: branch bind in shared if/elif dispatch
                 interactions_logging_result[1]
             )
+        elif FalAIPassthroughLoggingHandler.is_fal_ai_route(url_route, _custom_llm_provider_of(litellm_logging_obj)):
+            fal_ai_handler_result: Final = FalAIPassthroughLoggingHandler().fal_ai_passthrough_handler(
+                response_body=_fal_ai_response_body(raw_bytes) or {},
+                request_body=request_body,
+                logging_obj=litellm_logging_obj,
+                url_route=url_route,
+                kwargs=kwargs,
+            )
+            standard_logging_response_object = fal_ai_handler_result["result"]  # rebind-ok: elif-chain
+            kwargs = _REQUEST_FIELDS.validate_python(fal_ai_handler_result["kwargs"])  # rebind-ok: elif-chain
 
         if standard_logging_response_object is None:
             standard_logging_response_object = StandardPassThroughResponseObject(

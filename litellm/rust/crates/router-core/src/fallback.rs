@@ -7,7 +7,7 @@
 //! bare names (`"claude"`, a chain for every group) and, in a client-side list, dict targets
 //! (`{"model": "x", "messages": [...]}`), which override request params for their attempt.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use std::collections::BTreeMap;
@@ -59,10 +59,11 @@ impl From<Vec<Value>> for Fallbacks {
 }
 
 /// One target of a chain: a group name, or a dict target that also overrides request params.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, veil::Redact)]
+#[serde(untagged)]
 pub enum FallbackTarget {
     Name(String),
-    Params(Map<String, Value>),
+    Params(#[redact(with = "[REDACTED]")] Map<String, Value>),
 }
 
 impl FallbackTarget {
@@ -105,6 +106,11 @@ impl FallbackTarget {
     }
 
     /// The params a dict target merges into the request (`kwargs.update(target)`).
+    /// `_target_order` of a dict target: the order level of its group the hop picks from.
+    pub fn target_order(&self) -> Option<i64> {
+        self.params()?.get("_target_order")?.as_i64()
+    }
+
     pub fn params(&self) -> Option<&Map<String, Value>> {
         match self {
             Self::Params(dict) => Some(dict),
@@ -313,6 +319,14 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[rstest]
+    fn debug_output_hides_the_params_of_a_dict_target() {
+        let target = json!({"model": "b", "api_key": "credential-value"});
+        let debug = format!("{:?}", FallbackTarget::of(&target).unwrap());
+        assert!(!debug.contains("credential-value"), "{debug}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+    }
 
     #[rstest]
     #[case::an_int(json!({"model": 5}), true)]

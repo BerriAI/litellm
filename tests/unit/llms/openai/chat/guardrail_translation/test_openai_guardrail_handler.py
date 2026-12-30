@@ -25,6 +25,7 @@ from litellm.types.llms.openai import ChatCompletionToolCallChunk
 from litellm.types.responses.main import build_web_search_call
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
+    ChoiceLogprobs,
     Choices,
     Delta,
     Function,
@@ -34,6 +35,39 @@ from litellm.types.utils import (
     ModelResponseStream,
     StreamingChoices,
 )
+
+
+def _token_logprobs(token: str, alternatives: tuple[str, ...] = ()) -> ChoiceLogprobs:
+    return ChoiceLogprobs.model_validate(
+        {
+            "content": [
+                {
+                    "token": token,
+                    "logprob": -0.1,
+                    "top_logprobs": [{"token": alternative, "logprob": -2.0} for alternative in alternatives],
+                }
+            ]
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_output_guardrail_drops_logprobs_of_a_rewritten_choice_and_unscanned_alternatives_of_the_rest():
+    response = ModelResponse(
+        choices=[
+            Choices(index=0, message=Message(content="secret"), logprobs=_token_logprobs("secret", ("hidden",))),
+            Choices(index=1, message=Message(content="KEPT"), logprobs=_token_logprobs("KEPT", ("hidden",))),
+            Choices(index=2, message=Message(content="RAW"), logprobs={"tokens": ["RAW"], "alternatives": ["hidden"]}),
+        ]
+    )
+
+    await OpenAIChatCompletionsHandler().process_output_response(response, MockGuardrail(guardrail_name="test"))
+
+    assert [(choice.message.content, choice.logprobs) for choice in response.choices] == [
+        ("SECRET", None),
+        ("KEPT", _token_logprobs("KEPT")),
+        ("RAW", None),
+    ]
 
 
 class MockGuardrail(CustomGuardrail):
@@ -161,12 +195,13 @@ def _tool_call_ids_names_and_arguments(
     tool_calls: Iterable[ChatCompletionToolCallChunk],
 ) -> list[tuple[str | None, str | None, str]]:
     return [
-        (tool_call["id"], tool_call["function"]["name"], tool_call["function"]["arguments"])
-        for tool_call in tool_calls
+        (tool_call["id"], tool_call["function"]["name"], tool_call["function"]["arguments"]) for tool_call in tool_calls
     ]
 
 
-def _hosted_web_call_inputs(web_search_calls: Iterable[ResponseFunctionWebSearch]) -> list[tuple[str, str, Optional[str]]]:
+def _hosted_web_call_inputs(
+    web_search_calls: Iterable[ResponseFunctionWebSearch],
+) -> list[tuple[str, str, Optional[str]]]:
     return [
         (call.id, call.status, call.action.query if call.action.type == "search" else call.action.url)
         for call in web_search_calls
@@ -252,9 +287,7 @@ class TestOpenAIChatCompletionsHandlerToolsInput:
         tool = guardrail.last_inputs["tools"][0]
         assert tool["type"] == "function"
         assert tool["function"]["name"] == "get_weather"
-        assert (
-            tool["function"]["description"] == "Get the current weather in a location"
-        )
+        assert tool["function"]["description"] == "Get the current weather in a location"
         assert "parameters" in tool["function"]
 
     @pytest.mark.asyncio
@@ -309,10 +342,7 @@ class TestOpenAIChatCompletionsHandlerToolsInput:
 
         assert guardrail.last_inputs is not None
         # tools should not be in inputs if not provided
-        assert (
-            "tools" not in guardrail.last_inputs
-            or guardrail.last_inputs.get("tools") is None
-        )
+        assert "tools" not in guardrail.last_inputs or guardrail.last_inputs.get("tools") is None
 
     @pytest.mark.asyncio
     async def test_tools_and_tool_calls_both_passed(self):
@@ -384,9 +414,7 @@ class TestOpenAIChatCompletionsHandlerToolCallsInput:
                             "type": "function",
                             "function": {
                                 "name": "get_weather",
-                                "arguments": json.dumps(
-                                    {"location": "San Francisco", "unit": "celsius"}
-                                ),
+                                "arguments": json.dumps({"location": "San Francisco", "unit": "celsius"}),
                             },
                         }
                     ],
@@ -460,10 +488,7 @@ class TestOpenAIChatCompletionsHandlerToolCallsInput:
 
         # Should have 1 tool call
         assert len(guardrail.last_inputs["tool_calls"]) == 1
-        assert (
-            guardrail.last_inputs["tool_calls"][0]["function"]["name"]
-            == "get_current_weather"
-        )
+        assert guardrail.last_inputs["tool_calls"][0]["function"]["name"] == "get_current_weather"
 
         # Verify text content was modified
         assert data["messages"][0]["content"] == "WHAT'S THE WEATHER?"
@@ -604,7 +629,6 @@ class TestOpenAIChatCompletionsHandlerToolCallsInput:
         assert data["messages"][1]["content"] == "HI THERE!"
 
 
-
 class TestOpenAIChatCompletionsHandlerToolCallsOutput:
     """Test output processing with tool calls"""
 
@@ -684,9 +708,7 @@ class TestOpenAIChatCompletionsHandlerToolCallsOutput:
                                 type="function",
                                 function=Function(
                                     name="web_search",
-                                    arguments=json.dumps(
-                                        {"keywords": "litellm documentation"}
-                                    ),
+                                    arguments=json.dumps({"keywords": "litellm documentation"}),
                                 ),
                             )
                         ],
@@ -709,9 +731,7 @@ class TestOpenAIChatCompletionsHandlerToolCallsOutput:
         assert len(guardrail.last_inputs["tool_calls"]) == 1
 
         # Verify both were modified
-        assert (
-            response.choices[0].message.content == "I'LL SEARCH FOR THAT INFORMATION."
-        )
+        assert response.choices[0].message.content == "I'LL SEARCH FOR THAT INFORMATION."
         response_tool_call = response.choices[0].message.tool_calls[0]
         args = json.loads(response_tool_call.function.arguments)
         assert args["keywords"] == "LITELLM DOCUMENTATION"
@@ -901,9 +921,7 @@ class TestOpenAIChatCompletionsHandlerToolCallsOutput:
                             ChatCompletionMessageToolCall(
                                 id="call_email",
                                 type="function",
-                                function=Function(
-                                    name="send_email", arguments=original
-                                ),
+                                function=Function(name="send_email", arguments=original),
                             )
                         ],
                     ),
@@ -941,16 +959,12 @@ class TestOpenAIChatCompletionsHandlerToolCallsOutput:
                             ChatCompletionMessageToolCall(
                                 id="call_1",
                                 type="function",
-                                function=Function(
-                                    name="send_email", arguments=first_args
-                                ),
+                                function=Function(name="send_email", arguments=first_args),
                             ),
                             ChatCompletionMessageToolCall(
                                 id="call_2",
                                 type="function",
-                                function=Function(
-                                    name="send_email", arguments=second_args
-                                ),
+                                function=Function(name="send_email", arguments=second_args),
                             ),
                         ],
                     ),
@@ -1339,6 +1353,42 @@ class TestOpenAIChatCompletionsHandlerStreamingOutput:
         assert chunks[1].choices[0].delta.content in (None, "")
         assert chunks[1].choices[0].finish_reason == "stop"
 
+    @pytest.mark.asyncio
+    async def test_deliver_ended_stream_rewrites_drops_logprobs_of_the_rewritten_choice(self):
+        handler = OpenAIChatCompletionsHandler()
+        chunks = [
+            ModelResponseStream(
+                id="chatcmpl-123",
+                created=1234567890,
+                model="gpt-4",
+                choices=[
+                    StreamingChoices(index=index, delta=Delta(content=text), logprobs=_token_logprobs(text)),
+                ],
+            )
+            for index, text in ((0, "Hello"), (1, "KEPT"), (0, " world"))
+        ] + [
+            ModelResponseStream(
+                id="chatcmpl-123",
+                created=1234567890,
+                model="gpt-4",
+                choices=[StreamingChoices(index=index, delta=Delta(), finish_reason="stop")],
+            )
+            for index in (0, 1)
+        ]
+
+        await handler.process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=MockGuardrail(guardrail_name="test"),
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert [(c.choices[0].index, c.choices[0].delta.content, c.choices[0].logprobs) for c in chunks[:3]] == [
+            (0, "HELLO WORLD", None),
+            (1, "KEPT", _token_logprobs("KEPT")),
+            (0, "", None),
+        ]
+
     @staticmethod
     def _ended_tool_call_stream_chunks() -> list:
         from litellm.types.utils import (
@@ -1396,6 +1446,39 @@ class TestOpenAIChatCompletionsHandlerStreamingOutput:
         assert fragments[0][0].id == "call_1"
         assert chunks[3].choices[0].delta.tool_calls is None
         assert chunks[3].choices[0].finish_reason == "tool_calls"
+
+    @pytest.mark.asyncio
+    async def test_deliver_ended_stream_rewrites_reaches_each_parallel_tool_call_sent_on_one_index(self):
+        from litellm.types.utils import ChatCompletionDeltaToolCall, Function
+
+        handler = OpenAIChatCompletionsHandler()
+        template = self._ended_tool_call_stream_chunks()
+        chunks = [
+            template[0].model_copy(deep=True),
+            template[0].model_copy(deep=True),
+            template[3],
+        ]
+        for chunk, (call_id, fruit) in zip(chunks, (("call_1", "persimmon"), ("call_2", "quince"))):
+            chunk.choices[0].delta.tool_calls = [
+                ChatCompletionDeltaToolCall(
+                    id=call_id,
+                    index=0,
+                    type="function",
+                    function=Function(name="lookup_fruit", arguments=f'{{"fruit": "{fruit}"}}'),
+                )
+            ]
+
+        await handler.process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=MockGuardrail(guardrail_name="test"),
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert [
+            (chunk.choices[0].delta.tool_calls[0].id, chunk.choices[0].delta.tool_calls[0].function.arguments)
+            for chunk in chunks[:2]
+        ] == [("call_1", '{"fruit": "PERSIMMON"}'), ("call_2", '{"fruit": "QUINCE"}')]
 
     @pytest.mark.asyncio
     async def test_deliver_ended_stream_rewrites_writes_tool_call_name_back_into_chunks(self):
@@ -1738,9 +1821,10 @@ class TestOpenAIChatCompletionsHandlerStreamingOutput:
                 choices=[StreamingChoices(index=0, delta=delta, finish_reason=finish_reason)],
             )
 
-        search: Final = (
-            {**_server_tool_call("srvtoolu_01Search", "web_search", {"query": "jane@example.com"}), "index": 0}
-        )
+        search: Final = {
+            **_server_tool_call("srvtoolu_01Search", "web_search", {"query": "jane@example.com"}),
+            "index": 0,
+        }
         return [
             chunk(Delta(content="Searching")),
             chunk(Delta(content=None, provider_specific_fields={"server_tool_calls": [search]})),
@@ -2674,9 +2758,7 @@ class TestCheckStreamingHasEnded:
 
         handler = OpenAIChatCompletionsHandler()
         chunks = [
-            ModelResponseStream(
-                choices=[StreamingChoices(index=0, delta=Delta(content=None), finish_reason="stop")]
-            )
+            ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content=None), finish_reason="stop")])
         ]
         assert handler._check_streaming_has_ended(chunks) is True
 
@@ -2990,6 +3072,143 @@ class TestRefusalText:
         )
 
         assert chunk.choices[0].delta.refusal == "write to <EMAIL>"
+
+
+class TestJsonModePreambleText:
+    @staticmethod
+    def _response(
+        content: str | None = '{"answer": 42}',
+        preamble: str = "Let me check alice@example.com first.",
+    ) -> ModelResponse:
+        return ModelResponse(
+            id="chatcmpl-preamble",
+            created=1,
+            model="bedrock/us.anthropic.claude-opus-5-5",
+            object="chat.completion",
+            choices=[
+                Choices(
+                    index=0,
+                    finish_reason="stop",
+                    message=Message(
+                        role="assistant",
+                        content=content,
+                        provider_specific_fields={
+                            "json_mode_preamble_text": preamble,
+                            "stop_reason": "tool_use",
+                        },
+                    ),
+                )
+            ],
+        )
+
+    @staticmethod
+    def _stream_chunk(delta: Delta, finish_reason: str | None = None) -> ModelResponseStream:
+        return ModelResponseStream(
+            id="chatcmpl-preamble",
+            created=1,
+            model="bedrock/us.anthropic.claude-opus-5-5",
+            object="chat.completion.chunk",
+            choices=[StreamingChoices(index=0, delta=delta, finish_reason=finish_reason)],
+        )
+
+    def _ended_fake_stream(self) -> list[ModelResponseStream]:
+        return [
+            self._stream_chunk(
+                Delta(
+                    role="assistant",
+                    content='{"answer": 42}',
+                    provider_specific_fields={
+                        "json_mode_preamble_text": "Let me check alice@example.com first.",
+                        "stop_reason": "tool_use",
+                    },
+                )
+            ),
+            self._stream_chunk(Delta(), finish_reason="stop"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_masking_guardrail_masks_preamble_and_keeps_json_content(self) -> None:
+        response: Final = self._response()
+
+        await OpenAIChatCompletionsHandler().process_output_response(
+            response=response, guardrail_to_apply=_EmailMaskingGuardrail(guardrail_name="mask")
+        )
+
+        message: Final = response.choices[0].message
+        assert message.content == '{"answer": 42}'
+        assert message.provider_specific_fields == {
+            "json_mode_preamble_text": "Let me check <EMAIL> first.",
+            "stop_reason": "tool_use",
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_blocking_guardrail_blocks_on_preamble_with_benign_json_content(self) -> None:
+        with pytest.raises(HTTPException):
+            await OpenAIChatCompletionsHandler().process_output_response(
+                response=self._response(),
+                guardrail_to_apply=_EmailBlockingGuardrail(guardrail_name="block"),
+            )
+
+    @pytest.mark.asyncio
+    async def test_an_ended_stream_delivers_masked_preamble_and_keeps_sibling_fields(self) -> None:
+        chunks: Final = self._ended_fake_stream()
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=_EmailMaskingGuardrail(guardrail_name="mask"),
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert chunks[0].choices[0].delta.content == '{"answer": 42}'
+        assert chunks[0].choices[0].delta.provider_specific_fields == {
+            "json_mode_preamble_text": "Let me check <EMAIL> first.",
+            "stop_reason": "tool_use",
+        }
+        assert "alice@example.com" not in "".join(chunk.model_dump_json() for chunk in chunks)
+
+    @pytest.mark.asyncio
+    async def test_an_ended_stream_clears_a_preamble_the_guardrail_empties(self) -> None:
+        chunks: Final = self._ended_fake_stream()
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=_EmailClearingGuardrail(guardrail_name="clear"),
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert chunks[0].choices[0].delta.provider_specific_fields == {
+            "json_mode_preamble_text": "",
+            "stop_reason": "tool_use",
+        }
+        assert "alice@example.com" not in "".join(chunk.model_dump_json() for chunk in chunks)
+
+    @pytest.mark.asyncio
+    async def test_a_blocking_guardrail_blocks_on_a_streamed_preamble(self) -> None:
+        with pytest.raises(HTTPException):
+            await OpenAIChatCompletionsHandler().process_output_streaming_response(
+                responses_so_far=self._ended_fake_stream(),
+                guardrail_to_apply=_EmailBlockingGuardrail(guardrail_name="block"),
+                litellm_logging_obj=None,
+            )
+
+    @pytest.mark.asyncio
+    async def test_a_mid_stream_scan_masks_the_preamble_on_the_chunk_it_scanned(self) -> None:
+        chunk: Final = self._stream_chunk(
+            Delta(
+                content='{"answer": 42}',
+                provider_specific_fields={"json_mode_preamble_text": "write to alice@example.com"},
+            )
+        )
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=[chunk],
+            guardrail_to_apply=_EmailMaskingGuardrail(guardrail_name="mask"),
+            litellm_logging_obj=None,
+        )
+
+        assert chunk.choices[0].delta.provider_specific_fields == {"json_mode_preamble_text": "write to <EMAIL>"}
 
 
 class _FirstTextOnlyGuardrail(CustomGuardrail):

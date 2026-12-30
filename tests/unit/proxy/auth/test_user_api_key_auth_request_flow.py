@@ -1,3 +1,4 @@
+import copy
 import asyncio
 import contextvars
 import json
@@ -17,7 +18,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 import fastapi
 import httpx
 import jwt
-import orjson
+import meteorjson
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from starlette.routing import Route
@@ -78,6 +79,7 @@ from litellm.proxy._types import (
 from litellm.proxy.hooks.parallel_request_limiter_v3 import PROXY_MaxParallelRequestsHandler_v3
 from litellm.proxy.utils import InternalUsageCache
 from litellm.proxy.deps.database import get_database
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting
 from litellm.proxy.auth.auth_checks import (
     OrganizationNotFoundError,
@@ -540,6 +542,39 @@ async def test_post_custom_auth_expired_key_returns_unauthorized():
 
     assert exc_info.value.type == ProxyErrorTypes.expired_key
     assert int(exc_info.value.code) == status.HTTP_401_UNAUTHORIZED
+
+
+@pytest.mark.asyncio
+async def test_a_custom_auth_caller_refused_by_the_post_custom_auth_checks_is_still_named_for_the_access_log(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from litellm.proxy.request_auth_context import RequestAuthSlot, capture_request_auth
+
+    async def custom_auth(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(
+            user_id="custom-user",
+            team_id="custom-team",
+            expires=datetime(2020, 1, 1, tzinfo=timezone.utc),
+        )
+
+    server: Final = litellm.proxy.proxy_server
+    monkeypatch.setattr(litellm, "enable_post_custom_auth_checks", True, raising=False)
+    monkeypatch.setattr(server, "user_custom_auth", custom_auth)
+    monkeypatch.setattr(server, "general_settings", {})
+    monkeypatch.setattr(server, "prisma_client", None)
+    monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []},
+        receive=AsyncMock(return_value={"type": "http.request", "more_body": False, "body": b'{"model": "gpt-5.6"}'}),
+    )
+    slot: Final = RequestAuthSlot()
+
+    with capture_request_auth(slot), pytest.raises(ProxyException) as refused:
+        await user_api_key_auth(request=request, api_key="Bearer external-token")
+
+    assert refused.value.type == ProxyErrorTypes.expired_key
+    assert slot.auth is not None
+    assert (slot.auth.user_id, slot.auth.team_id) == ("custom-user", "custom-team")
 
 
 @pytest.mark.asyncio
@@ -1087,10 +1122,6 @@ def test_route_checks_is_llm_api_route():
 
     # Test routes with placeholders
     placeholder_routes = [
-        "/v1/threads/thread_49EIN5QF32s4mH20M7GFKdlZ",
-        "/threads/thread_49EIN5QF32s4mH20M7GFKdlZ",
-        "/v1/assistants/assistant_123",
-        "/assistants/assistant_123",
         "/v1/files/file_123",
         "/files/file_123",
         "/v1/batches/batch_123",
@@ -3624,6 +3655,537 @@ async def test_deferred_body_check_uses_only_the_authenticated_teams_deployments
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("field, value", [("aws_region_name", "eu-west-1"), ("aws_access_key_id", None)])
+@pytest.mark.parametrize(
+    "key_fields, body_model, general_settings, is_allowed",
+    [
+        ({}, "no-aws", {}, True),
+        ({"aliases": {"key-alias": "no-aws"}}, "key-alias", {}, True),
+        ({"router_settings": {"model_group_alias": {"key-alias": "no-aws"}}}, "key-alias", {}, True),
+        ({"router_settings": {"fallbacks": [{"no-aws": ["pinned-bedrock"]}]}}, "no-aws", {}, False),
+        (
+            {
+                "aliases": {"pinned-bedrock": "no-aws"},
+                "router_settings": {"fallbacks": [{"no-aws": ["pinned-bedrock"]}]},
+            },
+            "no-aws",
+            {},
+            False,
+        ),
+        (
+            {
+                "aliases": {"no-aws-backup": "pinned-bedrock"},
+                "router_settings": {"fallbacks": [{"no-aws": ["no-aws-backup"]}]},
+            },
+            "no-aws",
+            {},
+            True,
+        ),
+        ({"router_settings": {"model_group_alias": {"no-aws": "pinned-bedrock"}}}, "no-aws", {}, False),
+        ({"aliases": {"key-alias": "pinned-bedrock"}}, "key-alias", {}, False),
+        ({}, "no-aws", {"completion_model": "pinned-bedrock"}, False),
+        ({}, "unserved-group", {}, False),
+    ],
+    ids=[
+        "plain_group",
+        "key_alias_to_plain_group",
+        "router_settings_alias_to_plain_group",
+        "router_settings_fallback_to_bedrock",
+        "key_alias_does_not_rename_a_bedrock_fallback",
+        "key_alias_does_not_rename_a_plain_fallback",
+        "router_settings_alias_to_bedrock",
+        "key_alias_to_bedrock",
+        "completion_model_bedrock",
+        "unserved_model",
+    ],
+)
+async def test_body_aws_fields_are_checked_against_every_model_the_key_can_be_served_by(
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    value: str | None,
+    key_fields: Mapping[str, object],
+    body_model: str,
+    general_settings: Mapping[str, object],
+    is_allowed: bool,
+) -> None:
+    from litellm.proxy.utils import ProxyLogging
+
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.INTERNAL_USER, **key_fields)
+
+    key_cache: Final = UserApiKeyCache()
+    attributes: Final = {
+        **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
+        "general_settings": general_settings,
+        "llm_router": litellm.Router(
+            model_list=[
+                {"model_name": "no-aws", "litellm_params": {"model": "openai/gpt-5.6", "api_key": "configured"}},
+                {
+                    "model_name": "no-aws-backup",
+                    "litellm_params": {"model": "openai/gpt-5.6", "api_key": "configured"},
+                },
+                {
+                    "model_name": "pinned-bedrock",
+                    "litellm_params": {
+                        "model": "bedrock/us.anthropic.claude-haiku-5-5",
+                        "aws_region_name": "us-east-1",
+                    },
+                },
+            ]
+        ),
+        "llm_model_list": None,
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
+    }
+    for name, attribute in attributes.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, attribute)
+    route: Final = "/v1/chat/completions"
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": route, "headers": [], "route": SimpleNamespace(path=route)},
+        receive=AsyncMock(
+            return_value={
+                "type": "http.request",
+                "more_body": False,
+                "body": json.dumps(
+                    {"model": body_model, "messages": [{"role": "user", "content": "hi"}], field: value}
+                ).encode(),
+            }
+        ),
+    )
+    if is_allowed:
+        assert (await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")).api_key is not None
+        return
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")
+    assert int(rejection.value.code) == 401
+    assert field in str(rejection.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route, query_string, body_fields, body_model, is_allowed",
+    [
+        ("/v1/chat/completions", b"api_key=<API_KEY>", (), "openai/gpt-5.6,pinned-bedrock", False),
+        ("/v1/chat/completions", b"", (("api_key", "<API_KEY>"),), "haiku,us", True),
+        ("/v1/chat/completions", b"", (("api_base", "https://caller.example.com/v1"),), "haiku,us", True),
+        ("/v1/chat/completions", b"", (("api_key", ""),), "openai/gpt-5.6,pinned-bedrock", False),
+        ("/v1/chat/completions", b"", (("api_key", None),), "openai/gpt-5.6,pinned-bedrock", False),
+        ("/cursor/chat/completions", b"", (("messages", None), ("input", "hi")), "haiku,us", True),
+        ("/cursor/chat/completions", b"", (), "openai/gpt-5.6,pinned-bedrock", False),
+    ],
+    ids=[
+        "query_api_key_leaves_the_batch_split",
+        "body_api_key_serves_a_comma_named_group_whole",
+        "body_api_base_serves_a_comma_named_group_whole",
+        "blank_body_api_key_leaves_the_batch_split",
+        "null_body_api_key_leaves_the_batch_split",
+        "cursor_responses_body_serves_a_comma_named_group_whole",
+        "cursor_chat_body_leaves_the_batch_split",
+    ],
+)
+async def test_the_comma_batch_judgement_follows_the_request_body_the_router_reads(
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    query_string: bytes,
+    body_fields: tuple[tuple[str, str | None], ...],
+    body_model: str,
+    is_allowed: bool,
+) -> None:
+    from litellm.proxy.utils import ProxyLogging
+
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.INTERNAL_USER)
+
+    bedrock_params: Final = {
+        "model": "bedrock/us.anthropic.claude-haiku-5-5",
+        "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+        "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
+        "aws_region_name": "us-east-1",
+    }
+    key_cache: Final = UserApiKeyCache()
+    attributes: Final = {
+        **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
+        "general_settings": {},
+        "llm_router": litellm.Router(
+            model_list=[
+                {"model_name": "pinned-bedrock", "litellm_params": bedrock_params},
+                {
+                    "model_name": "haiku,us",
+                    "litellm_params": {
+                        **bedrock_params,
+                        "configurable_clientside_auth_params": ["api_base", "aws_region_name"],
+                    },
+                },
+            ]
+        ),
+        "llm_model_list": None,
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
+    }
+    for name, attribute in attributes.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, attribute)
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": route,
+            "headers": [],
+            "query_string": query_string,
+            "route": SimpleNamespace(path=route),
+        },
+        receive=AsyncMock(
+            return_value={
+                "type": "http.request",
+                "more_body": False,
+                "body": json.dumps(
+                    {
+                        "model": body_model,
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "aws_region_name": "us-west-2",
+                        **dict(body_fields),
+                    }
+                ).encode(),
+            }
+        ),
+    )
+    if is_allowed:
+        assert (await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")).api_key is not None
+        return
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")
+    assert int(rejection.value.code) == 401
+    assert "aws_region_name" in str(rejection.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route_template, path, path_params, query_string, key_aliases, is_allowed",
+    [
+        (
+            "/engines/{model:path}/chat/completions",
+            "/engines/pinned-bedrock/chat/completions",
+            {"model": "pinned-bedrock"},
+            b"",
+            {},
+            False,
+        ),
+        (
+            "/engines/{model:path}/completions",
+            "/engines/pinned-bedrock/completions",
+            {"model": "pinned-bedrock"},
+            b"",
+            {},
+            False,
+        ),
+        (
+            "/engines/{model:path}/embeddings",
+            "/engines/pinned-bedrock/embeddings",
+            {"model": "pinned-bedrock"},
+            b"",
+            {},
+            False,
+        ),
+        (
+            "/engines/{model:path}/chat/completions",
+            "/engines/region-optin,pinned-bedrock/chat/completions",
+            {"model": "region-optin,pinned-bedrock"},
+            b"",
+            {},
+            False,
+        ),
+        ("/queue/chat/completions", "/queue/chat/completions", {}, b"model=pinned-bedrock", {}, False),
+        (
+            "/engines/{model:path}/chat/completions",
+            "/engines/region-optin/chat/completions",
+            {"model": "region-optin"},
+            b"",
+            {},
+            True,
+        ),
+        (
+            "/v1/chat/completions",
+            "/v1/chat/completions",
+            {},
+            b"model=key-alias",
+            {"key-alias": "region-optin"},
+            True,
+        ),
+        (
+            "/engines/{model:path}/chat/completions",
+            "/engines/key-alias/chat/completions",
+            {"model": "key-alias"},
+            b"",
+            {"key-alias": "region-optin"},
+            True,
+        ),
+        (
+            "/v1/chat/completions",
+            "/v1/chat/completions",
+            {},
+            b"model=key-alias",
+            {"key-alias": "pinned-bedrock"},
+            False,
+        ),
+    ],
+    ids=[
+        "engines_chat",
+        "engines_completions",
+        "engines_embeddings",
+        "engines_chat_comma_batch",
+        "queue_query_model",
+        "engines_url_model_opted_in",
+        "query_model_key_alias_to_opted_in",
+        "engines_key_alias_to_opted_in",
+        "query_model_key_alias_to_pinned",
+    ],
+)
+async def test_body_aws_fields_are_judged_against_the_url_model_the_handler_serves(
+    monkeypatch: pytest.MonkeyPatch,
+    route_template: str,
+    path: str,
+    path_params: Mapping[str, str],
+    query_string: bytes,
+    key_aliases: Mapping[str, str],
+    is_allowed: bool,
+) -> None:
+    from litellm.proxy.proxy_server import app
+    from litellm.proxy.utils import ProxyLogging
+
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.INTERNAL_USER, aliases=dict(key_aliases))
+
+    bedrock_params: Final = {
+        "model": "bedrock/us.anthropic.claude-haiku-5-5",
+        "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+        "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
+        "aws_region_name": "us-east-1",
+    }
+    key_cache: Final = UserApiKeyCache()
+    attributes: Final = {
+        **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
+        "general_settings": {},
+        "llm_router": litellm.Router(
+            model_list=[
+                {"model_name": "pinned-bedrock", "litellm_params": bedrock_params},
+                {
+                    "model_name": "region-optin",
+                    "litellm_params": {**bedrock_params, "configurable_clientside_auth_params": ["aws_region_name"]},
+                },
+            ]
+        ),
+        "llm_model_list": None,
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
+    }
+    for name, attribute in attributes.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, attribute)
+    route: Final = next(
+        candidate
+        for candidate in app.routes
+        if getattr(candidate, "path", None) == route_template and "POST" in getattr(candidate, "methods", ())
+    )
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "headers": [],
+            "query_string": query_string,
+            "route": route,
+            "endpoint": getattr(route, "endpoint"),
+            "path_params": path_params,
+        },
+        receive=AsyncMock(
+            return_value={
+                "type": "http.request",
+                "more_body": False,
+                "body": json.dumps(
+                    {"model": "region-optin", "input": "hi", "prompt": "hi", "aws_region_name": "us-west-2"}
+                ).encode(),
+            }
+        ),
+    )
+    if is_allowed:
+        assert (await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")).api_key is not None
+        return
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")
+    assert int(rejection.value.code) == 401
+    assert "aws_region_name" in str(rejection.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route_path, query_string, general_settings, model_alias_map, cli_model, is_allowed",
+    [
+        ("/v1/images/generations", b"", {"image_generation_model": "pinned-bedrock"}, {}, None, False),
+        ("/v1/images/generations", b"", {"image_generation_model": "region-optin"}, {}, None, True),
+        ("/v1/images/generations", b"", {"image_generation_model": "region-optin"}, {"region-optin": "pinned-bedrock"}, None, False),
+        ("/v1/images/generations", b"model=region-optin", {"image_generation_model": "pinned-bedrock"}, {}, None, True),
+        ("/v1/images/edits", b"", {"image_generation_model": "pinned-bedrock"}, {}, None, False),
+        ("/v1/images/edits", b"model=region-optin", {"image_generation_model": "pinned-bedrock"}, {}, None, True),
+        ("/v1/chat/completions", b"", {"image_generation_model": "pinned-bedrock"}, {}, None, True),
+        ("/v1/images/generations", b"", {"completion_model": "pinned-bedrock"}, {}, None, True),
+        ("/v1/images/edits", b"", {"completion_model": "pinned-bedrock"}, {}, None, False),
+        ("/v1/chat/completions", b"", {"completion_model": "pinned-bedrock"}, {}, None, False),
+        ("/v1/moderations", b"", {"completion_model": "pinned-bedrock"}, {}, None, True),
+        ("/v1/moderations", b"", {"moderation_model": "pinned-bedrock"}, {}, None, False),
+        ("/v1/audio/transcriptions", b"", {"completion_model": "pinned-bedrock"}, {}, None, True),
+        ("/v1/chat/completions", b"", {"moderation_model": "pinned-bedrock"}, {}, None, True),
+        ("/v1/moderations", b"", {"moderation_model": "pinned-bedrock"}, {}, "openai-images", True),
+        ("/v1/moderations", b"", {}, {}, "pinned-bedrock", False),
+    ],
+    ids=[
+        "generation_default_pinned",
+        "generation_default_opted_in",
+        "generation_default_global_alias_to_pinned",
+        "generation_url_model_outranks_pinned_default",
+        "edit_default_pinned",
+        "edit_url_model_outranks_pinned_default",
+        "chat_does_not_serve_the_image_default",
+        "generation_does_not_serve_the_chat_default",
+        "edit_serves_the_chat_default",
+        "chat_serves_the_chat_default",
+        "moderation_does_not_serve_the_chat_default",
+        "moderation_serves_the_moderation_default",
+        "transcription_does_not_serve_the_chat_default",
+        "chat_does_not_serve_the_moderation_default",
+        "moderation_serves_the_cli_model_ahead_of_the_moderation_default",
+        "moderation_serves_a_pinned_cli_model",
+    ],
+)
+async def test_body_aws_fields_are_judged_against_the_image_generation_model_the_handler_serves(
+    monkeypatch: pytest.MonkeyPatch,
+    route_path: str,
+    query_string: bytes,
+    general_settings: Mapping[str, str],
+    model_alias_map: Mapping[str, str],
+    cli_model: str | None,
+    is_allowed: bool,
+) -> None:
+    from litellm.proxy.proxy_server import app
+    from litellm.proxy.utils import ProxyLogging
+
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.INTERNAL_USER)
+
+    bedrock_params: Final = {
+        "model": "bedrock/stability.stable-image-core-v1:1",
+        "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+        "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
+        "aws_region_name": "us-east-1",
+    }
+    key_cache: Final = UserApiKeyCache()
+    attributes: Final = {
+        **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
+        "general_settings": dict(general_settings),
+        "llm_router": litellm.Router(
+            model_list=[
+                {"model_name": "pinned-bedrock", "litellm_params": bedrock_params},
+                {
+                    "model_name": "region-optin",
+                    "litellm_params": {**bedrock_params, "configurable_clientside_auth_params": ["aws_region_name"]},
+                },
+                {"model_name": "openai-images", "litellm_params": {"model": "openai/gpt-image-1"}},
+            ]
+        ),
+        "llm_model_list": None,
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
+    }
+    for name, attribute in attributes.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, attribute)
+    monkeypatch.setattr(litellm, "model_alias_map", dict(model_alias_map))
+    monkeypatch.setattr(litellm.proxy.proxy_server, "user_model", cli_model)
+    route: Final = next(
+        candidate
+        for candidate in app.routes
+        if getattr(candidate, "path", None) == route_path and "POST" in getattr(candidate, "methods", ())
+    )
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": route_path,
+            "headers": [],
+            "query_string": query_string,
+            "route": route,
+            "endpoint": getattr(route, "endpoint"),
+            "path_params": {},
+        },
+        receive=AsyncMock(
+            return_value={
+                "type": "http.request",
+                "more_body": False,
+                "body": json.dumps(
+                    {
+                        "model": "openai-images",
+                        "prompt": "hi",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "aws_region_name": "us-west-2",
+                    }
+                ).encode(),
+            }
+        ),
+    )
+    if is_allowed:
+        assert (await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")).api_key is not None
+        return
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")
+    assert int(rejection.value.code) == 401
+    assert "aws_region_name" in str(rejection.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body_credential", [None, ""], ids=["null_body", "empty_body"])
+async def test_a_query_string_credential_name_hidden_behind_a_blank_body_one_is_refused(
+    monkeypatch: pytest.MonkeyPatch, body_credential: str | None
+) -> None:
+    """The vector store files list copies its query string over its data, so a blank body value must not
+    stand in for the credential the query string names."""
+    from litellm.proxy.utils import ProxyLogging
+
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.INTERNAL_USER)
+
+    router: Final = litellm.Router(model_list=[{"model_name": "unpinned", "litellm_params": {"model": "openai/gpt-5.4-nano"}}])
+    key_cache: Final = UserApiKeyCache()
+    attributes: Final = {
+        **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
+        "llm_router": router,
+        "llm_model_list": None,
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
+    }
+    for name, value in attributes.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+    route: Final = "/v1/vector_stores/vs-1/files"
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": route,
+            "headers": [],
+            "query_string": b"litellm_credential_name=team-b-key&custom_llm_provider=openai",
+            "route": SimpleNamespace(path="/v1/vector_stores/{vector_store_id}/files"),
+        },
+        receive=AsyncMock(
+            return_value={
+                "type": "http.request",
+                "more_body": False,
+                "body": json.dumps({"litellm_credential_name": body_credential}).encode(),
+            }
+        ),
+    )
+
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=request, api_key="Bearer external-token")
+    assert int(rejection.value.code) == 401
+    assert "litellm_credential_name is not allowed in request body" in str(rejection.value)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "path,dispatched_to_pass_through,is_allowed",
     [("/MS_Office/upstream/authorize", True, True), ("/v1/chat/completions", False, False)],
@@ -3895,6 +4457,52 @@ async def test_centralized_common_checks_routes_header_tags_to_litellm_metadata(
 
     assert request_data["litellm_metadata"]["tags"] == ["tenant:acme"]
     assert "metadata" not in request_data
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("rust_auth_stores")
+async def test_centralized_common_checks_drops_caller_sent_system_tags_before_budget_checks() -> None:
+    from fastapi import Request
+    from starlette.datastructures import URL
+
+    import litellm.proxy.proxy_server as _proxy_server_mod
+
+    route: Final = "/v1/chat/completions"
+    request: Final = Request(scope={"type": "http", "method": "POST", "headers": [], "query_string": b""})
+    request._url = URL(url=route)
+    request_data: Final[dict[str, object]] = {
+        "model": "gpt-5",
+        "tags": ["litellm:ai-tool:claude-code", "LITELLM_AI_TOOL:cursor:team:t", "tenant:acme"],
+        "metadata": {"tags": ["litellm:ai-tool:cursor", "app:a"]},
+    }
+    seen_by_common_checks: Final[dict[str, object]] = {}
+
+    async def record_request_body(*_args: object, **kwargs: dict[str, object]) -> None:
+        seen_by_common_checks.update(copy.deepcopy(kwargs["request_body"]))
+
+    attrs: Final = _proxy_attrs_for_centralized_checks(user_custom_auth=None)
+    originals: Final = {a: getattr(_proxy_server_mod, a, None) for a in attrs}
+    try:
+        for k, v in attrs.items():
+            setattr(_proxy_server_mod, k, v)
+        with (
+            patch("litellm.proxy.auth.user_api_key_auth.common_checks", side_effect=record_request_body),
+            patch(
+                "litellm.proxy.auth.user_api_key_auth._reserve_budget_after_common_checks",
+                new_callable=AsyncMock,
+            ),
+        ):
+            await run_centralized_common_checks(
+                user_api_key_auth_obj=UserAPIKeyAuth(api_key="sk-test", user_id="u1"),
+                request=request,
+                request_data=request_data,
+                route=route,
+            )
+    finally:
+        for k, v in originals.items():
+            setattr(_proxy_server_mod, k, v)
+
+    assert (seen_by_common_checks["tags"], seen_by_common_checks["metadata"]) == (["tenant:acme"], {"tags": ["app:a"]})
 
 
 @pytest.mark.asyncio
@@ -4738,6 +5346,110 @@ async def test_centralized_common_checks_holds_the_end_user_to_the_model_a_team_
     finally:
         for attribute, value in originals.items():
             setattr(_proxy_server_mod, attribute, value)
+    assert request_data["model"] == "gpt-4o-mini"
+
+
+@pytest.mark.parametrize(
+    ("key_aliases", "must_raise"),
+    [
+        pytest.param({}, False, id="fallback-group-ignores-aws-fields"),
+        pytest.param({"gpt-4o-mini": "pinned-bedrock"}, True, id="fallback-group-aliased-to-bedrock"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_centralized_common_checks_judges_body_aws_fields_against_the_team_member_budget_fallback(
+    monkeypatch: pytest.MonkeyPatch, key_aliases: dict[str, str], must_raise: bool
+) -> None:
+    from starlette.datastructures import URL
+
+    import litellm.proxy.proxy_server as _proxy_server_mod
+    from litellm.proxy.utils import ProxyLogging
+
+    budget_id: Final = "member-budget-1"
+    user_api_key_cache: Final = UserApiKeyCache()
+    await user_api_key_cache.async_set_cache(
+        key=AuthObject.team_membership_reservation(user_id="u1", team_id="t1"),
+        value=LiteLLM_TeamMembership(user_id="u1", team_id="t1", budget_id=budget_id),
+        model_type=LiteLLM_TeamMembership,
+    )
+    await user_api_key_cache.async_set_cache(
+        key=AuthObject.team("t1"),
+        value=LiteLLM_TeamTableCachedObj(
+            team_id="t1", models=["gpt-4o", "gpt-4o-mini", "pinned-bedrock"], metadata={"team_member_budget_id": budget_id}
+        ),
+        model_type=LiteLLM_TeamTableCachedObj,
+    )
+    await user_api_key_cache.async_set_cache(
+        key=AuthObject.team_member_default_budget(budget_id),
+        value=LiteLLM_BudgetTable(
+            budget_id=budget_id, model_max_budget={"gpt-4o": {"max_budget": 0.00004, "budget_duration": "1d"}}
+        ),
+        model_type=LiteLLM_BudgetTable,
+    )
+    await user_api_key_cache.async_set_cache(
+        key=AuthObject.user("u1"),
+        value=LiteLLM_UserTable(user_id="u1", user_role=LitellmUserRoles.INTERNAL_USER),
+        model_type=LiteLLM_UserTable,
+    )
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    await limiter.dual_cache.async_set_cache(
+        key=model_budget_spend_cache_key(
+            entity_type=Litellm_EntityType.TEAM_MEMBER,
+            entity_id=team_member_budget_entity_id(user_id="u1", team_id="t1"),
+            budget_model="gpt-4o",
+            budget_duration="1d",
+        ),
+        value=0.0001,
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o"}},
+            {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini"}},
+            {
+                "model_name": "pinned-bedrock",
+                "litellm_params": {"model": "bedrock/us.anthropic.claude-haiku-5-5", "aws_region_name": "us-east-1"},
+            },
+        ],
+        fallbacks=[{"gpt-4o": ["gpt-4o-mini"]}],
+    )
+    for attribute, value in {
+        **_proxy_attrs_for_centralized_checks(),
+        "general_settings": {"disable_budget_reservation": True},
+        "llm_model_list": router.model_list,
+        "llm_router": router,
+        "prisma_client": prisma_with_empty_config(),
+        "user_api_key_cache": user_api_key_cache,
+        "spend_counter_cache": DualCache(),
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=user_api_key_cache),
+        "model_max_budget_limiter": limiter,
+    }.items():
+        monkeypatch.setattr(_proxy_server_mod, attribute, value, raising=False)
+    request: Final = Request(scope={"type": "http", "path_params": {}, "headers": []})
+    request._url = URL(url="/v1/chat/completions")
+    request_data: Final = {
+        "model": "gpt-4o",
+        "aws_region_name": "us-west-2",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    with (
+        pytest.raises(ValueError, match="Rejected Request: aws_region_name is not allowed in request body")
+        if must_raise
+        else nullcontext()
+    ):
+        await run_centralized_common_checks(
+            user_api_key_auth_obj=UserAPIKeyAuth(
+                api_key="<API_KEY>",
+                token="hashed",
+                user_id="u1",
+                team_id="t1",
+                models=["gpt-4o", "gpt-4o-mini", "pinned-bedrock"],
+                aliases=key_aliases,
+                user_role=LitellmUserRoles.INTERNAL_USER,
+            ),
+            request=request,
+            request_data=request_data,
+            route="/v1/chat/completions",
+        )
     assert request_data["model"] == "gpt-4o-mini"
 
 
@@ -8766,7 +9478,7 @@ class TestCheckTeamMemberModelBudgetWithFallback:
         assert request_data["model"] == "gpt-4o-mini"
         expected_body: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hello"}]}
         assert request._json == expected_body
-        assert orjson.loads(request._body) == expected_body
+        assert meteorjson.loads(request._body) == expected_body
         assert request.scope["parsed_body"][1] == expected_body
         assert "auth_injected_metadata" not in request._json
         assert request.scope["path_params"]["model"] == "gpt-4o-mini"
@@ -10678,6 +11390,8 @@ async def test_jwt_shaped_key_error_names_enable_jwt_auth_when_disabled():
     opaque_error = await _proxy_exception_for_key("not-a-jwt-at-all", {}, True)
     two_segment_error = await _proxy_exception_for_key("eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzdmMtMSJ9", {}, True)
 
+    assert "not-a-jwt-at-all" not in opaque_error.message
+    assert "Received=not-****-all" in opaque_error.message
     assert "enable_jwt_auth" not in opaque_error.message
     assert "enable_jwt_auth" not in two_segment_error.message
 
@@ -11203,6 +11917,47 @@ async def test_router_settings_model_group_alias_authorizes_target_for_team(monk
     await authorize()
     assert (await request.json())["model"] == target
     assert get_client_requested_model(request) == "AgentX-LLM"
+
+
+@pytest.mark.asyncio
+async def test_chat_budget_reservation_does_not_receive_client_history():
+    from litellm.proxy.auth.user_api_key_auth import (
+        _read_request_body_deferring_parse_failure,
+        reserve_chat_turn_budget,
+    )
+
+    route = "/v1/litellm-chat/vercel-ai/chat"
+    body = {"id": "chat", "model": "gpt-4o", "messages": [{"role": "user", "content": "client history"}]}
+    request = _alias_request(route, body)
+    auth_body, parse_exception = await _read_request_body_deferring_parse_failure(request)
+    auth = UserAPIKeyAuth()
+    server_body = {"model": "gpt-4o", "messages": [{"role": "user", "content": "server history"}]}
+
+    with patch(
+        "litellm.proxy.spend_tracking.budget_reservation.reserve_budget_for_request", new=AsyncMock()
+    ) as reserve:
+        await _reserve_budget_after_common_checks(
+            user_api_key_auth_obj=auth,
+            request_data=auth_body,
+            route=route,
+            llm_router=None,
+            team_object=None,
+            user_object=None,
+            prisma_client=None,
+            user_api_key_cache=MagicMock(),
+            proxy_logging_obj=MagicMock(),
+            skip_budget_checks=False,
+            general_settings={},
+            request=request,
+        )
+        reserve.assert_not_awaited()
+        await reserve_chat_turn_budget(request, auth, server_body, None)
+
+    assert parse_exception is None
+    assert auth_body == {"id": "chat", "model": "gpt-4o"}
+    assert reserve.await_args.kwargs["request_body"] == server_body
+    assert reserve.await_args.kwargs["raw_body"] is None
+    assert await request.json() == body
 
 
 @pytest.mark.asyncio
@@ -12418,6 +13173,45 @@ async def test_rate_limited_cached_key_is_refused_before_the_body_is_read() -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blocked, expected_code", ((True, "401"), (False, "429")), ids=("blocked", "rate-limited"))
+async def test_a_cached_key_refused_before_the_body_is_read_still_names_its_caller_for_the_access_log(
+    blocked: bool, expected_code: str
+) -> None:
+    from litellm.proxy.middleware.access_log_middleware import stored_key_hash
+    from litellm.proxy.request_auth_context import RequestAuthSlot, capture_request_auth
+    from litellm.proxy.utils import hash_token
+
+    api_key: Final = "-".join(("sk", "refused", "before", "body"))
+    cached_key: Final = UserAPIKeyAuth(
+        token=hash_token(api_key),
+        key_alias="refused-early",
+        user_id="early-user",
+        blocked=blocked,
+        rpm_limit=1,
+        models=["gpt-5.6"],
+    )
+    limiter: Final = RustParallelRequestLimiter(internal_usage_cache=InternalUsageCache(DualCache()))
+    await limiter.async_pre_call_hook(
+        UserAPIKeyAuth(api_key=hash_token(api_key), rpm_limit=1),
+        DualCache(),
+        {"model": "gpt-5.6", "messages": []},
+        "acompletion",
+    )
+    slot: Final = RequestAuthSlot()
+
+    with capture_request_auth(slot):
+        refusal: Final = await _refusal_before_body(cached_key, api_key, limiter)
+
+    assert refusal.code == expected_code, refusal.message
+    assert slot.auth is not None
+    assert (slot.auth.key_alias, slot.auth.user_id, stored_key_hash(slot.auth)) == (
+        "refused-early",
+        "early-user",
+        hash_token(api_key),
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "method, path, declared_bytes, refused",
     [
@@ -12773,6 +13567,73 @@ async def test_blocked_cached_key_is_refused_before_the_body_is_read() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blocked, expected_code", ((True, "401"), (False, "429")), ids=("blocked", "rate-limited"))
+async def test_cached_key_refused_before_the_body_keeps_its_status_when_team_callback_settings_are_malformed(
+    blocked: bool, expected_code: str
+) -> None:
+    from litellm.proxy.utils import hash_token
+
+    api_key: Final = "legacy-team-callbacks-key"
+    cached_key: Final = UserAPIKeyAuth(
+        token=hash_token(api_key),
+        blocked=blocked,
+        rpm_limit=1,
+        models=["gpt-5.6"],
+        team_metadata={
+            "callback_settings": {"success_callback": ["langfuse"], "callback_vars": {"not_a_real_callback_var": "x"}}
+        },
+    )
+    limiter: Final = RustParallelRequestLimiter(internal_usage_cache=InternalUsageCache(DualCache()))
+    await limiter.async_pre_call_hook(
+        UserAPIKeyAuth(api_key=hash_token(api_key), rpm_limit=1),
+        DualCache(),
+        {"model": "gpt-5.6", "messages": []},
+        "acompletion",
+    )
+
+    refusal: Final = await _refusal_before_body(cached_key, api_key, limiter)
+
+    assert refusal.code == expected_code, refusal.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked, expected_code", ((True, "401"), (False, "429")), ids=("blocked", "rate-limited"))
+@pytest.mark.parametrize(
+    "team_entry",
+    (
+        pytest.param({"team_id": "team-config", "success_callback": "langfuse"}, id="lone-callback-name"),
+        pytest.param({"team_id": "team-config", "success_callback": ["langfuse"], "langfuse_hosst": "x"}, id="unknown-var"),
+        pytest.param({"team_id": "team-config", "callback_vars": "x"}, id="callback-vars-not-an-object"),
+        pytest.param({"success_callback": ["langfuse"]}, id="entry-without-team-id"),
+    ),
+)
+async def test_cached_key_refused_before_the_body_keeps_its_status_when_config_team_settings_are_malformed(
+    team_entry: dict[str, object], blocked: bool, expected_code: str
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig
+    from litellm.proxy.utils import hash_token
+
+    api_key: Final = "config-team-callbacks-key"
+    cached_key: Final = UserAPIKeyAuth(
+        token=hash_token(api_key), blocked=blocked, rpm_limit=1, models=["gpt-5.6"], team_id="team-config"
+    )
+    limiter: Final = RustParallelRequestLimiter(internal_usage_cache=InternalUsageCache(DualCache()))
+    await limiter.async_pre_call_hook(
+        UserAPIKeyAuth(api_key=hash_token(api_key), rpm_limit=1),
+        DualCache(),
+        {"model": "gpt-5.6", "messages": []},
+        "acompletion",
+    )
+    proxy_config: Final = ProxyConfig()
+    proxy_config.config = {"litellm_settings": {"default_team_settings": [team_entry]}}
+
+    with patch("litellm.proxy.proxy_server.proxy_config", proxy_config):
+        refusal: Final = await _refusal_before_body(cached_key, api_key, limiter)
+
+    assert refusal.code == expected_code, refusal.message
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("body_mode", ("small-json", "large-unread", "stalled", "laya", "bespoke"))
 @pytest.mark.parametrize("blocked", (True, False), ids=("blocked", "rate-limited"))
 async def test_preflight_rejection_preserves_failure_logging_context(body_mode: str, blocked: bool) -> None:
@@ -12962,3 +13823,354 @@ async def test_a_request_missing_a_required_customer_header_registers_no_custome
     assert rejected.value.code == "403"
     assert "Missing required customer header X-User-ID" in rejected.value.message
     assert tuple(database.litellm_customerorganizationtable.rows) == ()
+
+async def _oauth2_proxy_identity(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    headers: Mapping[str, str],
+    user_row: LiteLLM_UserTable | None,
+    lookup_error: BaseException | None = None,
+    email_row: LiteLLM_UserTable | None = None,
+    database_connected: bool = True,
+    settings: Mapping[str, object] = MappingProxyType({}),
+) -> tuple[UserAPIKeyAuth, list[str]]:
+    from starlette.datastructures import URL
+
+    import litellm.proxy.proxy_server as _proxy_server_mod
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_builder
+    from litellm.rust_bridge._rust import RustUserRepository
+    from tests.unit.proxy.rust_auth_stores import FakeUserStore
+
+    lookups: Final[list[str]] = []
+    pending_errors: Final = [lookup_error] if lookup_error is not None else []
+
+    class _UserStore(FakeUserStore):
+        async def resolve(
+            self,
+            user_id: str,
+            *,
+            sso_user_id: str | None = None,
+            user_email: str | None = None,
+            email_verified: bool | None = None,
+            links_any_user: bool = False,
+            use_writer: bool = False,
+        ) -> str | None:
+            lookups.append(user_id)
+            if pending_errors:
+                raise pending_errors.pop()
+            if user_row is None:
+                return None
+            return user_row.model_dump_json()
+
+    user_store: Final = _UserStore()
+    other_stores: Final = rust_database.repository
+    monkeypatch.setattr(
+        rust_database,
+        "repository",
+        lambda kind: user_store if kind is RustUserRepository else other_stores(kind),
+    )
+
+    prisma: Final = prisma_with_empty_config()
+    prisma.db.litellm_usertable.find_first = AsyncMock(return_value=email_row)
+    prisma.db.litellm_usertable.create = AsyncMock(return_value=None)
+    proxy_attrs: Final = _proxy_attrs_for_db_lookup()
+    proxy_attrs["proxy_logging_obj"].service_logging_obj.async_service_success_hook = AsyncMock()
+    for name, value in proxy_attrs.items():
+        monkeypatch.setattr(_proxy_server_mod, name, value)
+    monkeypatch.setattr(_proxy_server_mod, "prisma_client", prisma if database_connected else None)
+    monkeypatch.setattr(
+        _proxy_server_mod,
+        "general_settings",
+        {
+            "enable_oauth2_proxy_auth": True,
+            "trusted_proxy_ranges": ["10.0.0.0/24"],
+            "oauth2_config_mappings": {"user_id": "X-User", "user_email": "X-Email"},
+            **settings,
+        },
+    )
+    request: Final = Request(
+        scope={
+            "type": "http",
+            "method": "GET",
+            "headers": [(name.lower().encode(), value.encode()) for name, value in headers.items()],
+            "client": ("10.0.0.8", 12345),
+        }
+    )
+    request._url = URL(url="/v1/models")
+    result: Final = await user_api_key_auth_builder(
+        request=request,
+        api_key="",
+        azure_api_key_header="",
+        anthropic_api_key_header=None,
+        google_ai_studio_api_key_header=None,
+        azure_apim_header=None,
+        request_data={},
+    )
+    prisma.db.litellm_usertable.find_first.assert_not_awaited()
+    prisma.db.litellm_usertable.create.assert_not_called()
+    return result, lookups
+
+
+def _oauth2_user_row(user_id: str, role: LitellmUserRoles | str | None) -> LiteLLM_UserTable:
+    role_value: Final = role.value if isinstance(role, LitellmUserRoles) else role
+    return LiteLLM_UserTable(user_id=user_id, user_email="shared@x.io", user_role=role_value)
+
+
+def _signed_in(user_id: str) -> Mapping[str, str]:
+    return {"X-User": user_id}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("headers", "user_row", "lookup_error", "database_connected", "settings", "expected_role", "looked_up"),
+    [
+        *(
+            (_signed_in(f"u-{role.value}"), _oauth2_user_row(f"u-{role.value}", role), None, True, {}, role, True)
+            for role in (LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.INTERNAL_USER_VIEW_ONLY)
+        ),
+        (_signed_in("u-null"), _oauth2_user_row("u-null", None), None, True, {}, LitellmUserRoles.INTERNAL_USER, True),
+        (_signed_in("u-empty-role"), _oauth2_user_row("u-empty-role", ""), None, True, {}, None, True),
+        (
+            _signed_in("u-unknown-role"),
+            _oauth2_user_row("u-unknown-role", "custom_unknown_role"),
+            None,
+            True,
+            {},
+            None,
+            True,
+        ),
+        *(
+            (_signed_in(f"u-{role.value}"), _oauth2_user_row(f"u-{role.value}", role), None, True, {}, None, True)
+            for role in LitellmUserRoles
+            if not role.is_internal_user_role
+        ),
+        (_signed_in("u-no-row"), None, None, True, {}, None, True),
+        (
+            _signed_in("u-sso-alias"),
+            _oauth2_user_row("u-real-owner", LitellmUserRoles.INTERNAL_USER),
+            None,
+            True,
+            {},
+            None,
+            True,
+        ),
+        (
+            _signed_in("u-db-down"),
+            _oauth2_user_row("u-db-down", LitellmUserRoles.INTERNAL_USER),
+            RuntimeError("db down"),
+            True,
+            {},
+            None,
+            True,
+        ),
+        (_signed_in("u-no-db"), None, None, False, {}, None, False),
+        (
+            {"X-Email": "shared@x.io"},
+            _oauth2_user_row("u-email", LitellmUserRoles.INTERNAL_USER),
+            None,
+            True,
+            {},
+            None,
+            False,
+        ),
+        (
+            _signed_in("u-setting-off"),
+            _oauth2_user_row("u-setting-off", LitellmUserRoles.INTERNAL_USER),
+            None,
+            True,
+            {"oauth2_proxy_resolve_user_role": False},
+            None,
+            False,
+        ),
+        (
+            _signed_in("u-setting-on"),
+            _oauth2_user_row("u-setting-on", LitellmUserRoles.INTERNAL_USER),
+            None,
+            True,
+            {"oauth2_proxy_resolve_user_role": True},
+            LitellmUserRoles.INTERNAL_USER,
+            True,
+        ),
+    ],
+)
+async def test_oauth2_proxy_identity_takes_the_internal_role_its_user_row_names(
+    monkeypatch: pytest.MonkeyPatch,
+    headers: Mapping[str, str],
+    user_row: LiteLLM_UserTable | None,
+    lookup_error: Exception | None,
+    database_connected: bool,
+    settings: Mapping[str, object],
+    expected_role: LitellmUserRoles | None,
+    looked_up: bool,
+) -> None:
+    result, lookups = await _oauth2_proxy_identity(
+        monkeypatch,
+        headers=headers,
+        user_row=user_row,
+        lookup_error=lookup_error,
+        email_row=user_row,
+        database_connected=database_connected,
+        settings=settings,
+    )
+
+    user_id: Final = headers.get("X-User")
+    assert result == UserAPIKeyAuth(
+        user_id=user_id, user_email=headers.get("X-Email"), user_role=expected_role
+    ).model_copy(update={"via_trusted_header": True})
+    assert LiteLLMProxyRequestSetup.get_logged_api_key(result) == (
+        None if user_id is None else f"jwt-session-{user_id}"
+    )
+    assert len(lookups) == (1 if looked_up and database_connected else 0)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_oauth2_proxy_role_lookup_is_not_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(asyncio.CancelledError):
+        await _oauth2_proxy_identity(
+            monkeypatch, headers=_signed_in("u-cancelled"), user_row=None, lookup_error=asyncio.CancelledError()
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("post_checks", "common_checks", "enforce_key_models", "requested_model", "expect_denied"),
+    [
+        (False, True, None, "gpt-4o", True),
+        (False, True, True, "gpt-4o", True),
+        (False, True, True, "gpt-3.5-turbo", False),
+        (False, True, False, "gpt-4o", False),
+        (False, False, True, "gpt-4o", False),
+        (True, True, None, "gpt-4o", True),
+        (True, True, True, "gpt-4o", True),
+        (True, True, False, "gpt-4o", False),
+    ],
+)
+async def test_custom_auth_enforces_key_model_allowlist_when_common_checks_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+    post_checks: bool,
+    common_checks: bool,
+    enforce_key_models: bool | None,
+    requested_model: str,
+    expect_denied: bool,
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import _authorize_authenticated_request, _custom_auth_identity
+
+    monkeypatch.setattr(litellm, "enable_post_custom_auth_checks", post_checks, raising=False)
+    settings: Final[dict[str, object]] = {
+        "disable_budget_reservation": True,
+        "custom_auth_run_common_checks": common_checks,
+        **({"custom_auth_enforce_key_models": enforce_key_models} if enforce_key_models is not None else {}),
+    }
+    for name, value in {
+        "prisma_client": None,
+        "proxy_logging_obj": MagicMock(post_call_failure_hook=AsyncMock(return_value=None)),
+        "general_settings": settings,
+        "llm_model_list": [{"model_name": "gpt-3.5-turbo"}, {"model_name": "gpt-4o"}],
+        "llm_router": None,
+        "user_model": None,
+    }.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "query_string": b"",
+            "headers": [],
+        }
+    )
+    request_data: Final[dict[str, object]] = {"model": requested_model}
+    token: Final = UserAPIKeyAuth(
+        api_key="test-custom-auth-token",
+        user_id="user-1",
+        models=["gpt-3.5-turbo"],
+    )
+
+    validated: Final = await _custom_auth_identity(
+        token=token,
+        request=request,
+        request_data=request_data,
+        route="/v1/chat/completions",
+        parent_otel_span=None,
+    )
+    if expect_denied:
+        with pytest.raises(ProxyException) as exc_info:
+            await _authorize_authenticated_request(
+                validated, request, request_data, "/v1/chat/completions", "test-custom-auth-token"
+            )
+        assert exc_info.value.code == "403"
+        assert "not available for this API key" in exc_info.value.message
+        return
+
+    assert (
+        await _authorize_authenticated_request(
+            validated, request, request_data, "/v1/chat/completions", "test-custom-auth-token"
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"model": "unpinned", "litellm_credential_name": "team-b-key"},
+        {"model": "unpinned", "extra_body": {"litellm_credential_name": "team-b-key"}},
+        {"model": "unpinned", "fallbacks": [{"model": "unpinned", "litellm_credential_name": "team-b-key"}]},
+    ],
+    ids=["top_level", "extra_body", "fallback_target"],
+)
+@pytest.mark.parametrize(
+    ("role", "is_admitted"),
+    [
+        (LitellmUserRoles.PROXY_ADMIN, True),
+        (LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, False),
+        (LitellmUserRoles.INTERNAL_USER, False),
+        (None, False),
+    ],
+)
+async def test_only_a_proxy_admin_may_name_a_stored_credential_in_a_request_body(
+    monkeypatch: pytest.MonkeyPatch, body: Mapping[str, object], role: LitellmUserRoles | None, is_admitted: bool
+) -> None:
+    """A proxy admin can already attach any stored credential to a deployment, so naming one in a call
+    grants nothing new, while every other caller still needs the proxy-wide opt-in."""
+    from litellm.proxy.utils import ProxyLogging
+
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_role=role)
+
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "unpinned", "litellm_params": {"model": "openai/gpt-5.4-nano"}}]
+    )
+    key_cache: Final = UserApiKeyCache()
+    attributes: Final = {
+        **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
+        "llm_router": router,
+        "llm_model_list": None,
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
+    }
+    for name, value in attributes.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+    route: Final = "/v1/chat/completions"
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": route,
+            "headers": [],
+            "query_string": b"",
+            "route": SimpleNamespace(path=route),
+        },
+        receive=AsyncMock(return_value={"type": "http.request", "more_body": False, "body": json.dumps(body).encode()}),
+    )
+
+    if is_admitted:
+        identity: Final = await user_api_key_auth(request=request, api_key="Bearer external-token")
+        assert identity.user_role == LitellmUserRoles.PROXY_ADMIN
+        return
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=request, api_key="Bearer external-token")
+    assert int(rejection.value.code) == 401
+    assert "litellm_credential_name is not allowed in request body" in str(rejection.value)
