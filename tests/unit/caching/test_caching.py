@@ -236,7 +236,9 @@ async def test_token_array_usage_respects_provider_totals_and_item_usage(
     response: Final = EmbeddingResponse(
         model=model,
         data=[Embedding(embedding=[float(i)], index=i, object="embedding") for i in range(2)],
-        usage=Usage(prompt_tokens=total, total_tokens=total),
+        usage=Usage(
+            prompt_tokens=total, total_tokens=total, prompt_tokens_details={"text_tokens": total, "cached_tokens": 2}
+        ),
         item_usage=tuple(Usage(prompt_tokens=n, total_tokens=n) for n in items),
     )
 
@@ -244,6 +246,8 @@ async def test_token_array_usage_respects_provider_totals_and_item_usage(
     cached: Final = [await cache.async_get_cache(model=model, input=tokens) for tokens in inputs]
 
     assert [entry["prompt_tokens"] for entry in cached] == expected
+    assert [entry["prompt_tokens_details"]["text_tokens"] for entry in cached] == expected
+    assert [entry["prompt_tokens_details"]["cached_tokens"] for entry in cached] == [1, 1]
     assert tuple(usage.prompt_tokens for usage in response.item_usage) == items
 
 

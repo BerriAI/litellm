@@ -542,7 +542,9 @@ def is_embedding_token_array(value: object) -> bool:
 
 def _with_token_array_usage(result: EmbeddingResponse, inputs: Sequence[object]) -> EmbeddingResponse:
     """Split an aggregate count exactly when every input is a token array and the provider total agrees."""
-    if len(inputs) <= 1 or result.item_usage or result.usage is None:
+    if len(inputs) <= 1 or not isinstance(inputs[0], list):
+        return result
+    if result.item_usage or result.usage is None:
         return result
     lengths: Final = tuple(size for value in inputs if (size := _token_array_length(value)) is not None)
     if len(lengths) != len(inputs) or sum(lengths) != result.usage.prompt_tokens:
@@ -1496,10 +1498,12 @@ class Cache:
         if num_items <= 1:
             return details_dict
 
-        # Distribute integer/float fields evenly across items
+        # An all-text batch has the same per-item text and prompt counts.
         per_item: Final[dict[str, object]] = {}
         for key, value in details_dict.items():
-            if isinstance(value, int):
+            if key == "text_tokens" and item_usage is not None and value == result.usage.prompt_tokens:
+                per_item[key] = item_usage.prompt_tokens
+            elif isinstance(value, int):
                 quotient, remainder = divmod(value, num_items)
                 per_item[key] = quotient + (1 if idx_in_result_data < remainder else 0)
             elif isinstance(value, float):
