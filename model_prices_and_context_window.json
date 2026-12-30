@@ -163457,5 +163457,12 @@
             "/v1/images/generations"
         ],
         "supports_vision": true
+    },
+    "fal_ai/speridlabs/mundus-pro": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"text or image to 3D world, returns SOG and PLY files plus a panorama; fal bills $0.006 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.006,
+        "source": "https://fal.ai/models/speridlabs/mundus-pro"
     }
 }
