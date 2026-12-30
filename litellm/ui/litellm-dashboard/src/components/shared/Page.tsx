@@ -1,7 +1,8 @@
 "use client";
 
-import type { ComponentProps, ReactNode } from "react";
+import { useEffect, useRef, type ComponentProps, type ReactNode } from "react";
 import { ToolbarSeparator } from "@/components/shared/ToolbarSeparator";
+import { revealSelectedTab, revealTab } from "@/components/shared/tabStripReveal";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/cva.config";
 
@@ -18,6 +19,14 @@ export function PageTabs({ className, ...props }: ComponentProps<typeof Tabs>) {
 }
 
 export function PageTabsList({ className, ...props }: ComponentProps<typeof TabsList>) {
+  const stripRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const strip = stripRef.current;
+    if (!strip) return;
+    const observer = new ResizeObserver(() => revealSelectedTab(strip));
+    observer.observe(strip);
+    return () => observer.disconnect();
+  }, []);
   return (
     <TabsList
       variant="line"
@@ -26,6 +35,7 @@ export function PageTabsList({ className, ...props }: ComponentProps<typeof Tabs
         className,
       )}
       {...props}
+      ref={stripRef}
     />
   );
 }
@@ -52,9 +62,9 @@ export function PageTabsBar({ actions, className, ...props }: PageTabsBarProps) 
 export function PageTabsTrigger({ className, onClick, ...props }: ComponentProps<typeof TabsTrigger>) {
   return (
     <TabsTrigger
-      className={cn("flex-none scroll-mx-10 px-0 font-normal group-data-horizontal/tabs:after:bottom-0", className)}
+      className={cn("flex-none scroll-mx-16 px-0 font-normal group-data-horizontal/tabs:after:bottom-0", className)}
       onClick={(event) => {
-        event.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" });
+        revealTab(event.currentTarget);
         onClick?.(event);
       }}
       {...props}

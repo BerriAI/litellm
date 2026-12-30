@@ -1,0 +1,27 @@
+export type Span = { readonly left: number; readonly right: number };
+
+export const scrollToReveal = (strip: Span, tab: Span, startMargin: number, endMargin: number): number => {
+  const pastEnd = tab.right + endMargin - strip.right;
+  const pastStart = strip.left - (tab.left - startMargin);
+  if (pastEnd > 0) return Math.min(pastEnd, -pastStart);
+  if (pastStart > 0) return -pastStart;
+  return 0;
+};
+
+export const revealTab = (tab: HTMLElement): void => {
+  const strip = tab.closest<HTMLElement>('[role="tablist"]');
+  if (!strip) return;
+  const margins = getComputedStyle(tab);
+  const distance = scrollToReveal(
+    strip.getBoundingClientRect(),
+    tab.getBoundingClientRect(),
+    parseFloat(margins.scrollMarginLeft) || 0,
+    parseFloat(margins.scrollMarginRight) || 0,
+  );
+  if (distance !== 0) strip.scrollBy({ left: distance });
+};
+
+export const revealSelectedTab = (strip: HTMLElement): void => {
+  const selected = strip.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+  if (selected) revealTab(selected);
+};
