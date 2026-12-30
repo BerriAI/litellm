@@ -2556,6 +2556,7 @@ class _OrgMemberTables:
             ),
         )
         self.writer_db = SimpleNamespace(
+            query_first=self._another_user_with_email,
             litellm_usertable=SimpleNamespace(find_unique=self._user_by_id, find_many=self._users_by_email),
             litellm_organizationmembership=SimpleNamespace(
                 create=self._create_membership, find_unique=self._membership, find_many=self._memberships
@@ -2564,6 +2565,12 @@ class _OrgMemberTables:
 
     async def _organization(self, where: dict[str, str]) -> SimpleNamespace:
         return SimpleNamespace(**where)
+
+    async def _another_user_with_email(self, query: str, email: str, user_id: str) -> dict[str, str] | None:
+        for user in self.users:
+            if user.user_id != user_id and (user.user_email or "").lower() == email.lower():
+                return {"user_id": user.user_id}
+        return None
 
     async def _user_by_id(self, where: dict[str, str]) -> LiteLLM_UserTable | None:
         user_id: Final = where["user_id"]
@@ -3038,7 +3045,7 @@ class _InterruptedMemberAdd(_OrgMemberTables):
         if outcome == "write timeout":
             raise httpx.WriteTimeout("Write timed out")
         if outcome == "same email":
-            await self.insert_data({"user_id": "other", "user_email": "new@example.com"}, "user")
+            await self.insert_data({"user_id": "other", "user_email": "New@example.com"}, "user")
             raise ClientNotConnectedError()
         if outcome == "another member add":
             other: Final = {**data["litellm_budget_table"]["create"], "budget_id": "other", "max_budget": 11}

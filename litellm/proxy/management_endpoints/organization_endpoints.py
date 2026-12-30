@@ -1575,9 +1575,13 @@ async def _recover_member_write(
     where: Final = {"user_id_organization_id": {"user_id": user_id, "organization_id": organization_id}}
     with anyio.fail_after(0.5):
         existing: Final = await _table(memberships).find_unique(where=where, include={"user": True})
-        if existing is None and new_user_email:
-            matches: Final = await _find_users_by_email(new_user_email, prisma_client)
-            if any(user.user_id != user_id for user in matches):
+        if existing is None and new_user_email and new_user_email.strip():
+            other: Final = await prisma_client.writer_db.query_first(
+                'SELECT 1 FROM "LiteLLM_UserTable" WHERE lower(user_email) = lower($1) AND user_id <> $2 LIMIT 1',
+                new_user_email.strip(),
+                user_id,
+            )
+            if other is not None:
                 raise PrismaDBExceptionHandler.service_unavailable_proxy_exception(original_error) from original_error
     if existing is not None:
         return existing if existing.budget_id == budget_id else None
