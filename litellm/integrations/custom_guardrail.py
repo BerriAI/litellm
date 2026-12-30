@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import secrets
+import weakref
 from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from datetime import datetime
 from itertools import chain
@@ -103,7 +104,6 @@ _WEB_SEARCH_DENIED_MARKER: Final = f"web_search_denied:{_PRE_CALL_EXECUTED_TOKEN
 _PRE_CALL_RAISED_TOKEN: Final = secrets.token_hex(16)
 _DEPLOYMENT_HOOK_RAN_TOKEN: Final = secrets.token_hex(16)
 _POST_CALL_CHECKED_TOKEN: Final = secrets.token_hex(16)
-_DEPLOYMENT_PRE_CALL_TOKEN: Final = secrets.token_hex(16)
 
 _GUARDRAIL_BLOCK_STATUS_CODES: Final = frozenset({400, 403, 422})
 
@@ -545,6 +545,21 @@ def _call_type_literal(call_type: CallTypes) -> CallTypesLiteral | None:
         return _CALL_TYPE_LITERAL.validate_python(call_type.value)
     except ValidationError:
         return None
+
+
+_DEPLOYMENT_SCANS: Final["weakref.WeakKeyDictionary[LiteLLMLoggingObj, frozenset[tuple[str, CallTypesLiteral]]]"] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _call_logging_obj(kwargs: Mapping[str, object]) -> "LiteLLMLoggingObj | None":
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    logging_obj: Final = kwargs.get("litellm_logging_obj")
+    return logging_obj if isinstance(logging_obj, Logging) else None
+
+
+_CALL_TYPES_SCANNED_IN_PLACE: Final = frozenset({CallTypes.completion, CallTypes.acompletion})
 
 
 @functools.cache
@@ -1447,6 +1462,8 @@ class CustomGuardrail(CustomLogger):
         if guardrail_call_type is None or self._ran_for_bridging_call(kwargs, guardrail_call_type):
             return kwargs
 
+        if call_type not in _CALL_TYPES_SCANNED_IN_PLACE:
+            kwargs.update({key: copy.deepcopy(kwargs[key]) for key in _PRE_CALL_CONTENT_KEYS if key in kwargs})
         target: Final = self._deployment_hook_target()
         if target is not self:
             kwargs["guardrail_to_apply"] = self
@@ -1460,7 +1477,7 @@ class CustomGuardrail(CustomLogger):
         finally:
             self._record_deployment_hook_run(kwargs)
 
-        _record_guardrail_marker(kwargs, self._deployment_pre_call_marker(guardrail_call_type))
+        self._record_deployment_scan(kwargs, guardrail_call_type)
         if isinstance(result, dict):
             kwargs.update(
                 {
@@ -1471,18 +1488,25 @@ class CustomGuardrail(CustomLogger):
             )
         return kwargs
 
-    def _deployment_pre_call_marker(self, call_type: CallTypesLiteral) -> str | None:
-        return self._marker(f"{_DEPLOYMENT_PRE_CALL_TOKEN}:{call_type}")
-
     def _ran_for_bridging_call(self, data: Mapping[str, object], call_type: CallTypesLiteral) -> bool:
-        """Whether this attempt's call of another API already ran this guardrail, so this call is that one
-        bridged into a second API and its request was scanned. A retry or fallback attempt repeats the
-        original call type, so it scans its own request again."""
+        """Whether this call's deployment hook of another API already ran this guardrail, so this call is that
+        one bridged into a second API and its request was scanned. A retry or fallback attempt gets its own
+        logging object, so it scans its own request again."""
+        logging_obj: Final = _call_logging_obj(data)
+        if logging_obj is None:
+            return False
         return any(
-            _request_carries_marker(data, self._deployment_pre_call_marker(other))
-            for other in _guardrail_call_types().values()
-            if other != call_type
+            name == self.guardrail_name and ran_for != call_type
+            for name, ran_for in _DEPLOYMENT_SCANS.get(logging_obj, frozenset())
         )
+
+    def _record_deployment_scan(self, data: Mapping[str, object], call_type: CallTypesLiteral) -> None:
+        logging_obj: Final = _call_logging_obj(data)
+        name: Final = self.guardrail_name
+        if logging_obj is None or not name:
+            return
+        scan: Final[tuple[str, CallTypesLiteral]] = (name, call_type)
+        _DEPLOYMENT_SCANS[logging_obj] = _DEPLOYMENT_SCANS.get(logging_obj, frozenset()) | {scan}
 
     async def async_pre_call_hook_on_messages(
         self,

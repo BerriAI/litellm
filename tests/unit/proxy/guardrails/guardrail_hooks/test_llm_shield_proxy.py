@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock
@@ -122,6 +123,34 @@ class _FakeShield:
                 return _response({"text": text, "carry": ""})
             return _response({"text": text[:opening], "carry": text[opening:]})
         return _response({"texts": [self._restore(text) for text in json["texts"]]})
+
+
+class _LayeringShield:
+    """Like the real server: each redaction mints a new placeholder for every value, its own placeholders included."""
+
+    def __init__(self) -> None:
+        self.vaults: dict[str, dict[str, str]] = {}
+        self.redactions = 0
+
+    def _redact(self, text: str, vault: dict[str, str]) -> str:
+        for secret in re.findall(r"alice@example\.com|\[EMAIL_\d+\]", text):
+            placeholder = f"[EMAIL_{sum(len(entries) for entries in self.vaults.values()) + 1}]"
+            vault[placeholder] = secret
+            text = text.replace(secret, placeholder, 1)
+        return text
+
+    @staticmethod
+    def _restore(text: str, vault: dict[str, str]) -> str:
+        for placeholder, original in vault.items():
+            text = text.replace(placeholder, original)
+        return text
+
+    async def post(self, url: str, headers: dict, json: dict, timeout: float) -> Response:
+        vault = self.vaults.setdefault(headers["X-Session-ID"], {})
+        if url.endswith("/redact"):
+            self.redactions += 1
+            return _response({"texts": [self._redact(text, vault) for text in json["texts"]]})
+        return _response({"texts": [self._restore(text, vault) for text in json["texts"]]})
 
 
 def _shielded(vault: dict[str, str]) -> tuple[LLMShieldProxyGuardrail, _FakeShield]:
@@ -2149,6 +2178,61 @@ class TestProxyWiring:
 
         assert reply.choices[0].message.content == "Repeat alice@example.com"
         assert cache.cache_dict == {}, "the redacted request's reply must not be cached"
+
+    @pytest.mark.asyncio
+    async def test_messages_fallback_between_two_shielded_models_restores_the_original_value(self, monkeypatch):
+        """A fallback attempt must not redact the failed attempt's placeholder again, or the reply keeps one layer."""
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+
+        shield: Final = _LayeringShield()
+        guardrail: Final = _guardrail(event_hook=["pre_call", "post_call"], default_on=False)
+        guardrail.async_handler.post = shield.post
+        monkeypatch.setattr(litellm, "callbacks", [guardrail])
+
+        async def anthropic(request: web.Request) -> web.Response:
+            if request.match_info["deployment"] == "first":
+                return web.json_response({"type": "error", "error": {"type": "overloaded_error", "message": "down"}}, status=503)
+            content: Final = (await request.json())["messages"][-1]["content"]
+            echoed: Final = content if isinstance(content, str) else "".join(block["text"] for block in content)
+            return web.json_response(
+                {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-haiku-5-5",
+                    "content": [{"type": "text", "text": echoed}],
+                    "stop_reason": "end_turn",
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                }
+            )
+
+        app: Final = web.Application()
+        app.router.add_post("/{deployment}/v1/messages", anthropic)
+        async with TestServer(app) as server:
+            router: Final = litellm.Router(
+                model_list=[
+                    {
+                        "model_name": deployment,
+                        "litellm_params": {
+                            "model": "anthropic/claude-haiku-5-5",
+                            "api_key": "test-key",
+                            "api_base": f"{server.make_url('')}/{deployment}",
+                            "guardrails": [GUARDRAIL_NAME],
+                        },
+                    }
+                    for deployment in ("first", "second")
+                ],
+                fallbacks=[{"first": ["second"]}],
+                num_retries=0,
+            )
+            reply: Final = await router.aanthropic_messages(
+                model="first", max_tokens=16, messages=[{"role": "user", "content": "Repeat alice@example.com"}]
+            )
+
+        assert shield.redactions == 2
+        assert reply["content"][0]["text"] == "Repeat alice@example.com"
 
     @pytest.mark.asyncio
     async def test_model_level_streaming_outside_the_proxy_is_refused(self, monkeypatch):

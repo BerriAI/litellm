@@ -1883,20 +1883,17 @@ async def test_post_call_pipeline_keeps_a_skipped_step_a_deployment_hook_ran(
 @pytest.mark.asyncio
 async def test_deployment_hook_leaves_a_request_without_policy_pipelines_untouched() -> None:
     guardrail: Final = _PipelineStepGuardrail("second", "pre_call")
-    metadata: Final[dict[str, object]] = {"guardrails": ["second"]}
     kwargs: Final[dict[str, object]] = {
         "model": "m",
         "messages": [{"role": "user", "content": "hi"}],
         "guardrails": ["second"],
-        "metadata": metadata,
+        "metadata": {"guardrails": ["second"]},
     }
 
     await guardrail.async_pre_call_deployment_hook(kwargs=kwargs, call_type=CallTypes.completion)
 
     assert guardrail.calls == 1
-    assert not guardrail.deployment_hook_ran(kwargs)
-    assert metadata["guardrails"] == ["second"]
-    assert "applied_guardrails" not in metadata
+    assert kwargs["metadata"] == {"guardrails": ["second"]}
 
 
 @pytest.mark.asyncio

@@ -3189,6 +3189,52 @@ class TestFallbackModelLevelGuardrailRunsOnEveryEndpoint:
         assert response.output_text == _EMAIL
 
 
+    @pytest.mark.asyncio
+    async def test_a_reused_metadata_dict_keeps_the_guardrail_on_for_every_call(self, monkeypatch: pytest.MonkeyPatch):
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+
+        import litellm
+
+        received: Final[list[str]] = []
+
+        async def provider(request: web.Request) -> web.Response:
+            received.append(await request.text())
+            return web.json_response(
+                next(reply for suffix, reply in _PROVIDER_REPLIES.items() if request.path.endswith(suffix))
+            )
+
+        app: Final = web.Application()
+        app.router.add_post("/{tail:.*}", provider)
+        guardrail: Final = _EmailMaskingGuardrail()
+        monkeypatch.setattr(litellm, "callbacks", [guardrail])
+        shared_metadata: Final = {"app": "billing"}
+        async with TestServer(app) as server:
+            router: Final = litellm.Router(
+                model_list=[
+                    {
+                        "model_name": name,
+                        "litellm_params": {
+                            "model": model,
+                            "api_key": "test-key",
+                            "api_base": f"{server.make_url('')}/v1",
+                            "guardrails": ["mask-email"],
+                        },
+                    }
+                    for name, model in (("embed", "openai/text-embedding-3-small"), ("chat", "openai/gpt-5.4-nano"))
+                ],
+                num_retries=0,
+            )
+            await router.aembedding(model="embed", input=[_PROMPT], metadata=shared_metadata)
+            await router.acompletion(
+                model="chat", messages=[{"role": "user", "content": _PROMPT}], metadata=shared_metadata
+            )
+
+        assert len(received) == 2
+        assert not any(_EMAIL in body for body in received)
+        assert guardrail.runs == 2
+
+
 class _EmailRestoringGuardrail(CustomGuardrail):
     def __init__(self) -> None:
         super().__init__(
