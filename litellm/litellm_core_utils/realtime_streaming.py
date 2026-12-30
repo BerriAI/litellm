@@ -2181,15 +2181,29 @@ class RealTimeStreaming:
         match guarded_item:
             case RealtimeToolOutput(texts=texts):
                 return await realtime_guardrail_verdict(
-                    texts, "tool", pre_call, self.request_data, self.user_api_key_dict, self._screening_callbacks(pre_call, "tool")
+                    texts,
+                    "tool",
+                    pre_call,
+                    self.request_data,
+                    self.user_api_key_dict,
+                    self._screening_callbacks(pre_call, "tool"),
                 )
             case RealtimeMessageText(role=role, texts=texts):
                 return await realtime_guardrail_verdict(
-                    texts, role, pre_call, self.request_data, self.user_api_key_dict, self._screening_callbacks(pre_call, role)
+                    texts,
+                    role,
+                    pre_call,
+                    self.request_data,
+                    self.user_api_key_dict,
+                    self._screening_callbacks(pre_call, role),
                 )
             case RealtimeInstructions(texts=texts):
                 return await realtime_instructions_verdict(
-                    texts, pre_call, self.request_data, self.user_api_key_dict, self._screening_callbacks(pre_call, "system")
+                    texts,
+                    pre_call,
+                    self.request_data,
+                    self.user_api_key_dict,
+                    self._screening_callbacks(pre_call, "system"),
                 )
 
     async def _screen_client_item(

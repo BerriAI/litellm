@@ -597,7 +597,9 @@ class BedrockRealtimeGuardrails:
         )
 
     def _session_callbacks(self, event_hooks: Sequence["GuardrailEventHooks"], role: str) -> tuple[object, ...]:
-        return realtime_session_callbacks(self._callbacks(), self._request_data, event_hooks, role, self._guardrail_picks)
+        return realtime_session_callbacks(
+            self._callbacks(), self._request_data, event_hooks, role, self._guardrail_picks
+        )
 
     async def _client_item_verdict(self, guarded_item: RealtimeGuardedItem) -> RealtimeGuardrailVerdict:
         from litellm.types.guardrails import GuardrailEventHooks

@@ -2867,6 +2867,47 @@ async def test_a_realtime_session_screens_typed_turns_with_the_pre_call_copy_of_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("event_type", ["session.update", "response.create"])
+async def test_a_realtime_session_screens_its_instructions_with_the_one_copy_it_picked_from_a_balanced_pool(
+    monkeypatch: pytest.MonkeyPatch, event_type: str
+) -> None:
+    class CountingGuardrail(CustomGuardrail):
+        def __init__(self) -> None:
+            super().__init__(guardrail_name="screen-pool", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+            self.calls = 0
+
+        async def apply_guardrail(
+            self,
+            inputs: GenericGuardrailAPIInputs,
+            request_data: dict,
+            input_type: Literal["request", "response"],
+            logging_obj: LiteLLMLoggingObj | None = None,
+        ) -> GenericGuardrailAPIInputs:
+            self.calls += 1
+            return inputs
+
+    copies: Final = (CountingGuardrail(), CountingGuardrail())
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.llm_router",
+        litellm.Router(
+            model_list=[],
+            guardrail_list=[
+                {"guardrail_name": "screen-pool", "callback": member, "litellm_params": {"guardrail": "custom"}}
+                for member in copies
+            ],
+        ),
+    )
+    monkeypatch.setattr(litellm, "callbacks", list(copies))
+    for _ in range(20):
+        before: Final = tuple(member.calls for member in copies)
+
+        await _screened_client_events([_instructions_event(event_type, "Answer in French.")] * 3)
+
+        assert sorted(member.calls - calls for member, calls in zip(copies, before)) == [0, 3]
+    assert all(member.calls > 0 for member in copies)
+
+
+@pytest.mark.asyncio
 async def test_realtime_function_call_output_guardrail_blocks_and_returns_error(monkeypatch: pytest.MonkeyPatch):
     """
     Test that a client-supplied function_call_output whose content triggers a
