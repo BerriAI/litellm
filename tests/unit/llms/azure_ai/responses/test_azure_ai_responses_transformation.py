@@ -1515,6 +1515,20 @@ async def test_aresponses_streams_answers_from_foundry_without_an_agents_own_ins
             AZURE_AI_AGENTS_SCOPE,
         ),
         (
+            "https://res.openai.azure.com/api/projects/proj",
+            None,
+            "https://cognitiveservices.azure.com/.default",
+            AZURE_AI_AGENTS_SCOPE,
+        ),
+        (FOUNDRY_PROJECT_BASE, None, "api://custom-app/.default", AZURE_AI_AGENTS_SCOPE),
+        (
+            "https://gateway.example.com/api/projects/proj",
+            None,
+            "https://cognitiveservices.azure.com/.default",
+            AZURE_AI_AGENTS_SCOPE,
+        ),
+        ("https://gateway.example.com/api/projects/proj", None, "api://custom-app/.default", "api://custom-app/.default"),
+        (
             "https://res.services.ai.azure.us/api/projects/proj",
             None,
             "https://ai.azure.us/.default",
