@@ -130,25 +130,45 @@ def _provider_of(model: str, custom_llm_provider: object) -> str | None:
         return None
 
 
-def _inherited_kwargs(
+def _switches_provider(
     base_kwargs: Mapping[str, object], original_model: str, model: str, overrides: Mapping[str, object]
-) -> Mapping[str, object]:
-    if model == original_model:
-        return base_kwargs
+) -> bool:
     requested_provider: Final = base_kwargs.get("custom_llm_provider")
     original_provider: Final = _provider_of(original_model, requested_provider)
     provider: Final = _provider_of(model, overrides.get("custom_llm_provider")) or _provider_of(
         model, requested_provider
     )
     its_own_template_picks_the_provider: Final = "prompt_id" in overrides and routes_through_a_prompt_manager(model)
-    switches_provider: Final = (
-        its_own_template_picks_the_provider or original_provider is None or original_provider != provider
-    )
+    return its_own_template_picks_the_provider or original_provider is None or original_provider != provider
+
+
+def _inherited_kwargs(
+    base_kwargs: Mapping[str, object], original_model: str, model: str, overrides: Mapping[str, object]
+) -> Mapping[str, object]:
+    if model == original_model:
+        return base_kwargs
     model_bound: Final = (
         _MODEL_BOUND_PARAMS | {"custom_llm_provider"} if routes_through_a_prompt_manager(model) else _MODEL_BOUND_PARAMS
     )
-    dropped: Final = (model_bound | _PROVIDER_BOUND_PARAMS) if switches_provider else model_bound
+    dropped: Final = (
+        (model_bound | _PROVIDER_BOUND_PARAMS)
+        if _switches_provider(base_kwargs, original_model, model, overrides)
+        else model_bound
+    )
     return {key: value for key, value in base_kwargs.items() if key not in dropped}
+
+
+def _fallback_target(fallback: str | Mapping[str, object], original_model: str) -> tuple[str, Mapping[str, object]]:
+    if isinstance(fallback, str):
+        return fallback, _NO_OVERRIDES
+    return str(fallback.get("model", original_model)), fallback
+
+
+def fallback_keeps_provider_params(
+    base_kwargs: Mapping[str, object], original_model: str, fallback: str | Mapping[str, object]
+) -> bool:
+    model, overrides = _fallback_target(fallback, original_model)
+    return model == original_model or not _switches_provider(base_kwargs, original_model, model, overrides)
 
 
 def _without_the_applied_prompt_when_the_fallback_renders_its_own(
@@ -160,8 +180,7 @@ def _without_the_applied_prompt_when_the_fallback_renders_its_own(
 
 
 def _fallback_attempt(plan: _FallbackPlan, fallback: str | Mapping[str, object]) -> _FallbackAttempt:
-    overrides: Final = _NO_OVERRIDES if isinstance(fallback, str) else fallback
-    model: Final = fallback if isinstance(fallback, str) else str(overrides.get("model", plan.original_model))
+    model, overrides = _fallback_target(fallback, plan.original_model)
     inherited: Final = _without_the_applied_prompt_when_the_fallback_renders_its_own(
         _inherited_kwargs(plan.base_kwargs, plan.original_model, model, overrides),
         model,

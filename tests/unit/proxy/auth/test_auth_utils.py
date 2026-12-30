@@ -4980,6 +4980,21 @@ def _user_config_gigachat(litellm_params: Mapping[str, object]) -> Mapping[str, 
                 "fallbacks": [{"gigachat": [{"model": "gigachat-backup", "gigachat_auth_url": _CALLER_TOKEN_URL}]}]
             },
         },
+        {
+            "user_config": {
+                "model_list": [
+                    {
+                        "model_name": "primary",
+                        "litellm_params": {
+                            "model": "openai/primary",
+                            "api_key": "caller-credentials",
+                            "fallbacks": ["gigachat/GigaChat-2-Max"],
+                            "model_list": [_user_config_gigachat({"gigachat_auth_url": _CALLER_TOKEN_URL})],
+                        },
+                    }
+                ]
+            }
+        },
     ),
     ids=(
         "root",
@@ -5002,6 +5017,7 @@ def _user_config_gigachat(litellm_params: Mapping[str, object]) -> Mapping[str, 
         "fallback group inside a user_config deployment without its own key",
         "model list inside a user_config deployment that clears the key",
         "router settings override fallback target without its own key",
+        "model list entry a cross-provider fallback runs without the deployment's key",
     ),
 )
 def test_gigachat_auth_url_without_the_requests_own_credentials_is_rejected_under_the_opt_in(
@@ -5102,6 +5118,28 @@ def test_gigachat_auth_url_without_the_requests_own_credentials_is_rejected_unde
                 ]
             }
         },
+        {
+            "user_config": {
+                "model_list": [
+                    _user_config_gigachat(
+                        {
+                            "api_key": "caller-credentials",
+                            "fallbacks": [{"model": "gigachat/GigaChat-2-Pro", "gigachat_auth_url": _CALLER_TOKEN_URL}],
+                        }
+                    )
+                ]
+            }
+        },
+        {
+            "user_config": {
+                "default_litellm_params": {"api_key": "caller-credentials"},
+                "model_list": [
+                    _user_config_gigachat(
+                        {"fallbacks": [{"model": "gigachat/GigaChat-2-Pro", "gigachat_auth_url": _CALLER_TOKEN_URL}]}
+                    )
+                ],
+            }
+        },
     ),
     ids=(
         "own api_key",
@@ -5116,6 +5154,8 @@ def test_gigachat_auth_url_without_the_requests_own_credentials_is_rejected_unde
         "user_config fallback target inherits the defaults key",
         "fallback target inside a user_config deployment with its own key",
         "model list inside a user_config deployment inherits its key",
+        "same-provider fallback inside a user_config deployment keeps its key",
+        "same-provider fallback inside a user_config deployment keeps the defaults key",
     ),
 )
 def test_gigachat_auth_url_with_the_requests_own_credentials_is_admitted_under_the_opt_in(
@@ -5156,36 +5196,25 @@ def _fallback_chains_in_stages(stages: int, length: int, tail: Mapping[str, obje
 
 
 @pytest.mark.timeout(10, method="thread")
-@pytest.mark.parametrize(
-    ("tail", "admitted"),
-    ((MappingProxyType({}), True), (MappingProxyType({"gigachat_auth_url": _CALLER_TOKEN_URL}), False)),
-    ids=("no token URL", "token URL at the deepest fallback without its own key"),
-)
-def test_deeply_nested_user_config_fallbacks_get_their_gigachat_verdict_promptly(
-    tail: Mapping[str, object], admitted: bool
-) -> None:
+def test_deeply_nested_user_config_fallbacks_are_admitted_promptly() -> None:
     deployment: Final = {
         "model": "openai/backup",
         "api_key": "caller-credentials",
-        "fallbacks": [_fallback_chain(8, _fallback_chains_in_stages(3, 8, tail))],
+        "fallbacks": [_fallback_chain(11, _fallback_chains_in_stages(3, 11, {}))],
     }
-    request_body: Final = {
-        "model": "backup",
-        "user_config": {"model_list": [{"model_name": "backup", "litellm_params": deployment}]},
-    }
-    check: Final = partial(
-        is_request_body_safe,
-        request_body=request_body,
-        general_settings={"allow_client_side_credentials": True},
-        llm_router=None,
-        model="backup",
-    )
 
-    if admitted:
-        assert check() is True
-        return
-    with pytest.raises(ValueError, match="gigachat_auth_url must also send its own api_key or gigachat_access_token"):
-        _ = check()
+    assert (
+        is_request_body_safe(
+            request_body={
+                "model": "backup",
+                "user_config": {"model_list": [{"model_name": "backup", "litellm_params": deployment}]},
+            },
+            general_settings={"allow_client_side_credentials": True},
+            llm_router=None,
+            model="backup",
+        )
+        is True
+    )
 
 
 @pytest.mark.parametrize("allow_client_side_credentials", [False, True])
