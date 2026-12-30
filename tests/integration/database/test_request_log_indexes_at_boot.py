@@ -75,14 +75,17 @@ BUILD_SECONDS: Final = 60
 SPEND_LOGS_INDEXES: Final = (
     "LiteLLM_SpendLogs_api_key_startTime_idx",
     "LiteLLM_SpendLogs_litellm_call_id_idx",
+    "LiteLLM_SpendLogs_organization_id_startTime_idx",
     "LiteLLM_SpendLogs_session_id_idx",
     "LiteLLM_SpendLogs_startTime_request_id_idx",
+    "LiteLLM_SpendLogs_team_id_startTime_idx",
 )
 JOB_ONLY_INDEXES: Final = tuple(
     index.name
     for index in REQUEST_LOG_INDEXES
     if not any(index.name in script for script in ORIGINAL_MIGRATION_SQL.values())
 )
+ORIGINAL_SPEND_LOGS_INDEXES: Final = tuple(name for name in SPEND_LOGS_INDEXES if name not in JOB_ONLY_INDEXES)
 POPULATED_PARTITIONS: Final = MappingProxyType(
     {
         "LiteLLM_SpendLogs_p2026_08": ("2026-08-01", "2026-09-01"),
@@ -367,14 +370,16 @@ def test_the_migration_job_leaves_a_plain_table_that_applied_the_original_index_
         deployed: Final = deploy_the_original_index_migrations(database_url, tmp_path)
         assert deployed.returncode == 0, deployed.stdout + deployed.stderr
         before: Final = index_oids(database_url)
-        assert set(SPEND_LOGS_INDEXES) <= set(before), before
+        assert set(ORIGINAL_SPEND_LOGS_INDEXES) <= set(before), before
         job: Final = migration_job(database_url, resolver)
         assert job.returncode == 0, job.stdout + job.stderr
         assert INDEXES_IN_PLACE in job.stderr + job.stdout, job.stdout + job.stderr
         built: Final = re.findall(r"Building index (\S+) on ", job.stderr + job.stdout)
         assert built == list(JOB_ONLY_INDEXES), job.stdout + job.stderr
         assert ledger(database_url) == {name: True for name in SHIPPED_MIGRATIONS}
-        assert index_oids(database_url) == before
+        after: Final = index_oids(database_url)
+        assert {name: after.get(name) for name in before} == before
+        assert set(SPEND_LOGS_INDEXES) <= set(after), after
         assert_the_serving_proxy_boots_and_finds_the_indexes_in_place(gateway, tmp_path, database_url, resolver)
 
 
