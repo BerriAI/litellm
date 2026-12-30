@@ -294,33 +294,63 @@ def get_protected_indices(messages: Sequence[Mapping[str, object]]) -> tuple[int
     Return indices of messages that must never be compressed:
     - All system messages
     - The last user message
-    - The last user message holding more than tool results
     - The last assistant message
     - Every message up to and including the last one carrying an Anthropic cache_control breakpoint
 
     The last user message is what the model is being asked to act on right now,
-    so compressing it replaces the live instruction with a marker. An Anthropic tool
-    result is a user message too, so mid tool loop that instruction is further back.
-    Compression guardrails share this policy; see the Headroom guardrail. A cache_control
+    so compressing it replaces the live instruction with a marker. Compression
+    guardrails share this policy; see the Headroom guardrail. A cache_control
     breakpoint pins the provider's prompt-cache prefix to the exact bytes of every
     row up to it, so rewriting any row inside that prefix turns the next request's
     cache read into a cache write.
     """
     system_indices: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "system")
-    user_indices: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "user")
-    request_indices: Final = tuple(
-        index for index in user_indices if _without_tool_results(messages[index].get("content"))
-    )
+    last_user: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "user")[-1:]
     assistant_indices: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "assistant")
-    return tuple(
-        dict.fromkeys(
-            system_indices
-            + user_indices[-1:]
-            + request_indices[-1:]
-            + assistant_indices[-1:]
-            + _cached_prefix_indices(messages)
-        )
+    return tuple(dict.fromkeys(system_indices + last_user + assistant_indices[-1:] + _cached_prefix_indices(messages)))
+
+
+_ALWAYS_KEPT_REQUEST_SHARE_OF_LIMIT: Final = 0.02
+
+
+def _holds_tool_result(content: object) -> bool:
+    return any((as_str_mapping(part) or {}).get("type") == "tool_result" for part in as_object_list(content) or ())
+
+
+def _request_index(messages: Sequence[Mapping[str, object]]) -> int | None:
+    """The newest user turn with text and no tool result. Text sent beside a tool result survives on its own, since a
+    left-out tool exchange keeps that text and stubs only the result."""
+    return next(
+        (
+            index
+            for index in reversed(range(len(messages)))
+            if messages[index].get("role") == "user"
+            and not _holds_tool_result(messages[index].get("content"))
+            and _content_to_text(messages[index].get("content")).strip()
+        ),
+        None,
     )
+
+
+def _request_kept_whole(
+    messages: Sequence[Mapping[str, object]],
+    kept_indices: AbstractSet[int],
+    model: str,
+    sent_beside_kept_rows: int,
+    limit: int,
+) -> tuple[int, ...]:
+    """When the last user message is not the request, as mid tool loop, the request is kept whole while it fits under
+    ``limit`` beside everything else sent whole. A request under 2% of ``limit`` is kept anyway, since its stub would
+    save almost nothing and the rest of the prompt decides whether it overflows."""
+    request: Final = _request_index(messages)
+    if request is None or request in kept_indices:
+        return ()
+    request_tokens: Final = token_counter(model=model, messages=[dict(messages[request])])
+    if request_tokens <= limit * _ALWAYS_KEPT_REQUEST_SHARE_OF_LIMIT:
+        return (request,)
+    kept_rows: Final = [dict(messages[index]) for index in sorted(kept_indices)]
+    kept_tokens: Final = token_counter(model=model, messages=kept_rows) if kept_rows else 0
+    return (request,) if kept_tokens + sent_beside_kept_rows + request_tokens <= limit else ()
 
 
 def _replays_thinking(message: Mapping[str, object]) -> bool:
@@ -882,7 +912,10 @@ def compress(
         stub_attachments_past_tokens: Past this many tokens a request could overflow the
             model's context window, so a left-out message holding an image or document is
             stubbed too, as is a left-out tool result holding one, though only their text can
-            be read back. Below it they are sent whole.
+            be read back. Below it they are sent whole. It also caps the user's request once a
+            tool result follows it: the request stays whole while it and everything else sent
+            whole fit under it, or while it is under 2% of it. Without it ``compression_trigger``
+            is that cap.
         drops_left_out_tool_exchanges: Compress the way this function did before it kept
             left-out tool calls, for a route with no live proof of the newer behavior. A
             left-out tool exchange is dropped whole, attachments and server tool turns get
@@ -1035,6 +1068,15 @@ def compress(
                 kept_tool_call_tokens=sum(left_out for _whole, left_out in tool_exchange_costs),
             )
         )
+    kept_indices.update(
+        _request_kept_whole(
+            original_messages,
+            kept_indices,
+            model,
+            sent_beside_kept_rows=sum(left_out for _whole, left_out in tool_exchange_costs),
+            limit=compression_trigger if stub_attachments_past_tokens is None else stub_attachments_past_tokens,
+        )
+    )
     kept_indices, truncated_overrides = _select_kept_indices_for_budget(
         normalized_messages=normalized_messages,
         original_messages=original_messages,
