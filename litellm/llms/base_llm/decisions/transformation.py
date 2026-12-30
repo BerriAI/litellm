@@ -586,6 +586,10 @@ def _normalize_answer(value: object) -> object:
     return {**answer, "legend": {str(index): label for index, label in enumerate(labels)}}
 
 
+def _is_refusal(answer: object) -> bool:
+    return isinstance(answer, Mapping) and _MAPPING.validate_python(answer).get("type") == "refusal"
+
+
 def _normalize_systemone_response(payload: object) -> object:
     if not isinstance(payload, Mapping):
         return payload
@@ -595,7 +599,11 @@ def _normalize_systemone_response(payload: object) -> object:
         return response
     return {
         **response,
-        "answers": {name: _normalize_answer(answer) for name, answer in _MAPPING.validate_python(answers).items()},
+        "answers": {
+            name: _normalize_answer(answer)
+            for name, answer in _MAPPING.validate_python(answers).items()
+            if not _is_refusal(answer)
+        },
     }
 
 

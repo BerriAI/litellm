@@ -79,11 +79,4 @@ class ParallelAIDecisionsConfig(BaseDecisionsConfig):
 
     def parse_response(self, payload: object, request: DecisionsIRRequest) -> DecisionsIRResponse:
         response: Final = _ParallelResponse.model_validate(payload)
-        return super().parse_response(
-            {
-                **response.model_dump(),
-                "model": "decision",
-                "answers": {key: answer for key, answer in response.answers.items() if answer.get("type") != "refusal"},
-            },
-            request,
-        )
+        return super().parse_response({**response.model_dump(), "model": "decision"}, request)
