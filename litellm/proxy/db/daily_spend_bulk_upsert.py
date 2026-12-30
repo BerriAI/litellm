@@ -34,6 +34,10 @@ class DailySpendTable:
     name: str
     entity_id_column: str
     carries_request_id: bool = False
+    # The user is not part of the unique key, because pods of an older release name that key
+    # in their upserts. A row records no user at all when several users share it, or when it
+    # holds usage stored without a user, which may be somebody else's.
+    carries_user_id: bool = False
     parent_id_columns: tuple[str, ...] = ()
     # The customer table arbitrates on a bounded hash of its identity (model group
     # included) stored in ``id``, so three long customer ids never exceed an index entry
@@ -63,6 +67,7 @@ DAILY_SPEND_TABLES: Final[Mapping[DailySpendEntity, DailySpendTable]] = MappingP
             name="LiteLLM_DailyTagSpend",
             entity_id_column="tag",
             carries_request_id=True,
+            carries_user_id=True,
         ),
     }
 )
@@ -130,6 +135,7 @@ _SPEND_COLUMNS: Final = (
     "guardrail_spend",
     "customer_margin_spend",
 )
+_USAGE_COLUMNS: Final = ("prompt_tokens", "completion_tokens", "api_requests", "spend")
 
 _CASTS: Final[Mapping[str, str]] = MappingProxyType(
     {
@@ -181,6 +187,22 @@ def hashed_row_id(table: DailySpendTable, key: tuple[str, ...]) -> str:
     return sha256(dumps(pairs, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+def _recorded_user_id(row: SpendRow) -> str | None:
+    user_id: Final = row.get("user_id")
+    if user_id is not None:
+        return _as_text(user_id)
+    has_usage: Final = any(_as_float(row.get(column)) > 0 for column in _USAGE_COLUMNS)
+    return "" if has_usage else None
+
+
+def only_user_id(rows: Sequence[SpendRow]) -> str | None:
+    """The one user behind the rows, '' when their usage is not all one user's, None when they hold no usage."""
+    recorded: Final = frozenset(user_id for user_id in map(_recorded_user_id, rows) if user_id is not None)
+    if not recorded:
+        return None
+    return next(iter(recorded)) if len(recorded) == 1 else ""
+
+
 def _merge(table: DailySpendTable, group: Sequence[SpendRow]) -> SpendRow:
     if len(group) == 1:
         return group[0]
@@ -196,6 +218,7 @@ def _merge(table: DailySpendTable, group: Sequence[SpendRow]) -> SpendRow:
             if table.records_cache_cost
             else {}
         ),
+        **({"user_id": only_user_id(group)} if table.carries_user_id else {}),
     }
 
 
@@ -236,6 +259,7 @@ def _row_params(
             else ()
         ),
         *((None if request_id is None else _as_text(request_id),) if table.carries_request_id else ()),
+        *((only_user_id((transaction,)),) if table.carries_user_id else ()),
     )
 
 
@@ -250,6 +274,7 @@ def _insert_columns(table: DailySpendTable) -> tuple[str, ...]:
         *_SPEND_COLUMNS,
         *(("cache_cost", "priced_cache_tokens") if table.records_cache_cost else ()),
         *(("request_id",) if table.carries_request_id else ()),
+        *(("user_id",) if table.carries_user_id else ()),
     )
 
 
@@ -284,12 +309,21 @@ def build_bulk_upsert(
         if table.carries_request_id
         else ""
     )
+    stored_usage: Final = " OR ".join(f'{quoted_table}."{column}" > 0' for column in _USAGE_COLUMNS)
+    user_id_update: Final = (
+        f', "user_id" = CASE WHEN EXCLUDED."user_id" IS NULL THEN {quoted_table}."user_id" '
+        f"WHEN {quoted_table}.\"user_id\" IS NULL AND ({stored_usage}) THEN '' "
+        f'WHEN COALESCE({quoted_table}."user_id", EXCLUDED."user_id") = EXCLUDED."user_id" '
+        "THEN EXCLUDED.\"user_id\" ELSE '' END"
+        if table.carries_user_id
+        else ""
+    )
     conflict_columns: Final = ("id",) if table.hashed_identity else (*_identity_columns(table), *defaulted_key_columns)
     sql: Final = (
         f'INSERT INTO {quoted_table} ({_quoted(columns)}, "updated_at")\n'
         f"VALUES {rows}\n"
         f"ON CONFLICT ({_quoted(conflict_columns)}) DO UPDATE SET\n"
-        f"  {increments}{request_id_update},\n"
+        f"  {increments}{request_id_update}{user_id_update},\n"
         f"  \"updated_at\" = (NOW() AT TIME ZONE 'UTC')"
     )
     return sql, tuple(value for key, transaction in batch for value in _row_params(table, key, transaction))

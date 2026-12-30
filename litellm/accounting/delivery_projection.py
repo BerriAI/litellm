@@ -8,13 +8,8 @@ from litellm.repositories.accounting_delivery_repository import DeliveryProjecti
 
 
 def _destination(contribution: Contribution) -> tuple[str, tuple[tuple[str, str], ...], str]:
-    return (
-        contribution.table,
-        contribution.key,
-        (dict(contribution.values).get("window_start") or "")
-        if contribution.table == "LiteLLM_BudgetWindowSpend"
-        else "",
-    )
+    distinct: Final = "window_start" if contribution.table == "LiteLLM_BudgetWindowSpend" else "user_id"
+    return (contribution.table, contribution.key, dict(contribution.values).get(distinct) or "")
 
 
 def _sum(contributions: tuple[Contribution, ...]) -> Contribution:

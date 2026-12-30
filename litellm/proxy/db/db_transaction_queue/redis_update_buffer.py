@@ -49,6 +49,7 @@ from litellm.proxy._types import (
     SpendUpdateQueueItem,
     ToolDiscoveryQueueItem,
 )
+from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, SpendRow, conflict_key
 from litellm.proxy.db.db_transaction_queue.base_update_queue import service_logger_obj
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import (
     DailySpendUpdateQueue,
@@ -186,6 +187,12 @@ def _bounded_buffer_length(redis_key: str, pre_trim_len: int, max_len: int) -> i
         )
         return max_len
     return pre_trim_len
+
+
+def _buffered_tag_key(key: str, transaction: SpendRow) -> str:
+    """An older release adds up entries with one key under the first one's user, so each user needs their own key."""
+    user_id: Final = transaction.get("user_id")
+    return key if user_id is None else json.dumps((*conflict_key(DAILY_SPEND_TABLES["tag"], transaction), user_id))
 
 
 class RedisUpdateBuffer:
@@ -1078,7 +1085,12 @@ class RedisUpdateBuffer:
             await daily_tag_spend_update_queue.flush_and_get_aggregated_daily_spend_update_transactions()
         )
         await self._store_transactions_in_redis(
-            transactions=daily_tag_spend_update_transactions,
+            transactions=DailySpendUpdateQueue.get_aggregated_daily_spend_update_transactions(
+                [
+                    {_buffered_tag_key(key, transaction): transaction}
+                    for key, transaction in daily_tag_spend_update_transactions.items()
+                ]
+            ),
             redis_key=REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY,
             service_type=ServiceTypes.REDIS_DAILY_TAG_SPEND_UPDATE_QUEUE,
             source_queue=daily_tag_spend_update_queue,

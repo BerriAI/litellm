@@ -297,6 +297,7 @@ def _daily_rows(
                 (
                     *(() if table.hashed_identity else model_group),
                     *((("request_id", _text(row.get("request_id"))),) if table.carries_request_id else ()),
+                    *((("user_id", _text(row.get("user"))),) if table.carries_user_id else ()),
                 ),
             )
 
@@ -331,7 +332,8 @@ def project(row: Mapping[str, object]) -> tuple[Contribution, ...]:
 
 
 def _indexable(contribution: Contribution) -> bool:
-    texts: Final = (value for _, value in (*contribution.key, *contribution.values) if value is not None)
+    indexed_values: Final = (item for item in contribution.values if item[0] != "user_id")
+    texts: Final = (value for _, value in (*contribution.key, *indexed_values) if value is not None)
     return all(len(text.encode("utf-8", "surrogatepass")) <= _MAX_INDEXED_TEXT_BYTES for text in texts)
 
 

@@ -5888,6 +5888,7 @@ class DailyEndUserSpendTransaction(BaseDailySpendTransaction):
 class DailyTagSpendTransaction(BaseDailySpendTransaction):
     request_id: str | None
     tag: str
+    user_id: NotRequired[str | None]  # writable-ok: the rollup queue settles this key in place
 
 
 class DailyAgentSpendTransaction(BaseDailySpendTransaction):

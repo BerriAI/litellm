@@ -3966,11 +3966,12 @@ class DBSpendUpdateWriter:
             return
 
         request_tags: Final = daily_spend_entity_ids(payload, "tag")
+        user_id: Final = payload["user"] or ""
         for tag in request_tags:
             if tag is None:
                 continue
             daily_transaction = DailyTagSpendTransaction(
-                tag=tag, **base_daily_transaction, request_id=payload["request_id"]
+                tag=tag, **base_daily_transaction, request_id=payload["request_id"], user_id=user_id
             )
             daily_transaction_key = json.dumps(conflict_key(DAILY_SPEND_TABLES["tag"], daily_transaction))
 
