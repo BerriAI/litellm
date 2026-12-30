@@ -652,6 +652,7 @@ async def test_pass_through_request_timeout_still_bounds_native_gemini_generate_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
 @pytest.mark.parametrize("proxy_stream_flag", [True, False], ids=["proxy_route", "router_sdk"])
 @pytest.mark.parametrize(
     "deployment_limits, router_settings",
@@ -662,6 +663,7 @@ async def test_pass_through_request_timeout_still_bounds_native_gemini_generate_
 )
 async def test_native_gemini_stream_is_bounded_by_the_stream_timeout(
     _httpx_transport: None,
+    is_async: bool,
     proxy_stream_flag: bool,
     deployment_limits: Mapping[str, float],
     router_settings: Mapping[str, float],
@@ -669,16 +671,21 @@ async def test_native_gemini_stream_is_bounded_by_the_stream_timeout(
     router: Final = _limits_router(
         {"model": "gemini/gemini-2.0-flash", "api_key": "test-key", **deployment_limits}, router_settings
     )
+    request: Final = {
+        "model": "chat-group",
+        "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
+        **({"stream": True} if proxy_stream_flag else {}),
+    }
     with respx.mock() as upstream:
         route: Final = upstream.post(url__startswith="https://generativelanguage.googleapis.com/").mock(
             return_value=httpx.Response(200, content=_gemini_stream_event(), headers=dict(_GEMINI_STREAM_HEADERS))
         )
-        async for _ in await router.agenerate_content_stream(
-            model="chat-group",
-            contents=[{"role": "user", "parts": [{"text": "ping"}]}],
-            **({"stream": True} if proxy_stream_flag else {}),
-        ):
-            pass
+        if is_async:
+            async for _ in await router.agenerate_content_stream(**request):
+                pass
+        else:
+            for _ in router.generate_content_stream(**request):
+                pass
 
     assert _read_timeout(route) == 2.5
 
