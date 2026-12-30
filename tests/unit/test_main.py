@@ -10359,6 +10359,22 @@ async def test_a_litellm_agent_model_sent_to_a_litellm_gateway_by_default_keeps_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+async def test_a_model_alias_named_like_a_litellm_agent_model_still_reaches_its_aliased_model(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "model_alias_map", {"litellm_agent/support": "openai/gpt-4.1-mini"})
+    openai_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        200, json=dict(_OPENAI_BLUE_REPLY)
+    )
+
+    await _call_completion(is_async, model="litellm_agent/support", messages=[SKY_QUESTION], api_key="test-key")
+
+    assert [json.loads(call.request.content)["model"] for call in openai_route.calls] == ["gpt-4.1-mini"]
+
+
+@pytest.mark.asyncio
 async def test_a_router_reaches_the_provider_behind_an_agent_group_of_several_deployments_and_through_a_fallback(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:

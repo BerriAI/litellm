@@ -11,9 +11,6 @@ from litellm.integrations.litellm_agent.litellm_agent_model_resolver import (
     LITELLM_AGENT_PREFIX as _LITELLM_AGENT_PREFIX,
 )
 from litellm.integrations.litellm_agent.litellm_agent_model_resolver import (
-    provider_the_call_names as _provider_the_call_names,
-)
-from litellm.integrations.litellm_agent.litellm_agent_model_resolver import (
     routes_behind_the_agent_prefix as _routes_behind_the_agent_prefix,
 )
 from litellm.litellm_core_utils.core_helpers import (
@@ -176,17 +173,13 @@ def _each_with_a_model(deployments: tuple[Mapping[str, object], ...], model: str
 
 
 def _provider_for(deployment: Mapping[str, object], caller_provider: object) -> object:
-    return (
-        caller_provider
-        if caller_provider is not None
-        else _provider_the_call_names(deployment.get("custom_llm_provider"), deployment.get("use_litellm_proxy"))
-    )
+    return caller_provider if caller_provider is not None else deployment.get("custom_llm_provider")
 
 
 def _behind_the_agent_prefix(deployment: Mapping[str, object], caller_provider: object) -> Mapping[str, object]:
     model: Final = deployment["model"]
     if not isinstance(model, str) or not _routes_behind_the_agent_prefix(
-        model, _provider_for(deployment, caller_provider)
+        model, _provider_for(deployment, caller_provider), deployment.get("use_litellm_proxy")
     ):
         return deployment
     return MappingProxyType({**deployment, "model": model.removeprefix(_LITELLM_AGENT_PREFIX)})
@@ -197,7 +190,7 @@ def _served_through(
 ) -> tuple[Mapping[str, object], ...]:
     agent_model: Final = deployment["model"]
     if not isinstance(agent_model, str) or not _routes_behind_the_agent_prefix(
-        agent_model, _provider_for(deployment, caller_provider)
+        agent_model, _provider_for(deployment, caller_provider), deployment.get("use_litellm_proxy")
     ):
         return (deployment,)
     served_name: Final = agent_model.removeprefix(_LITELLM_AGENT_PREFIX)
