@@ -1684,6 +1684,61 @@ async def test_pass_through_batch_create_refuses_an_input_file_another_team_uplo
 
 
 @pytest.mark.asyncio
+async def test_managed_pass_through_never_serves_the_target_of_a_provider_redirect(
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import HTTPException, Request, Response
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import BaseOpenAIPassThroughHandler
+
+    hook: Final = _managed_files_where_another_user_owns()
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "get_proxy_hook", lambda name: hook)
+    monkeypatch.setattr(proxy_server, "general_settings", {"passthrough_managed_object_ids": True})
+    respx_mock.get("https://api.openai.com/v1/models/normalized-by-the-provider").mock(
+        return_value=httpx.Response(307, headers={"location": "/v1/files"})
+    )
+    org_list: Final = respx_mock.get("https://api.openai.com/v1/files").mock(
+        return_value=httpx.Response(200, json={"object": "list", "data": [{"id": "file-org", "object": "file"}]})
+    )
+    scope: Final = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/openai_passthrough/v1/models/normalized-by-the-provider",
+        "raw_path": b"/openai_passthrough/v1/models/normalized-by-the-provider",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [],
+        "client": ("127.0.0.1", 51234),
+        "server": ("proxy.local", 4000),
+        "state": {},
+    }
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    try:
+        answer: object = await BaseOpenAIPassThroughHandler.base_openai_pass_through_handler(
+            endpoint="v1/models/normalized-by-the-provider",
+            request=Request(scope, receive),
+            fastapi_response=Response(),
+            user_api_key_dict=UserAPIKeyAuth(user_id="caller"),
+            base_target_url="https://api.openai.com",
+            api_key="upstream-key",
+            custom_llm_provider=litellm.LlmProviders.OPENAI,
+        )
+    except HTTPException as refused:
+        answer = refused
+
+    assert org_list.call_count == 0, "the provider's org-wide list must never be fetched"
+    assert "file-org" not in str(getattr(answer, "body", "")) + str(getattr(answer, "detail", ""))
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("caller_fields", "input_file_id"),
     [

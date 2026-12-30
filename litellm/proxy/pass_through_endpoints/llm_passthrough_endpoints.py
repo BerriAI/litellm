@@ -92,6 +92,7 @@ from litellm.llms.azure.passthrough.transformation import (
     foreign_azure_deployment,
     is_azure_body_model_inference_endpoint,
 )
+from litellm.llms.base_llm.managed_resources.utils import resolve_passthrough_managed_id_provider
 from litellm.llms.bedrock.passthrough.transformation import is_bedrock_streaming_endpoint
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.llms.deepgram.common_utils import (
@@ -731,6 +732,16 @@ def _is_batch_create(method: str, path: str) -> bool | None:
     if decoded_path is None:
         return None
     return "batches" in re.split(r"[/\\]", decoded_path.lower())
+
+
+def _passthrough_managed_ids_apply(custom_llm_provider: litellm.LlmProviders) -> bool:
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    return (
+        bool(_proxy_general_settings().get("passthrough_managed_object_ids", False))
+        and resolve_passthrough_managed_id_provider(custom_llm_provider) is not None
+        and proxy_logging_obj.get_proxy_hook("managed_files") is not None
+    )
 
 
 async def _enforce_batch_input_file_ownership(request: Request, path: str, user_api_key_dict: UserAPIKeyAuth) -> None:
@@ -4778,6 +4789,7 @@ class BaseOpenAIPassThroughHandler:
                 if custom_llm_provider
                 else None
             ),
+            follow_redirects=False if _passthrough_managed_ids_apply(custom_llm_provider) else None,
         )  # dynamically construct pass-through endpoint based on incoming path
         received_value: Final = await endpoint_func(
             request,

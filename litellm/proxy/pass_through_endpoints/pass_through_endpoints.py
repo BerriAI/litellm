@@ -3095,6 +3095,7 @@ def create_pass_through_route(
     operation: GenAIOperation | None = None,
     keep_target_query: bool = False,
     late_sse_framing: LateSseFraming = OPENAI_LATE_SSE_FRAMING,
+    follow_redirects: bool | None = None,
 ):
     # check if target is an adapter.py or a url
     from litellm._uuid import uuid
@@ -3250,6 +3251,7 @@ def create_pass_through_route(
                         validate_redirects=validate_redirects,
                         operation=operation,
                         keep_target_query=keep_target_query,
+                        follow_redirects=follow_redirects,
                         preserve_trace_context=target_params.get("preserve_trace_context") is True,
                         strip_litellm_params=target_params.get("strip_litellm_params") is not False,
                     )
