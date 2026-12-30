@@ -185,9 +185,10 @@ def declared_login_provider(model: str | None, custom_llm_provider: str | None =
 
     A call routed to the LiteLLM proxy by default runs no provider login, so it names no provider here.
     """
-    if litellm.LiteLLMProxyChatConfig.should_use_litellm_proxy_by_default():
+    declared: Final = declared_authenticating_provider(model, custom_llm_provider)
+    if declared is None or litellm.LiteLLMProxyChatConfig.should_use_litellm_proxy_by_default():
         return None
-    return declared_authenticating_provider(model, custom_llm_provider)
+    return declared
 
 
 def resolve_model_and_provider_without_login(
