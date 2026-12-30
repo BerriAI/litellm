@@ -218,12 +218,19 @@ async def test_a_request_too_large_frame_goes_to_the_fallback_without_a_retry(
     assert host.deployments_called() == ["a", "b"]
 
 
-async def test_a_request_too_large_frame_is_forwarded_when_only_context_window_fallbacks_are_set(
-    make_core: MakeCore, host: ScriptedHost
+@pytest.mark.parametrize(
+    "fallback_settings",
+    (
+        pytest.param({"context_window_fallbacks": [{"a": ["b"]}]}, id="context window fallbacks only"),
+        pytest.param({"content_policy_fallbacks": [{"a": ["b"]}]}, id="content policy fallbacks only"),
+    ),
+)
+async def test_a_request_too_large_frame_is_forwarded_when_no_plain_fallback_can_take_it(
+    make_core: MakeCore, host: ScriptedHost, fallback_settings: dict[str, object]
 ) -> None:
     host.answer("openai/a", anthropic_stream(MESSAGE_START, REQUEST_TOO_LARGE_FRAME))
     host.answer("openai/b", fallback_ok())
-    core = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], num_retries=2)
+    core = make_core(model_list=GROUPS_AB, num_retries=2, **fallback_settings)
     frames = await collect_bytes(await open_stream(core))
     assert frames == [MESSAGE_START, REQUEST_TOO_LARGE_FRAME]
     assert host.deployments_called() == ["a"]

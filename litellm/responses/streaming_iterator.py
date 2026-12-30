@@ -44,6 +44,7 @@ from litellm.constants import (
 )
 from litellm.cost.shared.response_usage import served_service_tier
 from litellm.exceptions import (
+    CONTEXT_LENGTH_EXCEEDED_CODE,
     MidStreamFallbackError,
     MissingResponsesMessageRoleError,
     RateLimitError,
@@ -390,8 +391,9 @@ def _status_code_for_error_fields(error_type: str | None, error_code: str | None
 
 
 def _status_code_for_error_event(message: str, error_type: str | None, error_code: str | None) -> int:
-    status_code: Final = _status_code_for_error_fields(error_type, error_code)
-    return 413 if status_code == 400 and is_request_body_size_error_message(message) else status_code
+    if error_code == CONTEXT_LENGTH_EXCEEDED_CODE and is_request_body_size_error_message(message):
+        return 413
+    return _status_code_for_error_fields(error_type, error_code)
 
 
 def stream_error_status_and_message(error_obj: object) -> tuple[int, str]:

@@ -189,7 +189,7 @@ async def test_streamed_request_body_size_failure_is_a_413_not_a_context_window_
     )
     try:
         stream: Final = await litellm.aresponses(
-            model="openai/gpt-5", input="hi", stream=True, api_key="sk-test", client=async_client
+            model="openai/gpt-5", input="hi", stream=True, api_key="<API_KEY>", client=async_client
         )
         with pytest.raises(MidStreamFallbackError) as raised:
             _ = [event async for event in stream]
@@ -209,11 +209,12 @@ async def test_streamed_request_body_size_failure_is_a_413_not_a_context_window_
     (
         ("context_length_exceeded", REQUEST_BODY_SIZE_MESSAGE, 413),
         ("context_length_exceeded", CONTEXT_WINDOW_MESSAGE, 400),
+        ("invalid_request_error", REQUEST_BODY_SIZE_MESSAGE, 400),
         ("rate_limit_exceeded", REQUEST_BODY_SIZE_MESSAGE, 429),
         ("server_error", REQUEST_BODY_SIZE_MESSAGE, 500),
     ),
 )
-def test_stream_error_status_takes_the_body_size_message_over_a_client_error_code_only(
+def test_stream_error_status_takes_the_body_size_message_over_the_context_length_code_only(
     code: str, message: str, status: int
 ) -> None:
     assert stream_error_status_and_message({"code": code, "message": message}) == (status, message)

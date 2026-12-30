@@ -2119,7 +2119,7 @@ def _anthropic_recoverable_frame_error(
     if status_code == 413:
         return (
             anthropic_error_frame_exception(error_type, message, status_code, model_group)
-            if attempt.can_fall_back()
+            if attempt.policy().get("regular_takeover") is True
             else None
         )
     if not _is_retriable_anthropic_status(status_code) or _anthropic_stream_error_is_gateway_verdict(chunk):
