@@ -1167,8 +1167,8 @@ class TestModelManagementAuthChecks:
 
         mock_prisma = MagicMock()
         mock_prisma.writer_db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
-        mock_prisma.writer_db.litellm_proxymodeltable.find_many = AsyncMock(
-            return_value=[MagicMock(model_info={"id": "holder", "access_groups": ["my-tag"]})]
+        mock_prisma.writer_db.query_raw = AsyncMock(
+            return_value=[{"model_info": {"id": "holder", "access_groups": ["my-tag"]}}]
         )
         with (
             patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
@@ -1211,7 +1211,7 @@ class TestModelManagementAuthChecks:
             model_info={"id": model_id, "team_id": "test_team", "access_groups": ["a"]},
         )
         mock_prisma = MagicMock()
-        mock_prisma.writer_db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
+        mock_prisma.writer_db.query_raw = AsyncMock(return_value=[])
         with (
             patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
             patch("litellm.proxy.proxy_server.llm_router", _router_with_access_groups(None, ["my-tag"])),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
@@ -1293,7 +1293,7 @@ class TestModelManagementAuthChecks:
         assert exc_info.value.code == "403"
         assert exc_info.value.param == "model_name"
 
-    @pytest.mark.parametrize("public_name", ["all-proxy-models", "all-team-models", "no-default-models"])
+    @pytest.mark.parametrize("public_name", ["all-proxy-models", "all-team-models"])
     def test_team_admin_cannot_name_a_team_model_a_reserved_model_name(self, public_name: str):
         with pytest.raises(ProxyException) as exc_info:
             ModelManagementAuthChecks.can_user_name_team_model(
@@ -1303,6 +1303,36 @@ class TestModelManagementAuthChecks:
             )
         assert exc_info.value.code == "403"
         assert exc_info.value.param == "model_name"
+
+    def test_team_admin_cannot_name_a_team_model_after_a_proxy_router_alias(self):
+        router = Router(
+            model_list=[
+                {
+                    "model_name": "holder",
+                    "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "<API_KEY>"},
+                    "model_info": {"id": "holder"},
+                }
+            ],
+            model_group_alias={"proxy-alias": "holder"},
+        )
+        with pytest.raises(ProxyException) as exc_info:
+            ModelManagementAuthChecks.can_user_name_team_model(
+                public_name="proxy-alias",
+                team_id="test_team",
+                user_api_key_dict=self.team_admin_user,
+                llm_router=router,
+            )
+        assert exc_info.value.code == "403"
+
+    def test_team_admin_cannot_name_a_team_model_after_a_global_model_alias(self):
+        with patch.object(litellm, "model_alias_map", {"global-alias": "holder"}):  # test-quality-ok: the global alias map is module state with no injection seam
+            with pytest.raises(ProxyException) as exc_info:
+                ModelManagementAuthChecks.can_user_name_team_model(
+                    public_name="global-alias",
+                    team_id="test_team",
+                    user_api_key_dict=self.team_admin_user,
+                )
+        assert exc_info.value.code == "403"
 
     @pytest.mark.parametrize(
         ("holder_info", "public_name"),
@@ -1327,6 +1357,7 @@ class TestModelManagementAuthChecks:
         ("public_name", "holder_team", "caller"),
         [
             ("qa-plain-name", None, "team_admin_user"),
+            ("no-default-models", None, "team_admin_user"),
             ("team-only", "test_team", "team_admin_user"),
             ("my-tag", None, "admin_user"),
         ],
@@ -1364,8 +1395,8 @@ class TestModelManagementAuthChecks:
 
         mock_prisma = MagicMock()
         mock_prisma.writer_db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
-        mock_prisma.writer_db.litellm_proxymodeltable.find_many = AsyncMock(
-            return_value=[MagicMock(model_info={"id": "holder", "access_groups": ["my-tag"]})]
+        mock_prisma.writer_db.query_raw = AsyncMock(
+            return_value=[{"model_info": {"id": "holder", "access_groups": ["my-tag"]}}]
         )
         with (
             patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
@@ -1395,6 +1426,7 @@ class TestModelManagementAuthChecks:
         ("stored_name", "patch_data"),
         [
             ("qa-plain-name", {"model_name": "my-tag"}),
+            ("qa-plain-name", {"model_info": {"id": "team-model-name-patch-test", "team_public_model_name": "my-tag"}}),
             ("my-tag", {"model_info": {"id": "team-model-name-patch-test", "team_id": "another_admin_team"}}),
         ],
     )
@@ -1412,7 +1444,7 @@ class TestModelManagementAuthChecks:
             model_info={"id": model_id, "team_id": "test_team", "team_public_model_name": stored_name},
         )
         mock_prisma = MagicMock()
-        mock_prisma.writer_db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
+        mock_prisma.writer_db.query_raw = AsyncMock(return_value=[])
         with (
             patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
             patch("litellm.proxy.proxy_server.llm_router", _router_with_access_groups(None, ["my-tag"])),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
@@ -1454,7 +1486,7 @@ class TestModelManagementAuthChecks:
             model_info={"id": model_id, "team_id": "test_team", "team_public_model_name": "my-tag"},
         )
         mock_prisma = MagicMock()
-        mock_prisma.writer_db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
+        mock_prisma.writer_db.query_raw = AsyncMock(return_value=[])
         with (
             patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
             patch("litellm.proxy.proxy_server.llm_router", _router_with_access_groups(None, ["my-tag"])),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
@@ -10367,7 +10399,7 @@ class TestTeamMemberAutoRouterWrites:
             tx=MagicMock(return_value=context),
         )
         writer_db: Final = MagicMock(
-            litellm_uisettings=MagicMock(find_unique=AsyncMock(return_value=None)), litellm_proxymodeltable=table
+            litellm_uisettings=MagicMock(find_unique=AsyncMock(return_value=None)), query_raw=AsyncMock(return_value=[])
         )
         return MagicMock(db=db, writer_db=writer_db, transaction=transaction)
 

@@ -2140,15 +2140,21 @@ async def _patch_model_once(
         written_team_id: Final = destination_team_id or db_model.model_info.team_id
         written_name: Final = _get_public_model_name(effective_patch, db_model)
         stored_name: Final = db_model.model_info.team_public_model_name or db_model.model_name
-        if (written_name, written_team_id) != (stored_name, db_model.model_info.team_id):
-            await ModelManagementAuthChecks.authorize_team_model_name(
-                public_name=written_name,
-                team_id=written_team_id,
-                user_api_key_dict=user_api_key_dict,
-                prisma_client=prisma_client,
-                llm_router=llm_router,
-                written_model_id=model_id,
-            )
+        patched_public_name: Final = (
+            effective_patch.model_info.team_public_model_name
+            if effective_patch.model_info is not None and destination_team_id is None
+            else None
+        )
+        for public_name in frozenset(name for name in (written_name, patched_public_name) if name):
+            if (public_name, written_team_id) != (stored_name, db_model.model_info.team_id):
+                await ModelManagementAuthChecks.authorize_team_model_name(
+                    public_name=public_name,
+                    team_id=written_team_id,
+                    user_api_key_dict=user_api_key_dict,
+                    prisma_client=prisma_client,
+                    llm_router=llm_router,
+                    written_model_id=model_id,
+                )
         _raise_if_model_update_adds_missing_rate_limits(
             existing=db_model,
             written_name=written_name,
@@ -3067,13 +3073,39 @@ def _access_groups_held_outside_team(
     )
 
 
-_RESERVED_MODEL_NAMES: Final = frozenset(name.value for name in SpecialModelNames)
+_GRANTING_MODEL_NAMES: Final = frozenset(
+    (SpecialModelNames.all_proxy_models.value, SpecialModelNames.all_team_models.value)
+)
+_GROUPED_MODEL_INFOS_SQL: Final = """
+SELECT stored.model_info
+FROM (
+    SELECT CASE jsonb_typeof(model_info) WHEN 'string' THEN (model_info #>> '{}')::jsonb ELSE model_info END AS model_info
+    FROM "LiteLLM_ProxyModelTable"
+) AS stored
+WHERE stored.model_info -> 'access_groups' IS NOT NULL
+"""
+
+
+class _RawQueryDatabase(Protocol):
+    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]: ...
+
+
+class _WriterRawQueryClient(Protocol):
+    @property
+    def writer_db(self) -> _RawQueryDatabase: ...
 
 
 async def _writer_model_infos(prisma_client: PrismaClient) -> tuple[object, ...]:
-    all_models: Final[prisma_types.LiteLLM_ProxyModelTableWhereInput] = {}
-    rows: Final = await ModelRepository(prisma_client).writer_table.find_many(where=all_models)
-    return tuple(row.model_info for row in rows)
+    writer: Final = require_attributes(prisma_client, _WriterRawQueryClient, "writer_db").writer_db
+    rows: Final = await writer.query_raw(_GROUPED_MODEL_INFOS_SQL)
+    return tuple(row.get("model_info") for row in rows)
+
+
+def _proxy_alias_names(llm_router: Router | None) -> frozenset[str]:
+    router_aliases: Final[frozenset[str]] = (
+        frozenset(llm_router.registry().aliases()) if llm_router is not None else frozenset()
+    )
+    return router_aliases | frozenset(litellm.model_alias_map or ())
 
 
 class ModelManagementAuthChecks:
@@ -3251,16 +3283,18 @@ class ModelManagementAuthChecks:
         stored_model_infos: Sequence[object] = (),
         written_model_id: str | None = None,
     ) -> Literal[True]:
-        """A team model's public name joins its team's model list, which reads reserved and access group names as grants."""
+        """A team model's public name joins its team's model list, where a reserved name, a proxy alias, or an access
+        group name grants models outside the team."""
         if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN or not public_name or not team_id:
             return True
-        held: Final = _access_groups_held_outside_team(llm_router, stored_model_infos, team_id, written_model_id)
-        if public_name not in _RESERVED_MODEL_NAMES and public_name not in held:
+        if public_name not in _GRANTING_MODEL_NAMES | _proxy_alias_names(llm_router) and public_name not in (
+            _access_groups_held_outside_team(llm_router, stored_model_infos, team_id, written_model_id)
+        ):
             return True
         raise ProxyException(
             message=(
-                f"Only a proxy admin can name a team model {public_name!r}, because it is a reserved model name or "
-                "an access group that models outside the team are in. Pick another name. "
+                f"Only a proxy admin can name a team model {public_name!r}, because it is a reserved model name, a "
+                "proxy model alias, or an access group that models outside the team are in. Pick another name. "
                 f"Your role={user_api_key_dict.user_role}."
             ),
             type=ProxyErrorTypes.auth_error.value,
