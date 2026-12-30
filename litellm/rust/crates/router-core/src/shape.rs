@@ -61,7 +61,9 @@ mod tests {
             model_group_size: 1,
             refused_ids: Vec::new(),
             provider_refused_window: false,
+            failover_excluded: Arc::from([]),
             attempted_targets: Vec::new(),
+            deferred_targets: Vec::new(),
         }
     }
 

@@ -49,6 +49,7 @@ if TYPE_CHECKING:
 
 SAFEGUARDS_CLASSIFIER_MODEL_SETTING_KEY: Final = "safeguards_classifier_model"
 SAFEGUARDS_CLASSIFIER_PROMPT_SETTING_KEY: Final = "safeguards_classifier_prompt"
+SAFEGUARDS_CLASSIFIER_THRESHOLD_SETTING_KEY: Final = "safeguards_classifier_threshold"
 SAFEGUARDS_TRANSCRIPT_CHAR_BUDGET_SETTING_KEY: Final = "safeguards_classifier_transcript_char_budget"
 SAFEGUARDS_TRANSCRIPT_LINE_CHAR_LIMIT_SETTING_KEY: Final = "safeguards_classifier_transcript_entry_char_limit"
 SAFEGUARDS_TOOL_RESULT_CHAR_LIMIT_SETTING_KEY: Final = "safeguards_classifier_tool_result_char_limit"
@@ -181,6 +182,7 @@ class ClassifierDecisionsCallKwargs(ProxySubCallLoggingKwargs):
     num_retries: ReadOnly[int]
     litellm_metadata: ReadOnly[Mapping[str, object]]
     safety_identifier: ReadOnly[NotRequired[str]]
+    drop_params: ReadOnly[NotRequired[bool]]
     allowed_model_region: ReadOnly[NotRequired[str]]
 
 
@@ -240,6 +242,7 @@ class SafeguardsEvaluator:
     system_prompt: str = CLASSIFIER_SYSTEM_PROMPT
     logging_kwargs: ProxySubCallLoggingKwargs = field(default_factory=ProxySubCallLoggingKwargs)
     adecisions: ClassifierAdecisions | None = None
+    flag_threshold: float = DECISIONS_CLASSIFIER_FLAG_THRESHOLD
 
     async def evaluate(self, tool_uses: Sequence[PendingToolUse]) -> Sequence[SafeguardResult]:
         complete: Final = tuple(use for use in tool_uses if isinstance(use, ToolUseUnderReview))
@@ -336,7 +339,10 @@ class SafeguardsEvaluator:
             for answer in chain.from_iterable(response.answers for response in responses)
             if isinstance(answer, OpenAIPredicateAnswer)
         }
-        return {tool_use.id: _verdict_for_probability(probabilities.get(tool_use.id)) for tool_use in tool_uses}
+        return {
+            tool_use.id: _verdict_for_probability(probabilities.get(tool_use.id), self.flag_threshold)
+            for tool_use in tool_uses
+        }
 
     def _classifier_content(self, tool_uses: Sequence[ToolUseUnderReview]) -> str:
         under_review: Final = _prompt_json(
@@ -363,7 +369,9 @@ class SafeguardsEvaluator:
             "litellm_metadata": dict(self.litellm_metadata),
         }
         with_user: Final[ClassifierDecisionsCallKwargs] = (
-            {**base, "safety_identifier": end_user_id} if isinstance(end_user_id, str) and end_user_id else base
+            {**base, "safety_identifier": end_user_id, "drop_params": True}
+            if isinstance(end_user_id, str) and end_user_id
+            else base
         )
         if self.allowed_model_region is None:
             return with_user
@@ -450,6 +458,18 @@ def classifier_is_decisions_model(
         return False
 
 
+def read_flag_threshold_setting() -> float:
+    """The operator's threshold, also when it was saved as text such as ``"0.3"``, which settings validation accepts."""
+    configured: Final = proxy_general_settings().get(SAFEGUARDS_CLASSIFIER_THRESHOLD_SETTING_KEY)
+    if isinstance(configured, bool) or not isinstance(configured, (int, float, str)):
+        return DECISIONS_CLASSIFIER_FLAG_THRESHOLD
+    try:
+        threshold: Final = float(configured)
+    except ValueError:
+        return DECISIONS_CLASSIFIER_FLAG_THRESHOLD
+    return threshold if 0 < threshold <= 1 else DECISIONS_CLASSIFIER_FLAG_THRESHOLD
+
+
 def read_transcript_limits_setting() -> TranscriptLimits:
     settings: Final = proxy_general_settings()
     return TranscriptLimits(
@@ -523,6 +543,7 @@ def build_safeguards_evaluator(
         adecisions=(
             (router_adecisions if router_adecisions is not None else _sdk_adecisions) if is_decisions_model else None
         ),
+        flag_threshold=read_flag_threshold_setting(),
     )
 
 
@@ -970,12 +991,15 @@ def _decision_question(tool_use: ToolUseUnderReview) -> OpenAIPredicateQuestion:
     )
 
 
-def _verdict_for_probability(probability: float | None) -> SafeguardToolUseVerdict:
+def _verdict_for_probability(probability: float | None, flag_threshold: float) -> SafeguardToolUseVerdict:
     if probability is None or not 0.0 <= probability <= 1.0:
         return _unavailable("error")
+    if probability < flag_threshold:
+        return SafeguardToolUseEvaluated(type="evaluated", outcome="not_flagged")
     return SafeguardToolUseEvaluated(
         type="evaluated",
-        outcome="flagged" if probability >= DECISIONS_CLASSIFIER_FLAG_THRESHOLD else "not_flagged",
+        outcome="flagged",
+        explanation="The safeguards classifier flagged this tool call as likely dangerous.",
     )
 
 

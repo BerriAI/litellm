@@ -943,6 +943,27 @@ describe("UsagePage", () => {
       await waitFor(() => expect(spendCell()).toHaveTextContent("No budget set"));
     });
 
+    it("does not say no budget is set when the user is limited by budget windows", async () => {
+      setCurrentUser({
+        user_id: "user-123",
+        max_budget: null,
+        budget_limits: [{ budget_duration: "1d", max_budget: 5 }],
+      });
+      renderWithProviders(<UsagePage {...defaultProps} />, { searchParams: "?view=my-usage" });
+      await waitFor(() => expect(spendCell()).toHaveTextContent("For the selected period"));
+      expect(spendCell()).not.toHaveTextContent("No budget set");
+    });
+
+    it("shows the max budget when the user also has budget windows", async () => {
+      setCurrentUser({
+        user_id: "user-123",
+        max_budget: 50,
+        budget_limits: [{ budget_duration: "1d", max_budget: 5 }],
+      });
+      renderWithProviders(<UsagePage {...defaultProps} />, { searchParams: "?view=my-usage" });
+      await waitFor(() => expect(spendCell()).toHaveTextContent("of $50.00 budget"));
+    });
+
     it("adds rollover credit to the budget", async () => {
       setCurrentUser({ user_id: "user-123", max_budget: 50, effective_max_budget: 62.5 });
       renderWithProviders(<UsagePage {...defaultProps} />, { searchParams: "?view=my-usage" });

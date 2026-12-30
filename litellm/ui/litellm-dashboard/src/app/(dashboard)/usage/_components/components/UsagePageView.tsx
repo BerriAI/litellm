@@ -58,6 +58,7 @@ import {
   Organization,
   requestErrorActivityCall,
   tagListCall,
+  type UserInfoV2Response,
   userDailyActivityUserPageCall,
 } from "@/components/networking";
 import AdvancedDatePicker from "@/components/shared/advanced_date_picker";
@@ -131,6 +132,14 @@ import PromptCachingTab from "./promptCaching/PromptCachingTab";
 import { computePromptCachingAnalytics } from "./promptCaching/promptCachingData";
 
 const GATEWAY_ENDPOINT_COLORS = ["#2b3fd6", "#ef4444"];
+
+const ownSpendBudget = (
+  user: Pick<UserInfoV2Response, "effective_max_budget" | "max_budget" | "budget_limits">,
+): number | null | undefined => {
+  const maxBudget = user.effective_max_budget ?? user.max_budget ?? null;
+  if (maxBudget === null && (user.budget_limits?.length ?? 0) > 0) return undefined;
+  return maxBudget;
+};
 
 interface UsagePageProps {
   teams: Team[];
@@ -708,7 +717,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       requestCountsPending={requestCountsPending}
                       ownBudget={
                         currentUser && effectiveUserId !== null && effectiveUserId === userID
-                          ? currentUser.effective_max_budget ?? currentUser.max_budget
+                          ? ownSpendBudget(currentUser)
                           : undefined
                       }
                       onOpenModels={openModels}

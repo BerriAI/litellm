@@ -5,7 +5,7 @@ use std::num::NonZeroU64;
 
 pub use meter::*;
 
-use crate::call::{CallContext, InferenceGeo, Speed};
+use crate::call::{CallContext, CompletionWindow, InferenceGeo, Speed};
 use crate::money::{Multiplier, UnitPrice};
 use crate::schedule::Schedule;
 
@@ -163,6 +163,8 @@ pub enum Uplift {
     FedrampEndpoint,
     /// Anthropic `speed: fast`, from `provider_specific_entry.fast`
     Speed(Speed),
+    /// OpenAI background completion window, from `background_completion_window_discount_multiplier_<window>`
+    CompletionWindow(CompletionWindow),
     /// Anthropic and Bedrock geo, from `provider_specific_entry.<geo>`, lowercased as in Python
     InferenceGeo(InferenceGeo),
 }
@@ -255,7 +257,8 @@ impl Adjustments {
         self.0.get(uplift).copied()
     }
 
-    /// The multipliers `call` picks out of the ones the row carries, in the order Python applies them
+    /// The multipliers `call` picks out of the ones the row carries, in the order Python applies them. OpenAI only
+    /// discounts a completion window on Standard processing
     pub fn for_call(&self, call: &CallContext) -> impl Iterator<Item = Multiplier> + '_ {
         [
             call.residency.map(Uplift::Residency),
@@ -264,6 +267,9 @@ impl Adjustments {
                 .then_some(Uplift::NonGlobalEndpoint),
             call.speed.map(Uplift::Speed),
             call.inference_geo.clone().map(Uplift::InferenceGeo),
+            call.completion_window
+                .filter(|_| call.tier == ServiceTier::Standard)
+                .map(Uplift::CompletionWindow),
         ]
         .into_iter()
         .flatten()

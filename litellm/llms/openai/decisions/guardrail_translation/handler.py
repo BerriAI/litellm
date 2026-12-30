@@ -5,6 +5,12 @@ from typing import TYPE_CHECKING, Final
 
 from fastapi import HTTPException
 
+from litellm.decisions.google_format import (
+    GOOGLE_REQUEST_KEY,
+    GoogleDecisionsCarry,
+    google_carry,
+    unchanged_google_carry,
+)
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
@@ -135,6 +141,48 @@ def _questions_scan(questions: object) -> _Scan:
     )
 
 
+def _google_block_scan(block: object, path: JSONLeafPath) -> _Scan:
+    text: Final = (as_str_mapping(block) or {}).get("text")
+    return _Scan(leaves=(((*path, "text"), text),)) if isinstance(text, str) and text else _Scan()
+
+
+def _google_text_scan(value: object, path: JSONLeafPath) -> _Scan:
+    if isinstance(value, str):
+        return _Scan(leaves=((path, value),)) if value else _Scan()
+    blocks: Final = as_object_list(value)
+    if blocks is None:
+        return _google_block_scan(value, path)
+    return _merged(tuple(_google_block_scan(block, (*path, index)) for index, block in enumerate(blocks)))
+
+
+def _google_question_scan(question: object, path: JSONLeafPath) -> _Scan:
+    entries: Final = as_str_mapping(question) or {}
+    return _merged(
+        (
+            _google_text_scan(entries.get("instructions"), (*path, "instructions")),
+            _free_form_scan(entries.get("criteria"), (*path, "criteria")),
+        )
+    )
+
+
+def _google_scan(carried: GoogleDecisionsCarry) -> _Scan:
+    questions: Final = as_str_mapping(carried.body.get("questions")) or {}
+    return _merged(
+        (
+            _google_text_scan(carried.body.get("input"), ("input",)),
+            _Scan(labels=tuple(name for name in questions if name)),
+            *(_google_question_scan(question, ("questions", name)) for name, question in questions.items()),
+        )
+    )
+
+
+def _with_google_request(data: Mapping[str, object], google_request: object) -> Mapping[str, object]:
+    rewritten: Final = google_carry(google_request)
+    if rewritten is None:
+        raise _blocked("the configured guardrail rewrote the request into one that is no longer valid")
+    return {**data, **rewritten.systemone_fields, GOOGLE_REQUEST_KEY: dict(rewritten.body)}
+
+
 def _image_url(image: object) -> str | None:
     if isinstance(image, str):
         return image
@@ -191,11 +239,16 @@ class DecisionsHandler(BaseTranslation):
         guardrail_to_apply: "CustomGuardrail",
         litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
     ) -> Mapping[str, object]:
-        scan: Final = _merged(
-            (
-                _free_form_scan(data.get("state"), ("state",)),
-                _input_scan(data.get("input")),
-                _questions_scan(data.get("questions")),
+        carried: Final = unchanged_google_carry(data)
+        scan: Final = (
+            _google_scan(carried)
+            if carried is not None
+            else _merged(
+                (
+                    _free_form_scan(data.get("state"), ("state",)),
+                    _input_scan(data.get("input")),
+                    _questions_scan(data.get("questions")),
+                )
             )
         )
         images: Final = _image_urls(data)
@@ -235,6 +288,8 @@ class DecisionsHandler(BaseTranslation):
         replacements: Final = {path: text for (path, original), text in zip(scan.leaves, masked) if text != original}
         if not replacements:
             return data
+        if carried is not None:
+            return _with_google_request(data, with_json_string_leaves(carried.body, replacements))
         scanned_fields: Final = {field: data[field] for field in _SCANNED_REQUEST_FIELDS if field in data}
         return {**data, **(as_str_mapping(with_json_string_leaves(scanned_fields, replacements)) or {})}
 

@@ -1,10 +1,11 @@
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import time
 from typing import Final
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 
@@ -15,6 +16,7 @@ from litellm.proxy.db.query_engine_reaper import (
     _send_signal,
     _try_reap,
     list_orphaned_engine_pids,
+    reap_lingering_zombies,
     reap_orphaned_engines,
     start_query_engine_reaper,
     terminate_and_reap,
@@ -22,10 +24,10 @@ from litellm.proxy.db.query_engine_reaper import (
 )
 
 
-def _write_stat(proc_root, pid, comm, ppid):
+def _write_stat(proc_root, pid, comm, ppid, state="S"):
     pid_dir = proc_root / str(pid)
     pid_dir.mkdir()
-    (pid_dir / "stat").write_text(f"{pid} ({comm}) S {ppid} {pid} {pid} 0 -1 4194304 100 0 0 0")
+    (pid_dir / "stat").write_text(f"{pid} ({comm}) {state} {ppid} {pid} {pid} 0 -1 4194304 100 0 0 0")
 
 
 class TestReadCommAndPpid:
@@ -77,6 +79,37 @@ class TestListOrphanedEnginePids:
         assert list_orphaned_engine_pids(1, proc_root=str(tmp_path / "absent")) == ()
 
 
+class TestReapLingeringZombies:
+    def test_reaps_only_children_that_stay_zombies_for_a_full_scan(self, tmp_path):
+        _write_stat(tmp_path, 300, "sleep", 1, state="Z")
+        _write_stat(tmp_path, 301, "granian-worker", 1, state="Z")
+        _write_stat(tmp_path, 302, "sleep", 1)
+        _write_stat(tmp_path, 303, "sleep", 260, state="Z")
+
+        def its_supervisor_reaps_301_and_another_child_exits(_seconds: float) -> None:
+            shutil.rmtree(tmp_path / "301")
+            _write_stat(tmp_path, 304, "sleep", 1, state="Z")
+
+        reap: Final = MagicMock(return_value=True)
+        reaped: Final = reap_lingering_zombies(
+            1, proc_root=str(tmp_path), wait=its_supervisor_reaps_301_and_another_child_exits, reap=reap
+        )
+
+        assert reaped == (300,)
+        assert reap.call_args_list == [call(300)]
+
+    def test_returns_without_waiting_when_no_child_is_a_zombie(self, tmp_path):
+        _write_stat(tmp_path, 302, "sleep", 1)
+        _write_stat(tmp_path, 303, "sleep", 260, state="Z")
+        wait: Final = MagicMock()
+
+        assert reap_lingering_zombies(1, proc_root=str(tmp_path), wait=wait, reap=MagicMock()) == ()
+        wait.assert_not_called()
+
+    def test_missing_proc_root_reaps_nothing(self, tmp_path):
+        assert reap_lingering_zombies(1, proc_root=str(tmp_path / "absent"), wait=MagicMock(), reap=MagicMock()) == ()
+
+
 class TestSetChildSubreaper:
     def test_matches_platform_capability(self):
         result: Final = subprocess.run(
@@ -126,6 +159,18 @@ class TestReaperLoop:
             _reaper_loop(1234)
 
         assert calls == [1234, 1234]
+
+    @pytest.mark.parametrize("reap_adopted_zombies", [True, False])
+    def test_reaps_lingering_zombies_only_when_asked(self, reap_adopted_zombies):
+        with (
+            patch("litellm.proxy.db.query_engine_reaper.reap_orphaned_engines"),
+            patch("litellm.proxy.db.query_engine_reaper.reap_lingering_zombies") as reap_zombies,
+            patch("litellm.proxy.db.query_engine_reaper.time.sleep", side_effect=KeyboardInterrupt),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            _reaper_loop(1234, reap_adopted_zombies)
+
+        assert reap_zombies.called is reap_adopted_zombies
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals and waitpid")
@@ -216,7 +261,8 @@ class TestStartQueryEngineReaper:
         with patch("litellm.proxy.db.query_engine_reaper.sys.platform", "darwin"):
             assert start_query_engine_reaper() is None
 
-    def test_starts_daemon_thread_on_linux(self):
+    @pytest.mark.parametrize("reap_adopted_zombies", [True, False])
+    def test_starts_daemon_thread_on_linux(self, reap_adopted_zombies):
         with (
             patch("litellm.proxy.db.query_engine_reaper.sys.platform", "linux"),
             patch(
@@ -226,12 +272,12 @@ class TestStartQueryEngineReaper:
             patch("litellm.proxy.db.query_engine_reaper.set_child_subreaper") as mock_subreaper,
             patch("litellm.proxy.db.query_engine_reaper.threading.Thread") as mock_thread_cls,
         ):
-            thread = start_query_engine_reaper()
+            thread = start_query_engine_reaper(reap_adopted_zombies=reap_adopted_zombies)
 
         mock_subreaper.assert_called_once()
         mock_thread_cls.assert_called_once()
         assert mock_thread_cls.call_args.kwargs["daemon"] is True
-        assert mock_thread_cls.call_args.kwargs["args"] == (os.getpid(),)
+        assert mock_thread_cls.call_args.kwargs["args"] == (os.getpid(), reap_adopted_zombies)
         mock_thread_cls.return_value.start.assert_called_once()
         assert thread is mock_thread_cls.return_value
 
