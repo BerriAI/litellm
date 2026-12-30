@@ -1,0 +1,116 @@
+{
+  "query": "What is the context length of Qwen2.5-Coder-32B-Instruct?",
+  "results": [
+    {
+      "id": "https://huggingface.co/Qwen/Qwen2.5-Coder-32B-Instruct",
+      "url": "https://huggingface.co/Qwen/Qwen2.5-Coder-32B-Instruct",
+      "domain": "huggingface.co",
+      "canonical_url": "https://huggingface.co/Qwen/Qwen2.5-Coder-32B-Instruct",
+      "title": "Qwen/Qwen2.5-Coder-32B-Instruct \u00b7 Hugging Face",
+      "text": "Qwen2.5-Coder-32B-Instruct supports a context length of up to 131,072 tokens.",
+      "score": 0.9,
+      "rank": 1,
+      "provenance": {
+        "topic": "ai",
+        "source": "huggingface.co",
+        "provider": "p",
+        "found_by": [
+          "p"
+        ],
+        "licensed": true,
+        "licensed_basis": "robots-allowed",
+        "promoted": "none",
+        "publisher": {
+          "name": "huggingface.co",
+          "domain": "huggingface.co"
+        },
+        "licence": {
+          "credit": "Hugging Face",
+          "name": "CC BY 4.0"
+        }
+      },
+      "published_date": "2026-11-20",
+      "fetched": {
+        "at": "2026-11-21T10:00:00Z",
+        "live": false
+      }
+    },
+    {
+      "id": "https://huggingface.co/Qwen/Qwen2.5-Coder-32B-Instruct-GGUF/blob/main/qwen2.5-coder-32b-instruct-q4_0.gguf",
+      "url": "https://huggingface.co/Qwen/Qwen2.5-Coder-32B-Instruct-GGUF/blob/main/qwen2.5-coder-32b-instruct-q4_0.gguf",
+      "domain": "huggingface.co",
+      "canonical_url": "https://huggingface.co/Qwen/Qwen2.5-Coder-32B-Instruct-GGUF/blob/main/qwen2.5-coder-32b-instruct-q4_0.gguf",
+      "title": "qwen2.5-coder-32b-instruct-q4_0.gguf \u00b7 Qwen/Qwen2.5-Coder-32B-Instruct-GGUF at main",
+      "text": "Quantized GGUF builds of Qwen2.5-Coder-32B-Instruct for local inference.",
+      "score": 0.9,
+      "rank": 2,
+      "provenance": {
+        "topic": "ai",
+        "source": "huggingface.co",
+        "provider": "p",
+        "found_by": [
+          "p"
+        ],
+        "licensed": true,
+        "licensed_basis": "robots-allowed",
+        "promoted": "none",
+        "publisher": {
+          "name": "huggingface.co",
+          "domain": "huggingface.co"
+        }
+      },
+      "fetched": {
+        "at": null,
+        "live": true
+      }
+    }
+  ],
+  "request_id": "req_test_0001",
+  "citation_request": "Cite each result you use by its title linked, then its site and its date.",
+  "usage": {
+    "latency_ms": 1412,
+    "cached": false,
+    "licensed_result_count": 2,
+    "cost_usd": 0.00922,
+    "steps": [
+      {
+        "step": "choose",
+        "latency_ms": 340
+      },
+      {
+        "step": "sources",
+        "latency_ms": 1036
+      },
+      {
+        "step": "answer",
+        "latency_ms": 36
+      }
+    ]
+  },
+  "topics": [
+    {
+      "id": "ai",
+      "name": "AI models",
+      "source": "huggingface.co",
+      "server": "p",
+      "reached": "provider",
+      "status": "ok",
+      "result_count": 2,
+      "note": "Hugging Face lists model cards, not benchmark results."
+    },
+    {
+      "id": "papers",
+      "name": "Papers",
+      "source": "arxiv.org",
+      "server": "p",
+      "reached": "none",
+      "status": "ok",
+      "result_count": 0
+    }
+  ],
+  "routing": {
+    "mode": "grounder-provider",
+    "policy": "ranked",
+    "calls": []
+  }
+}
