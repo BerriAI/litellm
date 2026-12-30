@@ -219,39 +219,36 @@ class BudgetChecks:
         team_id: str | None,
         team_row: Callable[[str], Awaitable[LiteLLM_TeamTable | None]],
     ) -> None:
-        """The per-model budget of the user a JWT acts as, on the model its team's and the proxy's aliases serve it
-        with, which its spend is charged to, under the same zero-cost model skip as the key path."""
+        """The per-model budget of the user a JWT acts as, on the model it names and the one its team's and the
+        proxy's aliases serve it with, under the same zero-cost model skip on the served model as the key path."""
         user_model_max_budget: Final = _MODEL_MAX_BUDGET.validate_python(attribute_or_none(user, "model_max_budget"))
         if not user_model_max_budget:
             return
-        model: Final = await jwt_budget_served_model(
-            self._requested_model(team_id),
-            self.request_data,
-            self.request,
-            self.llm_router,
-            await _jwt_caller(team_id, team_row),
+        requested: Final = self._requested_model(team_id)
+        served: Final = await jwt_budget_served_model(
+            requested, self.request_data, self.request, self.llm_router, await _jwt_caller(team_id, team_row)
         )
-        if self._skips_budget_checks_for(model):
+        if self._skips_budget_checks_for(served):
             return
         await enforce_user_model_budget(
             user_id=user_id,
             user_model_max_budget=user_model_max_budget,
             team_id=team_id,
             model_max_budget_limiter=self.model_max_budget_limiter,
-            models=get_model_names_for_budget_checks(model=model),
+            models=_budget_model_names(requested, served),
         )
 
     async def _user_model(self, token: UserAPIKeyAuth) -> None:
-        """The key owner's per-model budget on the model the key's and its team's aliases serve the request with."""
+        """The key owner's per-model budget on the model the request names and the one the key's and its team's
+        aliases serve it with."""
         if token.user_id is None or not token.user_model_max_budget:
             return
-        model: Final = await budget_served_model(
-            self._requested_model(token.team_id), self.request_data, self.request, self.llm_router, token
-        )
+        requested: Final = self._requested_model(token.team_id)
+        served: Final = await budget_served_model(requested, self.request_data, self.request, self.llm_router, token)
         await check_user_model_budget(
             valid_token=token,
             model_max_budget_limiter=self.model_max_budget_limiter,
-            models=get_model_names_for_budget_checks(model=model),
+            models=_budget_model_names(requested, served),
         )
 
 
@@ -260,6 +257,14 @@ async def _jwt_caller(
 ) -> UserAPIKeyAuth:
     aliases: Final = team_model_aliases(None if team_id is None else await team_row(team_id))
     return UserAPIKeyAuth(team_id=team_id, team_model_aliases=None if aliases is None else dict(aliases))
+
+
+def _budget_model_names(requested: str | Sequence[str] | None, served: str | Sequence[str] | None) -> tuple[str, ...]:
+    return tuple(
+        dict.fromkeys(
+            (*get_model_names_for_budget_checks(model=requested), *get_model_names_for_budget_checks(model=served))
+        )
+    )
 
 
 async def proxy_budget_alert(

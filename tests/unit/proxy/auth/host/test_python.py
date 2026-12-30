@@ -814,9 +814,10 @@ async def test_a_jwt_user_over_its_model_budget_is_refused_and_one_within_it_car
     assert (projected.user_id, projected.user_model_max_budget) == ("u1", _MODEL_BUDGET)
 
 
+_TEAM_MODEL_ALIASES: Final = {"team-alias": "gpt-a", "gpt-b": "gpt-c"}
 _TEAM_ALIASED_ROW: Final = {
     "team_id": "team-a",
-    "litellm_model_table": {"model_aliases": {"team-alias": "gpt-a"}, "created_by": "admin", "updated_by": "admin"},
+    "litellm_model_table": {"model_aliases": _TEAM_MODEL_ALIASES, "created_by": "admin", "updated_by": "admin"},
     "router_settings": {"model_group_alias": {"router-alias": "gpt-a"}},
 }
 
@@ -828,13 +829,14 @@ async def _host_with_user_over_its_gpt_a_budget(
     route: str = "/v1/messages",
     aliases_resolved: bool = False,
     with_router: bool = True,
+    spent_model: str = "gpt-a",
 ) -> PythonAuthHost:
     install_rust_auth_stores(monkeypatch, RustAuthStores(team=FakeTeamStore(rows={"team-a": _TEAM_ALIASED_ROW})))
     monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
     monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
     limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
     await limiter.dual_cache.async_set_cache(
-        key=model_budget_spend_cache_key(Litellm_EntityType.USER, "u1", "gpt-a", "1mo"), value=5.0, ttl=600
+        key=model_budget_spend_cache_key(Litellm_EntityType.USER, "u1", spent_model, "1mo"), value=5.0, ttl=600
     )
     request: Final = Request(
         {
@@ -855,7 +857,7 @@ async def _host_with_user_over_its_gpt_a_budget(
         llm_router=Router(
             model_list=[
                 {"model_name": name, "litellm_params": {"model": f"openai/{name}", "input_cost_per_token": 1e-6}}
-                for name in ("gpt-a", "gpt-b")
+                for name in ("gpt-a", "gpt-b", "gpt-c")
             ]
         )
         if with_router
@@ -896,6 +898,46 @@ async def test_a_jwt_user_over_its_model_budget_is_refused_on_every_team_alias_t
 
 
 @pytest.mark.asyncio
+async def test_a_jwt_user_over_its_model_budget_is_refused_on_a_global_model_alias(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "model_alias_map", {"global-alias": "gpt-a"})
+    host: Final = await _host_with_user_over_its_gpt_a_budget(monkeypatch, "global-alias")
+    user: Final = LiteLLM_UserTable(user_id="u1", user_role="internal_user", model_max_budget=_MODEL_BUDGET)
+
+    with pytest.raises(litellm.BudgetExceededError, match="model=gpt-a"):
+        await host.jwt_user_model_budget(user, "u1", "team-a")
+
+
+_GPT_B_BUDGET: Final = {"gpt-b": {"budget_limit": 1.0, "time_period": "1mo"}}
+
+
+@pytest.mark.asyncio
+async def test_a_jwt_user_over_its_budget_on_a_model_a_team_alias_reroutes_is_refused_on_that_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host: Final = await _host_with_user_over_its_gpt_a_budget(monkeypatch, "gpt-b", spent_model="gpt-b")
+    user: Final = LiteLLM_UserTable(user_id="u1", user_role="internal_user", model_max_budget=_GPT_B_BUDGET)
+
+    with pytest.raises(litellm.BudgetExceededError, match="model=gpt-b"):
+        await host.jwt_user_model_budget(user, "u1", "team-a")
+
+
+@pytest.mark.asyncio
+async def test_a_key_owner_over_its_budget_on_a_model_a_team_alias_reroutes_is_refused_on_that_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host: Final = await _host_with_user_over_its_gpt_a_budget(
+        monkeypatch, "gpt-b", aliases_resolved=True, spent_model="gpt-b"
+    )
+    key: Final = UserAPIKeyAuth(token="k1", user_id="u1", team_id="team-a", team_model_aliases=_TEAM_MODEL_ALIASES)
+    owner: Final = LiteLLM_UserTable(user_id="u1", user_role="internal_user", model_max_budget=_GPT_B_BUDGET)
+
+    with pytest.raises(litellm.BudgetExceededError, match="model=gpt-b"):
+        await host.key_budgets(key, owner, True)
+
+
+@pytest.mark.asyncio
 async def test_a_jwt_user_over_its_model_budget_is_refused_on_the_model_it_names_without_a_router(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -908,24 +950,36 @@ async def test_a_jwt_user_over_its_model_budget_is_refused_on_the_model_it_names
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("body_model", "key_model_max_budget", "refused"),
+    ("body_model", "key_aliases", "key_model_max_budget", "refused"),
     [
-        ("gpt-a", {}, True),
-        ("team-alias", {}, True),
-        ("team-alias", {"gpt-b": {"budget_limit": 1.0, "time_period": "1mo"}}, True),
-        ("gpt-b", {}, False),
+        ("gpt-a", {}, {}, True),
+        ("team-alias", {}, {}, True),
+        ("key-alias", {"key-alias": "gpt-a"}, {}, True),
+        ("team-alias", {}, _GPT_B_BUDGET, True),
+        ("gpt-b", {}, {}, False),
     ],
-    ids=["budgeted_model", "team_model_alias", "team_model_alias_with_a_key_model_budget", "other_model"],
+    ids=[
+        "budgeted_model",
+        "team_model_alias",
+        "key_own_alias",
+        "team_model_alias_with_a_key_model_budget",
+        "other_model",
+    ],
 )
 async def test_a_key_owner_over_its_model_budget_is_refused_on_a_team_model_alias_of_that_model(
-    monkeypatch: pytest.MonkeyPatch, body_model: str, key_model_max_budget: dict[str, object], refused: bool
+    monkeypatch: pytest.MonkeyPatch,
+    body_model: str,
+    key_aliases: dict[str, str],
+    key_model_max_budget: dict[str, object],
+    refused: bool,
 ) -> None:
     host: Final = await _host_with_user_over_its_gpt_a_budget(monkeypatch, body_model, aliases_resolved=True)
     key: Final = UserAPIKeyAuth(
         token="k1",
         user_id="u1",
         team_id="team-a",
-        team_model_aliases={"team-alias": "gpt-a"},
+        aliases=key_aliases,
+        team_model_aliases=_TEAM_MODEL_ALIASES,
         model_max_budget=key_model_max_budget,
     )
     owner: Final = LiteLLM_UserTable(user_id="u1", user_role="internal_user", model_max_budget=_MODEL_BUDGET)
