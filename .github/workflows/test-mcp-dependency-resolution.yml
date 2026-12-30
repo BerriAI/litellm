@@ -95,10 +95,12 @@ jobs:
       - name: Check lowest direct runtime installations
         run: |
           wheel=$(realpath dist/mcp-check/litellm-[0-9]*.whl)
+          realpath dist/mcp-check/litellm_runtime-*.whl > runtime.txt
           for extra in core mcp proxy; do
             args=()
             if [ "$extra" != core ]; then args=(--extra "$extra"); fi
-            uv pip compile pyproject.toml --no-sources --find-links dist/mcp-check "${args[@]}" --python-version ${{ matrix.python-version }} --resolution lowest-direct -o "lowest-$extra.txt"
+            uv pip compile pyproject.toml runtime.txt --no-sources --find-links dist/mcp-check "${args[@]}" \
+              --python-version ${{ matrix.python-version }} --resolution lowest-direct -o "lowest-$extra.txt"
             uv venv --python ${{ matrix.python-version }} ".venv-lowest-$extra"
             uv pip sync --find-links dist/mcp-check --python ".venv-lowest-$extra" "lowest-$extra.txt"
             uv pip install --python ".venv-lowest-$extra" --no-deps "$wheel"

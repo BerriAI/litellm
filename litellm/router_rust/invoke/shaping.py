@@ -29,6 +29,7 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_name
 from litellm.litellm_core_utils.clientside_credential_handler import (
+    FALLBACK_ENTRY_CREDENTIALS_KWARG,
     blank_request_credentials_over_configured,
     configures_credential,
     get_dynamic_litellm_params,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
@@ -39,6 +40,8 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     redirects_api_base,
     uses_claude_subscription,
     vouching_litellm_params,
+    without_credential_and_endpoint_params,
+    without_fallback_entry_holdings,
 )
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping, without
@@ -728,6 +731,27 @@ def _without_forwarded_headers(
     }
     rest: Final = without(request, "headers")
     return {**rest, "headers": kept} if kept else rest
+
+
+def _is_team_owned(deployment: Mapping[str, object]) -> bool:
+    model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
+    team_id: Final = model_info.get("team_id")
+    return isinstance(team_id, str) and bool(team_id) and model_info.get("db_model") is True
+
+
+def attempt_target_params(
+    target: Mapping[str, object] | None, deployment: Mapping[str, object]
+) -> Mapping[str, object] | None:
+    if target is None or not _is_team_owned(deployment):
+        return target
+    return without_credential_and_endpoint_params(target)
+
+
+def attempt_base_request(request: Mapping[str, object], deployment: Mapping[str, object]) -> Mapping[str, object]:
+    if FALLBACK_ENTRY_CREDENTIALS_KWARG not in request:
+        return request
+    kept: Final = without_fallback_entry_holdings(request) if _is_team_owned(deployment) else request
+    return without(kept, FALLBACK_ENTRY_CREDENTIALS_KWARG)
 
 
 def attempt_inherited_request(
