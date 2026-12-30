@@ -12222,9 +12222,17 @@ def test_a_discarded_reply_on_a_deployment_with_its_own_price_pays_that_price_an
     )
 
 
-@pytest.mark.parametrize("price,discount", [(0.0, 0.0), (0.001, 1.0), (0.001, 0.2)])
-def test_a_discarded_reply_priced_through_its_base_model_does_not_pay_the_stated_cost(
-    monkeypatch: pytest.MonkeyPatch, price: float, discount: float
+@pytest.mark.parametrize(
+    "base_model,price,discount,owed",
+    [
+        ("listed-model", 0.0, 0.0, 0.0),
+        ("listed-model", 0.001, 1.0, 0.0),
+        ("listed-model", 0.001, 0.2, 0.0104),
+        ("unlisted-model", 0.001, 0.0, 0.03),
+    ],
+)
+def test_a_discarded_reply_priced_through_its_base_model_pays_the_stated_cost_only_when_that_model_is_unknown(
+    monkeypatch: pytest.MonkeyPatch, base_model: str, price: float, discount: float, owed: float
 ) -> None:
     from litellm.utils import _schedule_async_success_logging
 
@@ -12237,7 +12245,7 @@ def test_a_discarded_reply_priced_through_its_base_model_does_not_pay_the_stated
     logging_obj.update_from_kwargs(
         kwargs={},
         optional_params={},
-        litellm_params={"metadata": {"model_info": {"id": "based-deployment", "base_model": "listed-model"}}},
+        litellm_params={"metadata": {"model_info": {"id": "based-deployment", "base_model": base_model}}},
     )
     logging_obj.stream = False
     logging_obj.defer_async_logging = True
@@ -12245,9 +12253,7 @@ def test_a_discarded_reply_priced_through_its_base_model_does_not_pay_the_stated
     _schedule_async_success_logging(logging_obj, refused, now, now, False)
     logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
 
-    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == [
-        pytest.approx(13 * price * (1 - discount))
-    ]
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == [pytest.approx(owed)]
 
 
 def test_a_tool_loop_an_ordinary_error_ended_is_not_charged_for_a_later_refusal() -> None:
