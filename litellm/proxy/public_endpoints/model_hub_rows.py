@@ -90,6 +90,10 @@ def _routed_deployments(model_group: str, router: "Router") -> Sequence[Mapping[
     )
 
 
+def _names_listed_one_by_one(configured: Sequence[object]) -> Iterator[str]:
+    return (name for name in configured if isinstance(name, str) and EVERY_MODEL_GROUP not in name)
+
+
 async def published_model_group_names(router: "Router") -> Sequence[str]:
     public_names: Final = litellm.public_model_groups or ()
     if not publishes_every_model_group():
@@ -101,7 +105,7 @@ async def published_model_group_names(router: "Router") -> Sequence[str]:
         dict.fromkeys(
             (
                 *(name for name in every_name if any(map(_publicly_served, _routed_deployments(name, router)))),
-                *(name for name in public_names if EVERY_MODEL_GROUP not in name),
+                *_names_listed_one_by_one(public_names),
             )
         )
     )
