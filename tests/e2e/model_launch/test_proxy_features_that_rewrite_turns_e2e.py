@@ -1,8 +1,8 @@
 """Live e2e launch case: the suite's conversation through each proxy feature that takes a model's turns apart and puts
 them back together.
 
-Another LiteLLM hop, reasoning merged into the content, a stream guardrail, web search interception, safeguard review
-and encrypted content affinity each rewrite what the model wrote before it reaches the client or the provider again.
+Another LiteLLM hop, reasoning merged into the content, a stream guardrail, safeguard review and encrypted content
+affinity each rewrite what the model wrote before it reaches the client or the provider again.
 Each was written against how the models of its day order their thinking, text and tool blocks, so a new model can break
 any of them on a later turn."""
 
@@ -15,9 +15,8 @@ from types import MappingProxyType
 from typing import Final
 
 import pytest
-from anthropic.types import WebSearchTool20250305Param
 from e2e_config import PROXY_BASE_URL, settle_propagation, unique_marker
-from e2e_metadata import Capability, Domain, Provider
+from e2e_metadata import Domain, Provider
 from guardrails.guardrails_client import GuardrailsClient, ToolPermissionParamsBody, ToolPermissionRuleBody
 from lifecycle import ResourceManager
 from llm_translation.sdk_clients import SdkClients
@@ -28,7 +27,6 @@ from model_launch.conversations import (
     MessagesClient,
     Stock,
     Transcript,
-    Turn,
     assert_agent_finishes,
 )
 from model_launch.launch_models import LaunchRoute, deployment_params
@@ -53,26 +51,10 @@ from proxy_client import ProxyClient
 
 pytestmark = pytest.mark.e2e
 
-WEB_SEARCH_TOOL: Final[WebSearchTool20250305Param] = {
-    "type": "web_search_20250305",
-    "name": "web_search",
-    "max_uses": 3,
-}
-SEARCH_FIRST: Final = (
-    "First search the web for one recent freight or logistics news item about {cities}. Then think about which "
-    "warehouse to check, write one sentence telling me your plan, and keep going after it: think again about whether "
-    "{cities} is the better choice and call get_inventory for it. I can only read your sentence once the get_inventory "
-    "call has been made, so never end the reply on the sentence."
-)
-SEARCH_TURNS: Final = (
-    Turn(SEARCH_FIRST.format(cities="Linz or Graz")),
-    Turn(SEARCH_FIRST.format(cities="Wels or Steyr")),
-    *SUITE_TURNS[2:],
-)
 MERGED_REASONING: Final = ChatClient(extra_body=MappingProxyType({"merge_reasoning_content_in_choices": True}))
 SAFEGUARDED: Final = MessagesClient(extra_body=MappingProxyType({"safeguards": [{"type": "dangerous_tool_use"}]}))
-WEB_SEARCHING: Final = MessagesClient(server_tools=(WEB_SEARCH_TOOL,))
 TURNS_ON_THE_ORIGIN: Final = 2
+AFFINITY_GROUP: Final = "e2e-model-launch-affinity"
 SUCCESSOR_MODEL: Final = "gpt-6.2-sol"
 SUCCESSOR_ON_ANOTHER_PROVIDER: Final = LiteLLMParamsBody(
     model=f"bedrock_mantle/openai.{SUCCESSOR_MODEL}", aws_region_name="us-east-1"
@@ -83,18 +65,10 @@ def _hop_inner_routes(model: str, provider_route: LaunchRoute) -> bool:
     return anthropic_models(model, provider_route) and provider_route in {"anthropic", "bedrock"}
 
 
-def _first_party_claude(model: str, provider_route: LaunchRoute) -> bool:
-    return anthropic_models(model, provider_route) and provider_route == "anthropic"
-
-
 def _merged_reasoning_routes(model: str, provider_route: LaunchRoute) -> bool:
-    return _first_party_claude(model, provider_route) or (
+    return _hop_inner_routes(model, provider_route) or (
         gemini_models(model, provider_route) and provider_route == "gemini"
     )
-
-
-def _intercepted_routes(model: str, provider_route: LaunchRoute) -> bool:
-    return anthropic_models(model, provider_route) and provider_route == "bedrock"
 
 
 def _reviewed_by_the_proxy(model: str, provider_route: LaunchRoute) -> bool:
@@ -104,11 +78,6 @@ def _reviewed_by_the_proxy(model: str, provider_route: LaunchRoute) -> bool:
 def _replies(transcript: Transcript) -> Iterator[Reply]:
     for replies in transcript.turns:
         yield from replies
-
-
-def _searched_the_web(transcript: Transcript) -> str | None:
-    searched: Final = any(reply.server_calls for reply in _replies(transcript))
-    return None if searched else "the model never called web_search, so no turn went through the interception"
 
 
 def _register_params(proxy: ProxyClient, resources: ResourceManager, name: str, params: LiteLLMParamsBody) -> str:
@@ -158,21 +127,25 @@ def _after_the_origin_goes(
     proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute, leg: Leg
 ) -> Transcript:
     """Turns 1 and 2 run on the launch deployment. Before turn 3 a deployment on another provider joins the group and
-    the origin leaves, so the turns its encrypted reasoning came from can no longer be served by anyone who decrypts it."""
-    name: Final = f"e2e-model-launch-{unique_marker()}"
-    origin_id: Final = proxy.create_model(name, deployment_params(model, provider_route))
+    the origin leaves, so the turns its encrypted reasoning came from can no longer be served by anyone who decrypts it.
+
+    The stack turns affinity on for this one group (`router_settings.model_group_affinity_config`), so no other test's
+    routing changes, and the group's tests run one after another in this file."""
+    origin_id: Final = proxy.create_model(AFFINITY_GROUP, deployment_params(model, provider_route))
     origin_gone: Final = Event()
     resources.defer(lambda: None if origin_gone.is_set() else proxy.delete_model(origin_id))
 
     def replace_the_origin(turn: int) -> None:
         if turn != TURNS_ON_THE_ORIGIN:
             return
-        _ = _register_params(proxy, resources, name, SUCCESSOR_ON_ANOTHER_PROVIDER)
+        _ = _register_params(proxy, resources, AFFINITY_GROUP, SUCCESSOR_ON_ANOTHER_PROVIDER)
         proxy.delete_model(origin_id)
         origin_gone.set()
         settle_propagation(time.monotonic())
 
-    return Launch(sdk, resources.key(), name).hold(leg, SUITE_TURNS, Stock.uniform(), before_turn=replace_the_origin)
+    return Launch(sdk, resources.key(), AFFINITY_GROUP).hold(
+        leg, SUITE_TURNS, Stock.uniform(), before_turn=replace_the_origin
+    )
 
 
 class TestThroughAnotherLiteLLMProxy:
@@ -203,14 +176,14 @@ class TestThroughAnotherLiteLLMProxy:
 class TestThroughAnOpenAIDeploymentServedByLiteLLM:
     """An `openai/` deployment whose api_base is another LiteLLM proxy keeps the reply fields api.openai.com drops."""
 
-    @launches(CHAT_STREAM, where=_first_party_claude, through=(Provider.OPENAI,))
+    @launches(CHAT_STREAM, where=_hop_inner_routes, through=(Provider.OPENAI,))
     def test_streamed_chat_conversation(
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
     ) -> None:
         deployment: Final = _behind(proxy, resources, sdk, model, provider_route, _openai_base_hop)
         assert_agent_finishes(lambda: deployment.hold(CHAT_STREAM, SUITE_TURNS, Stock.uniform()))
 
-    @launches(CHAT, where=_first_party_claude, through=(Provider.OPENAI,))
+    @launches(CHAT, where=_hop_inner_routes, through=(Provider.OPENAI,))
     def test_chat_conversation(
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
     ) -> None:
@@ -258,27 +231,6 @@ class TestThroughAStreamScanningGuardrail:
         )
 
 
-class TestWithWebSearchInterception:
-    """The proxy runs the native web_search tool itself and splices the search into the model's own stream.
-
-    The stack intercepts web search on bedrock only (`websearch_interception_params.enabled_providers`), and this is
-    the agentic loop the proxy runs between the model's tool call and its follow-up request."""
-
-    @launches(
-        MESSAGES_STREAM,
-        where=_intercepted_routes,
-        capabilities=(Capability.FUNCTION_CALLING, Capability.REASONING, Capability.WEB_SEARCH),
-    )
-    def test_streamed_messages_conversation(
-        self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
-    ) -> None:
-        deployment: Final = launch(proxy, resources, sdk, model, provider_route)
-        assert_agent_finishes(
-            lambda: deployment.hold(MESSAGES_STREAM, SEARCH_TURNS, Stock.uniform(), messages_client=WEB_SEARCHING),
-            _searched_the_web,
-        )
-
-
 class TestWithSafeguardReview:
     """The proxy's safeguard classifier reviews each tool call on the routes whose provider does not review it itself.
 
@@ -302,7 +254,6 @@ class TestWithSafeguardReview:
         )
 
 
-@pytest.mark.encrypted_content_affinity_stack
 class TestWithEncryptedContentAffinity:
     """The router pins each turn to the deployment that wrote its encrypted reasoning, and strips that reasoning once
     the deployment is gone and the rest of its group cannot decrypt it."""

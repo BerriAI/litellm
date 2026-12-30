@@ -46,6 +46,9 @@ router_settings:
   cooldown_time: 30
   model_group_alias:
     e2e-alias-rl-alias: e2e-alias-rl-target
+  model_group_affinity_config:
+    e2e-model-launch-affinity:
+      - encrypted_content_affinity
 
 model_list:
   - model_name: gpt-5.5

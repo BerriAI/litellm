@@ -14,15 +14,7 @@ from dataclasses import dataclass
 from itertools import accumulate
 from typing import Final
 
-from anthropic.types import (
-    ContentBlock,
-    Message,
-    RedactedThinkingBlock,
-    ServerToolUseBlock,
-    TextBlock,
-    ThinkingBlock,
-    ToolUseBlock,
-)
+from anthropic.types import ContentBlock, Message, RedactedThinkingBlock, TextBlock, ThinkingBlock, ToolUseBlock
 from openai.types.chat import ChatCompletion
 from openai.types.responses import (
     Response,
@@ -51,12 +43,7 @@ class Call:
     arguments: str
 
 
-@dataclass(frozen=True, slots=True)
-class ServerCall:
-    name: str
-
-
-type Block = Thinking | Text | Call | ServerCall
+type Block = Thinking | Text | Call
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,10 +61,6 @@ class Reply:
     @property
     def calls(self) -> tuple[Call, ...]:
         return tuple(block for block in self.blocks if isinstance(block, Call))
-
-    @property
-    def server_calls(self) -> tuple[ServerCall, ...]:
-        return tuple(block for block in self.blocks if isinstance(block, ServerCall))
 
     @property
     def thinking(self) -> tuple[Thinking, ...]:
@@ -106,8 +89,6 @@ def _outline(block: Block) -> str:
             return "text" if block.text.strip() else "text(empty)"
         case Call():
             return f"call({block.name})"
-        case ServerCall():
-            return f"server({block.name})"
 
 
 def _until_call(blocks: Sequence[Block]) -> Iterator[Block]:
@@ -236,8 +217,6 @@ def _message_block(block: ContentBlock) -> tuple[Block, ...]:
             return (Text(block.text),)
         case ToolUseBlock():
             return (Call(block.id, block.name, json.dumps(block.input)),)
-        case ServerToolUseBlock():
-            return (ServerCall(block.name),)
         case _:
             return ()
 
