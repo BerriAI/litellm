@@ -19,6 +19,7 @@ from litellm.constants import (
     BILLED_RETRY_ATTEMPT_METADATA_KEY,
     CALLER_SESSION_ID_METADATA_KEY,
     CLI_SESSION_KEY_PREFIX,
+    DEFAULT_MAX_RECURSE_DEPTH,
     EMPTY_MAPPING,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     KUBERNETES_POD_ROUTING_KEY,
@@ -1080,12 +1081,16 @@ def _bounded_compaction_summary(
     return None if summary is None else with_compaction_summary(value, _compaction_summary_for_db(summary))
 
 
+_MAX_DEPTH_EXCEEDED: Final = "MaxDepthExceeded"
+
+
 def _sanitize_request_body_for_spend_logs_payload(
     request_body: Mapping[str, object],
     visited: set[int] | None = None,
     max_string_length_prompt_in_db: int | None = None,
     mask_credentials: bool = True,
     keep_compaction_blocks: bool = False,
+    max_depth: int = DEFAULT_MAX_RECURSE_DEPTH,
 ) -> dict[str, object]:
     """
     Recursively sanitize request body to prevent logging large base64 strings or other large values.
@@ -1096,6 +1101,9 @@ def _sanitize_request_body_for_spend_logs_payload(
     SensitiveDataMasker classifies as credentials with REDACTED_BY_LITELM_STRING, except inside tool payloads
     and logprobs. When enabled, token-shaped substrings (e.g. a GitHub token in a tool result) are masked everywhere,
     and logprobs whose tokens join into one are dropped.
+
+    A value nested more than max_depth levels below request_body is stored as _MAX_DEPTH_EXCEEDED, the cut safe_dumps
+    makes when it writes the result, so a body nested as deep as the proxy accepts never reaches Python's recursion limit.
     """
     if visited is None:
         visited = set()
@@ -1108,13 +1116,15 @@ def _sanitize_request_body_for_spend_logs_payload(
         return {}
     visited.add(obj_id)
 
-    def _sanitize_value(value: object, mask_credentials: bool) -> object:
+    def _sanitize_value(value: object, mask_credentials: bool, levels_left: int) -> object:
+        if levels_left < 0:
+            return _MAX_DEPTH_EXCEEDED
         if isinstance(value, Mapping):
             return _sanitize_request_body_for_spend_logs_payload(
-                value, visited, max_string_length_prompt_in_db, mask_credentials, keep_compaction_blocks
+                value, visited, max_string_length_prompt_in_db, mask_credentials, keep_compaction_blocks, levels_left
             )
         elif isinstance(value, list):
-            return [_sanitize_value(item, mask_credentials) for item in value]
+            return [_sanitize_value(item, mask_credentials, levels_left - 1) for item in value]
         elif isinstance(value, str):
             return _truncated_for_db(_without_tokens(value), max_string_length_prompt_in_db)
         return value
@@ -1127,7 +1137,7 @@ def _sanitize_request_body_for_spend_logs_payload(
         bounded_summary: Final = _bounded_compaction_summary(request_body, key, value, keep_compaction_blocks)
         if bounded_summary is not None:
             return bounded_summary
-        return _sanitize_value(value, mask_credentials and not _is_spend_log_content(request_body, key))
+        return _sanitize_value(value, mask_credentials and not _is_spend_log_content(request_body, key), max_depth - 1)
 
     return {k: _stored_value(k, v) for k, v in request_body.items() if k not in _SENSITIVE_REQUEST_BODY_KEYS}
 

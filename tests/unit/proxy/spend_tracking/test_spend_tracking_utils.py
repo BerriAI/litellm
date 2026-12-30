@@ -8,6 +8,7 @@ from copy import deepcopy
 from datetime import timezone
 from decimal import Decimal
 from enum import Enum
+from functools import reduce
 from types import MappingProxyType
 from typing import Any, Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -48,6 +49,7 @@ from litellm.proxy._types import (
     SpendLogsPayload,
     UserAPIKeyAuth,
 )
+from litellm.proxy.common_utils.http_parsing_utils import MAX_JSON_NESTING
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, add_litellm_data_to_request
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import get_passthrough_router_request_metadata
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import HttpPassThroughEndpointHelpers
@@ -1624,6 +1626,28 @@ def test_sanitize_request_body_for_spend_logs_payload_circular_reference():
     assert sanitized == {"b": {"a": {}}}  # Should return empty dict for circular reference
 
 
+def _nested_containers(levels: int, with_lists: bool) -> object:
+    return reduce(
+        lambda inner, level: [inner] if with_lists and level % 2 else {"a": inner},
+        range(levels - 1),
+        cast(object, {"leaf": 1}),
+    )
+
+
+@pytest.mark.parametrize("with_lists", [False, True], ids=["dicts", "dicts_and_lists"])
+def test_stored_request_body_nested_as_deep_as_the_proxy_accepts_is_what_safe_dumps_writes(
+    monkeypatch: pytest.MonkeyPatch, with_lists: bool
+):
+    monkeypatch.setenv("STORE_PROMPTS_IN_SPEND_LOGS", "true")
+    request_body: Final = {"model": "gpt-5.4-nano", "metadata": _nested_containers(MAX_JSON_NESTING - 1, with_lists)}
+
+    stored: Final = _get_proxy_server_request_for_spend_logs_payload(
+        metadata={}, litellm_params={"proxy_server_request": {"body": request_body}}
+    )
+
+    assert stored == safe_dumps(request_body)
+
+
 @patch("litellm.proxy.spend_tracking.spend_tracking_utils.should_store_prompts_and_responses_in_spend_logs")
 def test_get_vector_store_request_for_spend_logs_payload_store_prompts_true(
     mock_should_store,
@@ -1776,6 +1800,21 @@ def test_get_response_for_spend_logs_payload_truncates_large_base64(mock_should_
     assert len(truncated_value) < len(large_text)
     assert LITELLM_TRUNCATED_PAYLOAD_FIELD in truncated_value
     assert parsed["data"][0]["other_field"] == "value"
+
+
+@pytest.mark.parametrize("with_lists", [False, True], ids=["dicts", "dicts_and_lists"])
+def test_stored_response_nested_as_deep_as_the_proxy_accepts_is_what_safe_dumps_writes(
+    monkeypatch: pytest.MonkeyPatch, with_lists: bool
+):
+    monkeypatch.setenv("STORE_PROMPTS_IN_SPEND_LOGS", "true")
+    response: Final = {
+        "id": "chatcmpl-1",
+        "provider_specific_fields": _nested_containers(MAX_JSON_NESTING - 1, with_lists),
+    }
+
+    stored: Final = _get_response_for_spend_logs_payload(cast(StandardLoggingPayload, {"response": response}))
+
+    assert stored == safe_dumps(response)
 
 
 def test_get_response_for_spend_logs_payload_keeps_a_long_compaction_summary_whole(monkeypatch: pytest.MonkeyPatch):

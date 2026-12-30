@@ -41,7 +41,7 @@ IGNORE_FUNCTIONS = [
     "transform_prompt",
     "mask_dict",
     "_serialize",  # we now set a max depth for this
-    "_sanitize_request_body_for_spend_logs_payload",  # testing added for circular reference
+    "_sanitize_request_body_for_spend_logs_payload",  # max_depth bound (DEFAULT_MAX_RECURSE_DEPTH), visited cuts cycles.
     "_sanitize_value",  # testing added for circular reference
     "set_schema_property_ordering",  # testing added for infinite recursion
     "process_items",  # testing added for infinite recursion + max depth set.
