@@ -302,7 +302,7 @@ pub(crate) const GUARDRAIL_METADATA_FIELDS: [&str; 2] = [
 ];
 
 /// `_ACCOUNTING_FIELDS` from `accounting/snapshot.py`: the row columns the payload keeps.
-pub(crate) const ACCOUNTING_FIELDS: [&str; 24] = [
+pub(crate) const ACCOUNTING_FIELDS: [&str; 25] = [
     "request_id",
     "call_type",
     "api_key",
@@ -310,6 +310,7 @@ pub(crate) const ACCOUNTING_FIELDS: [&str; 24] = [
     "prompt_tokens",
     "completion_tokens",
     "startTime",
+    "endTime",
     "model",
     "model_group",
     "custom_llm_provider",

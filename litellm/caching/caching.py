@@ -31,6 +31,7 @@ from litellm._internal_context import current_service_target, service_target
 from litellm._logging import verbose_logger
 from litellm.constants import (
     CACHE_ENTRY_PROMPT_FOLLOWS_KEY,
+    CACHE_ENTRY_STREAM_LOGPROBS_KEY,
     CACHED_STREAMING_CHUNK_DELAY,
     CALLER_MESSAGE_COUNT_KEY,
     EXACT_CACHE_NO_PARTITION,
@@ -53,7 +54,13 @@ from litellm.types.caching import *
 from litellm.types.caching import CallerMessageCount
 from litellm.types.litellm_params import prompt_management_applied
 from litellm.types.semantic_cache import response_cache_policy_ttl, semantic_cache_policy
-from litellm.types.utils import EmbeddingResponse, Usage, is_litellm_owned_kwarg
+from litellm.types.utils import (
+    EmbeddingResponse,
+    ModelResponse,
+    RebuiltStreamLogprobs,
+    Usage,
+    is_litellm_owned_kwarg,
+)
 
 from .azure_blob_cache import AzureBlobCache
 from .base_cache import BaseCache, response_cache_entry_is_fresh
@@ -393,20 +400,53 @@ _PER_INPUT_EXTRA_BODY_PROVIDERS: Final = frozenset(("gemini", "vertex_ai", "vert
 class SerializedResponse:
     response: str | Mapping[str, object]
     model_prefix: str | None
+    stream_logprobs: Sequence[Mapping[str, object] | None] | None = None
+
+
+def _rebuilt_logprobs(choice: object) -> RebuiltStreamLogprobs | None:
+    logprobs: Final = getattr(choice, "logprobs", None)
+    return logprobs if isinstance(logprobs, RebuiltStreamLogprobs) else None
+
+
+def _serialized_whole(result: BaseModel) -> SerializedResponse:
+    return SerializedResponse(
+        response=result.model_dump_json(exclude_unset=True), model_prefix=recorded_model_prefix(result)
+    )
 
 
 def serialized_response(result: BaseModel) -> SerializedResponse:
+    """Logprobs rebuilt from a stream are stored beside the response, where a proxy older than them does not look:
+    it would send them all on its first chunk, ahead of a guardrail that stops the stream."""
+    if not isinstance(result, ModelResponse):
+        return _serialized_whole(result)
+    rebuilt: Final = tuple(map(_rebuilt_logprobs, result.choices))
+    if not any(rebuilt):
+        return _serialized_whole(result)
+    without_logprobs: Final = result.model_copy(
+        update={
+            "choices": [
+                choice if logprobs is None else choice.model_copy(update={"logprobs": None})
+                for choice, logprobs in zip(result.choices, rebuilt, strict=True)
+            ]
+        }
+    )
     return SerializedResponse(
-        response=result.model_dump_json(exclude_unset=True), model_prefix=recorded_model_prefix(result)
+        response=without_logprobs.model_dump_json(exclude_unset=True),
+        model_prefix=recorded_model_prefix(result),
+        stream_logprobs=[
+            None if logprobs is None else logprobs.model_dump(mode="json", exclude_unset=True) for logprobs in rebuilt
+        ],
     )
 
 
 def _stored_response_fields(result: object) -> Mapping[str, object]:
     if not isinstance(result, SerializedResponse):
         return {"response": result}
-    if result.model_prefix is None:
-        return {"response": result.response}
-    return {"response": result.response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM: result.model_prefix}
+    return {
+        "response": result.response,
+        **({} if result.model_prefix is None else {LITELLM_MODEL_PREFIX_HIDDEN_PARAM: result.model_prefix}),
+        **({} if result.stream_logprobs is None else {CACHE_ENTRY_STREAM_LOGPROBS_KEY: result.stream_logprobs}),
+    }
 
 
 def _stored_entry_fields(entry: Mapping[str, object]) -> Mapping[str, object]:
@@ -417,12 +457,35 @@ def _stored_entry_fields(entry: Mapping[str, object]) -> Mapping[str, object]:
     }
 
 
+_STORED_CHOICES: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+_STORED_STREAM_LOGPROBS: Final = TypeAdapter(tuple[Mapping[str, object] | None, ...])
+
+
+def _with_stream_logprobs(response: Mapping[str, object], entry: Mapping[str, object]) -> Mapping[str, object]:
+    try:
+        choices: Final = _STORED_CHOICES.validate_python(response.get("choices"))
+        stream_logprobs: Final = _STORED_STREAM_LOGPROBS.validate_python(entry.get(CACHE_ENTRY_STREAM_LOGPROBS_KEY))
+    except ValidationError:
+        return response
+    if len(choices) != len(stream_logprobs):
+        return response
+    return {
+        **response,
+        "choices": [
+            choice if logprobs is None else {**choice, "logprobs": logprobs}
+            for choice, logprobs in zip(choices, stream_logprobs, strict=True)
+        ],
+    }
+
+
 def _with_stored_entry_fields(response: object, entry: Mapping[str, object]) -> object:
     fields: Final = as_str_mapping(response)
-    stored: Final = _stored_entry_fields(entry)
-    if fields is None or not stored:
+    if fields is None:
         return response
-    return {**fields, **stored}
+    stored: Final = _stored_entry_fields(entry)
+    if not stored and CACHE_ENTRY_STREAM_LOGPROBS_KEY not in entry:
+        return response
+    return {**_with_stream_logprobs(fields, entry), **stored}
 
 
 _REQUEST_TOOLS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
@@ -1256,12 +1319,17 @@ class Cache:
                             kwargs["ttl"] = v
 
                 ttl: Final = response_cache_policy_ttl(kwargs)
-                cached_data: Final = {
+                entry: Final = {
                     "timestamp": time.time(),
                     **_stored_response_fields(result),
                     **self._prompt_follows_cache_key(cache_key, kwargs),
                     **({"response_cache_ttl": ttl} if ttl is not None and not self._is_semantic_cache() else {}),
                 }
+                cached_data: Final = (
+                    {name: value for name, value in entry.items() if name != CACHE_ENTRY_STREAM_LOGPROBS_KEY}
+                    if self._stream_logprobs_pass_memory_limit(entry)
+                    else entry
+                )
                 if ttl is not None:
                     if self.type == LiteLLMCacheType.LOCAL:
                         return cache_key, cached_data, {**kwargs, "ttl": ttl, "replace_ttl": True}
@@ -1273,6 +1341,13 @@ class Cache:
                 raise Exception("cache key is None")
         except Exception as e:
             raise e
+
+    def _stream_logprobs_pass_memory_limit(self, entry: Mapping[str, object]) -> bool:
+        return (
+            CACHE_ENTRY_STREAM_LOGPROBS_KEY in entry
+            and isinstance(self.cache, InMemoryCache)
+            and not self.cache.check_value_size(entry)
+        )
 
     def _request_ttl_replaces_live_expiry(
         self, write_kwargs: Mapping[str, object], cache_controls: Mapping[str, object] | None
