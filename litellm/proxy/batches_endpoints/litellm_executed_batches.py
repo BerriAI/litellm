@@ -21,13 +21,14 @@ from litellm._uuid import uuid as uuid_module
 from litellm.constants import (
     EXACT_CACHE_PARTITION_METADATA_KEY,
     INTERNAL_KWARG_PREFIX,
+    KUBERNETES_POD_ROUTING_KEY,
     LITELLM_EXECUTED_BATCH_CONCURRENCY,
     LITELLM_TRACE_CONTROL_METADATA_FIELDS,
     LOGGING_INTEGRATION_ID_METADATA_KEYS,
     ROUTING_REQUEST_TAGS_METADATA_KEY,
 )
 from litellm.integrations.prometheus import PrometheusLogger
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.llms.base_llm.files.storage_backend import BaseFileStorageBackend
 from litellm.llms.base_llm.files.storage_backend_factory import get_storage_backend
@@ -69,6 +70,9 @@ _ROW_LITELLM_METADATA_FIELDS: Final = (
     LITELLM_TRACE_CONTROL_METADATA_FIELDS
     | LOGGING_INTEGRATION_ID_METADATA_KEYS
     | frozenset({"generation_name", "spend_logs_metadata"})
+)
+_SERVING_DEPLOYMENT_METADATA_FIELDS: Final = ROUTER_RESERVED_METADATA_FIELDS | frozenset(
+    {"api_base", "deployment", "model_group", "model_group_alias", "model_info", KUBERNETES_POD_ROUTING_KEY}
 )
 _CANCEL_POLL_SECONDS: Final = 1.0
 _HEARTBEAT_SECONDS: Final = 30.0
@@ -136,10 +140,13 @@ class BatchInputLine(LiteLLMBaseModel):
 
 
 def _without_proxy_owned_metadata(body: Mapping[str, object]) -> Mapping[str, object]:
-    claimed: Final = as_str_mapping(body.get("litellm_metadata"))
+    claimed: Final = body.get("litellm_metadata")
     if claimed is None:
         return body
-    return {**body, "litellm_metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(claimed))}
+    caller: Final = LiteLLMProxyRequestSetup.caller_metadata(
+        dict(normalized_metadata_object("litellm_metadata", claimed))
+    )
+    return {**body, "litellm_metadata": _without_fields(caller, _SERVING_DEPLOYMENT_METADATA_FIELDS)}
 
 
 def _row_metadata_object(slot: str, value: object) -> Mapping[str, object]:
@@ -155,13 +162,7 @@ def _without_fields(fields: Mapping[str, object], dropped: frozenset[str]) -> Ma
 
 
 def _without_client_pricing(body: Mapping[str, object], user: UserAPIKeyAuth) -> Mapping[str, object]:
-    claimed: Final = as_str_mapping(body.get("litellm_metadata"))
-    stripped_claim: Final = (
-        {}
-        if claimed is None
-        else {"litellm_metadata": _without_fields(claimed, client_pricing_metadata_fields_stripped_for(user))}
-    )
-    return {**_without_fields(body, client_pricing_fields_stripped_for(user)), **stripped_claim}
+    return _without_fields(body, client_pricing_fields_stripped_for(user))
 
 
 def _caller_tags(fields: Mapping[str, object]) -> tuple[str, ...]:

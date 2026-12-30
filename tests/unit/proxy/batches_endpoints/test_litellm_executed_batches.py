@@ -44,6 +44,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     is_base64_encoded_unified_file_id,
     is_litellm_executed_batch,
 )
+from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.managed_batch_repository import ManagedBatchRepository
 from litellm.router import Router
@@ -1368,9 +1369,92 @@ async def test_rows_price_by_the_deployment_unless_the_key_allows_client_pricing
 
     call: Final = getattr(harness.router, router_method).await_args
     assert ("base_model" in call.kwargs) is kept
-    assert ("model_info" in (as_str_mapping(call.kwargs.get("litellm_metadata")) or {})) is (
-        kept and endpoint == "/v1/chat/completions"
+    assert "model_info" not in (as_str_mapping(call.kwargs.get("litellm_metadata")) or {})
+
+
+CHAT_REPLY: Final = MappingProxyType(
+    {
+        "id": "chatcmpl-row",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "upstream-model",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    }
+)
+
+
+class SpendLogInputs(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: asyncio.Queue[tuple[dict[str, object], object]] = asyncio.Queue()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.logged.put_nowait((dict(kwargs), response_obj))
+
+
+@pytest.mark.parametrize("as_json_string", [False, True], ids=["object", "json-string"])
+@pytest.mark.parametrize(
+    "key_metadata", [{}, {"allow_client_pricing_override": True}], ids=["default-key", "client-pricing-key"]
+)
+async def test_chat_row_spend_log_names_and_prices_the_deployment_that_served_it(
+    key_metadata: Mapping[str, object], as_json_string: bool, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spend_inputs: Final = SpendLogInputs()
+    monkeypatch.setattr(litellm, "callbacks", [spend_inputs])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": BATCH_MODEL,
+                "litellm_params": {
+                    "model": "hosted_vllm/upstream-model",
+                    "api_base": UPSTREAM_BASE,
+                    "api_key": "<API_KEY>",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                },
+                "model_info": {"id": "row-serving-deployment"},
+            },
+            {
+                "model_name": "free-group",
+                "litellm_params": {
+                    "model": "hosted_vllm/other-model",
+                    "api_base": "http://other-upstream.invalid/v1",
+                    "api_key": "<API_KEY>",
+                    "input_cost_per_token": 0.0,
+                    "output_cost_per_token": 0.0,
+                },
+                "model_info": {"id": "row-free-deployment"},
+            },
+        ]
     )
+    claimed: Final = {
+        "model_info": {"id": "row-free-deployment"},
+        "model_group": "free-group",
+        "deployment": "hosted_vllm/other-model",
+        "original_model_group": "free-group",
+        "generation_name": "gen-1",
+    }
+    harness: Final = make_runner(
+        content=jsonl(chat_row("row-1", "hi", litellm_metadata=json.dumps(claimed) if as_json_string else claimed)),
+        user=UserAPIKeyAuth(api_key="sk-batch-key", metadata=dict(key_metadata)),
+    )
+    harness.router.acompletion.side_effect = router.acompletion
+    with respx.mock() as upstream:
+        upstream.post(f"{UPSTREAM_BASE}/chat/completions").mock(return_value=httpx.Response(200, json=dict(CHAT_REPLY)))
+        _, finished = await harness.create_and_finish(CHAT_ENDPOINT)
+        kwargs, response = await asyncio.wait_for(spend_inputs.logged.get(), timeout=10)
+
+    now: Final = datetime.now(timezone.utc)
+    spend_row: Final = get_logging_payload(kwargs, response, now, now)
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert spend_row["model_id"] == "row-serving-deployment"
+    assert spend_row["model_group"] == BATCH_MODEL
+    assert spend_row["spend"] == pytest.approx(10 * 0.001 + 5 * 0.002)
+    logged_params: Final = as_str_mapping(kwargs["litellm_params"]) or {}
+    assert (as_str_mapping(logged_params.get("litellm_metadata")) or {}).get("generation_name") == "gen-1"
 
 
 async def test_responses_row_cannot_claim_another_keys_semantic_cache_scope() -> None:
