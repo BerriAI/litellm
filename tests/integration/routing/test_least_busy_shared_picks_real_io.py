@@ -232,10 +232,8 @@ async def test_the_async_pick_and_release_behave_the_same_way(redis_server: Owne
     assert await picks.async_pick(_IDLE, counters, "") == 1
 
 
-def test_on_a_cluster_counters_in_other_slots_count_and_a_started_pick_lingers_its_grace(cluster_port: int) -> None:
-    picks: Final = RedisPicks(
-        RedisClusterCache(startup_nodes=[{"host": _HOST, "port": cluster_port}]), started_grace_ms=500
-    )
+def test_on_a_cluster_counters_in_other_slots_count_and_a_started_pick_counts_once(cluster_port: int) -> None:
+    picks: Final = RedisPicks(RedisClusterCache(startup_nodes=[{"host": _HOST, "port": cluster_port}]))
     counters: Final = _counters("ab")
     picks.redis.increment_with_floor(counters[1], 1, 600)
     assert picks.pick(_IDLE, counters, "") == 0
@@ -246,8 +244,7 @@ def test_on_a_cluster_counters_in_other_slots_count_and_a_started_pick_lingers_i
     picks.release(("b",), unstarted)
     picks.start("a", started, counters[0], 600)
 
-    assert picks.pick(_IDLE, counters, "") == 1
-    assert eventually(lambda: picks.pick(_IDLE, counters, ""), lambda index: index == 0) == 0
+    assert picks.pick(_IDLE, counters, "") == 0
 
 
 class OneEndpointShardedRedis(RedisCache):
@@ -280,6 +277,34 @@ class ProxyRefusingScriptsAcrossShards(OneEndpointShardedRedis):
     """A Redis proxy in front of several servers, which refuses such a script with an error of its own."""
 
     refusal = "ERR keys of a script must live on one server behind this proxy"
+
+
+class StartsACallBetweenReads(ProxyRefusingScriptsAcrossShards):
+    """A worker behind a Redis proxy, during whose pick another worker starts a call right after the counters
+    are read."""
+
+    def __init__(self, start_between_reads: Callable[[], None], *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self.start_between_reads = start_between_reads
+
+    def batch_get_counts(self, key_list: list[str]) -> tuple[int | None, ...]:
+        counts: Final = super().batch_get_counts(key_list)
+        self.start_between_reads()
+        return counts
+
+
+def test_a_split_pick_counts_a_call_a_joined_worker_starts_between_its_reads(redis_server: OwnedRedis) -> None:
+    joined: Final = _picks(redis_server)
+    counters: Final = _counters("ab")
+    started: Final = _token()
+    assert joined.pick(_IDLE, counters, started) == 0
+    split: Final = RedisPicks(
+        StartsACallBetweenReads(
+            lambda: joined.start("a", started, counters[0], 600), host=redis_server.host, port=redis_server.port
+        )
+    )
+
+    assert split.pick(_IDLE, counters, "") == 1
 
 
 class RefusesOneScript(RedisCache):
@@ -322,7 +347,7 @@ def test_a_refused_script_splits_picks_only_until_the_store_tries_one_call_again
     clock.now = 61.0
     picks.pick(_IDLE, counters, "")
 
-    assert redis.keys_per_script == [4, 2, 2, 4]
+    assert redis.keys_per_script == [4, 2, 2, 2, 2, 4]
 
 
 @pytest.mark.parametrize(
