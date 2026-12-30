@@ -2,6 +2,7 @@ import json
 import re
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final
 
 from httpx._models import Headers, Response
@@ -29,7 +30,9 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
 from litellm.litellm_core_utils.reasoning_effort_utils import OPAQUE_VALUE
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
-from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException, ChatCallTarget
+from litellm.llms.ollama.common_utils import with_bearer_authorization
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -47,7 +50,15 @@ from litellm.types.utils import (
     generate_id,
 )
 
-from ..common_utils import OllamaError, OllamaModelInfo, convert_image, ollama_think, reject_input_audio
+from ..common_utils import (
+    OllamaError,
+    OllamaModelInfo,
+    cached_prompt_tokens_details,
+    convert_image,
+    done_chunk_usage,
+    ollama_think,
+    reject_input_audio,
+)
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
@@ -289,12 +300,7 @@ class OllamaConfig(BaseConfig):
         import litellm
         from litellm.secret_managers.main import get_secret_str
 
-        return (
-            os.environ.get("OLLAMA_API_KEY")
-            or litellm.api_key
-            or litellm.openai_key
-            or get_secret_str("OLLAMA_API_KEY")
-        )
+        return os.environ.get("OLLAMA_API_KEY") or litellm.api_key or get_secret_str("OLLAMA_API_KEY")
 
     def get_model_info(
         self,
@@ -406,6 +412,9 @@ class OllamaConfig(BaseConfig):
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 total_tokens=prompt_tokens + completion_tokens,
+                prompt_tokens_details=cached_prompt_tokens_details(
+                    response_json.get("prompt_eval_cached_count"), response_json.get("prompt_eval_count")
+                ),
             ),
         )
         return model_response
@@ -522,6 +531,16 @@ class OllamaConfig(BaseConfig):
             json_mode=json_mode,
         )
 
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            api_base=litellm.api_base
+            or target.api_base
+            or get_secret_str("OLLAMA_API_BASE")
+            or "http://localhost:11434",
+            headers=with_bearer_authorization(target.headers, target.api_key),
+        )
+
 
 class OllamaTextCompletionResponseIterator(BaseModelResponseIterator):
     def __init__(
@@ -599,11 +618,7 @@ class OllamaTextCompletionResponseIterator(BaseModelResponseIterator):
 
                 usage: ChatCompletionUsageBlock | None = None
                 if prompt_eval_count is not None and eval_count is not None:
-                    usage = ChatCompletionUsageBlock(
-                        prompt_tokens=prompt_eval_count,
-                        completion_tokens=eval_count,
-                        total_tokens=prompt_eval_count + eval_count,
-                    )
+                    usage = done_chunk_usage(chunk, prompt_eval_count, eval_count)
                 if self.held_content:
                     return self._flush_held_content(usage)
                 return GenericStreamingChunk(

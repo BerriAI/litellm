@@ -140,7 +140,7 @@ def _chat_request_from_anthropic_messages(
     system: Final = kwargs.get("system") or wire_body.get("system")
     param_keys: Final = (
         frozenset(adapter.translatable_anthropic_params()) | _ANTHROPIC_SAMPLING_PARAM_KEYS
-    ) - frozenset(("messages", "system"))
+    ) - frozenset(("messages", "system", "service_tier"))
     request: Final = MappingProxyType(
         dict(
             (

@@ -1,11 +1,12 @@
-from collections.abc import Callable
+import asyncio
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from enum import Enum
 from typing import TYPE_CHECKING, Annotated, Final
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import ConfigDict, ValidationError
+from pydantic import ConfigDict, SecretStr, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.models.plugin_upload import (
@@ -30,6 +31,7 @@ from litellm.proxy.common_utils.periodic_reload_schedule import (
 from litellm.proxy.common_utils.resource_ownership import is_proxy_admin
 from litellm.proxy.deps.database import DatabaseDep
 from litellm.repositories.config_repository import ConfigRepository
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.skill_hub import (
     SkillHubRefreshResult,
@@ -44,6 +46,38 @@ if TYPE_CHECKING:
 AUTO_REFRESH_PUBLISHER: Final = "skill-hub-auto-refresh"
 
 router: Final = APIRouter(prefix="/skill-hub/refresh-schedule", tags=["Skills Hub"])
+
+
+_HOST_TOKEN_ENTRIES: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_SETTING: Final = "general_settings.skill_hub_refresh_tokens"
+
+
+def _configured_host_tokens() -> Mapping[str, SecretStr]:
+    from litellm.proxy.proxy_server import proxy_config  # noqa: PLC0415  # lazy: proxy_server imports this module's job
+
+    try:
+        entries: Final = _HOST_TOKEN_ENTRIES.validate_python(proxy_config.skill_hub_refresh_tokens or {})
+    except ValidationError:
+        verbose_proxy_logger.warning("%s must map each Git host to a token, so it is ignored", _SETTING)
+        return {}
+    resolved: Final = {host: _resolve_token(value) for host, value in entries.items()}
+    unusable: Final = sorted(host for host, token in resolved.items() if not token)
+    if unusable:
+        verbose_proxy_logger.warning(
+            "%s has no token value for %s, so those hosts are read without one", _SETTING, ", ".join(unusable)
+        )
+    return {host.strip().lower(): SecretStr(token) for host, token in resolved.items() if token}
+
+
+def _resolve_token(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    if not value.startswith("os.environ/"):
+        return value.strip()
+    try:
+        return (get_secret_str(value) or "").strip()
+    except Exception:  # noqa: BLE001  # a secret manager error for one host must not stop the other hosts
+        return None
 
 
 class _Outcome(Enum):
@@ -63,7 +97,9 @@ def _stored_archive_url(existing: PluginSnapshot) -> Callable[[str, str], str] |
             return None
 
 
-async def _refresh_skill(name: str, store: PluginUploadStore, client: httpx.AsyncClient) -> _Outcome | str:
+async def _refresh_skill(
+    name: str, store: PluginUploadStore, client: httpx.AsyncClient, host_tokens: Mapping[str, SecretStr]
+) -> _Outcome | str:
     """Returns the outcome, or the reason the skill could not be refreshed"""
     from litellm.proxy.discovery_endpoints.skill_hub_endpoints import (  # noqa: PLC0415  # lazy: keeps the Skills Hub routes out of proxy startup
         RESTORED_OVER_DIGEST_KEY,
@@ -72,21 +108,29 @@ async def _refresh_skill(name: str, store: PluginUploadStore, client: httpx.Asyn
         prepare_source_refresh,
     )
     from litellm.proxy.discovery_endpoints.skill_import import (  # noqa: PLC0415  # lazy: keeps the Skills Hub routes out of proxy startup
+        SkillImportError,
         read_import_source,
+        resolve_refresh_sources,
     )
     from litellm.repositories.plugin_publication import (  # noqa: PLC0415  # lazy: keeps the Skills Hub routes out of proxy startup
         read_plugin_review,
     )
 
     existing: Final = await store.get_plugin(name)
-    if existing is None or read_import_source(existing.manifest) is None:
+    stored_source: Final = read_import_source(existing.manifest) if existing is not None else None
+    if existing is None or stored_source is None:
         return _Outcome.NOT_REMOTE
     if read_plugin_review(existing.manifest) is not None:
         return "it was approved from a submission, so a change to its source needs an admin review"
     archive_url: Final = _stored_archive_url(existing)
     if archive_url is None:
         return "the skill has no stored archive URL"
-    fetched: Final = await fetch_source_refresh(existing, client)
+    sources: Final = resolve_refresh_sources(stored_source)
+    fetched: Final = await fetch_source_refresh(
+        existing,
+        client,
+        access_token=None if isinstance(sources, SkillImportError) else host_tokens.get(sources[0][0].netloc.lower()),
+    )
     if not isinstance(fetched, SourceRefresh):
         return fetched.message
     if not fetched.changed:
@@ -103,18 +147,22 @@ async def _refresh_skill(name: str, store: PluginUploadStore, client: httpx.Asyn
     return published.message if isinstance(published, PluginPublicationError) else _Outcome.REFRESHED
 
 
-async def _refresh_skill_or_reason(name: str, store: PluginUploadStore, client: httpx.AsyncClient) -> _Outcome | str:
+async def _refresh_skill_or_reason(
+    name: str, store: PluginUploadStore, client: httpx.AsyncClient, host_tokens: Mapping[str, SecretStr]
+) -> _Outcome | str:
     try:
-        return await _refresh_skill(name, store, client)
+        return await _refresh_skill(name, store, client, host_tokens)
     except Exception as e:  # noqa: BLE001  # one skill that cannot be read or stored must not stop the rest of the run
         return f"{type(e).__name__}: {e}"
 
 
 async def refresh_cached_skills(store: PluginUploadStore, client: httpx.AsyncClient) -> SkillHubRefreshResult:
-    """Re-fetch every public or private skill that was imported from a remote Git source, without credentials,
-    and publish a new version of each one whose source changed"""
+    """Re-fetch every public or private skill that was imported from a remote Git source and publish a new
+    version of each one whose source changed. A source is read with the token general_settings names for its
+    host, and without credentials when there is none"""
+    host_tokens: Final = await asyncio.to_thread(_configured_host_tokens)
     names: Final = [metadata.name async for metadata in store.all_metadata() if metadata.has_agent_skill_metadata]
-    outcomes: Final = [(name, await _refresh_skill_or_reason(name, store, client)) for name in names]
+    outcomes: Final = [(name, await _refresh_skill_or_reason(name, store, client, host_tokens)) for name in names]
     for name, outcome in outcomes:
         if isinstance(outcome, str):
             verbose_proxy_logger.warning("Skills Hub auto refresh skipped %s: %s", name, outcome)
@@ -231,8 +279,9 @@ async def set_refresh_schedule(
 ) -> SkillHubRefreshSchedule:
     """Refresh every cached skill from its stored remote Git source on an interval.
 
-    Each run downloads without credentials, so a skill whose source needs an access token is skipped and
-    stays on the manual refresh. A skill an admin approved from a member's submission is skipped too, so its
+    Each run reads a source with the token `general_settings.skill_hub_refresh_tokens` holds for its Git host,
+    and without credentials when the host has none, so a skill whose source needs a token the proxy was not
+    given is skipped and stays on the manual refresh. A skill an admin approved from a member's submission is skipped too, so its
     source cannot change what is served without a review. A new version is published only when the source
     content changed.
     """

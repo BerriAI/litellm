@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
@@ -266,6 +267,17 @@ async def unblock_user(data: BlockUsers) -> UnblockUsersResponse:
     return UnblockUsersResponse(blocked_users=[entry for entry in still_listed if isinstance(entry, str)])
 
 
+_BUDGET_JSON_COLUMNS: Final = ("model_max_budget", "model_tpm_limit", "model_rpm_limit")
+
+
+def _json_text_columns(budget_fields: Mapping[str, object]) -> Mapping[str, str]:
+    return {
+        column: safe_dumps(budget_fields[column])
+        for column in _BUDGET_JSON_COLUMNS
+        if budget_fields.get(column) is not None
+    }
+
+
 def new_budget_request(data: NewCustomerRequest) -> BudgetNewRequest | None:
     """
     Return a new budget object if new budget params are passed.
@@ -450,10 +462,12 @@ async def new_end_user(
         ## CREATE BUDGET ## if set
         _new_budget: Final = new_budget_request(data)
         if _new_budget is not None:
+            budget_fields: Final = _new_budget.model_dump(exclude_unset=True)
             try:
                 budget_record: Final = await _typed_table(BudgetRepository(prisma_client)).create(
                     data={
-                        **prisma_client.jsonify_object(_new_budget.model_dump(exclude_unset=True)),
+                        **budget_fields,
+                        **_json_text_columns(budget_fields),
                         "created_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
                         "updated_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
                     }

@@ -93,6 +93,9 @@ class BaseTokenCounter(ABC):
         """
         return False
 
+    def with_reasoning_effort(self, reasoning_effort: str) -> "BaseTokenCounter":
+        return self
+
 
 class BaseLLMModelInfo(ABC):
     def get_provider_info(
@@ -111,6 +114,9 @@ class BaseLLMModelInfo(ABC):
         the provider's user-facing names already match the cost map, so there is nothing extra to try.
         """
         return None
+
+    def lists_served_model_ids(self) -> bool:
+        return False
 
     @abstractmethod
     def get_models(self, api_key: str | None = None, api_base: str | None = None) -> list[str]:

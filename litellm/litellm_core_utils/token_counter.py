@@ -36,6 +36,10 @@ from litellm.constants import (
     DEFAULT_IMAGE_TOKEN_COUNT,
     DEFAULT_IMAGE_WIDTH,
     DEFAULT_MAX_RECURSE_DEPTH,
+    GEMINI_2_ONE_PAGE_PDF_TOKENS,
+    GEMINI_2_PDF_PAGE_TOKENS,
+    GEMINI_HIGH_PDF_PAGE_TOKENS,
+    GEMINI_PDF_PAGE_TOKENS,
     MAX_IMAGE_URL_DOWNLOAD_SIZE_MB,
     MAX_LONG_SIDE_FOR_IMAGE_HIGH_RES,
     MAX_SHORT_SIDE_FOR_IMAGE_HIGH_RES,
@@ -65,7 +69,7 @@ from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_custom_tool_format_to_responses_shape,
 )
-from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
+from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR, gemini_file_detail
 from litellm.litellm_core_utils.tokenizer import HuggingFaceTokenizer, OpenAIEncoding
 
 if TYPE_CHECKING:
@@ -183,18 +187,19 @@ def get_modified_max_tokens(
 def resize_image_high_res(
     width: int,
     height: int,
+    *,
+    upscale_short_side: bool = False,
 ) -> tuple[int, int]:
     # Maximum dimensions for high res mode
     max_short_side: Final = MAX_SHORT_SIDE_FOR_IMAGE_HIGH_RES
     max_long_side: Final = MAX_LONG_SIDE_FOR_IMAGE_HIGH_RES
 
-    # Return early if no resizing is needed
-    if width <= MAX_SHORT_SIDE_FOR_IMAGE_HIGH_RES and height <= MAX_SHORT_SIDE_FOR_IMAGE_HIGH_RES:
-        return width, height
-
-    # Determine the longer and shorter sides
     longer_side: Final = max(width, height)
     shorter_side: Final = min(width, height)
+
+    fits_without_resizing: Final = shorter_side <= max_short_side and longer_side <= max_long_side
+    if longer_side <= max_short_side or (fits_without_resizing and not upscale_short_side):
+        return width, height
 
     # Calculate the aspect ratio
     aspect_ratio: Final = longer_side / shorter_side
@@ -278,7 +283,7 @@ def get_image_dimensions(
     Returns:
         Tuple[int, int]: The width and height of the image.
     """
-    img_data = None
+    img_data: bytes | None = None
     if data.startswith(("http://", "https://")):
         try:
             client: Final = get_httpx_client()
@@ -291,12 +296,13 @@ def get_image_dimensions(
                 body: Final = response.read()
                 if len(body) <= max_bytes:
                     img_data = body
-        except Exception:
-            pass
-    if img_data is None:
-        # Not a URL or fetch failed — assume base64
-        _header, encoded = data.split(",", 1)
-        img_data = base64.b64decode(encoded)
+        except Exception as error:
+            raise ValueError(f"Could not fetch the image URL to read its dimensions: {error}") from error
+        if img_data is None:
+            raise ValueError(f"Image URL is larger than the {MAX_IMAGE_URL_DOWNLOAD_SIZE_MB} MB download limit")
+    else:
+        _header, separator, payload = data.partition(",")
+        img_data = base64.b64decode(payload if separator else data)
 
     return _image_dimensions_from_bytes(img_data)
 
@@ -382,6 +388,8 @@ def calculate_img_tokens(
     mode: Literal["low", "high", "auto"] = "auto",
     base_tokens: int = 85,  # openai default - https://openai.com/pricing
     use_default_image_token_count: bool = False,
+    *,
+    upscale_short_side: bool = True,
 ):
     """
     Calculate the number of tokens for an image.
@@ -392,6 +400,7 @@ def calculate_img_tokens(
             URLs and unreadable images keep the base estimate without network I/O.
         base_tokens (int): The base number of tokens for an image.
         use_default_image_token_count (bool): When True, will NOT make a GET request to the image URL and instead return the default image dimensions.
+        upscale_short_side (bool): When False, an image within the high detail limits keeps its own size.
 
     Returns:
         int: The number of tokens for the image.
@@ -407,7 +416,9 @@ def calculate_img_tokens(
     if dimensions is None:
         return base_tokens
     width, height = dimensions
-    resized_width, resized_height = resize_image_high_res(width=width, height=height)
+    resized_width, resized_height = resize_image_high_res(
+        width=width, height=height, upscale_short_side=upscale_short_side
+    )
     tiles_needed_high_res = calculate_tiles_needed(resized_width=resized_width, resized_height=resized_height)
     tile_tokens: Final = (base_tokens * 2) * tiles_needed_high_res
     total_tokens: Final = base_tokens + tile_tokens
@@ -434,6 +445,7 @@ _TILE_IMAGE_TOKEN_COSTS: Final = MappingProxyType(
         "o3": (75, 150),
     }
 )
+_NATIVE_SIZE_TILE_FAMILIES: Final = frozenset({"gpt-4o", "gpt-4.1"})
 _PATCH_IMAGE_MULTIPLIERS: Final = MappingProxyType(
     {
         "gpt-6-astra": 1.2,
@@ -688,6 +700,10 @@ def _image_model_family(model: str) -> str | None:
     )
 
 
+def _bills_small_images_at_native_size(models: Sequence[str]) -> bool:
+    return bool(models) and all(_image_model_family(model) in _NATIVE_SIZE_TILE_FAMILIES for model in models)
+
+
 def _voyage_image_tokens(dimensions: tuple[int, int] | None, inline: bool) -> int:
     fewest, most = _VOYAGE_BILLED_PIXEL_RANGE
     unread_pixels: Final = most if inline else fewest
@@ -754,7 +770,7 @@ _MEDIA_FILE_CHARS_PER_TOKEN: Final = 4
 _EmbeddingInputT = TypeVar("_EmbeddingInputT")
 
 
-def _max_input_tokens(model: str) -> int | None:
+def max_input_tokens(model: str) -> int | None:
     try:
         limit: Final = litellm.get_model_info(model).get("max_input_tokens")
     except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for an unmapped model
@@ -764,7 +780,7 @@ def _max_input_tokens(model: str) -> int | None:
 
 def _media_file_tokens(data: str, models: Sequence[str]) -> int:
     text_estimate: Final = len(data) // _MEDIA_FILE_CHARS_PER_TOKEN
-    ceilings: Final = tuple(map(_max_input_tokens, models))
+    ceilings: Final = tuple(map(max_input_tokens, models))
     known_ceilings: Final = tuple(ceiling for ceiling in ceilings if ceiling is not None)
     if not known_ceilings or len(known_ceilings) != len(ceilings):
         return text_estimate
@@ -1003,7 +1019,7 @@ TokenCounterFunction = Callable[[str], int]
 Type for a function that counts tokens in a string.
 """
 
-PdfPagePricing: TypeAlias = Literal["openai", "claude", "text"]
+PdfPagePricing: TypeAlias = Literal["openai", "claude", "text", "gemini", "gemini_high", "gemini_2"]
 PdfDocumentPricing: TypeAlias = PdfPagePricing | Literal["single_image"]
 
 
@@ -1124,6 +1140,12 @@ class _MessageCountParams:
     def media_models(self) -> tuple[str, ...]:
         return (self._model,) if self._model else ()
 
+    @cached_property
+    def text_field_by_block_type(self) -> Mapping[str, str]:
+        if is_openai_model(self._model or ""):
+            return _TEXT_FIELD_BY_BLOCK_TYPE_WITH_REFUSAL
+        return _TEXT_FIELD_BY_BLOCK_TYPE
+
 
 def _tool_choice_tokens(
     model: str, tool_section: ChatTemplateToolSection | None, bills_no_tool_choice: bool
@@ -1176,10 +1198,21 @@ def _is_openai_or_azure_model(model: str) -> bool:
     return _is_openai_chat_model(model) or _openai_model_family(model) is not None or _is_azure_openai_chat_model(model)
 
 
+_GEMINI_MAJOR_VERSION: Final = re.compile(r"gemini-(\d+)")
+
+
+def _gemini_pdf_page_pricing(model: str) -> PdfPagePricing:
+    version: Final = _GEMINI_MAJOR_VERSION.search(model)
+    return "gemini_2" if version is not None and int(version.group(1)) <= 2 else "gemini"
+
+
 def pdf_page_pricing(model: str | None) -> PdfPagePricing:
-    if _is_openai_or_azure_model(model or ""):
+    name: Final = model or ""
+    if _is_openai_or_azure_model(name):
         return "openai"
-    return "text" if _reads_pdf_pages_as_text(model or "") else "claude"
+    if "gemini" in name.lower():
+        return _gemini_pdf_page_pricing(name.lower())
+    return "text" if _reads_pdf_pages_as_text(name) else "claude"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1397,9 +1430,13 @@ def _count_messages(
         return num_tokens
     for message in messages:
         num_tokens += params.tokens_per_message
+        msg_map = as_str_mapping(message)
+        thinking_block_texts = _thinking_block_texts(msg_map.get("thinking_blocks")) if msg_map is not None else ()
         for key, value in message.items():
             if value is None:
                 pass
+            elif key == "reasoning_content" and thinking_block_texts:
+                continue
             elif key in ("tool_calls", "function_call"):
                 num_tokens += _count_function_call_tokens(key, value, message, params.count_function)
             elif key == "tool_call_id" and isinstance(value, str):
@@ -1416,6 +1453,12 @@ def _count_messages(
                     default_token_count,
                     params.pdf_pricing,
                     media_models=params.media_models,
+                    text_field_by_block_type=params.text_field_by_block_type,
+                )
+            elif key == "thinking_blocks":
+                num_tokens += max(
+                    sum(map(params.count_function, thinking_block_texts)),
+                    _skipped_reasoning_tokens(msg_map, thinking_block_texts, params.count_function),
                 )
             elif key == "provider_specific_fields":
                 num_tokens += sum(map(params.count_function, _compaction_summaries(value)))
@@ -1435,6 +1478,30 @@ def _count_messages(
 
 _OBJECT_LIST: Final = TypeAdapter(list[object])
 REPLY_PRIMER_TOKENS: Final = 3
+
+
+def _thinking_block_texts(thinking_blocks: object) -> tuple[str, ...]:
+    if not isinstance(thinking_blocks, Sequence) or isinstance(thinking_blocks, (str, bytes, bytearray)):
+        return ()
+    return tuple(
+        thinking
+        for item in _OBJECT_LIST.validate_python(thinking_blocks)
+        if (block := as_str_mapping(item)) is not None
+        and block.get("type") == "thinking"
+        and isinstance(thinking := block.get("thinking"), str)
+        and thinking
+    )
+
+
+def _skipped_reasoning_tokens(
+    msg_map: Mapping[str, object] | None, thinking_block_texts: tuple[str, ...], count_function: TokenCounterFunction
+) -> int:
+    if msg_map is None or not thinking_block_texts:
+        return 0
+    reasoning_content: Final = msg_map.get("reasoning_content")
+    if not isinstance(reasoning_content, str) or reasoning_content == "".join(thinking_block_texts):
+        return 0
+    return count_function(reasoning_content)
 
 
 def _compaction_summaries(provider_specific_fields: object) -> tuple[str, ...]:
@@ -1855,6 +1922,8 @@ def _fix_model_name(model: str) -> str:
 def _count_image_tokens(
     image_url: object,
     use_default_image_token_count: bool,
+    *,
+    upscale_short_side: bool = True,
 ) -> int:
     """
     Count tokens for an image_url content block.
@@ -1862,6 +1931,7 @@ def _count_image_tokens(
     Args:
         image_url: The image URL data - can be a string URL or dict with 'url' and 'detail'
         use_default_image_token_count: Whether to use default image token counts
+        upscale_short_side: When False, an image within the high detail limits keeps its own size
 
     Returns:
         int: Number of tokens for the image
@@ -1880,6 +1950,7 @@ def _count_image_tokens(
             data=url,
             mode=detail,
             use_default_image_token_count=use_default_image_token_count,
+            upscale_short_side=upscale_short_side,
         )
     elif isinstance(image_url, str):
         if not image_url.strip():
@@ -1888,6 +1959,7 @@ def _count_image_tokens(
             data=image_url,
             mode="auto",
             use_default_image_token_count=use_default_image_token_count,
+            upscale_short_side=upscale_short_side,
         )
     else:
         raise ValueError(f"Invalid image_url type: {type(image_url).__name__}. Expected str or dict with 'url' field.")
@@ -2092,10 +2164,35 @@ def _pdf_page_tokens(page: _PdfPage, count_function: TokenCounterFunction, pdf_p
             return _claude_pdf_page_tokens(page, count_function)
         case "text":
             return count_function(page.extract_text() or "")
+        case "gemini" | "gemini_high" | "gemini_2":
+            return _GEMINI_PDF_PAGE_TOKENS[pdf_pricing]
 
 
-def _pdf_document_framing_tokens(pdf_pricing: PdfPagePricing) -> int:
-    return TEXT_READ_PDF_DOCUMENT_TOKENS if pdf_pricing == "text" else 0
+_GEMINI_PDF_PAGE_TOKENS: Final = MappingProxyType(
+    {
+        "gemini": GEMINI_PDF_PAGE_TOKENS,
+        "gemini_high": GEMINI_HIGH_PDF_PAGE_TOKENS,
+        "gemini_2": GEMINI_2_PDF_PAGE_TOKENS,
+    }
+)
+
+
+def _pdf_document_tokens(page_tokens: tuple[int, ...], pdf_pricing: PdfPagePricing) -> int:
+    match pdf_pricing:
+        case "text":
+            return sum(page_tokens) + TEXT_READ_PDF_DOCUMENT_TOKENS
+        case "gemini_2" if len(page_tokens) == 1:
+            return GEMINI_2_ONE_PAGE_PDF_TOKENS
+        case _:
+            return sum(page_tokens)
+
+
+def _file_pdf_pricing(pdf_pricing: PdfPagePricing, detail: str | None) -> PdfPagePricing:
+    match pdf_pricing, detail:
+        case "gemini", "high":
+            return "gemini_high"
+        case _:
+            return pdf_pricing
 
 
 def _pdf_or_none(operation: Callable[[], T_Retval]) -> T_Retval | None:
@@ -2133,9 +2230,8 @@ def _count_inline_pdf_tokens(
     if reader is None:
         return None
     return _pdf_or_none(
-        lambda: (
-            sum(_pdf_page_tokens(page, count_function, pdf_pricing) for page in reader.pages)
-            + _pdf_document_framing_tokens(pdf_pricing)
+        lambda: _pdf_document_tokens(
+            tuple(_pdf_page_tokens(page, count_function, pdf_pricing) for page in reader.pages), pdf_pricing
         )
     )
 
@@ -2175,13 +2271,15 @@ def _read_page_tokens(page: _ReadPdfPage, pdf_pricing: PdfPagePricing) -> int:
             return _read_claude_page_tokens(page)
         case "text":
             return page.text_tokens
+        case "gemini" | "gemini_high" | "gemini_2":
+            return _GEMINI_PDF_PAGE_TOKENS[pdf_pricing]
 
 
 def _read_pdf_tokens(pages: tuple[_ReadPdfPage, ...] | None, pdf_pricing: PdfDocumentPricing) -> int | None:
     if pages is None or pdf_pricing == "single_image":
         return None
     return _pdf_or_none(
-        lambda: sum(_read_page_tokens(page, pdf_pricing) for page in pages) + _pdf_document_framing_tokens(pdf_pricing)
+        lambda: _pdf_document_tokens(tuple(_read_page_tokens(page, pdf_pricing) for page in pages), pdf_pricing)
     )
 
 
@@ -2455,7 +2553,38 @@ _ANTHROPIC_SERVER_TOOL_FIELDS: Final = MappingProxyType(
         "text_editor_code_execution_tool_result_error": ("error_code", "error_message"),
     }
 )
+_ANTHROPIC_CLIENT_TOOL_TYPES: Final = ("tool_use", "tool_result", "search_result")
 _ANTHROPIC_DOCUMENT: Final = TypeAdapter(AnthropicMessagesDocumentParam)
+
+
+def _is_anthropic_tool_or_document_block(block: Mapping[str, object]) -> bool:
+    block_type: Final = block.get("type")
+    return (
+        block_type in _ANTHROPIC_CLIENT_TOOL_TYPES
+        or block_type == "document"
+        or (isinstance(block_type, str) and block_type in _ANTHROPIC_SERVER_TOOL_FIELDS)
+    )
+
+
+def _count_single_content_block(
+    block: Mapping[str, object],
+    count_function: TokenCounterFunction,
+    use_default_image_token_count: bool,
+    pdf_pricing: PdfPagePricing,
+    *,
+    media_models: Sequence[str],
+) -> int:
+    try:
+        return _count_content_list(
+            count_function,
+            cast(list[AnthropicMessagesTextParam], [block]),  # cast-ok: _count_content_list checks each block's type
+            use_default_image_token_count,
+            None,
+            pdf_pricing,
+            media_models=media_models,
+        )
+    except UnsupportedContentTypeError as e:
+        raise ValueError(str(e)) from e
 
 
 def _count_anthropic_content(
@@ -2520,14 +2649,24 @@ def _count_anthropic_content(
                     and field_name == "content"
                     and (field_mapping := as_str_mapping(content[field_name])) is not None
                 ):
-                    tokens += _count_anthropic_content(
-                        field_mapping,
-                        count_function,
-                        use_default_image_token_count,
-                        default_token_count,
-                        pdf_pricing,
-                        _content_depth=_content_depth + 1,
-                        media_models=media_models,
+                    tokens += (
+                        _count_anthropic_content(
+                            field_mapping,
+                            count_function,
+                            use_default_image_token_count,
+                            default_token_count,
+                            pdf_pricing,
+                            _content_depth=_content_depth + 1,
+                            media_models=media_models,
+                        )
+                        if _is_anthropic_tool_or_document_block(field_mapping)
+                        else _count_single_content_block(
+                            field_mapping,
+                            count_function,
+                            use_default_image_token_count,
+                            pdf_pricing,
+                            media_models=media_models,
+                        )
                     )
                 else:
                     tokens += count_function(str(field_value))
@@ -2557,10 +2696,26 @@ _TEXT_FIELD_BY_BLOCK_TYPE: Final = MappingProxyType(
 )
 
 
+_TEXT_FIELD_BY_BLOCK_TYPE_WITH_REFUSAL: Final = MappingProxyType({**_TEXT_FIELD_BY_BLOCK_TYPE, "refusal": "refusal"})
+
+
 def _count_tool_reference_block(c: Mapping[str, object], count_function: TokenCounterFunction) -> int:
     """Anthropic tool-search pointer to a deferred tool, whose definition the ``tools`` param already counts."""
     tool_name: Final = str(c.get("tool_name") or "")
     return count_function(tool_name) if tool_name else 0
+
+
+def _count_reasoning_item(item: Mapping[str, object], count_function: TokenCounterFunction) -> int:
+    """A reasoning item in chat message content counts its ``text`` and its ``summary``, the fields a chat provider
+    is sent: Mistral and the Responses bridge the text, Databricks the summary. No chat provider is sent the item's
+    id, status or ``encrypted_content``, which alone is thousands of tokens, so counting them refused, trimmed, rate
+    limited and billed chats for a prompt the provider never got. The summary counts whole, as an upper bound."""
+    return sum(count_function(str(sent)) for sent in (item.get("text"), item.get("summary")) if sent)
+
+
+_TEXT_ONLY_BLOCK_COUNTERS: Final[Mapping[str, Callable[[Mapping[str, object], TokenCounterFunction], int]]] = (
+    MappingProxyType({"tool_reference": _count_tool_reference_block, "reasoning": _count_reasoning_item})
+)
 
 
 def messages_contain_input_audio_content_blocks(messages: object) -> bool:
@@ -2614,6 +2769,7 @@ def _count_content_list(
     pdf_pricing: PdfPagePricing = "claude",
     *,
     media_models: Sequence[str] = (),
+    text_field_by_block_type: Mapping[str, str] = _TEXT_FIELD_BY_BLOCK_TYPE,
 ) -> int:
     """Recursively count tokens from a list of content blocks."""
     try:
@@ -2621,13 +2777,17 @@ def _count_content_list(
         for c in content_list:
             if isinstance(c, str):
                 num_tokens += count_function(c)
-            elif c["type"] in _TEXT_FIELD_BY_BLOCK_TYPE:
-                block_text = str(c.get(_TEXT_FIELD_BY_BLOCK_TYPE[c["type"]]) or "")
+            elif c["type"] in text_field_by_block_type:
+                block_text = str(c.get(text_field_by_block_type[c["type"]]) or "")
                 if block_text:
                     num_tokens += count_function(block_text)
             elif c["type"] == "image_url":
                 image_url = c.get("image_url")
-                num_tokens += _count_image_tokens(image_url, use_default_image_token_count)
+                num_tokens += _count_image_tokens(
+                    image_url,
+                    use_default_image_token_count,
+                    upscale_short_side=not _bills_small_images_at_native_size(media_models),
+                )
             elif c["type"] == "image":
                 num_tokens += calculate_img_tokens(
                     data=_anthropic_image_source_data(c["source"]),
@@ -2648,11 +2808,9 @@ def _count_content_list(
                     c.get("file"),
                     count_function,
                     use_default_image_token_count,
-                    pdf_pricing,
+                    _file_pdf_pricing(pdf_pricing, gemini_file_detail(c)),
                 )
-            elif (
-                c["type"] in ("tool_use", "tool_result", "search_result") or c["type"] in _ANTHROPIC_SERVER_TOOL_FIELDS
-            ):
+            elif c["type"] in _ANTHROPIC_CLIENT_TOOL_TYPES or c["type"] in _ANTHROPIC_SERVER_TOOL_FIELDS:
                 num_tokens += _count_anthropic_content(
                     c,
                     count_function,
@@ -2661,8 +2819,8 @@ def _count_content_list(
                     pdf_pricing,
                     media_models=media_models,
                 )
-            elif c["type"] == "tool_reference":
-                num_tokens += _count_tool_reference_block(c, count_function)
+            elif (count_block := _TEXT_ONLY_BLOCK_COUNTERS.get(c["type"])) is not None:
+                num_tokens += count_block(c, count_function)
             elif (change := as_str_mapping(c)) is not None and change.get("type") in ("tool_addition", "tool_removal"):
                 num_tokens += _tool_change_tokens(count_function, as_str_mapping(change.get("tool")))
             elif c["type"] == "input_audio":

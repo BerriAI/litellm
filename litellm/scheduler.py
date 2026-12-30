@@ -71,7 +71,11 @@ class Scheduler:
         if redis_cache is not None:
             # if redis-cache available frequently poll that instead of using in-memory.
             default_in_memory_ttl = SchedulerCacheKeys.default_in_memory_ttl.value
-        self.cache = DualCache(redis_cache=redis_cache, default_in_memory_ttl=default_in_memory_ttl)
+        self.cache = DualCache(
+            redis_cache=redis_cache,
+            default_in_memory_ttl=default_in_memory_ttl,
+            default_redis_ttl=default_in_memory_ttl,
+        )
         self.polling_interval = polling_interval or DEFAULT_POLLING_INTERVAL  # default to 3ms
 
     async def add_request(self, request: FlowItem):
@@ -163,10 +167,6 @@ class Scheduler:
             return True
 
         return False
-
-    def get_queue_status(self):
-        """Get the status of items in the queue"""
-        return self.queue
 
     @with_service_target(SCHEDULER_QUEUE_TARGET)
     async def get_queue(self, model_name: str) -> list[QueueEntry]:
