@@ -8576,7 +8576,19 @@ class TestCancelOnDisconnect:
             skip_pre_call_logic=True,
         )
 
-    async def test_disconnect_ignored_when_flag_disabled(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "general_settings",
+        (
+            {},
+            {"cancel_on_disconnect": "false"},
+            {"cancel_on_disconnect": "0"},
+            {"cancel_on_disconnect": "no"},
+            {"cancel_on_disconnect": "off"},
+        ),
+    )
+    async def test_disconnect_ignored_when_flag_disabled(
+        self, monkeypatch: pytest.MonkeyPatch, general_settings: dict[str, object]
+    ) -> None:
         upstream_cancelled = asyncio.Event()
         model_response = litellm.ModelResponse()
 
@@ -8590,7 +8602,7 @@ class TestCancelOnDisconnect:
 
         result = await self._drive_base_process_llm_request(
             monkeypatch,
-            general_settings={},
+            general_settings=general_settings,
             llm_call=llm_call,
             request=self._request([{"type": "http.disconnect"}]),
         )
@@ -8598,7 +8610,7 @@ class TestCancelOnDisconnect:
         assert result is model_response
         assert not upstream_cancelled.is_set()
 
-    @pytest.mark.parametrize("cancel_on_disconnect", (True, 1, "true"))
+    @pytest.mark.parametrize("cancel_on_disconnect", (True, 1, "true", "1", "yes"))
     async def test_disconnect_cancels_upstream_when_flag_enabled(
         self, monkeypatch: pytest.MonkeyPatch, cancel_on_disconnect: object
     ) -> None:
@@ -8723,7 +8735,7 @@ class TestCancelOnDisconnect:
         await stream.aclose()
         return stream, provider_finishes, upstream_closed
 
-    @pytest.mark.parametrize("cancel_on_disconnect", (True, 1, "true"))
+    @pytest.mark.parametrize("cancel_on_disconnect", (True, 1, "true", "1", "yes"))
     async def test_cancel_mode_closes_a_cut_responses_stream_instead_of_reading_it_on(
         self, monkeypatch: pytest.MonkeyPatch, cancel_on_disconnect: object
     ) -> None:
@@ -8738,7 +8750,17 @@ class TestCancelOnDisconnect:
         assert stream.completed_response is None
         assert upstream_closed.is_set()
 
-    @pytest.mark.parametrize("general_settings", ({}, {"cancel_on_disconnect": False}))
+    @pytest.mark.parametrize(
+        "general_settings",
+        (
+            {},
+            {"cancel_on_disconnect": False},
+            {"cancel_on_disconnect": "false"},
+            {"cancel_on_disconnect": "0"},
+            {"cancel_on_disconnect": "no"},
+            {"cancel_on_disconnect": "off"},
+        ),
+    )
     async def test_without_cancel_mode_a_cut_responses_stream_is_read_on_to_its_final_response(
         self, monkeypatch: pytest.MonkeyPatch, general_settings: dict[str, object]
     ) -> None:
