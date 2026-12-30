@@ -3,6 +3,7 @@ CRUD endpoints for storing reusable credentials.
 """
 
 import asyncio
+import re
 import time
 import unicodedata
 from collections.abc import Mapping
@@ -35,6 +36,7 @@ from litellm.llms.anthropic.wif import (
 from litellm.models.credentials import (
     ClaudeCodeConnectionRequest,
     ClaudeCodeConnectionResponse,
+    ClaudeCodeGrant,
     ClaudeCodeIdentity,
     CredentialView,
     ResolvedCredentialItem,
@@ -75,10 +77,13 @@ from litellm.repositories.credentials_repository import CredentialsRepository
 from litellm.types.router import server_owned_wif_fields_named, server_owned_wif_fields_written
 from litellm.types.utils import CreateCredentialItem, CredentialItem
 
+from .claude_code import claude_owner, is_claude_marker, require_claude_marker, validate_claude_marker
 from .nim_model_discovery import router as nim_model_discovery_router
 from .user_provider_credentials import (
+    ClaudeCodeConnection,
     GithubCopilotUserConnectionPayload,
     decode_claude_code_identity,
+    decode_claude_connection,
     decode_user_provider_credential,
     delete_claude_code_identity,
     delete_user_provider_credential,
@@ -359,11 +364,14 @@ def get_llm_router() -> litellm.Router | None:
 
 
 def _as_written(credential_name: str | None, credential_values: Mapping[str, object]) -> Mapping[str, object]:
-    """A deployment's credential values with the ``os.environ/`` references its named credential holds put back."""
+    """A deployment's credential values with the ``os.environ/`` references its named credential holds put back.
+
+    A value the deployment sets itself wins over its named credential, so that value stays as it is.
+    """
     named: Final = None if credential_name is None else CredentialAccessor.find_credential(credential_name)
     if not isinstance(named, ResolvedCredentialItem):
         return credential_values
-    return MappingProxyType({**credential_values, **named.references})
+    return MappingProxyType({**named.references, **credential_values})
 
 
 def _resolve_deployment_credentials(llm_router: litellm.Router | None, model_id: str) -> Mapping[str, object]:
@@ -428,9 +436,12 @@ async def create_credential(
             _CREDENTIAL_DICT_ADAPTER.validate_python(credential_values),
             credential_info,
         )
+        if credential.model_id and is_claude_marker(copilot_values):
+            raise HTTPException(400, "Personal Claude Code connections cannot inherit a deployment.")
         _reject_non_admin_wif_fields(server_owned_wif_fields_written(copilot_values), user_api_key_dict)
         _reject_non_admin_environment_references(copilot_values, user_api_key_dict)
         normalized_values: Final = _without_keys(copilot_values, blank_app_fields(copilot_values))
+        validate_claude_marker(credential_name, normalized_values, credential_info)
         _validate_github_app_values(normalized_values)
         _reject_non_admin_wif_fields(
             await named_credential_wif_fields(credential_name, prisma_client), user_api_key_dict
@@ -678,6 +689,45 @@ def _per_user_credential_names() -> tuple[str, ...]:
 
 
 @router.post(
+    "/credentials/{credential_name:path}/user_connection",
+    openapi_extra={
+        **route_category(RouteCategory.USER_CREDENTIALS),
+        "requestBody": {
+            "required": False,
+            "description": "Omit the body or send an empty object. No user ID or OAuth credentials are accepted.",
+            "content": {"application/json": {"schema": {"type": "object", "additionalProperties": False}}},
+        },
+    },
+    dependencies=[Depends(user_api_key_auth)],
+    tags=["credential management"],
+    response_model=ClaudeCodeGrant,
+)
+async def connect_claude_code(
+    credential_name: str,
+    request: Request,
+    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),  # noqa: B008  # FastAPI dependency
+) -> ClaudeCodeGrant:
+    """Turn on the calling user's own access to this route. Sign in separately in the official Claude Code client."""
+    from litellm.proxy.proxy_server import prisma_client
+
+    user_id: Final = claude_owner(user_api_key_dict)
+    require_claude_marker(credential_name)
+    body: Final = await request.body()
+    if request.query_params or (body and not re.fullmatch(rb"\s*\{\s*\}\s*", body)):
+        raise HTTPException(400, "This operation takes no user ID, credentials, or parameters.")
+    if prisma_client is None:
+        raise HTTPException(503, "Connection storage is unavailable.")
+    await upsert_user_provider_credential(
+        prisma_client,
+        user_id,
+        credential_name,
+        "anthropic",
+        ClaudeCodeConnection(user_id=user_id, credential_name=credential_name),
+    )
+    return ClaudeCodeGrant(base_path=f"/anthropic/claude-code/{credential_name}")
+
+
+@router.post(
     "/credentials/{credential_name:path}/user_connection/claude_code",
     openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
     dependencies=[Depends(user_api_key_auth)],
@@ -739,6 +789,12 @@ async def list_user_connections(
         }
         github_logins: Final = {name: payload.github_login for name, payload in payloads.items() if payload is not None}
         connected_at: Final = {row.credential_name: row.updated_at.isoformat() for row in copilot_rows}
+        grants: Final = {
+            row.credential_name: row.updated_at.isoformat()
+            for row in rows
+            if row.provider == "anthropic"
+            and decode_claude_connection(row.credential_b64, user_id, row.credential_name)
+        }
         claude_connections: Final = {
             row.credential_name: row.updated_at.isoformat()
             for row in rows
@@ -754,6 +810,17 @@ async def list_user_connections(
                     connected_at=connected_at.get(name),
                 )
                 for name in _per_user_credential_names()
+            ]
+            + [
+                UserProviderConnection(
+                    credential_name=item.credential_name,
+                    provider="anthropic",
+                    connected=item.credential_name in grants,
+                    connected_at=grants.get(item.credential_name),
+                    auth_type="claude_subscription_per_user",
+                )
+                for item in litellm.credential_list
+                if is_claude_marker(_CREDENTIAL_DICT_ADAPTER.validate_python(item.credential_values))
             ]
             + [
                 UserProviderConnection(
@@ -941,6 +1008,13 @@ async def delete_user_connection(
 
     try:
         user_id: Final = _authenticated_user_id(user_api_key_dict)
+        item: Final = CredentialAccessor.find_credential(credential_name)
+        if item is not None and is_claude_marker(_CREDENTIAL_DICT_ADAPTER.validate_python(item.credential_values)):
+            require_claude_marker(credential_name)
+            if prisma_client is None:
+                raise HTTPException(503, "Connection storage is unavailable.")
+            await delete_user_provider_credential(prisma_client, claude_owner(user_api_key_dict), credential_name)
+            return UserConnectionDeleteResponse(status="disconnected")
         is_claude: Final = _is_claude_code_connection(CredentialAccessor.find_credential(credential_name))
         if not is_claude:
             _per_user_credential_or_404(credential_name)
@@ -1192,9 +1266,11 @@ async def update_credential(
                 else patch
             )
             merged_credential: Final = update_db_credential(db_credential, normalized_patch)
-            _validate_github_app_values(
-                _CREDENTIAL_DICT_ADAPTER.validate_python(decrypted_credential(merged_credential).credential_values)
+            final_values: Final = _CREDENTIAL_DICT_ADAPTER.validate_python(
+                decrypted_credential(merged_credential).credential_values
             )
+            validate_claude_marker(credential_name, final_values, effective_info)
+            _validate_github_app_values(final_values)
             credential_object_jsonified: Final = cast(  # cast-ok: deep-copies a model_dump, so keys are str
                 "dict[str, object]", jsonify_object(merged_credential.model_dump(exclude_none=True))
             )
@@ -1214,17 +1290,18 @@ async def update_credential(
         new_decrypted_values: Final = _CREDENTIAL_DICT_ADAPTER.validate_python(
             decrypted_credential(merged_credential).credential_values
         )
-        same_copilot_mode: Final = (
-            decrypted_values.get(GITHUB_COPILOT_AUTH_TYPE_KEY) == GITHUB_COPILOT_PER_USER_AUTH_TYPE
-            and new_decrypted_values.get(GITHUB_COPILOT_AUTH_TYPE_KEY) == GITHUB_COPILOT_PER_USER_AUTH_TYPE
+        still_per_user: Final = (
+            new_decrypted_values.get(GITHUB_COPILOT_AUTH_TYPE_KEY) == GITHUB_COPILOT_PER_USER_AUTH_TYPE
         )
         old_host: Final = normalized_github_host(decrypted_values.get(GITHUB_COPILOT_HOST_KEY))
         new_host: Final = normalized_github_host(new_decrypted_values.get(GITHUB_COPILOT_HOST_KEY))
         host_changed: Final = old_host is None or old_host != new_host
-        same_claude_mode: Final = _is_claude_code_connection(
-            decrypted_stored_credential
-        ) and _is_claude_code_connection(decrypted_credential(merged_credential))
-        if not same_claude_mode and (not same_copilot_mode or host_changed):
+        was_claude: Final = _is_claude_code_connection(decrypted_stored_credential)
+        same_claude_mode: Final = was_claude and _is_claude_code_connection(decrypted_credential(merged_credential))
+        same_copilot_host: Final = still_per_user and not host_changed and not was_claude
+        unchanged_claude: Final = is_claude_marker(decrypted_values) and is_claude_marker(new_decrypted_values)
+        preserve_copilot: Final = same_copilot_host and not is_claude_marker(decrypted_values)
+        if not (unchanged_claude or same_claude_mode or preserve_copilot):
             await _purge_user_connections_for_credential(credential_name)
 
         return {"success": True, "message": "Credential updated successfully"}

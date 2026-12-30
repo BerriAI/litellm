@@ -90,7 +90,14 @@ def transcription_usage_cost(
     usage_type: Final = usage.get("type")
     if usage_type == "duration":
         seconds: Final = normalized_audio_duration_seconds(usage.get("seconds")) or 0.0
-        return float(seconds) * _transcription_rate(("input_cost_per_second",), override_info, model_info)
+        context_tokens: Final = normalized_audio_duration_seconds(usage.get("input_text_tokens")) or 0.0
+        duration_cost: Final = float(seconds) * _transcription_rate(
+            ("input_cost_per_second",), override_info, model_info
+        )
+        context_cost: Final = float(context_tokens) * _transcription_rate(
+            ("input_cost_per_token",), override_info, model_info
+        )
+        return duration_cost + context_cost
     if usage_type == "tokens":
         input_token_details: Final = as_str_mapping(usage.get("input_token_details")) or {}
         audio_tokens: Final = normalized_audio_duration_seconds(input_token_details.get("audio_tokens")) or 0.0

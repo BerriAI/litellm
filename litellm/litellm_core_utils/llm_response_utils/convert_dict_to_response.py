@@ -3,10 +3,11 @@ import json
 import re
 import time
 import traceback
+from bisect import bisect_left
 from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from itertools import chain
+from itertools import accumulate, chain, groupby
 from types import MappingProxyType
 from typing import Final, Literal, NoReturn, Protocol, TypeAlias, cast
 
@@ -41,6 +42,7 @@ from litellm.types.utils import (
     ChatCompletionMessageCustomToolCall,
     ChatCompletionMessageToolCall,
     ChatCompletionRedactedThinkingBlock,
+    ChoiceLogprobs,
     Choices,
     CompletionTokensDetailsWrapper,
     Delta,
@@ -333,6 +335,7 @@ def _replay_frame(
     finish_reason: str | None,
     keeps_choice_metadata: bool,
     prompt_fields: Mapping[str, object] = _NO_FIELDS,
+    logprobs: object = None,
 ) -> ModelResponseStream:
     frame: Final = response.model_copy(deep=True, update=dict(prompt_fields))
     choice: Final = frame.choices[0]
@@ -340,12 +343,33 @@ def _replay_frame(
     choice.finish_reason = finish_reason
     if chunk.provider_specific_fields:
         frame.provider_specific_fields = {**(frame.provider_specific_fields or {}), **chunk.provider_specific_fields}
+    set_extra_attribute(choice, "logprobs", logprobs)
     if not keeps_choice_metadata:
-        choice.logprobs = None
         _drop_choice_fields(choice, ("enhancements", *STREAM_CHUNK_CHOICE_FIELDS))
     if finish_reason is None:
         _drop_choice_fields(choice, STREAM_FINISH_CHOICE_FIELDS)
     return frame
+
+
+def _logprobs_by_chunk(logprobs: object, texts: Sequence[str]) -> tuple[object, ...]:
+    """Each token's logprobs ride the chunk that completes its text, as on a live stream, so a guardrail that
+    stops the stream part way also stops the tokens. Logprobs that cannot be placed wait for the last text chunk."""
+    with_text: Final = tuple(index for index, text in enumerate(texts) if text)
+    if not with_text:
+        return (logprobs,) + (None,) * (len(texts) - 1)
+    entries: Final = (logprobs.content or ()) if isinstance(logprobs, ChoiceLogprobs) else ()
+    if not isinstance(logprobs, ChoiceLogprobs) or not (entries or logprobs.refusal):
+        return tuple(logprobs if index == with_text[0] else None for index in range(len(texts)))
+    if logprobs.refusal or "".join(entry.token for entry in entries) != "".join(texts):
+        return tuple(logprobs if index == with_text[-1] else None for index in range(len(texts)))
+    text_ends: Final = tuple(accumulate(len(texts[index]) for index in with_text))
+    token_ends: Final = accumulate(len(entry.token) for entry in entries)
+    chunk_of: Final = tuple(with_text[bisect_left(text_ends, token_end)] for token_end in token_ends)
+    placed: Final[Mapping[int, ChoiceLogprobs]] = {
+        index: ChoiceLogprobs(content=[entries[position] for position in positions])
+        for index, positions in groupby(range(len(entries)), key=chunk_of.__getitem__)
+    }
+    return tuple(placed.get(index) for index in range(len(texts)))
 
 
 def _replay_frames(response: ModelResponseStream, prompt_fields: Mapping[str, object]) -> Iterator[ModelResponseStream]:
@@ -358,16 +382,22 @@ def _replay_frames(response: ModelResponseStream, prompt_fields: Mapping[str, ob
     choice: Final = response.choices[0]
     chunks: Final = _replay_chunks(choice.delta)
     first_text: Final = next((index for index, chunk in enumerate(chunks) if chunk.delta.content), 0)
+    logprobs: Final = _logprobs_by_chunk(
+        getattr(choice, "logprobs", None), tuple(chunk.delta.content or "" for chunk in chunks)
+    )
+    # Each frame copies the response and gets its own logprobs, so the copies leave the whole list behind.
+    without_logprobs: Final = response.model_copy(update={"choices": [choice.model_copy(update={"logprobs": None})]})
     for index, chunk in enumerate(chunks):
         yield _replay_frame(
-            response,
+            without_logprobs,
             chunk,
             finish_reason=None,
             keeps_choice_metadata=index == first_text,
             prompt_fields=prompt_fields if index == 0 else _NO_FIELDS,
+            logprobs=logprobs[index],
         )
     finish_frame: Final = _replay_frame(
-        response, _ReplayChunk(Delta()), finish_reason=choice.finish_reason, keeps_choice_metadata=False
+        without_logprobs, _ReplayChunk(Delta()), finish_reason=choice.finish_reason, keeps_choice_metadata=False
     )
     if usage is not None:
         setattr(finish_frame, "usage", usage)

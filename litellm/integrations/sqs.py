@@ -12,6 +12,7 @@ import copy
 import json
 import re
 import traceback
+from collections.abc import AsyncIterator
 from typing import ClassVar, Final
 
 import httpx
@@ -25,7 +26,9 @@ from litellm.constants import (
     DEFAULT_SQS_FLUSH_INTERVAL_SECONDS,
     SQS_API_VERSION,
     SQS_SEND_MESSAGE_ACTION,
+    SQS_SEND_TIMEOUT_SECONDS,
 )
+from litellm.integrations.batch_utils import is_retryable_status
 from litellm.integrations.custom_logger_v2.derivations import mapping
 from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
@@ -64,9 +67,20 @@ def _shallow_copy(message: object) -> object:
     return copy.copy(entries) if entries is not None and isinstance(message, dict) else message
 
 
+def _is_retryable(error: BaseException) -> bool:
+    if isinstance(error, httpx.HTTPStatusError):
+        return is_retryable_status(error.response.status_code) or "Throttl" in error.response.text
+    return not isinstance(error, ValueError)
+
+
+class SQSSendError(Exception):
+    """Makes ``CustomBatchLogger.flush_queue`` keep the queue, which then holds only the events to send again."""
+
+
 class SQSLogger(CustomBatchLogger, BaseAWSLLM):
     """Batching logger that writes logs to an AWS SQS queue, optionally encrypting the payload."""
 
+    preserve_events_added_during_flush = True
     _web_identity_session_policy: ClassVar[WebIdentitySessionPolicy] = SQS_LOGGING_SESSION_POLICY
 
     def __init__(
@@ -275,14 +289,28 @@ class SQSLogger(CustomBatchLogger, BaseAWSLLM):
         if not self.log_queue:
             return
 
-        for payload in self.log_queue:
-            asyncio.create_task(self.async_send_message(payload))
+        batch: Final = tuple(self.log_queue)
+        undelivered: Final = [payload async for payload in self._send_and_yield_undelivered(batch)]
+        if undelivered:
+            self.log_queue[: len(batch)] = undelivered
+            raise SQSSendError(f"{len(undelivered)} of {len(batch)} events were not delivered to SQS")
 
-    async def async_send_message(self, payload: StandardLoggingPayload) -> None:
-        try:
-            await self._send_message_or_raise(payload)
-        except Exception as e:
-            verbose_logger.exception("Error sending to SQS: %s", e)
+    async def _send_and_yield_undelivered(
+        self, batch: tuple[StandardLoggingPayload, ...]
+    ) -> AsyncIterator[StandardLoggingPayload]:
+        for start in range(0, len(batch), self.batch_size):
+            group = batch[start : start + self.batch_size]
+            outcomes = await asyncio.gather(*map(self._send_message_or_raise, group), return_exceptions=True)
+            failures = [(payload, error) for payload, error in zip(group, outcomes, strict=True) if error]
+            for _, error in failures:
+                verbose_logger.error("Error sending to SQS: %s", error, exc_info=error)
+            to_send_again = [payload for payload, error in failures if _is_retryable(error)]
+            for payload in to_send_again:
+                yield payload
+            if len(to_send_again) == len(group):
+                for payload in batch[start + len(group) :]:
+                    yield payload
+                return
 
     async def _send_message_or_raise(self, payload: StandardLoggingPayload) -> None:
         from urllib.parse import quote
@@ -338,10 +366,9 @@ class SQSLogger(CustomBatchLogger, BaseAWSLLM):
 
         signed_headers: Final = dict(aws_request.headers.items())
 
-        response: Final = await self.async_httpx_client.post(
-            self.sqs_queue_url,
-            data=body,
-            headers=signed_headers,
+        response: Final = await asyncio.wait_for(
+            self.async_httpx_client.post(self.sqs_queue_url, data=body, headers=signed_headers),
+            SQS_SEND_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
 

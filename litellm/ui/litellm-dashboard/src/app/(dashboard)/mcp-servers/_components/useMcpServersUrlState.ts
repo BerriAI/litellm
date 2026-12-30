@@ -30,6 +30,7 @@ export interface McpPageAccess {
   isAdmin: boolean;
   canViewLiveConnections: boolean;
   canViewActivity?: boolean;
+  canReadSubmissions?: boolean;
 }
 
 export interface McpServerAccess {
@@ -45,7 +46,7 @@ const PAGE_TAB_GATES: Record<McpPageTab, (access: McpPageAccess) => boolean> = {
   "semantic-filter": ({ isAdmin }) => isAdmin,
   "tool-search": ({ isAdmin }) => isAdmin,
   "network-settings": ({ isAdmin }) => isAdmin,
-  submitted: ({ isAdmin }) => isAdmin,
+  submitted: ({ canReadSubmissions }) => canReadSubmissions === true,
   connections: ({ canViewLiveConnections }) => canViewLiveConnections,
   activity: ({ canViewActivity }) => canViewActivity === true,
 };

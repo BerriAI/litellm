@@ -57,6 +57,8 @@ interface UISettings {
   SSO_ENABLED: boolean;
 }
 
+const headerRowDelimiter = (csv: string): string => Papa.parse(csv.split(/\r\n|\n|\r/, 1)[0]).meta.delimiter;
+
 const BulkCreateUsersButton = ({ accessToken, teams, possibleUIRoles, onUsersCreated }: BulkCreateUsersProps) => {
   const { t, i18n: locale } = useTranslation();
   const controlPlane = useControlPlane();
@@ -122,7 +124,7 @@ const BulkCreateUsersButton = ({ accessToken, teams, possibleUIRoles, onUsersCre
       return;
     }
 
-    Papa.parse(file, {
+    const parseConfig: Papa.ParseLocalConfig<unknown, File> = {
       complete: (results) => {
         // Check if file is empty
         if (!results.data || results.data.length === 0) {
@@ -279,7 +281,9 @@ const BulkCreateUsersButton = ({ accessToken, teams, possibleUIRoles, onUsersCre
         setParsedData([]);
       },
       header: false,
-    });
+      delimiter: headerRowDelimiter,
+    };
+    Papa.parse(file, parseConfig);
   };
 
   const handleFileInputChange = (event: React.ChangeEvent<HTMLInputElement>) => {
