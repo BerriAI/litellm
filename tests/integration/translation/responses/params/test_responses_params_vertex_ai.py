@@ -173,11 +173,11 @@ ECHOED_IN_LITELLM_RESPONSE: Final[Mapping[str, Mapping[str, JsonValue]]] = {
 
 SILENTLY_IGNORED: Final[Mapping[str, str]] = {
     "background": "`background: true` on Vertex Claude is ignored, so the caller gets a finished response instead of "
-    "a queued one, with or without drop_params",
+    "a queued one",
     "background_options": "`background_options` on Vertex Claude is ignored together with `background`, so the "
-    "caller gets a finished response instead of a queued one, with or without drop_params",
+    "caller gets a finished response instead of a queued one",
     "prompt": "a stored `prompt` reference on Vertex Claude is ignored, so the template never reaches the model and "
-    "the caller gets a 200, with or without drop_params",
+    "the caller gets a 200",
 }
 
 
@@ -194,7 +194,7 @@ def test_param_table_covers_every_responses_api_param() -> None:
 def test_responses_params_vertex_ai_claude_opus_5_5(
     param: str, drop_params: bool | None, gateway: Gateway, provider: SharedProvider
 ) -> None:
-    if param in SILENTLY_IGNORED:
+    if param in SILENTLY_IGNORED and not drop_params:
         pytest.skip(f"BUG: {SILENTLY_IGNORED[param]}")
     assert_param_contract(
         replace(
