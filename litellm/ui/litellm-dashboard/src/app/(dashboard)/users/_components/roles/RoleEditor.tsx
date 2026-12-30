@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
@@ -8,25 +8,29 @@ import { Alert, AlertDescription } from "@/components/shared/Alert";
 import { FormField } from "@/components/shared/form/FormField";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { FieldGroup } from "@/components/ui/field";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useZodForm } from "@/lib/forms/useZodForm";
-import type { CustomRole, PermissionOption } from "@/lib/http/rolesPaths";
+import type { PermissionOption, Role, RoleTemplate } from "@/app/(dashboard)/hooks/roles/types";
 import { toast } from "@/lib/toast";
+import type { PermissionName } from "@/utils/permissions";
 
 import { PermissionPicker } from "./PermissionPicker";
 
 const MAX_NAME_LENGTH = 100;
 const MAX_DESCRIPTION_LENGTH = 500;
 
-const toFormValues = (role: CustomRole | null) => ({
+const BLANK = "blank";
+
+const toFormValues = (role: Role | RoleTemplate | undefined | null) => ({
   name: role?.name ?? "",
   description: role?.description ?? "",
   permissions: [...(role?.permissions ?? [])],
 });
 
 interface RoleEditorProps {
-  readonly role: CustomRole | null;
+  readonly role: Role | null;
   readonly options: readonly PermissionOption[];
   readonly onClose: () => void;
 }
@@ -34,16 +38,22 @@ interface RoleEditorProps {
 export const RoleEditor = ({ role, options, onClose }: RoleEditorProps) => {
   const { t } = useTranslation();
   const [loaded, setLoaded] = useState(role);
-  const { refetch } = useRoles();
+  const [startFrom, setStartFrom] = useState(BLANK);
+  const startFromId = useId();
+  const { data, refetch } = useRoles();
+  const templates = data?.templates ?? [];
+  const startFromItems = [
+    { value: BLANK, label: t("users.roles.editor.blank") },
+    ...templates.map(({ name }) => ({ value: name, label: name })),
+  ];
   const reload = useMutation({ mutationFn: () => refetch() });
   const save = useSaveRole();
   const busy = save.isPending || reload.isPending;
   const stale = isProblem(save.error, "role-changed");
-  const unknown = loaded?.unknown_permissions ?? [];
   const schema = z.object({
     name: z.string().trim().min(1, t("users.roles.editor.nameRequired")),
     description: z.string(),
-    permissions: z.array(z.string()).min(unknown.length > 0 ? 0 : 1, t("users.roles.editor.permissionsRequired")),
+    permissions: z.array(z.custom<PermissionName>()).min(1, t("users.roles.editor.permissionsRequired")),
   });
   const form = useZodForm(schema, { defaultValues: toFormValues(role) });
 
@@ -53,7 +63,7 @@ export const RoleEditor = ({ role, options, onClose }: RoleEditorProps) => {
       return;
     }
     const current = data?.roles.find(({ role_id }) => role_id === loaded?.role_id);
-    if (current === undefined || current.built_in) {
+    if (current === undefined) {
       toast.error(t("users.roles.gone"));
       onClose();
       return;
@@ -63,12 +73,18 @@ export const RoleEditor = ({ role, options, onClose }: RoleEditorProps) => {
     save.reset();
   };
 
+  const fillFrom = (name: string | null) => {
+    if (name === startFrom) return;
+    setStartFrom(name ?? BLANK);
+    form.reset(toFormValues(templates.find((template) => template.name === name)));
+    save.reset();
+  };
+
   const submit = form.handleSubmit((values) => {
     if (reload.isPending) return;
-    const fields = { ...values, permissions: [...values.permissions, ...unknown] };
     const editing = loaded === null ? undefined : { roleId: loaded.role_id, version: loaded.version };
     save.mutate(
-      { fields, editing },
+      { fields: values, editing },
       {
         onSuccess: () => {
           toast.success(t("users.roles.toasts.saved", { name: values.name }));
@@ -111,6 +127,23 @@ export const RoleEditor = ({ role, options, onClose }: RoleEditorProps) => {
             </Alert>
           )}
           <FieldGroup>
+            {loaded === null && (
+              <Field>
+                <FieldLabel htmlFor={startFromId}>{t("users.roles.editor.startFrom")}</FieldLabel>
+                <Select items={startFromItems} value={startFrom} onValueChange={fillFrom} disabled={busy}>
+                  <SelectTrigger id={startFromId} className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {startFromItems.map(({ value, label }) => (
+                      <SelectItem key={value} value={value}>
+                        {label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Field>
+            )}
             <FormField control={form.control} name="name" label={t("users.roles.editor.name")}>
               {(control) => <Input {...control} maxLength={MAX_NAME_LENGTH} />}
             </FormField>

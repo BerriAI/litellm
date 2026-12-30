@@ -1,4 +1,3 @@
-from collections.abc import Iterable
 from typing import Final
 
 from typing_extensions import assert_never
@@ -40,18 +39,6 @@ def user_not_found(user_id: str) -> ManagementProblem:
 
 def role_not_found(role_id: str) -> ManagementProblem:
     return _problem("role-not-found", "Role not found", 404, f"No role has the id '{role_id}'.")
-
-
-def built_in_role(role_id: str) -> ManagementProblem:
-    detail: Final = (
-        f"'{role_id}' ships with LiteLLM and cannot be changed. Create a role with the permissions you want."
-    )
-    return _problem("built-in-role", "Built-in role", 400, detail)
-
-
-def unknown_permissions(names: Iterable[str]) -> ManagementProblem:
-    listed: Final = ", ".join(sorted(names))
-    return _problem("unknown-permission", "Unknown permission", 400, f"This version does not know: {listed}.")
 
 
 def name_taken(name: str) -> ManagementProblem:

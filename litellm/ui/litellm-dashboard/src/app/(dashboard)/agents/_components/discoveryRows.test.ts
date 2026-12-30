@@ -12,6 +12,7 @@ const finance: Source = {
   region: null,
   project: "finance",
   name: "Finance",
+  credential_name: "azure-discovery",
   scope: "contoso/finance",
   state: "active",
   revision: 4,
@@ -34,33 +35,33 @@ describe("account status", () => {
   const at = new Date(retry).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 
   it.each([
-    [{}, "Synced 5 min ago"],
-    [{ stale: "overdue" }, "Synced 5 min ago"],
-    [{ stale: "awaiting_resume" }, "Synced 5 min ago"],
-    [{ stale: "stopped" }, "Synced 5 min ago"],
-    [{ successful_finish: ago(130) }, "Synced 2 h ago"],
-    [{ successful_finish: ago(3 * 24 * 60) }, "Synced 3 d ago"],
-    [{ result: null, successful_finish: null, stale: "never_scanned" }, "Not synced yet"],
-    [{ result: "cancelled", stale: "cancelled" }, "Sync cancelled"],
+    [{}, "Scanned 5 min ago"],
+    [{ stale: "overdue" }, "Scanned 5 min ago"],
+    [{ stale: "awaiting_resume" }, "Scanned 5 min ago"],
+    [{ stale: "stopped" }, "Scanned 5 min ago"],
+    [{ successful_finish: ago(130) }, "Scanned 2 h ago"],
+    [{ successful_finish: ago(3 * 24 * 60) }, "Scanned 3 d ago"],
+    [{ result: null, successful_finish: null, stale: "never_scanned" }, "Not scanned yet"],
+    [{ result: "cancelled", stale: "cancelled" }, "Scan cancelled"],
     [{ state: "paused", stale: "paused" }, "Paused"],
     [{ ...failed("limit"), state: "paused" }, "Paused: too many agents"],
-    [{ ...failed("crash"), state: "paused" }, "Paused: sync keeps crashing"],
+    [{ ...failed("crash"), state: "paused" }, "Paused: scan keeps crashing"],
     [{ ...failed("denied"), state: "paused" }, "Paused"],
     [failed("denied"), "Access denied"],
     [{ ...failed("throttled"), retry_after: retry }, `Rate limited, retrying at ${at}`],
     [{ ...failed("throttled"), retry_after: early, eligible: retry }, `Rate limited, retrying at ${at}`],
-    [failed("timeout"), "Sync timed out"],
+    [failed("timeout"), "Scan timed out"],
     [failed("invalid"), "Unreadable reply from the cloud"],
     [failed("scope"), "Account or project not found"],
     [failed("limit"), "Too many agents"],
-    [failed("crash"), "Sync crashed"],
+    [failed("crash"), "Scan crashed"],
     [failed("internal"), "Gateway error"],
     [failed("transient"), "Cloud unavailable"],
   ])("describes an account that is %j as %s", (over, words) => {
     expect(accountStatus({ ...finance, ...over } as Source, false, now, i18n.t).text).toBe(words);
   });
 
-  it("says Syncing while a scan is running, whatever came before", () => {
-    expect(accountStatus({ ...finance, state: "paused" }, true, now, i18n.t).text).toBe("Syncing");
+  it("says Scanning while a scan is running, whatever came before", () => {
+    expect(accountStatus({ ...finance, state: "paused" }, true, now, i18n.t).text).toBe("Scanning");
   });
 });
