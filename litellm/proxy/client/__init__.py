@@ -58,10 +58,12 @@ def __dir__() -> tuple[str, ...]:
     return tuple(sorted(frozenset((*globals(), *__all__, *_SUBMODULES)) - _LOADING_HELPERS))
 
 
-def __getattr__(name: str) -> object:
-    if name in _SUBMODULES:
-        return importlib.import_module(f".{name}", __name__)
-    submodule: Final = _SUBMODULE_OF.get(name)
-    if submodule is None:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    return getattr(importlib.import_module(f".{submodule}", __name__), name)
+if not TYPE_CHECKING:
+
+    def __getattr__(name: str) -> object:
+        if name in _SUBMODULES:
+            return importlib.import_module(f".{name}", __name__)
+        submodule: Final = _SUBMODULE_OF.get(name)
+        if submodule is None:
+            raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+        return getattr(importlib.import_module(f".{submodule}", __name__), name)
