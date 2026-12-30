@@ -244,14 +244,19 @@ def test_dd_tracer_startup_runs_on_a_ddtrace_release_without_ddtrace_trace(monke
     import sys
 
     import ddtrace
+    from ddtrace.trace import tracer as dd_global_tracer
 
     from litellm.proxy.proxy_server import ProxyStartupEvent
 
+    configured: Final[list[object]] = []
     monkeypatch.setenv("USE_DDTRACE", "true")
     monkeypatch.setattr(ddtrace, "patch_all", lambda **_: None)
+    monkeypatch.setattr(dd_global_tracer, "configure", lambda **kwargs: configured.append(kwargs))
     monkeypatch.setitem(sys.modules, "ddtrace.trace", None)
 
     ProxyStartupEvent.init_dd_tracer()
+
+    assert configured == []
 
 
 def test_dd_tracer_startup_keeps_the_trace_processors_already_registered(monkeypatch: pytest.MonkeyPatch) -> None:
