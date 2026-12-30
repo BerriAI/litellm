@@ -710,7 +710,7 @@ from litellm.proxy.common_utils.model_listing_utils import (
     alias_target,
     caller_alias_maps,
     claude_code_view_ids,
-    configured_descriptions,
+    configured_descriptions_in_batches,
     configured_display_names,
     dispatched_model,
     dispatcher,
@@ -1326,7 +1326,11 @@ from litellm.types.utils import (
     SelectTokenizerResponse,
     StandardLoggingPayload,
 )
-from litellm.utils import add_custom_logger_callback_to_specific_event
+from litellm.utils import (
+    add_custom_logger_callback_to_specific_event,
+    derived_max_tokens,
+    shows_own_output_limit_as_max_tokens,
+)
 
 try:
     from litellm._version import version
@@ -14530,14 +14534,28 @@ async def accessible_model_names(auth: UserAPIKeyAuth) -> tuple[str, ...]:
     return tuple([row["id"] for row in listing.rows if await allowed(row["id"])])
 
 
+async def _listing_descriptions(
+    entries: Sequence[tuple[str, str]], *, team_id: str | None, include_all_teams: bool
+) -> Mapping[str, str]:
+    return await configured_descriptions_in_batches(
+        entries, llm_router, team_id=team_id, include_all_teams=include_all_teams
+    )
+
+
 async def codex_catalog_rows_for_key(user_api_key_dict: UserAPIKeyAuth) -> tuple[CodexCatalogRow, ...]:
     listing: Final = await _key_model_listing(
         user_api_key_dict,
         await request_caller_aliases(user_api_key_dict),
         await _listing_hidden_names(None),
     )
+    team_id: Final = user_api_key_dict.team_id
+    descriptions: Final = await _listing_descriptions(
+        listing.entries,
+        team_id=team_id,
+        include_all_teams=team_id is None and user_api_key_has_admin_view(user_api_key_dict),
+    )
     return await asyncio.to_thread(
-        codex_catalog_rows, listing.rows, listing.entries, llm_router, user_api_key_dict.team_id, listing.labels
+        codex_catalog_rows, listing.rows, listing.entries, llm_router, team_id, listing.labels, descriptions
     )
 
 
@@ -14716,6 +14734,11 @@ async def model_list(
                     client_version=client_version,
                     stock=admin_codex_stock.models,
                     instructions=admin_codex_stock.instructions,
+                    descriptions=await _listing_descriptions(
+                        admin_entries,
+                        team_id=effective_team_id,
+                        include_all_teams=effective_team_id is None,
+                    ),
                 ),
                 media_type="application/json",
             )
@@ -14724,8 +14747,8 @@ async def model_list(
             return create_anthropic_model_list_response(
                 admin_listing,
                 display_names=configured_display_names(admin_entries, llm_router),
-                descriptions=configured_descriptions(
-                    admin_entries, llm_router, team_id=effective_team_id, include_all_teams=effective_team_id is None
+                descriptions=await _listing_descriptions(
+                    admin_entries, team_id=effective_team_id, include_all_teams=effective_team_id is None
                 ),
                 listed_ids=claude_code_view_ids(
                     admin_listing,
@@ -14767,6 +14790,11 @@ async def model_list(
                 client_version=client_version,
                 stock=codex_stock.models,
                 instructions=codex_stock.instructions,
+                descriptions=await _listing_descriptions(
+                    entries,
+                    team_id=effective_team_id,
+                    include_all_teams=effective_team_id is None and user_api_key_has_admin_view(user_api_key_dict),
+                ),
             ),
             media_type="application/json",
         )
@@ -14775,9 +14803,8 @@ async def model_list(
         return create_anthropic_model_list_response(
             listing,
             display_names=configured_display_names(labels, llm_router),
-            descriptions=configured_descriptions(
-                labels,
-                llm_router,
+            descriptions=await _listing_descriptions(
+                entries,
                 team_id=effective_team_id,
                 include_all_teams=effective_team_id is None and user_api_key_has_admin_view(user_api_key_dict),
             ),
@@ -18520,6 +18547,13 @@ async def _count_request_tokens(
     forwarded_count_options: Final = _count_options_with_defaults(
         count_options, deployment_defaults, count_litellm_params.get("additional_drop_params")
     )
+    provider_messages: Final = (
+        [dict(message) for message in counted_chat.messages]
+        if counted_chat is not None
+        else [{"role": "user", "content": prompt}]
+        if prompt_as_message
+        else inference_messages
+    )
 
     counted_request: Final = partial(
         _counted_thinking_request,
@@ -18559,13 +18593,7 @@ async def _count_request_tokens(
                 _try_provider_token_count,
                 await _counter_with_sent_effort(provider_counter, settings, counted_request, counted_deployment),
                 custom_llm_provider,
-                messages=(
-                    [dict(message) for message in counted_chat.messages]
-                    if counted_chat is not None
-                    else [{"role": "user", "content": prompt}]
-                    if prompt_as_message
-                    else inference_messages
-                ),
+                messages=provider_messages,
                 contents=None if prompt_as_message else contents,
                 deployment=count_deployment,
                 request_model=request.model,
@@ -18602,6 +18630,7 @@ async def _count_request_tokens(
                     thinking=await counted_thinking(),
                 )
                 + (chat_template_tool_choice_count(template_model, sent_tool_choice) if counted_carries_tools else 0)
+                + settings.turn_framing.tokens(provider_messages)
             ),
             forwards_request_fields=(context_edits is not None and edited_request is None)
             or bool(forwarded_count_options),
@@ -18706,6 +18735,7 @@ async def _count_request_tokens(
             responses_api=native_responses,
             thinking=await counted_thinking(),
         )
+        + settings.turn_framing.tokens(counted_messages)
     )
     kimi_k3_messages: Final = counted_messages if settings.tokenizer == "kimi_k3" else None
     exact: Final = (
@@ -19357,7 +19387,7 @@ def _enrich_model_info_with_litellm_data(
             ),
         }
     )
-    merged_model_info: Final = {
+    filled_model_info: Final = {
         **stamped_model_info,
         **{
             k: None if unpriced and k in ("input_cost_per_token", "output_cost_per_token") else v
@@ -19365,6 +19395,15 @@ def _enrich_model_info_with_litellm_data(
             if k not in stamped_model_info or (stamped_model_info[k] is None and k in discovered_model_info)
         },
     }
+    backend_params: Final = _model_info_mapping(model.get("litellm_params") or _EMPTY_MAPPING)
+    shows_own_output_limit: Final = shows_own_output_limit_as_max_tokens(
+        model_info, backend_params.get("model"), backend_params.get("custom_llm_provider")
+    )
+    merged_model_info: Final = (
+        {**filled_model_info, "max_tokens": derived_max_tokens(filled_model_info)}
+        if shows_own_output_limit
+        else filled_model_info
+    )
     native_output_info: Final = {
         **merged_model_info,
         "supports_bedrock_native_structured_output_by_default": litellm_model_info.get(
