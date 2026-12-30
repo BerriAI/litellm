@@ -193,6 +193,72 @@ async def test_only_forwarded_subscription_oauth_skips_budget_hold(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["/v1/messages", "/v1/chat/completions"])
 @pytest.mark.parametrize(
+    "upstreams,team_id,skip",
+    [
+        (({"model": "anthropic/*"},), None, True),
+        (({"model": "anthropic/*"},), "subscription-team", True),
+        (({"model": "private-*", "custom_llm_provider": "anthropic"},), None, True),
+        (({"model": "anthropic/*", "oauth_client_credentials": True},), None, False),
+        (({"model": "openai/*"},), None, False),
+        (({"model": "anthropic/*"}, {"model": "openai/*"}), None, False),
+    ],
+)
+async def test_wildcard_subscription_hold_depends_on_all_routable_deployments(
+    route: str,
+    upstreams: tuple[Mapping[str, object], ...],
+    team_id: str | None,
+    skip: bool,
+    spend_counter_store: SpendCounterStore,
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores,
+) -> None:
+    monkeypatch.setattr(litellm, "price_subscriptions_at_api_rates", False)
+    monkeypatch.setattr(litellm, "model_alias_map", {})
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    pattern: Final = "anthropic/*"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": pattern if team_id is None else "team-private",
+                "model_info": {} if team_id is None else {"team_id": team_id, "team_public_model_name": pattern},
+                "litellm_params": {**params, "input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
+            }
+            for params in upstreams
+        ]
+    )
+    subscription: Final = "-".join(("sk", "ant", "oat", os.urandom(8).hex()))
+    request: Final = Request(
+        {
+            "type": "http",
+            "path": route,
+            "headers": [(b"authorization", f"Bearer {subscription}".encode()), (b"x-litellm-api-key", b"test-key")],
+        }
+    )
+    result: Final = await reserve_budget_for_request(
+        request_body={"model": "anthropic/claude-opus-5-6", "messages": ANTHROPIC_MESSAGES, "max_tokens": 1},
+        route=route,
+        llm_router=router,
+        valid_token=_budgeted_token().model_copy(update={"team_id": team_id}),
+        team_object=None,
+        user_object=None,
+        prisma_client=None,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+        request=request,
+    )
+    if skip:
+        assert result is None
+        return
+    assert result is not None
+    assert result["reserved_cost"] > 0
+    await reconcile_budget_reservation(result, actual_cost=0.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/v1/messages", "/v1/chat/completions"])
+@pytest.mark.parametrize(
     "source",
     [
         "bare",
