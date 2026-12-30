@@ -17,10 +17,15 @@ impl Scope {
     pub(super) fn gauge_key(&self) -> String {
         self.key(GAUGE)
     }
+
+    pub(super) fn settlement_key(&self, id: &str) -> String {
+        self.key(&format!("{SETTLED}:{id}"))
+    }
 }
 
 const WINDOW: &str = "window";
 const GAUGE: &str = "max_parallel_requests";
+const SETTLED: &str = "settled";
 
 /// A counter's key suffix, which is also how the Python limiter names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, strum::EnumString, strum::IntoStaticStr)]

@@ -19,6 +19,11 @@ Codex also sends a ``web_search`` tool on every turn. api.openai.com runs that t
 itself; a backend with no server-side tools rejects the whole request over it, so
 the same providers drop the tool types their backend does not accept.
 
+Over a Responses WebSocket, Codex marks each turn of a Responses-Lite catalog model
+with a ``ws_request_header_x_openai_internal_codex_responses_lite`` entry in
+``client_metadata``. OpenAI and Azure read it, in any letter case, as that turn's request
+header, and a model that does not take Responses-Lite refuses the turn.
+
 Both helpers are pure transforms that report what they rewrote or dropped; callers
 do their own logging, so each provider keeps its own wording.
 """
@@ -35,6 +40,11 @@ from litellm.types.llms.openai import ResponseInputParam
 AGENT_MESSAGE_INPUT_ITEM_TYPE: Final = "agent_message"
 CONTEXT_COMPACTION_INPUT_ITEM_TYPE: Final = "context_compaction"
 LOCAL_SHELL_CALL_INPUT_ITEM_TYPE: Final = "local_shell_call"
+_CODEX_RESPONSES_LITE_METADATA_KEY: Final = "ws_request_header_x_openai_internal_codex_responses_lite"
+
+
+def is_codex_responses_lite_metadata_key(key: str) -> bool:
+    return key.lower() == _CODEX_RESPONSES_LITE_METADATA_KEY
 
 
 class _RewrittenOutputTextBlock(TypedDict):

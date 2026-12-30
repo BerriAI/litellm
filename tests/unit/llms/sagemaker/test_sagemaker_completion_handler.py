@@ -10,8 +10,10 @@ inflating TTFT and turning a steady provider stream into gap-then-burst delivery
 """
 
 import binascii
+import gc
 import json
 import struct
+import time
 from collections.abc import Mapping
 from typing import AsyncIterator, Final, Iterator
 from unittest.mock import MagicMock
@@ -683,3 +685,144 @@ async def test_completion_sagemaker_stream_with_an_empty_200_body_raises_bad_gat
     assert isinstance(exc_info.value.original_exception, litellm.BadGatewayError)
     assert "decoded to no events" in str(exc_info.value)
     assert "req-sagemaker-1" in str(exc_info.value)
+
+
+class _BodyThatRecordsClose(httpx.SyncByteStream):
+    def __init__(self, frames: tuple[bytes, ...]) -> None:
+        self._frames: Final = frames
+        self.closed = False
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield from self._frames
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _failed_generation_frame() -> bytes:
+    record: Final = {"error": "Request failed during generation: Server error: ", "error_type": "generation"}
+    return _encode_event_frame(("data: " + json.dumps(record) + "\n\n").encode("utf-8"))
+
+
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+def test_sync_stream_that_fails_mid_generation_closes_its_response(respx_mock: respx.MockRouter) -> None:
+    body: Final = _BodyThatRecordsClose((_token_frame("hello"), _failed_generation_frame()))
+    respx_mock.post(
+        "https://runtime.sagemaker.us-east-1.amazonaws.com/endpoints/my-endpoint/invocations-response-stream"
+    ).mock(return_value=httpx.Response(200, stream=body))
+    stream: Final = litellm.completion(
+        model="sagemaker/my-endpoint",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        aws_region_name="us-east-1",
+        num_retries=0,
+    )
+    assert isinstance(stream, litellm.CustomStreamWrapper)
+
+    assert next(stream).choices[0].delta.content == "hello"
+    with pytest.raises(MidStreamFallbackError) as exc_info:
+        _ = tuple(stream)
+
+    assert exc_info.value.is_pre_first_chunk is False
+    assert body.closed
+
+
+class _BodyThatRecordsRelease(httpx.SyncByteStream):
+    def __init__(self, frames: tuple[bytes, ...]) -> None:
+        self._frames: Final = frames
+        self.released = False
+
+    def __iter__(self) -> Iterator[bytes]:
+        try:
+            yield from self._frames
+        finally:
+            self.released = True
+
+    def close(self) -> None:
+        self.released = True
+
+
+_STREAM_REQUEST: Final = {
+    "model": "sagemaker/my-endpoint",
+    "messages": [{"role": "user", "content": "hi"}],
+    "stream": True,
+    "aws_region_name": "us-east-1",
+    "num_retries": 0,
+}
+
+
+def _read_first_chunk_then_drop_the_stream() -> str | None:
+    stream: Final = litellm.completion(**_STREAM_REQUEST)
+    assert isinstance(stream, litellm.CustomStreamWrapper)
+    return next(stream).choices[0].delta.content
+
+
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+def test_sync_stream_the_caller_stops_reading_releases_its_response_without_garbage_collection(
+    respx_mock: respx.MockRouter,
+) -> None:
+    body: Final = _BodyThatRecordsRelease(tuple(_token_frame(f"token{i}") for i in range(5)))
+    respx_mock.get(url__startswith="https://huggingface.co/my-endpoint/").mock(return_value=httpx.Response(404))
+    respx_mock.post(
+        "https://runtime.sagemaker.us-east-1.amazonaws.com/endpoints/my-endpoint/invocations-response-stream"
+    ).mock(return_value=httpx.Response(200, stream=body))
+
+    gc.disable()
+    try:
+        assert _read_first_chunk_then_drop_the_stream() == "token0"
+        deadline: Final = time.monotonic() + 5
+        while not body.released and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert body.released
+    finally:
+        gc.enable()
+
+
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+def test_sync_stream_cut_by_the_max_streaming_duration_closes_its_response(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm.constants, "LITELLM_MAX_STREAMING_DURATION_SECONDS", 0)
+    body: Final = _BodyThatRecordsClose(tuple(_token_frame(f"token{i} ") for i in range(5)))
+    respx_mock.post(
+        "https://runtime.sagemaker.us-east-1.amazonaws.com/endpoints/my-endpoint/invocations-response-stream"
+    ).mock(return_value=httpx.Response(200, stream=body))
+    stream: Final = litellm.completion(**_STREAM_REQUEST)
+    assert isinstance(stream, litellm.CustomStreamWrapper)
+
+    with pytest.raises(litellm.Timeout) as exc_info:
+        _ = next(stream)
+
+    assert "max streaming duration" in str(exc_info.value)
+    assert body.closed
+    with pytest.raises(litellm.Timeout):
+        _ = next(stream)
+
+
+class _BodyWhoseCloseFails(_BodyThatRecordsClose):
+    def close(self) -> None:
+        self.closed = True
+        raise RuntimeError("close failed")
+
+
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+def test_sync_stream_cut_by_the_max_streaming_duration_raises_the_timeout_even_when_closing_fails(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm.constants, "LITELLM_MAX_STREAMING_DURATION_SECONDS", 0)
+    body: Final = _BodyWhoseCloseFails(tuple(_token_frame(f"token{i}") for i in range(5)))
+    respx_mock.post(
+        "https://runtime.sagemaker.us-east-1.amazonaws.com/endpoints/my-endpoint/invocations-response-stream"
+    ).mock(return_value=httpx.Response(200, stream=body))
+    stream: Final = litellm.completion(**_STREAM_REQUEST)
+    assert isinstance(stream, litellm.CustomStreamWrapper)
+
+    with pytest.raises(litellm.Timeout):
+        _ = next(stream)
+
+    assert body.closed
+

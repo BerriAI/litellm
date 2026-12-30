@@ -5077,9 +5077,14 @@ class TestPanwAirsLatestRoleMessageOnlyEveryRequestShape:
                 None,
                 id="reasoning",
             ),
+            pytest.param(
+                ({"type": "mcp_call", "id": "mcp_1", "name": "lookup", "arguments": "{}", "output": "tool result"},),
+                None,
+                id="mcp_call",
+            ),
         ],
     )
-    async def test_flag_true_responses_scans_latest_user_only(
+    async def test_flag_true_responses_scans_latest_user_and_earlier_tool_calls(
         self, history_tail: Sequence[Mapping[str, object]], instructions: str | None
     ):
         from litellm.llms.openai.responses.guardrail_translation.handler import (
@@ -5100,7 +5105,10 @@ class TestPanwAirsLatestRoleMessageOnlyEveryRequestShape:
                 data=request_data, guardrail_to_apply=handler
             )
 
-        assert [call.kwargs["content"] for call in mock_api.call_args_list] == [self.LATEST]
+        earlier_tool_calls: Final = [
+            "lookup\n{}" for item in history_tail if item.get("type") in ("function_call", "mcp_call")
+        ]
+        assert [call.kwargs["content"] for call in mock_api.call_args_list] == [self.LATEST, *earlier_tool_calls]
         assert result["input"][-1]["content"] == "[MASKED]"
         assert result["input"][0]["content"] == "First user turn"
 
@@ -5137,7 +5145,7 @@ class TestPanwAirsLatestRoleMessageOnlyEveryRequestShape:
         assert [call.kwargs["content"] for call in mock_api.call_args_list] == [self.LATEST]
 
     @pytest.mark.asyncio
-    async def test_flag_true_with_skip_tool_still_scans_only_the_latest_turn_on_responses(self) -> None:
+    async def test_flag_true_with_skip_tool_scans_latest_turn_and_earlier_tool_calls_on_responses(self) -> None:
         from litellm.llms.openai.responses.guardrail_translation.handler import (
             OpenAIResponsesHandler,
         )
@@ -5153,7 +5161,7 @@ class TestPanwAirsLatestRoleMessageOnlyEveryRequestShape:
         with patcher:
             await OpenAIResponsesHandler().process_input_messages(data=request_data, guardrail_to_apply=handler)
 
-        assert [call.kwargs["content"] for call in mock_api.call_args_list] == [self.LATEST]
+        assert [call.kwargs["content"] for call in mock_api.call_args_list] == [self.LATEST, "lookup\n{}"]
 
     @pytest.mark.asyncio
     async def test_flag_false_responses_scans_instructions_and_full_history(self) -> None:
@@ -5286,7 +5294,8 @@ class TestPanwAirsLatestRoleMessageOnlyEveryRequestShape:
         with patcher:
             await OpenAIResponsesHandler().process_input_messages(data=request_data, guardrail_to_apply=handler)
 
-        assert [call.kwargs["content"] for call in mock_api.call_args_list] == [self.LATEST]
+        earlier_tool_calls: Final = ["lookup\n{}" for item in tail if item.get("type") == "function_call"]
+        assert [call.kwargs["content"] for call in mock_api.call_args_list] == [self.LATEST, *earlier_tool_calls]
 
     @pytest.mark.asyncio
     async def test_flag_true_reasoning_content_not_accounted_for_in_texts_falls_back_to_scanning_history(self):
@@ -6755,6 +6764,77 @@ class TestPanwAirsServerToolCalls:
             ]
         }
         assert message.tool_calls is None
+
+
+class TestPanwAirsRefusals:
+    REFUSAL: Final = "I can't share the SSN 123-45-6789."
+    MASKED: Final = "I can't share the SSN ***********."
+
+    def _masking_transport(self) -> MagicMock:
+        return MagicMock(
+            side_effect=lambda request: httpx.Response(
+                200,
+                json={
+                    "action": "block",
+                    "category": "dlp",
+                    "scan_id": "s1",
+                    "response_masked_data": {"data": self.MASKED},
+                },
+            )
+        )
+
+    @staticmethod
+    def _sent_contents(transport: MagicMock) -> list[object]:
+        return [json.loads(call.args[0].content)["contents"] for call in transport.call_args_list]
+
+    @pytest.mark.asyncio
+    async def test_non_streamed_refusal_is_scanned_and_masked(self, user_api_key_dict: UserAPIKeyAuth) -> None:
+        transport: Final = self._masking_transport()
+        handler: Final = make_handler(
+            mask_response_content=True,
+            http_client=AsyncHTTPHandler(transport=httpx.MockTransport(transport)),
+        )
+
+        result: Final = await handler.async_post_call_success_hook(
+            data={"model": "gpt-4o", "litellm_call_id": "call-refusal-non-stream", "metadata": {}},
+            user_api_key_dict=user_api_key_dict,
+            response=ModelResponse(
+                choices=[Choices(index=0, finish_reason="stop", message=Message(content=None, refusal=self.REFUSAL))]
+            ),
+        )
+
+        assert self._sent_contents(transport) == [[{"response": self.REFUSAL}]]
+        assert result.choices[0].message.refusal == self.MASKED
+
+    @pytest.mark.asyncio
+    async def test_streamed_refusal_is_scanned_and_masked(self, user_api_key_dict: UserAPIKeyAuth) -> None:
+        refusal: Final = self.REFUSAL
+        masked: Final = self.MASKED
+        transport: Final = self._masking_transport()
+        handler: Final = make_handler(
+            mask_response_content=True,
+            http_client=AsyncHTTPHandler(transport=httpx.MockTransport(transport)),
+        )
+
+        async def upstream():
+            yield ModelResponseStream(
+                id="chatcmpl-1", choices=[StreamingChoices(index=0, delta=Delta(role="assistant", refusal=refusal))]
+            )
+            yield ModelResponseStream(
+                id="chatcmpl-1", choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="stop")]
+            )
+
+        delivered: Final = [
+            chunk
+            async for chunk in handler.async_post_call_streaming_iterator_hook(
+                user_api_key_dict=user_api_key_dict,
+                response=upstream(),
+                request_data={"model": "gpt-4o", "litellm_call_id": "call-refusal", "metadata": {}},
+            )
+        ]
+
+        assert self._sent_contents(transport) == [[{"response": refusal}]]
+        assert "".join(getattr(chunk.choices[0].delta, "refusal", None) or "" for chunk in delivered) == masked
 
 
 if __name__ == "__main__":

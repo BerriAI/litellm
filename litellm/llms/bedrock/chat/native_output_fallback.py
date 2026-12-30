@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Final, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm._logging import redact_string
+from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.llms.anthropic.common_utils import is_claude_strict_tools_rejection
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.common_utils import (
@@ -60,7 +61,7 @@ _HEADERS_MAPPING: Final = TypeAdapter(Mapping[str, object])
 
 
 def _header_error_type(error: BaseLLMException) -> str | None:
-    raw_headers: Final[object] = getattr(error, "headers", None)
+    raw_headers: Final = attribute_or_none(error, "headers")
     if not isinstance(raw_headers, Mapping):
         return None
     try:
@@ -73,7 +74,7 @@ def _header_error_type(error: BaseLLMException) -> str | None:
     return None
 
 
-def _build_recovered_provider_error(
+def build_bedrock_recovered_provider_error(
     *,
     attempt: int,
     error: BaseLLMException,
@@ -163,7 +164,7 @@ def _native_output_retry(
             else _SelectedFallback(
                 rejection_retry,
                 native_output_retry=True,
-                recovered_error=_build_recovered_provider_error(
+                recovered_error=build_bedrock_recovered_provider_error(
                     attempt=failed_attempt,
                     error=error,
                     trigger=_TRIGGER_NATIVE_OUTPUT_FALLBACK,
@@ -178,7 +179,7 @@ def _native_output_retry(
             else _SelectedFallback(
                 stream_retry,
                 native_output_retry=True,
-                recovered_error=_build_recovered_provider_error(
+                recovered_error=build_bedrock_recovered_provider_error(
                     attempt=failed_attempt,
                     error=error,
                     trigger=_TRIGGER_BUFFERED_STREAM_FALLBACK,
@@ -223,7 +224,7 @@ def _fallback_for(
     return _SelectedFallback(
         strict_tools_retry,
         native_output_retry=False,
-        recovered_error=_build_recovered_provider_error(
+        recovered_error=build_bedrock_recovered_provider_error(
             attempt=1,
             error=error,
             trigger=_TRIGGER_STRICT_TOOLS_DROP,
@@ -277,7 +278,7 @@ def _next_retry(
             else _SelectedFallback(
                 _buffered(rejection_retry),
                 native_output_retry=True,
-                recovered_error=_build_recovered_provider_error(
+                recovered_error=build_bedrock_recovered_provider_error(
                     attempt=failed_attempt,
                     error=error,
                     trigger=_TRIGGER_NATIVE_OUTPUT_FALLBACK,
@@ -293,7 +294,7 @@ def _next_retry(
         else _SelectedFallback(
             composed_retry,
             native_output_retry=False,
-            recovered_error=_build_recovered_provider_error(
+            recovered_error=build_bedrock_recovered_provider_error(
                 attempt=failed_attempt,
                 error=error,
                 trigger=_TRIGGER_STRICT_TOOLS_DROP,
