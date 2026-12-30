@@ -587,13 +587,8 @@ def _tool_choice_leaves_room_for_a_search(tool_choice: object) -> bool:
 
 
 def _request_rules_out_an_added_search(kwargs: Mapping[str, object]) -> bool:
-    drops_the_options: Final = drops_unsupported_params(
-        kwargs.get("drop_params")
-    ) or _deployment_drops_web_search_options(kwargs)
-    return (
-        bool(kwargs.get("stream"))
-        or drops_the_options
-        or not _tool_choice_leaves_room_for_a_search(kwargs.get("tool_choice"))
+    return _deployment_drops_web_search_options(kwargs) or not _tool_choice_leaves_room_for_a_search(
+        kwargs.get("tool_choice")
     )
 
 

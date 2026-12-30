@@ -863,15 +863,63 @@ async def test_bedrock_claude_chat_runs_the_search_the_client_asked_for_and_forc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model", [_CONVERSE_CLAUDE, _INVOKE_CLAUDE], ids=["converse", "invoke"])
+@pytest.mark.parametrize("drops_globally", [False, True], ids=["drop_params on the request", "litellm.drop_params"])
+async def test_bedrock_claude_chat_searches_for_web_search_options_with_drop_params_on(
+    model: str,
+    drops_globally: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    bedrock_search_interception: respx.Route,
+    respx_mock: respx.MockRouter,
+):
+    claude: Final = _claude_on_bedrock(respx_mock, model)
+    monkeypatch.setattr(litellm, "drop_params", drops_globally)
+    request_drop_params: Final = {} if drops_globally else {"drop_params": True}
+
+    response: Final = await litellm.acompletion(
+        model=model, messages=NEWS_QUESTION, aws_region_name="us-east-1", web_search_options={}, **request_drop_params
+    )
+
+    assert response.choices[0].message.content == FINAL_ANSWER
+    assert [_bedrock_tools_and_choice(body) for body in request_bodies(claude)] == [([SEARCH_TOOL_NAME], None)] * 2
+    assert bedrock_search_interception.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [_CONVERSE_CLAUDE, _INVOKE_CLAUDE], ids=["converse", "invoke"])
+@pytest.mark.parametrize("request_params", [{}, {"drop_params": True}], ids=["streamed", "streamed with drop_params"])
+async def test_bedrock_claude_chat_streams_the_answer_to_the_search_web_search_options_asked_for(
+    model: str,
+    request_params: dict[str, object],
+    bedrock_search_interception: respx.Route,
+    respx_mock: respx.MockRouter,
+):
+    claude: Final = _claude_on_bedrock(respx_mock, model)
+
+    stream: Final = await litellm.acompletion(
+        model=model,
+        messages=NEWS_QUESTION,
+        aws_region_name="us-east-1",
+        web_search_options={},
+        stream=True,
+        **request_params,
+    )
+    streamed_text: Final = "".join([chunk.choices[0].delta.content or "" async for chunk in stream if chunk.choices])
+
+    assert streamed_text == FINAL_ANSWER
+    assert [_bedrock_tools_and_choice(body) for body in request_bodies(claude)] == [([SEARCH_TOOL_NAME], None)] * 2
+    assert bedrock_search_interception.call_count == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "request_params",
     [
         {"additional_drop_params": ["web_search_options"]},
-        {"drop_params": True},
         {"drop_params": True, "tool_choice": "none"},
         {"drop_params": True, "tools": [WEATHER_FUNCTION_TOOL], "tool_choice": "required"},
     ],
-    ids=["named drop", "drop_params", "drop_params and no tools", "drop_params and a forced function"],
+    ids=["named drop", "drop_params and no tools", "drop_params and a forced function"],
 )
 async def test_bedrock_claude_chat_does_not_add_a_search_to_a_request_that_drops_web_search_options(
     request_params: dict[str, object], bedrock_search_interception: respx.Route, respx_mock: respx.MockRouter
@@ -895,7 +943,6 @@ async def test_bedrock_claude_chat_does_not_add_a_search_to_a_request_that_drops
 @pytest.mark.parametrize(
     "request_params",
     [
-        {"stream": True},
         {"tool_choice": "none"},
         {"tools": [WEATHER_FUNCTION_TOOL], "tool_choice": "required"},
         {
@@ -903,7 +950,7 @@ async def test_bedrock_claude_chat_does_not_add_a_search_to_a_request_that_drops
             "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
         },
     ],
-    ids=["streamed", "no tools", "any client function", "one client function"],
+    ids=["no tools", "any client function", "one client function"],
 )
 async def test_web_search_options_stay_refused_when_the_request_leaves_no_room_for_a_search(
     request_params: dict[str, object], bedrock_search_interception: respx.Route
