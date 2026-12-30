@@ -11184,6 +11184,22 @@ def reset_mock_cache() -> None:
     _model_cache.flush_cache()
 
 
+def test_a_cached_provider_listing_expires_after_the_cache_ttl() -> None:
+    from litellm.utils import AvailableModelsCache
+
+    now: list[float] = [0.0]
+    cache: Final = AvailableModelsCache(ttl_seconds=300, max_size=1000, clock=lambda: now[0])
+    deployment: Final = LiteLLM_Params(model="openrouter/*", api_key="sk-or-listing")
+    cache.set_cached_model_info("openrouter", deployment, ["openrouter/listed-model"])
+
+    now[0] = 299.0
+    before_expiry: Final = cache.get_cached_model_info("openrouter", deployment)
+    now[0] = 301.0
+    after_expiry: Final = cache.get_cached_model_info("openrouter", deployment)
+
+    assert (before_expiry, after_expiry) == (["openrouter/listed-model"], None)
+
+
 @respx.mock
 def test_get_valid_models_does_not_ask_a_timed_out_provider_again_on_the_next_listing(reset_mock_cache: None) -> None:
     catalog: Final = respx.get("https://openrouter.ai/api/v1/models/user").mock(
