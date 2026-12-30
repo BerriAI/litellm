@@ -311,6 +311,53 @@ async def test_chat_leaves_reasoning_the_target_drops_unscanned(
     assert not guardrail.saw_canary()
 
 
+NESTED_REASONING: Final = (
+    pytest.param(_turn(reasoning_content={"text": f"Plan {CANARY}"}), id="reasoning-content-as-an-object"),
+    pytest.param(
+        _turn(reasoning_content=[{"type": "text", "text": f"Plan {CANARY}"}, {"type": "text", "text": "Then OK."}]),
+        id="reasoning-content-as-text-parts",
+    ),
+    pytest.param(_turn(reasoning_content=["First.", f"Plan {CANARY}"]), id="reasoning-content-as-strings"),
+    pytest.param(
+        _turn(reasoning_details=[{"type": "reasoning.text", "text": [f"Plan {CANARY}"]}]),
+        id="reasoning-details-text-as-strings",
+    ),
+    pytest.param(
+        _turn(reasoning_details=[{"type": "reasoning.summary", "summary": [{"text": f"Plan {CANARY}"}]}]),
+        id="reasoning-details-summary-as-parts",
+    ),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("assistant_turn", NESTED_REASONING)
+async def test_chat_masks_replayed_reasoning_nested_in_lists_and_objects_in_place(
+    assistant_turn: dict[str, object], targets: litellm.Router
+) -> None:
+    data: Final = _chat_request("openai", deepcopy(assistant_turn))
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["messages"][1] == _with_canary_masked(assistant_turn)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("assistant_turn", NESTED_REASONING)
+async def test_a_blocking_guardrail_stops_replayed_reasoning_nested_in_lists_and_objects_before_openai(
+    assistant_turn: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    router: Final = _hop_router("deepseek")
+    capture: Final = AttemptCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    data: Final = _chat_request("openai", deepcopy(assistant_turn))
+
+    with pytest.raises(GuardrailRaisedException):
+        await _chat_handler(router).process_input_messages(data=data, guardrail_to_apply=CanaryBlockingGuardrail())
+        await router.acompletion(**data)
+
+    assert capture.requests == {}
+
+
 @pytest.mark.asyncio
 async def test_chat_scans_reasoning_in_a_conversation_with_images_files_and_tool_calls(targets: litellm.Router) -> None:
     tool_turn: Final = {

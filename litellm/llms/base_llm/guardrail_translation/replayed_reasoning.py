@@ -85,6 +85,7 @@ _BODY_NEUTRAL_PARAMS: Final = frozenset(
 )
 _FALLBACK_KINDS: Final = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
 _REASONING_ROW_KEYS: Final = ("messages", "input")
+_NESTED_TEXT_KEYS: Final = frozenset({"text", "content", "thinking", "summary", "reasoning", "reasoning_content"})
 REPLAYED_REASONING_SCOPE: Final = REPLAYED_REASONING_GUARDRAIL_SCOPE
 _MARKER_PATTERN: Final = re.compile(r"\[litellm-replayed-reasoning-(\d+)\]")
 _OFF_LOOP_ENTRIES: Final = 64
@@ -147,7 +148,7 @@ class ReasoningLookups:
 class ReplayedReasoningText:
     msg_idx: int
     path: tuple[str | int, ...]
-    field: str
+    field: str | int
     text: str
     signed: bool = False
 
@@ -446,12 +447,38 @@ def _think_chunk_texts(msg_idx: int, content: object) -> Iterator[ReplayedReason
                 pass
 
 
+def _nested_texts(
+    msg_idx: int, path: tuple[str | int, ...], value: object, *, signed: bool = False
+) -> Iterator[ReplayedReasoningText]:
+    fields: Final = as_str_mapping(value)
+    keyed: Final = (
+        tuple((key, item) for key, item in fields.items() if key in _NESTED_TEXT_KEYS)
+        if fields is not None
+        else tuple(enumerate(as_object_list(value) or ()))
+    )
+    for key, item in keyed:
+        if isinstance(item, str):
+            if item:
+                yield ReplayedReasoningText(msg_idx, path, key, item, signed=signed)
+        else:
+            yield from _nested_texts(msg_idx, (*path, key), item, signed=signed)
+
+
+def _field_texts(
+    msg_idx: int, path: tuple[str | int, ...], key: str, value: object, *, signed: bool = False
+) -> Iterator[ReplayedReasoningText]:
+    if isinstance(value, str):
+        if value:
+            yield ReplayedReasoningText(msg_idx, path, key, value, signed=signed)
+        return
+    yield from _nested_texts(msg_idx, (*path, key), value, signed=signed)
+
+
 def _detail_texts(msg_idx: int, detail_idx: int, detail: object) -> Iterator[ReplayedReasoningText]:
     fields: Final = as_str_mapping(detail) or _NO_FIELDS
     signed: Final = _optional_str(fields.get("signature")) is not None
     for key in ("text", "summary"):
-        if (text := _optional_str(fields.get(key))) is not None:
-            yield ReplayedReasoningText(msg_idx, ("reasoning_details", detail_idx), key, text, signed=signed)
+        yield from _field_texts(msg_idx, ("reasoning_details", detail_idx), key, fields.get(key), signed=signed)
 
 
 def _reasoning_detail_texts(msg_idx: int, details: object) -> Iterator[ReplayedReasoningText]:
@@ -480,12 +507,15 @@ def _chat_message_texts(msg_idx: int, message: Mapping[str, object]) -> Iterator
             yield ReplayedReasoningText(
                 msg_idx, (), field, top_level, signed=field == "reasoning_content" and top_level in signed_copies
             )
+        else:
+            yield from _nested_texts(msg_idx, (field,), message.get(field))
     yield from _reasoning_detail_texts(msg_idx, message.get("reasoning_details"))
-    stored: Final = _optional_str(
-        (as_str_mapping(message.get("provider_specific_fields")) or _NO_FIELDS).get("reasoning_content")
+    yield from _field_texts(
+        msg_idx,
+        ("provider_specific_fields",),
+        "reasoning_content",
+        (as_str_mapping(message.get("provider_specific_fields")) or _NO_FIELDS).get("reasoning_content"),
     )
-    if stored is not None:
-        yield ReplayedReasoningText(msg_idx, ("provider_specific_fields",), "reasoning_content", stored)
     yield from blocks
     yield from parts
     yield from _think_chunk_texts(msg_idx, message.get("content"))
@@ -501,10 +531,9 @@ def _texts_of(
     )
 
 
-def _replaced(value: object, path: tuple[str | int, ...], field: str, text: str) -> object:
+def _replaced(value: object, path: tuple[str | int, ...], field: str | int, text: str) -> object:
     if not path:
-        fields: Final = as_str_mapping(value)
-        return value if fields is None else {**fields, field: text}
+        return _with_field(value, field, text)
     head: Final = path[0]
     items: Final = as_object_list(value)
     if isinstance(head, int) and items is not None and head < len(items):
@@ -515,6 +544,23 @@ def _replaced(value: object, path: tuple[str | int, ...], field: str, text: str)
     if isinstance(head, str) and mapping is not None and head in mapping:
         return {**mapping, head: _replaced(mapping[head], path[1:], field, text)}
     return value
+
+
+def _with_field(value: object, field: str | int, text: str) -> object:
+    if isinstance(field, int):
+        items: Final = as_object_list(value)
+        if items is None or field >= len(items):
+            return value
+        return [text if index == field else entry for index, entry in enumerate(items)]
+    fields: Final = as_str_mapping(value)
+    return value if fields is None else {**fields, field: text}
+
+
+def _field_value(container: object, field: str | int) -> object:
+    if isinstance(field, int):
+        items: Final = as_object_list(container) or ()
+        return items[field] if field < len(items) else None
+    return (as_str_mapping(container) or _NO_FIELDS).get(field)
 
 
 def _with_marker(entry: object, item: ReplayedReasoningText, marker: str) -> object:
@@ -1222,7 +1268,7 @@ def _holds(container: object, item: ReplayedReasoningText) -> bool:
         case ("encrypted_content", int(block_idx)):
             return thinking_block_texts(fields.get("encrypted_content")).get(block_idx) == item.text
         case _:
-            return fields.get(item.field) == item.text
+            return _field_value(container, item.field) == item.text
 
 
 def _located(messages: Sequence[object], item: ReplayedReasoningText) -> object | None:
@@ -1236,6 +1282,11 @@ def _located(messages: Sequence[object], item: ReplayedReasoningText) -> object 
 
 
 def _write_text(container: object, item: ReplayedReasoningText, text: str) -> bool:
+    if isinstance(item.field, int):
+        if not isinstance(container, list):
+            return False
+        container[item.field] = text  # rebind-ok: the provider is sent this request
+        return True
     fields: Final = as_str_mapping(container)
     if fields is None or not isinstance(container, _ItemAssignable):
         return False
@@ -1535,7 +1586,11 @@ def _digest(text: str) -> str:
 
 
 def _fingerprint(item: ReplayedReasoningText) -> _Fingerprint:
-    return _Fingerprint(container=str(item.path[0]) if item.path else "", field=item.field, sha256=_digest(item.text))
+    return _Fingerprint(
+        container=str(item.path[0]) if item.path else "",
+        field=item.field if isinstance(item.field, str) else "",
+        sha256=_digest(item.text),
+    )
 
 
 def _record_unscanned(
@@ -1575,15 +1630,36 @@ def _skipped(fingerprints: frozenset[_Fingerprint]) -> _Skipped:
     return _Skipped(fingerprints, frozenset((print_.container, print_.field) for print_ in fingerprints))
 
 
+def _holds_skipped(container: str, value: object, skipped: _Skipped) -> bool:
+    fields: Final = as_str_mapping(value)
+    keyed: Final = (
+        tuple(fields.items()) if fields is not None else tuple(("", item) for item in as_object_list(value) or ())
+    )
+    return any(skipped.has(container, key, item) or _holds_skipped(container, item, skipped) for key, item in keyed)
+
+
+def _kept_fields(container: str, fields: Mapping[str, object], skipped: _Skipped) -> object:
+    pruned: Final = {
+        key: _REMOVED if skipped.has(container, key, item) else _without_skipped_items(container, item, skipped)
+        for key, item in fields.items()
+    }
+    if all(pruned[key] is item for key, item in fields.items()):
+        return fields
+    kept: Final = {key: item for key, item in pruned.items() if item is not _REMOVED}
+    return kept or _REMOVED
+
+
 def _without_skipped_items(container: str, value: object, skipped: _Skipped) -> object:
+    if not any(kind == container for kind, _ in skipped.kinds):
+        return value
+    fields: Final = as_str_mapping(value)
+    if fields is not None:
+        return _kept_fields(container, fields, skipped)
     items: Final = as_object_list(value)
-    fields: Final = tuple(field for kind, field in skipped.kinds if kind == container)
-    if items is None or not fields:
+    if items is None:
         return value
     kept: Final = [
-        item
-        for item in items
-        if not any(skipped.has(container, field, (as_str_mapping(item) or _NO_FIELDS).get(field)) for field in fields)
+        item for item in items if not (skipped.has(container, "", item) or _holds_skipped(container, item, skipped))
     ]
     return kept if len(kept) != len(items) else value
 
