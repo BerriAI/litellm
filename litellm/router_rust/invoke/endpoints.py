@@ -33,6 +33,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
 from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_name
 from litellm.litellm_core_utils.clientside_credential_handler import (
     UPSTREAM_BOUND_PARAMS,
+    aws_identity_fields_a_caller_key_pair_clears,
     blank_request_credentials_over_configured,
 )
 from litellm.litellm_core_utils.core_helpers import (
@@ -1358,9 +1359,11 @@ def _search_attempt(
     if not search_provider:
         raise ValueError(f"search_provider not found in litellm_params for search tool '{group}'")
     caller: Final = without_caller_aws_fields_the_target_does_not_opt_in(kwargs, params)
+    request_params: Final = without(caller, *blank_request_credentials_over_configured(caller, params))
+    tool_params: Final = without(params, *aws_identity_fields_a_caller_key_pair_clears(caller))
     search_params: Final = {
         key: value
-        for source in (params, caller)
+        for source in (tool_params, request_params)
         for key, value in source.items()
         if key not in _SEARCH_PROTECTED_PARAMS and value is not None
     }  # comprehension-ok: the tool's params, then the request's
@@ -2770,6 +2773,7 @@ class RustEndpoints:
         stream: bool = False,
         **kwargs: object,  # kwargs-ok: the request
     ) -> object:
+        from litellm.exceptions import BadRequestError
         from litellm.litellm_core_utils.hidden_params import get_hidden_params
         from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
         from litellm.types.utils import ModelResponse
@@ -2784,9 +2788,10 @@ class RustEndpoints:
             except Exception as error:  # noqa: BLE001  # see _no_exceptions
                 return error
 
+        tasks: Final = tuple(asyncio.create_task(no_exceptions(m)) for m in models)
         pending: set[  # mutable-ok: the request kwargs the Python router mutates in place  # rebind-ok: rebound as the Python router rebinds it
             asyncio.Task[object]
-        ] = {asyncio.create_task(no_exceptions(m)) for m in models}
+        ] = set(tasks)
         while pending:
             done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
@@ -2798,6 +2803,11 @@ class RustEndpoints:
                     if hidden is not None:
                         hidden["fastest_response_batch_completion"] = True
                     return result
+        client_errors: Final = tuple(
+            result for result in (task.result() for task in tasks) if isinstance(result, BadRequestError)
+        )
+        if tasks and len(client_errors) == len(tasks):
+            raise client_errors[0]
         raise Exception("All tasks failed")  # noqa: TRY002  # the Python router raises a bare Exception
 
     # -- moderation, text completion and adapter --------------------------------------------
