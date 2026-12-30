@@ -594,18 +594,33 @@ def _is_google_true(value: object) -> bool:
     return str(value).lower() in _GOOGLE_TRUE_VALUES
 
 
+def _top_level_embed_content_config(optional_params: Mapping[str, object]) -> Mapping[str, object]:
+    configs: Final = tuple(
+        _STRING_KEYED_FIELDS.validate_python(config)
+        for config in (optional_params.get(spelling) for spelling in reversed(_EMBED_CONTENT_CONFIG_SPELLINGS))
+        if isinstance(config, Mapping)
+    )
+    return {
+        _EMBED_CONTENT_CONFIG_FIELD_BY_PARAM.get(key, key): value
+        for key, value in itertools.chain.from_iterable(config.items() for config in configs)
+    }
+
+
 def _embed_content_config(optional_params: Mapping[str, object]) -> Mapping[str, object]:
-    """The named config params under `embedContentConfig`, on top of any config the caller sent in `extra_body`."""
+    """The `embedContentConfig` a caller set as a top-level object or as named params, on top of any config it sent in
+    `extra_body`."""
     named_config: Final = {
         field: optional_params[param]
         for param, field in _EMBED_CONTENT_CONFIG_FIELD_BY_PARAM.items()
         if optional_params.get(param) is not None
     }
-    if not named_config:
+    top_level_config: Final = _top_level_embed_content_config(optional_params)
+    if not named_config and not top_level_config:
         return {}
     return {
         _EMBED_CONTENT_CONFIG_FIELD: {
             **embed_content_config_fields(extra_body_fields(optional_params)),
+            **top_level_config,
             **named_config,
         }
     }

@@ -1527,6 +1527,10 @@ async def test_gemini_batch_embedding_cache_hits_give_a_videos_extracted_audio_t
             (200, 0),
             id="named-param-off-over-extra-body",
         ),
+        pytest.param({"embedContentConfig": {"audioTrackExtraction": True}}, (100, 100), id="top-level-config"),
+        pytest.param(
+            {"embed_content_config": {"audio_track_extraction": True}}, (100, 100), id="top-level-snake-case-config"
+        ),
         pytest.param({}, (200, 0), id="not-set"),
     ],
 )
@@ -1658,6 +1662,37 @@ class TestEmbedContentConfigParams:
         )
 
         assert request["embedContentConfig"] == {"documentOcr": True, "autoTruncate": False}
+
+    @pytest.mark.parametrize(
+        "optional_params",
+        [
+            {"embedContentConfig": {"documentOcr": True, "audioTrackExtraction": True}},
+            {"embed_content_config": {"document_ocr": True, "audio_track_extraction": True}},
+        ],
+    )
+    def test_embed_content_request_sends_a_top_level_config(self, optional_params: dict[str, object]) -> None:
+        request: Final = transform_openai_input_gemini_embed_content(
+            input=["hello"], model="gemini-embedding-2", optional_params=optional_params
+        )
+
+        assert request["embedContentConfig"] == {"documentOcr": True, "audioTrackExtraction": True}
+
+    def test_named_params_override_a_top_level_config_that_overrides_extra_body(self) -> None:
+        request: Final = transform_openai_input_gemini_embed_content(
+            input=["hello"],
+            model="gemini-embedding-2",
+            optional_params={
+                "audio_track_extraction": False,
+                "embedContentConfig": {"audioTrackExtraction": True, "documentOcr": True},
+                "extra_body": {"embedContentConfig": {"documentOcr": False, "autoTruncate": False}},
+            },
+        )
+
+        assert request["embedContentConfig"] == {
+            "audioTrackExtraction": False,
+            "documentOcr": True,
+            "autoTruncate": False,
+        }
 
     def test_requests_without_the_named_params_carry_no_config(self) -> None:
         request: Final = transform_openai_input_gemini_embed_content(

@@ -952,6 +952,10 @@ _CHAT_REQUEST: Final = MappingProxyType({"model": "gpt-4o-mini", "messages": [{"
         ("prompt_name", "query", "passage"),
         ("modality", "text", "image"),
         ("truncate_input_tokens", 128, 512),
+        ("media_source", {"base64String": "Y2F0"}, {"base64String": "ZG9n"}),
+        ("startSec", 0, 5),
+        ("segmentation", {"method": "fixed"}, {"method": "dynamic"}),
+        ("instances", [{"text": "a"}], [{"text": "b"}]),
     ],
 )
 def test_default_embedding_cache_key_tells_apart_provider_params_that_change_the_vector(

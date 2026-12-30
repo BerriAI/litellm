@@ -132,6 +132,15 @@ _EMBEDDING_VECTOR_PARAMS: Final = frozenset(
         "normalized",
         "late_chunking",
         "output_s3_uri",
+        "media_source",
+        "media_sources",
+        "startSec",
+        "endSec",
+        "segmentation",
+        "lengthSec",
+        "useFixedLengthSec",
+        "minClipSec",
+        "instances",
     }
 )
 _DECODED_LITERAL: Final = TypeAdapter(object)
