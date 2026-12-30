@@ -1428,12 +1428,14 @@ class _SlowReadsKeyringModule(_FakeKeyringModule):
     """A keychain whose reads answer only once `released` is set or `delay` passes, the way a
     paused gnome-keyring-daemon or an unlock prompt the user has not answered yet behaves."""
 
-    def __init__(self, stored=None, *, delay=30.0, get_error=None):
+    def __init__(
+        self, stored: str | None = None, *, delay: float = 30.0, get_error: BaseException | None = None
+    ) -> None:
         super().__init__(stored, get_error=get_error)
-        self.delay = delay
-        self.released = threading.Event()
+        self.delay: Final = delay
+        self.released: Final = threading.Event()
 
-    def get_password(self, service_name, username):
+    def get_password(self, service_name: str, username: str) -> str | None:
         self.released.wait(self.delay)
         return super().get_password(service_name, username)
 
@@ -1443,7 +1445,7 @@ class TestKeyringVaultBoundedReads:
     not wait on a silent keychain, and the rest of that command must not either. Every other read
     keeps waiting, because a keychain asking the user to unlock it answers late."""
 
-    def test_a_bounded_read_gives_up_and_the_whole_vault_stops_asking(self, install_fake_keyring):
+    def test_a_bounded_read_gives_up_and_the_vault_stops_asking_until_that_read_answers(self, install_fake_keyring):
         fake = install_fake_keyring(_SlowReadsKeyringModule("blob-1"))
         vault = KeyringVault(preflight_timeout_seconds=0.05)
         try:
@@ -1456,6 +1458,11 @@ class TestKeyringVaultBoundedReads:
             assert fake.calls == calls_before
         finally:
             fake.released.set()
+
+        deadline = time.monotonic() + 5
+        while vault.read() != SecretFound("blob-1") and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert vault.read() == SecretFound("blob-1")
 
     def test_reads_wait_for_a_late_keychain_unless_they_are_bounded(self, install_fake_keyring):
         install_fake_keyring(_SlowReadsKeyringModule("blob-1", delay=0.5))

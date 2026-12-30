@@ -171,7 +171,7 @@ class KeyringVault:
     thread with no timeout to save it. One silence is answer enough.
 
     Reads wait as long as the keychain takes unless `read_timeout_seconds` is set, and a read that
-    runs past it is the same silence as a pre-flight that times out.
+    runs past it silences the keychain the same way, until that read answers.
     """
 
     preflight_timeout_seconds: float = _PREFLIGHT_TIMEOUT_SECONDS
@@ -186,11 +186,7 @@ class KeyringVault:
             return api
         if self.read_timeout_seconds is None:
             return _read_secret(api)
-        answer: Final = _read_within(lambda: _read_secret(api), self.read_timeout_seconds)
-        if answer is None:
-            self.stopped_answering.set()
-            return KeyringUnreachable()
-        return answer
+        return _read_or_go_silent(lambda: _read_secret(api), self.read_timeout_seconds, self.stopped_answering)
 
     def write(self, blob: str) -> SecretWrite:
         """Store the secret, reporting stored only once the keychain hands the same bytes back.
@@ -245,7 +241,13 @@ class KeyringVault:
         return SecretErased()
 
 
-def _read_within(read: Callable[[], SecretRead], timeout_seconds: float) -> SecretRead | None:
+def _read_or_go_silent(read: Callable[[], SecretRead], timeout_seconds: float, silence: threading.Event) -> SecretRead:
+    """The keychain's answer, or unreachable with `silence` set until the read that ran out of time answers.
+
+    The late answer clears it, so a process that outlives the stall (`agy` runs one `lite` for its
+    whole session) uses the keychain again once the keychain answers, rather than serving a token
+    file another `lite` command has since moved back into the keychain.
+    """
     answer: Final[Future[SecretRead]] = Future()
 
     def ask() -> None:
@@ -258,7 +260,9 @@ def _read_within(read: Callable[[], SecretRead], timeout_seconds: float) -> Secr
     try:
         return answer.result(timeout=timeout_seconds)
     except FutureTimeout:
-        return None
+        silence.set()
+        answer.add_done_callback(lambda _: silence.clear())
+        return KeyringUnreachable()
 
 
 def with_bounded_reads(vault: SecretVault) -> SecretVault:
@@ -268,9 +272,9 @@ def with_bounded_reads(vault: SecretVault) -> SecretVault:
     `lite auth print-token` runs as a helper that Claude Code and Codex kill on their own timeout,
     so a keychain that stops answering a read there would take the only refresh token the proxy
     still accepts down with the helper. The copy shares the original's silence, so once one of its
-    reads times out the rest of the command reads the token file instead of the keychain. Reads
-    before the refresh keep waiting, because a keychain that asks the user to unlock it answers
-    those late and nothing has been spent yet.
+    reads times out the rest of the command reads the token file instead of the keychain, until
+    the keychain answers that read. Reads before the refresh keep waiting, because a keychain that
+    asks the user to unlock it answers those late and nothing has been spent yet.
     """
     match vault:
         case KeyringVault(preflight_timeout_seconds=timeout):
