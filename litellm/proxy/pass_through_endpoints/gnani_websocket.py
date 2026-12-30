@@ -21,6 +21,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 import litellm
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, error_status_code
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.custom_httpx.http_handler import realtime_ssl_for_url
 from litellm.llms.gnani.text_to_speech.websocket import (
     GNANI_TTS_WEBSOCKET_ROUTE,
     MAX_PROVIDER_FRAME_BYTES,
@@ -79,7 +80,7 @@ def configured_deployment(
         catalog: Final = get_model_info(model=backend.removeprefix("gnani/"), custom_llm_provider="gnani")
     except Exception:  # noqa: BLE001  # model lookup raises plain exceptions for missing metadata
         return ProtocolError("The selected model has no Gnani WebSocket TTS capability metadata", 400)
-    if GNANI_TTS_WEBSOCKET_ROUTE not in (catalog.get("supported_endpoints") or ()):
+    if (catalog.get("provider_specific_entry") or {}).get("gnani_supports_websocket_tts") != 1:
         return ProtocolError("The selected model does not support native WebSocket TTS", 400)
     price: Final = _nonnegative_finite(
         next(
@@ -139,6 +140,7 @@ async def connect_gnani(deployment: GnaniDeployment) -> AsyncGenerator[UpstreamS
     async with _GnaniConnect(
         deployment.target,
         additional_headers={"X-API-Key-ID": deployment.api_key},
+        ssl=realtime_ssl_for_url(deployment.target),
         open_timeout=min(deployment.timeout, 10),
         close_timeout=5,
         max_size=MAX_PROVIDER_FRAME_BYTES,

@@ -170,7 +170,11 @@ def test_missing_character_price_is_refused_instead_of_being_treated_as_free(mon
     monkeypatch.setitem(
         litellm.model_cost,
         "gnani/test-unpriced",
-        {"litellm_provider": "gnani", "mode": "audio_speech", "supported_endpoints": ["/gnani/api/v1/tts"]},
+        {
+            "litellm_provider": "gnani",
+            "mode": "audio_speech",
+            "provider_specific_entry": {"gnani_supports_websocket_tts": 1},
+        },
     )
     model_router: Final = litellm.Router(
         model_list=[

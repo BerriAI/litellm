@@ -32592,12 +32592,12 @@
         "mode": "audio_speech",
         "provider_specific_entry": {
             "gnani_max_speed": 1.15,
-            "gnani_min_speed": 0.85
+            "gnani_min_speed": 0.85,
+            "gnani_supports_websocket_tts": 1
         },
         "source": "https://docs.gnani.ai/api/TTS/tts-inference",
         "supported_endpoints": [
-            "/v1/audio/speech",
-            "/gnani/api/v1/tts"
+            "/v1/audio/speech"
         ]
     },
     "gnani/timbre-v3.0": {
@@ -32605,12 +32605,12 @@
         "mode": "audio_speech",
         "provider_specific_entry": {
             "gnani_max_speed": 1.2,
-            "gnani_min_speed": 0.8
+            "gnani_min_speed": 0.8,
+            "gnani_supports_websocket_tts": 1
         },
         "source": "https://docs.gnani.ai/api/TTS/tts-inference",
         "supported_endpoints": [
-            "/v1/audio/speech",
-            "/gnani/api/v1/tts"
+            "/v1/audio/speech"
         ]
     },
     "elevenlabs/scribe_v1": {
