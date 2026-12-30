@@ -23,8 +23,10 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
 from litellm.exceptions import UnsupportedParamsError
+from litellm.integrations.anthropic_cache_control_hook import routed_model_info
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, loads_json_object
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
+from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 from litellm.responses.litellm_completion_transformation.custom_tools import serialize_tool_call_arguments
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.anthropic import ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX, CLAUDE_CODE_EXECUTION_TOOL_NAMES
@@ -217,6 +219,20 @@ def _claude_matches_container_setting(key: str, value: object) -> bool:
             return True
         case _:
             return False
+
+
+def routed_base_model(request_kwargs: Mapping[str, object]) -> object:
+    base_model: Final = request_kwargs.get("base_model")
+    if base_model:
+        return base_model
+    model_info: Final = routed_model_info(request_kwargs.get("model_info"))
+    return None if model_info is None else model_info.get("base_model")
+
+
+def claude_computer_use_tool_type(model: str, base_model: object) -> str | None:
+    return AnthropicModelInfo.computer_use_tool_type(model) or (
+        AnthropicModelInfo.computer_use_tool_type(base_model) if isinstance(base_model, str) else None
+    )
 
 
 def requests_openai_computer_use(tools: object) -> bool:

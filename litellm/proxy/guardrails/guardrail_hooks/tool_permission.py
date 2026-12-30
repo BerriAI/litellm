@@ -26,6 +26,7 @@ from litellm.integrations.custom_guardrail import (
 )
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, keyword_arguments
+from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.prompt_templates.factory import becomes_anthropic_container_upload
 from litellm.litellm_core_utils.tool_fields import (
     BridgedTool,
@@ -59,7 +60,12 @@ from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_
 from litellm.responses.additional_tools import ADDITIONAL_TOOLS_INPUT_ITEM_TYPE
 from litellm.responses.litellm_completion_transformation.claude_hosted_tools import (
     CLAUDE_CODE_EXECUTION_TOOL_TYPE,
+    CLAUDE_COMPUTER_TOOLSET_TYPE,
+    COMPUTER_TOOLSET_NAME,
+    claude_computer_use_tool_type,
     requests_openai_code_interpreter,
+    requests_openai_computer_use,
+    routed_base_model,
 )
 from litellm.responses.litellm_completion_transformation.tool_search import provider_builds_anthropic_request
 from litellm.types.guardrails import GuardrailEventHooks, LitellmParams
@@ -116,6 +122,7 @@ _DEPLOYMENT_PARAM_NAMES: Final = frozenset(GenericLiteLLMParams.model_fields)
 _ALLOWED_CALLERS_KEY: Final = "allowed_callers"
 _DIRECT_CALLER: Final = "direct"
 _OPENAI_CODE_INTERPRETER_TYPE: Final = "code_interpreter"
+_OPENAI_COMPUTER_USE_TYPE: Final = "computer_use_preview"
 _WEB_TOOL_STEMS: Final = frozenset({ANTHROPIC_HOSTED_TOOLS.WEB_SEARCH.value, ANTHROPIC_HOSTED_TOOLS.WEB_FETCH.value})
 _CODE_CALLABLE_CLIENT_TYPES: Final = frozenset({"function", "custom"})
 _CODE_CALLED_WEB_TOOLS_SINCE: Final = "20260209"
@@ -362,33 +369,72 @@ def _files_turn_on_code_execution(data: Mapping[str, object]) -> bool:
     )
 
 
-def _code_interpreter_runs_claude_code(data: Mapping[str, object]) -> bool:
-    return requests_openai_code_interpreter(_sent_tools(data)) and _builds_anthropic_request(data)
-
-
 @dataclass(frozen=True, slots=True)
-class _ImplicitCodeExecution:
-    tool_type: str
+class _ImplicitClaudeTool:
+    target: _ToolTarget
+    bare_names: Mapping[str, tuple[str, ...]]
     reason: str
     removable_tool: _ToolTarget | None
 
 
-def _implicit_code_execution_source(
-    data: Mapping[str, object], call_type: CallTypes | None
-) -> _ImplicitCodeExecution | None:
+def _implicit_code_execution(tool_type: str, reason: str, removable_tool: _ToolTarget | None) -> _ImplicitClaudeTool:
+    return _ImplicitClaudeTool(
+        (ANTHROPIC_HOSTED_TOOLS.CODE_EXECUTION.value, tool_type), _IMPLICIT_CODE_EXECUTION_NAMES, reason, removable_tool
+    )
+
+
+def _claude_computer_tool_type(data: Mapping[str, object]) -> str:
+    model: Final = data.get("model")
+    provider: Final = data.get("custom_llm_provider")
+    if not isinstance(model, str):
+        return CLAUDE_COMPUTER_TOOLSET_TYPE
+    provider_model, _ = resolve_model_and_provider_for_metadata(model, provider if isinstance(provider, str) else None)
+    return claude_computer_use_tool_type(provider_model, routed_base_model(data)) or CLAUDE_COMPUTER_TOOLSET_TYPE
+
+
+def _responses_tools_claude_runs(data: Mapping[str, object]) -> tuple[_ImplicitClaudeTool, ...]:
+    if not _builds_anthropic_request(data):
+        return ()
+    sent_tools: Final = _sent_tools(data)
+    return (
+        *(
+            (
+                _implicit_code_execution(
+                    CLAUDE_CODE_EXECUTION_TOOL_TYPE,
+                    "`code_interpreter` runs as Claude's code execution",
+                    (None, _OPENAI_CODE_INTERPRETER_TYPE),
+                ),
+            )
+            if requests_openai_code_interpreter(sent_tools)
+            else ()
+        ),
+        *(
+            (
+                _ImplicitClaudeTool(
+                    (COMPUTER_TOOLSET_NAME, _claude_computer_tool_type(data)),
+                    MappingProxyType({}),
+                    "`computer_use_preview` runs as Claude's computer tool",
+                    (None, _OPENAI_COMPUTER_USE_TYPE),
+                ),
+            )
+            if requests_openai_computer_use(sent_tools)
+            else ()
+        ),
+    )
+
+
+def _implicit_claude_tools(data: Mapping[str, object], call_type: CallTypes | None) -> tuple[_ImplicitClaudeTool, ...]:
     match call_type:
         case CallTypes.completion | CallTypes.acompletion if _files_turn_on_code_execution(data):
-            return _ImplicitCodeExecution(
-                CONTAINER_UPLOAD_CODE_EXECUTION_TYPE, "an attached file needs code execution", None
+            return (
+                _implicit_code_execution(
+                    CONTAINER_UPLOAD_CODE_EXECUTION_TYPE, "an attached file needs code execution", None
+                ),
             )
-        case CallTypes.responses | CallTypes.aresponses if _code_interpreter_runs_claude_code(data):
-            return _ImplicitCodeExecution(
-                CLAUDE_CODE_EXECUTION_TOOL_TYPE,
-                "`code_interpreter` runs as Claude's code execution",
-                (None, _OPENAI_CODE_INTERPRETER_TYPE),
-            )
+        case CallTypes.responses | CallTypes.aresponses:
+            return _responses_tools_claude_runs(data)
         case _:
-            return None
+            return ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -422,7 +468,7 @@ class _LetFileThrough:
 @dataclass(frozen=True, slots=True)
 class _RemoveTool:
     detection_message: str
-    target: _ToolTarget
+    targets: frozenset[_ToolTarget]
 
 
 _FileDecision: TypeAlias = _RejectFile | _ReplaceResponse | _LetFileThrough | _RemoveTool | None
@@ -2061,10 +2107,8 @@ class ToolPermissionGuardrail(CustomGuardrail):
     def _runs_on(self, data: Mapping[str, object], event_type: GuardrailEventHooks) -> bool:
         return self.should_run_guardrail(data=data, event_type=event_type) is True
 
-    def _implicit_code_execution_denial(self, tool_type: str) -> str | None:
-        is_allowed, _, message = self._check_target_permission(
-            (ANTHROPIC_HOSTED_TOOLS.CODE_EXECUTION.value, tool_type), _IMPLICIT_CODE_EXECUTION_NAMES
-        )
+    def _implicit_tool_denial(self, tool: _ImplicitClaudeTool) -> str | None:
+        is_allowed, _, message = self._check_target_permission(tool.target, tool.bare_names)
         return None if is_allowed else message
 
     def _own_pipeline_steps(self, data: Mapping[str, object]) -> tuple[_PipelineStepFor, ...]:
@@ -2082,19 +2126,20 @@ class ToolPermissionGuardrail(CustomGuardrail):
         return bool(self._own_pipeline_steps(data)) and self._event_hook_is_event_type(GuardrailEventHooks.pre_call)
 
     def _file_decision(self, data: Mapping[str, object], call_type: CallTypes | None) -> _FileDecision:
-        source: Final = (
-            _implicit_code_execution_source(data, call_type) if self._applies_before_the_call(data) else None
+        tools: Final = _implicit_claude_tools(data, call_type) if self._applies_before_the_call(data) else ()
+        denied: Final = tuple(
+            (tool, denial) for tool in tools if (denial := self._implicit_tool_denial(tool)) is not None
         )
-        denial: Final = self._implicit_code_execution_denial(source.tool_type) if source is not None else None
-        if source is None or denial is None:
+        if not denied:
             return None
-        detection_message: Final = f"{denial} ({source.reason})"
+        detection_message: Final = " and ".join(f"{denial} ({tool.reason})" for tool, denial in denied)
+        removable: Final = frozenset(tool.removable_tool for tool, _ in denied if tool.removable_tool is not None)
         step_decisions: Final = tuple(
             _file_decision_for_step(found, detection_message) for found in self._own_pipeline_steps(data)
         )
         default: Final[_FileDecision] = (
-            _RemoveTool(detection_message, source.removable_tool)
-            if source.removable_tool is not None and self.on_disallowed_action == "rewrite"
+            _RemoveTool(detection_message, removable)
+            if len(removable) == len(denied) and self.on_disallowed_action == "rewrite"
             else _RejectFile(detection_message)
         )
         return next(
@@ -2124,10 +2169,10 @@ class ToolPermissionGuardrail(CustomGuardrail):
                     event_type=GuardrailEventHooks.pre_call,
                 )
                 return checked
-            case _RemoveTool(detection_message=detection_message, target=target):
+            case _RemoveTool(detection_message=detection_message, targets=targets):
                 verbose_proxy_logger.info("Tool Permission Guardrail: %s", detection_message)
                 rewritten: Final = dict(request)
-                self._modify_request_with_permission_errors(rewritten, frozenset({target}))
+                self._modify_request_with_permission_errors(rewritten, targets)
                 self.add_standard_logging_guardrail_information_to_request_data(
                     guardrail_json_response=detection_message,
                     request_data=rewritten,

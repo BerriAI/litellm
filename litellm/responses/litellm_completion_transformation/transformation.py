@@ -104,7 +104,6 @@ from litellm.litellm_core_utils.tool_fields import (
     qualified_member_name,
 )
 from litellm.llms.anthropic.common_utils import (
-    AnthropicModelInfo,
     anthropic_server_tool_call_params,
     anthropic_server_tool_calls,
     carries_anthropic_server_state,
@@ -200,6 +199,7 @@ from .claude_hosted_tools import (
     claude_code_execution_step_code,
     claude_code_step_message,
     claude_computer_member_call_message,
+    claude_computer_use_tool_type,
     claude_container_named,
     claude_tool_calls_to_replay,
     claude_tools_for_openai_hosted_tools,
@@ -209,6 +209,7 @@ from .claude_hosted_tools import (
     latest_claude_container,
     openai_computer_call_for,
     requests_openai_computer_use,
+    routed_base_model,
 )
 from .client_tool_search import client_tool_search_chat_tool
 from .compaction_items import (
@@ -1659,14 +1660,6 @@ def _resolved_chat_config(model: str, custom_llm_provider: str | None) -> "BaseC
         return None
 
 
-def _routed_base_model(request_kwargs: Mapping[str, object]) -> object:
-    base_model: Final = request_kwargs.get("base_model")
-    if base_model:
-        return base_model
-    model_info: Final = routed_model_info(request_kwargs.get("model_info"))
-    return None if model_info is None else model_info.get("base_model")
-
-
 def target_fills_empty_user_turns(model: str, custom_llm_provider: str | None, base_model: object) -> bool:
     from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
     from litellm.llms.bedrock.common_utils import bedrock_converse_rejects_assistant_prefill
@@ -1966,12 +1959,6 @@ def _code_execution_call_awaiting_result(tool_call: object) -> OutputCodeInterpr
     )
 
 
-def _computer_use_tool_type(model: str, base_model: object) -> str | None:
-    return AnthropicModelInfo.computer_use_tool_type(model) or (
-        AnthropicModelInfo.computer_use_tool_type(base_model) if isinstance(base_model, str) else None
-    )
-
-
 def _claude_container_to_reuse(
     tools: object, input_items: object, model: str, custom_llm_provider: str | None, drop_params: bool
 ) -> str | None:
@@ -2225,7 +2212,7 @@ class LiteLLMCompletionResponsesConfig:
         return claude_tools_for_openai_hosted_tools(
             tools or (),
             drops_unsupported_params(drop_params),
-            _computer_use_tool_type(model, base_model) if requests_openai_computer_use(tools) else None,
+            claude_computer_use_tool_type(model, base_model) if requests_openai_computer_use(tools) else None,
         )
 
     @staticmethod
@@ -2356,7 +2343,7 @@ class LiteLLMCompletionResponsesConfig:
             model=model,
             custom_llm_provider=custom_llm_provider,
             drop_params=drop_params,
-            base_model=_routed_base_model(request_kwargs),
+            base_model=routed_base_model(request_kwargs),
         )
         (
             converted_tools,
@@ -2415,7 +2402,7 @@ class LiteLLMCompletionResponsesConfig:
             and request_runs_tool_search(request_tools or (), model, custom_llm_provider),
             caller_input=numbered_input,
             route_fills_empty_user_turns=partial(
-                target_fills_empty_user_turns, model, custom_llm_provider, _routed_base_model(request_kwargs)
+                target_fills_empty_user_turns, model, custom_llm_provider, routed_base_model(request_kwargs)
             ),
             keep_tool_references=builds_anthropic_request,
             replayed_claude_tool_calls=replayed_claude_tool_calls,
@@ -2750,7 +2737,7 @@ class LiteLLMCompletionResponsesConfig:
             routed_model_info(request_kwargs.get("model_info")),
         )
         route_fills_empty_user_turns: Final = partial(
-            target_fills_empty_user_turns, model, provider, _routed_base_model(request_kwargs)
+            target_fills_empty_user_turns, model, provider, routed_base_model(request_kwargs)
         )
         builds_anthropic_request: Final = chat_config_builds_anthropic_request(_resolved_chat_config(model, provider))
         lookup: Final = session_lookup or partial(

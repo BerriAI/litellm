@@ -2554,6 +2554,96 @@ class TestToolPermissionGuardrailContainerUploads:
         assert sent["tools"] == [weather]
         assert sent["tool_choice"] != {"type": "code_interpreter"}
 
+    def _computer_use_request(self, model: str, *other_tools: dict[str, object]) -> dict[str, object]:
+        return {
+            "model": model,
+            "input": "Open the settings page.",
+            "tools": [
+                {"type": "computer_use_preview", "display_width": 1280, "display_height": 800, "environment": "linux"},
+                *other_tools,
+            ],
+        }
+
+    def _rule_guardrail(
+        self, rule: dict[str, str], on_disallowed_action: Literal["block", "rewrite"]
+    ) -> ToolPermissionGuardrail:
+        return ToolPermissionGuardrail(
+            guardrail_name="container-uploads",
+            rules=[{"id": "deny_computer", "decision": "deny", **rule}],
+            default_action="allow",
+            on_disallowed_action=on_disallowed_action,
+            event_hook=GuardrailEventHooks.pre_call,
+            default_on=True,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("model", "rule"),
+        [
+            ("anthropic/claude-opus-5-6", {"tool_type": r"^computer_toolset_.*$"}),
+            ("anthropic/claude-opus-5-6", {"tool_name": r"^computer$"}),
+            ("anthropic/claude-sonnet-4-6", {"tool_type": r"^computer_2\d+$"}),
+            ("anthropic/claude-sonnet-4-6", {"tool_name": r"^computer$"}),
+        ],
+        ids=["toolset-type", "toolset-name", "native-type", "native-name"],
+    )
+    @pytest.mark.parametrize("call_type", [CallTypes.aresponses, CallTypes.responses])
+    async def test_block_mode_rejects_computer_use_preview_by_the_rule_on_the_computer_tool_claude_gets(
+        self, model: str, rule: dict[str, str], call_type: CallTypes
+    ) -> None:
+        with pytest.raises(HTTPException) as excinfo:
+            await self._deployment_call(
+                self._rule_guardrail(rule, "block"), self._computer_use_request(model), call_type
+            )
+
+        assert excinfo.value.status_code == 400
+        assert "'deny_computer'" in excinfo.value.detail["detection_message"]
+
+    @pytest.mark.asyncio
+    async def test_rewrite_mode_removes_only_the_denied_hosted_tool_when_claude_gets_both(self) -> None:
+        code_interpreter: Final = {"type": "code_interpreter", "container": {"type": "auto"}}
+        request: Final = self._computer_use_request("anthropic/claude-opus-5-6", code_interpreter)
+
+        sent: Final = await self._deployment_call(
+            self._rule_guardrail({"tool_name": r"^computer$"}, "rewrite"), request, CallTypes.aresponses
+        )
+
+        assert sent is not None
+        assert sent["tools"] == [code_interpreter]
+
+    @pytest.mark.asyncio
+    async def test_rewrite_mode_removes_both_hosted_tools_when_rules_deny_both(self) -> None:
+        guardrail: Final = ToolPermissionGuardrail(
+            guardrail_name="container-uploads",
+            rules=[
+                {"id": "deny_computer", "tool_name": r"^computer$", "decision": "deny"},
+                {"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"},
+            ],
+            default_action="allow",
+            on_disallowed_action="rewrite",
+            event_hook=GuardrailEventHooks.pre_call,
+            default_on=True,
+        )
+        weather: Final = {"type": "function", "name": "get_weather", "parameters": {"type": "object"}}
+        request: Final = self._computer_use_request(
+            "anthropic/claude-opus-5-6", {"type": "code_interpreter", "container": {"type": "auto"}}, weather
+        )
+
+        sent: Final = await self._deployment_call(guardrail, request, CallTypes.aresponses)
+
+        assert sent is not None
+        assert sent["tools"] == [weather]
+
+    @pytest.mark.asyncio
+    async def test_computer_use_preview_stays_openais_own_tool_under_a_rule_on_claudes_computer_tool(self) -> None:
+        request: Final = self._computer_use_request("openai/gpt-6.3-astra")
+
+        sent: Final = await self._deployment_call(
+            self._rule_guardrail({"tool_name": r"^computer$"}, "block"), request, CallTypes.aresponses
+        )
+
+        assert sent == request
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("rules", "model"),
