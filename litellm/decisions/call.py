@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.per_call_pricing import (
     request_price_fields,
     request_sends_rates,
     request_set_prices,
+    without_request_prices,
 )
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     async_convert_url_to_base64,
@@ -1204,7 +1205,7 @@ def _with_valid_prices(kwargs: Mapping[str, object], model: str, provider: str) 
     if not invalid:
         return kwargs
     if _drops_params(kwargs):
-        return {key: value for key, value in kwargs.items() if key not in invalid}
+        return without_request_prices(kwargs, frozenset(invalid))
     raise litellm.BadRequestError(
         message="; ".join(f"{field}: {problem}" for field, problem in invalid.items()),
         model=model,
@@ -1214,15 +1215,20 @@ def _with_valid_prices(kwargs: Mapping[str, object], model: str, provider: str) 
 
 
 def _price_problems(prices: Mapping[str, object]) -> Mapping[str, str]:
-    try:
-        validate_litellm_params_strictly(GenericLiteLLMParams, prices)
-    except ValidationError as error:
-        return {str(detail["loc"][0]): detail["msg"] for detail in error.errors() if detail["loc"]}
-    return {
+    unbillable: Final = {
         field: "Input should be a finite number of 0 or more"
         for field, price in prices.items()
         if not is_billable_price(price)
     }
+    return {**unbillable, **_schema_problems(prices)}
+
+
+def _schema_problems(prices: Mapping[str, object]) -> Mapping[str, str]:
+    try:
+        validate_litellm_params_strictly(GenericLiteLLMParams, prices)
+    except ValidationError as error:
+        return {str(detail["loc"][0]): detail["msg"] for detail in error.errors() if detail["loc"]}
+    return {}
 
 
 def _bills_per_query(provider: str, per_call_pricing: ModelInfo | None) -> bool:

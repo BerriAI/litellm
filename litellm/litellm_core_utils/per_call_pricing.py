@@ -91,6 +91,15 @@ def request_set_prices(kwargs: Mapping[str, object]) -> bool:
     )
 
 
+def without_request_prices(kwargs: Mapping[str, object], fields: frozenset[str]) -> Mapping[str, object]:
+    """The call's kwargs less request prices it cannot use. The Router's mark goes with them once no rate the request
+    sent is left, so a dropped price never decides how the call bills."""
+    kept: Final = {key: value for key, value in kwargs.items() if key not in fields}
+    if any(is_billable_price(price) for field, price in request_price_fields(kept).items() if field in _RATE_FIELDS):
+        return kept
+    return {key: unmarked_model_info(value) if key == "model_info" else value for key, value in kept.items()}
+
+
 def without_request_price_mark(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
     """The call's params as its loggers receive them. Only the call's own kwargs keep the mark, where the routes that
     apply request prices read it."""
