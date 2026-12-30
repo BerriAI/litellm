@@ -207,6 +207,7 @@ from litellm.litellm_core_utils.logging_utils import (
     content_leaves,
     logged_call_details,
     logged_call_input,
+    logged_headers,
     logged_provider_request,
     logged_request_args,
     logged_request_body,
@@ -2957,7 +2958,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
         Masks the headers of the request sent from LiteLLM
         """
-        masked: Final = get_masked_values(headers, ignore_sensitive_values=ignore_sensitive_headers)
+        masked: Final = get_masked_values(logged_headers(headers), ignore_sensitive_values=ignore_sensitive_headers)
         return {
             name: REDACTED_HEADER_VALUE if is_vertex_labels_header(name) else value for name, value in masked.items()
         }
@@ -2985,11 +2986,10 @@ class Logging(LiteLLMLoggingBaseClass):
                 self.model_call_details["input"] = input
                 if self._has_retry_original_complete_input_dict:
                     preserved_input: Final = _copy_value_for_retry(self._retry_original_complete_input_dict)
-                    self.model_call_details["additional_args"] = (
-                        {**additional_args, "complete_input_dict": preserved_input}
-                        if isinstance(additional_args, Mapping)
-                        else {"complete_input_dict": preserved_input}
-                    )
+                    self.model_call_details["additional_args"] = {
+                        **logged_additional_args,
+                        "complete_input_dict": preserved_input,
+                    }
                 else:
                     self.model_call_details["additional_args"] = logged_additional_args
             else:
@@ -3010,7 +3010,7 @@ class Logging(LiteLLMLoggingBaseClass):
                         existing_additional_args["complete_input_dict"]
                     )
                     self.model_call_details["additional_args"] = {
-                        **incoming_additional_args,
+                        **logged_additional_args,
                         "complete_input_dict": preserved_replay_input,
                     }
                 else:

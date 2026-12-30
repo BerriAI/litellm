@@ -21992,6 +21992,62 @@ def test_logged_outgoing_headers_mask_forwarded_credential_headers_while_the_pro
 
     assert logging_obj.model_call_details["additional_args"]["headers"] == _MASKED_FORWARDED_HEADERS
 
+
+def test_raw_request_headers_mask_forwarded_credential_headers_whole(
+    logging_obj: LitellmLogging, proxy_logged_header_redactor: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "log_raw_request_response", True)
+    body: Final = {"model": "gpt-4.1-mini", "messages": [{"role": "user", "content": "hi"}]}
+
+    logging_obj.pre_call(
+        input=body["messages"],
+        api_key="",
+        additional_args={"headers": _forwarded_headers(), "complete_input_dict": body, "api_base": "https://x.invalid"},
+    )
+
+    raw_headers: Final = logging_obj.model_call_details["raw_request_typed_dict"]["raw_request_headers"]
+    assert raw_headers["x-api-key"] == raw_headers["x-amz-security-token"]
+    assert raw_headers["x-team-tag"] == "blue"
+
+
+def test_retried_request_logs_its_sent_headers_masked(
+    logging_obj: LitellmLogging, proxy_logged_header_redactor: None
+) -> None:
+    original: Final = _provider_body({"x-team-tag": "blue"})
+    retried: Final = {"model": "gpt-4.1-mini", "messages": [{"role": "user", "content": "retried"}]}
+    logging_obj.pre_call(input=original["messages"], api_key="", additional_args={"complete_input_dict": original})
+
+    with logging_obj.preserving_original_request_for_retry():
+        logging_obj.pre_call(input=retried["messages"], api_key="", additional_args={"complete_input_dict": retried})
+    logging_obj.post_call(
+        original_response="{}",
+        input=retried["messages"],
+        api_key="",
+        additional_args={"headers": _forwarded_headers(), "complete_input_dict": retried},
+    )
+
+    assert logging_obj.model_call_details["additional_args"]["headers"] == _MASKED_FORWARDED_HEADERS
+
+
+def test_replayed_request_logs_its_sent_headers_masked(
+    logging_obj: LitellmLogging, proxy_logged_header_redactor: None
+) -> None:
+    original: Final = _provider_body({"x-team-tag": "blue"})
+    replayed: Final = {"model": "gpt-4.1-mini", "messages": [{"role": "user", "content": "replayed"}]}
+    logging_obj.pre_call(input=original["messages"], api_key="", additional_args={"complete_input_dict": original})
+
+    with logging_obj.preserving_original_request_for_replay():
+        logging_obj.post_call(
+            original_response="{}",
+            input=replayed["messages"],
+            api_key="",
+            additional_args={"headers": _forwarded_headers(), "complete_input_dict": replayed},
+        )
+
+    logged: Final = logging_obj.model_call_details["additional_args"]
+    assert logged["headers"] == _MASKED_FORWARDED_HEADERS
+    assert logged["complete_input_dict"]["messages"] == original["messages"]
+
 def test_logged_provider_request_is_the_request_itself_without_an_installed_redactor(
     logging_obj: LitellmLogging,
 ) -> None:
