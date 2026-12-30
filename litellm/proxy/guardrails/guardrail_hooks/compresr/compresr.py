@@ -42,6 +42,7 @@ from litellm.integrations.custom_guardrail import (
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     allowed_tools_tool_choice_with_function,
     allowed_tools_tool_choice_without_function,
+    is_allowed_tools_tool_choice,
 )
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.prompt_templates.factory import (
@@ -81,6 +82,7 @@ if TYPE_CHECKING:
 
 BYPASS_HEADER: Final = "x-compresr-bypass"
 _DECODED_JSON: Final = TypeAdapter(object)
+_REQUEST_PARAMS: Final = TypeAdapter(dict[str, object])
 COMPRESR_RETRIEVE_TOOL_NAME: Final = "compresr_retrieve"
 DEFAULT_API_BASE: Final = "https://api.compresr.ai"
 DEFAULT_COMPRESSION_MODEL: Final = "latte_v2"
@@ -728,6 +730,15 @@ class CompresrGuardrail(CustomGuardrail):
             for callback in registered
         )
 
+    def _answers_unknown_hashes(
+        self, store_key: str | None, tool_calls: Sequence[Mapping[str, object]], tool_choice: object
+    ) -> bool:
+        return (
+            is_allowed_tools_tool_choice(tool_choice)
+            and self._issued_for(store_key)
+            and not self._another_compresr_holds(store_key, tool_calls)
+        )
+
     def _retrieve_original(self, store_key: str | None, hash_value: str) -> str | None:
         """Stored original for a marker hash, or None if not issued for this
         request (unknown, expired, or from another caller's scope)."""
@@ -1142,8 +1153,9 @@ class CompresrGuardrail(CustomGuardrail):
         self._prune_originals()
         store_key: Final = _scoped_store_key(logging_obj)
         retrieved, resolved_any = self._resolve_retrievals(store_key, tool_calls)
-        if not resolved_any and (
-            not self._issued_for(store_key) or self._another_compresr_holds(store_key, tool_calls)
+        request_params: Final = _REQUEST_PARAMS.validate_python(anthropic_messages_optional_request_params)
+        if not resolved_any and not self._answers_unknown_hashes(
+            store_key, tool_calls, request_params.get("tool_choice")
         ):
             return AgenticLoopPlan(run_agentic_loop=False)
 
@@ -1161,10 +1173,8 @@ class CompresrGuardrail(CustomGuardrail):
         anthropic_max: Final = anthropic_messages_optional_request_params.get("max_tokens")
         max_tokens: Final[int | None] = anthropic_max if anthropic_max is not None else kwargs.get("max_tokens")
         optional_params_without_max_tokens: Final = {
-            k: allowed_tools_tool_choice_without_function(_DECODED_JSON.validate_python(v), COMPRESR_RETRIEVE_TOOL_NAME)
-            if k == "tool_choice"
-            else v
-            for k, v in anthropic_messages_optional_request_params.items()
+            k: allowed_tools_tool_choice_without_function(v, COMPRESR_RETRIEVE_TOOL_NAME) if k == "tool_choice" else v
+            for k, v in request_params.items()
             if k != "max_tokens"
         }
 
@@ -1190,6 +1200,7 @@ class CompresrGuardrail(CustomGuardrail):
                 kwargs=self._sanitized_follow_up_kwargs(kwargs),
             ),
             metadata={"tool_type": "compresr_retrieve"},
+            bills_every_round=True,
         )
 
     def _sanitized_follow_up_kwargs(self, kwargs: Mapping[str, object]) -> dict[str, object]:

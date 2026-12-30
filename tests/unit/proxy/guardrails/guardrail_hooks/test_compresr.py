@@ -30,6 +30,7 @@ from fastapi import HTTPException
 import litellm
 from litellm.constants import PRE_CALL_EXECUTED_GUARDRAILS_KEY
 from litellm.integrations.custom_guardrail import guardrail_request_data_with_streaming
+from litellm.litellm_core_utils.chat_completion_agentic_loop import billed_responses_follow_up
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy.guardrails.guardrail_hooks.compresr.compresr import (
     COMPRESR_RETRIEVE_TOOL_NAME,
@@ -40,6 +41,7 @@ from litellm.proxy.guardrails.guardrail_hooks.compresr.compresr import (
     has_compresr_retrieve_tool,
 )
 from litellm.types.integrations.custom_logger import AgenticLoopPlan
+from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs
 
 FAKE_API_BASE = "https://compresr.example.com"
@@ -1385,7 +1387,16 @@ async def test_retrieve_follow_up_sends_the_callers_allowed_tools_choice_without
 
 
 
-async def _plan_for_hash(guardrail: CompresrGuardrail, hash_value: str) -> AgenticLoopPlan:
+_ALLOWED_TOOLS_AUTO: Final = {
+    "type": "allowed_tools",
+    "mode": "auto",
+    "tools": [{"type": "function", "name": "issue_refund"}, {"type": "function", "name": COMPRESR_RETRIEVE_TOOL_NAME}],
+}
+
+
+async def _plan_for_hash(
+    guardrail: CompresrGuardrail, hash_value: str, tool_choice: object = _ALLOWED_TOOLS_AUTO
+) -> AgenticLoopPlan:
     return await guardrail.async_build_agentic_loop_plan(
         tools={"tool_calls": [_retrieve_tool_call(hash_value, "call_abc")]},
         model="gpt-5.6",
@@ -1394,7 +1405,7 @@ async def _plan_for_hash(guardrail: CompresrGuardrail, hash_value: str) -> Agent
             COMPRESR_RETRIEVE_TOOL_NAME, {"hash": hash_value}, tool_id="call_abc"
         ),
         anthropic_messages_provider_config=None,
-        anthropic_messages_optional_request_params={},
+        anthropic_messages_optional_request_params={} if tool_choice is None else {"tool_choice": tool_choice},
         logging_obj=_logging_obj("call-id-1"),
         stream=False,
         kwargs={},
@@ -1453,6 +1464,108 @@ async def test_unknown_hash_follow_up_cannot_call_the_retrieve_tool_again(
         "mode": "auto",
         "tools": [{"type": "function", "name": "issue_refund"}],
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_choice", ["auto", None], ids=["plain_auto", "no_tool_choice"])
+async def test_unknown_hash_outside_an_allowed_tools_choice_is_left_to_the_client(
+    guardrail: CompresrGuardrail, monkeypatch: pytest.MonkeyPatch, tool_choice: object
+):
+    guardrail._store_originals(_scoped_store_key(_logging_obj("call-id-1")), {"a" * 24: TOOL_OUTPUT})
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+
+    plan: Final = await _plan_for_hash(guardrail, "e" * 24, tool_choice)
+
+    assert plan.run_agentic_loop is False
+
+
+def _responses_round(output: list[dict[str, object]], input_tokens: int, output_tokens: int) -> ResponsesAPIResponse:
+    return ResponsesAPIResponse(
+        id="resp_1",
+        created_at=0,
+        model="gpt-4o-mini",
+        object="response",
+        status="completed",
+        output=output,
+        usage=ResponseAPIUsage(
+            input_tokens=input_tokens, output_tokens=output_tokens, total_tokens=input_tokens + output_tokens
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_responses_retrieval_bills_the_round_that_asked_for_the_retrieve_with_its_followup(
+    guardrail: CompresrGuardrail,
+):
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    hash_value: Final = hashlib.sha256(TOOL_OUTPUT.encode()).hexdigest()[:24]
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[],
+        stream=False,
+        call_type=CallTypes.aresponses.value,
+        start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="call-1",
+        function_id="fn-compresr-billing",
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-4o-mini",
+        optional_params={},
+        litellm_params={"metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="hash-default")}},
+        custom_llm_provider="openai",
+    )
+    store_key: Final = _scoped_store_key(logging_obj)
+    assert store_key is not None
+    guardrail._store_originals(store_key, {hash_value: TOOL_OUTPUT})
+    retrieve_round: Final = _responses_round(
+        [
+            {
+                "type": "function_call",
+                "id": "fc_abc",
+                "call_id": "call_abc",
+                "name": COMPRESR_RETRIEVE_TOOL_NAME,
+                "arguments": json.dumps({"hash": hash_value}),
+                "status": "completed",
+            }
+        ],
+        input_tokens=1000,
+        output_tokens=50,
+    )
+    answer_round: Final = _responses_round(
+        [
+            {
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "The tracking number is TRK1.", "annotations": []}],
+            }
+        ],
+        input_tokens=3000,
+        output_tokens=20,
+    )
+
+    plan: Final = await guardrail.async_build_agentic_loop_plan(
+        tools={"tool_calls": [_retrieve_tool_call(hash_value, "call_abc")]},
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "What is the tracking number?"}],
+        response=retrieve_round,
+        anthropic_messages_provider_config=None,
+        anthropic_messages_optional_request_params={},
+        logging_obj=logging_obj,
+        stream=False,
+        kwargs={},
+    )
+    billed: Final = billed_responses_follow_up(retrieve_round, answer_round, logging_obj, plan)
+
+    assert isinstance(billed, ResponsesAPIResponse)
+    assert billed.usage is not None
+    assert (billed.usage.input_tokens, billed.usage.output_tokens, billed.usage.total_tokens) == (4000, 70, 4070)
+    price: Final = litellm.model_cost["gpt-4o-mini"]
+    assert billed._hidden_params["response_cost"] == pytest.approx(
+        4000 * price["input_cost_per_token"] + 70 * price["output_cost_per_token"]
+    )
 
 @pytest.mark.asyncio
 async def test_retrieve_call_for_a_hash_another_compresr_guardrail_holds_is_left_to_it(
