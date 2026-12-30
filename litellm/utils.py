@@ -127,7 +127,9 @@ from litellm.litellm_core_utils.fallback_generalizations import (
     match_fill_missing_generalizations,
 )
 from litellm.litellm_core_utils.fallback_utils import (
+    aopen_fallback_attempt_stream,
     checked_fallback_attempt,
+    open_fallback_attempt_stream,
     report_failed_sync_fallback_attempt,
     uses_fallbacks,
     without_global_fallbacks,
@@ -2843,6 +2845,7 @@ def client(original_function):
             try:
                 with retrying_call(retries_itself=retries_itself):
                     result = original_function(*args, **kwargs)
+                    open_fallback_attempt_stream(kwargs, result)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
             except Exception as deployment_error:
                 attempt_error: Final = first_output_miss_or(deployment_error)
                 report_failed_sync_fallback_attempt(kwargs, call_type, attempt_error)
@@ -3144,6 +3147,7 @@ def client(original_function):
                 async with github_copilot_shared_login_api_base(kwargs, model, call_type):  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
                     with retrying_call(retries_itself=retries_itself):
                         result = await original_function(*args, **call_kwargs)
+                        await aopen_fallback_attempt_stream(call_kwargs, result)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
             except Exception as deployment_error:
                 _deployment_call_end_time = datetime.datetime.now()  # noqa: DTZ005  # matches the naive datetimes this whole function already times start_time/end_time with
                 try:
@@ -3323,7 +3327,9 @@ def client(original_function):
                 retry_model: Final = retry_kwargs.get("model", retry_args[0] if retry_args else None)
                 async with pinned(retry_kwargs, retry_model, retry_call_type):
                     with retrying_call(retries_itself=True):
-                        return await original_function(*retry_args, **retry_kwargs)  # pyright: ignore[reportUnknownVariableType]  # original_function is the untyped wrapped callable
+                        retried: Final = await original_function(*retry_args, **retry_kwargs)  # pyright: ignore[reportUnknownVariableType]  # original_function is the untyped wrapped callable
+                        await aopen_fallback_attempt_stream(retry_kwargs, retried)  # pyright: ignore[reportUnknownArgumentType]  # original_function is the untyped wrapped callable
+                        return retried  # pyright: ignore[reportUnknownVariableType]  # original_function is the untyped wrapped callable
 
             num_retries, kwargs = _get_wrapper_num_retries(kwargs=kwargs, exception=e, reads_global=reads_global)
             if retry_call_type == CallTypes.acompletion.value:
@@ -8395,10 +8401,13 @@ def get_provider_info(model: str, custom_llm_provider: str | None) -> ProviderSp
     if provider_config:
         return provider_config.get_provider_info(model=model)
 
+    from litellm.llms.openai_like.dynamic_config import provider_info_for_model
     from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 
     json_provider: Final = JSONProviderRegistry.get(custom_llm_provider) if custom_llm_provider else None
-    return json_provider.provider_info if json_provider is not None and json_provider.provider_info else None
+    if json_provider is None:
+        return None
+    return provider_info_for_model(model, json_provider) or None
 
 
 _ABOVE_THRESHOLD_COST_KEY: Final = ABOVE_THRESHOLD_COST_KEY_PATTERN
@@ -8954,6 +8963,8 @@ def _look_up_model_info(
                 ocr_cost_per_credit=_model_info.get("ocr_cost_per_credit", None),
                 annotation_cost_per_page=_model_info.get("annotation_cost_per_page", None),
                 annotation_cost_per_page_batches=_model_info.get("annotation_cost_per_page_batches", None),
+                ocr_add_on_cost_per_page=_model_info.get("ocr_add_on_cost_per_page", None),
+                ocr_query_fields_cost_per_page=_model_info.get("ocr_query_fields_cost_per_page", None),
                 provider_specific_entry=_model_info.get("provider_specific_entry", None),
                 uses_embed_content=_model_info.get("uses_embed_content", None),
                 supports_image_size=_model_info.get("supports_image_size", None),
@@ -8962,6 +8973,8 @@ def _look_up_model_info(
                 token_count_tool_framing=_model_info.get("token_count_tool_framing", None),
                 token_count_responses_framing=_model_info.get("token_count_responses_framing", None),
                 token_count_responses_tool_framing=_model_info.get("token_count_responses_tool_framing", None),
+                token_count_user_turn_framing=_model_info.get("token_count_user_turn_framing", None),
+                token_count_tool_call_framing=_model_info.get("token_count_tool_call_framing", None),
                 token_count_thinking_framing=_model_info.get("token_count_thinking_framing", None),
                 token_count_non_thinking_framing=_model_info.get("token_count_non_thinking_framing", None),
                 token_count_thinking_on_by_default=_model_info.get("token_count_thinking_on_by_default", None),
@@ -9008,7 +9021,13 @@ def _build_model_info(
     )
     _model_info: Final = looked_up.value if isinstance(looked_up, FailedLookup) else looked_up
 
-    provider_info: Final = get_provider_info(model=model, custom_llm_provider=custom_llm_provider)
+    from litellm.llms.openai_like.dynamic_config import unlisted_chat_model_tool_info
+
+    provider_info: Final = (
+        get_provider_info(model=model, custom_llm_provider=custom_llm_provider)
+        if custom_llm_provider
+        else unlisted_chat_model_tool_info(model, _model_info.get("litellm_provider"))
+    )
     if provider_info:
         for key, value in provider_info.items():
             if value is not None and _model_info.get(key) is None:

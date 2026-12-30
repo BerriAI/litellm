@@ -2016,7 +2016,13 @@ class RustAuth:
     ) -> RustAuth: ...
     @staticmethod
     def verify_jwt_assertion(
-        token: str, now: float, settings: RustAuthSettings, *, audience: list[str], required_claims: list[str]
+        token: str,
+        now: float,
+        settings: RustAuthSettings,
+        *,
+        audience: list[str],
+        required_claims: list[str],
+        issuers: list[tuple[str, str | None]] | None = None,
     ) -> RustAuth: ...
     def resume(self) -> RustAuthStep: ...
     def fail(self) -> None: ...

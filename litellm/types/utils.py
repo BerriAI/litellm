@@ -249,6 +249,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_native_structured_output: bool | None
     supports_bedrock_native_structured_output: ReadOnly[bool | None]
     supports_bedrock_native_structured_output_by_default: ReadOnly[bool | None]
+    bedrock_supports_prompt_cache_ttl: ReadOnly[bool | None]
     supports_parallel_function_calling: bool | None
     supports_web_search: bool | None
     supports_service_tier: ReadOnly[bool | None]
@@ -292,6 +293,8 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     token_count_tool_framing: ReadOnly[int | None]
     token_count_responses_framing: ReadOnly[int | None]
     token_count_responses_tool_framing: ReadOnly[int | None]
+    token_count_user_turn_framing: ReadOnly[int | None]
+    token_count_tool_call_framing: ReadOnly[int | None]
     token_count_thinking_framing: ReadOnly[int | None]
     token_count_non_thinking_framing: ReadOnly[int | None]
     token_count_thinking_on_by_default: ReadOnly[bool | None]
@@ -540,6 +543,8 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
     ocr_cost_per_credit: float | None  # for OCR models priced by credit
     annotation_cost_per_page: float | None  # for OCR models
     annotation_cost_per_page_batches: ReadOnly[float | None]
+    ocr_add_on_cost_per_page: ReadOnly[float | None]
+    ocr_query_fields_cost_per_page: ReadOnly[float | None]
     search_context_cost_per_query: SearchContextCostPerQuery | None  # Cost for using web search tool
     search_queries_cost_per_query: ReadOnly[float | SearchContextCostPerQuery | None]
     web_search_billing_unit: (
@@ -4509,6 +4514,8 @@ class CustomPricingLiteLLMParams(MirroredPricingParams):
     ocr_cost_per_credit: float | None = None
     annotation_cost_per_page: float | None = None
     annotation_cost_per_page_batches: float | None = None
+    ocr_add_on_cost_per_page: float | None = None
+    ocr_query_fields_cost_per_page: float | None = None
     regional_processing_uplift_multiplier_eu: float | None = None
     regional_processing_uplift_multiplier_us: float | None = None
     fedramp_uplift_multiplier: float | None = None
@@ -4552,6 +4559,7 @@ DEPLOYMENT_SCOPED_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
         "supports_per_turn_control",
         "supports_thinking_token_count",
         "supports_per_turn_effort",
+        "bedrock_supports_prompt_cache_ttl",
         "supports_logprobs",
         "supports_server_side_fallback",
         "supports_pdf_input",
@@ -4576,6 +4584,8 @@ DEPLOYMENT_SCOPED_TOKEN_COUNT_FIELDS: Final[frozenset[str]] = frozenset(
         "token_count_tool_framing",
         "token_count_responses_framing",
         "token_count_responses_tool_framing",
+        "token_count_user_turn_framing",
+        "token_count_tool_call_framing",
         "token_count_thinking_framing",
         "token_count_non_thinking_framing",
         "token_count_thinking_on_by_default",
