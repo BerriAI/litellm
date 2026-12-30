@@ -110,7 +110,7 @@ GPT_6_1_SOL_PARAM_CONTRACTS: Final[Mapping[str, ParamContract]] = {
     "modalities": _rejected_unless_dropped("modalities"),
     "audio": _rejected_unless_dropped("modalities", "audio"),
     "prediction": _rejected_unless_dropped("prediction"),
-    "web_search_options": _rejected_unless_dropped("web_search_options"),
+    "web_search_options": _translated({"tools": [{"type": "web_search", "search_context_size": "low"}]}),
     "include_server_side_tool_invocations": _rejected_unless_dropped("include_server_side_tool_invocations"),
     "thinking": _rejected_unless_dropped("thinking"),
     "n": _rejected_unless_dropped("n"),
