@@ -22061,6 +22061,48 @@ async def test_a_refused_stream_log_and_the_failure_of_its_fallback_see_each_oth
     assert logging_obj.model_call_details["named_by_callback"] == "renamed"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redacted", (True, False), ids=("redacted", "unredacted"))
+async def test_a_second_refusal_during_the_first_ones_log_adds_no_log_and_loses_no_logger_change(
+    monkeypatch: pytest.MonkeyPatch, redacted: bool
+) -> None:
+    logged: Final[queue.SimpleQueue[object]] = queue.SimpleQueue()
+
+    class FallbackRefusesMeanwhile(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged.put(kwargs["model"])
+            await refuse("claude-sonnet-5-6")
+            kwargs["named_by_callback"] = True
+
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", redacted)
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = LitellmLogging(
+        model="claude-haiku-5-5",
+        messages=[{"role": "user", "content": "made-up prompt"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=now,
+        litellm_call_id="refused-twice",
+        function_id="refused-twice",
+        dynamic_async_success_callbacks=[FallbackRefusesMeanwhile()],
+    )
+
+    async def refuse(model: str) -> None:
+        logging_obj.update_environment_variables(model=model, user="", optional_params={}, litellm_params={})
+        await logging_obj.async_success_handler(
+            result=_REFUSED_CHAT_RESPONSE.model_copy(deep=True), start_time=now, end_time=now
+        )
+
+    await refuse("claude-haiku-5-5")
+
+    assert logged.qsize() == 1 and logged.get_nowait() == "claude-haiku-5-5"
+    assert logging_obj.model_call_details["named_by_callback"] is True
+
+
 def _responses_event(**response: object) -> ResponseCompletedEvent:
     shaped: Final = _REFUSED_RESPONSES_EVENT.response.model_copy(update=response)
     return _REFUSED_RESPONSES_EVENT.model_copy(update={"response": shaped})
