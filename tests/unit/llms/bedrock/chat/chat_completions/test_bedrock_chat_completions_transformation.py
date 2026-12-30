@@ -1858,7 +1858,7 @@ async def test_tools_with_reasoning_bridge_keeps_encrypted_reasoning_beside_a_re
     assert body["include"] == ["file_search_call.results", "reasoning.encrypted_content"]
 
 
-async def test_tools_with_reasoning_bridge_sends_a_tool_reference_result_as_its_tool_name_like_converse(
+async def test_tools_with_reasoning_bridge_sends_a_tool_reference_result_as_its_loaded_tool_line(
     local_cost_map, fake_aws_env
 ):
     requests, client = _async_recording_client(json={**RESPONSES_TOOL_CALL_JSON, "model": "global.openai.gpt-6-sol"})
@@ -1886,7 +1886,7 @@ async def test_tools_with_reasoning_bridge_sends_a_tool_reference_result_as_its_
 
     body = json.loads(requests[0].content)
     tool_output = next(item for item in body["input"] if item["type"] == "function_call_output")
-    assert tool_output["output"] == [{"type": "input_text", "text": "WebSearch"}]
+    assert tool_output["output"] == "Loaded tool WebSearch."
 
 
 @pytest.mark.parametrize(

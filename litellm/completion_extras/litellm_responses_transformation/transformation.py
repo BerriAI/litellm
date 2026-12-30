@@ -657,28 +657,6 @@ def reasoning_origin_for(provider: str | None, model: str) -> str | None:
     return f"{_REASONING_ORIGIN_PREFIX}bedrock/{get_bedrock_base_model(model)}:"
 
 
-def _tool_reference_as_text(part: object) -> object:
-    match part:
-        case {"type": "tool_reference", "tool_name": str() as tool_name}:
-            return {"type": "text", "text": tool_name}
-        case _:
-            return part
-
-
-def _tool_message_with_tool_references_as_text(msg: Mapping[str, object]) -> Mapping[str, object]:
-    content: Final = msg.get("content")
-    if msg.get("role") != "tool" or not isinstance(content, list):
-        return msg
-    parts: Final = cast("list[object]", content)  # cast-ok: isinstance leaves the part type unknown
-    return {**msg, "content": [_tool_reference_as_text(part) for part in parts]}
-
-
-def _tool_references_as_text(messages: Sequence["AllMessageValues"]) -> tuple["AllMessageValues", ...]:
-    return cast(  # cast-ok: each message keeps its fields, and only tool content parts change
-        'tuple["AllMessageValues", ...]', tuple(_tool_message_with_tool_references_as_text(msg) for msg in messages)
-    )
-
-
 def _with_reasoning_origin(output_items: Sequence[object], origin: str | None) -> Sequence[object]:
     if origin is None:
         return output_items
@@ -1679,7 +1657,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             len(messages),
         )
 
-        for index, msg in enumerate(tool_reference_parts_as_text_in_tool_messages(messages)):
+        for index, msg in enumerate(tool_reference_parts_as_text_in_tool_messages(list(messages))):
             role = msg.get("role")
             content = msg.get("content", "")
             tool_calls = msg.get("tool_calls")
@@ -1988,7 +1966,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             for message, bridged in zip(source_messages, bridged_messages, strict=True)
         )
         converted_input_items, converted_instructions = self.convert_chat_completion_messages_to_responses_api(
-            _tool_references_as_text(bridged_messages) if provider == "bedrock" else bridged_messages,
+            bridged_messages,
             drop_params=bool(litellm_params.get("drop_params") or litellm.drop_params),
             target_trims_breakpoints=drops_unsupported_params(litellm_params.get("drop_params")),
             keep_prompt_cache_breakpoints=supports_prompt_cache_breakpoint,
