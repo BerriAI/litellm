@@ -2758,6 +2758,53 @@ async fn a_re_pick_whose_create_may_exist_is_not_sent_again(#[case] call: Router
 }
 
 #[rstest]
+#[case::re_picked_in_its_tier(vec![over_the_picked_deployments_itpm()])]
+#[case::walked_to_the_next_tier(vec![
+    over_the_picked_deployments_itpm(),
+    over_the_picked_deployments_itpm(),
+])]
+#[tokio::test]
+async fn a_session_bound_request_routed_to_the_group_it_asked_for_keeps_its_router(
+    #[case] failures: Vec<AttemptError>,
+) {
+    let mut host = ScriptedHost::failing("primary", failures);
+    host.pre_routes = Some((
+        "primary",
+        PreRouted::Bound {
+            model: "primary".to_owned(),
+            group: "unused".to_owned(),
+        },
+    ));
+    let host = Arc::new(host);
+    let router = router(
+        a_router_over_a_tier_of_two_then_one(),
+        json!({"num_retries": 0}),
+        host.clone(),
+    );
+    router
+        .call(
+            Op::from("acompletion"),
+            RouterRequest {
+                model: "primary".to_owned(),
+                pre_routes: true,
+                ..RouterRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(*host.pre_routed_names.lock(), ["primary"]);
+    assert_eq!(
+        host.logged_groups
+            .lock()
+            .last()
+            .cloned()
+            .flatten()
+            .as_deref(),
+        Some("unused")
+    );
+}
+
+#[rstest]
 #[case::fallbacks_on(request())]
 #[case::fallbacks_disabled(RouterRequest { disable_fallbacks: true, ..request() })]
 #[case::no_fallback_allowed(RouterRequest { max_fallbacks: Some(0), ..request() })]

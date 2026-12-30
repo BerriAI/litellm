@@ -3657,12 +3657,26 @@ async def test_a_tag_routed_image_too_big_for_its_tier_is_served_by_the_next_tie
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("first_tier_peer", "session_bound", "served_by"),
-    [(True, True, "first-tier-roomy"), (False, True, "second-tier"), (False, False, "second-tier")],
-    ids=["re-picked-for-a-session-bound-subagent", "walked-for-a-session-bound-subagent", "walked"],
+    ("first_tier_peer", "session_bound", "subagent_model", "served_by"),
+    [
+        (True, True, "plain", "first-tier-roomy"),
+        (True, True, "tiers", "first-tier-roomy"),
+        (False, True, "plain", "second-tier"),
+        (False, False, "smart", "second-tier"),
+    ],
+    ids=[
+        "re-picked-for-a-session-bound-subagent",
+        "re-picked-for-a-subagent-asking-for-the-routed-tier",
+        "walked-for-a-session-bound-subagent",
+        "walked",
+    ],
 )
 async def test_a_routed_request_re_picked_or_walked_past_a_deployments_itpm_is_logged_under_its_router(
-    first_tier_peer: bool, session_bound: bool, served_by: str, monkeypatch: pytest.MonkeyPatch
+    first_tier_peer: bool,
+    session_bound: bool,
+    subagent_model: str,
+    served_by: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "user_url_validation", False)
     logged: Final = _LoggedModelGroups()
@@ -3691,7 +3705,7 @@ async def test_a_routed_request_re_picked_or_walked_past_a_deployments_itpm_is_l
     with respx.mock(assert_all_called=True) as mock:
         mock.get(url).mock(return_value=httpx.Response(200, content=image_bytes))
         answer: Final = await router.acompletion(
-            model="plain" if session_bound else "smart",
+            model=subagent_model,
             messages=messages,
             **_claude_code_request(session_id, agent_id="agent-1" if session_bound else None),
         )

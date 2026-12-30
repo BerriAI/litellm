@@ -1094,14 +1094,15 @@ impl<H: RouterHost> Call<'_, H> {
                     _ => None,
                 };
                 let walks_a_tier = matches!(next, Next::Order(..) | Next::OrderPeers(..));
-                let hook_pick = target
-                    .routed
-                    .clone()
-                    .filter(|_| uncounted || (keeps_hook_pick && walks_a_tier))
-                    .map(|routed| HookPick {
-                        group: routed,
+                let hook_pick = (target.routed.is_some() || target.served_as.is_some())
+                    .then(|| HookPick {
+                        group: target
+                            .routed
+                            .clone()
+                            .unwrap_or_else(|| target.group.clone()),
                         served_as: target.served_as.clone(),
-                    });
+                    })
+                    .filter(|_| uncounted || (keeps_hook_pick && walks_a_tier));
                 let next = Target {
                     group: group.clone(),
                     order,
