@@ -16,7 +16,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence, Sized
 from enum import Enum
 from itertools import chain, starmap
 from types import MappingProxyType
-from typing import Final, Protocol, TypeAlias, cast
+from typing import Final, Protocol, TypeAlias, TypeVar, cast
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -177,35 +177,41 @@ class _CohereContentPart(BaseModel):
 class _CohereEmbedInput(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    content: tuple[_CohereContentPart, ...] = ()
+    content: tuple[_CohereContentPart, ...] | None = None
 
 
-class _CohereEmbedInputs(BaseModel):
-    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
-
-    texts: tuple[str, ...] = ()
-    images: tuple[str, ...] = ()
-    inputs: tuple[_CohereEmbedInput, ...] = ()
-    input_type: str | None = None
+_CohereField = TypeVar("_CohereField")
+_COHERE_STRINGS: Final[TypeAdapter[tuple[str, ...] | None]] = TypeAdapter(tuple[str, ...] | None)
+_COHERE_INPUTS: Final[TypeAdapter[tuple[_CohereEmbedInput, ...] | None]] = TypeAdapter(
+    tuple[_CohereEmbedInput, ...] | None
+)
+_COHERE_INPUT_TYPE: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
 
 
 def _content_values(embed_input: _CohereEmbedInput) -> Iterator[str]:
-    for part in embed_input.content:
+    for part in embed_input.content or ():
         if part.text is not None:
             yield part.text
         if part.image_url is not None:
             yield part.image_url.url
 
 
-def embedding_request_from_cohere(body: Mapping[str, object]) -> Mapping[str, object]:
+def _cohere_field(adapter: TypeAdapter[_CohereField], body: Mapping[str, object], name: str) -> _CohereField | None:
     try:
-        native: Final = _CohereEmbedInputs.model_validate(body)
+        return adapter.validate_python(body.get(name))
     except ValidationError:
-        return MappingProxyType({"input": []})
+        return None
+
+
+def embedding_request_from_cohere(body: Mapping[str, object]) -> Mapping[str, object]:
+    texts: Final = _cohere_field(_COHERE_STRINGS, body, "texts") or ()
+    images: Final = _cohere_field(_COHERE_STRINGS, body, "images") or ()
+    inputs: Final = _cohere_field(_COHERE_INPUTS, body, "inputs") or ()
+    input_type: Final = _cohere_field(_COHERE_INPUT_TYPE, body, "input_type")
     return MappingProxyType(
         {
-            "input": [*native.texts, *native.images, *chain.from_iterable(map(_content_values, native.inputs))],
-            **({"input_type": native.input_type} if native.input_type is not None else {}),
+            "input": [*texts, *images, *chain.from_iterable(map(_content_values, inputs))],
+            **({"input_type": input_type} if input_type is not None else {}),
         }
     )
 

@@ -128,7 +128,7 @@ FOUNDRY_RELAY_SHAPES: Final = (
 
 def foundry_relay_admission(endpoint: str, request_data: Mapping[str, object]) -> RelayAdmission:
     admission: Final = relay_admission(FOUNDRY_RELAY_SHAPES, endpoint, request_data)
-    return admission if admission is not None else default_relay_admission(request_data)
+    return admission if admission is not None else default_relay_admission(endpoint, request_data)
 
 
 class AzureAIPassthroughConfig(AzureFoundryModelInfo, BasePassthroughConfig):

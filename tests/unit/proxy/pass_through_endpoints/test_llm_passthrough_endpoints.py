@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 
 import litellm
 from litellm import Router
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy import proxy_server
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import caller_headers_without_litellm_secrets
@@ -2549,3 +2550,154 @@ async def test_router_model_relay_settles_a_streamed_chat_answers_reservation_to
 
     assert reserved > _SMALL_STREAM_USAGE["total_tokens"], "the second stream fits only once the first is settled"
     assert [first, second] == [200, 200]
+
+
+class _InPlaceMasker(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: dict[str, object], call_type: str
+    ) -> None:
+        messages: Final = data.get("messages")
+        if isinstance(messages, list) and messages and isinstance(messages[0], dict):
+            messages[0]["content"] = "masked by the operator hook"
+
+
+@pytest.mark.parametrize("route", _OPENAI_CHAT_RELAY_ROUTES)
+@pytest.mark.asyncio
+async def test_router_model_relay_forwards_the_callers_body_even_when_a_pre_call_hook_edits_it_in_place(
+    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    _relay_limited_proxy(monkeypatch, {"model_name": "relay-group", "litellm_params": _RELAY_ROUTES[route][0]})
+    monkeypatch.setattr(litellm, "callbacks", [*litellm.callbacks, _InPlaceMasker()])
+    upstream: Final = respx_mock.post(url__startswith="http://relay-upstream.local").mock(
+        return_value=httpx.Response(200, json=_VLLM_CHAT_ANSWER)
+    )
+
+    status: Final = await asyncio.create_task(_call_relay_route(route, _relay_caller(tpm_limit=10_000)))
+
+    assert status == 200
+    assert json.loads(upstream.calls.last.request.content)["messages"] == _RELAY_MESSAGES
+
+
+_LONG_TEXT: Final = "rivers bend because the outer bank erodes faster than the inner one " * 40
+
+
+@pytest.mark.parametrize(
+    "route, endpoint, body",
+    [
+        pytest.param("vllm", "embeddings", {"model": "relay-group", "input": _LONG_TEXT}, id="vllm-embeddings"),
+        pytest.param(
+            "vllm", "completions", {"model": "relay-group", "prompt": _LONG_TEXT, "max_tokens": 1}, id="vllm-completions"
+        ),
+        pytest.param(
+            "nvidia_nim", "relay-group/v1/embeddings", {"model": "relay-group", "input": [_LONG_TEXT]}, id="nim-embeddings"
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_router_model_relay_refuses_an_embeddings_or_completions_body_that_does_not_fit_the_key_tpm_limit(
+    respx_mock: respx.MockRouter,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    endpoint: str,
+    body: Mapping[str, object],
+) -> None:
+    from fastapi import Response
+
+    from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints
+
+    _relay_limited_proxy(monkeypatch, {"model_name": "relay-group", "litellm_params": _RELAY_ROUTES[route][0]})
+    upstream: Final = respx_mock.post(url__startswith="http://relay-upstream.local").mock(
+        return_value=httpx.Response(200, json=_VLLM_CHAT_ANSWER)
+    )
+    path: Final = f"/{route}/{endpoint}"
+    raw: Final = json.dumps(body).encode()
+    scope: Final = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 51234),
+        "server": ("proxy.local", 4000),
+        "state": {},
+    }
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": raw, "more_body": False}
+
+    with pytest.raises(ProxyException) as refused:
+        await getattr(llm_passthrough_endpoints, f"{route}_proxy_route")(
+            endpoint=endpoint,
+            request=Request(scope, receive),
+            fastapi_response=Response(),
+            user_api_key_dict=_relay_caller(tpm_limit=50),
+        )
+
+    assert refused.value.code == "429"
+    assert "Limit type: tokens" in refused.value.message
+    assert upstream.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "nulls",
+    [
+        pytest.param({"images": None}, id="images"),
+        pytest.param({"inputs": None}, id="inputs"),
+        pytest.param({"images": None, "inputs": None, "input_type": None}, id="every-optional-field"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_router_model_relay_still_counts_cohere_texts_when_an_optional_field_is_null(
+    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch, nulls: Mapping[str, object]
+) -> None:
+    _relay_limited_proxy(monkeypatch)
+    upstream: Final = respx_mock.post(url__startswith=f"{_FOUNDRY_BASE}/providers/cohere/v2/embed").mock(
+        return_value=httpx.Response(200, json=_COHERE_EMBED_ANSWER)
+    )
+
+    with pytest.raises(ProxyException) as refused:
+        await asyncio.create_task(
+            _relay_cohere_embed(_relay_caller(tpm_limit=20), embed_body={**_COHERE_EMBED_BODY, **nulls})
+        )
+
+    assert refused.value.code == "429"
+    assert upstream.call_count == 0
+
+
+_SLACK_HOOK: Final = "http://slack.relay-limits.local/hook"
+
+
+@pytest.mark.parametrize("route", _OPENAI_CHAT_RELAY_ROUTES)
+@pytest.mark.asyncio
+async def test_router_model_relay_that_answered_never_raises_a_hanging_request_alert(
+    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    _relay_limited_proxy(monkeypatch, {"model_name": "relay-group", "litellm_params": _RELAY_ROUTES[route][0]})
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", _SLACK_HOOK)
+    alerting: Final = proxy_server.proxy_logging_obj
+    alerting.update_values(alerting=["slack"], alerting_threshold=0.05)
+    slack: Final = respx_mock.post(_SLACK_HOOK).mock(return_value=httpx.Response(200))
+    respx_mock.post(url__startswith="http://relay-upstream.local").mock(
+        return_value=httpx.Response(200, json=_VLLM_CHAT_ANSWER)
+    )
+    caller: Final = _relay_caller(tpm_limit=10_000)
+    await alerting.pre_call_hook(
+        user_api_key_dict=caller,
+        data={"model": "never-answered-group", "litellm_call_id": "never-answered", "messages": list(_RELAY_MESSAGES)},
+        call_type="allm_passthrough_route",
+    )
+
+    status: Final = await asyncio.create_task(_call_relay_route(route, caller))
+    await asyncio.sleep(0.2)
+    await alerting.slack_alerting_instance.hanging_request_check.send_alerts_for_hanging_requests()
+    await alerting.slack_alerting_instance.flush_queue()
+    alerts: Final = [call.request.content.decode() for call in slack.calls]
+
+    assert status == 200
+    assert any("never-answered-group" in alert for alert in alerts), "the hanging check runs and reports"
+    assert not any("relay-group" in alert for alert in alerts)

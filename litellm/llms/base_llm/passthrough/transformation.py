@@ -97,8 +97,19 @@ class RelayAdmission:
 _CALL_TYPE: Final[TypeAdapter[CallTypesLiteral]] = TypeAdapter(CallTypesLiteral)
 
 
-def default_relay_admission(request_data: Mapping[str, object]) -> RelayAdmission:
-    return RelayAdmission("allm_passthrough_route", request_data)
+def _relayed_call_type(endpoint: str) -> CallTypesLiteral:
+    relayed_path: Final = f"/{endpoint.strip('/')}"
+    if relayed_path.endswith("/chat/completions"):
+        return "allm_passthrough_route"
+    if relayed_path.endswith("/completions"):
+        return "atext_completion"
+    if relayed_path.endswith("/embeddings"):
+        return "aembedding"
+    return "allm_passthrough_route"
+
+
+def default_relay_admission(endpoint: str, request_data: Mapping[str, object]) -> RelayAdmission:
+    return RelayAdmission(_relayed_call_type(endpoint), request_data)
 
 
 def relay_shape(shapes: Sequence[RelayShape], endpoint: str) -> RelayShape | None:

@@ -9,6 +9,7 @@ Use litellm with Anthropic SDK, Vertex AI SDK, Cohere SDK, etc.
 from __future__ import annotations
 
 import contextlib
+import copy
 import hmac
 import inspect
 import json
@@ -987,30 +988,38 @@ async def vllm_proxy_route(
         litellm_call_id: Final = resolve_litellm_call_id(request.headers.get(LITELLM_CALL_ID_HEADER))
         litellm_metadata: Final = get_passthrough_router_request_metadata(user_api_key_dict, request)
         admitted_request: Final = await _admit_relay_call(
-            default_relay_admission(request_body), model_group, litellm_metadata, litellm_call_id, user_api_key_dict
+            default_relay_admission(endpoint, request_body),
+            model_group,
+            litellm_metadata,
+            litellm_call_id,
+            user_api_key_dict,
         )
         release_slot: Final = partial(proxy_logging_obj.arelease_max_parallel_requests, user_api_key_dict)
         try:
             result: Final = cast(
                 httpx.Response,
-                await llm_router.allm_passthrough_route(
-                    model=model_group,
-                    method=request.method,
-                    endpoint=endpoint,
-                    request_query_params=request.query_params,
-                    request_headers=await passthrough_request_headers(
-                        request, BasePassthroughUtils.client_header_text(safe_get_request_headers(request))
+                await _answered_relay_call(
+                    proxy_logging_obj,
+                    litellm_call_id,
+                    llm_router.allm_passthrough_route(
+                        model=model_group,
+                        method=request.method,
+                        endpoint=endpoint,
+                        request_query_params=request.query_params,
+                        request_headers=await passthrough_request_headers(
+                            request, BasePassthroughUtils.client_header_text(safe_get_request_headers(request))
+                        ),
+                        stream=is_streaming_request,
+                        content=None,
+                        data=None,
+                        files=None,
+                        json=(relay.body if is_json_request else None),
+                        params=None,
+                        headers=None,
+                        cookies=None,
+                        litellm_metadata=litellm_metadata,
+                        litellm_call_id=litellm_call_id,
                     ),
-                    stream=is_streaming_request,
-                    content=None,
-                    data=None,
-                    files=None,
-                    json=(relay.body if is_json_request else None),
-                    params=None,
-                    headers=None,
-                    cookies=None,
-                    litellm_metadata=litellm_metadata,
-                    litellm_call_id=litellm_call_id,
                 ),
             )
         except httpx.HTTPStatusError as upstream_error:
@@ -3066,7 +3075,7 @@ async def _admit_relay_call(
     from litellm.proxy.proxy_server import proxy_logging_obj
 
     admitted_request: Final[dict[str, object]] = {  # mutable-ok: the proxy's pre-call hooks take the request dict
-        **admission.request,
+        **copy.deepcopy(dict(admission.request)),
         "model": model,
         "litellm_call_id": litellm_call_id,
         "metadata": dict(litellm_metadata),
@@ -3083,6 +3092,18 @@ async def _admit_relay_call(
             data=admitted_request, route_type=CallTypes.allm_passthrough_route.value
         ).handle_llm_api_exception(e=refusal, user_api_key_dict=user_api_key_dict, proxy_logging_obj=proxy_logging_obj)
     return admitted_request
+
+
+async def _answered_relay_call(
+    proxy_logging_obj: ProxyLoggingType, litellm_call_id: str, router_call: Awaitable[object]
+) -> object:
+    try:
+        answer: Final = await router_call
+    except Exception:
+        await proxy_logging_obj.update_request_status(litellm_call_id=litellm_call_id, status="fail")
+        raise
+    await proxy_logging_obj.update_request_status(litellm_call_id=litellm_call_id, status="success")
+    return answer
 
 
 def _mark_a_relay_that_rewrites_the_path(request: Request, endpoint: str, model_group: str) -> None:
@@ -3112,24 +3133,28 @@ async def _relay_router_model(
     release_slot: Final = partial(proxy_logging_obj.arelease_max_parallel_requests, user_api_key_dict)
     try:
         result: Final = _DECODED_JSON.validate_python(
-            await llm_router.allm_passthrough_route(
-                model=model,
-                method=request.method,
-                endpoint=endpoint,
-                request_query_params=request.query_params,
-                request_headers=await passthrough_request_headers(
-                    request, BasePassthroughUtils.client_header_text(safe_get_request_headers(request))
+            await _answered_relay_call(
+                proxy_logging_obj,
+                litellm_call_id,
+                llm_router.allm_passthrough_route(
+                    model=model,
+                    method=request.method,
+                    endpoint=endpoint,
+                    request_query_params=request.query_params,
+                    request_headers=await passthrough_request_headers(
+                        request, BasePassthroughUtils.client_header_text(safe_get_request_headers(request))
+                    ),
+                    stream=is_streaming_request,
+                    content=None,
+                    data=None,
+                    files=None,
+                    json=(request_body if is_json_content_type(request.headers.get("content-type", "")) else None),
+                    params=None,
+                    headers=None,
+                    cookies=None,
+                    litellm_metadata=litellm_metadata,
+                    litellm_call_id=litellm_call_id,
                 ),
-                stream=is_streaming_request,
-                content=None,
-                data=None,
-                files=None,
-                json=(request_body if is_json_content_type(request.headers.get("content-type", "")) else None),
-                params=None,
-                headers=None,
-                cookies=None,
-                litellm_metadata=litellm_metadata,
-                litellm_call_id=litellm_call_id,
             )
         )
     except httpx.HTTPStatusError as upstream_error:
@@ -3231,7 +3256,7 @@ async def relay_nvidia_nim_request(
             request_body=request_body,
             is_streaming_request=is_streaming_request,
             user_api_key_dict=user_api_key_dict,
-            admission=default_relay_admission(request_body),
+            admission=default_relay_admission(endpoint, request_body),
         ),
         ping_interval_seconds=(litellm.sse_keepalive_ping_interval_seconds if is_streaming_request else None),
     )
