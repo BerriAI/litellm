@@ -16,6 +16,7 @@ from litellm.proxy import proxy_server
 from litellm.proxy._lazy_features import attach_lazy_features
 from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, ProxyException, SpecialHeaders, UserAPIKeyAuth
 from litellm.proxy.admin_mcp import admin_mcp_lifespan, get_admin_mcp_permissions
+from litellm.proxy.admin_mcp_connector_names import CONNECTOR_TOOL_ROUTES
 from litellm.proxy.auth.user_api_key_auth import get_api_key, get_api_key_from_custom_header, user_api_key_auth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management_endpoints import internal_user_endpoints, team_callback_endpoints
@@ -793,6 +794,9 @@ async def test_admin_mcp_preserves_http_prefix_grants(permissions_request: Reque
         ("create_team", "/team/new"),
         ("get_user", "/user/info"),
         ("list_budgets", "/budget/list"),
+        ("create_service_account_key", "/key/service-account/generate"),
+        ("list_mcp_connections", "/v1/mcp/user-credentials"),
+        ("upload_skill", "/skill-hub/skills/upload"),
     ],
 )
 async def test_standalone_connector_tool_names_stay_authorized(
@@ -804,6 +808,13 @@ async def test_standalone_connector_tool_names_stay_authorized(
     assert tool in own.tools
     assert own.action_allowed is True
     assert other.action_allowed is False
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+async def test_standalone_connector_lists_every_connector_tool_for_a_proxy_admin(permissions_request: Request) -> None:
+    auth: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    permissions: Final = await get_admin_mcp_permissions(auth, permissions_request)
+    assert set(CONNECTOR_TOOL_ROUTES) - set(permissions.tools) == set()
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
@@ -842,7 +853,7 @@ async def test_permissions_available_without_mcp_server(permissions_request: Req
     "grant,visible",
     [
         ("/v1/mcp/server", {"add_mcp_server"}),
-        ("/skill-hub/skills/upload", set()),
+        ("/skill-hub/skills/upload", {"upload_skill"}),
         ("/guardrails/list", {"list_guardrails"}),
         ("/key/list", set()),
     ],
@@ -875,11 +886,13 @@ async def test_new_management_route_uses_the_same_discovery_and_resource_permiss
 
     request: Final = Request({"type": "http", "method": "GET", "path": "/user/info", "headers": [], "app": app})
     auth: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
-    allowed: Final = await get_admin_mcp_permissions(auth, request, "widgets", "/widgets")
-    denied: Final = await get_admin_mcp_permissions(auth, request, "widgets", "/inference")
+    allowed: Final = await get_admin_mcp_permissions(auth, request, "widgets", "/widgets", connector_names=False)
+    denied: Final = await get_admin_mcp_permissions(auth, request, "widgets", "/inference", connector_names=False)
+    connector: Final = await get_admin_mcp_permissions(auth, request)
     assert allowed.tools == ("widgets",)
     assert allowed.action_allowed is True
     assert denied.action_allowed is False
+    assert set(connector.tools) == {"widgets", "list_keys", "create_key"}
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")

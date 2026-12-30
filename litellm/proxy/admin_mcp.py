@@ -231,13 +231,12 @@ async def get_admin_mcp_permissions(
         await load_lazy_features(app, _ADMIN_FEATURES)
     routes: Final = dict(_admin_routes(app))
     operations: Final = _operations(routes)
-    native: Final = {(operation.method, operation.path): operation for operation in operations.values()}
     # The hosted server lists its own names only: a connector name can match a hosted tool on another route
     aliases: Final = connector_names and QueryParams(request.url.query).get("mcp_names") != "native"
     connector: Final = tuple(
-        replace(native[target], name=name)
-        for name, target in (CONNECTOR_TOOL_ROUTES.items() if aliases else ())
-        if target in native
+        Operation(name, method, path, routes[(method, path)].unique_id)
+        for name, (method, path) in (CONNECTOR_TOOL_ROUTES.items() if aliases else ())
+        if (method, path) in routes
     )
     usable: Final = tuple(
         operation
