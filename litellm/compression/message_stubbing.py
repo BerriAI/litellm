@@ -2,6 +2,7 @@
 Replace messages with compact stubs and extract human-readable keys.
 """
 
+import math
 import re
 from typing import Final
 
@@ -106,6 +107,7 @@ NON_TEXT_REMOVED_NOTE: Final = (
 
 
 _LINE_CUT_TOLERANCE: Final = 2
+_CUT_SIZES_PER_DOUBLING: Final = 16
 
 
 def _shortened_by_lines(content: str, target_chars: int) -> str:
@@ -133,6 +135,15 @@ def _cut_tail_at_line_break(tail: str) -> str:
     return tail[line_break + 1 :] if 0 <= line_break < len(tail) // 5 else tail
 
 
+def _stable_cut_size(chars: int) -> int:
+    """
+    Round a cut size down to a fixed grid of sizes about 4% apart, so a cut
+    whose budget drifts a little as the conversation grows keeps the same
+    bytes from turn to turn and still matches the provider's prompt cache.
+    """
+    return int(2 ** (math.floor(_CUT_SIZES_PER_DOUBLING * math.log2(chars)) / _CUT_SIZES_PER_DOUBLING))
+
+
 def _shortened_by_chars(content: str, target_chars: int) -> str:
     marker: Final = f"\n{TRUNCATION_MARKER}\n"
     kept_chars: Final = max(0, target_chars - len(marker))
@@ -142,7 +153,7 @@ def _shortened_by_chars(content: str, target_chars: int) -> str:
     return head + marker + tail
 
 
-def _shortened_text(content: str, max_tokens: int, text_tokens: int | None) -> str:
+def _shortened_text(content: str, max_tokens: int, text_tokens: int | None, cuts_by_characters: bool) -> str:
     """
     Keep whole lines when that lands near the target. When lines are too long
     or too few for it, as with minified JSON, a one-line log, or a code fence
@@ -156,18 +167,22 @@ def _shortened_text(content: str, max_tokens: int, text_tokens: int | None) -> s
         return content
 
     by_lines: Final = _shortened_by_lines(content, target_chars)
-    if (
+    lands_near_target: Final = (
         by_lines != content
         and target_chars // _LINE_CUT_TOLERANCE <= len(by_lines) <= target_chars * _LINE_CUT_TOLERANCE
-    ):
-        return by_lines
-    return _shortened_by_chars(
-        content, max(100, len(content) * max_tokens // text_tokens) if text_tokens else target_chars
     )
+    if not cuts_by_characters or lands_near_target:
+        return by_lines
+    sized_chars: Final = max(100, len(content) * max_tokens // text_tokens) if text_tokens else target_chars
+    return _shortened_by_chars(content, _stable_cut_size(sized_chars))
 
 
 def truncate_message(
-    message: dict, max_tokens: int, notes_removed_parts: bool = True, text_tokens: int | None = None
+    message: dict,
+    max_tokens: int,
+    notes_removed_parts: bool = True,
+    text_tokens: int | None = None,
+    cuts_by_characters: bool = True,
 ) -> dict:
     """
     Truncate a message's content to approximately max_tokens by keeping
@@ -176,17 +191,18 @@ def truncate_message(
     Uses line-based splitting to preserve code structure (function
     boundaries, indentation) rather than word-based splitting which
     mangles code, and cuts by characters when lines are too long for it.
-    text_tokens is the text's own token count, which sizes that cut.
+    text_tokens is the text's own token count, which sizes that cut, and
+    cuts_by_characters False keeps the line cut alone.
 
     Used when a message is too large to fit entirely in the budget but
     too relevant to fully stub out.
     """
     content: Final = message.get("content", "")
     if not isinstance(content, list):
-        return {**message, "content": _shortened_text(content, max_tokens, text_tokens)}
+        return {**message, "content": _shortened_text(content, max_tokens, text_tokens, cuts_by_characters)}
 
     text: Final = " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
-    shortened: Final = _shortened_text(text, max_tokens, text_tokens)
+    shortened: Final = _shortened_text(text, max_tokens, text_tokens, cuts_by_characters)
     drops_non_text: Final = notes_removed_parts and any(
         isinstance(p, dict) and p.get("type") != "text" for p in content
     )

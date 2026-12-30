@@ -561,6 +561,60 @@ def test_a_long_line_mixing_dense_and_sparse_text_is_still_cut() -> None:
     assert compressed_tokens < _CUT_TARGET * 3, "sized from the whole line's density, so dense ends land over"
 
 
+def test_a_character_cut_keeps_the_same_bytes_as_the_conversation_grows() -> None:
+    first_turn: Final = [
+        {"role": "user", "content": _ONE_LINE_RECORDS},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "which record shipped"},
+    ]
+    later_turn: Final = [
+        *first_turn,
+        {"role": "assistant", "content": "Record 0 shipped."},
+        {"role": "user", "content": "and which record shipped right after that one?"},
+    ]
+
+    cuts: Final = [
+        str(
+            compress(
+                turn,
+                model="gpt-4o",
+                call_type=CallTypes.completion,
+                compression_trigger=5_000,
+                compression_target=_CUT_TARGET,
+            )["messages"][0]["content"]
+        )
+        for turn in (first_turn, later_turn)
+    ]
+
+    assert _CUT_MARKER.search(cuts[0])
+    assert cuts[0] == cuts[1], "a provider's prompt cache only matches a cut that stays byte-identical"
+
+
+@pytest.mark.parametrize(
+    ("stub_attachments_past_tokens", "cut_by_characters"),
+    [(1_000_000, False), (1_000, True)],
+    ids=["request_fits_the_window", "request_could_overflow"],
+)
+def test_a_route_that_cannot_read_a_cut_back_cuts_a_long_line_only_when_the_request_could_overflow(
+    stub_attachments_past_tokens: int, cut_by_characters: bool
+) -> None:
+    result: Final = compress(
+        [
+            {"role": "user", "content": _ONE_LINE_RECORDS},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "which record shipped"},
+        ],
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=5_000,
+        compression_target=_CUT_TARGET,
+        stub_attachments_past_tokens=stub_attachments_past_tokens,
+        drops_left_out_tool_exchanges=True,
+    )
+
+    assert (result["messages"][0]["content"] != _ONE_LINE_RECORDS) is cut_by_characters
+
+
 def test_a_multi_line_message_is_still_cut_at_line_breaks() -> None:
     head, tail, compressed_tokens = _cut_single_relevant_message(_MANY_SHORT_LINES)
 
@@ -1164,7 +1218,10 @@ def test_session_whose_first_compressed_turn_overshot_the_trigger_drops_thinking
     write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
     turn_one: Final = (
         *_TURN_ONE[:-1],
-        {"role": "user", "content": "Call get_weather for the capital of France. " + "Forecast notes for Paris. " * 400},
+        {
+            "role": "user",
+            "content": "Call get_weather for the capital of France. " + "Forecast notes for Paris. " * 400,
+        },
     )
     first: Final = compress(list(turn_one), model="gpt-4o", compression_trigger=2000, compression_target=1000)
     within_headroom: Final = compress(

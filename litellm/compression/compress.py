@@ -489,6 +489,7 @@ def _select_kept_indices_for_budget(
     tool_exchange_costs: Sequence[tuple[int, int]],
     notes_removed_parts: bool = True,
     kept_whole_for_content: AbstractSet[int] = frozenset(),
+    cuts_by_characters: bool = True,
 ) -> tuple[set[int], dict[int, dict[str, object]]]:
     kept_indices: Final = set(initial_kept_indices)
     current_tokens = sum(
@@ -556,7 +557,11 @@ def _select_kept_indices_for_budget(
             # Too large to fit whole single message, but we have budget — truncate it.
             idx = indices[0]
             truncated = truncate_message(
-                original_messages[idx], remaining, notes_removed_parts=notes_removed_parts, text_tokens=msg_tokens
+                original_messages[idx],
+                remaining,
+                notes_removed_parts=notes_removed_parts,
+                text_tokens=msg_tokens,
+                cuts_by_characters=cuts_by_characters,
             )
             truncated_tokens = token_counter(
                 model=model,
@@ -709,6 +714,15 @@ def _stub_every_tool_result(
 
     empty: Final[_StubbedToolResults] = (frozenset(), MappingProxyType({}))
     return reduce(stub_next, result_indices, empty)[1]
+
+
+def _cuts_by_characters(original_tokens: int, past_tokens: int | None, drops_left_out_tool_exchanges: bool) -> bool:
+    """
+    A character cut on a route that cannot read it back loses the middle for
+    good, so there it runs only once the request could overflow the window,
+    where sending the message whole would fail anyway.
+    """
+    return not drops_left_out_tool_exchanges or (past_tokens is not None and original_tokens > past_tokens)
 
 
 def _stubs_attachments(original_tokens: int, past_tokens: int | None, drops_left_out_tool_exchanges: bool) -> bool:
@@ -1082,6 +1096,9 @@ def compress(
         tool_exchange_costs=tool_exchange_costs,
         notes_removed_parts=not drops_left_out_tool_exchanges,
         kept_whole_for_content=attachments_kept_whole | server_tool_turns,
+        cuts_by_characters=_cuts_by_characters(
+            original_tokens, stub_attachments_past_tokens, drops_left_out_tool_exchanges
+        ),
     )
 
     # Build compressed messages and cache
