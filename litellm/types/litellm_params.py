@@ -253,6 +253,7 @@ class DeploymentOptions:
     order: int | None = None
     tag_regex: Sequence[str] | None = None
     max_file_size_mb: float | None = None
+    image_edit_request_format: str | None = None
     silent_model: str | Sequence[str] | None = None
 
 

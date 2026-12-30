@@ -706,6 +706,7 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     litellm_trace_id: str | None = None
 
     max_file_size_mb: float | None = None
+    image_edit_request_format: str | None = None
 
     # Proxy-wide default rate limits applied to any API key using this deployment
     # when the key does not have a model-specific tpm/rpm limit configured.
