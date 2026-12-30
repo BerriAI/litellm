@@ -623,6 +623,29 @@ def test_fresh_api_key_refreshes_near_expiry_and_saves_before_returning():
     assert http.calls[0][2]["refresh_token"] == "llm_srefresh_old"
 
 
+def test_fresh_api_key_prepares_the_store_before_it_spends_the_refresh_token():
+    """Whatever the store does to get ready for a write is done before the proxy rotates the token, since
+    every step between that rotation and the save is a moment a stop leaves the user with a spent token."""
+    events = []
+
+    def token_endpoint(data, json):
+        events.append("refresh")
+        return _FakeResponse(200, TOKEN_JSON)
+
+    http = _FakeHttp({("POST", f"{BASE}/token"): token_endpoint})
+
+    key = _fresh(
+        STORED,
+        lambda record: events.append("save"),
+        http,
+        now=lambda: 999_950.0,
+        before_refresh=lambda: events.append("prepare"),
+    )
+
+    assert key == "sk-cli-new"
+    assert events == ["prepare", "refresh", "save"]
+
+
 @pytest.mark.parametrize(("seconds_left", "refreshes"), [(200, True), (600, False)])
 def test_fresh_api_key_refreshes_exactly_when_is_cli_token_fresh_stops_calling_the_key_fresh(seconds_left, refreshes):
     """`lite up` and `lite auth print-token` ask `is_cli_token_fresh` and then `fresh_api_key`; a key

@@ -138,7 +138,9 @@ class CliTokenSecret(LiteLLMBaseModel):
     refresh token is one of them: it buys a fresh key from the proxy on demand,
     so leaving it on disk would leave the login readable there. `key` is
     optional because the file can hold a refresh token without one, and moving
-    that into the keychain must not invent a key to go with it.
+    that into the keychain must not invent a key to go with it. `expires_at`
+    travels with the key, because a save stopped after the keychain took it
+    leaves the file describing the key it replaced.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -148,6 +150,7 @@ class CliTokenSecret(LiteLLMBaseModel):
     jwt_token: str = ""
     refresh_token: str | None = None
     timestamp: float = 0.0
+    expires_at: float | None = None
 
 
 CLI_TOKEN_FRESHNESS_BUFFER_SECONDS: Final = 360
@@ -199,15 +202,16 @@ def _load_cli_token(vault: SecretVault) -> CliTokenRecord | None:
     return _resolve_secret(record, vault)
 
 
-def save_cli_token(record: CliTokenRecord, *, vault: SecretVault = SYSTEM_KEYRING) -> SecretSave:
+def save_cli_token(record: CliTokenRecord, *, vault: SecretVault = SYSTEM_KEYRING, renewal: bool = False) -> SecretSave:
+    """`renewal` marks a record that continues the stored login, which the keychain may stage."""
     try:
         with cli_token_lock():
-            return _save_cli_token(record, vault)
+            return _save_cli_token(record, vault, renewal)
     except (OSError, Timeout) as error:
         return CredentialNotSaved(str(error))
 
 
-def _save_cli_token(record: CliTokenRecord, vault: SecretVault) -> SecretSave:
+def _save_cli_token(record: CliTokenRecord, vault: SecretVault, renewal: bool) -> SecretSave:
     """Store a freshly minted credential. Reports where its secret material ended up, and why.
 
     The token file is what makes a keychain-backed credential findable again, and it is also the
@@ -224,7 +228,9 @@ def _save_cli_token(record: CliTokenRecord, vault: SecretVault) -> SecretSave:
     staged: Final = _stage_token_file(_without_secret(stamped))
     if isinstance(staged, CredentialNotSaved):
         return staged
-    outcome: Final = vault.write(_encode_secret(stamped)) if _holds_a_secret(stamped) else SecretStored()
+    outcome: Final = (
+        vault.write(_encode_secret(stamped), renewal=renewal) if _holds_a_secret(stamped) else SecretStored()
+    )
     if isinstance(outcome, SecretStored):
         return outcome if _commit_token_file(staged) else CredentialNotRecorded()
     discard_staged_json(staged)
@@ -539,15 +545,17 @@ def _read_token_file() -> CliTokenRecord | None:
 
 def _resolve_secret(record: CliTokenRecord, vault: SecretVault) -> CliTokenRecord | None:
     match vault.read():
-        case SecretFound(blob=blob):
-            return _apply_vault_secret(record, blob, vault)
+        case SecretFound(blob=blob, staged=staged):
+            return _apply_vault_secret(record, blob, vault, staged=staged)
         case SecretMissing():
             return _migrate_file_secret(record, vault)
         case KeyringNotInstalled() | KeyringDisabled() | KeyringUnreachable():
             return record
 
 
-def _apply_vault_secret(record: CliTokenRecord, blob: str, vault: SecretVault) -> CliTokenRecord | None:
+def _apply_vault_secret(
+    record: CliTokenRecord, blob: str, vault: SecretVault, *, staged: bool = False
+) -> CliTokenRecord | None:
     """Resolve the credential when both stores hold one.
 
     The sign-in each secret came from decides it, because either store can be the stale one. A
@@ -568,6 +576,10 @@ def _apply_vault_secret(record: CliTokenRecord, blob: str, vault: SecretVault) -
     pairs only with that entry, so the next login or logout can still revoke it, while serving it
     would sign an ended login back in and moving the file's secret over it would leave its refresh
     token live with nothing on this machine able to revoke it.
+
+    A secret read from a renewal's staged copy goes back into the live entry, since a `lite logout` from a
+    version before staging deletes only that entry. That write pre-flights the keychain again, since a
+    pre-flight left by a refresh the proxy refused vouches for nothing now.
     """
     if _holds_a_secret(record) and _holds_the_noted_login(blob):
         return record
@@ -575,16 +587,42 @@ def _apply_vault_secret(record: CliTokenRecord, blob: str, vault: SecretVault) -
     if secret is None or (_holds_a_secret(record) and secret.timestamp <= record.timestamp):
         return _migrate_file_secret(_rejoined(record, secret), vault, replacing=secret)
     _scrub_file_secret(record)
-    return record.model_copy(
+    resolved: Final = record.model_copy(
         update=MappingProxyType(
             {
                 "key": secret.key,
                 "jwt_token": secret.jwt_token,
                 "refresh_token": secret.refresh_token,
                 "timestamp": max(secret.timestamp, record.timestamp),
+                "expires_at": _expiry_of_the_later_login(record, secret),
             }
         )
     )
+    if staged:
+        vault.prepare_write()
+        vault.write(blob, renewal=True)
+    if secret.timestamp > record.timestamp:
+        _stamp_the_token_file(resolved)
+    return resolved
+
+
+def _stamp_the_token_file(resolved: CliTokenRecord) -> None:
+    """Bring the token file up to the later login the keychain holds, left by a save stopped before the file.
+
+    A logout that cannot reach the keychain turns the file into the note that pairs with the keychain entry by
+    stamp, so a file still carrying the replaced login's stamp would leave the later refresh token unrevocable.
+    """
+    staged_file: Final = _stage_token_file(_without_secret(resolved))
+    if isinstance(staged_file, CredentialNotSaved):
+        return
+    if not _commit_token_file(staged_file):
+        discard_staged_json(staged_file)
+
+
+def _expiry_of_the_later_login(record: CliTokenRecord, secret: CliTokenSecret) -> float | None:
+    if secret.timestamp > record.timestamp and secret.expires_at is not None:
+        return secret.expires_at
+    return record.expires_at
 
 
 def _rejoined(record: CliTokenRecord, secret: CliTokenSecret | None) -> CliTokenRecord:
@@ -705,6 +743,7 @@ def _encode_secret(record: CliTokenRecord) -> str:
         jwt_token=record.jwt_token,
         refresh_token=record.refresh_token,
         timestamp=record.timestamp,
+        expires_at=record.expires_at,
     ).model_dump_json()
 
 
