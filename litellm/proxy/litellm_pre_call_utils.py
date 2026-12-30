@@ -105,6 +105,7 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
 )
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.ptu_pricing import PTU_MODEL_INFO_FIELDS
 from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call, redacts_no_log_request
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.url_utils import (
@@ -538,9 +539,11 @@ from litellm.types.router import (
 )
 from litellm.types.services import ServiceTypes
 from litellm.types.utils import (
+    ABOVE_THRESHOLD_COST_KEY_PATTERN,
     API_KEY_SECRET_REFERENCE_REJECTION,
     BAGGAGE_METADATA_KEYS_VAR,
     CAPTURE_MESSAGE_CONTENT_VAR,
+    DEPLOYMENT_SCOPED_PRICING_FIELDS,
     EXCLUDED_SERVICES_VAR,
     OTEL_DESTINATION_VARS,
     CustomPricingLiteLLMParams,
@@ -1290,10 +1293,21 @@ _FALLBACK_LIST_KEYS: Final = ("fallbacks", "default_fallbacks", "context_window_
 _CALLER_UNSETTABLE_METADATA_FIELDS: Final = ROUTER_RESERVED_METADATA_FIELDS | frozenset(
     {"standard_logging_guardrail_information", "user_api_end_user_max_budget", "headers", "requester_metadata"}
 )
+_DEPLOYMENT_PRICING_MODEL_INFO_FIELDS: Final = DEPLOYMENT_SCOPED_PRICING_FIELDS | frozenset(
+    {"pricing_provider", *PTU_MODEL_INFO_FIELDS}
+)
 
 
 def _is_proxy_or_router_owned_metadata_key(key: str) -> bool:
     return _is_proxy_owned_metadata_key(key) or key in _CALLER_UNSETTABLE_METADATA_FIELDS
+
+
+def _is_client_price(key: str) -> bool:
+    return key in _CLIENT_PRICING_CONTROL_FIELDS or ABOVE_THRESHOLD_COST_KEY_PATTERN.search(key) is not None
+
+
+def _is_deployment_price(key: str) -> bool:
+    return _is_client_price(key) or key in _DEPLOYMENT_PRICING_MODEL_INFO_FIELDS
 
 
 def _without_system_tags(tags: object) -> object:
@@ -1303,7 +1317,7 @@ def _without_system_tags(tags: object) -> object:
     return [tag for tag in entries if not is_system_tag(tag)]
 
 
-def _caller_settable_metadata(metadata: object) -> object:
+def _caller_settable_metadata(metadata: object, keeps_pricing: bool) -> object:
     fields: Final = as_str_mapping(metadata)
     if fields is None:
         return metadata
@@ -1311,43 +1325,56 @@ def _caller_settable_metadata(metadata: object) -> object:
         key: _without_system_tags(value) if key == "tags" else value
         for key, value in fields.items()
         if not _is_proxy_or_router_owned_metadata_key(key)
+        and (keeps_pricing or key not in _CLIENT_PRICING_METADATA_FIELDS)
     }
 
 
-def _fallbacks_without_target_metadata(fallbacks: object, depth: int = 0) -> object:
+def _fallbacks_without_target_metadata(fallbacks: object, keeps_pricing: bool, depth: int = 0) -> object:
     entries: Final = as_object_list(fallbacks)
     if entries is None:
         return fallbacks
     if depth > 2 * litellm.ROUTER_MAX_FALLBACKS:
         return []
-    return [_fallback_entry_without_target_metadata(entry, depth) for entry in entries]
+    return [_fallback_entry_without_target_metadata(entry, keeps_pricing, depth) for entry in entries]
 
 
-def _fallback_entry_without_target_metadata(entry: object, depth: int) -> object:
+def _fallback_entry_without_target_metadata(entry: object, keeps_pricing: bool, depth: int) -> object:
     fields: Final = as_str_mapping(entry)
     if fields is None:
         return entry
     if isinstance(fields.get("model"), str):
         return {
-            key: _fallbacks_without_target_metadata(value, depth + 1) if key in _FALLBACK_LIST_KEYS else value
+            key: _fallbacks_without_target_metadata(value, keeps_pricing, depth + 1)
+            if key in _FALLBACK_LIST_KEYS
+            else value
             for key, value in fields.items()
-            if key not in _METADATA_SLOTS
+            if key not in _METADATA_SLOTS and (keeps_pricing or not _is_client_price(key))
         }
     return {
-        key: value if as_object_list(value) is None else _fallbacks_without_target_metadata(value, depth + 1)
+        key: value
+        if as_object_list(value) is None
+        else _fallbacks_without_target_metadata(value, keeps_pricing, depth + 1)
         for key, value in fields.items()
         if key not in _METADATA_SLOTS or as_object_list(value) is not None
     }
 
 
-def _caller_settable_param(key: str, value: object) -> object:
+def _caller_settable_param(key: str, value: object, keeps_pricing: bool) -> object:
     if key in _METADATA_SLOTS:
-        return _caller_settable_metadata(value)
+        return _caller_settable_metadata(value, keeps_pricing)
     if key == "tags":
         return _without_system_tags(value)
     if key in _FALLBACK_LIST_KEYS:
-        return _fallbacks_without_target_metadata(value)
+        return _fallbacks_without_target_metadata(value, keeps_pricing)
     return value
+
+
+def _caller_settable_params(params: Mapping[str, object], keeps_pricing: bool) -> Mapping[str, object]:
+    return {
+        key: _caller_settable_param(key, value, keeps_pricing)
+        for key, value in params.items()
+        if keeps_pricing or not _is_client_price(key)
+    }
 
 
 def _with_litellm_metadata_under_metadata(params: Mapping[str, object]) -> Mapping[str, object]:
@@ -1362,51 +1389,76 @@ def _with_litellm_metadata_under_metadata(params: Mapping[str, object]) -> Mappi
     return {**{key: value for key, value in params.items() if key != "litellm_metadata"}, "metadata": merged}
 
 
-def _default_params_without_proxy_owned_metadata(default_params: object) -> object:
+def _default_params_without_proxy_owned_metadata(default_params: object, keeps_pricing: bool) -> object:
     params: Final = as_str_mapping(default_params)
     if params is None:
         return default_params
-    return {
-        key: _caller_settable_param(key, value) for key, value in _with_litellm_metadata_under_metadata(params).items()
-    }
+    return _caller_settable_params(_with_litellm_metadata_under_metadata(params), keeps_pricing)
 
 
-def _deployment_without_proxy_owned_metadata(deployment: object) -> object:
+def _model_info_without_prices(model_info: object) -> object:
+    fields: Final = as_str_mapping(model_info)
+    if fields is None:
+        return model_info
+    return {key: value for key, value in fields.items() if not _is_deployment_price(key)}
+
+
+def _deployment_without_proxy_owned_metadata(deployment: object, keeps_pricing: bool) -> object:
     fields: Final = as_str_mapping(deployment)
     params: Final = as_str_mapping(fields.get("litellm_params")) if fields is not None else None
     if fields is None or params is None:
         return deployment
-    return {
+    cleaned: Final = {
         **fields,
-        "litellm_params": {
-            key: _caller_settable_param(key, value) for key, value in params.items() if key != "litellm_metadata"
-        },
+        "litellm_params": _caller_settable_params(
+            {key: value for key, value in params.items() if key != "litellm_metadata"}, keeps_pricing
+        ),
     }
+    if keeps_pricing or "model_info" not in fields:
+        return cleaned
+    return {**cleaned, "model_info": _model_info_without_prices(fields["model_info"])}
 
 
-def _user_config_entry_without_proxy_owned_metadata(key: str, value: object) -> object:
+def _search_tool_without_prices(search_tool: object) -> object:
+    fields: Final = as_str_mapping(search_tool)
+    params: Final = as_str_mapping(fields.get("litellm_params")) if fields is not None else None
+    if fields is None or params is None:
+        return search_tool
+    return {**fields, "litellm_params": {key: value for key, value in params.items() if not _is_client_price(key)}}
+
+
+def _user_config_entry_without_proxy_owned_metadata(key: str, value: object, keeps_pricing: bool) -> object:
     if key == "default_litellm_params":
-        return _default_params_without_proxy_owned_metadata(value)
+        return _default_params_without_proxy_owned_metadata(value, keeps_pricing)
     if key in _FALLBACK_LIST_KEYS:
-        return _fallbacks_without_target_metadata(value)
-    deployments: Final = as_object_list(value) if key == "model_list" else None
-    if deployments is None:
+        return _fallbacks_without_target_metadata(value, keeps_pricing)
+    entries: Final = as_object_list(value) if key in ("model_list", "search_tools") else None
+    if entries is None:
         return value
-    return [_deployment_without_proxy_owned_metadata(deployment) for deployment in deployments]
+    if key == "model_list":
+        return [_deployment_without_proxy_owned_metadata(deployment, keeps_pricing) for deployment in entries]
+    return entries if keeps_pricing else [_search_tool_without_prices(search_tool) for search_tool in entries]
 
 
-def user_config_without_proxy_owned_metadata(user_config: object) -> Mapping[str, object] | None:
+def caller_settable_user_config(user_config: object, user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object] | None:
     """The router fills request metadata from a client ``user_config``'s defaults, deployments and fallback targets
     after the request's own metadata strip, so the names, guardrail results and system tags that strip drops are
     dropped from those slots too. A default ``litellm_metadata`` folds under the default ``metadata`` as the request's
     own does. A deployment's ``litellm_metadata`` is dropped and its ``metadata`` filtered, since the former reaches
     nothing but a second logging bucket. A fallback target's metadata is dropped, since it replaces the request's own.
     Like the auth check's walk, an entry with a string ``model`` is a target and any other entry also maps groups to
-    nested target lists through its list values."""
+    nested target lists through its list values.
+
+    The router also bills the call at the prices these slots set (a deployment's or search tool's own price, its
+    ``model_info`` rates and ``base_model``, a default or fallback target price), so unless the key or team allows
+    client pricing they are dropped like the request's own pricing fields."""
     fields: Final = as_str_mapping(user_config)
     if fields is None:
         return None
-    return {key: _user_config_entry_without_proxy_owned_metadata(key, value) for key, value in fields.items()}
+    keeps_pricing: Final = _key_or_team_allows_client_pricing_override(user_api_key_dict)
+    return {
+        key: _user_config_entry_without_proxy_owned_metadata(key, value, keeps_pricing) for key, value in fields.items()
+    }
 
 
 def get_metadata_variable_name(request: Request, data: Mapping[str, object] | None = None) -> str:
@@ -4258,8 +4310,8 @@ async def add_litellm_data_to_request(
             data[field] = price  # rebind-ok: data is an out-param
     strip_client_guardrail_information(data)
     _strip_router_reserved_metadata(data)
-    sanitized_user_config: Final = user_config_without_proxy_owned_metadata(
-        _DECODED_JSON.validate_python(data["user_config"]) if "user_config" in data else None
+    sanitized_user_config: Final = caller_settable_user_config(
+        _DECODED_JSON.validate_python(data["user_config"]) if "user_config" in data else None, user_api_key_dict
     )
     if sanitized_user_config is not None:
         data["user_config"] = sanitized_user_config  # rebind-ok: data is an out-param
