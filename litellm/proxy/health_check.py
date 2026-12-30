@@ -1,6 +1,7 @@
 # This file runs a health check for the LLM, used on litellm/proxy
 
 import asyncio
+import functools
 import hashlib
 import logging
 import random
@@ -30,7 +31,9 @@ from litellm.constants import (
     BACKGROUND_HEALTH_CHECK_MAX_TOKENS_REASONING,
     DEFAULT_HEALTH_CHECK_PROMPT,
     HEALTH_CHECK_TIMEOUT_SECONDS,
+    RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE,
 )
+from litellm.exceptions import ModelNotMappedError
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.health_check_helpers import (
     bills_per_generated_clip,
@@ -38,8 +41,9 @@ from litellm.litellm_core_utils.health_check_helpers import (
     default_health_check_mode,
     interactions_health_check_mode,
     provider_family_health_check_mode,
+    wildcard_serves_only_models_priced_per_clip,
 )
-from litellm.litellm_core_utils.model_cost_table import VersionCached
+from litellm.litellm_core_utils.model_cost_table import ModelCostVersion, VersionCached, model_cost_version
 from litellm.litellm_core_utils.routing_common_utils import deployment_model_id_pin, is_model_capability_field
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     StrategyRouterDependency,
@@ -47,7 +51,7 @@ from litellm.router_strategy.auto_router.auto_router_model_naming import (
     strategy_router_dependencies,
 )
 from litellm.types.utils import secret_bearing_wif_litellm_params, server_owned_wif_litellm_params
-from litellm.utils import get_model_info_helper
+from litellm.utils import get_catalog_model_info
 
 # Provider routing and server-owned federation or OAuth token-exchange fields. Allowed for proxy
 # admins so they can see which region/version a deployment is checking and which identity it uses;
@@ -119,8 +123,14 @@ def _model_info_mode(model: str) -> str | None:
     return litellm.get_model_info(model=model).get("mode")
 
 
-def _catalog_mode(model: str) -> str | None:
-    return get_model_info_helper(model=model, catalog_only=True).get("mode")
+def _uncached_catalog_mode(model: str) -> str | None:
+    try:
+        return get_catalog_model_info(model).get("mode")
+    except ModelNotMappedError:
+        return None
+
+
+_catalog_mode: Final = VersionCached(_uncached_catalog_mode, maxsize=RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE)
 
 
 def resolve_health_check_mode(
@@ -201,10 +211,18 @@ def _health_check_requires_audio_output(
     base_model: Final = model_info.get("base_model") or probe_params.get("base_model")
     checked_model: Final = base_model if isinstance(base_model, str) and model == deployment_model else model
     checked_model_prefix: Final = checked_model.partition("/")[0]
-    return litellm.supports_audio_output(
-        model=checked_model,
-        custom_llm_provider=checked_model_prefix if checked_model_prefix in _AUDIO_OUTPUT_PROBE_PROVIDERS else provider,
+    return _supports_audio_output(
+        checked_model, checked_model_prefix if checked_model_prefix in _AUDIO_OUTPUT_PROBE_PROVIDERS else provider
     )
+
+
+def _uncached_supports_audio_output(model: str, custom_llm_provider: str) -> bool:
+    return litellm.supports_audio_output(model=model, custom_llm_provider=custom_llm_provider)
+
+
+_supports_audio_output: Final = VersionCached(
+    _uncached_supports_audio_output, maxsize=RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE
+)
 
 
 def _health_check_audio_output_params(
@@ -370,8 +388,8 @@ def _str_key_mapping(value: object) -> Mapping[str, object]:
     return _DEPLOYMENT_ADAPTER.validate_python(value) if isinstance(value, Mapping) else MappingProxyType({})
 
 
-def _fallback_probe_mode(probe_params: Mapping[str, object]) -> str | None:
-    """The mode `litellm.ahealth_check` picks for these probe params when the caller passes none."""
+def _resolved_probe_model(probe_params: Mapping[str, object]) -> tuple[str, str, str] | None:
+    """The requested model, the model and the provider `litellm.ahealth_check` resolves these probe params to."""
     provider: Final = probe_params.get("custom_llm_provider")
     api_base: Final = probe_params.get("api_base")
     api_key: Final = probe_params.get("api_key")
@@ -385,9 +403,25 @@ def _fallback_probe_mode(probe_params: Mapping[str, object]) -> str | None:
         )
     except (ValidationError, litellm.BadRequestError):
         return None
+    return model, resolved_model, custom_llm_provider
+
+
+def _fallback_probe_mode(probe_params: Mapping[str, object]) -> str | None:
+    """The mode `litellm.ahealth_check` picks for these probe params when the caller passes none."""
+    resolved: Final = _resolved_probe_model(probe_params)
+    if resolved is None:
+        return None
+    model, resolved_model, custom_llm_provider = resolved
     return default_health_check_mode(
         requested_model=model, model=resolved_model, custom_llm_provider=custom_llm_provider
     )
+
+
+def _wildcard_probe_serves_only_clips(probe_params: Mapping[str, object]) -> bool:
+    resolved: Final = _resolved_probe_model(probe_params)
+    if resolved is None or "*" not in resolved[1]:
+        return False
+    return wildcard_serves_only_models_priced_per_clip(resolved[1], resolved[2])
 
 
 def _priced_per_generated_clip(probe_params: Mapping[str, object]) -> bool:
@@ -415,30 +449,29 @@ def _probe_generates_billed_media(model_info: Mapping[str, object], litellm_para
     if not isinstance(litellm_params.get("model"), str):
         return False
     probe_params: Final = _offline_probe_params(model_info, litellm_params, mode)
-    return (mode is None and _fallback_probe_mode(probe_params) in _BILLED_MEDIA_GENERATION_MODES) or (
-        _priced_per_generated_clip(probe_params)
+    return (
+        (mode is None and _fallback_probe_mode(probe_params) in _BILLED_MEDIA_GENERATION_MODES)
+        or _priced_per_generated_clip(probe_params)
+        or _wildcard_probe_serves_only_clips(probe_params)
     )
 
 
 @dataclass(frozen=True, slots=True)
 class _ProbeTarget:
     digest: str
+    cost_map_version: ModelCostVersion
     model_info: object = field(compare=False, hash=False)
     litellm_params: object = field(compare=False, hash=False)
 
 
+@functools.lru_cache(maxsize=_BILLED_MEDIA_RULE_CACHE_SIZE)
 def _target_generates_billed_media(target: _ProbeTarget) -> bool:
     return _probe_generates_billed_media(_str_key_mapping(target.model_info), _str_key_mapping(target.litellm_params))
 
 
-_cached_target_generates_billed_media: Final = VersionCached(
-    _target_generates_billed_media, maxsize=_BILLED_MEDIA_RULE_CACHE_SIZE
-)
-
-
 def _deployment_generates_billed_media(model_info: object, litellm_params: object) -> bool:
     digest: Final = hashlib.sha256(repr((model_info, litellm_params)).encode()).hexdigest()
-    return _cached_target_generates_billed_media(_ProbeTarget(digest, model_info, litellm_params))
+    return _target_generates_billed_media(_ProbeTarget(digest, model_cost_version(), model_info, litellm_params))
 
 
 def _disable_background_flag(deployment: Mapping[str, object]) -> object:

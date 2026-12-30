@@ -188,8 +188,7 @@ def _is_route_segment(custom_llm_provider: str, segment: str, model_after_segmen
     return base_model is not None and not base_model.startswith(f"{segment}/")
 
 
-def wildcard_health_check_models(wildcard: str, custom_llm_provider: str) -> tuple[str, ...]:
-    from litellm.litellm_core_utils.llm_request_utils import rank_chat_models_from_llm_provider
+def _wildcard_route(wildcard: str, custom_llm_provider: str) -> tuple[str, str, re.Pattern[str]]:
     from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 
     provider_prefix: Final = f"{custom_llm_provider}/"
@@ -204,6 +203,25 @@ def wildcard_health_check_models(wildcard: str, custom_llm_provider: str) -> tup
     )
     route_prefix: Final = "".join(f"{segments[segment_index]}/" for segment_index in route_segments)
     model_regex: Final = re.compile(PatternMatchRouter().pattern_to_regex("/".join(segments[len(route_segments) :])))
+    return provider_prefix, route_prefix, model_regex
+
+
+def wildcard_serves_only_models_priced_per_clip(wildcard: str, custom_llm_provider: str) -> bool:
+    from litellm.litellm_core_utils.llm_request_utils import rank_chat_models_from_llm_provider
+
+    provider_prefix, _, model_regex = _wildcard_route(wildcard, custom_llm_provider)
+    served: Final = tuple(
+        ranked_model.model
+        for ranked_model in rank_chat_models_from_llm_provider(custom_llm_provider)
+        if model_regex.fullmatch(ranked_model.model.removeprefix(provider_prefix))
+    )
+    return bool(served) and all(_priced_per_generated_clip(model, custom_llm_provider) for model in served)
+
+
+def wildcard_health_check_models(wildcard: str, custom_llm_provider: str) -> tuple[str, ...]:
+    from litellm.litellm_core_utils.llm_request_utils import rank_chat_models_from_llm_provider
+
+    provider_prefix, route_prefix, model_regex = _wildcard_route(wildcard, custom_llm_provider)
     ranked_model_ids: Final = tuple(
         (ranked_model.model.removeprefix(provider_prefix), ranked_model)
         for ranked_model in rank_chat_models_from_llm_provider(custom_llm_provider)

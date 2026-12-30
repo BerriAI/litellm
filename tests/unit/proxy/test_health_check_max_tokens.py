@@ -1335,6 +1335,29 @@ def test_only_a_real_false_opts_a_media_deployment_back_into_checks(flag: object
     assert hc_module._health_check_eligible([deployment], skip_disabled=False) == ((deployment,) if checked else ())
 
 
+def test_a_wildcard_that_serves_only_models_priced_per_clip_is_skipped(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    clip_row: Final = {"litellm_provider": "gemini", "mode": "chat", "max_tokens": 1024, "output_cost_per_image": 0.1}
+    litellm.register_model(
+        {
+            "gemini/zz-clip-a": clip_row,
+            "gemini/zz-clip-b": clip_row,
+            "gemini/zz-chat": {
+                "litellm_provider": "gemini",
+                "mode": "chat",
+                "max_tokens": 1024,
+                "input_cost_per_token": 1e-7,
+                "output_cost_per_token": 1e-7,
+            },
+        }
+    )
+    monkeypatch.setitem(litellm.models_by_provider, "gemini", ["gemini/zz-clip-a", "gemini/zz-clip-b", "gemini/zz-chat"])
+    clips_only: Final = {"litellm_params": {"model": "gemini/zz-clip-*"}, "model_info": {"id": "clips-only"}}
+    mixed: Final = {"litellm_params": {"model": "gemini/zz-*"}, "model_info": {"id": "mixed"}}
+
+    assert hc_module.billed_media_model_ids((clips_only, mixed)) == ("clips-only",)
+
+
 def test_the_skip_follows_a_cost_map_row_that_changes_after_a_check(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
     deployment: Final = {"litellm_params": {"model": "openai/health-skip-repriced"}, "model_info": {"id": "repriced"}}
