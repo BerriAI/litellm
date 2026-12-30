@@ -14,7 +14,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/cva.config";
-import type { Role } from "@/lib/http/rolesPaths";
+import type { Role } from "@/app/(dashboard)/hooks/roles/types";
 
 import { roleAreas } from "./permissionAreas";
 

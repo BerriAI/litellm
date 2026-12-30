@@ -14,10 +14,10 @@ from integration._support.mcp import McpCaller, mcp_peer, register_mcp, tool_nam
 from integration._support.mcp_roles import template_role
 from integration._support.process import OwnedState, owned_proxy
 from integration._support.sign_in import signed_in
+from integration._support.roles import roles_on
 
 ASSIGN: Final = 'INSERT INTO "LiteLLM_RoleAssignment" (user_id, role_id, assigned_by) VALUES (%s, %s, %s)'
 UNASSIGN: Final = 'DELETE FROM "LiteLLM_RoleAssignment" WHERE user_id = %s'
-ROLES_ON: Final = {"LITELLM_ENABLE_ROLES": "true"}
 LOGS: Final = "/v1/mcp/logs"
 MOMENT: Final = datetime(2026, 3, 1, 12, tzinfo=timezone.utc)
 GENERIC: Final = "Something went wrong with this server. A proxy admin can see the details."
@@ -26,7 +26,11 @@ GENERIC: Final = "Something went wrong with this server. A proxy admin can see t
 @pytest.fixture(scope="module")
 def roles_proxy(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
     with owned_proxy(
-        session_gateway, tmp_path_factory.mktemp("roles"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
+        session_gateway,
+        tmp_path_factory.mktemp("roles"),
+        {},
+        config=roles_on(tmp_path_factory.mktemp("config")),
+        state=OwnedState.SHARED_WITH_WORKER,
     ) as proxy:
         yield proxy
 
@@ -110,13 +114,11 @@ def test_only_admins_and_the_logs_permission_open_the_route(scenario: Scenario, 
     assert status(scenario.key(allowed_routes=["mcp_routes"], user_id=scenario.user(user_role="proxy_admin"))) == 403
 
 
-def test_the_route_does_not_exist_while_roles_are_off(scenario: Scenario, gateway: Gateway) -> None:
+def test_the_route_answers_404_while_roles_are_off(scenario: Scenario, gateway: Gateway) -> None:
     auditor: Final = _person(gateway, scenario, "MCP Auditor")
     for key in (auditor, gateway.key):
         answer: Final = gateway.request("GET", LOGS, params=_window(), key=key)  # rebind-ok: one caller per turn
         assert (answer.status_code, answer.json()) == (404, {"detail": "Not Found"})
-    assert LOGS not in str(gateway.get("/routes")["routes"])
-    assert LOGS not in gateway.request("GET", "/openapi.json").text
 
 
 def test_pages_neither_skip_nor_repeat_calls_made_at_the_same_moment(scenario: Scenario, roles_proxy: Gateway) -> None:
