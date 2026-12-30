@@ -35,7 +35,7 @@ from litellm.router_strategy.least_busy import (
     release_started_attempt,
     release_unstarted_picks,
 )
-from litellm.router_strategy.least_busy_picks import Candidate
+from litellm.router_strategy.least_busy_picks import Candidate, SharedCounts
 from litellm.types.utils import CallTypes, ModelResponse
 
 GROUP: Final = "least-busy-group"
@@ -366,6 +366,35 @@ def test_a_start_redis_refuses_still_counts_the_request_on_its_own_worker() -> N
     worker.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-a", "call-1"))
 
     assert worker.get_available_deployments(GROUP, HEALTHY, reserve=True, call_id="call-2") is DEPLOYMENT_B
+
+
+class AnswersWithCountsWhileRefusingWrites(RefusingWrites):
+    """Redis refuses writes, so a pick answers with the counters it read, while this worker starts a call that
+    Redis never counts."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.while_picking: Callable[[], None] = lambda: None
+
+    async def async_pick(  # pyright: ignore[reportIncompatibleMethodOverride]  # a refused pick answers with counts
+        self, candidates: Sequence[Candidate], counter_keys: Sequence[str], token: str
+    ) -> SharedCounts:
+        read: Final = SharedCounts(tuple(candidate.floor for candidate in candidates))
+        await asyncio.sleep(0)
+        self.while_picking()
+        return read
+
+
+@pytest.mark.asyncio
+async def test_a_pick_answered_with_shared_counts_counts_a_call_this_worker_started_meanwhile() -> None:
+    shared: Final = AnswersWithCountsWhileRefusingWrites()
+    worker: Final = _worker(shared)
+    assert await worker.async_get_available_deployments(GROUP, HEALTHY, reserve=True, call_id="call-1") is DEPLOYMENT_A
+    shared.while_picking = lambda: worker.log_pre_api_call(
+        model="m", messages=[], kwargs=_call_kwargs("dep-a", "call-1")
+    )
+
+    assert await worker.async_get_available_deployments(GROUP, HEALTHY, reserve=True, call_id="call-2") is DEPLOYMENT_B
 
 
 def test_a_pick_redis_refuses_to_drop_ends_its_request_without_an_error() -> None:

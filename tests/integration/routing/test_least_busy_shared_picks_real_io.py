@@ -474,6 +474,30 @@ class RefusesOneScript(RedisCache):
         return super().run_sync_script(script, keys, args)
 
 
+class CountsScripts(RedisCache):
+    """Records how many keys each script names, and holds each script a moment so concurrent picks overlap."""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self.keys_per_script: list[int] = []
+
+    async def async_run_script(self, script: str, keys: Sequence[str], args: Sequence[str | int]) -> object:
+        self.keys_per_script.append(len(keys))
+        await asyncio.sleep(0.05)
+        return await super().async_run_script(script, keys, args)
+
+
+async def test_concurrent_first_picks_share_one_probe(redis_server: OwnedRedis) -> None:
+    redis: Final = CountsScripts(host=redis_server.host, port=redis_server.port)
+    picks: Final = RedisPicks(redis)
+    counters: Final = _counters("ab")
+
+    picked: Final = await asyncio.gather(*(picks.async_pick(_IDLE, counters, _token()) for _ in range(8)))
+
+    assert sorted(picked) == [0, 0, 0, 0, 1, 1, 1, 1]
+    assert redis.keys_per_script.count(16) == 1
+
+
 class _Clock:
     def __init__(self) -> None:
         self.now = 0.0

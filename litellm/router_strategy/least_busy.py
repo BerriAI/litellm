@@ -556,7 +556,12 @@ class LeastBusyLoggingHandler(CustomLogger):
             return None
         with _RESERVATIONS_LOCK:
             now: Final = self._clock()
-            counts: Final = self._this_workers_counts(keys) if shared_counts is None else shared_counts.counts
+            own: Final = self._this_workers_counts(keys)
+            counts: Final = (
+                own
+                if shared_counts is None
+                else tuple(max(mine, shared) for mine, shared in zip(own, shared_counts.counts, strict=True))
+            )
             live: Final = tuple(self._live_reservations(deployment_id, now) for deployment_id in deployment_ids)
             index: Final = _least_busy_index(tuple(count + len(r) for count, r in zip(counts, live, strict=True)))
             if reserve:

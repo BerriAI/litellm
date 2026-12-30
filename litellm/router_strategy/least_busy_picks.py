@@ -1,6 +1,7 @@
 import asyncio
 import functools
 import re
+import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
@@ -260,7 +261,8 @@ class RedisPicks:
     or a Redis proxy answers it with an error, after which this store splits for ``rejoin_after`` seconds before
     it tries the one call again, since a proxy's error may pass. A proxy that sends a script to its first key's
     server without checking the others answers no error, so before its first one-call pick the store writes probe
-    keys one command each and runs one script that must find them all. Every script runs with EVAL, since such a
+    keys one command each and runs one script that must find them all, one probe for every pick waiting on it.
+    Every script runs with EVAL, since such a
     proxy may close the connection on SCRIPT LOAD. When some are missing the keys are spread over servers, so the
     store splits, and when probe keys sharing the picks' hash tag are spread too, it shares no picks for
     ``rejoin_after`` seconds and answers with the counters' totals. A refusal Redis gives every worker for a while,
@@ -273,6 +275,8 @@ class RedisPicks:
         "_cluster",
         "_joined_from",
         "_one_server",
+        "_probe_lock",
+        "_probing",
         "_spread_until",
         "redis",
         "rejoin_after",
@@ -294,6 +298,8 @@ class RedisPicks:
         self._joined_from = 0.0
         self._one_server = False
         self._spread_until = 0.0
+        self._probe_lock: Final = threading.Lock()
+        self._probing: asyncio.Task[bool] | None = None
 
     def _joins(self) -> bool:
         return not self._cluster and self._clock() >= self._joined_from
@@ -312,23 +318,39 @@ class RedisPicks:
         )
         return await async_outcome(self.redis.async_run_script(_ONE_SERVER_SCRIPT, keys, ()))
 
+    def _probe_due(self) -> bool:
+        return self._joins() and not self._one_server
+
     def _joins_on_one_server(self) -> bool:
-        if not self._joins():
+        if not self._probe_due():
+            return self._joins()
+        with self._probe_lock:
+            if not self._probe_due():
+                return self._joins()
+            probed: Final = self._probe(_one_server_probe_keys())
+            if self._settle_probe(probed):
+                return True
+            if not _refused_across_slots(probed):
+                self._settle_tagged_probe(self._probe(_tagged_probe_keys()))
             return False
-        if self._one_server:
-            return True
-        probed: Final = self._probe(_one_server_probe_keys())
-        if self._settle_probe(probed):
-            return True
-        if not _refused_across_slots(probed):
-            self._settle_tagged_probe(self._probe(_tagged_probe_keys()))
-        return False
 
     async def _async_joins_on_one_server(self) -> bool:
-        if not self._joins():
-            return False
-        if self._one_server:
-            return True
+        if not self._probe_due():
+            return self._joins()
+        running: Final = self._probing
+        loop: Final = asyncio.get_running_loop()
+        probing: Final = (
+            running
+            if running is not None and not running.done() and running.get_loop() is loop
+            else self._start_probing(loop)
+        )
+        return await asyncio.shield(probing)
+
+    def _start_probing(self, loop: asyncio.AbstractEventLoop) -> "asyncio.Task[bool]":
+        self._probing = loop.create_task(self._async_probe_once())
+        return self._probing
+
+    async def _async_probe_once(self) -> bool:
         probed: Final = await self._async_probe(_one_server_probe_keys())
         if self._settle_probe(probed):
             return True
