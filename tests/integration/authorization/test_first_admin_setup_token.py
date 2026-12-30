@@ -1,3 +1,4 @@
+import hashlib
 import re
 import uuid
 from collections.abc import Iterator
@@ -11,7 +12,7 @@ import yaml
 from pydantic import JsonValue, TypeAdapter
 
 from tests.integration._support.client import Gateway, string_value
-from tests.integration._support.database import scratch_database
+from tests.integration._support.database import scratch_database, write_rows
 from tests.integration._support.process import owned_proxy_process
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
@@ -36,7 +37,7 @@ def _config(directory: Path) -> Path:
 
 @contextmanager
 def _proxy_without_master_key(
-    gateway: Gateway, directory: Path, database_url: str
+    gateway: Gateway, directory: Path, database_url: str, workers: int = 2
 ) -> Iterator[tuple[Gateway, frozenset[str]]]:
     with owned_proxy_process(
         gateway,
@@ -44,7 +45,7 @@ def _proxy_without_master_key(
         {"DATABASE_URL": database_url},
         config=_config(directory),
         remove_environment=_REMOVED,
-        workers=2,
+        workers=workers,
     ) as owned:
         yield owned.gateway, frozenset(_TOKEN.findall(owned.log.read_text()))
 
@@ -84,6 +85,36 @@ def test_the_setup_token_creates_one_first_admin_and_then_stops_working(gateway:
     assert reused == 410
     assert after_admin == frozenset()
     assert after_restart == 410
+
+
+def test_claiming_an_existing_cached_user_makes_its_new_key_an_admin_key_at_once(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    user_id: Final = f"integration-existing-user-{uuid.uuid4().hex}"
+    user_key: Final = f"sk-integration-{uuid.uuid4().hex}"
+    with scratch_database() as database_url:
+        with _proxy_without_master_key(gateway, tmp_path, database_url, workers=1) as (proxy, boot):
+            write_rows(
+                'INSERT INTO "LiteLLM_UserTable" (user_id, user_role) VALUES (%s, %s)',
+                (user_id, "internal_user"),
+                database_url=database_url,
+            )
+            write_rows(
+                'INSERT INTO "LiteLLM_VerificationToken" (token, user_id) VALUES (%s, %s)',
+                (hashlib.sha256(user_key.encode()).hexdigest(), user_id),
+                database_url=database_url,
+            )
+            as_user: Final = proxy.request("GET", "/user/info", params={"user_id": user_id}, key=user_key).status_code
+            (token,) = boot
+            claimed: Final = _claim(proxy, token, user_id)
+            admin_key: Final = string_value(_JSON_OBJECT.validate_json(claimed.content)["key"])
+            created: Final = proxy.request(
+                "POST", "/user/new", {"user_id": f"integration-made-by-admin-{uuid.uuid4().hex}"}, key=admin_key
+            ).status_code
+
+    assert as_user == 200
+    assert claimed.status_code == 200
+    assert created == 200
 
 
 def test_the_setup_route_is_not_found_on_a_proxy_with_a_master_key(gateway: Gateway) -> None:

@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from litellm.constants import LENGTH_OF_LITELLM_GENERATED_KEY
 from litellm.proxy.auth.auth_utils import abbreviate_api_key
 from litellm.proxy.auth.master_key_boot_check import master_key_disabled_at_load
+from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper, encrypt_value_helper
 from litellm.repositories.config_repository import CONFIG_PARAM_LOCK_SQL
 from litellm.types.proxy.auth.user_api_key_auth import hash_token
@@ -74,7 +75,8 @@ def _banner(token: str) -> str:
         f"\n{rule}\n"
         "The master key is disabled and this proxy has no proxy admin yet. Create the first one with this\n"
         "one-time setup token. It stops working once it is used or a proxy admin exists.\n\n"
-        f"    curl -X POST <proxy url>{FIRST_ADMIN_ROUTE} -H 'Content-Type: application/json' -d '{body}'\n"
+        f"    curl -X POST <proxy url>{FIRST_ADMIN_ROUTE} -H 'Content-Type: application/json' -d '{body}'\n\n"
+        "On a split deployment, send it to the backend that serves the Admin UI, not the gateway.\n"
         f"{rule}\n"
     )
 
@@ -164,7 +166,7 @@ async def create_first_admin(data: FirstAdminRequest) -> FirstAdminResponse:
     Answers only when `general_settings.disable_master_key` is on. The token works once, and stops working as soon
     as any proxy admin exists. Leave out `user_id` to get a generated one.
     """
-    from litellm.proxy.proxy_server import prisma_client
+    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
 
     if not master_key_disabled_at_load():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
@@ -176,6 +178,7 @@ async def create_first_admin(data: FirstAdminRequest) -> FirstAdminResponse:
     outcome: Final = await _claim(prisma_client, data)
     match outcome:
         case FirstAdminResponse():
+            await evict_and_broadcast(cache_keys=(outcome.user_id,), user_api_key_cache=user_api_key_cache)
             return outcome
         case _Refusal.INVALID:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=outcome.value)
