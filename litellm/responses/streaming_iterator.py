@@ -57,15 +57,16 @@ from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     attribute_or_none,
     callable_of,
+    carried_upstream_usage_cost,
     error_status_code,
     get_provider_response_headers_from_hidden_params,
     int_of,
     process_response_headers,
-    provider_reported_usage_cost,
     require_attributes,
     set_item,
     set_response_cost_in_hidden_params,
     stamp_litellm_bill_on_usage,
+    upstream_usage_cost,
 )
 from litellm.litellm_core_utils.exception_mapping_utils import mapped_stream_exception, with_deployment_debug_info
 from litellm.litellm_core_utils.hidden_params import served_from_cache
@@ -1413,6 +1414,11 @@ class BaseResponsesAPIStreamingIterator:
                 **self._relayed_search_tool_usage(),
             }
         )
+        if reported is not None:
+            partial.hidden_params = {
+                **partial.hidden_params,
+                **carried_upstream_usage_cost(getattr(self.completed_response, "response", None)),
+            }
         stamp_responses_usage_cost(partial, self.logging_obj, self._raw_response_headers)
         return ResponseIncompleteEvent(type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE, response=partial)
 
@@ -2483,11 +2489,9 @@ def stamp_responses_usage_cost(
         update={"usage": ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage_obj)}
     )
     custom_llm_provider: Final = logging_obj.model_call_details.get("custom_llm_provider")
-    reported: Final = provider_reported_usage_cost(usage_obj, custom_llm_provider)
+    reported: Final = upstream_usage_cost(response_obj, usage_obj, custom_llm_provider)
     billed_through_usage: Final = (
-        reported is not None
-        and custom_llm_provider not in PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS
-        and not served_from_cache(response_obj)
+        custom_llm_provider not in PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS and not served_from_cache(response_obj)
     )
     priced.hidden_params = {
         **({"headers": {**provider_headers}} if provider_headers else {}),

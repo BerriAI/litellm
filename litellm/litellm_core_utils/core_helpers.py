@@ -1413,19 +1413,29 @@ def stamp_litellm_bill_on_usage(
     setattr(usage, "cost", bill)
 
 
+def upstream_usage_cost(response: object, usage: object, custom_llm_provider: str | None) -> float | None:
+    """The charge the upstream itself reported. Once litellm wrote its own bill into ``usage.cost`` (the stream builder
+    and the Responses terminal event do), that charge is the ``upstream_usage_cost`` hidden param, None when the
+    upstream reported nothing, so litellm's bill is never read back as the upstream's."""
+    hidden: Final = as_str_mapping(getattr(response, "_hidden_params", None))
+    if hidden is not None and UPSTREAM_USAGE_COST in hidden:
+        return finite_cost(hidden[UPSTREAM_USAGE_COST])
+    return provider_reported_usage_cost(usage, custom_llm_provider)
+
+
+def carried_upstream_usage_cost(source: object) -> Mapping[str, object]:
+    """The ``upstream_usage_cost`` hidden param a response must carry when it copies ``source``'s billed usage."""
+    hidden: Final = as_str_mapping(getattr(source, "_hidden_params", None)) or MappingProxyType({})
+    return MappingProxyType({UPSTREAM_USAGE_COST: hidden[UPSTREAM_USAGE_COST]} if UPSTREAM_USAGE_COST in hidden else {})
+
+
 def billed_usage_cost(response: object, custom_llm_provider: str | None) -> float | None:
     """The charge an OpenAI-compatible upstream reports in ``usage.cost``, skipped for providers billed from their own
-    usage fields. Once litellm wrote its own bill into ``usage.cost`` (the stream builder and the Responses terminal
-    event do), the upstream's figure is read from ``upstream_usage_cost`` instead."""
+    usage fields."""
     if custom_llm_provider in PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS:
         return None
-    hidden: Final = as_str_mapping(getattr(response, "_hidden_params", None))
-    cost: Final = (
-        _numeric(hidden[UPSTREAM_USAGE_COST])
-        if hidden is not None and UPSTREAM_USAGE_COST in hidden
-        else provider_reported_usage_cost(_billed_usage_block(response), custom_llm_provider)
-    )
-    return cost if cost is not None and math.isfinite(cost) and cost >= 0 else None
+    cost: Final = upstream_usage_cost(response, _billed_usage_block(response), custom_llm_provider)
+    return cost if cost is not None and cost >= 0 else None
 
 
 def _billed_usage_block(response: object) -> object:

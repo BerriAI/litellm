@@ -1074,6 +1074,91 @@ async def test_a_drained_response_whose_success_logging_raises_stays_billable_wi
     assert (billed.input_tokens, billed.output_tokens, billed.total_tokens) == (1200, 900, 2100)
 
 
+_READ_ON_MODEL: Final = "read-on-failure-margin-model"
+_READ_ON_CREATED: Final[Mapping[str, object]] = {
+    "id": "resp_read_on",
+    "object": "response",
+    "created_at": 1700000000.0,
+    "model": _READ_ON_MODEL,
+    "status": "in_progress",
+    "output": [],
+    "parallel_tool_calls": True,
+    "tool_choice": "auto",
+    "tools": [],
+}
+
+
+class _UpstreamThatFailsTheResponseOnceReleased:
+    headers: dict[str, str] = {}
+
+    def __init__(self) -> None:
+        self.released: Final = asyncio.Event()
+        self.closed = False
+
+    async def aiter_bytes(self) -> AsyncIterator[bytes]:
+        yield f"data: {json.dumps({'type': 'response.created', 'sequence_number': 0, 'response': _READ_ON_CREATED})}\n\n".encode()
+        await self.released.wait()
+        failed: Final = {
+            "type": "response.failed",
+            "sequence_number": 1,
+            "response": {
+                **_READ_ON_CREATED,
+                "status": "failed",
+                "usage": {"input_tokens": 100, "output_tokens": 50, "total_tokens": 150},
+            },
+        }
+        yield f"data: {json.dumps(failed)}\n\n".encode()
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_a_response_the_provider_failed_while_read_on_bills_the_margin_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    litellm.register_model(
+        model_cost={
+            _READ_ON_MODEL: {
+                "input_cost_per_token": 1e-6,
+                "output_cost_per_token": 2e-6,
+                "litellm_provider": "openai",
+                "mode": "responses",
+            }
+        }
+    )
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"percentage": 0.2, "fixed_amount": 0.001}})
+    upstream: Final = _UpstreamThatFailsTheResponseOnceReleased()
+    logging_obj: Final = _make_logging_obj()
+    logging_obj.update_environment_variables(
+        model=_READ_ON_MODEL,
+        optional_params={"stream": True},
+        litellm_params={"custom_llm_provider": "openai", "aresponses": True},
+    )
+    iterator: Final = ResponsesAPIStreamingIterator(
+        response=cast(httpx.Response, upstream),
+        model=_READ_ON_MODEL,
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        request_data={"model": _READ_ON_MODEL, "input": "tell me a story"},
+        custom_llm_provider="openai",
+    )
+    iterator.outlive_consumer_until_settled()
+    await _cancel_the_consumer_while_the_provider_is_reasoning(iterator)
+    upstream.released.set()
+    await iterator.settle_after_consumer_left(drain=True)
+
+    incomplete: Final = iterator.partial_response_on_disconnect()
+
+    assert incomplete is not None
+    usage: Final = incomplete.response.usage
+    assert usage is not None
+    assert (usage.input_tokens, usage.output_tokens) == (100, 50)
+    assert usage.cost == pytest.approx((100 * 1e-6 + 50 * 2e-6) * 1.2 + 0.001)
+
+
 @pytest.mark.parametrize("loop_turns_before_the_cancel", range(6))
 @pytest.mark.asyncio
 async def test_a_consumer_cancelled_just_as_the_terminal_event_arrives_still_bills_the_usage_the_provider_reports(
