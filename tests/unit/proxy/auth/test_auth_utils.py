@@ -5182,10 +5182,38 @@ def test_many_repeated_blank_key_fallback_targets_judge_each_distinct_endpoint_o
     )
 
 
-def test_an_api_base_sent_only_in_the_query_string_is_ignored_by_the_caller_key_check() -> None:
-    request: Final = _request_with(b"api_base=https%3A%2F%2Fcaller.example%2Fv1", {})
+@pytest.mark.parametrize(
+    ("query_string", "request_body"),
+    [
+        pytest.param(
+            b"api_base=https%3A%2F%2Fcaller.example%2Fv1",
+            {"model": "gpt-5.6", "api_base": _CALLER_HOST},
+            id="query_api_base_without_a_key",
+        ),
+        pytest.param(
+            b"api_base=https%3A%2F%2Fcaller.example%2Fv1&api_key=caller-key",
+            {"model": "gpt-5.6", "api_base": _CALLER_HOST, "api_key": "caller-key"},
+            id="query_api_base_and_query_key",
+        ),
+    ],
+)
+def test_an_api_base_sent_only_in_the_query_string_still_needs_the_callers_own_key(
+    query_string: bytes, request_body: Mapping[str, object]
+) -> None:
+    with pytest.raises(ValueError, match=_NEEDS_OWN_KEY):
+        is_request_body_safe(
+            request_body=request_body,
+            general_settings=_PROXY_WIDE,
+            llm_router=None,
+            model="gpt-5.6",
+            query_only_fields=query_only_fields(_request_with(query_string, {})),
+        )
+
+
+def test_an_api_base_in_the_query_string_with_the_callers_own_body_key_passes() -> None:
+    request: Final = _request_with(b"api_base=https%3A%2F%2Fcaller.example%2Fv1", {"api_key": "caller-key"})
     assert is_request_body_safe(
-        request_body={"model": "gpt-5.6", "api_base": _CALLER_HOST},
+        request_body={"model": "gpt-5.6", "api_base": _CALLER_HOST, "api_key": "caller-key"},
         general_settings=_PROXY_WIDE,
         llm_router=None,
         model="gpt-5.6",

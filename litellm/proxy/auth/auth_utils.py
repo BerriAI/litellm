@@ -1325,9 +1325,7 @@ def _caller_endpoint_levels(
     request_body: Mapping[str, object], root_body: Mapping[str, object], query_only_fields: frozenset[str]
 ) -> Iterator[tuple[Mapping[str, object], bool]]:
     root_key: Final = "api_key" not in query_only_fields and _sends_caller_key(request_body)
-    root_endpoints: Final = MappingProxyType(
-        {param: root_body.get(param) for param in _CALLER_ENDPOINT_PARAMS if param not in query_only_fields}
-    )
+    root_endpoints: Final = MappingProxyType({param: root_body.get(param) for param in _CALLER_ENDPOINT_PARAMS})
     yield root_endpoints, root_key
     nested_levels: Final = (_coerce_metadata_to_dict(request_body.get(key)) for key in _CALLER_ENDPOINT_CONFIG_KEYS)
     yield from ((level, _sends_caller_key(level)) for level in nested_levels if level is not None)
