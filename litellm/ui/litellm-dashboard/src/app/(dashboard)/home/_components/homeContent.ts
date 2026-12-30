@@ -1,3 +1,4 @@
+import { differenceInCalendarDays } from "date-fns";
 import type { BlogPost } from "@/app/(dashboard)/hooks/blogPosts/useBlogPosts";
 import i18n from "@/i18n/i18n";
 import { getProviderLogoAndName } from "@/components/provider_info_helpers";
@@ -36,3 +37,15 @@ export const cardProvider = (post: BlogPost): string | undefined =>
 
 export const formatPublishedOn = (isoDate: string, language = i18n.language): string =>
   new Date(`${isoDate}T00:00:00`).toLocaleDateString(language, { month: "short", day: "numeric" });
+
+const relativeTime = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
+
+export const formatRelativeDate = (isoDate: string, now: Date = new Date()): string => {
+  const published = new Date(`${isoDate}T00:00:00`);
+  if (Number.isNaN(published.getTime())) return isoDate;
+  const days = Math.max(0, differenceInCalendarDays(now, published));
+  if (days < 7) return relativeTime.format(-days, "day");
+  if (days < 30) return relativeTime.format(-Math.round(days / 7), "week");
+  if (days < 365) return relativeTime.format(-Math.round(days / 30), "month");
+  return relativeTime.format(-Math.round(days / 365), "year");
+};
