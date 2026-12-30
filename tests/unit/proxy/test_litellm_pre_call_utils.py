@@ -6881,6 +6881,123 @@ def test_match_and_track_policies_keeps_default_output_scan_when_tag_overrides_i
     }
 
 
+@pytest.mark.parametrize(
+    ("data", "tags", "expected", "directly_enabled", "condition_model"),
+    [
+        pytest.param(
+            {"metadata": {"guardrails": ["soft-scan"]}}, ["custom-out"], ["custom-output"], None, None, id="key-or-team"
+        ),
+        pytest.param(
+            {"metadata": {}, "guardrails": ["soft-scan"]}, ["custom-out"], ["custom-output"], None, None, id="request"
+        ),
+        pytest.param(
+            {"metadata": {}, "guardrails": [{"soft-scan": {"extra_body": {}}}]},
+            ["custom-out"],
+            ["custom-output"],
+            None,
+            None,
+            id="request-with-config",
+        ),
+        pytest.param({"metadata": {}}, ["custom-out"], ["default-soft", "custom-output"], None, None, id="none"),
+        pytest.param(
+            {"metadata": {"guardrails": ["other-scan"]}},
+            ["custom-out"],
+            ["default-soft", "custom-output"],
+            None,
+            None,
+            id="another-guardrail-enabled",
+        ),
+        pytest.param({"metadata": {"guardrails": ["soft-scan"]}}, [], ["default-soft"], None, None, id="no-override"),
+        pytest.param(
+            {"metadata": {"guardrails": ["soft-scan"]}},
+            ["custom-out"],
+            ["default-soft", "custom-output"],
+            frozenset(),
+            None,
+            id="added-by-a-key-policy",
+        ),
+        pytest.param(
+            {"metadata": {"guardrails": ["soft-scan"]}},
+            ["custom-out"],
+            ["custom-output"],
+            frozenset({"soft-scan"}),
+            None,
+            id="key-or-team-snapshot",
+        ),
+        pytest.param(
+            {"metadata": {"guardrails": ["soft-scan"]}},
+            ["custom-out"],
+            ["default-soft", "custom-output"],
+            None,
+            "other-model",
+            id="default-pipeline-condition-misses",
+        ),
+    ],
+)
+def test_match_and_track_policies_drops_a_default_pipeline_that_steps_a_directly_enabled_guardrail_under_an_override(
+    monkeypatch, data, tags, expected, directly_enabled, condition_model
+):
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.proxy.policy_engine.attachment_registry import AttachmentRegistry
+    from litellm.types.proxy.policy_engine import (
+        GuardrailPipeline,
+        PipelineStep,
+        Policy,
+        PolicyCondition,
+        PolicyGuardrails,
+        PolicyMatchContext,
+    )
+
+    policies = {
+        "base-soft": Policy(guardrails=PolicyGuardrails(add=["base-scan"])),
+        "default-soft": Policy(
+            inherit="base-soft",
+            guardrails=PolicyGuardrails(add=["soft-scan"]),
+            condition=PolicyCondition(model=condition_model) if condition_model else None,
+            pipeline=GuardrailPipeline(
+                mode="pre_call",
+                steps=[
+                    PipelineStep(guardrail="base-scan", on_pass="next"),
+                    PipelineStep(guardrail="soft-scan", on_pass="next", on_fail="allow"),
+                ],
+            ),
+        ),
+        "custom-output": Policy(
+            guardrails=PolicyGuardrails(add=["custom-output-scan"]),
+            pipeline=GuardrailPipeline(
+                mode="post_call", steps=[PipelineStep(guardrail="custom-output-scan", on_pass="next")]
+            ),
+        ),
+    }
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            CustomGuardrail(guardrail_name="base-scan", event_hook="pre_call"),
+            CustomGuardrail(guardrail_name="soft-scan", event_hook="pre_call"),
+            CustomGuardrail(guardrail_name="custom-output-scan", event_hook="post_call"),
+        ],
+    )
+    attachment_registry = AttachmentRegistry()
+    attachment_registry.load_attachments(
+        [
+            {"policy": "default-soft", "scope": "*", "default": True},
+            {"policy": "custom-output", "tags": ["custom-out"]},
+        ]
+    )
+
+    applied_policy_names, _ = _match_and_track_policies(
+        data=data,
+        context=PolicyMatchContext(model="gpt-5.5", tags=tags),
+        request_body_policies=[],
+        policies_override=policies,
+        attachment_registry_override=attachment_registry,
+        directly_enabled_guardrails=directly_enabled,
+    )
+
+    assert applied_policy_names == expected
+
+
 @pytest.mark.asyncio
 async def test_add_guardrails_from_policy_engine_keeps_a_policy_added_guardrail_its_pipeline_also_steps():
     from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
@@ -13276,12 +13393,6 @@ async def test_client_supplied_inherited_session_marker_keeps_the_switchyard_ses
     assert await switchyard_session({SESSION_ID_INHERITED_METADATA_KEY: True}) == unmarked
 
 
-
-
-
-
-
-
 def _fake_chatgpt_oauth_token(account_id: str) -> str:
     header = base64.urlsafe_b64encode(b'{"alg":"RS256"}').rstrip(b"=").decode()
     payload = (
@@ -15791,6 +15902,20 @@ async def test_a_forwarded_x_api_key_holding_a_credential_document_is_forwarded_
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", _service_key_router())
 
     assert (await _forwarded_x_api_key_call(key, routing, settings))["api_key"] == key
+
+
+@pytest.mark.asyncio
+async def test_a_forwarded_x_api_key_naming_server_files_is_refused_even_with_proxy_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", _service_key_router())
+    key: Final = json.dumps({**json.loads(_SERVICE_KEY_TEXT), "cert_file_path": "/server/cert.pem"})
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _forwarded_x_api_key_call(key, {"model": "sap-grp"}, {"allow_client_side_credentials": True})
+
+    assert (exc_info.value.code, exc_info.value.type) == ("401", "auth_error")
+    assert "cannot name certificate or key files" in exc_info.value.message
 
 
 @pytest.mark.asyncio

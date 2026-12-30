@@ -306,6 +306,7 @@ mod tests {
         "cache_creation_input_token_cost_above_1hr_above_200k_tokens"
     )]
     #[case::image_label("output_cost_per_image_0.5K")]
+    #[case::lowercase_image_label("output_cost_per_image_2k")]
     #[case::resolution_tier("output_cost_per_second_4k_flex")]
     #[case::feature_batch("annotation_cost_per_page_batches")]
     #[case::video_interval("input_cost_per_video_per_second_above_8s_interval")]
