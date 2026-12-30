@@ -2444,7 +2444,8 @@ TASK_BUDGET_BETAS: Final = frozenset({ANTHROPIC_BETA_HEADER_VALUES.TASK_BUDGETS_
 def task_budget_betas(output_config: object) -> frozenset[str]:
     """Bedrock takes the task budgets beta only next to a task budget and answers 400 "invalid beta flag" to it on
     a Claude without task budgets such as Opus 4.1, so the beta is forwarded per request and not by the beta table."""
-    if isinstance(output_config, Mapping) and output_config.get("task_budget") is not None:  # pyright: ignore[reportUnknownMemberType]  # a bare request mapping
+    config: Final = as_str_mapping(output_config)
+    if config is not None and config.get("task_budget") is not None:
         return TASK_BUDGET_BETAS
     return frozenset()
 
