@@ -125,6 +125,7 @@ impl EntryWire {
 struct TierBilled {
     first_band: Vec<Meter>,
     any_band: Vec<Meter>,
+    names_output: bool,
 }
 
 /// `None` when no prompt tier can be read
@@ -148,6 +149,16 @@ fn token_tiers_billed(wire: &EntryWire) -> Option<TierBilled> {
             .into_iter()
             .map(|sourced| sourced.price.meter)
             .collect(),
+        names_output: rungs
+            .iter()
+            .filter(|rung| rung.basis == TierBasis::PromptTokens)
+            .flat_map(|rung| &rung.row.prices)
+            .any(|price| {
+                matches!(
+                    price.flat.meter,
+                    Meter::Output(OutputUnit::Token(TokenKind::Text) | OutputUnit::ReasoningToken)
+                )
+            }),
     })
 }
 
@@ -158,7 +169,7 @@ fn token_tiers_billed(wire: &EntryWire) -> Option<TierBilled> {
 /// output the standard flat output and the flat reasoning stand. When no tier has a plain input the
 /// whole row stands, a service tier's flat output and the long-lived and explicit cache prices
 /// included, since no tier band above could read them in its place. A banded flat price never
-/// bills beside tiers, except banded reasoning while no tier bills reasoning
+/// bills beside tiers, except banded reasoning while no tier names an output or reasoning price
 fn kept_beside_tiers(flat: &FlatKey, tiers: &TierBilled) -> bool {
     if matches!(flat.tier, Some(TierSuffix::Batches | TierSuffix::Decisions)) {
         return true;
@@ -195,7 +206,7 @@ fn kept_beside_tiers(flat: &FlatKey, tiers: &TierBilled) -> bool {
         Meter::Output(OutputUnit::ReasoningToken) if flat.band == Band::Base => {
             !first_tier_bills(&flat.meter)
         }
-        Meter::Output(OutputUnit::ReasoningToken) => !tiers.any_band.contains(&flat.meter),
+        Meter::Output(OutputUnit::ReasoningToken) => !tiers.names_output,
         _ => true,
     }
 }
@@ -1284,6 +1295,30 @@ mod tests {
                 &[TEXT_INPUT, TEXT_OUTPUT, REASONING]
             ),
             expected.map(Some)
+        );
+    }
+
+    #[rstest]
+    #[case::suffixed_reasoning("output_cost_per_reasoning_token_flex")]
+    #[case::suffixed_output("output_cost_per_token_priority")]
+    #[case::plain_output("output_cost_per_token")]
+    fn banded_flat_reasoning_stays_out_once_a_tier_names_an_output_or_reasoning_price(
+        #[case] tier_output: &str,
+    ) {
+        let billed = billed_wire(json!({
+            "input_cost_per_token": 9e-6,
+            "output_cost_per_token": 5e-6,
+            "output_cost_per_reasoning_token_above_200k_tokens": 3e-6,
+            "tiered_pricing": [
+                {"range": [0, 1000000], "input_cost_per_token": 1e-6, tier_output: 2e-6}
+            ]
+        }));
+
+        assert!(
+            billed
+                .for_prompt(300_000)
+                .iter()
+                .all(|(price, _)| !(price.meter == REASONING && price.when.band != Band::Base))
         );
     }
 
