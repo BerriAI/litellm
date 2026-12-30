@@ -762,13 +762,15 @@ def test_searches_reading_large_answers_at_once_on_one_connection_each_get_their
 
 
 FIRST_CHUNK: Final = b'data: {"choices": [{"delta": {"content": "1"}}]}\n\n'
+DONE_CHUNK: Final = b"data: [DONE]\n\n"
 
 
-def _answer_the_first_search_partly(server: H2Connection, stream_id: int) -> bytes:
+def _answer_the_first_search_without_ending_its_stream(server: H2Connection, stream_id: int) -> bytes:
     if stream_id != 1:
         return _answer(server, stream_id)
     server.send_headers(stream_id, [(":status", "200"), ("content-type", "text/event-stream")])
     server.send_data(stream_id, FIRST_CHUNK)
+    server.send_data(stream_id, DONE_CHUNK)
     return server.data_to_send()
 
 
@@ -794,6 +796,12 @@ async def _hang_up_after_the_first_chunk(pool: httpcore.AsyncConnectionPool) -> 
         assert await anext(aiter(response.aiter_stream())) == FIRST_CHUNK
 
 
+async def _read_to_done_before_the_server_ends_the_stream(pool: httpcore.AsyncConnectionPool) -> None:
+    async with pool.stream("POST", URL, content=b"{}") as response:
+        chunks: Final = aiter(response.aiter_stream())
+        assert (await anext(chunks), await anext(chunks)) == (FIRST_CHUNK, DONE_CHUNK)
+
+
 async def _give_up_while_waiting_for_the_answer(pool: httpcore.AsyncConnectionPool) -> None:
     waiting: Final = asyncio.Event()
 
@@ -808,11 +816,18 @@ async def _give_up_while_waiting_for_the_answer(pool: httpcore.AsyncConnectionPo
         _ = await search
 
 
-@pytest.mark.parametrize("give_up", [_hang_up_after_the_first_chunk, _give_up_while_waiting_for_the_answer])
+@pytest.mark.parametrize(
+    "give_up",
+    [
+        _hang_up_after_the_first_chunk,
+        _read_to_done_before_the_server_ends_the_stream,
+        _give_up_while_waiting_for_the_answer,
+    ],
+)
 async def test_searches_after_one_given_up_on_get_answers_from_a_server_allowing_one_stream(
     give_up: Callable[[httpcore.AsyncConnectionPool], Awaitable[None]],
 ) -> None:
-    server: Final = _OneStreamAtATimeStream(_answer_the_first_search_partly)
+    server: Final = _OneStreamAtATimeStream(_answer_the_first_search_without_ending_its_stream)
     async with httpcore.AsyncConnectionPool(http2=True, network_backend=_OneStreamAsyncBackend(server)) as pool:
         await give_up(pool)
         answers: Final = tuple([(await pool.request("POST", URL, content=b"{}")).content for _ in range(3)])
@@ -821,7 +836,7 @@ async def test_searches_after_one_given_up_on_get_answers_from_a_server_allowing
 
 
 def test_sync_searches_after_one_hung_up_on_get_answers_from_a_server_allowing_one_stream() -> None:
-    server: Final = _OneStreamAtATimeSyncStream(_answer_the_first_search_partly)
+    server: Final = _OneStreamAtATimeSyncStream(_answer_the_first_search_without_ending_its_stream)
     with httpcore.ConnectionPool(http2=True, network_backend=_OneStreamSyncBackend(server)) as pool:
         with pool.stream("POST", URL, content=b"{}") as hung_up:
             assert next(iter(hung_up.iter_stream())) == FIRST_CHUNK
