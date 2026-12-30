@@ -2004,6 +2004,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         model: str,
         allow_integer_enums: bool = True,
         pin_consts: bool = True,
+        copy_branch_names: bool = True,
     ):
         new_value = deepcopy(value)
         # remove 'strict' from json schema (not supported by Gemini)
@@ -2040,10 +2041,13 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 # - Standard JSON Schema format (lowercase types)
                 # - Supports additionalProperties
                 # - No propertyOrdering needed
-                json_schema: Final[Mapping[str, object]] = schema
+                json_schema: Final = cast(Mapping[str, JsonValue], schema)  # cast-ok: response_format is JSON
+                pins: Final = pin_consts and has_const(cast(JsonValue, schema))  # cast-ok: response schemas are JSON
                 optional_params["response_json_schema"] = with_pins_that_fit(
-                    partial(build_json_schema, json_schema),
-                    pin_consts and has_const(cast(JsonValue, schema)),  # cast-ok: response schemas are JSON
+                    lambda pinned: build_json_schema(
+                        json_schema, pinned, copy_branch_names=copy_branch_names and (pinned or not pins)
+                    ),
+                    pins,
                 )
             else:
                 # Use responseSchema (default, backwards compatible)
@@ -2483,7 +2487,9 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         if not has_const(cast(JsonValue, schema_parts)):  # cast-ok: tools and response formats are JSON request data
             return True
         response_params: Final[dict[str, object]] = {}  # mutable-ok: the transformation writes the schema into it
-        self.apply_response_schema_transformation(response_format, response_params, model, allow_integer_enums)
+        self.apply_response_schema_transformation(
+            response_format, response_params, model, allow_integer_enums, copy_branch_names=False
+        )
         tools: Final = [
             with_enums_that_fit(
                 self._tools_builder(
@@ -2512,6 +2518,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         *,
         allowed_openai_params: Sequence[str] = (),
         allow_unsupported_n: bool = False,
+        copy_branch_names: bool = True,
     ) -> dict:
         request_params: Final = tool_params_without_hosted_mcp(
             non_default_params,
@@ -2597,6 +2604,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     model=model,
                     allow_integer_enums=allow_integer_enums,
                     pin_consts=pins_fit,
+                    copy_branch_names=copy_branch_names,
                 )
             elif param == "frequency_penalty":
                 if self._supports_penalty_parameters(model):

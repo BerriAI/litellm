@@ -149,7 +149,9 @@ from litellm.router_rust.invoke.endpoints import (
 )
 from litellm.router_rust.invoke.shaping import (
     Shaping,
+    attempt_base_request,
     attempt_inherited_request,
+    attempt_target_params,
     client_header_forwarding_admits,
     deployment_provider,
     non_stream_timeout,
@@ -600,14 +602,14 @@ def _context_chain(error: BaseException, links_left: int = _LONGEST_CONTEXT_CHAI
 
 def _raised_before_provider(error: BaseException) -> bool:
     """A request litellm refused before it reached the provider (a parameter the provider does not
-    take, a malformed priority, a rejection flagged so): neither a failure nor a request of the
-    deployment it picked."""
-    from litellm.exceptions import UnsupportedParamsError
+    take, a malformed request field or priority, a rejection flagged so): neither a failure nor a
+    request of the deployment it picked."""
+    from litellm.exceptions import MalformedRequestFieldError, UnsupportedParamsError
 
     body: Final = getattr(error, "body", None)
     return (
         getattr(error, PROXY_REJECTED_BEFORE_ROUTING_KEY, False) is True
-        or isinstance(error, UnsupportedParamsError)
+        or isinstance(error, (UnsupportedParamsError, MalformedRequestFieldError))
         or (not getattr(error, "llm_provider", "") and isinstance(body, Mapping) and body.get("param") == "priority")
     )
 
@@ -2810,12 +2812,14 @@ class RustCore(
         return picked if isinstance(picked, Mapping) else {}
 
     def reserve_pod_sync(
-        self, deployment: object, request: Mapping[str, object], attempt_id: str
+        self, deployment: object, request: Mapping[str, object], attempt_id: str, failed_pod: KubernetesPod | None
     ) -> tuple[object, PodAttemptLease | None]:
         discovery: Final = self._pick_discovery(sync=True)
         if discovery is None:
             return deployment, None
-        resolved, reservation = discovery.resolve_attempt(deployment, request, attempt_id, self._cache.redis_cache)
+        resolved, reservation = discovery.resolve_attempt(
+            deployment, request, attempt_id, self._cache.redis_cache, failed_pod
+        )
         return resolved, None if reservation is None else PodAttemptLease(discovery.pod_sessions, reservation)
 
     def get_available_deployment_for_pass_through(
@@ -5002,6 +5006,7 @@ class _Driver:
             (stream_failure,) if stream_failure else ()
         )
         self._first_base_attempt_error: BaseException | None = stream_failure[1] if stream_failure else None
+        self._failed_pods: Final[dict[int, KubernetesPod | None]] = {}  # mutable-ok: filled as the call runs
         self._stream_failure: Final = stream_failure[1] if stream_failure else None
         self._ending_error: BaseException | None = None
         self._answer_without_an_image: BaseException | None = None
@@ -5599,7 +5604,10 @@ class _Driver:
                 **deployment,
                 "litellm_params": with_cache_lock(params, self._cache_lock),
             }
-        request: Final = self._attempt_request(step, self._inherited_request(step, deployment, shape, requested))
+        target_params: Final = attempt_target_params(as_str_mapping(step.get("params")), deployment)
+        request: Final = self._attempt_request(
+            target_params, self._inherited_request(target_params, deployment, shape, requested)
+        )
         to_fallback: Final = shape.fallback_model_group is not None or in_mirrored_call()
         self._refuse_blocked_reasoning(request, deployment, to_fallback=to_fallback)
         call: Final = attempt_call(
@@ -5793,6 +5801,8 @@ class _Driver:
             if isinstance(error, Exception) and is_guardrail_intervention(error):
                 self._ending_error = error
         self._level_errors[level] = error
+        failed_pod: Final = self._called_pod(deployment)
+        self._failed_pods[level] = failed_pod
         attempted_on: Final = step.get("deployment_id")
         if isinstance(attempted_on, str):
             self._attempt_errors[(level, attempted_on)] = error
@@ -5816,7 +5826,7 @@ class _Driver:
             "detail": detail,
             "create_may_exist": self._create_may_exist(error, str(step.get("model"))),
             **exits,
-            **self._core.pod_scope(self._called_pod(deployment), sync=self._plan.sync),
+            **self._core.pod_scope(failed_pod, sync=self._plan.sync),
             **({"outside_deployment": True} if outside_deployment else {}),
             # `async_deployment_callback_on_failure` does not run for a sync call, and skips a batch retrieve.
             "uncounted_request": self._plan.sync
@@ -5866,6 +5876,8 @@ class _Driver:
         if not self._core.outcome_callbacks(call.kwargs, sync=self._plan.sync).get("failure", True):
             return False
         if self._core.blocked_failure_exempt(error, call.kwargs, self._plan.kind in _GENERIC_API_KINDS):
+            return False
+        if self._core.missing_caller_api_key(error, call.kwargs, failed.get("failed_deployment_id")):
             return False
         self._recorded_blocked.add(id(error))
         return True
@@ -5986,6 +5998,11 @@ class _Driver:
             },
         }
 
+    def _failed_pod(self, step: Mapping[str, object]) -> KubernetesPod | None:
+        """The pod this level's last failed attempt called, which a session's retry moves off."""
+        level: Final = step.get("fallback_level")
+        return self._failed_pods.get(level if isinstance(level, int) else 0)
+
     def _with_deployment(self, step: Mapping[str, object], resolved: object) -> Mapping[str, object]:
         return step if resolved is step.get("deployment") else {**step, "deployment": resolved}
 
@@ -6004,6 +6021,7 @@ class _Driver:
             self._pick_kwargs(step),
             attempt_id,
             self._core._cache.redis_cache,  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+            self._failed_pod(step),
         )
         return self._with_deployment(step, resolved), (
             None if reservation is None else PodAttemptLease(discovery.pod_sessions, reservation)
@@ -6015,7 +6033,9 @@ class _Driver:
         """``resolve_pods_after``, on the sync pick."""
         if self._plan.kind in _UNPICKED_KINDS or step.get("deployment") is None:
             return step, None
-        resolved, lease = self._core.reserve_pod_sync(step.get("deployment"), self._pick_kwargs(step), attempt_id)
+        resolved, lease = self._core.reserve_pod_sync(
+            step.get("deployment"), self._pick_kwargs(step), attempt_id, self._failed_pod(step)
+        )
         return self._with_deployment(step, resolved), lease
 
     def _default_copy(self, step: Mapping[str, object]) -> Mapping[str, object]:
@@ -6102,11 +6122,10 @@ class _Driver:
         return None
 
     def _attempt_request(
-        self, step: Mapping[str, object], inherited: Mapping[str, object] | None = None
+        self, target: Mapping[str, object] | None, inherited: Mapping[str, object] | None = None
     ) -> Mapping[str, object]:
         """The request as the attempt sends it: with the params a fallback's dict target sets (``kwargs.update``)."""
         request: Final = self._request if inherited is None else inherited
-        target: Final = as_str_mapping(step.get("params"))
         if target is None:
             return request
         params: Final = canonical_drop_params(target)
@@ -6117,7 +6136,11 @@ class _Driver:
         return {**request, **params, "cache": cache}
 
     def _inherited_request(
-        self, step: Mapping[str, object], deployment: Mapping[str, object], shape: "AttemptShape", group: str
+        self,
+        target: Mapping[str, object] | None,
+        deployment: Mapping[str, object],
+        shape: "AttemptShape",
+        group: str,
     ) -> Mapping[str, object]:
         """The caller's request for this attempt, before a dict fallback target's params: an attempt off the
         requested group leaves behind the caller credentials and forwarded headers that belong to it."""
@@ -6125,8 +6148,8 @@ class _Driver:
         if not shape.is_fallback and self._caller_key_origin is None:
             self._caller_key_origin = deployment_provider(params)
         return attempt_inherited_request(
-            self._request,
-            target_params=as_str_mapping(step.get("params")) or {},
+            attempt_base_request(self._request, deployment),
+            target_params=target or {},
             owner_provider=partial(self._caller_key_owner, deployment),
             deployment_params=params,
             router_defaults=self._core._port.shaping.default_litellm_params,  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
