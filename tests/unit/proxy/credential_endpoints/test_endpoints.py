@@ -1694,8 +1694,9 @@ def test_delete_credential_gives_back_the_config_credential_the_deleted_one_shad
 ):
     """A stored credential that shares its name with one in the config file shadows it. Deleting the
     stored copy dropped the name from this worker's memory, so calls that named it ran on the pod's own
-    provider key until restart. The config comes from what the worker last read, so a config file
-    removed from disk since then neither fails the delete nor shows its path."""
+    provider key until restart. The delete gives back the entry a restart serves, the first of that
+    name, from the config the worker last read, so neither an invalid entry for another name nor a
+    config file removed from disk since then fails it."""
     from litellm.proxy.proxy_server import ProxyConfig
 
     monkeypatch.setenv("SHADOWED_FILE_KEY", "file-key")
@@ -1705,11 +1706,17 @@ def test_delete_credential_gives_back_the_config_credential_the_deleted_one_shad
         json.dumps(
             {
                 "credential_list": [
+                    {"credential_name": "unloadable", "credential_values": {"api_key": "no-info-key"}},
                     {
                         "credential_name": "shadowed",
                         "credential_values": {"api_key": "os.environ/SHADOWED_FILE_KEY"},
                         "credential_info": {},
-                    }
+                    },
+                    {
+                        "credential_name": "shadowed",
+                        "credential_values": {"api_key": "second-entry-key"},
+                        "credential_info": {},
+                    },
                 ]
             }
         )

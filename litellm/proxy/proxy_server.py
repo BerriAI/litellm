@@ -5780,6 +5780,17 @@ _INVALID_BUCKET_SETTINGS: Final = (
 _CONFIG_ENTRIES: Final = TypeAdapter(tuple[object, ...])
 _ENVIRONMENT_SECTION: Final = TypeAdapter(Mapping[object, object])
 _RESOLVED_CONFIG: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_CONFIG_SECTIONS: Final = TypeAdapter(Mapping[object, object])
+_CONFIG_CREDENTIAL_ENTRIES: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+
+
+def _config_credentials_in(credential_list: object) -> tuple[CredentialItem, ...]:
+    return tuple(
+        CredentialItem.model_validate({**entry, "display_name": None, "source": "config"})
+        for entry in _CONFIG_CREDENTIAL_ENTRIES.validate_python(credential_list or ())
+    )
+
+
 _GENERAL_SETTINGS_ALSO_READ_AS_ONE_MAPPING: Final[Mapping[str, TypeAdapter[BaseModel]]] = MappingProxyType(
     {
         "user_header_mappings": TypeAdapter(UserHeaderMapping),
@@ -7427,17 +7438,7 @@ class ProxyConfig:
             return MappingProxyType({})
 
     def load_credential_list(self, config: dict) -> list[CredentialItem]:
-        """
-        Load the credential list from the database
-        """
-        credential_list_dict: Final = config.get("credential_list")
-        credential_list = []
-        if credential_list_dict:
-            credential_list = [
-                CredentialItem.model_validate({**cred, "display_name": None, "source": "config"})
-                for cred in credential_list_dict
-            ]
-        return credential_list
+        return list(_config_credentials_in(_CONFIG_SECTIONS.validate_python(config).get("credential_list")))
 
     def parse_search_tools(self, config: dict) -> list[SearchToolTypedDict] | None:
         """
@@ -11423,22 +11424,27 @@ class ProxyConfig:
         return credential_object
 
     async def config_credentials(self) -> Mapping[str, CredentialItem]:
-        if ProxyStartupEvent.bucket_config_reload_enabled():
-            return self._config_credentials_in(MappingProxyType({}))
-        return self._config_credentials_in(
-            _RESOLVED_CONFIG.validate_python(await self.get_config(config_file_path=user_config_file_path))
-        )
-
-    def loaded_config_credential(self, credential_name: str) -> CredentialItem | None:
-        return self._config_credentials_in(self.get_config_state()).get(credential_name)
-
-    def _config_credentials_in(self, config: Mapping[str, object]) -> Mapping[str, CredentialItem]:
         credentials: Final = (
             self._bucket_credentials_accepted
             if ProxyStartupEvent.bucket_config_reload_enabled()
-            else self.load_credential_list(config=dict(config))
+            else _config_credentials_in(
+                _CONFIG_SECTIONS.validate_python(await self.get_config(config_file_path=user_config_file_path)).get(
+                    "credential_list"
+                )
+            )
         )
-        return MappingProxyType({cred.credential_name: cred for cred in credentials})
+        return MappingProxyType({cred.credential_name: cred for cred in reversed(credentials)})
+
+    def loaded_config_credential(self, credential_name: str) -> CredentialItem | None:
+        if ProxyStartupEvent.bucket_config_reload_enabled():
+            return next(
+                (cred for cred in self._bucket_credentials_accepted if cred.credential_name == credential_name), None
+            )
+        entries: Final = _CONFIG_CREDENTIAL_ENTRIES.validate_python(
+            self.get_config_state().get("credential_list") or ()
+        )
+        entry: Final = next((entry for entry in entries if entry.get("credential_name") == credential_name), None)
+        return None if entry is None else _config_credentials_in((entry,))[0]
 
     async def delete_credentials(self, db_credentials: list[CredentialItem]):
         """
