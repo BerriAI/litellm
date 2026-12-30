@@ -10114,11 +10114,30 @@ def _joined_word_header(secret: str) -> Mapping[str, object]:
     return {"headers": {"X-AuthToken": secret, "X-Request-Source": "dashboard"}}
 
 
+def _tool_header(secret: str) -> Mapping[str, object]:
+    return {
+        "tools": [
+            {"type": "mcp", "server_label": "wiki", "headers": {"accesstoken": secret, "X-Request-Source": "dashboard"}}
+        ]
+    }
+
+
+def _provider_specific_header_text(secret: str) -> Mapping[str, object]:
+    return {
+        "provider_specific_header": {
+            "custom_llm_provider": "openai",
+            "extra_headers": json.dumps({"X-AuthToken": secret}),
+        }
+    }
+
+
 _STORED_CREDENTIAL_SHAPES: Final = (
     pytest.param(_watsonx_credentials, id="watsonx_credentials"),
     pytest.param(_extra_headers_dict, id="extra_headers_dict"),
     pytest.param(_extra_headers_text, id="extra_headers_text"),
     pytest.param(_joined_word_header, id="joined_word_header"),
+    pytest.param(_tool_header, id="tool_header"),
+    pytest.param(_provider_specific_header_text, id="provider_specific_header_text"),
 )
 
 
@@ -11251,6 +11270,16 @@ class TestTeamMemberAutoRouterWrites:
         assert saved["tools"] == [tools[0], wiki_shown]
 
     @pytest.mark.asyncio
+    async def test_swapping_two_tools_keeps_each_tool_its_own_stored_authorization(self) -> None:
+        tools: Final = [self._mcp_tool(label, _probe_secret()) for label in ("wiki", "search")]
+        row: Final = self._plain_row({"tools": tools})
+        wiki_shown, search_shown = self._model_info_view(row)["tools"]
+
+        saved: Final = await self._admin_saves(row, {"tools": [search_shown, wiki_shown]}, "patch")
+
+        assert saved["tools"] == [tools[1], tools[0]]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("field", ["extra_headers", "headers"])
     async def test_an_echoed_header_mask_under_a_re_cased_name_keeps_the_stored_header_value(self, field: str) -> None:
         secret: Final = _probe_secret()
@@ -11306,6 +11335,57 @@ class TestTeamMemberAutoRouterWrites:
         assert saved["complexity_router_config"]["opensource_classifier_config"]["api_key"] == changed
 
     @staticmethod
+    def _with_classifier_fields(shown: Mapping[str, object], fields: Mapping[str, object]) -> Mapping[str, object]:
+        config: Final = shown["complexity_router_config"]
+        return {
+            **shown,
+            "complexity_router_config": {
+                **config,
+                "opensource_classifier_config": {**config["opensource_classifier_config"], **fields},
+            },
+        }
+
+    @pytest.mark.asyncio
+    async def test_moving_the_classifier_address_does_not_carry_the_stored_key_behind_an_echoed_mask(self) -> None:
+        secret: Final = _probe_secret()
+        row: Final = self._oss_classifier_row(secret)
+        moved: Final = "https://moved-classifier.example"
+
+        saved: Final = await self._admin_saves(
+            row, self._with_classifier_fields(self._model_info_view(row), {"api_base": moved}), "patch"
+        )
+
+        assert secret not in json.dumps(saved)
+        assert saved["complexity_router_config"]["opensource_classifier_config"] == {
+            "provider": "jev",
+            "api_base": moved,
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_changed_classifier_key_with_a_moved_address_is_saved_as_sent(self) -> None:
+        row: Final = self._oss_classifier_row(_probe_secret())
+        moved: Final = {"api_key": _probe_secret(), "api_base": "https://moved-classifier.example"}
+
+        saved: Final = await self._admin_saves(
+            row, self._with_classifier_fields(self._model_info_view(row), moved), "patch"
+        )
+
+        assert saved["complexity_router_config"]["opensource_classifier_config"] == {"provider": "jev", **moved}
+
+    @pytest.mark.asyncio
+    async def test_an_echoed_masked_tier_key_keeps_the_stored_tier_key(self) -> None:
+        config: Final = {
+            "tiers": {"SIMPLE": [{"model_name": "allowed", "litellm_params": {"api_key": _probe_secret()}}]}
+        }
+        row: Final = self._row().model_copy(
+            update={"litellm_params": {**self._row().litellm_params, "complexity_router_config": config}}
+        )
+
+        saved: Final = await self._admin_saves(row, {**self._model_info_view(row), "rpm": 10}, "patch")
+
+        assert saved["complexity_router_config"] == config
+
+    @staticmethod
     def _serving_router(row: LiteLLM_ProxyModelTable, served_params: Mapping[str, object]) -> Router:
         return Router(
             model_list=[
@@ -11344,6 +11424,45 @@ class TestTeamMemberAutoRouterWrites:
         saved: Final = await self._admin_saves(row, {"aws_session_token": moved}, "patch", router)
 
         assert saved["aws_session_token"] == moved
+
+    @pytest.mark.asyncio
+    async def test_setting_a_plain_value_back_to_what_a_stale_worker_still_serves_saves_it(self) -> None:
+        row: Final = self._plain_row({"tpm": 200})
+        router: Final = self._serving_router(row, {"model": "openai/gpt-4o-mini", "tpm": 100})
+
+        saved: Final = await self._admin_saves(row, {**self._model_info_view(row), "tpm": 100}, "patch", router)
+
+        assert saved["tpm"] == 100
+
+    @pytest.mark.asyncio
+    async def test_setting_a_header_back_beside_a_masked_credential_saves_it_and_keeps_the_credential(self) -> None:
+        from litellm.proxy.common_utils.openai_endpoint_utils import remove_sensitive_info_from_deployment
+
+        secret: Final = _probe_secret()
+        row: Final = self._plain_row({"extra_headers": {"Authorization": secret, "X-Tier": "gold"}})
+        router: Final = self._serving_router(
+            row, {"model": "openai/gpt-4o-mini", "extra_headers": {"Authorization": secret, "X-Tier": "silver"}}
+        )
+        served_view: Final = remove_sensitive_info_from_deployment(
+            router.registry().deployment_dict(row.model_id), excluded_keys={"litellm_credential_name"}
+        )["litellm_params"]
+
+        saved: Final = await self._admin_saves(row, {"extra_headers": served_view["extra_headers"]}, "patch", router)
+
+        assert saved["extra_headers"] == {"Authorization": secret, "X-Tier": "silver"}
+
+    @pytest.mark.asyncio
+    async def test_replacing_an_environment_reference_with_its_resolved_value_saves_the_plain_value(self) -> None:
+        stored: Final = {
+            "model": "bedrock/anthropic.claude-sonnet-5-6",
+            "aws_region_name": "os.environ/AWS_REGION_FOR_BEDROCK",
+        }
+        row: Final = self._plain_row(stored)
+        router: Final = self._serving_router(row, {**stored, "aws_region_name": "us-west-2"})
+
+        saved: Final = await self._admin_saves(row, {"aws_region_name": "us-west-2"}, "patch", router)
+
+        assert saved["aws_region_name"] == "us-west-2"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("endpoint", ["patch", "legacy"])

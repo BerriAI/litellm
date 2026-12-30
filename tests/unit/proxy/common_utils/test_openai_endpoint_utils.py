@@ -1,7 +1,7 @@
 import copy
 import json
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from functools import reduce
 from typing import Final
 
@@ -218,7 +218,22 @@ def test_model_info_masks_an_apikey_header_and_keeps_plain_headers_readable():
 
 @pytest.mark.parametrize("field", ["extra_headers", "headers"])
 @pytest.mark.parametrize(
-    "name", ["X-AuthToken", "X-AccessToken", "X-ApiToken", "X-AccessKey", "X-SecretKey", "accessToken"]
+    "name",
+    [
+        "X-AuthToken",
+        "X-AccessToken",
+        "X-ApiToken",
+        "X-AccessKey",
+        "X-SecretKey",
+        "accessToken",
+        "accesstoken",
+        "authtoken",
+        "secretkey",
+        "clientsecret",
+        "passwd",
+        "XAPIKEY",
+        "x-authtoken",
+    ],
 )
 def test_model_info_masks_a_header_whose_name_joins_credential_words(field: str, name: str):
     secret: Final = _probe()
@@ -232,6 +247,71 @@ def test_model_info_masks_a_header_whose_name_joins_credential_words(field: str,
 
     assert secret not in json.dumps(sanitized)
     assert sanitized["litellm_params"][field]["X-Request-Source"] == "dashboard"
+
+
+@pytest.mark.parametrize("name", ["X-Request-Source", "X-Keyspace", "X-Accessibility-Mode"])
+def test_model_info_keeps_a_header_name_without_a_credential_word_readable(name: str):
+    sanitized: Final = remove_sensitive_info_from_deployment(
+        {"model_name": "gpt", "litellm_params": {"model": "openai/gpt-5.6", "extra_headers": {name: "dashboard"}}}
+    )
+
+    assert sanitized["litellm_params"]["extra_headers"] == {name: "dashboard"}
+
+
+def _in_tool_headers(headers: object) -> Mapping[str, object]:
+    return {"tools": [{"type": "mcp", "server_label": "wiki", "headers": headers}]}
+
+
+def _in_provider_specific_headers(headers: object) -> Mapping[str, object]:
+    return {"provider_specific_header": {"custom_llm_provider": "openai", "extra_headers": headers}}
+
+
+@pytest.mark.parametrize("nested", [_in_tool_headers, _in_provider_specific_headers])
+def test_model_info_masks_credential_headers_under_a_nested_header_param(
+    nested: Callable[[object], Mapping[str, object]],
+):
+    secret: Final = _probe()
+
+    sanitized: Final = remove_sensitive_info_from_deployment(
+        {
+            "model_name": "gpt",
+            "litellm_params": {
+                "model": "openai/gpt-5.6",
+                **nested({"X-AuthToken": secret, "X-Request-Source": "dashboard"}),
+            },
+        }
+    )
+
+    assert secret not in json.dumps(sanitized)
+    assert sanitized["litellm_params"] == {
+        "model": "openai/gpt-5.6",
+        **nested({"X-AuthToken": SENSITIVE_DATA_MASKER.mask_value(secret), "X-Request-Source": "dashboard"}),
+    }
+
+
+def test_model_info_masks_nested_header_text_whole():
+    text: Final = json.dumps({"X-AuthToken": _probe()})
+
+    sanitized: Final = remove_sensitive_info_from_deployment(
+        {"model_name": "gpt", "litellm_params": {"model": "openai/gpt-5.6", **_in_provider_specific_headers(text)}}
+    )
+
+    assert sanitized["litellm_params"]["provider_specific_header"] == {
+        "custom_llm_provider": "openai",
+        "extra_headers": SENSITIVE_DATA_MASKER.mask_value(text),
+    }
+
+
+def test_model_info_keeps_camel_case_keys_beside_nested_headers_as_configured():
+    tools: Final = [
+        {"type": "mcp", "authMode": "oauth", "tokenBudget": 100, "headers": {"X-Request-Source": "dashboard"}}
+    ]
+
+    sanitized: Final = remove_sensitive_info_from_deployment(
+        {"model_name": "gpt", "litellm_params": {"model": "openai/gpt-5.6", "tools": copy.deepcopy(tools)}}
+    )
+
+    assert sanitized["litellm_params"] == {"model": "openai/gpt-5.6", "tools": tools}
 
 
 @pytest.mark.parametrize("field", ["extra_headers", "headers"])
@@ -292,3 +372,22 @@ def test_restoring_reaches_the_deepest_masked_value_and_writes_deeper_values_as_
 
     assert shown_leaf["token"] != secret
     assert restored == {"routing": _nested(8, {"token": secret, "note": "edited"}), "deep": sent["deep"]}
+
+
+def test_a_classifier_config_cleared_to_null_is_saved_as_sent():
+    stored: Final = {
+        "complexity_router_config": {
+            "classifier_type": "oss_classifier",
+            "tiers": {"SIMPLE": "gpt-5.6-mini"},
+            "opensource_classifier_config": {"api_key": _probe(), "api_base": "https://classifier.example"},
+        }
+    }
+    sent: Final = {
+        "complexity_router_config": {
+            "classifier_type": "heuristic",
+            "tiers": {"SIMPLE": "gpt-5.6-mini"},
+            "opensource_classifier_config": None,
+        }
+    }
+
+    assert litellm_params_with_stored_secrets(sent, stored, stored) == sent
