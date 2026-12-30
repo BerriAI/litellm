@@ -10,7 +10,7 @@ import weakref
 from collections.abc import AsyncIterator, Callable, Coroutine
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import Final, Literal
+from typing import ClassVar, Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -1205,20 +1205,23 @@ async def test_log_whose_upload_fails_stays_queued_and_is_uploaded_by_the_next_f
 
 @pytest.mark.asyncio
 async def test_failed_entra_sign_in_stops_the_flush_after_a_few_uploads_and_keeps_the_newest_queued_logs(
-    mock_env_vars, monkeypatch
+    mock_env_vars, monkeypatch, caplog
 ):
     monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
     for setting in ("AZURE_STORAGE_TENANT_ID", "AZURE_STORAGE_CLIENT_ID", "AZURE_STORAGE_CLIENT_SECRET"):
         monkeypatch.delenv(setting)
     sign_in: Final = MagicMock(side_effect=RuntimeError("Entra ID refused the sign-in"))
     logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: sign_in)
-    payload_ids: Final = tuple(f"chatcmpl-{number}" for number in range(_MAX_LOGS_HELD_FOR_RETRY + 2))
+    payload_ids: Final = tuple(f"chatcmpl-{number}" for number in range(_MAX_LOGS_HELD_FOR_RETRY + 5))
     logger.log_queue.extend(_queued_log(kwargs, payload) for kwargs, payload in _chat_events(*payload_ids))
 
-    await _flush(logger)
+    with caplog.at_level("ERROR", logger="LiteLLM"):
+        await _flush(logger)
 
     assert sign_in.call_count == 3
-    assert [item.payload["id"] for item in _waiting(logger)] == list(payload_ids[2:])
+    assert [item.payload["id"] for item in _waiting(logger)] == list(payload_ids[5:])
+    assert f"{len(payload_ids)} logs were not uploaded" in caplog.text
+    assert "the 5 oldest are dropped" in caplog.text
 
 
 class _LoggerWithItsOwnCredential(AzureBlobStorageLogger):
@@ -1901,6 +1904,120 @@ async def test_subclass_whose_file_path_fails_for_one_log_still_uploads_the_logs
     await _log_and_flush(logger, _chat_events("chatcmpl-1", "chatcmpl-2", "chatcmpl-3"))
 
     assert _file_names(sorted(data_lake.files)) == ["chatcmpl-1.json", "chatcmpl-3.json"]
+
+
+class _LoggerWithATeamFolderMap(AzureBlobStorageLogger):
+    def log_folder_prefix(self, team_alias: object, key_alias: object) -> str:
+        return {"analytics": "bi/"}[str(team_alias)]
+
+
+def _request_from_team(payload_id: str, team_alias: str) -> StandardLoggingPayload:
+    return StandardLoggingPayload(
+        id=payload_id, call_type="acompletion", metadata={"user_api_key_team_alias": team_alias}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data_lake", ["account-key"], indirect=True)
+async def test_subclass_whose_folder_prefix_fails_for_one_team_loses_only_that_log_as_before(data_lake, monkeypatch):
+    monkeypatch.setenv("AZURE_STORAGE_USE_TEAM_PREFIX", "true")
+    logger: Final = _LoggerWithATeamFolderMap()
+    teams: Final = (("chatcmpl-1", "analytics"), ("chatcmpl-2", "unmapped"), ("chatcmpl-3", "analytics"))
+    for kwargs, payload in (_success_event(_request_from_team(*request)) for request in teams):
+        await logger.async_log_success_event(kwargs, {"id": payload["id"]}, None, None)
+
+    await logger.flush_queue()
+    await logger.flush_queue()
+
+    assert _file_names(sorted(data_lake.files)) == ["chatcmpl-1.json", "chatcmpl-3.json"]
+    assert _file_names(data_lake.created) == ["chatcmpl-1.json", "chatcmpl-3.json"]
+    assert _waiting(logger) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data_lake", ["account-key"], indirect=True)
+async def test_flush_that_hits_an_error_outside_an_upload_does_not_upload_its_stored_logs_again(data_lake):
+    data_lake.busy_once.append("chatcmpl-2.json")
+
+    def clock_that_fails_once_an_upload_has_failed() -> float:
+        if not data_lake.busy_once:
+            raise RuntimeError("no clock")
+        return time.time()
+
+    logger: Final = AzureBlobStorageLogger(clock=clock_that_fails_once_an_upload_has_failed)
+    logger.log_queue.extend(_queued_log(*event) for event in _chat_events("chatcmpl-1", "chatcmpl-2", "chatcmpl-3"))
+
+    await logger.flush_queue()
+    await logger.flush_queue()
+
+    assert _file_names(data_lake.created).count("chatcmpl-1.json") == 1
+    assert logger.log_queue == []
+
+
+class _PayloadCountingItsReads(dict):  # noqa: FURB189  # a StandardLoggingPayload is a plain dict at run time
+    reads: ClassVar[list[str]] = []
+
+    def get(self, key, default=None):
+        self.reads.append(key)
+        return super().get(key, default)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data_lake", ["entra"], indirect=True)
+async def test_upload_does_not_build_the_path_of_every_held_log_for_each_log(data_lake, monkeypatch):
+    monkeypatch.setenv("AZURE_STORAGE_USE_TEAM_PREFIX", "true")
+    logger: Final = _logger_holding_a_token()
+    for number in range(200):
+        logger._hold(
+            _queued_log(*_success_event(_request_from_team(f"chatcmpl-held-{number}", "analytics"))), tried=False
+        )
+    data_lake.busy_once.append("chatcmpl-0.json")
+    queued: Final = [
+        _queued_log(*_success_event(_PayloadCountingItsReads(_request_from_team(f"chatcmpl-{number}", "analytics"))))
+        for number in range(10)
+    ]
+    logger.log_queue.extend(queued)
+    held: Final = [_PayloadCountingItsReads(item.payload) for item in logger._held]
+    logger._held[:] = (replace(item, payload=payload) for item, payload in zip(logger._held, held, strict=True))
+    _PayloadCountingItsReads.reads.clear()
+
+    await logger.flush_queue()
+
+    read_by_the_flush: Final = len(_PayloadCountingItsReads.reads)
+    await logger.retry_held_logs()
+
+    assert len(data_lake.files) == len(held) + len(queued)
+    assert read_by_the_flush < 20 * len(queued)
+    assert len(_PayloadCountingItsReads.reads) - read_by_the_flush < 20 * len(held)
+
+
+@pytest.mark.asyncio
+async def test_flush_in_an_outage_holds_the_rest_of_its_logs_without_building_a_path_for_each(
+    mock_env_vars, monkeypatch
+):
+    """Before, the flush ended at its first failed upload. Work per held log kept the proxy from its requests"""
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.setenv("AZURE_STORAGE_USE_TEAM_PREFIX", "true")
+    for setting in ("AZURE_STORAGE_TENANT_ID", "AZURE_STORAGE_CLIENT_ID", "AZURE_STORAGE_CLIENT_SECRET"):
+        monkeypatch.delenv(setting)
+    sign_in: Final = MagicMock(side_effect=RuntimeError("Entra ID refused the sign-in"))
+    logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: sign_in)
+    payload_ids: Final = [f"chatcmpl-{number}" for number in range(200)]
+    logger.log_queue.extend(
+        _queued_log(*_success_event(_PayloadCountingItsReads(_request_from_team(payload_id, "analytics"))))
+        for payload_id in payload_ids
+    )
+    logger.log_queue.extend(_two_logs_of_one_file())
+    _PayloadCountingItsReads.reads.clear()
+
+    await logger.flush_queue()
+    read_by_the_flush: Final = len(_PayloadCountingItsReads.reads)
+
+    assert [(item.payload["id"], item.payload.get("status")) for item in logger._held] == [
+        *((payload_id, None) for payload_id in payload_ids),
+        ("call-1", "success"),
+    ]
+    assert read_by_the_flush < 20 * sign_in.call_count
 
 
 @pytest.mark.asyncio

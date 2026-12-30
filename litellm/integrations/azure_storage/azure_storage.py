@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import time
+from collections import Counter
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -480,8 +481,17 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             await self._send_batch_without_retries()
             return
         results: Final[list[AzureStorageLogQueueItem | None]] = []  # mutable-ok: uploads run one at a time
-        for item in tuple(self.log_queue):
-            results.append(await self._uploaded_or_held(item, results))
+        queue: Final = tuple(self.log_queue)
+        try:
+            for position, item in enumerate(queue):
+                if not self.azure_storage_account_key and _storage_is_failing(results):
+                    self._hold_untried(queue[position:])
+                    results.extend(queue[position:])
+                    break
+                if (result := await self._uploaded_or_held(item, results)) is not None or results:
+                    results.append(result)
+        except Exception as e:  # noqa: BLE001  # a flush that raises keeps its queue and uploads stored logs again
+            verbose_logger.exception("AzureBlobStorageLogger Error sending batch API - %s", e)
         not_uploaded: Final = sum(result is not None for result in results)
         if not_uploaded:
             verbose_logger.error(
@@ -511,19 +521,16 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         the empty file that a failed try of an older log of its file left. A retry of an older log of the file that
         is in flight is stopped first, so this log is sent now, as it was before there were retries. A log that is
         sent the way a retry is waits for that retry instead, and then replaces only what the retry left"""
-        after_a_failure: Final = not self.azure_storage_account_key and any(log is not None for log in earlier)
+        after_a_failure: Final = not self.azure_storage_account_key and bool(earlier)
         file_path: Final = self._file_path_of(item)
         older_retry: Final = self._retry_in_flight if (self._retry_in_flight or ("",))[0] == file_path else None
         waits: Final = after_a_failure and older_retry is not None
-        tried: Final = not (waits or after_a_failure and _storage_is_failing(earlier))
+        tried: Final = not waits
         if tried and older_retry is not None:
             _ = older_retry[1].cancel()
             _ = await asyncio.wait((older_retry[1],))
-        left_by_an_older_try: Final = (
-            held.created_etag for held in self._held if self._file_path_of(held) == file_path
-        )
         log: Final = (
-            replace(item, first_failed_at=self._clock(), created_etag=next(left_by_an_older_try, None))
+            replace(item, first_failed_at=self._clock(), created_etag=self._etag_an_older_try_left(item))
             if after_a_failure
             else item
         )
@@ -541,6 +548,32 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         self._forget_older_logs_of(log)
         stamped: Final = log if tried else replace(log, first_failed_at=self._clock())
         self._held.append(replace(stamped, date_folder=stamped.date_folder or _date_folder()))
+        self._hold_at_most_the_limit()
+
+    def _etag_an_older_try_left(self, item: AzureStorageLogQueueItem) -> str | None:
+        older_tries: Final = (
+            held.created_etag
+            for held in self._held
+            if held.file_name == item.file_name and self._file_path_of(held) == self._file_path_of(item)
+        )
+        return next(older_tries, None)
+
+    def _hold_untried(self, logs: Sequence[AzureStorageLogQueueItem]) -> None:
+        """Holds the rest of a flush once storage is failing. Only the newest logs fit under the limit, and only a
+        log that shares its file name with another one needs the search for an older log of its file, so the
+        event loop is not kept from the requests for longer the more logs are queued and held"""
+        newest: Final = logs[-_MAX_LOGS_HELD_FOR_RETRY:]
+        self._dropped_over_the_limit += len(logs) - len(newest)
+        logs_per_name: Final = Counter(item.file_name for item in chain(self._held, newest))
+        now: Final = self._clock()
+        for item in newest:
+            if logs_per_name[item.file_name] > 1:
+                self._hold(replace(item, created_etag=self._etag_an_older_try_left(item)), tried=False)
+            else:
+                self._held.append(replace(item, first_failed_at=now, date_folder=item.date_folder or _date_folder()))
+        self._hold_at_most_the_limit()
+
+    def _hold_at_most_the_limit(self) -> None:
         self._dropped_over_the_limit += len(self._held[:-_MAX_LOGS_HELD_FOR_RETRY])
         del self._held[:-_MAX_LOGS_HELD_FOR_RETRY]
         if self._retries is None or self._retries.done():
@@ -625,6 +658,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             (self._create_file, stock._create_file),
             (self._flush_data, stock._flush_data),
             (self._log_file_path, stock._log_file_path),
+            (self.log_folder_prefix, stock.log_folder_prefix),
         )
         return all(isinstance(mine, MethodType) and mine.__func__ is theirs for mine, theirs in uploads)
 
@@ -667,7 +701,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         file_path: Final = self._file_path_of(log)
         self._held[:] = (
             replace(held, created_etag=etag)
-            if held.queued > log.queued and self._file_path_of(held) == file_path
+            if held.queued > log.queued and held.file_name == log.file_name and self._file_path_of(held) == file_path
             else held
             for held in self._held
         )
