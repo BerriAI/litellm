@@ -941,13 +941,17 @@ async def test_image_body_readers_accept_sni_extensions_when_ssl_verify_disabled
         return httpx.Response(200, content=b"pngbytes", request=request)
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as sync_client:
-        sync_resp = url_utils.safe_get(_ImageBodyReader(sync_client, max_bytes=16), "https://cdn.example/a.png")
+        sync_resp = url_utils.safe_get(
+            _ImageBodyReader(sync_client, max_bytes=16, deadline=float("inf")), "https://cdn.example/a.png"
+        )
         probe_resp = url_utils.safe_get(
             _BodyPrefixReader(sync_client, deadline=float("inf")), "https://cdn.example/c.pdf"
         )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as async_client:
         async_resp = await url_utils.async_safe_get(
-            _AsyncBodyPrefixReader(async_client), "https://cdn.example/b.png", max_response_bytes=16
+            _AsyncBodyPrefixReader(async_client, max_bytes=16, max_wire_bytes=16),
+            "https://cdn.example/b.png",
+            max_response_bytes=16,
         )
 
     assert sync_resp.content == b"pngbytes"
