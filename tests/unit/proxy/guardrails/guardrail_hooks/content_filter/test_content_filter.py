@@ -750,6 +750,26 @@ class TestContentFilterGuardrail:
         assert whole.get("texts") == ["PIN [CREDIT_CARD_REDACTED] 0366 and order 4532 1234 5678 9010"]
 
     @pytest.mark.asyncio
+    async def test_checksum_pattern_masks_a_match_over_another_brands_card_an_earlier_mask_completes(self):
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-checksum-mask-completes-other-brand",
+            patterns=[
+                ContentFilterPattern(
+                    pattern_type="regex", pattern=r"\[noise\]", name="noise", action=ContentFilterAction.MASK
+                ),
+                ContentFilterPattern(pattern_type="prebuilt", pattern_name="visa", action=ContentFilterAction.MASK),
+                ContentFilterPattern(pattern_type="prebuilt", pattern_name="mastercard", action=ContentFilterAction.MASK),
+            ],
+            pattern_redaction_format=" ",
+        )
+        guardrailed_inputs: Final = await guardrail.apply_guardrail(
+            inputs={"texts": ["ids 4000 0000 4000 5555 5555[noise]5555 4444X end"]},
+            request_data={},
+            input_type="request",
+        )
+        assert guardrailed_inputs.get("texts") == ["ids   5555 5555 4444X end"]
+
+    @pytest.mark.asyncio
     async def test_checksum_pattern_cost_follows_its_matches_not_the_text_length(self):
         guardrail: Final = ContentFilterGuardrail(
             guardrail_name="test-checksum-cost",

@@ -1833,7 +1833,7 @@ class ContentFilterGuardrail(CustomGuardrail):
         redacted: Final = _redacted_text(spans, self.pattern_redaction_format)
         rendered: Final = redacted.render(text)
         passes_rendered_checksum: Final = (
-            self._checksum_check(rendered, (pattern_index,))
+            self._checksum_check(rendered, self._checksum_pattern_indexes())
             if validates_checksums and spans and pattern_entry["validator"] is not None
             else None
         )
