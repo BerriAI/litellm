@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -779,5 +780,47 @@ func TestTeamMemberReadFailsOnAMalformedBudgetTable(t *testing.T) {
 	}
 	if got := d.Get("max_budget_in_team"); got != 25.0 {
 		t.Fatalf("max_budget_in_team = %v after a failed read, want 25 kept", got)
+	}
+}
+
+func TestTeamMemberUpdateOnlyWritesWhenASettingChanged(t *testing.T) {
+	res := resourceLiteLLMTeamMember()
+	cases := []struct {
+		name        string
+		stateFlag   cty.Value
+		old         string
+		budget      string
+		extraDiff   map[string]*terraform.ResourceAttrDiff
+		wantUpdates int
+	}{
+		{"state from before the flag existed", cty.NullVal(cty.Bool), "", "25", nil, 0},
+		{"older state and an explicit 0 budget", cty.NullVal(cty.Bool), "", "0", nil, 1},
+		{"an omitted budget became an explicit one", cty.False, "false", "25", nil, 1},
+		{"older state and a changed role", cty.NullVal(cty.Bool), "", "25", map[string]*terraform.ResourceAttrDiff{"role": {Old: "user", New: "admin"}}, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			attrs := map[string]string{
+				"team_id": "team-1", "user_id": "user-1", "user_email": "user@example.com", "role": "user", "max_budget_in_team": tc.budget,
+			}
+			if tc.old != "" {
+				attrs[memberBudgetConfiguredAttr] = tc.old
+			}
+			diffAttrs := map[string]*terraform.ResourceAttrDiff{memberBudgetConfiguredAttr: {Old: tc.old, New: "true"}}
+			for k, v := range tc.extraDiff {
+				diffAttrs[k] = v
+			}
+			budget, _ := strconv.ParseFloat(tc.budget, 64)
+			rawConfig := rawStateWithBudgetConfigured(res, cty.NullVal(cty.Bool)).AsValueMap()
+			rawConfig["max_budget_in_team"] = cty.NumberFloatVal(budget)
+			diff := &terraform.InstanceDiff{Attributes: diffAttrs, RawState: rawStateWithBudgetConfigured(res, tc.stateFlag), RawConfig: cty.ObjectVal(rawConfig)}
+			d, err := schema.InternalMap(res.Schema).Data(&terraform.InstanceState{ID: "team-1:user-1", Attributes: attrs}, diff)
+			if err != nil {
+				t.Fatalf("building ResourceData returned error: %v", err)
+			}
+			if got := countMemberUpdates(t, resourceLiteLLMTeamMemberUpdate, d); got != tc.wantUpdates {
+				t.Errorf("member_update calls = %d, want %d", got, tc.wantUpdates)
+			}
+		})
 	}
 }

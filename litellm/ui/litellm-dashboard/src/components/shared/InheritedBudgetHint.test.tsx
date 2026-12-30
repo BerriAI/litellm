@@ -340,6 +340,13 @@ describe("InheritedBudgetHint", () => {
     expect(screen.getByTestId("inherited-budget-hint")).not.toHaveTextContent("Organization Acme: $5,000.00 /");
   });
 
+  it("does not say the key has no budget of its own when the key has one", async () => {
+    render(<InheritedBudgetHint gates={inheritedBudgetGates(team, null)} keyHasBudget />);
+    await userEvent.setup().hover(screen.getByLabelText("question-circle"));
+    expect(screen.getByTestId("inherited-budget-hint")).toHaveTextContent("This key's spend also counts toward:");
+    expect(screen.getByTestId("inherited-budget-hint")).not.toHaveTextContent("no budget of its own");
+  });
+
   it("shows the owner's user budget on hover", async () => {
     render(<InheritedBudgetHint gates={inheritedBudgetGates(null, null, user)} />);
     await userEvent.setup().hover(screen.getByLabelText("question-circle"));
