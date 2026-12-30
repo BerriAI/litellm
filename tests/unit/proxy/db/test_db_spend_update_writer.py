@@ -2582,6 +2582,45 @@ async def test_commit_key_spend_updates_includes_last_active():
 
 
 @pytest.mark.asyncio
+async def test_spend_queued_under_a_regenerated_keys_old_hash_is_written_to_its_current_hash():
+    mock_batcher = MagicMock()
+    mock_transaction = AsyncMock()
+    mock_transaction.__aenter__ = AsyncMock(return_value=mock_transaction)
+    mock_transaction.__aexit__ = AsyncMock(return_value=False)
+    mock_transaction.query_raw = AsyncMock(return_value=[{"queued_token": "old-hash", "current_token": "new-hash"}])
+    mock_transaction.batch_ = MagicMock(
+        return_value=AsyncMock(__aenter__=AsyncMock(return_value=mock_batcher), __aexit__=AsyncMock(return_value=False))
+    )
+    mock_prisma_client = MagicMock()
+    mock_prisma_client.db.tx = MagicMock(return_value=mock_transaction)
+
+    await DBSpendUpdateWriter()._commit_spend_updates_to_db(
+        prisma_client=mock_prisma_client,
+        n_retry_times=0,
+        proxy_logging_obj=MagicMock(),
+        db_spend_update_transactions={
+            "user_list_transactions": {},
+            "end_user_list_transactions": {},
+            "key_list_transactions": {"old-hash": 0.25, "new-hash": 0.5, "other-hash": 1.0},
+            "team_list_transactions": {},
+            "team_member_list_transactions": {},
+            "org_list_transactions": {},
+            "tag_list_transactions": {},
+            "agent_list_transactions": {},
+        },
+    )
+
+    assert mock_transaction.query_raw.await_args.args[1] == ["old-hash", "new-hash", "other-hash"]
+    assert [
+        (call.kwargs["where"], call.kwargs["data"]["spend"], call.kwargs["data"]["total_spend"])
+        for call in mock_batcher.litellm_verificationtoken.update_many.call_args_list
+    ] == [
+        ({"token": "new-hash"}, {"increment": 0.75}, {"increment": 0.75}),
+        ({"token": "other-hash"}, {"increment": 1.0}, {"increment": 1.0}),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_commit_spend_updates_to_db_increments_key_total_spend_alongside_spend():
     """
     The key table write must increment the lifetime total_spend by the same amount as the
@@ -4341,6 +4380,9 @@ async def test_failed_per_entity_increment_from_redis_restores_only_what_may_sti
 
         async def execute_raw(self, query: str, *args: object) -> int:
             return 0
+
+        async def query_raw(self, query: str, *args: object) -> list[dict[str, str]]:
+            return []
 
         async def __aenter__(self):
             return self

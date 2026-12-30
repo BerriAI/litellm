@@ -7,7 +7,7 @@ from typing import Final
 
 import httpx
 import pytest
-from integration._support.client import Gateway, eventually, object_value
+from integration._support.client import Gateway, delete_key_if_present, eventually, object_value
 from integration._support.database import read_rows
 from integration._support.process import owned_proxy
 from integration._support.wire import Reply, Request, Wire, wire_server
@@ -239,6 +239,35 @@ def _served_chat(gateway: Gateway, upstream: httpx.Client, model: str, key: str)
     assert served.status_code == 200, served.text
     assert float(served.headers["x-litellm-response-cost"]) == 0.06, dict(served.headers)
     assert _observed(upstream) == [_upstream_chat(content)], served.text
+
+
+def test_spend_not_yet_written_when_a_key_is_regenerated_still_counts_against_its_budget(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
+        key: Final = str(gateway.post("/key/generate", {"models": [model], "max_budget": 0.06})["key"])
+        scenario.cleanups.callback(delete_key_if_present, gateway, key)
+        assert (
+            object_value(gateway.chat(model, key=key, text=f"spend {uuid.uuid4().hex}")["usage"])["total_tokens"] == 40
+        )
+        regenerated: Final = str(gateway.post("/key/regenerate", {"key": key})["key"])
+        scenario.cleanups.callback(delete_key_if_present, gateway, regenerated)
+        assert regenerated != key
+        eventually(
+            lambda: read_rows(
+                'SELECT spend FROM "LiteLLM_VerificationToken" WHERE token=%s',
+                (sha256(regenerated.encode()).hexdigest(),),
+            ),
+            lambda rows: len(rows) == 1 and float(str(rows[0]["spend"])) == pytest.approx(0.06),
+            seconds=70,
+        )
+        denied: Final = gateway.request(
+            "POST",
+            "/v1/chat/completions",
+            {"model": model, "messages": [{"role": "user", "content": f"over budget {uuid.uuid4().hex}"}]},
+            key=regenerated,
+        )
+        assert denied.status_code == 422, denied.text
+        assert denied.json()["error"]["type"] == "budget_exceeded"
 
 
 def test_raising_a_spent_keys_budget_restores_serving(gateway: Gateway) -> None:

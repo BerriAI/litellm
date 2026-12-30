@@ -7276,10 +7276,10 @@ async def _insert_deprecated_key(
     new_token_hash: str,
     grace_seconds: int,
 ) -> None:
-    """Keep the old key valid for the grace period, on the transaction that rotates it."""
-    if grace_seconds <= 0:
-        return
+    """Record which key replaced the old one, on the transaction that rotates it.
 
+    The row keeps the old key valid until revoke_at, and lets spend still queued under the old hash land on the new one.
+    """
     revoke_at: Final = datetime.now(timezone.utc) + timedelta(seconds=grace_seconds)
     await tx.litellm_deprecatedverificationtoken.upsert(
         where={"token": old_token_hash},
@@ -7529,6 +7529,12 @@ async def _execute_virtual_key_regeneration(
         )
 
     await evict_and_broadcast(cache_keys=jwt_mapping_cache_keys, user_api_key_cache=user_api_key_cache)
+
+    spend_before_rotation, _ = await proxy_server.read_spend_counter_cache_value(key_counter(hashed_api_key))
+    if spend_before_rotation is not None:
+        await proxy_server.set_spend_counter_with_floor_and_broadcast(
+            counter_key=key_counter(new_token_hash), value=spend_before_rotation
+        )
 
     await repoint_key_owned_managed_resources(
         prisma_client=prisma_client,

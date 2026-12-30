@@ -667,6 +667,41 @@ async def _spend_update_tx(
         yield transaction
 
 
+_ROTATED_KEY_TOKENS_SQL: Final = """
+WITH RECURSIVE rotated(queued_token, token, hops) AS (
+    SELECT token, active_token_id, 1
+    FROM "LiteLLM_DeprecatedVerificationToken"
+    WHERE token = ANY($1::text[])
+    UNION ALL
+    SELECT rotated.queued_token, next_rotation.active_token_id, rotated.hops + 1
+    FROM rotated
+    JOIN "LiteLLM_DeprecatedVerificationToken" AS next_rotation ON next_rotation.token = rotated.token
+    WHERE rotated.hops < 10
+)
+SELECT rotated.queued_token AS queued_token, rotated.token AS current_token
+FROM rotated
+JOIN "LiteLLM_VerificationToken" AS current_key ON current_key.token = rotated.token
+WHERE NOT EXISTS (SELECT 1 FROM "LiteLLM_VerificationToken" AS live WHERE live.token = rotated.queued_token)
+"""
+
+
+async def _spend_by_current_token(
+    transaction: _SpendTransaction, key_list_transactions: Mapping[str, float]
+) -> Mapping[str, float]:
+    """Spend queued under a hash that /key/regenerate has since replaced is charged to the key's current hash."""
+    rotated: Final = {
+        str(row["queued_token"]): str(row["current_token"])
+        for row in await transaction.query_raw(_ROTATED_KEY_TOKENS_SQL, list(key_list_transactions))
+    }
+    if not rotated:
+        return key_list_transactions
+    spend: Final[dict[str, float]] = {}  # mutable-ok: sums the queued hashes that resolve to one key
+    for token, response_cost in key_list_transactions.items():
+        current_token = rotated.get(token, token)
+        spend[current_token] = spend.get(current_token, 0.0) + response_cost
+    return spend
+
+
 _daily_spend_commit_started: Final[ContextVar[asyncio.Event | None]] = ContextVar(
     "_daily_spend_commit_started", default=None
 )
@@ -2981,9 +3016,10 @@ class DBSpendUpdateWriter:
                     async with _spend_update_tx(
                         prisma_client, "LiteLLM_VerificationToken", outer_transaction=outer_transaction
                     ) as transaction:
+                        current_key_spend = await _spend_by_current_token(transaction, key_list_transactions)
                         async with transaction.batch_() as batcher:
                             # Sort by token for consistent lock ordering across pods to prevent deadlocks.
-                            for token, response_cost in sorted(key_list_transactions.items()):
+                            for token, response_cost in sorted(current_key_spend.items()):
                                 spend_increment: _SpendIncrement = {"increment": response_cost}
                                 batcher.litellm_verificationtoken.update_many(  # 'update_many' prevents error from being raised if no row exists
                                     where={"token": token},

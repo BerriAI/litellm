@@ -5,7 +5,7 @@ Handles finding keys that need rotation based on their individual schedules.
 """
 
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Final
 
 from litellm._logging import verbose_proxy_logger
@@ -36,6 +36,9 @@ if TYPE_CHECKING:
     from prisma import models as prisma_models
 
     from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
+
+
+ROTATED_KEY_SPEND_RETENTION: Final = timedelta(days=1)
 
 
 class KeyRotationManager:
@@ -136,12 +139,12 @@ class KeyRotationManager:
 
     async def _cleanup_expired_deprecated_keys(self) -> None:
         """
-        Remove deprecated key entries whose revoke_at has passed.
+        Remove deprecated key entries once spend queued under the old key has had time to be written.
         """
         try:
-            now: Final = datetime.now(timezone.utc)
+            cutoff: Final = datetime.now(timezone.utc) - ROTATED_KEY_SPEND_RETENTION
             result: Final = await DeprecatedVerificationTokenRepository(self.prisma_client).table.delete_many(
-                where={"revoke_at": {"lt": now}}
+                where={"revoke_at": {"lt": cutoff}}
             )
             if result > 0:
                 verbose_proxy_logger.debug("Cleaned up %s expired deprecated key(s)", result)
