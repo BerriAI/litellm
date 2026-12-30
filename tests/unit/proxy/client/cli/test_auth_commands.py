@@ -6,8 +6,10 @@ import itertools
 import json
 import os
 import stat
+import sys
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Final
 from unittest.mock import Mock, patch
@@ -18,7 +20,7 @@ import pytest
 import requests
 import responses
 import time_machine
-from click.testing import CliRunner
+from click.testing import CliRunner, Result
 from responses import matchers
 
 from litellm.litellm_core_utils.cli_keyring import (
@@ -26,6 +28,7 @@ from litellm.litellm_core_utils.cli_keyring import (
     KeyringDisabled,
     KeyringNotInstalled,
     KeyringUnreachable,
+    KeyringVault,
     SecretErased,
     SecretStored,
 )
@@ -34,6 +37,7 @@ from litellm.litellm_core_utils.cli_token_utils import (
     CredentialNotRecorded,
     CredentialNotSaved,
     cli_token_lock,
+    load_cli_token,
     save_cli_token,
 )
 from litellm.proxy.client.cli import cli
@@ -2874,7 +2878,9 @@ class TestPkceLogoutCommand:
         unlocked = secret_vault_factory()
         save_cli_token(CliTokenRecord(**_pkce_record()), vault=unlocked)
         locked = secret_vault_factory(blob=unlocked.blob, available=False)
-        expiring_login = dataclasses.replace(_pkce_credential(), expires_at=time.time() + 30)
+        expiring_login = dataclasses.replace(
+            _pkce_credential(), expires_at=time.time() + 30, client_id="llm_dcrc_relogin"
+        )
 
         with (
             patch("litellm.proxy.client.cli.commands.auth.requests.Session", _RenewingSession),
@@ -3091,6 +3097,211 @@ class TestPkcePrintToken:
         assert result.stderr == "Token expired. Run 'lite login --pkce' again.\n"
         assert len(responses.calls) == 0
         assert _FakeSession.instances == []
+
+
+class _KeyringThatStopsAnswering:
+    """The `keyring` module over a Secret Service that goes silent once `stopped` is set and answers
+    again once `resumed` is, the way a paused gnome-keyring-daemon or a stalled macOS securityd behaves."""
+
+    def __init__(self) -> None:
+        self.entries: Final[dict[tuple[str, str], str]] = {}
+        self.stopped: Final = threading.Event()
+        self.resumed: Final = threading.Event()
+
+    def _wait_while_stopped(self) -> None:
+        if self.stopped.is_set():
+            self.resumed.wait(60)
+
+    def get_password(self, service_name: str, username: str) -> str | None:
+        self._wait_while_stopped()
+        return self.entries.get((service_name, username))
+
+    def set_password(self, service_name: str, username: str, password: str) -> None:
+        self._wait_while_stopped()
+        self.entries[(service_name, username)] = password
+
+    def delete_password(self, service_name: str, username: str) -> None:
+        self._wait_while_stopped()
+        self.entries.pop((service_name, username), None)
+
+
+class _RotatingGateway:
+    """The gateway's refresh grant as `revoke_session_refresh_token` and the refresh grant define
+    it: each refresh token renews once, and revoking any token of a login ends its whole rotation
+    chain, so every later refresh is refused with invalid_grant."""
+
+    def __init__(self, first_refresh_token: str, on_first_refresh: Callable[[], None]) -> None:
+        self.issued: Final = [first_refresh_token]
+        self.spent: Final[set[str]] = set()
+        self.chain_ended = False
+        self.on_first_refresh: Final = on_first_refresh
+
+    def session(self) -> type[_FakeSession]:
+        gateway: Final = self
+
+        class _GatewaySession(_FakeSession):
+            def post(
+                self,
+                url: str,
+                *,
+                data: Mapping[str, str] | None = None,
+                json: object = None,
+                timeout: float,
+                allow_redirects: bool,
+            ) -> _FakeHttpResponse:
+                self.posts.append((url, data))
+                return gateway.answer(url, data)
+
+        return _GatewaySession
+
+    def answer(self, url: str, form: Mapping[str, str] | None) -> _FakeHttpResponse:
+        assert form is not None
+        if url.endswith("/revoke"):
+            self.chain_ended = self.chain_ended or form["token"] in self.issued
+            return _FakeHttpResponse(200, {})
+        presented: Final = form["refresh_token"]
+        if self.chain_ended or presented in self.spent or presented not in self.issued:
+            return _FakeHttpResponse(400, {"error": "invalid_grant"})
+        self.spent.add(presented)
+        rotation: Final = len(self.issued)
+        if rotation == 1:
+            self.on_first_refresh()
+        self.issued.append(f"llm_srefresh_rotated_{rotation}")
+        return _FakeHttpResponse(
+            200,
+            {
+                **PKCE_TOKEN_RESPONSE,
+                "access_token": f"sk-cli-rotated-{rotation}",
+                "refresh_token": f"llm_srefresh_rotated_{rotation}",
+            },
+        )
+
+
+class TestPkcePrintTokenWhenTheKeychainStopsAnswering:
+    """Claude Code and Codex run `lite auth print-token` as a helper and kill it on their own
+    timeout. A keychain that goes silent after the proxy rotated the refresh token must not keep the
+    helper waiting, and the rotation it could not take must keep the login working. Each run gets a
+    vault of its own, since each helper run is a process of its own."""
+
+    @staticmethod
+    def _key_nears_expiry(home: Path) -> None:
+        token_file: Final = home / ".litellm" / "token.json"
+        token_file.write_text(json.dumps({**json.loads(token_file.read_text()), "expires_at": time.time() + 30}))
+
+    @staticmethod
+    def _print_token(
+        keyring: _KeyringThatStopsAnswering, gateway: _RotatingGateway, argv: list[str], seconds: float
+    ) -> tuple[bool, Result]:
+        outcome: Final[list[Result]] = []
+
+        def run() -> None:
+            with patch("litellm.proxy.client.cli.commands.auth.requests.Session", gateway.session()):
+                vault: Final = KeyringVault(preflight_timeout_seconds=1)
+                outcome.append(CliRunner().invoke(cli, argv, obj={"secret_vault": vault}))
+
+        helper: Final = threading.Thread(target=run, daemon=True)
+        helper.start()
+        helper.join(seconds)
+        answered_in_time: Final = not helper.is_alive()
+        keyring.resumed.set()
+        helper.join(60)
+        return answered_in_time, outcome[0]
+
+    @pytest.mark.parametrize(
+        "argv",
+        (["auth", "print-token"], ["--base-url", PKCE_BASE_URL, "auth", "print-token"]),
+        ids=("bare", "as-the-claude-code-helper"),
+    )
+    def test_a_renewal_whose_keychain_stops_answering_keeps_the_login_working(self, isolated_home, monkeypatch, argv):
+        keyring: Final = _KeyringThatStopsAnswering()
+        monkeypatch.delenv(DISABLE_KEYRING_ENV_VAR, raising=False)
+        monkeypatch.setitem(sys.modules, "keyring", keyring)
+        save_cli_token(CliTokenRecord(**_pkce_record()), vault=KeyringVault(preflight_timeout_seconds=1))
+        gateway: Final = _RotatingGateway("llm_srefresh_old", on_first_refresh=keyring.stopped.set)
+
+        answered_in_time, stalled = self._print_token(keyring, gateway, argv, seconds=15)
+
+        assert answered_in_time, "print-token waited on a keychain that stopped answering after the refresh"
+        assert stalled.stdout == "sk-cli-rotated-1\n"
+
+        keyring.stopped.clear()
+        renewals: Final = []
+        for _ in range(2):
+            self._key_nears_expiry(isolated_home)
+            renewals.append(self._print_token(keyring, gateway, argv, seconds=15)[1])
+
+        assert [renewal.stdout for renewal in renewals] == ["sk-cli-rotated-2\n", "sk-cli-rotated-3\n"]
+        assert not gateway.chain_ended
+
+    def test_a_note_an_older_version_left_for_the_same_login_does_not_end_it(self, isolated_home, monkeypatch):
+        keyring: Final = _KeyringThatStopsAnswering()
+        monkeypatch.delenv(DISABLE_KEYRING_ENV_VAR, raising=False)
+        monkeypatch.setitem(sys.modules, "keyring", keyring)
+        save_cli_token(CliTokenRecord(**_pkce_record()), vault=KeyringVault(preflight_timeout_seconds=1))
+        gateway: Final = _RotatingGateway("llm_srefresh_old", on_first_refresh=lambda: None)
+        rotation: Final = gateway.answer(f"{PKCE_BASE_URL}/token", {"refresh_token": "llm_srefresh_old"}).json()
+        renewed_by_an_older_version: Final = _pkce_record(
+            key=rotation["access_token"], refresh_token=rotation["refresh_token"], timestamp=time.time() + 1
+        )
+        save_cli_token(CliTokenRecord(**renewed_by_an_older_version), vault=FakeSecretVault(writable=False))
+        assert (isolated_home / ".litellm" / "keychain_not_cleared").exists()
+
+        renewals: Final = []
+        for _ in range(2):
+            self._key_nears_expiry(isolated_home)
+            renewals.append(self._print_token(keyring, gateway, ["auth", "print-token"], seconds=15)[1])
+
+        assert [renewal.stdout for renewal in renewals] == ["sk-cli-rotated-2\n", "sk-cli-rotated-3\n"]
+        assert not gateway.chain_ended
+
+    def test_a_long_running_process_reads_the_keychain_again_once_it_answers(self, isolated_home, monkeypatch):
+        """`agy` keeps one `lite` process for its whole session, and another `lite` command can move
+        the login back into the keychain while it runs."""
+        keyring: Final = _KeyringThatStopsAnswering()
+        monkeypatch.delenv(DISABLE_KEYRING_ENV_VAR, raising=False)
+        monkeypatch.setitem(sys.modules, "keyring", keyring)
+        save_cli_token(CliTokenRecord(**_pkce_record()), vault=KeyringVault(preflight_timeout_seconds=1))
+        gateway: Final = _RotatingGateway("llm_srefresh_old", on_first_refresh=keyring.stopped.set)
+        process_vault: Final = KeyringVault(preflight_timeout_seconds=1)
+
+        with patch("litellm.proxy.client.cli.commands.auth.requests.Session", gateway.session()):
+            current_key: Final = stored_pkce_key_provider(PKCE_BASE_URL, "sk-cli-old", process_vault)
+            assert current_key is not None
+            renewed: Final[list[str | None]] = []
+            renewal: Final = threading.Thread(target=lambda: renewed.append(current_key()), daemon=True)
+            renewal.start()
+            renewal.join(15)
+            answered_in_time: Final = not renewal.is_alive()
+            keyring.stopped.clear()
+            keyring.resumed.set()
+            renewal.join(60)
+
+            assert answered_in_time, "the renewal waited on a keychain that stopped answering after the refresh"
+            assert renewed == ["sk-cli-rotated-1"]
+
+            load_cli_token(vault=KeyringVault(preflight_timeout_seconds=1))
+            deadline: Final = time.monotonic() + 5
+            while current_key() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+
+            assert current_key() == "sk-cli-rotated-1"
+
+    def test_a_refused_refresh_does_not_wait_on_a_keychain_that_stopped_answering(self, isolated_home, monkeypatch):
+        class _RefusingGateway(_RotatingGateway):
+            def answer(self, url: str, form: Mapping[str, str] | None) -> _FakeHttpResponse:
+                self.on_first_refresh()
+                return _FakeHttpResponse(400, {"error": "invalid_grant"})
+
+        keyring: Final = _KeyringThatStopsAnswering()
+        monkeypatch.delenv(DISABLE_KEYRING_ENV_VAR, raising=False)
+        monkeypatch.setitem(sys.modules, "keyring", keyring)
+        save_cli_token(CliTokenRecord(**_pkce_record()), vault=KeyringVault(preflight_timeout_seconds=1))
+        gateway: Final = _RefusingGateway("llm_srefresh_old", on_first_refresh=keyring.stopped.set)
+
+        answered_in_time, refused = self._print_token(keyring, gateway, ["auth", "print-token"], seconds=15)
+
+        assert answered_in_time, "print-token waited on a keychain that stopped answering after a refused refresh"
+        assert refused.stdout == "sk-cli-old\n"
 
 
 class TestGetStoredApiKeyRefresh:

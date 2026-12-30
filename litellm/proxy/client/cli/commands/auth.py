@@ -31,6 +31,7 @@ from litellm.litellm_core_utils.cli_keyring import (
     SecretStored,
     SecretStranded,
     SecretVault,
+    with_bounded_reads,
 )
 from litellm.litellm_core_utils.cli_token_utils import (
     CliTokenRecord,
@@ -297,9 +298,9 @@ def _credentials_to_revoke(vault: SecretVault) -> tuple[Mapping[str, object], ..
     return (current,) if left is None else (left, current)
 
 
-def save_token(record: CliTokenData, *, vault: SecretVault = SYSTEM_KEYRING) -> SecretSave:
+def save_token(record: CliTokenData, *, vault: SecretVault = SYSTEM_KEYRING, renewal: bool = False) -> SecretSave:
     """Store a credential the PKCE layer produced, secret in the vault and the rest on disk"""
-    return save_cli_token(CliTokenRecord(**record), vault=vault)
+    return save_cli_token(CliTokenRecord(**record), vault=vault, renewal=renewal)
 
 
 def _renewal_saver(vault: SecretVault, http: Http) -> Callable[[CliTokenData], None]:
@@ -309,14 +310,20 @@ def _renewal_saver(vault: SecretVault, http: Http) -> Callable[[CliTokenData], N
     machine out on the next command; the user hears about it rather than guessing. The save
     can take the keychain entry of a login an earlier logout could not end, which leaves no
     other record of that login's refresh token, so it is revoked the way a login revokes it.
+    The proxy has already spent the old refresh token by now, so the save asks the keychain
+    with a bounded wait and keeps the rotation in the token file when it stops answering.
+    A noted login with this renewal's client and scope is this same login one rotation back,
+    left by an older version's renewal, and it is never revoked, because the proxy ends a
+    refresh token's whole rotation chain, the refresh token this renewal just saved included.
     """
 
     def save(record: CliTokenData) -> None:
-        left: Final = _login_left_in_keychain(vault)
-        outcome: Final = save_token(record, vault=vault)
+        bounded: Final = with_bounded_reads(vault)
+        left: Final = _login_left_in_keychain(bounded)
+        outcome: Final = save_token(record, vault=bounded, renewal=True)
         if isinstance(outcome, (CredentialNotSaved, CredentialNotRecorded)):
             _warn(storage_notice(outcome))
-        if left is not None:
+        if left is not None and not same_credential_scope(left, record):
             _revoke_the_replaced_login(left, http, _warn)
 
     return save
@@ -374,6 +381,7 @@ def _fresh_stored_key(token_data: Mapping[str, object], vault: SecretVault) -> s
         _renewal_saver(vault, http),
         http,
         reload=_renewal_reader(vault),
+        reload_after_refresh=_renewal_reader(with_bounded_reads(vault)),
         warn=_warn,
         lock_failure=_raise_credential_error,
     )
@@ -1320,6 +1328,7 @@ def print_token(ctx: click.Context, otel_headers: bool = False):
             _renewal_saver(vault, http),
             http,
             reload=_renewal_reader(vault),
+            reload_after_refresh=_renewal_reader(with_bounded_reads(vault)),
             warn=_warn,
             lock_failure=_raise_credential_error,
         )
