@@ -1158,10 +1158,33 @@ async def _video_list_deployment(
     if by_group is None:
         return None
     by_id: Final = replace(by_group, public_model_name=listed_by)
-    for named in (by_group, by_id):
-        if await tags_route_to_deployment(llm_router, named, kwargs):
+    by_id_kwargs: Final = (
+        {**kwargs, "enable_tag_filtering": True}
+        if _group_tag_filtering(llm_router, by_group.public_model_name) is True
+        else kwargs
+    )
+    for named, request in ((by_group, kwargs), (by_id, by_id_kwargs)):
+        if await tags_route_to_deployment(llm_router, named, request):
             return by_group
-    return None
+    from litellm.types.router import RouterErrors
+
+    raise ValueError(f"{RouterErrors.no_deployments_with_tag_routing.value}. Passed model={listed_by}")
+
+
+def _group_tag_filtering(llm_router: LitellmRouter, model_group: str) -> object:
+    return next(
+        (
+            setting
+            for row in llm_router.registry().deployments(model_group, source="all")
+            if (
+                setting := (as_str_mapping((as_str_mapping(row) or {}).get("model_info")) or {}).get(
+                    "enable_tag_filtering"
+                )
+            )
+            is not None
+        ),
+        None,
+    )
 
 
 async def _video_list_kwargs(

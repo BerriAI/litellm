@@ -3281,6 +3281,26 @@ async def test_a_video_list_naming_a_deployment_its_tags_refuse_never_uses_its_k
 
 
 @pytest.mark.asyncio
+async def test_a_video_list_naming_a_deployment_id_keeps_its_groups_tag_filtering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = _tagged_seedance_router(
+        ("dep-a", ["paid"], {}), ("dep-b", ["free"], {"enable_tag_filtering": True}), enable_tag_filtering=False
+    )
+    request: Final = {**_video_list_pinned_to("dep-a"), "metadata": {"tags": ["free"], "inherited_tags": ("free",)}}
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        route: Final = respx_mock.get(url__startswith="https://dep-a.ark.example").mock(
+            return_value=httpx.Response(200, json={"items": [], "total": 0})
+        )
+        with pytest.raises(ValueError, match=RouterErrors.no_deployments_with_tag_routing.value):
+            await (await route_request(request, router, None, "avideo_list"))
+
+    assert route.call_count == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("sibling", "tags"),
     [
