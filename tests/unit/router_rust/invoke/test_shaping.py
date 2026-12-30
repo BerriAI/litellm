@@ -292,3 +292,48 @@ async def test_a_request_api_base_counts_as_chosen_only_when_no_admin_deployment
     (call,) = host.calls_to("acompletion")
     assert (REQUEST_CHOSE_API_BASE_FIELD in call.kwargs) is marked
 
+
+@pytest.mark.parametrize(
+    ("sent", "marked"),
+    [
+        pytest.param("https://other-group.example/v1", False, id="a-keyless-admin-deployment-of-another-group"),
+        pytest.param("https://partner.example/v1", True, id="a-deployment-with-its-own-key"),
+        pytest.param("https://ws2.example/v1", False, id="a-host-the-admin-allowlisted-by-pattern"),
+        pytest.param("https://caller.example/v1", True, id="a-host-no-pattern-allows"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_request_api_base_is_the_admins_when_an_admin_deployment_or_pattern_names_it(
+    sent: str, marked: bool
+) -> None:
+    host: Final = ScriptedHost()
+    core: Final = rust_core(
+        host,
+        model_list=[
+            _deployment(
+                api_base="https://ws1.example/v1",
+                configurable_clientside_auth_params=[{"api_base": r"^https://ws[12]\.example/v1$"}, "api_base"],
+            ),
+            {
+                "model_name": "other",
+                "litellm_params": {"model": "openai/other", "api_base": "https://other-group.example/v1"},
+                "model_info": {"id": "other"},
+            },
+            {
+                "model_name": "partner",
+                "litellm_params": {
+                    "model": "openai/partner",
+                    "api_base": "https://partner.example/v1",
+                    "api_key": "partner-key",
+                },
+                "model_info": {"id": "partner"},
+            },
+        ],
+        num_retries=0,
+    )
+
+    await complete(core, api_base=sent)
+
+    (call,) = host.calls_to("acompletion")
+    assert (REQUEST_CHOSE_API_BASE_FIELD in call.kwargs) is marked
+

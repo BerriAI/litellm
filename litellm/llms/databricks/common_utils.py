@@ -60,9 +60,26 @@ def refuses_env_credentials(chose_api_base: bool, api_base: str | None) -> bool:
 
 
 def _is_admin_workspace(api_base: str | None) -> bool:
-    return api_base is None or any(
-        same_endpoint(api_base, admin_base) for admin_base in (litellm.api_base, os.getenv("DATABRICKS_API_BASE"))
+    return (
+        api_base is None
+        or any(
+            same_endpoint(api_base, admin_base) for admin_base in (litellm.api_base, os.getenv("DATABRICKS_API_BASE"))
+        )
+        or _same_host(api_base, os.getenv("DATABRICKS_HOST"))
     )
+
+
+def _host(url: str) -> str | None:
+    try:
+        parts: Final = urlsplit(url.strip() if "://" in url else f"https://{url.strip()}")
+    except ValueError:
+        return None
+    return f"{parts.scheme.lower()}://{parts.netloc.lower()}" if parts.netloc else None
+
+
+def _same_host(api_base: str, sdk_host: str | None) -> bool:
+    host: Final = _host(api_base)
+    return sdk_host is not None and host is not None and host == _host(sdk_host)
 
 
 DATABRICKS_ANTHROPIC_MESSAGES_PATH: Final = "/anthropic/v1/messages"

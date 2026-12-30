@@ -628,3 +628,15 @@ def test_a_group_on_several_admin_workspaces_still_refuses_any_other_host(
 
     assert [call.request.url for call in _env_oauth_m2m.calls] == []
 
+
+@pytest.mark.parametrize("sent_host", [SDK_HOST, SDK_HOST.upper().replace("HTTPS", "https")])
+def test_a_request_api_base_on_the_sdk_host_still_runs_on_the_sdk_sign_in(
+    sent_host: str, _sdk_only_credentials: None, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DATABRICKS_HOST", SDK_HOST)
+    model_call: Final = respx_mock.post(f"{SDK_HOST}/serving-endpoints/chat/completions").respond(json=_CHAT_RESPONSE)
+
+    _SYNC_ROUTES["chat"](_router(), {"api_base": f"{sent_host}/serving-endpoints"})
+
+    assert model_call.calls.last.request.headers["Authorization"] == f"Bearer {SDK_TOKEN}"
+

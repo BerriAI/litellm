@@ -9,6 +9,7 @@ the same precedence and the same oddities. Nothing here reads a Python router.
 
 import dataclasses
 import math
+import re
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from functools import cache, partial
 from itertools import product
@@ -31,6 +32,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     blank_request_credentials_over_configured,
     configures_credential,
     get_dynamic_litellm_params,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
+    is_blank_credential,
     is_clientside_credential,
     is_whitespace_only,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     redirects_api_base,
@@ -84,6 +86,7 @@ if TYPE_CHECKING:
 # only names a Redis span when a read misses through to Redis.
 ROUTER_CLIENTS_TARGET: Final = "router_clients"
 _MAPPING: Final = TypeAdapter(Mapping[str, object])
+_OBJECTS: Final = TypeAdapter(tuple[object, ...])
 _RECORDED_AWS_FIELD_PATHS: Final = TypeAdapter(tuple[str, ...])
 _FORWARDED_CREDENTIAL_ISOLATION_PROVIDERS: Final = frozenset({"chatgpt", "anthropic"})
 _CALLER_KEY_ORIGIN_PROVIDERS: Final = frozenset({LlmProviders.ANTHROPIC.value})
@@ -119,7 +122,7 @@ class Shaping:
     stream_timeout: object
     cache_responses: bool
     host: "PythonHost"
-    group_litellm_params: Callable[[object], tuple[Mapping[str, object], ...]] = lambda _model_name: ()
+    admin_litellm_params: Callable[[], tuple[Mapping[str, object], ...]] = lambda: ()
 
 
 def as_dict(value: object) -> dict[str, object]:  # mutable-ok: a fresh dict of a request mapping
@@ -808,10 +811,47 @@ def _provider_of(params: Mapping[str, object]) -> object:
 
 
 def _same_provider_params(
-    group: tuple[Mapping[str, object], ...], deployment_params: Mapping[str, object]
+    configured: tuple[Mapping[str, object], ...], deployment_params: Mapping[str, object]
 ) -> tuple[Mapping[str, object], ...]:
     provider: Final = _provider_of(deployment_params)
-    return tuple(params for params in group if _provider_of(params) == provider)
+    return tuple(params for params in configured if _provider_of(params) == provider)
+
+
+def _matches_admin_pattern(value: object, patterns: tuple[str, ...]) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        return any(re.match(pattern, value) is not None or pattern == value for pattern in patterns)
+    except re.error:
+        return False
+
+
+def _api_base_pattern(item: object) -> str | None:
+    entry: Final = _mapping(item)
+    pattern: Final = entry.get("api_base") if entry is not None else None
+    return pattern if isinstance(pattern, str) else None
+
+
+def _admin_api_base_patterns(deployment_params: Mapping[str, object]) -> tuple[str, ...]:
+    try:
+        items: Final = _OBJECTS.validate_python(deployment_params.get("configurable_clientside_auth_params") or ())
+    except ValidationError:
+        return ()
+    return tuple(filter(None, map(_api_base_pattern, items)))
+
+
+def _request_chose_api_base(
+    kwargs: Mapping[str, object], deployment_params: Mapping[str, object], shaping: Shaping
+) -> bool:
+    if not redirects_api_base(kwargs, deployment_params):
+        return False
+    patterns: Final = _admin_api_base_patterns(deployment_params)
+    sent: Final = tuple(
+        value for value in (kwargs.get("api_base"), kwargs.get("base_url")) if not is_blank_credential(value)
+    )
+    if patterns and all(_matches_admin_pattern(value, patterns) for value in sent):
+        return False
+    return redirects_api_base(kwargs, *_same_provider_params(shaping.admin_litellm_params(), deployment_params))
 
 
 def update_kwargs_with_deployment(
@@ -866,9 +906,7 @@ def update_kwargs_with_deployment(
                 function_name,
             )
         )
-        if redirects_api_base(kwargs, deployment_params) and redirects_api_base(
-            kwargs, *_same_provider_params(shaping.group_litellm_params(deployment_model_name), deployment_params)
-        ):
+        if _request_chose_api_base(kwargs, deployment_params, shaping):
             kwargs[REQUEST_CHOSE_API_BASE_FIELD] = True  # rebind-ok: the request kwargs are shaped in place
     model_info = model_info_with_tpm_counts_cached_tokens(  # rebind-ok: rebound as the Python router rebinds it
         deployment_params, model_info

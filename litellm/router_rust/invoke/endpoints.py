@@ -2039,10 +2039,12 @@ def _missing_model() -> TypeError:
     return TypeError("_ageneric_api_call_with_fallbacks() missing 1 required positional argument: 'model'")
 
 
-def _admin_configured(deployment: Mapping[str, object]) -> bool:
+def _admin_configured_keyless(deployment: Mapping[str, object]) -> bool:
+    params: Final = as_dict(deployment.get("litellm_params"))
     return (
         not as_dict(deployment.get("model_info")).get("team_id")
-        and as_dict(deployment.get("litellm_params")).get(REQUEST_CHOSE_API_BASE_FIELD) is not True
+        and params.get(REQUEST_CHOSE_API_BASE_FIELD) is not True
+        and not params.get("api_key")
     )
 
 
@@ -2154,15 +2156,14 @@ class RustEndpoints:
             stream_timeout=self._stream_timeout,
             cache_responses=self._cache_responses,
             host=self._core.host,
-            group_litellm_params=self._admin_group_litellm_params,
+            admin_litellm_params=self._admin_litellm_params,
         )
 
-    def _admin_group_litellm_params(self, model_name: object) -> tuple[Mapping[str, object], ...]:
-        deployments: Final = self._core.group_deployments(model_name) if isinstance(model_name, str) else None
+    def _admin_litellm_params(self) -> tuple[Mapping[str, object], ...]:
         return tuple(
             as_dict(deployment.get("litellm_params"))
-            for deployment in deployments or ()
-            if _admin_configured(deployment)
+            for deployment in self._core.served_deployments()
+            if _admin_configured_keyless(deployment)
         )
 
     def default_litellm_params(self, resolved: "Resolved") -> Mapping[str, object]:
