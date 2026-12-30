@@ -7673,6 +7673,19 @@ _FILE_REFERENCE_REQUESTS: Final[Mapping[str, tuple[str, Callable[[str], dict[str
                 [{"role": "user", "content": [{"type": "document", "uri": ref, "mime_type": "application/pdf"}]}]
             ),
         ),
+        "interaction-function-result-image-uri": (
+            "acreate_interaction",
+            lambda ref: _interaction_request(
+                [
+                    {
+                        "type": "function_result",
+                        "call_id": "call_1",
+                        "name": "read",
+                        "result": {"items": [{"type": "image", "uri": ref, "mime_type": "image/png"}]},
+                    }
+                ]
+            ),
+        ),
         "interaction-single-input-file-url": (
             "acreate_interaction",
             lambda ref: _interaction_request({"type": "input_file", "file_url": ref}),

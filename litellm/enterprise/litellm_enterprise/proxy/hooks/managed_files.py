@@ -323,6 +323,7 @@ _GENAI_FILE_DATA_FIELDS: Final = ("fileData", "file_data")
 _GENAI_FILE_URI_FIELDS: Final = ("fileUri", "file_uri")
 _GENAI_FUNCTION_RESPONSE_FIELDS: Final = ("functionResponse", "function_response")
 _ANTHROPIC_SOURCE_BLOCK_TYPES: Final = ("image", "document")
+_INTERACTION_FILE_REFERENCE_KEYS: Final = ("uri", "file_id", "file_url")
 
 
 def _one_or_many(value: object) -> Sequence[object]:
@@ -359,9 +360,12 @@ def _interaction_parts(interaction_input: object) -> tuple[object, ...]:
     return (*items, *chain.from_iterable(_child_items(item, "content") for item in items))
 
 
-def _uri_of(part: object) -> str | None:
-    uri: Final = (as_str_mapping(part) or {}).get("uri")
-    return uri if isinstance(uri, str) and uri else None
+def _interaction_file_references(interaction_input: object) -> tuple[str, ...]:
+    nodes: Final = chain.from_iterable(_body_levels({"input": interaction_input}))
+    values: Final = chain.from_iterable(
+        map((as_str_mapping(node) or {}).get, _INTERACTION_FILE_REFERENCE_KEYS) for node in nodes
+    )
+    return tuple(value for value in values if isinstance(value, str) and value)
 
 
 def _anthropic_source_url(block: Mapping[str, object]) -> str | None:
@@ -2401,7 +2405,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         Raises:
             HTTPException: If user doesn't have access to any of the files
         """
-        for file_id in file_ids:
+        for file_id in dict.fromkeys(file_ids):
             if _is_base64_encoded_unified_file_id(file_id) or (
                 include_gemini_files_api_uris and file_id.startswith(GEMINI_FILES_API_URI_PREFIXES)
             ):
@@ -2498,13 +2502,12 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                 _generate_content_file_ids(data), user_api_key_dict, include_gemini_files_api_uris=True
             )
         elif call_type == CallTypes.acreate_interaction.value:
-            interaction_parts: Final = _interaction_parts(data.get("input"))
-            interaction_input: Final[list[dict[str, object]]] = [{"role": "user", "content": list(interaction_parts)}]
+            interaction_input: Final = data.get("input")
+            responses_input: Final = ({"role": "user", "content": list(_interaction_parts(interaction_input))},)
             await self.check_file_ids_access(
                 (
-                    *self.get_file_ids_from_responses_input(interaction_input),
-                    *_media_file_ids_from_responses_input(interaction_input),
-                    *filter(None, map(_uri_of, interaction_parts)),
+                    *_interaction_file_references(interaction_input),
+                    *_media_file_ids_from_responses_input(responses_input),
                 ),
                 user_api_key_dict,
                 include_gemini_files_api_uris=True,
