@@ -12,13 +12,18 @@ Coverage:
 """
 
 import base64
+import json
 import logging
+from collections.abc import Iterator
 from importlib import import_module
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Final, List, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+import respx
 
+import litellm
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     _decode_vector_store_ids_in_tools,
     update_responses_tools_with_model_file_ids,
@@ -647,6 +652,9 @@ class TestEmulatedFileSearchHandler:
         resp.created_at = 1700000000
         resp.model = "claude-3-5-sonnet"
         resp.usage = None
+        resp.status = "completed"
+        resp.incomplete_details = None
+        resp.error = None
         return resp
 
     # --- Tool conversion ---
@@ -1121,3 +1129,168 @@ class TestEmulatedFileSearchHandler:
         assert set(searched_ids) == {"vs_two"}, (
             "A request-listed id the model picks should narrow the search to that store only"
         )
+
+
+_API_BASE: Final = "https://example.com/v1"
+_WEATHER_TOOL: Final = {
+    "type": "function",
+    "name": "get_weather",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+}
+
+
+def _tool_call(call_id: str, name: str, arguments: str) -> dict[str, object]:
+    return {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
+
+
+_WEATHER_CALL: Final = _tool_call("call_weather", "get_weather", '{"city":"Paris"}')
+_SEARCH_CALL: Final = _tool_call("call_search", "litellm_file_search", '{"queries":["travel policy"]}')
+
+
+def _chat_answer(
+    *tool_calls: dict[str, object], text: str | None = None, finish_reason: str | None = None
+) -> httpx.Response:
+    message: Final = {"role": "assistant", "content": text, **({"tool_calls": tool_calls} if tool_calls else {})}
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "m",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": message,
+                    "finish_reason": finish_reason or ("tool_calls" if tool_calls else "stop"),
+                }
+            ],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        },
+    )
+
+
+def _output_of(response: litellm.ResponsesAPIResponse) -> list[dict[str, object]]:
+    return [item if isinstance(item, dict) else item.model_dump(exclude_none=True) for item in response.output]
+
+
+@pytest.fixture
+def provider(monkeypatch: pytest.MonkeyPatch) -> Iterator[respx.MockRouter]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_BASE_URL", _API_BASE)
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
+    result: Final = {"file_id": "file-1", "filename": "a.md", "score": 0.9, "content": [{"type": "text", "text": "x"}]}
+    with respx.mock(assert_all_called=False) as router:
+        router.post(f"{_API_BASE}/vector_stores/vs_1/search", name="search").mock(
+            return_value=httpx.Response(200, json={"object": "vector_store.search_results.page", "data": [result]})
+        )
+        router.post(f"{_API_BASE}/chat/completions", name="chat")
+        yield router
+
+
+async def _ask_with_file_search(
+    tool_choice: str = "auto", caller_tool: dict[str, object] = _WEATHER_TOOL
+) -> litellm.ResponsesAPIResponse:
+    return await litellm.aresponses(
+        model="groq/m",
+        api_base=_API_BASE,
+        api_key="<API_KEY>",
+        input="weather in Paris, and our travel policy?",
+        tools=[caller_tool, {"type": "file_search", "vector_store_ids": ["vs_1"]}],
+        tool_choice=tool_choice,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_turns", "searches"),
+    [
+        ((_chat_answer(_WEATHER_CALL, text="Checking."),), 0),
+        ((_chat_answer(_SEARCH_CALL, _WEATHER_CALL, text="Checking."),), 1),
+        ((_chat_answer(_SEARCH_CALL), _chat_answer(_WEATHER_CALL, text="Checking.")), 1),
+    ],
+    ids=["instead of searching", "together with a search", "after a search"],
+)
+async def test_a_call_to_the_callers_own_function_reaches_the_caller(
+    provider: respx.MockRouter, model_turns: tuple[httpx.Response, ...], searches: int
+) -> None:
+    provider["chat"].side_effect = model_turns
+
+    output: Final = _output_of(await _ask_with_file_search())
+
+    assert [item["type"] for item in output] == ["file_search_call", "message", "function_call"]
+    assert output[1]["content"][0]["text"] == "Checking."
+    assert (output[2]["name"], output[2]["arguments"], output[2]["call_id"]) == (
+        "get_weather",
+        '{"city":"Paris"}',
+        "call_weather",
+    )
+    assert (provider["chat"].call_count, provider["search"].call_count) == (len(model_turns), searches)
+
+
+@pytest.mark.asyncio
+async def test_the_turn_after_a_search_offers_the_callers_tools_without_forcing_one(
+    provider: respx.MockRouter,
+) -> None:
+    provider["chat"].side_effect = (_chat_answer(_SEARCH_CALL), _chat_answer(text="Book by train."))
+
+    output: Final = _output_of(await _ask_with_file_search(tool_choice="required"))
+
+    first, second = (json.loads(call.request.content) for call in provider["chat"].calls)
+    assert [tool["function"]["name"] for tool in first["tools"]] == ["get_weather", "litellm_file_search"]
+    assert first["tool_choice"] == "required"
+    assert [tool["function"]["name"] for tool in second["tools"]] == ["get_weather"]
+    assert second.get("tool_choice") != "required"
+    assert [item["type"] for item in output] == ["file_search_call", "message"]
+    assert output[1]["content"][0]["text"] == "Book by train."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("searched_first", [False, True])
+async def test_a_reply_cut_off_by_the_token_limit_is_reported_incomplete(
+    provider: respx.MockRouter, searched_first: bool
+) -> None:
+    cut_off: Final = _chat_answer(_tool_call("call_weather", "get_weather", '{"ci'), finish_reason="length")
+    provider["chat"].side_effect = (_chat_answer(_SEARCH_CALL), cut_off) if searched_first else (cut_off,)
+
+    response: Final = await _ask_with_file_search()
+
+    assert response.status == "incomplete"
+    assert response.incomplete_details is not None
+    assert response.incomplete_details.reason == "max_output_tokens"
+    assert _output_of(response)[-1]["arguments"] == '{"ci'
+
+
+@pytest.mark.asyncio
+async def test_a_tool_search_the_caller_runs_reaches_the_caller(provider: respx.MockRouter) -> None:
+    tool_search: Final = {
+        "type": "tool_search",
+        "execution": "client",
+        "description": "Find tools",
+        "parameters": {"type": "object", "properties": {"goal": {"type": "string"}}},
+    }
+    provider["chat"].side_effect = (_chat_answer(_tool_call("call_tools", "tool_search", '{"goal":"weather"}')),)
+
+    output: Final = _output_of(await _ask_with_file_search(caller_tool=tool_search))
+
+    assert [item["type"] for item in output] == ["file_search_call", "tool_search_call"]
+    assert (output[1]["call_id"], output[1]["arguments"]) == ("call_tools", {"goal": "weather"})
+
+
+@pytest.mark.parametrize(
+    ("item", "reaches_the_caller"),
+    [
+        ({"type": "tool_search_call", "execution": "client", "call_id": "c"}, True),
+        ({"type": "tool_search_call", "execution": "server", "call_id": None}, False),
+        ({"type": "mcp_approval_request", "id": "a", "name": "delete", "arguments": "{}"}, True),
+        ({"type": "web_search_call", "id": "w"}, False),
+    ],
+)
+def test_only_items_the_caller_acts_on_replace_the_answer_message(
+    item: dict[str, object], reaches_the_caller: bool
+) -> None:
+    from litellm.responses.file_search.emulated_handler import _output_for_caller_tool_calls
+
+    response: Final = litellm.ResponsesAPIResponse(id="r", created_at=1, output=[item])
+
+    assert bool(_output_for_caller_tool_calls(response)) is reaches_the_caller
