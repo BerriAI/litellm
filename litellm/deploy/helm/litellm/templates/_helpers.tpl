@@ -68,6 +68,10 @@ app.kubernetes.io/component: proxy
 {{- end -}}
 {{- end -}}
 
+{{- define "litellm.metricsServiceName" -}}
+{{- printf "%s-metrics" (. | trunc 55 | trimSuffix "-") -}}
+{{- end -}}
+
 {{- define "litellm.workload.selectorLabels" -}}
 {{- if .Values.monolith.enabled -}}
 {{- include "litellm.proxy.selectorLabels" . -}}
