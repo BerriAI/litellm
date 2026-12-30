@@ -34,6 +34,7 @@ from litellm_proxy_extras.replica_identity import (
 from litellm_proxy_extras.request_log_indexes import (
     ensure_request_log_indexes,
     filter_request_log_index_diff,
+    lifted_time_limits,
 )
 
 if TYPE_CHECKING:
@@ -45,6 +46,10 @@ class LensCheckConnect(Protocol):
     def __call__(
         self, conninfo: str, *, connect_timeout: int, autocommit: bool, client_encoding: str
     ) -> "psycopg.Connection[tuple[object, ...]]": ...
+
+
+class RequestLogIndexBuild(Protocol):
+    def __call__(self, database_url: str, schema: str, *, through_transaction_pooler: bool) -> bool: ...
 
 
 def str_to_bool(value: str | None) -> bool:
@@ -942,9 +947,11 @@ class ProxyExtrasDBManager:
                     found: Final = ProxyExtrasDBManager._invalid_litellm_indexes(conn, schema)
                 if not found:
                     return True
-                stack.callback(ProxyExtrasDBManager._reset_session_timeouts, conn)
-                conn.execute("SET statement_timeout = 0")
-                conn.execute(sql.SQL("SET lock_timeout = {}").format(sql.Literal(lock_timeout)))
+                stack.enter_context(
+                    lifted_time_limits(conn, lock_timeout, ("statement_timeout", "lock_timeout"))
+                    if ProxyExtrasDBManager._through_transaction_pooler(prisma_url)
+                    else lifted_time_limits(conn, lock_timeout)
+                )
                 logger.warning(
                     "Found %d invalid index(es) left by an interrupted CREATE INDEX CONCURRENTLY, rebuilding: %s",
                     len(found),
@@ -971,19 +978,6 @@ class ProxyExtrasDBManager:
             )
             return False
         return not remaining
-
-    @staticmethod
-    def _reset_session_timeouts(conn: "psycopg.Connection[tuple[str, str, str]]") -> None:
-        import psycopg
-
-        try:
-            conn.execute("RESET statement_timeout; RESET lock_timeout")
-        except psycopg.Error as e:
-            logger.warning(
-                "Could not reset the session timeouts the invalid index repair set. Behind a transaction "
-                "pooler they stay on the pooled server connection until it is recycled. Error: %s",
-                e,
-            )
 
     @staticmethod
     def _release_index_repair_lock(conn: "psycopg.Connection[tuple[str, str, str]]") -> None:
@@ -1637,7 +1631,17 @@ class ProxyExtrasDBManager:
         return (result.ok, dry_run_report(result))
 
     @staticmethod
-    def build_request_log_indexes(build: Callable[[str, str], bool] = ensure_request_log_indexes) -> bool:
+    def _through_transaction_pooler(database_url: str) -> bool:
+        """Whether index work reaches the database through a transaction pooler: Prisma's `pgbouncer=true` on
+        DATABASE_URL with no DIRECT_URL to connect around it."""
+        from urllib.parse import parse_qsl, urlparse
+
+        if os.getenv("DIRECT_URL"):
+            return False
+        return any(k == "pgbouncer" and v.lower() == "true" for k, v in parse_qsl(urlparse(database_url).query))
+
+    @staticmethod
+    def build_request_log_indexes(build: RequestLogIndexBuild = ensure_request_log_indexes) -> bool:
         """Build the indexes in `REQUEST_LOG_INDEXES` on the writer, in the schema the
         migrations target. Idempotent and never raises; False when an index is still
         missing or invalid, so the migration job reports it and gets rerun instead of
@@ -1649,7 +1653,11 @@ class ProxyExtrasDBManager:
             os.environ.get("DIRECT_URL") or database_url
         )
         schema: Final = ProxyExtrasDBManager._prisma_schema_param(database_url) or "public"
-        return build(direct_url, schema)
+        return build(
+            direct_url,
+            schema,
+            through_transaction_pooler=ProxyExtrasDBManager._through_transaction_pooler(database_url),
+        )
 
     @staticmethod
     def run_migration_job(

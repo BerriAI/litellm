@@ -13,7 +13,8 @@ import hashlib
 import random
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
@@ -89,9 +90,7 @@ REQUEST_LOG_INDEXES: Final = (
         "LiteLLM_SpendLogDelivery_retry_due_idx",
         '("next_attempt_at", "delivery_id") WHERE ((state = \'pending\'::"AccountingDeliveryState") AND (attempts > 0))',
     ),
-    RequestLogIndex(
-        "LiteLLM_SpendLogDelivery", "LiteLLM_SpendLogDelivery_batch_idx", '("delivery_id") WHERE is_batch'
-    ),
+    RequestLogIndex("LiteLLM_SpendLogDelivery", "LiteLLM_SpendLogDelivery_batch_idx", '("delivery_id") WHERE is_batch'),
     RequestLogIndex(
         "LiteLLM_SpendLogDelivery",
         "LiteLLM_SpendLogDelivery_fresh_due_idx",
@@ -100,6 +99,12 @@ REQUEST_LOG_INDEXES: Final = (
 )
 
 _IDENTIFIER_MAX_BYTES: Final = 63
+_TIME_LIMITS: Final = ("statement_timeout", "lock_timeout", "transaction_timeout", "idle_session_timeout")
+_LIFT_TIME_LIMITS_SQL: Final = (
+    "SELECT name, set_config(name, CASE name WHEN 'lock_timeout' THEN %(lock_timeout)s ELSE '0' END, false) "
+    "FROM pg_settings WHERE name = ANY(%(names)s) "
+    "AND (setting <> '0' OR (name = 'lock_timeout' AND %(lock_timeout)s <> '0'))"
+)
 _DDL_LOCK_TIMEOUT: Final = "200ms"
 _DDL_LOCK_ATTEMPTS: Final = 10
 _DDL_RETRY_BASE_SECONDS: Final = 0.25
@@ -199,11 +204,89 @@ def _connect(database_url: str) -> "psycopg.Connection[tuple[object, ...]]":
     return psycopg.connect(database_url, connect_timeout=10, autocommit=True, client_encoding="utf8")
 
 
+def _put_back(connection: "psycopg.Connection[tuple[object, ...]]", statements: "tuple[sql.Composed, ...]") -> None:
+    import psycopg
+
+    if connection.closed:
+        return
+    try:
+        for statement in statements:
+            connection.execute(statement)
+    except psycopg.Error as exc:
+        logger.warning(
+            "Could not put back the session settings an index build or repair changed. Behind a transaction pooler "
+            "they stay on the pooled server connection until it is recycled. Error: %s",
+            exc,
+        )
+
+
+@contextmanager
+def lifted_time_limits(
+    connection: "psycopg.Connection[tuple[object, ...]]",
+    lock_timeout: str = "0",
+    limits: tuple[str, ...] = _TIME_LIMITS,
+) -> Iterator[None]:
+    """Lift the timeouts that are set and would cancel an online build or end its session, whether the URL's
+    `options`, the role or the server set them, and RESET only those on exit: a pooler can hand this server session
+    to the next client, and RESET ALL would also drop the search_path Prisma set on it. A session with none set is
+    left untouched, so a transaction pooler that sends the next statement elsewhere has nothing to strand."""
+    from psycopg import sql
+
+    lifted: Final = tuple(
+        str(row[0])
+        for row in connection.execute(
+            _LIFT_TIME_LIMITS_SQL, {"lock_timeout": lock_timeout, "names": list(limits)}
+        ).fetchall()
+    )
+    try:
+        yield
+    finally:
+        _put_back(connection, tuple(sql.SQL("RESET {}").format(sql.Identifier(name)) for name in lifted))
+
+
+@contextmanager
+def _searching(connection: "psycopg.Connection[tuple[object, ...]]", schema: str) -> Iterator[None]:
+    from psycopg import sql
+
+    row: Final = connection.execute(
+        "SELECT (current_schemas(false))[1] IS NOT DISTINCT FROM %s, current_setting('search_path')", (schema,)
+    ).fetchone()
+    if row is None or row[0] is True:
+        yield
+        return
+    previous: Final = str(row[1])
+    connection.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+    try:
+        yield
+    finally:
+        _put_back(connection, (sql.SQL("SELECT set_config('search_path', {}, false)").format(sql.Literal(previous)),))
+
+
+@contextmanager
+def _build_session(
+    connection: "psycopg.Connection[tuple[object, ...]]", schema: str, *, through_transaction_pooler: bool
+) -> Iterator[None]:
+    """Through a transaction pooler each statement can reach a different server session, so a setting changed for
+    the build and put back afterwards can land on two other clients' sessions. There the build keeps the two
+    settings it has always made and leaves them, which every client of that pool shares."""
+    from psycopg import sql
+
+    if through_transaction_pooler:
+        connection.execute("SET statement_timeout = 0")
+        connection.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+        yield
+        return
+    with lifted_time_limits(connection), _searching(connection, schema):
+        yield
+
+
 def ensure_request_log_indexes(
     database_url: str,
     schema: str,
     indexes: tuple[RequestLogIndex, ...] = REQUEST_LOG_INDEXES,
     connect: "Callable[[str], psycopg.Connection[tuple[object, ...]]]" = _connect,
+    *,
+    through_transaction_pooler: bool = False,
 ) -> bool:
     """Build every listed index that is missing or invalid. Each build step runs under
     the migration coordinator lock, held per statement so a resolver booting on another
@@ -213,7 +296,6 @@ def ensure_request_log_indexes(
     since it is an optional dependency and no rerun on this node can change that. Never raises."""
     try:
         import psycopg
-        from psycopg import sql
     except ImportError as exc:
         logger.warning(
             "psycopg could not be imported (%s), skipping the request-log index build. %s",
@@ -223,9 +305,10 @@ def ensure_request_log_indexes(
         return True
 
     try:
-        with connect(database_url) as connection:
-            connection.execute("SET statement_timeout = 0")
-            connection.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+        with (
+            connect(database_url) as connection,
+            _build_session(connection, schema, through_transaction_pooler=through_transaction_pooler),
+        ):
             results: Final = tuple(_ensure_index(connection, schema, index) for index in indexes)
     except psycopg.Error as exc:
         logger.warning("Could not build the request-log indexes, leaving them for the next index build: %s", exc)

@@ -1866,8 +1866,8 @@ class TestBuildRequestLogIndexes:
 
     @pytest.fixture
     def build(self, builds):
-        def record(database_url: str, schema: str) -> bool:
-            builds.append((database_url, schema))
+        def record(database_url: str, schema: str, *, through_transaction_pooler: bool) -> bool:
+            builds.append((database_url, schema, through_transaction_pooler))
             return True
 
         return record
@@ -1878,7 +1878,7 @@ class TestBuildRequestLogIndexes:
 
         assert ProxyExtrasDBManager.build_request_log_indexes(build=build) is True
 
-        assert builds == [("postgresql://u:p@primary:5432/db", "tenant")]
+        assert builds == [("postgresql://u:p@primary:5432/db", "tenant", False)]
 
     def test_the_build_defaults_to_the_database_url_and_the_public_schema(self, monkeypatch, builds, build):
         monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@primary:5432/db")
@@ -1886,12 +1886,25 @@ class TestBuildRequestLogIndexes:
 
         assert ProxyExtrasDBManager.build_request_log_indexes(build=build) is True
 
-        assert builds == [("postgresql://u:p@primary:5432/db", "public")]
+        assert builds == [("postgresql://u:p@primary:5432/db", "public", False)]
+
+    def test_a_build_through_a_transaction_pooler_with_no_direct_url_is_told_so(self, monkeypatch, builds, build):
+        monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@pooler:6543/db?schema=tenant&pgbouncer=true")
+        monkeypatch.delenv("DIRECT_URL", raising=False)
+
+        assert ProxyExtrasDBManager.build_request_log_indexes(build=build) is True
+
+        assert builds == [("postgresql://u:p@pooler:6543/db", "tenant", True)]
 
     def test_a_build_that_leaves_indexes_missing_is_reported_so_the_job_reruns(self, monkeypatch):
         monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@primary:5432/db")
 
-        assert ProxyExtrasDBManager.build_request_log_indexes(build=lambda url, schema: False) is False
+        assert (
+            ProxyExtrasDBManager.build_request_log_indexes(
+                build=lambda url, schema, *, through_transaction_pooler: False
+            )
+            is False
+        )
 
     def test_without_a_database_url_nothing_is_built(self, monkeypatch, builds, build):
         monkeypatch.delenv("DATABASE_URL", raising=False)
