@@ -18,6 +18,7 @@ from litellm.constants import DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS
 
 _HAIKU: Final = "anthropic.claude-haiku-4-5"
 _OPUS: Final = "anthropic.claude-opus-5-5"
+_JSON_TOOL_BACKEND: Final = "anthropic.claude-opus-4-7"
 _SAFEGUARD: Final = "openai.gpt-oss-safeguard-120b"
 _API_KEY: Final = "synthetic-mantle-bearer"
 _ACCESS_KEY: Final = "AKIAINTEGRATION000009"
@@ -447,7 +448,8 @@ def test_chat_tool_result_turn_reaches_mantle_as_tool_use_and_tool_result_blocks
     marker: Final = uuid4().hex
     tool_call: Final = f"toolu_{marker}"
     expected: Final = _outbound(
-        gateway, _HAIKU,
+        gateway,
+        _HAIKU,
         [
             _user_turn(marker),
             {
@@ -487,34 +489,102 @@ def test_chat_tool_result_turn_reaches_mantle_as_tool_use_and_tool_result_blocks
         assert [(request.method, request.target) for request in wire.drain()] == [("POST", _MESSAGES_PATH)]
 
 
+def _json_schema_chat(gateway: Gateway, model: str, marker: str) -> httpx.Response:
+    return gateway.request(
+        "POST",
+        "/v1/chat/completions",
+        {
+            "model": model,
+            "messages": _chat_messages(marker),
+            "response_format": {"type": "json_schema", "json_schema": {"name": "weather", "schema": _CITY_SCHEMA}},
+        },
+    )
+
+
+def _assert_city_json_content(response: httpx.Response) -> None:
+    assert response.status_code == 200, response.text
+    choice: Final = _only_choice(_JSON_OBJECT.validate_json(response.content))
+    message: Final = object_value(choice["message"])
+    assert (choice["finish_reason"], message.get("tool_calls")) == ("stop", None), response.text
+    assert json.loads(string_value(message["content"])) == {"city": "Paris"}, response.text
+
+
 def test_chat_json_schema_response_format_is_sent_as_a_forced_tool_and_returned_as_json_content(
     gateway: Gateway,
 ) -> None:
     marker: Final = uuid4().hex
     expected: Final = _outbound(
-        gateway, _HAIKU,
+        gateway,
+        _JSON_TOOL_BACKEND,
+        [_user_turn(marker)],
+        tools=[{"name": "json_tool_call", "input_schema": _CITY_SCHEMA}],
+        tool_choice={"name": "json_tool_call", "type": "tool"},
+    )
+    reply: Final = _tool_reply(marker, _JSON_TOOL_BACKEND, "json_tool_call")
+    with wire_server(_bearer_peer(expected, reply)) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(
+            model=f"bedrock_mantle/{_JSON_TOOL_BACKEND}",
+            api_base=wire.url,
+            api_key=_API_KEY,
+            model_info={"supports_native_structured_output": False},
+        )
+        _assert_city_json_content(_json_schema_chat(gateway, model, marker))
+        assert [(request.method, request.target) for request in wire.drain()] == [("POST", _MESSAGES_PATH)]
+
+
+def test_chat_json_schema_on_a_mantle_row_that_supports_native_output_is_sent_as_output_config_format(
+    gateway: Gateway,
+) -> None:
+    marker: Final = uuid4().hex
+    expected: Final = _outbound(
+        gateway,
+        _HAIKU,
+        [_user_turn(marker)],
+        output_config={"format": {"type": "json_schema", "schema": {**_CITY_SCHEMA, "additionalProperties": False}}},
+    )
+    reply: Final = _message_reply(marker, _HAIKU, [{"type": "text", "text": json.dumps({"city": "Paris"})}], "end_turn")
+    with wire_server(_bearer_peer(expected, reply)) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(model=f"bedrock_mantle/{_HAIKU}", api_base=wire.url, api_key=_API_KEY)
+        _assert_city_json_content(_json_schema_chat(gateway, model, marker))
+        assert [(request.method, request.target) for request in wire.drain()] == [("POST", _MESSAGES_PATH)]
+
+
+def _native_rejection_peer(
+    native: Mapping[str, JsonValue], json_tool: Mapping[str, JsonValue], reply: Reply
+) -> Callable[[Request], Reply]:
+    def respond(request: Request) -> Reply:
+        assert (request.method, request.target) == ("POST", _MESSAGES_PATH), request.target
+        body: Final = _JSON_OBJECT.validate_json(request.body)
+        if body == native:
+            return _error_reply(400, "invalid_request_error", "compilation exceeded limits: Schema is too complex")
+        assert body == json_tool, request.body
+        return reply
+
+    return respond
+
+
+def test_chat_json_schema_mantle_rejects_as_output_config_format_is_sent_again_as_a_forced_tool(
+    gateway: Gateway,
+) -> None:
+    marker: Final = uuid4().hex
+    native: Final = _outbound(
+        gateway,
+        _HAIKU,
+        [_user_turn(marker)],
+        output_config={"format": {"type": "json_schema", "schema": {**_CITY_SCHEMA, "additionalProperties": False}}},
+    )
+    json_tool: Final = _outbound(
+        gateway,
+        _HAIKU,
         [_user_turn(marker)],
         tools=[{"name": "json_tool_call", "input_schema": _CITY_SCHEMA}],
         tool_choice={"name": "json_tool_call", "type": "tool"},
     )
     reply: Final = _tool_reply(marker, _HAIKU, "json_tool_call")
-    with wire_server(_bearer_peer(expected, reply)) as wire, gateway.scenario() as scenario:
+    with wire_server(_native_rejection_peer(native, json_tool, reply)) as wire, gateway.scenario() as scenario:
         model: Final = scenario.model(model=f"bedrock_mantle/{_HAIKU}", api_base=wire.url, api_key=_API_KEY)
-        response: Final = gateway.request(
-            "POST",
-            "/v1/chat/completions",
-            {
-                "model": model,
-                "messages": _chat_messages(marker),
-                "response_format": {"type": "json_schema", "json_schema": {"name": "weather", "schema": _CITY_SCHEMA}},
-            },
-        )
-        assert response.status_code == 200, response.text
-        choice: Final = _only_choice(_JSON_OBJECT.validate_json(response.content))
-        message: Final = object_value(choice["message"])
-        assert (choice["finish_reason"], message.get("tool_calls")) == ("stop", None), response.text
-        assert json.loads(string_value(message["content"])) == {"city": "Paris"}, response.text
-        assert [(request.method, request.target) for request in wire.drain()] == [("POST", _MESSAGES_PATH)]
+        _assert_city_json_content(_json_schema_chat(gateway, model, marker))
+        assert [(request.method, request.target) for request in wire.drain()] == [("POST", _MESSAGES_PATH)] * 2
 
 
 def _authorization_field(part: str) -> tuple[str, str]:

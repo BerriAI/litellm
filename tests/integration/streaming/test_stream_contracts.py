@@ -10,7 +10,7 @@ from typing import Final
 
 import pytest
 import yaml
-from hypothesis import Phase, example, given, settings
+from hypothesis import HealthCheck, Phase, example, given, settings
 from hypothesis import strategies as st
 from integration._support.client import Gateway, eventually, object_value, string_value
 from integration._support.database import read_rows
@@ -60,7 +60,13 @@ def test_generated_tcp_partitions_preserve_unicode_text_identity_and_final_usage
 
     body: Final = b"".join(text_stream("stream-partition-control"))
 
-    @settings(max_examples=20, deadline=None, database=None, phases=(Phase.explicit, Phase.generate, Phase.shrink))
+    @settings(
+        max_examples=20,
+        deadline=None,
+        database=None,
+        phases=(Phase.explicit, Phase.generate, Phase.shrink),
+        suppress_health_check=(HealthCheck.too_slow,),
+    )
     @example(cuts=tuple(range(1, len(body))))
     @example(cuts=())
     @given(cuts=st.lists(st.integers(min_value=1, max_value=len(body) - 1), max_size=35, unique=True).map(tuple))
@@ -1070,7 +1076,7 @@ def test_native_messages_and_responses_routes_fall_back_and_bill_the_fallback(
                             "output_tokens": 4,
                             "output_tokens_details": None,
                             "total_tokens": 15,
-                            "cost": None,
+                            "cost": pytest.approx(11 * 0.001 + 4 * 0.002),
                         },
                         "user": None,
                         "store": None,

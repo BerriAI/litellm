@@ -7666,14 +7666,14 @@ _CC_CUSTOM_MODEL_RESPONSES_BODY: Final[dict[str, JsonValue]] = {
     },
 }
 
-OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER: Final = CostTrackingTestCase(
-    name="openai-deployment-zero-pricing-ignores-upstream-cost-header",
+OPENAI_DEPLOYMENT_ZERO_PRICING_BILLS_UPSTREAM_COST_HEADER: Final = CostTrackingTestCase(
+    name="openai-deployment-zero-pricing-bills-upstream-cost-header",
     covers="quota_management.spend_tracking.cost_matrix.logs_cost",
     model="gpt-5.6",
     deployment=Deployment(model="openai/cc-custom-model", input_cost_per_token=0.0, output_cost_per_token=0.0),
     request={
         "model": "$MODEL",
-        "messages": [{"role": "user", "content": "openai-deployment-zero-pricing-ignores-upstream-cost-header"}],
+        "messages": [{"role": "user", "content": "openai-deployment-zero-pricing-bills-upstream-cost-header"}],
         "stream": False,
     },
     response=JsonResponse(
@@ -7689,17 +7689,19 @@ OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER: Final = CostTrackin
         },
         headers={"x-litellm-response-cost": "0.000413"},
     ),
-    expected=ExactExpected(spend=0.0, input_cost=0.0, output_cost=0.0, prompt_tokens=10, completion_tokens=253),
+    expected=ExactExpected(
+        spend=0.000413, input_cost=0.0, output_cost=0.000413, prompt_tokens=10, completion_tokens=253
+    ),
 )
 
-OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_STREAM: Final = CostTrackingTestCase(
-    name="openai-deployment-zero-pricing-ignores-upstream-cost-header-stream",
+OPENAI_DEPLOYMENT_ZERO_PRICING_BILLS_UPSTREAM_COST_HEADER_STREAM: Final = CostTrackingTestCase(
+    name="openai-deployment-zero-pricing-bills-upstream-cost-header-stream",
     covers="quota_management.spend_tracking.cost_matrix.logs_cost",
     model="gpt-5.6",
     deployment=Deployment(model="openai/cc-custom-model", input_cost_per_token=0.0, output_cost_per_token=0.0),
     request={
         "model": "$MODEL",
-        "messages": [{"role": "user", "content": "openai-deployment-zero-pricing-ignores-upstream-cost-header"}],
+        "messages": [{"role": "user", "content": "openai-deployment-zero-pricing-bills-upstream-cost-header"}],
         "stream": True,
         "stream_options": {"include_usage": True},
     },
@@ -7708,11 +7710,13 @@ OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_STREAM: Final = Cost
         frames=_CC_CUSTOM_MODEL_COST_HEADER_FRAMES,
         headers={"x-litellm-response-cost": "0.000413"},
     ),
-    expected=ExactExpected(spend=0.0, input_cost=0.0, output_cost=0.0, prompt_tokens=10, completion_tokens=253),
+    expected=ExactExpected(
+        spend=0.000413, input_cost=0.0, output_cost=0.000413, prompt_tokens=10, completion_tokens=253
+    ),
 )
 
-OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_MESSAGES: Final = CostTrackingTestCase(
-    name="openai-deployment-zero-pricing-ignores-upstream-cost-header-messages",
+OPENAI_DEPLOYMENT_ZERO_PRICING_BILLS_UPSTREAM_COST_HEADER_MESSAGES: Final = CostTrackingTestCase(
+    name="openai-deployment-zero-pricing-bills-upstream-cost-header-messages",
     covers="quota_management.spend_tracking.cost_matrix.logs_cost",
     model="gpt-5.6",
     endpoint="/v1/messages",
@@ -7720,25 +7724,27 @@ OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_MESSAGES: Final = Co
     request={
         "model": "$MODEL",
         "max_tokens": 300,
-        "messages": [{"role": "user", "content": "openai-deployment-zero-pricing-ignores-upstream-cost-header"}],
+        "messages": [{"role": "user", "content": "openai-deployment-zero-pricing-bills-upstream-cost-header"}],
     },
     response=JsonResponse(
         content_type="application/json",
         body=_CC_CUSTOM_MODEL_RESPONSES_BODY,
         headers={"x-litellm-response-cost": "0.000413"},
     ),
-    expected=ExactExpected(spend=0.0, input_cost=0.0, output_cost=0.0, prompt_tokens=10, completion_tokens=253),
+    expected=ExactExpected(
+        spend=0.000413, input_cost=0.0, output_cost=0.000413, prompt_tokens=10, completion_tokens=253
+    ),
 )
 
-OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_RESPONSES: Final = CostTrackingTestCase(
-    name="openai-deployment-zero-pricing-ignores-upstream-cost-header-responses",
+OPENAI_DEPLOYMENT_ZERO_PRICING_BILLS_UPSTREAM_COST_HEADER_RESPONSES: Final = CostTrackingTestCase(
+    name="openai-deployment-zero-pricing-bills-upstream-cost-header-responses",
     covers="quota_management.spend_tracking.cost_matrix.logs_cost",
     model="gpt-5.6",
     endpoint="/v1/responses",
     deployment=Deployment(model="openai/cc-custom-model", input_cost_per_token=0.0, output_cost_per_token=0.0),
     request={
         "model": "$MODEL",
-        "input": "openai-deployment-zero-pricing-ignores-upstream-cost-header",
+        "input": "openai-deployment-zero-pricing-bills-upstream-cost-header",
         "stream": False,
     },
     response=JsonResponse(
@@ -7746,17 +7752,19 @@ OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_RESPONSES: Final = C
         body=_CC_CUSTOM_MODEL_RESPONSES_BODY,
         headers={"x-litellm-response-cost": "0.000413"},
     ),
-    expected=ExactExpected(spend=0.0, input_cost=0.0, output_cost=0.0, prompt_tokens=10, completion_tokens=253),
+    expected=ExactExpected(
+        spend=0.000413, input_cost=0.0, output_cost=0.000413, prompt_tokens=10, completion_tokens=253
+    ),
 )
 
-OPENAI_DEPLOYMENT_PRICING_IGNORES_UPSTREAM_COST_HEADER: Final = CostTrackingTestCase(
-    name="openai-deployment-pricing-ignores-upstream-cost-header",
+OPENAI_DEPLOYMENT_PRICING_BILLS_UPSTREAM_COST_HEADER: Final = CostTrackingTestCase(
+    name="openai-deployment-pricing-bills-upstream-cost-header",
     covers="quota_management.spend_tracking.cost_matrix.logs_cost",
     model="gpt-5.6",
     deployment=Deployment(model="openai/cc-custom-model", input_cost_per_token=0.001, output_cost_per_token=0.002),
     request={
         "model": "$MODEL",
-        "messages": [{"role": "user", "content": "openai-deployment-pricing-ignores-upstream-cost-header"}],
+        "messages": [{"role": "user", "content": "openai-deployment-pricing-bills-upstream-cost-header"}],
         "stream": False,
     },
     response=JsonResponse(
@@ -7773,7 +7781,7 @@ OPENAI_DEPLOYMENT_PRICING_IGNORES_UPSTREAM_COST_HEADER: Final = CostTrackingTest
         headers={"x-litellm-response-cost": "0.000413"},
     ),
     expected=ExactExpected(
-        spend=0.516, input_cost=0.01, output_cost=0.506, prompt_tokens=10, completion_tokens=253, rollups=True
+        spend=0.000413, input_cost=0.0, output_cost=0.000413, prompt_tokens=10, completion_tokens=253, rollups=True
     ),
 )
 
@@ -8177,7 +8185,7 @@ TTS_NEXT_SPEECH_PER_CHARACTER: Final = CostTrackingTestCase(
     endpoint="/v1/audio/speech",
     request={"input": "hello world", "voice": "alloy", "response_format": "mp3"},
     response=BinaryResponse(content_type="audio/mpeg", length=2048),
-    expected=ExactExpected(spend=0.0001, input_cost=0.0001, output_cost=0, prompt_tokens=0, completion_tokens=0),
+    expected=ExactExpected(spend=0.00011, input_cost=0.00011, output_cost=0, prompt_tokens=0, completion_tokens=0),
 )
 
 
@@ -8189,7 +8197,7 @@ TTS_NEXT_HD_SPEECH_PER_CHARACTER: Final = CostTrackingTestCase(
     endpoint="/v1/audio/speech",
     request={"input": "hello world", "voice": "alloy", "response_format": "mp3"},
     response=BinaryResponse(content_type="audio/mpeg", length=2048),
-    expected=ExactExpected(spend=0.0002, input_cost=0.0002, output_cost=0, prompt_tokens=0, completion_tokens=0),
+    expected=ExactExpected(spend=0.00022, input_cost=0.00022, output_cost=0, prompt_tokens=0, completion_tokens=0),
 )
 
 
@@ -8714,7 +8722,7 @@ _OPENAI_GPT_6_LUNA_DECISIONS_RESPONSE: Final = JsonResponse(
 )
 
 OPENAI_GPT_6_LUNA_DECISIONS: Final = CostTrackingTestCase(
-    name="openai-gpt-6-luna-decisions-evaluation-pricing",
+    name="openai-gpt-6-luna-decisions-pricing",
     covers="quota_management.spend_tracking.decisions_costs",
     model="gpt-6-luna",
     endpoint="/v1/decisions",
@@ -11861,9 +11869,6 @@ _GATEWAY_REPORTED_EXPECTED: Final = ExactExpected(
     spend=0.037, input_cost=0.023125, output_cost=0.013875, prompt_tokens=100, completion_tokens=20
 )
 _GATEWAY_OPERATOR_PRICED: Final = Deployment(input_cost_per_token=2e-06, output_cost_per_token=6e-06)
-_GATEWAY_OPERATOR_PRICED_EXPECTED: Final = ExactExpected(
-    spend=0.00032, input_cost=0.0002, output_cost=0.00012, prompt_tokens=100, completion_tokens=20
-)
 _GATEWAY_CHUNK: Final = {
     "id": "chatcmpl-$REQUEST_ID",
     "object": "chat.completion.chunk",
@@ -11918,7 +11923,6 @@ GATEWAY_REPORTED_COST_OPERATOR_PRICED: Final = GATEWAY_REPORTED_COST.model_copy(
     update={
         "name": "gateway-reported-cost-operator_priced",
         "deployment": _GATEWAY_OPERATOR_PRICED,
-        "expected": _GATEWAY_OPERATOR_PRICED_EXPECTED,
     }
 )
 
@@ -11926,7 +11930,6 @@ GATEWAY_REPORTED_COST_OPERATOR_PRICED_STREAM: Final = GATEWAY_REPORTED_COST_STRE
     update={
         "name": "gateway-reported-cost-operator_priced-stream",
         "deployment": _GATEWAY_OPERATOR_PRICED,
-        "expected": _GATEWAY_OPERATOR_PRICED_EXPECTED,
     }
 )
 
@@ -11988,7 +11991,6 @@ GATEWAY_REPORTED_COST_RESPONSES_OPERATOR_PRICED: Final = GATEWAY_REPORTED_COST_R
     update={
         "name": "gateway-reported-cost-responses-operator_priced",
         "deployment": _GATEWAY_OPERATOR_PRICED,
-        "expected": _GATEWAY_OPERATOR_PRICED_EXPECTED,
     }
 )
 
@@ -11996,16 +11998,19 @@ GATEWAY_REPORTED_COST_RESPONSES_OPERATOR_PRICED_STREAM: Final = GATEWAY_REPORTED
     update={
         "name": "gateway-reported-cost-responses-operator_priced-stream",
         "deployment": _GATEWAY_OPERATOR_PRICED,
-        "expected": _GATEWAY_OPERATOR_PRICED_EXPECTED,
     }
 )
 
 
 _GATEWAY_ZERO_USAGE: Final = {**_GATEWAY_REPORTED_USAGE, "cost": 0}
+_GATEWAY_ZERO_EXPECTED: Final = ExactExpected(
+    spend=0.0, input_cost=0.0, output_cost=0.0, prompt_tokens=100, completion_tokens=20
+)
 
 GATEWAY_REPORTED_ZERO_OPERATOR_PRICED: Final = GATEWAY_REPORTED_COST_OPERATOR_PRICED.model_copy(
     update={
         "name": "gateway-reported-zero-operator_priced",
+        "expected": _GATEWAY_ZERO_EXPECTED,
         "response": JsonResponse(
             content_type="application/json",
             body={**GATEWAY_REPORTED_COST.response.body, "usage": _GATEWAY_ZERO_USAGE},
@@ -12016,6 +12021,7 @@ GATEWAY_REPORTED_ZERO_OPERATOR_PRICED: Final = GATEWAY_REPORTED_COST_OPERATOR_PR
 GATEWAY_REPORTED_ZERO_OPERATOR_PRICED_STREAM: Final = GATEWAY_REPORTED_COST_OPERATOR_PRICED_STREAM.model_copy(
     update={
         "name": "gateway-reported-zero-operator_priced-stream",
+        "expected": _GATEWAY_ZERO_EXPECTED,
         "response": SseResponse(
             content_type="text/event-stream",
             frames=sse_frames(
@@ -12031,11 +12037,15 @@ GATEWAY_REPORTED_ZERO_OPERATOR_PRICED_STREAM: Final = GATEWAY_REPORTED_COST_OPER
 _GATEWAY_OPENROUTER_OPERATOR_PRICED: Final = _GATEWAY_OPERATOR_PRICED.model_copy(
     update={"model": "openrouter/vendor/gateway-reported-cost-fixture"}
 )
+_GATEWAY_OPENROUTER_REPORTED_EXPECTED: Final = _GATEWAY_REPORTED_EXPECTED.model_copy(
+    update={"input_cost": 0.0, "output_cost": 0.037}
+)
 
 GATEWAY_REPORTED_COST_OPENROUTER_OPERATOR_PRICED: Final = GATEWAY_REPORTED_COST_OPERATOR_PRICED.model_copy(
     update={
         "name": "gateway-reported-cost-openrouter-operator_priced",
         "deployment": _GATEWAY_OPENROUTER_OPERATOR_PRICED,
+        "expected": _GATEWAY_OPENROUTER_REPORTED_EXPECTED,
     }
 )
 
@@ -12044,6 +12054,7 @@ GATEWAY_REPORTED_COST_OPENROUTER_OPERATOR_PRICED_STREAM: Final = (
         update={
             "name": "gateway-reported-cost-openrouter-operator_priced-stream",
             "deployment": _GATEWAY_OPENROUTER_OPERATOR_PRICED,
+            "expected": _GATEWAY_OPENROUTER_REPORTED_EXPECTED,
         }
     )
 )
@@ -13043,12 +13054,28 @@ GPT_6_2_ASTRA_INPUT_TEXT: Final = _gpt_6_on_model(
         spend=0.04992, input_cost=0.023552, output_cost=0.026368, prompt_tokens=1840, completion_tokens=412
     ),
 )
+GPT_6_3_ASTRA_INPUT_TEXT: Final = _gpt_6_on_model(
+    GPT_6_LUNA_INPUT_TEXT,
+    "gpt-6.3-astra",
+    "input_text",
+    ExactExpected(
+        spend=0.05304, input_cost=0.025024, output_cost=0.028016, prompt_tokens=1840, completion_tokens=412
+    ),
+)
 GPT_6_2_ASTRA_STREAM: Final = _gpt_6_on_model(
     GPT_6_LUNA_STREAM,
     "gpt-6.2-astra",
     "stream",
     ExactExpected(
         spend=0.04992, input_cost=0.023552, output_cost=0.026368, prompt_tokens=1840, completion_tokens=412
+    ),
+)
+GPT_6_3_ASTRA_STREAM: Final = _gpt_6_on_model(
+    GPT_6_LUNA_STREAM,
+    "gpt-6.3-astra",
+    "stream",
+    ExactExpected(
+        spend=0.05304, input_cost=0.025024, output_cost=0.028016, prompt_tokens=1840, completion_tokens=412
     ),
 )
 GPT_6_2_ASTRA_REASONING: Final = _gpt_6_on_model(
@@ -13059,12 +13086,28 @@ GPT_6_2_ASTRA_REASONING: Final = _gpt_6_on_model(
         spend=0.274432, input_cost=0.015872, output_cost=0.25856, prompt_tokens=1240, completion_tokens=4040
     ),
 )
+GPT_6_3_ASTRA_REASONING: Final = _gpt_6_on_model(
+    GPT_6_LUNA_REASONING,
+    "gpt-6.3-astra",
+    "reasoning",
+    ExactExpected(
+        spend=0.291584, input_cost=0.016864, output_cost=0.27472, prompt_tokens=1240, completion_tokens=4040
+    ),
+)
 GPT_6_2_ASTRA_SERVICE_TIER_PRIORITY: Final = _gpt_6_on_model(
     GPT_6_LUNA_SERVICE_TIER_PRIORITY,
     "gpt-6.2-astra",
     "service_tier_priority",
     ExactExpected(
         spend=0.09984, input_cost=0.047104, output_cost=0.052736, prompt_tokens=1840, completion_tokens=412
+    ),
+)
+GPT_6_3_ASTRA_SERVICE_TIER_PRIORITY: Final = _gpt_6_on_model(
+    GPT_6_LUNA_SERVICE_TIER_PRIORITY,
+    "gpt-6.3-astra",
+    "service_tier_priority",
+    ExactExpected(
+        spend=0.10608, input_cost=0.050048, output_cost=0.056032, prompt_tokens=1840, completion_tokens=412
     ),
 )
 GPT_6_2_ASTRA_RESPONSES_NATIVE_JSON: Final = _gpt_6_on_model(
@@ -13075,6 +13118,14 @@ GPT_6_2_ASTRA_RESPONSES_NATIVE_JSON: Final = _gpt_6_on_model(
         spend=0.04992, input_cost=0.023552, output_cost=0.026368, prompt_tokens=1840, completion_tokens=412
     ),
 )
+GPT_6_3_ASTRA_RESPONSES_NATIVE_JSON: Final = _gpt_6_on_model(
+    GPT_6_LUNA_RESPONSES_NATIVE_JSON,
+    "gpt-6.3-astra",
+    "responses_native_json",
+    ExactExpected(
+        spend=0.05304, input_cost=0.025024, output_cost=0.028016, prompt_tokens=1840, completion_tokens=412
+    ),
+)
 GPT_6_2_ASTRA_CACHE_READ: Final = _gpt_6_on_model(
     GPT_6_LUNA_CACHE_READ,
     "gpt-6.2-astra",
@@ -13083,10 +13134,24 @@ GPT_6_2_ASTRA_CACHE_READ: Final = _gpt_6_on_model(
         spend=0.04037632, input_cost=0.01605632, output_cost=0.02432, prompt_tokens=12928, completion_tokens=380
     ),
 )
+GPT_6_3_ASTRA_CACHE_READ: Final = _gpt_6_on_model(
+    GPT_6_LUNA_CACHE_READ,
+    "gpt-6.3-astra",
+    "cache_read",
+    ExactExpected(
+        spend=0.04289984, input_cost=0.01705984, output_cost=0.02584, prompt_tokens=12928, completion_tokens=380
+    ),
+)
 GPT_6_2_ASTRA_TOOL_CALL: Final = _gpt_6_tool_call_served_by_responses_api(
     "gpt-6.2-astra",
     ExactExpected(
         spend=0.04992, input_cost=0.023552, output_cost=0.026368, prompt_tokens=1840, completion_tokens=412
+    ),
+)
+GPT_6_3_ASTRA_TOOL_CALL: Final = _gpt_6_tool_call_served_by_responses_api(
+    "gpt-6.3-astra",
+    ExactExpected(
+        spend=0.05304, input_cost=0.025024, output_cost=0.028016, prompt_tokens=1840, completion_tokens=412
     ),
 )
 GPT_6_2_ASTRA_CACHE_WRITE_5M: Final = with_response_usage(
@@ -13097,10 +13162,25 @@ GPT_6_2_ASTRA_CACHE_WRITE_5M: Final = with_response_usage(
         spend=0.22912, input_cost=0.2048, output_cost=0.02432, prompt_tokens=12928, completion_tokens=380
     ),
 )
+GPT_6_3_ASTRA_CACHE_WRITE_5M: Final = with_response_usage(
+    GPT_6_3_ASTRA_CACHE_READ,
+    "gpt-6.3-astra-cache_write_5m",
+    _GPT_6_CACHE_WRITE_USAGE,
+    ExactExpected(
+        spend=0.24344, input_cost=0.2176, output_cost=0.02584, prompt_tokens=12928, completion_tokens=380
+    ),
+)
 GPT_6_2_ASTRA_RESPONSES_NATIVE_STREAM: Final = _responses_stream_case(
     GPT_6_2_ASTRA_RESPONSES_NATIVE_JSON,
     "gpt-6.2-astra-responses_native_stream",
     "gpt-6.2-astra",
+    179,
+    cache_write_ttl_details=True,
+)
+GPT_6_3_ASTRA_RESPONSES_NATIVE_STREAM: Final = _responses_stream_case(
+    GPT_6_3_ASTRA_RESPONSES_NATIVE_JSON,
+    "gpt-6.3-astra-responses_native_stream",
+    "gpt-6.3-astra",
     179,
     cache_write_ttl_details=True,
 )
@@ -13115,11 +13195,29 @@ GPT_6_2_ASTRA_MESSAGES_BRIDGED_JSON: Final = GPT_6_2_ASTRA_RESPONSES_NATIVE_JSON
         },
     }
 )
+GPT_6_3_ASTRA_MESSAGES_BRIDGED_JSON: Final = GPT_6_3_ASTRA_RESPONSES_NATIVE_JSON.model_copy(
+    update={
+        "name": "gpt-6.3-astra-messages_bridged_json",
+        "endpoint": "/v1/messages",
+        "request": {
+            "model": "$MODEL",
+            "max_tokens": 412,
+            "messages": [{"role": "user", "content": "responses native fixture"}],
+        },
+    }
+)
 GPT_6_2_ASTRA_MESSAGES_BRIDGED_STREAM: Final = GPT_6_2_ASTRA_MESSAGES_BRIDGED_JSON.model_copy(
     update={
         "name": "gpt-6.2-astra-messages_bridged_stream",
         "request": {**GPT_6_2_ASTRA_MESSAGES_BRIDGED_JSON.request, "stream": True},
         "response": GPT_6_2_ASTRA_RESPONSES_NATIVE_STREAM.response,
+    }
+)
+GPT_6_3_ASTRA_MESSAGES_BRIDGED_STREAM: Final = GPT_6_3_ASTRA_MESSAGES_BRIDGED_JSON.model_copy(
+    update={
+        "name": "gpt-6.3-astra-messages_bridged_stream",
+        "request": {**GPT_6_3_ASTRA_MESSAGES_BRIDGED_JSON.request, "stream": True},
+        "response": GPT_6_3_ASTRA_RESPONSES_NATIVE_STREAM.response,
     }
 )
 GPT_6_2_ASTRA_RESPONSES_DEPLOYMENT_JSON: Final = GPT_6_2_ASTRA_RESPONSES_NATIVE_JSON.model_copy(
@@ -13139,6 +13237,23 @@ GPT_6_2_ASTRA_CHAT_BRIDGED_JSON: Final = GPT_6_2_ASTRA_RESPONSES_DEPLOYMENT_JSON
         },
     }
 )
+GPT_6_3_ASTRA_RESPONSES_DEPLOYMENT_JSON: Final = GPT_6_3_ASTRA_RESPONSES_NATIVE_JSON.model_copy(
+    update={
+        "name": "gpt-6.3-astra-responses_deployment_json",
+        "deployment": Deployment(model="openai/responses/gpt-6.3-astra"),
+    }
+)
+GPT_6_3_ASTRA_CHAT_BRIDGED_JSON: Final = GPT_6_3_ASTRA_RESPONSES_DEPLOYMENT_JSON.model_copy(
+    update={
+        "name": "gpt-6.3-astra-chat_bridged_json",
+        "endpoint": "/v1/chat/completions",
+        "request": {
+            "model": "$MODEL",
+            "messages": [{"role": "user", "content": "responses native fixture"}],
+            "stream": False,
+        },
+    }
+)
 GPT_6_2_ASTRA_PROMPT_CACHE_WRITE: Final = _gpt_6_with_real_usage(
     GPT_6_LUNA_CACHE_READ,
     "gpt-6.2-astra",
@@ -13147,6 +13262,16 @@ GPT_6_2_ASTRA_PROMPT_CACHE_WRITE: Final = _gpt_6_with_real_usage(
     {"prompt_tokens": 3315, "completion_tokens": 4, "total_tokens": 3319, "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 3312, "audio_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0, "audio_tokens": 0, "accepted_prediction_tokens": 0, "rejected_prediction_tokens": 0}},
     ExactExpected(
         spend=0.0532864, input_cost=0.0530304, output_cost=0.000256, prompt_tokens=3315, completion_tokens=4, cache_creation_cost=0.052992
+    ),
+)
+GPT_6_3_ASTRA_PROMPT_CACHE_WRITE: Final = _gpt_6_with_real_usage(
+    GPT_6_LUNA_CACHE_READ,
+    "gpt-6.3-astra",
+    "prompt_cache_write",
+    _GPT_6_PROMPT_CACHE_REQUEST,
+    {"prompt_tokens": 3315, "completion_tokens": 4, "total_tokens": 3319, "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 3312, "audio_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0, "audio_tokens": 0, "accepted_prediction_tokens": 0, "rejected_prediction_tokens": 0}},
+    ExactExpected(
+        spend=0.0566168, input_cost=0.0563448, output_cost=0.000272, prompt_tokens=3315, completion_tokens=4, cache_creation_cost=0.056304
     ),
 )
 GPT_6_2_ASTRA_PROMPT_CACHE_READ: Final = _gpt_6_with_real_usage(
@@ -13159,6 +13284,16 @@ GPT_6_2_ASTRA_PROMPT_CACHE_READ: Final = _gpt_6_with_real_usage(
         spend=0.00241408, input_cost=0.00215808, output_cost=0.000256, prompt_tokens=3315, completion_tokens=4, cache_read_cost=0.00211968
     ),
 )
+GPT_6_3_ASTRA_PROMPT_CACHE_READ: Final = _gpt_6_with_real_usage(
+    GPT_6_LUNA_CACHE_READ,
+    "gpt-6.3-astra",
+    "prompt_cache_read",
+    _GPT_6_PROMPT_CACHE_REQUEST,
+    {"prompt_tokens": 3315, "completion_tokens": 4, "total_tokens": 3319, "prompt_tokens_details": {"cached_tokens": 3312, "cache_write_tokens": 0, "audio_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0, "audio_tokens": 0, "accepted_prediction_tokens": 0, "rejected_prediction_tokens": 0}},
+    ExactExpected(
+        spend=0.00256496, input_cost=0.00229296, output_cost=0.000272, prompt_tokens=3315, completion_tokens=4, cache_read_cost=0.00225216
+    ),
+)
 GPT_6_2_ASTRA_RESPONSES_PROMPT_CACHE_WRITE_12H: Final = _gpt_6_with_real_usage(
     GPT_6_LUNA_RESPONSES_CACHE_WRITE_12H,
     "gpt-6.2-astra",
@@ -13169,6 +13304,16 @@ GPT_6_2_ASTRA_RESPONSES_PROMPT_CACHE_WRITE_12H: Final = _gpt_6_with_real_usage(
         spend=0.1062144, input_cost=0.1058944, output_cost=0.00032, prompt_tokens=3311, completion_tokens=5, cache_creation_cost=0.105856
     ),
 )
+GPT_6_3_ASTRA_RESPONSES_PROMPT_CACHE_WRITE_12H: Final = _gpt_6_with_real_usage(
+    GPT_6_LUNA_RESPONSES_CACHE_WRITE_12H,
+    "gpt-6.3-astra",
+    "responses_prompt_cache_write_12h",
+    _GPT_6_RESPONSES_CACHE_WRITE_12H_REQUEST,
+    {"input_tokens": 3311, "input_tokens_details": {"cache_write_tokens": 3308, "cache_write_tokens_details": {"ttl_12h_tokens": 3308, "ttl_30m_tokens": 0}, "cached_tokens": 0}, "output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 3316},
+    ExactExpected(
+        spend=0.1128528, input_cost=0.1125128, output_cost=0.00034, prompt_tokens=3311, completion_tokens=5, cache_creation_cost=0.112472
+    ),
+)
 GPT_6_2_ASTRA_RESPONSES_PROMPT_CACHE_WRITE_30M: Final = _gpt_6_with_real_usage(
     GPT_6_LUNA_RESPONSES_CACHE_WRITE_12H,
     "gpt-6.2-astra",
@@ -13177,6 +13322,16 @@ GPT_6_2_ASTRA_RESPONSES_PROMPT_CACHE_WRITE_30M: Final = _gpt_6_with_real_usage(
     {"input_tokens": 3311, "input_tokens_details": {"cache_write_tokens": 3308, "cache_write_tokens_details": {"ttl_12h_tokens": 0, "ttl_30m_tokens": 3308}, "cached_tokens": 0}, "output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 3316},
     ExactExpected(
         spend=0.0532864, input_cost=0.0529664, output_cost=0.00032, prompt_tokens=3311, completion_tokens=5, cache_creation_cost=0.052928
+    ),
+)
+GPT_6_3_ASTRA_RESPONSES_PROMPT_CACHE_WRITE_30M: Final = _gpt_6_with_real_usage(
+    GPT_6_LUNA_RESPONSES_CACHE_WRITE_12H,
+    "gpt-6.3-astra",
+    "responses_prompt_cache_write_30m",
+    _GPT_6_RESPONSES_CACHE_WRITE_30M_REQUEST,
+    {"input_tokens": 3311, "input_tokens_details": {"cache_write_tokens": 3308, "cache_write_tokens_details": {"ttl_12h_tokens": 0, "ttl_30m_tokens": 3308}, "cached_tokens": 0}, "output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 3316},
+    ExactExpected(
+        spend=0.0566168, input_cost=0.0562768, output_cost=0.00034, prompt_tokens=3311, completion_tokens=5, cache_creation_cost=0.056236
     ),
 )
 GPT_6_2_ASTRA_TIERED_INPUT_ABOVE_272K: Final = with_usage(
@@ -13191,6 +13346,18 @@ GPT_6_2_ASTRA_TIERED_INPUT_ABOVE_272K: Final = with_usage(
         spend=7.719552, input_cost=7.68, output_cost=0.039552, prompt_tokens=300000, completion_tokens=412
     ),
 )
+GPT_6_3_ASTRA_TIERED_INPUT_ABOVE_272K: Final = with_usage(
+    GPT_6_3_ASTRA_INPUT_TEXT,
+    "gpt-6.3-astra-tiered_input_above_272k",
+    {
+        "prompt_tokens": 300000,
+        "total_tokens": 300412,
+        "prompt_tokens_details": {"audio_tokens": 0, "cache_write_tokens": 0, "cached_tokens": 0},
+    },
+    ExactExpected(
+        spend=8.202024, input_cost=8.16, output_cost=0.042024, prompt_tokens=300000, completion_tokens=412
+    ),
+)
 GPT_6_2_ASTRA_TIERED_CACHE_READ_ABOVE_272K: Final = with_usage(
     GPT_6_2_ASTRA_INPUT_TEXT,
     "gpt-6.2-astra-tiered_cache_read_above_272k",
@@ -13201,6 +13368,18 @@ GPT_6_2_ASTRA_TIERED_CACHE_READ_ABOVE_272K: Final = with_usage(
     },
     ExactExpected(
         spend=2.855552, input_cost=2.816, output_cost=0.039552, prompt_tokens=300000, completion_tokens=412
+    ),
+)
+GPT_6_3_ASTRA_TIERED_CACHE_READ_ABOVE_272K: Final = with_usage(
+    GPT_6_3_ASTRA_INPUT_TEXT,
+    "gpt-6.3-astra-tiered_cache_read_above_272k",
+    {
+        "prompt_tokens": 300000,
+        "total_tokens": 300412,
+        "prompt_tokens_details": {"audio_tokens": 0, "cache_write_tokens": 0, "cached_tokens": 200000},
+    },
+    ExactExpected(
+        spend=3.034024, input_cost=2.992, output_cost=0.042024, prompt_tokens=300000, completion_tokens=412
     ),
 )
 GPT_6_2_ASTRA_TIERED_AT_272K_BOUNDARY: Final = with_usage(
@@ -13215,6 +13394,18 @@ GPT_6_2_ASTRA_TIERED_AT_272K_BOUNDARY: Final = with_usage(
         spend=3.507968, input_cost=3.4816, output_cost=0.026368, prompt_tokens=272000, completion_tokens=412
     ),
 )
+GPT_6_3_ASTRA_TIERED_AT_272K_BOUNDARY: Final = with_usage(
+    GPT_6_3_ASTRA_INPUT_TEXT,
+    "gpt-6.3-astra-tiered_at_272k_boundary",
+    {
+        "prompt_tokens": 272000,
+        "total_tokens": 272412,
+        "prompt_tokens_details": {"audio_tokens": 0, "cache_write_tokens": 0, "cached_tokens": 0},
+    },
+    ExactExpected(
+        spend=3.727216, input_cost=3.6992, output_cost=0.028016, prompt_tokens=272000, completion_tokens=412
+    ),
+)
 GPT_6_2_ASTRA_TIERED_PRIORITY_ABOVE_272K: Final = with_usage(
     GPT_6_2_ASTRA_SERVICE_TIER_PRIORITY,
     "gpt-6.2-astra-tiered_priority_above_272k",
@@ -13225,6 +13416,18 @@ GPT_6_2_ASTRA_TIERED_PRIORITY_ABOVE_272K: Final = with_usage(
     },
     ExactExpected(
         spend=15.439104, input_cost=15.36, output_cost=0.079104, prompt_tokens=300000, completion_tokens=412
+    ),
+)
+GPT_6_3_ASTRA_TIERED_PRIORITY_ABOVE_272K: Final = with_usage(
+    GPT_6_3_ASTRA_SERVICE_TIER_PRIORITY,
+    "gpt-6.3-astra-tiered_priority_above_272k",
+    {
+        "prompt_tokens": 300000,
+        "total_tokens": 300412,
+        "prompt_tokens_details": {"audio_tokens": 0, "cache_write_tokens": 0, "cached_tokens": 0},
+    },
+    ExactExpected(
+        spend=16.404048, input_cost=16.32, output_cost=0.084048, prompt_tokens=300000, completion_tokens=412
     ),
 )
 
@@ -13438,11 +13641,11 @@ CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     GPT_5_6_RESPONSES_SERVICE_TIER_FLEX,
     GPT_5_6_RESPONSES_SERVICE_TIER_PRIORITY,
     OPENAI_DEPLOYMENT_PRICING_OVERRIDE,
-    OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER,
-    OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_STREAM,
-    OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_MESSAGES,
-    OPENAI_DEPLOYMENT_ZERO_PRICING_IGNORES_UPSTREAM_COST_HEADER_RESPONSES,
-    OPENAI_DEPLOYMENT_PRICING_IGNORES_UPSTREAM_COST_HEADER,
+    OPENAI_DEPLOYMENT_ZERO_PRICING_BILLS_UPSTREAM_COST_HEADER,
+    OPENAI_DEPLOYMENT_ZERO_PRICING_BILLS_UPSTREAM_COST_HEADER_STREAM,
+    OPENAI_DEPLOYMENT_ZERO_PRICING_BILLS_UPSTREAM_COST_HEADER_MESSAGES,
+    OPENAI_DEPLOYMENT_ZERO_PRICING_BILLS_UPSTREAM_COST_HEADER_RESPONSES,
+    OPENAI_DEPLOYMENT_PRICING_BILLS_UPSTREAM_COST_HEADER,
     GPT_5_6_UPSTREAM_COST_HEADER_BILLS_HEADER_VALUE,
     GPT_5_6_UPSTREAM_400_ZERO_SPEND,
     GPT_5_6_UPSTREAM_401_ZERO_SPEND,
@@ -13550,26 +13753,47 @@ CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     GPT_6_2_SOL_TIERED_AT_272K_BOUNDARY,
     GPT_6_2_SOL_TIERED_PRIORITY_ABOVE_272K,
     GPT_6_2_ASTRA_INPUT_TEXT,
+    GPT_6_3_ASTRA_INPUT_TEXT,
     GPT_6_2_ASTRA_STREAM,
+    GPT_6_3_ASTRA_STREAM,
     GPT_6_2_ASTRA_REASONING,
+    GPT_6_3_ASTRA_REASONING,
     GPT_6_2_ASTRA_TOOL_CALL,
+    GPT_6_3_ASTRA_TOOL_CALL,
     GPT_6_2_ASTRA_SERVICE_TIER_PRIORITY,
+    GPT_6_3_ASTRA_SERVICE_TIER_PRIORITY,
     GPT_6_2_ASTRA_RESPONSES_NATIVE_JSON,
+    GPT_6_3_ASTRA_RESPONSES_NATIVE_JSON,
     GPT_6_2_ASTRA_RESPONSES_NATIVE_STREAM,
+    GPT_6_3_ASTRA_RESPONSES_NATIVE_STREAM,
     GPT_6_2_ASTRA_MESSAGES_BRIDGED_JSON,
+    GPT_6_3_ASTRA_MESSAGES_BRIDGED_JSON,
     GPT_6_2_ASTRA_MESSAGES_BRIDGED_STREAM,
+    GPT_6_3_ASTRA_MESSAGES_BRIDGED_STREAM,
     GPT_6_2_ASTRA_RESPONSES_DEPLOYMENT_JSON,
     GPT_6_2_ASTRA_CHAT_BRIDGED_JSON,
+    GPT_6_3_ASTRA_RESPONSES_DEPLOYMENT_JSON,
+    GPT_6_3_ASTRA_CHAT_BRIDGED_JSON,
     GPT_6_2_ASTRA_CACHE_READ,
+    GPT_6_3_ASTRA_CACHE_READ,
     GPT_6_2_ASTRA_CACHE_WRITE_5M,
+    GPT_6_3_ASTRA_CACHE_WRITE_5M,
     GPT_6_2_ASTRA_PROMPT_CACHE_WRITE,
+    GPT_6_3_ASTRA_PROMPT_CACHE_WRITE,
     GPT_6_2_ASTRA_PROMPT_CACHE_READ,
+    GPT_6_3_ASTRA_PROMPT_CACHE_READ,
     GPT_6_2_ASTRA_RESPONSES_PROMPT_CACHE_WRITE_12H,
+    GPT_6_3_ASTRA_RESPONSES_PROMPT_CACHE_WRITE_12H,
     GPT_6_2_ASTRA_RESPONSES_PROMPT_CACHE_WRITE_30M,
+    GPT_6_3_ASTRA_RESPONSES_PROMPT_CACHE_WRITE_30M,
     GPT_6_2_ASTRA_TIERED_INPUT_ABOVE_272K,
+    GPT_6_3_ASTRA_TIERED_INPUT_ABOVE_272K,
     GPT_6_2_ASTRA_TIERED_CACHE_READ_ABOVE_272K,
+    GPT_6_3_ASTRA_TIERED_CACHE_READ_ABOVE_272K,
     GPT_6_2_ASTRA_TIERED_AT_272K_BOUNDARY,
+    GPT_6_3_ASTRA_TIERED_AT_272K_BOUNDARY,
     GPT_6_2_ASTRA_TIERED_PRIORITY_ABOVE_272K,
+    GPT_6_3_ASTRA_TIERED_PRIORITY_ABOVE_272K,
 )
 
 BILLED_AGAINST_REAL_PROVIDER_BY_COST_TRACKING_RECONCILIATION_AUTOMATION: Final[tuple[CostTrackingTestCase, ...]] = (
@@ -13700,8 +13924,11 @@ PARITY: Final[tuple[StreamParityTestCase, ...]] = (
     StreamParityTestCase(plain=GPT_6_2_SOL_RESPONSES_NATIVE_JSON, streamed=GPT_6_2_SOL_RESPONSES_NATIVE_STREAM),
     StreamParityTestCase(plain=GPT_6_2_SOL_MESSAGES_BRIDGED_JSON, streamed=GPT_6_2_SOL_MESSAGES_BRIDGED_STREAM),
     StreamParityTestCase(plain=GPT_6_2_ASTRA_INPUT_TEXT, streamed=GPT_6_2_ASTRA_STREAM),
+    StreamParityTestCase(plain=GPT_6_3_ASTRA_INPUT_TEXT, streamed=GPT_6_3_ASTRA_STREAM),
     StreamParityTestCase(plain=GPT_6_2_ASTRA_RESPONSES_NATIVE_JSON, streamed=GPT_6_2_ASTRA_RESPONSES_NATIVE_STREAM),
+    StreamParityTestCase(plain=GPT_6_3_ASTRA_RESPONSES_NATIVE_JSON, streamed=GPT_6_3_ASTRA_RESPONSES_NATIVE_STREAM),
     StreamParityTestCase(plain=GPT_6_2_ASTRA_MESSAGES_BRIDGED_JSON, streamed=GPT_6_2_ASTRA_MESSAGES_BRIDGED_STREAM),
+    StreamParityTestCase(plain=GPT_6_3_ASTRA_MESSAGES_BRIDGED_JSON, streamed=GPT_6_3_ASTRA_MESSAGES_BRIDGED_STREAM),
 )
 
 BRIDGE_COST_PARITY: Final[tuple[BridgeCostParityTestCase, ...]] = (
@@ -13753,6 +13980,9 @@ BRIDGE_COST_PARITY: Final[tuple[BridgeCostParityTestCase, ...]] = (
     BridgeCostParityTestCase(native=GPT_6_2_SOL_RESPONSES_NATIVE_STREAM, bridged=GPT_6_2_SOL_MESSAGES_BRIDGED_STREAM),
     BridgeCostParityTestCase(native=GPT_6_2_SOL_RESPONSES_DEPLOYMENT_JSON, bridged=GPT_6_2_SOL_CHAT_BRIDGED_JSON),
     BridgeCostParityTestCase(native=GPT_6_2_ASTRA_RESPONSES_NATIVE_JSON, bridged=GPT_6_2_ASTRA_MESSAGES_BRIDGED_JSON),
+    BridgeCostParityTestCase(native=GPT_6_3_ASTRA_RESPONSES_NATIVE_JSON, bridged=GPT_6_3_ASTRA_MESSAGES_BRIDGED_JSON),
     BridgeCostParityTestCase(native=GPT_6_2_ASTRA_RESPONSES_NATIVE_STREAM, bridged=GPT_6_2_ASTRA_MESSAGES_BRIDGED_STREAM),
+    BridgeCostParityTestCase(native=GPT_6_3_ASTRA_RESPONSES_NATIVE_STREAM, bridged=GPT_6_3_ASTRA_MESSAGES_BRIDGED_STREAM),
     BridgeCostParityTestCase(native=GPT_6_2_ASTRA_RESPONSES_DEPLOYMENT_JSON, bridged=GPT_6_2_ASTRA_CHAT_BRIDGED_JSON),
+    BridgeCostParityTestCase(native=GPT_6_3_ASTRA_RESPONSES_DEPLOYMENT_JSON, bridged=GPT_6_3_ASTRA_CHAT_BRIDGED_JSON),
 )

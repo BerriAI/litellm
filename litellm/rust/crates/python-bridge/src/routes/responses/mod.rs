@@ -14,24 +14,24 @@ use pyo3::prelude::*;
 pub(crate) use websocket::ResponsesWebSocketConnection;
 
 use super::{
-    NativeCall,
+    RustCall,
     inference::{InferenceHost, InferenceRoute, run_inference},
 };
 
 const ROUTE_HOST_MODULE: &str = "litellm.rust_bridge.host.routes.responses";
 
-fn run_responses(py: Python<'_>, call: NativeCall<'_>, asynchronous: bool) -> PyResult<Py<PyAny>> {
+fn run_responses(py: Python<'_>, call: RustCall<'_>, asynchronous: bool) -> PyResult<Py<PyAny>> {
     let host = InferenceHost::new(call.view()?, ROUTE_HOST_MODULE);
     run_inference::<ResponsesRoute, _>(py, call, asynchronous, ResponsesPythonHost::new(host))
 }
 
 #[pyfunction]
-pub(crate) fn responses(py: Python<'_>, call: NativeCall<'_>) -> PyResult<Py<PyAny>> {
+pub(crate) fn responses(py: Python<'_>, call: RustCall<'_>) -> PyResult<Py<PyAny>> {
     run_responses(py, call, false)
 }
 
 #[pyfunction]
-pub(crate) fn aresponses(py: Python<'_>, call: NativeCall<'_>) -> PyResult<Py<PyAny>> {
+pub(crate) fn aresponses(py: Python<'_>, call: RustCall<'_>) -> PyResult<Py<PyAny>> {
     run_responses(py, call, true)
 }
 

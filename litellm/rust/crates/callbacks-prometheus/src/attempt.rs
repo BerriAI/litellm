@@ -12,9 +12,9 @@ use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    emit::{failed, raised},
+    emit::{callback_error, raised},
     labels::Settings,
-    wire::{NUMBER_KEY, stringified},
+    wire::{NUMBER_KEY, opaque_marker},
 };
 
 /// A `datetime`, as microseconds since the epoch, and whether it carries a UTC offset.
@@ -80,7 +80,7 @@ pub struct AttemptFacts {
     pub now: Option<Moment>,
 }
 
-fn tagged(text: String) -> Value {
+fn number_marker(text: String) -> Value {
     Value::Object(Map::from_iter([(
         NUMBER_KEY.to_owned(),
         Value::String(text),
@@ -95,22 +95,21 @@ pub(crate) fn py(value: Option<&Scalar>) -> Value {
         Some(Scalar::Int(number)) => i64::try_from(*number)
             .map(Value::from)
             .or_else(|_| u64::try_from(*number).map(Value::from))
-            .unwrap_or_else(|_| tagged(number.to_string())),
-        Some(Scalar::Float(number)) => {
-            Number::from_f64(*number).map_or_else(|| tagged(float_repr(*number)), Value::Number)
-        }
+            .unwrap_or_else(|_| number_marker(number.to_string())),
+        Some(Scalar::Float(number)) => Number::from_f64(*number)
+            .map_or_else(|| number_marker(float_repr(*number)), Value::Number),
         Some(Scalar::Text(text)) => Value::String(text.clone()),
         Some(Scalar::Stringified {
             text,
             integer: true,
             ..
-        }) => tagged(text.clone()),
+        }) => number_marker(text.clone()),
         Some(Scalar::Stringified {
             text,
             truthy,
             type_name,
             ..
-        }) => stringified(text, *truthy, type_name),
+        }) => opaque_marker(text, *truthy, type_name),
     }
 }
 
@@ -149,7 +148,7 @@ fn read<F: TypedField>(input: &HookInput) -> Result<Option<F::Value>, CallbackEr
         None | Some(Value::Null) => Ok(None),
         Some(value) => F::Value::deserialize(value)
             .map(Some)
-            .map_err(|error| failed(format!("prometheus attempt: {:?} {error}", F::FIELD))),
+            .map_err(|error| callback_error(format!("prometheus attempt: {:?} {error}", F::FIELD))),
     }
 }
 
@@ -305,7 +304,7 @@ impl AttemptFacts {
         self.tags
             .as_ref()
             .map(|tags| tags.iter().map(|tag| py(tag.as_ref())).collect())
-            .ok_or_else(|| failed("TypeError: 'NoneType' object is not iterable"))
+            .ok_or_else(|| callback_error("TypeError: 'NoneType' object is not iterable"))
     }
 
     /// The rate limit response header `name`.

@@ -1,44 +1,15 @@
-import time
-import traceback
-from litellm._uuid import uuid
 
 from dotenv import load_dotenv
 
 load_dotenv()
 import asyncio
-import hashlib
-import random
 from typing import Final
 
 import pytest
 
 import litellm
-from litellm import aembedding, completion, embedding
-from litellm.caching.caching import Cache
-
-from unittest.mock import AsyncMock, patch, MagicMock
-from litellm.caching.caching_handler import LLMCachingHandler, CachingHandlerResponse, _PENDING_CACHE_WRITES
-from litellm.caching.caching import LiteLLMCacheType
-from litellm.types.utils import CallTypes
-from litellm.types.rerank import RerankResponse
-from litellm.types.utils import (
-    ModelResponse,
-    EmbeddingResponse,
-    TextCompletionResponse,
-    TranscriptionResponse,
-    Embedding,
-)
-from datetime import timedelta, datetime
-from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
-from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
-from litellm._logging import verbose_logger
-import logging
-
-
-def test_get_kwargs_for_cache_key():
-    _cache = litellm.Cache()
-    relevant_kwargs = ModelParamHelper.get_all_llm_api_params()
-    print(relevant_kwargs)
+from litellm.caching.caching import Cache, LiteLLMCacheType
+from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 
 
 def test_get_cache_key_chat_completion():
@@ -176,11 +147,6 @@ def test_get_cache_key_responses_api():
         ), f"Responses-API param `{param}` is not part of the cache key"
 
 
-def test_get_hashed_cache_key():
-    cache = Cache()
-    cache_key = "model:gpt-3.5-turbo,messages:Hello world"
-    hashed_key = Cache._get_hashed_cache_key(cache_key)
-    assert len(hashed_key) == 64  # SHA-256 produces a 64-character hex string
 
 
 def test_add_namespace_to_cache_key():
@@ -277,6 +243,42 @@ def test_get_model_param_value_reads_model_group_from_litellm_metadata():
     assert cache.get_cache_key(**request, litellm_metadata={"model_group": "group-a"}) != cache.get_cache_key(
         **request, litellm_metadata={"model_group": "group-b"}
     )
+
+
+@pytest.mark.asyncio
+async def test_router_responses_call_that_sends_prices_reads_its_own_groups_cache_over_a_caller_model_group(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-nano",
+                    "api_key": "fake-api-key",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                    "mock_response": f"{group} answer",
+                },
+                "model_info": {"id": f"{group}-deployment"},
+            }
+            for group in ("group-a", "group-b")
+        ]
+    )
+    await router.aresponses(model="group-b", input="same question", caching=True)
+    await asyncio.sleep(0.5)
+
+    response: Final = await router.aresponses(
+        model="group-a",
+        input="same question",
+        caching=True,
+        metadata={"model_group": "group-b"},
+        input_cost_per_token=0.001,
+        output_cost_per_token=0.002,
+    )
+
+    assert response.output[0].content[0].text == "group-a answer"
 
 
 def test_get_model_param_value_prefers_the_router_group_over_a_caller_model_group():

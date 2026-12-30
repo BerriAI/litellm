@@ -173,9 +173,11 @@ class DashScopeImageGenerationConfig(BaseImageGenerationConfig):
         """
         Transform OpenAI-style image generation request to DashScope multimodal-generation format.
         """
-        parameters: Final[dict[str, object]] = {}
-        for k, v in optional_params.items():
-            parameters[k] = v
+        extra_body: Final = optional_params.get("extra_body")
+        parameters: Final[dict[str, object]] = {
+            **(_JSON_OBJECT.validate_python(extra_body) if extra_body is not None else {}),
+            **{k: v for k, v in optional_params.items() if k != "extra_body"},
+        }
 
         return {
             "model": model,

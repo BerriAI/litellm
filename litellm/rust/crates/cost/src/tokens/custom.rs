@@ -9,7 +9,7 @@ use crate::query::{FlatRates, Kind, TokensQuery};
 use crate::receipt::{BilledRates, PriceOutcome, Receipt, Unpriced};
 use crate::row::RowSource;
 
-use super::{adjusted, breakdown};
+use super::{apply_adjustments, breakdown};
 
 pub(super) fn price<S: RowSource>(
     source: &S,
@@ -99,7 +99,7 @@ pub(super) fn price<S: RowSource>(
         basis: query.header.basis.clone(),
         total: 0.0,
     };
-    adjusted(source, query, candidate, receipt).into()
+    apply_adjustments(source, query, candidate, receipt).into()
 }
 
 #[cfg(test)]

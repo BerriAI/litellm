@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import re
 import threading
@@ -44,6 +45,7 @@ class _Served:
     call: _Call
     status: int
     call_id: str
+    requested_model: str | None
     model_group: str
     text: str
 
@@ -65,13 +67,17 @@ def _marker_of(request: Request) -> str:
     return state
 
 
+def _noul_of(marker: str) -> float:
+    return int.from_bytes(hashlib.sha256(marker.encode()).digest()[:4]) / 0xFFFFFFFF
+
+
 def _reply(request: Request) -> Reply:
     marker: Final = _marker_of(request)
     if marker.startswith("fail-"):
         return Reply(status=500, body=json.dumps({"error": {"message": f"scripted outage {marker}"}}).encode())
     answer: Final = {
         "model": f"model-{marker}",
-        "answers": {"fine": {"type": "noul", "noul": 0.5}},
+        "answers": {"fine": {"type": "noul", "noul": _noul_of(marker)}},
         "usage": {"input_tokens": 12, "output_tokens": 1},
     }
     return Reply(body=json.dumps(answer).encode())
@@ -89,6 +95,7 @@ async def _send(client: httpx.AsyncClient, key: str, model: str | None, call: _C
         call=call,
         status=response.status_code,
         call_id=response.headers.get("x-litellm-call-id", ""),
+        requested_model=model,
         model_group=response.headers.get("x-litellm-model-group", ""),
         text=response.text,
     )
@@ -113,7 +120,11 @@ def _assert_served_its_own(served: _Served) -> None:
         assert served.call.marker in served.text, served.text
         return
     assert served.status == 200, (served.status, served.text)
-    assert _JSON_OBJECT.validate_json(served.text)["model"] == f"model-{served.call.marker}", served.text
+    assert _JSON_OBJECT.validate_json(served.text) == {
+        "model": served.requested_model or f"model-{served.call.marker}",
+        "answers": {"fine": {"type": "noul", "noul": _noul_of(served.call.marker)}},
+        "usage": {"input_tokens": 12, "output_tokens": 1},
+    }, served.text
 
 
 def _statuses_by_call_id(call_ids: tuple[str, ...]) -> dict[str, JsonValue]:

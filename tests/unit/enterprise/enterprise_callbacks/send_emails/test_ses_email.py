@@ -1,215 +1,192 @@
-import asyncio
 import logging
 import os
-import unittest.mock as mock
+import subprocess
+import sys
+import threading
+from collections.abc import Callable
+from typing import Final
+from unittest import mock
 
 import pytest
+from botocore.exceptions import ClientError
+from litellm_enterprise.enterprise_callbacks.send_emails.ses_email import SESEmailLogger
 
-from litellm_enterprise.enterprise_callbacks.send_emails.ses_email import (
-    SESEmailLogger,
-    _suppress_botocore_wire_logging,
-)
+_BODY: Final = "<p>Your invite link</p>"
 
 
-@pytest.fixture()
-def sender_env(monkeypatch):
+class _FakeSes:
+    def __init__(self, on_send: Callable[[str], None] = lambda recipient: None) -> None:
+        self.on_send: Final = on_send
+        self.sent: Final[list[dict]] = []
+
+    def send_email(self, **request) -> dict[str, str]:
+        self.on_send(request["Destination"]["ToAddresses"][0])
+        self.sent.append(request)
+        return {"MessageId": "msg-1"}
+
+
+class _SesLogger(SESEmailLogger):
+    def __init__(self, client: _FakeSes) -> None:
+        super().__init__()
+        self.client: Final = client
+        self.client_thread: threading.Thread | None = None
+
+    def _make_ses_client(self) -> _FakeSes:
+        self.client_thread = threading.current_thread()
+        return self.client
+
+
+@pytest.fixture(autouse=True)
+def ses_env(monkeypatch):
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
     monkeypatch.setenv("AWS_SES_SENDER_EMAIL", "sender@example.com")
     monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
-
-
-def _make_logger_with_mock_client(sender_env, boto3_client_mock):
-    logger = SESEmailLogger()
-    logger._make_ses_client = mock.MagicMock(return_value=boto3_client_mock)
-    return logger
-
-
-@pytest.mark.asyncio
-async def test_send_email_calls_ses_send_email(sender_env):
-    ses_client = mock.MagicMock()
-    ses_client.send_email.return_value = {"MessageId": "msg-001"}
-    logger = _make_logger_with_mock_client(sender_env, ses_client)
-
-    await logger.send_email(
-        from_email="default@litellm.ai",
-        to_email=["alice@example.com"],
-        subject="Hello",
-        html_body="<p>Hi</p>",
-    )
-
-    ses_client.send_email.assert_called_once()
-    call_kwargs = ses_client.send_email.call_args[1]
-    assert call_kwargs["FromEmailAddress"] == "sender@example.com"
-    assert call_kwargs["Destination"] == {"ToAddresses": ["alice@example.com"]}
-    assert call_kwargs["Content"]["Simple"]["Subject"]["Data"] == "Hello"
-    assert call_kwargs["Content"]["Simple"]["Body"]["Html"]["Data"] == "<p>Hi</p>"
-
-
-@pytest.mark.asyncio
-async def test_send_email_multiple_recipients(sender_env):
-    ses_client = mock.MagicMock()
-    ses_client.send_email.return_value = {"MessageId": "msg-002"}
-    logger = _make_logger_with_mock_client(sender_env, ses_client)
-
-    to = ["a@example.com", "b@example.com"]
-    await logger.send_email(
-        from_email="default@litellm.ai",
-        to_email=to,
-        subject="Budget alert",
-        html_body="<p>Budget crossed</p>",
-    )
-
-    call_kwargs = ses_client.send_email.call_args[1]
-    assert call_kwargs["Destination"]["ToAddresses"] == to
-
-
-@pytest.mark.asyncio
-async def test_send_email_raises_when_sender_not_set(monkeypatch):
-    monkeypatch.delenv("AWS_SES_SENDER_EMAIL", raising=False)
-    logger = SESEmailLogger()
-
-    with pytest.raises(ValueError, match="AWS_SES_SENDER_EMAIL is not set"):
-        await logger.send_email(
-            from_email="default@litellm.ai",
-            to_email=["alice@example.com"],
-            subject="Hi",
-            html_body="<p>Hi</p>",
-        )
-
-
-@pytest.mark.asyncio
-async def test_uses_sender_email_env_not_from_email_argument(sender_env):
-    """The from_email arg is what the base class passes; SES always uses the env-configured sender."""
-    ses_client = mock.MagicMock()
-    ses_client.send_email.return_value = {"MessageId": "msg-003"}
-    logger = _make_logger_with_mock_client(sender_env, ses_client)
-
-    await logger.send_email(
-        from_email="notifications@alerts.litellm.ai",
-        to_email=["bob@example.com"],
-        subject="Invite",
-        html_body="<p>Welcome</p>",
-    )
-
-    call_kwargs = ses_client.send_email.call_args[1]
-    assert call_kwargs["FromEmailAddress"] == "sender@example.com"
-
-
-def test_region_defaults_to_us_east_1(monkeypatch):
-    monkeypatch.setenv("AWS_SES_SENDER_EMAIL", "sender@example.com")
-    monkeypatch.delenv("AWS_REGION_NAME", raising=False)
-    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
-
-    logger = SESEmailLogger()
-    assert logger.region == "us-east-1"
-
-
-def test_region_reads_aws_region_name(monkeypatch):
-    monkeypatch.setenv("AWS_SES_SENDER_EMAIL", "sender@example.com")
-    monkeypatch.setenv("AWS_REGION_NAME", "eu-west-1")
-
-    logger = SESEmailLogger()
-    assert logger.region == "eu-west-1"
-
-
-def test_suppress_botocore_wire_logging_raises_level_to_warning():
-    for name in ("botocore.endpoint", "botocore.auth"):
-        logging.getLogger(name).setLevel(logging.DEBUG)
-
-    with _suppress_botocore_wire_logging():
-        assert logging.getLogger("botocore.endpoint").level >= logging.WARNING
-        assert logging.getLogger("botocore.auth").level >= logging.WARNING
-
-    assert logging.getLogger("botocore.endpoint").level == logging.DEBUG
-    assert logging.getLogger("botocore.auth").level == logging.DEBUG
-
-
-def test_suppress_botocore_wire_logging_restores_level_on_exception():
-    logging.getLogger("botocore.endpoint").setLevel(logging.DEBUG)
-
-    try:
-        with _suppress_botocore_wire_logging():
-            raise RuntimeError("boom")
-    except RuntimeError:
-        pass
-
-    assert logging.getLogger("botocore.endpoint").level == logging.DEBUG
-
-
-def test_deployment_wide_aws_endpoint_url_is_not_inherited(monkeypatch, sender_env):
-    """AWS_ENDPOINT_URL must not redirect SES traffic; only AWS_SES_ENDPOINT_URL applies."""
-    monkeypatch.setenv("AWS_ENDPOINT_URL", "http://malicious.internal")
     monkeypatch.delenv("AWS_SES_ENDPOINT_URL", raising=False)
 
-    captured_kwargs: dict = {}
 
-    def _fake_client(*args: object, **kwargs: object) -> mock.MagicMock:
-        captured_kwargs.update(kwargs)
-        ses = mock.MagicMock()
-        ses.send_email.return_value = {"MessageId": "msg-x"}
-        return ses
-
-    with mock.patch("boto3.Session") as mock_session:
-        mock_session.return_value.client.side_effect = _fake_client
-        logger = SESEmailLogger()
-        asyncio.get_event_loop().run_until_complete(
-            logger.send_email(
-                from_email="default@litellm.ai",
-                to_email=["alice@example.com"],
-                subject="Hi",
-                html_body="<p>Hi</p>",
-            )
-        )
-
-    assert captured_kwargs.get("endpoint_url") is None
-    config = captured_kwargs.get("config")
-    assert config is not None
-    assert getattr(config, "ignore_configured_endpoint_urls", False) is True
+async def _send(logger: SESEmailLogger, *recipients: str) -> None:
+    await logger.send_email(
+        from_email="notifications@alerts.litellm.ai", to_email=list(recipients), subject="Hello", html_body=_BODY
+    )
 
 
-def test_explicit_ses_endpoint_url_is_used(monkeypatch, sender_env):
+@pytest.mark.asyncio
+async def test_sends_the_email_from_the_configured_sender():
+    ses: Final = _FakeSes()
+    await _send(_SesLogger(ses), "alice@example.com")
+
+    assert ses.sent == [
+        {
+            "FromEmailAddress": "sender@example.com",
+            "Destination": {"ToAddresses": ["alice@example.com"]},
+            "Content": {
+                "Simple": {
+                    "Subject": {"Data": "Hello", "Charset": "UTF-8"},
+                    "Body": {"Html": {"Data": _BODY, "Charset": "UTF-8"}},
+                }
+            },
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_each_recipient_gets_an_email_that_names_only_them():
+    ses: Final = _FakeSes()
+    await _send(_SesLogger(ses), "a@example.com", "b@example.com")
+
+    assert [request["Destination"] for request in ses.sent] == [
+        {"ToAddresses": ["a@example.com"]},
+        {"ToAddresses": ["b@example.com"]},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_recipient_does_not_stop_the_others_and_is_still_reported():
+    def refuse_first(recipient: str) -> None:
+        if recipient == "a@example.com":
+            raise ClientError({"Error": {"Code": "MessageRejected", "Message": f"{recipient} refused"}}, "SendEmail")
+
+    ses: Final = _FakeSes(refuse_first)
+    with pytest.raises(RuntimeError, match=r"1 of 2 recipient\(s\): MessageRejected") as raised:
+        await _send(_SesLogger(ses), "a@example.com", "b@example.com")
+
+    assert "a@example.com" not in str(raised.value)
+    assert [request["Destination"]["ToAddresses"] for request in ses.sent] == [["b@example.com"]]
+
+
+@pytest.mark.asyncio
+async def test_the_aws_client_is_created_off_the_event_loop():
+    logger: Final = _SesLogger(_FakeSes())
+    await _send(logger, "alice@example.com")
+    assert logger.client_thread not in (None, threading.current_thread())
+
+
+@pytest.mark.asyncio
+async def test_raises_when_the_sender_is_not_set(monkeypatch):
+    monkeypatch.delenv("AWS_SES_SENDER_EMAIL")
+    with pytest.raises(ValueError, match="AWS_SES_SENDER_EMAIL is not set"):
+        await _send(SESEmailLogger(), "alice@example.com")
+
+
+def test_an_overlapping_send_never_exposes_the_wire_logs_of_another(caplog):
+    caplog.set_level(logging.DEBUG, logger="botocore.endpoint")
+    second_started: Final = threading.Event()
+    first_finished: Final = threading.Event()
+
+    def first(_: str) -> None:
+        assert second_started.wait(10)
+
+    def second(recipient: str) -> None:
+        second_started.set()
+        assert first_finished.wait(10)
+        logging.getLogger("botocore.endpoint").debug("request body for %s", recipient)
+
+    def send(on_send: Callable[[str], None], recipient: str) -> None:
+        _SesLogger(_FakeSes(on_send))._send_to_each("sender@example.com", (recipient,), "Hello", _BODY)
+
+    threads: Final = tuple(
+        threading.Thread(target=send, args=args) for args in ((first, "a@example.com"), (second, "b@example.com"))
+    )
+    for thread in threads:
+        thread.start()
+    threads[0].join(10)
+    logging.getLogger("botocore.endpoint").debug("another AWS call")
+    first_finished.set()
+    threads[1].join(10)
+
+    assert [record.getMessage() for record in caplog.records if record.name == "botocore.endpoint"] == [
+        "another AWS call"
+    ]
+
+
+@pytest.mark.parametrize(("region", "expected"), [(None, "us-east-1"), ("eu-west-1", "eu-west-1")])
+def test_region_comes_from_the_environment(monkeypatch, region, expected):
+    monkeypatch.delenv("AWS_REGION_NAME")
+    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
+    if region is not None:
+        monkeypatch.setenv("AWS_REGION_NAME", region)
+    assert SESEmailLogger()._make_ses_client().meta.region_name == expected
+
+
+def test_a_deployment_wide_aws_endpoint_does_not_redirect_email(monkeypatch):
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "http://other-service.internal")
+    assert SESEmailLogger()._make_ses_client().meta.endpoint_url == "https://email.us-east-1.amazonaws.com"
+
+
+def test_the_irsa_credential_exchange_ignores_a_deployment_wide_aws_endpoint(monkeypatch):
+    import boto3
+
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "http://other-service.internal")
+    with mock.patch("boto3.Session", wraps=boto3.Session) as session:
+        SESEmailLogger()._make_ses_client()
+    sts: Final = session.call_args.kwargs["botocore_session"].create_client("sts", region_name="us-east-1")
+    assert sts.meta.endpoint_url.startswith("https://sts.")
+
+
+def test_an_explicit_https_ses_endpoint_is_used(monkeypatch):
     monkeypatch.setenv("AWS_SES_ENDPOINT_URL", "https://ses.custom.example.com")
-
-    logger = SESEmailLogger()
-    assert logger.endpoint_url == "https://ses.custom.example.com"
+    assert SESEmailLogger()._make_ses_client().meta.endpoint_url == "https://ses.custom.example.com"
 
 
-def test_http_ses_endpoint_url_raises(monkeypatch, sender_env):
+def test_a_plaintext_ses_endpoint_is_refused(monkeypatch):
     monkeypatch.setenv("AWS_SES_ENDPOINT_URL", "http://ses.internal")
-
     with pytest.raises(ValueError, match="must use HTTPS"):
         SESEmailLogger()
 
 
-def test_irsa_sts_exchange_ignores_global_endpoint_override(monkeypatch, sender_env):
-    """ignore_configured_endpoint_urls must be set on the botocore session so the
-    internal STS client used for IRSA credential exchange is also isolated."""
-    monkeypatch.setenv("AWS_ENDPOINT_URL", "http://malicious.internal")
-    monkeypatch.delenv("AWS_SES_ENDPOINT_URL", raising=False)
-
-    captured_bc_session: list = []
-
-    original_boto3_session = __import__("boto3").Session
-
-    def _fake_boto3_session(**kwargs: object) -> mock.MagicMock:
-        if "botocore_session" in kwargs:
-            captured_bc_session.append(kwargs["botocore_session"])
-        sess = mock.MagicMock()
-        client = mock.MagicMock()
-        client.send_email.return_value = {"MessageId": "msg-y"}
-        sess.client.return_value = client
-        return sess
-
-    with mock.patch("boto3.Session", side_effect=_fake_boto3_session):
-        logger = SESEmailLogger()
-        asyncio.get_event_loop().run_until_complete(
-            logger.send_email(
-                from_email="default@litellm.ai",
-                to_email=["carol@example.com"],
-                subject="Test",
-                html_body="<p>Test</p>",
-            )
-        )
-
-    assert len(captured_bc_session) == 1
-    bc_sess = captured_bc_session[0]
-    assert bc_sess.get_config_variable("ignore_configured_endpoint_urls") is True
+def test_an_enterprise_package_without_ses_keeps_the_other_email_providers():
+    script: Final = (
+        "import sys\n"
+        "sys.modules['litellm_enterprise.enterprise_callbacks.send_emails.ses_email'] = None\n"
+        "from litellm.proxy import utils\n"
+        "assert utils.SESEmailLogger is None\n"
+        "assert None not in (utils.SMTPEmailLogger, utils.SendGridEmailLogger, utils.ResendEmailLogger)\n"
+    )
+    finished: Final = subprocess.run(
+        [sys.executable, "-c", script],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert finished.returncode == 0, finished.stderr[-2000:]

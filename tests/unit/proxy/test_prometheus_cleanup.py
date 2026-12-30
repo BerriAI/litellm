@@ -12,11 +12,17 @@ from pathlib import Path
 from typing import Final
 from unittest.mock import patch
 
+import click
 import pytest
 from prometheus_client import CollectorRegistry, multiprocess
 
 from litellm.constants import PROMETHEUS_ADMITTED_SERIES_FILE_PREFIX
-from litellm.proxy.prometheus_cleanup import mark_dead_workers, mark_worker_exit, wipe_directory
+from litellm.proxy.prometheus_cleanup import (
+    mark_dead_workers,
+    mark_worker_exit,
+    remove_created_directories,
+    wipe_directory,
+)
 from litellm.proxy.proxy_cli import ProxyInitializationHelpers
 
 _WORKER: Final = """
@@ -112,6 +118,20 @@ class TestMarkWorkerExit:
                 mark_worker_exit(99)
                 mock_mark.assert_called_once_with(99)
 
+
+_BOOT_THEN_FORK_A_WORKER: Final = """
+import os, sys
+from litellm.proxy.proxy_cli import ProxyInitializationHelpers
+directory = ProxyInitializationHelpers.maybe_setup_prometheus_multiproc_dir(
+    num_workers=2, litellm_settings={"callbacks": ["prometheus"]}
+)
+worker = os.fork()
+if worker == 0:
+    sys.exit(0)
+os.waitpid(worker, 0)
+print(directory)
+print(os.path.isdir(directory))
+"""
 
 class TestMaybeSetupPrometheusMultiprocDir:
     def test_respects_existing_env_var(self, tmp_path):
@@ -224,6 +244,55 @@ class TestMaybeSetupPrometheusMultiprocDir:
 
             os.environ.pop("PROMETHEUS_MULTIPROC_DIR", None)
 
+    def test_multiple_workers_start_without_a_shared_dir_when_no_temp_dir_is_usable(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch("tempfile.gettempdir", side_effect=FileNotFoundError("No usable temporary directory found")),
+        ):
+            os.environ.pop("PROMETHEUS_MULTIPROC_DIR", None)
+            os.environ.pop("prometheus_multiproc_dir", None)
+
+            result_dir = ProxyInitializationHelpers._maybe_setup_prometheus_multiproc_dir(
+                num_workers=4,
+                litellm_settings={"callbacks": ["prometheus"]},
+            )
+
+            assert result_dir is None
+            assert "PROMETHEUS_MULTIPROC_DIR" not in os.environ
+            assert "Set PROMETHEUS_MULTIPROC_DIR to a writable directory" in capsys.readouterr().out
+
+    def test_separate_metrics_port_is_refused_with_a_fix_when_no_temp_dir_is_usable(self) -> None:
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch("tempfile.gettempdir", side_effect=FileNotFoundError("No usable temporary directory found")),
+        ):
+            os.environ.pop("PROMETHEUS_MULTIPROC_DIR", None)
+            os.environ.pop("prometheus_multiproc_dir", None)
+
+            with pytest.raises(click.ClickException, match="Set PROMETHEUS_MULTIPROC_DIR to a writable directory"):
+                ProxyInitializationHelpers._maybe_setup_prometheus_multiproc_dir(
+                    num_workers=1,
+                    litellm_settings={"callbacks": ["prometheus"]},
+                    prometheus_metrics_port=4001,
+                )
+
+            assert "PROMETHEUS_MULTIPROC_DIR" not in os.environ
+
+    def test_operator_dir_is_used_when_no_temp_dir_is_usable(self, tmp_path: Path) -> None:
+        with (
+            patch.dict(os.environ, {"PROMETHEUS_MULTIPROC_DIR": str(tmp_path)}, clear=False),
+            patch("tempfile.gettempdir", side_effect=FileNotFoundError("No usable temporary directory found")),
+        ):
+            result_dir = ProxyInitializationHelpers._maybe_setup_prometheus_multiproc_dir(
+                num_workers=1,
+                litellm_settings=None,
+                prometheus_metrics_port=4001,
+            )
+
+            assert result_dir == str(tmp_path)
+
     def test_lowercase_env_var_is_reused_and_exported_uppercase(self, tmp_path):
         """prometheus_client honours both spellings; the metrics server only reads the uppercase one."""
         with patch.dict(os.environ, {"prometheus_multiproc_dir": str(tmp_path)}, clear=False):
@@ -257,3 +326,61 @@ class TestMaybeSetupPrometheusMultiprocDir:
             assert os.environ["PROMETHEUS_MULTIPROC_DIR"] == str(tmp_path)
         assert not admitted.exists()
         assert not samples.exists()
+
+    def test_a_second_boot_on_the_host_keeps_the_first_proxys_samples(self) -> None:
+        litellm_settings: Final = {"callbacks": ["prometheus"]}
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PROMETHEUS_MULTIPROC_DIR", None)
+            os.environ.pop("prometheus_multiproc_dir", None)
+            first: Final = ProxyInitializationHelpers.maybe_setup_prometheus_multiproc_dir(
+                num_workers=2, litellm_settings=litellm_settings
+            )
+            assert first is not None
+            live_samples: Final = Path(first) / "counter_101.db"
+            live_samples.write_text("live")
+
+            os.environ.pop("PROMETHEUS_MULTIPROC_DIR")
+            second: Final = ProxyInitializationHelpers.maybe_setup_prometheus_multiproc_dir(
+                num_workers=2, litellm_settings=litellm_settings
+            )
+
+        assert second is not None
+        assert second != first
+        assert live_samples.read_text() == "live"
+
+    def test_auto_created_dir_is_removed_at_shutdown_and_an_operator_dir_is_kept(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        litellm_settings: Final = {"callbacks": ["prometheus"]}
+        monkeypatch.delenv("PROMETHEUS_MULTIPROC_DIR", raising=False)
+        monkeypatch.delenv("prometheus_multiproc_dir", raising=False)
+        created: Final = ProxyInitializationHelpers.maybe_setup_prometheus_multiproc_dir(
+            num_workers=2, litellm_settings=litellm_settings
+        )
+        monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path))
+        ProxyInitializationHelpers.maybe_setup_prometheus_multiproc_dir(
+            num_workers=2, litellm_settings=litellm_settings
+        )
+
+        remove_created_directories()
+
+        assert created is not None
+        assert not os.path.exists(created)
+        assert tmp_path.is_dir()
+
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+    def test_auto_created_dir_outlives_forked_workers_and_is_removed_when_the_proxy_exits(self) -> None:
+        boot: Final = subprocess.run(
+            [sys.executable, "-I", "-c", _BOOT_THEN_FORK_A_WORKER],
+            env={
+                key: value for key, value in os.environ.items() if key.upper() != "PROMETHEUS_MULTIPROC_DIR"
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=120,
+        )
+        directory, is_kept_after_worker_exit = boot.stdout.splitlines()[-2:]
+
+        assert is_kept_after_worker_exit == "True"
+        assert not os.path.exists(directory)

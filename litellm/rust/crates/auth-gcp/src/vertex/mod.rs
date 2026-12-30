@@ -160,8 +160,8 @@ impl VertexLoginService {
             None => adc::locate(&*self.environment),
         };
         let key = match (&credentials, &adc) {
-            (Some(text), _) => CredentialCacheKey::versioned(text),
-            (None, Some(file)) => CredentialCacheKey::versioned(&file.path),
+            (Some(text), _) => CredentialCacheKey::for_credentials(text),
+            (None, Some(file)) => CredentialCacheKey::for_credentials(&file.path),
             (None, None) => CredentialCacheKey::metadata(),
         };
         // Python's `load_auth` loads, mints the first token and resolves the project, and logs
@@ -200,7 +200,7 @@ impl VertexLoginService {
             false => failure.into(),
         })?;
         let project_id = project
-            .or(source.project_id().await.ok())
+            .or(source.fetch_project_id().await.ok())
             .filter(|project| !project.is_empty())
             .ok_or_else(|| {
                 credentials_failed(value_failure("Could not resolve project_id").into())
@@ -339,7 +339,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct Recorded {
         seen: Arc<Mutex<Vec<Seen>>>,
-        answers: Arc<Mutex<VecDeque<(u16, Value)>>>,
+        replies: Arc<Mutex<VecDeque<(u16, Value)>>>,
     }
 
     fn granted() -> Value {
@@ -349,7 +349,7 @@ mod tests {
         })
     }
 
-    async fn answer(
+    async fn respond(
         State(recorded): State<Recorded>,
         uri: Uri,
         headers: HeaderMap,
@@ -384,7 +384,7 @@ mod tests {
             .into_response(),
             _ => {
                 let (status, body) = recorded
-                    .answers
+                    .replies
                     .lock()
                     .unwrap()
                     .pop_front()
@@ -415,7 +415,7 @@ mod tests {
 
         fn queue(&self, status: u16, body: Value) {
             self.recorded
-                .answers
+                .replies
                 .lock()
                 .unwrap()
                 .push_back((status, body));
@@ -437,7 +437,7 @@ mod tests {
     async fn google() -> Google {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let recorded = Recorded::default();
-        let app = Router::new().fallback(answer).with_state(recorded.clone());
+        let app = Router::new().fallback(respond).with_state(recorded.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -995,15 +995,15 @@ mod tests {
     async fn an_external_account_default_asks_resource_manager_for_its_project(
         #[future] google: Google,
         #[case] env: &[(&'static str, &str)],
-        #[case] answered: Option<&'static str>,
+        #[case] found_project: Option<&'static str>,
         #[case] expected: Result<&str, &str>,
-        #[case] asked: usize,
+        #[case] expected_calls: usize,
     ) {
         let google = google.await;
         let directory = tempfile::tempdir().unwrap();
         let file = key_file(&file_source(&google, directory.path()));
         let fake = Arc::new(FakeEnvironment {
-            resource_manager_project: answered,
+            resource_manager_project: found_project,
             ..environment(
                 &[
                     env,
@@ -1028,7 +1028,7 @@ mod tests {
             *fake.resource_manager_urls.lock().unwrap(),
             vec![
                 "https://cloudresourcemanager.googleapis.com/v1/projects/123456".to_owned();
-                asked
+                expected_calls
             ]
         );
     }
@@ -1138,12 +1138,12 @@ mod tests {
     async fn a_failed_login_is_raised_as_google_auth_s_exception(
         #[future] google: Google,
         #[case] setup: Setup,
-        #[case] answer: Option<(u16, Value)>,
+        #[case] reply: Option<(u16, Value)>,
         #[case] exception: PythonException,
     ) {
         let google = google.await;
         let directory = tempfile::tempdir().unwrap();
-        if let Some((status, body)) = answer {
+        if let Some((status, body)) = reply {
             google.queue(status, body);
         }
         let (credentials, environment) = setup(&google, directory.path());
@@ -1202,7 +1202,7 @@ mod tests {
     struct Errors(Arc<Mutex<Vec<String>>>);
 
     impl litellm_tracing::Sink for Errors {
-        fn enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
+        fn is_enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
             *metadata.level() == litellm_tracing::Level::ERROR
         }
 
@@ -1618,12 +1618,12 @@ mod tests {
     async fn a_failed_load_auth_is_logged_as_python_logs_it(
         #[future] google: Google,
         #[case] credentials: Value,
-        #[case] answer: Option<(u16, Value)>,
+        #[case] reply: Option<(u16, Value)>,
         #[case] project: Option<&str>,
         #[case] logged: Option<&str>,
     ) {
         let google = google.await;
-        if let Some((status, body)) = answer {
+        if let Some((status, body)) = reply {
             google.queue(status, body);
         }
         let errors = Errors::default();

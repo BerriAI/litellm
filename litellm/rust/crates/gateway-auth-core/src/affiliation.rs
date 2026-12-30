@@ -121,7 +121,7 @@ impl<R: Rows<Team: Record>> Team<R> {
     pub fn label(&self) -> Label {
         match self {
             Self::Row(team) => team.label(),
-            Self::Unstored(_) | Self::KeyCopy(_) => unstored(self.id()),
+            Self::Unstored(_) | Self::KeyCopy(_) => id_label(self.id()),
         }
     }
 }
@@ -151,7 +151,7 @@ impl<T> Named<T> {
         }
     }
 
-    pub fn stored(&self) -> Option<&T> {
+    pub fn as_stored(&self) -> Option<&T> {
         match self {
             Self::Stored(row) => Some(row),
             Self::Unstored(_) => None,
@@ -177,12 +177,12 @@ impl<T: Record> Named<T> {
     pub fn label(&self) -> Label {
         match self {
             Self::Stored(row) => row.label(),
-            Self::Unstored(id) => unstored(id),
+            Self::Unstored(id) => id_label(id),
         }
     }
 }
 
-fn unstored(id: &str) -> Label {
+fn id_label(id: &str) -> Label {
     Label {
         id: id.to_owned(),
         alias: None,

@@ -1,6 +1,8 @@
 import asyncio
 import concurrent.futures
+import functools
 import inspect
+import math
 import os
 import re
 import socket
@@ -9,12 +11,15 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import AsyncIterable, Callable, Iterable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Iterable, Mapping
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from io import BytesIO
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, NoReturn, Optional, TypeAlias, TypedDict, TypeVar
 
+import anyio
 import certifi
 import httpx
 from aiohttp import ClientSession, DummyCookieJar, TCPConnector
@@ -50,6 +55,11 @@ from litellm.llms.base_llm.auth.token_exchange import JwtBearerTokenExchangeEngi
 from litellm.llms.base_llm.auth.types import MintedToken
 from litellm.llms.custom_httpx.accept_encoding import ACCEPT_ENCODING_HEADER
 from litellm.llms.custom_httpx.aiohttp_pool_diagnostics import build_pool_wait_trace_config
+from litellm.llms.custom_httpx.aws_signature_rejection import (
+    adropping_signature_rejected_connections,
+    dropping_signature_rejected_connections,
+)
+from litellm.llms.custom_httpx.first_output_deadline import first_output_deadline_hooks
 from litellm.llms.custom_httpx.http2_connection_spread import AsyncHTTP2ConnectionSpread
 from litellm.llms.custom_httpx.http2_graceful_goaway import drain_http2_connections_on_graceful_goaway
 from litellm.types.llms.custom_http import *
@@ -159,6 +169,72 @@ _AIOHTTP_EQUIVALENT_LIMITS: Final = httpx.Limits(
 )
 
 
+def normalize_keepalive_timeout(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    parsed: Final[float] = float(value)
+    if not math.isfinite(parsed) or parsed < 0:
+        return None
+    return parsed
+
+
+def _shared_session_keepalive_timeout(shared_session: Optional["ClientSession"]) -> float | None:
+    if shared_session is None:
+        return None
+    connector: Final = getattr(shared_session, "connector", None)
+    return normalize_keepalive_timeout(getattr(connector, "_keepalive_timeout", None))
+
+
+def resolve_keepalive_timeout(
+    keepalive_timeout: float | None = None,
+    shared_session: Optional["ClientSession"] = None,
+) -> float:
+    _ = shared_session
+    normalized: Final = normalize_keepalive_timeout(keepalive_timeout)
+    if normalized is not None:
+        return normalized
+    return float(AIOHTTP_KEEPALIVE_TIMEOUT)
+
+
+def _select_matching_shared_session(
+    shared_session: Optional["ClientSession"],
+    expected_keepalive_timeout: float,
+) -> Optional["ClientSession"]:
+    if shared_session is None:
+        return None
+    session_timeout: Final = _shared_session_keepalive_timeout(shared_session)
+    if not shared_session.closed and (session_timeout is None or session_timeout == expected_keepalive_timeout):
+        return shared_session
+
+    if "litellm.proxy.proxy_server" not in sys.modules:
+        return None
+    from litellm.proxy import proxy_server
+
+    candidate: Final = proxy_server.shared_aiohttp_sessions.get(expected_keepalive_timeout)
+    if candidate is not None and not candidate.closed:
+        return candidate
+    if expected_keepalive_timeout == float(AIOHTTP_KEEPALIVE_TIMEOUT):
+        default_session: Final = proxy_server.shared_aiohttp_session
+        if default_session is not None and not default_session.closed:
+            return default_session
+    return None
+
+
+def build_httpx_limits(
+    replaces_aiohttp: bool,
+    keepalive_timeout: float | None = None,
+) -> httpx.Limits:
+    base_limits: Final = _AIOHTTP_EQUIVALENT_LIMITS if replaces_aiohttp else DEFAULT_LIMITS
+    normalized: Final = normalize_keepalive_timeout(keepalive_timeout)
+    if normalized is None:
+        return base_limits
+    return httpx.Limits(
+        max_connections=base_limits.max_connections,
+        max_keepalive_connections=base_limits.max_keepalive_connections,
+        keepalive_expiry=normalized,
+    )
+
+
 def _environment_proxy_mounts(
     build_proxy_transport: Callable[[str], _HttpxTransportT],
 ) -> Mapping[str, _HttpxTransportT | None]:
@@ -246,7 +322,7 @@ _DEFAULT_TIMEOUT: Final = httpx.Timeout(
 )
 
 
-def _default_cached_client_timeout() -> httpx.Timeout:
+def default_cached_client_timeout() -> httpx.Timeout:
     """Timeout for cached default httpx clients; honors an explicit litellm.request_timeout."""
     configured: Final = get_configured_request_timeout()
     if configured is None:
@@ -294,6 +370,72 @@ def anchor_handler_to(response: httpx.Response, handler: object) -> None:
     each anchor holds it separately.
     """
     weakref.finalize(response, _drop_streaming_anchor, handler)
+
+
+class _RetryClientStream(httpx.AsyncByteStream):
+    def __init__(self, stream: httpx.AsyncByteStream, client: httpx.AsyncClient) -> None:
+        self._stream = stream
+        self._client = client
+        self._cleanup: asyncio.Task[None] | None = None
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        try:
+            async for chunk in self._stream:
+                yield chunk
+        finally:
+            await self.aclose()
+
+    async def aclose(self) -> None:
+        started_cleanup: Final = self._cleanup is None
+        if self._cleanup is None:
+            self._cleanup = _start_retry_client_cleanup(self._client, self._stream)
+        await _wait_for_retry_client_cleanup(self._cleanup, report_error=started_cleanup)
+
+
+def _start_retry_client_cleanup(
+    client: httpx.AsyncClient, stream: httpx.AsyncByteStream | None = None
+) -> asyncio.Task[None]:
+    async def close() -> None:
+        try:
+            if stream is not None:
+                await stream.aclose()
+        finally:
+            await client.aclose()
+
+    return asyncio.create_task(close())
+
+
+async def _wait_for_retry_client_cleanup(cleanup: asyncio.Task[None], *, report_error: bool = True) -> None:
+    try:
+        await asyncio.wait((cleanup,))
+    except asyncio.CancelledError:
+        with anyio.CancelScope(shield=True):
+            while not cleanup.done():
+                try:
+                    await asyncio.wait((cleanup,))
+                except asyncio.CancelledError:
+                    continue
+        if not cleanup.cancelled():
+            cleanup.exception()
+        raise
+    if report_error:
+        cleanup.result()
+
+
+async def _close_retry_client(client: httpx.AsyncClient) -> None:
+    await _wait_for_retry_client_cleanup(_start_retry_client_cleanup(client))
+
+
+async def _hand_retry_client_to(response: httpx.Response, client: httpx.AsyncClient) -> httpx.Response:
+    if response.is_closed:
+        await _close_retry_client(client)
+    else:
+        stream: Final = response.stream
+        if not isinstance(stream, httpx.AsyncByteStream):
+            await _close_retry_client(client)
+            raise TypeError("An async retry must return an async stream")
+        response.stream = _RetryClientStream(stream, client)  # rebind-ok: preserve HTTPX response identity
+    return response
 
 
 def blocked_cookie_jar() -> CookieJar:
@@ -491,6 +633,8 @@ def get_ssl_verify(
 def get_ssl_configuration(
     ssl_verify: VerifyTypes | None = None,
     http2: bool = False,
+    *,
+    cached: bool = True,
 ) -> bool | str | ssl.SSLContext:
     """
     Unified SSL configuration function that handles ssl_context and ssl_verify logic.
@@ -515,6 +659,7 @@ def get_ssl_configuration(
             - str: Path to CA bundle file
         http2: Whether the context is for an HTTP/2 client. httpx sets ALPN on the context it is given,
             so HTTP/2 clients get their own cached context instead of sharing the HTTP/1.1 one
+        cached: False returns a new SSLContext the caller may modify without affecting other clients.
 
     Returns:
         Union[bool, str, ssl.SSLContext]: Appropriate SSL configuration
@@ -538,6 +683,13 @@ def get_ssl_configuration(
             cafile = ssl_cert_file
         else:
             cafile = certifi.where()
+
+    if ssl_verify is not False and not cached:
+        return _create_ssl_context(
+            cafile=cafile,
+            ssl_security_level=ssl_security_level,
+            ssl_ecdh_curve=ssl_ecdh_curve,
+        )
 
     if ssl_verify is not False:
         # Create cache key from configuration parameters
@@ -588,34 +740,48 @@ def realtime_ssl_for_url(url: str) -> bool | str | ssl.SSLContext | None:
     return unverified
 
 
+_REDACTED_API_KEY: Final = "[REDACTED_API_KEY]"
+_KEY_PARAMETER_VALUE: Final = re.compile(
+    rf"""(?<![\w-])key=(?!{re.escape(_REDACTED_API_KEY)})"""
+    + r"""(?:(?P<quote>\\?["'])(?!\s*(?:[,:}\]]|$))(?:(?!(?P=quote))(?:\\[\s\S]|[^"\\])){1,4096}(?P=quote)"""
+    + r"""|(?P<open>\\?["'](?!\s*(?:[,:}\]]|$))[ \t]*)?[^&\s"'\\<>]+)"""
+)
+_URL_KEY_PARAM_VALUE: Final = re.compile(r"(key=)[^&#]*")
+
+
+def _masked_key_parameter(found: re.Match[str]) -> str:
+    quote: Final = found.group("quote")
+    if quote:
+        return f"key={quote}{_REDACTED_API_KEY}{quote}"
+    return f"key={found.group('open') or ''}{_REDACTED_API_KEY}"
+
+
 def mask_sensitive_info(error_message: _MaskableT) -> _MaskableT | str:
-    # Find the start of the key parameter
-    if isinstance(error_message, str):
-        key_index: Final = error_message.find("key=")
-    else:
+    if not isinstance(error_message, str):
         return error_message
+    return _KEY_PARAMETER_VALUE.sub(_masked_key_parameter, error_message)
 
-    # If key is found
-    if key_index != -1:
-        # Find the end of the key parameter (next & or end of string)
-        next_param: Final = error_message.find("&", key_index)
 
-        if next_param == -1:
-            # If no more parameters, mask until the end of the string
-            masked_message = error_message[: key_index + 4] + "[REDACTED_API_KEY]"
-        else:
-            # Replace the key with redacted value, keeping other parameters
-            masked_message = error_message[: key_index + 4] + "[REDACTED_API_KEY]" + error_message[next_param:]
+def _mask_url(url: str) -> str:
+    return _URL_KEY_PARAM_VALUE.sub(rf"\1{_REDACTED_API_KEY}", url)
 
-        return masked_message
 
-    return error_message
+def _decode_as_declared(body: bytes, response: httpx.Response) -> str | None:
+    try:
+        return body.decode(response.charset_encoding or "utf-8")
+    except (LookupError, UnicodeError):
+        return None
+
+
+def decode_error_body(body: bytes, response: httpx.Response) -> str:
+    declared: Final = _decode_as_declared(body, response)
+    return body.decode("utf-8", errors="replace") if declared is None else declared
 
 
 def _safe_get_response_text(response: httpx.Response) -> str:
     """Safely read response text, falling back to empty string on decoding errors."""
     try:
-        return response.text
+        return decode_error_body(response.content, response)
     except Exception:
         return ""
 
@@ -655,9 +821,9 @@ def _raise_masked_sync_error(e: httpx.HTTPStatusError, stream: bool) -> NoReturn
     if stream:
         try:
             _body: Final = mask_sensitive_info(
-                _safe_read_response(
+                decode_error_body(
+                    _safe_read_response(e.response, timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS),
                     e.response,
-                    timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS,
                 )
             )
             raise MaskedHTTPStatusError(e, message=_body, text=_body) from None
@@ -707,9 +873,9 @@ async def _raise_masked_async_error(e: httpx.HTTPStatusError, stream: bool) -> N
     if stream:
         try:
             _body: Final = mask_sensitive_info(
-                await _safe_aread_response(
+                decode_error_body(
+                    await _safe_aread_response(e.response, timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS),
                     e.response,
-                    timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS,
                 )
             )
             raise MaskedHTTPStatusError(e, message=_body, text=_body) from None
@@ -754,14 +920,118 @@ class HTTPResponseLimitError(ValueError):
     pass
 
 
+def _with_utf8_charset(content_type: str) -> str:
+    parts: Final = tuple(part.strip() for part in content_type.split(";"))
+    kept_params: Final = tuple(part for part in parts[1:] if not part.lower().startswith("charset="))
+    return "; ".join((parts[0], *kept_params, "charset=utf-8"))
+
+
+_CREDENTIAL_HEADERS: Final = frozenset(("authorization", "api-key", "x-api-key", "x-goog-api-key"))
+_CREDENTIAL_QUERY_PARAMS: Final = frozenset(("key", "api_key", "api-key"))
+_MIN_ECHOED_SECRET_LENGTH: Final = 8
+_MIN_LETTERS_ONLY_SECRET_LENGTH: Final = 20
+
+
+def credential_header_values(headers: Mapping[str, object] | None) -> tuple[str, ...]:
+    if headers is None:
+        return ()
+    return tuple(
+        value.rsplit(" ", 1)[-1]
+        for name, value in headers.items()
+        if isinstance(value, str) and name.lower() in _CREDENTIAL_HEADERS
+    )
+
+
+def _looks_like_a_secret(credential: str) -> bool:
+    if len(credential) >= _MIN_LETTERS_ONLY_SECRET_LENGTH:
+        return True
+    return len(credential) >= _MIN_ECHOED_SECRET_LENGTH and not credential.isalpha()
+
+
+def mask_echoed_credentials(text: str, credentials: Iterable[str]) -> str:
+    secrets: Final = sorted(
+        frozenset(credential for credential in credentials if _looks_like_a_secret(credential)),
+        key=len,
+        reverse=True,
+    )
+    return functools.reduce(lambda masked, secret: masked.replace(secret, _REDACTED_API_KEY), secrets, text)
+
+
+def _without_credential_values(headers: httpx.Headers) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (name, _REDACTED_API_KEY if name.lower() in _CREDENTIAL_HEADERS else value) for name, value in headers.items()
+    )
+
+
+def _request_credentials(request: httpx.Request) -> tuple[str, ...]:
+    query_values: Final = tuple(
+        value for name, value in request.url.params.multi_items() if name.lower() in _CREDENTIAL_QUERY_PARAMS
+    )
+    return (*credential_header_values(request.headers), *query_values)
+
+
+def _text_httpx_reads(response: httpx.Response) -> str | None:
+    try:
+        return response.text
+    except (httpx.HTTPError, httpx.StreamError, UnicodeError, TypeError, AssertionError):
+        return None
+
+
+def _encoded(text: str, encoding: str) -> bytes | None:
+    try:
+        return text.encode(encoding)
+    except (LookupError, UnicodeError):
+        return None
+
+
+def _body_response(content: bytes, content_type: str | None) -> httpx.Response:
+    return httpx.Response(200, content=content, headers={} if content_type is None else {"content-type": content_type})
+
+
+def _reads_back(content: bytes, content_type: str, text: str) -> bool:
+    return _text_httpx_reads(_body_response(content, content_type)) == text
+
+
+@dataclass(frozen=True, slots=True)
+class _RebuiltBody:
+    content: bytes
+    content_type: str | None
+
+
+def _rebuilt_body(masked_text: str | None, content: bytes, content_type: str | None) -> _RebuiltBody | None:
+    if masked_text is None:
+        return None
+    upstream: Final = _body_response(content, content_type)
+    httpx_text: Final = _text_httpx_reads(upstream)
+    if masked_text == httpx_text:
+        return None
+    utf8: Final = masked_text.encode("utf-8")
+    if content_type is None:
+        return _RebuiltBody(utf8, None)
+    declared: Final = _encoded(masked_text, upstream.charset_encoding or "utf-8")
+    if declared is not None and _reads_back(declared, content_type, masked_text):
+        return _RebuiltBody(declared, content_type)
+    if httpx_text is not None and masked_text == decode_error_body(content, upstream):
+        return None
+    if _reads_back(utf8, content_type, masked_text):
+        return _RebuiltBody(utf8, content_type)
+    return _RebuiltBody(utf8, _with_utf8_charset(content_type))
+
+
 class MaskedHTTPStatusError(httpx.HTTPStatusError):
     def __init__(
         self, original_error: httpx.HTTPStatusError, message: str | None = None, text: str | None = None
     ) -> None:
         # Create a new error with the masked URL
-        masked_url: Final = mask_sensitive_info(str(original_error.request.url))
+        original_url: Final = str(original_error.request.url)
+        masked_url: Final = _mask_url(original_url)
         # Mask the original exception message too (it contains the full URL)
-        masked_original_message: Final = mask_sensitive_info(str(original_error))
+        credentials: Final = _request_credentials(original_error.request)
+        masked_original_message: Final = mask_echoed_credentials(
+            mask_sensitive_info(str(original_error).replace(original_url, masked_url)), credentials
+        )
+        masked_message: Final = None if message is None else mask_echoed_credentials(message, credentials)
+        masked_text: Final = None if text is None else mask_echoed_credentials(text, credentials)
 
         # Safely access response content — decompression can fail (e.g. zlib error).
         # `.content` returns already-decoded bytes, so we must strip transport
@@ -772,11 +1042,18 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
         except Exception:
             response_content = b""
 
-        response_headers: Final = {
-            k: v
-            for k, v in original_error.response.headers.items()
-            if k.lower() not in ("content-encoding", "content-length")
-        }
+        rebuilt: Final = _rebuilt_body(
+            masked_text, response_content, header_value(original_error.response.headers, "content-type")
+        )
+        content_type: Final = None if rebuilt is None else rebuilt.content_type
+        response_headers: Final = (
+            *(
+                (k, content_type if content_type is not None and k.lower() == "content-type" else v)
+                for k, v in original_error.response.headers.items()
+                if k.lower() not in ("content-encoding", "content-length")
+            ),
+            *((("content-length", str(len(response_content))),) if response_content else ()),
+        )
 
         try:
             request_content = original_error.request.content
@@ -786,7 +1063,7 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
         masked_request: Final = httpx.Request(
             method=original_error.request.method,
             url=masked_url,
-            headers=original_error.request.headers,
+            headers=_without_credential_values(original_error.request.headers),
             content=request_content,
         )
 
@@ -798,13 +1075,13 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
             # exception_mapping_utils) hits `RuntimeError: .request not set`.
             response=httpx.Response(
                 status_code=original_error.response.status_code,
-                content=response_content,
+                content=response_content if rebuilt is None else rebuilt.content,
                 headers=response_headers,
                 request=masked_request,
             ),
         )
-        self.message = message
-        self.text = text
+        self.message = masked_message
+        self.text = masked_text
         self.status_code = original_error.response.status_code
 
 
@@ -822,11 +1099,13 @@ class AsyncHTTPHandler:
         http2: bool = False,
         token_exchange_engine: JwtBearerTokenExchangeEngine = default_token_exchange_engine,
         client: httpx.AsyncClient | None = None,
+        keepalive_timeout: float | None = None,
     ):
         self.timeout = timeout
         self.event_hooks = event_hooks
         self.ssl_verify = ssl_verify
         self.shared_session = shared_session
+        self.keepalive_timeout = normalize_keepalive_timeout(keepalive_timeout)
         self.transport = transport
         self.token_exchange_engine = token_exchange_engine
         self.follow_redirects = follow_redirects
@@ -861,6 +1140,30 @@ class AsyncHTTPHandler:
         self._client = client
         self._owns_client = False
 
+    @asynccontextmanager
+    async def isolated_transport(
+        self,
+        transport: httpx.AsyncBaseTransport,
+        *,
+        mounts: Mapping[str, httpx.AsyncBaseTransport | None] | None,
+        ssl_context: ssl.SSLContext,
+        http2: bool,
+        trust_env: bool,
+    ) -> AsyncGenerator["AsyncHTTPHandler", None]:
+        """Keep a request's validated destinations out of the shared connection pool."""
+        async with httpx.AsyncClient(
+            transport=transport,
+            mounts=mounts,
+            timeout=self.timeout,
+            verify=ssl_context,
+            headers=get_default_headers(),
+            cookies=blocked_cookie_jar(),
+            follow_redirects=False,
+            http2=http2,
+            trust_env=trust_env,
+        ) as client:
+            yield AsyncHTTPHandler(client=client, timeout=self.timeout)
+
     def create_client(
         self,
         timeout: float | httpx.Timeout | None,
@@ -868,10 +1171,11 @@ class AsyncHTTPHandler:
         ssl_verify: VerifyTypes | None = None,
         shared_session: Optional["ClientSession"] = None,
     ) -> httpx.AsyncClient:
+        hooks: Final = adropping_signature_rejected_connections(event_hooks)
         if self.transport is not None:
             return httpx.AsyncClient(
                 transport=self.transport,
-                event_hooks=event_hooks,
+                event_hooks=hooks,
                 timeout=timeout if timeout is not None else _DEFAULT_TIMEOUT,
                 headers=get_default_headers(),
                 cookies=blocked_cookie_jar(),
@@ -880,7 +1184,8 @@ class AsyncHTTPHandler:
             )
         use_http2: Final = _resolve_http2(self.http2, ssl_verify)
         replaces_aiohttp: Final = use_http2 and AsyncHTTPHandler.should_use_aiohttp_transport()
-        limits: Final = _AIOHTTP_EQUIVALENT_LIMITS if replaces_aiohttp else DEFAULT_LIMITS
+        resolved_keepalive: Final = self.keepalive_timeout
+        limits: Final = build_httpx_limits(replaces_aiohttp=replaces_aiohttp, keepalive_timeout=resolved_keepalive)
         # Get unified SSL configuration
         ssl_config: Final = get_ssl_configuration(ssl_verify, http2=use_http2)
 
@@ -899,6 +1204,7 @@ class AsyncHTTPHandler:
             http2=use_http2,
             cert=cert,
             limits=limits,
+            keepalive_timeout=resolved_keepalive,
         )
 
         # Get default headers (User-Agent, overridable via LITELLM_USER_AGENT)
@@ -913,7 +1219,7 @@ class AsyncHTTPHandler:
             if trust_env
             else None,
             limits=limits,
-            event_hooks=event_hooks,
+            event_hooks=hooks,
             timeout=timeout,
             verify=ssl_config,
             cert=cert,
@@ -945,6 +1251,7 @@ class AsyncHTTPHandler:
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
         stream: bool = False,
+        extensions: Mapping[str, object] | None = None,
     ):
         # Set follow_redirects to UseClientDefault if None
         _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
@@ -957,13 +1264,14 @@ class AsyncHTTPHandler:
             )
 
         if max_response_bytes is not None:
-            return await self._get_with_response_limit(
+            return await self.get_with_response_limit(
                 url,
                 params=query,
                 headers=request_headers,
                 max_bytes=max_response_bytes,
                 follow_redirects=self.client.follow_redirects if follow_redirects is None else follow_redirects,
                 timeout=self.client.timeout if timeout is None else httpx.Timeout(timeout),
+                extensions=extensions,
             )
 
         response: Final = await self.client.get(
@@ -972,6 +1280,7 @@ class AsyncHTTPHandler:
             headers=request_headers,
             follow_redirects=_follow_redirects,
             timeout=timeout if timeout is not None else USE_CLIENT_DEFAULT,
+            extensions=extensions,
         )
         return response
 
@@ -1003,22 +1312,25 @@ class AsyncHTTPHandler:
         else:
             return response
 
-    async def _get_with_response_limit(
+    async def get_with_response_limit(
         self,
         url: str,
         *,
-        params: httpx.QueryParams,
+        params: httpx.QueryParams | None = None,
         headers: httpx.Headers,
         timeout: httpx.Timeout,
         max_bytes: int,
         follow_redirects: bool,
+        extensions: Mapping[str, object] | None = None,
     ) -> httpx.Response:
+        """Omit params to preserve the URL's query string, including order and encoding."""
         request: Final = self.client.build_request(
             "GET",
             url,
             headers=MappingProxyType({**headers, "accept-encoding": "identity"}),
             params=params,
             timeout=timeout,
+            extensions=extensions,
         )
         response: Final = await self.client.send(request, stream=True, follow_redirects=False)
         return await self._read_with_response_limit(response, max_bytes=max_bytes, follow_redirects=follow_redirects)
@@ -1069,8 +1381,10 @@ class AsyncHTTPHandler:
         logging_obj: LiteLLMLoggingObject | None = None,
         files: RequestFiles | None = None,
         content: _RequestContent | None = None,
+        follow_redirects: bool | None = None,
     ):
         start_time: Final = time.time()
+        _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
         try:
             if timeout is None:
                 timeout = self.timeout
@@ -1090,7 +1404,7 @@ class AsyncHTTPHandler:
                 files=files,
                 content=request_content,
             )
-            response: Final = await self.client.send(req, stream=stream)
+            response: Final = await self.client.send(req, stream=stream, follow_redirects=_follow_redirects)
             if stream:
                 anchor_handler_to(response, self)
             response.raise_for_status()
@@ -1101,7 +1415,7 @@ class AsyncHTTPHandler:
             # Retry the request with a new session if there is a connection error
             new_client: Final = self.create_client(timeout=timeout, event_hooks=self.event_hooks)
             try:
-                return await self.single_connection_request(
+                retried: Final = await self.single_connection_request(
                     url=url,
                     method="POST",
                     client=new_client,
@@ -1111,9 +1425,12 @@ class AsyncHTTPHandler:
                     headers=headers,
                     stream=stream,
                     content=content,
+                    follow_redirects=follow_redirects,
                 )
-            finally:
-                await new_client.aclose()
+            except BaseException:
+                await _close_retry_client(new_client)
+                raise
+            return await _hand_retry_client_to(retried, new_client)
         except httpx.TimeoutException as e:
             _raise_timeout(e, start_time)
         except httpx.HTTPStatusError as e:
@@ -1177,9 +1494,10 @@ class AsyncHTTPHandler:
                     retried.raise_for_status()
                 except httpx.HTTPStatusError as retried_error:
                     await _raise_masked_async_error(retried_error, stream)
-                return retried
-            finally:
-                await new_client.aclose()
+            except BaseException:
+                await _close_retry_client(new_client)
+                raise
+            return await _hand_retry_client_to(retried, new_client)
         except httpx.TimeoutException as e:
             _raise_timeout(e, start_time)
         except httpx.HTTPStatusError as e:
@@ -1224,7 +1542,7 @@ class AsyncHTTPHandler:
             # Retry the request with a new session if there is a connection error
             new_client: Final = self.create_client(timeout=timeout, event_hooks=self.event_hooks)
             try:
-                return await self.single_connection_request(
+                retried: Final = await self.single_connection_request(
                     url=url,
                     method="PATCH",
                     client=new_client,
@@ -1235,8 +1553,10 @@ class AsyncHTTPHandler:
                     stream=stream,
                     content=content,
                 )
-            finally:
-                await new_client.aclose()
+            except BaseException:
+                await _close_retry_client(new_client)
+                raise
+            return await _hand_retry_client_to(retried, new_client)
         except httpx.TimeoutException as e:
             _raise_timeout(e, start_time)
         except httpx.HTTPStatusError as e:
@@ -1282,7 +1602,7 @@ class AsyncHTTPHandler:
             # Retry the request with a new session if there is a connection error
             new_client: Final = self.create_client(timeout=timeout, event_hooks=self.event_hooks)
             try:
-                return await self.single_connection_request(
+                retried: Final = await self.single_connection_request(
                     url=url,
                     method="DELETE",
                     client=new_client,
@@ -1293,8 +1613,10 @@ class AsyncHTTPHandler:
                     stream=stream,
                     content=content,
                 )
-            finally:
-                await new_client.aclose()
+            except BaseException:
+                await _close_retry_client(new_client)
+                raise
+            return await _hand_retry_client_to(retried, new_client)
         except httpx.HTTPStatusError as e:
             await _raise_masked_async_error(e, stream)
         except Exception as e:
@@ -1311,12 +1633,14 @@ class AsyncHTTPHandler:
         headers: _OptionalRequestHeaders = None,
         stream: bool = False,
         content: _RequestContent | None = None,
+        follow_redirects: bool | None = None,
     ):
         """
         Making request for a single connection client.
 
         Used for retrying connection client errors.
         """
+        _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
         # Prepare data/content parameters to prevent httpx DeprecationWarning (memory leak fix)
         request_data, request_content = _prepare_request_data_and_content(data, content)
 
@@ -1330,8 +1654,13 @@ class AsyncHTTPHandler:
             headers=await _with_refreshed_bearer(headers, url, self.token_exchange_engine),
             content=request_content,
         )
-        response: Final = await client.send(req, stream=stream)
-        response.raise_for_status()
+        response: Final = await client.send(req, stream=stream, follow_redirects=_follow_redirects)
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as e:
+            if not stream:
+                raise
+            await _raise_masked_async_error(e, stream)
         return response
 
     # Strong references to finalizer-scheduled client-close tasks. A bare
@@ -1433,6 +1762,7 @@ class AsyncHTTPHandler:
         http2: bool = False,
         cert: CertTypes | None = None,
         limits: httpx.Limits = DEFAULT_LIMITS,
+        keepalive_timeout: float | None = None,
     ) -> LiteLLMAiohttpTransport | AsyncHTTPTransport | AsyncHTTP2ConnectionSpread | None:
         """
         - Creates a transport for httpx.AsyncClient
@@ -1456,16 +1786,27 @@ class AsyncHTTPHandler:
                 ssl_context=ssl_context,
                 ssl_verify=ssl_verify,
                 shared_session=shared_session,
+                keepalive_timeout=keepalive_timeout,
             )
 
         #########################################################
         # HTTPX TRANSPORT is used when aiohttp is not installed
         #########################################################
+        effective_limits: Final = (
+            httpx.Limits(
+                max_connections=limits.max_connections,
+                max_keepalive_connections=limits.max_keepalive_connections,
+                keepalive_expiry=normalized_timeout,
+            )
+            if (normalized_timeout := normalize_keepalive_timeout(keepalive_timeout)) is not None
+            and limits.keepalive_expiry != normalized_timeout
+            else limits
+        )
         return AsyncHTTPHandler._create_httpx_transport(
             http2=http2,
             verify=ssl_context if ssl_context is not None else ssl_verify is not False,
             cert=cert,
-            limits=limits,
+            limits=effective_limits,
         )
 
     _create_async_transport = create_async_transport
@@ -1537,6 +1878,7 @@ class AsyncHTTPHandler:
         ssl_verify: bool | None = None,
         ssl_context: ssl.SSLContext | None = None,
         shared_session: Optional["ClientSession"] = None,
+        keepalive_timeout: float | None = None,
     ) -> LiteLLMAiohttpTransport:
         """
         Creates an AiohttpTransport with RequestNotRead error handling
@@ -1569,8 +1911,13 @@ class AsyncHTTPHandler:
 
         verbose_logger.debug("Creating AiohttpTransport...")
 
+        explicit_keepalive_timeout: Final = normalize_keepalive_timeout(keepalive_timeout)
+        effective_keepalive_timeout: Final[float] = resolve_keepalive_timeout(
+            keepalive_timeout=explicit_keepalive_timeout,
+            shared_session=shared_session,
+        )
         transport_connector_kwargs: Final[_TCPConnectorKwargs] = {
-            "keepalive_timeout": AIOHTTP_KEEPALIVE_TIMEOUT,
+            "keepalive_timeout": effective_keepalive_timeout,
             "ttl_dns_cache": AIOHTTP_TTL_DNS_CACHE,
             **connector_kwargs,
         }
@@ -1594,11 +1941,14 @@ class AsyncHTTPHandler:
                 trace_configs=[build_pool_wait_trace_config()],
             )
 
-        # Use shared session if provided and valid
-        if shared_session is not None and not shared_session.closed:
-            verbose_logger.debug("SHARED SESSION: Reusing existing ClientSession (ID: %s)", id(shared_session))
+        matched_session: Final = _select_matching_shared_session(
+            shared_session=shared_session,
+            expected_keepalive_timeout=effective_keepalive_timeout,
+        )
+        if matched_session is not None:
+            verbose_logger.debug("SHARED SESSION: Reusing existing ClientSession (ID: %s)", id(matched_session))
             return LiteLLMAiohttpTransport(
-                client=shared_session,
+                client=matched_session,
                 ssl_verify=ssl_for_transport,
                 owns_session=False,
                 session_factory=session_factory,
@@ -1717,6 +2067,7 @@ class HTTPHandler:
             cookies=blocked_cookie_jar(),
             follow_redirects=self.follow_redirects,
             http2=use_http2,
+            event_hooks=dropping_signature_rejected_connections(first_output_deadline_hooks()),
         )
 
     @property
@@ -1746,6 +2097,7 @@ class HTTPHandler:
         timeout: float | httpx.Timeout | None = None,
         stream: bool = False,
         max_response_bytes: int | None = None,
+        extensions: Mapping[str, object] | None = None,
     ):
         # Set follow_redirects to UseClientDefault if None
         _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
@@ -1772,6 +2124,7 @@ class HTTPHandler:
             headers=headers,  # pyright: ignore[reportArgumentType]  # httpx raises its own TypeError on a non-str value
             follow_redirects=_follow_redirects,
             timeout=timeout if timeout is not None else USE_CLIENT_DEFAULT,
+            extensions=extensions,
         )
 
         return response
@@ -2131,8 +2484,9 @@ class HTTPHandler:
 
 def get_async_httpx_client(
     llm_provider: LlmProviders | httpxSpecialProvider | str,
-    params: dict | None = None,
+    params: Mapping[str, Any] | None = None,
     shared_session: Optional["ClientSession"] = None,
+    keepalive_timeout: float | None = None,
 ) -> AsyncHTTPHandler:
     """
     Retrieves the async HTTP client from the cache
@@ -2140,15 +2494,47 @@ def get_async_httpx_client(
 
     Caches the new client and returns it.
     """
+    explicit_keepalive_timeout: Final = normalize_keepalive_timeout(
+        keepalive_timeout
+        if keepalive_timeout is not None
+        else (params.get("keepalive_timeout") if params is not None else None)
+    )
+    effective_keepalive_timeout: Final[float] = resolve_keepalive_timeout(
+        keepalive_timeout=explicit_keepalive_timeout,
+        shared_session=shared_session,
+    )
+
     _params_key_name = ""
     if params is not None:
         for key, value in params.items():
+            if key == "keepalive_timeout":
+                continue
             try:
                 _params_key_name += f"{key}_{value}"
             except Exception:
                 pass
 
-    _cache_key_name: Final = "async_httpx_client" + _params_key_name + llm_provider
+    _keepalive_key_part: Final = (
+        f"keepalive_timeout_{effective_keepalive_timeout}"
+        if effective_keepalive_timeout != float(AIOHTTP_KEEPALIVE_TIMEOUT)
+        else ""
+    )
+    _session_in_use: Final = _select_matching_shared_session(
+        shared_session=shared_session,
+        expected_keepalive_timeout=effective_keepalive_timeout,
+    )
+    _transport_key_part: Final = "" if AsyncHTTPHandler.should_use_aiohttp_transport() else "aiohttp_transport_off"
+    _shared_session_key_part: Final = (
+        f"shared_session_{id(_session_in_use)}" if _session_in_use is not None and not _transport_key_part else ""
+    )
+    _cache_key_name: Final = (
+        "async_httpx_client"
+        + _params_key_name
+        + _keepalive_key_part
+        + _transport_key_part
+        + _shared_session_key_part
+        + llm_provider
+    )
 
     # Lazily initialize the global in-memory client cache to avoid relying on
     # litellm globals being fully populated during import time.
@@ -2165,13 +2551,18 @@ def get_async_httpx_client(
 
     if params is not None:
         # Filter out params that are only used for cache key, not for AsyncHTTPHandler.__init__
-        handler_params: Final = {k: v for k, v in params.items() if k != "disable_aiohttp_transport"}
+        handler_params: Final = {
+            k: v for k, v in params.items() if k not in ("disable_aiohttp_transport", "keepalive_timeout")
+        }
         handler_params["shared_session"] = shared_session
+        if explicit_keepalive_timeout is not None:
+            handler_params["keepalive_timeout"] = explicit_keepalive_timeout
         _new_client = AsyncHTTPHandler(**handler_params)
     else:
         _new_client = AsyncHTTPHandler(
-            timeout=_default_cached_client_timeout(),
+            timeout=default_cached_client_timeout(),
             shared_session=shared_session,
+            keepalive_timeout=explicit_keepalive_timeout,
         )
 
     cache.set_cache(
@@ -2218,7 +2609,7 @@ def get_httpx_client(params: dict | None = None) -> HTTPHandler:
         handler_params: Final = {k: v for k, v in params.items() if k != "disable_aiohttp_transport"}
         _new_client = HTTPHandler(**handler_params)
     else:
-        _new_client = HTTPHandler(timeout=_default_cached_client_timeout())
+        _new_client = HTTPHandler(timeout=default_cached_client_timeout())
 
     cache.set_cache(
         key=_cache_key_name,

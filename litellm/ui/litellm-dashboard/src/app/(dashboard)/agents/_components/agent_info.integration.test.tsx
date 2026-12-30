@@ -3,9 +3,10 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { renderWithProviders as render } from "../../../../../tests/test-utils";
 import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import AgentInfoView from "./agent_info";
 import * as networking from "@/components/networking";
+import { toast } from "@/lib/toast";
 import type { AgentCreateInfo } from "@/components/networking";
 
 vi.mock("@/components/networking", () => ({
@@ -147,6 +148,10 @@ const save = async (user: ReturnType<typeof setup>) => {
 };
 
 describe("AgentInfoView update payload", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
   beforeEach(() => {
     vi.mocked(networking.getAgentCreateMetadata).mockReset().mockResolvedValue([langgraphInfo]);
     vi.mocked(networking.getAgentInfo)
@@ -155,6 +160,124 @@ describe("AgentInfoView update payload", () => {
     vi.mocked(networking.patchAgentCall)
       .mockReset()
       .mockResolvedValue({} as never);
+  });
+
+  it("keeps an Okta binding when the agent is renamed", async () => {
+    const user = setup();
+    const issuer = "https://example.okta.com/oauth2/aus1agents";
+    const identity = { provider: "okta", issuer, client_id: "0oa1AgentClient", required_scopes: ["agents:invoke"] };
+    vi.mocked(networking.getAgentInfo).mockResolvedValue({
+      ...A2A_AGENT,
+      identity: { ...identity, agent_id: "agent-1", tenant_id: issuer, revision: "rev", active: true },
+      identity_managed: true,
+      execution_mode: "autonomous",
+      enabled: true,
+    } as never);
+    vi.mocked(networking.apiClient.get).mockImplementation(async (path) =>
+      path.includes("/identity/providers") ? [issuer] : { last_authenticated_at: null },
+    );
+    renderView();
+    expect(await screen.findByRole("heading", { name: "Agent Identity: Okta" })).toBeInTheDocument();
+    await openEditor(user);
+    expect(screen.getByRole("combobox", { name: "Identity Provider" })).toHaveTextContent("Okta");
+    expect(screen.getByLabelText("Client ID")).toHaveValue("0oa1AgentClient");
+    await waitFor(() =>
+      expect(networking.apiClient.get).toHaveBeenCalledWith("/v1/agents/identity/providers/okta", {
+        accessToken: "tok",
+      }),
+    );
+    fireEvent.change(screen.getByLabelText("Agent Name"), { target: { value: "Renamed agent" } });
+    await save(user);
+    expect(patchedPayload().identity).toEqual(identity);
+    expect(patchedPayload().execution_mode).toBe("autonomous");
+  });
+
+  it("unbinds an Okta agent when the admin picks no identity provider", async () => {
+    const user = setup();
+    const issuer = "https://example.okta.com/oauth2/aus1agents";
+    const identity = { provider: "okta", issuer, client_id: "0oa1AgentClient", required_scopes: ["agents:invoke"] };
+    vi.mocked(networking.getAgentInfo).mockResolvedValue({
+      ...A2A_AGENT,
+      identity: { ...identity, agent_id: "agent-1", tenant_id: issuer, revision: "rev", active: true },
+      identity_managed: true,
+      execution_mode: "autonomous",
+      enabled: true,
+    } as never);
+    vi.mocked(networking.apiClient.get).mockImplementation(async (path) =>
+      path.includes("/identity/providers") ? [issuer] : { last_authenticated_at: null },
+    );
+    renderView();
+    expect(await screen.findByRole("heading", { name: "Agent Identity: Okta" })).toBeInTheDocument();
+    await openEditor(user);
+    await user.click(screen.getByRole("combobox", { name: "Identity Provider" }));
+    await user.click(await screen.findByRole("option", { name: "No explicit identity binding" }));
+    await save(user);
+    expect(patchedPayload().identity).toBeNull();
+  });
+
+  const orgIssuerAgent = (executionMode: string) => {
+    const issuer = "https://example.okta.com";
+    const identity = { provider: "okta", issuer, client_id: "0oa1AgentClient", required_scopes: [] };
+    vi.mocked(networking.getAgentInfo).mockResolvedValue({
+      ...A2A_AGENT,
+      identity: { ...identity, agent_id: "agent-1", tenant_id: issuer, revision: "rev", active: true },
+      identity_managed: true,
+      execution_mode: executionMode,
+      enabled: true,
+    } as never);
+    vi.mocked(networking.apiClient.get).mockImplementation(async (path) =>
+      path.includes("/identity/providers") ? [issuer] : { last_authenticated_at: null },
+    );
+    return identity;
+  };
+
+  const sendThroughTheRealClient = async (fetchImpl: typeof fetch) => {
+    const actual = await vi.importActual<typeof import("@/components/networking")>("@/components/networking");
+    vi.mocked(networking.patchAgentCall).mockImplementation(actual.patchAgentCall);
+    vi.stubGlobal("fetch", fetchImpl);
+    vi.mocked(toast.error).mockClear();
+  };
+
+  describe.each(["autonomous", "both"])("in %s mode", (mode) => {
+    it("saves a rename of an Okta agent on the org issuer", async () => {
+      const user = setup();
+      const identity = orgIssuerAgent(mode);
+      renderView();
+      await openEditor(user);
+      fireEvent.change(screen.getByLabelText("Agent Name"), { target: { value: "Renamed agent" } });
+      await save(user);
+      expect(patchedPayload()).toMatchObject({ agent_name: "Renamed agent", identity, execution_mode: mode });
+    });
+  });
+
+  it("shows the API's reason when it refuses an edit", async () => {
+    const user = setup();
+    const reason = "Autonomous mode requires a custom Okta authorization server issuer";
+    orgIssuerAgent("delegated");
+    await sendThroughTheRealClient(async () => Response.json({ detail: reason }, { status: 400 }));
+    renderView();
+    await openEditor(user);
+    await user.click(screen.getByLabelText("Execution Mode"));
+    await user.click(await screen.findByRole("option", { name: "Autonomous" }));
+    await save(user);
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(`Failed to update agent: ${reason}`));
+    expect(screen.getByRole("button", { name: "Save Changes" })).toBeInTheDocument();
+  });
+
+  describe.each([
+    { failure: "an HTML error page", answer: async () => new Response("<html>Bad Gateway</html>", { status: 502 }) },
+    { failure: "a dropped connection", answer: () => Promise.reject(new TypeError("Failed to fetch")) },
+  ])("after $failure", ({ answer }) => {
+    it("still reports a failure when the API's answer is not JSON", async () => {
+      const user = setup();
+      orgIssuerAgent("delegated");
+      await sendThroughTheRealClient(answer);
+      renderView();
+      await openEditor(user);
+      await save(user);
+      await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Failed to update agent"));
+      expect(screen.getByRole("button", { name: "Save Changes" })).toBeInTheDocument();
+    });
   });
 
   it.each([
@@ -181,7 +304,7 @@ describe("AgentInfoView update payload", () => {
       access_group_ids: ["ag-entra"],
     } as never);
     vi.mocked(networking.apiClient.get).mockImplementation(async (path) =>
-      path.endsWith("/providers")
+      path.includes("/identity/providers")
         ? [`https://login.microsoftonline.com/${identity.tenant_id}/v2.0`]
         : { last_authenticated_at: null },
     );

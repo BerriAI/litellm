@@ -3,7 +3,6 @@ import type { ParseKeys } from "i18next";
 import { getProxyBaseUrl } from "@/components/networking";
 import type { AgentCard, ModelGroupInfo } from "@/components/PublicModelHubTableColumns";
 import { getProviderLogoAndName } from "@/components/provider_info_helpers";
-import { displayMode } from "@/lib/decisionModels";
 import i18n from "@/i18n/i18n";
 
 export const SECTION_TITLE = "text-[15px] leading-[22px] font-semibold";
@@ -28,8 +27,7 @@ const MODE_LABELS: Record<string, ParseKeys> = {
 const sentenceCase = (text: string): string => text.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
 
 export const modeLabel = (mode: string | null | undefined): string => {
-  const shown = displayMode(mode);
-  return shown ? (Object.hasOwn(MODE_LABELS, shown) && i18n.t(MODE_LABELS[shown])) || sentenceCase(shown) : "-";
+  return mode ? (Object.hasOwn(MODE_LABELS, mode) && i18n.t(MODE_LABELS[mode])) || sentenceCase(mode) : "-";
 };
 
 export const formatTokens = (tokens: number | null | undefined): string => {

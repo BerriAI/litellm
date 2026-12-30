@@ -1,6 +1,9 @@
-from collections.abc import Iterator
+import contextlib
+import functools
+import threading
+from collections.abc import Iterator, Mapping
 from functools import cache
-from typing import Final
+from typing import Final, cast  # noqa: TID251  # httpcore types Request.extensions as partly Unknown
 
 import httpcore
 import httpcore._async.http2
@@ -9,12 +12,14 @@ from h2.config import H2Configuration
 from h2.connection import H2Connection
 from h2.errors import ErrorCodes
 from h2.events import ConnectionTerminated, DataReceived, Event, ResponseReceived, StreamEnded, StreamReset
-from h2.exceptions import NoAvailableStreamIDError
+from h2.exceptions import NoAvailableStreamIDError, ProtocolError
 from h2.stream import StreamState
 from hyperframe.frame import Frame, GoAwayFrame
 from typing_extensions import override
 
 _AWAITING_AN_ANSWER: Final = frozenset({StreamState.OPEN, StreamState.HALF_CLOSED_LOCAL})
+HTTP2_STREAM_OPENED: Final = "litellm_http2_stream_opened"
+_WAKE_THE_READER: Final = b"litellm\0"
 
 
 def _terminated_by(goaway: GoAwayFrame) -> ConnectionTerminated:
@@ -30,6 +35,13 @@ class _Refused(StreamReset):
         self.stream_id = stream_id
         self.error_code = ErrorCodes.REFUSED_STREAM
         self.remote_reset = True
+
+
+class _Cancelled(StreamReset):
+    def __init__(self, stream_id: int) -> None:
+        self.stream_id = stream_id
+        self.error_code = ErrorCodes.CANCEL
+        self.remote_reset = False
 
 
 class DrainingH2Connection(H2Connection):
@@ -92,6 +104,41 @@ class DrainingH2Connection(H2Connection):
         return any(stream_id <= last_stream_id for stream_id in self._awaiting_an_answer())
 
 
+class _ThreadSafeDrainingH2Connection(DrainingH2Connection):
+    def __init__(self, config: H2Configuration) -> None:
+        super().__init__(config=config)
+        self._outgoing: Final = threading.Lock()
+        self._opening_a_stream: Final = threading.Lock()
+        self._stream_being_opened: int | None = None
+
+    @override
+    def _prepare_for_sending(self, frames: list[Frame]) -> None:  # mutable-ok: h2 API
+        with self._outgoing:
+            super()._prepare_for_sending(frames)
+
+    @override
+    def data_to_send(self, amount: int | None = None) -> bytes:
+        with self._outgoing:
+            return super().data_to_send(amount)
+
+    @override
+    def get_next_available_stream_id(self) -> int:
+        _ = self._opening_a_stream.acquire()
+        try:
+            stream_id: Final = super().get_next_available_stream_id()
+        except BaseException:
+            self._opening_a_stream.release()
+            raise
+        self._stream_being_opened = stream_id
+        return stream_id
+
+    def done_opening(self, stream_id: int) -> None:
+        if self._stream_being_opened != stream_id:
+            return
+        self._stream_being_opened = None
+        self._opening_a_stream.release()
+
+
 class _DrainingAsyncHTTP2Connection(httpcore.AsyncHTTP2Connection):
     def __init__(
         self, origin: httpcore.Origin, stream: httpcore.AsyncNetworkStream, keepalive_expiry: float | None = None
@@ -144,8 +191,10 @@ class _DrainingHTTP2Connection(httpcore.HTTP2Connection):
         self, origin: httpcore.Origin, stream: httpcore.NetworkStream, keepalive_expiry: float | None = None
     ) -> None:
         super().__init__(origin=origin, stream=stream, keepalive_expiry=keepalive_expiry)
-        self._draining_h2_state: Final = DrainingH2Connection(config=self.CONFIG)
+        self._draining_h2_state: Final = _ThreadSafeDrainingH2Connection(config=self.CONFIG)
         self._h2_state = self._draining_h2_state
+        self._read_turn: Final = threading.Condition()
+        self._reading = False
 
     @override
     def handle_request(self, request: httpcore.Request) -> httpcore.Response:
@@ -158,10 +207,31 @@ class _DrainingHTTP2Connection(httpcore.HTTP2Connection):
 
     @override
     def _receive_events(self, request: httpcore.Request, stream_id: int | None = None) -> None:
+        if not self._take_the_read_turn(stream_id):
+            return
+        try:
+            self._receive_events_or_a_graceful_goaway(request, stream_id)
+        finally:
+            with self._read_turn:
+                self._reading = False
+                self._read_turn.notify_all()
+
+    def _take_the_read_turn(self, stream_id: int | None) -> bool:
+        with self._read_turn:
+            _ = self._read_turn.wait_for(lambda: not self._reading or self._has_events(stream_id))
+            if self._has_events(stream_id):
+                return False
+            self._reading = True
+            return True
+
+    def _has_events(self, stream_id: int | None) -> bool:
+        return stream_id is not None and bool(self._events.get(stream_id))
+
+    def _receive_events_or_a_graceful_goaway(self, request: httpcore.Request, stream_id: int | None) -> None:
         try:
             super()._receive_events(request, stream_id)
         except (httpcore.RemoteProtocolError, httpcore.NetworkError, httpcore.ReadTimeout):
-            if stream_id is not None and self._events.get(stream_id):
+            if self._has_events(stream_id):
                 return
             goaway: Final = self._draining_h2_state.report_goaway()
             if goaway is None:
@@ -184,6 +254,36 @@ class _DrainingHTTP2Connection(httpcore.HTTP2Connection):
     @override
     def is_available(self) -> bool:
         return super().is_available() and not self._draining_h2_state.draining
+
+    @override
+    def _response_closed(self, stream_id: int) -> None:
+        self._draining_h2_state.done_opening(stream_id)
+        super()._response_closed(stream_id)
+
+    @override
+    def _send_request_headers(self, request: httpcore.Request, stream_id: int) -> None:
+        try:
+            super()._send_request_headers(request=request, stream_id=stream_id)
+        finally:
+            self._draining_h2_state.done_opening(stream_id)
+        extensions: Final = cast(Mapping[str, object], request.extensions)  # cast-ok: httpcore leaves it untyped
+        opened: Final = extensions.get(HTTP2_STREAM_OPENED)
+        if callable(opened):
+            _ = opened(functools.partial(self._cancel, request, stream_id))
+
+    def _cancel(self, request: httpcore.Request, stream_id: int) -> None:
+        events: Final = self._events.get(stream_id)
+        if events is None:
+            return
+        events.append(_Cancelled(stream_id))
+        with contextlib.suppress(ProtocolError):
+            self._h2_state.reset_stream(stream_id, ErrorCodes.CANCEL)
+            self._h2_state.ping(_WAKE_THE_READER)
+        threading.Thread(target=self._send_the_cancel, args=(request,), daemon=True).start()
+
+    def _send_the_cancel(self, request: httpcore.Request) -> None:
+        with contextlib.suppress(httpcore.NetworkError, httpcore.TimeoutException):
+            self._write_outgoing_data(request)
 
 
 @cache

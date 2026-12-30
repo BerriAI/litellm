@@ -39,6 +39,24 @@ def test_transform_image_edit_response_retains_svg_authoring_usage(config: OpenA
     assert result.svg_usage.model_dump() == svg_usage
 
 
+@pytest.mark.parametrize("config", [OpenAIImageEditConfig(), AzureImageEditConfig()])
+@pytest.mark.parametrize("provider_model", [{"model": "provider-resolved-snapshot"}, {}])
+def test_transform_image_edit_response_returns_the_model_the_provider_reported(
+    config: OpenAIImageEditConfig, provider_model: dict[str, str]
+) -> None:
+    logging_obj: Final = Logging(
+        model="gpt-image-2", messages=[], stream=False, call_type="image_edit",
+        start_time=datetime(2026, 1, 1), litellm_call_id="edit-model", function_id="edit-model",
+    )
+    result: Final = config.transform_image_edit_response(
+        model="gpt-image-2",
+        raw_response=httpx.Response(200, json={"created": 1234567890, "data": [{"b64_json": "/9j/4AAQSkZJRg=="}], **provider_model}),
+        logging_obj=logging_obj,
+    )
+    served: Final = result.model_dump()
+    assert {key: served[key] for key in served if key == "model"} == provider_model, served
+
+
 def test_transform_image_edit_request_basic(image_edit_config: OpenAIImageEditConfig):
     """Test basic image edit request transformation with image and prompt"""
     model = "dall-e-2"
@@ -335,6 +353,21 @@ def test_input_fidelity_passes_through_optional_param_filter():
     assert filtered["input_fidelity"] == "low"
     assert filtered["quality"] == "high"
     assert "unknown_param" not in filtered
+
+
+@pytest.mark.parametrize("config", [OpenAIImageEditConfig(), AzureImageEditConfig()])
+@pytest.mark.parametrize("drop_params", [True, False])
+def test_partial_images_is_kept_as_a_supported_image_edit_param(
+    config: OpenAIImageEditConfig, drop_params: bool
+) -> None:
+    optional_params: Final = ImageEditRequestUtils.get_optional_params_image_edit(
+        model="gpt-image-2",
+        image_edit_provider_config=config,
+        image_edit_optional_params={"partial_images": 2},
+        drop_params=drop_params,
+    )
+
+    assert optional_params == {"partial_images": 2}, optional_params
 
 
 def test_transform_image_edit_request_with_markup(

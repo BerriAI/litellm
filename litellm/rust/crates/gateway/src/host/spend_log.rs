@@ -31,10 +31,11 @@ use litellm_repositories::{
     OrganizationRepository, Project, ProjectRepository, Side, SignIn, Team, TeamMembership,
     TeamMembershipRepository, TeamRepository, User, UserRepository,
 };
+use litellm_spend_log_row::is_jwt_session_key;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use crate::callbacks::hosted::Answers;
+use crate::callbacks::hosted::HostCallHandler;
 
 /// The counter step's host calls, which `litellm-callbacks-budgets` names but does not export.
 const BUDGET_WINDOWS: &str = "budget_windows";
@@ -91,7 +92,7 @@ fn spend(entry: &CachedValue) -> f64 {
         .map_or(0.0, Number::as_f64)
 }
 
-fn parsed<T: DeserializeOwned>(request: Value) -> Result<T, HostFault> {
+fn parse_request<T: DeserializeOwned>(request: Value) -> Result<T, HostFault> {
     serde_json::from_value(request).map_err(|error| HostFault::Malformed(error.to_string()))
 }
 
@@ -121,9 +122,15 @@ impl Rows {
         }
     }
 
-    /// The spend `counter`'s row holds, `None` without a row or when the read failed.
-    async fn spend(&self, counter: &SpendCounter) -> Option<f64> {
+    /// The spend `counter`'s row holds, `None` without a row or when the read failed. A JWT user's
+    /// session key names no key row, so none is read for it, as `SpendCounterReseed.from_db` reads
+    /// none.
+    async fn find_spend(&self, counter: &SpendCounter) -> Option<f64> {
         let read = match counter {
+            SpendCounter::Key {
+                token,
+                window: None,
+            } if is_jwt_session_key(token) => return None,
             SpendCounter::Key {
                 token,
                 window: None,
@@ -175,8 +182,8 @@ impl Rows {
 }
 
 impl RowSpend for Rows {
-    fn stored<'a>(&'a self, counter: &'a SpendCounter) -> BoxFuture<'a, Option<f64>> {
-        Box::pin(self.spend(counter))
+    fn find_spend<'a>(&'a self, counter: &'a SpendCounter) -> BoxFuture<'a, Option<f64>> {
+        Box::pin(self.find_spend(counter))
     }
 }
 
@@ -194,7 +201,7 @@ impl RustSpendLogHost {
 
     /// `_get_source_cache_base_spend`: the spend on the first of `sources` the auth cache holds,
     /// and nothing when it holds none. A read that fails is a miss, as it is to Python's cache.
-    async fn cached(&self, sources: Vec<AuthObject>) -> f64 {
+    async fn get_source_cache_base_spend(&self, sources: Vec<AuthObject>) -> f64 {
         let Some(cache) = &self.cache else {
             return 0.0;
         };
@@ -210,20 +217,20 @@ impl RustSpendLogHost {
         0.0
     }
 
-    async fn stored(&self, counter: StoredCounter) -> Option<f64> {
+    async fn find_stored_spend(&self, counter: StoredCounter) -> Option<f64> {
         let StoredCounter::Entity { counter_key } = counter else {
             return None;
         };
         self.rows
             .as_ref()?
-            .spend(&SpendCounter::parse(&counter_key).ok()?)
+            .find_spend(&SpendCounter::parse(&counter_key).ok()?)
             .await
     }
 
     async fn reply(&self, call: &'static str, request: Value) -> HostReply {
         match call {
             EnrichKeyIdentity::NAME => {
-                let known: KeyIdentity = parsed(request)?;
+                let known: KeyIdentity = parse_request(request)?;
                 Ok(json!({
                     "key_alias": known.key_alias,
                     "user_id": known.user_id,
@@ -234,31 +241,29 @@ impl RustSpendLogHost {
             }
             AccountingContext::NAME => Ok(json!({})),
             BUDGET_WINDOWS => {
-                let asked: Entities = parsed(request)?;
-                Ok(json!(vec![json!([]); asked.entities.len()]))
+                let body: Entities = parse_request(request)?;
+                Ok(json!(vec![json!([]); body.entities.len()]))
             }
             STORED_SPEND => {
-                let asked: StoredSpend = parsed(request)?;
+                let body: StoredSpend = parse_request(request)?;
                 let stored = join_all(
-                    asked
-                        .counters
+                    body.counters
                         .into_iter()
-                        .map(|counter| self.stored(counter)),
+                        .map(|counter| self.find_stored_spend(counter)),
                 );
                 Ok(json!(stored.await))
             }
             CACHED_SPEND => {
-                let asked: Sources = parsed(request)?;
+                let body: Sources = parse_request(request)?;
                 let cached = join_all(
-                    asked
-                        .sources
+                    body.sources
                         .into_iter()
-                        .map(|sources| self.cached(sources)),
+                        .map(|sources| self.get_source_cache_base_spend(sources)),
                 );
                 Ok(json!(cached.await))
             }
             FailedTrackingAlert::NAME => {
-                let alert: Alert = parsed(request)?;
+                let alert: Alert = parse_request(request)?;
                 tracing::error!(
                     failing_model = alert.failing_model,
                     "{}",
@@ -278,8 +283,8 @@ impl RustSpendLogHost {
     }
 }
 
-impl Answers for RustSpendLogHost {
-    fn answer(&self, call: &'static str, request: Value) -> BoxFuture<'_, HostReply> {
+impl HostCallHandler for RustSpendLogHost {
+    fn handle(&self, call: &'static str, request: Value) -> BoxFuture<'_, HostReply> {
         Box::pin(self.reply(call, request))
     }
 }
@@ -505,17 +510,21 @@ mod tests {
 
     /// Every lifetime counter starts from the spend its row holds, through the spend log's host
     /// call and a spend reader's row read alike. A budget window, a counter whose row is gone and
-    /// one with no row at all start from nothing.
+    /// one with no row at all start from nothing, and so does a JWT user's session key, whatever
+    /// the key table holds under its name.
     #[rstest]
     #[tokio::test]
     async fn a_lifetime_counter_starts_from_the_spend_its_row_holds() {
         let held = Held::holding(TOKEN, json!({"spend": 1.5})).await;
+        held.key(TOKEN, json!({"token": "jwt-session-user", "spend": 9.5}))
+            .await;
         held.execute(ROWS).await;
         let rows = Arc::new(Rows::new(held.database()));
         let host = RustSpendLogHost::new(Some(rows.clone()), None);
         let key = Token::new(TOKEN).hash().as_str().to_owned();
         let counters = [
             format!("spend:key:{key}"),
+            "spend:key:jwt-session-user".to_owned(),
             "spend:team:team".to_owned(),
             "spend:user:user".to_owned(),
             "spend:team_member:user:team".to_owned(),
@@ -536,10 +545,12 @@ mod tests {
         assert_eq!(
             (
                 host.reply(STORED_SPEND, request).await.unwrap(),
-                rows.stored(&member).await,
+                rows.find_spend(&member).await,
             ),
             (
-                json!([1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, null, null, null, null]),
+                json!([
+                    1.5, null, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, null, null, null, null
+                ]),
                 Some(4.5),
             )
         );

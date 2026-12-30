@@ -57,7 +57,7 @@ impl Base {
 
 static BUNDLED_BASE: LazyLock<Base> = LazyLock::new(|| {
     Base::new(
-        Catalog::bundled()
+        Catalog::parse_bundled()
             .expect("the bundled registry parses")
             .value,
     )
@@ -69,7 +69,7 @@ static BUNDLED_PROVENANCE: LazyLock<Provenance> = LazyLock::new(|| Provenance {
 });
 
 impl CostMap {
-    pub fn bundled() -> Self {
+    pub fn from_bundled() -> Self {
         Self {
             document: Document::Bundled,
         }

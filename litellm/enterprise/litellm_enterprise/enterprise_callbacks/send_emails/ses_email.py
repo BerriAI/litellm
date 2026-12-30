@@ -25,8 +25,10 @@ Optional env vars:
 import asyncio
 import logging
 import os
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from typing import Final, Iterator, List
+from contextvars import ContextVar
+from typing import Final, Protocol
 
 from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
@@ -40,25 +42,46 @@ _BOTOCORE_WIRE_LOGGERS: Final = (
     "botocore.serialize",
     "botocore.hooks",
 )
+_sending_email: Final[ContextVar[bool]] = ContextVar("ses_sending_email", default=False)
+
+
+class _DropWireLogsWhileSending(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        return record.levelno >= logging.WARNING or not _sending_email.get()
+
+
+_WIRE_LOG_FILTER: Final = _DropWireLogsWhileSending()
 
 
 @contextmanager
-def _suppress_botocore_wire_logging() -> Iterator[None]:
-    """Raise botocore wire-level loggers to WARNING for the duration of the block.
-
-    At DEBUG level botocore logs full request bodies (including email content)
-    and signed Authorization headers. When IRSA is in use it also logs the STS
-    response, which contains the temporary secret access key and session token.
-    Those values survive LiteLLM's text redaction and appear in JSON debug logs.
-    """
-    saved: Final = {name: logging.getLogger(name).level for name in _BOTOCORE_WIRE_LOGGERS}
+def _without_wire_logs() -> Iterator[None]:
+    """Botocore's debug logs carry the email body, signed headers, and IRSA credentials. Only this
+    send's records are dropped, so overlapping sends and other AWS calls keep their own logging."""
     for name in _BOTOCORE_WIRE_LOGGERS:
-        logging.getLogger(name).setLevel(max(saved[name], logging.WARNING))
+        logging.getLogger(name).addFilter(_WIRE_LOG_FILTER)
+    token: Final = _sending_email.set(True)
     try:
         yield
     finally:
-        for name, level in saved.items():
-            logging.getLogger(name).setLevel(level)
+        _sending_email.reset(token)
+
+
+class _SesClient(Protocol):
+    def send_email(
+        self,
+        *,
+        FromEmailAddress: str,
+        Destination: Mapping[str, Sequence[str]],
+        Content: Mapping[str, object],
+    ) -> Mapping[str, object]: ...
+
+
+def _failure_reason(error: Exception) -> str:
+    from botocore.exceptions import ClientError
+
+    if isinstance(error, ClientError):
+        return str(error.response.get("Error", {}).get("Code", "ClientError"))
+    return type(error).__name__
 
 
 class SESEmailLogger(BaseEmailLogger):
@@ -78,13 +101,11 @@ class SESEmailLogger(BaseEmailLogger):
         self.region: Final = os.getenv("AWS_REGION_NAME") or os.getenv("AWS_DEFAULT_REGION") or "us-east-1"
         raw_endpoint: Final = os.getenv("AWS_SES_ENDPOINT_URL") or None
         if raw_endpoint is not None and not raw_endpoint.lower().startswith("https://"):
-            raise ValueError(
-                f"AWS_SES_ENDPOINT_URL must use HTTPS, got: {raw_endpoint!r}"
-            )
+            raise ValueError(f"AWS_SES_ENDPOINT_URL must use HTTPS, got: {raw_endpoint!r}")
         self.endpoint_url: Final = raw_endpoint
         verbose_logger.debug("SES Email Logger initialized for region=%s", self.region)
 
-    def _make_ses_client(self) -> object:
+    def _make_ses_client(self) -> _SesClient:
         try:
             import boto3
             import botocore.session
@@ -99,53 +120,49 @@ class SESEmailLogger(BaseEmailLogger):
         bc_session: Final = botocore.session.Session()
         bc_session.set_config_variable("ignore_configured_endpoint_urls", True)
         session: Final = boto3.Session(botocore_session=bc_session)
-        return session.client(  # type: ignore[no-any-return]
+        return session.client(
             "sesv2",
             region_name=self.region,
             endpoint_url=self.endpoint_url,
             config=Config(ignore_configured_endpoint_urls=True),
         )
 
+    def _send_to_each(self, sender: str, to_email: Sequence[str], subject: str, html_body: str) -> None:
+        from botocore.exceptions import BotoCoreError, ClientError
+
+        content: Final = {
+            "Simple": {
+                "Subject": {"Data": subject, "Charset": "UTF-8"},
+                "Body": {"Html": {"Data": html_body, "Charset": "UTF-8"}},
+            }
+        }
+        with _without_wire_logs():
+            client: Final = self._make_ses_client()
+
+            def failure_for(recipient: str) -> Exception | None:
+                try:
+                    client.send_email(
+                        FromEmailAddress=sender, Destination={"ToAddresses": [recipient]}, Content=content
+                    )
+                except (BotoCoreError, ClientError) as error:
+                    return error
+                return None
+
+            failures: Final = tuple(error for error in map(failure_for, to_email) if error is not None)
+        if failures:
+            raise RuntimeError(
+                f"AWS SES did not accept the email for {len(failures)} of {len(to_email)} recipient(s): "
+                f"{', '.join(sorted(frozenset(map(_failure_reason, failures))))}"
+            ) from failures[0]
+
     async def send_email(
         self,
         from_email: str,
-        to_email: List[str],
+        to_email: list[str],
         subject: str,
         html_body: str,
     ) -> None:
         if not self.sender_email:
-            raise ValueError(
-                "AWS_SES_SENDER_EMAIL is not set. Set it to a sender address verified in SES."
-            )
-
-        sender: Final = self.sender_email
-        recipient_count: Final = len(to_email)
-        verbose_logger.debug(
-            "Sending email via AWS SES from %s to %d recipient(s) region=%s",
-            sender,
-            recipient_count,
-            self.region,
-        )
-
-        client: Final = self._make_ses_client()
-
-        def _send() -> None:
-            with _suppress_botocore_wire_logging():
-                response: Final = client.send_email(  # type: ignore[attr-defined]
-                    FromEmailAddress=sender,
-                    Destination={"ToAddresses": to_email},
-                    Content={
-                        "Simple": {
-                            "Subject": {"Data": subject, "Charset": "UTF-8"},
-                            "Body": {"Html": {"Data": html_body, "Charset": "UTF-8"}},
-                        }
-                    },
-                )
-            message_id: Final = response.get("MessageId", "unknown")  # type: ignore[union-attr]
-            verbose_logger.debug(
-                "SES email sent successfully message_id=%s recipient_count=%d",
-                message_id,
-                recipient_count,
-            )
-
-        await asyncio.to_thread(_send)
+            raise ValueError("AWS_SES_SENDER_EMAIL is not set. Set it to a sender address verified in SES.")
+        await asyncio.to_thread(self._send_to_each, self.sender_email, tuple(to_email), subject, html_body)
+        verbose_logger.debug("AWS SES accepted the email for %d recipient(s)", len(to_email))

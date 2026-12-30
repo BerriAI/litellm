@@ -23,7 +23,7 @@ from typing import Final, Literal, Protocol, runtime_checkable
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from litellm._logging import verbose_proxy_logger
-from litellm.rust_bridge._native import classify_billable_route
+from litellm.rust_bridge._rust import classify_billable_route
 
 
 class BillableCategory(str, Enum):

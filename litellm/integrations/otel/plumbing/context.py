@@ -103,6 +103,19 @@ def request_root_http_route() -> str | None:
     return route if isinstance(route, str) and route else None
 
 
+_litellm_server_span: Final["ContextVar[Span | None]"] = ContextVar(
+    "litellm_otel_traceresponse_server_span", default=None
+)
+
+
+def claim_server_span(span: Span) -> None:
+    _litellm_server_span.set(span)
+
+
+def claimed_server_span() -> "Span | None":
+    return _litellm_server_span.get()
+
+
 # The W3C trace-context carrier (``traceparent``/``tracestate``/``baggage``) the
 # MCP client propagated in the current request's ``params._meta``. The MCP gateway
 # sets it per message so the MCP span can record the client's span as a span
@@ -214,11 +227,6 @@ def set_request_baggage(values: Mapping[str, str], context: Context | None = Non
     for key, value in values.items():
         ctx = baggage.set_baggage(key, value, context=ctx)
     return ctx if ctx is not None else (context or get_current())
-
-
-def get_baggage_attributes(context: Context | None = None) -> dict[str, str]:
-    """All Baggage entries on ``context`` as strings."""
-    return {key: str(value) for key, value in baggage.get_all(context).items()}
 
 
 def context_from_span(span: Span, context: Context | None = None) -> Context:
@@ -503,9 +511,35 @@ _request_destinations: Final['ContextVar[tuple["OtelDestination", ...]]'] = Cont
 )
 
 
+#: The trace whose sampling was decided when its request arrived, and the anchored
+#: destinations whose rates drop that trace whether or not a span of it fails.
+_NOTHING_SAMPLED_OUT: Final['tuple[int, tuple["OtelDestination", ...]]'] = (0, ())
+_request_sampled_out: Final['ContextVar[tuple[int, tuple["OtelDestination", ...]]]'] = ContextVar(
+    "litellm_otel_request_sampled_out", default=_NOTHING_SAMPLED_OUT
+)
+
+
 def set_request_destinations(destinations: 'tuple["OtelDestination", ...]') -> "Token[tuple[OtelDestination, ...]]":
-    """Anchor the destinations this request exports to and return a reset token."""
+    """Anchor the destinations this request exports to and return a reset token. A
+    sampling decision made for an earlier anchoring does not carry over."""
+    _request_sampled_out.set(_NOTHING_SAMPLED_OUT)
     return _request_destinations.set(destinations)
+
+
+def set_request_sampled_out(trace_id: int, destinations: 'tuple["OtelDestination", ...]') -> None:
+    """Record the anchored destinations that will drop every span of ``trace_id``."""
+    _request_sampled_out.set((trace_id, destinations) if trace_id and destinations else _NOTHING_SAMPLED_OUT)
+
+
+def exporting_request_destinations(trace_id: int) -> 'tuple["OtelDestination", ...]':
+    """The anchored destinations a span of ``trace_id`` can still be exported to: all of
+    them, less the ones already known to drop that trace. The dropped ones stay anchored,
+    so the operator's exporter keeps standing down for their backend."""
+    anchored: Final = _request_destinations.get()
+    decided_trace, dropped = _request_sampled_out.get()
+    if not dropped or trace_id != decided_trace:
+        return anchored
+    return tuple(destination for destination in anchored if not any(destination is gone for gone in dropped))
 
 
 def reset_request_destinations(token: "Token[tuple[OtelDestination, ...]]") -> None:
@@ -552,6 +586,48 @@ def set_request_metadata(metadata: Mapping[str, str]) -> None:
 def request_metadata() -> Mapping[str, str]:
     """The flattened metadata seeded for this request, empty before seeding or outside one."""
     return _request_metadata.get()
+
+
+_ending_span_masked_observations: Final["ContextVar[frozenset[str]]"] = ContextVar(
+    "litellm_otel_ending_span_masked_observations", default=frozenset()
+)
+
+
+@contextmanager
+def ending_with_masked_observations(observations: frozenset[str]) -> Generator[None]:
+    """Hand the span ending inside this block's masked Langfuse observations to each ``SpanProcessor.on_end`` it
+    fires, without the attribute slots a span at its limit cannot spare."""
+    token: Final = _ending_span_masked_observations.set(observations)
+    try:
+        yield
+    finally:
+        _ending_span_masked_observations.reset(token)
+
+
+def ending_span_masked_observations() -> frozenset[str]:
+    return _ending_span_masked_observations.get()
+
+
+_ending_datastore: Final[ContextVar[tuple[SpanContext, str] | None]] = ContextVar(
+    "litellm_otel_ending_datastore", default=None
+)
+
+
+@contextmanager
+def ending_with_datastore(context: SpanContext, system: str) -> Generator[None]:
+    token: Final = _ending_datastore.set((context, system))
+    try:
+        yield
+    finally:
+        _ending_datastore.reset(token)
+
+
+def ending_datastore_for(context: SpanContext | None) -> str | None:
+    ending: Final = _ending_datastore.get()
+    if context is None or ending is None:
+        return None
+    recorded, system = ending
+    return system if (context.trace_id, context.span_id) == (recorded.trace_id, recorded.span_id) else None
 
 
 #: ``litellm_settings: otel_tenant_destination_mode`` and its env equivalent.
