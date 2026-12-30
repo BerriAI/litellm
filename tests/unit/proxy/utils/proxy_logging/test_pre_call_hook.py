@@ -1172,6 +1172,7 @@ ROUTE_SHAPES: Final = (
     pytest.param("atext_completion", "prompt", ["hi", "there"], id="text-completion-list-prompt"),
     pytest.param("aresponses", "input", "hi", id="responses-string-input"),
     pytest.param("atext_completion", "prompt", "hi", id="text-completion-string-prompt"),
+    pytest.param("aresponses", "input", {"role": "user", "content": "hi"}, id="responses-object-input"),
 )
 
 
@@ -1540,6 +1541,18 @@ async def test_a_client_system_prompt_and_route_text_with_blank_lines_come_back_
                 {"role": "user", "content": "Reminder: be kind."},
             ],
             id="responses-list-input-grows",
+        ),
+        pytest.param(
+            "aresponses",
+            "input",
+            {"role": "user", "content": "hi"},
+            _ItemAppendingGuardrail("input", {"role": "user", "content": "Reminder: be kind."}),
+            [
+                {"role": "system", "content": "Answer in French."},
+                {"role": "user", "content": "hi"},
+                {"role": "user", "content": "Reminder: be kind."},
+            ],
+            id="responses-object-input-grows",
         ),
         pytest.param(
             "aresponses", "input", "hi", _TextReplacingGuardrail("input"), "[REMOVED]", id="responses-string-input"

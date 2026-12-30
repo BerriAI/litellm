@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Final, TypeAlias
 from fastapi import HTTPException
 from typing_extensions import assert_never
 
-from litellm.litellm_core_utils.core_helpers import as_object_list
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.llms.base_llm.guardrail_translation.utils import (
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
@@ -54,7 +54,12 @@ class _TextListFold:
     sent: tuple[str, ...]
 
 
-_FoldShape: TypeAlias = _MessageListFold | _TextFold | _TextListFold
+@dataclass(frozen=True, slots=True)
+class _InputItemFold:
+    field: str
+
+
+_FoldShape: TypeAlias = _MessageListFold | _TextFold | _TextListFold | _InputItemFold
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +94,9 @@ def _fold_shape(field: str, prompt: str, sent: object) -> tuple[object, _FoldSha
         return [_joined(prompt, text) for text in texts], _TextListFold(field, prompt, texts)
     if items is not None and field != "prompt":
         return [{"role": "system", "content": prompt}, *items], _MessageListFold(field, len(items) + 1)
+    item: Final = as_str_mapping(sent) if field == "input" else None
+    if item is not None:
+        return [{"role": "system", "content": prompt}, item], _InputItemFold(field)
     return None
 
 
@@ -133,6 +141,16 @@ def _unfolded_message_list(request: Mapping[str, object], fold: _MessageListFold
             return MappingProxyType({})
 
 
+def _unfolded_input_item(request: Mapping[str, object], fold: _InputItemFold) -> Mapping[str, object]:
+    items: Final = as_object_list(request.get(fold.field))
+    item: Final = as_str_mapping(items[1]) if items is not None and len(items) == 2 else None
+    match items:
+        case [{"role": "system", "content": str() as prompt}, _] if item is not None:
+            return MappingProxyType({fold.field: item, CLIENT_SYSTEM_PROMPT_FIELD: prompt})
+        case _:
+            return MappingProxyType({})
+
+
 def _unfolded_text(request: Mapping[str, object], fold: _TextFold) -> Mapping[str, object]:
     split: Final = _split(request.get(fold.field), fold.prompt, fold.sent)
     if split is None:
@@ -165,6 +183,8 @@ def unfolded_client_system_prompt(request: Mapping[str, object], fold: ClientSys
             return _unfolded_text(request, fold.shape)
         case _TextListFold():
             return _unfolded_text_list(request, fold.shape)
+        case _InputItemFold():
+            return _unfolded_input_item(request, fold.shape)
         case _:
             assert_never(fold.shape)
 
