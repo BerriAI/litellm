@@ -1972,6 +1972,14 @@ def org_s3_entry_for_nested_call(
     return usable_org_s3_entry(request_auth.organization_metadata)
 
 
+def caller_turned_off_message_logging(request_auth: UserAPIKeyAuth) -> bool:
+    """The setting of the key or team being served, which counts as off when it fails to load."""
+    from litellm.proxy.proxy_server import proxy_config
+
+    flag: Final = refused_request_logging_fields(request_auth, proxy_config).get("turn_off_message_logging")
+    return isinstance(flag, str) and str_to_bool(flag) is True
+
+
 def with_org_s3_logging(
     settings: TeamCallbackMetadata | None, user_api_key_dict: UserAPIKeyAuth
 ) -> TeamCallbackMetadata | None:
