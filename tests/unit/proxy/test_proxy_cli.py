@@ -5815,3 +5815,39 @@ def test_debug_flags_and_litellm_log_beat_a_quieter_logging_settings_level(
         for restored_logger, level in restored:
             restored_logger.setLevel(level)
         configure_logging_facilities(None, environ={})
+
+
+def test_cli_records_forwarded_allow_ips_after_kms_decryption_so_the_allowlist_warning_matches_the_server(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from starlette.requests import Request
+
+    from litellm.proxy.auth.auth_utils import (
+        _check_valid_ip,
+        _warn_ip_allowlist_trusts_loopback_forwarders,
+        record_forwarded_allow_ips_at_server_start,
+    )
+
+    monkeypatch.setenv("USE_AWS_KMS", "True")
+    monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
+    record_forwarded_allow_ips_at_server_start()
+    _warn_ip_allowlist_trusts_loopback_forwarders.cache_clear()
+
+    with patch("uvicorn.run") as uvicorn_run:
+        result: Final = CliRunner().invoke(
+            run_server,
+            ["--host", "127.0.0.1", "--port", "8100"],
+            obj=CliDependencies(decrypt_env=lambda: {"FORWARDED_ALLOW_IPS": ""}, license_check=Licensed),
+        )
+    assert result.exit_code == 0, result.output
+    uvicorn_run.assert_called_once()
+
+    request: Final = Request({"type": "http", "client": ("192.0.2.7", 8000), "headers": []})
+    try:
+        with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+            assert _check_valid_ip(["192.0.2.7"], request, False)[0] is True
+        assert [record.message for record in caplog.records if "FORWARDED_ALLOW_IPS" in record.message] == []
+    finally:
+        monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
+        record_forwarded_allow_ips_at_server_start()

@@ -111,10 +111,9 @@ impl EntryWire {
     pub fn token_tiers_price_input(&self) -> bool {
         self.tier_rows.iter().flatten().any(|row| {
             row.range.is_some()
-                && row
-                    .prices
-                    .iter()
-                    .any(|price| price.flat.meter == TEXT_INPUT)
+                && row.prices.iter().any(|price| {
+                    price.flat.meter == TEXT_INPUT && !price.flat.is_latency_optimized()
+                })
         })
     }
 }
@@ -153,6 +152,7 @@ fn token_tiers_billed(wire: &EntryWire) -> Option<TierBilled> {
             .iter()
             .filter(|rung| rung.basis == TierBasis::PromptTokens)
             .flat_map(|rung| &rung.row.prices)
+            .filter(|price| !price.flat.is_latency_optimized())
             .any(|price| {
                 matches!(
                     price.flat.meter,
@@ -870,6 +870,10 @@ mod tests {
         json!({"input_cost_per_token_batches": 1e-6}),
         Price { meter: TEXT_INPUT, channel: Channel::Batch, when: When::default() }
     )]
+    #[case::latency_optimized(
+        json!({"input_cost_per_token_latency_optimized": 1e-6}),
+        online(TEXT_INPUT, ServiceTier::LatencyOptimized, Band::Base)
+    )]
     #[case::first_token_tier_is_the_base_band(
         json!({"tiered_pricing": [{"range": [0.0, 256000.0], "input_cost_per_token": 1e-6}]}),
         online(TEXT_INPUT, ServiceTier::Standard, Band::Base)
@@ -1123,6 +1127,42 @@ mod tests {
                 (CACHE_WRITE, Standard, Band::Base, 1e-6),
                 (CACHE_WRITE, Standard, second, 3e-6),
             ]
+        );
+    }
+
+    #[rstest]
+    fn a_tier_that_prices_input_only_at_latency_optimized_keeps_the_flat_prices() {
+        use ServiceTier::Standard;
+
+        assert_eq!(
+            billed(json!({
+                "input_cost_per_token": 8e-7,
+                "output_cost_per_token": 3.2e-6,
+                "tiered_pricing": [{"range": [0, 256000], "input_cost_per_token_latency_optimized": 1e-6}]
+            })),
+            [
+                (TEXT_INPUT, Standard, Band::Base, 8e-7),
+                (TEXT_OUTPUT, Standard, Band::Base, 3.2e-6),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn a_tier_that_prices_output_only_at_latency_optimized_keeps_the_flat_output() {
+        use ServiceTier::Standard;
+
+        assert_eq!(
+            billed(json!({
+                "input_cost_per_token": 8e-7,
+                "output_cost_per_token": 3.2e-6,
+                "tiered_pricing": [
+                    {"range": [0, 256000], "input_cost_per_token": 1e-6, "output_cost_per_token_latency_optimized": 9e-6}
+                ]
+            }))
+            .into_iter()
+            .filter(|(meter, ..)| *meter == TEXT_OUTPUT)
+            .collect::<Vec<_>>(),
+            [(TEXT_OUTPUT, Standard, Band::Base, 3.2e-6)]
         );
     }
 
@@ -1736,6 +1776,31 @@ mod tests {
                 .copied(),
             priority_rate
         );
+    }
+
+    #[rstest]
+    fn a_registered_reasoning_map_naming_the_latency_tier_is_left_out_as_before_the_tier_existed() {
+        let Value::Object(fields) = json!({
+            "off_peak_pricing": {
+                "hours_utc": "01:00-02:00",
+                "input_cost_per_token": 1,
+                "output_cost_per_reasoning_token": 2,
+                "_registered_reasoning_by_tier": {"priority": 4, "latency_optimized": 9}
+            }
+        }) else {
+            panic!("entry must be an object")
+        };
+        let wire = EntryWire::read(&fields);
+
+        assert_eq!(wire.problems.len(), 1, "{:?}", wire.problems);
+        assert!(
+            wire.problems[0]
+                .path()
+                .ends_with("_registered_reasoning_by_tier")
+        );
+        let billed = billed_prices(&wire);
+        let rates = billed.for_prompt(1).off_peak().unwrap().rates();
+        assert!(rates.reasoning_by_tier.is_empty());
     }
 
     #[rstest]
