@@ -522,7 +522,9 @@ _METADATA_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _REQUEST_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _RESPONSE_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO_CUSTOM_PRICING_KEYS: Final[frozenset[str]] = _CUSTOM_PRICING_KEYS | DEPLOYMENT_SCOPED_PRICING_FIELDS
-_LOGGING_OWNED_BILLING_FIELDS: Final = frozenset({"failed_attempts_billed_on_success", "cache_hit"})
+_LOGGING_OWNED_BILLING_FIELDS: Final = frozenset(
+    {"failed_attempts_billed_on_success", "refused_tool_rounds", "cache_hit"}
+)
 COMBINED_USAGE_BILLING_KWARGS: Final = frozenset({"failed_attempts_billed_on_success", "continued_partial_usage"})
 
 
@@ -4504,6 +4506,10 @@ class Logging(LiteLLMLoggingBaseClass):
             self._route_priced_cost = None
             self.model_call_details.pop("response_cost", None)
             self._owes_discarded_success = True
+            self.model_call_details["refused_tool_rounds"] = (
+                *self.model_call_details.get("refused_tool_rounds", ()),
+                *(usage for usage, _ in served[1:]),
+            )
         if not served:
             return True
         self.model_call_details["failed_attempts_usage"] = (

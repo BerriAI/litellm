@@ -19,6 +19,7 @@ _REASONS_WITHOUT_A_POLICY_VERDICT: Final = frozenset({"NO_IMAGE", "IMAGE_OTHER",
 _REFUSALS_GOOGLE_DOES_NOT_CHARGE: Final = frozenset({"IMAGE_RECITATION"})
 _ERROR_DOCS_URL: Final = "https://docs.litellm.ai/docs"
 _ATTEMPT_USAGES: Final = TypeAdapter(tuple[tuple[Usage, float], ...])
+_USAGES: Final = TypeAdapter(tuple[Usage, ...])
 
 
 class UnservedImageError(UnprocessableEntityError):
@@ -92,6 +93,16 @@ def tokens_of_image_answers_billed_on_failure(kwargs: object) -> int:
         return 0
     carried: Final = _ATTEMPT_USAGES.validate_python(fields.get("failed_attempts_billed_on_success", ()))
     return sum(usage.total_tokens for usage, _ in carried)
+
+
+def refused_tool_rounds(kwargs: object) -> tuple[Usage, ...]:
+    return _USAGES.validate_python((as_str_mapping(kwargs) or {}).get("refused_tool_rounds", ()))
+
+
+def tokens_outside_deployment_limits(kwargs: object) -> int:
+    return tokens_of_image_answers_billed_on_failure(kwargs) + sum(
+        usage.total_tokens for usage in refused_tool_rounds(kwargs)
+    )
 
 
 class _Candidate(BaseModel):

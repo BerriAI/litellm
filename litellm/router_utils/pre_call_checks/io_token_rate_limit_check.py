@@ -45,6 +45,7 @@ from litellm.litellm_core_utils.internal_call_metadata import (
 )
 from litellm.litellm_core_utils.token_counter import deployment_openai_model, offload_token_count
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
+from litellm.llms.gemini.empty_image_response import refused_tool_rounds
 from litellm.redis.stores.router_usage import MAX_INCREMENT, ROUTER_USAGE_TARGET, RouterUsage, UsageCounter
 from litellm.types.router import RouterErrors
 from litellm.utils import get_utc_datetime
@@ -398,7 +399,8 @@ def deployment_tpm_tokens(kwargs: Mapping[str, object], response_obj: object, to
         _usage_field(info, "id") == counted_id and _leaves_cache_reads_out(info) for info in attempt_model_infos
     ):
         return total_tokens
-    return max(0, total_tokens - cache_read_tokens(kwargs, response_obj))
+    refused_cache_reads: Final = sum(map(_cache_reads_every_report_agrees_on, refused_tool_rounds(kwargs)))
+    return max(0, total_tokens - max(0, cache_read_tokens(kwargs, response_obj) - refused_cache_reads))
 
 
 def response_tpm_tokens(kwargs: Mapping[str, object], response_obj: object, total_tokens: int) -> int:

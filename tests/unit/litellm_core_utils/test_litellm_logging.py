@@ -11967,6 +11967,50 @@ def test_a_refused_tool_loop_keeps_the_token_details_of_each_bridged_reply() -> 
     assert [usage.prompt_tokens_details.audio_tokens for usage in owed[:2]] == [5, 7]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("counts_cached_tokens", [True, False])
+@pytest.mark.parametrize("tool_rounds", [0, 1, 2])
+async def test_refused_tool_rounds_stay_on_the_row_but_out_of_the_answering_deployments_token_limits(
+    monkeypatch: pytest.MonkeyPatch, tool_rounds: int, counts_cached_tokens: bool
+) -> None:
+    from litellm.redis.stores.connection import connect
+    from litellm.redis.stores.router_usage import RouterUsageStore, UsageCounter
+    from litellm.router_strategy import lowest_tpm_rpm_v2
+    from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime(2026, 1, 1, 12, 0, tzinfo=datetime.timezone.utc)
+    monkeypatch.setattr(lowest_tpm_rpm_v2, "get_utc_datetime", lambda: now)
+    deployment: Final = "anthropic/claude-haiku-5-5"
+    model_info: Final = {"id": "answering", "tpm_counts_cached_tokens": counts_cached_tokens}
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.update_from_kwargs(
+        kwargs={},
+        optional_params={},
+        litellm_params={"metadata": {"model_group": "answer", "deployment": deployment, "model_info": model_info}},
+    )
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+    refused: Final = _upstream_messages_reply({"input_tokens": 100, "output_tokens": 5, "cache_read_input_tokens": 40})
+    for _ in range(tool_rounds + 1):
+        _schedule_async_success_logging(logging_obj, refused, now, now, False)
+        logging_obj.record_tool_loop_reply(refused)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+    logging_obj._success_handler_helper_fn(result=_upstream_messages_reply({"input_tokens": 12, "output_tokens": 7}))
+
+    fields: Final = logging_obj.model_call_details
+    payload: Final = fields["standard_logging_object"]
+    payload["hidden_params"]["litellm_model_name"] = deployment
+    assert payload["total_tokens"] == 145 * (tool_rounds + 1) + 19
+    routing, limits = (RouterUsageStore(connect(None).router_usage()) for _ in range(2))
+    await lowest_tpm_rpm_v2.LowestTPMLoggingHandler_v2(usage=routing).async_log_success_event(fields, {}, now, now)
+    await ModelRateLimitingCheck(usage=limits, clock=lambda: now).async_log_success_event(fields, {}, now, now)
+    minute: Final = UsageCounter.for_deployment("answering", deployment, "tpm", "12-00")
+    minute_tokens: Final = 145 + 19 if counts_cached_tokens else 105 + 19
+    assert (routing.get_local(minute), limits.get_local(minute)) == (minute_tokens, minute_tokens)
+
+
 @pytest.mark.parametrize("custom_price_wins", [False, True])
 def test_a_discarded_reply_with_a_stated_cost_follows_the_custom_price_setting(
     monkeypatch: pytest.MonkeyPatch, custom_price_wins: bool
