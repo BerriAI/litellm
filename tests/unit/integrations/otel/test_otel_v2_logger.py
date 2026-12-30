@@ -261,6 +261,69 @@ def test_provider_model_as_request_model_moves_the_group_to_its_own_attribute(
     assert span.attributes[LiteLLM.PROVIDER_MODEL] == "openai/gpt-4o-mini"
 
 
+def test_provider_model_as_request_model_drops_the_prefix_a_sync_cache_hit_logs() -> None:
+    logger, exporter = _logger(
+        config=OpenTelemetryV2Config(exporter="in_memory", provider_model_as_request_model=True)
+    )
+    kwargs: Final = {
+        **_kwargs(_payload(model="openai/gpt-4o-mini", model_group=None, cache_hit=True)),
+        "model": "openai/gpt-4o-mini",
+        "litellm_params": {"custom_llm_provider": "openai", "acompletion": False},
+    }
+
+    _emit_llm(logger, kwargs, ambient=None)
+
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes[GenAI.REQUEST_MODEL] == "gpt-4o-mini"
+
+
+def test_provider_model_as_request_model_keeps_the_known_name_of_a_failed_pass_through_call() -> None:
+    logger, exporter = _logger(
+        config=OpenTelemetryV2Config(exporter="in_memory", provider_model_as_request_model=True)
+    )
+    kwargs: Final = {
+        **_kwargs(_payload(model="unknown", model_group="gemini-2.5-pro")),
+        "model": "unknown",
+        "api_call_start_time": datetime.now(timezone.utc),
+    }
+
+    _emit_llm(logger, kwargs, ambient=None, fail=True)
+
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes[GenAI.REQUEST_MODEL] == "gemini-2.5-pro"
+
+
+@pytest.mark.parametrize(
+    ("yaml_settings", "expected"),
+    [
+        ({}, True),
+        ({"provider_model_as_request_model": False}, False),
+        ({"LITELLM_OTEL_PROVIDER_MODEL_AS_REQUEST_MODEL": "false"}, False),
+    ],
+    ids=["yaml-unset", "yaml-key", "yaml-env-name"],
+)
+def test_otel_callback_applies_yaml_provider_model_setting_to_reused_preset(
+    monkeypatch: pytest.MonkeyPatch, yaml_settings: dict[str, object], expected: bool
+) -> None:
+    import litellm
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
+    from litellm.litellm_core_utils import litellm_logging
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "true")
+    monkeypatch.setenv("LITELLM_OTEL_PROVIDER_MODEL_AS_REQUEST_MODEL", "true")
+    monkeypatch.setattr(litellm, "callback_settings", {"otel": yaml_settings})
+    preset, _ = _logger()
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [preset])
+    is_otel_v2_enabled.cache_clear()
+    try:
+        logger: Final = litellm_logging.init_custom_logger_compatible_class_at_startup("otel", None, None)
+    finally:
+        is_otel_v2_enabled.cache_clear()
+
+    assert logger is preset
+    assert preset.config.provider_model_as_request_model is expected
+
+
 @pytest.mark.parametrize("fail", [False, True])
 @pytest.mark.parametrize("legacy_compat", [False, True])
 def test_routing_diagnostics_reach_llm_spans_without_promoting_prompt_text(fail: bool, legacy_compat: bool) -> None:

@@ -69,6 +69,15 @@ def background_service_spans_from_yaml(settings: object) -> bool | None:
     )
 
 
+def provider_model_as_request_model_from_yaml(settings: object) -> bool | None:
+    otel_settings: Final = otel_v2_yaml_settings(settings)
+    return parse_background_service_spans_setting(
+        otel_settings.get(
+            "provider_model_as_request_model", otel_settings.get("LITELLM_OTEL_PROVIDER_MODEL_AS_REQUEST_MODEL")
+        )
+    )
+
+
 def server_span_metadata_keys_from_yaml(settings: object) -> tuple[str, ...] | None:
     """The YAML ``server_span_metadata_keys``, or ``None`` when the YAML does not set it."""
     otel_settings: Final = otel_v2_yaml_settings(settings)
