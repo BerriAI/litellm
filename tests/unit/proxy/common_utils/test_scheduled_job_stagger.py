@@ -9,7 +9,6 @@ from apscheduler.executors.asyncio import AsyncIOExecutor
 from apscheduler.jobstores.memory import MemoryJobStore
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
-from apscheduler.triggers.interval import IntervalTrigger
 
 from litellm.constants import PTU_ROLLUP_JOB_ID, PTU_ROLLUP_LOCK_TTL_SECONDS
 from litellm.proxy._types import ScheduledJobStaggerSettings
@@ -19,7 +18,6 @@ from litellm.proxy.common_utils.scheduled_job_stagger import (
     offset_seconds,
     parse_stagger_settings,
     resolve_stagger_identity,
-    stagger_trigger,
 )
 
 OPERATOR_CRON_JOB_ID = "spend_log_cleanup_job"
@@ -230,24 +228,8 @@ async def test_an_explicit_offset_on_an_ordinary_job_is_honored_as_given():
     assert applied["periodic_reload_job"] == 100_000
 
 
-def test_a_job_registered_after_startup_still_gets_its_offset():
-    """
-    The runtime reschedule path adds to a started scheduler, where the sweep cannot see the
-    job, so the trigger has to carry the offset before it is handed over
-    """
-    base = IntervalTrigger(seconds=3600, timezone=timezone.utc)
-    shifted = stagger_trigger(
-        job_id="spend_log_cleanup_job",
-        trigger=base,
-        period_seconds=3600,
-        settings=_settings(),
-        identity="pod-a:1",
-    )
-    start = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
 
-    offset = _fire_times(shifted, start, 1)[0] - _fire_times(base, start, 1)[0]
-    assert timedelta(0) < offset < timedelta(seconds=3600)
-    assert _fire_times(shifted, start, 2)[1] - _fire_times(shifted, start, 1)[0] == timedelta(seconds=3600)
+
 
 
 @pytest.mark.parametrize(

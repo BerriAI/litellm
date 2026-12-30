@@ -1,5 +1,5 @@
 # Python gives a user it creates the `default_internal_user_params`, and adds it to their teams.
-# The native app creates a user with none, so a config that sets them goes to Python whole.
+# The Rust app creates a user with none, so a config that sets them goes to Python whole.
 enterprise: true
 
 config:

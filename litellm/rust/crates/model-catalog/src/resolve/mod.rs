@@ -13,7 +13,7 @@ use crate::{Catalog, wire::Fields};
 
 const BACKFILL_MODES: [&str; 2] = ["chat", "responses"];
 
-/// The seven names main's `get_model_info` tries, built by `Candidates::potential` and walked in `in_lookup_order`
+/// The seven names Python's `get_model_info` tries, built by `Candidates::potential` and walked in `in_lookup_order`
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Candidates {
     pub combined_model_name: Option<String>,
@@ -147,7 +147,7 @@ fn generalization<V: CatalogView + ?Sized>(
         .find_map(|name| rules.matching(name))
 }
 
-/// Port of main's `_check_provider_match`: a row without a `litellm_provider` matches every provider
+/// Port of Python's `_check_provider_match`: a row without a `litellm_provider` matches every provider
 fn provider_matches(entry_provider: Option<&str>, provider: &str) -> bool {
     let Some(entry_provider) = entry_provider else {
         return true;

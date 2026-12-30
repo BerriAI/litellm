@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use litellm_cache_memory::Expiry;
 use litellm_redis_client::{Declared, RedisBatch, commands};
 
 use super::DualCache;
@@ -21,7 +22,8 @@ impl<V: Clone + IntoValue, R> DualCache<V, R> {
         value: V,
         ttl: Option<Duration>,
     ) -> Result<(), Error> {
-        self.set_now(key, value, ttl, codec::dumps).await
+        self.set_now(key, value, Expiry::KeepExisting, ttl, codec::dumps)
+            .await
     }
 
     /// `DualCache.set_cache`, whose sync `RedisCache.set_cache` writes `str(value)`.
@@ -31,8 +33,29 @@ impl<V: Clone + IntoValue, R> DualCache<V, R> {
         value: V,
         ttl: Option<Duration>,
     ) -> Result<(), Error> {
-        self.set_now(key, value, ttl, |value| Ok(codec::str(value)))
+        self.set_now(key, value, Expiry::KeepExisting, ttl, |value| {
+            Ok(codec::str(value))
+        })
+        .await
+    }
+
+    /// `set`, except that a key memory already holds takes the new `ttl`, as it does in Redis.
+    pub(crate) async fn refresh(&self, key: &str, value: V, ttl: Duration) -> Result<(), Error> {
+        self.set_now(key, value, Expiry::Refresh, Some(ttl), codec::dumps)
             .await
+    }
+
+    /// `set_str`, except that a key memory already holds takes the new `ttl`, as it does in Redis.
+    pub(crate) async fn refresh_str(
+        &self,
+        key: &str,
+        value: V,
+        ttl: Duration,
+    ) -> Result<(), Error> {
+        self.set_now(key, value, Expiry::Refresh, Some(ttl), |value| {
+            Ok(codec::str(value))
+        })
+        .await
     }
 
     /// `DualCache._set_on_batch`: memory now, the `SET` on the batch `send` picks. Memory and Redis
@@ -44,7 +67,7 @@ impl<V: Clone + IntoValue, R> DualCache<V, R> {
         value: V,
         ttl: Option<Duration>,
     ) -> Result<Pending<()>, Error> {
-        self.declare_encoded(send, key, value, ttl, codec::dumps)
+        self.declare_encoded(send, key, value, Expiry::KeepExisting, ttl, codec::dumps)
     }
 
     /// `DualCache.async_set_cache_pipeline`: memory, then one pipeline of `SET`s. A value
@@ -102,11 +125,12 @@ impl<V: Clone + IntoValue, R> DualCache<V, R> {
         &self,
         key: &str,
         value: V,
+        expiry: fn(Option<Duration>) -> Expiry,
         ttl: Option<Duration>,
         encode: impl FnOnce(V) -> Result<String, Error>,
     ) -> Result<(), Error> {
         if let Err(error) = self
-            .declare_encoded(Send::Now, key, value, ttl, encode)?
+            .declare_encoded(Send::Now, key, value, expiry, ttl, encode)?
             .await
         {
             redis_failure!(&error, "LiteLLM Cache: exception in async add_cache");
@@ -119,12 +143,13 @@ impl<V: Clone + IntoValue, R> DualCache<V, R> {
         send: Send<'_>,
         key: &str,
         value: V,
+        expiry: fn(Option<Duration>) -> Expiry,
         ttl: Option<Duration>,
         encode: impl FnOnce(V) -> Result<String, Error>,
     ) -> Result<Pending<()>, Error> {
         let ttl = ttl.or(self.default_in_memory_ttl());
         let encoded = self.redis.get().map(|_| encode(value.clone()));
-        self.memory.set(key, value, ttl)?;
+        self.memory.write(key, value, expiry(ttl))?;
         let (Some(remote), Some(encoded)) = (self.redis.get(), encoded) else {
             return Ok(ready(()));
         };

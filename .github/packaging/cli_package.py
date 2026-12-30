@@ -12,6 +12,11 @@ from zipfile import ZipFile, ZipInfo
 
 PACKAGE_DIR: Final = "litellm/cli"
 PACKAGE_NAME: Final = "litellm_cli"
+SOURCE_ALIAS: Final = f".data/platlib/{PACKAGE_NAME}/__init__.py"
+INSTALLED_FOLDERS: Final = (
+    (f"{PACKAGE_DIR}/", f"{PACKAGE_NAME}/"),
+    ("litellm/proxy/_experimental/out/", "litellm/proxy/_ui/"),
+)
 
 
 def editable_support(source: Path) -> tuple[tuple[str, bytes], ...]:
@@ -32,8 +37,10 @@ def editable_support(source: Path) -> tuple[tuple[str, bytes], ...]:
 
 
 def _name(name: str) -> str:
-    prefix: Final = f"{PACKAGE_DIR}/"
-    return f"{PACKAGE_NAME}/{name.removeprefix(prefix)}" if name.startswith(prefix) else name
+    return next(
+        (installed + name.removeprefix(source) for source, installed in INSTALLED_FOLDERS if name.startswith(source)),
+        name,
+    )
 
 
 def _info(original: ZipInfo) -> ZipInfo:
@@ -65,7 +72,10 @@ def map_wheel(wheel: Path, *, source: Path | None = None) -> None:
         entries: Final = tuple(
             (_info(info), archive.read(info))
             for info in archive.infolist()
-            if info != records[0] and (source is None or not info.filename.startswith(f"{PACKAGE_DIR}/"))
+            if not info.is_dir()
+            and info != records[0]
+            and not info.filename.endswith(SOURCE_ALIAS)
+            and (source is None or not info.filename.startswith(f"{PACKAGE_DIR}/"))
         )
     additions: Final = () if source is None else tuple((ZipInfo(name), data) for name, data in editable_support(source))
     contents: Final = (*entries, *additions)

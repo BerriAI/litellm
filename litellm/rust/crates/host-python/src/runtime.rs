@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::fork_gate::{ForkGate, Refused, RuntimeAlreadyStarted};
 use crate::{Error, Pythonized, panic_to_pyerr, release_gil};
-use futures_util::FutureExt;
+use futures_util::{FutureExt, future::BoxFuture};
 use litellm_error::Report;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyRuntimeError;
@@ -16,24 +16,24 @@ use tokio::runtime::{Handle, Runtime};
 use tokio::time::{self, MissedTickBehavior};
 
 pyo3::create_exception!(
-    _native,
-    ForkedAfterNativeRuntimeStarted,
+    _rust,
+    ForkedAfterRustRuntimeStarted,
     PyRuntimeError,
-    "This process was forked after the native runtime started. Runtime threads do not survive fork(), so native routes cannot run here."
+    "This process was forked after the Rust runtime started. Runtime threads do not survive fork(), so Rust routes cannot run here."
 );
 
 pyo3::create_exception!(
-    _native,
+    _rust,
     ProcessReservedForForking,
     PyRuntimeError,
-    "This process was reserved for forking workers, so native routes cannot run here."
+    "This process was reserved for forking workers, so Rust routes cannot run here."
 );
 
 static FORK_GATE: ForkGate = ForkGate::new();
 
-/// Whether this process has entered process-bound native execution.
+/// Whether this process has entered process-bound Rust execution.
 pub fn runtime_started() -> bool {
-    FORK_GATE.started(std::process::id())
+    FORK_GATE.is_started_by(std::process::id())
 }
 
 /// Declares that this process exists to fork workers, so it must never start the runtime.
@@ -42,8 +42,8 @@ pub fn reserve_process_for_forking() -> Result<(), RuntimeAlreadyStarted> {
     FORK_GATE.reserve(std::process::id())
 }
 
-/// Claims process-bound native state before runtime startup or tokenizer execution.
-pub fn enter_native() -> PyResult<()> {
+/// Claims process-bound Rust state before runtime startup or tokenizer execution.
+pub fn enter_rust() -> PyResult<()> {
     Ok(FORK_GATE.enter(std::process::id())?)
 }
 
@@ -52,7 +52,7 @@ impl From<Refused> for PyErr {
         let message = Report::new(&refused).to_string();
         match refused {
             Refused::ReservedForForking => ProcessReservedForForking::new_err(message),
-            Refused::ForkedAfterStart => ForkedAfterNativeRuntimeStarted::new_err(message),
+            Refused::ForkedAfterStart => ForkedAfterRustRuntimeStarted::new_err(message),
         }
     }
 }
@@ -65,7 +65,7 @@ impl From<RuntimeAlreadyStarted> for PyErr {
 
 #[expect(clippy::disallowed_methods, reason = "this is the gated door")]
 fn runtime() -> PyResult<&'static Runtime> {
-    enter_native()?;
+    enter_rust()?;
     Ok(pyo3_async_runtimes::tokio::get_runtime())
 }
 
@@ -81,7 +81,7 @@ pub fn run_isolated<F: Future>(future: F) -> std::io::Result<F::Output> {
     Ok(output)
 }
 
-/// The native runtime, for work that must outlive the call that schedules it.
+/// The Rust runtime, for work that must outlive the call that schedules it.
 pub fn runtime_handle() -> PyResult<Handle> {
     Ok(runtime()?.handle().clone())
 }
@@ -92,7 +92,7 @@ where
     F: Future<Output = PyResult<T>> + Send + 'static,
     T: for<'py> IntoPyObject<'py> + Send + 'static,
 {
-    enter_native()?;
+    enter_rust()?;
     pyo3_async_runtimes::tokio::future_into_py(py, future)
 }
 
@@ -206,7 +206,10 @@ where
             settled,
             result.and_then(|value| value.into_bound_py_any(py)),
         ),
-        Poll::Pending => future_into_py(py, async move { future.await? }),
+        Poll::Pending => {
+            let pending: BoxFuture<'static, PyResult<_>> = future;
+            future_into_py(py, pending.map(Result::flatten))
+        }
     }
 }
 
@@ -498,7 +501,7 @@ asyncio.run(exercise())
     ) {
         python.attach(|py| {
             let mut panicking = Box::pin(poll_fn(|_| -> Poll<PyResult<()>> {
-                panic!("inline native panic")
+                panic!("inline Rust panic")
             }));
             let error = poll_async_value(py, panicking.as_mut()).unwrap_err();
             assert!(error.is_instance_of::<PanicException>(py));
@@ -552,6 +555,10 @@ asyncio.run(exercise())
         run_async_value(py, async move {
             match mode.as_str() {
                 "error" => Err(PyLookupError::new_err("inline failure")),
+                "pending_error" => {
+                    tokio::task::yield_now().await;
+                    Err(PyLookupError::new_err("deferred failure"))
+                }
                 "pending" => {
                     tokio::task::yield_now().await;
                     Ok(thread::current().id() == caller)
@@ -564,6 +571,7 @@ asyncio.run(exercise())
     #[rstest]
     #[case::ready("ready", "done and await future is True")]
     #[case::error("error", "done and await future is LookupError")]
+    #[case::pending_error("pending_error", "not done and await future is LookupError")]
     #[case::pending("pending", "not done and await future is False")]
     fn an_async_value_settles_inline_only_when_its_first_poll_completes(
         #[from(initialized_python)] python: &InitializedPython,
@@ -679,7 +687,7 @@ result = asyncio.run(exercise())
 
         assert_eq!(
             error.to_string(),
-            "RuntimeError: synchronous native routes cannot run from a Tokio context; use the async route"
+            "RuntimeError: synchronous Rust routes cannot run from a Tokio context; use the async route"
         );
     }
 

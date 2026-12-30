@@ -4,6 +4,9 @@ import httpx
 import pytest
 
 import litellm
+from litellm.cost.image.providers.azure_ai import (
+    cost_calculator as azure_ai_image_cost_calculator,
+)
 from litellm.exceptions import UnsupportedParamsError
 from litellm.llms.azure.azure import AzureChatCompletion
 from litellm.llms.azure.image_generation import get_azure_image_generation_config
@@ -13,9 +16,6 @@ from litellm.llms.azure.image_generation.http_utils import (
 from litellm.llms.azure_ai.image_generation import (
     AzureFoundryMAIImageGenerationConfig,
     get_azure_ai_image_generation_config,
-)
-from litellm.llms.azure_ai.image_generation.cost_calculator import (
-    cost_calculator as azure_ai_image_cost_calculator,
 )
 from litellm.types.utils import (
     ImageObject,

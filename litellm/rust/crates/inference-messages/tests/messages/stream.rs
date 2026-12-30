@@ -35,7 +35,7 @@ enum Seen {
 struct TraceSink(mpsc::Sender<(String, Value)>);
 
 impl Sink for TraceSink {
-    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+    fn is_enabled(&self, metadata: &Metadata<'_>) -> bool {
         metadata.target().starts_with("litellm_inference_messages")
     }
 
@@ -77,8 +77,8 @@ impl RecordingStreamHost {
     pub fn request(&self) -> Result<MessagesCall, Error> {
         self.call.request()
     }
-    pub fn runtime(&self) -> litellm_host_native::in_process::Host<'_, (), Self, Self> {
-        litellm_host_native::in_process::Host {
+    pub fn runtime(&self) -> litellm_host_rust::in_process::Host<'_, (), Self, Self> {
+        litellm_host_rust::in_process::Host {
             services: &(),
             interceptors: self,
             stream: self,
@@ -87,7 +87,7 @@ impl RecordingStreamHost {
     }
 }
 
-impl litellm_host_native::in_process::StreamConsumer<Messages> for RecordingStreamHost {
+impl litellm_host_rust::in_process::StreamConsumer<Messages> for RecordingStreamHost {
     async fn open_stream(&self, head: MessagesStreamHead) -> Result<ControlFlow<()>, Error> {
         Ok(self.record(Seen::Open(head.headers)))
     }
@@ -141,7 +141,7 @@ fn sse_response() -> ResponseTemplate {
 }
 
 async fn stream_through(host: &RecordingStreamHost) -> Result<MessagesOutput, Error> {
-    litellm_host_native::in_process::run_hosted(
+    litellm_host_rust::in_process::run_hosted(
         machine(Arc::new(RecordingSecrets::empty()))(host.request()?),
         host.runtime(),
     )
@@ -359,7 +359,7 @@ async fn the_timeout_covers_a_stalled_stream_body(call: MessagesCall) {
         .expect("the stalled stream gives up within the timeout")
         .expect_err("a stalled body fails the call");
 
-    assert!(error.dispatched(), "{error:?}");
+    assert!(error.may_have_reached_provider(), "{error:?}");
     assert!(!error.is_request(), "{error:?}");
     assert_eq!(error.upstream_response(), None);
     let seen = host.seen.into_inner().unwrap();
@@ -499,7 +499,7 @@ async fn a_stalled_stream_error_body_reads_as_empty(call: MessagesCall) {
         .expect("the stalled error body gives up within the timeout")
         .expect_err("a stalled error body fails the call");
 
-    assert!(error.dispatched(), "{error:?}");
+    assert!(error.may_have_reached_provider(), "{error:?}");
     assert_eq!(error.upstream_response(), Some((429, "")));
     assert!(host.seen.into_inner().unwrap().is_empty());
     tokio::time::timeout(Duration::from_secs(5), connection)
@@ -536,7 +536,7 @@ async fn the_sdk_yields_a_body_error_once_after_delivered_chunks(call: MessagesC
         .expect("the stalled body times out")
         .unwrap()
         .unwrap_err();
-    assert!(error.dispatched(), "{error:?}");
+    assert!(error.may_have_reached_provider(), "{error:?}");
     assert!(!error.is_request(), "{error:?}");
     assert_eq!(error.upstream_response(), None);
     assert!(chunks.next().await.is_none());

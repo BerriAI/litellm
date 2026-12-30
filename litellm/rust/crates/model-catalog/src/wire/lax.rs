@@ -1,6 +1,6 @@
 use std::fmt;
 
-use litellm_python_compat::pydantic::LaxI64;
+use litellm_python_compat::pydantic::ValidatedI64;
 use serde::Deserializer;
 use serde::de::{self, Visitor};
 use serde_with::DeserializeAs;
@@ -11,7 +11,7 @@ pub(crate) struct NumericCount;
 
 impl<'de> DeserializeAs<'de, u64> for Count {
     fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
-        let count = LaxI64::deserialize_as(deserializer)?;
+        let count = ValidatedI64::deserialize_as(deserializer)?;
         u64::try_from(count).map_err(|_| {
             de::Error::invalid_value(de::Unexpected::Signed(count), &"a count of zero or more")
         })

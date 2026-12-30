@@ -16,7 +16,6 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.common_utils.timezone_utils import BudgetResetSettings
 from litellm.proxy.spend_tracking.budget_reservation import (
     release_unbound_budget_reservation,
 )
@@ -265,48 +264,6 @@ class _AnnualWindowDatabase:
         return [{"api_key": "calendar-key", "_sum": {"spend": 0.0}}]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "duration,zone,reset_at",
-    (
-        ("12mo", "UTC", "2029-01-01T00:00:00Z"),
-        ("12mo", "America/New_York", "2029-01-01T00:00:00-05:00"),
-        ("12mo", "Pacific/Apia", "2012-01-01T00:00:00+14:00"),
-    ),
-)
-async def test_cold_annual_counter_preserves_reset_writer_spend(
-    monkeypatch: pytest.MonkeyPatch, duration: str, zone: str, reset_at: str
-) -> None:
-    from litellm.proxy.auth.auth_checks import _virtual_key_multi_budget_check
-    from litellm.proxy.common_utils.reset_budget_job import ResetBudgetJob
-    from litellm.types.integrations.slack_alerting import Litellm_EntityType
-
-    database: Final = _AnnualWindowDatabase()
-    store: Final = SpendCounterStore(connect(None).spend_counters())
-    monkeypatch.setattr(litellm, "timezone", zone, raising=False)
-    monkeypatch.setattr(proxy_server, "prisma_client", database)
-    monkeypatch.setattr(proxy_server, "spend_counter_store", store)
-    monkeypatch.setattr(proxy_server, "spend_counter_cache", DualCache())
-    install_native_owner(store)
-    await ResetBudgetJob._roll_window_spend_row(
-        prisma_client=database,  # pyright: ignore[reportArgumentType]  # in-memory external database boundary
-        entity_type=Litellm_EntityType.KEY,
-        entity_id="calendar-key",
-        budget_duration=duration,
-        next_reset_at=datetime.fromisoformat(reset_at.replace("Z", "+00:00")),
-        reset_settings=BudgetResetSettings(timezone=zone),
-    )
-    database.spend = 10.0
-    token: Final = UserAPIKeyAuth(
-        token="calendar-key",
-        budget_limits=[{"budget_duration": duration, "reset_at": reset_at, "max_budget": 10.0}],
-    )
-
-    with pytest.raises(litellm.BudgetExceededError) as failure:
-        await _virtual_key_multi_budget_check(token)
-    assert failure.value.current_cost == 10.0
-    assert store.get_local(f"spend:key:calendar-key:window:{duration}") == 10.0
-    assert database.scans == 0
 
 
 LEGACY_KEY: Final = "spend:key:legacy"

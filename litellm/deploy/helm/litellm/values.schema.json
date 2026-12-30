@@ -3,6 +3,14 @@
   "title": "LiteLLM chart values",
   "type": "object",
   "additionalProperties": true,
+  "definitions": {
+    "extraEnvMap": {
+      "type": "object",
+      "additionalProperties": {
+        "type": ["string", "number", "boolean", "null"]
+      }
+    }
+  },
   "properties": {
     "image": {
       "type": "object",
@@ -61,10 +69,46 @@
         }
       }
     },
+    "controlPlane": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "dataplanesSecretName": {
+          "type": "string"
+        },
+        "masterKeySecretName": {
+          "type": "string"
+        },
+        "masterKeySecretKey": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tlsSecretName": {
+          "type": "string"
+        },
+        "replicaCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "service": {
+          "type": "object",
+          "properties": {
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            }
+          }
+        }
+      }
+    },
     "gateway": {
       "type": "object",
       "additionalProperties": true,
       "properties": {
+        "extraEnvMap": { "$ref": "#/definitions/extraEnvMap" },
         "enabled": {
           "type": "boolean"
         },
@@ -89,6 +133,7 @@
       "type": "object",
       "additionalProperties": true,
       "properties": {
+        "extraEnvMap": { "$ref": "#/definitions/extraEnvMap" },
         "enabled": {
           "type": "boolean"
         },
@@ -106,6 +151,7 @@
       "type": "object",
       "additionalProperties": true,
       "properties": {
+        "extraEnvMap": { "$ref": "#/definitions/extraEnvMap" },
         "enabled": {
           "type": "boolean"
         },
@@ -123,6 +169,7 @@
       "type": "object",
       "additionalProperties": true,
       "properties": {
+        "extraEnvMap": { "$ref": "#/definitions/extraEnvMap" },
         "enabled": {
           "type": "boolean"
         },

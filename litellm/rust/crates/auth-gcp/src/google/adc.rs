@@ -31,7 +31,7 @@ pub(crate) struct AdcFile {
 }
 
 /// A project that names something: google-auth skips an empty one.
-fn named(project: &Option<String>) -> bool {
+fn has_project(project: &Option<String>) -> bool {
     project.as_ref().is_some_and(|project| !project.is_empty())
 }
 
@@ -78,7 +78,7 @@ enum Kind {
 
 /// Impersonated service account credentials without source credentials of a supported type or
 /// without an impersonation URL cannot be used.
-fn impersonated(
+fn build_impersonated(
     info: &ImpersonatedInfo,
     env: &Arc<dyn GoogleEnvironment>,
     file: &str,
@@ -93,7 +93,7 @@ fn impersonated(
         .service_account_impersonation_url
         .as_deref()
         .ok_or_else(unusable)?;
-    match CredentialsType::named(source.kind.as_deref()) {
+    match CredentialsType::from_name(source.kind.as_deref()) {
         Some(CredentialsType::AuthorizedUser | CredentialsType::ServiceAccount) => build(
             SdkCredentials::Impersonated(info.sdk.clone()),
             PythonException::DefaultCredentials,
@@ -168,9 +168,10 @@ fn load_credentials_from_file(
             login(builders::external_account(&account, env, false)?, None),
             Kind::ExternalAccount(account),
         ),
-        CredentialsFile::ImpersonatedServiceAccount(account) => {
-            (login(impersonated(&account, env, file)?, None), Kind::Other)
-        }
+        CredentialsFile::ImpersonatedServiceAccount(account) => (
+            login(build_impersonated(&account, env, file)?, None),
+            Kind::Other,
+        ),
         CredentialsFile::ExternalAccountAuthorizedUser(user) => (
             login(
                 legacy::external_account_authorized_user(&user, env.clone())?,
@@ -242,7 +243,7 @@ async fn external_account_project(
         return Ok(None);
     };
     let token = source
-        .token()
+        .fetch_token()
         .await
         .map_err(|error| GoogleLoginFailure::token(&error, env))?;
     let universe_domain = info
@@ -268,7 +269,7 @@ pub(crate) async fn default_credentials(
     let (found, kind) = match file {
         Some(AdcFile { path, gcloud }) => {
             let (found, kind) = load_credentials_from_file(env, &path)?;
-            let project = match gcloud && !named(&found.project) {
+            let project = match gcloud && !has_project(&found.project) {
                 true => env.gcloud_project().await,
                 false => found.project,
             };
@@ -284,11 +285,11 @@ pub(crate) async fn default_credentials(
         ),
         None => return Err(default_failure(MISSING_CREDENTIALS.into())),
     };
-    let project = match named(&explicit_project) {
+    let project = match has_project(&explicit_project) {
         true => explicit_project,
         false => found.project,
     };
-    let project = match (&kind, named(&project)) {
+    let project = match (&kind, has_project(&project)) {
         (Kind::ExternalAccount(info), false) => {
             external_account_project(&**env, &*found.source, info).await?
         }

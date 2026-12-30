@@ -9,7 +9,7 @@ from typing import Final, Protocol
 import httpx
 from websockets.exceptions import ConnectionClosedOK
 
-from litellm.rust_bridge import _native
+from litellm.rust_bridge import _rust
 from litellm.rust_bridge.public_call import timeout_to_seconds
 
 
@@ -57,7 +57,7 @@ def set_rust_responses_websocket(
 def load_rust_responses_websocket() -> RustResponsesWebSocketConnection:
     if _STATE.connection is not None:
         return _STATE.connection
-    return _native.ResponsesWebSocketConnection
+    return _rust.ResponsesWebSocketConnection
 
 
 class _ConnectionAdapter:

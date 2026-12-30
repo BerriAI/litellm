@@ -66,9 +66,34 @@ def test_provider_list_lists_every_provider():
     assert litellm.provider_list == list(litellm.LlmProviders)
 
 
-@pytest.mark.parametrize("name", ["proxy", "guardrails", "harness", "_service_logger"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "proxy",
+        "guardrails",
+        "harness",
+        "_service_logger",
+        "fine_tuning",
+        "anthropic_interface",
+        "messages",
+        "router",
+        "router_api",
+        "router_config",
+        "router_core",
+        "router_deprecated",
+        "router_host",
+        "router_python_host",
+        "router_rust",
+        "router_strategy",
+        "router_utils",
+    ],
+)
 def test_submodule_attribute_is_the_submodule(name: str):
     assert getattr(litellm, name) is importlib.import_module(f"litellm.{name}")
+
+
+def test_anthropic_attribute_is_the_anthropic_interface():
+    assert litellm.anthropic is importlib.import_module("litellm.anthropic_interface")
 
 
 @pytest.mark.parametrize("module", [litellm, litellm.utils])
@@ -118,3 +143,14 @@ def test_kwargs_funnel_and_its_importers_load_first_in_fresh_process(module: str
     the funnel and all_litellm_params must not turn that into a cycle."""
     result = run_child_interpreter(f"import {module}", timeout=120)
     assert result.returncode == 0, result.stderr
+
+
+def test_importing_litellm_leaves_file_locking_unloaded():
+    """filelock 4.3.2 installs a process-wide audit hook when imported, which slows every id() and deepcopy (#62054)."""
+    result: Final = run_child_interpreter(
+        "import json, sys, litellm\nprint(json.dumps('filelock' in sys.modules))\n",
+        env={**os.environ, "LITELLM_DISABLE_LAZY_LOADING": ""},
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.splitlines()[-1]) is False

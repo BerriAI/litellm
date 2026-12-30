@@ -96,6 +96,11 @@ class SimpleProviderConfig:
             if "model_base_urls" in data
             else MappingProxyType({})
         )
+        self.model_api_paths: Final[Mapping[str, str]] = (
+            _MODEL_BASE_URLS_ADAPTER.validate_python(data["model_api_paths"])
+            if "model_api_paths" in data
+            else MappingProxyType({})
+        )
         self.model_special_handling: Final[Mapping[str, Mapping[str, bool]]] = (
             _MODEL_SPECIAL_HANDLING_ADAPTER.validate_python(data["model_special_handling"])
             if "model_special_handling" in data
@@ -112,6 +117,11 @@ class SimpleProviderConfig:
         if model is None:
             return self.base_url
         return self.model_base_urls.get(model.removeprefix(f"{self.slug}/"), self.base_url)
+
+    def api_path_for(self, model: str | None) -> str | None:
+        if model is None:
+            return None
+        return self.model_api_paths.get(model.removeprefix(f"{self.slug}/"))
 
     def special_handling_for(self, model: str) -> Mapping[str, bool]:
         key: Final = _matching_model_key(self.model_special_handling, model.removeprefix(f"{self.slug}/"))
@@ -194,14 +204,6 @@ class JSONProviderRegistry:
     def get_by_base_url(cls, base_url: str) -> SimpleProviderConfig | None:
         """Get a provider configuration by its default base url"""
         return next((provider for provider in cls._providers.values() if provider.base_url == base_url), None)
-
-    @classmethod
-    def supports_responses_api(cls, slug: str) -> bool:
-        """Check if a JSON provider supports the Responses API"""
-        provider: Final = cls._providers.get(slug)
-        if provider is None:
-            return False
-        return "/v1/responses" in provider.supported_endpoints
 
     @classmethod
     def supports_embeddings(cls, slug: str) -> bool:

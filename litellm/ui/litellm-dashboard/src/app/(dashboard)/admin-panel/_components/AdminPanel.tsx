@@ -5,6 +5,7 @@ import { PageHeader, PageHeaderTitle, PageHeaderDescription } from "@/components
  * Use this to avoid sharing master key with others
  */
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { LensExclusions } from "@/components/lens/LensExclusions";
 import { Alert, AlertDescription, AlertTitle } from "@/components/shared/Alert";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -40,6 +41,7 @@ import { FormField } from "@/components/shared/form/FormField";
 import { Input } from "@/components/ui/input";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { isProxyAdminRole } from "@/utils/roles";
 
 const allowedIPSchema = z.object({
   ip: z.string().min(1, { error: () => i18n.t("adminPanel.page.addIp.required") }),
@@ -71,7 +73,7 @@ interface AdminPanelProps {
 
 const AdminPanel: React.FC<AdminPanelProps> = ({ proxySettings }) => {
   const { t } = useTranslation();
-  const { premiumUser, accessToken, userId: userID } = useAuthorized();
+  const { premiumUser, accessToken, userId: userID, userRole, isViewOnly } = useAuthorized();
   const form = useSSOSettingsForm("admin-panel");
   const [isAddSSOModalVisible, setIsAddSSOModalVisible] = useState(false);
   const [isInstructionsModalVisible, setIsInstructionsModalVisible] = useState(false);
@@ -133,13 +135,16 @@ const AdminPanel: React.FC<AdminPanelProps> = ({ proxySettings }) => {
     }
   };
 
+  const savedAllowedIPs = async (token: string, saved: string[] | null | undefined) => {
+    const ips = saved === undefined ? await getAllowedIPs(token) : saved;
+    return ips && ips.length > 0 ? ips : [all_ip_address_allowed];
+  };
+
   const handleAddIP = async (values: { ip: string }) => {
     try {
       if (accessToken) {
-        await addAllowedIP(accessToken, values.ip);
-        // Fetch the updated list of IPs
-        const updatedIPs = await getAllowedIPs(accessToken);
-        setAllowedIPs(updatedIPs);
+        const { allowed_ips } = await addAllowedIP(accessToken, values.ip);
+        setAllowedIPs(await savedAllowedIPs(accessToken, allowed_ips));
         toast.success(t("adminPanel.page.toasts.addIpSuccess"));
       }
     } catch (error) {
@@ -158,10 +163,8 @@ const AdminPanel: React.FC<AdminPanelProps> = ({ proxySettings }) => {
   const confirmDeleteIP = async () => {
     if (ipToDelete && accessToken) {
       try {
-        await deleteAllowedIP(accessToken, ipToDelete);
-        // Fetch the updated list of IPs
-        const updatedIPs = await getAllowedIPs(accessToken);
-        setAllowedIPs(updatedIPs.length > 0 ? updatedIPs : [all_ip_address_allowed]);
+        const { allowed_ips } = await deleteAllowedIP(accessToken, ipToDelete);
+        setAllowedIPs(await savedAllowedIPs(accessToken, allowed_ips));
         toast.success(t("adminPanel.page.toasts.deleteIpSuccess"));
       } catch (error) {
         console.error("Error deleting IP:", error);
@@ -339,6 +342,12 @@ const AdminPanel: React.FC<AdminPanelProps> = ({ proxySettings }) => {
                 <span className="text-sm text-foreground">
                   <Trans i18nKey="adminPanel.page.deleteIp.message" components={{ ip: <>{ipToDelete}</> }} />
                 </span>
+                {allowedIPs.length === 1 && allowedIPs[0] === ipToDelete && (
+                  <Alert variant="warning">
+                    <TriangleAlert />
+                    <AlertDescription>{t("adminPanel.page.deleteIp.lastIpWarning")}</AlertDescription>
+                  </Alert>
+                )}
                 <DialogFooter>
                   <Button className="mx-1" onClick={() => confirmDeleteIP()}>
                     {t("adminPanel.page.deleteIp.confirm")}
@@ -409,6 +418,9 @@ const AdminPanel: React.FC<AdminPanelProps> = ({ proxySettings }) => {
       label: t("adminPanel.page.tabs.loggingSettings"),
       children: <LoggingSettings />,
     },
+    ...(userID && isProxyAdminRole(userRole) && !isViewOnly
+      ? [{ key: "lens-settings", label: t("lensPrivacy.settingsTab"), children: <LensExclusions adminId={userID} /> }]
+      : []),
     {
       key: "hashicorp-vault",
       label: "Hashicorp Vault",

@@ -13,7 +13,7 @@ use futures_util::future::BoxFuture;
 use litellm_callbacks::ErasedCallback;
 use litellm_gateway::{
     Callbacks, Gateway,
-    host::{NativeHost, NativeRows},
+    host::{RustHost, RustRows},
 };
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_auth_core::Caller;
@@ -49,7 +49,7 @@ pub fn app(model: &str, api_base: &str) -> Router {
 pub fn app_with_cache(
     model: &str,
     api_base: &str,
-    cache: Arc<dyn litellm_cache_response::ResponseCacheService>,
+    cache: litellm_gateway_inference::ResponseCaching,
 ) -> Router {
     configured_app(model, api_base, Some(cache))
 }
@@ -83,7 +83,7 @@ pub fn app_with_settings(
         ),
         serde_json::from_value(settings).unwrap(),
         None,
-        NativeHost::default(),
+        RustHost::default(),
         &RouterSettings::default(),
     ));
     (mounted(gateway.clone()), gateway)
@@ -115,9 +115,23 @@ pub fn app_with_router_settings(
         ),
         MessagesSettings::default(),
         None,
-        NativeHost::default(),
+        RustHost::default(),
         &serde_json::from_value(router_settings).unwrap(),
     )))
+}
+
+/// The app under `general_settings.forward_client_headers_to_llm_api`.
+pub fn app_forwarding_client_headers(model: &str, api_base: &str, forward: bool) -> Router {
+    mounted(Arc::new(
+        hosted_gateway(
+            public_model(test_params(model, api_base)),
+            MessagesSettings::default(),
+            None,
+            RustHost::default(),
+            &RouterSettings::default(),
+        )
+        .with_forward_client_headers_to_llm_api(forward),
+    ))
 }
 
 /// The app with `callbacks` run around each call, in the order given.
@@ -140,7 +154,7 @@ pub fn app_and_gateway_with_callbacks(
         public_model(test_params(model, api_base)),
         MessagesSettings::default(),
         None,
-        NativeHost::new(
+        RustHost::new(
             Arc::new(Callbacks::new(callbacks.into_iter().map(Into::into).collect()).unwrap()),
             Arc::default(),
         ),
@@ -159,13 +173,13 @@ fn test_params(model: &str, api_base: &str) -> Map<String, Value> {
 fn configured_app(
     model: &str,
     api_base: &str,
-    cache: Option<Arc<dyn litellm_cache_response::ResponseCacheService>>,
+    cache: Option<litellm_gateway_inference::ResponseCaching>,
 ) -> Router {
     mounted(Arc::new(hosted_gateway(
         public_model(test_params(model, api_base)),
         MessagesSettings::default(),
         cache,
-        NativeHost::default(),
+        RustHost::default(),
         &RouterSettings::default(),
     )))
 }
@@ -177,8 +191,8 @@ fn mounted(gateway: Arc<Gateway>) -> Router {
 fn hosted_gateway(
     model_list: Vec<DeploymentSpec>,
     settings: MessagesSettings,
-    cache: Option<Arc<dyn litellm_cache_response::ResponseCacheService>>,
-    host: NativeHost,
+    cache: Option<litellm_gateway_inference::ResponseCaching>,
+    host: RustHost,
     router_settings: &RouterSettings,
 ) -> Gateway {
     let pool = Arc::new(HttpClientPool::new(Arc::new(PublicDnsResolver)));
@@ -226,12 +240,12 @@ pub fn app_with_models(model_list: Value, router_settings: Value) -> Router {
         serde_json::from_value(model_list).unwrap(),
         MessagesSettings::default(),
         None,
-        NativeHost::default(),
+        RustHost::default(),
         &serde_json::from_value(router_settings).unwrap(),
     )))
 }
 
-pub fn master_key() -> Authenticated<NativeRows> {
+pub fn master_key() -> Authenticated<RustRows> {
     Authenticated::from(Caller::master_key(None))
 }
 

@@ -250,6 +250,16 @@ def test_cache_control_marks_handles_deeply_nested_input() -> None:
             id="custom-tool-call",
         ),
         pytest.param([{"type": "reasoning", "id": "rs_1", "summary": list[object]()}], False, id="native-reasoning"),
+        pytest.param(
+            [{"type": "web_search_call", "id": "ws_gsearch_resp_1_0123456789abcdef", "status": "completed"}],
+            True,
+            id="gemini-web-search",
+        ),
+        pytest.param(
+            [{"type": "web_search_call", "id": "ws_1", "status": "completed"}],
+            False,
+            id="native-web-search",
+        ),
         pytest.param([{"role": "user", "content": "hi"}], False, id="message"),
         pytest.param("hi", False, id="string"),
         pytest.param([], False, id="empty"),
@@ -260,6 +270,33 @@ def test_input_rewrite_preserves_caller_input(input_value: object, expected: boo
     original: Final = deepcopy(input_value)
     assert responses_detectors.input_rewrite(call(input=input_value)) is expected
     assert input_value == original
+
+
+@pytest.mark.parametrize("as_tuple", [False, True])
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "expected"),
+    (
+        pytest.param("gpt-5", None, True, id="openai"),
+        pytest.param("gemini/gemini-pro-latest", None, False, id="gemini"),
+        pytest.param("team-fast", "litellm_proxy", False, id="litellm-proxy"),
+    ),
+)
+def test_input_rewrite_matches_the_gemini_thought_signature_strip(
+    model: str, custom_llm_provider: str | None, expected: bool, as_tuple: bool
+) -> None:
+    signed_call: Final = {
+        "type": "function_call",
+        "id": "fc_call_1",
+        "call_id": "call_1__thought__c2ln",
+        "name": "f",
+        "arguments": "{}",
+    }
+    request: Final = NativeCall(
+        args=(),
+        kwargs={"input": (signed_call,) if as_tuple else [signed_call], "custom_llm_provider": custom_llm_provider},
+        base={"model": model},
+    )
+    assert responses_detectors.input_rewrite(request) is expected
 
 
 @pytest.mark.parametrize(

@@ -2,7 +2,7 @@ import atexit
 import secrets
 import signal
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from types import FrameType
 from typing import Final
 
@@ -44,6 +44,33 @@ from .process import (
 from .wizard import run_configure_wizard
 
 _GENERATED_CONFIG_ADAPTER: Final = TypeAdapter(dict[str, JsonValue])
+_STOP_SIGNALS: Final = (signal.SIGINT, signal.SIGTERM)
+_TERMINAL_STOP_SIGNALS: Final = tuple(getattr(signal, name) for name in ("SIGHUP", "SIGQUIT") if hasattr(signal, name))
+
+
+def _on_stop_signals(handler: Callable[[int, FrameType | None], None]) -> None:
+    """Hangup and quit stay ignored when the caller ignores them, as a start under nohup does."""
+    for stop_signal in _STOP_SIGNALS:
+        signal.signal(stop_signal, handler)
+    for stop_signal in _TERMINAL_STOP_SIGNALS:
+        if signal.getsignal(stop_signal) is not signal.SIG_IGN:
+            signal.signal(stop_signal, handler)
+
+
+def _restore_claude_settings_or_report() -> bool:
+    try:
+        restore_claude_settings(CLAUDE_SETTINGS_PATH, AUTOROUTE_BACKUP_PATH)
+    except ClaudeSettingsError as e:
+        # Runs from atexit/a signal handler too, outside Click's own exception
+        # handling -- raising here would only produce an unhandled-exception
+        # warning on stderr, not a clean message.
+        click.echo(str(e), err=True)
+        return False
+    return True
+
+
+def _interrupt_startup(_signum: int, _frame: FrameType | None) -> None:
+    raise KeyboardInterrupt
 
 
 def _ensure_master_key() -> str:
@@ -119,7 +146,7 @@ def start(port: int) -> None:
         existing_pid: Final = read_pid_record()
     except ClaudeSettingsError as e:
         raise click.ClickException(str(e))
-    if existing_pid is not None and is_running(existing_pid.pid):
+    if existing_pid is not None and is_running(existing_pid.pid, existing_pid.port):
         raise click.ClickException(
             "An ephemeral proxy is already running (lite autoroute start looks already active). "
             "Run `lite autoroute stop` first."
@@ -145,17 +172,17 @@ def start(port: int) -> None:
 
     master_key: Final = _ensure_master_key()
     base_url: Final = f"http://127.0.0.1:{port}"
+    stop_event: Final = threading.Event()
+
+    def _handle_signal(_signum: int, _frame: FrameType | None) -> None:
+        stop_event.set()
+
+    _on_stop_signals(_interrupt_startup)
     process: Final = launch_proxy(CONFIG_PATH, port, LOG_PATH)
-    write_pid_record(PidRecord(pid=process.pid, port=port, config_path=str(CONFIG_PATH), log_path=str(LOG_PATH)))
 
     try:
+        write_pid_record(PidRecord(pid=process.pid, port=port, config_path=str(CONFIG_PATH), log_path=str(LOG_PATH)))
         poll_liveliness(base_url, LOG_PATH, process)
-    except ProcessLaunchError as e:
-        terminate(process.pid)
-        clear_pid_record()
-        raise click.ClickException(str(e))
-
-    try:
         status_line: Final = install_statusline_script()
         original_existed: Final = CLAUDE_SETTINGS_PATH.exists()
         original_settings: Final = load_json_or_empty(CLAUDE_SETTINGS_PATH)
@@ -173,29 +200,29 @@ def start(port: int) -> None:
         )
         CLAUDE_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
         write_claude_settings(CLAUDE_SETTINGS_PATH, merged)
-    except ClaudeSettingsError as e:
-        terminate(process.pid)
+        _on_stop_signals(_handle_signal)
+    except (ProcessLaunchError, ClaudeSettingsError) as e:
+        terminate(process.pid, port)
         clear_pid_record()
         raise click.ClickException(str(e))
+    except KeyboardInterrupt:
+        _on_stop_signals(_handle_signal)
+        terminate(process.pid, port)
+        clear_pid_record()
+        _restore_claude_settings_or_report()
+        raise
 
     click.echo(f"litellm: ephemeral auto-router proxy up at {base_url} (pid {process.pid})")
     click.echo("Claude Code sessions started now will route through it. Press Ctrl-C to stop and restore.")
 
-    stop_event: Final = threading.Event()
     restored: Final = threading.Lock()
 
     def _teardown() -> None:
         if not restored.acquire(blocking=False):
             return
-        terminate(process.pid)
+        terminate(process.pid, port)
         clear_pid_record()
-        try:
-            restore_claude_settings(CLAUDE_SETTINGS_PATH, AUTOROUTE_BACKUP_PATH)
-        except ClaudeSettingsError as e:
-            # Runs from atexit/a signal handler too, outside Click's own exception
-            # handling -- raising here would only produce an unhandled-exception
-            # warning on stderr, not a clean message.
-            click.echo(str(e), err=True)
+        if not _restore_claude_settings_or_report():
             return
         click.echo("\nStopped ephemeral proxy and restored Claude Code settings.")
         click.echo(
@@ -204,11 +231,6 @@ def start(port: int) -> None:
             f"shared or multi-tenant host."
         )
 
-    def _handle_signal(_signum: int, _frame: FrameType | None) -> None:
-        stop_event.set()
-
-    signal.signal(signal.SIGINT, _handle_signal)
-    signal.signal(signal.SIGTERM, _handle_signal)
     atexit.register(_teardown)
 
     log_thread: Final = threading.Thread(target=stream_log, args=(LOG_PATH, stop_event), daemon=True)
@@ -228,8 +250,8 @@ def stop() -> None:
         # unusable record and keep going rather than leaving the user with no way to clean up.
         click.echo(f"{e} Clearing it and continuing cleanup.", err=True)
         record = None
-    if record is not None and is_running(record.pid):
-        terminate(record.pid)
+    if record is not None and is_running(record.pid, record.port):
+        terminate(record.pid, record.port)
         click.echo(f"Stopped leftover ephemeral proxy (pid {record.pid}).")
     clear_pid_record()
 
