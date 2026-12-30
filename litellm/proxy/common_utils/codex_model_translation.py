@@ -77,7 +77,7 @@ class CodexFallbackModel(LiteLLMBaseModel):
 
     slug: str
     display_name: str
-    description: NoneType = None
+    description: str | None = None
     default_reasoning_level: str | None = Field(default=None, exclude_if=_unset)
     supported_reasoning_levels: tuple[CodexFallbackReasoningLevel, ...] = ()
     shell_type: Literal["unified_exec"] = "unified_exec"
@@ -127,7 +127,7 @@ def tier_price_keys() -> tuple[str, ...]:
     """The input price key of every service tier cost tracking prices. Cost tracking is imported on first use
     because `lite codex` imports this module before the SDK is initialized, and cost tracking imports the rest
     of the SDK."""
-    from litellm.litellm_core_utils.llm_cost_calc.utils import SERVICE_TIER_COST_KEY_SUFFIXES
+    from litellm.cost.shared.rate_keys import SERVICE_TIER_COST_KEY_SUFFIXES
 
     return tuple(f"{TOKEN_PRICE_KEY}{suffix}" for suffix in SERVICE_TIER_COST_KEY_SUFFIXES)
 
@@ -137,7 +137,7 @@ def no_priced_deployment_lacks_tier(tier_id: str, deployments: Sequence[CodexDep
     prices a request sent at that tier. A deployment with no token price at all (a subscription upstream,
     a deployment name the cost map does not know) says nothing about tiers, so it does not vote, and a tier
     cost tracking has no price key for is lacked by every deployment that prices tokens."""
-    from litellm.litellm_core_utils.llm_cost_calc.utils import get_service_tier_cost_key
+    from litellm.cost.shared.rate_keys import get_service_tier_cost_key
 
     price_key: Final = get_service_tier_cost_key(TOKEN_PRICE_KEY, tier_id)
     return all(
@@ -223,6 +223,7 @@ def codex_fallback_entry(
     priority: int,
     capabilities: CodexCapabilities,
     instructions: str,
+    description: str | None = None,
     service_tiers: tuple[CodexServiceTier, ...] = (),
     supports_search_tool: bool = False,
     reasoning_efforts: Sequence[str] = (),
@@ -239,6 +240,7 @@ def codex_fallback_entry(
     return CodexFallbackModel(
         slug=slug,
         display_name=display_name,
+        description=description,
         default_reasoning_level=default_level,
         supported_reasoning_levels=levels,
         priority=priority,

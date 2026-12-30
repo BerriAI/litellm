@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import (
     TYPE_CHECKING,
+    Final,
     Protocol,
     TypedDict,
     cast,  # noqa: TID251  # prisma table access is untyped (PrismaWrapper.__getattr__)
@@ -37,6 +38,8 @@ if TYPE_CHECKING:
     from prisma.models import LiteLLM_Config
 
 MODEL_COST_MAP_RELOAD_PARAM_NAME = "model_cost_map_reload_config"
+SKILL_HUB_REFRESH_PARAM_NAME: Final = "skill_hub_refresh_config"
+SKILL_HUB_REFRESH_RESULT_PARAM_NAME: Final = "skill_hub_refresh_last_result"
 
 
 class _RevisionIncrement(TypedDict):
@@ -60,7 +63,9 @@ class _ConfigTable(Protocol):
 
     async def upsert(self, where: Mapping[str, str], data: _ConfigUpsertData) -> "LiteLLM_Config": ...
 
-    async def update_many(self, data: _ConfigRowWrite, where: Mapping[str, str]) -> int: ...
+    async def update_many(
+        self, data: _ConfigRowWrite, where: Mapping[str, str | datetime | Mapping[str, str] | None]
+    ) -> int: ...
 
 
 def _config_table(prisma_client: PrismaClient) -> _ConfigTable:
@@ -171,6 +176,15 @@ def pod_reload_is_due(
     return True
 
 
+def shared_run_is_due(schedule: ReloadSchedule, current_time: datetime) -> bool:
+    """Whether a job whose result lives in the database, rather than in each pod's memory, should run now"""
+    if schedule.interval_hours is None:
+        return False
+    if schedule.last_run_at is None:
+        return True
+    return current_time - schedule.last_run_at >= timedelta(hours=schedule.interval_hours)
+
+
 async def read_reload_schedule(prisma_client: PrismaClient, param_name: str) -> ReloadSchedule | None:
     row = await _config_table(prisma_client).find_unique(where={"param_name": param_name})
     if row is None:
@@ -230,3 +244,21 @@ async def record_manual_reload(prisma_client: PrismaClient, param_name: str, ran
     )
     await evict_config_param(param_name)
     return int(row.reload_revision)
+
+
+async def claim_shared_run(
+    prisma_client: PrismaClient, param_name: str, schedule: ReloadSchedule, ran_at: datetime
+) -> bool:
+    """Job-owned write before a shared run: stamps the last run only while the row still holds the last run
+    and the interval this pod read, so of the pods and workers that find the same interval due exactly one
+    runs it, and none runs a schedule an admin cancelled or changed after it was read"""
+    claimed: Final = await _config_table(prisma_client).update_many(
+        data={"last_run_at": ran_at},
+        where={
+            "param_name": param_name,
+            "last_run_at": schedule.last_run_at,
+            "param_value": {"equals": safe_dumps({"interval_hours": schedule.interval_hours})},
+        },
+    )
+    await evict_config_param(param_name)
+    return claimed == 1

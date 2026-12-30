@@ -2,10 +2,12 @@
 Unit tests for GetRoutes utility class.
 """
 
-from typing import Any, Dict, List
+from typing import Any, Dict, Final, List
 from unittest.mock import MagicMock, Mock
 
 import pytest
+from starlette.routing import Route
+from starlette.types import Receive, Scope, Send
 
 from litellm.proxy.common_utils.get_routes import GetRoutes
 
@@ -32,6 +34,17 @@ class TestGetRoutes:
         assert result[0]["methods"] == ["GET", "POST"]
         assert result[0]["name"] == "test_endpoint"
         assert result[0]["endpoint"] == "test_function"
+
+    def test_get_app_routes_lists_a_route_served_by_a_callable_object(self):
+        class MetricsApp:
+            async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+                return None
+
+        route: Final = Route("/metrics", MetricsApp())
+
+        result: Final = GetRoutes.get_app_routes(route, route.endpoint)
+
+        assert result == [{"path": "/metrics", "methods": None, "name": "MetricsApp", "endpoint": "MetricsApp"}]
 
     def test_get_routes_for_mounted_app_regular_routes(self):
         """Test getting routes for mounted app with regular API routes."""

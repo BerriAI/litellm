@@ -572,7 +572,7 @@ async fn cache_hits_notify_accounting_once_and_propagate_its_failure(
     };
     if reject {
         assert_eq!(
-            result.unwrap_err().declined(),
+            result.unwrap_err().as_declined(),
             Some(&Decline::new("cache accounting rejected"))
         );
     } else {

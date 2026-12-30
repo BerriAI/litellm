@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 import pytest
@@ -66,7 +66,9 @@ def test_standard_logging_model_parameters_redact_mcp_credentials():
                 },
                 {"type": "function", "name": "lookup"},
             ],
-            "mcp_servers": [{"type": "url", "url": server_url, "name": "deepwiki", "authorization_token": "oauth-secret"}],
+            "mcp_servers": [
+                {"type": "url", "url": server_url, "name": "deepwiki", "authorization_token": "oauth-secret"}
+            ],
         }
     )
 
@@ -98,3 +100,56 @@ def test_transcription_cache_key_separates_recognition_hints(
     assert cache.get_cache_key(**request, **{hint: first_value}) != cache.get_cache_key(
         **request, **{hint: second_value}
     )
+
+
+@pytest.mark.parametrize(
+    "request_params,setting,first_value,second_value",
+    [
+        (
+            {"model": "gemini-image", "messages": [{"role": "user", "content": "a lighthouse"}]},
+            image_setting,
+            first_value,
+            second_value,
+        )
+        for image_setting, first_value, second_value in (
+            ("imageConfig", {"imageSize": "1K"}, {"imageSize": "2K"}),
+            ("image_config", {"image_size": "1K"}, {"image_size": "2K"}),
+            ("imageSize", "1K", "2K"),
+            ("image_size", "1K", "2K"),
+            ("aspectRatio", "1:1", "16:9"),
+            ("aspect_ratio", "1:1", "16:9"),
+        )
+    ]
+    + [
+        ({"model": "gpt-image-1", "prompt": "a lighthouse"}, image_setting, first_value, second_value)
+        for image_setting, first_value, second_value in (
+            ("size", "1024x1024", "1536x1024"),
+            ("quality", "low", "high"),
+            ("style", "vivid", "natural"),
+            ("moderation", "auto", "low"),
+            ("output_compression", 50, 100),
+            ("input_fidelity", "low", "high"),
+            ("partial_images", 1, 2),
+        )
+    ]
+    + [
+        ({"model": "gemini-image", "prompt": "a lighthouse"}, form_field, "1K", "2K")
+        for form_field in ("imageConfig[imageSize]", "image_config[image_size]")
+    ],
+)
+def test_image_settings_reach_cache_key_and_logged_model_parameters(
+    request_params: Mapping[str, object], setting: str, first_value: object, second_value: object
+) -> None:
+    cache: Final = Cache()
+
+    assert cache.get_cache_key(**request_params, **{setting: first_value}) != cache.get_cache_key(
+        **request_params, **{setting: second_value}
+    )
+    assert ModelParamHelper.get_standard_logging_model_parameters({setting: first_value}) == {setting: first_value}
+
+
+@pytest.mark.parametrize("upload", ["image", "mask", "markup"])
+def test_image_edit_uploads_stay_out_of_logged_model_parameters(upload: str) -> None:
+    assert ModelParamHelper.get_standard_logging_model_parameters({upload: b"png bytes", "size": "1024x1024"}) == {
+        "size": "1024x1024"
+    }

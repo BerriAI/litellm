@@ -12,6 +12,7 @@ export interface ModelGroup {
   supports_background_chat?: boolean;
   supports_web_search?: boolean;
   supported_reasoning_efforts?: string[] | null;
+  supported_endpoints?: string[];
 }
 
 interface AvailableModel {
@@ -25,6 +26,7 @@ interface AvailableModel {
   supports_background_chat?: boolean | null;
   supports_web_search?: boolean | null;
   supported_reasoning_efforts?: string[] | null;
+  supported_endpoints?: string[] | null;
 }
 
 const toModelGroup = (item: AvailableModel): ModelGroup => {
@@ -40,6 +42,7 @@ const toModelGroup = (item: AvailableModel): ModelGroup => {
     ...(item.supported_reasoning_efforts !== undefined && {
       supported_reasoning_efforts: item.supported_reasoning_efforts,
     }),
+    ...(item.supported_endpoints && { supported_endpoints: item.supported_endpoints }),
   };
 };
 
@@ -55,9 +58,9 @@ export const fetchAvailableModelsForTeam = async (accessToken: string, teamId: s
 /**
  * Fetches available models using modelHubCall and formats them for the selection dropdown.
  */
-export const fetchAvailableModels = async (accessToken: string): Promise<ModelGroup[]> => {
+export const fetchAvailableModels = async (accessToken: string, teamId?: string): Promise<ModelGroup[]> => {
   try {
-    const fetchedModels = await modelHubCall(accessToken);
+    const fetchedModels = await modelHubCall(accessToken, teamId);
     const fetchedData: unknown = fetchedModels?.data;
     const models: ModelGroup[] = (Array.isArray(fetchedData) ? fetchedData : [])
       .map(toModelGroup)
@@ -73,12 +76,9 @@ export const fetchAvailableModels = async (accessToken: string): Promise<ModelGr
 export const fetchAutoRouterModels = async (
   accessToken: string,
   teamId: string | null | undefined,
-): Promise<ModelGroup[]> => {
-  if (!teamId) return [];
-  const [callerModels, teamModels] = await Promise.all([
-    fetchAvailableModels(accessToken),
-    fetchAvailableModelsForTeam(accessToken, teamId),
-  ]);
-  const teamNames = new Set(teamModels.map((model) => model.model_group));
-  return callerModels.filter((model) => teamNames.has(model.model_group));
-};
+): Promise<ModelGroup[]> =>
+  teamId
+    ? (await fetchAvailableModels(accessToken, teamId)).filter(
+        (model) => model.model_group !== "all-proxy-models" && !model.providers?.includes("a2a"),
+      )
+    : [];

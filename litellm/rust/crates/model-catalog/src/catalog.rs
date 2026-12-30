@@ -13,9 +13,10 @@ use crate::fallback::{CapabilityRules, FallbackGeneralizations, FallbackRule};
 use crate::model::Model;
 use crate::store::{Rows, Store};
 use crate::view::CatalogView;
-use crate::wire::{EntryWire, Fields};
+use crate::wire::{EntryWire, Fields, FlatKey};
 
 const SAMPLE_SPEC: &str = "sample_spec";
+const WEB_SEARCH_TOOL_PRICE: &str = "web_search_tool_cost_per_query";
 /// The top-level key of the rules block, which is never a model row
 pub const FALLBACK_GENERALIZATIONS: &str = "fallback_generalizations";
 
@@ -174,7 +175,7 @@ impl Catalog {
     }
 
     /// The bundled registry, which CI validates. Rows are indexed but not lowered, so row problems are not collected
-    pub fn bundled() -> Result<Loaded<Self>, Error> {
+    pub fn parse_bundled() -> Result<Loaded<Self>, Error> {
         Self::parse_rows(BUNDLED_REGISTRY, read_trusted_row)
     }
 
@@ -313,6 +314,15 @@ impl Catalog {
                     )
                 })
         });
+        let unbilled = catalog
+            .rows()
+            .entries
+            .iter()
+            .flat_map(|(model, entry)| unbilled_web_search_tool_prices(model, entry.fields()));
+        let unserved =
+            catalog.rows().entries.iter().flat_map(|(model, entry)| {
+                unserved_latency_optimized_prices(model, entry.fields())
+            });
         let no_fallback_rules = catalog
             .fallback_rules()
             .is_none_or(<[_]>::is_empty)
@@ -320,6 +330,8 @@ impl Catalog {
         errors
             .into_iter()
             .chain(unread)
+            .chain(unbilled)
+            .chain(unserved)
             .chain(no_fallback_rules)
             .collect()
     }
@@ -332,7 +344,7 @@ impl Catalog {
             .collect()
     }
 
-    pub fn written(&self) -> impl Iterator<Item = (&str, Written<'_>)> {
+    pub fn entries_as_written(&self) -> impl Iterator<Item = (&str, Written<'_>)> {
         let mut sections = self.sections.iter().peekable();
         let mut entries = self.rows().entries.iter();
         (0..self.rows().entries.len() + self.sections.len()).map_while(move |index| match sections
@@ -351,7 +363,7 @@ impl Catalog {
         })
     }
 
-    pub fn served(&self) -> impl Iterator<Item = (&str, &Fields)> {
+    pub fn served_entries(&self) -> impl Iterator<Item = (&str, &Fields)> {
         let rows = self.rows();
         rows.entries
             .iter()
@@ -414,7 +426,7 @@ impl Catalog {
             })
             .collect();
         let removed_positions: HashSet<usize> = self
-            .written()
+            .entries_as_written()
             .enumerate()
             .filter(|(_, (key, _))| rejected.contains(*key))
             .map(|(index, _)| index)
@@ -550,7 +562,7 @@ fn read_row(fields: &Fields) -> RowRead {
         };
     }
     let aliases = wire.attributes.aliases.clone();
-    let timezone_error = unknown_timezone(&wire);
+    let timezone_error = validate_timezone(&wire).err();
     let problems = Model::try_from(wire)
         .err()
         .unwrap_or_default()
@@ -573,6 +585,91 @@ fn read_trusted_row(fields: &Fields) -> RowRead {
     }
 }
 
+fn billed_in_rust(provider: &str, model: &str) -> bool {
+    match provider {
+        "anthropic" | "azure_ai" | "bedrock" | "bedrock_converse" => true,
+        "bedrock_mantle" => model.to_ascii_lowercase().contains("claude"),
+        _ => provider.starts_with("vertex_ai"),
+    }
+}
+
+fn unbilled_web_search_tool_prices(model: &str, fields: &Fields) -> Vec<Error> {
+    let Some(provider) = fields
+        .get("litellm_provider")
+        .and_then(Value::as_str)
+        .filter(|provider| billed_in_rust(provider, model))
+    else {
+        return Vec::new();
+    };
+    price_paths(model, fields, WEB_SEARCH_TOOL_PRICE)
+        .map(|path| {
+            Error::new(
+                path,
+                Repr::UnbilledPrice {
+                    provider: provider.to_owned(),
+                },
+            )
+        })
+        .collect()
+}
+
+fn unserved_latency_optimized_prices(model: &str, fields: &Fields) -> Vec<Error> {
+    let Some(provider) = fields
+        .get("litellm_provider")
+        .and_then(Value::as_str)
+        .filter(|provider| !matches!(*provider, "bedrock" | "bedrock_converse"))
+    else {
+        return Vec::new();
+    };
+    let scheduled_keys = fields
+        .get("scheduled_pricing")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .flat_map(Fields::keys);
+    let latency_keys: BTreeSet<&str> = fields
+        .keys()
+        .chain(scheduled_keys)
+        .map(String::as_str)
+        .filter(|key| FlatKey::parse(key).is_some_and(|flat| flat.is_latency_optimized()))
+        .collect();
+    latency_keys
+        .into_iter()
+        .flat_map(|key| price_paths(model, fields, key))
+        .map(|path| {
+            Error::new(
+                path,
+                Repr::UnservedTier {
+                    provider: provider.to_owned(),
+                },
+            )
+        })
+        .collect()
+}
+
+fn price_paths<'a>(
+    model: &str,
+    fields: &'a Fields,
+    key: &'a str,
+) -> impl Iterator<Item = String> + 'a {
+    let row = pointer_for_key(model);
+    let is_set = |price: Option<&Value>| price.is_some_and(|price| !price.is_null());
+    let on_row = is_set(fields.get(key)).then(|| pointer_child(&row, key));
+    let scheduled_root = pointer_child(&row, "scheduled_pricing");
+    let scheduled = fields
+        .get("scheduled_pricing")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(move |(_, change)| is_set(change.get(key)))
+        .map(move |(index, _)| {
+            pointer_child(&pointer_child(&scheduled_root, &index.to_string()), key)
+        });
+    on_row.into_iter().chain(scheduled)
+}
+
 fn text_after_byte_order_mark(body: &[u8]) -> Option<Cow<'_, str>> {
     let (encoding, mark) = Encoding::for_bom(body)?;
     encoding.decode_without_bom_handling_and_without_replacement(&body[mark..])
@@ -582,16 +679,24 @@ fn is_section(key: &str) -> bool {
     key == SAMPLE_SPEC || key == FALLBACK_GENERALIZATIONS
 }
 
-fn unknown_timezone(wire: &EntryWire) -> Option<Error> {
-    let zone = wire.off_peak.as_ref()?.weekday_timezone.as_deref()?.trim();
-    (!zone.is_empty() && jiff::tz::TimeZone::get(zone).is_err()).then(|| {
-        Error::from_path(
+fn validate_timezone(wire: &EntryWire) -> Result<(), Error> {
+    let Some(zone) = wire
+        .off_peak
+        .as_ref()
+        .and_then(|off_peak| off_peak.weekday_timezone.as_deref())
+        .map(str::trim)
+    else {
+        return Ok(());
+    };
+    if !zone.is_empty() && jiff::tz::TimeZone::get(zone).is_err() {
+        return Err(Error::from_path(
             "off_peak_pricing.weekday_timezone",
             Repr::UnknownTimezone {
                 zone: zone.to_owned(),
             },
-        )
-    })
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -621,6 +726,66 @@ mod tests {
     #[case::escaped_unread_key_on_invalid_row(
         format!(r#"{{{RULES},"open/router~v1":{{"typo/cost~":1}}}}"#),
         vec![("/open~1router~0v1/litellm_provider", "missing_provider"), ("/open~1router~0v1/typo~1cost~0", "unread_field")]
+    )]
+    #[case::web_search_tool_price_on_an_anthropic_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"anthropic","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![("/m/web_search_tool_cost_per_query", "unbilled_price")]
+    )]
+    #[case::web_search_tool_price_on_an_azure_ai_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"azure_ai","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![("/m/web_search_tool_cost_per_query", "unbilled_price")]
+    )]
+    #[case::web_search_tool_price_on_a_bedrock_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"bedrock","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![("/m/web_search_tool_cost_per_query", "unbilled_price")]
+    )]
+    #[case::web_search_tool_price_on_a_bedrock_converse_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"bedrock_converse","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![("/m/web_search_tool_cost_per_query", "unbilled_price")]
+    )]
+    #[case::web_search_tool_price_on_a_vertex_partner_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"vertex_ai-anthropic_models","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![("/m/web_search_tool_cost_per_query", "unbilled_price")]
+    )]
+    #[case::web_search_tool_price_scheduled_on_an_anthropic_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"anthropic","scheduled_pricing":[{{"effective_at":"2026-12-01T00:00:00Z","input_cost_per_token":1e-6}},{{"effective_at":"2027-01-01T00:00:00Z","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}]}}}}"#),
+        vec![("/m/scheduled_pricing/1/web_search_tool_cost_per_query", "unbilled_price")]
+    )]
+    #[case::web_search_tool_price_removed_on_an_anthropic_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"anthropic","web_search_tool_cost_per_query":null,"scheduled_pricing":[{{"effective_at":"2027-01-01T00:00:00Z","web_search_tool_cost_per_query":null}}]}}}}"#),
+        vec![]
+    )]
+    #[case::web_search_tool_price_on_an_openai_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"openai","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![]
+    )]
+    #[case::web_search_tool_price_on_a_bedrock_mantle_claude_row(
+        format!(r#"{{{RULES},"anthropic.Claude-m":{{"litellm_provider":"bedrock_mantle","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![("/anthropic.Claude-m/web_search_tool_cost_per_query", "unbilled_price")]
+    )]
+    #[case::web_search_tool_price_on_a_bedrock_mantle_row_without_claude(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"bedrock_mantle","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
+        vec![]
+    )]
+    #[case::latency_optimized_prices_on_a_bedrock_converse_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"bedrock_converse","input_cost_per_token_latency_optimized":1e-6,"output_cost_per_token_latency_optimized":4e-6}}}}"#),
+        vec![]
+    )]
+    #[case::latency_optimized_price_on_a_bedrock_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"bedrock","output_cost_per_token_latency_optimized":9e-7}}}}"#),
+        vec![]
+    )]
+    #[case::latency_optimized_prices_on_an_openai_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"openai","input_cost_per_token_latency_optimized":1e-6,"output_cost_per_token_latency_optimized":4e-6}}}}"#),
+        vec![("/m/input_cost_per_token_latency_optimized", "unserved_tier"), ("/m/output_cost_per_token_latency_optimized", "unserved_tier")]
+    )]
+    #[case::latency_optimized_price_scheduled_on_an_anthropic_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"anthropic","scheduled_pricing":[{{"effective_at":"2027-01-01T00:00:00Z","input_cost_per_token_latency_optimized":1e-6}}]}}}}"#),
+        vec![("/m/scheduled_pricing/0/input_cost_per_token_latency_optimized", "unserved_tier")]
+    )]
+    #[case::latency_optimized_price_removed_on_an_openai_row(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"openai","input_cost_per_token_latency_optimized":null}}}}"#),
+        vec![]
     )]
     #[case::no_rules(
         r#"{"m":{"litellm_provider":"test"}}"#.to_owned(),

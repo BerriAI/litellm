@@ -59,6 +59,14 @@ pub(crate) fn row_fields(row: &Bound<'_, PyMapping>) -> PyResult<Fields> {
         .collect())
 }
 
+/// The group the index lists a row under, its `litellm_provider` when that is a string
+pub(crate) fn provider(row: &Bound<'_, PyAny>) -> Option<String> {
+    row.cast::<PyDict>()
+        .ok()
+        .and_then(|row| row.get_item("litellm_provider").ok().flatten())
+        .and_then(|provider| provider.extract::<String>().ok())
+}
+
 impl LiveDict {
     pub(crate) fn new(dict: &Bound<'_, PyDict>) -> Self {
         Self(dict.clone().unbind())
@@ -110,12 +118,7 @@ impl Rows for LiveDict {
                 let Ok(key) = key.extract::<String>() else {
                     continue;
                 };
-                let provider = row
-                    .cast::<PyDict>()
-                    .ok()
-                    .and_then(|row| row.get_item("litellm_provider").ok().flatten())
-                    .and_then(|provider| provider.extract::<String>().ok());
-                visit(&key, provider.as_deref());
+                visit(&key, provider(&row).as_deref());
             }
         });
     }

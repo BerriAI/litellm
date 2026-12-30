@@ -1,8 +1,5 @@
-use litellm_core_utils::{
-    call_arguments::{CallArguments, parse_options},
-    url_utils::ApiUrl,
-};
-use litellm_python_compat::pydantic::LaxI64;
+use litellm_core_utils::{call_arguments::CallArguments, url_utils::ApiUrl};
+use litellm_python_compat::pydantic::ValidatedI64;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use serde_with::serde_as;
@@ -12,8 +9,8 @@ use crate::base_llm::ocr::{
     error::Error,
     handler::OcrClient,
     transformation::{
-        BaseOcrConfig, OCR_INLINE_MAX_BYTES, OcrConnection, PreparedOcrRequest,
-        decode_and_normalize_response, decode_response_value,
+        BaseOcrConfig, DROP_PARAMS_PARAM, OCR_INLINE_MAX_BYTES, OcrConnection, PreparedOcrRequest,
+        decode_and_normalize_response, decode_response_value, optional_param,
     },
 };
 use litellm_llms_types::formats::ocr::{
@@ -22,6 +19,8 @@ use litellm_llms_types::formats::ocr::{
 
 const COHERE_PARSE_API_BASE: &str = "https://api.cohere.com";
 const COHERE_API_KEY_ENV: &str = "COHERE_API_KEY";
+const OUTPUT_FORMAT_PARAM: &str = "output_format";
+const OUTPUT_FORMAT_REASON: &str = "expected markdown or blocks";
 
 const COHERE_PARSE_HEALTH_CHECK_IMAGE_DATA_URI: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC";
 
@@ -35,7 +34,7 @@ pub enum OutputFormat {
     Blocks,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, Serialize)]
 pub struct CohereOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_format: Option<OutputFormat>,
@@ -65,7 +64,7 @@ pub struct CohereResponse {
 #[serde_as]
 #[derive(Deserialize)]
 struct CoherePage {
-    #[serde_as(deserialize_as = "Option<LaxI64>")]
+    #[serde_as(deserialize_as = "Option<ValidatedI64>")]
     index: Option<i64>,
     markdown: Option<CohereMarkdown>,
     blocks: Option<Vec<Map<String, Value>>>,
@@ -86,7 +85,7 @@ struct CohereMeta {
 #[serde_as]
 #[derive(Deserialize)]
 struct CohereBilledUnits {
-    #[serde_as(deserialize_as = "Option<LaxI64>")]
+    #[serde_as(deserialize_as = "Option<ValidatedI64>")]
     pages: Option<i64>,
 }
 
@@ -99,7 +98,7 @@ impl BaseOcrConfig for CohereParseConfig {
     type Environment = Vec<(String, String)>;
 
     fn get_supported_ocr_params(&self, _model: &str) -> &'static [&'static str] {
-        &["output_format", "req_format"]
+        &[OUTPUT_FORMAT_PARAM, "req_format", DROP_PARAMS_PARAM]
     }
 
     fn get_api_key_env_var(&self) -> Option<&'static str> {
@@ -122,7 +121,13 @@ impl BaseOcrConfig for CohereParseConfig {
         non_default_params: &CallArguments,
         _model: &str,
     ) -> Result<CohereOptions, Error> {
-        Ok(parse_options(non_default_params)?)
+        Ok(CohereOptions {
+            output_format: optional_param(
+                non_default_params,
+                OUTPUT_FORMAT_PARAM,
+                OUTPUT_FORMAT_REASON,
+            )?,
+        })
     }
 
     async fn validate_environment(
@@ -345,11 +350,38 @@ fn invalid_api_base() -> Error {
 
 #[cfg(test)]
 mod tests {
+    use litellm_core_utils::call_arguments::compose_body;
     use rstest::rstest;
     use serde_json::json;
 
     use super::*;
-    use crate::azure_ai::ocr::cohere_parse_transformation::AzureAICohereParseConfig;
+    use crate::{
+        azure_ai::ocr::cohere_parse_transformation::AzureAICohereParseConfig,
+        base_llm::ocr::error::DROP_PARAMS_HINT,
+    };
+
+    const IMAGE: &str = "data:image/png;base64,YWJj";
+
+    fn composed_body<
+        C: Default + BaseOcrConfig<OcrParams = CohereOptions, ProviderRequest = CohereRequest>,
+    >(
+        arguments: Value,
+    ) -> Result<Value, Error> {
+        let config = C::default();
+        let arguments: CallArguments = serde_json::from_value(arguments).unwrap();
+        let params = config.map_ocr_params(&arguments, "parse")?;
+        let document = OcrDocument::ImageUrl {
+            image_url: IMAGE.into(),
+            extra_fields: Default::default(),
+        };
+        let request = config.transform_ocr_request("parse", document, &params, &[])?;
+        Ok(compose_body(
+            &arguments,
+            &request,
+            config.get_supported_ocr_params("parse"),
+        )
+        .unwrap())
+    }
 
     #[rstest]
     #[case::cohere(false)]
@@ -373,17 +405,35 @@ mod tests {
         assert_eq!(arguments["extension"], false);
     }
 
-    #[test]
-    fn options_reject_invalid_output_format() {
-        let invalid = serde_json::from_value(json!({"output_format":"html"})).unwrap();
-        let Err(error) = CohereParseConfig.map_ocr_params(&invalid, "parse") else {
+    #[rstest]
+    #[case::cohere(composed_body::<CohereParseConfig>)]
+    #[case::azure(composed_body::<AzureAICohereParseConfig>)]
+    fn invalid_output_format_is_a_400_naming_drop_params(
+        #[case] body: fn(Value) -> Result<Value, Error>,
+    ) {
+        let Err(error) = body(json!({"output_format": "html"})) else {
             panic!("html is not a Cohere output format");
         };
-        assert!(error.is_request());
-        let argument =
-            litellm_error::find::<litellm_core_utils::call_arguments::ArgumentError>(&error)
-                .expect("the argument failure is kept");
-        assert_eq!(argument.path, "output_format");
+
+        assert_eq!(error.http_status_code(), Some(400));
+        assert!(error.to_string().contains("output_format"), "{error}");
+        assert!(error.to_string().ends_with(DROP_PARAMS_HINT), "{error}");
+    }
+
+    #[rstest]
+    #[case::cohere(composed_body::<CohereParseConfig>)]
+    #[case::azure(composed_body::<AzureAICohereParseConfig>)]
+    fn drop_params_sends_the_default_output_format_instead_of_an_invalid_one(
+        #[case] body: fn(Value) -> Result<Value, Error>,
+    ) {
+        assert_eq!(
+            body(json!({"output_format": "html", "drop_params": true})).unwrap(),
+            json!({
+                "model": "parse",
+                "document": {"type": "image_url", "image_url": IMAGE},
+                "output_format": "markdown"
+            })
+        );
     }
 
     #[test]
@@ -680,8 +730,11 @@ mod tests {
     #[case::blocks("blocks", true)]
     #[case::unsupported("html", false)]
     fn request_requires_supported_output_format(#[case] format: &str, #[case] valid: bool) {
+        let arguments = serde_json::from_value(json!({"output_format": format})).unwrap();
         assert_eq!(
-            serde_json::from_value::<CohereOptions>(json!({"output_format":format})).is_ok(),
+            CohereParseConfig
+                .map_ocr_params(&arguments, "parse")
+                .is_ok(),
             valid
         );
     }
@@ -696,7 +749,7 @@ mod tests {
                     "image_url":"https://example.com/image.png"
                 }))
                 .unwrap(),
-                &serde_json::from_value(json!({})).unwrap(),
+                &CohereOptions::default(),
                 &[],
             )
             .unwrap();

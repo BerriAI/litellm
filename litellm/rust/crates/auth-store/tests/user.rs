@@ -202,7 +202,7 @@ async fn a_user_read_from_the_database_is_the_entry_python_caches(
         .unwrap();
     let read = users
         .database
-        .user(user_id, Side::Read)
+        .find_by_id(user_id, Side::Read)
         .await
         .unwrap()
         .unwrap();
@@ -219,7 +219,7 @@ async fn a_user_read_from_the_database_is_the_entry_python_caches(
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_user_no_row_has_is_not_found(#[future(awt)] users: Users) {
-    let read = users.database.user("gone", Side::Read).await.unwrap();
+    let read = users.database.find_by_id("gone", Side::Read).await.unwrap();
 
     assert_eq!(read, None);
 }
@@ -274,7 +274,7 @@ async fn a_user_row_the_model_refuses_fails_the_read(
 ) {
     execute(users.postgres.pool(), corrupt).await;
 
-    let refused = users.database.user("full", Side::Read).await;
+    let refused = users.database.find_by_id("full", Side::Read).await;
 
     assert!(
         matches!(&refused, Err(Error::Row { column: named, within: under }) if *named == column && *under == within),
@@ -397,7 +397,11 @@ async fn a_user_found_for_a_sign_in_is_read_without_being_linked(
     .await;
     let before = stored_sso_user_ids(users.postgres.pool()).await;
 
-    let found = users.database.found(&signing_in, Side::Read).await.unwrap();
+    let found = users
+        .database
+        .find_by_sign_in(&signing_in, Side::Read)
+        .await
+        .unwrap();
 
     let after = stored_sso_user_ids(users.postgres.pool()).await;
     assert_eq!(
@@ -521,7 +525,7 @@ async fn a_sign_in_no_row_answers_is_not_found(
 async fn stored_entry(users: &Users, user_id: &str) -> Option<String> {
     users
         .database
-        .user(user_id, Side::Writer)
+        .find_by_id(user_id, Side::Writer)
         .await
         .unwrap()
         .map(dumped)

@@ -6,9 +6,11 @@ import type { ParseKeys, TFunction } from "i18next";
 import { Info, Play, RefreshCw } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import { Team } from "@/components/key_team_helpers/key_list";
 import { createSelectionColumn, DataTableSortHeader } from "@/components/shared/DataTable";
 import { IdentityCell, StatusBadge, type StatusTone } from "@/components/shared/table_cells";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import i18n from "@/i18n/i18n";
 import { cn } from "@/lib/cva.config";
 
@@ -138,27 +140,31 @@ function RunHealthCheckButton({
   onRunHealthCheck: (modelId: string) => void;
 }) {
   const { t } = useTranslation();
+  const controlPlane = useControlPlane();
   const isLoading = model.health_loading;
+  const disabled = isLoading || Boolean(controlPlane);
   const hasExistingStatus = Boolean(model.health_status) && model.health_status !== "none";
   const label = runButtonLabel(isLoading, hasExistingStatus, t);
 
   return (
-    <button
-      type="button"
-      data-testid="run-health-check-btn"
-      title={label}
-      aria-label={label}
-      disabled={isLoading}
-      onClick={() => onRunHealthCheck(model.model_info?.id ?? "")}
-      className={cn(
-        "rounded-md p-2 transition-colors",
-        isLoading
-          ? "cursor-not-allowed bg-muted text-muted-foreground"
-          : "text-indigo-600 hover:bg-indigo-50 hover:text-indigo-700 dark:text-indigo-300 dark:hover:bg-indigo-950 dark:hover:text-indigo-200",
-      )}
-    >
-      <RunButtonIcon isLoading={isLoading} hasExistingStatus={hasExistingStatus} />
-    </button>
+    <ControlPlaneActionTooltip reason={controlPlane ? t("controlPlane.actionUnavailable") : undefined}>
+      <button
+        type="button"
+        data-testid="run-health-check-btn"
+        title={label}
+        aria-label={label}
+        disabled={disabled}
+        onClick={() => onRunHealthCheck(model.model_info?.id ?? "")}
+        className={cn(
+          "rounded-md p-2 transition-colors",
+          disabled
+            ? "cursor-not-allowed bg-muted text-muted-foreground"
+            : "text-indigo-600 hover:bg-indigo-50 hover:text-indigo-700 dark:text-indigo-300 dark:hover:bg-indigo-950 dark:hover:text-indigo-200",
+        )}
+      >
+        <RunButtonIcon isLoading={isLoading} hasExistingStatus={hasExistingStatus} />
+      </button>
+    </ControlPlaneActionTooltip>
   );
 }
 

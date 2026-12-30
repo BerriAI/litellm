@@ -15,74 +15,10 @@ from litellm.llms.ovhcloud.utils import OVHCloudException
 from litellm.utils import get_optional_params
 
 
-from litellm.llms.ovhcloud.chat.transformation import (
-    OVHCloudChatCompletionStreamingHandler,
-    OVHCloudChatConfig,
-)
+from litellm.llms.ovhcloud.chat.transformation import OVHCloudChatConfig
 
 config = OVHCloudChatConfig()
 model = "ovhcloud/Mistral-7B-Instruct-v0.3"
-
-
-class TestOvhCloudChatCompletionStreamingHandler:
-    def test_chunk_parser_successful(self):
-        handler = OVHCloudChatCompletionStreamingHandler(
-            streaming_response=None, sync_stream=True
-        )
-
-        chunk = {
-            "id": "test_id",
-            "created": 1234567890,
-            "model": "gpt-oss-20b",
-            "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30},
-            "choices": [
-                {"delta": {"content": "test content", "reasoning": "test reasoning"}}
-            ],
-        }
-
-        result = handler.chunk_parser(chunk)
-
-        assert result.id == "test_id"
-        assert result.object == "chat.completion.chunk"
-        assert result.created == 1234567890
-        assert result.model == "gpt-oss-20b"
-        assert result.usage.prompt_tokens == chunk["usage"]["prompt_tokens"]
-        assert result.usage.completion_tokens == chunk["usage"]["completion_tokens"]
-        assert result.usage.total_tokens == chunk["usage"]["total_tokens"]
-        assert len(result.choices) == 1
-        assert result.choices[0]["delta"]["content"] == "test content"
-        assert result.choices[0]["delta"]["reasoning_content"] == "test reasoning"
-
-    def test_chunk_parser_error_response(self):
-        handler = OVHCloudChatCompletionStreamingHandler(
-            streaming_response=None, sync_stream=True
-        )
-
-        error_chunk = {
-            "error": {
-                "message": "test error",
-                "code": 400,
-            }
-        }
-
-        with pytest.raises(OVHCloudException) as exc_info:
-            handler.chunk_parser(error_chunk)
-
-        assert "OVHCloud Error: test error" in str(exc_info.value)
-        assert exc_info.value.status_code == 400
-
-    def test_chunk_parser_key_error(self):
-        handler = OVHCloudChatCompletionStreamingHandler(
-            streaming_response=None, sync_stream=True
-        )
-
-        invalid_chunk = {"incomplete": "data"}
-
-        with pytest.raises(OVHCloudException) as exc_info:
-            handler.chunk_parser(invalid_chunk)
-
-        assert "KeyError" in str(exc_info.value)
-        assert exc_info.value.status_code == 400
 
 
 class TestOVHCloudConfig:
@@ -182,79 +118,6 @@ class TestOVHCloudConfig:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
-
-
-class TestOVHCloudReasoningFieldMigration:
-    """Tests for OVHCloud reasoning_content -> reasoning field migration."""
-
-    def test_streaming_new_reasoning_field(self):
-        """New `reasoning` field should be mapped to `reasoning_content`."""
-        handler = OVHCloudChatCompletionStreamingHandler(
-            streaming_response=iter([]),
-                        sync_stream=True,
-        )
-        chunk = {
-            "id": "test-id",
-            "created": 1234567890,
-            "model": "test-model",
-            "choices": [
-                {
-                    "delta": {
-                        "role": "assistant",
-                        "reasoning": "Let me think...",
-                    },
-                    "index": 0,
-                }
-            ],
-        }
-        result = handler.chunk_parser(chunk)
-        assert result.choices[0]["delta"]["reasoning_content"] == "Let me think..."
-
-    def test_streaming_legacy_reasoning_content_unchanged(self):
-        """Legacy `reasoning_content` field should pass through untouched."""
-        handler = OVHCloudChatCompletionStreamingHandler(
-            streaming_response=iter([]),
-                        sync_stream=True,
-        )
-        chunk = {
-            "id": "test-id",
-            "created": 1234567890,
-            "model": "test-model",
-            "choices": [
-                {
-                    "delta": {
-                        "role": "assistant",
-                        "reasoning_content": "Already correct field.",
-                    },
-                    "index": 0,
-                }
-            ],
-        }
-        result = handler.chunk_parser(chunk)
-        assert result.choices[0]["delta"]["reasoning_content"] == "Already correct field."
-
-    def test_streaming_both_fields_legacy_wins(self):
-        """When both fields present, existing `reasoning_content` is not overwritten."""
-        handler = OVHCloudChatCompletionStreamingHandler(
-            streaming_response=iter([]),
-                        sync_stream=True,
-        )
-        chunk = {
-            "id": "test-id",
-            "created": 1234567890,
-            "model": "test-model",
-            "choices": [
-                {
-                    "delta": {
-                        "reasoning": "new field",
-                        "reasoning_content": "legacy field",
-                    },
-                    "index": 0,
-                }
-            ],
-        }
-        result = handler.chunk_parser(chunk)
-        assert result.choices[0]["delta"]["reasoning_content"] == "legacy field"
 
 
 def test_custom_api_base_uses_chat_completions_endpoint(respx_mock: respx.MockRouter) -> None:

@@ -1,6 +1,7 @@
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeVar
@@ -236,9 +237,14 @@ ROUTER_OUTCOME_LEAD: Final = "\n\nLiteLLM: model group '"
 FALLBACK_ALSO_FAILED: Final = " also failed: "
 
 
-def carries_fallback_failure(message: str) -> bool:
+def extract_fallback_failure_detail(message: str) -> str | None:
     _, lead, outcome = message.partition(ROUTER_OUTCOME_LEAD)
-    return bool(lead) and FALLBACK_ALSO_FAILED in outcome
+    _, also_failed, detail = outcome.rpartition(FALLBACK_ALSO_FAILED)
+    return detail if lead and also_failed else None
+
+
+def carries_fallback_failure(message: str) -> bool:
+    return extract_fallback_failure_detail(message) is not None
 
 
 def format_no_fallback_group_message(lookup_groups: Sequence[str], fallbacks: Sequence[Mapping[str, object]]) -> str:
@@ -288,10 +294,16 @@ def format_fallback_outcome_message(
     rate_limited_targets: Final = tuple(
         dict.fromkeys(target.target for target in skipped if target.reason is FallbackSkipReason.RATE_LIMITED)
     )
+    mode_incompatible_targets: Final = tuple(
+        dict.fromkeys(target.target for target in skipped if target.reason is FallbackSkipReason.MODE_INCOMPATIBLE)
+    )
     attempted_text: Final = ", ".join(str(mask_sensitive_structure(target)) for target in attempted_targets)
     not_authorized_text: Final = ", ".join(str(mask_sensitive_structure(target)) for target in not_authorized_targets)
     over_budget_text: Final = ", ".join(str(mask_sensitive_structure(target)) for target in over_budget_targets)
     rate_limited_text: Final = ", ".join(str(mask_sensitive_structure(target)) for target in rate_limited_targets)
+    mode_incompatible_text: Final = ", ".join(
+        str(mask_sensitive_structure(target)) for target in mode_incompatible_targets
+    )
     attempted_failure: Final = (
         (f"Fallback to {attempted_text}{FALLBACK_ALSO_FAILED}{fallback_failure_detail}",)
         if fallback_failure_detail and attempted_targets
@@ -321,7 +333,21 @@ def format_fallback_outcome_message(
         if rate_limited_targets
         else ()
     )
-    sentences: Final = attempted_failure + not_authorized_sentence + over_budget_sentence + rate_limited_sentence
+    mode_incompatible_sentence: Final = (
+        (
+            f"Fallback to {mode_incompatible_text} was skipped because "
+            f"{'it' if len(mode_incompatible_targets) == 1 else 'they'} cannot serve this call type.",
+        )
+        if mode_incompatible_targets
+        else ()
+    )
+    sentences: Final = (
+        attempted_failure
+        + not_authorized_sentence
+        + over_budget_sentence
+        + rate_limited_sentence
+        + mode_incompatible_sentence
+    )
     if sentences:
         return f"{lead} {' '.join(sentences)}"
 
@@ -556,6 +582,7 @@ _AWS_PROVIDERS: Final = frozenset(
 _VERTEX_PROVIDERS: Final = frozenset(
     provider.value for provider in LlmProviders if provider.value.startswith("vertex_ai")
 )
+_GOOGLE_CREDENTIAL_PROVIDERS: Final = _VERTEX_PROVIDERS | {LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value}
 
 PROVIDER_SCOPED_CREDENTIAL_PARAMS: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
     {
@@ -567,9 +594,9 @@ PROVIDER_SCOPED_CREDENTIAL_PARAMS: Final[Mapping[str, frozenset[str]]] = Mapping
         "aws_session_name": _AWS_PROVIDERS,
         "aws_session_token": _AWS_PROVIDERS,
         "aws_web_identity_token": _AWS_PROVIDERS,
-        "vertex_credentials": _VERTEX_PROVIDERS,
+        "vertex_credentials": _GOOGLE_CREDENTIAL_PROVIDERS,
         "vertex_location": _VERTEX_PROVIDERS,
-        "vertex_project": _VERTEX_PROVIDERS,
+        "vertex_project": _GOOGLE_CREDENTIAL_PROVIDERS,
     }
 )
 
@@ -647,6 +674,137 @@ def warn_on_ignored_model_capability_flags(model_name: str, litellm_params: Mapp
     return warning
 
 
+def warn_on_ignored_nested_model_info(model_name: str, litellm_params: Mapping[str, object]) -> str | None:
+    nested: Final = as_str_mapping(litellm_params.get("model_info"))
+    if not nested:
+        return None
+    warning: Final = (
+        f"Deployment '{model_name}' sets model_info under litellm_params, where litellm ignores its {sorted(map(str, nested))}. "
+        "Move model_info out of litellm_params, to the same level as model_name, for litellm to use it."
+    )
+    verbose_router_logger.warning(warning)
+    return warning
+
+
+_PROMPT_CACHE_TTL_FLAG: Final = "bedrock_supports_prompt_cache_ttl"
+_ONE_HOUR_CACHE_WRITE_PRICE: Final = "cache_creation_input_token_cost_above_1hr"
+
+
+@dataclass(frozen=True, slots=True)
+class _BedrockPromptCacheTtlRoute:
+    name: str
+    custom_llm_provider: str
+    model_info: Mapping[str, object]
+    resolved_model: str
+    base_model: str | None
+    priced_models: tuple[str, ...]
+
+
+def _bedrock_prompt_cache_ttl_route(deployment: Deployment) -> _BedrockPromptCacheTtlRoute | None:
+    from litellm.llms.bedrock.common_utils import BEDROCK_PROMPT_CACHE_TTL_PROVIDERS, strip_bedrock_routing_prefix
+    from litellm.llms.bedrock_mantle.common_utils import split_mantle_region_prefix
+
+    litellm_params: Final = _LITELLM_PARAMS_ADAPTER.validate_python(
+        deployment.litellm_params.model_dump(exclude_none=True)
+    )
+    custom_llm_provider: Final = provider_for_generic_call(litellm_params)
+    if custom_llm_provider not in BEDROCK_PROMPT_CACHE_TTL_PROVIDERS:
+        return None
+    model: Final = deployment.litellm_params.model
+    if "*" in model:
+        return None
+    model_info: Final = _LITELLM_PARAMS_ADAPTER.validate_python(deployment.model_info.model_dump(exclude_none=True))
+    base_models: Final = tuple(
+        base_model
+        for base_model in (litellm_params.get("base_model"), model_info.get("base_model"))
+        if isinstance(base_model, str) and base_model
+    )
+    on_mantle: Final = custom_llm_provider == LlmProviders.BEDROCK_MANTLE.value
+    resolved_model: Final = (
+        split_mantle_region_prefix(model.removeprefix(f"{custom_llm_provider}/"))[1]
+        if on_mantle
+        else strip_bedrock_routing_prefix(model)
+    )
+    mantle_rows: Final = (f"{custom_llm_provider}/{resolved_model}", resolved_model) if on_mantle else ()
+    return _BedrockPromptCacheTtlRoute(
+        name=deployment.model_info.team_public_model_name or deployment.model_name,
+        custom_llm_provider=custom_llm_provider,
+        model_info=model_info,
+        resolved_model=resolved_model,
+        base_model=next(iter(base_models), None),
+        priced_models=(
+            f"{custom_llm_provider}/{model.removeprefix(f'{custom_llm_provider}/')}",
+            *mantle_rows,
+            *map(strip_bedrock_routing_prefix, base_models),
+        ),
+    )
+
+
+def _prices_one_hour_cache_write(deployment: Deployment) -> bool:
+    return (
+        deployment.model_info.get(_ONE_HOUR_CACHE_WRITE_PRICE) is not None
+        or deployment.litellm_params.cache_creation_input_token_cost_above_1hr is not None
+    )
+
+
+def warn_on_unpriced_bedrock_prompt_cache_ttl(deployment: Deployment) -> str | None:
+    from litellm.llms.bedrock.common_utils import bedrock_one_hour_cache_write_priced
+
+    if deployment.model_info.get(_PROMPT_CACHE_TTL_FLAG) is not True or _prices_one_hour_cache_write(deployment):
+        return None
+    route: Final = _bedrock_prompt_cache_ttl_route(deployment)
+    if route is None or bedrock_one_hour_cache_write_priced(route.priced_models):
+        return None
+    warning: Final = (
+        f"Deployment '{route.name}' sets bedrock_supports_prompt_cache_ttl but has no 1-hour cache write price, so "
+        "litellm estimates what its 1-hour cache writes cost. Set cache_creation_input_token_cost_above_1hr in its "
+        "model_info to bill them at the 1-hour rate you pay."
+    )
+    verbose_router_logger.warning(warning)
+    return warning
+
+
+def warn_on_unflagged_bedrock_prompt_cache_ttl_price(deployment: Deployment) -> str | None:
+    from litellm.llms.bedrock.common_utils import (
+        bedrock_route_keeps_prompt_cache_ttl,
+        declared_bedrock_prompt_cache_ttl,
+    )
+
+    if not _prices_one_hour_cache_write(deployment):
+        return None
+    route: Final = _bedrock_prompt_cache_ttl_route(deployment)
+    if (
+        route is None
+        or declared_bedrock_prompt_cache_ttl(route.model_info) is not None
+        or bedrock_route_keeps_prompt_cache_ttl(
+            route.custom_llm_provider, route.resolved_model, route.base_model, route.model_info
+        )
+    ):
+        return None
+    warning: Final = (
+        f"Deployment '{route.name}' prices 1-hour cache writes, but litellm will drop the caller's cache ttl on "
+        "/v1/messages and Converse calls because its model is not known to accept one. Set "
+        "bedrock_supports_prompt_cache_ttl: true in its model_info if the model takes a ttl."
+    )
+    verbose_router_logger.warning(warning)
+    return warning
+
+
+def warn_on_non_bool_bedrock_prompt_cache_ttl(deployment: Deployment) -> str | None:
+    flag: Final = deployment.model_info.get(_PROMPT_CACHE_TTL_FLAG)
+    if flag is None or isinstance(flag, bool):
+        return None
+    route: Final = _bedrock_prompt_cache_ttl_route(deployment)
+    if route is None:
+        return None
+    warning: Final = (
+        f"Deployment '{route.name}' sets bedrock_supports_prompt_cache_ttl to {flag!r} in its model_info, which "
+        "litellm ignores. Set it to true or false."
+    )
+    verbose_router_logger.warning(warning)
+    return warning
+
+
 def warn_on_provider_credential_mismatch(model_name: str, litellm_params: Mapping[str, object]) -> str | None:
     """
     Warn when a deployment carries one provider's credentials but resolves to another.
@@ -682,10 +840,11 @@ def warn_on_provider_credential_mismatch(model_name: str, litellm_params: Mappin
     expected: Final = sorted(
         {provider for param in mismatched for provider in PROVIDER_SCOPED_CREDENTIAL_PARAMS[param]}
     )
+    family_prefix: Final = min(expected, key=lambda provider: (len(provider), provider))
     warning: Final = (
         f"Deployment '{model_name}' sets {mismatched} but 'model={model}' resolves to provider "
         f"'{resolved_provider}', which ignores them. Those params are read by {expected}, so this is "
-        f"usually a missing route prefix (e.g. '{expected[0]}/{model}'); as written the request goes to "
+        f"usually a missing route prefix (e.g. '{family_prefix}/{model}'); as written the request goes to "
         f"'{resolved_provider}' and will fail on that provider's credentials."
     )
     verbose_router_logger.warning(warning)

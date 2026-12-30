@@ -5,7 +5,7 @@ use litellm_repositories::{AuditLogRepository, NewAuditLog};
 use pyo3::{exceptions::PyValueError, prelude::*};
 use serde_json::value::RawValue;
 
-use crate::db::{NativeDatabase, map_error};
+use crate::db::{RustDatabase, map_error};
 
 /// One audit log row as Python passes it: `(id, updated_at, changed_by, changed_by_api_key, action, table_name,
 /// object_id, before_value, updated_values)`, with the time in microseconds since the epoch and the two values
@@ -62,7 +62,7 @@ pub(crate) struct RustAuditLogRepository(Arc<AuditLogRepository>);
 #[pymethods]
 impl RustAuditLogRepository {
     #[new]
-    fn new(database: &NativeDatabase) -> PyResult<Self> {
+    fn new(database: &RustDatabase) -> PyResult<Self> {
         Ok(Self(Arc::new(AuditLogRepository::new(
             database.repository_database()?,
         ))))

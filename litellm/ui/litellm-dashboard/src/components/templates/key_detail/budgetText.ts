@@ -27,8 +27,12 @@ export const headroomKey = (usedUp: boolean, throttles: boolean): ParseKeys => {
     : "keyDetail.overview.canStillSpend.beforeBlocks";
 };
 
-export const resetSentence = (budget: AppliedBudget, keyResetTime: string | null): TextRef => {
-  const resetTime = budget.scope === "Key" ? keyResetTime : null;
+export const keyBudgetResetAt = (budget: AppliedBudget, keyResetAt: string | null): string | null => {
+  if (budget.scope !== "Key") return null;
+  return budget.window ? budget.resetAt ?? null : keyResetAt;
+};
+
+export const resetSentence = (budget: AppliedBudget, resetTime: string | null): TextRef => {
   if (resetTime) return { key: "keyDetail.overview.canStillSpend.resetsAt", values: { time: resetTime } };
   if (budget.budgetDuration) {
     return { key: "keyDetail.overview.canStillSpend.resetsEvery", values: { duration: budget.budgetDuration } };
@@ -36,8 +40,7 @@ export const resetSentence = (budget: AppliedBudget, keyResetTime: string | null
   return { key: "keyDetail.overview.canStillSpend.noReset" };
 };
 
-export const resetCaption = (budget: AppliedBudget, keyResetTime: string | null): TextRef => {
-  const resetTime = budget.scope === "Key" ? keyResetTime : null;
+export const resetCaption = (budget: AppliedBudget, resetTime: string | null): TextRef => {
   if (resetTime) return { key: "keyDetail.overview.budgets.resetsAt", values: { time: resetTime } };
   if (budget.budgetDuration) {
     return { key: "shared.appliedBudgets.resetsEvery", values: { duration: budget.budgetDuration } };

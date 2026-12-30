@@ -14,6 +14,7 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
 from litellm.proxy.policy_engine.pipeline_executor import PipelineExecutor
 from litellm.proxy.policy_engine.policy_registry import get_policy_registry
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.types.proxy.policy_engine import (
     GuardrailPipeline,
     PipelineTestRequest,
@@ -592,6 +593,7 @@ async def get_resolved_guardrails(policy_id: str):
 
 @router.post(
     "/policies/test-pipeline",
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
     tags=["Policies"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -630,7 +632,8 @@ async def test_pipeline(
     data: Final = {
         "messages": request.test_messages,
         "model": "test",
-        "metadata": {},
+        # The caller's team decides which team-submitted guardrails run, as on real traffic
+        "metadata": {"user_api_key_team_id": user_api_key_dict.team_id},
     }
 
     try:
@@ -641,6 +644,7 @@ async def test_pipeline(
             user_api_key_dict=user_api_key_dict,
             call_type="completion",
             policy_name="test-pipeline",
+            record_metrics=False,
         )
         return result.model_dump()
     except Exception as e:

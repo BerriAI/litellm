@@ -57,7 +57,7 @@ fn manifest() -> Manifest {
             activation: Activation::Required,
             opt_out_by: Vec::new(),
             honors_no_log: false,
-            ..Selection::named(NAME)
+            ..Selection::with_name(NAME)
         },
         subscriptions: vec![
             Subscription {
@@ -178,13 +178,16 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
             }
             _ => {}
         }
-        settled(before, reservation)
+        reservation_patch(before, reservation)
     }
 }
 
 /// The reservation written back once the hook settled it, so the Python dict carries the same
 /// `finalized` and `applied_adjustment` stamps.
-fn settled(before: Option<BudgetReservation>, after: Option<BudgetReservation>) -> HookOutput {
+fn reservation_patch(
+    before: Option<BudgetReservation>,
+    after: Option<BudgetReservation>,
+) -> HookOutput {
     let Some(after) = after else { return Ok(None) };
     if before.as_ref() == Some(&after) {
         return Ok(None);

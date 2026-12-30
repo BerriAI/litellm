@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import socketserver
 import threading
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from email import message_from_bytes
@@ -52,7 +52,7 @@ def _address(argument: str) -> str:
 
 
 @contextmanager
-def smtp_sink() -> Generator[Mailbox, None, None]:
+def smtp_sink(*, accept_recipient: Callable[[str], bool] = lambda _: True) -> Generator[Mailbox, None, None]:
     """Owned plaintext SMTP peer; deliveries traverse the proxy's real smtplib client."""
     errors: Final[SimpleQueue[Exception]] = SimpleQueue()
 
@@ -86,7 +86,11 @@ def smtp_sink() -> Generator[Mailbox, None, None]:
                     sender = _address(line)
                     self._reply("250 OK")
                 elif verb == "RCPT":
-                    recipients = (*recipients, _address(line))
+                    recipient = _address(line)
+                    if not accept_recipient(recipient):
+                        self._reply("451 Mailbox temporarily unavailable")
+                        continue
+                    recipients = (*recipients, recipient)
                     self._reply("250 OK")
                 elif verb == "DATA":
                     self._reply("354 End data with <CR><LF>.<CR><LF>")
