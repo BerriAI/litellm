@@ -10,6 +10,7 @@ Covers the three defects from the ticket:
   handling live only on the native path).
 """
 
+import asyncio
 import base64
 import cProfile
 import hashlib
@@ -17,6 +18,7 @@ import json
 import re
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -2166,6 +2168,135 @@ async def test_pre_call_hook_still_redacts_text_completion_prompt():
         call_type="completion",
     )
     assert data["prompt"] == ["key [REDACTED]", "clean"]
+
+
+@pytest.mark.asyncio
+async def test_pre_call_hook_scan_does_not_block_the_event_loop(monkeypatch: pytest.MonkeyPatch):
+    """A slow scan must not stall health checks and other requests sharing the loop."""
+    scan_started: Final = threading.Event()
+    release_scan: Final = threading.Event()
+    loop_ran_during_scan: Final = threading.Event()
+    observed: Final[dict[str, bool]] = {}
+
+    def blocking_scan(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
+        scan_started.set()
+        release_scan.wait(timeout=5)
+        observed["loop_ran"] = loop_ran_during_scan.is_set()
+        return frozenset()
+
+    monkeypatch.setattr(secret_detection, "_scan_lines", blocking_scan)
+    data = {"messages": [{"role": "user", "content": "clean text"}], "metadata": {}}
+    hook = asyncio.create_task(
+        _guardrail().async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            cache=DualCache(),
+            data=data,
+            call_type="completion",
+        )
+    )
+    try:
+        assert await asyncio.to_thread(scan_started.wait, 5)
+        loop_ran_during_scan.set()
+    finally:
+        release_scan.set()
+    await hook
+    assert observed == {"loop_ran": True}
+    assert data["messages"][0]["content"] == "clean text"
+
+
+@pytest.mark.asyncio
+async def test_pre_call_hook_refuses_the_request_when_the_scan_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Forwarding unscanned text would leak the secrets this guardrail exists to hide."""
+    from litellm.exceptions import GuardrailRaisedException
+
+    release_scan: Final = threading.Event()
+
+    def blocking_scan(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
+        release_scan.wait(timeout=5)
+        return frozenset()
+
+    monkeypatch.setattr(secret_detection, "_scan_lines", blocking_scan)
+    guardrail = _ENTERPRISE_SecretDetection(
+        guardrail_name="hide-secrets",
+        event_hook="pre_call",
+        default_on=True,
+        scan_timeout_seconds=0.05,
+    )
+    data = {"messages": [{"role": "user", "content": "clean text"}], "metadata": {}}
+    try:
+        with pytest.raises(GuardrailRaisedException) as raised:
+            await guardrail.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(),
+                cache=DualCache(),
+                data=data,
+                call_type="completion",
+            )
+    finally:
+        release_scan.set()
+    assert raised.value.status_code == 503
+    assert raised.value.blocked_content is False
+    assert "refused rather than forwarded unscanned" in raised.value.message
+
+
+@pytest.mark.asyncio
+async def test_pre_call_hook_scans_inline_when_running_in_parallel(monkeypatch: pytest.MonkeyPatch):
+    """Parallel guardrails must not read the request before it is redacted."""
+    scan_threads: Final[list[int]] = []
+
+    def recording_scan(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
+        scan_threads.append(threading.get_ident())
+        return frozenset()
+
+    monkeypatch.setattr(secret_detection, "_scan_lines", recording_scan)
+    guardrail = _ENTERPRISE_SecretDetection(
+        guardrail_name="hide-secrets",
+        event_hook="pre_call",
+        default_on=True,
+        run_in_parallel=True,
+    )
+    data = {"messages": [{"role": "user", "content": "clean text"}], "metadata": {}}
+    await guardrail.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(),
+        cache=DualCache(),
+        data=data,
+        call_type="completion",
+    )
+    assert scan_threads == [threading.get_ident()]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_pre_call_hook_finishes_redacting_before_cancellation_surfaces(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A cancelled request is still logged, so it must not be logged unredacted."""
+    scan_started: Final = threading.Event()
+    release_scan: Final = threading.Event()
+
+    def blocking_scan(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
+        scan_started.set()
+        release_scan.wait(timeout=5)
+        return frozenset({("hunter2hunter2", "Secret Keyword")})
+
+    monkeypatch.setattr(secret_detection, "_scan_lines", blocking_scan)
+    data = {"messages": [{"role": "user", "content": "password=hunter2hunter2"}], "metadata": {}}
+    hook = asyncio.create_task(
+        _guardrail().async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            cache=DualCache(),
+            data=data,
+            call_type="completion",
+        )
+    )
+    assert await asyncio.to_thread(scan_started.wait, 5)
+    hook.cancel()
+    await asyncio.sleep(0.05)
+    assert not hook.done()
+    release_scan.set()
+    with pytest.raises(asyncio.CancelledError):
+        await hook
+    assert "hunter2hunter2" not in data["messages"][0]["content"]
 
 
 def test_proxied_traffic_stays_on_native_hooks():
