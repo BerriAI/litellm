@@ -571,11 +571,10 @@ async def granted_artifact_tools(
 
 
 def artifact_url(artifact_id: str) -> str:
-    """The dashboard page that shows the artifact: under ``PROXY_BASE_URL`` when set, else under the base URL of
-    the MCP request being served."""
     from litellm.proxy.mcp_server.server import active_gateway_base_url
+    from litellm.proxy.utils import get_custom_url
 
-    return f"{active_gateway_base_url().rstrip('/')}/ui/artifact?id={quote(artifact_id, safe='')}"
+    return get_custom_url(active_gateway_base_url(), route=f"ui/artifact?id={quote(artifact_id, safe='')}")
 
 
 def _result(text: str, *, is_error: bool = False) -> CallToolResult:

@@ -101,6 +101,7 @@ from litellm.llms.base_llm.base_utils import (
 )
 from litellm.llms.base_llm.chat.transformation import REQUEST_PARAMS, BaseConfig, BaseLLMException
 from litellm.llms.bedrock.chat.converse_to_openai import as_json_object
+from litellm.llms.bedrock.chat.document_cache_points import place_document_cache_points
 from litellm.llms.bedrock.chat.tool_result_images import place_tool_result_images
 from litellm.llms.bedrock.chat.tool_use_ids import with_mistral_tool_use_ids
 from litellm.llms.bedrock.common_utils import (
@@ -2301,7 +2302,7 @@ class AmazonConverseConfig(BaseConfig):
         if cache_control is None or not bedrock_model_accepts_cache_points(model, deployment_model, model_info):
             return None
 
-        cache_point: Final = self._build_cache_point_block(cache_control, model, deployment_model)
+        cache_point: Final = self._build_cache_point_block(cache_control, model, deployment_model, model_info)
 
         if block_type == "system":
             return SystemContentBlock(cachePoint=cache_point)
@@ -2310,18 +2311,21 @@ class AmazonConverseConfig(BaseConfig):
 
     @staticmethod
     def _build_cache_point_block(
-        control: Mapping[str, object] | None, model: str | None = None, deployment_model: str | None = None
+        control: Mapping[str, object] | None,
+        model: str | None = None,
+        deployment_model: str | None = None,
+        model_info: Mapping[str, object] | None = None,
     ) -> CachePointBlock:
         """Build a Bedrock ``cachePoint`` block from an OpenAI-style ``cache_control``/``control`` dict.
 
         ``type`` is always ``"default"`` (the only value Bedrock's Converse API
-        accepts). ``ttl`` is only honored for models that support extended TTL
-        caching (Claude 4.5 family on Bedrock).
+        accepts). ``ttl`` is only honored where ``bedrock_cache_point_ttl_supported``
+        says the deployment or its model takes it.
         """
         cache_point: Final = CachePointBlock(type="default")
         if isinstance(control, dict) and "ttl" in control:
             ttl: Final = control["ttl"]
-            if ttl in ("5m", "1h") and bedrock_cache_point_ttl_supported(model, deployment_model):
+            if ttl in ("5m", "1h") and bedrock_cache_point_ttl_supported(model, deployment_model, model_info):
                 cache_point["ttl"] = ttl
         return cache_point
 
@@ -3127,7 +3131,9 @@ class AmazonConverseConfig(BaseConfig):
         ):
             for point in cache_injection_points:
                 if point.get("location") == "tool_config":
-                    cache_point = self._build_cache_point_block(point.get("control"), model, deployment_model)
+                    cache_point = self._build_cache_point_block(
+                        point.get("control"), model, deployment_model, model_info
+                    )
                     bedrock_tools.append(ToolBlock(cachePoint=cache_point))
                     # Spend attribution credits the gateway only for breakpoints it placed, and
                     # this is the one place a tool_config point becomes one. The hook that reads
@@ -3294,21 +3300,27 @@ class AmazonConverseConfig(BaseConfig):
 
         try:
             bedrock_messages: Final = list(
-                with_mistral_tool_use_ids(
-                    place_tool_result_images(
-                        await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(
-                            messages=messages,
-                            model=capability_model,
-                            deployment_model=model,
-                            model_info=model_info,
-                            llm_provider="bedrock_converse",
-                            user_continue_message=litellm_params.pop("user_continue_message", None),
-                            base_model=self._deployment_base_model(_DEPLOYMENT_PARAMS.validate_python(litellm_params)),
-                            drop_params=litellm.drop_params is True or litellm_params.get("drop_params") is True,
+                place_document_cache_points(
+                    with_mistral_tool_use_ids(
+                        place_tool_result_images(
+                            await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(
+                                messages=messages,
+                                model=capability_model,
+                                deployment_model=model,
+                                model_info=model_info,
+                                llm_provider="bedrock_converse",
+                                user_continue_message=litellm_params.pop("user_continue_message", None),
+                                base_model=self._deployment_base_model(
+                                    _DEPLOYMENT_PARAMS.validate_python(litellm_params)
+                                ),
+                                drop_params=litellm.drop_params is True or litellm_params.get("drop_params") is True,
+                            ),
+                            capability_model,
                         ),
                         capability_model,
                     ),
                     capability_model,
+                    model_info,
                 )
             )
         except TypeError as error:
@@ -3462,21 +3474,27 @@ class AmazonConverseConfig(BaseConfig):
         ## TRANSFORMATION ##
         try:
             bedrock_messages: Final[list[MessageBlock]] = list(
-                with_mistral_tool_use_ids(
-                    place_tool_result_images(
-                        _bedrock_converse_messages_pt(
-                            messages=messages,
-                            model=capability_model,
-                            deployment_model=model,
-                            model_info=model_info,
-                            llm_provider="bedrock_converse",
-                            user_continue_message=litellm_params.pop("user_continue_message", None),
-                            base_model=self._deployment_base_model(_DEPLOYMENT_PARAMS.validate_python(litellm_params)),
-                            drop_params=litellm.drop_params is True or litellm_params.get("drop_params") is True,
+                place_document_cache_points(
+                    with_mistral_tool_use_ids(
+                        place_tool_result_images(
+                            _bedrock_converse_messages_pt(
+                                messages=messages,
+                                model=capability_model,
+                                deployment_model=model,
+                                model_info=model_info,
+                                llm_provider="bedrock_converse",
+                                user_continue_message=litellm_params.pop("user_continue_message", None),
+                                base_model=self._deployment_base_model(
+                                    _DEPLOYMENT_PARAMS.validate_python(litellm_params)
+                                ),
+                                drop_params=litellm.drop_params is True or litellm_params.get("drop_params") is True,
+                            ),
+                            capability_model,
                         ),
                         capability_model,
                     ),
                     capability_model,
+                    model_info,
                 )
             )
         except TypeError as error:

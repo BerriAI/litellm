@@ -5,6 +5,7 @@ import csv
 import hashlib
 import io
 import os
+import stat
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Final
@@ -54,6 +55,13 @@ def _info(original: ZipInfo) -> ZipInfo:
     return mapped
 
 
+def _new_member(name: str) -> ZipInfo:
+    member: Final = ZipInfo(name)
+    # The Unix mode lives in the high 16 bits. zipfile's 0600 default stops other users importing after a root unzip
+    member.external_attr = (stat.S_IFREG | 0o644) << 16
+    return member
+
+
 def _record(entries: tuple[tuple[ZipInfo, bytes], ...], record: str) -> bytes:
     buffer: Final = io.StringIO(newline="")
     writer: Final = csv.writer(buffer, lineterminator="\n")
@@ -85,7 +93,7 @@ def map_wheel(wheel: Path, *, source: Path | None = None) -> None:
             and not info.filename.endswith(SOURCE_ALIAS)
             and (source is None or not info.filename.startswith(f"{PACKAGE_DIR}/"))
         )
-    contents: Final = (*entries, *((ZipInfo(name), data) for name, data in additions))
+    contents: Final = (*entries, *((_new_member(name), data) for name, data in additions))
     names: Final = tuple(info.filename for info, _ in contents)
     if len(names) != len(frozenset(names)):
         raise ValueError("The CLI package mapping would overwrite a wheel member")
