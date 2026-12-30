@@ -4239,7 +4239,7 @@ class ProxyBaseLLMRequestProcessing:
                 skip_guardrails=skip_guardrails,
             )
         except Exception as e:
-            _redact_snapshot_when_guardrail_blocked(e, self.data)
+            _redact_snapshot_when_guardrail_blocked(e, self.data)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
             raise
         await _enforce_guardrail_added_tag_budgets(
             data=self.data,
@@ -4513,7 +4513,7 @@ class ProxyBaseLLMRequestProcessing:
                 )
             except BaseException as e:
                 user_api_key_dict.matched_model_access_groups = requested_groups  # rebind-ok: undo the fallback
-                _redact_snapshot_when_guardrail_blocked(e, rate_limited_data)
+                _redact_snapshot_when_guardrail_blocked(e, rate_limited_data)  # pyright: ignore[reportUnknownArgumentType]  # the untyped request dict
                 self.data = rate_limited_data
                 raise
         finally:
