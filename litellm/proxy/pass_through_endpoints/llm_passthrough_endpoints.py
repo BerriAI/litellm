@@ -2185,7 +2185,7 @@ async def bedrock_llm_proxy_route(
         version,
     )
 
-    request_body: Final = await read_request_body(request=request)
+    request_body: Final[dict[str, object]] = await read_request_body(request=request)
 
     if is_bedrock_count_tokens_endpoint(endpoint):
         return await handle_bedrock_count_tokens(

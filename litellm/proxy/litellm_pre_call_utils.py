@@ -6137,12 +6137,15 @@ def _pin_where_a_configured_credential_authenticates(
 _CALLER_PROVIDER_SPECIFIC_HEADERS: Final[
     TypeAdapter[ProviderSpecificHeader | Sequence[ProviderSpecificHeader] | None]
 ] = TypeAdapter(ProviderSpecificHeader | Sequence[ProviderSpecificHeader] | None)
+_CALLER_PROVIDER_SPECIFIC_HEADER: Final = TypeAdapter(ProviderSpecificHeader)
 
 
 def _caller_entry_outside(providers: frozenset[str], entry: ProviderSpecificHeader) -> ProviderSpecificHeader | None:
     scoped: Final = (provider.strip() for provider in entry["custom_llm_provider"].split(","))
     remaining: Final = tuple(provider for provider in scoped if provider and provider not in providers)
-    return ProviderSpecificHeader(**{**entry, "custom_llm_provider": ",".join(remaining)}) if remaining else None
+    if not remaining:
+        return None
+    return _CALLER_PROVIDER_SPECIFIC_HEADER.validate_python({**entry, "custom_llm_provider": ",".join(remaining)})
 
 
 def _caller_entries_outside(
