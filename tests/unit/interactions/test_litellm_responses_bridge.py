@@ -15,6 +15,9 @@ import respx
 from pydantic import ValidationError
 
 import litellm
+from litellm.caching.caching import DualCache
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.interactions.litellm_responses_transformation.handler import LiteLLMResponsesInteractionsHandler
 from litellm.interactions.litellm_responses_transformation.streaming_iterator import (
     LiteLLMResponsesInteractionsStreamingIterator,
 )
@@ -23,6 +26,8 @@ from litellm.interactions.litellm_responses_transformation.transformation import
 )
 from litellm.litellm_core_utils.add_retry_fallback_headers import HiddenParamsAsyncIteratorWrapper
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.utils import ProxyLogging
 from litellm.types.interactions import Turn
 from litellm.types.llms.openai import ResponsesAPIResponse
 
@@ -294,3 +299,73 @@ async def test_streamed_interaction_priced_per_second_reports_no_cost_before_it_
 
     assert "response_cost" not in at_open
     assert "callback_duration_ms" not in at_open
+
+
+@pytest.mark.parametrize(
+    "system_instruction",
+    [{"parts": [{"text": "Answer in French."}]}, 5, ["Answer in French."]],
+    ids=["object", "number", "list_of_strings"],
+)
+def test_an_unusable_system_instruction_answers_400_naming_it(system_instruction: object) -> None:
+    with pytest.raises(litellm.BadRequestError) as refused:
+        LiteLLMResponsesInteractionsHandler().interactions_api_handler(
+            model="anthropic/claude-haiku-5-5", input="hi", optional_params={"system_instruction": system_instruction}
+        )
+
+    assert (refused.value.status_code, refused.value.param, refused.value.code) == (
+        400,
+        "system_instruction",
+        "invalid_type",
+    )
+
+
+def test_an_unusable_system_instruction_is_left_out_under_drop_params() -> None:
+    request: Final = LiteLLMResponsesInteractionsConfig.transform_interactions_request_to_responses_request(
+        model="anthropic/claude-haiku-5-5",
+        input="hi",
+        optional_params={"system_instruction": {"parts": [{"text": "Answer in French."}]}},
+        drop_params=True,
+    )
+
+    assert "instructions" not in request
+
+
+@pytest.mark.parametrize(
+    "system_instruction",
+    ["Answer in French.", [{"type": "text", "text": "Answer in French."}]],
+    ids=["string", "content_parts"],
+)
+def test_a_usable_system_instruction_becomes_the_instructions(system_instruction: object) -> None:
+    request: Final = LiteLLMResponsesInteractionsConfig.transform_interactions_request_to_responses_request(
+        model="anthropic/claude-haiku-5-5", input="hi", optional_params={"system_instruction": system_instruction}
+    )
+
+    assert request["instructions"] == system_instruction
+
+
+class _ProviderHeader(CustomLogger):
+    async def async_post_call_response_headers_hook(
+        self,
+        data: Mapping[str, object],
+        user_api_key_dict: UserAPIKeyAuth,
+        response: object,
+        request_headers: Mapping[str, str] | None = None,
+        litellm_call_info: Mapping[str, object] | None = None,
+    ) -> dict[str, str]:
+        return {"x-served-by": str((litellm_call_info or {}).get("custom_llm_provider"))}
+
+
+@pytest.mark.asyncio
+async def test_response_headers_callback_gets_the_provider_of_a_router_streamed_interaction(
+    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_ProviderHeader()])
+    with respx.mock() as upstream:
+        _upstream(upstream)
+        stream: Final = await _router().acreate_interaction(model="per-second", input="12 * 12", stream=True)
+        headers: Final = await ProxyLogging(user_api_key_cache=DualCache()).post_call_response_headers_hook(
+            data={"model": "per-second"}, user_api_key_dict=UserAPIKeyAuth(), response=stream
+        )
+        _ = [event async for event in stream]
+
+    assert headers == {"x-served-by": "openai"}

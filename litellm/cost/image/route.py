@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Final
 
+import litellm
 from litellm.cost.chat.token_route import token_cost
 from litellm.cost.image.calculator import ImageGenerationCost
 from litellm.cost.image.response import billed_image_cost, image_generation_cost
@@ -39,6 +40,14 @@ def image_cost(request: CostRequest, resolved: ResolvedCandidate) -> float:
     )
 
 
+def _image_calculator_provider(pricing_provider: str | None) -> str | None:
+    """A cost map row labels Vertex AI models "vertex_ai-<family>", and the image calculators are keyed by provider"""
+    vertex_ai: Final = litellm.LlmProviders.VERTEX_AI.value
+    return (
+        vertex_ai if pricing_provider is not None and pricing_provider.startswith(f"{vertex_ai}-") else pricing_provider
+    )
+
+
 def _image_cost_under(
     request: CostRequest,
     resolved: ResolvedCandidate,
@@ -46,9 +55,14 @@ def _image_cost_under(
     pricing_provider: str | None,
     service_tier: str | None,
 ) -> ImageGenerationCost:
+    calculator_provider: Final = _image_calculator_provider(pricing_provider)
     return image_generation_cost(
-        model=resolved.model,
-        pricing_provider=pricing_provider,
+        model=(
+            resolved.model
+            if pricing_provider is None or calculator_provider == pricing_provider
+            else resolved.model.removeprefix(f"{pricing_provider}/")
+        ),
+        pricing_provider=calculator_provider,
         completion_response=completion_response,
         quality=request.quality,
         n=request.n,

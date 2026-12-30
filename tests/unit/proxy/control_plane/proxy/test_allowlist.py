@@ -181,6 +181,8 @@ def test_a_literal_route_shadows_a_path_parameter_of_another_category() -> None:
         ("GET", "/audit"),
         ("GET", "/spend/logs"),
         ("GET", "/router/settings"),
+        ("GET", "/fallback/provider/model"),
+        ("DELETE", "/fallback/provider/model"),
         ("GET", "/v1/mcp/server"),
         ("GET", "/v1/mcp/server/server-id"),
         ("GET", "/health/readiness"),
@@ -273,6 +275,8 @@ def test_auto_router_preflight_allows_only_exact_posts(path: str) -> None:
         ("POST", "/user/password/change", "per-user credentials"),
         ("GET", "/scim/v2/Users", "SCIM"),
         ("GET", "/lens/login", "Lens"),
+        ("GET", "/fallback/login", "auth bootstrap"),
+        ("PATCH", "/router/settings", "dataplane config"),
         ("GET", "/", "UI assets"),
     ],
 )
@@ -295,6 +299,14 @@ def test_routes_that_stay_on_the_dataplane_are_denied_with_their_reason(method: 
         ("GET", "/router_settings"),
         ("GET", "/healthz"),
         ("GET", "/v1/mcp/oauth/token"),
+        # Behind the discovery switch, and it names no dataplane setting, so a control plane never carries it.
+        ("GET", "/v1/agents/discovery/inventory"),
+        ("GET", "/v1/agents/discovery/sources"),
+        ("POST", "/v1/agents/discovery/sources"),
+        ("PATCH", "/v1/agents/discovery/sources/source-id"),
+        ("POST", "/v1/agents/discovery/sources/source-id/sync"),
+        ("POST", "/v1/agents/discovery/stop"),
+        ("POST", "/v1/agents/discovery/resume"),
     ],
 )
 def test_a_method_and_path_the_dataplane_does_not_serve_is_denied(method: str, path: str) -> None:
