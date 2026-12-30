@@ -78,19 +78,20 @@ def publishes_every_model_group() -> bool:
             return False
 
 
-def _published_by_every_model_group(model_group: str, router: "Router") -> bool:
+def _routed_deployments(model_group: str, router: "Router") -> Sequence[Mapping[str, object]]:
     registry: Final = router.registry()
-    routed_group: Final = registry.resolve(model_group, kind="alias") or model_group
-    return any(_publicly_served(deployment) for deployment in registry.deployments(routed_group) or ())
-
-
-def is_public_model_group(model_group: str, router: "Router") -> bool:
-    return model_group in (litellm.public_model_groups or ()) or (
-        publishes_every_model_group() and _published_by_every_model_group(model_group, router)
+    alias_target: Final = registry.resolve(model_group, kind="alias")
+    if alias_target is None:
+        return registry.deployments(model_group) or ()
+    return (
+        registry.deployments(alias_target, source="named")
+        or registry.deployments(alias_target, source="routing_groups")
+        or ()
     )
 
 
-async def _published_model_group_names(public_names: Sequence[str], router: "Router") -> Sequence[str]:
+async def published_model_group_names(router: "Router") -> Sequence[str]:
+    public_names: Final = litellm.public_model_groups or ()
     if not publishes_every_model_group():
         return public_names
     from litellm.proxy.proxy_server import every_model_group_name
@@ -99,7 +100,7 @@ async def _published_model_group_names(public_names: Sequence[str], router: "Rou
     return tuple(
         dict.fromkeys(
             (
-                *(name for name in every_name if _published_by_every_model_group(name, router)),
+                *(name for name in every_name if any(map(_publicly_served, _routed_deployments(name, router)))),
                 *(name for name in public_names if EVERY_MODEL_GROUP not in name),
             )
         )
@@ -117,12 +118,14 @@ async def _published_model_group_rows() -> tuple[ModelGroupRow, ...] | None:
         return None
     if litellm.public_model_groups is None:
         return ()
+    public_names: Final = await published_model_group_names(llm_router)
     return tuple(
         ModelGroupRow(info=info)
         for info in get_model_group_info(
             llm_router=llm_router,
-            all_models_str=await _published_model_group_names(litellm.public_model_groups, llm_router),
+            all_models_str=public_names,
             model_group=None,
+            public_names=public_names,
         )
     )
 

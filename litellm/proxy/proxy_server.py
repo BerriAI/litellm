@@ -1132,7 +1132,7 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
 )
 from litellm.proxy.prometheus_cleanup import mark_dead_workers, mark_worker_exit, remove_created_directories
 from litellm.proxy.public_endpoints import router as public_endpoints_router
-from litellm.proxy.public_endpoints.model_hub_rows import EVERY_MODEL_GROUP, is_public_model_group
+from litellm.proxy.public_endpoints.model_hub_rows import EVERY_MODEL_GROUP, published_model_group_names
 from litellm.proxy.public_endpoints.public_v1 import router as public_v1_router
 from litellm.proxy.rag_endpoints.endpoints import router as rag_router
 from litellm.proxy.rerank_endpoints.endpoints import router as rerank_router
@@ -21260,7 +21260,11 @@ async def every_model_group_name(router: Router) -> tuple[str, ...]:
 
 
 def get_model_group_info(
-    llm_router: Router, all_models_str: Sequence[str], model_group: str | None, team_id: str | None = None
+    llm_router: Router,
+    all_models_str: Sequence[str],
+    model_group: str | None,
+    team_id: str | None = None,
+    public_names: Container[str] = (),
 ) -> list[ModelGroupInfoProxy]:
     from litellm.proxy.response_polling.polling_handler import should_use_polling_for_request
 
@@ -21308,10 +21312,9 @@ def get_model_group_info(
             model_groups.append(model_group_info)
 
     ## check for public model groups
-    if litellm.public_model_groups is not None:
-        for mg in model_groups:
-            if is_public_model_group(mg.model_group, llm_router):
-                mg.is_public_model_group = True
+    for mg in model_groups:
+        if mg.model_group in public_names:
+            mg.is_public_model_group = True
 
     return model_groups
 
@@ -21580,6 +21583,7 @@ async def model_group_info(
         ),
     )
     lookup_ids: Final = tuple(dict.fromkeys(lookup_id for _, lookup_id in requested_entries))
+    public_names: Final = await published_model_group_names(llm_router)
     groups_by_lookup_id: Final = MappingProxyType(
         dict(
             zip(
@@ -21589,6 +21593,7 @@ async def model_group_info(
                     all_models_str=lookup_ids,
                     model_group=None,
                     team_id=effective_team_id,
+                    public_names=public_names,
                 ),
                 strict=True,
             )
@@ -21598,7 +21603,7 @@ async def model_group_info(
     return {
         "data": [
             *(
-                _model_group_row_listed_as(groups_by_lookup_id[lookup_id], listed_name, lookup_id, llm_router)
+                _model_group_row_listed_as(groups_by_lookup_id[lookup_id], listed_name, lookup_id, public_names)
                 for listed_name, lookup_id in requested_entries
             ),
             *(group for group in agent_groups if group.model_group not in verdict.hidden),
@@ -21638,14 +21643,14 @@ def _listing_with_aliases_to_unpaused_models(
 
 
 def _model_group_row_listed_as(
-    row: ModelGroupInfoProxy, listed_name: str, lookup_id: str, router: Router
+    row: ModelGroupInfoProxy, listed_name: str, lookup_id: str, public_names: Container[str]
 ) -> ModelGroupInfoProxy:
     if listed_name == lookup_id:
         return row
     return row.model_copy(
         update={
             "model_group": listed_name,
-            "is_public_model_group": is_public_model_group(listed_name, router),
+            "is_public_model_group": listed_name in public_names,
         }
     )
 

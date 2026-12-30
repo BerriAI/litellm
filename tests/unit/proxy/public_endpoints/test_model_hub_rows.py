@@ -4,8 +4,8 @@ import pytest
 
 import litellm
 from litellm.proxy import proxy_server
-from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.public_endpoints.model_hub_rows import is_public_model_group, published_hub_rows
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.public_endpoints.model_hub_rows import published_hub_rows
 
 NAMED: Final = "hub-named"
 HIDDEN: Final = "hub-hidden"
@@ -15,7 +15,14 @@ ALIAS_TO_NAMED: Final = "hub-alias-to-named"
 ALIAS_TO_HIDDEN: Final = "hub-alias-to-hidden"
 ALIAS_TO_PAUSED: Final = "hub-alias-to-paused"
 ALIAS_OVER_A_GROUP: Final = "hub-alias-over-a-group"
-UNSERVED: Final = "hub-unserved"
+HIDDEN_UNDER_AN_ALIAS: Final = "hub-hidden-under-an-alias"
+ALIAS_TO_HIDDEN_UNDER_AN_ALIAS: Final = "hub-alias-to-hidden-under-an-alias"
+ALIAS_TO_AN_ALIAS: Final = "hub-alias-to-an-alias"
+HIDDEN_ALIAS: Final = "hub-hidden-alias"
+ALIAS_TO_A_WILDCARD_CHILD: Final = "hub-alias-to-a-wildcard-child"
+ROUTING_GROUP: Final = "hub-routing-group"
+ALIAS_TO_ROUTING_GROUP: Final = "hub-alias-to-routing-group"
+UNKNOWN_WILDCARD_CHILD: Final = "hubwild/hub-unknown-model"
 TEAM_INTERNAL: Final = "hub-team-internal"
 TEAM_PUBLIC: Final = "hub-team-public"
 TEAM_ID: Final = "hub-team"
@@ -27,6 +34,11 @@ def _router() -> litellm.Router:
             {"model_name": NAMED, "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "k"}},
             {
                 "model_name": HIDDEN,
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "k"},
+                "model_info": {"discoverable": False},
+            },
+            {
+                "model_name": HIDDEN_UNDER_AN_ALIAS,
                 "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "k"},
                 "model_info": {"discoverable": False},
             },
@@ -69,7 +81,16 @@ def _router() -> litellm.Router:
             ALIAS_TO_HIDDEN: HIDDEN,
             ALIAS_TO_PAUSED: PAUSED,
             ALIAS_OVER_A_GROUP: PAUSED,
+            HIDDEN_UNDER_AN_ALIAS: NAMED,
+            ALIAS_TO_HIDDEN_UNDER_AN_ALIAS: HIDDEN_UNDER_AN_ALIAS,
+            ALIAS_TO_AN_ALIAS: ALIAS_TO_NAMED,
+            HIDDEN_ALIAS: {"model": NAMED, "hidden": True},
+            ALIAS_TO_A_WILDCARD_CHILD: "hubwild/gpt-4o",
+            ALIAS_TO_ROUTING_GROUP: ROUTING_GROUP,
         },
+        routing_groups=[
+            {"group_name": ROUTING_GROUP, "models": [NAMED, PARTLY_PAUSED], "routing_strategy": "simple-shuffle"}
+        ],
     )
 
 
@@ -106,31 +127,70 @@ async def test_star_publishes_every_discoverable_group_and_wildcard_child(monkey
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("router")
-async def test_a_name_listed_beside_star_is_published_even_when_star_leaves_it_out(monkeypatch: pytest.MonkeyPatch):
-    names: Final = await _hub_names(monkeypatch, ["*", HIDDEN, "hubwild/*"])
+async def test_star_judges_an_alias_by_the_group_its_requests_reach(monkeypatch: pytest.MonkeyPatch):
+    names: Final = await _hub_names(monkeypatch, ["*"])
 
-    assert {NAMED, HIDDEN} <= set(names), names
+    assert {HIDDEN_UNDER_AN_ALIAS, ALIAS_TO_ROUTING_GROUP} <= set(names), names
+    assert ALIAS_TO_HIDDEN_UNDER_AN_ALIAS not in names
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("router")
+async def test_a_name_listed_beside_star_is_published_even_when_star_leaves_it_out(monkeypatch: pytest.MonkeyPatch):
+    assert {NAMED, HIDDEN, PAUSED} <= set(await _hub_names(monkeypatch, ["*", HIDDEN, PAUSED]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("router")
+async def test_a_pattern_listed_beside_star_gets_no_row(monkeypatch: pytest.MonkeyPatch):
+    names: Final = await _hub_names(monkeypatch, ["*", "hubwild/*"])
+
     assert not any("*" in name for name in names), names
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("router")
+@pytest.mark.parametrize("public_model_groups", [["*"], ["*", HIDDEN], [NAMED, ALIAS_TO_HIDDEN]])
 @pytest.mark.parametrize(
-    ("caller", "listed_name"),
+    ("caller", "marked_public", "marked_private"),
     [
-        (UserAPIKeyAuth(models=[NAMED], team_id=TEAM_ID, team_models=[NAMED]), NAMED),
-        (UserAPIKeyAuth(models=["hubwild/gpt-4o", NAMED], aliases={"hubwild/gpt-4o": NAMED}), "hubwild/gpt-4o"),
+        (UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN), NAMED, PAUSED),
+        (UserAPIKeyAuth(models=[NAMED, PAUSED], team_id=TEAM_ID, team_models=[NAMED, PAUSED]), NAMED, PAUSED),
+        (
+            UserAPIKeyAuth(
+                models=[
+                    NAMED,
+                    HIDDEN_ALIAS,
+                    ALIAS_TO_AN_ALIAS,
+                    ALIAS_TO_A_WILDCARD_CHILD,
+                    ALIAS_TO_HIDDEN_UNDER_AN_ALIAS,
+                    UNKNOWN_WILDCARD_CHILD,
+                ]
+            ),
+            NAMED,
+            HIDDEN_ALIAS,
+        ),
+        (
+            UserAPIKeyAuth(models=[UNKNOWN_WILDCARD_CHILD, NAMED], aliases={UNKNOWN_WILDCARD_CHILD: NAMED}),
+            NAMED,
+            UNKNOWN_WILDCARD_CHILD,
+        ),
     ],
-    ids=["team-copy-of-a-group", "key-alias-over-a-wildcard-child"],
+    ids=["proxy-admin", "team-copy-of-a-group", "names-the-hub-leaves-out", "key-alias-to-a-public-group"],
 )
-async def test_the_admin_list_marks_a_name_public_when_the_hub_lists_it(
-    monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth, listed_name: str
+async def test_model_group_info_marks_public_exactly_the_names_the_hub_lists(
+    monkeypatch: pytest.MonkeyPatch,
+    caller: UserAPIKeyAuth,
+    marked_public: str,
+    marked_private: str,
+    public_model_groups: list[str],
 ):
-    assert listed_name in await _hub_names(monkeypatch, ["*"])
+    hub_names: Final = frozenset(await _hub_names(monkeypatch, public_model_groups))
 
     response: Final = await proxy_server.model_group_info(user_api_key_dict=caller)
     flags: Final = {row.model_group: row.is_public_model_group for row in response["data"]}
-    assert flags[listed_name] is True, flags
+    assert flags == {name: name in hub_names for name in flags}
+    assert flags[marked_public] is True and flags[marked_private] is False, flags
 
 
 @pytest.mark.asyncio
@@ -139,38 +199,14 @@ async def test_a_list_without_star_publishes_exactly_the_listed_names(monkeypatc
     assert await _hub_names(monkeypatch, [NAMED]) == (NAMED,)
 
 
-@pytest.mark.parametrize(
-    ("public_model_groups", "model_group", "public"),
-    [
-        (["*"], NAMED, True),
-        (["*"], "hubwild/gpt-4o", True),
-        (["*"], HIDDEN, False),
-        (["*"], PAUSED, False),
-        (["*"], PARTLY_PAUSED, True),
-        (["*", PAUSED], PAUSED, True),
-        (["*"], "hubhidden/gpt-4o", False),
-        (["*"], "hubpaused/gpt-4o", False),
-        (["*"], ALIAS_TO_NAMED, True),
-        (["*"], ALIAS_TO_HIDDEN, False),
-        (["*"], ALIAS_TO_PAUSED, False),
-        (["*"], UNSERVED, False),
-        (["*"], TEAM_INTERNAL, False),
-        (["*"], TEAM_PUBLIC, False),
-        (["*", HIDDEN], HIDDEN, True),
-        ([NAMED], NAMED, True),
-        ([NAMED], "hubwild/gpt-4o", False),
-        (None, NAMED, False),
-        (["*"], ALIAS_OVER_A_GROUP, False),
-        ("hubwild/*", NAMED, False),
-        ("*", NAMED, False),
-    ],
-)
-def test_is_public_model_group(
-    monkeypatch: pytest.MonkeyPatch,
-    public_model_groups: list[str] | str | None,
-    model_group: str,
-    public: bool,
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("router")
+@pytest.mark.parametrize("public_model_groups", ["*", "hubwild/*"])
+async def test_star_inside_a_plain_string_publishes_no_model_group(
+    monkeypatch: pytest.MonkeyPatch, public_model_groups: str
 ):
     monkeypatch.setattr(litellm, "public_model_groups", public_model_groups)
 
-    assert is_public_model_group(model_group, _router()) is public
+    rows: Final = await published_hub_rows()
+    assert isinstance(rows, tuple), rows
+    assert NAMED not in {row.info.model_group for row in rows}, rows
