@@ -771,12 +771,24 @@ def test_a_caller_api_base_that_repeats_the_hosts_watsonx_url_keeps_the_deployme
             {"watsonx_credentials": {"url": "https://wx.example"}},
             "Bearer deploy-stored-token",
         ),
+        (
+            {"watsonx_credentials": {"url": "https://wx.example", "token": "deploy-token"}},
+            {"watsonx_credentials": {}},
+            "Bearer deploy-token",
+        ),
+        (
+            {"wx_credentials": {"url": "https://wx.example", "zen_api_key": "deploy-zen"}},
+            {"wx_credentials": {"token": ""}},
+            "ZenApiKey deploy-zen",
+        ),
     ),
     ids=(
         "empty caller token",
         "empty caller zen key",
         "url-only caller block beside a deployment block",
         "url-only caller block beside a stored block",
+        "empty caller block beside a deployment block",
+        "caller block with an empty token beside a deployment block",
     ),
 )
 def test_a_caller_field_without_a_credential_keeps_the_deployments_over_the_hosts(

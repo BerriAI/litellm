@@ -215,37 +215,44 @@ def _credentials_blocks(params: Mapping[str, object]) -> tuple[Mapping[str, obje
     return tuple(credentials_param_fields(params.get(key)) for key in _CREDENTIALS_PARAMS)
 
 
-def _is_url_only(fields: Mapping[str, object]) -> bool:
-    return not is_blank_credential(fields.get("url")) and not credentials_param_carries_secret(fields)
+def _sends_block_without_secret(request: Mapping[str, object]) -> bool:
+    return any(key in request and not credentials_param_carries_secret(request[key]) for key in _CREDENTIALS_PARAMS)
+
+
+_NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
 
 
 def _first_set(fields: Mapping[str, object], *names: str) -> object:
     return next((fields[name] for name in names if not is_blank_credential(fields.get(name))), None)
 
 
-def _with_block_secrets_lifted(
+def _with_block_credentials_lifted(
     deployment_params: Mapping[str, object],
 ) -> dict[str, object]:  # mutable-ok: the attempt's own copy of the deployment params
     kept: Final = {key: value for key, value in deployment_params.items() if key not in _CREDENTIALS_PARAMS}
     block: Final = next(
-        (fields for fields in _credentials_blocks(deployment_params) if credentials_param_carries_secret(fields)), None
+        (fields for fields in _credentials_blocks(deployment_params) if credentials_param_carries_secret(fields)),
+        _NO_FIELDS,
     )
-    if block is None:
-        return kept
     lifted: Final = {
         "api_key": _first_set(block, "apikey", "api_key"),
         "token": _first_set(block, "token", "watsonx_token"),
         "zen_api_key": _first_set(block, "zen_api_key"),
     }
-    return {**kept, **{key: value for key, value in lifted.items() if value is not None and key not in kept}}
+    url: Final = _credentials_param_url(deployment_params)
+    return {
+        **kept,
+        **{key: value for key, value in lifted.items() if value is not None and key not in kept},
+        **({"api_base": url} if url is not None else {}),
+    }
 
 
 def without_credentials_the_caller_replaced(
     deployment_params: Mapping[str, object], request: Mapping[str, object]
 ) -> dict[str, object]:  # mutable-ok: the attempt's own copy of the deployment params
     if not _caller_brings_credential(request):
-        if any(_is_url_only(fields) for fields in _credentials_blocks(request)):
-            return _with_block_secrets_lifted(deployment_params)
+        if _sends_block_without_secret(request):
+            return _with_block_credentials_lifted(deployment_params)
         return dict(deployment_params)
     replaced: Final = (*_DEPLOYMENT_CREDENTIALS_A_CALLER_REPLACES, *_CREDENTIALS_PARAMS)
     kept: Final = {key: value for key, value in deployment_params.items() if key not in replaced}
