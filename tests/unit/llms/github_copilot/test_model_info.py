@@ -383,6 +383,28 @@ def test_timeout_triggers_available_models_cache_failure_cooldown() -> None:
     assert len(capi_calls) == 1
 
 
+def test_user_lookup_timeout_triggers_available_models_cache_failure_cooldown() -> None:
+    lookup_calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == COPILOT_USER_URL:
+            lookup_calls.append(1)
+            raise httpx.ReadTimeout("user lookup timed out")
+        pytest.fail(f"unexpected request to {request.url}")
+
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handler)))
+    params: Final = LiteLLM_Params(model="github_copilot/*", litellm_credential_name="copilot-cred")
+
+    with _per_user_env(client), github_copilot_listing_caller(_caller("user-a")):
+        listings: Final = tuple(
+            get_valid_models(check_provider_endpoint=True, custom_llm_provider="github_copilot", litellm_params=params)
+            for _ in range(2)
+        )
+
+    assert listings == ([], [])
+    assert len(lookup_calls) == 1
+
+
 @pytest.mark.parametrize("status_code", [401, 403, 404])
 def test_auth_rejection_returns_empty_and_evicts_user_session_without_device_login(status_code: int) -> None:
     client: Final = _capi_client(

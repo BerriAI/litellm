@@ -9,11 +9,13 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Annotated, Final, TypeAlias
 
+import httpx
 from pydantic import BaseModel, BeforeValidator, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
 from litellm.exceptions import (
+    APIConnectionError,
     BadRequestError,
     CallerCredentialAuthenticationError,
     DeploymentCredentialAuthenticationError,
@@ -110,6 +112,11 @@ def _parse_chat_model_ids(payload: object) -> tuple[str, ...] | None:
     except ValidationError:
         return None
     return tuple(dict.fromkeys(_valid_chat_model_ids(entries)))
+
+
+def _lookup_timeout(error: APIConnectionError) -> httpx.TimeoutException | None:
+    cause: Final = error.__cause__
+    return cause if isinstance(cause, httpx.TimeoutException) else None
 
 
 def _token_fingerprint(token: str) -> str:
@@ -349,6 +356,11 @@ class GithubCopilotModelInfo(BaseLLMModelInfo):
                         "GitHub Copilot user model listing rejected credentials (%s)", type(e).__name__
                     )
                     return []
+                except APIConnectionError as e:
+                    lookup_timeout: Final = _lookup_timeout(e)
+                    if lookup_timeout is None:
+                        raise
+                    raise lookup_timeout from None
                 return self._fetch_models(
                     api_base=user_session.api_base,
                     token=user_session.token,
