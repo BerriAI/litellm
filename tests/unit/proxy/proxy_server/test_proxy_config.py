@@ -5800,7 +5800,7 @@ async def test_load_config_refuses_to_start_when_a_guardrail_setting_has_the_wro
         "      mode: pre_call\n"
         "      decision_model: decision-model\n"
         "      checks:\n"
-        "        - route_name: off-topic\n"
+        "        - name: off-topic\n"
         "          instructions: Flag requests that are not about billing.\n"
         "      streaming_end_of_stream_only: 'yes'\n"
         "general_settings:\n"
