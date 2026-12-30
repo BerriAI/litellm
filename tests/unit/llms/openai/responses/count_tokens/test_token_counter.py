@@ -355,7 +355,11 @@ async def test_count_leaves_out_caller_instructions_when_stop_sequences_send_gen
             return_value=httpx.Response(200, json=CHAT_GENERATED_RESPONSE)
         )
         await litellm.Router(model_list=[{"model_name": "qa-rules", **deployment}], num_retries=0).aanthropic_messages(
-            model="qa-rules", max_tokens=64, system="Be brief.", messages=[{"role": "user", "content": "hi"}], **requested
+            model="qa-rules",
+            max_tokens=64,
+            system="Be brief.",
+            messages=[{"role": "user", "content": "hi"}],
+            **requested,
         )
 
     assert chat.called
@@ -1348,7 +1352,10 @@ async def test_native_count_sends_the_instructions_responses_generation_sends(
     generated: Final = json.loads(generation.calls.last.request.content)
 
     _, sent = await _native_count(
-        monkeypatch, {"model": "my-gpt", "input": "hi", **requested}, policy, httpx.Response(200, json={"input_tokens": 1})
+        monkeypatch,
+        {"model": "my-gpt", "input": "hi", **requested},
+        policy,
+        httpx.Response(200, json={"input_tokens": 1}),
     )
 
     assert isinstance(sent, dict)
@@ -1571,7 +1578,9 @@ async def test_native_count_sends_the_persistent_reasoning_setup_responses_gener
         ),
         pytest.param(
             {"reasoning_effort": PERSISTENT_REASONING},
-            DropPolicy(drop_params=False, additional_drop_params=frozenset({"reasoning_effort.experimental.persistent"})),
+            DropPolicy(
+                drop_params=False, additional_drop_params=frozenset({"reasoning_effort.experimental.persistent"})
+            ),
             {
                 "model": "astra",
                 "input": [FIRST_QUESTION, *PERSISTENT_TURN_RESPONSE["output"], {"role": "user", "content": "Again?"}],
@@ -1725,3 +1734,64 @@ async def test_count_sends_the_persistent_reasoning_history_chat_generation_send
     assert {field: counted.get(field) for field in ("input", "instructions", "tools", "reasoning")} == {
         field: generated.get(field) for field in ("input", "instructions", "tools", "reasoning")
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("messages", "counted_input"),
+    [
+        pytest.param(
+            [
+                {"role": "user", "content": "Say hi"},
+                {"role": "assistant", "content": None},
+                {"role": "user", "content": "Say hi again"},
+            ],
+            [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Say hi"}]},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": ""}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Say hi again"}]},
+            ],
+            id="assistant-turn-with-null-content",
+        ),
+        pytest.param(
+            [
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "describe this"}, {"type": "image_url", "image_url": {}}],
+                }
+            ],
+            None,
+            id="image-part-without-a-url",
+        ),
+        pytest.param(
+            [
+                {"role": "user", "content": "Weather in Paris?"},
+                {"role": "function", "name": "get_weather", "content": "sunny"},
+                {"role": "user", "content": "thanks"},
+            ],
+            None,
+            id="legacy-function-role",
+        ),
+    ],
+)
+async def test_bridged_chat_count_still_counts_the_messages_it_counted_before_persistent_reasoning(
+    monkeypatch: pytest.MonkeyPatch,
+    messages: list[dict[str, object]],
+    counted_input: list[dict[str, object]] | None,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock:
+        route: Final = respx.post(COUNT_URL).mock(return_value=httpx.Response(200, json={"input_tokens": 25}))
+        result: Final = await OpenAITokenCounter().count_tokens(
+            model_to_use="gpt-5.3-codex",
+            messages=messages,
+            contents=None,
+            deployment={"litellm_params": {"model": "openai/gpt-5.3-codex", "api_key": "<API_KEY>"}},
+            request_model="openai/gpt-5.3-codex",
+        )
+
+    assert result is not None and (result.total_tokens, result.error) == (25, False)
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert all(item.get("role") in ("user", "assistant") for item in sent["input"])
+    if counted_input is not None:
+        assert sent["input"] == counted_input

@@ -66,7 +66,9 @@ pub struct InvokeRequestSettings {
     pub custom_llm_provider: BetaProvider,
     pub beta_headers_provider: BetaProvider,
     pub filters_caller_betas: bool,
+    pub keeps_task_budgets_beta_with_a_task_budget: bool,
     pub drops_dangerous_tool_use_beta_without_safeguards: bool,
+    pub adds_interleaved_beta_for_injected_thinking: bool,
     pub extra_allowed_top_level_fields: &'static [&'static str],
     pub context_management_edits: &'static [(&'static str, &'static str)],
 }
@@ -75,7 +77,9 @@ pub const BEDROCK_INVOKE_REQUEST_SETTINGS: InvokeRequestSettings = InvokeRequest
     custom_llm_provider: BetaProvider::Bedrock,
     beta_headers_provider: BetaProvider::Bedrock,
     filters_caller_betas: true,
+    keeps_task_budgets_beta_with_a_task_budget: true,
     drops_dangerous_tool_use_beta_without_safeguards: true,
+    adds_interleaved_beta_for_injected_thinking: false,
     extra_allowed_top_level_fields: &[],
     context_management_edits: &BEDROCK_INVOKE_CONTEXT_MANAGEMENT_EDITS,
 };
@@ -1056,27 +1060,35 @@ mod tests {
         );
     }
 
-    #[test]
-    fn clear_thinking_edit_is_never_forwarded() {
+    #[rstest]
+    #[case::enabled_thinking(
+        MessagesModelCapabilities::default(),
+        json!({"type": "enabled", "budget_tokens": 1024}),
+        json!(["context-management-2025-06-27"])
+    )]
+    #[case::adaptive_thinking(
+        adaptive(),
+        json!({"type": "adaptive"}),
+        json!(["context-management-2025-06-27"])
+    )]
+    fn clear_thinking_edit_is_never_forwarded(
+        #[case] capabilities: MessagesModelCapabilities,
+        #[case] thinking: Value,
+        #[case] betas: Value,
+    ) {
         let wire = transformed(
             hello(
                 "anthropic.claude-sonnet-4-5",
                 json!({"max_tokens": 32000, "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}, {"type": "clear_tool_uses_20250919"}]}}),
             ),
-            MessagesModelCapabilities::default(),
+            capabilities,
         );
         assert_eq!(
             wire["context_management"],
             json!({"edits": [{"type": "clear_tool_uses_20250919"}]})
         );
-        assert_eq!(
-            wire["thinking"],
-            json!({"type": "enabled", "budget_tokens": 1024})
-        );
-        assert_eq!(
-            wire["anthropic_beta"],
-            json!(["context-management-2025-06-27"])
-        );
+        assert_eq!(wire["thinking"], thinking);
+        assert_eq!(wire["anthropic_beta"], betas);
     }
 
     #[rstest]
@@ -1154,14 +1166,19 @@ mod tests {
         json!([
             {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.350.a1b; cc_entrypoint=cli; cch=1a2b3;"},
             {"type": "text", "text": "be terse"},
+            {"type": "text", "text": "x-anthropic-billing-header: private"},
             {"type": "text", "text": "leading"}
         ]),
     )]
-    #[case::billing_prefix_without_claude_code_fields_drops(
+    #[case::leading_billing_prefix_without_claude_code_fields_drops(
         "x-anthropic-billing-header: team=qa",
-        json!([{"type": "text", "text": "be terse"}, {"type": "text", "text": "leading"}]),
+        json!([
+            {"type": "text", "text": "be terse"},
+            {"type": "text", "text": "x-anthropic-billing-header: private"},
+            {"type": "text", "text": "leading"}
+        ]),
     )]
-    fn only_a_claude_code_billing_block_reaches_bedrock(
+    fn only_a_claude_code_billing_block_leads_the_bedrock_system_prompt(
         #[case] billing: &str,
         #[case] expected: Value,
     ) {

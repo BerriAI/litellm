@@ -291,7 +291,8 @@ class VertexAIBatchTransformation:
         cls, response: VertexBatchPredictionResponse
     ) -> BatchRequestCounts | None:
         stats: Final = response.get("completionStats")
-        if not isinstance(stats, Mapping):
+        # Vertex sends {} before it has counted anything, which is unknown, not zero requests.
+        if not isinstance(stats, Mapping) or not stats:
             return None
         completed: Final = _vertex_count(stats, "successfulCount")
         failed: Final = _vertex_count(stats, "failedCount")

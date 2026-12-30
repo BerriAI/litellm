@@ -108,6 +108,8 @@ mod tests {
     #[case::deployment_path("/openai/deployments/gpt/x/chat/completions", Some(Method::POST), true)]
     #[case::google_verb("/v1beta/models/gemini:generateContent", None, true)]
     #[case::google_model_in_body("/v1beta/models/:generateContent", Some(Method::POST), true)]
+    #[case::google_decisions("/v1beta/decisions", Some(Method::POST), true)]
+    #[case::google_decisions_get("/v1beta/decisions", Some(Method::GET), false)]
     #[case::gemini_v1_verb("/v1/models/gemini:streamGenerateContent", Some(Method::POST), true)]
     #[case::gemini_v1_count("/v1/models/gemini:countTokens", Some(Method::POST), true)]
     #[case::path_model_with_newline("/engines/a\nb/chat/completions", Some(Method::POST), true)]

@@ -54,6 +54,7 @@ from litellm.litellm_core_utils import litellm_logging
 from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs
 from litellm.litellm_core_utils.get_litellm_params import stored_control_options
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+from litellm.litellm_core_utils.prompt_templates.common_utils import TOOL_RESULT_PDF_DROPPED_NOTE
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
@@ -14893,6 +14894,33 @@ def test_thinking_false_turns_off_default_thinking_on_openrouter_with_reasoning_
 
 
 @pytest.mark.parametrize(
+    "own_reasoning",
+    [{"reasoning": {"effort": "high"}}, {"extra_body": {"reasoning": {"effort": "high"}}}],
+    ids=["reasoning-param", "extra-body-reasoning"],
+)
+def test_thinking_false_sends_one_effort_to_openrouter_when_the_call_sets_its_own_reasoning(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter, own_reasoning: Mapping[str, object]
+) -> None:
+    model: Final = f"openrouter/anthropic/{thinking_rows[0]}"
+
+    sent: Final = _chat_body_sent(respx_mock, model, None, None, thinking=False, **own_reasoning)
+
+    assert sent["reasoning"] == {"effort": "high"}
+    assert "reasoning_effort" not in sent
+    assert sent == _chat_body_sent(respx_mock, model, None, None, **own_reasoning)
+
+
+def test_thinking_false_still_turns_thinking_off_on_openrouter_when_reasoning_is_empty(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    model: Final = f"openrouter/anthropic/{thinking_rows[0]}"
+
+    sent: Final = _chat_body_sent(respx_mock, model, None, None, thinking=False, reasoning={})
+
+    assert sent["reasoning_effort"] == "none"
+
+
+@pytest.mark.parametrize(
     "row, reasoning_effort", [(1, None), (0, "high")], ids=["model-thinks-only-on-request", "level-set"]
 )
 def test_thinking_false_leaves_openrouter_alone_unless_the_model_thinks_by_default_and_no_level_is_set(
@@ -16119,6 +16147,29 @@ def test_pdf_to_ollama_is_rejected_without_drop_params() -> None:
         litellm.completion(model="ollama_chat/llama3.2", messages=_pdf_messages(), api_base="http://127.0.0.1:9")
 
 
+def _model_without_pdf_input() -> str:
+    return next(
+        name for name, entry in litellm.model_cost.items() if "/" not in name and entry.get("supports_pdf_input") is False
+    )
+
+
+def test_drop_params_drops_a_pdf_a_litellm_proxy_deployment_named_after_a_row_without_pdf_input(
+    respx_mock: respx.MockRouter,
+) -> None:
+    api_base: Final = "http://localhost:12364"
+    _mock_pdf_chat_route(respx_mock, api_base)
+
+    litellm.completion(
+        model=f"litellm_proxy/{_model_without_pdf_input()}",
+        messages=_pdf_messages(),
+        api_base=api_base,
+        api_key="fake_litellm_proxy_key",
+        drop_params=True,
+    )
+
+    assert _sent_messages(respx_mock) == [{"role": "user", "content": [_SUMMARIZE_TEXT_PART]}]
+
+
 def _azure_ai_model_without_pdf_input() -> str:
     return next(
         name
@@ -16152,6 +16203,24 @@ def test_drop_params_drops_a_pdf_a_deployments_base_model_cannot_read(respx_mock
     )
 
     assert _sent_messages(respx_mock) == [{"role": "user", "content": _SUMMARIZE_TEXT_PART["text"]}]
+
+
+def test_drop_params_drops_a_pdf_a_litellm_proxy_deployments_base_model_cannot_read(
+    respx_mock: respx.MockRouter,
+) -> None:
+    api_base: Final = "http://localhost:12365"
+    _mock_pdf_chat_route(respx_mock, api_base)
+
+    litellm.completion(
+        model="litellm_proxy/qa-downstream-group",
+        messages=_pdf_messages(),
+        api_base=api_base,
+        api_key="fake_litellm_proxy_key",
+        model_info={"base_model": _azure_ai_model_without_pdf_input()},
+        drop_params=True,
+    )
+
+    assert _sent_messages(respx_mock) == [{"role": "user", "content": [_SUMMARIZE_TEXT_PART]}]
 
 
 def _azure_ai_model_with_pdf_input() -> str:
@@ -16240,6 +16309,59 @@ def test_drop_params_keeps_a_pdf_an_azure_ai_deployment_declares_it_reads(respx_
     )
 
     assert _sent_messages(respx_mock) == _pdf_messages()
+
+
+_READ_FILE_CALL: Final = {
+    "id": "call_read",
+    "type": "function",
+    "function": {"name": "read_file", "arguments": '{"path": "report.pdf"}'},
+}
+_TOOL_READ_TEXT_PART: Final = {"type": "text", "text": "PDF file read: report.pdf"}
+_DROPPED_PDF_NOTE_PART: Final = {"type": "text", "text": TOOL_RESULT_PDF_DROPPED_NOTE}
+
+
+@pytest.mark.parametrize(
+    "model,model_info",
+    (
+        ("openai/qa-text-only-model", {"supports_pdf_input": False}),
+        ("fireworks_ai/accounts/fireworks/models/qa-text-only-model", None),
+    ),
+    ids=["declared_without_pdf_input", "fireworks_undeclared"],
+)
+@pytest.mark.parametrize(
+    "tool_content,sent_tool_content",
+    (
+        ([_PDF_FILE_PART], [_DROPPED_PDF_NOTE_PART]),
+        ([_TOOL_READ_TEXT_PART, _PDF_FILE_PART], [_TOOL_READ_TEXT_PART, _DROPPED_PDF_NOTE_PART]),
+    ),
+    ids=["pdf_only_result", "text_and_pdf_result"],
+)
+def test_drop_params_leaves_a_note_where_a_tool_result_pdf_was(
+    respx_mock: respx.MockRouter,
+    model: str,
+    model_info: dict[str, object] | None,
+    tool_content: list[dict[str, object]],
+    sent_tool_content: list[dict[str, object]],
+) -> None:
+    api_base: Final = "http://localhost:12358/v1"
+    _mock_pdf_chat_route(respx_mock, api_base)
+
+    litellm.completion(
+        model=model,
+        messages=[
+            {"role": "user", "content": "What does report.pdf say?"},
+            {"role": "assistant", "content": None, "tool_calls": [_READ_FILE_CALL]},
+            {"role": "tool", "tool_call_id": "call_read", "content": tool_content},
+        ],
+        api_base=api_base,
+        api_key="fake_api_key",
+        model_info=model_info,
+        drop_params=True,
+    )
+
+    assert _sent_messages(respx_mock)[2:] == [
+        {"role": "tool", "tool_call_id": "call_read", "content": sent_tool_content}
+    ]
 
 
 @pytest.mark.parametrize("stream", (False, True))
@@ -17041,10 +17163,10 @@ def _if_chain_route(model: str, custom_llm_provider: str | None, text_completion
         return "with_provider_config"
     if custom_llm_provider == "groq":
         return "with_provider_config"
-    if custom_llm_provider == "opencode_go":
+    if custom_llm_provider in ("opencode", "opencode_go"):
         return "with_provider_config"
     if custom_llm_provider == "bedrock_mantle":
-        return "with_provider_config"
+        return "bedrock_mantle"
     if custom_llm_provider == "a2a":
         return "with_provider_config"
     if custom_llm_provider == "gigachat":

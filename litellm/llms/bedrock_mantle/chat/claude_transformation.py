@@ -1,3 +1,5 @@
+from collections.abc import Mapping
+
 from litellm.llms.base_llm.chat.transformation import BaseConfig, ChatCallTarget
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.chat.mantle.transformation import AmazonMantleConfig
@@ -11,8 +13,8 @@ from litellm.llms.bedrock_mantle.messages.transformation import build_mantle_nat
 
 
 class BedrockMantleClaudeChatConfig(BedrockMantleAuthMixin, AmazonMantleConfig):
-    def __init__(self, aws_signer: BaseAWSLLM | None = None) -> None:
-        AmazonMantleConfig.__init__(self)
+    def __init__(self, aws_signer: BaseAWSLLM | None = None, model_info: Mapping[str, object] | None = None) -> None:
+        AmazonMantleConfig.__init__(self, model_info=model_info)
         self._aws_signer = aws_signer or self
 
     @property
@@ -34,7 +36,7 @@ class BedrockMantleClaudeChatConfig(BedrockMantleAuthMixin, AmazonMantleConfig):
         return mantle_chat_call_target(target, type(self).get_config())
 
 
-def bedrock_mantle_chat_config(model: str) -> BaseConfig:
+def bedrock_mantle_chat_config(model: str, model_info: Mapping[str, object] | None = None) -> BaseConfig:
     if is_mantle_claude_model(model):
-        return BedrockMantleClaudeChatConfig()
+        return BedrockMantleClaudeChatConfig(model_info=model_info)
     return BedrockMantleChatConfig()

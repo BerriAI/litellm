@@ -25,6 +25,7 @@ import asyncio
 import json
 import logging
 from datetime import datetime, timedelta
+from itertools import accumulate
 from typing import Final
 
 import pytest
@@ -239,6 +240,47 @@ def test_typical_values_each_land_in_their_own_bucket(boundaries: tuple[float, .
     (point,) = _metrics_by_name(reader)["typical"]
     assert [count for count in point.bucket_counts if count] == [1] * len(typical_values), (
         "values an order of magnitude apart must not share a bucket"
+    )
+
+
+def _interpolated_quantile(quantile: float, bounds: tuple[float, ...], bucket_counts: tuple[int, ...]) -> float:
+    """The quantile a backend reads from bucket counts, assuming values spread evenly inside a bucket."""
+    rank: Final = quantile * sum(bucket_counts)
+    seen_before: Final = (0, *accumulate(bucket_counts))
+    for index, count in enumerate(bucket_counts):
+        if count and seen_before[index] + count >= rank:
+            lower: Final = bounds[index - 1] if index else 0.0
+            return lower + (bounds[index] - lower) * (rank - seen_before[index]) / count
+    return bounds[-1]
+
+
+@pytest.mark.parametrize(
+    ("prompt_sizes", "true_p95"),
+    [
+        ((*range(3000, 4020, 60), 4200, 4400, 4512), 4400),
+        ((*range(900, 1020, 7), 1100, 1150, 1200), 1150),
+        ((*range(50_000, 65_300, 900), 70_000, 75_000, 80_000), 75_000),
+        ((*range(200_000, 260_000, 3500), 280_000, 300_000, 320_000), 300_000),
+    ],
+)
+def test_token_p95_read_from_the_buckets_stays_within_twice_the_true_value(
+    prompt_sizes: tuple[int, ...], true_p95: int
+):
+    reader: Final = InMemoryMetricReader()
+    histogram: Final = create_histogram(
+        MeterProvider(metric_readers=[reader]).get_meter("test"),
+        name="tokens",
+        unit="{token}",
+        description="prompt sizes",
+        boundaries=MetricBuckets.TOKEN_USAGE,
+    )
+    for size in prompt_sizes:
+        histogram.record(size)
+
+    (point,) = _metrics_by_name(reader)["tokens"]
+    estimate: Final = _interpolated_quantile(0.95, tuple(point.explicit_bounds), tuple(point.bucket_counts))
+    assert true_p95 / 2 <= estimate <= true_p95 * 2, (
+        f"p95 read from the buckets is {estimate:.0f} for prompts whose p95 is {true_p95}"
     )
 
 

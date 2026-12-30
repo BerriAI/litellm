@@ -169,3 +169,14 @@ def test_naming_a_requests_trace_id_loads_no_otel_trace_naming_without_the_ignor
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines()[-1] == "False"
+
+
+def test_importing_litellm_leaves_file_locking_unloaded():
+    """filelock 4.3.2 installs a process-wide audit hook when imported, which slows every id() and deepcopy (#62054)."""
+    result: Final = run_child_interpreter(
+        "import json, sys, litellm\nprint(json.dumps('filelock' in sys.modules))\n",
+        env={**os.environ, "LITELLM_DISABLE_LAZY_LOADING": ""},
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.splitlines()[-1]) is False

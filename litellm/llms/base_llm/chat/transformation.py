@@ -48,7 +48,7 @@ class BaseLLMException(Exception):
     def __init__(
         self,
         status_code: int,
-        message: str,
+        message: str | bytes,
         headers: dict | httpx.Headers | None = None,
         request: httpx.Request | None = None,
         response: httpx.Response | None = None,
@@ -57,7 +57,9 @@ class BaseLLMException(Exception):
     ):
         self.status_code = status_code
         self.status_code_is_synthesized = status_code_is_synthesized
-        self.message: str = message
+        self.message: str = (
+            message.decode("utf-8", errors="replace") if isinstance(message, (bytes, bytearray)) else message
+        )
         self.headers = headers
         if request:
             self.request = request
@@ -374,6 +376,15 @@ class BaseConfig(ABC):
         api_base: str | None = None,
     ) -> dict:
         pass
+
+    def validate_extra_body(
+        self,
+        extra_body: Mapping[str, object],
+        headers: Mapping[str, object],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+    ) -> None:
+        return None
 
     def transform_extra_body(
         self,

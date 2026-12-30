@@ -32,13 +32,19 @@ ROOT: Final = "/v1/change_requests"
 REDACTED: Final = "REDACTED_BY_LITELM"
 SALT: Final = "change-request-contract"
 CONFIGURED_AGENT: Final = "configuration-only"
-Site: TypeAlias = Literal["on", "deny", "strict", "off", "absent", "unreadable", "keyless"]
+Site: TypeAlias = Literal[
+    "on", "deny", "strict", "off", "absent", "unreadable", "keyless", "alerting", "decisions_only", "unreachable"
+]
 Row: TypeAlias = Mapping[str, JsonValue]
 _ROW: Final = TypeAdapter(dict[str, JsonValue])
 
-_SWITCH: Final = "LITELLM_ENABLE_AGENT_CHANGE_REQUESTS"
-_SWITCHES: Final[Mapping[Site, str]] = MappingProxyType(
-    {"on": "true", "deny": "true", "strict": "true", "off": "false", "unreadable": "unreadable", "keyless": "true"}
+_SWITCHES: Final[Mapping[Site, bool | str]] = MappingProxyType({"off": False, "unreadable": "unreadable"})
+_ALERTING: Final[Mapping[Site, Mapping[str, JsonValue]]] = MappingProxyType(
+    {
+        "alerting": {"alerting": ["webhook"]},
+        "decisions_only": {"alerting": ["webhook"], "alert_types": ["agent_change_decided"]},
+        "unreachable": {"alerting": ["webhook"]},
+    }
 )
 _SALTS: Final[Mapping[Site, str]] = MappingProxyType({"keyless": ""})
 _TABLES: Final = MappingProxyType(
@@ -94,6 +100,7 @@ class Fleet:
     relay: StatementFaultRelay
     relayed: str
     peer: Wire
+    alerts: Wire
     cleanups: ExitStack
     running: dict[Site, Gateway] = field(default_factory=dict)
 
@@ -122,6 +129,8 @@ class Fleet:
                     "general_settings": {
                         **object_value(source["general_settings"]),
                         **({"agent_access_default_deny": True} if site == "deny" else {}),
+                        **({} if site == "absent" else {"enable_change_requests": _SWITCHES.get(site, True)}),
+                        **_ALERTING.get(site, {}),
                     },
                     "litellm_settings": {
                         **object_value(source["litellm_settings"]),
@@ -137,12 +146,17 @@ class Fleet:
                 **self.cache,
                 "DATABASE_URL": self.relayed if site == "on" else self.database,
                 "LITELLM_SALT_KEY": _SALTS.get(site, SALT),
-                **({_SWITCH: _SWITCHES[site]} if site in _SWITCHES else {}),
+                **({"WEBHOOK_URL": f"{self.alerts.url}/{site}"} if site in _ALERTING else {}),
             },
             config=config,
-            remove_environment=("DATABASE_URL_READ_REPLICA", "DIRECT_URL", _SWITCH),
+            remove_environment=("DATABASE_URL_READ_REPLICA", "DIRECT_URL"),
             database_setup=MIGRATE_DEPLOY,
         )
+
+
+def _alert_receiver(request: Request) -> Reply:
+    """Takes every alert, except that it hangs up on the site whose receiver is down."""
+    return Reply(drop_connection=request.target == "/unreachable")
 
 
 @contextmanager
@@ -151,10 +165,11 @@ def fleet(shared: Gateway, directory: Path) -> Iterator[Fleet]:
         private_state(directory, os.environ) as state,
         statement_fault_relay(state.database_url) as (relay, relayed),
         wire_server(_peer) as peer,
+        wire_server(_alert_receiver) as alerts,
         ExitStack() as cleanups,
     ):
         cache: Final = {name: state.environment[name] for name in ("REDIS_HOST", "REDIS_PORT")}
-        booted: Final = Fleet(shared, directory, state.database_url, cache, relay, relayed, peer, cleanups)
+        booted: Final = Fleet(shared, directory, state.database_url, cache, relay, relayed, peer, alerts, cleanups)
         booted.at("on")
         booted.at("strict")  # setup saves go here, so that the proxy under test sees only the request
         yield booted

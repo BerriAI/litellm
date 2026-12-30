@@ -745,6 +745,7 @@ class TokenCounterResponse(BaseModel, frozen=True):
 class AnthropicErrorBody(BaseModel):
     type: str
     message: str
+    litellm_error_type: str | None = None
 
 
 class AnthropicErrorEvent(BaseModel):

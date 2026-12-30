@@ -12,7 +12,7 @@ from mcp import ClientSession, MCPError
 from mcp.server.context import ServerRequestContext
 from mcp.server.session import ServerSession
 from mcp.server.subscriptions import ListenHandler
-from mcp.shared.subscriptions import PromptsListChanged, ToolsListChanged
+from mcp.shared.subscriptions import SUBSCRIPTION_ID_META_KEY, PromptsListChanged, ToolsListChanged
 from mcp.types import (
     INVALID_REQUEST,
     REQUEST_TIMEOUT,
@@ -199,6 +199,55 @@ async def test_listener_limits_release_capacity_after_cancellation(second_owner:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("exit_signal", ["SIGTERM", "SIGINT"])
+async def test_subscription_closes_with_its_result_when_the_proxy_gets_an_exit_signal(
+    monkeypatch: pytest.MonkeyPatch, exit_signal: str
+) -> None:
+    import signal
+    from contextlib import asynccontextmanager
+
+    from uvicorn import Config
+    from uvicorn import Server as UvicornServer
+
+    from litellm.proxy.mcp_server import server
+    from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+
+    listening: Final = asyncio.Event()
+
+    async def listen(*_args: object) -> None:
+        listening.set()
+        await asyncio.Event().wait()
+
+    @asynccontextmanager
+    async def authorized(_ctx: ServerRequestContext):
+        yield SimpleNamespace(owner="alice")
+
+    monkeypatch.setattr(server.subscriptions, "listen", listen)
+    monkeypatch.setattr(server, "_subscription_authorization", authorized)
+    uvicorn_server: Final = UvicornServer(Config("unused:app"))
+    original_sigterm: Final = signal.signal(signal.SIGTERM, uvicorn_server.handle_exit)
+    original_sigint: Final = signal.signal(signal.SIGINT, uvicorn_server.handle_exit)
+    GracefulShutdownManager.reset()
+    try:
+        with GracefulShutdownManager.drain_sse_responses_on_exit_signal():
+            subscription: Final = asyncio.create_task(
+                server.listen_subscriptions(
+                    context(Mock(spec=ServerSession)),
+                    SubscriptionsListenRequestParams(notifications=SubscriptionFilter(tools_list_changed=True)),
+                )
+            )
+            await asyncio.wait_for(listening.wait(), timeout=5)
+            signal.raise_signal(getattr(signal, exit_signal))
+            result: Final = await asyncio.wait_for(subscription, timeout=5)
+    finally:
+        signal.signal(signal.SIGTERM, original_sigterm)
+        signal.signal(signal.SIGINT, original_sigint)
+        GracefulShutdownManager.reset()
+
+    assert result.meta == {SUBSCRIPTION_ID_META_KEY: "listener"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("proxy_mode", [False, True])
 async def test_subscription_requires_a_supported_http_gateway_route(proxy_mode: bool) -> None:
     from litellm.proxy.mcp_server import server
@@ -375,6 +424,19 @@ async def test_legacy_initialization_waiters_are_session_local_and_released_on_f
     await waiter
     async with service.initializing(first) as restarted:
         assert restarted
+
+
+@pytest.mark.asyncio
+async def test_legacy_list_stops_waiting_for_initialization_at_the_listing_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    initialization_began: Final = asyncio.get_running_loop().time() - subscriptions.MCP_TOOL_LISTING_TIMEOUT
+    monkeypatch.setattr(subscriptions.anyio, "current_time", lambda: initialization_began)
+    service: Final = subscriptions.GatewaySubscriptions()
+    session: Final = context(Mock(spec=ServerSession), "2025-11-25")
+    async with service.initializing(session) as started:
+        assert started
+        await asyncio.wait_for(service.wait_initialized(session), timeout=5)
 
 
 @pytest.mark.asyncio
@@ -1429,6 +1491,85 @@ async def test_only_a_lost_upstream_of_a_legacy_client_leaves_sibling_relays_run
     finally:
         listener.cancel()
         await asyncio.gather(listener, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("other_upstream", "second_session_listens"),
+    [(_refuse_connection, True), (None, False)],
+)
+async def test_a_legacy_listener_that_lost_an_upstream_yields_its_caller_slot_to_a_new_session(
+    monkeypatch: pytest.MonkeyPatch,
+    other_upstream: Callable[..., Awaitable[None]] | None,
+    second_session_listens: bool,
+) -> None:
+    monkeypatch.setattr(
+        "litellm.proxy.mcp_server.operations.GatewayOperations",
+        lambda: _ListingGateway(result=ListToolsResult(tools=[])),
+    )
+    held: Final[list[asyncio.Event]] = []
+
+    async def hold_upstream(connected: Callable[[Mock], Awaitable[None]], **_: object) -> None:
+        upstream: Final = Mock(spec=ClientSession)
+        upstream.server_capabilities = ServerCapabilities(tools=ToolsCapability(list_changed=True))
+        upstream.protocol_version = "2025-11-25"
+        upstream.send_ping = AsyncMock()
+        closed: Final = asyncio.Event()
+        held.append(closed)
+        try:
+            await connected(upstream)
+        finally:
+            closed.set()
+
+    def target(server_id: str, run_with_session: Callable[..., Awaitable[None]]) -> subscriptions.SubscriptionTarget:
+        client: Final = Mock(spec=MCPClient)
+        client.run_with_session = AsyncMock(side_effect=run_with_session)
+        server: Final = MCPServer(server_id=server_id, name=server_id, url="http://localhost/mcp", transport="http")
+        return subscriptions.SubscriptionTarget(server, client, "synthetic-fingerprint")
+
+    targets: Final = (target("other", other_upstream or hold_upstream), target("healthy", hold_upstream))
+
+    async def resolve(_: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
+        return targets
+
+    service: Final = subscriptions.GatewaySubscriptions(max_per_caller=1, resolve_targets=resolve)
+    caller: Final = OperationContext(_caller=UserAPIKeyAuth(user_id="alice"))
+    authorize: Final = AsyncMock(return_value=caller)
+
+    def open_session() -> asyncio.Task[None]:
+        session: Final = Mock(spec=ServerSession)
+        session.client_params = Mock()
+        return asyncio.create_task(
+            service.legacy_session(
+                context(session, "2025-11-25"),
+                subscriptions.SubscriptionAuthorization(caller, authorize, lambda *_: "alice"),
+            )
+        )
+
+    relays_per_session: Final = 1 if other_upstream else 2
+    dropped: Final = open_session()
+    second: asyncio.Task[None] | None = None
+    try:
+        async with asyncio.timeout(1):
+            while len(held) < relays_per_session:
+                await asyncio.sleep(0)
+        second = open_session()
+        if second_session_listens:
+            async with asyncio.timeout(1):
+                while len(held) < 2 * relays_per_session:
+                    await asyncio.sleep(0)
+                await held[0].wait()
+            assert not (await asyncio.wait({second}, timeout=0.05))[0]
+            assert not held[-1].is_set()
+        else:
+            with pytest.raises(MCPError, match="Caller subscription limit reached"):
+                await asyncio.wait_for(second, 1)
+            assert not any(closed.is_set() for closed in held)
+    finally:
+        for task in (dropped, second):
+            if task is not None:
+                task.cancel()
+        await asyncio.gather(*(task for task in (dropped, second) if task is not None), return_exceptions=True)
 
 
 async def _offer_no_notifications(connected: Callable[[Mock], Awaitable[None]], **_: object) -> None:

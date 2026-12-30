@@ -297,6 +297,22 @@ def _inference_roles(
     )
 
 
+_BRIDGED_CHAT_ROLES: Final = frozenset({"system", "developer", "user", "assistant", "tool"})
+
+
+def _lenient_chat_request_parts(
+    messages: Sequence[AllMessageValues], system: object, tools: Sequence[Mapping[str, object]] | None
+) -> ResponsesCountRequestParts:
+    input_items, instructions = OpenAICountTokensConfig.messages_to_responses_input(
+        [dict(message) for message in messages]
+    )
+    return OpenAICountTokensConfig.count_request_parts(
+        input_items,
+        instructions if instructions is not None else LiteLLMAnthropicToResponsesAPIAdapter.system_instructions(system),
+        tools,
+    )
+
+
 def _bridged_chat_request_parts(
     model: str,
     messages: Sequence[AllMessageValues],
@@ -308,17 +324,26 @@ def _bridged_chat_request_parts(
         LiteLLMResponsesTransformationHandler,
         replays_responses_history,
     )
+    from litellm.utils import cleanup_none_field_in_message
 
-    input_items, instructions = (
-        LiteLLMResponsesTransformationHandler().convert_chat_completion_messages_to_responses_api(
-            list(_inference_roles(messages, model, request_params)),
-            drop_params=True,
-            target_trims_breakpoints=drops_unsupported_params(request_params.get("drop_params")),
-            preserve_system_instructions=_chat_bridge_keeps_system_in_instructions(request_params),
-            include_namespace=True,
-            replay_openai_history=replays_responses_history(LlmProviders.OPENAI.value),
-        )
+    if any(message["role"] not in _BRIDGED_CHAT_ROLES for message in messages):
+        return _lenient_chat_request_parts(messages, system, tools)
+    sent_messages: Final = (
+        structured_messages_from_response([cleanup_none_field_in_message(message) for message in messages]) or messages
     )
+    try:
+        input_items, instructions = (
+            LiteLLMResponsesTransformationHandler().convert_chat_completion_messages_to_responses_api(
+                list(_inference_roles(sent_messages, model, request_params)),
+                drop_params=True,
+                target_trims_breakpoints=drops_unsupported_params(request_params.get("drop_params")),
+                preserve_system_instructions=_chat_bridge_keeps_system_in_instructions(request_params),
+                include_namespace=True,
+                replay_openai_history=replays_responses_history(LlmProviders.OPENAI.value),
+            )
+        )
+    except ValueError:
+        return _lenient_chat_request_parts(messages, system, tools)
     sends_system: Final = any(message["role"] in ("system", "developer") for message in messages)
     return OpenAICountTokensConfig.count_request_parts(
         input_items,

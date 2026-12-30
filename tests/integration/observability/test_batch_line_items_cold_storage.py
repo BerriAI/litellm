@@ -674,7 +674,7 @@ def test_a_batch_created_with_a_jwt_and_no_key_gets_its_lines_with_request_and_r
         'SELECT api_key, created_by FROM "LiteLLM_ManagedObjectTable" WHERE unified_object_id = %s',
         (batch.batch_id,),
         database_url=rig.database_url,
-    ) == [{"api_key": None, "created_by": subject}]
+    ) == [{"api_key": f"jwt-session-{subject}", "created_by": subject}]
     assert [(record["custom_id"], record["request"], record["response"]) for record in records] == [
         ("jwt-1", lines.inputs[0], lines.outputs[0])
     ]
