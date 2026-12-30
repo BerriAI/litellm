@@ -1122,16 +1122,24 @@ async fn apply(
     {
         return Ok(());
     }
-    if let Err(error) = store.increment_many(pending).await {
-        if store.has_redis() {
-            store.charge_memory(pending).await;
-            if is_unavailable(&error) {
-                return Ok(());
-            }
+    let mut refused = Vec::new();
+    let mut failure = None;
+    for (charge, outcome) in pending.iter().zip(store.increment_each(pending).await) {
+        if let Err(error) = outcome {
+            refused.push(charge.clone());
+            failure.get_or_insert(error);
         }
-        return Err(store_failure(error));
     }
-    Ok(())
+    let Some(error) = failure else {
+        return Ok(());
+    };
+    if store.has_redis() {
+        store.charge_memory(&refused).await;
+        if is_unavailable(&error) {
+            return Ok(());
+        }
+    }
+    Err(store_failure(error))
 }
 
 fn is_unavailable(error: &litellm_redis_store::Error) -> bool {

@@ -676,10 +676,11 @@ async fn a_pipeline_that_partly_fails_charges_each_counter_in_memory_once() {
         (refused.clone(), Number::Float(2.0)),
     ];
 
-    let outcome = store.increment_many(&charges).await;
-    store.charge_memory(&charges).await;
+    let outcomes = store.increment_each(&charges).await;
+    store.charge_memory(&charges[1..]).await;
 
-    assert!(outcome.is_err());
+    assert!(outcomes[0].is_ok());
+    assert!(outcomes[1].is_err());
     assert_eq!(store.get_local(&landed).unwrap(), Some(Number::Float(3.0)));
     assert_eq!(store.get_local(&refused).unwrap(), Some(Number::Float(3.0)));
 }

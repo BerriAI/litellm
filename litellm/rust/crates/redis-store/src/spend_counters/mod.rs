@@ -243,12 +243,21 @@ impl SpendCounters {
     }
 
     /// `run_spend_counter_pipeline`: every increment in one round trip, totals in order. The caller
-    /// decides what a failure means for counters whose increment may or may not have landed, and
-    /// memory takes the totals only when every increment lands.
+    /// decides what a failure means for counters whose increment may or may not have landed.
     pub async fn increment_many(
         &self,
         increments: &[(SpendCounter, Number)],
     ) -> Result<Vec<Number>, Error> {
+        self.increment_each(increments).await.into_iter().collect()
+    }
+
+    /// Every increment in one round trip, each with its own outcome, in order. Memory takes the
+    /// total of each increment that landed, so a caller that keeps a failed charge in memory
+    /// passes `charge_memory` only the ones that failed.
+    pub async fn increment_each(
+        &self,
+        increments: &[(SpendCounter, Number)],
+    ) -> Vec<Result<Number, Error>> {
         let Some(remote) = self.cache.redis().get() else {
             let counters: Vec<SpendCounter> = increments.iter().map(|(c, _)| c.clone()).collect();
             let _seeding = self.lock_seeds(&counters).await;
@@ -265,15 +274,12 @@ impl SpendCounters {
                 Some(Expiry::Refresh(self.ttl(counter, remote.default_ttl))),
             ))
         });
-        let totals = Declared::all(totals.collect::<Vec<_>>())
-            .await
-            .into_iter()
-            .collect::<Result<Vec<f64>, _>>()?;
+        let totals = Declared::all(totals.collect::<Vec<_>>()).await;
         increments
             .iter()
             .zip(totals)
             .map(|((counter, _), total)| {
-                let total = Number::Float(total);
+                let total = Number::Float(total?);
                 self.cache
                     .memory()
                     .set(&counter.stored_key(), total, None)?;
