@@ -2065,6 +2065,27 @@ def is_bedrock_responses_project_access_denial(error: Exception) -> bool:
     )
 
 
+def without_param_bedrock_responses_rejected(
+    error: Exception, optional_params: Mapping[str, object], *, drop_params: bool
+) -> Mapping[str, object] | None:
+    """A bridged chat request without the one param bedrock-runtime's Responses API answered 400 for and Converse
+    served: a ``service_tier`` the model lacks, which Converse callers drop with ``drop_params``, or the ``strict``
+    flag on a tool schema OpenAI's strict mode refuses, which Converse never sent for these models."""
+    if getattr(error, "status_code", None) != 400:
+        return None
+    message: Final = str(error)
+    tier: Final = optional_params.get("service_tier")
+    if (
+        drop_params
+        and isinstance(tier, str)
+        and f"'{tier}' is not supported for 'service_tier' on this model" in message
+    ):
+        return {key: value for key, value in optional_params.items() if key != "service_tier"}
+    if "invalid_function_parameters" in message:
+        return _without_strict_tools(optional_params, supports_strict_tools=True)
+    return None
+
+
 DROP_DISABLED_REASONING_EFFORT_WARNING: Final = (
     "Dropping %s=%r for Bedrock model=%r (drop_params=True) because the model map marks that level unsupported. "
     "Send a level the model supports."
