@@ -41,6 +41,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
     client_pricing_fields_stripped_for,
     client_pricing_metadata_fields_stripped_for,
+    key_and_team_logging_fields,
     metadata_variable_name_for_route,
     normalized_metadata_object,
     without_client_message_redaction_opt_outs,
@@ -57,6 +58,7 @@ from litellm.utils import aresolve_api_key_secret_reference
 if TYPE_CHECKING:
     from prisma import types as prisma_types
 
+    from litellm.proxy.proxy_server import ProxyConfig
     from litellm.router import Router
 
 BatchEndpoint: TypeAlias = Literal["/v1/chat/completions", "/v1/embeddings", "/v1/completions", "/v1/responses"]
@@ -514,6 +516,7 @@ class LiteLLMExecutedBatchRunner:
         batches: ManagedBatchRepository,
         proxy_logging_obj: ProxyLogging,
         general_settings: Mapping[str, object],
+        proxy_config: "ProxyConfig",
         concurrency: int = LITELLM_EXECUTED_BATCH_CONCURRENCY,
         heartbeat_seconds: float = _HEARTBEAT_SECONDS,
         completion_window_seconds: float = _COMPLETION_WINDOW_SECONDS,
@@ -526,6 +529,7 @@ class LiteLLMExecutedBatchRunner:
         self.batches = batches
         self.proxy_logging_obj = proxy_logging_obj
         self.general_settings = general_settings
+        self.proxy_config = proxy_config
         self.concurrency = concurrency
         self.heartbeat_seconds = heartbeat_seconds
         self.completion_window_seconds = completion_window_seconds
@@ -746,6 +750,7 @@ class LiteLLMExecutedBatchRunner:
                 **_without_proxy_owned_metadata(body),
                 "model": run.model,
                 **self._proxy_metadata(run, body),
+                **key_and_team_logging_fields(user_api_key_dict=run.user_api_key_dict, proxy_config=self.proxy_config),
                 "disable_fallbacks": True,
             }
         )

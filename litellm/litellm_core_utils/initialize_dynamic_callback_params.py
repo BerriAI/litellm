@@ -1,3 +1,4 @@
+import functools
 import re
 from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
@@ -7,6 +8,7 @@ from typing import Final
 
 from pydantic import TypeAdapter
 
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.utils import (
     ARIZE_OTLP_PROTOCOLS,
     BAGGAGE_METADATA_KEYS_VAR,
@@ -18,7 +20,11 @@ from litellm.types.utils import (
     StandardCallbackDynamicParams,
 )
 
-_CLIENT_CALLBACK_METADATA_SLOTS: Final[tuple[str, ...]] = ("litellm_metadata", "metadata")
+CLIENT_CALLBACK_METADATA_PATHS: Final[tuple[tuple[str, ...], ...]] = (
+    ("litellm_params", "metadata"),
+    ("litellm_metadata",),
+    ("metadata",),
+)
 _CALLBACK_NAMES: Final = TypeAdapter(tuple[object, ...])
 _inherited_message_logging_disabled: Final[ContextVar[bool]] = ContextVar(
     "inherited_message_logging_disabled", default=False
@@ -34,18 +40,25 @@ def inherit_message_logging_privacy(disabled: bool) -> Generator[None]:
         _inherited_message_logging_disabled.reset(token)
 
 
+def _dict_object(value: object) -> Mapping[str, object] | None:
+    mapping: Final = as_str_mapping(value)
+    return mapping if isinstance(mapping, dict) else None
+
+
+def _dict_entry(value: object, key: str) -> object:
+    entries: Final = _dict_object(value)
+    return None if entries is None else entries.get(key)
+
+
+def dict_at_path(fields: Mapping[str, object], path: tuple[str, ...]) -> Mapping[str, object] | None:
+    return _dict_object(functools.reduce(_dict_entry, path[1:], fields.get(path[0])))
+
+
 def iter_client_callback_metadata_dicts(
     kwargs: Mapping[str, object],
 ) -> Iterator[tuple[str, dict[str, object]]]:
-    litellm_params: Final = kwargs.get("litellm_params")
-    if isinstance(litellm_params, dict):
-        nested: Final = litellm_params.get("metadata")
-        if isinstance(nested, dict):
-            yield "litellm_params.metadata", nested
-    for key in _CLIENT_CALLBACK_METADATA_SLOTS:
-        candidate = kwargs.get(key)
-        if isinstance(candidate, dict):
-            yield key, candidate
+    slots: Final = ((".".join(path), dict_at_path(kwargs, path)) for path in CLIENT_CALLBACK_METADATA_PATHS)
+    yield from ((label, metadata) for label, metadata in slots if isinstance(metadata, dict))
 
 
 def is_callback_env_reference(value: object) -> bool:

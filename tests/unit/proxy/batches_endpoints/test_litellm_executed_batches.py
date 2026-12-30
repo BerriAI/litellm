@@ -23,7 +23,9 @@ from litellm.integrations.code_interpreter_interception.handler import _SANDBOX_
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.custom_logger_registry import CustomLoggerRegistry
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
+from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.batches_endpoints import litellm_executed_batches
 from litellm.proxy.batches_endpoints.litellm_executed_batches import (
@@ -46,6 +48,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     is_base64_encoded_unified_file_id,
     is_litellm_executed_batch,
 )
+from litellm.proxy.proxy_server import ProxyConfig
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.managed_batch_repository import ManagedBatchRepository
 from litellm.router import Router
@@ -426,6 +429,7 @@ def make_runner(
     completion_window_seconds: float = 24 * 60 * 60,
     user: UserAPIKeyAuth | None = None,
     cache_partition: str | None = None,
+    proxy_config: ProxyConfig | None = None,
 ) -> Harness:
     store = store_factory({INPUT_FILE_ID: managed_input_file()} if files is None else files)
     router = FakeRouter()
@@ -443,6 +447,7 @@ def make_runner(
         batches=ManagedBatchRepository(prisma),
         proxy_logging_obj=MagicMock(spec=ProxyLogging),
         general_settings=general_settings,
+        proxy_config=ProxyConfig() if proxy_config is None else proxy_config,
         concurrency=concurrency,
         heartbeat_seconds=heartbeat_seconds,
         completion_window_seconds=completion_window_seconds,
@@ -1583,6 +1588,95 @@ async def test_a_no_log_row_reaches_the_router_without_an_opt_out_even_when_the_
     assert kwargs["no-log"] is True
     assert "turn_off_message_logging" not in kwargs
     assert (as_str_mapping(claimed.get("headers")) or {}) == {}
+
+
+def logging_that_redacts() -> list[dict[str, object]]:
+    return [
+        {"callback_name": "langfuse", "callback_type": "failure", "callback_vars": {"turn_off_message_logging": "true"}}
+    ]
+
+
+@pytest.mark.parametrize("endpoint", tuple(UPSTREAM_ENDPOINTS))
+@pytest.mark.parametrize("settings_owner", ["metadata", "team_metadata"], ids=["key-logging", "team-logging"])
+async def test_rows_log_redacted_when_the_key_or_team_logging_settings_turn_redaction_on(
+    endpoint: BatchEndpoint, settings_owner: str, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call_log: Final = CallLog()
+    monkeypatch.setattr(litellm, "callbacks", [call_log])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    user: Final = UserAPIKeyAuth.model_validate(
+        {"api_key": "batch-key", "team_id": "team-1", settings_owner: {"logging": logging_that_redacts()}}
+    )
+
+    rows: Final = await run_rows_through_a_router((prompt_body(endpoint, "private prompt"),), call_log, endpoint, user)
+
+    assert rows.logged_message_contents() == [REDACTED_BY_LITELLM]
+
+
+@pytest.mark.parametrize("endpoint", tuple(OPT_OUTS_BY_ENDPOINT))
+async def test_team_logging_redaction_wins_over_a_row_opt_out_even_for_a_key_allowed_to_opt_out(
+    endpoint: BatchEndpoint, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call_log: Final = CallLog()
+    monkeypatch.setattr(litellm, "callbacks", [call_log])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    field_opt_outs: Final = {
+        name: opt_out for name, opt_out in OPT_OUTS_BY_ENDPOINT[endpoint].items() if name != "litellm-metadata-header"
+    }
+    bodies: Final = tuple(
+        {**prompt_body(endpoint, f"prompt that opts out with {name}"), **opt_out}
+        for name, opt_out in field_opt_outs.items()
+    )
+    user: Final = UserAPIKeyAuth(
+        api_key="batch-key",
+        team_id="team-1",
+        metadata={"allow_client_message_redaction_opt_out": True},
+        team_metadata={"logging": logging_that_redacts()},
+    )
+
+    rows: Final = await run_rows_through_a_router(bodies, call_log, endpoint, user, ALLOW_CLIENT_SIDE_CREDENTIALS)
+
+    assert rows.logged_message_contents() == [REDACTED_BY_LITELLM] * len(bodies)
+
+
+class SilencedLog(CallLog):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("disabled_callbacks", "fires"), [(["batch-silenced-log"], False), ([], True)], ids=["disabled", "kept"]
+)
+async def test_a_callback_the_key_disabled_does_not_fire_on_its_batch_rows(
+    disabled_callbacks: list[str], fires: bool, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    monkeypatch.setitem(CustomLoggerRegistry.CALLBACK_CLASS_STR_TO_CLASS_TYPE, "batch-silenced-log", SilencedLog)
+    silenced: Final = SilencedLog()
+    call_log: Final = CallLog()
+    monkeypatch.setattr(litellm, "callbacks", [silenced, call_log])
+    user: Final = UserAPIKeyAuth(api_key="batch-key", metadata={"litellm_disabled_callbacks": disabled_callbacks})
+
+    await run_rows_through_a_router((prompt_body(CHAT_ENDPOINT, "hi"),), call_log, CHAT_ENDPOINT, user)
+
+    assert silenced.logged.qsize() == (1 if fires else 0)
+
+
+class UnreadableTeamConfig(ProxyConfig):
+    def load_team_config(self, team_id: str) -> dict[str, object]:
+        raise RuntimeError("the team settings store is unreachable")
+
+
+async def test_a_row_whose_logging_settings_cannot_load_fails_before_reaching_the_provider() -> None:
+    harness: Final = make_runner(
+        content=jsonl(chat_row("row-1", "hi")),
+        user=UserAPIKeyAuth(api_key="batch-key", team_id="team-1"),
+        proxy_config=UnreadableTeamConfig(),
+    )
+
+    _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
+    assert harness.router.acompletion.await_count == 0
 
 
 async def test_responses_row_cannot_claim_another_keys_semantic_cache_scope() -> None:
