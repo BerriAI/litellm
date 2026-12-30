@@ -61,7 +61,7 @@ class Directory:
         identity: Final = int(message["messageID"])
         operation: Final = message["protocolOp"]
         if operation.getName() == "bindRequest":
-            return (_message(identity, "bindResponse", _succeeded(BindResponse())),)
+            return (_message(identity, "bindResponse", _succeeded(BindResponse)),)
         if operation.getName() != "searchRequest":
             return ()
         return (
@@ -69,7 +69,7 @@ class Directory:
                 _message(identity, "searchResEntry", _entry(dn, attributes))
                 for dn, attributes in self._entries(str(operation.getComponent()["baseObject"]))
             ),
-            _message(identity, "searchResDone", _succeeded(SearchResultDone())),
+            _message(identity, "searchResDone", _succeeded(SearchResultDone)),
         )
 
 
@@ -80,7 +80,8 @@ def _message(identity: int, name: str, operation: BindResponse | SearchResultEnt
     return encoder.encode(message)
 
 
-def _succeeded(result: BindResponse | SearchResultDone) -> BindResponse | SearchResultDone:
+def _succeeded(response: type[BindResponse | SearchResultDone]) -> BindResponse | SearchResultDone:
+    result: Final = response()
     result["resultCode"] = ResultCode("success")
     result["matchedDN"] = LDAPDN("")
     result["diagnosticMessage"] = LDAPString("")
