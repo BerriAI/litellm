@@ -316,13 +316,14 @@ def _answer_and_record(sent_urls: list[str]) -> Callable[[httpx.Request], httpx.
 
 
 # On 2026-12-30 Vertex AI answered 400 "Publisher model 'xai/<id>' in region 'us-central1' is only available via
-# global endpoint." for the grok rows, which list supported_regions ["global", "us"], and 200 on global and us
+# global endpoint." for the grok rows, 200 on global, and 200 on us for every one but grok-4.3, which answered 404 there
 @pytest.mark.usefixtures("local_model_cost_map")
 @pytest.mark.parametrize(
     ("model", "vertex_location", "sent_location"),
     [
-        ("xai/grok-4.20-non-reasoning", None, "global"),
-        ("xai/grok-4.20-reasoning", "us", "us"),
+        ("xai/grok-4.20-non-reasoning", None, "us"),
+        ("xai/grok-4.3", None, "global"),
+        ("xai/grok-4.6", "global", "global"),
         ("xai/grok-4.3", "europe-west4", "europe-west4"),
         ("xai/grok-4.1-fast-reasoning", None, "us-central1"),
     ],
