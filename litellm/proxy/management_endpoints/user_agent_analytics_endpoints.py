@@ -152,18 +152,22 @@ _NOT_A_PERSON: Final = (
     "dts.user_id ~ '^key:(hashed-jwt-)?[0-9a-f]{64}$'"
     " OR dts.api_key = encode(sha256(convert_to(substr(dts.user_id, 5), 'UTF8')), 'hex'))"
 )
-_NOT_A_VIRTUAL_KEY: Final = f"""
-    dts.api_key <> '{LITELLM_PROXY_MASTER_KEY_ALIAS}'
-    AND NOT EXISTS (SELECT 1 FROM "LiteLLM_VerificationToken" vt WHERE vt.token = dts.api_key)
-    AND NOT EXISTS (SELECT 1 FROM "LiteLLM_DeletedVerificationToken" vt WHERE vt.token = dts.api_key)
-"""
 
 
-def _usage_by_person(rollup: str, where_clause: str, not_a_virtual_key: str = _NOT_A_VIRTUAL_KEY) -> str:
+def _other_keys(rollup: str, where_clause: str) -> str:
+    """The keys of people who signed in without a virtual key, for ``_usage_by_person``."""
+    return f"""other_keys AS (
+            SELECT dts.api_key FROM "{rollup}" dts {where_clause} AND dts.api_key <> '{LITELLM_PROXY_MASTER_KEY_ALIAS}'
+            EXCEPT SELECT token FROM "LiteLLM_VerificationToken"
+            EXCEPT SELECT token FROM "LiteLLM_DeletedVerificationToken"
+        )"""
+
+
+def _usage_by_person(rollup: str, where_clause: str) -> str:
     """Usage on a virtual key is its owner's, whoever sent it, and nobody's once the key is deleted.
 
-    Only usage without a virtual key is the stored user's. A tag row has none when an older release wrote it or when
-    several users shared its key.
+    Only usage on ``other_keys`` is the stored user's. A tag row has none when an older release wrote it or when several
+    users shared its key.
     """
     return f"""
         SELECT vt.user_id AS person, dts.*
@@ -173,7 +177,8 @@ def _usage_by_person(rollup: str, where_clause: str, not_a_virtual_key: str = _N
         UNION ALL
         SELECT dts.user_id AS person, dts.*
         FROM "{rollup}" dts
-        {where_clause} AND dts.user_id <> '' AND NOT ({_NOT_A_PERSON}) AND {not_a_virtual_key}
+        JOIN other_keys ON other_keys.api_key = dts.api_key
+        {where_clause} AND dts.user_id <> '' AND NOT ({_NOT_A_PERSON})
     """
 
 
@@ -308,6 +313,7 @@ async def get_daily_active_users(
             params.append(f"%{tag_filter}%")
 
         sql_query: Final = f"""
+        WITH {_other_keys("LiteLLM_DailyTagSpend", where_clause)}
         SELECT 
             usage.tag,
             usage.date,
@@ -404,7 +410,8 @@ async def get_weekly_active_users(
 
         # Use window function to group by weeks with clear week numbering
         sql_query: Final = f"""
-        WITH weekly_data AS (
+        WITH {_other_keys("LiteLLM_DailyTagSpend", where_clause)},
+        weekly_data AS (
             SELECT 
                 usage.tag,
                 usage.date,
@@ -523,7 +530,8 @@ async def get_monthly_active_users(
 
         # Use window function to group by months (30-day periods) with clear month numbering
         sql_query: Final = f"""
-        WITH monthly_data AS (
+        WITH {_other_keys("LiteLLM_DailyTagSpend", where_clause)},
+        monthly_data AS (
             SELECT 
                 usage.tag,
                 usage.date,
@@ -631,6 +639,7 @@ async def get_tag_summary(
             params.append(f"%{tag_filter}%")
 
         sql_query: Final = f"""
+        WITH {_other_keys("LiteLLM_DailyTagSpend", where_clause)}
         SELECT 
             dts.tag,
             COALESCE(MAX(people.unique_users), 0) as unique_users,
@@ -740,15 +749,13 @@ async def get_per_user_analytics(
         period: Final = "WHERE dts.date >= $1 AND dts.date <= $2"
         where_clause: Final = f"{period} AND {tag_condition}" if tag_condition else period
         totals_rollup: Final = "LiteLLM_DailyTagSpend" if tag_condition else "LiteLLM_DailyUserSpend"
-        other_key: Final = "dts.api_key IN (SELECT api_key FROM other_keys)"
         sql_query: Final = f"""
-        WITH other_keys AS (
-            SELECT DISTINCT dts.api_key FROM "{totals_rollup}" dts {where_clause} AND {_NOT_A_VIRTUAL_KEY}
-        ),
+        WITH {_other_keys(totals_rollup, where_clause)},
         shared_keys AS (
             SELECT DISTINCT dts.api_key
             FROM "LiteLLM_DailyTagSpend" dts
-            {where_clause} AND COALESCE(dts.user_id, '') = '' AND {other_key}
+            JOIN other_keys ON other_keys.api_key = dts.api_key
+            {where_clause} AND COALESCE(dts.user_id, '') = ''
         ),
         user_totals AS (
             SELECT
@@ -759,14 +766,14 @@ async def get_per_user_analytics(
                 SUM(usage.api_requests) AS total_requests,
                 SUM(usage.prompt_tokens + usage.completion_tokens) AS total_tokens,
                 SUM(usage.spend) AS spend
-            FROM ({_usage_by_person(totals_rollup, where_clause, other_key)}) usage
+            FROM ({_usage_by_person(totals_rollup, where_clause)}) usage
             LEFT JOIN shared_keys ON shared_keys.api_key = usage.api_key
             WHERE usage.person <> ''
             GROUP BY usage.person
         ),
         top_tag AS (
             SELECT DISTINCT ON (usage.person) usage.person AS user_id, usage.tag
-            FROM ({_usage_by_person("LiteLLM_DailyTagSpend", where_clause, other_key)}) usage
+            FROM ({_usage_by_person("LiteLLM_DailyTagSpend", where_clause)}) usage
             GROUP BY usage.person, usage.tag
             ORDER BY
                 usage.person,
