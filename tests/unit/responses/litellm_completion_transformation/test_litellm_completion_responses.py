@@ -6544,6 +6544,21 @@ class TestBridgedOutputItemIdPrefixes:
         assert not suffix.lstrip("-").isdigit()
         assert not suffix.startswith("-")
 
+    def test_reasoning_item_matches_responses_schema(self):
+        from openai.types.responses.response_reasoning_item import ResponseReasoningItem
+
+        item = self._reasoning_items()[0]
+
+        assert ResponseReasoningItem.model_validate(item.model_dump(exclude_none=True)).model_dump(
+            exclude_none=True
+        ) == {
+            "id": item.id,
+            "status": "completed",
+            "type": "reasoning",
+            "summary": [],
+            "content": [{"type": "reasoning_text", "text": "thinking about fruit"}],
+        }
+
 
 class TestStreamingSnapshotItemIds:
     """The response.completed snapshot must reuse the streamed item ID (issue #27333).
