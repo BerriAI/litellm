@@ -93,15 +93,17 @@ GAP_WORD_TOKENIZER: Final = re.compile(r"\b\w+\b")
 SENTENCE_TERMINATORS: Final = re.compile(r"[.!?]+")
 ESCAPED_LINE_BREAK: Final = re.compile(r"\\[nr]")
 WINDOWS_PATH_NAME: Final = r"""[^\s\\"'`<>|:*?]+"""
+WINDOWS_PATH_WORD: Final = r"""[^\s\\"'`<>|:*?]*[^\s\\"'`<>|:*?.]"""
 WINDOWS_PATH_FOLDER: Final = (
-    rf"""(?:[^\s\\"'`<>|:*?nr][^\s\\"'`<>|:*?]*(?: {WINDOWS_PATH_NAME}){{1,4}}|{WINDOWS_PATH_NAME})"""
+    rf"""(?:{WINDOWS_PATH_WORD}(?: {WINDOWS_PATH_WORD}){{1,4}}(?P=separator)(?![nr])"""
+    rf"""|{WINDOWS_PATH_WORD}(?P=separator))"""
 )
 WINDOWS_PATH_ROOT: Final = (
     r"""(?:(?:(?<=\\[nrt])|\b)[A-Za-z]:|(?<![\w%])%[A-Za-z_][\w()]*%"""
     r"""|(?<![\\\w])(?=(?P<unc>\\{1,2})(?P=unc)[\w$-])(?P=unc))"""
 )
 WINDOWS_PATH_OR_ESCAPED_LINE_BREAK: Final = re.compile(
-    rf"""(?P<path>{WINDOWS_PATH_ROOT}(?P<separator>\\{{1,4}})(?:{WINDOWS_PATH_FOLDER}(?P=separator))*{WINDOWS_PATH_NAME})|\\[nr]"""
+    rf"""(?P<path>{WINDOWS_PATH_ROOT}(?P<separator>\\{{1,4}})(?:{WINDOWS_PATH_FOLDER})*{WINDOWS_PATH_NAME})|\\[nr]"""
 )
 
 
@@ -407,8 +409,9 @@ def _keyword_scan_views(text: str) -> tuple[str, ...]:
     The views keyword, phrase and conditional category checks scan, which keep a Windows path's backslashes as written.
 
     A keyword match rejects the whole request, so a folder like rman in C:\\oracle\\rman must not read as a line
-    break before "man". A path whose folder names all start with n or r stays ambiguous and is unescaped. Masking
-    patterns keep every view, since masking a folder name costs nothing.
+    break before "man". A path whose folder names all start with n or r stays ambiguous and is unescaped, and a folder
+    name holds spaces only between separators that cannot be line breaks. Masking patterns keep every view, since
+    masking a folder name costs nothing.
     """
     if ":\\" not in text and "%\\" not in text and "\\\\" not in text:
         return _scan_views(text)
