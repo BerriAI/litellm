@@ -16149,7 +16149,9 @@ def test_pdf_to_ollama_is_rejected_without_drop_params() -> None:
 
 def _model_without_pdf_input() -> str:
     return next(
-        name for name, entry in litellm.model_cost.items() if "/" not in name and entry.get("supports_pdf_input") is False
+        name
+        for name, entry in litellm.model_cost.items()
+        if "/" not in name and entry.get("supports_pdf_input") is False
     )
 
 
@@ -18547,3 +18549,62 @@ def test_sync_moderation_with_an_explicit_provider_never_sends_the_openai_key(on
 
     assert only_the_openai_key_is_set not in route.calls.last.request.headers["authorization"]
     assert json.loads(route.calls.last.request.content)["model"] == "some-model"
+
+
+def _moderate_with_sync(**params: object) -> object:
+    return litellm.moderation(input="hi", model="some-model", api_base=_OTHER_PROVIDER_MODERATION_BASE, **params)
+
+
+def _moderate_with_async(**params: object) -> object:
+    return asyncio.run(
+        litellm.amoderation(input="hi", model="some-model", api_base=_OTHER_PROVIDER_MODERATION_BASE, **params)
+    )
+
+
+def _moderation_timeouts(moderate: Callable[..., object], *calls: Mapping[str, object]) -> tuple[object, ...]:
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_OTHER_PROVIDER_MODERATION_BASE}/moderations").respond(
+            200, json=dict(_MODERATION_RESPONSE)
+        )
+        for params in calls:
+            moderate(**params)
+    return tuple(call.request.extensions["timeout"] for call in route.calls)
+
+
+@pytest.mark.parametrize("moderate", [_moderate_with_sync, _moderate_with_async])
+@pytest.mark.parametrize(
+    ("timeout", "expected"),
+    [
+        (0.5, {"connect": 0.5, "read": 0.5, "write": 0.5, "pool": 0.5}),
+        ("0.5", {"connect": 0.5, "read": 0.5, "write": 0.5, "pool": 0.5}),
+        (httpx.Timeout(9.0, connect=2.0), {"connect": 2.0, "read": 9.0, "write": 9.0, "pool": 9.0}),
+    ],
+)
+def test_moderation_sends_the_callers_timeout(
+    only_the_openai_key_is_set: str, moderate: Callable[..., object], timeout: object, expected: Mapping[str, float]
+):
+    assert _moderation_timeouts(moderate, {"timeout": timeout}) == (expected,)
+
+
+@pytest.mark.parametrize("moderate", [_moderate_with_sync, _moderate_with_async])
+def test_moderation_timeout_does_not_leak_into_the_next_call(
+    only_the_openai_key_is_set: str, moderate: Callable[..., object]
+):
+    before, limited, after, explicit_none = _moderation_timeouts(moderate, {}, {"timeout": 0.5}, {}, {"timeout": None})
+
+    assert limited != before
+    assert before == after == explicit_none
+
+
+@pytest.mark.parametrize(
+    ("moderate", "client_type"), [(_moderate_with_sync, OpenAI), (_moderate_with_async, AsyncOpenAI)]
+)
+def test_moderation_timeout_overrides_the_callers_client_timeout(
+    only_the_openai_key_is_set: str, moderate: Callable[..., object], client_type: type[OpenAI] | type[AsyncOpenAI]
+):
+    client: Final = client_type(api_key="unused", base_url=_OTHER_PROVIDER_MODERATION_BASE, timeout=9.0)
+
+    limited, unlimited = _moderation_timeouts(moderate, {"client": client, "timeout": 0.5}, {"client": client})
+
+    assert limited == {"connect": 0.5, "read": 0.5, "write": 0.5, "pool": 0.5}
+    assert unlimited == {"connect": 9.0, "read": 9.0, "write": 9.0, "pool": 9.0}
