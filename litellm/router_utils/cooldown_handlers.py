@@ -9,7 +9,7 @@ Router cooldown handlers
 import asyncio
 import math
 import os
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -1014,19 +1014,42 @@ def is_missing_caller_api_key_failure(
 
 def _has_shared_provider_key(deployment: Deployment) -> bool:
     """Whether a keyless call to the deployment still authenticates with a key the process holds for everyone:
-    a global litellm key, the provider's ``<PROVIDER>_API_KEY`` variable, or the key the provider lookup resolves."""
+    a global litellm key, or a key one of the provider's own lookups resolves from the environment."""
     model: Final = deployment.litellm_params.model
     provider: Final = deployment.litellm_params.custom_llm_provider or inferred_provider(model)
     if litellm.api_key:
         return True
     if provider is None:
         return False
-    if getattr(litellm, f"{provider}_key", None) or os.environ.get(f"{provider.upper()}_API_KEY"):
+    from litellm.utils import (
+        _ALTERNATE_KEY_ENV_VARS,  # pyright: ignore[reportPrivateUsage]  # the names validate_environment accepts
+    )
+
+    variable: Final = f"{provider.upper()}_API_KEY"
+    if getattr(litellm, f"{provider}_key", None) or any(
+        os.environ.get(name) for name in (variable, *_ALTERNATE_KEY_ENV_VARS.get(variable, ()))
+    ):
         return True
+    return any(_resolves_a_key(lookup, model, provider) for lookup in (_routing_key, _model_info_key))
+
+
+def _resolves_a_key(lookup: Callable[[str, str], object], model: str, provider: str) -> bool:
     try:
-        return bool(get_llm_provider(model=model, custom_llm_provider=provider)[2])
-    except Exception:  # noqa: BLE001  # a model the lookup cannot place resolves no key
+        return bool(lookup(model, provider))
+    except Exception:  # noqa: BLE001  # a provider the lookup does not know resolves no key
         return False
+
+
+def _routing_key(model: str, provider: str) -> object:
+    return get_llm_provider(model=model, custom_llm_provider=provider)[2]
+
+
+def _model_info_key(model: str, provider: str) -> object:
+    from litellm.types.utils import LlmProviders
+    from litellm.utils import ProviderConfigManager
+
+    info: Final = ProviderConfigManager.get_provider_model_info(model=model, provider=LlmProviders(provider))
+    return None if info is None else info.get_api_key(None)
 
 
 def is_caller_credential_failure(
