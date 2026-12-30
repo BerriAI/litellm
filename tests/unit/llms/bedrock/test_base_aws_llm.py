@@ -977,7 +977,7 @@ def test_get_request_headers_preserves_bearer_payload(from_environment):
 @pytest.mark.parametrize("route", ["invoke", "converse"])
 @pytest.mark.parametrize("bearer", [False, True])
 @pytest.mark.parametrize("profile_source", ["pin", "caller-header", "no-pin"])
-def test_bedrock_runtime_requests_do_not_forward_user_profiles(
+def test_bedrock_runtime_sends_the_user_profile_as_a_body_field_and_never_as_a_header(
     monkeypatch: pytest.MonkeyPatch, route: str, bearer: bool, profile_source: str
 ) -> None:
     monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
@@ -1019,13 +1019,16 @@ def test_bedrock_runtime_requests_do_not_forward_user_profiles(
         **proxy_data,
     )
 
+    expected: Final = {"pin": "uprof_bad", "caller-header": "uprof_caller", "no-pin": None}[profile_source]
     sent: Final = respond.call_args.args[0]
     assert sent.url.path.endswith(f"/{route}")
     assert "anthropic-user-profile-id" not in sent.headers
     assert sent.headers["x-other"] == "keep"
     body: Final = json.loads(sent.content)
-    assert "user_profile_id" not in body
-    assert "user_profile_id" not in body.get("additionalModelRequestFields", {})
+    fields: Final = body if route == "invoke" else body.get("additionalModelRequestFields", {})
+    other_place: Final = body.get("additionalModelRequestFields", {}) if route == "invoke" else body
+    assert fields.get("user_profile_id") == expected
+    assert "user_profile_id" not in other_place
 
 
 def test_get_request_headers_with_sigv4():

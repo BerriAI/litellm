@@ -67,6 +67,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "fail_startup_on_invalid_guardrail",
     "failed_login_block_seconds",
     "failed_login_window_seconds",
+    "forward_anthropic_user_profile_id",
     "forward_client_headers_to_llm_api",
     "global_max_parallel_requests",
     "health_check_concurrency",
