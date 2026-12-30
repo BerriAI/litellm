@@ -177,19 +177,20 @@ def _concrete_sequence(value: object) -> Sequence[object] | None:
 
 
 def _copy_embedding_option(value: object) -> object:
-    """Detach nested request data, including read-only mappings that cannot be deep-copied."""
-    if value is None or isinstance(value, (str, int, float, bytes)):
-        return value
-    items: Final = _concrete_sequence(value)
-    if items is not None:
+    """Preserve the representation used in the key, including ordered mappings."""
+    try:
+        return deepcopy(value)
+    except (TypeError, RuntimeError, AttributeError):
+        # Read-only mappings can reject deepcopy. Detach their contents instead.
+        mapping: Final = as_str_mapping(value)
+        if mapping is not None:
+            fields: Final = {key: _copy_embedding_option(item) for key, item in mapping.items()}
+            return fields if isinstance(value, dict) else MappingProxyType(fields)
+        items: Final = _concrete_sequence(value)
+        if items is None:
+            raise
         copies: Final = map(_copy_embedding_option, items)
         return tuple(copies) if isinstance(value, tuple) else list(copies)
-    mapping: Final = as_str_mapping(value)
-    if mapping is not None:
-        fields: Final = {key: _copy_embedding_option(item) for key, item in mapping.items()}
-        # Key construction distinguishes dictionaries from other mapping types.
-        return fields if isinstance(value, dict) else MappingProxyType(fields)
-    return deepcopy(value)
 
 
 def _extra_body_pair(item: object) -> tuple[str, object] | None:

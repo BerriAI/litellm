@@ -3276,14 +3276,19 @@ async def test_background_embedding_write_respects_a_cache_that_declines_storage
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("read_only_input", [True, False], ids=["input", "extra-body"])
-async def test_background_embedding_write_accepts_read_only_request_mappings(
-    length_embedder: _LengthEmbedder, read_only_input: bool
+@pytest.mark.parametrize("location", ["input", "extra-body", "ordered"])
+async def test_background_embedding_write_accepts_read_only_and_ordered_mappings(
+    length_embedder: _LengthEmbedder, location: str
 ) -> None:
+    from collections import OrderedDict
     from types import MappingProxyType
 
     async def embed() -> EmbeddingResponse:
-        if read_only_input:
+        if location == "ordered":
+            return await litellm.aembedding(
+                model=_EMBEDDER_MODEL, input=["aa"], extra_body={"settings": OrderedDict(input_type="document")}
+            )
+        if location == "input":
             return await litellm.aembedding(
                 model=_EMBEDDER_MODEL, input=[MappingProxyType({"type": "text", "text": "aa"})]
             )
