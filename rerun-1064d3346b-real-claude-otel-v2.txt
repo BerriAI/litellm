@@ -1,0 +1,20 @@
+Real Anthropic, anthropic/claude-haiku-4-5 served as the group claude, OTel v2
+base-v2 is 3254a3d227, head-v2 is 1064d3346b
+## /v1/chat/completions plain
+  base-v2: 200 client=['claude'] trace=b540c5fed99891e78da5add9a22e8db8 req=claude resp=claude id=chatcmpl-74001af7-a8d2-406d-868c-80f9ba131c9a
+  head-v2: 200 client=['claude'] trace=8d9889dc2b57b3747ff201831a3e89be req=claude resp=claude-haiku-4-5-20251001 id=chatcmpl-d659bf4c-3d28-4853-bf78-02dabe28a56d
+## /v1/responses plain
+  base-v2: 200 client=['claude'] trace=781cd21de5a6eba8e2ed0ef4d94c6975 req=claude resp=claude-haiku-4-5-20251001 id=chatcmpl-2bf63e1f-e26a-43fa-943f-9e52d2abf748
+  head-v2: 200 client=['claude'] trace=f0e627c9a199150cddb59cda1e3193fb req=claude resp=claude-haiku-4-5-20251001 id=chatcmpl-8d298346-a123-4370-9c73-4d082acb869c
+## /v1/messages plain
+  base-v2: 200 client=['claude'] trace=5fc1fcaad36f4d0efca6464c3ff576ba req=claude resp=claude-haiku-4-5-20251001 id=msg_011CiYFk4kwueJ7h49Cn34MB
+  head-v2: 200 client=['claude'] trace=d55450da8ae4c83651b1bda10f263331 req=claude resp=claude-haiku-4-5-20251001 id=msg_011CiYFjmAHYSQPVtEXUB24Q
+## /v1/chat/completions streaming
+  base-v2: 200 client=['claude'] trace=7335ec8c53506036adcfa8e3d93e841f req=claude resp=claude id=chatcmpl-ff0de089-5859-4095-8c6e-6112cc8173a5
+  head-v2: 200 client=['claude'] trace=5763b7007f8e695a2b0b64ed01e884d1 req=claude resp=claude-haiku-4-5-20251001 id=chatcmpl-1050721f-ef9b-4d19-844e-c1e950dc77c3
+## /v1/responses streaming
+  base-v2: 200 client=['claude'] trace=48ae2d343874e235ede162b68555357a req=claude resp=claude id=resp_bOxWFA_tRE2Mvc_v5os8vmB0an8BCGIrj1zo0KodCsqV8FEBLLygWntV64qLZSllWy5bzWxmgYQaP85-_K1bcLNtMGGYa-jp0r3oZI-EGgjA4J4RYGQlxfjwZUgc_TO1tAcqm9vAS23dPwf62gms7vrBLdnV5SBFTFLcZQEgrje6Td4H5lCJnSmT_MO4a96EKDF0T4X64i6U7FNi8uYFFpRfElJ-bRLkWZ7br2kF-jDDtde1uqkDwdOWwdyQj0_fwDXsFCIcmh3W7AyysWmP0jFI15-T1JlhqiFT-aRMIoomH5TqEwmtIM_6CzRCcrduI570GUeX6sc9YIPanRnDJuhVQrPohFXWgMcwAVfMtubRqbaJBWB53N3vUVRozIRaD6BqncH0TkW5JmrNbPzPZ75FWR-NCNOY3P6lmQijGyWhCAj4XvxRsGC10-ljneLK9i-GF70RXVncOQ==
+  head-v2: 200 client=['claude'] trace=97a2e12e22a11b861d3cebf8a9ba053e req=claude resp=claude-haiku-4-5-20251001 id=resp_WFazDomqDGF6g1nCtKoJcoHKzx0hc1i-mfsVytsXlJuCID-R02_Hspp4Qlxn_Vwxi2z3cLlBQY_0LmVnsbqvnJicqzTI0qhykxzlI6wrDjSHQd5GlohDYf-I-bDxBMEKtgq0FnXYUhoIB2LD61tyuxIkZ1DOVIBLkKbuKljVd2AD2RHAh-YcBv9v6ohiDyM-0KSYmtn1lQP1V0fWcBl5DS20LZwtVaRmYInRkJ5jj3YE9KbF0XLFOWO-vaF39AsocGcIDf8Lv4IDERMe6NoF67lelD86mK90usdQ_VsXvGg9DhZIo6qysFry6KIZWXT6qIlHiGBjChS-ONQxElSw0FlqZBtbxQ9I-c0WCdekv5CWYilaVxlAXLV5IV8DPIKX2Zj1JpxkADOnCW5JfF8R8bRAbt5tMww3y38QM6yRhFu-cidrhRg43rmFVJ9ZfN5-aeGvI6c2HH0ewA==
+## /v1/messages streaming
+  base-v2: 200 client=['claude'] trace=d8427ae2d8c6462b820c51f1e0e9016f req=claude resp=claude-haiku-4-5 id=msg_011CiYFkAq56g4pC4dTgBRWP
+  head-v2: 200 client=['claude'] trace=9990cde44d9a64d23989739a4f160285 req=claude resp=claude-haiku-4-5-20251001 id=msg_011CiYFjsWXCdGwjpu2soEE3
