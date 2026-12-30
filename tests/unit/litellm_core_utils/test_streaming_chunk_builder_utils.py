@@ -1856,6 +1856,7 @@ def test_get_combined_tool_content_resets_arguments_and_provider_fields_when_an_
     combined: Final = processor.get_combined_tool_content(chunks)
 
     assert len(combined) == 1
+    assert isinstance(combined[0], ChatCompletionMessageToolCall)
     assert combined[0].id == "call_2"
     assert combined[0].function.name == "get_local_time"
     assert combined[0].function.arguments == '{"tz":"UTC"}'
@@ -1863,6 +1864,8 @@ def test_get_combined_tool_content_resets_arguments_and_provider_fields_when_an_
 
 
 def test_get_combined_tool_content_resets_custom_input_when_an_index_is_reused() -> None:
+    from litellm.types.utils import ChatCompletionMessageCustomToolCall
+
     processor: Final = ChunkProcessor.__new__(ChunkProcessor)
     chunks: Final = [
         _tool_call_delta_chunk(
@@ -1876,6 +1879,7 @@ def test_get_combined_tool_content_resets_custom_input_when_an_index_is_reused()
     combined: Final = processor.get_combined_tool_content(chunks)
 
     assert len(combined) == 1
+    assert isinstance(combined[0], ChatCompletionMessageCustomToolCall)
     assert combined[0].id == "call_2"
     assert combined[0].custom.name == "run_second"
     assert combined[0].custom.input == '{"value":"new"}'

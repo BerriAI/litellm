@@ -843,7 +843,11 @@ class ChunkProcessor:
 
         for key, generation, field, fragment in fragment_records:
             if key in current_generations and current_generations[key] != generation:
-                fragments = {fragment_key: pieces for fragment_key, pieces in fragments.items() if fragment_key[0] != key}
+                fragments = {
+                    fragment_key: pieces
+                    for fragment_key, pieces in fragments.items()
+                    if fragment_key[0] != key
+                }
             current_generations[key] = generation
             fragments.setdefault((key, field), []).append(fragment)
 
