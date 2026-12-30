@@ -2439,6 +2439,18 @@ def test_deployment_success_observes_seconds_per_output_token(
         _clear_prometheus_registry()
 
 
+def test_remaining_api_key_model_metrics_have_exact_labels() -> None:
+    """Verify remaining API key per-model metrics define the 4 expected labels including model_id."""
+    expected_labels: Final[list[str]] = [
+        UserAPIKeyLabelNames.API_KEY_HASH.value,
+        UserAPIKeyLabelNames.API_KEY_ALIAS.value,
+        UserAPIKeyLabelNames.v1_LITELLM_MODEL_NAME.value,
+        UserAPIKeyLabelNames.MODEL_ID.value,
+    ]
+    assert PrometheusMetricLabels.litellm_remaining_api_key_requests_for_model == expected_labels
+    assert PrometheusMetricLabels.litellm_remaining_api_key_tokens_for_model == expected_labels
+
+
 if __name__ == "__main__":
     test_user_email_in_required_metrics()
     test_user_email_label_exists()
