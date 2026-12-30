@@ -7,6 +7,7 @@ import copy
 import importlib
 import io
 import itertools
+import dataclasses
 import json
 import logging
 import os
@@ -16,6 +17,7 @@ import threading
 import time
 import uuid
 import wave
+from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -54,7 +56,7 @@ from litellm.integrations.custom_logger_v2 import Abort, CallContext, CustomLogg
 from litellm.integrations.custom_logger_v2.host import V2Outcome
 from litellm.integrations.humanloop import HumanloopLogger
 from litellm.integrations.langfuse.langfuse_prompt_management import LangfusePromptManagement
-from litellm.litellm_core_utils import litellm_logging
+from litellm.litellm_core_utils import fallback_generalizations, litellm_logging
 from litellm.litellm_core_utils.duration_parser import (
     _extract_from_regex,
     duration_in_seconds,
@@ -395,6 +397,41 @@ def test_a_served_id_named_like_another_providers_model_keeps_its_rule_based_mod
 
     assert served_id_info["litellm_provider"] == provider
     assert served_id_info["input_cost_per_token"] != litellm.model_cost[other_providers_model]["input_cost_per_token"]
+
+
+class _CountedPattern:
+    def __init__(self, rule: int, pattern: re.Pattern[str], searched: Counter[tuple[int, str]]) -> None:
+        self.rule: Final = rule
+        self.pattern: Final = pattern
+        self.searched: Final = searched
+
+    def search(self, model: str) -> re.Match[str] | None:
+        self.searched[(self.rule, model)] += 1
+        return self.pattern.search(model)
+
+
+def test_one_model_info_lookup_of_an_unmapped_model_runs_each_capability_rule_over_each_name_once(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    searched: Final[Counter[tuple[int, str]]] = Counter()
+    registry: Final = fallback_generalizations._registry
+    monkeypatch.setattr(
+        registry,
+        "capability_rules",
+        tuple(
+            dataclasses.replace(rule, pattern=_CountedPattern(index, rule.pattern, searched))
+            for index, rule in enumerate(registry.capability_rules)
+        ),
+    )
+    monkeypatch.setattr(registry, "capability_matches", {}, raising=False)
+    unmapped: Final = f"openai.gpt-{uuid.uuid4().int}"
+
+    with pytest.raises(litellm.ModelNotMappedError):
+        litellm.get_model_info(f"bedrock/{unmapped}")
+
+    repeated: Final = {probe: count for probe, count in searched.items() if count > 1}
+    assert searched, "no capability rule was consulted, so the lookup never reached the rules"
+    assert repeated == {}, f"{len(repeated)} rule and name pairs were matched more than once: {sorted(repeated)[:3]}"
 
 
 @pytest.mark.parametrize("provider", ["azure_ai", "github"])
@@ -964,8 +1001,13 @@ def validate_model_cost_values(model_data, exceptions=None):
         "output_cost_per_image_1536",
         "output_cost_per_image_0.5K",
         "output_cost_per_image_1K",
+        "output_cost_per_image_1.5K",
         "output_cost_per_image_2K",
         "output_cost_per_image_4K",
+        "output_cost_per_image_1k",
+        "output_cost_per_image_1.5k",
+        "output_cost_per_image_2k",
+        "output_cost_per_image_4k",
         "output_cost_per_billable_unit",
         "cost_per_additional_result",
         "input_cost_per_pixel",
@@ -1288,8 +1330,13 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "output_cost_per_image_1536": {"type": "number"},
             "output_cost_per_image_0.5K": {"type": "number"},
             "output_cost_per_image_1K": {"type": "number"},
+            "output_cost_per_image_1.5K": {"type": "number"},
             "output_cost_per_image_2K": {"type": "number"},
             "output_cost_per_image_4K": {"type": "number"},
+            "output_cost_per_image_1k": {"type": "number"},
+            "output_cost_per_image_1.5k": {"type": "number"},
+            "output_cost_per_image_2k": {"type": "number"},
+            "output_cost_per_image_4k": {"type": "number"},
             "output_cost_per_billable_unit": {"type": "number"},
             "output_cost_per_image_token": {"type": "number"},
             "output_cost_per_image_token_batches": {"type": "number"},
@@ -1415,6 +1462,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_bedrock_runtime_chat_completions_response_format": {"type": "boolean"},
             "supports_bedrock_runtime_chat_completions_inline_reasoning": {"type": "boolean"},
             "supports_bedrock_converse_tool_result_images": {"type": "boolean"},
+            "bedrock_supports_converse_cache_point_after_non_pdf_document": {"type": "boolean"},
             "bedrock_supports_converse_tool_max_items_above_10000": {"type": "boolean"},
             "bedrock_supports_converse_ultrafast_service_tier": {"type": "boolean"},
             "bedrock_supports_converse_unsigned_reasoning_replay": {"type": "boolean"},
@@ -1479,6 +1527,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "bedrock_converse_supports_sampling_params": {"type": "boolean"},
             "bedrock_converse_supports_strict_tools": {"type": "boolean"},
             "bedrock_invoke_takes_openai_chat_body": {"type": "boolean"},
+            "bedrock_converse_min_max_tokens": {"type": "integer", "minimum": 0},
             "bedrock_supports_tool_call_streaming": {"type": "boolean"},
             "supports_regex_lookaround": {"type": "boolean"},
             "supports_all_json_schema_keywords": {"type": "boolean"},

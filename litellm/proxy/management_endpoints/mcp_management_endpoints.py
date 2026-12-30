@@ -2004,7 +2004,7 @@ if MCP_AVAILABLE:
     @router.put(
         "/server/{server_id}/approve",
         description="Approve a pending MCP server submission, as a proxy admin or with mcp.submission.approve "
-        "(roles are in beta and need `enable_roles`). Mirrors PUT /guardrails/{id}/approve.",
+        "(roles are in beta and need `enable_custom_roles`). Mirrors PUT /guardrails/{id}/approve.",
         dependencies=[Depends(user_api_key_auth)],
         response_model=LiteLLM_MCPServerTable,
     )
@@ -2056,7 +2056,7 @@ if MCP_AVAILABLE:
     @router.put(
         "/server/{server_id}/reject",
         description="Reject a pending MCP server submission, as a proxy admin or with mcp.submission.approve "
-        "(roles are in beta and need `enable_roles`). Mirrors PUT /guardrails/{id}/reject.",
+        "(roles are in beta and need `enable_custom_roles`). Mirrors PUT /guardrails/{id}/reject.",
         dependencies=[Depends(user_api_key_auth)],
         response_model=LiteLLM_MCPServerTable,
     )
