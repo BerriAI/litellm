@@ -431,6 +431,38 @@ def test_spend_row_bills_an_agent_beside_a_planted_bucket_only_when_the_proxy_st
     assert payload["agent_id"] == expected_agent_id
 
 
+@pytest.mark.parametrize("build_row", (legacy_logging_payload, spendlogs_payload_rust))
+def test_spend_row_redacts_the_stored_request_when_the_redaction_header_sits_beside_routing_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    build_row: Callable[[dict[str, object], object, datetime.datetime, datetime.datetime, None], SpendLogsPayload],
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+    payload: Final = build_row(
+        {
+            "model": "gpt-4o-mini",
+            "call_type": "acompletion",
+            "litellm_params": {
+                "metadata": {"headers": {"x-litellm-enable-message-redaction": "true"}},
+                "litellm_metadata": {"model_group": "gpt-4o-mini"},
+                "proxy_server_request": {
+                    "body": {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "private prompt"}]}
+                },
+            },
+        },
+        litellm.ModelResponse(id="chatcmpl-test", choices=[]),
+        now,
+        now,
+        None,
+    )
+
+    stored: Final = TypeAdapter(Mapping[str, object]).validate_json(payload["proxy_server_request"])
+    assert stored["model"] == "gpt-4o-mini"
+    assert "private prompt" not in payload["proxy_server_request"]
+
+
 @pytest.mark.parametrize(
     ("no_log_mode", "params_no_log", "client_no_log", "no_log"),
     [
