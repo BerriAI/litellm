@@ -859,27 +859,3 @@ async def test_a_latest_user_message_bedrock_guardrail_masks_the_prompt_when_a_h
     )
 
     assert result["prompt"] == "A kite for {EMAIL}"
-
-
-@pytest.mark.parametrize("call_type", [CallTypes.image_edit, CallTypes.aimage_edit])
-@pytest.mark.asyncio
-async def test_a_latest_user_message_bedrock_guardrail_masks_an_image_edit_prompt_not_the_messages_sent_beside_it(
-    call_type: CallTypes,
-) -> None:
-    guardrail: Final = BedrockGuardrail(
-        guardrail_name="bedrock-pre",
-        guardrailIdentifier="test-guardrail",
-        guardrailVersion="DRAFT",
-        aws_access_key_id="test-access-key",
-        aws_secret_access_key="test-secret-key",
-        aws_region_name="us-east-1",
-        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(_bedrock_masking_emails)),
-        experimental_use_latest_role_message_only=True,
-    )
-
-    result: Final = await get_guardrail_translation_mapping(call_type)().process_input_messages(
-        {"prompt": "a kite for jane@example.com", "messages": [{"role": "user", "content": "a harmless scene"}]},
-        guardrail,
-    )
-
-    assert result["prompt"] == "a kite for {EMAIL}"

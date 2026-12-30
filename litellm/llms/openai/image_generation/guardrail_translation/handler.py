@@ -95,10 +95,8 @@ class OpenAIImageGenerationHandler(BaseTranslation):
             verbose_proxy_logger.debug("OpenAI Image Generation: No prompt found in request data")
             return data
 
-        messages: Final = data.get("messages")
-        prompt_is_rebuilt_from_messages: Final = (
-            self.prompt_is_mirrored_in_messages and isinstance(messages, list) and messages != []
-        )
+        messages: Final = data.get("messages") if self.prompt_is_mirrored_in_messages else None
+        prompt_is_rebuilt_from_messages: Final = isinstance(messages, list) and messages != []
         prompt_is_sent_beside_messages: Final = messages is not None and not prompt_is_rebuilt_from_messages
         model: Final = data.get("model")
         guarded_messages: Final = _readable_text_messages(
