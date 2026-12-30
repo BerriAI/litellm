@@ -88,12 +88,16 @@ def _client_betas(betas: object) -> tuple[str, ...] | None:
     )
 
 
-def _with_client_betas(client_value: object, beta_list: Sequence[str], *, keeps_dangerous_tool_use: bool) -> object:
+def _with_client_betas(
+    client_value: object, beta_list: Sequence[str], *, keeps_dangerous_tool_use: bool, has_header_betas: bool
+) -> object:
     if client_value is None:
         return list(beta_list)
     client_betas: Final = _client_betas(client_value)
     if client_betas is None:
-        return client_value
+        resumption: Final = ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value
+        replaces_malformed: Final = has_header_betas or any(beta != resumption for beta in beta_list)
+        return list(beta_list) if replaces_malformed else client_value
     dangerous_tool_use: Final = ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value
     kept: Final = (
         client_betas if keeps_dangerous_tool_use else tuple(b for b in client_betas if b != dangerous_tool_use)
@@ -315,6 +319,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
                     OBJECT_MAPPING_ADAPTER.validate_python(_anthropic_request).get("anthropic_beta"),
                     beta_list,
                     keeps_dangerous_tool_use="safeguards" in optional_params,
+                    has_header_betas=bool(get_anthropic_beta_from_headers(headers)),
                 )
                 if serves_resumption and ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value in beta_list
                 else beta_list

@@ -14,7 +14,6 @@ import httpx
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.anthropic.common_utils import RESUMPTION_FIELDS
 from litellm.types.llms.bedrock import (
@@ -86,11 +85,7 @@ def _inline_block_cache_points(
 def _without_resumption_fields(
     optional_params: Mapping[str, object],
 ) -> dict[str, object]:  # mutable-ok: the Converse transform takes a dict
-    extra_body: Final = as_str_mapping(optional_params.get("extra_body"))
-    kept: Final = {key: value for key, value in optional_params.items() if key not in RESUMPTION_FIELDS}
-    if extra_body is None:
-        return kept
-    return {**kept, "extra_body": {key: value for key, value in extra_body.items() if key not in RESUMPTION_FIELDS}}
+    return {key: value for key, value in optional_params.items() if key not in RESUMPTION_FIELDS}
 
 
 class AmazonInvokeNovaConfig(AmazonInvokeConfig, AmazonConverseConfig):
