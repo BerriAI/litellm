@@ -11902,8 +11902,8 @@ def test_a_refused_tool_loop_pays_the_fixed_margin_once(monkeypatch: pytest.Monk
     )
 
 
-@pytest.mark.parametrize("tool_rounds", [0, 1, 2])
-def test_a_refusal_anthropic_does_not_bill_raises_no_zero_cost_warning(tool_rounds: int) -> None:
+@pytest.mark.parametrize("tool_rounds", [1, 2])
+def test_a_tool_loop_ending_in_a_refusal_anthropic_does_not_bill_raises_no_zero_cost_warning(tool_rounds: int) -> None:
     from litellm.utils import _schedule_async_success_logging
 
     now: Final = datetime.datetime.now()

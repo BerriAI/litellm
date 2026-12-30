@@ -1809,6 +1809,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._upstream_charge: float | None = None
         self._tool_loop_replies: tuple[_ServedReply, ...] = ()
         self.discarded_reply_ms: float | None = None
+        self._pricing_refused_tool_loop: bool = False
         self._route_prices: bool = False
 
         # Init Caching related details
@@ -3900,7 +3901,7 @@ class Logging(LiteLLMLoggingBaseClass):
             return None
         model: Final = litellm_model_name or self.model
         custom_llm_provider: Final = self.model_call_details.get("custom_llm_provider")
-        if is_unbilled_anthropic_refusal(result, model, custom_llm_provider, usage):
+        if self._pricing_refused_tool_loop and is_unbilled_anthropic_refusal(result, model, custom_llm_provider, usage):
             return None
         pricing: Final = pricing_entry_for_cost_calc(
             model=model,
@@ -4500,7 +4501,9 @@ class Logging(LiteLLMLoggingBaseClass):
             self.model_call_details["httpx_response"] = discarded.httpx_response
         with self.pricing_left_unrecorded():
             self.cost_breakdown = discarded.breakdown
+            self._pricing_refused_tool_loop = reply_ms is not None
             price: Final = self._discarded_price(discarded, reply_ms)
+        self._pricing_refused_tool_loop = False
         cost: Final = price.cost or 0.0
         breakdown: Final = price.cost_breakdown
         priced_by_breakdown: Final = breakdown is not None and math.isclose(breakdown.get("total_cost", 0.0), cost)
