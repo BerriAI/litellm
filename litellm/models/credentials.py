@@ -117,7 +117,6 @@ class UserProviderConnectionsResponse(LiteLLMBaseModel):
 class ClaudeCodeGrant(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
-    connection_token: str = Field(repr=False)
     base_path: str
 
 
