@@ -302,6 +302,50 @@ async def test_shutdown_commits_spend_an_agents_row_logs_while_waiting_rows_drai
 
 
 @pytest.mark.asyncio
+async def test_shutdown_commits_spend_a_callback_hands_to_a_logging_task_while_the_worker_flushes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.logging_worker import LoggingWorker
+    from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+    from litellm.responses.streaming_iterator import drain_logging_tasks, spawn_logging_task
+
+    monkeypatch.setenv("GRACEFUL_SHUTDOWN_TIMEOUT", "20.5")
+    clock_reading: Final = [100.0]
+    worker: Final = LoggingWorker()
+    queued: Final[list[str]] = []
+    committed: Final[list[str]] = []
+    first_task_drain_done: Final = asyncio.Event()
+    GracefulShutdownManager.start_shutdown(clock=lambda: 100.0)
+
+    async def commit_spend() -> None:
+        committed.extend(queued)
+        queued.clear()
+
+    async def drain_tasks(timeout: float) -> None:
+        await drain_logging_tasks(timeout)
+        first_task_drain_done.set()
+
+    async def batch_row() -> None:
+        await asyncio.sleep(0.05)
+        queued.append("batch spend")
+
+    async def callback_whose_log_outlives_it() -> None:
+        await first_task_drain_done.wait()
+        clock_reading[0] = 120.5
+        _ = spawn_logging_task(asyncio.get_running_loop(), batch_row(), task_name="batch row")
+
+    worker.ensure_initialized_and_enqueue(callback_whose_log_outlives_it())
+    try:
+        await litellm.proxy.proxy_server._flush_spend_around_logging_drain_on_shutdown(  # pyright: ignore[reportPrivateUsage]  # the shutdown sequence under test
+            commit_spend, worker=worker, clock=lambda: clock_reading[0], drain_tasks=drain_tasks
+        )
+        assert committed == ["batch spend"]
+    finally:
+        GracefulShutdownManager.reset()
+        await worker.stop()
+
+
+@pytest.mark.asyncio
 async def test_shutdown_commits_an_agents_row_still_logging_when_the_callback_budget_runs_out(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -576,7 +620,9 @@ async def test_shutdown_preserves_persistence_reserve_after_partial_http_drain(
             )
         assert "remaining_s=24.000 callback_timeout_s=14.000" in caplog.text
         assert persisted.is_set()
-        assert tuple(drain_budgets.get_nowait() for _ in range(drain_budgets.qsize())) == (14.0, 5.0)
+        budgets: Final = tuple(drain_budgets.get_nowait() for _ in range(drain_budgets.qsize()))
+        assert budgets[-1] == 5.0
+        assert set(budgets[:-1]) == {14.0}
     finally:
         await worker.stop()
         GracefulShutdownManager.reset()

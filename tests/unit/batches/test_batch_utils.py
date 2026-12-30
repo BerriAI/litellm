@@ -15,10 +15,12 @@ deterministic stand-ins so the arithmetic under test is the only variable.
 """
 
 import asyncio
+import datetime
 import json
 import logging
+import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Final, Literal
 from unittest.mock import AsyncMock, patch
 
@@ -29,12 +31,14 @@ import respx
 import litellm
 import litellm.batches.batch_utils as bu
 from litellm.batches.batch_utils import (
+    BatchCostUsageResult,
     _aggregate_batch_cost_usage_models,
     _get_response_from_batch_job_output_file,
     calculate_batch_cost_and_usage,
     get_file_content_as_dictionary,
 )
 from litellm.cost.batch.calculator import batch_cost_calculator
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info
 from litellm.types.llms.openai import BatchInputFormat
 from litellm.types.utils import LiteLLMBatch, ModelInfo, Usage
@@ -245,6 +249,13 @@ def test_output_models_collects_from_successful_only(monkeypatch):
         _success_row(model="claude-3"),
     ]
     result = bu._aggregate_batch_cost_usage_models(entries=rows, custom_llm_provider="openai")
+    assert result.models == ["gpt-4o", "claude-3"]
+
+
+def test_output_models_lists_each_model_once_in_the_order_first_seen(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "completion_cost", lambda **kw: 0.0)
+    rows: Final = [_success_row(model=model) for model in ("gpt-4o", "claude-3", "gpt-4o", "claude-3", "gpt-4o")]
+    result: Final = bu._aggregate_batch_cost_usage_models(entries=rows, custom_llm_provider="openai")
     assert result.models == ["gpt-4o", "claude-3"]
 
 
@@ -645,7 +656,7 @@ def test_empty_body_line_does_not_zero_whole_batch():
 
     assert result.cost > 0.0
     assert (result.usage.prompt_tokens, result.usage.completion_tokens, result.usage.total_tokens) == (30, 15, 45)
-    assert result.models == ["gpt-4o", "gpt-4o"]
+    assert result.models == ["gpt-4o"]
     assert (result.successful_requests, result.failed_requests) == (3, 0)
 
 
@@ -681,7 +692,7 @@ def test_aggregate_consumes_entries_in_a_single_pass(monkeypatch):
 
     assert result.cost == 1.0
     assert (result.usage.prompt_tokens, result.usage.completion_tokens, result.usage.total_tokens) == (30, 15, 45)
-    assert result.models == ["gpt-4o", "gpt-4o"]
+    assert result.models == ["gpt-4o"]
     assert result.successful_requests == 2
     assert result.failed_requests == 1
 
@@ -1186,7 +1197,7 @@ async def test_handle_completed_vertex_batch_computes_cost_usage_and_models(monk
     assert result.cost > 0
     assert result.cost == pytest.approx(30 * batch_input + 15 * batch_output)
     assert (result.usage.prompt_tokens, result.usage.completion_tokens, result.usage.total_tokens) == (30, 15, 45)
-    assert result.models == ["gemini-3.6-flash", "gemini-3.6-flash"]
+    assert result.models == ["gemini-3.6-flash"]
     assert result.successful_requests == 2
     assert result.failed_requests == 0
 
@@ -1304,6 +1315,36 @@ async def test_handle_completed_batch_orchestration(monkeypatch):
     assert result.cost == 3.3
     assert (result.usage.prompt_tokens, result.usage.completion_tokens, result.usage.total_tokens) == (10, 5, 15)
     assert result.models == ["gpt-4o"]
+
+
+@pytest.mark.asyncio
+async def test_pricing_a_finished_batch_leaves_the_event_loop_free_to_serve_other_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fake_fetch(
+        batch: LiteLLMBatch, custom_llm_provider: str, litellm_params: Mapping[str, object] | None = None
+    ) -> bytes:
+        return _vertex_jsonl([_success_row(model="gpt-4o", usage=_usage(10, 5))])
+
+    pricing_started: Final = threading.Event()
+    other_request_served: Final = threading.Event()
+
+    def batch_cost_calculator_that_waits_for_another_request(**kwargs: object) -> tuple[float, float]:
+        pricing_started.set()
+        if not other_request_served.wait(timeout=30):
+            return 0.0, 0.0
+        return 2.0, 1.3
+
+    import litellm.cost.batch.calculator as cc
+
+    monkeypatch.setattr(bu, "_fetch_batch_output_file_content", fake_fetch)
+    monkeypatch.setattr(cc, "batch_cost_calculator", batch_cost_calculator_that_waits_for_another_request)
+
+    pricing: Final = asyncio.create_task(bu.handle_completed_batch(_batch("of"), custom_llm_provider="openai"))
+    await asyncio.to_thread(pricing_started.wait)
+    other_request_served.set()
+
+    assert (await pricing).cost == 3.3
 
 
 @pytest.mark.asyncio
@@ -3070,6 +3111,22 @@ def test_get_response_from_batch_job_output_file(sample_file_content_dict):
     assert result["usage"]["total_tokens"] == 30
 
 
+class _BatchReadRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: asyncio.Queue[LiteLLMBatch] = asyncio.Queue()
+
+    async def async_log_success_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime.datetime,
+        end_time: datetime.datetime,
+    ) -> None:
+        if isinstance(response_obj, LiteLLMBatch):
+            self.logged.put_nowait(response_obj)
+
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
 async def test_batch_retrieve_cost_tracking_with_completed_batch_no_explicit_cost():
@@ -3114,6 +3171,7 @@ async def test_batch_retrieve_cost_tracking_with_completed_batch_no_explicit_cos
     mock_batch._hidden_params = {}
 
     # Create logging object
+    recorder: Final = _BatchReadRecorder()
     logging_obj = Logging(
         model="gpt-5-mini",
         messages=[{"role": "user", "content": "test"}],
@@ -3123,6 +3181,7 @@ async def test_batch_retrieve_cost_tracking_with_completed_batch_no_explicit_cos
         function_id="test-function",
         start_time=time.time(),
         dynamic_success_callbacks=[],
+        dynamic_async_success_callbacks=[recorder],
     )
     logging_obj.custom_llm_provider = "openai"
 
@@ -3159,12 +3218,14 @@ async def test_batch_retrieve_cost_tracking_with_completed_batch_no_explicit_cos
         # Verify handle_completed_batch was called
         mock_handle_batch.assert_called_once()
 
-        # Verify cost and usage were set on the batch result
-        assert mock_batch._hidden_params["response_cost"] == expected_cost
-        assert mock_batch._hidden_params["batch_models"] == expected_models
-        assert mock_batch._hidden_params["batch_successful_requests"] == 10
-        assert mock_batch._hidden_params["batch_failed_requests"] == 0
-        assert mock_batch.usage == expected_usage
+        logged_batch: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
+        assert logged_batch._hidden_params["response_cost"] == expected_cost
+        assert logged_batch._hidden_params["batch_models"] == expected_models
+        assert logged_batch._hidden_params["batch_successful_requests"] == 10
+        assert logged_batch._hidden_params["batch_failed_requests"] == 0
+        assert logged_batch.usage == expected_usage
+        assert mock_batch.usage is None
+        assert "response_cost" not in mock_batch._hidden_params
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
@@ -3206,7 +3267,7 @@ async def test_handle_completed_batch_computes_real_cost_from_output_file(
     assert result.usage.prompt_tokens == 42
     assert result.usage.completion_tokens == 20
     assert result.usage.total_tokens == 62
-    assert result.models == ["gpt-4o-mini-2024-07-18", "gpt-4o-mini-2024-07-18"]
+    assert result.models == ["gpt-4o-mini-2024-07-18"]
     assert result.successful_requests == 2
     assert result.failed_requests == 0
 
@@ -3255,6 +3316,7 @@ async def test_batch_retrieve_cost_tracking_with_explicit_cost_data():
     mock_batch._hidden_params = {}
 
     # Create logging object
+    recorder: Final = _BatchReadRecorder()
     logging_obj = Logging(
         model="gpt-5-mini",
         messages=[{"role": "user", "content": "test"}],
@@ -3264,6 +3326,7 @@ async def test_batch_retrieve_cost_tracking_with_explicit_cost_data():
         function_id="test-function",
         start_time=time.time(),
         dynamic_success_callbacks=[],
+        dynamic_async_success_callbacks=[recorder],
     )
     logging_obj.custom_llm_provider = "openai"
 
@@ -3293,10 +3356,12 @@ async def test_batch_retrieve_cost_tracking_with_explicit_cost_data():
         # Verify handle_completed_batch was NOT called (since explicit data provided)
         mock_handle_batch.assert_not_called()
 
-        # Verify explicit cost data was used
-        assert mock_batch._hidden_params["response_cost"] == explicit_cost
-        assert mock_batch._hidden_params["batch_models"] == explicit_models
-        assert mock_batch.usage == explicit_usage
+        logged_batch: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
+        assert logged_batch._hidden_params["response_cost"] == explicit_cost
+        assert logged_batch._hidden_params["batch_models"] == explicit_models
+        assert logged_batch.usage == explicit_usage
+        assert mock_batch.usage is None
+        assert "response_cost" not in mock_batch._hidden_params
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
@@ -3475,6 +3540,7 @@ async def test_batch_retrieve_cost_tracking_with_partial_explicit_data():
     mock_batch._hidden_params = {}
 
     # Create logging object
+    recorder: Final = _BatchReadRecorder()
     logging_obj = Logging(
         model="gpt-5-mini",
         messages=[{"role": "user", "content": "test"}],
@@ -3484,6 +3550,7 @@ async def test_batch_retrieve_cost_tracking_with_partial_explicit_data():
         function_id="test-function",
         start_time=time.time(),
         dynamic_success_callbacks=[],
+        dynamic_async_success_callbacks=[recorder],
     )
 
     logging_obj.custom_llm_provider = "openai"
@@ -3524,12 +3591,14 @@ async def test_batch_retrieve_cost_tracking_with_partial_explicit_data():
         # Verify handle_completed_batch WAS called (since not all data provided)
         mock_handle_batch.assert_called_once()
 
-        # Verify computed cost data was used (not partial explicit data)
-        assert mock_batch._hidden_params["response_cost"] == expected_cost
-        assert mock_batch._hidden_params["batch_models"] == expected_models
-        assert mock_batch._hidden_params["batch_successful_requests"] == 8
-        assert mock_batch._hidden_params["batch_failed_requests"] == 0
-        assert mock_batch.usage == expected_usage
+        logged_batch: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
+        assert logged_batch._hidden_params["response_cost"] == expected_cost
+        assert logged_batch._hidden_params["batch_models"] == expected_models
+        assert logged_batch._hidden_params["batch_successful_requests"] == 8
+        assert logged_batch._hidden_params["batch_failed_requests"] == 0
+        assert logged_batch.usage == expected_usage
+        assert mock_batch.usage is None
+        assert "response_cost" not in mock_batch._hidden_params
 
 
 @pytest.mark.parametrize("provider", ("openai", "anthropic"))
@@ -3575,11 +3644,6 @@ def test_unpriced_batch_retains_reported_usage_by_model_and_marks_missing_usage(
     assert by_model["unregistered-batch-model-b"]["total_tokens"] == 7
     assert by_model["unregistered-batch-model-c"] is None
     assert captured["batch_unknown_usage_requests"] == 1
-    per_request: Final = captured["batch_usage_by_request"]
-    assert len(per_request) == len(rows)
-    assert per_request[-1] == {"model": "unregistered-batch-model-c", "usage": None}
-    reordered: Final = bu.batch_cost_and_usage(list(reversed(rows)), "openai")
-    assert reordered.usage.model_dump()["batch_usage_by_request"] == per_request
 
 
 def test_batch_ocr_preserves_additive_page_quantities_without_changing_cost():
@@ -3600,10 +3664,6 @@ def test_batch_ocr_preserves_additive_page_quantities_without_changing_cost():
     assert captured["pages_processed"] == 5
     assert captured["doc_size_bytes"] == 300
     assert result.cost == pytest.approx(5 * 0.01)
-    assert sorted(row["usage"]["pages_processed"] for row in result.usage.model_dump()["batch_usage_by_request"]) == [
-        2,
-        3,
-    ]
 
 
 def test_native_vertex_capture_retains_unknown_models_without_changing_legacy_counts():
@@ -3611,9 +3671,27 @@ def test_native_vertex_capture_retains_unknown_models_without_changing_legacy_co
     result: Final = bu.calculate_vertex_ai_batch_cost_and_usage(rows)
     captured: Final = result.usage.model_dump()
     assert captured["batch_usage_by_model"] == {"missing-usage-model": None}
-    assert captured["batch_usage_by_request"] == ({"model": "missing-usage-model", "usage": None},)
     assert captured["batch_unknown_usage_requests"] == 1
     assert (result.cost, result.successful_requests, result.failed_requests) == (0, 0, 1)
+
+
+@pytest.mark.parametrize(
+    "price",
+    [
+        lambda count: bu.batch_cost_and_usage([_success_row(model="gpt-4o", usage=_usage(100, 100))] * count, "openai"),
+        lambda count: bu.calculate_vertex_ai_batch_cost_and_usage(
+            [_native_vertex_row({"promptTokenCount": 100, "candidatesTokenCount": 100}, grounded=False)] * count
+        ),
+    ],
+    ids=["openai", "vertex_ai"],
+)
+def test_the_usage_a_finished_batch_logs_stays_the_same_size_however_many_requests_it_holds(
+    price: Callable[[int], BatchCostUsageResult],
+) -> None:
+    twenty: Final = json.dumps(price(20).usage.model_dump(), default=str)
+    forty: Final = json.dumps(price(40).usage.model_dump(), default=str)
+    assert '"prompt_tokens": 4000' in forty
+    assert len(forty) == len(twenty)
 
 
 def test_gemini_output_lines_bill_camelcase_usage_with_thinking_tokens_at_batch_rates():
