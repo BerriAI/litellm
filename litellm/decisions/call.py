@@ -1499,13 +1499,15 @@ def _without_drop_params(call: DecisionsCall) -> DecisionsCall:
 
 
 def _without_a_refused_drop_params(call: DecisionsCall) -> DecisionsCall:
-    if call.ir_request.drop_params and call.provider_config.refuses_drop_params(call.api_base, call.model):
+    if call.ir_request.drop_params and call.provider_config.refuses_drop_params(
+        call.api_base, call.model, call.api_key, call.headers
+    ):
         return _without_drop_params(call)
     return call
 
 
 def _resent(call: DecisionsCall, started: float) -> DecisionsCall:
-    call.provider_config.remember_drop_params_refusal(call.api_base, call.model)
+    call.provider_config.remember_drop_params_refusal(call.api_base, call.model, call.api_key, call.headers)
     return replace(_without_drop_params(call), timeout=_time_left(call.timeout, started))
 
 

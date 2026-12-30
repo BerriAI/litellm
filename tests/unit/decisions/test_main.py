@@ -1035,6 +1035,41 @@ def test_sync_calls_from_many_threads_share_one_check_of_the_next_server(respx_m
     assert probe.call_count == 1
 
 
+class _ClockedCache:
+    def __init__(self, clock: _FakeClock) -> None:
+        self.clock = clock
+        self.entries: Mapping[str, tuple[object, float]] = MappingProxyType({})
+
+    def get_cache(self, key: str) -> object:
+        value, expires_at = self.entries.get(key, (None, self.clock.now()))
+        return value if self.clock.now() < expires_at else None
+
+    def set_cache(self, key: str, value: object, *, ttl: float) -> None:
+        self.entries = MappingProxyType({**self.entries, key: (value, self.clock.now() + ttl)})
+
+
+def test_a_check_that_outlasts_its_callers_is_shared_until_it_finishes_instead_of_started_again(
+    respx_mock: respx.MockRouter,
+) -> None:
+    clock: Final = _FakeClock()
+    root: Final = _unique_proxy_root()
+    release: Final = threading.Event()
+    probe: Final = respx_mock.get(f"{root}/health/liveliness").mock(side_effect=_held_liveness(release))
+    cache: Final = InMemoryCache(max_size_in_memory=10)
+    checks: Final = _ClockedCache(clock)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        try:
+            first: Final = _is_litellm_proxy(root, 0.04, cache, checks, clock.now, executor)
+            clock.advance(60)
+            later: Final = _is_litellm_proxy(root, 0.04, cache, checks, clock.now, executor)
+        finally:
+            release.set()
+
+    assert (first, later) == (False, False)
+    assert probe.call_count == 1
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("timeout", "longest"), [(1.2, 0.9), (None, 3.0)], ids=("call_timeout", "two_seconds"))
 async def test_a_hung_next_server_check_gives_up_on_a_share_of_the_calls_timeout(
@@ -1312,6 +1347,56 @@ async def test_a_hop_refused_for_another_reason_is_not_sent_again(respx_mock: re
         )
 
     assert route.call_count == 1
+
+
+def _refusing_drop_params_for(header: str, refused: str) -> Callable[[httpx.Request], httpx.Response]:
+    def reply(request: httpx.Request) -> httpx.Response:
+        if request.headers.get(header) == refused and "drop_params" in json.loads(request.content):
+            return httpx.Response(400, json=_REFUSED_DROP_PARAMS_BODY, request=request)
+        return httpx.Response(200, json=_OPENAI_PREDICATE_RESPONSE, request=request)
+
+    return reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("header", "refused", "callers"),
+    [
+        pytest.param(
+            "authorization",
+            "Bearer key-a",
+            ({"api_key": "key-a"}, {"api_key": "key-b"}),
+            id="api_keys",
+        ),
+        pytest.param(
+            "x-litellm-api-key",
+            "tenant-a",
+            (
+                {"api_key": "proxy-key", "extra_headers": {"x-litellm-api-key": "tenant-a"}},
+                {"api_key": "proxy-key", "extra_headers": {"x-litellm-api-key": "tenant-b"}},
+            ),
+            id="header_credentials",
+        ),
+    ],
+)
+async def test_a_refused_drop_params_is_remembered_only_for_the_caller_that_was_refused(
+    header: str, refused: str, callers: tuple[dict[str, object], dict[str, object]], respx_mock: respx.MockRouter
+) -> None:
+    root: Final = _unique_proxy_root()
+    route: Final = respx_mock.post(f"{root}/v1/decisions").mock(side_effect=_refusing_drop_params_for(header, refused))
+    refused_caller, other_caller = callers
+
+    for caller in (refused_caller, other_caller, refused_caller):
+        await litellm.adecisions(
+            model="litellm_proxy/gpt-6-luna",
+            input="review",
+            questions=[{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+            api_base=root,
+            drop_params=True,
+            **caller,
+        )
+
+    assert [json.loads(call.request.content).get("drop_params") for call in route.calls] == [True, None, True, None]
 
 
 @pytest.mark.asyncio

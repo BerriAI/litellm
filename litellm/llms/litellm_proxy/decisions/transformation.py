@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import json
 import re
 import threading
 import time
@@ -233,16 +235,21 @@ def _api_root(api_base: str) -> str:
     return api_base.rstrip("/").removesuffix("/v1")
 
 
-def _refusal_key(api_base: str, model: str) -> str:
-    return f"{_api_root(api_base)} {model}"
+def _refusal_key(api_base: str, model: str, api_key: str | None, headers: Mapping[str, str]) -> str:
+    caller: Final = json.dumps((_api_root(api_base), model, api_key, sorted(headers.items())))
+    return hashlib.sha256(caller.encode()).hexdigest()
 
 
-def _is_refused(api_base: str, model: str, refusals: _RefusalCache = _REFUSALS) -> bool:
-    return refusals.get_cache(_refusal_key(api_base, model)) is True
+def _is_refused(
+    api_base: str, model: str, api_key: str | None, headers: Mapping[str, str], refusals: _RefusalCache = _REFUSALS
+) -> bool:
+    return refusals.get_cache(_refusal_key(api_base, model, api_key, headers)) is True
 
 
-def _remember_refusal(api_base: str, model: str, refusals: _RefusalCache = _REFUSALS) -> None:
-    refusals.set_cache(_refusal_key(api_base, model), True, ttl=_ANSWERED_FRESH_SECONDS)
+def _remember_refusal(
+    api_base: str, model: str, api_key: str | None, headers: Mapping[str, str], refusals: _RefusalCache = _REFUSALS
+) -> None:
+    refusals.set_cache(_refusal_key(api_base, model, api_key, headers), True, ttl=_ANSWERED_FRESH_SECONDS)
 
 
 def _remembered(cache: _AnswerCache, api_root: str) -> _Remembered | None:
@@ -285,7 +292,7 @@ def _check(
         if isinstance(in_flight, _CheckInFlight) and not in_flight.future.done():
             return in_flight.future
         future: Final = executor.submit(_checked, cache, api_root, clock)
-        checks.set_cache(api_root, _CheckInFlight(future=future), ttl=_LIVENESS_DEADLINE_SECONDS + 1)
+        checks.set_cache(api_root, _CheckInFlight(future=future), ttl=_REMEMBERED_SECONDS)
         return future
 
 
@@ -371,11 +378,13 @@ class _LiteLLMProxyHop(BaseDecisionsConfig):
     async def aforwards_global_drop_params(self, api_base: str, timeout: float | httpx.Timeout | None) -> bool:
         return await _ais_litellm_proxy(api_base, timeout)
 
-    def refuses_drop_params(self, api_base: str, model: str) -> bool:
-        return _is_refused(api_base, model)
+    def refuses_drop_params(self, api_base: str, model: str, api_key: str | None, headers: Mapping[str, str]) -> bool:
+        return _is_refused(api_base, model, api_key, headers)
 
-    def remember_drop_params_refusal(self, api_base: str, model: str) -> None:
-        _remember_refusal(api_base, model)
+    def remember_drop_params_refusal(
+        self, api_base: str, model: str, api_key: str | None, headers: Mapping[str, str]
+    ) -> None:
+        _remember_refusal(api_base, model, api_key, headers)
 
     def refused_drop_params(self, error: Exception) -> bool:
         return (

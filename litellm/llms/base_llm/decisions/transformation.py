@@ -823,10 +823,12 @@ class BaseDecisionsConfig(ABC):
     async def aforwards_global_drop_params(self, api_base: str, timeout: float | httpx.Timeout | None) -> bool:
         return False
 
-    def refuses_drop_params(self, api_base: str, model: str) -> bool:
+    def refuses_drop_params(self, api_base: str, model: str, api_key: str | None, headers: Mapping[str, str]) -> bool:
         return False
 
-    def remember_drop_params_refusal(self, api_base: str, model: str) -> None:
+    def remember_drop_params_refusal(
+        self, api_base: str, model: str, api_key: str | None, headers: Mapping[str, str]
+    ) -> None:
         return
 
     def refused_drop_params(self, error: Exception) -> bool:
