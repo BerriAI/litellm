@@ -407,7 +407,8 @@ print(litellm._version.version)
     (stale / "METADATA").write_text(f"Metadata-Version: 2.4\nName: {distribution.replace('_', '-')}\nVersion: 0\n")
     assert subprocess.check_output(command, text=True).strip() == release
 
-    for directory in target.glob("*.dist-info"):
+    (runtime_record,) = target.glob("litellm_runtime-*.dist-info")
+    for directory in (stale, runtime_record):
         directory.rename(tmp_path / directory.name)
     assert subprocess.check_output(command, text=True).strip() == release
 
