@@ -8,7 +8,6 @@ from types import MappingProxyType
 from typing import Final, Literal, Protocol, cast
 
 import httpx2 as httpx
-import openai
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
@@ -434,7 +433,6 @@ def _relayed_openai_error(original_exception: object) -> Mapping[str, object] | 
 
 _ERROR_CODE_ATTRIBUTE: Final = "code"
 _ERROR_PARAM_ATTRIBUTE: Final = "param"
-_UPSTREAM_STATUS_BODY_LIMIT: Final = 500
 
 
 def _carry_provider_body(source: object, mapped: Exception) -> None:
@@ -507,27 +505,12 @@ def _map_openai_exception(
     initial_message: Final = (
         get_error_message(error_obj=original_exception) if relayed_error is None else str(relayed_error["message"])
     )
-    raw_provider_message: Final = (
+    provider_message: Final = (
         initial_message
         if initial_message is not None
         else original_exception.message
         if hasattr(original_exception, "message")
         else str(original_exception)
-    )
-    upstream_status_body: Final = (
-        original_exception.body.strip()
-        if isinstance(original_exception, openai.APIStatusError) and isinstance(original_exception.body, str)
-        else ""
-    )
-    shown_upstream_status_body: Final = (
-        f"{upstream_status_body[:_UPSTREAM_STATUS_BODY_LIMIT]}...(truncated)"
-        if len(upstream_status_body) > _UPSTREAM_STATUS_BODY_LIMIT
-        else upstream_status_body
-    )
-    provider_message: Final = (
-        f"{raw_provider_message} - {shown_upstream_status_body}"
-        if shown_upstream_status_body and shown_upstream_status_body not in str(raw_provider_message)
-        else raw_provider_message
     )
     normalized_message: Final = (
         provider_message.replace("OPENAI", custom_llm_provider.upper()).replace(
