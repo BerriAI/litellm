@@ -1479,6 +1479,21 @@ async def test_acompletion_streams_the_fallback_when_the_provider_rejects_a_stre
     assert [call.request.url.host for call in respx_mock.calls] == ["gemini.test", "fallback.test"]
 
 
+@pytest.mark.asyncio
+async def test_acompletion_streams_the_fallback_when_the_provider_rejects_every_retry_of_a_stream_it_opens_lazily(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request: Final = _mock_a_rejecting_gemini_and_a_streaming_fallback(respx_mock, monkeypatch)
+
+    stream: Final = await python_acompletion(**request, num_retries=1)
+
+    assert "".join([chunk.choices[0].delta.content or "" async for chunk in stream]) == "streamed answer"
+    hosts: Final = [call.request.url.host for call in respx_mock.calls]
+    assert hosts[-1] == "fallback.test"
+    assert set(hosts[:-1]) == {"gemini.test"}
+    assert len(hosts) > 2
+
+
 @pytest.mark.timeout(30, method="thread")
 def test_completion_streams_the_fallback_when_the_provider_rejects_a_stream_it_opens_lazily(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
