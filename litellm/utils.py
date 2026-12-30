@@ -13065,7 +13065,7 @@ class ProviderConfigManager:
         if LlmProviders.ELEVENLABS == provider:
             from litellm.llms.elevenlabs.realtime.transformation import elevenlabs_realtime_config
 
-            return elevenlabs_realtime_config(litellm_params, drop_params=drop_params)
+            return elevenlabs_realtime_config(litellm_params, model=model, drop_params=drop_params)
         if LlmProviders.NVIDIA_RIVA == provider:
             from litellm.llms.nvidia_riva.realtime.transformation import NvidiaRivaRealtimeConfig
 
