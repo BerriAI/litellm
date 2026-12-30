@@ -162,32 +162,35 @@ def _span_error_from_exception(
     )
 
 
-_PROVIDER_FAILURE_ATTRIBUTE: Final = "litellm_otel_provider_failure"
+_FAILED_PROVIDER_CALL_ATTRIBUTE: Final = "litellm_otel_failed_provider_call_id"
 
 
-def _is_provider_failure(exception: Exception, request_data: Mapping[str, object]) -> bool:
-    """Whether the provider itself failed the request. LiteLLM raises its own exception types for its own
-    refusals too, so one of those counts only once the request was handed to a provider."""
-    from fastapi import HTTPException
+def _mark_failed_provider_call(kwargs: Mapping[str, object]) -> None:
+    """Record on the error of a call that was handed to a provider which call it failed. A guardrail that
+    fails after the provider answered is logged as a failure of that call too, but its answer is already priced."""
     from openai import OpenAIError
 
-    from litellm.exceptions import LITELLM_EXCEPTION_TYPES
     from litellm.llms.base_llm.chat.transformation import BaseLLMException
 
-    if isinstance(exception, HTTPException) or not isinstance(exception, (OpenAIError, BaseLLMException)):
-        return False
-    return not isinstance(exception, tuple(LITELLM_EXCEPTION_TYPES)) or isinstance(
-        request_data.get("first_api_call_start_time"), datetime
+    exception: Final = kwargs.get("exception")
+    if not isinstance(exception, (OpenAIError, BaseLLMException)):
+        return
+    awaiting_provider: Final = (
+        isinstance(kwargs.get("current_attempt_api_call_start_time"), datetime)
+        and "_accounting_usage_observed" not in kwargs
+        and not LLMCallEvent.from_dict(kwargs).is_no_upstream_call
     )
+    if awaiting_provider:
+        setattr(exception, _FAILED_PROVIDER_CALL_ATTRIBUTE, kwargs.get("litellm_call_id"))
 
 
 def _answers_provider_failure(exception: "Exception | None") -> bool:
-    """Whether ``exception`` was built around an error the failure hook marked as the provider's.
+    """Whether ``exception`` was built around the provider's error for the request itself.
     A route that returns its error response without raising leaves that error as the one being handled."""
     if exception is None:
         return False
     answered: Final = exception.__cause__ or exception.__context__ or sys.exc_info()[1]
-    return getattr(answered, _PROVIDER_FAILURE_ATTRIBUTE, False) is True
+    return getattr(answered, _FAILED_PROVIDER_CALL_ATTRIBUTE, None) is not None
 
 
 # Any callback whose class belongs to one of these modules is "the OTel
@@ -507,6 +510,7 @@ class OpenTelemetryV2(CustomLogger):
             return
         if self._emit_mcp_list_tools(kwargs, start_time, end_time):
             return
+        _mark_failed_provider_call(kwargs)
         self._close_llm_call(kwargs, start_time, end_time)
         self._record_failure_metrics(kwargs, start_time, end_time)
 
@@ -516,6 +520,7 @@ class OpenTelemetryV2(CustomLogger):
         start_time: datetime | float | None,
         end_time: datetime | float | None,
     ) -> None:
+        _mark_failed_provider_call(kwargs)
         self._close_llm_call(kwargs, start_time, end_time)
 
     def _seed_identity_baggage(self, identity: RequestIdentity, model: str | None, context: Context) -> Context:
@@ -1084,8 +1089,8 @@ class OpenTelemetryV2(CustomLogger):
         span: Final = mcp_message_transport_span() or request_root_span() or user_api_key_dict.parent_otel_span
         if span is None or not is_recordable_span(span) or nested_failure_spares_request_span():
             return
-        if _is_provider_failure(original_exception, request_data):
-            setattr(original_exception, _PROVIDER_FAILURE_ATTRIBUTE, True)
+        if getattr(original_exception, _FAILED_PROVIDER_CALL_ATTRIBUTE, None) != request_data.get("litellm_call_id"):
+            setattr(original_exception, _FAILED_PROVIDER_CALL_ATTRIBUTE, None)
         stamp_error(
             span,
             _span_error_from_exception(
