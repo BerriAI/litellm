@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { Wrench, CircleCheck, Search, Pencil } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -13,6 +13,7 @@ import { cn } from "@/lib/cva.config";
 import McpCrudPermissionPanel from "@/components/mcp_tools/McpCrudPermissionPanel";
 import { TOOL_DISPLAY_NAME_PATTERN } from "./utils";
 import { useCanEdit } from "./LockableSection";
+import { bareSavedToolNames, savedSpellingsOf } from "./savedToolNames";
 
 interface KeyTool {
   name: string;
@@ -33,6 +34,8 @@ interface MCPToolConfigurationProps {
   onToolAllowlistInteraction?: () => void;
   /** Never trim the selection to the loaded tools: for someone who cannot change where the server is. */
   keepsUnlisted?: boolean;
+  /** The names the gateway may put in front of this server's tools. */
+  serverPrefixes?: readonly (string | null | undefined)[];
   /** Curated key tools from the OpenAPI registry preset (shown before spec loads). */
   keyTools?: KeyTool[];
   /** External tool state lifted from parent to avoid duplicate fetch requests. */
@@ -174,12 +177,14 @@ const ToolRow: React.FC<ToolRowProps> = ({
   );
 };
 
+const NO_PREFIXES: readonly string[] = [];
+
 const MCPToolConfiguration: React.FC<MCPToolConfigurationProps> = ({
   accessToken,
   formValues,
-  allowedTools,
+  allowedTools: savedAllowedTools,
   existingAllowedTools,
-  onAllowedToolsChange,
+  onAllowedToolsChange: saveAllowedTools,
   toolNameToDisplayName,
   toolNameToDescription,
   onToolNameToDisplayNameChange,
@@ -187,6 +192,7 @@ const MCPToolConfiguration: React.FC<MCPToolConfigurationProps> = ({
   hasToolAllowlistInteraction = false,
   onToolAllowlistInteraction,
   keepsUnlisted = false,
+  serverPrefixes,
   keyTools,
   externalTools,
   externalIsLoading,
@@ -213,6 +219,23 @@ const MCPToolConfiguration: React.FC<MCPToolConfigurationProps> = ({
   const isLoadingTools = externalIsLoading ?? false;
   const toolsError = externalError ?? null;
   const canFetchTools = externalCanFetch ?? false;
+  const listedNames = useMemo(() => (externalTools ?? []).map((tool: ToolEntry) => tool.name), [externalTools]);
+  const allowedTools = useMemo(
+    () =>
+      keepsUnlisted
+        ? bareSavedToolNames(savedAllowedTools, listedNames, serverPrefixes ?? NO_PREFIXES)
+        : savedAllowedTools,
+    [keepsUnlisted, savedAllowedTools, serverPrefixes, listedNames],
+  );
+  const onAllowedToolsChange = useCallback(
+    (selected: string[]) =>
+      saveAllowedTools(
+        keepsUnlisted
+          ? savedSpellingsOf(selected, savedAllowedTools, listedNames, serverPrefixes ?? NO_PREFIXES)
+          : selected,
+      ),
+    [keepsUnlisted, saveAllowedTools, savedAllowedTools, serverPrefixes, listedNames],
+  );
 
   // Fuzzy-match curated key tool names against actual loaded tool names
   const suggestedTools = useMemo(() => {

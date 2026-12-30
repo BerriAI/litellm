@@ -1,3 +1,4 @@
+import pytest
 from typing import Final
 
 from litellm.constants import KUBERNETES_POD_ATTEMPT_TTL_SECONDS, KUBERNETES_POD_SESSION_TTL_SECONDS
@@ -16,14 +17,21 @@ class _Clock:
 
 
 def _reserve(
-    store: RouterPodSessionStore, session: str | None, pods: tuple[str, ...], retry: int, attempt: str, *, pool: str = "pool"
+    store: RouterPodSessionStore,
+    session: str | None,
+    pods: tuple[str, ...],
+    retry: int,
+    attempt: str,
+    *,
+    pool: str = "pool",
+    cooled: frozenset[str] = frozenset(),
 ) -> PodReservation:
-    result: Final = store.reserve(pool, session, pods, retry, attempt)
+    result: Final = store.reserve(pool, session, pods, retry, attempt, cooled=cooled)
     assert isinstance(result, PodReservation), result
     return result
 
 
-def test_pod_pins_slide_and_retry_does_not_move_the_pin() -> None:
+def test_pod_pins_slide_and_follow_each_retry_to_the_next_pod() -> None:
     clock: Final = _Clock()
     store: Final = RouterPodSessionStore(clock)
     pods: Final = ("a", "b", "c")
@@ -31,8 +39,52 @@ def test_pod_pins_slide_and_retry_does_not_move_the_pin() -> None:
     clock.advance(KUBERNETES_POD_SESSION_TTL_SECONDS / 2)
     assert _reserve(store, "session", pods, 1, "retry").ip == "b"
     clock.advance(KUBERNETES_POD_SESSION_TTL_SECONDS / 2 + 1)
-    assert _reserve(store, "session", ("b", "a", "c"), 0, "followup").ip == "a"
-    assert _reserve(store, "session", ("b", "c"), 0, "removed").ip == "c"
+    assert _reserve(store, "session", pods, 0, "followup").ip == "b"
+    assert _reserve(store, "session", pods, 1, "first retry").ip == "c"
+    assert _reserve(store, "session", pods, 2, "second retry").ip == "a"
+    assert _reserve(store, "session", pods, 0, "next").ip == "a"
+
+
+def test_a_retry_after_the_pinned_pod_left_the_candidates_lands_on_the_new_pin() -> None:
+    store: Final = RouterPodSessionStore(_Clock())
+    assert _reserve(store, "session", ("a", "b", "c"), 0, "first").ip == "a"
+    retry: Final = _reserve(store, "session", ("b", "c"), 1, "retry")
+    assert _reserve(store, "session", ("b", "c"), 0, "next").ip == retry.ip
+
+
+def test_a_retry_whose_pinned_pod_cooled_tries_the_untried_pod_even_when_it_is_the_busiest() -> None:
+    store: Final = RouterPodSessionStore(_Clock())
+    ranked: Final = ("a", "b", "c")
+    for busy in range(3):
+        assert _reserve(store, f"busy-{busy}", ("c",), 0, f"busy-{busy}").ip == "c"
+    cooled_before_each_attempt: Final = (frozenset[str](), frozenset[str](), frozenset({"b"}))
+
+    tried: Final = [
+        _reserve(store, "session", ranked, retry, f"retry-{retry}", cooled=cooled).ip
+        for retry, cooled in enumerate(cooled_before_each_attempt)
+    ]
+
+    assert tried == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize("pinned", ["a", "b", "c"])
+@pytest.mark.parametrize(
+    "cools", ["first", "second"], ids=["first failure cools its pod", "second failure cools its pod"]
+)
+def test_a_pinned_sessions_retries_try_all_three_pods_wherever_the_pin_sits(pinned: str, cools: str) -> None:
+    store: Final = RouterPodSessionStore(_Clock())
+    ranked: Final = ("a", "b", "c")
+    for busy, pod in enumerate(pod for pod in ranked if pod != pinned):
+        assert _reserve(store, f"busy-{busy}", (pod,), 0, f"busy-{busy}").ip == pod
+    assert _reserve(store, "session", ranked, 0, "earlier request").ip == pinned
+
+    first: Final = _reserve(store, "session", ranked, 0, "attempt").ip
+    cooled_after_first: Final = frozenset({first}) if cools == "first" else frozenset[str]()
+    second: Final = _reserve(store, "session", ranked, 1, "retry-1", cooled=cooled_after_first).ip
+    cooled_after_second: Final = cooled_after_first if cools == "first" else frozenset({second})
+    third: Final = _reserve(store, "session", ranked, 2, "retry-2", cooled=cooled_after_second).ip
+
+    assert (first, sorted((first, second, third))) == (pinned, ["a", "b", "c"])
 
 
 def test_abandoned_attempt_expires_even_if_the_pod_remains_busy() -> None:
@@ -58,6 +110,38 @@ def test_local_placement_ignores_expired_candidate_leases_behind_unrelated_lease
     _ = _reserve(store, None, ("a",), 0, "crashed-two")
     clock.advance(KUBERNETES_POD_ATTEMPT_TTL_SECONDS)
     assert _reserve(store, "new", ("a", "b"), 0, "arriving").ip == "a"
+
+
+@pytest.mark.parametrize(
+    "cooled_before_each_attempt",
+    [
+        (frozenset[str](), frozenset[str](), frozenset[str](), frozenset[str]()),
+        (frozenset[str](), frozenset[str](), frozenset({"b"}), frozenset({"b"})),
+        (frozenset[str](), frozenset({"a"}), frozenset({"a"}), frozenset({"a"})),
+    ],
+    ids=["no pod cools", "the second pod cools after failing", "the first pod cools after failing"],
+)
+def test_full_local_store_retries_reach_every_live_pod_for_an_unpinned_session(
+    cooled_before_each_attempt: tuple[frozenset[str], ...],
+) -> None:
+    store: Final = RouterPodSessionStore(_Clock())
+    for index in range(_LOCAL_PIN_LIMIT):
+        assert store.release(_reserve(store, str(index), ("a",), 0, "fill")) is None
+
+    tried: Final = [
+        _reserve(
+            store,
+            "overflow",
+            ("a", "b", "c"),
+            retry,
+            f"retry-{retry}",
+            pool="other",
+            cooled=cooled,
+        ).ip
+        for retry, cooled in enumerate(cooled_before_each_attempt)
+    ]
+
+    assert tried[:3] == ["a", "b", "c"]
 
 
 def test_full_local_store_routes_overflow_without_evicting_or_pinning_it() -> None:

@@ -15,10 +15,16 @@ import respx
 import litellm
 from litellm import Router
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.llms.claude_subscription import MESSAGES_URL, ClaudeCodeSubscriptionClient
+from litellm.llms.claude_subscription import (
+    MESSAGES_URL,
+    ClaudeCodeSubscriptionClient,
+    ClaudeSubscriptionMessagesConfig,
+    subscription_billing_attribution,
+    with_subscription_billing_attribution,
+)
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_BETA_HEADER, ANTHROPIC_OAUTH_TOKEN_PREFIX
-from litellm.types.router import RouterRateLimitError
+from litellm.types.router import GenericLiteLLMParams, RouterRateLimitError
 
 MODEL: Final = "claude-sonnet-5-5"
 TOKEN: Final = ANTHROPIC_OAUTH_TOKEN_PREFIX + "subscription-test"
@@ -68,9 +74,44 @@ def test_subscription_completion_uses_oauth_without_api_credentials(monkeypatch:
         assert request.headers["authorization"] == f"Bearer {TOKEN}"
         assert "x-api-key" not in request.headers
         assert ANTHROPIC_OAUTH_BETA_HEADER in request.headers.get("anthropic-beta", "").split(",")
-        assert json.loads(request.content)["messages"] == [
-            {"role": "user", "content": [{"type": "text", "text": "ping"}]}
-        ]
+        body: Final = json.loads(request.content)
+        assert body["system"] == [subscription_billing_attribution()]
+        assert body["messages"] == [{"role": "user", "content": [{"type": "text", "text": "ping"}]}]
+
+
+def test_subscription_completion_leads_system_with_truthful_billing_attribution() -> None:
+    with respx.mock as transport:
+        upstream: Final = transport.post(MESSAGES_URL).mock(return_value=message_response())
+        litellm.completion(
+            anthropic_auth_type="claude_subscription",
+            model=f"anthropic/{MODEL}",
+            api_key=TOKEN,
+            messages=[
+                {"role": "system", "content": "Answer tersely"},
+                {"role": "user", "content": "ping"},
+            ],
+        )
+        system: Final = json.loads(upstream.calls.last.request.content)["system"]
+        assert system[0] == subscription_billing_attribution()
+        assert "cc_entrypoint=litellm" in system[0]["text"]
+        assert system[1]["text"] == "Answer tersely"
+
+
+def test_subscription_completion_keeps_caller_billing_attribution() -> None:
+    caller_attribution: Final = "x-anthropic-billing-header: cc_version=1.0.0; cc_entrypoint=caller;"
+    with respx.mock as transport:
+        upstream: Final = transport.post(MESSAGES_URL).mock(return_value=message_response())
+        litellm.completion(
+            anthropic_auth_type="claude_subscription",
+            model=f"anthropic/{MODEL}",
+            api_key=TOKEN,
+            messages=[
+                {"role": "system", "content": caller_attribution},
+                {"role": "user", "content": "ping"},
+            ],
+        )
+        system: Final = json.loads(upstream.calls.last.request.content)["system"]
+        assert [block["text"] for block in system] == [caller_attribution]
 
 
 @pytest.mark.parametrize("token", (None, "", "api-key-is-not-a-subscription", TOKEN + " "))
@@ -235,6 +276,64 @@ async def test_native_messages_accepts_the_same_subscription_credential(
     assert answer["content"][0]["text"] == "pong"
     assert upstream.calls.last.request.headers["authorization"] == f"Bearer {TOKEN}"
     assert "x-api-key" not in upstream.calls.last.request.headers
+
+
+@pytest.mark.asyncio
+async def test_native_messages_leads_system_with_truthful_billing_attribution(
+    subscription_transport: tuple[respx.MockRouter, AsyncHTTPHandler],
+) -> None:
+    transport, client = subscription_transport
+    upstream: Final = transport.post(MESSAGES_URL).mock(return_value=message_response())
+    await litellm.anthropic.messages.acreate(
+        anthropic_auth_type="claude_subscription",
+        model=f"anthropic/{MODEL}",
+        api_key=TOKEN,
+        client=client,
+        system="Answer tersely",
+        max_tokens=16,
+        messages=[{"role": "user", "content": "ping"}],
+    )
+    system: Final = json.loads(upstream.calls.last.request.content)["system"]
+    assert system[0] == subscription_billing_attribution()
+    assert system[1]["text"] == "Answer tersely"
+
+
+def test_messages_config_attributes_requests_that_skip_the_public_dispatch() -> None:
+    request: Final = ClaudeSubscriptionMessagesConfig().transform_anthropic_messages_request(
+        model=MODEL,
+        messages=[{"role": "user", "content": "ping"}],
+        anthropic_messages_optional_request_params={"max_tokens": 16, "system": "Answer tersely"},
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+    assert request["system"] == [subscription_billing_attribution(), {"type": "text", "text": "Answer tersely"}]
+
+
+@pytest.mark.parametrize("container", (list, tuple))
+def test_billing_attribution_keeps_every_caller_system_block(
+    container: type[list[object]] | type[tuple[object]],
+) -> None:
+    blocks: Final = (
+        {"type": "text", "text": "Answer tersely", "cache_control": {"type": "ephemeral"}},
+        {"type": "text", "text": "Use English"},
+    )
+    assert with_subscription_billing_attribution(container(blocks)) == [subscription_billing_attribution(), *blocks]
+
+
+@pytest.mark.parametrize("container", (list, tuple))
+def test_billing_attribution_preserves_caller_attribution_in_every_block_container(
+    container: type[list[object]] | type[tuple[object]],
+) -> None:
+    blocks: Final = (
+        {"type": "text", "text": "x-anthropic-billing-header: cc_version=1.0.0; cc_entrypoint=caller;"},
+        {"type": "text", "text": "Answer tersely"},
+    )
+    assert with_subscription_billing_attribution(container(blocks)) == [*blocks]
+
+
+def test_billing_attribution_leaves_malformed_system_for_the_provider_to_reject() -> None:
+    malformed: Final = {"type": "text", "text": "Answer tersely"}
+    assert with_subscription_billing_attribution(malformed) == malformed
 
 
 @pytest.mark.asyncio
@@ -536,7 +635,9 @@ def test_saved_subscription_credential_controls_anthropic_auth(monkeypatch: pyte
             max_tokens=16,
         )
         assert upstream.calls.last.request.headers.get_list("authorization") == [f"Bearer {TOKEN}"]
-        assert "anthropic_auth_type" not in json.loads(upstream.calls.last.request.content)
+        body: Final = json.loads(upstream.calls.last.request.content)
+        assert body["system"] == [subscription_billing_attribution()]
+        assert "anthropic_auth_type" not in body
         assert litellm.completion_cost(completion_response=response) == 0
         assert response._hidden_params["custom_llm_provider"] == "anthropic"
 
