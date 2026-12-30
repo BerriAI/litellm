@@ -332,6 +332,28 @@ def fallback_target_name(target: object) -> str | None:
     return target_name(target)
 
 
+def fallback_continuation(fallbacks: object, model_group: str) -> tuple[str, ...]:
+    """
+    The model groups a walk at ``model_group`` goes on to under ``fallbacks``, a request's own list or the
+    router's (was ``continuation_fallback_targets``). Needs no router instance.
+    """
+    from litellm.router_utils.fallback_event_handlers import continuation_fallback_targets
+    from litellm.router_utils.fallback_event_handlers import fallback_target_name as target_name
+
+    names: Final = map(target_name, continuation_fallback_targets(fallbacks, (model_group,)))
+    return tuple(name for name in names if name)
+
+
+def encrypted_reasoning_origin(request_input: object, anthropic_messages: object) -> str | None:
+    """
+    The deployment id a litellm marker on a request's encrypted reasoning names, the deployment encrypted content
+    affinity pins the request to (was ``EncryptedContentAffinityCheck.encrypted_reasoning_origin``).
+    """
+    from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import EncryptedContentAffinityCheck
+
+    return EncryptedContentAffinityCheck.encrypted_reasoning_origin(request_input, anthropic_messages)
+
+
 def request_fallback_chain(
     fallbacks: Sequence[Mapping[str, list[str]]],  # mutable-ok: the fallbacks config shape
     request_kwargs: Mapping[str, object],

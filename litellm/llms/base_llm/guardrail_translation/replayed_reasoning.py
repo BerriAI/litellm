@@ -52,9 +52,7 @@ from litellm.llms.anthropic.common_utils import replays_unsigned_thinking, verif
 from litellm.llms.base_llm.guardrail_translation.utils import message_slot_texts, unappliable_request_rewrite
 from litellm.responses.litellm_completion_transformation.reasoning_items import thinking_block_texts, with_thinking_text
 from litellm.responses.utils import ResponsesAPIRequestUtils
-from litellm.router_api import fallback_target_name, fallbacks_disabled
-from litellm.router_utils.fallback_event_handlers import continuation_fallback_targets
-from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import EncryptedContentAffinityCheck
+from litellm.router_api import encrypted_reasoning_origin, fallback_continuation, fallbacks_disabled
 from litellm.types.llms.openai import ChatCompletionAssistantMessage
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
@@ -268,8 +266,7 @@ def _fallback_lists(request: Mapping[str, object], settings: FallbackSettings | 
 
 
 def _fallback_groups(group: str, fallback_lists: Sequence[Sequence[object]]) -> tuple[str, ...]:
-    chains: Final = (continuation_fallback_targets(list(entries), (group,)) for entries in fallback_lists)
-    return tuple(name for name in map(fallback_target_name, chain.from_iterable(chains)) if name)
+    return tuple(chain.from_iterable(fallback_continuation(list(entries), group) for entries in fallback_lists))
 
 
 def _closure(
@@ -1109,7 +1106,7 @@ async def _sent_texts(
         return ProbedReasoning(skipped_as_signed=skipped_as_signed, serving_order=request_targets.serving_order)
     skeleton_json: Final = _skeleton_json(entries, texts)
     stripped_json: Final = _stripped_skeleton(skeleton_json)
-    pinned_to_origin: Final = EncryptedContentAffinityCheck.encrypted_reasoning_origin(entries, entries) is not None
+    pinned_to_origin: Final = encrypted_reasoning_origin(entries, entries) is not None
 
     def strips_encrypted_reasoning(target: _Target) -> bool:
         return (
