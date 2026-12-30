@@ -35,8 +35,6 @@ class LiteLLM_ObjectPermissionBase(LiteLLMPydanticObjectBase):
 
 
 class PermissionWithAccounts(LiteLLM_ObjectPermissionBase):
-    # ``exclude`` keeps the map out of ordinary permission writes.
-
     model_config = ConfigDict(frozen=True)
 
     mcp_auth_profiles: Mapping[str, str] | None = Field(
