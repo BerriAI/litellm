@@ -198,6 +198,34 @@ def test_a_queued_call_marks_only_the_timeouts_the_caller_chose(
     }
 
 
+@pytest.mark.parametrize(
+    ("sent", "keeps_marker"),
+    [
+        ({"stream_timeout": 600}, False),
+        ({"request_timeout": 5}, False),
+        ({"timeout": 5}, True),
+        ({"stream": True, "stream_timeout": 5}, True),
+    ],
+    ids=["stream_timeout-on-a-call", "request_timeout", "timeout", "stream_timeout-on-a-stream"],
+)
+def test_a_queued_call_keeps_the_timeout_marker_under_a_proxy_request_timeout_only_for_a_field_that_beats_it(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_queue: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    sent: dict[str, object],
+    keeps_marker: bool,
+) -> None:
+    monkeypatch.setattr(proxy_server, "user_request_timeout", 30)
+    payload: Final = {"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}], **sent}
+    with auth_as():
+        response: Final = client.post("/queue/chat/completions", json=payload)
+    assert response.status_code == 200, response.text
+    forwarded: Final = patched_queue.schedule_acompletion.call_args.kwargs
+    assert forwarded["request_timeout"] == 30
+    assert forwarded.get("client_side_timeout") is (True if keeps_marker else None)
+
+
 def test_queue_chat_completions_no_router_error(client, auth_as, queue_no_router):
     """Pins ``POST /queue/chat/completions`` (error: no llm_router)."""
     payload = {"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]}

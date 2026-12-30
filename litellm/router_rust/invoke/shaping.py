@@ -35,7 +35,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     is_whitespace_only,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     uses_claude_subscription,
 )
-from litellm.litellm_core_utils.completion_timeout import CompletionTimeout, RequestDeadlineSource
+from litellm.litellm_core_utils.completion_timeout import CompletionTimeout, RequestDeadlineSource, same_deadline
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping, without
 from litellm.litellm_core_utils.get_litellm_params import SUPPLEMENTAL_KWARGS_KEYS
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider, inferred_provider
@@ -1048,11 +1048,11 @@ def _request_deadline_sources(
     return (
         RequestDeadlineSource(
             deadline=_live_deadline(timeouts),
-            set_by_request=_live_deadline(timeouts) != _live_deadline(deployment_timeouts),
+            set_by_request=not same_deadline(_live_deadline(timeouts), _live_deadline(deployment_timeouts)),
         ),
         RequestDeadlineSource(
             deadline=timeouts.get("timeout"),
-            set_by_request=timeouts.get("timeout") != deployment_timeouts.get("timeout"),
+            set_by_request=not same_deadline(timeouts.get("timeout"), deployment_timeouts.get("timeout")),
         ),
     )
 
@@ -1071,6 +1071,8 @@ def _set_timeouts(
             _request_deadline_sources(
                 shaping, deployment_params, kwargs, function_name, splits_stream_timeout, timeouts
             ),
+            fakes_stream=kwargs.get("stream") is True
+            and (deployment_params.get("fake_stream") is True or kwargs.get("fake_stream") is True),
         )
     kwargs.update(timeouts)
 
@@ -1078,14 +1080,17 @@ def _set_timeouts(
 def _record_request_deadline_sources(
     kwargs: MutableMapping[str, object],  # mutable-ok: the attempt's kwargs, shaped in place
     sources: tuple[RequestDeadlineSource, RequestDeadlineSource],
+    *,
+    fakes_stream: bool,
 ) -> None:
     from litellm.litellm_core_utils.litellm_logging import Logging
 
-    live_source, _ = sources
-    kwargs["client_side_timeout"] = live_source.set_by_request  # rebind-ok: the attempt's kwargs are shaped in place
+    live_source, request_timeout_source = sources
+    set_by_request: Final = (request_timeout_source if fakes_stream else live_source).set_by_request
+    kwargs["client_side_timeout"] = set_by_request  # rebind-ok: the attempt's kwargs are shaped in place
     logging_obj: Final = kwargs.get("litellm_logging_obj")
     if isinstance(logging_obj, Logging):
-        logging_obj.record_request_deadline_sources(sources, live_source.set_by_request)
+        logging_obj.record_request_deadline_sources(sources, set_by_request)
 
 
 def stamp_deployment_num_retries(error: BaseException, deployment: Mapping[str, object]) -> None:

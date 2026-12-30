@@ -123,7 +123,7 @@ from litellm.llms.custom_httpx.stream_close import (
 )
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 from litellm.router_rust.invoke.slots import hold_slot_until_closed
-from litellm.router_rust.surface.health import failure_already_logged, logged_call
+from litellm.router_rust.surface.health import attempt_deadline, failure_already_logged, logged_call
 from litellm.types.llms.openai import ResponsesAPIStreamEvents
 from litellm.types.utils import CostBreakdown, ModelResponse, ModelResponseStream, Usage
 
@@ -212,6 +212,7 @@ class StreamAttempt:
     # picks with the failed deployment already cooled down.
     failure_recording: "asyncio.Task[None] | None" = None
     pod_lease: "PodAttemptLease | None" = None
+    started: datetime | None = None
     # The fallbacks that led to this stream, each logged with how the stream ended. ``None`` until a
     # wrapper that logs them takes the stream: the call then logs them itself, when the hop returns.
     fallback_hops: "tuple[Callable[[bool], Coroutine[object, object, None]], ...] | None" = None
@@ -343,7 +344,16 @@ class StreamAttempt:
         }
 
     def failure_logged(self, error: BaseException) -> dict[str, object]:  # mutable-ok: litellm's logging kwargs
-        return {**logged_call(self.op, self.kwargs), **self.logged(), "exception": provider_error(error)}
+        logged: Final = self.logged()
+        return {
+            **logged_call(self.op, self.kwargs, self.started),
+            **logged,
+            "litellm_params": {
+                **(as_str_mapping(logged.get("litellm_params")) or {}),
+                "timeout": attempt_deadline(self.kwargs),
+            },
+            "exception": provider_error(error),
+        }
 
     def _callbacks(self, *, sync: bool) -> Mapping[str, bool]:
         """The outcome callbacks that run for this attempt when its stream ends."""

@@ -410,6 +410,7 @@ async def chat_completion_pass_through_endpoint(
     adapter_id: str,
     user_api_key_dict: UserAPIKeyAuth,
 ) -> object:
+    from litellm.proxy.litellm_pre_call_utils import drop_timeout_marker_the_proxy_request_timeout_overrides
     from litellm.proxy.proxy_server import (
         add_litellm_data_to_request,
         general_settings,
@@ -458,6 +459,7 @@ async def chat_completion_pass_through_endpoint(
             data["temperature"] = user_temperature
         if user_request_timeout:
             data["request_timeout"] = user_request_timeout
+            drop_timeout_marker_the_proxy_request_timeout_overrides(data)  # pyright: ignore[reportUnknownArgumentType]  # data is the untyped request dict add_litellm_data_to_request returns
         if user_max_tokens:
             data["max_tokens"] = user_max_tokens
         if user_api_base:

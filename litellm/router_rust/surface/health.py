@@ -120,15 +120,17 @@ def logged_call(op: str, kwargs: Mapping[str, object], started: datetime | None 
     )
     return {
         "call_type": call_type,
-        "litellm_params": {**{name: kwargs.get(name) for name in fields}, "timeout": _attempt_deadline(kwargs)},
+        "litellm_params": {**{name: kwargs.get(name) for name in fields}, "timeout": attempt_deadline(kwargs)},
         "start_time": started,
         "end_time": ended,
     }
 
 
-def _attempt_deadline(kwargs: Mapping[str, object]) -> object:
+def attempt_deadline(kwargs: Mapping[str, object]) -> object:
+    from litellm.litellm_core_utils.completion_timeout import comparable_deadline
+
     stream_deadline: Final = kwargs.get("stream_timeout") if kwargs.get("stream") else None
-    return stream_deadline if stream_deadline is not None else kwargs.get("timeout")
+    return comparable_deadline(stream_deadline if stream_deadline is not None else kwargs.get("timeout"))
 
 
 def _authenticates_per_caller(litellm_params: object) -> bool:

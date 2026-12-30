@@ -504,6 +504,12 @@ async def _drain(call: Awaitable[object]) -> None:
         _ = [chunk async for chunk in response]
 
 
+async def _background_work_settled() -> None:
+    pending: Final = tuple(task for task in asyncio.all_tasks() if task is not asyncio.current_task())
+    if pending:
+        _ = await asyncio.wait(pending, timeout=5)
+
+
 async def _acompletion_as_the_proxy_sends_it(router: Router, **request: object) -> None:
     logging_obj, data = litellm.utils.function_setup(
         "acompletion", litellm.utils.Rules(), datetime.now(), litellm_call_id=str(uuid.uuid4()), **request
@@ -520,6 +526,7 @@ async def _acompletion_as_the_proxy_sends_it(router: Router, **request: object) 
         (False, {}, {"timeout": _SHORT_TIMEOUT_SECONDS}, False),
         (True, {}, {"stream_timeout": _SHORT_TIMEOUT_SECONDS}, False),
         (False, {"timeout": _SHORT_TIMEOUT_SECONDS}, {"timeout": _SHORT_TIMEOUT_SECONDS}, True),
+        (False, {"timeout": _SHORT_TIMEOUT_SECONDS}, {"timeout": str(_SHORT_TIMEOUT_SECONDS)}, True),
         (
             True,
             {"stream_timeout": _SHORT_TIMEOUT_SECONDS, "fake_stream": True},
@@ -539,6 +546,7 @@ async def _acompletion_as_the_proxy_sends_it(router: Router, **request: object) 
         "timeout-on-a-call",
         "stream_timeout-on-a-stream",
         "timeout-equal-to-the-deployments",
+        "timeout-string-equal-to-the-deployments",
         "timeout-on-a-faked-stream",
         "stream_timeout-on-a-faked-stream",
     ],
@@ -575,12 +583,111 @@ async def test_a_caller_timeout_field_exempts_the_408_only_when_it_set_the_deadl
             client_side_timeout=True,
             **caller_timeout,
         )
+    await _background_work_settled()
+
+    assert router.health().failures_this_minute("slow-deployment") == (1 if counted else 0)
+
+
+class _StallsAfterTheFirstChunk(httpx.AsyncByteStream):
+    def __init__(self, request: httpx.Request) -> None:
+        self._read_timeout: Final = _READ_TIMEOUT.validate_python(request.extensions["timeout"])["read"]
+        self._request: Final = request
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield _ttft_chat_chunk({"role": "assistant", "content": "hi"}, None)
+        if self._read_timeout is None or self._read_timeout >= UPSTREAM_FIRST_BYTE_SECONDS:
+            await asyncio.sleep(UPSTREAM_FIRST_BYTE_SECONDS)
+            yield b"data: [DONE]\n\n"
+            return
+        await asyncio.sleep(self._read_timeout)
+        raise httpx.ReadTimeout(f"stalled past {self._read_timeout}s", request=self._request)
+
+
+async def _upstream_that_stalls_after_its_first_chunk(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        stream=_StallsAfterTheFirstChunk(request),
+        request=request,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proxy_logging", (True, False), ids=("chat", "queue"))
+@pytest.mark.parametrize(
+    ("upstream", "deployment_timeout", "caller_timeout", "counted"),
+    [
+        (_upstream_that_waits_out_its_read_timeout, {}, {"stream_timeout": _SHORT_TIMEOUT_SECONDS}, False),
+        (_upstream_that_stalls_after_its_first_chunk, {}, {"stream_timeout": _SHORT_TIMEOUT_SECONDS}, False),
+        (
+            _upstream_that_stalls_after_its_first_chunk,
+            {"stream_timeout": _SHORT_TIMEOUT_SECONDS},
+            {"timeout": _LONG_TIMEOUT_SECONDS},
+            True,
+        ),
+        (
+            _upstream_that_waits_out_its_read_timeout,
+            {"stream_timeout": _SHORT_TIMEOUT_SECONDS, "fake_stream": True},
+            {"timeout": _MEDIUM_TIMEOUT_SECONDS},
+            False,
+        ),
+        (
+            _upstream_that_waits_out_its_read_timeout,
+            {"timeout": _MEDIUM_TIMEOUT_SECONDS, "fake_stream": True},
+            {"stream_timeout": _SHORT_TIMEOUT_SECONDS},
+            True,
+        ),
+    ],
+    ids=[
+        "stream_timeout-before-the-first-chunk",
+        "stream_timeout-after-the-first-chunk",
+        "timeout-after-the-first-chunk",
+        "timeout-on-a-faked-stream",
+        "stream_timeout-on-a-faked-stream",
+    ],
+)
+async def test_a_caller_timeout_on_a_stream_is_exempt_only_when_it_set_the_deadline_the_stream_hit(
+    upstream: Callable[[httpx.Request], Awaitable[httpx.Response]],
+    deployment_timeout: Mapping[str, float | bool],
+    caller_timeout: Mapping[str, float],
+    counted: bool,
+    proxy_logging: bool,
+    respx_mock: respx.MockRouter,
+    ttft_httpx_transport: None,
+) -> None:
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(side_effect=upstream)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "slow",
+                "litellm_params": {"model": "openai/gpt-4.1", "api_key": "fake", **deployment_timeout},
+                "model_info": {"id": "slow-deployment"},
+            }
+        ],
+        num_retries=0,
+        allowed_fails=100,
+    )
+    request: Final = {
+        "model": "slow",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+        "client_side_timeout": True,
+        **caller_timeout,
+    }
+
+    with pytest.raises(litellm.Timeout):
+        await (
+            _acompletion_as_the_proxy_sends_it(router, **request)
+            if proxy_logging
+            else _drain(router.acompletion(**request))
+        )
+    await _background_work_settled()
 
     assert router.health().failures_this_minute("slow-deployment") == (1 if counted else 0)
 
 
 @pytest.mark.asyncio
-async def test_a_caller_stream_timeout_is_exempt_on_a_stream_called_without_a_shared_logging_object(
+async def test_a_caller_timeout_string_is_exempt_on_a_call_made_without_a_shared_logging_object(
     respx_mock: respx.MockRouter,
     ttft_httpx_transport: None,
 ) -> None:
@@ -600,14 +707,11 @@ async def test_a_caller_stream_timeout_is_exempt_on_a_stream_called_without_a_sh
     )
 
     with pytest.raises(litellm.Timeout):
-        await _drain(
-            router.acompletion(
-                model="slow",
-                messages=[{"role": "user", "content": "hi"}],
-                stream=True,
-                stream_timeout=_SHORT_TIMEOUT_SECONDS,
-                client_side_timeout=True,
-            )
+        await router.acompletion(
+            model="slow",
+            messages=[{"role": "user", "content": "hi"}],
+            timeout=str(_SHORT_TIMEOUT_SECONDS),
+            client_side_timeout=True,
         )
 
     assert router.health().failures_this_minute("slow-deployment") == 0

@@ -439,6 +439,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     bind_v2_request_scope,
     check_customer_request_model_access,
     customer_request_auth,
+    drop_timeout_marker_the_proxy_request_timeout_overrides,
     get_metadata_variable_name,
     global_then_key_alias_target,
     is_custom_guardrail_billing_prepared,
@@ -4112,6 +4113,7 @@ class ProxyBaseLLMRequestProcessing:
             self.data["temperature"] = user_temperature
         if user_request_timeout:
             self.data["request_timeout"] = user_request_timeout
+            drop_timeout_marker_the_proxy_request_timeout_overrides(self.data)  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # self.data is the untyped request dict
         if user_max_tokens:
             self.data["max_tokens"] = user_max_tokens
         if user_api_base:

@@ -42,12 +42,18 @@ def request_set_applied_deadline(
 
 
 def _is_limit(deadline: object, applied: float | httpx.Timeout) -> bool:
-    if deadline is None:
-        return False
+    return deadline is not None and comparable_deadline(deadline) == applied
+
+
+def comparable_deadline(deadline: object) -> object:
     try:
-        return CompletionTimeout.as_limit(deadline) == applied
+        return CompletionTimeout.as_limit(deadline)
     except (TypeError, ValueError):
-        return False
+        return deadline
+
+
+def same_deadline(first: object, second: object) -> bool:
+    return comparable_deadline(first) == comparable_deadline(second)
 
 
 class CompletionTimeout:

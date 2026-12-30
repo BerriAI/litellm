@@ -1069,6 +1069,16 @@ def caller_timeout_markers(fields: Mapping[str, object]) -> Mapping[str, bool]:
     )
 
 
+def drop_timeout_marker_the_proxy_request_timeout_overrides(
+    fields: MutableMapping[str, object],  # mutable-ok: strips the request dict later hooks and logging share
+) -> None:
+    caller_sets_a_deadline: Final = fields.get("timeout") is not None or (
+        fields.get("stream") is True and fields.get("stream_timeout") is not None
+    )
+    if not caller_sets_a_deadline:
+        fields.pop("client_side_timeout", None)
+
+
 def drop_client_set_user_api_key_fields(
     fields: MutableMapping[str, object],  # mutable-ok: strips the request dict later hooks and logging share
 ) -> None:

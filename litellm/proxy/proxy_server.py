@@ -893,6 +893,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     caller_timeout_markers,
     drop_client_set_timeout_markers,
     drop_client_set_user_api_key_fields,
+    drop_timeout_marker_the_proxy_request_timeout_overrides,
     parse_litellm_settings_drop_params,
     request_routing_metadata,
     request_served_model,
@@ -22053,6 +22054,7 @@ async def async_queue_request(
             data["temperature"] = user_temperature
         if user_request_timeout:
             data["request_timeout"] = user_request_timeout
+            drop_timeout_marker_the_proxy_request_timeout_overrides(data)
         if user_max_tokens:
             data["max_tokens"] = user_max_tokens
         if user_api_base:
