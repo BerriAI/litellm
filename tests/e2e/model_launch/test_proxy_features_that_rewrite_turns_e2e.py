@@ -89,12 +89,12 @@ def _merged_reasoning_routes(model: str, provider_route: LaunchRoute) -> bool:
     return gemini_models(model, provider_route) and provider_route == "gemini"
 
 
-def _intercepted_routes(model: str, provider_route: LaunchRoute) -> bool:
+def _claude_on_bedrock(model: str, provider_route: LaunchRoute) -> bool:
     return anthropic_models(model, provider_route) and provider_route == "bedrock"
 
 
 WEB_SEARCH_REWRITE: Final = KnownBug(
-    _intercepted_routes,
+    _claude_on_bedrock,
     "Release lines from before #62316 fake the intercepted stream from a non-streamed call and rewrite the content in "
     "front of Claude's thinking, and Claude 5.6 refuses that thinking block on the next turn",
     ("bound to a different conversation", "Content before this block was rewritten"),
@@ -184,16 +184,19 @@ def _after_the_origin_goes(
 
 
 class TestThroughAnotherLiteLLMProxy:
-    """A `litellm_proxy/` deployment sends each turn on to a second LiteLLM proxy, which serves the launch model."""
+    """A `litellm_proxy/` deployment sends each turn on to a second LiteLLM proxy, which serves the launch model.
 
-    @launches(CHAT_STREAM, where=_hop_inner_routes, through=(Provider.LITELLM_PROXY,))
+    Chat runs on bedrock only: through two hops an Anthropic upstream's forwarded response headers pass 4 KB, which the
+    stack's nginx answers with 502 before the conversation starts."""
+
+    @launches(CHAT_STREAM, where=_claude_on_bedrock, through=(Provider.LITELLM_PROXY,))
     def test_streamed_chat_conversation(
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
     ) -> None:
         deployment: Final = _behind(proxy, resources, sdk, model, provider_route, _litellm_proxy_hop)
         assert_agent_finishes(lambda: deployment.hold(CHAT_STREAM, SUITE_TURNS, Stock.uniform()))
 
-    @launches(CHAT, where=_hop_inner_routes, through=(Provider.LITELLM_PROXY,))
+    @launches(CHAT, where=_claude_on_bedrock, through=(Provider.LITELLM_PROXY,))
     def test_chat_conversation(
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
     ) -> None:
@@ -209,16 +212,18 @@ class TestThroughAnotherLiteLLMProxy:
 
 
 class TestThroughAnOpenAIDeploymentServedByLiteLLM:
-    """An `openai/` deployment whose api_base is another LiteLLM proxy keeps the reply fields api.openai.com drops."""
+    """An `openai/` deployment whose api_base is another LiteLLM proxy keeps the reply fields api.openai.com drops.
 
-    @launches(CHAT_STREAM, where=_hop_inner_routes, through=(Provider.OPENAI,))
+    It runs on bedrock only, for the same forwarded header size as the `litellm_proxy/` chat legs."""
+
+    @launches(CHAT_STREAM, where=_claude_on_bedrock, through=(Provider.OPENAI,))
     def test_streamed_chat_conversation(
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
     ) -> None:
         deployment: Final = _behind(proxy, resources, sdk, model, provider_route, _openai_base_hop)
         assert_agent_finishes(lambda: deployment.hold(CHAT_STREAM, SUITE_TURNS, Stock.uniform()))
 
-    @launches(CHAT, where=_hop_inner_routes, through=(Provider.OPENAI,))
+    @launches(CHAT, where=_claude_on_bedrock, through=(Provider.OPENAI,))
     def test_chat_conversation(
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
     ) -> None:
@@ -274,7 +279,7 @@ class TestWithWebSearchInterception:
 
     @launches(
         MESSAGES_STREAM,
-        where=_intercepted_routes,
+        where=_claude_on_bedrock,
         capabilities=(Capability.FUNCTION_CALLING, Capability.REASONING, Capability.WEB_SEARCH),
     )
     def test_streamed_messages_conversation(
