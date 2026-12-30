@@ -1423,9 +1423,11 @@ async def test_body_snapshot_masks_the_provider_credentials_a_caller_sends_but_t
         for name in ("aws_access_key_id", "aws_secret_access_key", "aws_session_token", "azure_ad_token")
     }
     bearer: Final = " ".join(("Bearer", "-".join(("caller", "provider", "key", "0123456789abcdef"))))
+    watsonx_key: Final = "-".join(("caller", "zen", "0123456789abcdef"))
     sent: Final = {
         **secrets,
-        "extra_headers": {"Authorization": bearer, "anthropic-beta": "context-1m"},
+        "zen_api_key": watsonx_key,
+        "extra_headers": {"Authorization": bearer, "anthropic-beta": "context-1m", "Idempotency-Key": "request-0001"},
         "extra_body": {"azure_ad_token": secrets["azure_ad_token"], "prompt_cache_key": "conversation-7"},
     }
 
@@ -1433,12 +1435,16 @@ async def test_body_snapshot_masks_the_provider_credentials_a_caller_sends_but_t
 
     body: Final = updated["proxy_server_request"]["body"]
     logged: Final = json.dumps(body, default=str)
-    assert [value for value in (*secrets.values(), bearer) if value in logged] == []
-    assert {name: bool(body.get(name)) for name in secrets} == dict.fromkeys(secrets, True)
-    assert (body["extra_headers"]["anthropic-beta"], body["extra_body"]["prompt_cache_key"]) == (
-        "context-1m",
-        "conversation-7",
+    assert [value for value in (*secrets.values(), bearer, watsonx_key) if value in logged] == []
+    assert {name: bool(body.get(name)) for name in (*secrets, "zen_api_key")} == dict.fromkeys(
+        (*secrets, "zen_api_key"), True
     )
+    assert body["extra_headers"] == {
+        "Authorization": "***REDACTED***",
+        "anthropic-beta": "context-1m",
+        "Idempotency-Key": "request-0001",
+    }
+    assert body["extra_body"]["prompt_cache_key"] == "conversation-7"
     assert {name: updated[name] for name in secrets} == secrets
     assert (updated["extra_headers"]["Authorization"], updated["extra_body"]["azure_ad_token"]) == (
         bearer,
@@ -8963,7 +8969,11 @@ def test_traceparent_forwarding_leaves_non_object_extra_headers_for_the_endpoint
     assert data["extra_headers"] == forwarded
 
 
-@pytest.mark.parametrize("extra_headers", ({}, {"X-Kept": "yes"}), ids=("empty_object", "object"))
+@pytest.mark.parametrize(
+    "extra_headers",
+    ({}, {"X-Kept": "yes"}, {"Authorization": " ".join(("Bearer", "-".join(("caller", "key", "0123456789abcdef"))))}),
+    ids=("empty_object", "object", "credential_header"),
+)
 def test_forwarded_traceparent_shows_in_the_logged_request_body(
     extra_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -8977,6 +8987,7 @@ def test_forwarded_traceparent_shows_in_the_logged_request_body(
         _add_otel_traceparent_to_data(data, request=_make_request_mock("/v1/decisions", {"traceparent": _TRACEPARENT}))
 
     assert data["proxy_server_request"]["body"]["extra_headers"]["traceparent"] == _TRACEPARENT
+    assert data["extra_headers"]["traceparent"] == _TRACEPARENT
 
 
 @pytest.mark.asyncio

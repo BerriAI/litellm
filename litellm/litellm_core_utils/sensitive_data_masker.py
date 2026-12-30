@@ -175,6 +175,7 @@ class SensitiveDataMasker:
 
 
 _default_masker: Final = SensitiveDataMasker()
+REQUEST_BODY_CREDENTIAL_MASKER: Final = SensitiveDataMasker(extra_sensitive_patterns=frozenset({"apikey"}))
 _error_masker: Final = SensitiveDataMasker(visible_prefix=4, visible_suffix=0)
 
 

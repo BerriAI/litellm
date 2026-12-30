@@ -12356,6 +12356,26 @@ def test_azure_completion_uses_the_callers_token_from_the_masked_request_snapsho
 
 
 @respx.mock
+def test_azure_completion_uses_the_callers_token_from_a_request_snapshot_built_by_hand(openai_api_response):
+    route: Final = respx.post("https://example.openai.azure.com/openai/deployments/gpt-6.1-sol/chat/completions").mock(
+        return_value=httpx.Response(200, json=openai_api_response)
+    )
+
+    litellm.completion(
+        model="azure/gpt-6.1-sol",
+        messages=[{"role": "user", "content": "hello"}],
+        api_base="https://example.openai.azure.com",
+        api_version="2023-07-01-preview",
+        api_key="deployment-key",
+        azure_ad_token=_CALLER_ENTRA_TOKEN,
+        proxy_server_request={"body": {"azure_ad_token": _CALLER_ENTRA_TOKEN}},
+    )
+
+    sent: Final = route.calls[0].request.headers
+    assert (sent.get("authorization"), sent.get("api-key")) == (f"Bearer {_CALLER_ENTRA_TOKEN}", None)
+
+
+@respx.mock
 def test_completion_azure_extra_headers_are_forwarded(openai_api_response):
     route: Final = respx.post("https://example.openai.azure.com/openai/deployments/gpt-6.1-sol/chat/completions").mock(
         return_value=httpx.Response(200, json=openai_api_response)

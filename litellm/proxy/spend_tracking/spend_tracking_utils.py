@@ -66,7 +66,7 @@ from litellm.litellm_core_utils.provider_error_fields import map_nested_error_st
 from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call, numeric_compression_stats
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, strip_null_bytes
 from litellm.litellm_core_utils.secret_redaction import redact_tokens
-from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
+from litellm.litellm_core_utils.sensitive_data_masker import REQUEST_BODY_CREDENTIAL_MASKER
 from litellm.proxy._types import (
     SpendLogsMetadata,
     SpendLogsMetadataFields,
@@ -960,7 +960,7 @@ async def get_spend_by_team_and_customer(
 
 
 _SENSITIVE_REQUEST_BODY_KEYS: Final = frozenset({"secret_fields"})
-_REQUEST_BODY_CREDENTIAL_MASKER: Final = SensitiveDataMasker(extra_sensitive_patterns=frozenset({"apikey"}))
+_REQUEST_BODY_CREDENTIAL_MASKER: Final = REQUEST_BODY_CREDENTIAL_MASKER
 _TOOL_INPUT_BLOCK_TYPES: Final = frozenset({"tool_use", "server_tool_use", "mcp_tool_use"})
 _TOOL_OUTPUT_BLOCK_TYPES: Final = frozenset({"tool_result", "mcp_tool_result", "function_call_output"})
 _LATEST_TURN_STORAGE: Final = "latest_turn"

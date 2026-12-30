@@ -183,13 +183,16 @@ def test_a_queued_call_masks_the_provider_credentials_the_caller_sent_in_its_req
         "extra_headers": {"Authorization": bearer, "anthropic-beta": "context-1m"},
     }
 
+    provider_key: Final = "-".join(("caller", "header", "key", "0123456789abcdef"))
+
     with auth_as():
-        response: Final = client.post("/queue/chat/completions", json=payload)
+        response: Final = client.post("/queue/chat/completions", json=payload, headers={"x-api-key": provider_key})
 
     assert response.status_code == 200, response.text
     queued: Final = patched_queue.schedule_acompletion.call_args.kwargs
     logged: Final = json.dumps(queued["proxy_server_request"]["body"], default=str)
     assert (secret in logged, bearer in logged, "context-1m" in logged) == (False, False, True)
+    assert provider_key not in json.dumps(queued["proxy_server_request"]["headers"], default=str)
     assert (queued["aws_secret_access_key"], queued["extra_headers"]["Authorization"]) == (secret, bearer)
 
 

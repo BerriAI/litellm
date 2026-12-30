@@ -891,6 +891,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     add_litellm_data_to_request,
     caller_credential_fields,
     drop_client_set_user_api_key_fields,
+    logging_safe_request_headers,
     parse_litellm_settings_drop_params,
     refresh_proxy_server_request_body_snapshot,
     request_routing_metadata,
@@ -21985,7 +21986,7 @@ async def async_queue_request(
         data["proxy_server_request"] = {
             "url": str(request.url),
             "method": request.method,
-            "headers": safe_get_request_headers(request).copy(),
+            "headers": logging_safe_request_headers(request, general_settings_view(), user_api_key_dict),
             "body": None,
             "caller_credential_fields": caller_credential_fields(data),
         }
