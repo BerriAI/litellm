@@ -2669,6 +2669,120 @@ async def test_router_model_relay_still_counts_cohere_texts_when_an_optional_fie
     assert upstream.call_count == 0
 
 
+_LEGACY_COMPLETION_PATHS: Final = {
+    "vllm": ("/vllm/completions", b"", "completions"),
+    "azure": (
+        "/azure/openai/deployments/relay-group/completions",
+        b"api-version=2025-04-01-preview",
+        "openai/deployments/relay-group/completions",
+    ),
+    "nvidia_nim": ("/nvidia_nim/relay-group/v1/completions", b"", "relay-group/v1/completions"),
+}
+
+
+async def _relay_raw(
+    route: str, path: str, query: bytes, endpoint: str, content_type: bytes, body: bytes, caller: UserAPIKeyAuth
+) -> int | None:
+    from fastapi import Response
+
+    from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints
+
+    scope: Final = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "query_string": query,
+        "headers": [(b"content-type", content_type), (b"content-length", str(len(body)).encode())],
+        "client": ("127.0.0.1", 51234),
+        "server": ("proxy.local", 4000),
+        "state": {},
+    }
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    try:
+        answered: Final = await getattr(llm_passthrough_endpoints, f"{route}_proxy_route")(
+            endpoint=endpoint, request=Request(scope, receive), fastapi_response=Response(), user_api_key_dict=caller
+        )
+    except ProxyException as refused:
+        return int(refused.code)
+    return getattr(answered, "status_code", None)
+
+
+@pytest.mark.parametrize("route", _OPENAI_CHAT_RELAY_ROUTES)
+@pytest.mark.asyncio
+async def test_router_model_relay_counts_a_legacy_completions_answers_billed_tokens_toward_the_key_tpm_limit(
+    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import estimate_tokens_for_request
+
+    _relay_limited_proxy(monkeypatch, {"model_name": "relay-group", "litellm_params": _RELAY_ROUTES[route][0]})
+    billed: Final = 50
+    upstream: Final = respx_mock.post(url__startswith="http://relay-upstream.local").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "cmpl-relay-limits",
+                "object": "text_completion",
+                "created": 1,
+                "model": "served-model",
+                "choices": [{"index": 0, "text": "hi", "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": billed},
+            },
+        )
+    )
+    completion: Final = {"model": "relay-group", "prompt": "hi", "max_tokens": 10}
+    reserved: Final = estimate_tokens_for_request(completion, call_type="atext_completion")
+    tpm_limit: Final = 80
+    caller: Final = _relay_caller(tpm_limit=tpm_limit)
+    path, query, endpoint = _LEGACY_COMPLETION_PATHS[route]
+    body: Final = json.dumps(completion).encode()
+
+    async def relayed_then_settled() -> int | None:
+        status: Final = await _relay_raw(route, path, query, endpoint, b"application/json", body, caller)
+        await GLOBAL_LOGGING_WORKER.flush()
+        return status
+
+    statuses: Final = [await relayed_then_settled() for _ in range(3)]
+
+    assert 3 * reserved <= tpm_limit < 2 * billed, "only the billed tokens of two answers can fill the window"
+    assert statuses == [200, 200, 429]
+    assert upstream.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_azure_router_model_relay_of_a_large_multipart_upload_answers_with_the_deployments_status(
+    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _relay_limited_proxy(monkeypatch, {"model_name": "relay-group", "litellm_params": _RELAY_ROUTES["azure"][0]})
+    respx_mock.post(url__startswith="http://relay-upstream.local").mock(
+        return_value=httpx.Response(400, json={"error": {"message": "missing file", "code": "invalid_request"}})
+    )
+    boundary: Final = "relay-limits-boundary"
+    upload: Final = (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="speech.wav"\r\n'
+        "Content-Type: audio/wav\r\n\r\n"
+    ).encode() + b"\x00" * (2 * 1024 * 1024) + f"\r\n--{boundary}--\r\n".encode()
+
+    status: Final = await _relay_raw(
+        "azure",
+        "/azure/openai/deployments/relay-group/audio/transcriptions",
+        b"api-version=2025-04-01-preview",
+        "openai/deployments/relay-group/audio/transcriptions",
+        f"multipart/form-data; boundary={boundary}".encode(),
+        upload,
+        _relay_caller(tpm_limit=10_000),
+    )
+
+    assert status == 400
+
+
 _SLACK_HOOK: Final = "http://slack.relay-limits.local/hook"
 
 

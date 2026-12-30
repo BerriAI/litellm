@@ -9,7 +9,6 @@ Use litellm with Anthropic SDK, Vertex AI SDK, Cohere SDK, etc.
 from __future__ import annotations
 
 import contextlib
-import copy
 import hmac
 import inspect
 import json
@@ -74,6 +73,7 @@ from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
     attribute_or_none,
+    independent_snapshot,
     require_get,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
@@ -3075,7 +3075,7 @@ async def _admit_relay_call(
     from litellm.proxy.proxy_server import proxy_logging_obj
 
     admitted_request: Final[dict[str, object]] = {  # mutable-ok: the proxy's pre-call hooks take the request dict
-        **copy.deepcopy(dict(admission.request)),
+        **independent_snapshot(dict(admission.request)),
         "model": model,
         "litellm_call_id": litellm_call_id,
         "metadata": dict(litellm_metadata),

@@ -220,6 +220,8 @@ def logged_openai_like_response(
     encoding: Final = require_attributes(litellm, _ExposesEncoding, "encoding").encoding
     from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 
+    if relays_text_completion(endpoint):
+        return logged_text_completion_response(httpx_response, logging_obj, endpoint)
     if "chat/completions" not in endpoint:
         return logged_relay_shape(OPENAI_RELAY_SHAPES, httpx_response, logging_obj, endpoint)
 
@@ -245,6 +247,8 @@ def logged_openai_like_stream(
     )
 
     relayed_path: Final = f"/{endpoint.strip('/')}"
+    if relays_text_completion(endpoint):
+        return logged_text_completion_stream(all_chunks, logging_obj, model)
     if relayed_path.endswith(RESPONSES_RELAY_SHAPE.path_suffix):
         return logged_responses_stream(all_chunks, logging_obj)
     if "chat/completions" in endpoint:
