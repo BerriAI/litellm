@@ -3288,6 +3288,113 @@ def _assert_managed_socket_answers_turns(
     assert sent_models == {"claude-sonnet-5-6"}
 
 
+_SANDBOX_PROVIDER_BASE: Final = "https://sandbox-provider.example"
+
+
+def _code_interpreter_turn(_request: httpx.Request) -> httpx.Response:
+    completed: Final = {
+        "type": "response.completed",
+        "sequence_number": 1,
+        "response": {
+            "id": "resp_made_a_container",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "model": "grok-4",
+            "output": [
+                {
+                    "type": "code_interpreter_call",
+                    "id": "ci_1",
+                    "status": "completed",
+                    "code": "print(1)",
+                    "container_id": "cntr_made_on_the_socket",
+                    "outputs": [],
+                }
+            ],
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        },
+    }
+    return httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, text=f"data: {json.dumps(completed)}\n\n"
+    )
+
+
+def _socket_turn(websocket: WebSocketTestSession, tools: list[dict[str, object]]) -> Mapping[str, object]:
+    websocket.send_json({"type": "response.create", "model": "sandbox-model", "input": "run it", "tools": tools})
+    return next(event for event in iter(websocket.receive_json, None) if event["type"] in _TURN_ENDINGS)
+
+
+def _made_container_id(ending: Mapping[str, object]) -> str:
+    response: Final = ending["response"]
+    assert isinstance(response, dict)
+    return next(item["container_id"] for item in response["output"] if item["type"] == "code_interpreter_call")
+
+
+def test_a_container_a_websocket_turn_made_stays_usable_by_its_key_and_no_one_else(
+    monkeypatch: pytest.MonkeyPatch, container_owners: ContainerOwners
+) -> None:
+    import litellm.proxy.proxy_server as ps
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth, user_api_key_auth_websocket
+    from litellm.proxy.container_endpoints.ownership import (
+        assert_user_can_access_container,
+        refuse_code_interpreter_containers_the_key_may_not_use,
+    )
+
+    owner: Final = UserAPIKeyAuth(api_key="hashed-owner-key", user_id="user-a")
+    stranger: Final = UserAPIKeyAuth(api_key="hashed-stranger-key", user_id="user-b")
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "sandbox-model",
+                "litellm_params": {"model": "xai/grok-4", "api_key": "fixture-key", "api_base": _SANDBOX_PROVIDER_BASE},
+            }
+        ],
+        num_retries=0,
+    )
+    monkeypatch.setattr(ps, "llm_router", router)
+    monkeypatch.setattr(ps, "master_key", None)
+    monkeypatch.setattr(ps, "general_settings", {})
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    def socket_as(caller: UserAPIKeyAuth) -> contextlib.AbstractContextManager[WebSocketTestSession]:
+        monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, lambda: caller)
+        monkeypatch.setitem(app.dependency_overrides, user_api_key_auth_websocket, lambda: caller)
+        return TestClient(app).websocket_connect("/v1/responses")
+
+    with respx.mock(assert_all_called=False) as transport:
+        transport.post(url__startswith=_SANDBOX_PROVIDER_BASE).mock(side_effect=_code_interpreter_turn)
+        with socket_as(owner) as websocket:
+            made: Final = _socket_turn(websocket, [{"type": "code_interpreter", "container": {"type": "auto"}}])
+            container_id: Final = _made_container_id(made)
+            reused: Final = _socket_turn(websocket, [{"type": "code_interpreter", "container": container_id}])
+        with socket_as(stranger) as websocket:
+            refused: Final = _socket_turn(websocket, [{"type": "code_interpreter", "container": container_id}])
+
+    async def http_refusal(caller: UserAPIKeyAuth) -> int | None:
+        try:
+            await refuse_code_interpreter_containers_the_key_may_not_use(
+                {"model": "sandbox-model", "tools": [{"type": "code_interpreter", "container": container_id}]},
+                caller,
+                router,
+            )
+        except HTTPException as refusal:
+            return refusal.status_code
+        return None
+
+    async def route_refusal(caller: UserAPIKeyAuth) -> int | None:
+        try:
+            await assert_user_can_access_container(container_id, caller, "xai")
+        except HTTPException as refusal:
+            return refusal.status_code
+        return None
+
+    assert (made["type"], reused["type"], refused["type"]) == ("response.completed", "response.completed", "error")
+    assert asyncio.run(http_refusal(owner)) is None
+    assert asyncio.run(http_refusal(stranger)) == 403
+    assert asyncio.run(route_refusal(owner)) is None
+    assert asyncio.run(route_refusal(stranger)) == 403
+
+
 class TestResponsesWSFirstFrameModelAuth:
     @pytest.mark.parametrize("query_model", [None, "gpt-6.1-sol"])
     @pytest.mark.parametrize("nested", [False, True])

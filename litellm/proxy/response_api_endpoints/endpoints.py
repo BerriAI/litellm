@@ -109,7 +109,10 @@ from litellm.proxy.common_utils.openai_error_payload import (
 )
 from litellm.proxy.common_utils.token_count_log import answered_with_litellm_call_id, rejected_token_count
 from litellm.proxy.common_utils.token_count_settings import count_source_fields
-from litellm.proxy.container_endpoints.ownership import refuse_code_interpreter_containers_the_key_may_not_use
+from litellm.proxy.container_endpoints.ownership import (
+    record_container_owners_from_responses_response,
+    refuse_code_interpreter_containers_the_key_may_not_use,
+)
 from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 from litellm.proxy.hooks.responses_id_security import ResponsesIDSecurity, decrypted_response_id
 from litellm.proxy.litellm_pre_call_utils import (
@@ -144,6 +147,7 @@ from litellm.responses.streaming_iterator import (
     ResponsesWsFrameGuard,
     ResponsesWsFrameRejection,
     ResponsesWsModelCheck,
+    ResponsesWsTurnCompleted,
     is_warmup_response_create,
     responses_ws_error_frame,
     responses_ws_error_type,
@@ -2553,6 +2557,13 @@ async def _refuse_containers_the_key_may_not_use(data: Mapping[str, object], use
     await refuse_code_interpreter_containers_the_key_may_not_use(data, user_api_key_dict, llm_router)
 
 
+def _socket_container_recorder(user_api_key_dict: UserAPIKeyAuth) -> ResponsesWsTurnCompleted:
+    async def record(response: Mapping[str, object], custom_llm_provider: str | None) -> None:
+        await record_container_owners_from_responses_response(response, user_api_key_dict, custom_llm_provider)
+
+    return record
+
+
 async def _managed_file_ids_the_key_may_read(
     data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth, managed_files: _ManagedFileAccess | None
 ) -> Mapping[str, Mapping[str, str]]:
@@ -3211,6 +3222,7 @@ async def _responses_websocket_session(
         ),
         responses_ws_on_unfinished_turn=unfinished_turn.set,
         responses_ws_socket_model_check=socket_model_check,
+        responses_ws_on_turn_completed=_socket_container_recorder(user_api_key_dict),
         **_routing_hints_from_first_ws_frame(first_message),
     )
 
