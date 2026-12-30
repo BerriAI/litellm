@@ -270,13 +270,15 @@ class BlockedAiToolsWrite:
     sends_block: bool
 
     @property
-    def keeps_stored_block(self) -> bool:
+    def leaves_block_out(self) -> bool:
         return self.requested is None and not self.sends_block
 
+    @property
+    def keeps_stored_block(self) -> bool:
+        return self.leaves_block_out or self.caller.user_role != LitellmUserRoles.PROXY_ADMIN
+
     def metadata_over(self, written_metadata: object, stored_metadata: object) -> object:
-        sent: Final = (
-            metadata_without_blocked_ai_tools(written_metadata) if self.keeps_stored_block else written_metadata
-        )
+        sent: Final = metadata_without_blocked_ai_tools(written_metadata) if self.leaves_block_out else written_metadata
         refuse_blocked_ai_tools_failure(
             blocked_ai_tools_change_admin_only(self.caller, self.owner, sent, self.requested, stored_metadata)
             or invalid_blocked_ai_tools(self.requested, sent, stored_metadata)

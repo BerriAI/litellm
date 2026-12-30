@@ -20021,6 +20021,30 @@ async def test_team_metadata_update_keeps_the_block_an_admin_saved_after_the_upd
 
 
 @pytest.mark.asyncio
+async def test_org_admin_resending_the_block_it_read_cannot_undo_an_admin_change_saved_since() -> None:
+    with ExitStack() as stack:
+        prisma: Final = _wire_update_team(stack, {"region": "us", "blocked_ai_tools": ["copilot"]})
+        prisma.db.litellm_teamtable.find_unique.return_value.model_dump.return_value = {
+            "team_id": "test_team_id",
+            "team_alias": "test_team",
+            "metadata": {"region": "us", "blocked_ai_tools": ["copilot"]},
+            "organization_id": "org-1",
+            "members_with_roles": [],
+        }
+        stack.enter_context(_org_admins(("team-admin", "org-1")))
+        await update_team(
+            data=UpdateTeamRequest(team_id="test_team_id", metadata={"region": "eu", "blocked_ai_tools": ["copilot"]}),
+            http_request=_update_request_stub(),
+            user_api_key_dict=_TEAM_ADMIN_CALLER,
+        )
+
+    saved_by_admin: Final = {"region": "us", "blocked_ai_tools": ["cursor"]}
+    assert _metadata_after_team_write(
+        prisma.db.litellm_teamtable.update, prisma.db.execute_raw, saved_by_admin
+    ) == {"region": "eu", "blocked_ai_tools": ["cursor"]}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("body", [{"metadata": {"blocked_ai_tools": None}}, {"metadata": None}])
 async def test_org_admin_cannot_clear_the_team_blocked_ai_tools_with_a_patch_null(body: dict[str, object]) -> None:
     with ExitStack() as stack:
