@@ -1616,6 +1616,7 @@ def is_request_body_safe(
         opt_in_groups=opt_in_groups,
         defer_model_checks=defer_model_checks,
     )
+    _reject_user_config_redis(request_body.get("user_config"))
     litellm_params: Final = _coerce_metadata_to_dict(request_body.get("litellm_params"))
     if litellm_params is not None:
         _reject_request_credential_params(litellm_params, manages_deployments=manages_deployments)
@@ -1675,6 +1676,21 @@ def _mappings_within(value: object, depth: int) -> Iterator[Mapping[str, object]
 
 def _fallbacks_only(extra_body: Mapping[str, object]) -> Mapping[str, object]:
     return MappingProxyType({key: value for key, value in extra_body.items() if key == "fallbacks"})
+
+
+_USER_CONFIG_REDIS_SETTINGS: Final = ("redis_url", "redis_host", "redis_port", "redis_password", "redis_db")
+
+
+def _reject_user_config_redis(user_config: object) -> None:
+    """The router a request's ``user_config`` builds fills any Redis setting it leaves out from the proxy's own
+    ``REDIS_*`` environment, so a Redis the request names would receive the proxy's Redis credentials."""
+    config: Final = _coerce_metadata_to_dict(user_config) or {}
+    named: Final = next((setting for setting in _USER_CONFIG_REDIS_SETTINGS if config.get(setting) is not None), None)
+    if named is not None:
+        raise ValueError(
+            f"Rejected Request: user_config.{named} is not allowed in the request body, since the proxy connects "
+            "only to a Redis its admin configures."
+        )
 
 
 def _stored_credential_name_only(params: Mapping[str, object]) -> Mapping[str, object]:
