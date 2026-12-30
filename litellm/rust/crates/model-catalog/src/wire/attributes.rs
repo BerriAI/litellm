@@ -77,6 +77,8 @@ attributes! {
     bedrock_supports_converse_unsigned_reasoning_replay: bool,
     /// Native structured output by default when the row has no `supports_bedrock_native_structured_output_by_default`.
     bedrock_supports_native_structured_output_by_default_v2: bool,
+    /// Whether Bedrock takes a ttl on prompt cache_control for this model. Without it, a 1h cache write price means it does.
+    bedrock_supports_prompt_cache_ttl: bool,
     bedrock_supports_tool_call_streaming: bool,
     comment: String,
     /// Reasoning effort the provider applies when the request omits reasoning_effort. Gates whether a non-default temperature or the top_p/logprobs sampling params are accepted, which hold only when the effort resolves to 'none'.
@@ -729,6 +731,8 @@ mod tests {
     #[case::invoke_chat_body_not_a_flag("bedrock_invoke_takes_openai_chat_body", json!("yes"), false)]
     #[case::bedrock_native_output_default_v2("bedrock_supports_native_structured_output_by_default_v2", json!(true), true)]
     #[case::bedrock_native_output_default_v2_not_a_flag("bedrock_supports_native_structured_output_by_default_v2", json!("false"), false)]
+    #[case::prompt_cache_ttl("bedrock_supports_prompt_cache_ttl", json!(false), true)]
+    #[case::prompt_cache_ttl_not_a_flag("bedrock_supports_prompt_cache_ttl", json!("yes"), false)]
     #[case::bedrock_tool_max_items("bedrock_supports_converse_tool_max_items_above_10000", json!(true), true)]
     #[case::bedrock_tool_max_items_not_a_flag("bedrock_supports_converse_tool_max_items_above_10000", json!("yes"), false)]
     #[case::bedrock_tool_max_items_in_provider_config("bedrock_provider_config", json!({"supports_converse_tool_max_items_above_10000": true}), true)]
