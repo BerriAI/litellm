@@ -96,6 +96,8 @@ class LiveAttach:
     """Told the seconds this sideband billed, so the sideband that follows it can leave them out."""
     closes_session: bool = False
     """Ends the session as soon as the sideband joins it, so the provider reports what the session billed."""
+    joins_on_session_event: bool = False
+    """Bills nothing unless the provider sent an event of the session, since a hop can accept a socket it then closes."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -584,11 +586,13 @@ class OpenAILiveSessions(OpenAIRealtime):
                     raise
                 finally:
                     session_end_time: Final = self._clock()
+                    session_events: Final = event_retention.results()
+                    unreported: Final = attach is not None and attach.joins_on_session_event and not session_events
                     billed_seconds, retained_events = (
-                        (0.0, event_retention.results())
-                        if attach is None or not attach.metered
+                        (0.0, session_events)
+                        if attach is None or not attach.metered or unreported
                         else _sideband_billing(
-                            event_retention.results(),
+                            session_events,
                             attach.metered_seconds,
                             (session_end_time - _billing_start(logging_obj, connected_at)).total_seconds(),
                         )
@@ -598,7 +602,7 @@ class OpenAILiveSessions(OpenAIRealtime):
                     logging_result: Final = LiteLLMRealtimeStreamLoggingObject.model_validate(
                         {"usage": Usage(), "results": list(retained_events)}
                     )
-                    if attach is None or attach.metered:
+                    if (attach is None or attach.metered) and not unreported:
                         self._logging_worker.ensure_initialized_and_enqueue(
                             logging_obj.dispatch_success_handlers(
                                 logging_result, end_time=session_end_time, prefer_async_handlers=True

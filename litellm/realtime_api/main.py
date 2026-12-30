@@ -883,11 +883,11 @@ _LiveSessionRejection = _LiveProviderUnsupported | _LiveGuardrailsUnsupported
 
 
 def _live_session_rejection(
-    custom_llm_provider: str, litellm_metadata: Mapping[str, object], attach: LiveAttach | None
+    custom_llm_provider: str, litellm_metadata: Mapping[str, object], guardrails_apply: bool
 ) -> _LiveSessionRejection | None:
     if custom_llm_provider != "openai" and custom_llm_provider not in AZURE_OPENAI_AUDIO_PROVIDERS:
         return _LiveProviderUnsupported(provider=custom_llm_provider)
-    if (attach is None or not attach.metered) and _realtime_guardrail_configured(litellm_metadata):
+    if guardrails_apply and _realtime_guardrail_configured(litellm_metadata):
         return _LiveGuardrailsUnsupported()
     return None
 
@@ -951,7 +951,10 @@ async def _alive_session(
     client_frame_gate: LiveProviderFrameGate | None = None,
     upstream: LiveUpstream | None = None,
 ) -> None:
-    rejection: Final = _live_session_rejection(custom_llm_provider, litellm_metadata, attach)
+    meters_a_passthrough_session: Final = upstream is not None and attach is not None and attach.metered
+    rejection: Final = _live_session_rejection(
+        custom_llm_provider, litellm_metadata, guardrails_apply=not meters_a_passthrough_session
+    )
     if rejection is not None:
         _raise_live_session_rejection(rejection)
     provider_frame_gate: Final = client_frame_gate

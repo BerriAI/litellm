@@ -419,23 +419,33 @@ async def _meter_passthrough(
         await client.close(code=1011, reason="The OpenAI pass-through has no credential to join this session with")
         return
     try:
-        request_data: Final = as_str_mapping(
-            await add_litellm_data_to_request(  # pyright: ignore[reportUnknownArgumentType]  # returns an untyped dict
-                data={"model": session.model, "litellm_call_id": str(uuid.uuid4())},
-                request=Request(dict(_SIDEBAND_REQUEST_SCOPE)),
-                general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # untyped proxy settings dict
-                user_api_key_dict=user_api_key_dict.model_copy(update={"budget_reservation": None}),
-                version=version,
-                proxy_config=proxy_config,
-                route_type="_arealtime",
+        attribution: Final = (
+            as_str_mapping(
+                await add_litellm_data_to_request(  # pyright: ignore[reportUnknownArgumentType]  # returns an untyped dict
+                    data={"model": session.model, "litellm_call_id": str(uuid.uuid4())},
+                    request=Request(dict(_SIDEBAND_REQUEST_SCOPE)),
+                    general_settings=general_settings,  # pyright: ignore[reportUnknownArgumentType]  # untyped proxy settings dict
+                    user_api_key_dict=user_api_key_dict.model_copy(update={"budget_reservation": None}),
+                    version=version,
+                    proxy_config=proxy_config,
+                    route_type="_arealtime",
+                )
             )
+            or {}
         )
         logging_obj, call_data = litellm.utils.function_setup(
             "_arealtime",
             litellm.utils.Rules(),
             datetime.now(),  # noqa: DTZ005  # naive to match the logging pipeline start_time
             is_async_call=True,
-            **(request_data or {}),
+            **{
+                **attribution,
+                "metadata": {
+                    **(as_str_mapping(attribution.get("metadata")) or {}),
+                    "model_group": session.model,
+                    "deployment": f"openai/{session.model}",
+                },
+            },
         )
         _mark_realtime_session_holding_no_slot(logging_obj, holds=False)
         await litellm._arealtime(  # pyright: ignore[reportPrivateUsage]  # the realtime entry point every Live sideband calls
@@ -481,7 +491,9 @@ async def _end_unmetered_passthrough_session(
                 client,
                 session,
                 user_api_key_dict,
-                LiveAttach(session_id=session.session_id, metered=True, closes_session=True),
+                LiveAttach(
+                    session_id=session.session_id, metered=True, closes_session=True, joins_on_session_event=True
+                ),
             ),
         ),
         lambda: _passthrough_hung_up(session),
@@ -521,8 +533,10 @@ async def metered_passthrough_live_session(
                 metered=True,
                 metered_seconds=metered_seconds,
                 on_metered=client.bill_seconds,
+                joins_on_session_event=True,
             ),
         ),
+        joins_on_session_event=True,
     ):
         return response
     run_detached(_end_unmetered_passthrough_session(session, user_api_key_dict))

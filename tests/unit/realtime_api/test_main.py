@@ -3247,7 +3247,13 @@ def default_on_guardrail(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-async def _attach_live_session(metered: bool) -> None:
+_PASSTHROUGH_UPSTREAM: Final = LiveUpstream(
+    url="wss://gateway.example/openai/v1/live/sessions",
+    headers=MappingProxyType({"Authorization": "Bearer pass-through-key"}),
+)
+
+
+async def _attach_live_session(metered: bool, live_upstream: LiveUpstream | None) -> None:
     await realtime_main._arealtime.__wrapped__(
         model="openai/gpt-live-1.2",
         websocket=_closing_client(),
@@ -3255,32 +3261,36 @@ async def _attach_live_session(metered: bool) -> None:
         api_key="deployment-key",
         live_session_start={"type": "session.start", "session": {"model": "gpt-live-1.2"}},
         live_attach=LiveAttach(session_id="live_abc", metered=metered),
+        live_upstream=live_upstream,
     )
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("default_on_guardrail")
-async def test_arealtime_lets_the_proxys_metered_sideband_past_a_default_on_guardrail(
+async def test_arealtime_lets_the_passthrough_meter_on_its_own_upstream_past_a_default_on_guardrail(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     provider: Final = _RecordsTheAttach()
     monkeypatch.setattr("websockets.connect", provider)
 
-    await _attach_live_session(metered=True)
+    await _attach_live_session(metered=True, live_upstream=_PASSTHROUGH_UPSTREAM)
 
-    assert [url for url, _headers in provider.attaches] == ["wss://api.openai.com/v1/live/sessions/live_abc/attach"]
+    assert [url for url, _headers in provider.attaches] == [
+        "wss://gateway.example/openai/v1/live/sessions/live_abc/attach"
+    ]
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("default_on_guardrail")
-async def test_arealtime_still_refuses_a_client_attach_a_default_on_guardrail_would_have_to_check(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("metered", [True, False], ids=["live-route-metering-sideband", "client-attach"])
+async def test_arealtime_still_refuses_an_attach_without_its_own_upstream_a_default_on_guardrail_would_have_to_check(
+    monkeypatch: pytest.MonkeyPatch, metered: bool
 ) -> None:
     provider: Final = _RecordsTheAttach()
     monkeypatch.setattr("websockets.connect", provider)
 
     with pytest.raises(ValueError, match="Guardrails are not supported on OpenAI Live sessions"):
-        await _attach_live_session(metered=False)
+        await _attach_live_session(metered=metered, live_upstream=None)
 
     assert provider.attaches == []
 

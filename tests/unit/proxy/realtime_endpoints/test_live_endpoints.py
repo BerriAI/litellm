@@ -11,7 +11,7 @@ import respx
 from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 from websockets.datastructures import Headers
-from websockets.exceptions import ConnectionClosedOK, InvalidStatus
+from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK, InvalidStatus
 from websockets.frames import Close
 from websockets.http11 import Response
 
@@ -441,6 +441,7 @@ class _BilledSessions(CustomLogger):
         super().__init__()
         self.billed: Final[list[tuple[object, object]]] = []  # mutable-ok: records each logged session's key and cost
         self.owners: Final[list[tuple[object, object]]] = []  # mutable-ok: records each logged session's team and user
+        self.models: Final[list[tuple[object, object]]] = []  # mutable-ok: records each logged model and group
         self.logged: Final = asyncio.Event()
 
     async def async_log_success_event(
@@ -453,6 +454,9 @@ class _BilledSessions(CustomLogger):
         self.billed.append((metadata.get("user_api_key") if isinstance(metadata, dict) else None, kwargs.get("response_cost")))
         if isinstance(metadata, dict):
             self.owners.append((metadata.get("user_api_key_team_id"), metadata.get("user_api_key_user_id")))
+        logged_payload: Final = kwargs.get("standard_logging_object")
+        if isinstance(logged_payload, dict):
+            self.models.append((logged_payload.get("model"), logged_payload.get("model_group")))
         self.logged.set()
 
 
@@ -795,6 +799,9 @@ async def test_a_passthrough_live_create_answers_unchanged_and_bills_its_seconds
     ], "the meter must join the session where the pass-through created it, never a listed deployment"
     assert passthrough_proxy.billed == [("caller-key-hash", pytest.approx(_seconds_cost(15)))]
     assert passthrough_proxy.owners == [("team-a", "caller-user")]
+    assert passthrough_proxy.models == [(f"openai/{_LIVE_MODEL}", _LIVE_MODEL)], (
+        "the row must name the model the way a /v1/live/sessions row for the same model does"
+    )
 
 
 @pytest.mark.asyncio
@@ -993,3 +1000,80 @@ async def test_a_passthrough_live_create_opens_no_sideband_when_webrtc_metering_
     assert response.status_code == 201, response.text
     assert response.json() == _passthrough_created()
     assert provider.attaches == []
+
+
+class _ClosesBeforeAWord:
+    def __init__(self) -> None:
+        self.attached_urls: Final[list[str]] = []  # mutable-ok: records each attach the proxy opens
+
+    def __call__(self, url: str, **_kwargs: object) -> "_ClosesBeforeAWord":
+        self.attached_urls.append(url)
+        return self
+
+    async def __aenter__(self) -> "_ClosesBeforeAWord":
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        return None
+
+    async def send(self, _frame: str) -> None:
+        return None
+
+    async def recv(self) -> NoReturn:
+        raise ConnectionClosedError(Close(1008, "OpenAI websocket passthrough is disabled"), None)
+
+    async def close(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_live_create_whose_meter_a_hop_closes_before_a_word_is_hung_up_and_answered_503(
+    passthrough_proxy: _BilledSessions,
+    passthrough_session_ended: asyncio.Event,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+    monkeypatch.setenv("OPENAI_API_BASE", "https://other-proxy.example/openai")
+    respx_mock.post("https://other-proxy.example/openai/v1/live/sessions").mock(
+        return_value=httpx.Response(201, json=_passthrough_created())
+    )
+    hangup: Final = respx_mock.post("https://other-proxy.example/openai/v1/live/sessions/live_pt/hangup").mock(
+        return_value=httpx.Response(200)
+    )
+    hop: Final = _ClosesBeforeAWord()
+    monkeypatch.setattr("websockets.connect", hop)
+
+    response: Final = await _create(_passthrough_create_body(), "/openai/v1/live/sessions")
+    await asyncio.wait_for(passthrough_session_ended.wait(), 5)
+    await GLOBAL_LOGGING_WORKER.clear_queue()
+
+    assert response.status_code == 503, response.text
+    assert "could not join this session to meter it" in response.text
+    assert hangup.call_count == 1, "a session no sideband could join must be ended"
+    assert hangup.calls.last.request.headers["authorization"] == f"Bearer {_PASSTHROUGH_API_KEY}"
+    assert hop.attached_urls == ["wss://other-proxy.example/openai/v1/live/sessions/live_pt/attach"] * 2
+    assert passthrough_proxy.billed == [], "a socket closed before the provider said a word metered no session"
+
+
+@pytest.mark.asyncio
+async def test_the_live_route_still_counts_its_meter_joined_once_the_relay_runs(
+    live_client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    respx_mock.post("https://api.openai.com/v1/live/sessions").mock(
+        return_value=httpx.Response(
+            201, json={"session": {"id": "live_upstream"}, "transport": {"type": "webrtc", "sdp": "v=0 answer"}}
+        )
+    )
+    hop: Final = _ClosesBeforeAWord()
+    monkeypatch.setattr("websockets.connect", hop)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "master_key", None)
+
+    response: Final = await _create(_CREATE_BODY)
+
+    assert response.status_code == 201, response.text
+    assert hop.attached_urls == ["wss://api.openai.com/v1/live/sessions/live_upstream/attach"]
