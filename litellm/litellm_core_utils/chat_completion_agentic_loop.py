@@ -128,8 +128,12 @@ def runs_its_own_chat_completion_loop(callback: CustomLogger) -> bool:
     return callback.wants_chat_completion_hooks_on_bridged_chat
 
 
-def has_a_chat_completion_agentic_gate(logging_obj: object) -> bool:
-    return any(_gate_overridden(callback) for callback in _custom_loggers(logging_obj))
+def has_a_chat_completion_loop_owner(logging_obj: object) -> bool:
+    return any(_owns_a_gated_chat_loop(callback) for callback in _custom_loggers(logging_obj))
+
+
+def _owns_a_gated_chat_loop(callback: CustomLogger) -> bool:
+    return runs_its_own_chat_completion_loop(callback) and _gate_overridden(callback)
 
 
 def _post_hook_overridden(callback: CustomLogger) -> bool:
@@ -609,14 +613,16 @@ async def maybe_run_chat_completion_agentic_loop(
     logging_obj: object,
     custom_llm_provider: str,
     stream: bool,
+    only_loop_owners: bool = False,
 ) -> ModelResponse | CustomStreamWrapper | None:
     callbacks: Final = _custom_loggers(logging_obj)
     request_kwargs: Final = with_caller_tool_choice(kwargs, optional_params)
     depth, max_loops, fingerprints = _agentic_loop_settings(request_kwargs)
     tools: Final = _request_tools(optional_params)
+    gated: Final = _owns_a_gated_chat_loop if only_loop_owners else _gate_overridden
 
     for callback in callbacks:
-        if not _gate_overridden(callback):
+        if not gated(callback):
             continue
 
         hook_kwargs = {

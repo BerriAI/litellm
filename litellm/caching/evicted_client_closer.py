@@ -44,7 +44,7 @@ import threading
 import time
 import weakref
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from typing import Final
 
@@ -180,6 +180,17 @@ def _has_connection_in_flight(client: object) -> bool:
         return any(_transport_in_flight(transport) for transport in _transports_of(client))
     except Exception:  # noqa: BLE001 - a client that cannot report its state is treated as idle
         return False
+
+
+def _started_close(client: object) -> Awaitable[object] | None:
+    close_fn: Final = _close_function(client)
+    if close_fn is None:
+        return None
+    try:
+        closing: Final = close_fn()
+    except Exception:  # noqa: BLE001 - a discarded client's close must never surface to callers
+        return None
+    return closing if inspect.isawaitable(closing) else None
 
 
 async def _close_quietly(closing: Awaitable[object]) -> None:
@@ -328,6 +339,12 @@ class EvictedClientCloser:
             yield bucket.popleft()
         if not bucket:
             del self._buckets[key]
+
+    async def close_owned_now(self, clients: Iterable[object]) -> None:
+        """Close the litellm-owned clients among ``clients`` before their event loop ends."""
+        owned: Final = (client for client in clients if self._is_owned(client))
+        closings: Final = tuple(closing for closing in map(_started_close, owned) if closing is not None)
+        await asyncio.gather(*map(_close_quietly, closings))
 
     def _close(self, client: object) -> None:
         close_fn: Final = _close_function(client)

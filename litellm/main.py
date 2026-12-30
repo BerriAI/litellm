@@ -106,7 +106,7 @@ from litellm.litellm_core_utils.bridged_audio_output import (
 )
 from litellm.litellm_core_utils.chat_completion_agentic_loop import (
     bill_first_round_on_failure,
-    has_a_chat_completion_agentic_gate,
+    has_a_chat_completion_loop_owner,
     maybe_run_chat_completion_agentic_loop,
 )
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout, StreamKind
@@ -6118,7 +6118,7 @@ def _after_sync_chat_agentic_loop(
         return response
     if not (_calls_a_tool(response) or converted_stream_requested(kwargs)):
         return response
-    if not has_a_chat_completion_agentic_gate(logging_obj):
+    if not has_a_chat_completion_loop_owner(logging_obj):
         return response
     looped: Final = run_async_function(
         _chat_agentic_loop_answer,
@@ -6130,12 +6130,31 @@ def _after_sync_chat_agentic_loop(
             for key, value in optional_params.items()
             if value is not None and key not in _NOT_AGENTIC_LOOP_OPTIONAL_PARAMS
         },
-        kwargs=kwargs,
+        kwargs=_without_a_sync_only_client(kwargs, optional_params),
         logging_obj=logging_obj,
         custom_llm_provider=custom_llm_provider,
         stream=stream,
     )
     return response if looped is None else looped
+
+
+def _without_a_sync_only_client(
+    kwargs: dict[str, object],  # mutable-ok: the agentic loop reads the request dict completion() received
+    optional_params: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: the agentic loop takes the request as a dict
+    client: Final = kwargs.get("client")
+    if not isinstance(client, openai.OpenAI):
+        return kwargs
+    caller_endpoint: Final = optional_params.get("api_base") or optional_params.get("base_url")
+    endpoint: Final[Mapping[str, object]] = (
+        {"api_base": str(client.base_url)} if type(client) is openai.OpenAI and not caller_endpoint else {}
+    )
+    credentials: Final[Mapping[str, object]] = {
+        key: value
+        for key, value in (("api_key", client.api_key), ("organization", client.organization))
+        if optional_params.get(key) is None
+    }
+    return {**{key: value for key, value in kwargs.items() if key != "client"}, **credentials, **endpoint}
 
 
 def _calls_a_tool(response: ModelResponse) -> bool:
@@ -6153,21 +6172,25 @@ async def _chat_agentic_loop_answer(
     custom_llm_provider: str,
     stream: bool,
 ) -> ModelResponse | CustomStreamWrapper | None:
-    return await bill_first_round_on_failure(
-        maybe_run_chat_completion_agentic_loop(
-            response=response,
-            model=model,
-            messages=messages,
-            optional_params=optional_params,
-            kwargs=kwargs,
+    try:
+        return await bill_first_round_on_failure(
+            maybe_run_chat_completion_agentic_loop(
+                response=response,
+                model=model,
+                messages=messages,
+                optional_params=optional_params,
+                kwargs=kwargs,
+                logging_obj=logging_obj,
+                custom_llm_provider=custom_llm_provider,
+                stream=stream,
+                only_loop_owners=True,
+            ),
             logging_obj=logging_obj,
-            custom_llm_provider=custom_llm_provider,
+            response=response,
             stream=stream,
-        ),
-        logging_obj=logging_obj,
-        response=response,
-        stream=stream,
-    )
+        )
+    finally:
+        await litellm.in_memory_llm_clients_cache.close_clients_bound_to_running_loop()
 
 
 _NOT_AGENTIC_LOOP_OPTIONAL_PARAMS: Final = frozenset(

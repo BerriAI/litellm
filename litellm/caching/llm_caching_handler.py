@@ -42,6 +42,18 @@ class LLMClientCache(InMemoryCache):
         self.evicted_client_closer.schedule(evicted)
         self.evicted_client_closer.reap()
 
+    async def close_clients_bound_to_running_loop(self) -> None:
+        """Evict and close the clients cached for the running loop, for a loop about to be closed."""
+        token: Final = running_loop_token()
+        if token is None:
+            return
+        suffix: Final = f"-{token}"
+        keys: Final = tuple(key for key in self._cache_keys() if key.endswith(suffix))
+        clients: Final = tuple(self._cached_value(key) for key in keys)
+        for key in keys:
+            super()._remove_key(key)
+        await self.evicted_client_closer.close_owned_now(clients)
+
     def update_cache_key_with_event_loop(self, key: str) -> str:
         """
         Add the event loop to the cache key, to prevent event loop closed errors.

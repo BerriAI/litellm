@@ -142,18 +142,9 @@ def run_async_function(async_function: Callable[..., Awaitable[T_Retval]], *args
         try:
             return new_loop.run_until_complete(async_function(*args, **kwargs))
         finally:
-            _cancel_tasks_left_on(new_loop)
             new_loop.close()
 
     if not is_event_loop_running():
         return run_in_new_loop()
     with ThreadPoolExecutor(max_workers=1) as executor:
         return executor.submit(run_in_new_loop).result()
-
-
-def _cancel_tasks_left_on(loop: asyncio.AbstractEventLoop) -> None:
-    left: Final = asyncio.all_tasks(loop)
-    for task in left:
-        task.cancel()
-    if left:
-        loop.run_until_complete(asyncio.gather(*left, return_exceptions=True))

@@ -14,10 +14,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+import openai
 import respx
 
 import litellm
 from litellm.caching.dual_cache import DualCache
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.websearch_interception.handler import (
     WebSearchInterceptionLogger,
 )
@@ -1125,3 +1127,96 @@ def test_sync_completion_that_searches_keeps_the_callers_event_loop(
     finally:
         asyncio.set_event_loop(None)
         caller_loop.close()
+
+
+def test_sync_completion_with_its_own_openai_client_runs_the_search(
+    monkeypatch, openai_chat_model, perplexity_search
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+
+    client_key: Final = "test-openai-key-sync-client"
+
+    response = litellm.completion(
+        max_agentic_loops=1,
+        model="openai/gpt-5.6",
+        messages=NEWS_QUESTION,
+        tools=[get_litellm_web_search_tool_openai()],
+        reasoning_effort="none",
+        client=openai.OpenAI(api_key=client_key),
+    )
+
+    assert response.choices[0].message.content == FINAL_ANSWER
+    assert perplexity_search.call_count == 1
+    assert {call.request.headers["authorization"].removeprefix("Bearer ") for call in openai_chat_model.calls} == {
+        client_key
+    }
+
+
+class _WeatherLoopLogger(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate_calls = 0
+
+    async def async_should_run_agentic_loop(self, response, model, messages, tools, stream, custom_llm_provider, kwargs):
+        self.gate_calls += 1
+        return True, {"tool_calls": []}
+
+
+def test_sync_completion_leaves_other_agentic_loop_callbacks_alone(respx_mock, fresh_http_clients, monkeypatch):
+    weather_loop: Final = _WeatherLoopLogger()
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"]), weather_loop])
+    weather_call: Final = {
+        "id": "call_weather",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": json.dumps({"city": "Paris"})},
+    }
+    openai_chat: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        json={
+            "id": "chatcmpl-weather",
+            "object": "chat.completion",
+            "created": 1767225600,
+            "model": "gpt-5.6",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {"role": "assistant", "content": None, "tool_calls": [weather_call]},
+                }
+            ],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        }
+    )
+
+    response = litellm.completion(
+        model="openai/gpt-5.6",
+        messages=NEWS_QUESTION,
+        tools=[WEATHER_FUNCTION_TOOL],
+        reasoning_effort="none",
+        api_key="test-openai-key-sync-weather",
+    )
+
+    assert [call.function.name for call in response.choices[0].message.tool_calls] == ["get_weather"]
+    assert weather_loop.gate_calls == 0
+    assert openai_chat.call_count == 1
+
+
+def test_repeated_sync_searches_leave_no_cached_clients_behind(monkeypatch, openai_chat_model, perplexity_search):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+
+    def search() -> None:
+        litellm.completion(
+            max_agentic_loops=1,
+            model="openai/gpt-5.6",
+            messages=NEWS_QUESTION,
+            tools=[get_litellm_web_search_tool_openai()],
+            reasoning_effort="none",
+            api_key="test-openai-key-sync-repeat",
+        )
+
+    search()
+    cached_after_one_search: Final = len(litellm.in_memory_llm_clients_cache.cache_dict)
+    search()
+    search()
+
+    assert perplexity_search.call_count == 3
+    assert len(litellm.in_memory_llm_clients_cache.cache_dict) == cached_after_one_search

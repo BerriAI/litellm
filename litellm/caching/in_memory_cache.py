@@ -184,6 +184,9 @@ class InMemoryCache(BaseCache):
     def _cache_keys(self) -> tuple[str, ...]:
         return tuple(self.cache_dict)  # pyright: ignore[reportUnknownVariableType]  # cache_dict is untyped legacy state
 
+    def _cached_value(self, key: str) -> object:
+        return self.cache_dict.get(key)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # cache_dict is untyped legacy state
+
     def _remove_key(self, key: object) -> None:
         """
         Remove a key from both cache_dict and ttl_dict
