@@ -10,7 +10,7 @@ from maturin import (
     build_editable as build_editable,
 )
 from maturin import (
-    build_wheel as build_wheel,
+    build_wheel as maturin_build_wheel,
 )
 from maturin import (
     get_requires_for_build_editable as get_requires_for_build_editable,
@@ -28,9 +28,27 @@ from maturin import (
     prepare_metadata_for_build_wheel as prepare_metadata_for_build_wheel,
 )
 
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
+
 PACKAGE: Final = Path(__file__).resolve().parent
 ROOT: Final = PACKAGE.parents[2]
 CHECKOUT_BACKEND: Final = 'build-backend = "build_backend"\nbackend-path = ["."]'
+
+
+def build_wheel(
+    wheel_directory: str,
+    config_settings: Mapping[str, str | list[str]] | None = None,
+    metadata_directory: str | None = None,
+) -> str:
+    filename: Final = maturin_build_wheel(wheel_directory, config_settings, metadata_directory)
+    subprocess.run(
+        [sys.executable, str(ROOT / ".github/packaging/cli_package.py"), str(Path(wheel_directory) / filename)],
+        check=True,
+    )
+    return filename
 
 
 def archive_manifest(template: str) -> str:
@@ -69,6 +87,8 @@ def build_sdist(sdist_directory: str, config_settings: Mapping[str, str | list[s
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, target)
         (stage / "pyproject.toml").write_text(manifest)
+        version: Final = tomllib.loads(manifest)["project"]["version"]
+        (stage / "litellm_runtime/_release.py").write_text(f"version = {version!r}\n")
         subprocess.run(
             [sys.executable, "-c", "import sys, maturin; maturin.build_sdist(sys.argv[1])", "dist"],
             cwd=stage,

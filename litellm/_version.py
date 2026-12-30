@@ -1,5 +1,13 @@
 import importlib.metadata
-from typing import Final
+from typing import TYPE_CHECKING, Final
+
+if TYPE_CHECKING:
+    WHEEL_VERSION: Final[str | None] = None
+else:
+    try:
+        from litellm._release import version as WHEEL_VERSION
+    except ModuleNotFoundError:
+        WHEEL_VERSION: Final = None
 
 
 def _installed_version(distribution: str) -> str | None:
@@ -20,4 +28,4 @@ if _legacy_version is not None and _core_version is not None:
 
 UNKNOWN: Final = "unknown"
 
-version = _legacy_version or _core_version or UNKNOWN
+version = WHEEL_VERSION or _legacy_version or _core_version or UNKNOWN

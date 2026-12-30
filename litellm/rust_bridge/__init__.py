@@ -5,12 +5,19 @@ from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Final
 
+from litellm._version import WHEEL_VERSION
 from litellm._version import version as _sdk_version
 from litellm.rust_bridge.configuration import rust
 from litellm.rust_bridge.runtime_release import judge, refusal
 
 
 def _installed_runtime() -> str | None:
+    if WHEEL_VERSION is not None and not TYPE_CHECKING:
+        try:
+            from litellm_runtime._release import version as release
+        except ModuleNotFoundError:
+            return None
+        return release
     try:
         return version("litellm-runtime")
     except PackageNotFoundError:

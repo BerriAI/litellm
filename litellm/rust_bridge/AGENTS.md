@@ -69,6 +69,7 @@
   - Name `litellm_runtime` only in `__init__.py`, in packaging, and in the checks that load the extension file out of a wheel. Everything else imports `litellm.rust_bridge._rust`
 - `runtime_release.py` is the one place that decides whether an installed runtime loads. `judge` names the four cases and `refusal` turns the two refused ones into the import error
   - The SDK loads only the runtime whose version string equals its own. An older runtime, a newer one, a prerelease, and a local build of the same version are all refused, with the command that installs the right one
+  - Wheels compare the releases shipped inside the SDK and runtime packages before loading the extension. A stamped SDK requires a stamped runtime, even when stale install records claim a match. Source and editable installs use distribution metadata
   - An SDK with no installed version, such as a source tree on the path, has nothing to compare and loads the installed runtime
   - `__init__.py` asks before it loads the extension, and `import litellm` imports this package, so a missing or refused runtime fails `import litellm` with that error
 - Import it with `from litellm.rust_bridge import _rust` and use the attributes `_rust.pyi` declares

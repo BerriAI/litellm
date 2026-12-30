@@ -32,6 +32,7 @@ include = [
 cache-keys = [
     { file = "pyproject.toml" },
     { file = "build_backend.py" },
+    { file = "../../../.github/packaging/cli_package.py" },
     { env = "MATURIN_PEP517_ARGS" },
     { file = "../../rust/rust-toolchain.toml" },
     { file = "../../rust/.cargo/config.toml" },

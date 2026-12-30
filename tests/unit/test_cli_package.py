@@ -64,7 +64,13 @@ def test_wheel_mapping_preserves_payload_and_records_installed_package_paths(tmp
         if name != record
     }
     assert {name: (digest, size) for name, digest, size in rows} == {**expected, record: ("", "")}
-    assert set(contents) == {"litellm_cli/__init__.py", "litellm_cli/main.py", "litellm/__init__.py", record}
+    assert set(contents) == {
+        "litellm_cli/__init__.py",
+        "litellm_cli/main.py",
+        "litellm/__init__.py",
+        "litellm/_release.py",
+        record,
+    }
 
 
 def test_release_command_maps_each_produced_wheel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

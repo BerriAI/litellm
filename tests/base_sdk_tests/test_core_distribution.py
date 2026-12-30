@@ -378,6 +378,40 @@ def test_python_distributions_are_universal_and_pin_the_built_runtime(
             assert pins == (Requirement(f"litellm-runtime=={runtime.name.split('-')[1]}"),)
 
 
+@pytest.mark.parametrize("distribution", ["litellm", "litellm_core"])
+def test_import_uses_the_wheel_pair_when_install_records_are_stale_or_absent(
+    distribution_directory: Path, distribution: str, tmp_path: Path
+) -> None:
+    (sdk,) = distribution_directory.glob(f"{distribution}-*.whl")
+    (runtime,) = distribution_directory.glob("litellm_runtime-*.whl")
+    release: Final = sdk.name.split("-")[1]
+    target: Final = tmp_path / "bundle"
+    subprocess.run(
+        ["uv", "pip", "install", "--python", sys.executable, "--target", str(target), str(sdk), str(runtime)],
+        check=True,
+    )
+    probe: Final = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import litellm
+from litellm.rust_bridge import _rust
+from litellm_runtime import _rust as native
+assert _rust is native
+print(litellm._version.version)
+"""
+    command: Final = [sys.executable, "-ISB", "-c", probe, str(target)]
+    (record,) = target.glob(f"{distribution}-*.dist-info")
+    record.rename(tmp_path / record.name)
+    stale: Final = target / f"{distribution}-0.dist-info"
+    stale.mkdir()
+    (stale / "METADATA").write_text(f"Metadata-Version: 2.4\nName: {distribution.replace('_', '-')}\nVersion: 0\n")
+    assert subprocess.check_output(command, text=True).strip() == release
+
+    for directory in target.glob("*.dist-info"):
+        directory.rename(tmp_path / directory.name)
+    assert subprocess.check_output(command, text=True).strip() == release
+
+
 def test_editable_sdk_pins_its_own_runtime_version(tmp_path: Path) -> None:
     subprocess.run(
         ["uv", "pip", "install", "--python", sys.executable, "--target", str(tmp_path), "--no-deps", "-e", str(ROOT)],
