@@ -801,8 +801,8 @@ class ChunkProcessor:
         An upstream that leaves `index` out, as Gemini's OpenAI-compatible endpoint does, sends every parallel call
         on index 0, so a named delta with a new id starts another call on that index.
         """
-        last_ids: Final[dict[tuple[int, int], object]] = {}
-        call_counts: Final[dict[tuple[int, int], int]] = {}
+        last_ids: Final[dict[tuple[int, int], object]] = {}  # mutable-ok: filled while walking the deltas
+        call_counts: Final[dict[tuple[int, int], int]] = {}  # mutable-ok: filled while walking the deltas
         for chunk in tool_call_chunks:
             for choice in chunk["choices"]:
                 delta = choice.get("delta")
