@@ -10,7 +10,7 @@ import litellm.litellm_core_utils.token_counter as token_counting
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
-from litellm.llms.base_llm.passthrough.transformation import RelayShape, logged_relay_shape
+from litellm.llms.base_llm.passthrough.transformation import RelayShape, logged_relay_shape, relayed_json_object
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import ResponsesAPIResponse, ResponsesTerminalEvent
 from litellm.types.utils import (
@@ -214,15 +214,20 @@ def logged_text_completion_stream(
     )
 
 
+def _answers_as_chat_completion(httpx_response: Response) -> bool:
+    body: Final = relayed_json_object(httpx_response)
+    return body is not None and body.get("object") == "chat.completion"
+
+
 def logged_openai_like_response(
     model: str, httpx_response: Response, request_data: Mapping[str, object], logging_obj: Logging, endpoint: str
 ) -> "LoggedRelayResponse | None":
     encoding: Final = require_attributes(litellm, _ExposesEncoding, "encoding").encoding
     from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 
-    if relays_text_completion(endpoint):
+    if relays_text_completion(endpoint) and not _answers_as_chat_completion(httpx_response):
         return logged_text_completion_response(httpx_response, logging_obj, endpoint)
-    if "chat/completions" not in endpoint:
+    if "chat/completions" not in endpoint and not relays_text_completion(endpoint):
         return logged_relay_shape(OPENAI_RELAY_SHAPES, httpx_response, logging_obj, endpoint)
 
     return OpenAIGPTConfig().transform_response(

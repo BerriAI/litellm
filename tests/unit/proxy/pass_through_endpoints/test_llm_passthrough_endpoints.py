@@ -2756,6 +2756,62 @@ async def test_router_model_relay_counts_a_legacy_completions_answers_billed_tok
     assert upstream.call_count == 2
 
 
+class _SuccessRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: list[str] = []  # mutable-ok: the callback records what each success event handed it
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.logged.append(repr(response_obj))
+
+
+@pytest.mark.parametrize("route", _OPENAI_CHAT_RELAY_ROUTES)
+@pytest.mark.asyncio
+async def test_router_model_relay_redacts_a_chat_shaped_answer_to_a_legacy_completions_call(
+    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.responses.streaming_iterator import drain_logging_tasks
+
+    _relay_limited_proxy(monkeypatch, {"model_name": "relay-group", "litellm_params": _RELAY_ROUTES[route][0]})
+    recorder: Final = _SuccessRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [*litellm.callbacks, recorder])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    respx_mock.post(url__startswith="http://relay-upstream.local").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-relay-limits",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "served-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "the private answer text"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": _SMALL_STREAM_USAGE,
+            },
+        )
+    )
+    path, query, endpoint = _LEGACY_COMPLETION_PATHS[route]
+    body: Final = json.dumps({"model": "relay-group", "prompt": "hi", "max_tokens": 10}).encode()
+
+    status: Final = await _relay_raw(
+        route, path, query, endpoint, b"application/json", body, _relay_caller(tpm_limit=10_000)
+    )
+    await drain_logging_tasks()
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert status == 200
+    assert recorder.logged, "the success callback ran"
+    assert not any("the private answer text" in logged for logged in recorder.logged)
+
+
 @pytest.mark.asyncio
 async def test_azure_router_model_relay_of_a_large_multipart_upload_answers_with_the_deployments_status(
     respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
