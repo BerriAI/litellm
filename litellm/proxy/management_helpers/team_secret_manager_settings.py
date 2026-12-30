@@ -9,7 +9,7 @@ value at the same spot, and one with nothing stored there is refused.
 from collections.abc import Mapping, Sequence
 from typing import Final, TypeVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
@@ -27,6 +27,7 @@ MASKED_SECRET_WITHOUT_STORED_VALUE: Final = (
 
 
 _SECRET_REFERENCE_PREFIXES: Final = ("os.environ/", "oidc/")
+_JSON_VALUE: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _FIELDS_WITHOUT_CREDENTIALS: Final = frozenset({"aws_session_tags"})
 
 
@@ -67,6 +68,36 @@ def team_without_secrets(team: _RowT) -> _RowT:
     return team.model_copy(
         update={"metadata": {**metadata, SECRET_MANAGER_SETTINGS: _shown_settings(metadata[SECRET_MANAGER_SETTINGS])}}
     )
+
+
+def _json_text_without_secrets(text: str, depth: int) -> str:
+    if SECRET_MANAGER_SETTINGS not in text:
+        return text
+    try:
+        decoded: Final = _JSON_VALUE.validate_json(text)
+    except ValidationError:
+        return text
+    masked: Final = without_secret_manager_secrets(decoded, depth + 1)
+    return text if masked == decoded else _JSON_VALUE.dump_json(_JSON_VALUE.validate_python(masked)).decode()
+
+
+def without_secret_manager_secrets(value: object, depth: int = 0) -> object:
+    if isinstance(value, str):
+        return _json_text_without_secrets(value, depth)
+    fields: Final = as_str_mapping(value)
+    items: Final = object_sequence(value)
+    if fields is None and items is None:
+        return value
+    if depth >= DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER:
+        return CALLBACK_VARS_REDACTED
+    if fields is None:
+        return [without_secret_manager_secrets(item, depth + 1) for item in items or ()]
+    return {
+        key: _shown_settings(nested)
+        if key == SECRET_MANAGER_SETTINGS
+        else without_secret_manager_secrets(nested, depth + 1)
+        for key, nested in fields.items()
+    }
 
 
 def organization_without_team_secrets(organization: _RowT) -> _RowT:

@@ -936,3 +936,46 @@ def test_config_update_keeps_the_request_parser_setting() -> None:
 
     settings: Final = ConfigGeneralSettings.model_validate({"parse_request_body_like_route": False})
     assert settings.model_dump(exclude_unset=True)["parse_request_body_like_route"] is False
+
+
+@pytest.mark.parametrize(
+    "stored_row",
+    [
+        {"team_id": "team-1", "metadata": "SETTINGS"},
+        {"organization_id": "org-1", "teams": [{"team_id": "team-1", "metadata": "SETTINGS"}]},
+    ],
+    ids=["team-row", "organization-row-with-teams"],
+)
+def test_stored_audit_rows_are_shown_without_secret_manager_credentials(stored_row: dict[str, object]) -> None:
+    from litellm._uuid import uuid
+    from litellm.proxy._types import masked_audit_log_value
+    from litellm.proxy.common_utils.callback_config_validation import CALLBACK_VARS_REDACTED
+
+    def with_metadata(metadata: Mapping[str, object]) -> object:
+        return json.loads(json.dumps(stored_row).replace('"SETTINGS"', json.dumps(metadata)))
+
+    stored_metadata: Final = {
+        "secret_manager_settings": {
+            "aws_secret_access_key": f"abcd{'*' * 32}wxyz",
+            "aws_session_token": f"session-{uuid.uuid4().hex}",
+            "vault_token": f"vault-{uuid.uuid4().hex}",
+            "aws_web_identity_token": "os.environ/QA_WEB_IDENTITY_TOKEN",
+            "aws_region_name": "us-west-2",
+        },
+        "team_tier": "gold",
+    }
+
+    shown: Final = masked_audit_log_value(json.dumps(with_metadata(stored_metadata)))
+
+    assert shown == with_metadata(
+        {
+            "secret_manager_settings": {
+                "aws_secret_access_key": CALLBACK_VARS_REDACTED,
+                "aws_session_token": CALLBACK_VARS_REDACTED,
+                "vault_token": CALLBACK_VARS_REDACTED,
+                "aws_web_identity_token": "os.environ/QA_WEB_IDENTITY_TOKEN",
+                "aws_region_name": "us-west-2",
+            },
+            "team_tier": "gold",
+        }
+    )

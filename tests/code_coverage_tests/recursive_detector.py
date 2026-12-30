@@ -94,6 +94,7 @@ IGNORE_FUNCTIONS = [
     "_restored",  # DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER bound, where masking stops.
     "_has_masked_value",  # DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER bound, where masking stops.
     "_adds_masked_value",  # DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER bound, where masking stops.
+    "without_secret_manager_secrets",  # DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER bound, deeper values are masked whole.
     "_resolve",  # OCI: $ref resolver bounded by `resolving_stack` cycle guard.
     "resolve_oci_schema_anyof",  # OCI: bounded by JSON-schema tree depth (no cycles possible in well-formed input).
     "sanitize_oci_schema",  # OCI: bounded by JSON-schema tree depth.

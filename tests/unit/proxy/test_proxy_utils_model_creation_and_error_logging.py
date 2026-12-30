@@ -6744,3 +6744,30 @@ async def test_refused_speech_call_logs_only_the_session_the_caller_sent(
 
     logged_params: Final = request_data["litellm_logging_obj"].model_call_details["litellm_params"]
     assert get_sent_session_id(logged_params) == expected_sent_session, logged_params
+
+
+def test_mcp_guardrail_metadata_leaves_out_callback_and_secret_manager_config():
+    from litellm._uuid import uuid
+
+    callback_secret = f"callback-secret-{uuid.uuid4().hex}"
+    aws_secret = f"aws-secret-{uuid.uuid4().hex}"
+    auth = UserAPIKeyAuth(
+        metadata={
+            "logging": [{"callback_name": "langfuse", "callback_vars": {"langfuse_secret_key": callback_secret}}],
+            "cost_center": "key-cost-center",
+        },
+        team_metadata={
+            "secret_manager_settings": {"aws_secret_access_key": aws_secret, "aws_region_name": "us-west-2"},
+            "callback_settings": {"callback_vars": {"langfuse_secret_key": callback_secret}},
+            "cost_center": "team-cost-center",
+        },
+    )
+    proxy_logging = ProxyLogging(user_api_key_cache=DualCache())
+    kwargs = {"name": "execute", "arguments": {}, "user_api_key_auth": auth}
+
+    synthetic = proxy_logging._convert_mcp_to_llm_format(
+        proxy_logging._create_mcp_request_object_from_kwargs(kwargs), kwargs
+    )
+
+    assert synthetic["metadata"]["user_api_key_metadata"] == {"cost_center": "key-cost-center"}
+    assert synthetic["metadata"]["user_api_key_team_metadata"] == {"cost_center": "team-cost-center"}

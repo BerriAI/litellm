@@ -21,6 +21,7 @@ from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.integrations.otel.model.config import is_otel_v2_enabled
 from litellm.litellm_core_utils.core_helpers import (
     KeywordArguments,
+    as_str_mapping,
     attribute_or_none,
     dict_from_pairs,
     has_attributes,
@@ -58,6 +59,7 @@ from litellm.proxy.common_utils.timezone_utils import (
     get_budget_window_reset_fields,
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
+from litellm.proxy.management_helpers.team_secret_manager_settings import without_secret_manager_secrets
 from litellm.proxy.utils import PrismaClient, jsonify_object
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.team_membership_repository import TeamMembershipRepository
@@ -977,7 +979,7 @@ async def _emit_management_endpoint_otel_span(
 
     logging_payload: Final = ManagementEndpointLoggingPayload(
         route=route,
-        request_data=request_body,
+        request_data=dict(as_str_mapping(without_secret_manager_secrets(request_body)) or {}),
         response=_response,
         start_time=start_time,
         end_time=end_time,
