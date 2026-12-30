@@ -4457,7 +4457,7 @@ class Logging(LiteLLMLoggingBaseClass):
         )
         own_cost: Final = self.model_call_details.get("response_cost")
         if not (isinstance(partial_usage, Usage) and isinstance(partial_cost, float) and isinstance(own_usage, Usage)):
-            return own_usage if isinstance(own_usage, Usage) else None
+            return own_usage if isinstance(own_usage, Usage) else _responses_usage(response)
         combined_usage: Final = BaseTokenUsageProcessor.combine_usage_objects(usage_objects=[own_usage, partial_usage])
         self.model_call_details["combined_usage_object"] = combined_usage
         if not isinstance(own_cost, (int, float)):
@@ -10380,7 +10380,19 @@ def _systemone_usage(result: object) -> Usage | None:
 
 def _billed_usage(result: object) -> Usage | None:
     image_usage: Final = _image_usage(result.usage) if isinstance(result, ImageResponse) else None
-    return image_usage or get_usage_object(completion_response=result)
+    return image_usage or get_usage_object(completion_response=_terminal_stream_response(result) or result)
+
+
+def _responses_usage(response: object) -> Usage | None:
+    if isinstance(response, ResponsesAPIResponse) or _terminal_stream_response(response) is not None:
+        return _billed_usage(response)
+    return None
+
+
+def _terminal_stream_response(result: object) -> ResponsesAPIResponse | None:
+    """A Responses stream logs its terminal event, whose usage is that of the response it carries."""
+    response: Final = getattr(result, "response", None)
+    return response if isinstance(response, ResponsesAPIResponse) else None
 
 
 def _with_failed_attempts_cost(breakdown: CostBreakdown, own_cost: float, failed_attempts_cost: float) -> CostBreakdown:

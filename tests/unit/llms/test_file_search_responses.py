@@ -1829,9 +1829,10 @@ async def test_emulated_file_search_failing_every_router_retry_bills_each_paid_f
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["not_streamed", "streamed"])
 async def test_emulated_file_search_retry_that_succeeds_also_bills_the_failed_attempts_paid_first_round(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
-):
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
     anthropic: Final = _serve_early_end(
         respx_mock,
         monkeypatch,
@@ -1839,12 +1840,14 @@ async def test_emulated_file_search_retry_that_succeeds_also_bills_the_failed_at
     )
     success_rows: Final = _SuccessRows()
 
-    response: Final = await _router_retrying_once().aresponses(
+    returned: Final = await _router_retrying_once().aresponses(
         model="claude-fs",
         input="What is Zephyr's warehouse code?",
         tools=[{"type": "file_search", "vector_store_ids": [_EARLY_END_STORE]}],
         litellm_logging_obj=_early_end_logging_obj("fs-early-end-retry-recovers", success_rows),
+        stream=stream,
     )
+    response: Final = [event async for event in returned][-1].response if stream else returned
     for _ in range(200):
         if success_rows.rows:
             break
