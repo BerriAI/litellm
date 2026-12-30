@@ -351,6 +351,19 @@ def test_native_catalog_offers_the_declared_reasoning_efforts_the_requesting_cod
     [
         pytest.param("?client_version=0.166.0-alpha.1", False, id="first codex that reads any size gets every model"),
         pytest.param("?client_version=0.166.0", False, id="newer codex gets every model"),
+        pytest.param("?client_version=0.173.0", False, id="last codex without catalog discovery gets every model"),
+        pytest.param("?client_version=0.174.0", True, id="first codex limiting a discovered catalog gets a cut one"),
+        pytest.param("?client_version=0.180.0", True, id="later codex limiting a discovered catalog gets a cut one"),
+        pytest.param(
+            "?codex_catalog_limit=none&client_version=0.174.0",
+            False,
+            id="a model_catalog_url that opts out of the limit gets every model",
+        ),
+        pytest.param(
+            "?codex_catalog_limit=none&client_version=0.165.0",
+            True,
+            id="opting out does nothing for a codex that drops any catalog over 1 MiB",
+        ),
         pytest.param("?client_version=0.165.0", True, id="last codex with the 1 MiB limit gets a cut catalog"),
         pytest.param("", True, id="no version gets a cut catalog"),
     ],
@@ -371,6 +384,34 @@ def test_native_catalog_is_cut_to_1_mib_only_for_a_codex_that_drops_a_larger_cat
     assert added == list(names[: len(added)])
     assert (len(added) < len(names)) is cut
     assert (len(response.content) <= 1024 * 1024) is cut
+
+
+@pytest.mark.parametrize(
+    ("query", "forwarded"),
+    [
+        pytest.param(
+            "?codex_catalog_limit=none&client_version=0.174.0",
+            {"client_version": "0.174.0"},
+            id="the limit opt out is dropped and the version kept",
+        ),
+        pytest.param("?codex_catalog_limit=none", {}, id="a lone limit opt out leaves no query"),
+        pytest.param("?client_version=0.174.0", {"client_version": "0.174.0"}, id="a plain query is sent as is"),
+    ],
+)
+def test_native_catalog_keeps_the_limit_opt_out_from_chatgpt(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    query: str,
+    forwarded: dict[str, str],
+) -> None:
+    monkeypatch.setattr(proxy_server, "llm_router", Router(model_list=[_open_weights("open-weights")]))
+    upstream: Final = respx_mock.get(f"{_BASE}/models").respond(json=_UPSTREAM_CATALOG)
+
+    response: Final = client.get(f"/backend-api/codex/models{query}", headers=_HEADERS)
+
+    assert response.status_code == 200, response.text
+    assert dict(upstream.calls.last.request.url.params) == forwarded
 
 
 @pytest.mark.parametrize(

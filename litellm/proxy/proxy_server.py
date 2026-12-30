@@ -14536,6 +14536,7 @@ async def model_list(
     scope: str | None = None,
     healthy_only: bool | None = False,
     client_version: str | None = None,
+    codex_catalog_limit: str | None = None,
 ):
     """
     Use `/model/info` - to get detailed model information, example - pricing, mode, etc.
@@ -14553,6 +14554,11 @@ async def model_list(
                     model that Codex release does not know, the reasoning efforts
                     `/model_group/info` reports that it can parse; absent, the OpenAI shape
                     below is returned
+    - codex_catalog_limit: Codex 0.174.0 and later drop a catalog over 1 MiB when they read it from
+                    the provider's `base_url` for want of a `model_catalog_url`, so the catalog is
+                    cut to 1 MiB for them. Set `codex_catalog_limit=none` on the `model_catalog_url`
+                    itself to get every model there. Keep it out of the provider's `query_params`,
+                    which Codex also sends on the `base_url` read it still limits
     - include_metadata: Include additional metadata in the response with fallback information
     - fallback_type: Type of fallbacks to include ("general", "context_window", "content_policy")
                     Defaults to "general" when include_metadata=true
@@ -14692,6 +14698,7 @@ async def model_list(
                     llm_router,
                     team_id or user_api_key_dict.team_id,
                     client_version=client_version,
+                    catalog_limit=codex_catalog_limit,
                     stock=admin_codex_stock.models,
                     instructions=admin_codex_stock.instructions,
                 ),
@@ -14743,6 +14750,7 @@ async def model_list(
                 team_id or user_api_key_dict.team_id,
                 labels,
                 client_version=client_version,
+                catalog_limit=codex_catalog_limit,
                 stock=codex_stock.models,
                 instructions=codex_stock.instructions,
             ),

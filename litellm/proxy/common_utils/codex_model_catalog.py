@@ -79,7 +79,13 @@ CODEX_BEDROCK_MODELS_PATHS: Final[Mapping[CodexBedrockEndpoint, Path]] = Mapping
     }
 )
 CODEX_CATALOG_BYTE_LIMIT: Final = 1024 * 1024
+CODEX_CATALOG_LIMIT_PARAM: Final = "codex_catalog_limit"
+_NO_CATALOG_LIMIT: Final = "none"
+CODEX_UNLIMITED_CATALOG_QUERY: Final[Mapping[str, str]] = MappingProxyType(
+    {CODEX_CATALOG_LIMIT_PARAM: _NO_CATALOG_LIMIT}
+)
 _FIRST_CODEX_WITHOUT_CATALOG_BYTE_LIMIT: Final = "0.166.0-alpha.1"
+_FIRST_CODEX_LIMITING_A_DISCOVERED_CATALOG: Final = "0.174.0-alpha.6"
 CODEX_CHAT_MODES: Final = frozenset({"chat", "responses"})
 
 _BODY_PREFIX: Final = '{"models":['
@@ -631,13 +637,33 @@ class CodexCatalogBody:
     left_out: tuple[str, ...]
 
 
-def codex_catalog_byte_limit(client_version: str | None) -> int | None:
-    """None, no limit, for a Codex that reads a catalog of any size since https://github.com/openai/codex/pull/56525.
-    An older Codex, or one sending no version, drops a catalog over 1 MiB. 0.165.0 still has the limit."""
+def _limits_a_discovered_catalog(client_version: str | None) -> bool:
+    return codex_version_at_least(client_version, _FIRST_CODEX_LIMITING_A_DISCOVERED_CATALOG)
+
+
+def codex_catalog_byte_limit(client_version: str | None, catalog_limit: str | None = None) -> int | None:
+    """None, no limit, for a Codex that reads this catalog at any size. Codex up to 0.165.0, or one sending no
+    version, drops any catalog over 1 MiB, and https://github.com/openai/codex/pull/56525 lifted that. Codex 0.174.0
+    and later, from 0.174.0-alpha.6 on, drop one over 1 MiB again when they read it from the provider's `base_url`
+    for want of a `model_catalog_url`. That read and a `model_catalog_url` read send the same request, so both are limited unless
+    `catalog_limit`, the `codex_catalog_limit` query parameter only a `model_catalog_url` should carry, is `none`."""
+    if not codex_version_at_least(client_version, _FIRST_CODEX_WITHOUT_CATALOG_BYTE_LIMIT):
+        return CODEX_CATALOG_BYTE_LIMIT
+    if not _limits_a_discovered_catalog(client_version) or catalog_limit == _NO_CATALOG_LIMIT:
+        return None
+    return CODEX_CATALOG_BYTE_LIMIT
+
+
+def codex_catalog_limit_opt_out(client_version: str | None) -> str:
+    """What an operator can do about the cut, for the log line that reports it. Empty for a Codex that drops any
+    catalog over the limit."""
+    if not _limits_a_discovered_catalog(client_version):
+        return ""
     return (
-        None
-        if codex_version_at_least(client_version, _FIRST_CODEX_WITHOUT_CATALOG_BYTE_LIMIT)
-        else CODEX_CATALOG_BYTE_LIMIT
+        ". Codex 0.174.0 and later only drop a larger catalog when they read it"
+        " from the provider's base_url, so a Codex whose provider sets model_catalog_url gets every model once that"
+        f" URL ends in ?{CODEX_CATALOG_LIMIT_PARAM}={_NO_CATALOG_LIMIT}. Never put it in the provider's query_params,"
+        " which Codex also sends on the base_url read it still limits"
     )
 
 
@@ -724,10 +750,11 @@ def merged_codex_catalog(
     kept: Final = tuple(sorted(_kept_positions(added, entries, serialized, budget)))
     if len(kept) < len(entries):
         verbose_proxy_logger.warning(
-            "Codex native model catalog left out %d of %d LiteLLM models to stay within Codex's %d byte limit",
+            "Codex native model catalog left out %d of %d LiteLLM models to stay within Codex's %d byte limit%s",
             len(entries) - len(kept),
             len(entries),
             byte_limit,
+            codex_catalog_limit_opt_out(client_version),
         )
     if not kept:
         return None
@@ -873,12 +900,14 @@ def codex_model_list_body(
     label_entries: Sequence[tuple[str, str]] | None = None,
     *,
     client_version: str | None = None,
+    catalog_limit: str | None = None,
     stock: Mapping[str, CodexStockModel] | None = None,
     instructions: str | None = None,
 ) -> str:
-    """The `/v1/models?client_version=...` body, logging the models Codex's byte limit left out. `stock` and
-    `instructions` are the requesting Codex release's catalog and prompt, the bundled ones when None."""
-    byte_limit: Final = codex_catalog_byte_limit(client_version)
+    """The `/v1/models?client_version=...` body, logging the models Codex's byte limit left out. `catalog_limit` is
+    the request's `codex_catalog_limit` query parameter. `stock` and `instructions` are the requesting Codex
+    release's catalog and prompt, the bundled ones when None."""
+    byte_limit: Final = codex_catalog_byte_limit(client_version, catalog_limit)
     body: Final = codex_models_response_json(
         codex_catalog_rows(rows, entries, llm_router, team_id, label_entries),
         stock=stock,
@@ -890,9 +919,10 @@ def codex_model_list_body(
         verbose_proxy_logger.warning(
             "Codex model catalog cut at %d bytes, left out: %s. Models with a model_info.codex_priority are kept "
             "first in that order, then models offering a service tier, then model_list order; set "
-            "model_info.codex_priority on the models Codex users need first",
+            "model_info.codex_priority on the models Codex users need first%s",
             byte_limit,
             ", ".join(body.left_out),
+            codex_catalog_limit_opt_out(client_version),
         )
     return body.json
 
