@@ -1,6 +1,7 @@
 import asyncio
 import functools
 import json
+import logging
 import math
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
@@ -517,8 +518,8 @@ class PassThroughEndpointLogging:
                 _creator(created.automation_id, created.upstream_url, calling_key), created.first_due
             )
         if changed is not None:
-            await self.agents_automation_creators.reassign(
-                changed.automation_id, calling_key, int(start_time.timestamp()), _SWEEP_NOW
+            await self._reassign_or_retry(
+                changed.automation_id, changed.upstream_url, calling_key, int(start_time.timestamp())
             )
         if invoked is not None:
             _ = await asyncio.gather(
@@ -529,24 +530,47 @@ class PassThroughEndpointLogging:
     async def _register_or_retry(self, creator: AgentsAutomationCreator, first_due: int | None) -> None:
         if await self.agents_automation_creators.register(creator, first_due):
             return
+        self._retry_in_background(
+            lambda: self._register_late(creator, first_due),
+            logging.ERROR,
+            f"gave up recording the creator of automation {creator.automation_id}, so its runs stay unbilled",
+        )
+
+    async def _register_late(self, creator: AgentsAutomationCreator, first_due: int | None) -> bool:
+        runs_started_meanwhile: Final = await self.agents_automation_runs.pending(creator.automation_id)
+        return await self.agents_automation_creators.register(creator, None if runs_started_meanwhile else first_due)
+
+    async def _reassign_or_retry(
+        self, automation_id: str, upstream_url: str, payer: AgentsAutomationPayer, changed_at: int
+    ) -> None:
+        def reassign() -> Awaitable[bool]:
+            return self.agents_automation_creators.reassign(automation_id, upstream_url, payer, changed_at, _SWEEP_NOW)
+
+        if await reassign():
+            return
+        self._retry_in_background(
+            reassign,
+            logging.WARNING,
+            f"gave up recording that another key changed automation {automation_id}, so its later runs stay with "
+            "the earlier key",
+        )
+
+    def _retry_in_background(self, write: Callable[[], Awaitable[bool]], give_up_level: int, give_up: str) -> None:
         retry: Final = asyncio.create_task(
-            self._retry_registration(creator, first_due, OPENAI_AGENTS_AUTOMATION_REGISTER_RETRY_SECONDS)
+            self._retry(write, OPENAI_AGENTS_AUTOMATION_REGISTER_RETRY_SECONDS, give_up_level, give_up)
         )
         self._registration_retries.add(retry)
         retry.add_done_callback(self._registration_retries.discard)
 
-    async def _retry_registration(
-        self, creator: AgentsAutomationCreator, first_due: int | None, delays: Sequence[float]
+    async def _retry(
+        self, write: Callable[[], Awaitable[bool]], delays: Sequence[float], give_up_level: int, give_up: str
     ) -> None:
         if not delays:
-            verbose_proxy_logger.error(
-                "OpenAI Agents passthrough: gave up recording the creator of automation %s, so its runs stay unbilled",
-                creator.automation_id,
-            )
+            verbose_proxy_logger.log(give_up_level, "OpenAI Agents passthrough: %s", give_up)
             return
         await self._sleep(delays[0])
-        if not await self.agents_automation_creators.register(creator, first_due):
-            await self._retry_registration(creator, first_due, delays[1:])
+        if not await write():
+            await self._retry(write, delays[1:], give_up_level, give_up)
 
     async def _payer(
         self, scope_headers: Mapping[str, str], context: BackgroundResponseCreateContext

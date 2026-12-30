@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS "LiteLLM_AgentsAutomationCreator" (
     "earlier_payers" JSONB NOT NULL DEFAULT '[]',
     "payer_version" INTEGER NOT NULL DEFAULT 0,
     "missing_since" TIMESTAMP(3),
+    "creator_unknown_before" INTEGER,
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "poll_lease_expires_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 

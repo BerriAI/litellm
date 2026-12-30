@@ -2547,17 +2547,18 @@ model LiteLLM_BackgroundResponseCreator {
 }
 
 model LiteLLM_AgentsAutomationCreator {
-  automation_id         String   @id
-  upstream_url          String
-  upstream_origin       String
-  create_context        Json
-  last_invocation_id    String?
-  scheduled_runs_done   Boolean  @default(false)
-  earlier_payers        Json     @default("[]")
-  payer_version         Int      @default(0)
-  missing_since         DateTime?
-  created_at            DateTime @default(now())
-  poll_lease_expires_at DateTime @default(now())
+  automation_id          String    @id
+  upstream_url           String
+  upstream_origin        String
+  create_context         Json
+  last_invocation_id     String?
+  scheduled_runs_done    Boolean   @default(false)
+  earlier_payers         Json      @default("[]")
+  payer_version          Int       @default(0)
+  missing_since          DateTime?
+  creator_unknown_before Int?
+  created_at             DateTime  @default(now())
+  poll_lease_expires_at  DateTime  @default(now())
 
   @@index([upstream_origin, poll_lease_expires_at], map: "idx_agents_automation_creator_due")
 }

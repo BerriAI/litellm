@@ -21,8 +21,8 @@ from litellm.proxy.pass_through_endpoints.llm_provider_handlers.openai_agents_au
     AgentsAutomationCreator,
     AgentsAutomationPayer,
     AgentsAutomationWatch,
-    PrismaAgentsAutomationCreatorStore,
     KeyLookup,
+    PrismaAgentsAutomationCreatorStore,
     PrismaAgentsAutomationRunStore,
     PrismaAgentsAutomationWatchStore,
 )
@@ -49,6 +49,7 @@ AUTOMATION_TEXT: Final = "Reply with the number 3."
 CREATE_TIME: Final = datetime(2026, 12, 25, 12, 44, 1)
 CREATE_CALL_ID: Final = "c9a0e6b2-4d1f-4a8e-9b3c-2f7d5e1a6c40"
 SWEEP_TIME: Final = datetime(2026, 12, 25, 12, 46, 0, tzinfo=timezone.utc)
+SWEEP_NOW_LEASE: Final = datetime(1970, 1, 1, tzinfo=timezone.utc)
 RUN_CREATED_AT: Final = 1798202730
 AGENT_AUTOMATION_ID: Final = "auto_e35ca419cd680da0"
 SESSIONS_URL: Final = f"{UPSTREAM}/agents/sessions"
@@ -231,9 +232,11 @@ class _CreatorRow:
     earlier_payers: object = ()
     payer_version: int = 0
     missing_since: datetime | None = None
+    creator_unknown_before: int | None = None
 
 
 def _stored_row(data: Mapping[str, object]) -> _CreatorRow:
+    unknown_before: Final = data.get("creator_unknown_before")
     return _CreatorRow(
         automation_id=str(data["automation_id"]),
         upstream_url=str(data["upstream_url"]),
@@ -241,6 +244,7 @@ def _stored_row(data: Mapping[str, object]) -> _CreatorRow:
         create_context=getattr(data["create_context"], "data"),
         last_invocation_id=None,
         poll_lease_expires_at=data["poll_lease_expires_at"],
+        creator_unknown_before=unknown_before if isinstance(unknown_before, int) else None,
     )
 
 
@@ -279,6 +283,8 @@ class _CreatorTable:
         if row is None or (isinstance(lapsed_by, Mapping) and row.poll_lease_expires_at > lapsed_by["lte"]):
             return 0
         if "payer_version" in where and row.payer_version != where["payer_version"]:
+            return 0
+        if "creator_unknown_before" in where and row.creator_unknown_before != where["creator_unknown_before"]:
             return 0
         if isinstance(lapsed_by, datetime) and row.poll_lease_expires_at != lapsed_by:
             return 0
@@ -531,6 +537,7 @@ def _proxy(
     runs: _RunTable | None = None,
     key_lookup: KeyLookup = NO_KEY_TABLES,
     watches: _WatchTable | None = None,
+    sleep: Callable[[float], Awaitable[None]] = _no_wait,
 ) -> _Proxy:
     clock: Final = _Clock()
     released_slots: Final[list[str]] = []
@@ -569,7 +576,7 @@ def _proxy(
             agents_api_get=api.get,
             key_lookup=key_lookup,
             clock=lambda: SWEEP_TIME,
-            sleep=_no_wait,
+            sleep=sleep,
         ),
         released_slots=released_slots,
         billing_tasks=[],
@@ -1783,8 +1790,8 @@ async def test_two_keys_updating_an_automation_at_once_both_stay_in_its_payer_hi
         return payer.model_copy(update={"context": payer.context.model_copy(update={"metadata": metadata})})
 
     await asyncio.gather(
-        store.reassign(AUTOMATION_ID, keyed(OTHER_KEY_HASH), RUN_CREATED_AT + 60, SWEEP_TIME),
-        store.reassign(AUTOMATION_ID, keyed(third_key_hash), RUN_CREATED_AT + 61, SWEEP_TIME),
+        store.reassign(AUTOMATION_ID, UPSTREAM, keyed(OTHER_KEY_HASH), RUN_CREATED_AT + 60, SWEEP_TIME),
+        store.reassign(AUTOMATION_ID, UPSTREAM, keyed(third_key_hash), RUN_CREATED_AT + 61, SWEEP_TIME),
     )
 
     automation: Final = await store.find(AUTOMATION_ID)
@@ -1812,21 +1819,189 @@ class _FailingFirstCreatorTable(_CreatorTable):
         return await super().create_many(data, skip_duplicates=skip_duplicates)
 
 
+class _HeldSleeps:
+    def __init__(self) -> None:
+        self.held: Final[list[asyncio.Event]] = []
+
+    async def sleep(self, _: float) -> None:
+        released: Final = asyncio.Event()
+        self.held.append(released)
+        await released.wait()
+
+
+async def _until(condition: Callable[[], bool]) -> None:
+    for _ in range(500):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("the condition never held")
+
+
+ONE_TIME_RUN_AT: Final = RUN_CREATED_AT + 2 * 24 * 60 * 60
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("run_now_meanwhile", "first_sweep_at"),
+    [
+        pytest.param(False, datetime.fromtimestamp(ONE_TIME_RUN_AT, tz=timezone.utc), id="no_run_now"),
+        pytest.param(True, SWEEP_NOW_LEASE, id="run_now_through_the_proxy"),
+    ],
+)
 async def test_an_automation_whose_creator_could_not_be_recorded_at_create_is_recorded_by_a_retry(
-    local_model_cost_map: None,
+    local_model_cost_map: None, run_now_meanwhile: bool, first_sweep_at: datetime
 ):
     creators: Final = _FailingFirstCreatorTable()
-    proxy: Final = _proxy(_AgentsApi({}), creators=creators)
+    sleeps: Final = _HeldSleeps()
+    proxy: Final = _proxy(_AgentsApi({}), creators=creators, sleep=sleeps.sleep)
 
-    await _create_automation(proxy)
+    await _create_automation(proxy, response_body={**_automation(NEW_SESSION_TARGET), "run_at": ONE_TIME_RUN_AT})
+    if run_now_meanwhile:
+        await _relay(
+            proxy,
+            f"{AUTOMATIONS_URL}/{AUTOMATION_ID}/invocations",
+            {},
+            _invocation("ainv_manual_1", None, status="queued", manual=True),
+        )
     assert creators.rows == {}
-    for _ in range(6000):
-        if AUTOMATION_ID in creators.rows:
-            break
-        await asyncio.sleep(0.01)
+    await _until(lambda: len(sleeps.held) == 1)
+    sleeps.held[0].set()
+    await _until(lambda: AUTOMATION_ID in creators.rows)
 
-    assert AUTOMATION_ID in creators.rows
+    assert creators.rows[AUTOMATION_ID].poll_lease_expires_at == first_sweep_at
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("changed_at", "pays"),
+    [
+        pytest.param(RUN_CREATED_AT - 30, OTHER_KEY_HASH, id="run_after_the_change"),
+        pytest.param(RUN_CREATED_AT + 5, CREATOR_KEY_HASH, id="run_before_the_change"),
+    ],
+)
+async def test_a_change_made_before_the_creator_is_recorded_bills_each_run_to_the_key_that_held_it_then(
+    local_model_cost_map: None, changed_at: int, pays: str
+):
+    creators: Final = _FailingFirstCreatorTable()
+    sleeps: Final = _HeldSleeps()
+    proxy: Final = _proxy(
+        _AgentsApi(_new_session_run_replies((_invocation("ainv_new_1", NEW_SESSION_ID),))),
+        creators=creators,
+        sleep=sleeps.sleep,
+    )
+    await _create_automation(proxy)
+    for changed_again_after in (0, 10):
+        await _relay(
+            proxy,
+            f"{AUTOMATIONS_URL}/{AUTOMATION_ID}",
+            {"expression": "* * * * *"},
+            _automation(NEW_SESSION_TARGET),
+            start_time=datetime.fromtimestamp(changed_at + changed_again_after, tz=timezone.utc),
+            key_hash=OTHER_KEY_HASH,
+            team_id=OTHER_TEAM_ID,
+        )
+    await _relay(
+        proxy,
+        f"{AUTOMATIONS_URL}/{AUTOMATION_ID}/invocations",
+        {},
+        _invocation("ainv_manual_1", None, status="queued", manual=True),
+    )
+
+    await proxy.sweep().sweep()
+    assert await proxy.billed() == {}, "no run is billed while the key that held the automation first is unknown"
+
+    await _until(lambda: len(sleeps.held) == 1)
+    sleeps.held[0].set()
+    await _until(lambda: creators.rows[AUTOMATION_ID].creator_unknown_before is None)
+    await proxy.sweep().sweep()
+    billed: Final = await proxy.billed()
+
+    assert billed["ainv_new_1"]["api_key"] == pays
+
+
+@pytest.mark.asyncio
+async def test_an_automation_changed_through_the_proxy_whose_creator_is_never_recorded_is_forgotten_unbilled(
+    local_model_cost_map: None,
+):
+    proxy: Final = _proxy(_AgentsApi(_new_session_run_replies((_invocation("ainv_new_1", NEW_SESSION_ID),))))
+    await _relay(
+        proxy,
+        f"{AUTOMATIONS_URL}/{AUTOMATION_ID}",
+        {"expression": "* * * * *"},
+        _automation(NEW_SESSION_TARGET),
+        start_time=datetime.fromtimestamp(RUN_CREATED_AT - 30, tz=timezone.utc),
+        key_hash=OTHER_KEY_HASH,
+        team_id=OTHER_TEAM_ID,
+    )
+
+    await proxy.sweep().sweep()
+    await proxy.sweep(at=SWEEP_TIME + timedelta(days=1)).sweep()
+
+    assert await proxy.billed() == {}
+    assert AUTOMATION_ID not in proxy.creators.rows
+
+
+@pytest.mark.asyncio
+async def test_no_run_is_billed_while_the_key_that_first_held_an_automation_is_unknown(local_model_cost_map: None):
+    proxy: Final = _proxy(_AgentsApi(_new_session_run_replies((_invocation("ainv_new_1", NEW_SESSION_ID),))))
+    for changed_at in (RUN_CREATED_AT - 30, RUN_CREATED_AT - 20):
+        await _relay(
+            proxy,
+            f"{AUTOMATIONS_URL}/{AUTOMATION_ID}",
+            {"expression": "* * * * *"},
+            _automation(NEW_SESSION_TARGET),
+            start_time=datetime.fromtimestamp(changed_at, tz=timezone.utc),
+            key_hash=OTHER_KEY_HASH,
+            team_id=OTHER_TEAM_ID,
+        )
+    await _relay(
+        proxy,
+        f"{AUTOMATIONS_URL}/{AUTOMATION_ID}/invocations",
+        {},
+        _invocation("ainv_manual_1", None, status="queued", manual=True),
+    )
+
+    await proxy.sweep().sweep()
+    await proxy.logging.settle_before_delete("DELETE", f"{AUTOMATIONS_URL}/{AUTOMATION_ID}", {})
+
+    assert await proxy.billed() == {}
+    assert all(run.claimed_at is None for run in proxy.runs.rows.values())
+
+
+class _FailingFirstUpdateCreatorTable(_CreatorTable):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures_left = 1
+
+    async def update_many(self, *, data: Mapping[str, object], where: Mapping[str, object]) -> int:
+        if "create_context" in data and self.failures_left > 0:
+            self.failures_left -= 1
+            raise ConnectionError("database unavailable")
+        return await super().update_many(data=data, where=where)
+
+
+@pytest.mark.asyncio
+async def test_a_payer_change_whose_write_fails_once_is_retried(local_model_cost_map: None):
+    creators: Final = _FailingFirstUpdateCreatorTable()
+    proxy: Final = _proxy(
+        _AgentsApi(_new_session_run_replies((_invocation("ainv_new_1", NEW_SESSION_ID),))), creators=creators
+    )
+    await _create_automation(proxy)
+    await _relay(
+        proxy,
+        f"{AUTOMATIONS_URL}/{AUTOMATION_ID}",
+        {"expression": "* * * * *"},
+        _automation(NEW_SESSION_TARGET),
+        start_time=datetime.fromtimestamp(RUN_CREATED_AT - 30, tz=timezone.utc),
+        key_hash=OTHER_KEY_HASH,
+        team_id=OTHER_TEAM_ID,
+    )
+    await _until(lambda: creators.rows[AUTOMATION_ID].payer_version > 0)
+
+    await proxy.sweep().sweep()
+    billed: Final = await proxy.billed()
+
+    assert billed["ainv_new_1"]["api_key"] == OTHER_KEY_HASH
 
 
 @pytest.mark.asyncio
@@ -1914,9 +2089,6 @@ class _WakeDuringSweepApi(_AgentsApi):
         return await super().get(base_url, path, scope_headers)
 
 
-SWEEP_NOW_LEASE: Final = datetime(1970, 1, 1, tzinfo=timezone.utc)
-
-
 @pytest.mark.asyncio
 async def test_a_run_now_during_a_sweep_keeps_the_automation_due_though_the_sweep_finished_its_scheduled_run(
     local_model_cost_map: None,
@@ -1962,3 +2134,32 @@ async def test_a_websocket_pass_through_result_is_never_read_as_an_automation_ca
 
     assert proxy.creators.rows == {}
     assert proxy.runs.rows == {}
+
+
+class _ReassignDuringSweepApi(_AgentsApi):
+    def __init__(self, replies: Mapping[str, Sequence[_Reply]], creators: _CreatorTable) -> None:
+        super().__init__(replies)
+        self.creators: Final = creators
+
+    async def get(self, base_url: str, path: str, scope_headers: Mapping[str, str]) -> httpx.Response:
+        if path.startswith(f"agents/automations/{AUTOMATION_ID}/invocations?"):
+            row: Final = self.creators.rows[AUTOMATION_ID]
+            self.creators.rows[AUTOMATION_ID] = replace(
+                row, payer_version=row.payer_version + 1, scheduled_runs_done=False
+            )
+        return await super().get(base_url, path, scope_headers)
+
+
+@pytest.mark.asyncio
+async def test_an_update_during_a_sweep_keeps_a_one_time_automations_later_runs_swept(local_model_cost_map: None):
+    creators: Final = _CreatorTable()
+    proxy: Final = _proxy(
+        _ReassignDuringSweepApi(_new_session_run_replies((_invocation("ainv_new_1", NEW_SESSION_ID),)), creators),
+        creators=creators,
+    )
+    await _create_automation(proxy)
+
+    await proxy.sweep().sweep()
+
+    assert list(await proxy.billed()) == ["ainv_new_1"]
+    assert creators.rows[AUTOMATION_ID].scheduled_runs_done is False

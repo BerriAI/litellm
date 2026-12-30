@@ -479,7 +479,11 @@ class OpenAIAgentsAutomationSweep:
 
     async def bill_before_delete(self, automation_id: str) -> None:
         leased: Final = await self.creators.find(automation_id)
-        if leased is None or upstream_origin(leased.creator.upstream_url) != upstream_origin(self.api_base):
+        if (
+            leased is None
+            or leased.creator_unknown_before is not None
+            or upstream_origin(leased.creator.upstream_url) != upstream_origin(self.api_base)
+        ):
             return
         creator: Final = leased.creator
         listed: Final = await self._invocations_after(creator, leased.last_invocation_id)
@@ -637,6 +641,14 @@ class OpenAIAgentsAutomationSweep:
         return (*since, *rest) if isinstance(rest, tuple) else rest
 
     async def _sweep_automation(self, leased: LeasedAgentsAutomation, held_until: datetime) -> None:
+        if leased.creator_unknown_before is not None:
+            verbose_proxy_logger.info(
+                "OpenAI Agents passthrough: automation %s was changed through the proxy but its creator was never "
+                "recorded, so its runs are not billed",
+                leased.creator.automation_id,
+            )
+            await self.creators.retire(leased.creator.automation_id)
+            return
         try:
             await self._sweep_runs(leased, held_until)
         except Exception as e:  # noqa: BLE001  # one automation's failure must not stop the others' sweep

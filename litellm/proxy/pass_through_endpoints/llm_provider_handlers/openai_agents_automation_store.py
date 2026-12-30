@@ -13,6 +13,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     BACKGROUND_RESPONSE_SETTLEMENT_TIMEOUT_SECONDS,
     OPENAI_AGENTS_AUTOMATION_RUN_RETENTION_SECONDS,
+    OPENAI_AGENTS_AUTOMATION_UNRECORDED_CREATOR_WAIT_SECONDS,
 )
 from litellm.repositories.table_repositories import (
     AgentsAutomationCreatorRepository,
@@ -29,6 +30,8 @@ _MAX_KEY_ROTATION_HOPS: Final = 16
 _PENDING_RUNS_READ: Final = 20
 _REASSIGN_ATTEMPTS: Final = 3
 _DEFAULT_PORTS: Final = MappingProxyType({"https": 443, "http": 80})
+_DUE_NOW: Final = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_WRITE_FAILED: Final = -1
 
 
 def upstream_origin(url: str) -> str:
@@ -97,6 +100,7 @@ class LeasedAgentsAutomation:
     scheduled_runs_done: bool = False
     payer_version: int = 0
     missing_since: datetime | None = None
+    creator_unknown_before: int | None = None
 
 
 class _CreatorRow(Protocol):
@@ -116,6 +120,8 @@ class _CreatorRow(Protocol):
     def payer_version(self) -> int: ...
     @property
     def missing_since(self) -> datetime | None: ...
+    @property
+    def creator_unknown_before(self) -> int | None: ...
 
 
 class _NewCreatorRow(TypedDict):
@@ -124,6 +130,27 @@ class _NewCreatorRow(TypedDict):
     upstream_origin: ReadOnly[str]
     create_context: ReadOnly[object]
     poll_lease_expires_at: ReadOnly[datetime]
+
+
+class _ChangedBeforeCreatorRow(TypedDict):
+    automation_id: ReadOnly[str]
+    upstream_url: ReadOnly[str]
+    upstream_origin: ReadOnly[str]
+    create_context: ReadOnly[object]
+    creator_unknown_before: ReadOnly[int]
+    poll_lease_expires_at: ReadOnly[datetime]
+
+
+class _CreatorFilledIn(TypedDict):
+    earlier_payers: ReadOnly[object]
+    payer_version: ReadOnly[int]
+    creator_unknown_before: ReadOnly[None]
+    poll_lease_expires_at: ReadOnly[datetime]
+
+
+class _RecordedCreator(TypedDict):
+    automation_id: ReadOnly[str]
+    creator_unknown_before: ReadOnly[None]
 
 
 class _CreatorKey(TypedDict):
@@ -183,7 +210,9 @@ class _Reassigned(TypedDict):
 
 
 class AgentsAutomationCreatorTable(Protocol):
-    def create_many(self, data: Sequence[_NewCreatorRow], *, skip_duplicates: bool) -> Awaitable[int]: ...
+    def create_many(
+        self, data: Sequence[_NewCreatorRow | _ChangedBeforeCreatorRow], *, skip_duplicates: bool
+    ) -> Awaitable[int]: ...
 
     def find_unique(self, *, where: _CreatorKey) -> Awaitable[_CreatorRow | None]: ...
 
@@ -192,8 +221,8 @@ class AgentsAutomationCreatorTable(Protocol):
     def update_many(
         self,
         *,
-        data: _Lease | _Cursor | _ScheduledRunsDone | _Reassigned | _MissingSince,
-        where: _CreatorKey | _UnleasedCreator | _CreatorAtVersion | _HeldLease,
+        data: _Lease | _Cursor | _ScheduledRunsDone | _Reassigned | _MissingSince | _CreatorFilledIn,
+        where: _CreatorKey | _UnleasedCreator | _CreatorAtVersion | _HeldLease | _RecordedCreator,
     ) -> Awaitable[int]: ...
 
     def delete_many(self, *, where: _CreatorKey) -> Awaitable[int]: ...
@@ -219,8 +248,8 @@ class AgentsAutomationCreatorStore(Protocol):
     async def set_missing_since(self, automation_id: str, since: datetime | None) -> None: ...
 
     async def reassign(
-        self, automation_id: str, payer: AgentsAutomationPayer, changed_at: int, at: datetime
-    ) -> None: ...
+        self, automation_id: str, upstream_url: str, payer: AgentsAutomationPayer, changed_at: int, at: datetime
+    ) -> bool: ...
 
     async def retire(self, automation_id: str) -> None: ...
 
@@ -279,7 +308,18 @@ def _leased(row: _CreatorRow) -> LeasedAgentsAutomation | UnreadableRow:
         scheduled_runs_done=row.scheduled_runs_done,
         payer_version=row.payer_version,
         missing_since=row.missing_since,
+        creator_unknown_before=row.creator_unknown_before,
     )
+
+
+def _waiting_for_creator_until(changed_at: int) -> datetime:
+    return datetime.fromtimestamp(
+        changed_at + OPENAI_AGENTS_AUTOMATION_UNRECORDED_CREATOR_WAIT_SECONDS, tz=timezone.utc
+    )
+
+
+def _payers_json(earlier_payers: Sequence[EarlierPayer]) -> object:
+    return _json_list(tuple(earlier.model_dump(mode="json") for earlier in earlier_payers))
 
 
 _Result = TypeVar("_Result")
@@ -298,12 +338,40 @@ class PrismaAgentsAutomationCreatorStore:
             create_context=_stored_payer(creator.payer),
             poll_lease_expires_at=datetime.fromtimestamp(first_due or 0, tz=timezone.utc),
         )
-        recorded: Final = await self._query(
+        inserted: Final = await self._query(
             lambda table: table.create_many([new_row], skip_duplicates=True),
             None,
             f"record the creator of automation {creator.automation_id}, so its runs stay unbilled until a retry",
         )
-        return recorded is not None
+        if inserted is None:
+            return False
+        return inserted > 0 or await self._fill_in_creator(creator, _REASSIGN_ATTEMPTS)
+
+    async def _fill_in_creator(self, creator: AgentsAutomationCreator, attempts_left: int) -> bool:
+        current: Final = await self.find(creator.automation_id)
+        if current is None or attempts_left == 0:
+            return False
+        unknown_before: Final = current.creator_unknown_before
+        if unknown_before is None:
+            return True
+        filled: Final = await self._query(
+            lambda table: table.update_many(
+                data=_CreatorFilledIn(
+                    earlier_payers=_payers_json(
+                        (*current.creator.earlier_payers, EarlierPayer(until=unknown_before, payer=creator.payer))
+                    ),
+                    payer_version=current.payer_version + 1,
+                    creator_unknown_before=None,
+                    poll_lease_expires_at=_DUE_NOW,
+                ),
+                where=_CreatorAtVersion(automation_id=creator.automation_id, payer_version=current.payer_version),
+            ),
+            _WRITE_FAILED,
+            f"record the creator of automation {creator.automation_id} under the key that changed it first",
+        )
+        if filled == _WRITE_FAILED:
+            return False
+        return filled > 0 or await self._fill_in_creator(creator, attempts_left - 1)
 
     async def find(self, automation_id: str) -> LeasedAgentsAutomation | None:
         row: Final = await self._query(
@@ -349,7 +417,8 @@ class PrismaAgentsAutomationCreatorStore:
     async def next_sweep_at(self, automation_id: str, at: datetime) -> None:
         await self._query(
             lambda table: table.update_many(
-                data=_Lease(poll_lease_expires_at=at), where=_CreatorKey(automation_id=automation_id)
+                data=_Lease(poll_lease_expires_at=at),
+                where=_RecordedCreator(automation_id=automation_id, creator_unknown_before=None),
             ),
             0,
             f"set when automation {automation_id} is next swept",
@@ -384,22 +453,30 @@ class PrismaAgentsAutomationCreatorStore:
             f"record when OpenAI last stopped finding automation {automation_id}",
         )
 
-    async def reassign(self, automation_id: str, payer: AgentsAutomationPayer, changed_at: int, at: datetime) -> None:
-        await self._reassign(automation_id, payer, changed_at, at, _REASSIGN_ATTEMPTS)
+    async def reassign(
+        self, automation_id: str, upstream_url: str, payer: AgentsAutomationPayer, changed_at: int, at: datetime
+    ) -> bool:
+        return await self._reassign(automation_id, upstream_url, payer, changed_at, at, _REASSIGN_ATTEMPTS)
 
     async def _reassign(
-        self, automation_id: str, payer: AgentsAutomationPayer, changed_at: int, at: datetime, attempts_left: int
-    ) -> None:
-        current: Final = await self.find(automation_id)
-        if current is None:
-            return
+        self,
+        automation_id: str,
+        upstream_url: str,
+        payer: AgentsAutomationPayer,
+        changed_at: int,
+        at: datetime,
+        attempts_left: int,
+    ) -> bool:
         if attempts_left == 0:
             verbose_proxy_logger.warning(
                 "OpenAI Agents passthrough: automation %s kept changing while its payer was recorded, so its later runs "
                 "stay with the earlier key",
                 automation_id,
             )
-            return
+            return True
+        current: Final = await self.find(automation_id)
+        if current is None:
+            return await self._record_change_first(automation_id, upstream_url, payer, changed_at, at, attempts_left)
         kept: Final = tuple(
             earlier
             for earlier in current.creator.earlier_payers
@@ -410,23 +487,59 @@ class PrismaAgentsAutomationCreatorStore:
             if _same_key(current.creator.payer, payer)
             else (*kept, EarlierPayer(until=changed_at, payer=current.creator.payer))
         )
+        unknown_before: Final = current.creator_unknown_before
         updated: Final = await self._query(
             lambda table: table.update_many(
                 data=_Reassigned(
                     create_context=_stored_payer(payer),
-                    earlier_payers=_json_list(tuple(earlier.model_dump(mode="json") for earlier in earlier_payers)),
+                    earlier_payers=_payers_json(earlier_payers),
                     payer_version=current.payer_version + 1,
                     scheduled_runs_done=False,
-                    poll_lease_expires_at=at,
+                    poll_lease_expires_at=at if unknown_before is None else _waiting_for_creator_until(unknown_before),
                 ),
                 where=_CreatorAtVersion(automation_id=automation_id, payer_version=current.payer_version),
             ),
-            0,
+            _WRITE_FAILED,
             f"bill the later runs of automation {automation_id} to the key that changed it, so they stay with the "
-            "earlier key",
+            "earlier key until a retry",
         )
-        if updated == 0:
-            await self._reassign(automation_id, payer, changed_at, at, attempts_left - 1)
+        if updated == _WRITE_FAILED:
+            return False
+        return updated > 0 or await self._reassign(
+            automation_id, upstream_url, payer, changed_at, at, attempts_left - 1
+        )
+
+    async def _record_change_first(
+        self,
+        automation_id: str,
+        upstream_url: str,
+        payer: AgentsAutomationPayer,
+        changed_at: int,
+        at: datetime,
+        attempts_left: int,
+    ) -> bool:
+        inserted: Final = await self._query(
+            lambda table: table.create_many(
+                [
+                    _ChangedBeforeCreatorRow(
+                        automation_id=automation_id,
+                        upstream_url=upstream_url,
+                        upstream_origin=upstream_origin(upstream_url),
+                        create_context=_stored_payer(payer),
+                        creator_unknown_before=changed_at,
+                        poll_lease_expires_at=_waiting_for_creator_until(changed_at),
+                    )
+                ],
+                skip_duplicates=True,
+            ),
+            None,
+            f"record the key that changed automation {automation_id} before its creator was recorded",
+        )
+        if inserted is None:
+            return False
+        return inserted > 0 or await self._reassign(
+            automation_id, upstream_url, payer, changed_at, at, attempts_left - 1
+        )
 
     async def retire(self, automation_id: str) -> None:
         await self._query(
