@@ -1269,10 +1269,10 @@ async def _pre_call_step(
 @pytest.mark.parametrize(
     ("guardrail", "without_during_call_step", "stream", "outcome"),
     [
-        (_ChecksEachStepDifferently(GuardrailEventHooks.during_call), True, False, "refused by its during-call check"),
+        (_ChecksEachStepDifferently(GuardrailEventHooks.during_call), True, False, "masked"),
         (_ChecksEachStepDifferently(GuardrailEventHooks.during_call), False, False, "here is my SECRET"),
         (_ChecksEachStepDifferently(GuardrailEventHooks.pre_call), True, False, "masked"),
-        (_ChecksEachStepDifferently(None), True, False, "refused by its during-call check"),
+        (_ChecksEachStepDifferently(None), True, False, "masked"),
         (_ChecksEachStepDifferently(None), False, False, "masked"),
         (_ChecksOnlyDuringTheCall(GuardrailEventHooks.during_call), True, False, "refused by its during-call check"),
         (_ChecksOnlyDuringTheCall(GuardrailEventHooks.pre_call), True, False, "here is my SECRET"),
@@ -1288,19 +1288,19 @@ async def _pre_call_step(
         ),
     ],
     ids=[
-        "routed-to-during-call-runs-its-during-call-check",
+        "routed-to-during-call-runs-its-pre-call-hook",
         "routed-to-during-call-waits-for-the-during-call-step",
         "routed-to-pre-call-runs-only-its-pre-call-hook",
-        "every-step-runs-both-checks",
+        "every-step-runs-its-pre-call-hook-once",
         "every-step-leaves-the-during-call-check-to-its-step",
-        "only-a-during-call-hook",
+        "only-a-during-call-hook-runs-it-before-the-call",
         "only-a-during-call-hook-routed-to-pre-call",
         "only-a-pre-call-hook-routed-to-during-call",
         "only-a-pre-call-hook-waits-for-the-during-call-step",
         "during-call-stream-scope-still-applies",
     ],
 )
-async def test_pre_call_step_runs_the_check_of_the_step_a_request_is_routed_to_where_no_during_call_step_follows(
+async def test_pre_call_step_takes_a_check_routed_to_during_call_where_no_during_call_step_follows(
     proxy_logging,
     make_user_api_key_auth,
     monkeypatch,

@@ -7350,6 +7350,16 @@ class _RefusingGuardrail(CustomGuardrail):
         raise HTTPException(status_code=400, detail="refused")
 
 
+class _RefusesOnlyDuringTheCall(CustomGuardrail):
+    def __init__(self, *, event_hook: GuardrailEventHooks) -> None:
+        super().__init__(guardrail_name="during-only", event_hook=event_hook, default_on=True)
+
+    async def async_moderation_hook(
+        self, data: dict[str, object], user_api_key_dict: UserAPIKeyAuth, call_type: str
+    ) -> None:
+        raise HTTPException(status_code=400, detail="refused during the call")
+
+
 class _MasksBeforeRefusesDuring(CustomGuardrail):
     def __init__(self, *, event_hook: Mode | GuardrailEventHooks) -> None:
         super().__init__(guardrail_name="two-steps", event_hook=event_hook, default_on=True)
@@ -7470,17 +7480,33 @@ async def test_pass_through_checks_the_prompt_of_a_request_routed_to_during_call
 @pytest.mark.parametrize(
     ("guardrail", "status", "forwarded_messages"),
     [
-        (_MasksBeforeRefusesDuring(event_hook=GuardrailEventHooks.during_call), 400, []),
+        (
+            _MasksBeforeRefusesDuring(event_hook=GuardrailEventHooks.during_call),
+            200,
+            [[{"role": "user", "content": "masked"}]],
+        ),
         (
             _MasksBeforeRefusesDuring(event_hook=GuardrailEventHooks.pre_call),
             200,
             [[{"role": "user", "content": "masked"}]],
         ),
         (_RefusingGuardrail(event_hook=GuardrailEventHooks.during_call), 400, []),
+        (_RefusesOnlyDuringTheCall(event_hook=GuardrailEventHooks.during_call), 400, []),
+        (
+            _RefusesOnlyDuringTheCall(event_hook=GuardrailEventHooks.pre_call),
+            200,
+            [[{"role": "user", "content": "hello"}]],
+        ),
     ],
-    ids=["during-call-check", "pre-call-hook", "pre-call-hook-of-a-guardrail-with-no-during-call-check"],
+    ids=[
+        "routed-to-during-call-runs-the-pre-call-hook",
+        "routed-to-pre-call-runs-the-pre-call-hook",
+        "pre-call-only-guardrail-routed-to-during-call",
+        "during-call-only-guardrail-routed-to-during-call",
+        "during-call-only-guardrail-routed-to-pre-call",
+    ],
 )
-async def test_pass_through_runs_the_hook_of_the_step_a_request_is_routed_to(
+async def test_pass_through_checks_a_request_before_the_call_with_the_hook_its_guardrail_has(
     guardrail: CustomGuardrail,
     status: int,
     forwarded_messages: list[list[Mapping[str, object]]],
