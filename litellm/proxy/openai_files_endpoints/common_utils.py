@@ -615,6 +615,13 @@ async def model_less_provider_credentials(
     return None if team_deployment is None else team_deployment.credentials
 
 
+_A_MODEL_NO_LIST_NAMES: Final = "litellm-model-access-probe-0c6e4b1d"
+
+
+async def caller_has_a_model_limit(llm_router: Optional["Router"], user_api_key_dict: "UserAPIKeyAuth") -> bool:
+    return not await caller_may_use_model(_A_MODEL_NO_LIST_NAMES, llm_router, user_api_key_dict)
+
+
 async def provider_credentials_the_caller_may_use(
     llm_router: Optional["Router"],
     user_api_key_dict: "UserAPIKeyAuth",
@@ -623,13 +630,23 @@ async def provider_credentials_the_caller_may_use(
 ) -> Mapping[str, object] | None:
     from litellm.proxy.auth.auth_checks import key_model_aliases_for_auth_check, user_grant_allows_model
 
-    shared_pick: Final = (
-        await model_less_provider_credentials(llm_router, user_api_key_dict, custom_llm_provider)
-        if user_grant is None
-        else None
-    )
-    if shared_pick is not None or llm_router is None:
-        return shared_pick
+    if llm_router is None:
+        return None
+
+    async def caller_may_use(model_name: str) -> bool:
+        model: Final = await model_the_caller_may_use_team_deployment_by(
+            model_name, custom_llm_provider, llm_router, user_api_key_dict
+        )
+        return model is not None and (
+            user_grant is None
+            or user_grant_allows_model(
+                model=model,
+                grant=user_grant,
+                llm_router=llm_router,
+                key_model_aliases=key_model_aliases_for_auth_check(user_api_key_dict),
+            )
+        )
+
     registry: Final = llm_router.registry()
     team_id: Final = user_api_key_dict.team_id
     provider_deployments: Final = tuple(
@@ -638,16 +655,22 @@ async def provider_credentials_the_caller_may_use(
         if (deployment_credentials := _provider_credentials(registry, model_name, team_id, custom_llm_provider))
         is not None
     )
-    for model_name, deployment_credentials in provider_deployments:
-        if await caller_may_use_model(model_name, llm_router, user_api_key_dict) and (
-            user_grant is None
-            or user_grant_allows_model(
-                model=model_name,
-                grant=user_grant,
-                llm_router=llm_router,
-                key_model_aliases=key_model_aliases_for_auth_check(user_api_key_dict),
-            )
-        ):
+    team_deployments: Final = tuple(
+        (deployment.public_model_name, deployment.credentials)
+        for deployment in _team_provider_deployments(llm_router, user_api_key_dict, custom_llm_provider)
+    )
+    on_the_providers_own_endpoint: Final = tuple(
+        (model_name, deployment_credentials)
+        for model_name, deployment_credentials in provider_deployments
+        if not deployment_credentials.get("api_base")
+    )
+    on_another_endpoint: Final = tuple(
+        (model_name, deployment_credentials)
+        for model_name, deployment_credentials in provider_deployments
+        if deployment_credentials.get("api_base")
+    )
+    for model_name, deployment_credentials in (*team_deployments, *on_the_providers_own_endpoint, *on_another_endpoint):
+        if await caller_may_use(model_name):
             return deployment_credentials
     return None
 

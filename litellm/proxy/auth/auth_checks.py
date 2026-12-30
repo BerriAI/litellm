@@ -5635,14 +5635,6 @@ def _resolve_key_models_for_auth_check(valid_token: UserAPIKeyAuth) -> list[str]
     return models
 
 
-def caller_has_model_allowlist(valid_token: UserAPIKeyAuth) -> bool:
-    grants_every_model: Final = frozenset((SpecialModelNames.all_proxy_models.value, "*"))
-    return any(
-        bool(models) and grants_every_model.isdisjoint(models)
-        for models in (_resolve_key_models_for_auth_check(valid_token), valid_token.team_models or [])
-    )
-
-
 async def user_grant_limiting_personal_key(valid_token: UserAPIKeyAuth) -> "UserModelGrant | None":
     from litellm.proxy.auth.resolvers.grants import UnrestrictedModelGrant, read_user_model_grant
     from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache

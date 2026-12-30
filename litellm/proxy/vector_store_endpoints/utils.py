@@ -24,6 +24,7 @@ from litellm.proxy.mcp_server.ui_session_utils import (
     resolve_ui_session_team_ids,
 )
 from litellm.proxy.openai_files_endpoints.common_utils import (
+    caller_has_a_model_limit,
     managed_file_ids_for_provider_file_ids,
     provider_credentials_the_caller_may_use,
 )
@@ -437,10 +438,10 @@ async def model_less_vector_store_credentials(
     user_api_key_dict: UserAPIKeyAuth,
     custom_llm_provider: str,
 ) -> ProxyProviderCredentials | GrantedDeploymentCredentials | NoGrantedDeployment:
-    from litellm.proxy.auth.auth_checks import caller_has_model_allowlist, user_grant_limiting_personal_key
+    from litellm.proxy.auth.auth_checks import user_grant_limiting_personal_key
 
     user_grant: Final = await user_grant_limiting_personal_key(user_api_key_dict)
-    if user_grant is None and not caller_has_model_allowlist(user_api_key_dict):
+    if user_grant is None and not await caller_has_a_model_limit(llm_router, user_api_key_dict):
         return ProxyProviderCredentials()
     credentials: Final = await provider_credentials_the_caller_may_use(
         llm_router, user_api_key_dict, custom_llm_provider, user_grant
