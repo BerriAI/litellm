@@ -9,6 +9,7 @@ import vertexai
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from google.cloud import aiplatform
+from google.cloud.aiplatform import initializer
 
 import litellm
 
@@ -35,9 +36,11 @@ def _service_account(client_email: str) -> Mapping[str, object]:
     }
 
 
-def _complete_on_the_legacy_route(vertex_credentials: str | Mapping[str, object] | None) -> None:
+def _complete_on_the_legacy_route(
+    vertex_credentials: str | Mapping[str, object] | None, model: str = "vertex_ai/chat-bison"
+) -> None:
     litellm.completion(
-        model="vertex_ai/chat-bison",
+        model=model,
         messages=[{"role": "user", "content": "hi"}],
         vertex_credentials=vertex_credentials,
         vertex_project="p",
@@ -93,9 +96,10 @@ def test_vertex_init_runs_on_the_call_s_credentials_before_the_host_default(
         raise _InitReached
 
     monkeypatch.setattr(vertexai, "init", stop_at_init)
+    monkeypatch.setattr(litellm, "vertex_text_models", {"qa-publisher-model"})
 
     with pytest.raises(litellm.APIConnectionError):
-        _complete_on_the_legacy_route(call_credentials)
+        _complete_on_the_legacy_route(call_credentials, model="vertex_ai/qa-publisher-model")
 
     assert init_accounts == [expected_account]
 
@@ -215,3 +219,33 @@ def test_a_deployed_endpoint_client_is_built_with_the_call_s_own_credentials(
         _call_a_deployed_endpoint(call, arguments)
 
     assert client_accounts == [CALLER_ACCOUNT]
+
+
+@pytest.mark.parametrize(
+    "endpoint_arguments",
+    [{"model": "vertex_ai/1234567890"}, {"model": "vertex_ai/private", "model_id": "1234567890"}],
+    ids=["deployed_endpoint", "private_endpoint"],
+)
+def test_an_endpoint_call_leaves_the_vertex_sdk_default_login_on_the_host(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, endpoint_arguments: Mapping[str, object]
+) -> None:
+    _use_a_host_service_account(tmp_path, monkeypatch)
+    monkeypatch.setattr(initializer.global_config, "_credentials", None)
+    monkeypatch.setattr(initializer.global_config, "_project", None)
+
+    def stop_at_client(**_: object) -> None:
+        raise _InitReached
+
+    monkeypatch.setattr(aiplatform.gapic, "PredictionServiceClient", stop_at_client)
+    monkeypatch.setattr(aiplatform, "PrivateEndpoint", stop_at_client)
+
+    with pytest.raises((litellm.APIConnectionError, litellm.InternalServerError)):
+        litellm.completion(
+            messages=[{"role": "user", "content": "hi"}],
+            vertex_credentials=_service_account(CALLER_ACCOUNT),
+            vertex_project="p",
+            vertex_location="us-central1",
+            **endpoint_arguments,
+        )
+
+    assert getattr(initializer.global_config.credentials, "service_account_email", "") == HOST_ACCOUNT

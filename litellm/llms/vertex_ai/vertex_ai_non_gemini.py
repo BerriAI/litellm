@@ -76,6 +76,18 @@ def _call_credentials_source(vertex_credentials: object) -> VertexCredentialsSou
             return None
 
 
+def _is_publisher_model(model: str) -> bool:
+    publisher_model_lists: Final = (
+        litellm.vertex_language_models,
+        litellm.vertex_vision_models,
+        litellm.vertex_chat_models,
+        litellm.vertex_text_models,
+        litellm.vertex_code_text_models,
+        litellm.vertex_code_chat_models,
+    )
+    return any(model in models for models in publisher_model_lists)
+
+
 def _get_client_cache_key(model: str, vertex_project: str | None, vertex_location: object) -> str:
     _cache_key: Final = f"{model}-{vertex_project}-{vertex_location}"
     return _cache_key
@@ -159,7 +171,7 @@ def completion(
             creds, _ = google.auth.default(quota_project_id=vertex_project)
         sdk_credentials: Final = cast(Credentials, creds)
 
-        if _vertex_llm_model_object is None:
+        if _vertex_llm_model_object is None and _is_publisher_model(model):
             print_verbose(
                 f"VERTEX AI: creds={creds}; google application credentials: {os.getenv('GOOGLE_APPLICATION_CREDENTIALS')}"
             )
