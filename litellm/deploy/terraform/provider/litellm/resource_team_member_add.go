@@ -109,6 +109,27 @@ func trackMemberBudgetConfigured(_ context.Context, d *schema.ResourceDiff, _ in
 	return d.SetNew(memberBudgetConfiguredAttr, !budget.IsNull())
 }
 
+// State written before the configured flag existed has no value for it. The
+// first apply after the upgrade stores one, which changes nothing on the
+// proxy, so it must not count as a changed setting and rewrite the members.
+// An explicit 0 is the exception: that state cannot tell it from an omitted
+// budget and refresh skips it, so the block is still written.
+func recordsMemberBudgetConfigured(d *schema.ResourceData) bool {
+	state := d.GetRawState()
+	if state == cty.NilVal || state.IsNull() || !state.IsKnown() {
+		return false
+	}
+	if !state.GetAttr(memberBudgetConfiguredAttr).IsNull() {
+		return false
+	}
+	budget := configuredKeyFloat(d, "max_budget_in_team")
+	return budget == nil || *budget != 0
+}
+
+func memberBudgetConfiguredChanged(d *schema.ResourceData) bool {
+	return d.HasChange(memberBudgetConfiguredAttr) && !recordsMemberBudgetConfigured(d)
+}
+
 const memberSettingsInSyncAttr = "member_settings_in_sync"
 
 // The resource has one settings block for all members, so state can only show
@@ -131,7 +152,7 @@ func applyMemberBudget(d *schema.ResourceData, payload map[string]interface{}) {
 
 func applyMemberBudgetUpdate(d *schema.ResourceData, payload map[string]interface{}) {
 	applyMemberBudget(d, payload)
-	if _, set := payload["max_budget_in_team"]; !set && (d.HasChange("max_budget_in_team") || d.HasChange(memberBudgetConfiguredAttr)) {
+	if _, set := payload["max_budget_in_team"]; !set && (d.HasChange("max_budget_in_team") || memberBudgetConfiguredChanged(d)) {
 		payload["max_budget_in_team"] = nil
 	}
 }
@@ -385,7 +406,7 @@ func resourceLiteLLMTeamMemberAddUpdate(d *schema.ResourceData, m interface{}) e
 	updatedMembers := make(map[string]bool)
 
 	// Check if any team-wide member setting has changed
-	settingsChanged := d.HasChange("max_budget_in_team") || d.HasChange(memberBudgetConfiguredAttr) || d.HasChange(memberSettingsInSyncAttr) || d.HasChange("tpm_limit") || d.HasChange("rpm_limit") ||
+	settingsChanged := d.HasChange("max_budget_in_team") || memberBudgetConfiguredChanged(d) || d.HasChange(memberSettingsInSyncAttr) || d.HasChange("tpm_limit") || d.HasChange("rpm_limit") ||
 		d.HasChange("budget_duration") || d.HasChange("allowed_models")
 	if settingsChanged {
 		log.Printf("[DEBUG] Member settings changed, updating all existing members")
