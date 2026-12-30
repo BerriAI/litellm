@@ -46,6 +46,8 @@ from litellm.responses.litellm_completion_transformation.compaction_trigger impo
 from litellm.responses.litellm_completion_transformation.handler import (
     LiteLLMCompletionTransformationHandler,
 )
+from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
+from openai.types.responses import ResponseInputText
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router_api import RoutingContext
 from litellm.router_utils.cooldown_handlers import _should_cooldown_deployment
@@ -166,6 +168,140 @@ async def test_responses_chat_bridge_requires_roles_only_for_messages(
         assert "".join(event.delta for event in events if event.type == "response.output_text.delta") == content
     else:
         assert result.model_dump()["output"][0]["content"][0]["text"] == content
+
+
+_MALFORMED_BRIDGE_FIELDS: Final = [
+    pytest.param("instructions", 5, "invalid_type", id="numeric_instructions"),
+    pytest.param("instructions", {"text": "be brief"}, "invalid_type", id="object_instructions"),
+    pytest.param("instructions", ["be brief"], "invalid_type", id="list_of_strings_instructions"),
+    pytest.param("instructions", [1, 2], "invalid_type", id="list_of_numbers_instructions"),
+    pytest.param("truncation", "foo", "invalid_value", id="unknown_truncation"),
+    pytest.param("truncation", 1, "invalid_type", id="numeric_truncation"),
+    pytest.param("text", "plain", "invalid_type", id="string_text"),
+]
+
+
+def _bridged_chat_reply(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, api_base: str) -> respx.Route:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    return respx_mock.post(api_base + "/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-malformed",
+                "created": 1,
+                "model": "chat-model",
+                "object": "chat.completion",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "BANANA"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+            },
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+@pytest.mark.parametrize(("field", "value", "code"), _MALFORMED_BRIDGE_FIELDS)
+async def test_bridged_turn_refuses_a_malformed_field_before_calling_the_provider(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    asynchronous: bool,
+    stream: bool,
+    field: str,
+    value: object,
+    code: str,
+) -> None:
+    api_base: Final = "http://provider.example/v1"
+    upstream: Final = _bridged_chat_reply(respx_mock, monkeypatch, api_base)
+    request: Final = {
+        "model": "openai/chat_completions/chat-model",
+        "api_base": api_base,
+        "api_key": "test-key",
+        "input": "Reply with exactly the word BANANA.",
+        "stream": stream,
+        field: value,
+    }
+
+    with pytest.raises(litellm.BadRequestError) as refused:
+        await litellm.aresponses(**request) if asynchronous else litellm.responses(**request)
+
+    assert (refused.value.status_code, refused.value.type, refused.value.param, refused.value.code) == (
+        400,
+        "invalid_request_error",
+        field,
+        code,
+    )
+    assert upstream.call_count == 0
+
+
+@pytest.mark.parametrize(("field", "value", "code"), _MALFORMED_BRIDGE_FIELDS)
+def test_bridged_turn_leaves_out_a_malformed_field_under_drop_params(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, field: str, value: object, code: str
+) -> None:
+    api_base: Final = "http://provider.example/v1"
+    upstream: Final = _bridged_chat_reply(respx_mock, monkeypatch, api_base)
+
+    result: Final = litellm.responses(
+        model="openai/chat_completions/chat-model",
+        api_base=api_base,
+        api_key="test-key",
+        input="Reply with exactly the word BANANA.",
+        drop_params=True,
+        **{field: value},
+    )
+
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    assert upstream.call_count == 1
+    assert [message["role"] for message in sent["messages"]] == ["user"]
+    assert "response_format" not in sent
+    assert result.output[0].content[0].text == "BANANA"
+    assert result.model_dump(exclude_none=True).get(field) in (None, {})
+
+
+def test_drop_params_keeps_the_valid_fields_sent_beside_a_malformed_one(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api_base: Final = "http://provider.example/v1"
+    upstream: Final = _bridged_chat_reply(respx_mock, monkeypatch, api_base)
+
+    litellm.responses(
+        model="openai/chat_completions/chat-model",
+        api_base=api_base,
+        api_key="test-key",
+        input="Reply with exactly the word BANANA.",
+        drop_params=True,
+        truncation="foo",
+        instructions="Always answer with the single word APPLE.",
+        text={"format": {"type": "json_schema", "name": "answer", "schema": {"type": "object"}}},
+    )
+
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    assert sent["messages"][0] == {"role": "system", "content": "Always answer with the single word APPLE."}
+    assert sent["response_format"]["type"] == "json_schema"
+
+
+@pytest.mark.parametrize("part_type", ["text", "input_text"])
+def test_bridged_turn_sends_instructions_given_as_content_parts_unchanged(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, part_type: str
+) -> None:
+    api_base: Final = "http://provider.example/v1"
+    upstream: Final = _bridged_chat_reply(respx_mock, monkeypatch, api_base)
+    parts: Final = [{"type": part_type, "text": "Reply only with the word FRENCH."}]
+
+    result: Final = litellm.responses(
+        model="openai/chat_completions/chat-model",
+        api_base=api_base,
+        api_key="test-key",
+        input="Which language?",
+        instructions=parts,
+    )
+
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    assert sent["messages"][0] == {"role": "system", "content": parts}
+    assert result.output[0].content[0].text == "BANANA"
 
 
 _UPSTREAM_PARAM_CASES: Final = [
@@ -1635,6 +1771,109 @@ def test_sync_bridged_responses_past_max_messages_neither_read_nor_write_the_cac
 
     assert repeat._hidden_params.get("cache_hit") is not True
     assert anthropic_messages_route.call_count == 3, "a request past max_messages used the cache"
+
+
+_FRENCH: Final = "Reply only with the word FRENCH."
+_FRENCH_PART: Final = {"type": "text", "text": _FRENCH}
+_FRENCH_INPUT_TEXT: Final = ResponseInputText(type="input_text", text=_FRENCH)
+
+
+@pytest.mark.parametrize(
+    "instructions",
+    [
+        pytest.param([_FRENCH_PART], id="list"),
+        pytest.param((_FRENCH_PART,), id="tuple"),
+        pytest.param([_FRENCH_INPUT_TEXT], id="list_of_sdk_part_objects"),
+        pytest.param((_FRENCH_INPUT_TEXT,), id="tuple_of_sdk_part_objects"),
+    ],
+)
+def test_bridged_anthropic_turn_sends_instruction_parts_as_its_system_prompt(
+    anthropic_messages_route: respx.Route, instructions: Sequence[object]
+) -> None:
+    litellm.responses(model="anthropic/claude-sonnet-5-5", input="Which language?", instructions=instructions)
+
+    sent: Final = json.loads(anthropic_messages_route.calls.last.request.content)
+    assert [(block["type"], block["text"]) for block in sent["system"]] == [("text", _FRENCH)]
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        pytest.param({"type": "input_text", "text": _FRENCH}, id="input_text"),
+        pytest.param({"type": "guarded_text", "text": _FRENCH}, id="guarded_text"),
+        pytest.param({**_FRENCH_PART, "cache_control": None}, id="null_cache_control"),
+    ],
+)
+def test_a_tuple_of_dict_instruction_parts_is_sent_like_the_same_list(
+    anthropic_messages_route: respx.Route, part: Mapping[str, object]
+) -> None:
+    def sent_system(instructions: Sequence[object]) -> object:
+        litellm.responses(model="anthropic/claude-sonnet-5-5", input="Which language?", instructions=instructions)
+        return json.loads(anthropic_messages_route.calls.last.request.content)["system"]
+
+    assert sent_system((part,)) == sent_system([part])
+
+
+def test_bridged_anthropic_turn_keeps_cache_control_on_a_tuple_instruction_part(
+    anthropic_messages_route: respx.Route,
+) -> None:
+    litellm.responses(
+        model="anthropic/claude-sonnet-5-5",
+        input="Which language?",
+        instructions=({**_FRENCH_PART, "cache_control": {"type": "ephemeral"}},),
+    )
+
+    sent: Final = json.loads(anthropic_messages_route.calls.last.request.content)
+    assert [block.get("cache_control") for block in sent["system"]] == [{"type": "ephemeral"}]
+
+
+@pytest.mark.asyncio
+async def test_router_never_cools_down_a_deployment_for_a_malformed_bridge_field(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hosts: Final = ("deployment-a", "deployment-b")
+    routes: Final = {host: _bridged_chat_reply(respx_mock, monkeypatch, f"http://{host}.example/v1") for host in hosts}
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chat",
+                "litellm_params": {
+                    "model": "openai/chat_completions/chat-model",
+                    "api_base": f"http://{host}.example/v1",
+                    "api_key": "test-key",
+                },
+                "model_info": {"id": host, "allowed_fails_policy": {"BadRequestErrorAllowedFails": 1}},
+            }
+            for host in hosts
+        ],
+        num_retries=0,
+    )
+
+    for _ in range(4):
+        with pytest.raises(litellm.BadRequestError):
+            await router.aresponses(model="chat", input="Reply with exactly the word BANANA.", truncation="bogus")
+    await router.aresponses(model="chat", input="Reply with exactly the word BANANA.")
+
+    assert sum(route.call_count for route in routes.values()) == 1
+
+
+@pytest.mark.parametrize(
+    "instructions",
+    [
+        pytest.param(5, id="int"),
+        pytest.param(True, id="bool"),
+        pytest.param(5.5, id="float"),
+        pytest.param(["Reply only with the word FRENCH."], id="list_of_strings"),
+        pytest.param([1, 2], id="list_of_numbers"),
+        pytest.param([{"type": "text", "text": "Reply in French."}, "That word is FRENCH."], id="part_then_string"),
+    ],
+)
+def test_pre_call_hooks_still_read_a_request_whose_instructions_the_bridge_refuses(instructions: object) -> None:
+    messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+        input="Which language?", responses_api_request={"instructions": instructions}
+    )
+
+    assert messages[-1] == {"role": "user", "content": "Which language?"}
 
 
 _SETTLE_TIMEOUT_SECONDS: Final = 10
