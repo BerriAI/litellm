@@ -344,13 +344,13 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         extra_betas: Final = _client_betas(unguarded.get("anthropic_beta"))
         plain: Final = {**request, **unguarded}
         serves_resumption: Final = requests_resumption(plain) and self._serves_resumption(model, litellm_params)
-        merges_betas: Final = serves_resumption and not ("anthropic_beta" in unguarded and extra_betas is None)
-        resumption: Final = ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value
-        merged_betas: Final = (
-            sorted({*(_client_betas(request.get("anthropic_beta")) or ()), *(extra_betas or ()), resumption})
-            if merges_betas
-            else []
+        request_betas: Final = _client_betas(request.get("anthropic_beta"))
+        keeps_malformed_betas: Final = ("anthropic_beta" in unguarded and extra_betas is None) or (
+            request.get("anthropic_beta") is not None and request_betas is None
         )
+        merges_betas: Final = serves_resumption and not keeps_malformed_betas
+        resumption: Final = ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value
+        merged_betas: Final = sorted({*(request_betas or ()), *(extra_betas or ()), resumption}) if merges_betas else []
         sent: Final = {**plain, **({"anthropic_beta": merged_betas} if merges_betas else {})}
         stripped: Final = strip_beta_gated_request_body(
             self._without_unserved_resumption(sent, serves_resumption, litellm_params),

@@ -2846,6 +2846,10 @@ def test_bedrock_chat_invoke_keeps_the_client_betas_beside_the_resumption_beta(
             ["context-1m-2025-08-07", 5],
         ),
         (
+            {"anthropic_beta": ["context-1m-2025-08-07", 5], "extra_body": {"resumption": {"type": "enabled"}}},
+            ["context-1m-2025-08-07", 5],
+        ),
+        (
             {
                 "anthropic_beta": ["dangerous-tool-use-2026-09-03", "context-1m-2025-08-07"],
                 "resumption": {"type": "enabled"},
@@ -2859,6 +2863,7 @@ def test_bedrock_chat_invoke_keeps_the_client_betas_beside_the_resumption_beta(
         "blank_entry_in_a_list",
         "malformed_value_left_for_bedrock",
         "malformed_list_left_for_bedrock",
+        "malformed_list_left_for_bedrock_beside_extra_body_resumption",
         "dangerous_tool_use_without_safeguards",
     ),
 )

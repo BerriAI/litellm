@@ -3164,3 +3164,31 @@ async def test_previous_response_id_finishes_a_stored_search_with_the_query_it_w
     assert [(item.id, *_search_calls([item])) for item in output if item.type == "web_search_call"] == [
         ("ws_srvtoolu_deferred", ("web_search_call", "completed", "usd to php"))
     ], "the stored turn holds the query of the search this result-only response finishes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "client_beta",
+    (
+        {"anthropic_beta": ["resumption-2026-10-08"]},
+        {"extra_headers": {"anthropic-beta": "resumption-2026-10-08"}},
+    ),
+    ids=("body_beta", "header_beta"),
+)
+async def test_bridged_responses_send_resumption_fields_when_the_client_sends_the_beta(
+    monkeypatch: pytest.MonkeyPatch, client_beta: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    anthropic: Final = _RecordingRawAnthropicMessages()
+
+    await litellm.aresponses(
+        model=_MODEL,
+        input="Write a long story.",
+        api_key="<API_KEY>",
+        num_retries=0,
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(anthropic)),
+        server_timeout_minutes=15,
+        **client_beta,
+    )
+
+    assert json.loads(anthropic.body)["server_timeout_minutes"] == 15

@@ -356,8 +356,8 @@ _RESUMPTION_FIELDS_NOT_SENT_ON_CONVERSE: Final = frozenset({"resumption", "serve
 
 def _resumption_fields_on_converse_message(fields: Sequence[str], model: str) -> str:
     return (
-        f"{', '.join(fields)} need the resumption-2026-10-08 beta, which LiteLLM adds on Bedrock InvokeModel but not "
-        f"on Converse. Send the beta yourself, or for a Claude model send resumption requests to "
+        f"LiteLLM supports {', '.join(fields)} on Bedrock through InvokeModel, which adds their beta and returns the "
+        f"resumption token, not through Converse. For a Claude model, send resumption requests to "
         f"bedrock/invoke/{without_bedrock_route_prefix(model)}."
     )
 

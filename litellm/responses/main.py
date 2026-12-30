@@ -899,6 +899,18 @@ def _bridges_to_claude_messages(model: str, custom_llm_provider: str | None) -> 
     return isinstance(ProviderConfigManager.get_provider_chat_config(model=model, provider=provider), AnthropicConfig)
 
 
+def _client_sends_resumption_beta(kwargs: Mapping[str, object], extra_headers: Mapping[str, object] | None) -> bool:
+    from litellm.anthropic_beta_gated_fields import active_beta_values
+    from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
+
+    extra_body: Final = as_str_mapping(kwargs.get("extra_body")) or {}
+    headers: Final = {**(as_str_mapping(kwargs.get("headers")) or {}), **(extra_headers or {})}
+    sent_betas: Final = active_beta_values(headers, kwargs.get("anthropic_beta")) | active_beta_values(
+        {}, extra_body.get("anthropic_beta")
+    )
+    return ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value in sent_betas
+
+
 def _chat_completions_bridge_kwargs(
     kwargs: Mapping[str, object],
     responses_api_provider_config: BaseResponsesAPIConfig | None,
@@ -906,6 +918,7 @@ def _chat_completions_bridge_kwargs(
     model: str,
     custom_llm_provider: str | None,
     prompt_kwargs: Mapping[str, object],
+    extra_headers: Mapping[str, object] | None = None,
 ) -> Mapping[str, object]:
     translatable_kwargs: Final = _bridge_kwargs(
         kwargs,
@@ -913,6 +926,7 @@ def _chat_completions_bridge_kwargs(
         allowed_openai_params,
         _RESUMPTION_FIELDS_THE_BRIDGED_REPLY_LOSES
         if _bridges_to_claude_messages(model, custom_llm_provider)
+        and not _client_sends_resumption_beta(kwargs, extra_headers)
         else frozenset(),
     )
     bridge_kwargs: Final = (
@@ -2358,6 +2372,7 @@ def responses(
                 model,
                 custom_llm_provider,
                 chat_bridge_prompt_kwargs,
+                effective_extra_headers,
             )
             return litellm_completion_transformation_handler.response_api_handler(
                 previous_response_client_ids(previous_response_id, kwargs),
