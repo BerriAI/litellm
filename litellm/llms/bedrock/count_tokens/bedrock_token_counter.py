@@ -891,18 +891,17 @@ class BedrockTokenCounter(BaseTokenCounter):
             if output_failed
             else counted_with_output
         )
-        counted: Final = await self._with_mantle_retry(use_mantle, sent, primary, litellm_params, resolved_model)
         strict_free_tools: Final = (
             tools_without_strict(counted_tools)
             if converse_bridge is not None
             and drops_unsupported_params(litellm_params.get("drop_params"))
-            and isinstance(counted, CountTokensFailure)
-            and is_claude_strict_tools_rejection(counted.status_code, counted.message)
+            and isinstance(primary, CountTokensFailure)
+            and is_claude_strict_tools_rejection(primary.status_code, primary.message)
             else None
         )
         strict_free: Final = None if strict_free_tools is None else count_requests(sent_output, strict_free_tools.tools)
         outcome: Final = (
-            counted
+            await self._with_mantle_retry(use_mantle, sent, primary, litellm_params, resolved_model)
             if strict_free is None
             else await self._with_mantle_retry(
                 use_mantle,

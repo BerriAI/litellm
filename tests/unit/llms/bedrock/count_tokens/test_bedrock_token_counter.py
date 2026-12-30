@@ -2327,13 +2327,14 @@ _STRICT_TOOL_REJECTION: Final = "tools.0.custom: For 'object' type, 'additionalP
 
 
 class _RejectsStrictTools:
-    def __init__(self) -> None:
+    def __init__(self, mantle: tuple[int, str] = (404, "The model does not exist.")) -> None:
+        self.mantle: Final = mantle
         self.requests: tuple[httpx.Request, ...] = ()
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests = (*self.requests, request)
         if request.url.path.endswith("/messages/count_tokens"):
-            return httpx.Response(404, json={"message": "The model does not exist."}, request=request)
+            return httpx.Response(self.mantle[0], json={"message": self.mantle[1]}, request=request)
         if any(isinstance(tool, dict) and "strict" in tool for tool in _sent_tools(_count_body(request))):
             return httpx.Response(400, json={"message": _STRICT_TOOL_REJECTION}, request=request)
         return httpx.Response(200, json={"inputTokens": 27}, request=request)
@@ -2341,14 +2342,22 @@ class _RejectsStrictTools:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("drop_params", "expected"),
-    ((True, (False, None, 27)), (False, (True, 400, 0))),
-    ids=("drop_params_recounts_without_strict", "default_answers_the_runtime_400"),
+    ("drop_params", "mantle", "expected"),
+    (
+        (True, (404, "The model does not exist."), (False, None, 27)),
+        (True, (403, "User is not authorized to perform: bedrock-mantle:CountTokens"), (False, None, 27)),
+        (False, (404, "The model does not exist."), (True, 400, 0)),
+    ),
+    ids=(
+        "drop_params_recounts_without_strict",
+        "drop_params_recounts_without_strict_when_mantle_refuses_access",
+        "default_answers_the_runtime_400",
+    ),
 )
 async def test_claude_converse_messages_count_follows_inference_when_bedrock_rejects_a_strict_tool(
-    drop_params: bool, expected: tuple[bool, int | None, int]
+    drop_params: bool, mantle: tuple[int, str], expected: tuple[bool, int | None, int]
 ) -> None:
-    bedrock: Final = _RejectsStrictTools()
+    bedrock: Final = _RejectsStrictTools(mantle)
 
     result: Final = await BedrockTokenCounter(
         client=AsyncHTTPHandler(transport=httpx.MockTransport(bedrock))
