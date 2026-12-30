@@ -352,6 +352,7 @@ def _deployment_supports_param(
             model=model,
             custom_llm_provider=custom_llm_provider,
             base_model=base_model,
+            deployment_model_info=as_dict(deployment.get("model_info")),
         )
         if supported is not None and param not in supported:
             return False

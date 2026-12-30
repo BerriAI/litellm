@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from typing import Final, Literal
 
 import litellm
@@ -13,6 +14,7 @@ def get_supported_openai_params(
     custom_llm_provider: str | None = None,
     request_type: Literal["chat_completion", "embeddings", "transcription"] = "chat_completion",
     base_model: str | None = None,
+    deployment_model_info: Mapping[str, object] | None = None,
 ) -> list | None:
     """
     Returns the supported openai params for a given model + provider
@@ -30,6 +32,8 @@ def get_supported_openai_params(
             add capabilities, never strip ones the real model already supports.
             The exception is a gpt-5-family base_model on a custom-named azure_ai
             deployment, which sets the request shape, so its params are the whole answer.
+        deployment_model_info: A router deployment's own ``model_info``. A Bedrock deployment it pins to the
+            Responses API also takes the sampling params only Converse rejects, as ``completion()`` sends them.
 
     Returns:
     - List if custom_llm_provider is mapped
@@ -68,7 +72,13 @@ def get_supported_openai_params(
         if azure_ai_gpt_5_base_model is None and base_model and base_model != model:
             base_model_params: Final = provider_config.get_supported_openai_params(model=base_model)
             supported_params = list(dict.fromkeys([*supported_params, *base_model_params]))
-        return supported_params
+        restored_by_responses_pin: Final = _sampling_params_a_responses_pin_restores(
+            model, custom_llm_provider, base_model, deployment_model_info
+        )
+        missing_from_supported: Final = tuple(
+            param for param in restored_by_responses_pin if param not in supported_params
+        )
+        return [*supported_params, *missing_from_supported]
 
     if custom_llm_provider == "bedrock" or custom_llm_provider == "bedrock_converse":
         return litellm.AmazonConverseConfig().get_supported_openai_params(model=model)
@@ -321,3 +331,21 @@ def get_supported_openai_params(
             return None
 
     return None
+
+
+def _sampling_params_a_responses_pin_restores(
+    model: str, custom_llm_provider: str, base_model: str | None, deployment_model_info: Mapping[str, object] | None
+) -> tuple[str, ...]:
+    if deployment_model_info is None or custom_llm_provider != LlmProviders.BEDROCK.value:
+        return ()
+    from litellm.responses.bridge_check import responses_api_bridge_check
+
+    bridge_info, bridged_model = responses_api_bridge_check(
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        deployment_model_info=deployment_model_info,
+        model_is_provider_local=True,
+    )
+    if bridge_info.get("mode") != "responses":
+        return ()
+    return litellm.AmazonConverseConfig.sampling_params_only_converse_rejects(bridged_model, base_model)
