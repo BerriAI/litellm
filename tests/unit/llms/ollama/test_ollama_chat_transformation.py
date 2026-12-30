@@ -1094,12 +1094,6 @@ def test_ollama_aembeddings(mock_aembeddings):
 
 
 class TestOllamaStreamingToolCallIds:
-    """Regression for https://github.com/BerriAI/litellm/issues/46543.
-
-    Ollama sends an id on every streamed tool call. LiteLLM used to replace each one with a random uuid,
-    so callers matching tool results by id got ids the provider never sent.
-    """
-
     @staticmethod
     def _chunk(arguments: dict[str, object], **id_field: object) -> dict[str, object]:
         tool_call: Final = {**id_field, "function": {"index": 0, "name": "get_weather", "arguments": arguments}}
