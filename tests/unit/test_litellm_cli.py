@@ -1,13 +1,15 @@
+import errno
 import importlib.util
 import logging
 import os
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Final
+from typing import Final, NoReturn
 
 import pytest
 from filelock import FileLock
@@ -128,6 +130,24 @@ def test_an_import_error_with_no_upgrade_running_is_not_retried(tmp_path: Path):
     lock_path.touch()
     with pytest.raises(ModuleNotFoundError):
         run_lite(_lite_missing_a_module, lock_path=lock_path, may_rerun=True, rerun=lambda: 0, timeout=30)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="flock is POSIX only")
+def test_an_import_error_on_a_folder_without_flock_is_raised_at_once_past_a_leftover_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import fcntl
+
+    def flock(fd: int, operation: int) -> NoReturn:
+        raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS))
+
+    monkeypatch.setattr(fcntl, "flock", flock)
+    lock_path: Final = tmp_path / "upgrade.lock"
+    lock_path.touch()
+    began: Final = time.monotonic()
+    with pytest.raises(ModuleNotFoundError):
+        run_lite(_lite_missing_a_module, lock_path=lock_path, may_rerun=True, rerun=lambda: 0, timeout=30)
+    assert time.monotonic() - began < 10
 
 
 def test_an_upgrade_lock_lite_cannot_open_leaves_the_original_import_error(tmp_path: Path):

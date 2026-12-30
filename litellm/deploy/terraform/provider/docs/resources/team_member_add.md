@@ -155,13 +155,20 @@ resource "litellm_team_member_add" "budget_example" {
   * `user_id` - (Optional) The ID of the user to add to the team.
   * `user_email` - (Optional) The email of the user to add to the team.
   * `role` - (Required) The role of the user in the team. Must be one of: "admin" or "user".
-* `max_budget_in_team` - (Optional) The maximum budget allocated for the team members.
+* `max_budget_in_team` - (Optional) The maximum budget allocated for the team members. When omitted, no member budget is sent and members fall back to the team's own limits, which are the team budget and the team's `team_member_budget` when one is set. An explicit `0` blocks the members, and removing the argument clears their member budget. Clearing relies on `/team/member_update` treating `null` as a clear, which the LiteLLM proxy does from v1.90.0. Members created without this argument by an earlier provider version still hold a $0 budget that Terraform cannot see, so set `max_budget_in_team`, apply, and remove it again to clear it.
 * `budget_duration` - (Optional) Duration after which each member's budget resets, for example "1h", "24h", "7d", "30d". If not set, the budget never resets.
 * `tpm_limit` - (Optional) Tokens per minute limit applied to each team member. Sent via `/team/member_update` after members are added, since `/team/member_add` does not accept it.
 * `rpm_limit` - (Optional) Requests per minute limit applied to each team member. Sent via `/team/member_update` after members are added, since `/team/member_add` does not accept it.
 * `allowed_models` - (Optional) List of models each team member can access. If not set, members inherit the team's `default_team_member_models` or all team models.
 
 Removing `budget_duration`, `tpm_limit`, `rpm_limit`, or `allowed_models` from the configuration clears that setting on every member through `/team/member_update`.
+
+Refresh reads the team from `/team/info`. A member the proxy no longer has drops out of state and is added back by the next apply, and a changed role or a changed setting that this resource sets shows as drift. A setting the configuration leaves out is not refreshed. `user_id` and `user_email` only identify a member and are not refreshed: a member with a `user_id` is matched by that ID, and a member with only a `user_email` is matched by email, so give a member a `user_id` if its email can change on the proxy.
+
+## Attribute Reference
+
+* `max_budget_in_team_configured` - Whether `max_budget_in_team` is set in the configuration, which is how the provider tells an omitted budget from an explicit `0`. Refresh sets it to `false` when the configuration sets a budget and the proxy has none for a member, so the next plan writes the budget back.
+* `member_settings_in_sync` - Whether every member has the same value for the settings this resource sets. The settings in state come from one member, so refresh sets this to `false` when members differ and the next apply writes the configured settings to every member.
 
 ## Import
 

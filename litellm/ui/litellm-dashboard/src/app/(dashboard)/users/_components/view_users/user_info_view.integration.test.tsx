@@ -24,6 +24,24 @@ const mockFetchMCPServers = vi.fn();
 const mockListMCPTools = vi.fn();
 const mockUserDailyActivityAggregatedCall = vi.fn();
 
+const session = vi.hoisted(() => ({ userRole: "Admin", isViewOnly: false, controlPlane: null as object | null }));
+const mockGetUiSettings = vi.fn();
+
+vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
+  default: () => ({
+    token: "123",
+    accessToken: "123",
+    userId: "user-1",
+    userRole: session.userRole,
+    premiumUser: false,
+    isViewOnly: session.isViewOnly,
+  }),
+}));
+vi.mock("@/contexts/ControlPlaneContext", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/contexts/ControlPlaneContext")>()),
+  useControlPlane: () => session.controlPlane,
+}));
+
 const MCP_SERVER = { server_id: "srv-1", server_name: "GitHub MCP", alias: "GitHub MCP" };
 
 const MOCK_USER_DATA = {
@@ -78,6 +96,7 @@ vi.mock("@/components/networking", async (importOriginal) => {
     teamMemberAddCall: (...args: unknown[]) => mockTeamMemberAddCall(...args),
     teamMemberDeleteCall: (...args: unknown[]) => mockTeamMemberDeleteCall(...args),
     getProxyBaseUrl: () => "https://litellm.test",
+    getUiSettings: () => mockGetUiSettings(),
     fetchMCPServers: (...args: unknown[]) => mockFetchMCPServers(...args),
     fetchMCPToolsets: vi.fn().mockResolvedValue([]),
     getClaudeCodePluginsList: vi
@@ -197,6 +216,53 @@ describe("UserInfoView add-to-team form", () => {
       }),
     );
     vi.unstubAllGlobals();
+  });
+
+  describe("the roles card", () => {
+    beforeEach(() => {
+      testQueryClient.clear();
+      session.userRole = "Admin";
+      session.isViewOnly = false;
+      session.controlPlane = null;
+      mockGetUiSettings.mockResolvedValue({ values: {}, enable_roles: true });
+      vi.stubGlobal("fetch", async (request: Request) =>
+        Response.json(
+          new URL(request.url).pathname.endsWith("/users/user-123/roles")
+            ? { roles: [{ role_id: "mcp-viewer", name: "MCP Viewer", known: true }] }
+            : { roles: [], permissions: [] },
+        ),
+      );
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      session.userRole = "Admin";
+      session.isViewOnly = false;
+      session.controlPlane = null;
+      mockGetUiSettings.mockReset();
+    });
+
+    it("is shown to a proxy admin once roles are on", async () => {
+      render(<UserInfoView {...defaultProps} />);
+      expect(await screen.findByRole("button", { name: "Remove MCP Viewer" })).toBeInTheDocument();
+    });
+
+    it.each([
+      { who: "roles are off", settings: { values: {} }, userRole: "Admin", viewOnly: false, controlPlane: null },
+      { who: "a view-only admin", settings: null, userRole: "Admin", viewOnly: true, controlPlane: null },
+      { who: "an org admin", settings: null, userRole: "org_admin", viewOnly: false, controlPlane: null },
+      { who: "a control plane", settings: null, userRole: "Admin", viewOnly: false, controlPlane: { selected: null } },
+    ])("is not shown when $who", async ({ settings, userRole, viewOnly, controlPlane }) => {
+      if (settings) mockGetUiSettings.mockResolvedValue(settings);
+      session.userRole = userRole;
+      session.isViewOnly = viewOnly;
+      session.controlPlane = controlPlane;
+      render(<UserInfoView {...defaultProps} />);
+      await screen.findByText("Alpha Team");
+      await act(async () => {});
+
+      expect(screen.queryByRole("button", { name: "Remove MCP Viewer" })).not.toBeInTheDocument();
+    });
   });
 
   const setup = () => userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
@@ -492,6 +558,9 @@ const routerUsageResponse = (saved: number): AutoRouterBenchmarksResponse => ({
     spend: 10,
     savings_estimated_turns: 2,
     savings_estimated_actual_spend: 10,
+    compared_routers_turns: 2,
+    compared_routers_spend: 10,
+    compared_routers_classifier_cost: 0,
     classifier_cost: 0,
     saved_spend: saved,
     baseline_spend: 10 + saved,

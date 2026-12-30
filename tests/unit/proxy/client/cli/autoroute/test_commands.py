@@ -252,10 +252,14 @@ class TestStartCommand:
         assert result.exit_code == 0, result.output
         assert held == {"launch": True, "boot": True, "serving": False}
 
-    def test_waits_for_a_running_upgrade_to_finish_before_booting_the_proxy(self, monkeypatch, tmp_path):
+    @pytest.mark.parametrize("root_for_another_user", [False, True])
+    def test_waits_for_a_running_upgrade_to_finish_before_booting_the_proxy(
+        self, monkeypatch, tmp_path, root_for_another_user
+    ):
         config_path, *_ = _patch_paths(monkeypatch, tmp_path)
         config_path.write_text(yaml.safe_dump({"model_list": []}))
         monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setattr(commands_module, "root_runs_this_lite_for_another_user", lambda: root_for_another_user)
         _silence_signal_handling(monkeypatch)
         upgrading = threading.Event()
         announcements = _announced_upgrade_waits(monkeypatch)
@@ -288,6 +292,25 @@ class TestStartCommand:
         assert result.exit_code == 0, result.output
         assert "Waiting for a lite upgrade to finish" in result.output
         assert launched_after_upgrade == [True]
+
+    def test_a_start_by_root_for_another_user_leaves_no_root_owned_upgrade_lock_in_their_home(
+        self, monkeypatch, tmp_path
+    ):
+        config_path, *_ = _patch_paths(monkeypatch, tmp_path)
+        config_path.write_text(yaml.safe_dump({"model_list": []}))
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setattr(commands_module, "root_runs_this_lite_for_another_user", lambda: True)
+        _silence_signal_handling(monkeypatch)
+        monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=99999))
+        monkeypatch.setattr(commands_module, "poll_liveliness", lambda *a, **k: None)
+        monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
+        monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: None)
+        monkeypatch.setattr("threading.Event.wait", lambda self, timeout=None: True)
+
+        result = self.runner.invoke(start)
+
+        assert result.exit_code == 0, result.output
+        assert not (tmp_path / ".litellm" / "upgrade.lock").exists()
 
     def test_a_start_that_waited_on_an_upgrade_refuses_when_another_start_took_over_claude_code_meanwhile(
         self, monkeypatch, tmp_path

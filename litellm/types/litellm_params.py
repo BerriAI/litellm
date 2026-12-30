@@ -132,6 +132,7 @@ class ProviderConnection:
     configurable_clientside_auth_params: "Sequence[str | ConfigurableClientsideParamsCustomAuth] | None" = None
     use_xai_oauth: bool | None = None
     chatgpt_auth_file: str | None = None
+    anthropic_auth_type: str | None = None
     github_copilot_auth_type: str | None = None
     github_copilot_host: str | None = None
     github_copilot_app_id: str | int | None = None
@@ -156,6 +157,7 @@ class BedrockBatchConnection:
     # Bedrock rejects these names in request bodies, so register them as LiteLLM-owned
     aws_batch_role_arn: str | None = None
     aws_bedrock_control_plane_endpoint: str | None = None
+    aws_bedrock_control_plane_regional_fallback: bool | None = None
     s3_bucket_name: str | None = None
     s3_region_name: str | None = None
     s3_endpoint_url: str | None = None
@@ -422,7 +424,9 @@ class McpHandlerState:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AgenticLoopState:
-    headroom_context: "HeadroomRequestContext | None" = field(default=None, metadata=wire("_headroom_request_context"))
+    headroom_context: "tuple[HeadroomRequestContext, ...] | None" = field(
+        default=None, metadata=wire("_headroom_request_context")
+    )
     depth: int | None = field(default=None, metadata=wire("_agentic_loop_depth"))
     fingerprints: Sequence[str] | None = field(default=None, metadata=wire("_agentic_loop_fingerprints"))
     api_surface: Literal["chat_completions", "responses"] | None = field(
@@ -435,6 +439,9 @@ class AgenticLoopState:
     )
     code_interpreter_session_scoped: bool | None = field(
         default=None, metadata=wire("_code_interpreter_interception_session_scoped")
+    )
+    code_interpreter_session_identity: str | None = field(
+        default=None, metadata=wire("_code_interpreter_interception_session_identity")
     )
     code_interpreter_converted_stream: bool | None = field(
         default=None, metadata=wire("_code_interpreter_interception_converted_stream")

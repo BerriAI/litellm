@@ -1,5 +1,6 @@
 """`lite update`, the update notice, and the daily background upgrade of an unpinned `litellm[cli]` uv tool install."""
 
+import errno
 import hashlib
 import importlib.metadata
 import os
@@ -9,7 +10,9 @@ import subprocess
 import sys
 import sysconfig
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Final, TextIO
 
@@ -17,8 +20,9 @@ import click
 import requests
 import tomlkit
 from filelock import BaseFileLock, FileLock, Timeout
+from packaging.utils import InvalidSdistFilename, InvalidWheelFilename, parse_sdist_filename, parse_wheel_filename
 from packaging.version import InvalidVersion, Version
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from tomlkit.exceptions import TOMLKitError
 
 from litellm._version import version as litellm_version
@@ -28,12 +32,18 @@ from litellm.litellm_core_utils.private_json import ensure_private_dir, write_pr
 from .config import auto_update_enabled
 
 CHECK_INTERVAL_SECONDS: Final = 24 * 60 * 60
-PYPI_URL: Final = "https://pypi.org/pypi/litellm/json"
+MIN_RELEASE_AGE: Final = timedelta(days=3)
+PYPI_INDEX_URL: Final = "https://pypi.org/simple/litellm/"
+PYPI_INDEX_JSON: Final = "application/vnd.pypi.simple.v1+json"
 UPGRADE_TIMEOUT_SECONDS: Final = 600
 COMPILE_TIMEOUT_SECONDS: Final = 600
 TIMED_OUT_RETURNCODE: Final = 124
 BACKGROUND_MODULE: Final = "litellm.proxy.client.cli.commands.update"
 UPGRADE_LOCK_NAME: Final = "upgrade.lock"
+UV_LOCK_TIMEOUT_SECONDS: Final = 300
+UV_LOCK_CONTENTION_ERRNOS: Final = frozenset((errno.EAGAIN, errno.EWOULDBLOCK))
+FILELOCK_CONTENTION_ERRNOS: Final = frozenset((errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES))
+FLOCK_UNSUPPORTED_ERRNOS: Final = frozenset((errno.ENOSYS, errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOTSUP))
 UNPINNED_REQUIREMENT_KEYS: Final = frozenset(("name", "extras"))
 MANUAL_UPGRADE_HINT: Final = (
     "Upgrade it the way you installed it, for example `pip install --upgrade 'litellm[cli]'` or `pipx upgrade litellm`"
@@ -77,17 +87,18 @@ class _Receipt(BaseModel):
     tool: _ToolReceipt = _ToolReceipt()
 
 
-class _PyPIInfo(BaseModel):
+class _IndexFile(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    version: str
-    yanked: bool = False
+    filename: str
+    upload_time: datetime | None = Field(default=None, alias="upload-time")
+    yanked: bool | str = False
 
 
-class _PyPIProject(BaseModel):
+class _ProjectIndex(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    info: _PyPIInfo
+    files: tuple[_IndexFile, ...]
 
 
 _OBJECT: Final = TypeAdapter(object)
@@ -97,10 +108,18 @@ def lite_state_dir() -> Path:
     return Path.home() / ".litellm"
 
 
+def flock_only_lock(path: str, timeout: float) -> BaseFileLock:
+    """Where `flock` is unsupported, filelock would hold the file as a marker it writes and removes, which counts a
+    lock file an earlier run left there as held forever, so lite's own locks raise there instead and lite goes on
+    without them. The `cli` extra keeps filelock on releases that honor the option or never fall back"""
+    return FileLock(path, timeout=timeout, mode=0o600, fallback_to_soft=False)
+
+
 def upgrade_lock(state_dir: Path, timeout: float = UPGRADE_TIMEOUT_SECONDS) -> BaseFileLock:
-    """Held while uv replaces this install's files and while `lite autoroute start` boots a proxy from them"""
+    """Held while uv replaces this install's files and while `lite autoroute start` or `lite --local` boots a proxy
+    from them"""
     ensure_private_dir(state_dir)
-    return FileLock(str(state_dir / UPGRADE_LOCK_NAME), timeout=timeout, mode=0o600)
+    return flock_only_lock(str(state_dir / UPGRADE_LOCK_NAME), timeout)
 
 
 def acquire_upgrade_lock(lock: BaseFileLock, announcement: str) -> None:
@@ -109,7 +128,10 @@ def acquire_upgrade_lock(lock: BaseFileLock, announcement: str) -> None:
     except Timeout:
         raise click.ClickException(UPGRADE_STILL_RUNNING)
     except OSError as e:
-        raise click.ClickException(unusable_upgrade_lock_help(lock, e))
+        if e.errno not in FLOCK_UNSUPPORTED_ERRNOS:
+            raise click.ClickException(unusable_upgrade_lock_help(lock, e))
+    except NotImplementedError:
+        return
 
 
 def _acquire_announcing_any_wait(lock: BaseFileLock, announcement: str) -> None:
@@ -252,19 +274,44 @@ def upgrade_command(
     return None if uv is None else (uv, "tool", "upgrade", "litellm")
 
 
-def latest_stable_version(project: object) -> str | None:
+def _release_version(filename: str) -> Version | None:
     try:
-        info: Final = _PyPIProject.model_validate(project).info
+        return parse_wheel_filename(filename)[1] if filename.endswith(".whl") else parse_sdist_filename(filename)[1]
+    except (InvalidWheelFilename, InvalidSdistFilename):
+        return None
+
+
+def _settled_before(file: _IndexFile, cutoff: datetime) -> bool:
+    return not file.yanked and file.upload_time is not None and file.upload_time <= cutoff
+
+
+def newest_release_uploaded_before(index: object, cutoff: datetime) -> str | None:
+    """The newest stable release whose files were all uploaded by `cutoff` and none yanked, read from PyPI's JSON
+    index (PEP 691 with PEP 700 upload times)"""
+    try:
+        files: Final = _ProjectIndex.model_validate(index).files
     except ValidationError:
         return None
-    return None if info.yanked else info.version
+    named: Final = ((_release_version(file.filename), file) for file in files)
+    versioned: Final = tuple((version, file) for version, file in named if version is not None)
+    unsettled: Final = frozenset(version for version, file in versioned if not _settled_before(file, cutoff))
+    stable: Final = frozenset(version for version, _ in versioned if not version.is_prerelease)
+    candidates: Final = stable - unsettled
+    return str(max(candidates)) if candidates else None
 
 
-def _fetch_latest_version() -> str | None:
+def _fetch_newest_release_uploaded_before(cutoff: datetime) -> str | None:
     try:
-        return latest_stable_version(_OBJECT.validate_python(requests.get(PYPI_URL, timeout=10).json()))
+        response: Final = requests.get(PYPI_INDEX_URL, headers={"Accept": PYPI_INDEX_JSON}, timeout=10)
+        return newest_release_uploaded_before(_OBJECT.validate_python(response.json()), cutoff)
     except (requests.RequestException, ValueError):
         return None
+
+
+def upgrading_to(command: tuple[str, ...], version: str) -> tuple[str, ...]:
+    """Upgrades to exactly `version` from whatever index uv uses, mirrors without upload times included, and writes no
+    pin into the install's receipt, unlike uv's `--exclude-newer`, which a later plain upgrade would keep applying"""
+    return (*command, "--upgrade-package", f"litellm=={version}")
 
 
 def _without_proxy_credentials(environ: Mapping[str, str]) -> Mapping[str, str]:
@@ -282,13 +329,24 @@ def package_manager_env(environ: Mapping[str, str], prefix: Path) -> Mapping[str
     }
 
 
-def spawn_background_update(working_dir: Path) -> "subprocess.Popen[bytes]":
+def spawn_background_update(
+    working_dir: Path, popen: Callable[..., "subprocess.Popen[bytes]"] = subprocess.Popen
+) -> "subprocess.Popen[bytes]":
     """Start the updater outside the caller's directory, since `-m` puts the working directory first on sys.path.
-    Its plain import loads the SDK, which would download the model price list without the local-map setting"""
-    return subprocess.Popen(
+    Its plain import loads the SDK, which would download the model price list without the local-map setting. It keeps
+    the folder `lite --local` records its proxies in, made absolute since it starts in another folder, so it sees one
+    running there"""
+    from .local_proxy import LOCAL_STATE_DIR_ENV_VAR
+
+    local_state_dir: Final = os.environ.get(LOCAL_STATE_DIR_ENV_VAR, "").strip()
+    return popen(
         (sys.executable, "-m", BACKGROUND_MODULE),
         cwd=working_dir,
-        env={**_without_proxy_credentials(os.environ), "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
+        env={
+            **_without_proxy_credentials(os.environ),
+            **({LOCAL_STATE_DIR_ENV_VAR: str(Path(local_state_dir).resolve())} if local_state_dir else {}),
+            "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+        },
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -335,7 +393,7 @@ def claim_daily_check(state_path: Path, now: float) -> bool:
     """Record this launch as the day's check unless another launch already has, so only one updater starts"""
     ensure_private_dir(state_path.parent)
     try:
-        with FileLock(f"{state_path}.lock", timeout=0, mode=0o600):
+        with flock_only_lock(f"{state_path}.lock", 0):
             state: Final = read_state(state_path)
             if now - state.checked_at < CHECK_INTERVAL_SECONDS:
                 return False
@@ -366,6 +424,83 @@ def root_runs_another_users_lite(
         return True
 
 
+def root_runs_this_lite_for_another_user() -> bool:
+    return root_runs_another_users_lite(Path(sys.prefix), lite_state_dir(), effective_uid())
+
+
+def _flock_now(fd: int) -> None:
+    import fcntl
+
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _taken_or_unlockable(fd: int, contention: frozenset[int]) -> bool:
+    try:
+        _flock_now(fd)
+    except OSError as error:
+        return error.errno not in contention
+    return True
+
+
+def _locked_within(fd: int, timeout: float, contention: frozenset[int]) -> bool:
+    deadline: Final = time.monotonic() + timeout
+    while not _taken_or_unlockable(fd, contention):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.25)
+    return True
+
+
+@contextmanager
+def root_waits_on_the_users_upgrade_lock(
+    announcement: str, timeout: float = UPGRADE_TIMEOUT_SECONDS
+) -> Generator[None]:
+    """For root running another user's lite, waits on the lock that user's upgrades take, opened without following a
+    link and without creating, truncating or re-moding it, so nothing root-owned is left in their home. Goes on without
+    it where they have none yet or it cannot be locked, since their upgrades cannot lock it there either"""
+    try:
+        fd: Final = os.open(lite_state_dir() / UPGRADE_LOCK_NAME, os.O_RDWR | os.O_NOFOLLOW)
+    except OSError:
+        yield
+        return
+    try:
+        if not _locked_within(fd, 0, FILELOCK_CONTENTION_ERRNOS):
+            click.echo(announcement, err=True)
+            if not _locked_within(fd, timeout, FILELOCK_CONTENTION_ERRNOS):
+                raise click.ClickException(UPGRADE_STILL_RUNNING)
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def no_upgrade_meanwhile(
+    announcement: str,
+    root_for_another_user: Callable[[], bool] = root_runs_this_lite_for_another_user,
+    timeout: float = UPGRADE_TIMEOUT_SECONDS,
+    make_lock: Callable[[Path, float], BaseFileLock] = upgrade_lock,
+) -> Generator[None]:
+    """Holds the upgrade lock so no upgrade replaces this install's files meanwhile, waiting out one already running.
+    Where lite cannot write or lock that file, the upgrade cannot take it either, so this goes on without it rather than
+    refuse to start"""
+    if root_for_another_user():
+        with root_waits_on_the_users_upgrade_lock(announcement, timeout):
+            yield
+        return
+    try:
+        lock: Final = make_lock(lite_state_dir(), timeout)
+        _acquire_announcing_any_wait(lock, announcement)
+    except Timeout:
+        raise click.ClickException(UPGRADE_STILL_RUNNING)
+    except (OSError, NotImplementedError):
+        yield
+        return
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 def _never_checks(environ: Mapping[str, str], prefix: Path, root_for_another_user: bool) -> bool:
     return any((root_for_another_user, environ.get("CI"), is_offline_mode(), is_pinned_uv_tool(uv_receipt(prefix))))
 
@@ -376,7 +511,7 @@ def _start_daily_check(state: UpdateState, state_path: Path, now: float, spawn: 
     try:
         if claim_daily_check(state_path, now):
             spawn(state_path.parent)
-    except OSError:
+    except (OSError, NotImplementedError):
         return
 
 
@@ -426,6 +561,42 @@ def schedule_update_check(
     _start_daily_check(read_state(state_path), state_path, now, spawn)
 
 
+def _upgrade_target(installed: str | None, latest: str | None) -> str | None:
+    return None if installed is None else newer_version(installed, latest)
+
+
+@contextmanager
+def uv_tool_lock(prefix: Path, timeout: float = UV_LOCK_TIMEOUT_SECONDS) -> Generator[bool]:
+    """Holds the `flock` uv itself takes on the tool folder's `.lock` while it changes any tool in it, the user's own
+    `uv tool upgrade` included, on the file uv made, which this never creates, truncates or re-modes. Yields False when
+    uv still holds it after `timeout`, uv's own default wait, and True once it is free or when the folder has no lock
+    uv could take either"""
+    if sys.platform == "win32":
+        yield True
+        return
+    try:
+        fd: Final = os.open(prefix.parent / ".lock", os.O_RDWR)
+    except OSError:
+        yield True
+        return
+    try:
+        yield _locked_within(fd, timeout, UV_LOCK_CONTENTION_ERRNOS)
+    finally:
+        os.close(fd)
+
+
+def _target_once_uv_is_idle(
+    prefix: Path,
+    installed: Callable[[], str | None],
+    latest: str | None,
+    tool_lock: Callable[[Path], AbstractContextManager[bool]],
+) -> str | None:
+    """Reads the installed version only once no uv run holds the tool folder, since an exact upgrade after a
+    `lite update` or `uv tool upgrade` that went past the pick would move the install back down"""
+    with tool_lock(prefix) as idle:
+        return _upgrade_target(installed(), latest) if idle else None
+
+
 def background_update(
     *,
     state_path: Path,
@@ -433,27 +604,33 @@ def background_update(
     auto_update: bool,
     proxy_running: Callable[[], bool],
     environ: Mapping[str, str] = os.environ,
-    installed: str = litellm_version,
-    fetch_latest: Callable[[], str | None] = _fetch_latest_version,
+    installed: Callable[[], str | None] = installed_version,
+    fetch_latest: Callable[[datetime], str | None] = _fetch_newest_release_uploaded_before,
     run: Callable[[tuple[str, ...], Mapping[str, str], Path, float | None], int] = run_quietly,
     which: Callable[[str], str | None] = shutil.which,
     compile_timeout: float = COMPILE_TIMEOUT_SECONDS,
+    now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    tool_lock: Callable[[Path], AbstractContextManager[bool]] = uv_tool_lock,
 ) -> None:
-    """Record the latest release, then upgrade an unpinned uv tool install when one is newer and no `lite autoroute`
-    proxy runs from its files. When pypi.org cannot be reached, uv decides, since it may install from a mirror the
-    machine is configured for. uv runs without a time limit, since stopping it while it swaps files leaves an install
-    with no `lite` that uv itself cannot repair"""
-    latest: Final = fetch_latest()
+    """Record the newest release that has been on PyPI for `MIN_RELEASE_AGE`, then upgrade an unpinned uv tool
+    install to exactly that release when it is newer and no `lite autoroute` proxy runs from its files, so a release
+    pulled within its first days, as a compromised one is, never reaches the install by itself. When pypi.org cannot
+    be reached nothing is upgraded, since no release's age is known. uv runs without a time limit, since stopping it
+    while it swaps files leaves an install with no `lite` that uv itself cannot repair"""
+    latest: Final = fetch_latest(now() - MIN_RELEASE_AGE)
     if latest is not None:
         write_state(state_path, read_state(state_path).model_copy(update={"latest_version": latest}))
     command: Final = upgrade_command(prefix, which) if auto_update else None
-    if command is None or (latest is not None and newer_version(installed, latest) is None):
+    if command is None or _upgrade_target(installed(), latest) is None:
         return
     state_dir: Final = state_path.parent
     with upgrade_lock(state_dir):
         if proxy_running() or folder_the_user_cannot_change(prefix) is not None:
             return
-        if run(command, package_manager_env(environ, prefix), state_dir, None) != 0:
+        target: Final = _target_once_uv_is_idle(prefix, installed, latest, tool_lock)
+        if target is None:
+            return
+        if run(upgrading_to(command, target), package_manager_env(environ, prefix), state_dir, None) != 0:
             return
         compile_files: Final = compile_command(prefix, environ)
         if compile_files is not None:
@@ -531,11 +708,12 @@ if __name__ == "__main__":
     )
 
     from litellm.proxy.client.cli.commands.autoroute.process import recorded_proxy_is_running
+    from litellm.proxy.client.cli.commands.local_proxy import local_proxy_is_running
 
     trust_system_certificates()
     background_update(
         state_path=update_state_path(Path(sys.prefix)),
         prefix=Path(sys.prefix),
         auto_update=auto_update_enabled(),
-        proxy_running=recorded_proxy_is_running,
+        proxy_running=lambda: recorded_proxy_is_running() or local_proxy_is_running(),
     )

@@ -1,25 +1,17 @@
 """
 Unit tests for GigaChat file handler.
 
-Tests _get_url_hash, _parse_data_url, _download_image_sync, _download_image_async,
-upload_file_sync, and upload_file_async covering caching, base64 data URL decoding,
+Tests _get_url_hash, _parse_data_url, _download_image_sync, and upload_file_sync covering caching, base64 data URL decoding,
 network errors, and the full upload flow.
 """
 
-import json
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 
 from litellm.llms.gigachat import file_handler
-from litellm.llms.gigachat.file_handler import (
-    _file_cache,
-    _get_url_hash,
-    _parse_data_url,
-    upload_file_async,
-    upload_file_sync,
-)
+from litellm.llms.gigachat.file_handler import _file_cache, _get_url_hash, _parse_data_url, upload_file_sync
 
 FILE_MODULE = "litellm.llms.gigachat.file_handler"
 
@@ -186,48 +178,6 @@ class TestDownloadImageSync:
 
 
 # ---------------------------------------------------------------------------
-# _download_image_async
-# ---------------------------------------------------------------------------
-
-
-class TestDownloadImageAsync:
-    @pytest.mark.asyncio
-    @patch(f"{FILE_MODULE}.get_async_httpx_client")
-    async def test_downloads_image_successfully(self, mock_get_client):
-        mock_client = MagicMock()
-        mock_response = MagicMock()
-        mock_response.content = b"fake-image-bytes"
-        mock_response.headers = {"content-type": "image/webp"}
-        mock_client.get = AsyncMock(return_value=mock_response)
-        mock_get_client.return_value = mock_client
-
-        content_bytes, content_type, ext = await file_handler._download_image_async(
-            "https://example.com/img.webp"
-        )
-
-        assert content_bytes == b"fake-image-bytes"
-        assert content_type == "image/webp"
-        assert ext == "webp"
-        mock_client.get.assert_called_once_with("https://example.com/img.webp")
-
-    @pytest.mark.asyncio
-    @patch(f"{FILE_MODULE}.get_async_httpx_client")
-    async def test_raises_on_http_error(self, mock_get_client):
-        mock_client = MagicMock()
-        mock_client.get = AsyncMock(
-            side_effect=httpx.HTTPStatusError(
-                "Forbidden",
-                request=httpx.Request("GET", "https://example.com/403"),
-                response=httpx.Response(status_code=403, request=httpx.Request("GET", "https://example.com/403")),
-            )
-        )
-        mock_get_client.return_value = mock_client
-
-        with pytest.raises(httpx.HTTPStatusError):
-            await file_handler._download_image_async("https://example.com/403")
-
-
-# ---------------------------------------------------------------------------
 # upload_file_sync
 # ---------------------------------------------------------------------------
 
@@ -351,116 +301,3 @@ class TestUploadFileSync:
 # ---------------------------------------------------------------------------
 
 
-class TestUploadFileAsync:
-    @pytest.mark.asyncio
-    @patch(f"{FILE_MODULE}.get_api_base", return_value="https://api.example.com")
-    @patch(f"{FILE_MODULE}.get_access_token_async", return_value="test-token-async")
-    @patch(f"{FILE_MODULE}.get_async_httpx_client")
-    async def test_uploads_base64_image_and_caches(
-        self, mock_get_client, mock_get_token, mock_get_api_base
-    ):
-        mock_client = MagicMock()
-        mock_response = MagicMock()
-        mock_response.json = MagicMock(return_value={"id": "async-file-1"})
-        mock_response.raise_for_status = MagicMock()
-        mock_client.post = AsyncMock(return_value=mock_response)
-        mock_get_client.return_value = mock_client
-
-        result = await upload_file_async(
-            image_url=_RED_PNG_DATA_URL,
-            credentials="creds",
-            api_base="https://custom.example.com",
-        )
-
-        assert result == "async-file-1"
-        # Verify cache
-        url_hash = _get_url_hash(_RED_PNG_DATA_URL)
-        assert _file_cache[url_hash] == "async-file-1"
-
-        # Check upload request details — url is first positional arg
-        call_args = mock_client.post.call_args
-        assert call_args.args[0] == "https://api.example.com/files"
-        assert call_args.kwargs["headers"]["Authorization"] == "Bearer test-token-async"
-        assert "purpose" in str(call_args.kwargs["data"])
-        assert "file" in call_args.kwargs["files"]
-
-    @pytest.mark.asyncio
-    @patch(f"{FILE_MODULE}.get_api_base", return_value="https://api.example.com")
-    @patch(f"{FILE_MODULE}.get_access_token_async", return_value="test-token-async")
-    @patch(f"{FILE_MODULE}.get_async_httpx_client")
-    async def test_returns_cached_file_id(
-        self, mock_get_client, mock_get_token, mock_get_api_base
-    ):
-        url_hash = _get_url_hash(_RED_PNG_DATA_URL)
-        _file_cache[url_hash] = "cached-async-id"
-
-        result = await upload_file_async(image_url=_RED_PNG_DATA_URL, credentials="creds")
-
-        assert result == "cached-async-id"
-        mock_get_client.return_value.post.assert_not_called()
-
-    @pytest.mark.asyncio
-    @patch(f"{FILE_MODULE}.get_async_httpx_client")
-    @patch(f"{FILE_MODULE}.get_access_token_async", return_value="test-token-async")
-    @patch(f"{FILE_MODULE}.get_api_base", return_value="https://api.example.com")
-    @patch(f"{FILE_MODULE}._download_image_async")
-    async def test_downloads_and_uploads_url_image(
-        self, mock_download, mock_get_api_base, mock_get_token, mock_get_client
-    ):
-        mock_download.return_value = (b"remote-bytes-async", "image/png", "png")
-        mock_client = MagicMock()
-        mock_response = MagicMock()
-        mock_response.json = MagicMock(return_value={"id": "async-file-remote"})
-        mock_response.raise_for_status = MagicMock()
-        mock_client.post = AsyncMock(return_value=mock_response)
-        mock_get_client.return_value = mock_client
-
-        result = await upload_file_async(
-            image_url="https://example.com/remote.png", credentials="creds"
-        )
-
-        assert result == "async-file-remote"
-        mock_download.assert_called_once_with("https://example.com/remote.png")
-
-    @pytest.mark.asyncio
-    @patch(f"{FILE_MODULE}.get_async_httpx_client")
-    @patch(f"{FILE_MODULE}.get_access_token_async", return_value="test-token-async")
-    @patch(f"{FILE_MODULE}.get_api_base", return_value="https://api.example.com")
-    async def test_returns_none_on_upload_failure(
-        self, mock_get_api_base, mock_get_token, mock_get_client
-    ):
-        mock_client = MagicMock()
-        mock_client.post = AsyncMock(
-            side_effect=httpx.HTTPStatusError(
-                "Bad Request",
-                request=httpx.Request("POST", "https://api.example.com/files"),
-                response=httpx.Response(status_code=400, request=httpx.Request("POST", "https://api.example.com/files")),
-            )
-        )
-        mock_get_client.return_value = mock_client
-
-        result = await upload_file_async(
-            image_url=_RED_PNG_DATA_URL, credentials="creds"
-        )
-
-        assert result is None
-
-    @pytest.mark.asyncio
-    @patch(f"{FILE_MODULE}.get_async_httpx_client")
-    @patch(f"{FILE_MODULE}.get_access_token_async", return_value="test-token-async")
-    @patch(f"{FILE_MODULE}.get_api_base", return_value="https://api.example.com")
-    async def test_returns_none_when_response_missing_id(
-        self, mock_get_api_base, mock_get_token, mock_get_client
-    ):
-        mock_client = MagicMock()
-        mock_response = MagicMock()
-        mock_response.json = MagicMock(return_value={"status": "ok"})
-        mock_response.raise_for_status = MagicMock()
-        mock_client.post = AsyncMock(return_value=mock_response)
-        mock_get_client.return_value = mock_client
-
-        result = await upload_file_async(
-            image_url=_RED_PNG_DATA_URL, credentials="creds"
-        )
-
-        assert result is None

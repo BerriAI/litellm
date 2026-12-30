@@ -8,7 +8,7 @@ litellm_content_retrieve tool calls server-side via the typed agentic loop plan.
 import itertools
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import ClassVar, Final, Protocol, cast
 
 from pydantic import TypeAdapter, ValidationError
@@ -16,11 +16,19 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.compression import compress
+from litellm.compression.compress import binds_thinking_to_history
+from litellm.exceptions import BadRequestError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.allowed_tools_tool_choice import allowed_tools_tool_choice_with_function
 from litellm.litellm_core_utils.asyncify import asyncify
+from litellm.litellm_core_utils.call_kwargs import optional_str
 from litellm.litellm_core_utils.core_helpers import int_of
+from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+from litellm.litellm_core_utils.token_counter import max_input_tokens
+from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+from litellm.llms.anthropic.messages.native.handler import serves_messages_natively
 from litellm.llms.anthropic.messages.utils import object_mapping
+from litellm.types.compression import CompressedResult
 from litellm.types.integrations.compression_interception import (
     CompressionInterceptionConfig,
     CompressionSavingsMetadata,
@@ -62,6 +70,43 @@ def _text_blocks_streamed_before_first_tool_use(response: object) -> tuple[Mappi
     return tuple({"type": "text", "text": text} for text in texts if isinstance(text, str) and text)
 
 
+# The local token count reads up to 40% below Claude 5.x's own tokenizer, so a request whose local count passes
+# half the window can already be over it.
+_COUNTED_SHARE_OF_CONTEXT_WINDOW: Final = 0.5
+_ASSUMED_CONTEXT_WINDOW: Final = 128_000
+
+
+def _read_back_breaks_thinking(model: str, kwargs: Mapping[str, object], binds_thinking: bool) -> bool:
+    # TODO(#57426): offer the retrieval tool on these requests too once a read-back hands the client thinking it can
+    # replay. Today a streamed read-back merges two responses' thinking, and a model that binds thinking to the
+    # history rejects thinking signed after a read-back the client never saw, so the next turn answers 400.
+    if kwargs.get("stream") is not True and not binds_thinking:
+        return False
+    try:
+        resolved_model, provider = resolve_model_and_provider_for_metadata(
+            model, optional_str(kwargs.get("custom_llm_provider"))
+        )
+    except BadRequestError:
+        return True
+    return AnthropicModelInfo.will_think(resolved_model, provider, kwargs)
+
+
+def _is_github_copilot(model: str, kwargs: Mapping[str, object]) -> bool:
+    try:
+        _resolved_model, provider = resolve_model_and_provider_for_metadata(
+            model, optional_str(kwargs.get("custom_llm_provider")), optional_str(kwargs.get("api_base"))
+        )
+    except BadRequestError:
+        return False
+    return provider == "github_copilot"
+
+
+def _context_window(model: str, model_info: Mapping[str, object]) -> int:
+    deployment_limit: Final = model_info.get("max_input_tokens")
+    limit: Final = deployment_limit if isinstance(deployment_limit, int) else max_input_tokens(model)
+    return _ASSUMED_CONTEXT_WINDOW if limit is None else limit
+
+
 def _compression_savings_from_counts(
     original_tokens: object, compressed_tokens: object
 ) -> CompressionSavingsMetadata | None:
@@ -77,6 +122,10 @@ def _compression_savings_from_counts(
         tokens_saved=original_tokens - compressed_tokens,
         source="compression_interception",
     )
+
+
+def _counts_past(tokens: object, limit: int) -> bool:
+    return isinstance(tokens, int) and not isinstance(tokens, bool) and tokens > limit
 
 
 def _record_compression_savings(kwargs: dict[str, object], savings: CompressionSavingsMetadata) -> None:
@@ -117,6 +166,7 @@ class CompressionInterceptionLogger(CustomLogger):
         compression_target: int | None = None,
         embedding_model: str | None = None,
         embedding_model_params: dict[str, object] | None = None,
+        route_answers_retrieval: Callable[[str, Mapping[str, object]], bool] = serves_messages_natively,
     ):
         super().__init__()
         self.enabled = enabled
@@ -124,6 +174,7 @@ class CompressionInterceptionLogger(CustomLogger):
         self.compression_target = compression_target
         self.embedding_model = embedding_model
         self.embedding_model_params = embedding_model_params
+        self._route_answers_retrieval = route_answers_retrieval
         self._compression_cache_by_call_id: dict[str, tuple[dict[str, str], float]] = {}
 
     @classmethod
@@ -165,6 +216,10 @@ class CompressionInterceptionLogger(CustomLogger):
 
         messages: Final = kwargs.get("messages")
         model: Final = kwargs.get("model")
+        custom_llm_provider: Final = kwargs.get("custom_llm_provider")
+        model_info: Final = object_mapping(kwargs.get("model_info")) or {}
+        base_model: Final = kwargs.get("base_model") or model_info.get("base_model")
+        thinking_block_binding: Final = model_info.get("supports_thinking_block_binding")
         if not isinstance(messages, list) or not isinstance(model, str):
             return None
 
@@ -173,28 +228,78 @@ class CompressionInterceptionLogger(CustomLogger):
 
         self._prune_expired_cache()
 
-        compressed: Final = await asyncify(compress)(
-            messages=messages,
-            model=model,
-            call_type=CallTypes.anthropic_messages,
-            compression_trigger=self.compression_trigger,
-            compression_target=self.compression_target,
-            embedding_model=self.embedding_model,
-            embedding_model_params=self.embedding_model_params,
+        catalog_model: Final = base_model if isinstance(base_model, str) and base_model else model
+        binds_thinking: Final = (
+            thinking_block_binding
+            if isinstance(thinking_block_binding, bool)
+            else any(
+                binds_thinking_to_history(name, optional_str(custom_llm_provider)) for name in (model, catalog_model)
+            )
+        )
+        # TODO(#61439): compress GitHub Copilot like every other route once a Copilot login that can call Claude on
+        # /v1/messages gives live proof there. Until then its requests are compressed exactly as before that change.
+        context_window: Final = _context_window(catalog_model, model_info)
+        reads_back: Final = not _is_github_copilot(model, kwargs)
+        left_whole_until_overflow: Final = reads_back and (
+            not self._route_answers_retrieval(model, kwargs)
+            or _read_back_breaks_thinking(catalog_model, kwargs, binds_thinking)
         )
 
-        cache: Final = cast(dict[str, str], compressed.get("cache", {}))
-        skip_reason: Final = cast(str | None, compressed.get("compression_skipped_reason"))
-        compressed_tools: Final = cast(list[dict[str, object]], compressed.get("tools", []))
+        async def compress_request(drops_left_out_tool_exchanges: bool, trigger: int) -> CompressedResult:
+            return await asyncify(compress)(
+                messages=messages,
+                model=model,
+                call_type=CallTypes.anthropic_messages,
+                compression_trigger=trigger,
+                compression_target=(
+                    self.compression_trigger * 7 // 10 if self.compression_target is None else self.compression_target
+                ),
+                embedding_model=self.embedding_model,
+                embedding_model_params=self.embedding_model_params,
+                custom_llm_provider=custom_llm_provider if isinstance(custom_llm_provider, str) else None,
+                base_model=base_model if isinstance(base_model, str) else None,
+                thinking_block_binding=thinking_block_binding if isinstance(thinking_block_binding, bool) else None,
+                stub_attachments_past_tokens=int(context_window * _COUNTED_SHARE_OF_CONTEXT_WINDOW),
+                drops_left_out_tool_exchanges=drops_left_out_tool_exchanges,
+            )
 
-        # Only mutate kwargs when compression actually produced a result.
+        # The local count never reads above the provider's, so a request it puts past the window is one the provider
+        # rejects. That request is compressed as before #61439, dropping left-out tool exchanges: one on a route
+        # left whole below that size, and one whose kept tool calls alone still overflow the window. A route left
+        # whole cannot answer a read-back, so its request is never offered the retrieval tool.
+        first_pass: Final = await compress_request(
+            drops_left_out_tool_exchanges=not reads_back or left_whole_until_overflow,
+            trigger=max(self.compression_trigger, context_window)
+            if left_whole_until_overflow
+            else self.compression_trigger,
+        )
+        still_overflows: Final = (
+            reads_back
+            and not left_whole_until_overflow
+            and _counts_past(first_pass.get("compressed_tokens"), context_window)
+        )
+        compressed: Final = (
+            await compress_request(drops_left_out_tool_exchanges=True, trigger=self.compression_trigger)
+            if still_overflows
+            else first_pass
+        )
+
+        cache: Final = compressed.get("cache", {})
+        skip_reason: Final = compressed.get("compression_skipped_reason")
+        compressed_tools: Final = compressed.get("tools", [])
+
+        # Only mutate kwargs when compression actually produced a result, which
+        # can be stubbed images alone with nothing to read back and so no cache.
         # If compression was a no-op (below trigger, invalid tool sequence, etc.),
         # leave ``messages`` and ``tools`` untouched — injecting an empty
         # ``tools: []`` onto a request that originally had no tools breaks
         # Anthropic Messages requests.
-        if cache:
+        rewrites_request: Final = (
+            skip_reason is None if reads_back else bool(cache or compressed.get("replayed_thinking_dropped"))
+        )
+        if rewrites_request:
             kwargs["messages"] = compressed["messages"]
-            if compressed_tools:
+            if compressed_tools and not left_whole_until_overflow:
                 kwargs["tools"] = self._merge_tools(
                     existing_tools=cast(list[dict[str, object]] | None, kwargs.get("tools")),
                     compressed_tools=compressed_tools,
@@ -207,13 +312,20 @@ class CompressionInterceptionLogger(CustomLogger):
             if not call_id:
                 call_id = str(uuid.uuid4())
                 kwargs["litellm_call_id"] = call_id
-            self._compression_cache_by_call_id[call_id] = (cache, time.time())
+            self._compression_cache_by_call_id[call_id] = ({} if left_whole_until_overflow else cache, time.time())
             savings: Final = _compression_savings_from_counts(
                 original_tokens=compressed.get("original_tokens"),
                 compressed_tokens=compressed.get("compressed_tokens"),
             )
             if savings is not None:
                 _record_compression_savings(kwargs=kwargs, savings=savings)
+            if compressed.get("replayed_thinking_dropped"):
+                verbose_logger.info(
+                    "CompressionInterception: dropped the replayed thinking past the compression trigger "
+                    "[call_id=%s model=%s]",
+                    call_id,
+                    model,
+                )
             verbose_logger.debug(
                 "CompressionInterception: compressed request [call_id=%s original=%d compressed=%d cached_keys=%d]",
                 call_id,

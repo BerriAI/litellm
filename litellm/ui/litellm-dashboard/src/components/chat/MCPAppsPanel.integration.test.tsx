@@ -7,6 +7,7 @@ import {
   deleteMCPOAuthUserCredential,
   fetchMCPServers,
   getMCPOAuthUserCredentialStatus,
+  getUiSettings,
   listMCPTools,
 } from "../networking";
 import type { MCPOAuthUserCredentialStatus } from "../networking";
@@ -18,6 +19,8 @@ vi.mock("../networking", () => ({
   getMCPOAuthUserCredentialStatus: vi.fn(),
   listMCPTools: vi.fn(),
   deleteMCPOAuthUserCredential: vi.fn(),
+  getUiSettings: vi.fn().mockResolvedValue({}),
+  getProxyBaseUrl: () => "",
 }));
 
 const oauthReturn = vi.hoisted(() => ({ serverId: null as string | null, status: "idle", onSuccess: () => {} }));
@@ -585,5 +588,22 @@ describe("MCPAppsPanel connected-app reachability (LIT-4861)", () => {
     });
 
     expect(screen.queryByText("revoked_srv")).not.toBeInTheDocument();
+  });
+});
+
+describe("MCPAppsPanel while roles are on", () => {
+  it("lists only the servers the person can call, not the ones a role only lets them see", async () => {
+    const callable: MCPServer = { ...servers[2], server_id: "s-callable", server_name: "callable" };
+    const seenByRole: MCPServer = { ...servers[2], server_id: "s-seen", server_name: "seen_by_role" };
+    vi.mocked(getUiSettings).mockResolvedValue({ enable_roles: true });
+    vi.mocked(listMCPTools).mockResolvedValue({ tools: [] });
+    vi.mocked(fetchMCPServers).mockImplementation(async (_token, _team, connectedAppView) =>
+      connectedAppView ? [callable] : [callable, seenByRole],
+    );
+
+    renderPanel();
+
+    expect(await screen.findByText("callable")).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText("seen_by_role")).not.toBeInTheDocument());
   });
 });

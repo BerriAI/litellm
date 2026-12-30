@@ -11,9 +11,11 @@ import asyncio
 import copy
 import inspect
 import json
+import pickle
 from collections import deque
 from collections.abc import Awaitable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from itertools import accumulate, chain, islice, repeat, takewhile
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar
 
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
@@ -34,10 +36,12 @@ from litellm.integrations.custom_logger_v2.patches import LiveFields, apply_patc
 from litellm.litellm_core_utils.classifier_logging import without_classifier_audit
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
+    as_str_mapping,
     attribute_or_none,
     get_metadata_variable_name_from_kwargs,
     has_attributes,
 )
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_param
 from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, keeps_original_output
 from litellm.litellm_core_utils.typed_result_redaction import redacted_typed_result
 from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
@@ -50,7 +54,9 @@ from litellm.types.llms.vertex_ai import VERTEX_AI_PROVIDER_METADATA_FIELDS
 from litellm.types.router import BaselineRouteStamp
 from litellm.types.utils import (
     PROMPT_CARRYING_GUARDRAIL_FIELDS,
+    CallTypes,
     StandardCallbackDynamicParams,
+    StandardLoggingHiddenParams,
     StandardLoggingRecoveredProviderError,
 )
 from litellm.types.vector_stores import RETRIEVAL_QUERY_PARAMS
@@ -123,24 +129,33 @@ def _redacted_entries_for_opted_out_logger(model_call_details: Mapping[str, obje
     recovered_errors: Final = _redacted_recovered_provider_errors(
         model_call_details.get("recovered_provider_errors"), REDACTED_BY_LITELLM
     )
+    call_type: Final = model_call_details.get("call_type")
     return {
         "messages": [{"role": "user", "content": REDACTED_BY_LITELLM}],
         "prompt": "",
         "input": "",
-        **_request_field_redactions(model_call_details),
+        **_logged_param_redactions(model_call_details, call_type),
+        **_raw_rerank_response_redaction(model_call_details, call_type),
+        **redacted_mcp_tool_call_entry(model_call_details),
         **({"recovered_provider_errors": recovered_errors} if recovered_errors is not None else {}),
-        **({"optional_params": _with_redacted_request_fields(optional_params)} if optional_params is not None else {}),
+        **(
+            {"optional_params": {**optional_params, **_logged_param_redactions(optional_params, call_type)}}
+            if optional_params is not None
+            else {}
+        ),
         **(
             {
                 "litellm_params": _without_vertex_ai_metadata(
-                    redacted_litellm_params(_with_redacted_hidden_provider_specific_fields(litellm_params))
+                    redacted_litellm_params(
+                        _with_redacted_hidden_provider_specific_fields(litellm_params), call_type=call_type
+                    )
                 )
             }
             if litellm_params is not None
             else {}
         ),
         **(
-            {"standard_logging_object": _redact_standard_logging_object(standard_logging_object)}
+            {"standard_logging_object": _redact_standard_logging_object(standard_logging_object, call_type=call_type)}
             if standard_logging_object is not None
             else {}
         ),
@@ -249,11 +264,76 @@ def _without_answer_content(
             return DecisionsResponse(model=response.model, answers={}, usage=response.usage)
 
 
+DEEPCOPY_REFUSALS: Final = (
+    TypeError,
+    copy.Error,
+    pickle.PickleError,
+    AttributeError,
+    RecursionError,
+    NotImplementedError,
+)
+_COPIED_LEVELS: Final = 64
+_OBJECT_DICT: Final = TypeAdapter(dict[object, object])
+_Copied = TypeVar("_Copied")
+
+
+def _logged_copy(value: _Copied) -> _Copied:
+    try:
+        return copy.deepcopy(value)
+    except DEEPCOPY_REFUSALS:
+        return copy.deepcopy(value, dict(_fallback_copy_memo(value)))
+
+
+def _children(node: object) -> tuple[object, ...]:
+    if isinstance(node, BaseModel):
+        return (
+            *vars(node).values(),
+            *(node.__pydantic_extra__ or {}).values(),
+            *(node.__pydantic_private__ or {}).values(),
+        )
+    if isinstance(node, dict):
+        return tuple(chain.from_iterable(_OBJECT_DICT.validate_python(node).items()))
+    if isinstance(node, (list, tuple)):
+        return _RESPONSE_ITEMS.validate_python(node)
+    return ()
+
+
+def _is_copyable(leaf: object) -> bool:
+    try:
+        copy.deepcopy(leaf)
+    except DEEPCOPY_REFUSALS:
+        return False
+    return True
+
+
+@dataclass(frozen=True, slots=True)
+class _CopyWalk:
+    frontier: tuple[object, ...]
+    seen: frozenset[int]
+
+
+def _next_copy_walk(walk: _CopyWalk, _: object) -> _CopyWalk:
+    children: Final = chain.from_iterable(_children(node) for node in walk.frontier)
+    fresh: Final = tuple({id(child): child for child in children if id(child) not in walk.seen}.values())
+    return _CopyWalk(frontier=fresh, seen=walk.seen | frozenset(id(child) for child in fresh))
+
+
+def _fallback_copy_memo(value: object) -> Iterator[tuple[int, object]]:
+    walks: Final = accumulate(
+        repeat(None), _next_copy_walk, initial=_CopyWalk(frontier=(value,), seen=frozenset({id(value)}))
+    )
+    levels: Final = tuple(islice(takewhile(lambda walk: bool(walk.frontier), walks), _COPIED_LEVELS + 1))
+    copied: Final = chain.from_iterable(walk.frontier for walk in levels[:_COPIED_LEVELS])
+    uncopyable: Final = (node for node in copied if not _children(node) and not _is_copyable(node))
+    too_deep: Final = chain.from_iterable(walk.frontier for walk in levels[_COPIED_LEVELS:])
+    return ((id(node), node) for node in chain(uncopyable, too_deep))
+
+
 def _redacted_streaming_response_copy(streaming_response: object) -> object:
     redacted_response: Final = (
         streaming_response
         if isinstance(streaming_response, litellm.ResponsesAPIResponse)
-        else copy.deepcopy(streaming_response)
+        else _logged_copy(streaming_response)
     )
     return _redact_streaming_response(redacted_response)
 
@@ -986,7 +1066,100 @@ _REDACTED_REQUEST_FIELDS: Final = (
     "retried_request_body",
     *RETRIEVAL_QUERY_PARAMS,
 )
+_RERANK_CALL_TYPES: Final = frozenset({CallTypes.rerank.value, CallTypes.arerank.value})
+_REDACTED_RERANK_REQUEST_FIELDS: Final = (
+    "query",
+    "queries",
+    "documents",
+    "texts",
+    "passages",
+    "inputs",
+    "records",
+    "sources",
+    "instruction",
+    "task",
+)
+_SEARCH_CALL_TYPES: Final = frozenset(
+    {
+        CallTypes.search.value,
+        CallTypes.asearch.value,
+        CallTypes.vector_store_search.value,
+        CallTypes.avector_store_search.value,
+    }
+)
+_REDACTED_SEARCH_REQUEST_FIELDS: Final = ("query",)
+_SYSTEMONE_CALL_TYPES: Final = frozenset({CallTypes.systemone.value, CallTypes.asystemone.value})
+_REDACTED_SYSTEMONE_REQUEST_FIELDS: Final = ("state", "input", "assets", "audio", "videos", "documents")
 _NESTED_REQUEST_FIELDS: Final = ("extra_body", "additional_args", "complete_input_dict")
+_PROVIDER_REQUEST_FIELDS_KEPT_FOR_NO_LOG: Final = ("model", "tools", "toolConfig", "tool_choice")
+_HIDDEN_PARAMS_KEPT_FOR_NO_LOG: Final = frozenset(
+    (
+        *StandardLoggingHiddenParams.__annotations__,
+        "custom_llm_provider",
+        "provider_response_model",
+        "litellm_call_id",
+        "_response_ms",
+        "callback_duration_ms",
+    )
+)
+_RAW_PROVIDER_PAYLOAD_HIDDEN_PARAMS: Final = ("original_response", "scaledown_response", "provider_native_response")
+_REQUEST_BODY_FIELDS_REDACTED_FOR_NO_LOG: Final = ("document", "contents", "systemInstruction", "system_instruction")
+_MCP_TOOL_CONTENT_FIELDS: Final = frozenset({"arguments", "result"})
+REDACTED_MCP_TOOL_ERROR: Final = "The MCP tool returned an error"
+KEEP_MCP_TOOL_ARGUMENTS: Final = "keep_mcp_tool_arguments"
+
+
+def keeps_mcp_tool_arguments(dynamic_params: object) -> bool:
+    """Whether the gateway set the flag. StandardCallbackDynamicParams does not declare it, since a key or a team can
+    save every field that type has."""
+    return (_as_mapping(dynamic_params) or {}).get(KEEP_MCP_TOOL_ARGUMENTS) is True
+
+
+def redacted_mcp_tool_call_entry(holder: Mapping[str, object]) -> Mapping[str, object]:
+    """The holder's mcp_tool_call_metadata without the tool's arguments and result, or nothing when it has none."""
+    tool_call: Final = _as_mapping(holder.get("mcp_tool_call_metadata"))
+    if tool_call is None:
+        return {}
+    return {
+        "mcp_tool_call_metadata": {
+            field: value for field, value in tool_call.items() if field not in _MCP_TOOL_CONTENT_FIELDS
+        }
+    }
+
+
+def call_details_for_callbacks(
+    model_call_details: dict[str, object],  # mutable-ok: callbacks take the call details as a dict
+) -> dict[str, object]:  # mutable-ok: callbacks take the call details as a dict
+    """With message logging off, a copy whose MCP tool call has no arguments or result. perform_redaction leaves
+    them on the shared details, because guardrails still read them there after it runs."""
+    tool_call: Final = redacted_mcp_tool_call_entry(model_call_details)
+    if (
+        not tool_call
+        or keeps_mcp_tool_arguments(model_call_details.get("standard_callback_dynamic_params"))
+        or not should_redact_message_logging(model_call_details)
+    ):
+        return model_call_details
+    return {**model_call_details, **tool_call}
+
+
+def redacted_mcp_tool_error(model_call_details: Mapping[str, object]) -> str | None:
+    """What to log in place of the text a failed MCP tool returned, or nothing while message logging is on."""
+    return REDACTED_MCP_TOOL_ERROR if should_redact_message_logging({**model_call_details}) else None
+
+
+def spend_row_litellm_params(
+    litellm_params: Mapping[str, object], call_type: object, dynamic_params: object
+) -> Mapping[str, object]:
+    """The Rust spend row builder redacts a stored request body too, but it does not know an MCP tool call's
+    arguments, which a failed call still has here."""
+    redacts: Final = (
+        call_type == CallTypes.call_mcp_tool.value
+        and not keeps_mcp_tool_arguments(dynamic_params)
+        and should_redact_message_logging(
+            {"litellm_params": litellm_params, "standard_callback_dynamic_params": dynamic_params}
+        )
+    )
+    return redacted_litellm_params(litellm_params, call_type=call_type) if redacts else litellm_params
 
 
 def _redacted_recovered_provider_errors(entries: object, redacted_str: str) -> Sequence[object] | None:
@@ -1007,20 +1180,81 @@ def recovered_provider_errors_for_logging(
     return [{**error, "error_message": REDACTED_BY_LITELLM} for error in errors]
 
 
-def _request_field_redactions(params: Mapping[str, object]) -> Mapping[str, object]:
+def _is_rerank(call_type: object) -> bool:
+    return isinstance(call_type, str) and call_type in _RERANK_CALL_TYPES
+
+
+def _is_search(call_type: object) -> bool:
+    return isinstance(call_type, str) and call_type in _SEARCH_CALL_TYPES
+
+
+def _call_type_request_fields(call_type: object) -> tuple[str, ...]:
+    if _is_rerank(call_type):
+        return _REDACTED_RERANK_REQUEST_FIELDS
+    if _is_search(call_type):
+        return _REDACTED_SEARCH_REQUEST_FIELDS
+    if isinstance(call_type, str) and call_type in _SYSTEMONE_CALL_TYPES:
+        return _REDACTED_SYSTEMONE_REQUEST_FIELDS
+    return ()
+
+
+def _request_field_redactions(params: Mapping[str, object], call_type: object = None) -> Mapping[str, object]:
+    fields: Final = (*_REDACTED_REQUEST_FIELDS, *_call_type_request_fields(call_type))
     return {
-        **{field: REDACTED_BY_LITELLM for field in _REDACTED_REQUEST_FIELDS if params.get(field) is not None},
+        **{field: REDACTED_BY_LITELLM for field in fields if params.get(field) is not None},
         **{
-            field: _with_redacted_request_fields(nested)
+            field: _with_redacted_request_fields(nested, call_type)
             for field in _NESTED_REQUEST_FIELDS
             if (nested := _as_mapping(params.get(field))) is not None
         },
     }
 
 
-def _with_redacted_request_fields(params: Mapping[str, object]) -> Mapping[str, object]:
-    redactions: Final = _request_field_redactions(params)
+def _with_redacted_request_fields(params: Mapping[str, object], call_type: object = None) -> Mapping[str, object]:
+    redactions: Final = _request_field_redactions(params, call_type)
     return {**params, **redactions} if redactions else params
+
+
+def _logged_param_redactions(params: Mapping[str, object], call_type: object) -> Mapping[str, object]:
+    """Request field redactions, plus the proxy request copy some rerank providers keep in their params."""
+    request: Final = _as_mapping(params.get("proxy_server_request")) if _is_rerank(call_type) else None
+    return {
+        **_request_field_redactions(params, call_type),
+        **(
+            {"proxy_server_request": _redacted_proxy_server_request(request, redact_body=True, call_type=call_type)}
+            if request is not None
+            else {}
+        ),
+    }
+
+
+def _raw_rerank_response_redaction(model_call_details: Mapping[str, object], call_type: object) -> Mapping[str, object]:
+    """
+    A rerank provider can echo the documents in its response, and a cache hit logs the cached response
+    with them, so the raw response of a rerank call is redacted whole.
+    """
+    if not _is_rerank(call_type) or model_call_details.get("original_response") is None:
+        return {}
+    return {"original_response": REDACTED_BY_LITELLM}
+
+
+def redacted_request_text_entries(model_call_details: Mapping[str, object]) -> Mapping[str, object]:
+    """The entries of a rerank or search call's model_call_details that carry its request text, redacted."""
+    call_type: Final = model_call_details.get("call_type")
+    if not (_is_rerank(call_type) or _is_search(call_type)):
+        return {}
+    optional_params: Final = _as_mapping(model_call_details.get("optional_params"))
+    return {
+        "messages": [{"role": "user", "content": REDACTED_BY_LITELLM}],
+        "input": "",
+        **_logged_param_redactions(model_call_details, call_type),
+        **_raw_rerank_response_redaction(model_call_details, call_type),
+        **(
+            {"optional_params": {**optional_params, **_logged_param_redactions(optional_params, call_type)}}
+            if optional_params is not None
+            else {}
+        ),
+    }
 
 
 def _redacted_responses_api_response(
@@ -1036,18 +1270,24 @@ def _redacted_responses_api_response(
     return _with_redacted_request_fields(redacted) if redact_instructions else redacted
 
 
-def redacted_standard_logging_payload(payload: Mapping[str, object]) -> Mapping[str, object]:
+def redacted_standard_logging_payload(
+    payload: Mapping[str, object], *, keep_mcp_tool_call: bool = False
+) -> Mapping[str, object]:
     """
     Return a copy of a ``StandardLoggingPayload`` with its messages, response and guardrail
     prompt text redacted.
     """
-    return _redact_standard_logging_object(payload)
+    return _redact_standard_logging_object(payload, keep_mcp_tool_call=keep_mcp_tool_call)
 
 
 def _redact_standard_logging_object(
-    payload: Mapping[str, object], *, redact_shared_fields: bool = True
+    payload: Mapping[str, object],
+    *,
+    redact_shared_fields: bool = True,
+    call_type: object = None,
+    keep_mcp_tool_call: bool = False,
 ) -> dict[str, object]:
-    standard_logging_object: Final = copy.deepcopy(without_classifier_audit(payload))
+    standard_logging_object: Final = _logged_copy(without_classifier_audit(payload))
     redacted_str: Final = REDACTED_BY_LITELLM
 
     if standard_logging_object.get("messages") is not None:
@@ -1059,12 +1299,19 @@ def _redact_standard_logging_object(
         )
     model_parameters: Final = _as_mapping(standard_logging_object.get("model_parameters"))
     if model_parameters is not None and redact_shared_fields:
-        standard_logging_object["model_parameters"] = _with_redacted_request_fields(model_parameters)
+        standard_logging_object["model_parameters"] = _with_redacted_request_fields(
+            model_parameters,
+            call_type if _is_rerank(call_type) or _is_search(call_type) else standard_logging_object.get("call_type"),
+        )
     recovered_errors: Final = _redacted_recovered_provider_errors(
         standard_logging_object.get("recovered_provider_errors"), redacted_str
     )
     if recovered_errors is not None and redact_shared_fields:
         standard_logging_object["recovered_provider_errors"] = recovered_errors
+    metadata: Final = _as_mapping(standard_logging_object.get("metadata")) or {}
+    hides_mcp_tool_call: Final = redact_shared_fields and not keep_mcp_tool_call
+    if hides_mcp_tool_call and (mcp_tool_call := redacted_mcp_tool_call_entry(metadata)):
+        standard_logging_object["metadata"] = {**metadata, **mcp_tool_call}
 
     response: Final = standard_logging_object.get("response")
     if response is not None:
@@ -1131,13 +1378,15 @@ def _redacted_baseline_metadata(metadata: Mapping[str, object]) -> Mapping[str, 
     return {**metadata, "_autorouter_baseline_route": replace(route, request_parameters=None)}
 
 
-def _redacted_proxy_server_request(request: Mapping[str, object], *, redact_body: bool) -> Mapping[str, object]:
+def _redacted_proxy_server_request(
+    request: Mapping[str, object], *, redact_body: bool, call_type: object = None
+) -> Mapping[str, object]:
     """Copy of proxy_server_request; redact_body redacts its body the same way as the top-level request."""
     body: Final = _as_mapping(request.get("body"))
     if not redact_body or body is None:
         return without_classifier_audit(request)
     redacted_body: Final = {**body}
-    perform_redaction(redacted_body, result=None)
+    perform_redaction(redacted_body, result=None, call_type=call_type)
     return {**without_classifier_audit(request), "body": redacted_body}
 
 
@@ -1212,21 +1461,53 @@ def _hidden_params_without_vertex_ai_metadata(metadata: Mapping[str, object]) ->
     return {key: value for key, value in hidden_params.items() if key not in VERTEX_AI_PROVIDER_METADATA_FIELDS}
 
 
-def redacted_litellm_params(params: Mapping[str, object], *, redact_request_body: bool = True) -> dict[str, object]:
+def _hidden_params_without_content(metadata: object) -> Mapping[str, object] | None:
+    hidden_params: Final = _as_mapping((_as_mapping(metadata) or {}).get("hidden_params"))
+    if hidden_params is None:
+        return None
+    return {
+        field: value if field in _HIDDEN_PARAMS_KEPT_FOR_NO_LOG or value is None else REDACTED_BY_LITELLM
+        for field, value in hidden_params.items()
+    }
+
+
+def _redact_hidden_params_content(params: Mapping[str, object]) -> None:
+    """Redact the metadata hidden_params values the standard logging payload leaves out, keeping each dict."""
+    for metadata in (params.get("metadata"), params.get("litellm_metadata")):
+        if (redacted := _hidden_params_without_content(metadata)) is not None and isinstance(metadata, dict):
+            metadata["hidden_params"] = redacted
+
+
+def _redact_raw_provider_payloads_in_hidden_params(response: object) -> None:
+    """Redact the raw provider payloads a logged response copy keeps in its own hidden params."""
+    hidden_params: Final = get_hidden_params(response) or {}
+    for field in _RAW_PROVIDER_PAYLOAD_HIDDEN_PARAMS:
+        if hidden_params.get(field) is not None:
+            set_hidden_param(response, field, REDACTED_BY_LITELLM)
+
+
+def redacted_litellm_params(
+    params: Mapping[str, object], *, redact_request_body: bool = True, call_type: object = None
+) -> dict[str, object]:
     """
     Copy of litellm_params without classifier audit fields or baseline route request parameters.
     redact_request_body also redacts the request instructions and the nested proxy_server_request body.
+    A rerank call_type also redacts the rerank query, documents, and instruction.
     """
     request: Final = _as_mapping(params.get("proxy_server_request"))
     return {
-        **(_with_redacted_request_fields(params) if redact_request_body else params),
+        **(_with_redacted_request_fields(params, call_type) if redact_request_body else params),
         **{
             key: _redacted_baseline_metadata(value)
             for key, value in params.items()
             if key in ("metadata", "litellm_metadata") and isinstance(value, Mapping)
         },
         **(
-            {"proxy_server_request": _redacted_proxy_server_request(request, redact_body=redact_request_body)}
+            {
+                "proxy_server_request": _redacted_proxy_server_request(
+                    request, redact_body=redact_request_body, call_type=call_type
+                )
+            }
             if request is not None
             else {}
         ),
@@ -1234,7 +1515,10 @@ def redacted_litellm_params(params: Mapping[str, object], *, redact_request_body
 
 
 def perform_redaction(
-    model_call_details: dict[str, object], result: object, redact_streaming_responses: bool = True
+    model_call_details: dict[str, object],
+    result: object,
+    redact_streaming_responses: bool = True,
+    call_type: object = None,
 ) -> object:
     """
     Performs the actual redaction on the logging object and result.
@@ -1244,18 +1528,30 @@ def perform_redaction(
     copy via redacted_model_call_details_for_custom_logger instead. It also leaves the shared
     request instructions, guardrail prompt text, proxy request body and hidden provider fields
     as they are, since the spend log and the other callbacks read them.
+
+    call_type names the call when model_call_details is a request body, which carries none itself.
     """
+    request_call_type: Final = call_type if call_type is not None else model_call_details.get("call_type")
+    keeps_arguments: Final = keeps_mcp_tool_arguments(model_call_details.get("standard_callback_dynamic_params"))
     # Redact model_call_details
     params: Final = _as_mapping(model_call_details.get("litellm_params"))
     if params is not None:
         if redact_streaming_responses:
             _redact_hidden_provider_specific_fields(params)
+            if is_redacted_no_log_call(params):
+                _redact_hidden_params_content(params)
         model_call_details["litellm_params"] = _without_vertex_ai_metadata(
-            redacted_litellm_params(params, redact_request_body=redact_streaming_responses)
+            redacted_litellm_params(
+                params,
+                redact_request_body=redact_streaming_responses,
+                call_type=None if keeps_arguments else request_call_type,
+            )
         )
     model_call_details["messages"] = [{"role": "user", "content": REDACTED_BY_LITELLM}]
     model_call_details["prompt"] = ""
     model_call_details["input"] = ""
+    if call_type == CallTypes.call_mcp_tool.value:
+        model_call_details.pop("arguments", None)
     recovered_errors: Final = _redacted_recovered_provider_errors(
         model_call_details.get("recovered_provider_errors"), REDACTED_BY_LITELLM
     )
@@ -1263,16 +1559,38 @@ def perform_redaction(
     if redact_streaming_responses:
         model_call_details.update(
             {
-                **_request_field_redactions(model_call_details),
+                **_logged_param_redactions(model_call_details, request_call_type),
+                **_raw_rerank_response_redaction(model_call_details, request_call_type),
                 **({"recovered_provider_errors": recovered_errors} if recovered_errors is not None else {}),
-                **({"optional_params": _with_redacted_request_fields(optional_params)} if optional_params else {}),
+                **(
+                    {
+                        "optional_params": {
+                            **optional_params,
+                            **_logged_param_redactions(optional_params, request_call_type),
+                        }
+                    }
+                    if optional_params
+                    else {}
+                ),
             }
         )
+        model_call_details.update(_no_log_request_redactions(model_call_details))
+        if redacts_no_log_request(model_call_details):
+            model_call_details.update(
+                {
+                    field: REDACTED_BY_LITELLM
+                    for field in _REQUEST_BODY_FIELDS_REDACTED_FOR_NO_LOG
+                    if model_call_details.get(field) is not None
+                }
+            )
     model_call_details.pop(SERVED_OUTPUT_TEXTS_KEY, None)
     standard_logging_object: Final = model_call_details.get("standard_logging_object")
     if isinstance(standard_logging_object, Mapping):
         model_call_details["standard_logging_object"] = _redact_standard_logging_object(
-            standard_logging_object, redact_shared_fields=redact_streaming_responses
+            standard_logging_object,
+            redact_shared_fields=redact_streaming_responses,
+            call_type=request_call_type,
+            keep_mcp_tool_call=keeps_arguments,
         )
 
     # Redact streaming response
@@ -1300,7 +1618,7 @@ def perform_redaction(
         if not _is_redactable_response(result):
             return {"text": REDACTED_BY_LITELLM}
 
-        _result: Final = copy.deepcopy(result)
+        _result: Final = _logged_copy(result)
         if isinstance(_result, (litellm.ModelResponse, litellm.TextCompletionResponse)):
             if hasattr(_result, "choices") and _result.choices is not None:
                 for choice in _result.choices:
@@ -1308,6 +1626,8 @@ def perform_redaction(
             _redact_prompt_derived_fields(_result)
             _redact_response_hidden_provider_specific_fields(_result)
             _redact_bedrock_guardrail_trace(_result)
+            if params is not None and is_redacted_no_log_call(params):
+                _redact_raw_provider_payloads_in_hidden_params(_result)
         elif isinstance(_result, dict) and "choices" in _result:
             # Handle dict representation of ModelResponse (e.g., from model_dump())
             if _result.get("choices") is not None:
@@ -1337,6 +1657,97 @@ def perform_redaction(
         else:
             return {"text": REDACTED_BY_LITELLM}
         return _result
+
+
+def _provider_request_without_content(provider_request: Mapping[str, object]) -> Mapping[str, object]:
+    """The provider request with every field but the model and the tool fields replaced by the redaction marker."""
+    extra_body: Final = _as_mapping(provider_request.get("extra_body"))
+    return {
+        **{
+            field: value if field in _PROVIDER_REQUEST_FIELDS_KEPT_FOR_NO_LOG else REDACTED_BY_LITELLM
+            for field, value in provider_request.items()
+        },
+        **(
+            {
+                "extra_body": {
+                    field: value if field in _PROVIDER_REQUEST_FIELDS_KEPT_FOR_NO_LOG else REDACTED_BY_LITELLM
+                    for field, value in extra_body.items()
+                }
+            }
+            if extra_body is not None
+            else {}
+        ),
+    }
+
+
+def _no_log_request_redactions(model_call_details: Mapping[str, object]) -> Mapping[str, object]:
+    """The raw provider request and response of a ``"no-log": true`` request that ``no_log_mode: redact`` logs."""
+    if not is_redacted_no_log_call(model_call_details.get("litellm_params")):
+        return {}
+    additional_args: Final = _as_mapping(model_call_details.get("additional_args"))
+    provider_request: Final = (additional_args or {}).get("complete_input_dict")
+    raw_request: Final = _as_mapping(model_call_details.get("raw_request_typed_dict"))
+    raw_request_body: Final = (raw_request or {}).get("raw_request_body")
+    return {
+        **(
+            {"original_response": REDACTED_BY_LITELLM}
+            if model_call_details.get("original_response") is not None
+            else {}
+        ),
+        **(
+            {
+                "additional_args": {
+                    **additional_args,
+                    **(
+                        {"complete_input_dict": _provider_request_without_content(_as_mapping(provider_request) or {})}
+                        if provider_request is not None
+                        else {}
+                    ),
+                    **({"request_str": REDACTED_BY_LITELLM} if additional_args.get("request_str") is not None else {}),
+                }
+            }
+            if additional_args is not None
+            else {}
+        ),
+        **(
+            {
+                "raw_request_typed_dict": {
+                    **raw_request,
+                    "raw_request_body": _provider_request_without_content(_as_mapping(raw_request_body) or {}),
+                }
+            }
+            if raw_request is not None and raw_request_body is not None
+            else {}
+        ),
+    }
+
+
+def redacts_no_log_request(request: Mapping[str, object] | None) -> bool:
+    """Whether ``no_log_mode: redact`` turns this ``"no-log": true`` client request into message redaction."""
+    return (
+        litellm.no_log_mode == "redact"
+        and not litellm.global_disable_no_log_param
+        and request is not None
+        and request.get("no-log") is True
+    )
+
+
+def is_redacted_no_log_call(fields: object) -> bool:
+    """Whether this proxy call is a ``"no-log": true`` request that ``no_log_mode: redact`` logs redacted.
+
+    ``fields`` is the proxy's request data or a call's ``litellm_params``. Both keep the client's request body,
+    with its own ``no-log`` value, under ``proxy_server_request``.
+    """
+    proxy_server_request: Final = as_str_mapping((as_str_mapping(fields) or {}).get("proxy_server_request"))
+    return redacts_no_log_request(as_str_mapping((proxy_server_request or {}).get("body")))
+
+
+def litellm_params_with_redacted_request_body(params: Mapping[str, object]) -> Mapping[str, object]:
+    """Copy of ``litellm_params`` whose ``proxy_server_request`` body is redacted like a logged call's."""
+    request: Final = as_str_mapping(params.get("proxy_server_request"))
+    if request is None:
+        return params
+    return {**params, "proxy_server_request": _redacted_proxy_server_request(request, redact_body=True)}
 
 
 def should_redact_message_logging(model_call_details: dict) -> bool:
@@ -1384,6 +1795,26 @@ def should_redact_message_logging(model_call_details: dict) -> bool:
 
     # Priority 3: Fall back to global setting
     return litellm.turn_off_message_logging is True
+
+
+def mcp_tool_log_settings(request_log: object) -> Mapping[str, bool]:
+    """How a tool call's log follows the request that ran it, and a failed call's spend row the call's own log.
+
+    Opting out of global redaction only keeps the tool's arguments, the rest of its log stays redacted. The gateway
+    puts the request's headers in litellm_metadata on the APIs where metadata is the client's own, else in metadata,
+    where a guardrail can add a litellm_metadata without them."""
+    details: Final = _as_mapping(attribute_or_none(request_log, "model_call_details")) or {}
+    params: Final = _as_mapping(details.get("litellm_params")) or {}
+    litellm_metadata: Final = _as_mapping(params.get("litellm_metadata")) or {}
+    metadata: Final = litellm_metadata if "headers" in litellm_metadata else _as_mapping(params.get("metadata")) or {}
+    headers: Final = {**(_as_mapping(metadata.get("headers")) or {})}
+    redacts: Final = should_redact_message_logging({**details, "litellm_params": {"metadata": {"headers": headers}}})
+    if litellm.turn_off_message_logging is not True:
+        return {"turn_off_message_logging": True} if redacts else {}
+    keeps_arguments: Final = keeps_mcp_tool_arguments(
+        attribute_or_none(request_log, "standard_callback_dynamic_params")
+    )
+    return {KEEP_MCP_TOOL_ARGUMENTS: True} if keeps_arguments or not redacts else {}
 
 
 def redact_message_input_output_from_logging(

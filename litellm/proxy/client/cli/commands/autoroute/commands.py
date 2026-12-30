@@ -3,12 +3,12 @@ import secrets
 import signal
 import threading
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from types import FrameType
 from typing import Final
 
 import click
 import yaml
-from filelock import BaseFileLock
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from ..claude_settings import (
@@ -23,7 +23,13 @@ from ..claude_settings import (
 )
 from ..up import BackupRecord as ClaudeBackupRecord
 from ..up import restore_claude_settings, write_backup
-from ..update import acquire_upgrade_lock, lite_state_dir, upgrade_lock
+from ..update import (
+    acquire_upgrade_lock,
+    lite_state_dir,
+    root_runs_this_lite_for_another_user,
+    root_waits_on_the_users_upgrade_lock,
+    upgrade_lock,
+)
 from .config import AUTOROUTER_MODEL_NAME, master_key_from_config
 from .process import (
     CONFIG_PATH,
@@ -46,6 +52,7 @@ from .process import (
 from .wizard import run_configure_wizard
 
 _GENERATED_CONFIG_ADAPTER: Final = TypeAdapter(dict[str, JsonValue])
+WAITING_FOR_AN_UPGRADE: Final = "Waiting for a lite upgrade to finish before starting the proxy"
 _STOP_SIGNALS: Final = (signal.SIGINT, signal.SIGTERM)
 _TERMINAL_STOP_SIGNALS: Final = tuple(getattr(signal, name) for name in ("SIGHUP", "SIGQUIT") if hasattr(signal, name))
 
@@ -75,12 +82,17 @@ def _interrupt_startup(_signum: int, _frame: FrameType | None) -> None:
     raise KeyboardInterrupt
 
 
-def _wait_out_upgrade() -> BaseFileLock:
+def _wait_out_upgrade() -> ExitStack:
     """Keep the proxy from booting while an upgrade replaces the files it imports, and the next upgrade from
     starting before the proxy is recorded as running"""
+    held: Final = ExitStack()
+    if root_runs_this_lite_for_another_user():
+        held.enter_context(root_waits_on_the_users_upgrade_lock(WAITING_FOR_AN_UPGRADE))
+        return held
     lock: Final = upgrade_lock(lite_state_dir())
-    acquire_upgrade_lock(lock, "Waiting for a lite upgrade to finish before starting the proxy")
-    return lock
+    acquire_upgrade_lock(lock, WAITING_FOR_AN_UPGRADE)
+    held.callback(lock.release)
+    return held
 
 
 def _refuse_when_already_started(port: int) -> None:
@@ -194,7 +206,7 @@ def start(port: int) -> None:
     try:
         _refuse_when_already_started(port)
     except click.ClickException:
-        upgrades_held_off.release()
+        upgrades_held_off.close()
         raise
     _on_stop_signals(_interrupt_startup)
     process: Final = launch_proxy(CONFIG_PATH, port, LOG_PATH)
@@ -231,7 +243,7 @@ def start(port: int) -> None:
         _restore_claude_settings_or_report()
         raise
     finally:
-        upgrades_held_off.release()
+        upgrades_held_off.close()
 
     click.echo(f"litellm: ephemeral auto-router proxy up at {base_url} (pid {process.pid})")
     click.echo("Claude Code sessions started now will route through it. Press Ctrl-C to stop and restore.")

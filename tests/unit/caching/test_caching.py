@@ -272,6 +272,167 @@ def test_semantic_cache_key_isolates_tenants():
     assert key_a != key_team
 
 
+@pytest.mark.parametrize("semantic_cache_scope", ["key", "end_user"])
+@pytest.mark.parametrize(
+    "other_user_id",
+    [
+        pytest.param("aliceuser_api_key_team_id: team-1", id="spells_the_team_field"),
+        pytest.param('alice"user_api_key_team_id: team-1', id="spells_the_team_field_after_a_quote"),
+        pytest.param('alice\\"user_api_key_team_id: team-1', id="spells_the_team_field_after_an_escaped_quote"),
+    ],
+)
+def test_semantic_cache_key_keeps_a_session_keys_user_id_inside_its_own_field(
+    semantic_cache_scope: str, other_user_id: str
+) -> None:
+    cache: Final = _semantic_cache(semantic_cache_scope=semantic_cache_scope)
+
+    def key(user_id: str, team_id: str | None) -> str:
+        session_key: Final = f"jwt-session-{user_id}"
+        return cache.get_cache_key(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": "What color is the sky?"}],
+            metadata={
+                "user_api_key_hash": session_key,
+                "user_api_key": session_key,
+                "user_api_key_user_id": user_id,
+                "user_api_key_team_id": team_id,
+            },
+        )
+
+    assert key(other_user_id, None) != key("alice", "team-1")
+    assert key("alice", "team-1") == key("alice", "team-1")
+
+
+def test_semantic_cache_key_separates_end_users_who_differ_only_by_quotes() -> None:
+    cache: Final = _semantic_cache(semantic_cache_scope="end_user")
+
+    def key(end_user_id: str) -> str:
+        return cache.get_cache_key(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": "What color is the sky?"}],
+            metadata={
+                "user_api_key_hash": "hash-B",
+                "user_api_key": "hash-B",
+                "user_api_key_team_id": "team-1",
+                "user_api_key_end_user_id": end_user_id,
+            },
+        )
+
+    assert key("jwt-session-alice") != key('"jwt-session-alice"')
+
+
+_VIRTUAL_KEY_STAMP: Final = {"user_api_key_hash": "hash-B", "user_api_key": "hash-B", "user_api_key_team_id": "team-1"}
+_JWT_STAMP: Final = {
+    "user_api_key_hash": None,
+    "user_api_key": None,
+    "user_api_key_user_id": "jwt-user",
+    "user_api_key_team_id": "team-1",
+}
+_FORGED_IDENTITY: Final = {"user_api_key": "hash-A", "user_api_key_team_id": "team-1"}
+_FORGED_STAMP: Final = {"user_api_key_hash": "hash-A", **_FORGED_IDENTITY}
+_FORGED_LITELLM_PARAMS: Final = {"litellm_params": {"metadata": _FORGED_STAMP, "litellm_metadata": _FORGED_STAMP}}
+
+
+@pytest.mark.parametrize(
+    "stamped, forged",
+    [
+        pytest.param(
+            {"litellm_metadata": _VIRTUAL_KEY_STAMP},
+            {"metadata": _FORGED_IDENTITY},
+            id="client-metadata-beside-a-litellm_metadata-stamp",
+        ),
+        pytest.param(
+            {"litellm_metadata": _JWT_STAMP},
+            {"metadata": _FORGED_IDENTITY},
+            id="client-metadata-beside-a-jwt-stamp",
+        ),
+        pytest.param({"metadata": _JWT_STAMP}, _FORGED_LITELLM_PARAMS, id="jwt-stamp-in-metadata"),
+        pytest.param({"litellm_metadata": _JWT_STAMP}, _FORGED_LITELLM_PARAMS, id="jwt-stamp-in-litellm_metadata"),
+    ],
+)
+def test_semantic_cache_scope_comes_only_from_the_proxy_stamp(
+    stamped: dict[str, dict[str, object]], forged: dict[str, object]
+):
+    messages: Final = [{"role": "user", "content": "What color is the sky?"}]
+    cache: Final = _semantic_cache()
+
+    def key(request: Mapping[str, object]) -> str:
+        return cache.get_cache_key(model="gpt-4o-mini", messages=messages, **copy.deepcopy(dict(request)))
+
+    own_key: Final = key(stamped)
+
+    assert key({**forged, **stamped}) == own_key
+    assert own_key != key({"metadata": _FORGED_IDENTITY})
+
+
+@pytest.mark.parametrize(
+    "request_metadata, same_scope_as",
+    [
+        pytest.param(
+            {"metadata": {"user_api_key": "tenant-1"}, "litellm_metadata": {"user_api_key": "tenant-2"}},
+            {"metadata": {"user_api_key": "tenant-1"}},
+            id="both-fields-set",
+        ),
+        pytest.param(
+            {"metadata": {"user_api_key_team_id": "team-x"}, "litellm_metadata": {"user_api_key": None}},
+            {"metadata": {"user_api_key_team_id": "team-x"}},
+            id="fields-split-across-both",
+        ),
+    ],
+)
+def test_semantic_cache_scope_without_a_proxy_stamp_reads_metadata_first_field_by_field(
+    request_metadata: dict[str, dict[str, object]], same_scope_as: dict[str, dict[str, object]]
+):
+    messages: Final = [{"role": "user", "content": "What color is the sky?"}]
+    cache: Final = _semantic_cache()
+
+    def key(request: Mapping[str, object]) -> str:
+        return cache.get_cache_key(model="gpt-4o-mini", messages=messages, **copy.deepcopy(dict(request)))
+
+    assert key(request_metadata) == key(same_scope_as)
+
+
+@pytest.mark.parametrize(
+    "request_metadata, same_scope_as",
+    [
+        pytest.param(
+            {
+                "metadata": {"user_api_key_hash": "hash-1"},
+                "litellm_metadata": {"user_api_key": "tenant-1", "user_api_key_team_id": "team-1"},
+            },
+            {"metadata": {"user_api_key": "tenant-1", "user_api_key_team_id": "team-1"}},
+            id="identity-beside-a-stamp-without-it",
+        ),
+        pytest.param(
+            {
+                "metadata": {"user_api_key_hash": "hash-3", "user_api_key": "tenant-3"},
+                "litellm_metadata": {"user_api_key_team_id": "team-y"},
+            },
+            {"metadata": {"user_api_key": "tenant-3", "user_api_key_team_id": "team-y"}},
+            id="team-beside-a-stamp-without-one",
+        ),
+        pytest.param(
+            {
+                "metadata": {"user_api_key_hash": "hash-3", "user_api_key": "tenant-3"},
+                "litellm_params": {"metadata": {"user_api_key_team_id": "team-y"}},
+            },
+            {"metadata": {"user_api_key": "tenant-3"}},
+            id="never-from-a-litellm_params-copy",
+        ),
+    ],
+)
+def test_semantic_cache_scope_fills_fields_a_stamp_lacks_from_the_request_metadata(
+    request_metadata: dict[str, dict[str, object]], same_scope_as: dict[str, dict[str, object]]
+):
+    messages: Final = [{"role": "user", "content": "What color is the sky?"}]
+    cache: Final = _semantic_cache()
+
+    def key(request: Mapping[str, object]) -> str:
+        return cache.get_cache_key(model="gpt-4o-mini", messages=messages, **copy.deepcopy(dict(request)))
+
+    assert key(request_metadata) == key(same_scope_as)
+
+
 _SEMANTICALLY_IDENTICAL_PROMPTS = (
     [{"role": "user", "content": "What color is the sky?"}],
     [{"role": "user", "content": "Tell me the colour of the daytime sky."}],
@@ -3267,6 +3428,29 @@ async def test_local_response_cache_refresh_without_usable_request_ttl_keeps_liv
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("litellm_params", [{}, {"preset_cache_key": "key-of-the-whole-batch"}])
+async def test_multi_input_embedding_with_litellm_params_caches_each_input_under_its_own_key(
+    litellm_params: dict[str, object],
+) -> None:
+    cache: Final = Cache(type="local")
+    inputs: Final = ["alpha cat", "beta dog", "gamma fish"]
+    response: Final = EmbeddingResponse(
+        model="text-embedding-3-small",
+        data=[Embedding(embedding=[float(i)], index=i, object="embedding") for i in range(len(inputs))],
+        usage=Usage(prompt_tokens=6, completion_tokens=0, total_tokens=6),
+    )
+
+    await cache.async_add_cache_pipeline(
+        response, model="text-embedding-3-small", input=inputs, litellm_params=litellm_params
+    )
+
+    cached: Final = [
+        await cache.async_get_cache(model="text-embedding-3-small", input=text, litellm_params={}) for text in inputs
+    ]
+    assert [entry and entry["embedding"] for entry in cached] == [[0.0], [1.0], [2.0]]
+
+
+@pytest.mark.asyncio
 async def test_local_embedding_cache_refresh_restarts_entry_lifetime_from_request_ttl() -> None:
     clock: Final = _ManualClock(1_000_000.0)
     cache: Final = Cache(type="local")
@@ -3420,3 +3604,16 @@ def test_a_sync_cache_hit_returns_the_same_body_and_keeps_the_recorded_model_pre
     assert prefixed.model_dump() == unprefixed.model_dump()
     assert prefixed._hidden_params.get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM) == "databricks/"
     assert LITELLM_MODEL_PREFIX_HIDDEN_PARAM not in unprefixed._hidden_params
+
+
+def test_responses_cache_key_differs_when_only_the_storage_routing_key_differs():
+    cache: Final = Cache()
+
+    def key_for(routing_key: str) -> str:
+        return cache.get_cache_key(
+            model="gpt-4.1-mini", input="hi", store=True, storage_routing={"routing_key": routing_key}
+        )
+
+    assert key_for("tenant-a") == key_for("tenant-a")
+    assert key_for("tenant-a") != key_for("tenant-b")
+    assert key_for("tenant-a") != cache.get_cache_key(model="gpt-4.1-mini", input="hi", store=True)

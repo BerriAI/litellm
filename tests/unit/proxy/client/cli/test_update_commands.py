@@ -1,3 +1,4 @@
+import errno
 import importlib.util
 import os
 import signal
@@ -8,10 +9,11 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Barrier, Event
 from types import MappingProxyType
-from typing import Final
+from typing import Final, NoReturn
 
 import click
 import pytest
@@ -26,15 +28,19 @@ from litellm.proxy.client.cli.commands.update import (
     UpdateState,
     acquire_upgrade_lock,
     background_update,
-    latest_stable_version,
+    newest_release_uploaded_before,
+    no_upgrade_meanwhile,
     notify_and_schedule_update,
     read_state,
     root_runs_another_users_lite,
+    root_waits_on_the_users_upgrade_lock,
     run_quietly,
     schedule_update_check,
+    spawn_background_update,
     update_state_path,
     upgrade_command,
     upgrade_lock,
+    uv_tool_lock,
     write_state,
 )
 
@@ -48,6 +54,9 @@ EDITABLE: Final = '[tool]\nrequirements = [{ name = "litellm", editable = "/src/
 PROXY: Final = '[tool]\nrequirements = [{ name = "litellm", extras = ["proxy"] }]\n'
 UV: Final = "/opt/uv/bin/uv"
 UPGRADE: Final = (UV, "tool", "upgrade", "litellm")
+NOW_UTC: Final = datetime.fromtimestamp(NOW, timezone.utc)
+THREE_DAYS_BEFORE_NOW: Final = NOW_UTC - timedelta(days=3)
+UPGRADE_TO_1_111_0: Final = (*UPGRADE, "--upgrade-package", "litellm==1.111.0")
 NO_BYTECODE: Final[Mapping[str, str]] = MappingProxyType({"PYTHONDONTWRITEBYTECODE": "1"})
 
 
@@ -116,10 +125,11 @@ def _background(
         auto_update=auto_update,
         proxy_running=proxy_running,
         environ=environ,
-        installed="1.110.0",
-        fetch_latest=lambda: latest,
+        installed=lambda: "1.110.0",
+        fetch_latest=lambda cutoff: latest,
         run=run,
         which=_which_uv,
+        now=lambda: NOW_UTC,
     )
     return ran, read_state(state_path)
 
@@ -154,7 +164,7 @@ def test_lite_never_upgrades_itself_on_windows(tmp_path: Path, platform: str, ex
 
 def test_background_update_upgrades_an_unpinned_uv_tool_to_a_newer_release(tmp_path: Path):
     ran, state = _background(tmp_path)
-    assert ran == [UPGRADE]
+    assert ran == [UPGRADE_TO_1_111_0]
     assert state.latest_version == "1.111.0"
 
 
@@ -168,7 +178,7 @@ def _installed_module(prefix: Path) -> Path:
 def _bytecode_after_upgrade(tmp_path: Path, environ: Mapping[str, str]) -> bool:
     module: Final = _installed_module(tmp_path)
     ran, _state = _background(tmp_path, environ=environ)
-    assert ran[0] == UPGRADE
+    assert ran[0] == UPGRADE_TO_1_111_0
     for command in ran[1:]:
         subprocess.run(command, check=True)
     return Path(importlib.util.cache_from_source(str(module))).exists()
@@ -183,7 +193,7 @@ def test_the_upgrade_writes_no_bytecode_for_a_user_who_turned_bytecode_off(tmp_p
 
 
 def test_a_failed_upgrade_writes_no_bytecode(tmp_path: Path):
-    assert _background(tmp_path, environ={}, returncode=1)[0] == [UPGRADE]
+    assert _background(tmp_path, environ={}, returncode=1)[0] == [UPGRADE_TO_1_111_0]
 
 
 def test_an_upgrade_step_that_outlives_its_time_limit_is_stopped_and_counts_as_failed():
@@ -240,8 +250,8 @@ def test_the_background_upgrade_lets_uv_finish_however_long_it_takes(tmp_path: P
         auto_update=True,
         proxy_running=lambda: False,
         environ={**NO_BYTECODE, "PATH": os.environ["PATH"]},
-        installed="1.110.0",
-        fetch_latest=lambda: "1.111.0",
+        installed=lambda: "1.110.0",
+        fetch_latest=lambda cutoff: "1.111.0",
         which=lambda name: str(slow_uv) if name == "uv" else None,
         compile_timeout=0.5,
     )
@@ -253,9 +263,9 @@ def test_background_update_leaves_the_install_alone_without_a_newer_release(tmp_
     assert _background(tmp_path, latest=latest)[0] == []
 
 
-def test_background_update_lets_uv_decide_when_pypi_cannot_be_reached(tmp_path: Path):
+def test_the_background_upgrade_installs_nothing_when_pypi_cannot_say_how_old_a_release_is(tmp_path: Path):
     ran, state = _background(tmp_path, latest=None)
-    assert ran == [UPGRADE]
+    assert ran == []
     assert state.latest_version is None
 
 
@@ -279,8 +289,8 @@ def test_lite_waits_on_the_lock_the_background_upgrade_holds_while_uv_runs_and_t
         auto_update=True,
         proxy_running=lambda: False,
         environ={},
-        installed="1.110.0",
-        fetch_latest=lambda: "1.111.0",
+        installed=lambda: "1.110.0",
+        fetch_latest=lambda cutoff: "1.111.0",
         run=run,
         which=_which_uv,
     )
@@ -310,13 +320,29 @@ def test_the_upgrade_looks_for_an_autoroute_proxy_only_while_holding_the_lock_au
 
     ran, _state = _background(tmp_path, proxy_running=proxy_running)
     assert held_while_checking == [True]
-    assert ran == [UPGRADE]
+    assert ran == [UPGRADE_TO_1_111_0]
 
 
 def test_auto_update_turned_off_still_records_the_latest_release_but_does_not_upgrade(tmp_path: Path):
     ran, state = _background(tmp_path, auto_update=False)
     assert ran == []
     assert state.latest_version == "1.111.0"
+
+
+def _a_folder_where_flock_fails_with(monkeypatch: pytest.MonkeyPatch, code: int) -> None:
+    import fcntl
+
+    def flock(fd: int, operation: int) -> NoReturn:
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(fcntl, "flock", flock)
+
+
+def test_a_launch_still_starts_on_a_folder_that_cannot_flock_the_daily_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _a_folder_where_flock_fails_with(monkeypatch, errno.ENOSYS)
+    assert _launch(tmp_path / "update_check.json") == (0, [])
 
 
 def test_first_interactive_launch_starts_one_check_and_the_next_waits_a_day(tmp_path: Path):
@@ -484,16 +510,440 @@ def test_lite_runs_when_started_with_its_stdin_or_stderr_closed(closed_stream: s
     assert capsys.readouterr().out == "(no config set)\n"
 
 
+FOUR_DAYS_AGO: Final = NOW_UTC - timedelta(days=4)
+TWO_DAYS_AGO: Final = NOW_UTC - timedelta(days=2)
+
+
+def _index(*files: tuple[str, datetime, bool | str]) -> Mapping[str, object]:
+    return {
+        "files": [
+            {"filename": name, "upload-time": uploaded.isoformat(), "yanked": yanked}
+            for name, uploaded, yanked in files
+        ]
+    }
+
+
 @pytest.mark.parametrize(
-    ("project", "expected"),
+    ("index", "expected"),
     [
-        ({"info": {"version": "1.111.1", "yanked": False}}, "1.111.1"),
-        ({"info": {"version": "1.111.1", "yanked": True}}, None),
+        (_index(("litellm-1.111.0.tar.gz", FOUR_DAYS_AGO, False)), "1.111.0"),
+        (
+            _index(("litellm-1.111.0.tar.gz", FOUR_DAYS_AGO, False), ("litellm-1.111.1.tar.gz", TWO_DAYS_AGO, False)),
+            "1.111.0",
+        ),
+        (
+            _index(
+                ("litellm-1.111.0.tar.gz", FOUR_DAYS_AGO, False),
+                ("litellm-1.111.1.tar.gz", FOUR_DAYS_AGO, False),
+                ("litellm-1.111.1-py3-none-any.whl", TWO_DAYS_AGO, False),
+            ),
+            "1.111.0",
+        ),
+        (
+            _index(("litellm-1.111.0.tar.gz", FOUR_DAYS_AGO, False), ("litellm-1.111.1.tar.gz", FOUR_DAYS_AGO, "bad")),
+            "1.111.0",
+        ),
+        (
+            _index(("litellm-1.111.0.tar.gz", FOUR_DAYS_AGO, False), ("litellm-1.112.0rc1.tar.gz", FOUR_DAYS_AGO, False)),
+            "1.111.0",
+        ),
+        (
+            _index(("litellm-1.110.9.tar.gz", FOUR_DAYS_AGO, False), ("litellm-1.110.10.tar.gz", FOUR_DAYS_AGO, False)),
+            "1.110.10",
+        ),
+        (_index(("litellm-1.111.1.tar.gz", TWO_DAYS_AGO, False), ("litellm.exe", FOUR_DAYS_AGO, False)), None),
         ({"message": "Not Found"}, None),
     ],
 )
-def test_latest_stable_version_skips_yanked_and_malformed_projects(project: dict[str, object], expected: str | None):
-    assert latest_stable_version(project) == expected
+def test_lite_only_takes_a_stable_unyanked_release_once_all_its_files_are_three_days_on_pypi(
+    index: Mapping[str, object], expected: str | None
+):
+    assert newest_release_uploaded_before(index, THREE_DAYS_BEFORE_NOW) == expected
+
+
+def test_the_background_upgrade_installs_exactly_the_newest_release_three_days_on_pypi(tmp_path: Path):
+    asked: Final[list[datetime]] = []
+    ran: Final[list[tuple[str, ...]]] = []
+
+    def newest_release(cutoff: datetime) -> str:
+        asked.append(cutoff)
+        return "1.111.0"
+
+    def run(command: tuple[str, ...], env: Mapping[str, str], cwd: Path, timeout: float | None) -> int:
+        ran.append(command)
+        return 0
+
+    background_update(
+        state_path=tmp_path / "state" / "update_check.json",
+        prefix=_tool_env(tmp_path, UNPINNED),
+        auto_update=True,
+        proxy_running=lambda: False,
+        environ=NO_BYTECODE,
+        installed=lambda: "1.110.0",
+        fetch_latest=newest_release,
+        run=run,
+        which=_which_uv,
+        now=lambda: NOW_UTC,
+    )
+    assert asked == [THREE_DAYS_BEFORE_NOW]
+    assert ran == [UPGRADE_TO_1_111_0]
+
+
+def test_the_background_upgrade_never_moves_back_an_install_that_lite_update_upgraded_while_it_waited(tmp_path: Path):
+    installed_before_and_after_the_wait: Final = iter(("1.110.0", "1.112.0"))
+    ran: Final[list[tuple[str, ...]]] = []
+
+    def run(command: tuple[str, ...], env: Mapping[str, str], cwd: Path, timeout: float | None) -> int:
+        ran.append(command)
+        return 0
+
+    background_update(
+        state_path=tmp_path / "state" / "update_check.json",
+        prefix=_tool_env(tmp_path, UNPINNED),
+        auto_update=True,
+        proxy_running=lambda: False,
+        environ=NO_BYTECODE,
+        installed=lambda: next(installed_before_and_after_the_wait),
+        fetch_latest=lambda cutoff: "1.111.0",
+        run=run,
+        which=_which_uv,
+        now=lambda: NOW_UTC,
+    )
+    assert ran == []
+
+
+def _background_while_uv_holds_the_tool_folder(tmp_path: Path, uv_run: Callable[[list[str]], bool]) -> list[tuple[str, ...]]:
+    installed_now: Final = ["1.110.0"]
+    ran: Final[list[tuple[str, ...]]] = []
+
+    @contextmanager
+    def tool_lock(prefix: Path) -> Iterator[bool]:
+        yield uv_run(installed_now)
+
+    def run(command: tuple[str, ...], env: Mapping[str, str], cwd: Path, timeout: float | None) -> int:
+        ran.append(command)
+        return 0
+
+    background_update(
+        state_path=tmp_path / "state" / "update_check.json",
+        prefix=_tool_env(tmp_path, UNPINNED),
+        auto_update=True,
+        proxy_running=lambda: False,
+        environ=NO_BYTECODE,
+        installed=lambda: installed_now[0],
+        fetch_latest=lambda cutoff: "1.111.0",
+        run=run,
+        which=_which_uv,
+        now=lambda: NOW_UTC,
+        tool_lock=tool_lock,
+    )
+    return ran
+
+
+def _users_uv_upgrade_finishes_on_1_112_0(installed_now: list[str]) -> bool:
+    installed_now[0] = "1.112.0"
+    return True
+
+
+def _users_uv_upgrade_outlives_the_wait(installed_now: list[str]) -> bool:
+    return False
+
+
+@pytest.mark.parametrize("uv_run", [_users_uv_upgrade_finishes_on_1_112_0, _users_uv_upgrade_outlives_the_wait])
+def test_the_background_upgrade_waits_for_the_users_own_uv_run_and_never_moves_its_install_back(
+    tmp_path: Path, uv_run: Callable[[list[str]], bool]
+):
+    assert _background_while_uv_holds_the_tool_folder(tmp_path, uv_run) == []
+
+
+def test_the_background_upgrade_still_upgrades_once_a_uv_run_on_the_tool_folder_leaves_it_behind(tmp_path: Path):
+    assert _background_while_uv_holds_the_tool_folder(tmp_path, lambda installed_now: True) == [UPGRADE_TO_1_111_0]
+
+
+def test_the_background_upgrade_starts_uv_as_soon_as_uvs_lock_frees_with_its_own_checks_done_before(tmp_path: Path):
+    events: Final[list[str]] = []
+
+    @contextmanager
+    def tool_lock(prefix: Path) -> Iterator[bool]:
+        events.append("uv's lock taken")
+        yield True
+        events.append("uv's lock released")
+
+    def proxy_running() -> bool:
+        events.append("autoroute proxy checked")
+        return False
+
+    def run(command: tuple[str, ...], env: Mapping[str, str], cwd: Path, timeout: float | None) -> int:
+        events.append("uv started")
+        return 1
+
+    background_update(
+        state_path=tmp_path / "state" / "update_check.json",
+        prefix=_tool_env(tmp_path, UNPINNED),
+        auto_update=True,
+        proxy_running=proxy_running,
+        environ=NO_BYTECODE,
+        installed=lambda: "1.110.0",
+        fetch_latest=lambda cutoff: "1.111.0",
+        run=run,
+        which=_which_uv,
+        now=lambda: NOW_UTC,
+        tool_lock=tool_lock,
+    )
+    assert events == ["autoroute proxy checked", "uv's lock taken", "uv's lock released", "uv started"]
+
+
+def _tool_folder_with_uvs_lock(tmp_path: Path) -> Path:
+    install: Final = tmp_path / "tools" / "litellm"
+    install.mkdir(parents=True)
+    lock_file: Final = install.parent / ".lock"
+    lock_file.touch()
+    lock_file.chmod(0o666)
+    return install
+
+
+def test_lite_waits_while_uv_holds_its_tool_folder_lock(tmp_path: Path):
+    import fcntl
+
+    install: Final = _tool_folder_with_uvs_lock(tmp_path)
+    with open(install.parent / ".lock", "rb") as held_by_uv:
+        fcntl.flock(held_by_uv, fcntl.LOCK_EX)
+        with uv_tool_lock(install, timeout=0) as idle:
+            assert idle is False
+    with uv_tool_lock(install, timeout=0) as idle:
+        assert idle is True
+
+
+def test_lite_leaves_uvs_tool_folder_lock_as_uv_made_it(tmp_path: Path):
+    install: Final = _tool_folder_with_uvs_lock(tmp_path)
+    with uv_tool_lock(install, timeout=0):
+        pass
+    assert (install.parent / ".lock").stat().st_mode & 0o777 == 0o666
+
+
+def test_lite_never_creates_uvs_tool_folder_lock(tmp_path: Path):
+    install: Final = tmp_path / "tools" / "litellm"
+    install.mkdir(parents=True)
+    with uv_tool_lock(install, timeout=0) as idle:
+        assert idle is True
+    assert not (install.parent / ".lock").exists()
+
+
+@pytest.mark.parametrize("state_dir", ["local", "LOCAL_ABSOLUTE"])
+def test_the_background_updater_keeps_the_folder_lite_local_records_its_proxies_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state_dir: str
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LITELLM_LOCAL_STATE_DIR", str(tmp_path / "local") if state_dir == "LOCAL_ABSOLUTE" else state_dir)
+    monkeypatch.setenv("LITELLM_PROXY_API_KEY", "proxy-key")
+    environments: Final[list[Mapping[str, str]]] = []
+
+    def popen(command: tuple[str, ...], **kwargs: Mapping[str, str]) -> None:
+        environments.append(kwargs["env"])
+
+    spawn_background_update(tmp_path / "elsewhere", popen=popen)
+    assert environments[0]["LITELLM_LOCAL_STATE_DIR"] == str((tmp_path / "local").resolve())
+    assert "LITELLM_PROXY_API_KEY" not in environments[0]
+
+
+def test_a_proxy_start_goes_on_without_the_upgrade_lock_where_lite_cannot_take_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".litellm" / "upgrade.lock").mkdir(parents=True)
+    started: Final[list[bool]] = []
+    with no_upgrade_meanwhile("Waiting", root_for_another_user=lambda: False):
+        started.append(True)
+    assert started == [True]
+
+
+def test_a_proxy_start_by_root_for_another_user_leaves_no_root_owned_upgrade_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    started: Final[list[bool]] = []
+    with no_upgrade_meanwhile("Waiting", root_for_another_user=lambda: True):
+        started.append(True)
+    assert started == [True]
+    assert not (tmp_path / ".litellm").exists()
+
+
+def test_a_proxy_start_by_root_for_another_user_still_waits_out_that_users_running_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    lock_file: Final = tmp_path / ".litellm" / "upgrade.lock"
+    lock_file.parent.mkdir(mode=0o700)
+    with FileLock(str(lock_file)):
+        with pytest.raises(click.ClickException, match="still going"):
+            with no_upgrade_meanwhile("Waiting", root_for_another_user=lambda: True, timeout=0):
+                pytest.fail("the proxy started while the user's upgrade held the lock")
+
+
+class _LockOnAFolderWithoutFlock(FileLock):
+    def acquire(self, timeout: float | None = None, poll_interval: float = 0.05, **kwargs: object) -> NoReturn:
+        raise NotImplementedError("FileSystem does not appear to support flock")
+
+
+def test_a_proxy_start_goes_on_without_the_upgrade_lock_on_a_folder_that_cannot_flock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    started: Final[list[bool]] = []
+    with no_upgrade_meanwhile(
+        "Waiting",
+        root_for_another_user=lambda: False,
+        make_lock=lambda state_dir, timeout: _LockOnAFolderWithoutFlock(str(tmp_path / "upgrade.lock")),
+    ):
+        started.append(True)
+    assert started == [True]
+
+
+def test_lite_update_goes_on_without_the_upgrade_lock_on_a_folder_that_cannot_flock(tmp_path: Path):
+    upgraded: Final[list[bool]] = []
+    acquire_upgrade_lock(_LockOnAFolderWithoutFlock(str(tmp_path / "upgrade.lock")), "Waiting")
+    upgraded.append(True)
+    assert upgraded == [True]
+
+
+def _lock_failing_with(lock_file: Path, code: int) -> FileLock:
+    class _LockFailingWith(FileLock):
+        def acquire(self, timeout: float | None = None, poll_interval: float = 0.05, **kwargs: object) -> NoReturn:
+            raise OSError(code, os.strerror(code))
+
+    return _LockFailingWith(str(lock_file))
+
+
+@pytest.mark.parametrize(
+    "code", sorted({errno.ENOSYS, errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOTSUP}), ids=errno.errorcode.get
+)
+def test_lite_update_goes_on_where_flock_is_unsupported(tmp_path: Path, code: int):
+    upgraded: Final[list[bool]] = []
+    acquire_upgrade_lock(_lock_failing_with(tmp_path / "upgrade.lock", code), "Waiting")
+    upgraded.append(True)
+    assert upgraded == [True]
+
+
+def test_lite_update_points_at_a_lock_file_it_cannot_open(tmp_path: Path):
+    with pytest.raises(click.ClickException, match="sudo rm"):
+        acquire_upgrade_lock(_lock_failing_with(tmp_path / "upgrade.lock", errno.EACCES), "Waiting")
+
+
+def test_a_lock_file_left_on_a_folder_without_flock_never_makes_lite_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".litellm").mkdir(mode=0o700)
+    (tmp_path / ".litellm" / "upgrade.lock").touch(mode=0o600)
+    _a_folder_where_flock_fails_with(monkeypatch, errno.ENOSYS)
+    started: Final[list[str]] = []
+    with no_upgrade_meanwhile("Waiting", root_for_another_user=lambda: False, timeout=1):
+        started.append("proxy")
+    acquire_upgrade_lock(upgrade_lock(tmp_path / ".litellm", timeout=1), "Waiting")
+    started.append("lite update")
+    assert started == ["proxy", "lite update"]
+
+
+def test_a_proxy_start_by_root_for_another_user_leaves_their_lite_folder_and_lock_as_they_were(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    folder: Final = tmp_path / ".litellm"
+    folder.mkdir(mode=0o755)
+    folder.chmod(0o755)
+    (folder / "upgrade.lock").write_text("theirs\n", encoding="utf-8")
+    (folder / "upgrade.lock").chmod(0o644)
+    with no_upgrade_meanwhile("Waiting", root_for_another_user=lambda: True, timeout=0):
+        pass
+    assert folder.stat().st_mode & 0o777 == 0o755
+    assert (folder / "upgrade.lock").stat().st_mode & 0o777 == 0o644
+    assert (folder / "upgrade.lock").read_text(encoding="utf-8") == "theirs\n"
+
+
+def test_a_proxy_start_by_root_never_locks_what_a_link_in_the_users_folder_points_at(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import fcntl
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    elsewhere: Final = tmp_path / "elsewhere"
+    elsewhere.write_text("keep\n", encoding="utf-8")
+    elsewhere.chmod(0o644)
+    (tmp_path / "home" / ".litellm").mkdir(parents=True, mode=0o700)
+    (tmp_path / "home" / ".litellm" / "upgrade.lock").symlink_to(elsewhere)
+    started: Final[list[bool]] = []
+    with open(elsewhere, "rb") as held_elsewhere:
+        fcntl.flock(held_elsewhere, fcntl.LOCK_EX)
+        with no_upgrade_meanwhile("Waiting", root_for_another_user=lambda: True, timeout=0):
+            started.append(True)
+    assert started == [True]
+    assert elsewhere.read_text(encoding="utf-8") == "keep\n"
+    assert elsewhere.stat().st_mode & 0o777 == 0o644
+
+
+def test_a_proxy_start_by_root_for_another_user_creates_no_upgrade_lock_in_their_existing_lite_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".litellm").mkdir(mode=0o700)
+    with no_upgrade_meanwhile("Waiting", root_for_another_user=lambda: True, timeout=0):
+        pass
+    assert list((tmp_path / ".litellm").iterdir()) == []
+
+
+def _users_lock(home: Path, content: str) -> Path:
+    lock_file: Final = home / ".litellm" / "upgrade.lock"
+    lock_file.parent.mkdir(mode=0o700)
+    lock_file.write_text(content, encoding="utf-8")
+    return lock_file
+
+
+def test_root_waits_like_the_users_own_lite_where_flock_reports_their_lock_held_with_eacces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _users_lock(tmp_path, "")
+    _a_folder_where_flock_fails_with(monkeypatch, errno.EACCES)
+    with pytest.raises(click.ClickException, match="still going"):
+        with root_waits_on_the_users_upgrade_lock("Waiting", timeout=0):
+            pytest.fail("root's proxy started while the user's upgrade held the lock")
+
+
+@pytest.mark.parametrize("content", ["", "left by an earlier lite\n"], ids=["empty", "with content"])
+def test_root_goes_on_where_the_users_lock_cannot_be_locked_at_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _users_lock(tmp_path, content)
+    _a_folder_where_flock_fails_with(monkeypatch, errno.ENOSYS)
+    started: Final[list[bool]] = []
+    with root_waits_on_the_users_upgrade_lock("Waiting", timeout=0):
+        started.append(True)
+    assert started == [True]
+
+
+def test_the_background_upgrade_goes_on_at_once_where_uvs_folder_lock_fails_with_eacces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    install: Final = _tool_folder_with_uvs_lock(tmp_path)
+    _a_folder_where_flock_fails_with(monkeypatch, errno.EACCES)
+    with uv_tool_lock(install, timeout=30) as idle:
+        assert idle is True
+
+
+def test_lite_update_takes_the_newest_release_at_once_with_no_age_limit_or_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    arguments: Final = tmp_path / "arguments"
+    uv: Final = tmp_path / ".local" / "bin" / "uv"
+    uv.parent.mkdir(parents=True)
+    uv.write_text(f'#!/bin/sh\necho "$@" > {arguments}\n', encoding="utf-8")
+    uv.chmod(0o755)
+    monkeypatch.setattr("sys.prefix", str(_tool_env(tmp_path, UNPINNED)))
+    (tmp_path / ".litellm").mkdir(mode=0o700)
+    result: Final = CliRunner().invoke(cli, ["update"], env={"HOME": str(tmp_path), "PATH": str(tmp_path / "empty")})
+    assert result.exit_code == 0, result.output
+    assert arguments.read_text() == "tool upgrade litellm\n"
 
 
 def test_lite_update_refuses_to_touch_an_install_it_does_not_own(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -673,7 +1123,7 @@ def test_the_daily_upgrade_never_starts_while_a_folder_in_the_install_belongs_to
 @pytest.mark.skipif(RUNS_AS_ROOT, reason="root can change every folder")
 def test_a_folder_outside_the_install_that_the_user_cannot_change_never_stops_the_daily_upgrade(tmp_path: Path):
     (tmp_path / "lib64").symlink_to("/")
-    assert _background(tmp_path)[0] == [UPGRADE]
+    assert _background(tmp_path)[0] == [UPGRADE_TO_1_111_0]
 
 
 @pytest.mark.skipif(RUNS_AS_ROOT, reason="root can change every folder")
@@ -738,8 +1188,8 @@ def test_background_update_upgrades_the_install_lite_runs_from_without_the_proxy
             "UV_TOOL_BIN_DIR": str(tmp_path / "other-bin"),
             "LITELLM_PROXY_API_KEY": "key",
         },
-        installed="1.110.0",
-        fetch_latest=lambda: "1.111.0",
+        installed=lambda: "1.110.0",
+        fetch_latest=lambda cutoff: "1.111.0",
         run=run,
         which=_which_uv,
     )

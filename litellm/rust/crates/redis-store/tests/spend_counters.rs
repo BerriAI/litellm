@@ -285,6 +285,51 @@ async fn set_max_only_ever_raises_a_counter(
     );
 }
 
+/// A pod on a release before the escaped member key counts a member under the unescaped key, so
+/// during a rolling upgrade both pods must add to that one Redis counter.
+#[rstest]
+#[case::colon("idp:group")]
+#[case::percent("a%3Ab")]
+#[tokio::test]
+async fn a_team_member_counter_is_shared_with_pods_that_write_the_unescaped_key(
+    #[case] team_id: &str,
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let raw = connect(&deployment);
+    let store = store(Some(connect(&deployment)));
+    let member = SpendCounter::TeamMember {
+        user_id: "u".to_owned(),
+        team_id: team_id.to_owned(),
+    };
+    let older_pods_key = format!("spend:team_member:u:{team_id}");
+    raw.send(commands::set(&older_pods_key, "2.0", TTL))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.read(&member).await.unwrap(),
+        Reading::Redis(Some(Number::Float(2.0)))
+    );
+    assert_eq!(
+        store.increment(&member, Number::Float(0.5)).await.unwrap(),
+        Number::Float(2.5)
+    );
+    assert_eq!(
+        raw.send(commands::get::<String>(&older_pods_key))
+            .await
+            .unwrap(),
+        Some("2.5".to_owned())
+    );
+    assert_eq!(
+        raw.send(commands::get::<String>(&member.key()))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(store.get_local(&member).unwrap(), Some(Number::Float(2.5)));
+}
+
 #[rstest]
 #[tokio::test]
 async fn increments_refresh_the_ttl_and_mirror_the_shared_total_into_memory(

@@ -216,7 +216,9 @@ def _pypi_signed_by_a_root_only_this_file_holds(tmp_path: Path) -> tuple[Path, s
 
 
 def _proxy_answering_for_pypi(server_context: ssl.SSLContext, latest: str) -> type[socketserver.StreamRequestHandler]:
-    body: Final = f'{{"info": {{"version": "{latest}", "yanked": false}}}}'.encode()
+    body: Final = (
+        f'{{"files": [{{"filename": "litellm-{latest}.tar.gz", "upload-time": "2020-01-01T00:00:00Z", "yanked": false}}]}}'
+    ).encode()
 
     class InterceptingProxy(socketserver.StreamRequestHandler):
         def handle(self) -> None:
@@ -228,7 +230,7 @@ def _proxy_answering_for_pypi(server_context: ssl.SSLContext, latest: str) -> ty
                     request: Final = tls.makefile("rb")
                     while request.readline() not in (b"\r\n", b""):
                         pass
-                    headers: Final = f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+                    headers: Final = f"Content-Type: application/vnd.pypi.simple.v1+json\r\nContent-Length: {len(body)}\r\n"
                     tls.sendall(f"HTTP/1.1 200 OK\r\n{headers}Connection: close\r\n\r\n".encode() + body)
             except OSError:
                 return
@@ -348,8 +350,8 @@ def test_the_background_updater_writes_bytecode_when_its_folder_is_removed_durin
         auto_update=True,
         proxy_running=lambda: False,
         environ=os.environ,
-        installed="1.110.0",
-        fetch_latest=lambda: "1.111.0",
+        installed=lambda: "1.110.0",
+        fetch_latest=lambda cutoff: "1.111.0",
     )
     assert list(site_packages.rglob("upgraded_module.*.pyc"))
 

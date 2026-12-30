@@ -37,6 +37,8 @@ from typing import TYPE_CHECKING, Final
 if TYPE_CHECKING:
     from typing import Protocol
 
+    from filelock import BaseFileLock
+
     from litellm.proxy.rust_forward.peer import ASGIApp
 
     class _Import(Protocol):
@@ -244,23 +246,30 @@ UPGRADE_WAIT_SECONDS: Final = 600
 RERUN_AFTER_UPGRADE: Final = "LITE_RERUN_AFTER_UPGRADE"
 
 
+def _flock_only_lock(lock_path: Path, timeout: float) -> "BaseFileLock":
+    from filelock import FileLock
+
+    return FileLock(str(lock_path), timeout=timeout, mode=0o600, fallback_to_soft=False)
+
+
 def waited_for_upgrade(lock_path: Path, timeout: float) -> bool:
-    """Wait out an upgrade that is replacing this install's files, True when one was running and has finished"""
-    from filelock import FileLock, Timeout
+    """Wait out an upgrade that is replacing this install's files, True when one was running and has finished. Like
+    lite's own upgrade lock, it uses `flock` alone, so a folder without `flock` makes it go on at once"""
+    from filelock import Timeout
 
     if not lock_path.exists():
         return False
     try:
-        with FileLock(str(lock_path), timeout=0):
+        with _flock_only_lock(lock_path, 0):
             return False
     except Timeout:
         pass
-    except OSError:
+    except (OSError, NotImplementedError):
         return False
     try:
-        with FileLock(str(lock_path), timeout=timeout):
+        with _flock_only_lock(lock_path, timeout):
             return True
-    except (Timeout, OSError):
+    except (Timeout, OSError, NotImplementedError):
         return False
 
 
@@ -343,6 +352,7 @@ def proxy_worker_app() -> "ASGIApp":
         from litellm.proxy.proxy_cli import ProxyInitializationHelpers
 
         ProxyInitializationHelpers.apply_worker_log_config(os.environ)
+        ProxyInitializationHelpers.apply_worker_logging_settings(os.environ)
         from litellm.proxy.proxy_server import app
         from litellm.proxy.rust_forward.mode import rust_forward_mode
         from litellm.proxy.rust_forward.peer import wrap

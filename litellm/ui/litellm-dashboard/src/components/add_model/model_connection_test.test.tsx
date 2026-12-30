@@ -67,7 +67,7 @@ describe("ModelConnectionTest", () => {
         raw_request_typed_dict: {
           raw_request_api_base: "https://api.example.test/v1/chat/completions",
           raw_request_body: { model: "gpt-4o-mini" },
-          raw_request_headers: { Authorization: "Bearer test" },
+          raw_request_headers: { "Content-Type": "application/json" },
         },
       },
     } as never);
@@ -89,7 +89,10 @@ describe("ModelConnectionTest", () => {
     expect(screen.getByText("Troubleshooting Details")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Copy to Clipboard/ }));
 
-    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("https://api.example.test/v1/chat/completions"));
+    const copiedCommand: string = writeText.mock.calls[0][0];
+    expect(copiedCommand).toContain("https://api.example.test/v1/chat/completions");
+    expect(copiedCommand.match(/content-type/gi)).toHaveLength(1);
+    expect(JSON.parse(/-d '([^']*)'$/.exec(copiedCommand)?.[1] ?? "")).toEqual({ model: "gpt-4o-mini" });
     expect(toast.success).toHaveBeenCalledWith("Copied to clipboard");
   });
 

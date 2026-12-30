@@ -7,6 +7,8 @@ const uiSettingsKeys = createQueryKeys("uiSettings");
 
 export type AriaInternalUserAccess = "none" | "own_usage" | "own_and_team_usage";
 type UISettings = {
+  enable_change_requests?: boolean;
+  enable_roles?: boolean;
   supports_similarity_threshold?: boolean;
   ui_theme_image_uploads_available?: boolean;
   values?: Record<string, unknown> & {
@@ -38,16 +40,18 @@ export const useUISettings = (options?: {
   refetchInterval?: number;
   enabled?: boolean;
   retryOnMount?: boolean;
+  selectedDataplane?: boolean;
 }) => {
   const controlPlane = useControlPlane();
   const proxyBaseUrl = getProxyBaseUrl();
+  const selection = options?.selectedDataplane && controlPlane?.selected;
   const queryOptions = {
-    queryKey: [...uiSettingsKeys.list({}), proxyBaseUrl],
+    queryKey: [...uiSettingsKeys.list({}), proxyBaseUrl, ...(selection ? [selection] : [])],
     queryFn: async () => await getUiSettings(proxyBaseUrl),
     staleTime: options?.staleTime ?? 60 * 60 * 1000, // 1 hour - data rarely changes
     gcTime: 60 * 60 * 1000, // 1 hour - keep in cache for 1 hour
     refetchInterval: options?.refetchInterval,
-    enabled: !controlPlane && options?.enabled !== false,
+    enabled: (!controlPlane || Boolean(selection)) && options?.enabled !== false,
     retryOnMount: options?.retryOnMount,
   };
   return useQuery<UISettings>(queryOptions);

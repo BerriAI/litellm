@@ -44,7 +44,7 @@ vi.mock("@/components/networking", () => ({
   teamMemberAddCall: vi.fn(),
   teamMemberUpdateCall: vi.fn(),
   teamUpdateCall: vi.fn(),
-  getGuardrailsList: vi.fn(),
+  getUsableGuardrailsList: vi.fn(),
   getPoliciesList: vi.fn(),
   getPolicyInfoWithGuardrails: vi.fn(),
   fetchMCPAccessGroups: vi.fn(),
@@ -363,7 +363,7 @@ const seedDefaultMocks = () => {
   vi.mocked(useTeamMetadataSchema).mockReturnValue({ data: [], isLoading: false } as any);
 
   can.mockReturnValue(true);
-  vi.mocked(networking.getGuardrailsList).mockResolvedValue({ guardrails: [] });
+  vi.mocked(networking.getUsableGuardrailsList).mockResolvedValue({ guardrails: [] });
   vi.mocked(networking.getPoliciesList).mockResolvedValue({ policies: [] });
   vi.mocked(networking.fetchMCPAccessGroups).mockResolvedValue([]);
   vi.mocked(networking.getTeamPermissionsCall).mockResolvedValue({
@@ -1954,7 +1954,7 @@ describe("TeamInfoView", () => {
 
     it("should not render the Global or Other group headers when no global guardrails exist", async () => {
       const user = userEvent.setup({ delay: null });
-      vi.mocked(networking.getGuardrailsList).mockResolvedValue({
+      vi.mocked(networking.getUsableGuardrailsList).mockResolvedValue({
         guardrails: [guardrail("dwacxzcz", false), guardrail("dwadsa", false)],
       });
 
@@ -1970,7 +1970,7 @@ describe("TeamInfoView", () => {
 
     it("should not render the Global or Other group headers when every guardrail is global", async () => {
       const user = userEvent.setup({ delay: null });
-      vi.mocked(networking.getGuardrailsList).mockResolvedValue({
+      vi.mocked(networking.getUsableGuardrailsList).mockResolvedValue({
         guardrails: [guardrail("always-on", true)],
       });
 
@@ -1985,7 +1985,7 @@ describe("TeamInfoView", () => {
 
     it("should render both group headers when global and non-global guardrails exist", async () => {
       const user = userEvent.setup({ delay: null });
-      vi.mocked(networking.getGuardrailsList).mockResolvedValue({
+      vi.mocked(networking.getUsableGuardrailsList).mockResolvedValue({
         guardrails: [guardrail("always-on", true), guardrail("opt-in", false)],
       });
 
@@ -3084,7 +3084,7 @@ describe("TeamInfoView - the exact bytes the update call sends", () => {
   it("puts the global guardrails back on the team when the kill switch is turned off again", async () => {
     const user = userEvent.setup({ delay: null });
     testQueryClient.clear();
-    vi.mocked(networking.getGuardrailsList).mockResolvedValue({
+    vi.mocked(networking.getUsableGuardrailsList).mockResolvedValue({
       guardrails: [
         { guardrail_name: "always-on", litellm_params: { default_on: true } },
         { guardrail_name: "opt-in", litellm_params: { default_on: false } },
