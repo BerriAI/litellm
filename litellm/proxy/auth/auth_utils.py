@@ -958,7 +958,9 @@ def _routed_opt_in_hop(
 ) -> tuple[frozenset[str], frozenset[str]]:
     frontier, reached = frontier_and_reached
     llm_router, team_id = router_and_team
-    deployments: Final = chain.from_iterable(_routed_group_deployments(model, llm_router, team_id) for model in frontier)
+    deployments: Final = chain.from_iterable(
+        _routed_group_deployments(model, llm_router, team_id) for model in frontier
+    )
     routed_groups: Final = frozenset(deployment["model_name"] for deployment in deployments) - reached
     fallbacks: Final = frozenset[str]().union(
         *(router_fallback_model_names(name, llm_router, _EVERY_FALLBACK_TYPE) for name in routed_groups)
