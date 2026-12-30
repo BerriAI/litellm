@@ -1,10 +1,9 @@
-import asyncio
 import json
 import re
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from copy import copy
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -2541,22 +2540,12 @@ class _OrgMemberTables:
     Email is not a unique column, so a find_unique by email is refused the way Prisma refuses it. The read
     replica lags, so it has none of the users or memberships."""
 
-    def __init__(
-        self,
-        users: tuple[LiteLLM_UserTable, ...],
-        insert_error: Exception | None = None,
-        lock_wait: timedelta = timedelta(),
-        connection_wait: timedelta = timedelta(),
-    ) -> None:
+    def __init__(self, users: tuple[LiteLLM_UserTable, ...]) -> None:
         self.users = users
-        self.insert_error = insert_error
-        self.lock_wait = lock_wait
-        self.connection_wait = connection_wait
         self.budgets: tuple[tuple[str | None, float | None], ...] = ()
         self.memberships: tuple[LiteLLM_OrganizationMembershipTable, ...] = ()
         self.db = SimpleNamespace(
             litellm_organizationtable=SimpleNamespace(find_unique=self._organization),
-            litellm_budgettable=SimpleNamespace(create=self._create_budget),
             litellm_usertable=SimpleNamespace(
                 find_unique=AsyncMock(return_value=None), find_many=AsyncMock(return_value=[])
             ),
@@ -2587,9 +2576,11 @@ class _OrgMemberTables:
         )
         return [user for user in self.users if re.fullmatch(pattern, user.user_email or "", re.IGNORECASE)]
 
-    async def _create_membership(self, data: dict[str, str]) -> LiteLLM_OrganizationMembershipTable:
-        if self.insert_error is not None:
-            raise self.insert_error
+    async def _create_membership(
+        self, data: dict[str, object], include: dict[str, bool] | None = None
+    ) -> LiteLLM_OrganizationMembershipTable:
+        if "litellm_budget_table" in data:
+            return await self._create_membership_with_budget(cast(dict[str, dict[str, dict[str, object]]], data))
         key: Final = (data["user_id"], data["organization_id"])
         if key in {(row.user_id, row.organization_id) for row in self.memberships}:
             raise UniqueViolationError({}, message="Unique constraint failed")
@@ -2597,6 +2588,27 @@ class _OrgMemberTables:
         membership: Final = LiteLLM_OrganizationMembershipTable(**data, created_at=now, updated_at=now)
         self.memberships = (*self.memberships, membership)
         return membership
+
+    async def _create_membership_with_budget(
+        self, data: dict[str, dict[str, dict[str, object]]]
+    ) -> LiteLLM_OrganizationMembershipTable:
+        """Every row or none, like the one transaction Prisma runs a nested write in"""
+        staged: Final = copy(self)
+        budget_id: Final = await staged._create_budget(data["litellm_budget_table"]["create"])
+        new_user: Final = cast(dict[str, dict[str, object]], data["user"].get("connectOrCreate", {}))
+        if new_user and await staged._user_by_id(cast(dict[str, str], new_user["where"])) is None:
+            await staged.insert_data(new_user["create"], "user")
+        user_id: Final = cast(str, (new_user.get("where") or data["user"]["connect"])["user_id"])
+        saved: Final = await staged._create_membership(
+            {
+                "user_id": user_id,
+                "organization_id": data["organization"]["connect"]["organization_id"],
+                "user_role": cast(object, data["user_role"]),
+                "budget_id": budget_id,
+            }
+        )
+        self.users, self.budgets, self.memberships = staged.users, staged.budgets, staged.memberships
+        return saved.model_copy(update={"user": await self._user_by_id({"user_id": user_id})})
 
     async def _memberships(self, where: dict[str, object]) -> list[LiteLLM_OrganizationMembershipTable]:
         wanted: Final = cast(dict[str, list[str]], where["user_id"])["in"]
@@ -2619,32 +2631,13 @@ class _OrgMemberTables:
         self.users = (*self.users, user)
         return user
 
-    async def _upsert_user(self, where: dict[str, str], data: dict[str, dict[str, object]]) -> LiteLLM_UserTable:
-        return await self._user_by_id(where) or await self.insert_data(data["create"], "user")
+    def jsonify_object(self, data: Mapping[str, object]) -> dict[str, object]:
+        return dict(data)
 
-    async def _create_budget(self, data: dict[str, object]) -> SimpleNamespace:
-        self.budgets = (*self.budgets, (cast(str, data["budget_id"]), cast(float, data["max_budget"])))
-        return SimpleNamespace(**data)
-
-    @asynccontextmanager
-    async def tx(self, *, timeout: timedelta, **_: object) -> AsyncIterator[SimpleNamespace]:
-        await asyncio.sleep(self.connection_wait.total_seconds())
-        staged: Final = copy(self)
-        execute_raw: Final = AsyncMock(return_value=0)
-        yield SimpleNamespace(
-            execute_raw=execute_raw,
-            litellm_budgettable=SimpleNamespace(create=staged._create_budget),
-            litellm_usertable=SimpleNamespace(upsert=staged._upsert_user),
-            litellm_organizationmembership=SimpleNamespace(create=staged._create_membership),
-        )
-        lock_timeouts: Final = (
-            timedelta(milliseconds=int(found[1]))
-            for call in execute_raw.await_args_list
-            if (found := re.search(r"lock_timeout = (\d+)", call.args[0]))
-        )
-        if self.lock_wait > min(timeout, *lock_timeouts):
-            raise TimeoutError("gave up waiting on a lock")
-        self.users, self.budgets, self.memberships = staged.users, staged.budgets, staged.memberships
+    async def _create_budget(self, data: dict[str, object]) -> str:
+        budget_id: Final = f"budget-{len(self.budgets) + 1}"
+        self.budgets = (*self.budgets, (budget_id, cast(float, data["max_budget"])))
+        return budget_id
 
 
 async def _add_org_members(
@@ -2820,56 +2813,6 @@ async def test_a_refused_member_leaves_no_budget_or_membership(
 
 
 @pytest.mark.asyncio
-async def test_a_member_whose_membership_insert_fails_leaves_no_budget(monkeypatch: pytest.MonkeyPatch) -> None:
-    tables: Final = _OrgMemberTables(
-        users=(LiteLLM_UserTable(user_id="u1"),), insert_error=RuntimeError("membership insert refused")
-    )
-
-    with pytest.raises(ProxyException) as exc_info:
-        await _add_org_members(
-            monkeypatch, tables, member={"role": "internal_user", "user_id": "u1"}, max_budget_in_organization=7.0
-        )
-
-    assert "membership insert refused" in exc_info.value.message
-    assert (tables.budgets, tables.memberships) == ((), ())
-
-
-@pytest.mark.asyncio
-async def test_a_budgeted_add_survives_a_lock_wait_the_database_client_allows(monkeypatch: pytest.MonkeyPatch) -> None:
-    tables: Final = _OrgMemberTables(users=(LiteLLM_UserTable(user_id="u1"),), lock_wait=timedelta(seconds=29))
-
-    await _add_org_members(
-        monkeypatch, tables, member={"role": "internal_user", "user_id": "u1"}, max_budget_in_organization=7.0
-    )
-
-    assert [max_budget for _, max_budget in tables.budgets] == [7.0]
-    assert [row.user_id for row in tables.memberships] == ["u1"]
-
-
-@pytest.mark.asyncio
-async def test_a_budgeted_add_gives_up_before_the_database_client_does_when_the_connection_came_late(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    database_client_timeout: Final = timedelta(seconds=30)
-    connection_wait: Final = timedelta(seconds=0.6)
-    tables: Final = _OrgMemberTables(
-        users=(),
-        connection_wait=connection_wait,
-        lock_wait=database_client_timeout - connection_wait + timedelta(milliseconds=50),
-    )
-
-    with pytest.raises(ProxyException):
-        await _add_org_members(
-            monkeypatch,
-            tables,
-            member={"role": "internal_user", "user_id": "newcomer"},
-            max_budget_in_organization=7.0,
-        )
-
-    assert (tables.users, tables.budgets, tables.memberships) == ((), (), ())
-
-
-@pytest.mark.asyncio
 async def test_a_negative_member_budget_is_refused_before_the_user_is_created(monkeypatch: pytest.MonkeyPatch) -> None:
     tables: Final = _OrgMemberTables(users=())
 
@@ -2882,6 +2825,7 @@ async def test_a_negative_member_budget_is_refused_before_the_user_is_created(mo
         )
 
     assert str(exc_info.value.code) == "400"
+    assert "max_budget must be a non-negative finite number. Received: -5.0" in exc_info.value.message
     assert (tables.users, tables.budgets, tables.memberships) == ((), (), ())
 
 
@@ -2909,7 +2853,7 @@ async def test_a_new_member_who_cannot_be_saved_leaves_nothing_behind(
 async def test_a_new_user_is_saved_with_their_budget_and_membership(monkeypatch: pytest.MonkeyPatch) -> None:
     tables: Final = _OrgMemberTables(users=())
 
-    await _add_org_members(
+    response: Final = await _add_org_members(
         monkeypatch,
         tables,
         member={"role": "internal_user", "user_email": " new@example.com "},
@@ -2919,6 +2863,26 @@ async def test_a_new_user_is_saved_with_their_budget_and_membership(monkeypatch:
     [user], [(budget_id, max_budget)], [membership] = tables.users, tables.budgets, tables.memberships
     assert (user.user_email, max_budget) == ("new@example.com", 7.0)
     assert (membership.user_id, membership.budget_id) == (user.user_id, budget_id)
+    assert [each.user_id for each in response.updated_users] == [user.user_id]
+    assert [each.user for each in response.updated_organization_memberships] == [None]
+
+
+@pytest.mark.asyncio
+async def test_a_user_created_by_another_request_first_still_joins_with_one_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tables: Final = _FailingOrgMemberTables(users=(), failure="taken user id")
+
+    await _add_org_members(
+        monkeypatch,
+        tables,
+        member={"role": "internal_user", "user_id": "newcomer"},
+        max_budget_in_organization=7.0,
+    )
+
+    assert [user.user_email for user in tables.users] == ["first@example.com"]
+    assert [row.budget_id for row in tables.memberships] == [budget_id for budget_id, _ in tables.budgets]
+    assert len(tables.budgets) == 1
 
 
 def _assert_already_in_organization(error: ProxyException) -> None:
@@ -2995,19 +2959,28 @@ class _FailingOrgMemberTables(_OrgMemberTables):
         self.failure = failure
         super().__init__(users)
 
-    async def _create_membership(self, data: dict[str, str]) -> LiteLLM_OrganizationMembershipTable:
+    async def _create_membership(
+        self, data: dict[str, object], include: dict[str, bool] | None = None
+    ) -> LiteLLM_OrganizationMembershipTable:
+        if self.failure == "taken user id" and "connectOrCreate" in cast(dict[str, object], data.get("user", {})):
+            self.users = (*self.users, LiteLLM_UserTable(user_id="newcomer", user_email="first@example.com"))
+            error: Final = UniqueViolationError({}, message="Unique constraint failed")
+            error.meta = {"modelName": "LiteLLM_OrganizationMembership", "target": ["user_id"]}
+            raise error
+        if "litellm_budget_table" in data:
+            return await super()._create_membership(data, include)
         if self.failure == "membership":
             raise UniqueViolationError({}, message="Unique constraint failed")
         if self.failure == "membership outage":
             raise ClientNotConnectedError()
-        return await super()._create_membership(data)
+        return await super()._create_membership(data, include)
 
     async def insert_data(self, data: dict[str, object], table_name: str) -> LiteLLM_UserTable:
         if self.failure == "user":
             raise UniqueViolationError({}, message="Unique constraint failed")
         return await super().insert_data(data, table_name)
 
-    async def _create_budget(self, data: dict[str, object]) -> SimpleNamespace:
+    async def _create_budget(self, data: dict[str, object]) -> str:
         if self.failure == "outage":
             raise ClientNotConnectedError()
         return await super()._create_budget(data)

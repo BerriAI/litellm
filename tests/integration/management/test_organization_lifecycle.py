@@ -276,6 +276,60 @@ def test_an_add_whose_membership_is_refused_midway_leaves_no_budget(gateway: Gat
         assert leftover == []
 
 
+@pytest.mark.parametrize("already_member", (False, True), ids=("only the user", "the user and the membership"))
+def test_a_new_user_another_request_creates_first_gets_one_membership_and_at_most_one_budget(
+    gateway: Gateway, already_member: bool
+) -> None:
+    max_budget: Final = _unique_budget()
+    user_id: Final = f"integration-{uuid.uuid4().hex}"
+    with gateway.scenario() as scenario, ThreadPoolExecutor(max_workers=1) as pool:
+        organization_id: Final = scenario.organization()
+        scenario.cleanups.callback(scenario.delete_user, user_id)
+
+        with psycopg.connect(os.environ["DATABASE_URL"]) as first:
+            first.execute(
+                """INSERT INTO "LiteLLM_UserTable" (user_id, user_role, user_alias)
+                   VALUES (%s, 'internal_user', 'the first request')""",
+                (user_id,),
+            )
+            if already_member:
+                first.execute(
+                    """INSERT INTO "LiteLLM_OrganizationMembership" (user_id, organization_id, user_role)
+                       VALUES (%s, %s, 'org_admin')""",
+                    (user_id, organization_id),
+                )
+            added: Final = pool.submit(
+                _add_members, gateway, organization_id, {"user_id": user_id, "role": "internal_user"}, max_budget
+            )
+            eventually(
+                lambda: read_rows(
+                    "SELECT pid FROM pg_stat_activity WHERE %s::int = ANY(pg_blocking_pids(pid))",
+                    (str(first.info.backend_pid),),
+                ),
+                bool,
+            )
+        response: Final = added.result()
+        budget_ids: Final = _budget_ids(max_budget)
+        for budget_id in budget_ids:
+            scenario.cleanups.callback(scenario.delete_budget, string_value(budget_id))
+        saved: Final = read_rows(
+            """SELECT u.user_alias, m.user_role, m.budget_id FROM "LiteLLM_OrganizationMembership" m
+               JOIN "LiteLLM_UserTable" u USING (user_id) WHERE m.organization_id = %s""",
+            (organization_id,),
+        )
+
+        if already_member:
+            _assert_already_member(response)
+            assert budget_ids == []
+            assert saved == [{"user_alias": "the first request", "user_role": "org_admin", "budget_id": None}]
+        else:
+            assert response.status_code == 200, response.text
+            assert len(budget_ids) == 1
+            assert saved == [
+                {"user_alias": "the first request", "user_role": "internal_user", "budget_id": budget_ids[0]}
+            ]
+
+
 @contextmanager
 def _refusing(table: str, column: str, value: str | float) -> Iterator[None]:
     """Postgres refuses to save the one row of this table that holds the value"""
