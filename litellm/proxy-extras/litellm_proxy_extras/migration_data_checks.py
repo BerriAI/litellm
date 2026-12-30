@@ -99,7 +99,7 @@ ColumnTypeLookup = Callable[[str, str], ColumnType | None]
 
 def migration_data_check_timeout_seconds() -> float:
     """Seconds one count query may run before the preflight gives up on verifying it, and the most the
-    migration job spends checking and building one request-log index."""
+    migration job spends checking and building its missing request-log indexes, all of them together."""
     raw: Final = os.getenv(MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR)
     if raw is None:
         return DEFAULT_MIGRATION_DATA_CHECK_TIMEOUT_SECONDS

@@ -27,9 +27,9 @@ Env vars:
                                 `migrate deploy`. Default false.
   LITELLM_MIGRATION_DATA_CHECK_TIMEOUT
                                 seconds the job spends checking and building
-                                each missing request-log index before it logs
-                                the statement that builds it and moves on.
-                                Default 600.
+                                its missing request-log indexes, all of them
+                                together, before it logs the statement that
+                                builds each one left and moves on. Default 600.
 """
 
 import os
