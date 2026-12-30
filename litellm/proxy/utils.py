@@ -11922,11 +11922,7 @@ def join_paths(base_path: str, route: str) -> str:
 
 def get_custom_url(request_base_url: str, route: str | None = None) -> str:
     # Use environment variable value, otherwise use URL from request
-    server_base_url: Final = get_proxy_base_url()
-    if server_base_url is not None:
-        base_url = server_base_url
-    else:
-        base_url = request_base_url
+    base_url: Final = get_proxy_base_url() or request_base_url
 
     # get_request_root_path() returns the prefix the router is actually
     # resolving this request under: the matched SERVER_ROOT_PATHS entry when
@@ -11940,7 +11936,7 @@ def get_custom_url(request_base_url: str, route: str | None = None) -> str:
         get_request_root_path,
     )
 
-    server_root_path: Final = get_request_root_path()
+    server_root_path: Final = get_request_root_path().rstrip("/")
     if route is not None:
         if server_root_path != "":
             # First join base_url with server_root_path, then with route

@@ -16527,6 +16527,7 @@
     "azure_ai/doc-intelligence/prebuilt-read": {
         "litellm_provider": "azure_ai",
         "ocr_cost_per_page": 0.0015,
+        "ocr_add_on_cost_per_page": 0.006,
         "mode": "ocr",
         "supported_endpoints": [
             "/v1/ocr"
@@ -16536,6 +16537,8 @@
     "azure_ai/doc-intelligence/prebuilt-layout": {
         "litellm_provider": "azure_ai",
         "ocr_cost_per_page": 0.01,
+        "ocr_add_on_cost_per_page": 0.006,
+        "ocr_query_fields_cost_per_page": 0.01,
         "mode": "ocr",
         "supported_endpoints": [
             "/v1/ocr"
@@ -16845,6 +16848,8 @@
         "token_count_tool_framing": 314,
         "token_count_responses_framing": 167,
         "token_count_responses_tool_framing": 183,
+        "token_count_user_turn_framing": 3,
+        "token_count_tool_call_framing": 22,
         "max_input_tokens": 128000,
         "max_output_tokens": 128000,
         "mode": "chat",
@@ -16867,6 +16872,8 @@
         "token_count_tool_framing": 314,
         "token_count_responses_framing": 167,
         "token_count_responses_tool_framing": 183,
+        "token_count_user_turn_framing": 3,
+        "token_count_tool_call_framing": 22,
         "max_input_tokens": 128000,
         "max_output_tokens": 128000,
         "mode": "chat",
@@ -16889,6 +16896,8 @@
         "token_count_tool_framing": 314,
         "token_count_responses_framing": 167,
         "token_count_responses_tool_framing": 183,
+        "token_count_user_turn_framing": 3,
+        "token_count_tool_call_framing": 22,
         "max_input_tokens": 128000,
         "max_output_tokens": 128000,
         "mode": "chat",
@@ -92103,6 +92112,7 @@
         "token_count_tool_template": "grok-4.3",
         "token_count_framing": 204,
         "token_count_tool_framing": 340,
+        "token_count_user_turn_framing": 19,
         "mode": "responses",
         "supports_web_search": true,
         "supports_function_calling": true,
@@ -124954,9 +124964,13 @@
         "mode": "image_generation",
         "output_cost_per_image": 0.048,
         "output_cost_per_image_1.5K": 0.07,
+        "output_cost_per_image_1.5k": 0.07,
         "output_cost_per_image_1K": 0.048,
+        "output_cost_per_image_1k": 0.048,
         "output_cost_per_image_2K": 0.1,
+        "output_cost_per_image_2k": 0.1,
         "output_cost_per_image_4K": 0.607,
+        "output_cost_per_image_4k": 0.607,
         "source": "https://fal.ai/models/blackforestlabs/flux-3/edit-image",
         "supported_endpoints": [
             "/v1/images/edits",
@@ -125019,9 +125033,13 @@
         "mode": "image_generation",
         "output_cost_per_image": 0.048,
         "output_cost_per_image_1.5K": 0.07,
+        "output_cost_per_image_1.5k": 0.07,
         "output_cost_per_image_1K": 0.048,
+        "output_cost_per_image_1k": 0.048,
         "output_cost_per_image_2K": 0.1,
+        "output_cost_per_image_2k": 0.1,
         "output_cost_per_image_4K": 0.607,
+        "output_cost_per_image_4k": 0.607,
         "source": "https://fal.ai/models/blackforestlabs/flux-3/text-to-image",
         "supported_endpoints": [
             "/v1/images/generations"
