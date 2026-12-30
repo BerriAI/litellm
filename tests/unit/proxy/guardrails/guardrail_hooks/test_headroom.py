@@ -4675,10 +4675,14 @@ _AUTO_CHOICE_WITH_RETRIEVE: Final = {
             },
             id="required_follow_up_must_call_a_caller_tool",
         ),
-        pytest.param(_AUTO_CHOICE_WITH_RETRIEVE, _AUTO_CHOICE_WITH_RETRIEVE, id="auto_follow_up_may_retrieve_again"),
+        pytest.param(
+            _AUTO_CHOICE_WITH_RETRIEVE,
+            {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "issue_refund"}]},
+            id="auto_follow_up_cannot_retrieve_again",
+        ),
     ],
 )
-async def test_retrieve_follow_up_cannot_satisfy_a_required_choice_with_another_retrieve(
+async def test_retrieve_follow_up_sends_the_callers_allowed_tools_choice_without_the_retrieve_tool(
     guardrail: HeadroomGuardrail, tool_choice: object, follow_up_choice: object
 ):
     retrieve_hash: Final = "b573993006976af767214fac"

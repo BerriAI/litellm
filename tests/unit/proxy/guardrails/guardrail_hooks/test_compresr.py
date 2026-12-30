@@ -1352,12 +1352,15 @@ async def test_agentic_plan_returns_stored_original(guardrail: CompresrGuardrail
                     ],
                 },
             },
-            None,
-            id="auto_follow_up_may_retrieve_again",
+            {
+                "type": "allowed_tools",
+                "allowed_tools": {"mode": "auto", "tools": [{"type": "function", "function": {"name": "issue_refund"}}]},
+            },
+            id="auto_follow_up_cannot_retrieve_again",
         ),
     ],
 )
-async def test_retrieve_follow_up_cannot_satisfy_a_required_choice_with_another_retrieve(
+async def test_retrieve_follow_up_sends_the_callers_allowed_tools_choice_without_the_retrieve_tool(
     guardrail: CompresrGuardrail, tool_choice: dict[str, object], follow_up_choice: object
 ):
     hash_value: Final = hashlib.sha256(TOOL_OUTPUT.encode()).hexdigest()[:24]
@@ -1378,7 +1381,7 @@ async def test_retrieve_follow_up_cannot_satisfy_a_required_choice_with_another_
     )
 
     assert plan.request_patch is not None
-    assert plan.request_patch.optional_params["tool_choice"] == (follow_up_choice or tool_choice)
+    assert plan.request_patch.optional_params["tool_choice"] == follow_up_choice
 
 
 
@@ -1414,6 +1417,42 @@ async def test_retrieve_call_for_an_unknown_hash_is_answered_instead_of_reaching
     assert tool_result["tool_call_id"] == "call_abc"
     assert "not found" in tool_result["content"]
 
+
+
+@pytest.mark.asyncio
+async def test_unknown_hash_follow_up_cannot_call_the_retrieve_tool_again(
+    guardrail: CompresrGuardrail, monkeypatch: pytest.MonkeyPatch
+):
+    guardrail._store_originals(_scoped_store_key(_logging_obj("call-id-1")), {"a" * 24: TOOL_OUTPUT})
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    choice: Final = {
+        "type": "allowed_tools",
+        "mode": "auto",
+        "tools": [{"type": "function", "name": "issue_refund"}, {"type": "function", "name": COMPRESR_RETRIEVE_TOOL_NAME}],
+    }
+    stale_hash: Final = "e" * 24
+
+    plan: Final = await guardrail.async_build_agentic_loop_plan(
+        tools={"tool_calls": [_retrieve_tool_call(stale_hash, "call_abc")]},
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "q"}],
+        response=_make_openai_response_with_tool_call(
+            COMPRESR_RETRIEVE_TOOL_NAME, {"hash": stale_hash}, tool_id="call_abc"
+        ),
+        anthropic_messages_provider_config=None,
+        anthropic_messages_optional_request_params={"tool_choice": choice},
+        logging_obj=_logging_obj("call-id-1"),
+        stream=False,
+        kwargs={},
+    )
+
+    assert plan.request_patch is not None
+    assert "not found" in plan.request_patch.messages[-1]["content"]
+    assert plan.request_patch.optional_params["tool_choice"] == {
+        "type": "allowed_tools",
+        "mode": "auto",
+        "tools": [{"type": "function", "name": "issue_refund"}],
+    }
 
 @pytest.mark.asyncio
 async def test_retrieve_call_for_a_hash_another_compresr_guardrail_holds_is_left_to_it(
