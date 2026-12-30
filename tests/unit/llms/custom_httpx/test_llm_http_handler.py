@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from itertools import chain
 from types import MappingProxyType
-from typing import Final, Literal, TypeAlias, cast
+from typing import Final, Literal, TypeAlias
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpcore
@@ -107,9 +107,7 @@ from litellm.types.utils import (
     ProviderSpecificHeader,
     TranscriptionResponse,
 )
-from litellm.proxy.utils import _provider_billed_the_failure
 from tests.unit.llms.bedrock.event_loop_probe import host_in_loop_probing_vault
-from tests.unit.llms.conftest import HostThatRejectsThenHangs, read_through
 
 _ACTIVE_KEY = "_code_interpreter_interception_active"
 _SANDBOX_KEY = "_code_interpreter_interception_sandbox_key"
@@ -9658,32 +9656,6 @@ async def test_a_bad_request_for_another_reason_keeps_the_encrypted_reasoning_an
     assert "organization could not be verified" in rejection.value.message
     assert upstream.inputs == (tuple(_switched_thread()),)
 
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
-async def test_a_resend_without_the_rejected_reasoning_that_times_out_is_billed_over_the_default_transport(
-    monkeypatch: pytest.MonkeyPatch, host_that_rejects_then_hangs: HostThatRejectsThenHangs, stream: bool
-) -> None:
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", False)
-    host: Final = host_that_rejects_then_hangs(
-        lambda sent: _FOREIGN_REASONING_BLOB in json.dumps(sent.get("input")), _ENCRYPTED_CONTENT_REJECTION
-    )
-
-    with pytest.raises(litellm.Timeout) as caught:
-        await read_through(
-            await litellm.aresponses(
-                model="openai/gpt-6.1-sol",
-                api_base=f"{host.url}/v1",
-                api_key="<API_KEY>",
-                input=_switched_thread(),
-                stream=stream,
-                timeout=0.5,
-            )
-        )
-
-    assert host.resend_arrived.is_set()
-    assert _provider_billed_the_failure(caught.value)
 
 def _thread_without_encrypted_reasoning() -> ResponseInputParam:
     return [

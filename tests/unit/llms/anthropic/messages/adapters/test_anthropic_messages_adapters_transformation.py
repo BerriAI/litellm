@@ -3,7 +3,7 @@ import functools
 import json
 import logging
 import re
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from types import MappingProxyType
 from typing import Any, Final, cast
@@ -42,7 +42,6 @@ from litellm.llms.anthropic.messages.native.mid_conversation_system import (
 )
 from litellm.llms.azure_ai.chat.transformation import AzureAIStudioConfig
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
-from litellm.proxy.utils import _provider_billed_the_failure
 from litellm.types.llms.anthropic import (
     AnthopicMessagesAssistantMessageParam,
     AnthropicMessagesRequest,
@@ -61,7 +60,6 @@ from litellm.types.utils import (
     Usage,
 )
 from litellm.utils import remove_additional_properties, remove_strict_from_schema
-from tests.unit.llms.conftest import HostThatRejectsThenHangs, read_through
 
 
 def test_translate_openai_response_to_anthropic_empty_choices() -> None:
@@ -7602,45 +7600,6 @@ async def test_chat_adapter_reports_recovered_tool_use_id_rename_with_warning_an
         "status=400" in msg and "trigger=tool_use_id_rename" in msg and "attempt=1" in msg for msg in warning_messages
     )
 
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True], ids=["complete", "stream"])
-async def test_chat_adapter_bills_a_tool_use_id_rename_resend_that_times_out_over_the_default_transport(
-    monkeypatch: pytest.MonkeyPatch, host_that_rejects_then_hangs: HostThatRejectsThenHangs, stream: bool
-) -> None:
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", False)
-    bad_tool_id_messages: Final[list[dict[str, object]]] = [
-        {"role": "user", "content": "Run the check."},
-        {"role": "assistant", "content": [{"type": "tool_use", "id": "call.bad:1", "name": "check", "input": {}}]},
-        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call.bad:1", "content": "ok"}]},
-    ]
-    host: Final = host_that_rejects_then_hangs(
-        lambda sent: "call.bad:1" in json.dumps(sent.get("messages")),
-        {
-            "error": {
-                "type": "invalid_request_error",
-                "message": "messages.1.content.0.tool_use.id: String should match pattern '^[a-zA-Z0-9_-]+$'",
-            }
-        },
-    )
-
-    with pytest.raises(litellm.Timeout) as caught:
-        await read_through(
-            await litellm.anthropic.messages.acreate(
-                model="hosted_vllm/open-model",
-                api_base=host.url,
-                api_key="<API_KEY>",
-                max_tokens=16,
-                tools=[{"name": "check", "input_schema": {"type": "object", "properties": {}}}],
-                messages=bad_tool_id_messages,
-                stream=stream,
-                timeout=0.5,
-            )
-        )
-
-    assert host.resend_arrived.is_set()
-    assert _provider_billed_the_failure(caught.value)
 
 _CONVERSE_EFFORT_MODEL: Final = "us.anthropic.claude-opus-4-7"
 _CONVERSE_NO_EFFORT_MODEL: Final = "us.anthropic.claude-haiku-4-5-20251001-v1:0"

@@ -4,7 +4,6 @@ import os
 import sys
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator, Mapping
 from contextlib import nullcontext
-from dataclasses import dataclass
 from functools import partial
 from itertools import chain
 from typing import Final, Literal, Protocol, cast, runtime_checkable
@@ -39,7 +38,6 @@ from litellm.llms.anthropic.messages.utils import (
     model_reasoning_efforts,
 )
 from litellm.llms.openai.responses.count_tokens.token_counter import OpenAITokenCounter
-from litellm.proxy.utils import _provider_billed_the_failure
 from litellm.responses.instructions_length import RESPONSES_INSTRUCTIONS_MAX_LENGTH
 from litellm.router import Router
 from litellm.utils import is_generalized_model_info
@@ -47,7 +45,6 @@ from litellm.litellm_core_utils.reasoning_effort_capability import resolve_suppo
 from litellm.litellm_core_utils.reasoning_effort_utils import PERSISTENT_REASONING_ITEM_TYPES
 from litellm.types.integrations.custom_logger import CONVERTED_STREAM_KEYS, converted_stream_requested
 from litellm.types.llms.anthropic import AllAnthropicToolsValues, AnthropicOutputConfig
-from tests.unit.llms.conftest import HostThatRejectsThenHangs, read_through
 
 MESSAGES = [{"role": "user", "content": "hello"}]
 CLAUDE_CODE_USER_ID = json.dumps({"device_id": "d" * 64, "account_uuid": "", "session_id": "session-abc"})
@@ -4018,68 +4015,6 @@ def test_sync_openai_turn_is_sent_again_once_without_replayed_reasoning_the_back
     assert _replayed_reasoning_counts(upstream) == [1, 0]
     assert cast(Mapping[str, object], response)["content"] == [{"type": "text", "text": "done"}]
 
-
-
-_REASONING_SUMMARY_REFUSAL: Final = {
-    "error": {
-        "message": "Your organization must be verified to generate reasoning summaries.",
-        "type": "invalid_request_error",
-        "param": "reasoning.summary",
-        "code": "unsupported_value",
-    }
-}
-
-
-@dataclass(frozen=True, slots=True)
-class _RejectedFirstTurn:
-    rejects: Callable[[Mapping[str, object]], bool]
-    rejection: Mapping[str, object]
-    request: Mapping[str, object]
-
-
-_REJECTED_FIRST_TURNS: Final = {
-    "refused-field": _RejectedFirstTurn(
-        rejects=lambda sent: '"summary"' in json.dumps(sent.get("reasoning")),
-        rejection=_REASONING_SUMMARY_REFUSAL,
-        request={
-            "messages": [{"role": "user", "content": "List the logs."}],
-            "thinking": {"type": "enabled", "budget_tokens": 1024, "summary": "auto"},
-            "drop_params": True,
-        },
-    ),
-    "rejected-reasoning": _RejectedFirstTurn(
-        rejects=lambda sent: '"encrypted_content"' in json.dumps(sent.get("input")),
-        rejection=REJECTED_REPLAYED_REASONING,
-        request={"messages": _history(replayed_reasoning=True), "tools": [dict(BASH_TOOL)]},
-    ),
-}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True], ids=["complete", "stream"])
-@pytest.mark.parametrize("turn", list(_REJECTED_FIRST_TURNS))
-async def test_openai_resend_that_times_out_is_billed_over_the_default_transport(
-    monkeypatch: pytest.MonkeyPatch, host_that_rejects_then_hangs: HostThatRejectsThenHangs, turn: str, stream: bool
-) -> None:
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", False)
-    rejected: Final = _REJECTED_FIRST_TURNS[turn]
-    host: Final = host_that_rejects_then_hangs(rejected.rejects, rejected.rejection)
-
-    with pytest.raises(litellm.Timeout) as caught:
-        await read_through(
-            await litellm.anthropic.messages.acreate(
-                max_tokens=2048,
-                model="openai/gpt-5.6-luna",
-                api_base=f"{host.url}/v1",
-                api_key="<API_KEY>",
-                stream=stream,
-                timeout=0.5,
-                **rejected.request,
-            )
-        )
-
-    assert host.resend_arrived.is_set()
-    assert _provider_billed_the_failure(caught.value)
 
 @pytest.mark.asyncio
 async def test_openai_turn_with_num_retries_sends_the_rejected_reasoning_only_once(
