@@ -54,14 +54,9 @@ impl<V: Counter, R> DualCache<V, R> {
         &self,
         increments: &[PipelineIncrement],
     ) -> Option<Vec<Number>> {
-        let local = increments
-            .iter()
-            .map(|increment| {
-                self.memory
-                    .increment(&increment.key, increment.amount, increment.ttl)
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| redis_failure!(&Error::from(error), PIPELINE_FAILED))
+        let local = self
+            .increment_pipeline_local(increments)
+            .map_err(|error| redis_failure!(&error, PIPELINE_FAILED))
             .ok()?;
         match self.increment_pipeline_remote(increments).await {
             None => Some(local),
@@ -71,6 +66,20 @@ impl<V: Counter, R> DualCache<V, R> {
                 Some(local)
             }
         }
+    }
+
+    pub(crate) fn increment_pipeline_local(
+        &self,
+        increments: &[PipelineIncrement],
+    ) -> Result<Vec<Number>, Error> {
+        increments
+            .iter()
+            .map(|increment| {
+                self.memory
+                    .increment(&increment.key, increment.amount, increment.ttl)
+                    .map_err(Error::from)
+            })
+            .collect()
     }
 
     /// `RedisCache.async_increment_pipeline`, Redis alone: one pipeline of `INCRBYFLOAT` with

@@ -338,12 +338,12 @@ describe("AddGuardrailForm create payload characterization", () => {
     await user.type(screen.getByPlaceholderText("What should the judge check for this criterion?"), "Is it right");
     const weight = screen.getByPlaceholderText("e.g. 50");
     await user.clear(weight);
-    await user.type(weight, "60");
+    await user.type(weight, "99.6");
     await user.click(screen.getByLabelText("Judge Model"));
     await user.click(await screen.findByTitle("gpt-5"));
     await user.click(screen.getByRole("button", { name: "Create Guardrail" }));
 
-    await screen.findByText(/Weights total: 60%/);
+    await screen.findByText(/Weights total: 99.6%/);
     expect(networking.createGuardrailCall).not.toHaveBeenCalled();
   });
   it("carries the three step-0 selects to the payload when the user moves each off its default", async () => {

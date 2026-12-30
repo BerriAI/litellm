@@ -12,7 +12,7 @@ import {
 import { isBlank, type FederationField } from "./federation_field";
 import { isOpenAIProvider, OPENAI_FEDERATION_FIELDS, validateOpenAIFederationApiBase } from "./openai_federation";
 
-export type AuthMethod = "api_key" | "federation" | "claude_subscription";
+export type AuthMethod = "api_key" | "federation" | "claude_subscription" | "claude_subscription_per_user";
 
 export type FederatedProvider = "anthropic" | "openai";
 
@@ -20,7 +20,9 @@ export type FederatedSelection =
   | { readonly authMethod: "federation"; readonly provider: "openai" }
   | { readonly authMethod: "federation"; readonly provider: "anthropic"; readonly identitySource: IdentitySourceId };
 
-export type CredentialSelection = { readonly authMethod: "api_key" | "claude_subscription" } | FederatedSelection;
+export type CredentialSelection =
+  | { readonly authMethod: "api_key" | "claude_subscription" | "claude_subscription_per_user" }
+  | FederatedSelection;
 
 export type ProviderFieldValidators = Readonly<Record<string, (value: unknown) => string | true>>;
 
@@ -58,7 +60,10 @@ export const selectionFor = (
   authMethod: AuthMethod,
   identitySource: IdentitySourceId,
 ): CredentialSelection => {
-  if (authMethod === "claude_subscription" && provider === "anthropic") {
+  if (
+    (authMethod === "claude_subscription" || authMethod === "claude_subscription_per_user") &&
+    provider === "anthropic"
+  ) {
     return { authMethod };
   }
   if (provider === null || authMethod !== "federation") {
@@ -73,6 +78,7 @@ export const isFederatedCredential = (credentialValues: Record<string, unknown> 
   FEDERATION_VALUE_KEYS.some((key) => !isBlank(credentialValues?.[key]));
 
 export const inferAuthMethod = (credentialValues: Record<string, unknown> | null | undefined): AuthMethod => {
+  if (credentialValues?.anthropic_auth_type === "claude_subscription_per_user") return "claude_subscription_per_user";
   if (credentialValues?.anthropic_auth_type === "claude_subscription") {
     return "claude_subscription";
   }
@@ -117,7 +123,7 @@ const toStoredType = (field: FederationField | undefined, value: unknown): unkno
 };
 
 const fixedValuesFor = (selection: CredentialSelection): Readonly<Record<string, string>> => {
-  if (selection.authMethod === "claude_subscription") {
+  if (selection.authMethod === "claude_subscription" || selection.authMethod === "claude_subscription_per_user") {
     return { anthropic_auth_type: selection.authMethod };
   }
   const identitySource = identitySourceOf(selection);
@@ -134,11 +140,14 @@ const typedFormValues = (formValues: Record<string, unknown>): Record<string, un
 export const buildCreateCredentialValues = (
   formValues: Record<string, unknown>,
   selection: CredentialSelection,
-): Record<string, unknown> => ({ ...typedFormValues(formValues), ...fixedValuesFor(selection) });
+): Record<string, unknown> =>
+  selection.authMethod === "claude_subscription_per_user"
+    ? fixedValuesFor(selection)
+    : { ...typedFormValues(formValues), ...fixedValuesFor(selection) };
 
 const keysLeftBehind = (initial: CredentialSelection, selection: CredentialSelection): readonly string[] => {
   if (selection.authMethod !== initial.authMethod) {
-    if (initial.authMethod === "claude_subscription") {
+    if (initial.authMethod === "claude_subscription" || initial.authMethod === "claude_subscription_per_user") {
       return [API_KEY, "anthropic_auth_type"];
     }
     return selection.authMethod === "federation" ? [API_KEY] : FEDERATION_VALUE_KEYS;
@@ -157,7 +166,7 @@ export const buildProviderChangePatch = (
   formValues: Record<string, unknown>,
   selection: CredentialSelection,
 ): CredentialValuesPatch => {
-  const desired = { ...typedFormValues(formValues), ...fixedValuesFor(selection) };
+  const desired = buildCreateCredentialValues(formValues, selection);
   return {
     credential_values: changedValues(stored, desired),
     credential_values_to_delete: Object.keys(stored).filter((key) => !(key in desired)),
@@ -170,6 +179,7 @@ export const buildCredentialPatch = (
   initial: CredentialSelection,
   selection: CredentialSelection,
 ): CredentialValuesPatch => {
+  if (selection.authMethod === "claude_subscription_per_user") return buildProviderChangePatch(stored, {}, selection);
   const changed = changedValues(stored, { ...typedFormValues(formValues), ...fixedValuesFor(selection) });
   const cleared = Object.keys(formValues).filter((key) => isBlank(formValues[key]) && !isBlank(stored[key]));
   const toDelete = [...keysLeftBehind(initial, selection), ...cleared].filter(
