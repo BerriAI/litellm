@@ -952,13 +952,23 @@ def test_router_chat_completions_never_mix_a_caller_half_pair_with_the_router_de
 
 @responses.activate
 @pytest.mark.asyncio
-async def test_prompt_deployment_target_keeps_its_api_key_over_a_router_default_pair(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+@pytest.mark.parametrize(
+    ("prompt_params", "router_kwargs"),
+    [
+        ({"model": "dotprompt/pat-model"}, {"default_litellm_params": dict(_CONFIGURED_PAIR)}),
+        ({"model": "dotprompt/pat-model", **_CONFIGURED_PAIR}, {}),
+    ],
+    ids=["router_default_pair", "prompt_deployment_pair"],
+)
+async def test_prompt_deployment_target_keeps_its_api_key_over_a_configured_pair(
+    prompt_params: dict[str, object],
+    router_kwargs: dict[str, object],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
 ) -> None:
     chat: Final = respx_mock.post(_CHAT_URL_A).respond(json=_CHAT_RESPONSE_A)
-    router: Final = _prompt_router(
-        tmp_path, monkeypatch, {"model": "dotprompt/pat-model"}, default_litellm_params=dict(_CONFIGURED_PAIR)
-    )
+    router: Final = _prompt_router(tmp_path, monkeypatch, prompt_params, **router_kwargs)
 
     response: Final = await router.acompletion(
         model="prompt-model",
@@ -987,12 +997,14 @@ async def test_prompt_deployment_target_keeps_its_api_key_over_a_router_default_
             {"default_litellm_params": dict(_CONFIGURED_PAIR)},
             {"databricks_client_secret": "caller-secret"},
         ),
+        ({"model": "dotprompt/pat-model", **_CONFIGURED_PAIR}, {}, {}),
         ({"model": "dotprompt/databricks/dbrx-instruct", "api_base": _BASE_A, **_CONFIGURED_PAIR}, {}, {}),
     ],
     ids=[
         "routed_target_with_router_default_pair",
         "routed_target_with_a_caller_client_id_alone",
         "routed_target_with_a_caller_client_secret_alone",
+        "routed_target_with_prompt_deployment_pair",
         "direct_call_with_prompt_deployment_pair",
     ],
 )

@@ -13,6 +13,7 @@ from litellm.litellm_core_utils.core_helpers import prompt_management_callback_n
 from litellm.router_rust.invoke.cache_controls import report_ignored_cache_controls, with_model_cache_controls
 from litellm.router_rust.invoke.endpoints import PLANS, EndpointCore
 from litellm.router_rust.invoke.shaping import (
+    PER_DEPLOYMENT_ONLY_KEYS,
     as_dict,
     configured_databricks_auth_a_caller_overrides,
     update_kwargs_with_deployment,
@@ -150,7 +151,8 @@ async def prompt_management_acompletion(
         )
         if value is not None
     }
-    routed: Final = without(final, "timeout", "stream_timeout")
+    prompt_deployment_pair: Final = (PER_DEPLOYMENT_ONLY_KEYS & filtered_data.keys()) - caller_kwargs.keys()
+    routed: Final = without(final, "timeout", "stream_timeout", *prompt_deployment_pair)
     routed_response: Final = await core.drive(PLANS["acompletion"], {**routed, **timeouts}, prepared_already=True)
     report_ignored_cache_controls(routed_response, ignored)
     return routed_response
