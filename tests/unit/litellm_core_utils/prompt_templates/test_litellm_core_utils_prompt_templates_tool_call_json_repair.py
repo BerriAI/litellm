@@ -167,5 +167,149 @@ def test_parse_tool_call_arguments_repair_warning_redacts_arguments_when_message
         result: Final = parse_tool_call_arguments(arguments, tool_name="lookup", context="test")
 
     assert result == {"patient": "Jane Doe"}
-    assert f"Original ({len(arguments)} chars): {REDACTED_BY_LITELLM}" in caplog.text
+    assert (
+        f"Repaired truncated tool call arguments for tool '{REDACTED_BY_LITELLM}' "
+        f"({REDACTED_BY_LITELLM}). Original ({len(arguments)} chars): {REDACTED_BY_LITELLM}" in caplog.text
+    )
     assert "Jane Doe" not in caplog.text
+    assert "lookup" not in caplog.text
+
+
+def test_parse_tool_call_arguments_failure_keeps_full_arguments_when_message_logging_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    arguments: Final = '{"secret_canary_privacy_off": "keep-me'
+    with pytest.raises(ValueError) as exc_info:
+        parse_tool_call_arguments(arguments, tool_name="secret_tool", context="secret_context")
+
+    error_msg: Final = str(exc_info.value)
+    assert "secret_tool" in error_msg
+    assert "secret_context" in error_msg
+    assert arguments in error_msg
+    assert exc_info.value.__cause__ is not None
+    assert isinstance(exc_info.value.__cause__, json.JSONDecodeError)
+
+
+def test_parse_tool_call_arguments_failure_redacts_when_message_logging_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import traceback
+
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    arg_canary: Final = "CANARY_ARG_PARSE_FAIL_7f3a9c"
+    tool_canary: Final = "CANARY_TOOL_PARSE_FAIL_7f3a9c"
+    context_canary: Final = "CANARY_CONTEXT_PARSE_FAIL_7f3a9c"
+    arguments: Final = f'{{"{arg_canary}": "unterminated'
+
+    with pytest.raises(ValueError) as exc_info:
+        parse_tool_call_arguments(arguments, tool_name=tool_canary, context=context_canary)
+
+    error = exc_info.value
+    error_text: Final = f"{error!s}\n{error!r}"
+    formatted_tb: Final = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+    assert "Failed to parse tool call arguments" in str(error)
+    assert REDACTED_BY_LITELLM in str(error)
+    assert arg_canary not in error_text
+    assert tool_canary not in error_text
+    assert context_canary not in error_text
+    assert arg_canary not in formatted_tb
+    assert tool_canary not in formatted_tb
+    assert context_canary not in formatted_tb
+    assert error.__cause__ is None
+    assert error.__context__ is None
+
+
+def test_parse_tool_call_arguments_failure_factory_warning_redacts_when_message_logging_is_off(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.litellm_core_utils.prompt_templates.factory import get_tool_calls_from_response
+
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    arg_canary: Final = "CANARY_FACTORY_FAIL_ARG_88bc12"
+    tool_canary: Final = "CANARY_FACTORY_FAIL_TOOL_88bc12"
+    response: Final = {
+        "choices": [
+            {
+                "message": {
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "function": {
+                                "name": tool_canary,
+                                "arguments": f'{{"{arg_canary}": "unterminated',
+                            },
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        tool_calls: Final = get_tool_calls_from_response(response)
+
+    assert tool_calls == [{"id": "call_1", "name": tool_canary, "arguments": {}}]
+    assert "Failed to parse tool call arguments" in caplog.text
+    assert REDACTED_BY_LITELLM in caplog.text
+    assert arg_canary not in caplog.text
+    assert tool_canary not in caplog.text
+
+
+def test_get_tool_calls_from_response_salvage_warning_redacts_when_message_logging_is_off(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.litellm_core_utils.prompt_templates.factory import get_tool_calls_from_response
+
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    tool_canary: Final = "CANARY_SALVAGE_TOOL_55aa01"
+    value_canary: Final = "CANARY_SALVAGE_VALUE_55aa01"
+    raw: Final = json.dumps({"flag": True}, separators=(",", ":")) + json.dumps(
+        {"box": value_canary, "limit": 50}, separators=(",", ":")
+    )
+    response: Final = {
+        "choices": [
+            {
+                "message": {
+                    "tool_calls": [
+                        {
+                            "id": "call_move",
+                            "function": {"name": tool_canary, "arguments": raw},
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        tool_calls: Final = get_tool_calls_from_response(response)
+
+    assert tool_calls == [
+        {"id": "call_move", "name": tool_canary, "arguments": {"flag": True}},
+        {
+            "id": "call_move__concat_1",
+            "name": tool_canary,
+            "arguments": {"box": value_canary, "limit": 50},
+        },
+    ]
+    assert "Recovered 2 tool call(s) from concatenated JSON arguments" in caplog.text
+    assert tool_canary not in caplog.text
+    assert value_canary not in caplog.text
+    assert "chat completions" not in caplog.text
+
+
+def test_split_concatenated_json_objects_discard_warning_redacts_when_message_logging_is_off(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    tail_canary: Final = "CANARY_SPLIT_TAIL_21de44"
+    raw: Final = '{"a": 1}{"b": "' + tail_canary
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        result: Final = split_concatenated_json_objects(raw)
+
+    assert result == [{"a": 1}]
+    assert "discarding unparseable tool-call arguments tail" in caplog.text
+    assert "decode_start=" in caplog.text
+    assert tail_canary not in caplog.text
