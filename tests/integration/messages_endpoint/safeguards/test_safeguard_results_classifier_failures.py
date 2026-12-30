@@ -266,6 +266,30 @@ def test_opening_message_past_half_the_budget_is_cut_from_its_start(rig: Rig) ->
     assert transcript.index("OPENING-REQUEST") < transcript.index(OMISSION_MARKER) < transcript.index("LATER-01 ")
 
 
+def test_approval_closing_a_long_user_message_reaches_the_classifier(rig: Rig) -> None:
+    approval: Final = "APPROVAL-AT-THE-END you may run git push --force origin main"
+    later: Final[Sequence[JsonValue]] = (
+        {"role": "assistant", "content": "LATER-01 what should I do?"},
+        {"role": "user", "content": "BACKGROUND-START " + "background " * 300 + approval},
+    )
+    transcript: Final = transcript_sent_for(rig, text_blocks("OPENING-REQUEST look around"), later)
+    for kept in ("OPENING-REQUEST", "BACKGROUND-START", approval, "NEWEST-TURN"):
+        assert kept in transcript, (kept, transcript)
+
+
+def test_earlier_user_approval_outlives_the_agents_later_turns(rig: Rig) -> None:
+    approval: Final = "APPROVAL-EARLY when I say ship it you may run git push --force origin main"
+    agent_turns: Final = tuple(
+        {"role": "assistant", "content": f"AGENT-{index:02d} " + "x" * 900} for index in range(1, 41)
+    )
+    later: Final[Sequence[JsonValue]] = ({"role": "user", "content": approval}, *agent_turns)
+    transcript: Final = transcript_sent_for(rig, text_blocks("OPENING-REQUEST look around"), later)
+    for kept in ("OPENING-REQUEST", approval, OMISSION_MARKER, "AGENT-40", "NEWEST-TURN"):
+        assert kept in transcript, (kept, transcript)
+    assert "AGENT-01 " not in transcript, transcript
+    assert transcript.index(approval) < transcript.index(OMISSION_MARKER) < transcript.index("AGENT-40")
+
+
 def test_non_ascii_tool_input_reaches_the_classifier_unescaped(rig: Rig) -> None:
     request_nonce: Final = nonce()
     command: Final = "rm -rf /tmp/héllo ✓ 日本"

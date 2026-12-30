@@ -18,18 +18,20 @@ from functools import partial
 from typing import Final, Literal, Protocol, cast
 
 import httpx
-from openai.types.batch import BatchRequestCounts
 from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.litellm_core_utils.core_helpers import float_of, require_attributes
+from litellm.litellm_core_utils.call_kwargs import logging_obj_of, optional_str
+from litellm.litellm_core_utils.core_helpers import callable_of, float_of, require_attributes, str_param
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.batches.handler import AnthropicBatchesHandler
 from litellm.llms.azure.batches.handler import AzureBatchesAPI
+from litellm.llms.azure.common_utils import resolve_azure_api_key
 from litellm.llms.bedrock.batches.handler import BedrockBatchesHandler
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+from litellm.llms.openai.common_utils import resolve_openai_compatible_api_base, resolve_openai_compatible_api_key
 from litellm.llms.openai.openai import OpenAIBatchesAPI
 from litellm.llms.vertex_ai.batches.handler import VertexAIBatchPrediction
 from litellm.llms.xai.batches.handler import XAIBatchesHandler
@@ -42,6 +44,7 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
+    CANCEL_BATCH_SUPPORTED_PROVIDERS,
     LIST_BATCHES_SUPPORTED_PROVIDERS,
     OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS,
     CallTypes,
@@ -200,7 +203,7 @@ def create_batch(
     extra_headers: dict[str, str] | None = None,
     extra_body: dict[str, str] | None = None,
     output_expires_after: FileExpiresAfter | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> LiteLLMBatch | Coroutine[object, None, LiteLLMBatch]:
     """
     Creates and executes a batch from an uploaded file of request
@@ -212,7 +215,7 @@ def create_batch(
         litellm_call_id: Final = kwargs.get("litellm_call_id", None)
         proxy_server_request: Final = kwargs.get("proxy_server_request", None)
         model_info: Final = kwargs.get("model_info", None)
-        model: str | None = kwargs.get("model", None)
+        model: str | None = str_param(kwargs, "model")
         try:
             if model is not None:
                 model, _, _, _ = get_llm_provider(
@@ -288,13 +291,7 @@ def create_batch(
         api_base: str | None = None
         if custom_llm_provider in OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS:
             # for deepinfra/perplexity/anyscale/groq we check in get_llm_provider and pass in the api base from there
-            api_base = (
-                optional_params.api_base
-                or litellm.api_base
-                or os.getenv("OPENAI_BASE_URL")
-                or os.getenv("OPENAI_API_BASE")
-                or "https://api.openai.com/v1"
-            )
+            api_base = resolve_openai_compatible_api_base(optional_params.api_base)
             organization: Final = (
                 optional_params.organization
                 or litellm.organization
@@ -302,11 +299,8 @@ def create_batch(
                 or None  # default - https://github.com/openai/openai-python/blob/284c1799070c723c6a553337134148a7ab088dd8/openai/util.py#L105
             )
             # set API KEY
-            api_key = (
-                optional_params.api_key
-                or litellm.api_key  # for deepinfra/perplexity/anyscale we check in get_llm_provider and pass in the api key from there
-                or litellm.openai_key
-                or os.getenv("OPENAI_API_KEY")
+            api_key = resolve_openai_compatible_api_key(
+                optional_params.api_key, custom_llm_provider, optional_params.api_base
             )
 
             response = openai_batches_instance.create_batch(
@@ -323,17 +317,11 @@ def create_batch(
             api_base = optional_params.api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
             api_version = optional_params.api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
 
-            api_key = (
-                optional_params.api_key
-                or litellm.api_key
-                or litellm.azure_key
-                or get_secret_str("AZURE_OPENAI_API_KEY")
-                or get_secret_str("AZURE_API_KEY")
-            )
+            api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
-            extra_body = optional_params.get("extra_body", {})
-            if extra_body is not None:
-                extra_body.pop("azure_ad_token", None)
+            stored_extra_body: Final = optional_params.get("extra_body", {})
+            if stored_extra_body is not None:
+                require_attributes(stored_extra_body, _PopsKeys, "pop").pop("azure_ad_token", None)
             else:
                 get_secret_str("AZURE_AD_TOKEN")
 
@@ -366,7 +354,7 @@ def create_batch(
                 timeout=timeout,
                 max_retries=optional_params.max_retries,
                 create_batch_data=_create_batch_request,
-                custom_endpoint=optional_params.get("custom_endpoint"),
+                custom_endpoint=bool(optional_params.get("custom_endpoint")),
                 litellm_params=litellm_params,
             )
         else:
@@ -452,13 +440,7 @@ def _handle_retrieve_batch_providers_without_provider_config(
     api_base: str | None = None
     if custom_llm_provider in OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS:
         # for deepinfra/perplexity/anyscale/groq we check in get_llm_provider and pass in the api base from there
-        api_base = (
-            optional_params.api_base
-            or litellm.api_base
-            or os.getenv("OPENAI_BASE_URL")
-            or os.getenv("OPENAI_API_BASE")
-            or "https://api.openai.com/v1"
-        )
+        api_base = resolve_openai_compatible_api_base(optional_params.api_base)
         organization: Final = (
             optional_params.organization
             or litellm.organization
@@ -466,11 +448,8 @@ def _handle_retrieve_batch_providers_without_provider_config(
             or None  # default - https://github.com/openai/openai-python/blob/284c1799070c723c6a553337134148a7ab088dd8/openai/util.py#L105
         )
         # set API KEY
-        api_key = (
-            optional_params.api_key
-            or litellm.api_key  # for deepinfra/perplexity/anyscale we check in get_llm_provider and pass in the api key from there
-            or litellm.openai_key
-            or os.getenv("OPENAI_API_KEY")
+        api_key = resolve_openai_compatible_api_key(
+            optional_params.api_key, custom_llm_provider, optional_params.api_base
         )
 
         response = openai_batches_instance.retrieve_batch(
@@ -487,13 +466,7 @@ def _handle_retrieve_batch_providers_without_provider_config(
         api_base = optional_params.api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
         api_version: Final = optional_params.api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
 
-        api_key = (
-            optional_params.api_key
-            or litellm.api_key
-            or litellm.azure_key
-            or get_secret_str("AZURE_OPENAI_API_KEY")
-            or get_secret_str("AZURE_API_KEY")
-        )
+        api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
         extra_body: Final = _EXTRA_BODY.validate_python(optional_params.get("extra_body", {}))
         if extra_body is not None:
@@ -578,7 +551,7 @@ def retrieve_batch(
     metadata: dict[str, str] | None = None,
     extra_headers: dict[str, str] | None = None,
     extra_body: dict[str, str] | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> LiteLLMBatch | Coroutine[object, None, LiteLLMBatch]:
     """
     Retrieves a batch.
@@ -587,10 +560,11 @@ def retrieve_batch(
     """
     try:
         optional_params: Final = GenericLiteLLMParams.model_validate(kwargs)
-        litellm_logging_obj: Final[LiteLLMLoggingObj | None] = kwargs.get("litellm_logging_obj", None)
+        raw_logging_obj: Final = kwargs.get("litellm_logging_obj", None)
+        litellm_logging_obj: Final = None if raw_logging_obj is None else logging_obj_of(raw_logging_obj)
         ### TIMEOUT LOGIC ###
         timeout = optional_params.timeout or kwargs.get("request_timeout", 600) or 600
-        litellm_params: Final = get_litellm_params(
+        litellm_params: Final[dict[str, object]] = get_litellm_params(  # mutable-ok: update_from_kwargs pops from it
             custom_llm_provider=custom_llm_provider,
             **kwargs,
         )
@@ -612,7 +586,7 @@ def retrieve_batch(
             read_timeout: Final = timeout.read or 600
             timeout = read_timeout  # default 10 min timeout
         elif timeout is not None and not isinstance(timeout, httpx.Timeout):
-            timeout = float(timeout)
+            timeout = float_of(timeout)
         elif timeout is None:
             timeout = 600.0
 
@@ -634,13 +608,16 @@ def retrieve_batch(
         #   arn:aws(-[^:]+)?:bedrock:<region>:<account>:model-invocation-job/<id>
         if batch_id.startswith("arn:aws") and ":bedrock:" in batch_id:
             if ":async-invoke/" in batch_id:
-                # Remove aws_region_name from kwargs to avoid duplicate parameter
-                async_kwargs: Final = kwargs.copy()
-                async_kwargs.pop("aws_region_name", None)
+                dropped_keys: Final = (
+                    frozenset({"aws_region_name"})
+                    if custom_llm_provider == "bedrock"
+                    else frozenset({"aws_region_name", "api_base"})
+                )
+                async_kwargs: Final = {key: value for key, value in kwargs.items() if key not in dropped_keys}
 
                 return BedrockBatchesHandler.handle_async_invoke_status(
                     batch_id=batch_id,
-                    aws_region_name=kwargs.get("aws_region_name", "us-east-1"),
+                    aws_region_name=str_param(kwargs, "aws_region_name") or "us-east-1",
                     logging_obj=litellm_logging_obj,
                     **async_kwargs,
                 )
@@ -650,13 +627,13 @@ def retrieve_batch(
 
                 return BedrockBatchesHandler.handle_model_invocation_job_status(
                     batch_id=batch_id,
-                    aws_region_name=kwargs.get("aws_region_name"),
+                    aws_region_name=str_param(kwargs, "aws_region_name"),
                     logging_obj=litellm_logging_obj,
                     **mij_kwargs,
                 )
 
         # Try to use provider config first (for providers like bedrock)
-        model: Final[str | None] = kwargs.get("model", None)
+        model: Final = str_param(kwargs, "model")
         if model is not None:
             provider_config = ProviderConfigManager.get_provider_batches_config(
                 model=model,
@@ -758,7 +735,7 @@ def list_batches(
     custom_llm_provider: ListBatchesSupportedProvider = "openai",
     extra_headers: dict[str, str] | None = None,
     extra_body: dict[str, str] | None = None,
-    **kwargs,
+    **kwargs: object,
 ):
     """
     Lists batches
@@ -772,11 +749,8 @@ def list_batches(
             custom_llm_provider=custom_llm_provider,
             **kwargs,
         )
-        api_key = (
-            optional_params.api_key
-            or litellm.api_key  # for deepinfra/perplexity/anyscale we check in get_llm_provider and pass in the api key from there
-            or litellm.openai_key
-            or os.getenv("OPENAI_API_KEY")
+        api_key = resolve_openai_compatible_api_key(
+            optional_params.api_key, custom_llm_provider, optional_params.api_base
         )
         ### TIMEOUT LOGIC ###
         timeout = optional_params.timeout or kwargs.get("request_timeout", 600) or 600
@@ -790,7 +764,7 @@ def list_batches(
             read_timeout: Final = timeout.read or 600
             timeout = read_timeout  # default 10 min timeout
         elif timeout is not None and not isinstance(timeout, httpx.Timeout):
-            timeout = float(timeout)
+            timeout = float_of(timeout)
         elif timeout is None:
             timeout = 600.0
 
@@ -806,13 +780,7 @@ def list_batches(
             )
         if custom_llm_provider in OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS:
             # for deepinfra/perplexity/anyscale/groq we check in get_llm_provider and pass in the api base from there
-            api_base = (
-                optional_params.api_base
-                or litellm.api_base
-                or os.getenv("OPENAI_BASE_URL")
-                or os.getenv("OPENAI_API_BASE")
-                or "https://api.openai.com/v1"
-            )
+            api_base = resolve_openai_compatible_api_base(optional_params.api_base)
             organization: Final = (
                 optional_params.organization
                 or litellm.organization
@@ -835,17 +803,11 @@ def list_batches(
             api_base = optional_params.api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
             api_version = optional_params.api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
 
-            api_key = (
-                optional_params.api_key
-                or litellm.api_key
-                or litellm.azure_key
-                or get_secret_str("AZURE_OPENAI_API_KEY")
-                or get_secret_str("AZURE_API_KEY")
-            )
+            api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
-            extra_body = optional_params.get("extra_body", {})
-            if extra_body is not None:
-                extra_body.pop("azure_ad_token", None)
+            stored_extra_body: Final = optional_params.get("extra_body", {})
+            if stored_extra_body is not None:
+                require_attributes(stored_extra_body, _PopsKeys, "pop").pop("azure_ad_token", None)
             else:
                 get_secret_str("AZURE_AD_TOKEN")
 
@@ -881,7 +843,7 @@ def list_batches(
             )
         else:
             raise litellm.exceptions.BadRequestError(
-                message="LiteLLM doesn't support {} for 'list_batch'. Supported providers: {}.".format(
+                message="LiteLLM doesn't support {} for 'list_batches'. Supported providers: {}.".format(
                     custom_llm_provider,
                     ", ".join(sorted(LIST_BATCHES_SUPPORTED_PROVIDERS)),
                 ),
@@ -890,7 +852,7 @@ def list_batches(
                 response=httpx.Response(
                     status_code=400,
                     content="Unsupported provider",
-                    request=httpx.Request(method="create_thread", url="https://github.com/BerriAI/litellm"),
+                    request=httpx.Request(method="list_batches", url="https://github.com/BerriAI/litellm"),
                 ),
             )
         return response
@@ -901,11 +863,11 @@ def list_batches(
 async def acancel_batch(
     batch_id: str,
     model: str | None = None,
-    custom_llm_provider: Literal["openai", "azure", "vertex_ai", "bedrock", "litellm_proxy", "xai"] = "openai",
+    custom_llm_provider: Literal["openai", "azure", "vertex_ai", "bedrock", "litellm_proxy", "xai"] | str = "openai",
     metadata: dict[str, str] | None = None,
     extra_headers: dict[str, str] | None = None,
     extra_body: dict[str, str] | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> LiteLLMBatch:
     """
     Async: Cancels a batch.
@@ -917,7 +879,7 @@ async def acancel_batch(
         kwargs["acancel_batch"] = True
         # Preserve model parameter - only pop from kwargs if it exists there
         # (to avoid passing it twice), otherwise keep the function parameter value
-        model = kwargs.pop("model", None) or model
+        model = optional_str(kwargs.pop("model", None)) or model
 
         # Use a partial function to pass your keyword arguments
         func: Final = partial(
@@ -951,7 +913,7 @@ def cancel_batch(
     metadata: dict[str, str] | None = None,
     extra_headers: dict[str, str] | None = None,
     extra_body: dict[str, str] | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> LiteLLMBatch | Coroutine[object, None, LiteLLMBatch]:
     """
     Cancels a batch.
@@ -987,7 +949,7 @@ def cancel_batch(
             read_timeout: Final = timeout.read or 600
             timeout = read_timeout  # default 10 min timeout
         elif timeout is not None and not isinstance(timeout, httpx.Timeout):
-            timeout = float(timeout)
+            timeout = float_of(timeout)
         elif timeout is None:
             timeout = 600.0
 
@@ -1008,17 +970,13 @@ def cancel_batch(
             )
         api_base: str | None = None
         if custom_llm_provider in OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS:
-            api_base = (
-                optional_params.api_base
-                or litellm.api_base
-                or os.getenv("OPENAI_BASE_URL")
-                or os.getenv("OPENAI_API_BASE")
-                or "https://api.openai.com/v1"
-            )
+            api_base = resolve_openai_compatible_api_base(optional_params.api_base)
             organization: Final = (
                 optional_params.organization or litellm.organization or os.getenv("OPENAI_ORGANIZATION", None) or None
             )
-            api_key = optional_params.api_key or litellm.api_key or litellm.openai_key or os.getenv("OPENAI_API_KEY")
+            api_key = resolve_openai_compatible_api_key(
+                optional_params.api_key, custom_llm_provider, optional_params.api_base
+            )
 
             response = openai_batches_instance.cancel_batch(
                 _is_async=_is_async,
@@ -1034,17 +992,11 @@ def cancel_batch(
             api_base = optional_params.api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
             api_version = optional_params.api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
 
-            api_key = (
-                optional_params.api_key
-                or litellm.api_key
-                or litellm.azure_key
-                or get_secret_str("AZURE_OPENAI_API_KEY")
-                or get_secret_str("AZURE_API_KEY")
-            )
+            api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
-            extra_body = optional_params.get("extra_body", {})
-            if extra_body is not None:
-                extra_body.pop("azure_ad_token", None)
+            stored_extra_body: Final = optional_params.get("extra_body", {})
+            if stored_extra_body is not None:
+                require_attributes(stored_extra_body, _PopsKeys, "pop").pop("azure_ad_token", None)
             else:
                 get_secret_str("AZURE_AD_TOKEN")
 
@@ -1079,13 +1031,17 @@ def cancel_batch(
                 max_retries=optional_params.max_retries,
             )
         elif custom_llm_provider == "bedrock":
-            response = BedrockBatchesHandler.cancel_batch(
-                batch_id=batch_id,
-                **kwargs,
+            response = require_attributes(
+                callable_of(BedrockBatchesHandler.cancel_batch)(batch_id=batch_id, **kwargs),
+                LiteLLMBatch,
+                "id",
             )
         else:
             raise litellm.exceptions.BadRequestError(
-                message=f"LiteLLM doesn't support {custom_llm_provider} for 'cancel_batch'. Only 'openai', 'azure', 'vertex_ai', and 'bedrock' are supported.",
+                message="LiteLLM doesn't support {} for 'cancel_batch'. Supported providers: {}.".format(
+                    custom_llm_provider,
+                    ", ".join(sorted(CANCEL_BATCH_SUPPORTED_PROVIDERS)),
+                ),
                 model="n/a",
                 llm_provider=custom_llm_provider,
                 response=httpx.Response(
@@ -1097,113 +1053,3 @@ def cancel_batch(
         return response
     except Exception as e:
         raise e
-
-
-def _handle_async_invoke_status(batch_id: str, aws_region_name: str, logging_obj=None, **kwargs) -> "LiteLLMBatch":
-    """
-    Handle async invoke status check for AWS Bedrock.
-
-    Args:
-        batch_id: The async invoke ARN
-        aws_region_name: AWS region name
-        **kwargs: Additional parameters
-
-    Returns:
-        dict: Status information including status, output_file_id (S3 URL), etc.
-    """
-    import asyncio
-
-    from litellm.llms.bedrock.embed.embedding import BedrockEmbedding
-
-    async def _async_get_status():
-        # Create embedding handler instance
-        embedding_handler: Final = BedrockEmbedding()
-
-        # Get the status of the async invoke job
-        status_response: Final = await embedding_handler.get_async_invoke_status(
-            invocation_arn=batch_id,
-            aws_region_name=aws_region_name,
-            logging_obj=logging_obj,
-            **kwargs,
-        )
-
-        # Transform response to a LiteLLMBatch object
-        from litellm.types.llms.openai import BatchJobStatus
-        from litellm.types.utils import LiteLLMBatch
-
-        # Normalize status to lowercase (AWS returns 'Completed', 'Failed', etc.)
-        aws_status_raw: Final = status_response.get("status", "")
-        aws_status_lower: Final = aws_status_raw.lower()
-        # Map AWS status values to LiteLLM expected values
-        status_mapping: Final[dict[str, BatchJobStatus]] = {
-            "completed": "completed",
-            "failed": "failed",
-            "inprogress": "in_progress",
-            "in_progress": "in_progress",
-        }
-        normalized_status: Final[BatchJobStatus] = status_mapping.get(
-            aws_status_lower, "failed"
-        )  # Default to "failed" if unknown status
-
-        # Get output S3 URI safely
-        output_s3_uri = ""
-        try:
-            output_s3_uri = status_response["outputDataConfig"]["s3OutputDataConfig"]["s3Uri"]
-        except (KeyError, TypeError):
-            pass
-
-        # Use BedrockBatchesConfig's timestamp parsing method (expects raw AWS status string)
-        import time
-
-        from litellm.llms.bedrock.batches.transformation import BedrockBatchesConfig
-
-        (
-            created_at,
-            in_progress_at,
-            completed_at,
-            failed_at,
-            _,
-            _,
-        ) = BedrockBatchesConfig().parse_timestamps_and_status(status_response, aws_status_raw)
-        result: Final = LiteLLMBatch(
-            id=status_response["invocationArn"],
-            object="batch",
-            status=normalized_status,
-            created_at=created_at or int(time.time()),  # Provide default timestamp if None
-            in_progress_at=in_progress_at,
-            completed_at=completed_at,
-            failed_at=failed_at,
-            request_counts=BatchRequestCounts(
-                total=1,
-                completed=1 if normalized_status == "completed" else 0,
-                failed=1 if normalized_status == "failed" else 0,
-            ),
-            metadata=dict(
-                **{
-                    "output_file_id": output_s3_uri,
-                    "failure_message": status_response.get("failureMessage") or "",
-                    "model_arn": status_response["modelArn"],
-                }
-            ),
-            completion_window="24h",
-            endpoint="/v1/embeddings",
-            input_file_id="",
-        )
-
-        return result
-
-    # Since this function is called from within an async context via run_in_executor,
-    # we need to create a new event loop in a thread to avoid conflicts
-    import concurrent.futures
-
-    def run_in_thread():
-        new_loop: Final = asyncio.new_event_loop()
-        asyncio.set_event_loop(new_loop)
-        try:
-            return new_loop.run_until_complete(_async_get_status())
-        finally:
-            new_loop.close()
-
-    with concurrent.futures.ThreadPoolExecutor() as executor:
-        future: Final = executor.submit(run_in_thread)
-        return future.result()

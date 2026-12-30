@@ -30,6 +30,7 @@ from integration._support.client import (
     Scenario,
     eventually,
     gateway_from_environment,
+    list_value,
     object_value,
     string_value,
 )
@@ -882,6 +883,10 @@ def _store_rows(store_id: str) -> list[dict[str, JsonValue]]:
     )
 
 
+def _saved_store_ids() -> list[dict[str, JsonValue]]:
+    return read_rows('SELECT vector_store_id FROM "LiteLLM_ManagedVectorStoresTable" ORDER BY vector_store_id', ())
+
+
 def _closed_url() -> str:
     return f"http://127.0.0.1:{allocate_port()}/v1"
 
@@ -920,28 +925,34 @@ def test_viewer_ingest_and_team_and_jwt_query_use_team_provider_credentials(rag_
 def test_failed_ingest_returns_the_provider_status_without_saving_a_store(
     rag_rig: RagRig, name: str, status: int
 ) -> None:
-    before: Final = _store_rows("")
+    before: Final = _saved_store_ids()
 
     response: Final = _ingest(rag_rig.gateway, rag_rig.tenants.team_a_key, name=name)
 
     assert response.status_code == status, response.text
     assert f"scripted provider {status}" in response.text, response.text
     assert rag_rig.signatures() == (("team", "POST", "/v1/vector_stores", f"Bearer {TEAM_API_KEY}"),)
-    assert _store_rows("") == before
+    assert _saved_store_ids() == before
 
 
-def test_unreachable_credential_api_base_fails_ingest_without_saving_a_store(rag_rig: RagRig) -> None:
-    before: Final = _store_rows("")
+@pytest.mark.parametrize("credential", ("credential_name", "unreachable_credential_name"))
+@pytest.mark.parametrize("forwarded", (False, True), ids=("plain", "forwarded_provider_key"))
+def test_caller_credential_name_on_ingest_is_rejected_before_any_upstream_call(
+    rag_rig: RagRig, credential: Literal["credential_name", "unreachable_credential_name"], forwarded: bool
+) -> None:
+    before: Final = _saved_store_ids()
+    vector_store: Final = {**OPENAI, "litellm_credential_name": getattr(rag_rig.tenants, credential)}
 
-    response: Final = _ingest(
-        rag_rig.gateway,
-        rag_rig.tenants.team_a_key,
-        {**OPENAI, "litellm_credential_name": rag_rig.tenants.unreachable_credential_name},
+    response: Final = (
+        _forwarded_ingest(rag_rig, vector_store)
+        if forwarded
+        else _ingest(rag_rig.gateway, rag_rig.tenants.team_a_key, vector_store)
     )
 
-    assert response.status_code == 500, response.text
+    assert response.status_code == 400, response.text
+    assert "litellm_credential_name is not allowed in request body" in response.text, response.text
     assert rag_rig.calls() == ()
-    assert _store_rows("") == before
+    assert _saved_store_ids() == before
 
 
 def test_rag_alias_ingest_and_query_use_the_team_wildcard_deployment(rag_rig: RagRig) -> None:
@@ -978,19 +989,6 @@ def test_jwt_team_member_ingest_uses_team_provider_credentials(rag_rig: RagRig) 
     assert [row["team_id"] for row in rows] == [rag_rig.tenants.team_a], rows
 
 
-def test_caller_credential_name_wins_over_the_team_deployment(rag_rig: RagRig) -> None:
-    store_id: Final = _completed_store(
-        rag_rig,
-        _ingest(
-            rag_rig.gateway,
-            rag_rig.tenants.team_a_key,
-            {**OPENAI, "litellm_credential_name": rag_rig.tenants.credential_name},
-        ),
-    )
-
-    assert rag_rig.signatures() == _ingest_signatures("credential", CREDENTIAL_API_KEY, store_id)
-
-
 @pytest.mark.parametrize("field", ("api_key", "api_base"))
 @pytest.mark.parametrize("value", ("set", "null", "empty"))
 def test_caller_api_key_or_api_base_on_ingest_is_rejected_before_any_upstream_call(
@@ -1007,21 +1005,17 @@ def test_caller_api_key_or_api_base_on_ingest_is_rejected_before_any_upstream_ca
 
 
 @pytest.mark.parametrize("blank", (None, ""), ids=("null", "empty"))
-def test_blank_caller_credential_name_falls_back_to_the_team_deployment(rag_rig: RagRig, blank: str | None) -> None:
-    tenants: Final = rag_rig.tenants
+def test_blank_caller_credential_name_on_ingest_is_rejected_before_any_upstream_call(
+    rag_rig: RagRig, blank: str | None
+) -> None:
+    before: Final = _saved_store_ids()
 
-    ingested: Final = _ingest(rag_rig.gateway, tenants.team_a_key, {**OPENAI, "litellm_credential_name": blank})
-    store_id: Final = _completed_store(rag_rig, ingested)
-    assert rag_rig.signatures() == _registered_ingest_signatures("team", TEAM_API_KEY, store_id, ingested)
+    response: Final = _ingest(rag_rig.gateway, rag_rig.tenants.team_a_key, {**OPENAI, "litellm_credential_name": blank})
 
-    response: Final = _query(
-        rag_rig.gateway, tenants.team_a_key, tenants.team_a_model, {**OPENAI, "vector_store_id": store_id}
-    )
-    assert response.status_code == 200, response.text
-    assert rag_rig.signatures() == (
-        _search_signature("team", TEAM_API_KEY, store_id),
-        _chat_signature("team", TEAM_API_KEY),
-    )
+    assert response.status_code == 400, response.text
+    assert "litellm_credential_name is not allowed in request body" in response.text, response.text
+    assert rag_rig.calls() == ()
+    assert _saved_store_ids() == before
 
 
 @pytest.mark.parametrize("caller", ("teamless_key", "team_s_key", "restricted_key"))
@@ -1157,7 +1151,6 @@ def test_files_upload_by_a_key_restricted_under_the_team_wildcard_uses_the_team_
     assert rag_rig.signatures() == (("wildcard", "POST", "/v1/files", f"Bearer {WILDCARD_API_KEY}"),)
 
 
-@pytest.mark.parametrize("batch_options", ({}, {"litellm_credential_name": "no-such-credential"}), ids=("plain", "credential_name"))
 @pytest.mark.parametrize(
     ("caller", "prefix", "api_key", "reads_input"),
     (
@@ -1173,7 +1166,6 @@ def test_batch_create_reads_the_input_and_creates_the_batch_through_the_team_dep
     prefix: str,
     api_key: str,
     reads_input: bool,
-    batch_options: Mapping[str, JsonValue],
 ) -> None:
     key: Final = getattr(rag_rig.tenants, caller)
     uploaded: Final = rag_rig.gateway.request_multipart(
@@ -1185,7 +1177,7 @@ def test_batch_create_reads_the_input_and_creates_the_batch_through_the_team_dep
     created: Final = rag_rig.gateway.request(
         "POST",
         "/v1/batches",
-        {"input_file_id": file_id, "endpoint": "/v1/chat/completions", "completion_window": "24h", **batch_options},
+        {"input_file_id": file_id, "endpoint": "/v1/chat/completions", "completion_window": "24h"},
         key=key,
     )
 
@@ -1198,6 +1190,36 @@ def test_batch_create_reads_the_input_and_creates_the_batch_through_the_team_dep
         *input_read,
         (prefix, "POST", "/v1/batches", bearer),
     )
+
+
+@pytest.mark.parametrize("credential", ("credential_name", "unknown"))
+def test_batch_create_naming_a_stored_credential_is_rejected_before_any_upstream_call(
+    rag_rig: RagRig, credential: Literal["credential_name", "unknown"]
+) -> None:
+    key: Final = rag_rig.tenants.team_a_key
+    uploaded: Final = rag_rig.gateway.request_multipart(
+        "/v1/files", {"purpose": "batch"}, {"file": BATCH_INPUT}, key=key
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    file_id: Final = string_value(object_value(uploaded.json())["id"])
+    rag_rig.upstream.drain()
+    named: Final = rag_rig.tenants.credential_name if credential == "credential_name" else "no-such-credential"
+
+    created: Final = rag_rig.gateway.request(
+        "POST",
+        "/v1/batches",
+        {
+            "input_file_id": file_id,
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+            "litellm_credential_name": named,
+        },
+        key=key,
+    )
+
+    assert created.status_code == 401, created.text
+    assert "litellm_credential_name is not allowed in request body" in created.text, created.text
+    assert rag_rig.calls() == ()
 
 
 def test_gemini_ingest_never_receives_the_team_openai_key(rag_rig: RagRig) -> None:
@@ -1495,7 +1517,7 @@ def _all_ingest_signatures(ingests: Iterable[tuple[str, httpx.Response]]) -> lis
 
 
 async def test_ingest_burst_during_a_provider_outage_fails_each_request_then_recovers(rag_rig: RagRig) -> None:
-    before: Final = _store_rows("")
+    before: Final = _saved_store_ids()
     rag_rig.outage.set()
     try:
         failed: Final = await _ingest_burst(rag_rig, _burst_names())
@@ -1505,7 +1527,7 @@ async def test_ingest_burst_during_a_provider_outage_fails_each_request_then_rec
     assert [response.status_code for response in failed] == [503] * 10, [response.text for response in failed]
     outage_calls: Final = rag_rig.signatures()
     assert outage_calls == (("team", "POST", "/v1/vector_stores", f"Bearer {TEAM_API_KEY}"),) * 10, outage_calls
-    assert _store_rows("") == before
+    assert _saved_store_ids() == before
 
     recovered: Final = await _ingest_burst(rag_rig, _burst_names())
 
@@ -1750,25 +1772,25 @@ def _file_id_ingest(gateway: Gateway, key: str, vector_store: Mapping[str, JsonV
 def test_existing_file_id_on_a_store_that_cannot_take_one_is_rejected_before_any_upstream_call(
     rag_rig: RagRig, vector_store: Mapping[str, JsonValue], ingestion: str
 ) -> None:
-    before: Final = _store_rows("")
+    before: Final = _saved_store_ids()
 
     response: Final = _file_id_ingest(rag_rig.gateway, rag_rig.tenants.team_a_key, vector_store)
 
     assert response.status_code == 400, response.text
     assert f"{ingestion} does not support ingesting an existing file_id" in response.text, response.text
     assert rag_rig.calls() == ()
-    assert _store_rows("") == before
+    assert _saved_store_ids() == before
 
 
 def test_openai_file_id_without_a_vector_store_id_is_rejected_before_any_upstream_call(rag_rig: RagRig) -> None:
-    before: Final = _store_rows("")
+    before: Final = _saved_store_ids()
 
     response: Final = _file_id_ingest(rag_rig.gateway, rag_rig.tenants.team_a_key, OPENAI)
 
     assert response.status_code == 400, response.text
     assert "vector_store_id is required when ingesting an existing file_id" in response.text, response.text
     assert rag_rig.calls() == ()
-    assert _store_rows("") == before
+    assert _saved_store_ids() == before
 
 
 def test_openai_file_id_attaches_to_an_existing_store_with_the_team_key(rag_rig: RagRig) -> None:
@@ -1804,7 +1826,7 @@ def test_openai_file_id_attaches_to_an_existing_store_with_the_team_key(rag_rig:
 def test_bedrock_knowledge_base_the_caller_named_without_a_usable_data_source_fails_ingest_with_400(
     rag_rig: RagRig, knowledge_base: str, error: str, routes: tuple[tuple[str, str], ...]
 ) -> None:
-    before: Final = _store_rows("")
+    before: Final = _saved_store_ids()
 
     response: Final = _ingest(
         rag_rig.gateway,
@@ -1817,12 +1839,12 @@ def test_bedrock_knowledge_base_the_caller_named_without_a_usable_data_source_fa
     assert tuple((call.prefix, call.method, call.route) for call in rag_rig.calls()) == tuple(
         ("bedrock", method, route) for method, route in routes
     )
-    assert _store_rows("") == before
+    assert _saved_store_ids() == before
 
 
 def test_s3_vectors_bucket_name_the_caller_sent_is_rejected_with_400_after_embedding(rag_rig: RagRig) -> None:
     tenants: Final = rag_rig.tenants
-    before: Final = _store_rows("")
+    before: Final = _saved_store_ids()
     request: Final = {
         "request": json.dumps(
             {
@@ -1842,7 +1864,7 @@ def test_s3_vectors_bucket_name_the_caller_sent_is_rejected_with_400_after_embed
     assert response.status_code == 400, response.text
     assert "Invalid vector_bucket_name 'ab'" in response.text, response.text
     assert rag_rig.signatures() == (("shared", "POST", "/v1/embeddings", f"Bearer {SHARED_API_KEY}"),)
-    assert _store_rows("") == before
+    assert _saved_store_ids() == before
 
 
 @dataclass(frozen=True, slots=True)
@@ -1882,14 +1904,14 @@ def keyless_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[KeylessRig
 def test_ingest_status_says_whether_the_caller_or_the_proxy_must_fix_the_missing_setting(
     keyless_rig: KeylessRig, provider: str, status: int, error: str
 ) -> None:
-    before: Final = _store_rows("")
+    before: Final = _saved_store_ids()
 
     response: Final = _ingest(keyless_rig.gateway, keyless_rig.key, {"custom_llm_provider": provider})
 
     assert response.status_code == status, response.text
     assert error in response.text, response.text
     assert tuple(keyless_rig.upstream.drain()) == ()
-    assert _store_rows("") == before
+    assert _saved_store_ids() == before
 
 
 async def _jwt_chat_burst(rig: RagRig, token: str, model: str, count: int) -> tuple[httpx.Response, ...]:
@@ -2038,7 +2060,6 @@ FOLLOW_UP_CALLS: Final = (
     ("GET", "/v1/files/{file_id}", "/v1/files/{file_id}"),
     ("GET", "/v1/files/{file_id}/content", "/v1/files/{file_id}/content"),
     ("DELETE", "/v1/files/{file_id}", "/v1/files/{file_id}"),
-    ("GET", "/v1/files?purpose=batch&custom_llm_provider=openai", "/v1/files"),
     ("GET", "/v1/batches/{batch_id}", "/v1/batches/{batch_id}"),
     ("POST", "/v1/batches/{batch_id}/cancel", "/v1/batches/{batch_id}/cancel"),
 )
@@ -2046,7 +2067,6 @@ FOLLOW_UP_CALL_IDS: Final = (
     "file_retrieve",
     "file_content",
     "file_delete",
-    "file_list",
     "batch_retrieve",
     "batch_cancel",
 )
@@ -2070,6 +2090,26 @@ def test_files_and_batches_calls_by_a_key_restricted_under_the_team_wildcard_use
     assert rag_rig.signatures() == (
         ("wildcard", method, route.format(file_id=file_id, batch_id=batch_id), f"Bearer {WILDCARD_API_KEY}"),
     )
+
+
+def _listed_file_ids(rig: RagRig, headers: Mapping[str, str]) -> list[str]:
+    response: Final = rig.gateway.request("GET", "/v1/files?custom_llm_provider=openai", headers=headers)
+    assert response.status_code == 200, response.text
+    return sorted(string_value(object_value(file)["id"]) for file in list_value(object_value(response.json())["data"]))
+
+
+@pytest.mark.parametrize("caller", ("wildcard_bare_key", "wildcard_family_key"), ids=("bare_model", "family_wildcard"))
+def test_file_list_by_a_key_restricted_under_the_team_wildcard_gains_only_its_upload_without_an_upstream_call(
+    rag_rig: RagRig, caller: Literal["wildcard_bare_key", "wildcard_family_key"]
+) -> None:
+    headers: Final = _bearer(_restricted_wildcard_key(rag_rig.tenants, caller))
+    listed_before: Final = _listed_file_ids(rag_rig, headers)
+    file_id, _ = _batch_for(rag_rig, headers)
+
+    listed: Final = _listed_file_ids(rag_rig, headers)
+
+    assert listed == sorted((*listed_before, file_id))
+    assert rag_rig.signatures() == ()
 
 
 def test_batch_list_by_a_key_restricted_under_the_team_wildcard_is_answered_by_the_proxy_without_an_upstream_call(
@@ -2330,6 +2370,20 @@ def test_forwarded_provider_key_on_files_and_batches_follow_up_calls_replaces_th
     )
 
 
+@pytest.mark.parametrize("caller", ("team_a_key", "wildcard_bare_key"), ids=("team_key", "restricted_wildcard_key"))
+def test_file_list_with_a_forwarded_provider_key_gains_only_the_callers_upload_without_an_upstream_call(
+    rag_rig: RagRig, caller: Literal["team_a_key", "wildcard_bare_key"]
+) -> None:
+    headers: Final = _forwarding(getattr(rag_rig.tenants, caller))
+    listed_before: Final = _listed_file_ids(rag_rig, headers)
+    file_id, _ = _batch_for(rag_rig, headers)
+
+    listed: Final = _listed_file_ids(rag_rig, headers)
+
+    assert listed == sorted((*listed_before, file_id))
+    assert rag_rig.signatures() == ()
+
+
 @pytest.mark.parametrize(
     ("x_api_key", "prefix", "api_key"),
     (
@@ -2375,14 +2429,6 @@ def _forwarded_ingest(rig: RagRig, vector_store: Mapping[str, JsonValue]) -> htt
         files={"file": DOCUMENT},
         headers=dict(_forwarding(rig.tenants.team_a_key)),
     )
-
-
-def test_forwarded_provider_key_on_ingest_never_overrides_a_named_credential(rag_rig: RagRig) -> None:
-    store_id: Final = _completed_store(
-        rag_rig, _forwarded_ingest(rag_rig, {**OPENAI, "litellm_credential_name": rag_rig.tenants.credential_name})
-    )
-
-    assert rag_rig.signatures() == _ingest_signatures("credential", CREDENTIAL_API_KEY, store_id)
 
 
 @pytest.mark.parametrize(

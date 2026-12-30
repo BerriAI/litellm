@@ -17,12 +17,17 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 from mcp.types import CallToolResult, TextContent
+from pydantic import JsonValue
 
 import litellm
 from litellm import ModelResponse
 from litellm._version import version as litellm_version
 from litellm.exceptions import GuardrailRaisedException, Timeout
+from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
+from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, MaskedHTTPStatusError
+from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._experimental.mcp_server.guardrail_translation.handler import (
     MCPGuardrailTranslationHandler,
 )
@@ -31,7 +36,8 @@ from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api import (
     GenericGuardrailAPI,
 )
 from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api.generic_guardrail_api import (
-    _HEADER_PRESENT_PLACEHOLDER,
+    HEADER_PRESENT_PLACEHOLDER,
+    _sanitize_inbound_headers,  # pyright: ignore[reportPrivateUsage]  # the sanitizer is the unit under test
 )
 from litellm.litellm_core_utils.prompt_templates.factory import _bedrock_converse_messages_pt
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails
@@ -81,6 +87,35 @@ async def _structured_messages_sent(guardrail: GenericGuardrailAPI, rows: list[d
     finally:
         await endpoint.close()
     return [json.loads(body)["structured_messages"] for body in sent_bodies]
+
+
+def _without_null_fields(rows: object) -> object:
+    return json.loads(
+        json.dumps(rows), object_hook=lambda row: {key: value for key, value in row.items() if value is not None}
+    )
+
+
+def _guardrail_echoing_rows_and_masking_texts(*, drops_null_fields: bool, forward_messages_as_sent: bool):
+    def answer(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        rows: Final = body["structured_messages"]
+        return httpx.Response(
+            200,
+            json={
+                "action": "GUARDRAIL_INTERVENED",
+                "structured_messages": _without_null_fields(rows) if drops_null_fields else rows,
+                "texts": [text.replace("123-45-6789", "[REDACTED]") for text in body["texts"]],
+            },
+        )
+
+    return GenericGuardrailAPI(
+        api_base="https://api.test.guardrail.com",
+        guardrail_name="test-echoing-masker",
+        event_hook="pre_call",
+        default_on=True,
+        forward_messages_as_sent=forward_messages_as_sent,
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(answer)),
+    )
 
 
 @pytest.fixture
@@ -270,7 +305,7 @@ class TestExtraHeadersForwarding:
         assert request_headers.get("x-my-header") == "my-value"
         assert request_headers.get("x-request-id") == "req-123"
         # Headers not in allowlist are sent as placeholder
-        assert request_headers.get("x-private") == _HEADER_PRESENT_PLACEHOLDER
+        assert request_headers.get("x-private") == HEADER_PRESENT_PLACEHOLDER
 
     @pytest.mark.asyncio
     async def test_without_extra_headers_custom_header_value_not_forwarded(self):
@@ -305,7 +340,7 @@ class TestExtraHeadersForwarding:
         request_headers = json_payload.get("request_headers") or {}
 
         # x-custom-auth is not in default allowlist nor extra_headers, so value is not forwarded
-        assert request_headers.get("x-custom-auth") == _HEADER_PRESENT_PLACEHOLDER
+        assert request_headers.get("x-custom-auth") == HEADER_PRESENT_PLACEHOLDER
 
 
 class TestMetadataExtraction:
@@ -508,9 +543,45 @@ class TestMetadataExtraction:
             assert req_headers.get("User-Agent") == "OpenAI/Python 2.17.0"
 
             # Not on allowlist: key present, value is placeholder only
-            assert req_headers.get("Authorization") == _HEADER_PRESENT_PLACEHOLDER
-            assert req_headers.get("Cookie") == _HEADER_PRESENT_PLACEHOLDER
-            assert req_headers.get("X-Request-Id") == _HEADER_PRESENT_PLACEHOLDER
+            assert req_headers.get("Authorization") == HEADER_PRESENT_PLACEHOLDER
+            assert req_headers.get("Cookie") == HEADER_PRESENT_PLACEHOLDER
+            assert req_headers.get("X-Request-Id") == HEADER_PRESENT_PLACEHOLDER
+
+    def test_inbound_hop_by_hop_headers_are_not_forwarded(self):
+        sanitized: Final = _sanitize_inbound_headers(
+            {
+                "Connection": "keep-alive, X-Hop",
+                "Keep-Alive": "timeout=5",
+                "X-Hop": "per-connection",
+                "Transfer-Encoding": "chunked",
+                "Upgrade": "h2c",
+                "TE": "trailers",
+                "Proxy-Authorization": "Basic should-not-forward",
+                "User-Agent": "OpenAI/Python 2.17.0",
+                "X-Request-Id": "req_123",
+            }
+        )
+
+        assert sanitized == {"User-Agent": "OpenAI/Python 2.17.0", "X-Request-Id": HEADER_PRESENT_PLACEHOLDER}
+
+    def test_connection_cannot_drop_the_headers_the_gateway_always_forwards(self):
+        sanitized: Final = _sanitize_inbound_headers(
+            {
+                "Connection": "Content-Type, Host, X-Forwarded-For, Cookie, X-Hop",
+                "Content-Type": "application/json",
+                "Host": "proxy.example",
+                "X-Forwarded-For": "203.0.113.9",
+                "Cookie": "session=should-not-forward",
+                "X-Hop": "per-connection",
+            }
+        )
+
+        assert sanitized == {
+            "Content-Type": "application/json",
+            "Host": "proxy.example",
+            "X-Forwarded-For": HEADER_PRESENT_PLACEHOLDER,
+            "Cookie": HEADER_PRESENT_PLACEHOLDER,
+        }
 
 
 class TestGuardrailActions:
@@ -640,6 +711,109 @@ class TestStructuredMessagesInResponse:
         assert guardrailed_inputs["texts"] == texts
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("forward_messages_as_sent", [False, True], ids=["openai-rows", "rows-as-sent"])
+    @pytest.mark.parametrize("drops_null_fields", [False, True], ids=["exact-echo", "echo-without-nulls"])
+    @pytest.mark.parametrize(
+        ("handler", "rows_key", "rows", "masked_rows"),
+        [
+            pytest.param(
+                OpenAIChatCompletionsHandler(),
+                "messages",
+                [{"role": "user", "content": [{"type": "text", "text": "ssn 123-45-6789"}]}],
+                [{"role": "user", "content": [{"type": "text", "text": "ssn [REDACTED]"}]}],
+                id="chat-text-part",
+            ),
+            pytest.param(
+                OpenAIChatCompletionsHandler(),
+                "messages",
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "ssn 123-45-6789"},
+                            {"type": "guarded_text", "text": "kept"},
+                        ],
+                    }
+                ],
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "ssn [REDACTED]"},
+                            {"type": "guarded_text", "text": "kept"},
+                        ],
+                    }
+                ],
+                id="chat-part-outside-the-openai-types",
+            ),
+            pytest.param(
+                AnthropicMessagesHandler(),
+                "messages",
+                [
+                    {"role": "user", "content": "Look up"},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "text", "text": "calling"},
+                            {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}},
+                        ],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "toolu_1", "content": "done"},
+                            {"type": "text", "text": "ssn 123-45-6789"},
+                        ],
+                    },
+                ],
+                [
+                    {"role": "user", "content": "Look up"},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "text", "text": "calling"},
+                            {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}},
+                        ],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "toolu_1", "content": "done"},
+                            {"type": "text", "text": "ssn [REDACTED]"},
+                        ],
+                    },
+                ],
+                id="anthropic-tool-turn",
+            ),
+            pytest.param(
+                OpenAIResponsesHandler(),
+                "input",
+                [{"role": "user", "content": [{"type": "input_text", "text": "ssn 123-45-6789"}]}],
+                [{"role": "user", "content": [{"type": "input_text", "text": "ssn [REDACTED]"}]}],
+                id="responses-input-text",
+            ),
+        ],
+    )
+    async def test_masked_texts_survive_a_guardrail_that_echoes_the_rows_it_was_shown(
+        self,
+        handler: BaseTranslation,
+        rows_key: str,
+        rows: list[dict[str, JsonValue]],
+        masked_rows: list[dict[str, JsonValue]],
+        drops_null_fields: bool,
+        forward_messages_as_sent: bool,
+    ):
+        guardrail: Final = _guardrail_echoing_rows_and_masking_texts(
+            drops_null_fields=drops_null_fields, forward_messages_as_sent=forward_messages_as_sent
+        )
+
+        guardrailed: Final = await handler.process_input_messages(
+            data={"model": "claude-test", "max_tokens": 5, rows_key: rows}, guardrail_to_apply=guardrail
+        )
+
+        assert guardrailed[rows_key] == masked_rows
+
+    @pytest.mark.asyncio
     async def test_rows_echoed_back_as_shown_keep_their_original_keys(self, generic_guardrail, mock_request_data_input):
         tool_call_row = {
             "role": "assistant",
@@ -755,6 +929,37 @@ class TestStructuredMessagesInResponse:
             )
 
         assert guardrailed_inputs["structured_messages"] == [sent_row]
+
+    @pytest.mark.asyncio
+    async def test_a_returned_row_that_removes_a_field_it_was_shown_is_written_back(self):
+        shown_row: Final = {"role": "tool", "tool_call_id": "call_1", "content": "my ssn is 123-45-6789"}
+        row_without_call_id: Final = {"role": "tool", "content": "my ssn is 123-45-6789"}
+
+        def answer(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "action": "GUARDRAIL_INTERVENED",
+                    "texts": ["my ssn is 123-45-6789"],
+                    "structured_messages": [row_without_call_id],
+                },
+            )
+
+        guardrail: Final = GenericGuardrailAPI(
+            api_base="https://api.test.guardrail.com",
+            guardrail_name="test-call-id-remover",
+            event_hook="pre_call",
+            default_on=True,
+            async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(answer)),
+        )
+
+        guardrailed_inputs: Final = await guardrail.apply_guardrail(
+            inputs={"texts": ["my ssn is 123-45-6789"], "structured_messages": [shown_row]},
+            request_data={},
+            input_type="request",
+        )
+
+        assert guardrailed_inputs["structured_messages"] == [row_without_call_id]
 
     @pytest.mark.asyncio
     async def test_rows_echoed_back_with_one_rewrite_write_back_the_rewrite_only(
@@ -919,6 +1124,43 @@ class TestStructuredMessagesInResponse:
 
         assert "structured_messages" not in guardrailed_inputs
         assert guardrailed_inputs["texts"] == ["found", "my ssn is [SSN]"]
+
+    @pytest.mark.asyncio
+    async def test_rows_echoed_without_speech_metadata_leave_the_rewrite_to_texts(
+        self, raw_rows_guardrail, mock_request_data_input
+    ):
+        original_rows = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "my ssn is 123-45-6789", "speech_metadata": {"style": "calm"}}
+                ],
+            }
+        ]
+
+        def echo_without_speech_metadata_and_redact_texts(url, json, headers, **_kwargs):
+            answer = MagicMock()
+            answer.json.return_value = {
+                "action": "GUARDRAIL_INTERVENED",
+                "texts": [text.replace("123-45-6789", "[SSN]") for text in json["texts"]],
+                "structured_messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "my ssn is 123-45-6789"}]}
+                ],
+            }
+            answer.raise_for_status = MagicMock()
+            return answer
+
+        with patch.object(
+            raw_rows_guardrail.async_handler, "post", side_effect=echo_without_speech_metadata_and_redact_texts
+        ):
+            guardrailed_inputs = await raw_rows_guardrail.apply_guardrail(
+                inputs={"texts": ["calm", "my ssn is 123-45-6789"], "structured_messages": original_rows},
+                request_data=mock_request_data_input,
+                input_type="request",
+            )
+
+        assert "structured_messages" not in guardrailed_inputs
+        assert guardrailed_inputs["texts"] == ["calm", "my ssn is [SSN]"]
 
     @pytest.mark.asyncio
     async def test_a_row_rewrite_echoes_the_other_rows_back_as_their_original_rows(

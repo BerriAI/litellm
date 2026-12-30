@@ -161,8 +161,10 @@ def request_user_api_key_auth(request_kwargs: Mapping[str, object]) -> object:
     """The caller's auth object, from whichever metadata bucket this surface writes to."""
     metadata_value: Final = request_kwargs.get("metadata")
     litellm_metadata_value: Final = request_kwargs.get("litellm_metadata")
-    metadata: Final = metadata_value if isinstance(metadata_value, Mapping) else {}
-    litellm_metadata: Final = litellm_metadata_value if isinstance(litellm_metadata_value, Mapping) else {}
+    metadata: Final[Mapping[object, object]] = metadata_value if isinstance(metadata_value, Mapping) else {}
+    litellm_metadata: Final[Mapping[object, object]] = (
+        litellm_metadata_value if isinstance(litellm_metadata_value, Mapping) else {}
+    )
     return metadata.get("user_api_key_auth") or litellm_metadata.get("user_api_key_auth")
 
 
@@ -234,9 +236,14 @@ ROUTER_OUTCOME_LEAD: Final = "\n\nLiteLLM: model group '"
 FALLBACK_ALSO_FAILED: Final = " also failed: "
 
 
-def carries_fallback_failure(message: str) -> bool:
+def extract_fallback_failure_detail(message: str) -> str | None:
     _, lead, outcome = message.partition(ROUTER_OUTCOME_LEAD)
-    return bool(lead) and FALLBACK_ALSO_FAILED in outcome
+    _, also_failed, detail = outcome.rpartition(FALLBACK_ALSO_FAILED)
+    return detail if lead and also_failed else None
+
+
+def carries_fallback_failure(message: str) -> bool:
+    return extract_fallback_failure_detail(message) is not None
 
 
 def format_no_fallback_group_message(lookup_groups: Sequence[str], fallbacks: Sequence[Mapping[str, object]]) -> str:
@@ -286,10 +293,16 @@ def format_fallback_outcome_message(
     rate_limited_targets: Final = tuple(
         dict.fromkeys(target.target for target in skipped if target.reason is FallbackSkipReason.RATE_LIMITED)
     )
+    mode_incompatible_targets: Final = tuple(
+        dict.fromkeys(target.target for target in skipped if target.reason is FallbackSkipReason.MODE_INCOMPATIBLE)
+    )
     attempted_text: Final = ", ".join(str(mask_sensitive_structure(target)) for target in attempted_targets)
     not_authorized_text: Final = ", ".join(str(mask_sensitive_structure(target)) for target in not_authorized_targets)
     over_budget_text: Final = ", ".join(str(mask_sensitive_structure(target)) for target in over_budget_targets)
     rate_limited_text: Final = ", ".join(str(mask_sensitive_structure(target)) for target in rate_limited_targets)
+    mode_incompatible_text: Final = ", ".join(
+        str(mask_sensitive_structure(target)) for target in mode_incompatible_targets
+    )
     attempted_failure: Final = (
         (f"Fallback to {attempted_text}{FALLBACK_ALSO_FAILED}{fallback_failure_detail}",)
         if fallback_failure_detail and attempted_targets
@@ -319,7 +332,21 @@ def format_fallback_outcome_message(
         if rate_limited_targets
         else ()
     )
-    sentences: Final = attempted_failure + not_authorized_sentence + over_budget_sentence + rate_limited_sentence
+    mode_incompatible_sentence: Final = (
+        (
+            f"Fallback to {mode_incompatible_text} was skipped because "
+            f"{'it' if len(mode_incompatible_targets) == 1 else 'they'} cannot serve this call type.",
+        )
+        if mode_incompatible_targets
+        else ()
+    )
+    sentences: Final = (
+        attempted_failure
+        + not_authorized_sentence
+        + over_budget_sentence
+        + rate_limited_sentence
+        + mode_incompatible_sentence
+    )
     if sentences:
         return f"{lead} {' '.join(sentences)}"
 
@@ -361,7 +388,7 @@ def format_content_policy_no_fallback_note(
     return hint + format_no_fallback_group_message(lookup_groups, fallback_entries)
 
 
-def get_litellm_params_sensitive_credential_hash(litellm_params: dict) -> str:
+def get_litellm_params_sensitive_credential_hash(litellm_params: Mapping[str, object]) -> str:
     """
     Hash of the credential params, used for mapping the file id to the right model
     """
@@ -369,7 +396,9 @@ def get_litellm_params_sensitive_credential_hash(litellm_params: dict) -> str:
     return hashlib.sha256(json.dumps(sensitive_params.model_dump()).encode()).hexdigest()
 
 
-def add_model_file_id_mappings(healthy_deployments: list[dict] | dict, responses: list["OpenAIFileObject"]) -> dict:
+def add_model_file_id_mappings(
+    healthy_deployments: list[dict] | dict, responses: list["OpenAIFileObject"]
+) -> dict[str, str]:
     """
     Create a mapping of model id to file id
     {
@@ -397,7 +426,7 @@ def add_model_file_id_mappings(healthy_deployments: list[dict] | dict, responses
 def filter_team_based_models(
     healthy_deployments: list[dict] | dict,
     request_kwargs: dict | None = None,
-) -> list[dict] | dict:
+) -> list[dict[str, object]] | dict[str, object]:
     """
     If a model has a team_id
 
@@ -444,7 +473,7 @@ def filter_team_based_models(
         if matches_requested_model:
             return healthy_deployments
 
-    ids_to_remove: Final = set()
+    ids_to_remove: Final[set[object]] = set()
     if isinstance(healthy_deployments, dict):
         # A deployment asked for by id is filtered like any other: another team's is not served.
         return [] if _owner_team(healthy_deployments) not in (None, request_team_id) else healthy_deployments  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # the legacy untyped deployment dict
@@ -519,8 +548,8 @@ def is_web_search_request(request_kwargs: Mapping[str, object]) -> bool:
 
 def filter_web_search_deployments(
     healthy_deployments: list[dict] | dict,
-    request_kwargs: dict | None = None,
-) -> list[dict] | dict:
+    request_kwargs: Mapping[str, object] | None = None,
+) -> list[dict[str, object]] | dict[str, object]:
     """
     If the request is websearch, filter out deployments that don't support web search
     """
@@ -552,6 +581,7 @@ _AWS_PROVIDERS: Final = frozenset(
 _VERTEX_PROVIDERS: Final = frozenset(
     provider.value for provider in LlmProviders if provider.value.startswith("vertex_ai")
 )
+_GOOGLE_CREDENTIAL_PROVIDERS: Final = _VERTEX_PROVIDERS | {LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value}
 
 PROVIDER_SCOPED_CREDENTIAL_PARAMS: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
     {
@@ -563,9 +593,9 @@ PROVIDER_SCOPED_CREDENTIAL_PARAMS: Final[Mapping[str, frozenset[str]]] = Mapping
         "aws_session_name": _AWS_PROVIDERS,
         "aws_session_token": _AWS_PROVIDERS,
         "aws_web_identity_token": _AWS_PROVIDERS,
-        "vertex_credentials": _VERTEX_PROVIDERS,
+        "vertex_credentials": _GOOGLE_CREDENTIAL_PROVIDERS,
         "vertex_location": _VERTEX_PROVIDERS,
-        "vertex_project": _VERTEX_PROVIDERS,
+        "vertex_project": _GOOGLE_CREDENTIAL_PROVIDERS,
     }
 )
 
@@ -643,6 +673,18 @@ def warn_on_ignored_model_capability_flags(model_name: str, litellm_params: Mapp
     return warning
 
 
+def warn_on_ignored_nested_model_info(model_name: str, litellm_params: Mapping[str, object]) -> str | None:
+    nested: Final = as_str_mapping(litellm_params.get("model_info"))
+    if not nested:
+        return None
+    warning: Final = (
+        f"Deployment '{model_name}' sets model_info under litellm_params, where litellm ignores its {sorted(map(str, nested))}. "
+        "Move model_info out of litellm_params, to the same level as model_name, for litellm to use it."
+    )
+    verbose_router_logger.warning(warning)
+    return warning
+
+
 def warn_on_provider_credential_mismatch(model_name: str, litellm_params: Mapping[str, object]) -> str | None:
     """
     Warn when a deployment carries one provider's credentials but resolves to another.
@@ -678,10 +720,11 @@ def warn_on_provider_credential_mismatch(model_name: str, litellm_params: Mappin
     expected: Final = sorted(
         {provider for param in mismatched for provider in PROVIDER_SCOPED_CREDENTIAL_PARAMS[param]}
     )
+    family_prefix: Final = min(expected, key=lambda provider: (len(provider), provider))
     warning: Final = (
         f"Deployment '{model_name}' sets {mismatched} but 'model={model}' resolves to provider "
         f"'{resolved_provider}', which ignores them. Those params are read by {expected}, so this is "
-        f"usually a missing route prefix (e.g. '{expected[0]}/{model}'); as written the request goes to "
+        f"usually a missing route prefix (e.g. '{family_prefix}/{model}'); as written the request goes to "
         f"'{resolved_provider}' and will fail on that provider's credentials."
     )
     verbose_router_logger.warning(warning)

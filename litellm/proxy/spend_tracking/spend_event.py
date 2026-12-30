@@ -24,6 +24,8 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
+from litellm.litellm_core_utils.litellm_logging import COMBINED_USAGE_BILLING_KWARGS
+from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.db.spend_log_tool_index import logged_full_tool_names, response_tool_call_names
 from litellm.types.interactions import InteractionsAPIResponse
@@ -46,7 +48,10 @@ _STANDARD_LOGGING_DROPPED_KEYS: Final = frozenset({"model_parameters"})
 _NOT_OFFLOADED_RESPONSE_TYPES: Final = (LiteLLMBatch, InteractionsAPIResponse)
 
 
-class _LitellmParams(TypedDict, total=False):
+_NoLogParam: Final = TypedDict("_NoLogParam", {"no-log": ReadOnly[bool | None]}, total=False)
+
+
+class _LitellmParams(_NoLogParam, total=False):
     api_base: ReadOnly[str | None]
     custom_llm_provider: ReadOnly[str | None]
     litellm_call_id: ReadOnly[str | None]
@@ -59,6 +64,7 @@ class _LitellmParams(TypedDict, total=False):
 
 class _DynamicParams(TypedDict, total=False):
     turn_off_message_logging: ReadOnly[bool | None]
+    keep_mcp_tool_arguments: ReadOnly[bool | None]
 
 
 class _RequestBody(TypedDict, total=False):
@@ -286,6 +292,7 @@ def _litellm_params_for_event(
         "litellm_metadata": _metadata_for_event(litellm_metadata, budget_reservation),
         "proxy_server_request": litellm_params.get("proxy_server_request") if store_bodies else None,
         "preset_cache_key": cache_key,
+        "no-log": True if is_redacted_no_log_call(litellm_params) else litellm_params.get("no-log"),
     }
     return projected
 
@@ -324,6 +331,20 @@ def _compact_response(response_obj: object, full_names: Mapping[str, str]) -> Co
         return scalars
     with_tool_calls: Final[CompactResponse] = {**scalars, "choices": (_tool_call_choice(tool_call_names),)}
     return with_tool_calls
+
+
+def _combined_usage_billed_on_success(raw_kwargs: ObjectMapping) -> Usage | None:
+    combined_usage: Final = raw_kwargs.get("combined_usage_object")
+    if not isinstance(combined_usage, Usage) or COMBINED_USAGE_BILLING_KWARGS.isdisjoint(raw_kwargs):
+        return None
+    return combined_usage
+
+
+def _with_billed_usage(response: CompactResponse | None, billed_usage: Usage | None) -> CompactResponse | None:
+    if response is None or billed_usage is None:
+        return response
+    billed: Final[CompactResponse] = {**response, "usage": billed_usage.model_dump()}
+    return billed
 
 
 def _tool_name(tool: ObjectMapping) -> str | None:
@@ -372,6 +393,7 @@ def build_spend_event(
     response_cost: Final = sl_object.get("response_cost") if sl_object is not None else kwargs.get("response_cost")
     combined_usage: Final = kwargs.get("combined_usage_object")
     full_names: Final = logged_full_tool_names(raw_kwargs)
+    compact_response: Final = _compact_response(response_obj, full_names)
     event: Final = SpendEvent(
         version=SPEND_EVENT_VERSION,
         litellm_call_id=kwargs.get("litellm_call_id"),
@@ -390,7 +412,7 @@ def build_spend_event(
         litellm_params=_litellm_params_for_event(litellm_params, cache_key, store_bodies),
         standard_logging_object=_standard_logging_for_event(sl_object, store_bodies),
         standard_callback_dynamic_params=kwargs.get("standard_callback_dynamic_params"),
-        response=_compact_response(response_obj, full_names),
+        response=_with_billed_usage(compact_response, _combined_usage_billed_on_success(raw_kwargs)),
         combined_usage=combined_usage.model_dump() if combined_usage is not None else None,
         realtime_tools=kwargs.get("realtime_tools"),
         realtime_tool_calls=kwargs.get("realtime_tool_calls"),

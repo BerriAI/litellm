@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Final
 
 import httpx
@@ -14,15 +14,12 @@ from litellm.types.router import GenericLiteLLMParams
 CLAUDE_PLATFORM_SERVICE_NAME: Final = "aws-external-anthropic"
 
 CLAUDE_PLATFORM_UNSUPPORTED_PARAMS_OVERRIDE_KEY: Final = "claude_platform_unsupported_params"
-CLAUDE_PLATFORM_ON_AWS_NON_REQUEST_PARAMS: Final = frozenset(
-    {
-        "workspace_id",
-        "aws_workspace_id",
-        "anthropic_workspace_id",
-        "anthropic-workspace-id",
-        CLAUDE_PLATFORM_UNSUPPORTED_PARAMS_OVERRIDE_KEY,
-    }
+CLAUDE_PLATFORM_ON_AWS_WORKSPACE_PARAMS: Final = frozenset(
+    {"workspace_id", "aws_workspace_id", "anthropic_workspace_id", "anthropic-workspace-id"}
 )
+CLAUDE_PLATFORM_ON_AWS_NON_REQUEST_PARAMS: Final = CLAUDE_PLATFORM_ON_AWS_WORKSPACE_PARAMS | {
+    CLAUDE_PLATFORM_UNSUPPORTED_PARAMS_OVERRIDE_KEY
+}
 CLAUDE_PLATFORM_ON_AWS_UNSUPPORTED_REQUEST_PARAMS: Final = frozenset({"context_management"})
 
 
@@ -72,6 +69,22 @@ def resolve_unsupported_override(
     return None
 
 
+def ignored_extra_body_settings(
+    extra_body: Mapping[str, object],
+    workspace_id: object,
+    aws_params: Collection[str],
+    optional_params: Mapping[str, object],
+    litellm_params: Mapping[str, object],
+) -> tuple[str, ...]:
+    def ignored(key: str, value: object) -> bool:
+        if key in CLAUDE_PLATFORM_ON_AWS_WORKSPACE_PARAMS:
+            return str(value) != workspace_id
+        applied: Final = optional_params.get(key)
+        return key in aws_params and value != (applied if applied is not None else litellm_params.get(key))
+
+    return tuple(key for key, value in extra_body.items() if value is not None and ignored(key, value))
+
+
 class BedrockClaudePlatformMixin(BaseAWSLLM):
     def get_error_class(
         self,
@@ -82,7 +95,7 @@ class BedrockClaudePlatformMixin(BaseAWSLLM):
         return BedrockError(status_code=status_code, message=error_message, headers=headers)
 
     @staticmethod
-    def _get_workspace_id(optional_params: dict, litellm_params: dict) -> str | None:
+    def _get_workspace_id(optional_params: Mapping[str, object], litellm_params: Mapping[str, object]) -> str | None:
         workspace_id = (
             optional_params.get("workspace_id")
             or litellm_params.get("workspace_id")
@@ -97,7 +110,7 @@ class BedrockClaudePlatformMixin(BaseAWSLLM):
             return str(workspace_id)
         return get_secret_str("ANTHROPIC_AWS_WORKSPACE_ID") or get_secret_str("ANTHROPIC_WORKSPACE_ID")
 
-    def _get_required_aws_region_name(self, optional_params: dict) -> str:
+    def _get_required_aws_region_name(self, optional_params: Mapping[str, object]) -> str:
         aws_region_name: Final = (
             optional_params.get("aws_region_name")
             or get_secret_str("AWS_REGION_NAME")
@@ -121,8 +134,8 @@ class BedrockClaudePlatformMixin(BaseAWSLLM):
         api_base: str | None,
         api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
         api_base = (
@@ -138,8 +151,8 @@ class BedrockClaudePlatformMixin(BaseAWSLLM):
 
     def sign_request(
         self,
-        headers: dict,
-        optional_params: dict,
+        headers: dict[str, object],
+        optional_params: dict[str, object],
         request_data: dict,
         api_base: str,
         api_key: str | None = None,

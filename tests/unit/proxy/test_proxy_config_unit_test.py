@@ -172,10 +172,6 @@ def test_add_callbacks_from_db_config():
 
     proxy_config = ProxyConfig()
 
-    # Reset litellm callbacks before test
-    litellm.success_callback = []
-    litellm.failure_callback = []
-
     # Test Case 1: Add new callbacks
     config_data = {
         "litellm_settings": {
@@ -201,19 +197,10 @@ def test_add_callbacks_from_db_config():
     assert len(litellm.success_callback) == 2
     assert len(litellm.failure_callback) == 1
 
-    # Cleanup
-    litellm.success_callback = []
-    litellm.failure_callback = []
-    litellm._known_custom_logger_compatible_callbacks = []
-
 
 def test_add_callbacks_invalid_input():
     """Test handling of invalid input for callbacks"""
     proxy_config = ProxyConfig()
-
-    # Reset callbacks
-    litellm.success_callback = []
-    litellm.failure_callback = []
 
     # Test Case 1: Invalid callback format
     config_data = {
@@ -236,10 +223,6 @@ def test_add_callbacks_invalid_input():
     # Verify no callbacks were added
     assert len(litellm.success_callback) == 0
     assert len(litellm.failure_callback) == 0
-
-    # Cleanup
-    litellm.success_callback = []
-    litellm.failure_callback = []
 
 
 @pytest.mark.asyncio
@@ -358,6 +341,36 @@ async def test_load_config_rejects_unknown_mcp_disabled_capability(tmp_path: Pat
 
     with pytest.raises(ValidationError):
         await ProxyConfig().load_config(router=None, config_file_path=str(config_path))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("no_log_mode", ["Redact", "redacted", True])
+async def test_load_config_rejects_an_unknown_no_log_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_log_mode: object
+) -> None:
+    from pydantic import ValidationError
+
+    monkeypatch.setattr(litellm, "no_log_mode", "skip")
+    config_path: Final = tmp_path / "config.yaml"
+    _ = config_path.write_text(yaml.safe_dump({"litellm_settings": {"no_log_mode": no_log_mode}}))
+
+    with pytest.raises(ValidationError, match="Input should be 'skip' or 'redact'"):
+        await ProxyConfig().load_config(router=None, config_file_path=str(config_path))
+    assert litellm.no_log_mode == "skip"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("no_log_mode", ["skip", "redact"])
+async def test_load_config_sets_a_known_no_log_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_log_mode: str
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", "skip")
+    config_path: Final = tmp_path / "config.yaml"
+    _ = config_path.write_text(yaml.safe_dump({"litellm_settings": {"no_log_mode": no_log_mode}}))
+
+    _ = await ProxyConfig().load_config(router=None, config_file_path=str(config_path))
+
+    assert litellm.no_log_mode == no_log_mode
 
 
 @pytest.mark.asyncio

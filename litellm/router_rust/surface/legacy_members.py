@@ -65,17 +65,7 @@ if TYPE_CHECKING:
 # `RoutingArgs.ttl`: a usage counter lives for its minute.
 _USAGE_TTL: Final = 60
 
-# What `initialize_assistants_endpoint` binds.
-_ASSISTANTS_ENDPOINTS: Final = (
-    "acreate_assistants",
-    "adelete_assistant",
-    "aget_assistants",
-    "acreate_thread",
-    "aget_thread",
-    "a_add_message",
-    "aget_messages",
-    "arun_thread",
-)
+_NO_TURN_PARAMS: Final[Mapping[str, object]] = MappingProxyType({})
 
 # What `initialize_router_endpoints` binds, with the container file endpoints it reads from
 # `litellm/containers/endpoints.json`.
@@ -297,14 +287,9 @@ class RustLegacyMembers(RustRegistryMembers, RustOptionalChecks):
         """``set_optional_pre_call_checks``: drop the toggleable checks the list leaves out, then add it."""
         self._opt.set(None if optional_pre_call_checks is None else tuple(optional_pre_call_checks))
 
-    def initialize_assistants_endpoint(self) -> None:
-        """``initialize_assistants_endpoint`` binds the endpoints; this core answers them from
-        ``__getattr__``, so what is left to do is to drop an assigned replacement."""
-        for name in _ASSISTANTS_ENDPOINTS:
-            self.__dict__.pop(name, None)
-
     def initialize_router_endpoints(self) -> None:
-        """``initialize_router_endpoints``, as ``initialize_assistants_endpoint`` above."""
+        """``initialize_router_endpoints`` binds the endpoints; this core answers them from
+        ``__getattr__``, so what is left to do is to drop an assigned replacement."""
         from litellm.containers.endpoint_factory import (
             _generated_endpoints,  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]  # the names the Python core registers
         )
@@ -393,11 +378,15 @@ class RustLegacyMembers(RustRegistryMembers, RustOptionalChecks):
         return remaining
 
     async def async_admit_deployment_turn(
-        self, model_group: str, opened_on: Mapping[str, object], request_kwargs: Mapping[str, object]
+        self,
+        model_group: str,
+        opened_on: Mapping[str, object],
+        request_kwargs: Mapping[str, object],
+        turn_params: Mapping[str, object] = _NO_TURN_PARAMS,
     ) -> Mapping[str, object]:
         """Admit a later turn of an open websocket (``async_admit_deployment_turn``)."""
         port: Final[EndpointCore] = self.__dict__["_port"]  # pyright: ignore[reportAny]  # RustCore's own attribute
-        return await admit_deployment_turn(port, model_group, opened_on, request_kwargs)
+        return await admit_deployment_turn(port, model_group, opened_on, request_kwargs, turn_params)
 
     # -- one provider call -------------------------------------------------------------------------
 

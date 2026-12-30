@@ -2,13 +2,13 @@
 import json
 import os
 import time
+from typing import Final
 from unittest.mock import patch
 
 import pytest
 
 # third party imports
 from click.testing import CliRunner
-
 
 
 # local imports
@@ -18,6 +18,7 @@ from litellm.proxy.client.cli.commands.models import (
     format_iso_datetime_str,
     format_timestamp,
 )
+from litellm.types.router import updateDeployment
 
 
 @pytest.fixture
@@ -51,16 +52,22 @@ def mock_models_list(mock_client):
     """Fixture to set up common mocking pattern for models list tests"""
     mock_client.return_value.models.list.return_value = [
         {
-            "id": "model-123",
+            "id": "gpt-4o",
             "object": "model",
             "created": 1699848889,
             "owned_by": "organization-123",
         },
         {
-            "id": "model-456",
+            "id": "Claude-x",
             "object": "model",
             "created": 1699848890,
             "owned_by": "organization-456",
+        },
+        {
+            "id": "azure-y",
+            "object": "model",
+            "created": 1699848890,
+            "owned_by": "organization-789",
         },
     ]
 
@@ -117,12 +124,13 @@ def test_models_list_json_format(mock_models_list, cli_runner):
 
     # Parse the output and verify it matches our mock data
     output_data = json.loads(result.output)
-    assert output_data == mock_models_list.return_value.models.list.return_value
+    assert [model["id"] for model in output_data] == ["azure-y", "Claude-x", "gpt-4o"]
+    assert output_data == sorted(
+        mock_models_list.return_value.models.list.return_value, key=lambda model: model["id"].casefold()
+    )
 
     # Verify the client was called correctly
-    mock_models_list.assert_called_once_with(
-        base_url="http://localhost:4000", api_key="sk-test"
-    )
+    mock_models_list.assert_called_once_with(base_url="http://localhost:4000", api_key="sk-test")
     mock_models_list.return_value.models.list.assert_called_once()
 
 
@@ -139,15 +147,37 @@ def test_models_list_table_format(mock_models_list, cli_runner):
     assert "Object" in result.output
     assert "Created" in result.output
     assert "Owned By" in result.output
-    assert "model-123" in result.output
+    assert result.output.index("azure-y") < result.output.index("Claude-x") < result.output.index("gpt-4o")
     assert "organization-123" in result.output
     assert format_timestamp(1699848889) in result.output
 
     # Verify the client was called correctly
-    mock_models_list.assert_called_once_with(
-        base_url="http://localhost:4000", api_key="sk-test"
-    )
+    mock_models_list.assert_called_once_with(base_url="http://localhost:4000", api_key="sk-test")
     mock_models_list.return_value.models.list.assert_called_once()
+
+
+@pytest.mark.parametrize("output_format", ["json", "table"])
+def test_models_list_no_sort_preserves_proxy_order(mock_models_list, cli_runner, output_format):
+    result: Final = cli_runner.invoke(cli, ["models", "list", "--no-sort", "--format", output_format])
+    assert result.exit_code == 0
+    if output_format == "json":
+        assert json.loads(result.output) == mock_models_list.return_value.models.list.return_value
+    else:
+        assert result.output.index("gpt-4o") < result.output.index("Claude-x") < result.output.index("azure-y")
+
+
+@pytest.mark.parametrize("output_format", ["json", "table"])
+@pytest.mark.parametrize("models", [[], [{"object": "model"}, {"id": "z-model"}, {"id": "a-model"}]])
+def test_models_list_empty_or_missing_id(mock_client, cli_runner, output_format, models):
+    mock_client.return_value.models.list.return_value = models
+    result: Final = cli_runner.invoke(cli, ["models", "list", "--sort", "--format", output_format])
+    assert result.exit_code == 0
+    if output_format == "json":
+        assert json.loads(result.output) == sorted(models, key=lambda model: model.get("id", "").casefold())
+    else:
+        assert "Available Models" in result.output
+        if models:
+            assert result.output.index("a-model") < result.output.index("z-model")
 
 
 def test_models_list_with_base_url(mock_models_list, cli_runner):
@@ -197,9 +227,7 @@ def test_models_list_error_handling(mock_client, cli_runner):
     assert "API Error" in str(result.exception)
 
     # Verify the client was created with env var values
-    mock_client.assert_called_once_with(
-        base_url="http://localhost:4000", api_key="sk-test"
-    )
+    mock_client.assert_called_once_with(base_url="http://localhost:4000", api_key="sk-test")
 
 
 def test_models_info_json_format(mock_models_info, cli_runner):
@@ -215,9 +243,7 @@ def test_models_info_json_format(mock_models_info, cli_runner):
     assert output_data == mock_models_info.return_value.models.info.return_value
 
     # Verify the client was called correctly with env var values
-    mock_models_info.assert_called_once_with(
-        base_url="http://localhost:4000", api_key="sk-test"
-    )
+    mock_models_info.assert_called_once_with(base_url="http://localhost:4000", api_key="sk-test")
     mock_models_info.return_value.models.info.assert_called_once()
 
 
@@ -241,9 +267,7 @@ def test_models_info_table_format(mock_models_info, cli_runner):
     assert "843000" not in result.output
 
     # Verify the client was called correctly with env var values
-    mock_models_info.assert_called_once_with(
-        base_url="http://localhost:4000", api_key="sk-test"
-    )
+    mock_models_info.assert_called_once_with(base_url="http://localhost:4000", api_key="sk-test")
     mock_models_info.return_value.models.info.assert_called_once()
 
 
@@ -284,9 +308,7 @@ def test_models_import_only_models_matching_regex(tmp_path, mock_client, cli_run
     mock_new = mock_client.return_value.models.new
 
     # Only match models containing 'gpt' in their litellm_params.model
-    result = cli_runner.invoke(
-        cli, ["models", "import", str(yaml_file), "--only-models-matching-regex", "gpt"]
-    )
+    result = cli_runner.invoke(cli, ["models", "import", str(yaml_file), "--only-models-matching-regex", "gpt"])
 
     # Should succeed
     assert result.exit_code == 0
@@ -300,9 +322,7 @@ def test_models_import_only_models_matching_regex(tmp_path, mock_client, cli_run
     assert "gpt-4".split("-")[0] in result.output or "gpt" in result.output
 
 
-def test_models_import_only_access_groups_matching_regex(
-    tmp_path, mock_client, cli_runner
-):
+def test_models_import_only_access_groups_matching_regex(tmp_path, mock_client, cli_runner):
     """Test the --only-access-groups-matching-regex option for models import command"""
     # Prepare a YAML file with a mix of models
     yaml_content = {
@@ -427,3 +447,101 @@ def test_format_cost_per_1k_tokens(input_val, expected):
     if actual != expected:
         print(f"input: {input_val}, expected: {expected}, actual: {actual}")
     assert actual == expected
+
+
+def test_models_update_refuses_info_id_for_another_model(cli_runner):
+    result = cli_runner.invoke(
+        cli, ["models", "update", "model-123", "-p", "model=openai/gpt-4", "-i", "id=other-model"]
+    )
+
+    assert result.exit_code == 2, result.output
+    assert "--info id=other-model does not match MODEL_ID model-123" in result.output
+
+
+def test_models_update_reports_a_non_json_proxy_reply_as_a_failure_not_a_usage_error(mock_client, cli_runner):
+    mock_client.return_value.models.update.side_effect = json.JSONDecodeError("Expecting value", "<html>", 0)
+
+    result = cli_runner.invoke(cli, ["models", "update", "model-123", "-p", "model=openai/gpt-4"])
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, json.JSONDecodeError)
+
+
+def test_models_update_sends_params_the_proxy_stores_with_their_json_type(mock_client, cli_runner):
+    mock_client.return_value.models.update.return_value = {}
+
+    result = cli_runner.invoke(
+        cli,
+        [
+            "models",
+            "update",
+            "model-123",
+            "-p",
+            "temperature=0.7",
+            "-p",
+            "max_tokens=256",
+            "-p",
+            "logprobs=true",
+            "-p",
+            "max_completion_tokens=128",
+            "-p",
+            "stream=false",
+            "-p",
+            "stop=123",
+            "-p",
+            "user=42",
+            "-p",
+            'guardrailVersion="1"',
+            "-p",
+            "top_k=40",
+            "-p",
+            "aws_account_id=012345678901",
+            "-p",
+            "vertex_ai_project=123456789012",
+            "-p",
+            "offset=0",
+            "-p",
+            "top_a=0.5",
+            "-p",
+            "use_cache=true",
+            "-p",
+            "region=us-east-1",
+            "-p",
+            "api_version=2024",
+            "-p",
+            "rpm=9",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    sent = mock_client.return_value.models.update.call_args.kwargs["model_params"]
+    stored = updateDeployment(litellm_params=sent, model_info={"id": "model-123"}).litellm_params
+    assert stored is not None
+    assert stored.model_dump(exclude_unset=True) == {
+        "temperature": 0.7,
+        "max_tokens": 256,
+        "logprobs": True,
+        "max_completion_tokens": 128,
+        "stream": False,
+        "stop": "123",
+        "user": "42",
+        "guardrailVersion": "1",
+        "top_k": 40,
+        "aws_account_id": "012345678901",
+        "vertex_ai_project": "123456789012",
+        "offset": 0,
+        "top_a": 0.5,
+        "use_cache": True,
+        "region": "us-east-1",
+        "api_version": "2024",
+        "rpm": 9,
+    }
+
+
+@pytest.mark.parametrize("value", ["warm", "nan"])
+def test_models_update_refuses_a_chat_param_value_of_the_wrong_type(mock_client, cli_runner, value):
+    result = cli_runner.invoke(cli, ["models", "update", "model-123", "-p", f"temperature={value}"])
+
+    assert result.exit_code == 2, result.output
+    assert f"--param temperature={value} is not a valid value for temperature" in result.output
+    mock_client.return_value.models.update.assert_not_called()

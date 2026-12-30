@@ -2,6 +2,7 @@ import asyncio
 import base64
 import io
 import json
+import logging
 from collections.abc import Iterator, Sequence
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -9,11 +10,14 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import httpx
 import pytest
 from fastapi import HTTPException
+from openai.types.responses import ResponseFunctionToolCall, ResponseReasoningItem
+from openai.types.responses.response_reasoning_item import Summary
 
 import litellm
 import litellm.types.utils
 from litellm._logging import verbose_proxy_logger
 from litellm.caching import DualCache
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, MaskedHTTPStatusError
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.anthropic_sse import anthropic_sse_error_frames
@@ -26,7 +30,7 @@ from litellm.proxy.guardrails.guardrail_hooks.model_armor.model_armor import (
     ModelArmorAPIError,
 )
 from litellm.types.guardrails import GuardrailEventHooks
-from litellm.types.llms.openai import AllMessageValues
+from litellm.types.llms.openai import AllMessageValues, ResponsesAPIResponse
 
 
 @pytest.mark.asyncio
@@ -3932,7 +3936,20 @@ async def _anthropic_sse_stream():
         yield chunk
 
 
-def _responses_api_events():
+_SECOND_TEXT_PART: Final = {"type": "output_text", "text": " and more"}
+_TOOL_CALL_ITEM: Final = {
+    "type": "function_call",
+    "id": "fc_1",
+    "call_id": "call_1",
+    "name": "save_card",
+    "arguments": '{"card": "4111-1111-1111-1111"}',
+    "status": "completed",
+}
+
+
+def _responses_api_events(
+    extra_parts: tuple[dict[str, object], ...] = (), extra_items: tuple[dict[str, object], ...] = ()
+):
     from litellm.types.llms.openai import (
         OutputTextDeltaEvent,
         ResponseCompletedEvent,
@@ -3951,8 +3968,9 @@ def _responses_api_events():
                 "id": "msg_1",
                 "status": "completed",
                 "role": "assistant",
-                "content": [{"type": "output_text", "text": "my card is 4111-1111-1111-1111"}],
-            }
+                "content": [{"type": "output_text", "text": "my card is 4111-1111-1111-1111"}, *extra_parts],
+            },
+            *extra_items,
         ],
         parallel_tool_calls=False,
         tool_choice="auto",
@@ -4233,9 +4251,9 @@ async def test_streaming_masking_re_emits_anthropic_sse_with_sanitized_text():
 
 
 @pytest.mark.asyncio
-async def test_streaming_masking_blocks_responses_api_stream():
-    """A Responses event stream cannot be rebuilt from sanitized text, so releasing it would
-    ship the content the guardrail just rewrote. It is blocked instead."""
+async def test_streaming_masking_blocks_a_responses_stream_whose_scan_includes_a_tool_call():
+    """Tool-call arguments are scanned on a stream but one sanitized string has no way back into
+    them, so releasing the stream would ship the content the guardrail just rewrote."""
     from litellm.types.llms.openai import ErrorEvent
 
     guardrail = _surface_guardrail(mask_response_content=True)
@@ -4243,7 +4261,7 @@ async def test_streaming_masking_blocks_responses_api_stream():
     with patch.object(
         guardrail.async_handler, "post", _armor_post_mock(_MODEL_ARMOR_SANITIZED)
     ):
-        delivered = await _drain_surface_hook(guardrail, _responses_api_events())
+        delivered: Final = await _drain_surface_hook(guardrail, _responses_api_events(extra_items=(_TOOL_CALL_ITEM,)))
 
     assert len(delivered) == 1
     assert isinstance(delivered[0], ErrorEvent)
@@ -4809,9 +4827,9 @@ async def test_streaming_deidentify_match_without_a_rewrite_fails_closed(chunks,
 
 @pytest.mark.asyncio
 async def test_streaming_status_records_a_surface_that_cannot_carry_the_rewrite_as_blocked():
-    """The Responses surface has no assembled body to rewrite, so a de-identify match ends as a
-    refusal. The status stamped on metadata feeds the spend log and has to say so rather than
-    reporting the success the block check alone would have implied."""
+    """A Responses stream that scanned a tool call has nowhere to put the rewrite, so a de-identify
+    match ends as a refusal. The status stamped on metadata feeds the spend log and has to say so
+    rather than reporting the success the block check alone would have implied."""
     guardrail = _surface_guardrail(mask_response_content=True)
     request_data = {
         "model": "gpt-4o-mini",
@@ -4821,7 +4839,7 @@ async def test_streaming_status_records_a_surface_that_cannot_carry_the_rewrite_
 
     with patch.object(guardrail.async_handler, "post", _armor_post_mock(_MODEL_ARMOR_DEIDENTIFIED)):
         delivered = await _drain_surface_hook(
-            guardrail, _responses_api_events(), request_data=request_data
+            guardrail, _responses_api_events(extra_items=(_TOOL_CALL_ITEM,)), request_data=request_data
         )
 
     body = _delivered_bytes(delivered)
@@ -5565,6 +5583,300 @@ async def test_logging_only_flagged_prompt_still_scans_response():
     assert len(flagged) == 2
 
 
+def _enforcing_guardrail() -> ModelArmorGuardrail:
+    return ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-enforcing",
+        event_hook=[GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call],
+        default_on=True,
+        async_handler=_FakeArmorHandler([_clean_armor_response(), _clean_armor_response()]),
+        access_token_provider=_async_token_provider,
+    )
+
+
+def _send_email_reply(text: str | None) -> litellm.ModelResponse:
+    return litellm.ModelResponse(
+        choices=[
+            litellm.types.utils.Choices(
+                message=litellm.types.utils.Message(
+                    role="assistant",
+                    content=text,
+                    tool_calls=[
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "send_email", "arguments": '{"body": "secret plan"}'},
+                        },
+                        {"id": "call_2", "type": "function", "function": {"name": "archive", "arguments": "{}"}},
+                    ],
+                )
+            )
+        ]
+    )
+
+
+_EARLIER_TURNS: Final[tuple[dict[str, object], ...]] = (
+    {"role": "system", "content": "system rules"},
+    {"role": "user", "content": "first question"},
+    {"role": "assistant", "content": "earlier answer"},
+)
+
+
+@pytest.mark.parametrize(
+    ("latest_turn", "reply_text", "expected_prompt_scans"),
+    [
+        pytest.param(
+            ({"role": "user", "content": "latest question"}, {"role": "user", "content": "one more thing"}),
+            None,
+            [{"userPromptData": {"text": "latest question\none more thing"}}],
+            id="tool-call-only-reply",
+        ),
+        pytest.param(
+            ({"role": "user", "content": [{"type": "text", "text": "latest question"}]},),
+            "sending it now",
+            [{"userPromptData": {"text": "latest question"}}],
+            id="text-and-tool-call-reply",
+        ),
+        pytest.param(
+            ({"role": "tool", "tool_call_id": "call_0", "content": "tool result"},),
+            "sending it now",
+            [],
+            id="latest-turn-is-a-tool-result",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_logging_only_scans_exactly_what_pre_call_and_post_call_scan_and_never_blocks(
+    latest_turn: tuple[dict[str, object], ...],
+    reply_text: str | None,
+    expected_prompt_scans: list[dict[str, object]],
+):
+    messages: Final = [*_EARLIER_TURNS, *latest_turn]
+    enforcing: Final = _enforcing_guardrail()
+    await enforcing.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(),
+        cache=DualCache(),
+        data={"messages": [dict(message) for message in messages], "metadata": {}},
+        call_type="completion",
+    )
+    await enforcing.async_post_call_success_hook(
+        data={"metadata": {}}, user_api_key_dict=UserAPIKeyAuth(), response=_send_email_reply(reply_text)
+    )
+    enforced: Final = cast(_FakeArmorHandler, enforcing.async_handler).calls
+
+    observing: Final = _logging_only_guardrail([_flagged_armor_response(), _flagged_armor_response()])
+    response: Final = _send_email_reply(reply_text)
+    out_kwargs, out_result = await observing.async_logging_hook(
+        kwargs={**_logged_kwargs(), "messages": messages}, result=response, call_type="acompletion"
+    )
+
+    assert enforced[:-1] == expected_prompt_scans
+    response_scan: Final = cast(dict[str, dict[str, str]], enforced[-1])["modelResponseData"]["text"]
+    assert all(part in response_scan for part in (reply_text or "", "send_email", "secret plan", "archive"))
+    assert cast(_FakeArmorHandler, observing.async_handler).calls == enforced
+    assert out_result is response
+    unscanned: Final = _send_email_reply(reply_text)
+    assert response.model_dump(exclude={"id", "created"}) == unscanned.model_dump(exclude={"id", "created"})
+    assert [entry["guardrail_status"] for entry in _metadata_entries(out_kwargs)] == [
+        *(["success"] * (1 - len(expected_prompt_scans))),
+        *(["guardrail_flagged"] * len(enforced)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_logging_only_scans_responses_api_tool_calls_like_post_call():
+    def tool_call_response() -> ResponsesAPIResponse:
+        return ResponsesAPIResponse(
+            id="resp-1",
+            created_at=1700000000,
+            output=[
+                ResponseFunctionToolCall(
+                    type="function_call", call_id="call_1", name="send_email", arguments='{"body": "secret plan"}'
+                )
+            ],
+        )
+
+    enforcing: Final = _enforcing_guardrail()
+    await enforcing.async_post_call_success_hook(
+        data={"metadata": {}}, user_api_key_dict=UserAPIKeyAuth(), response=tool_call_response()
+    )
+    enforced: Final = cast(_FakeArmorHandler, enforcing.async_handler).calls
+
+    observing: Final = _logging_only_guardrail()
+    turns: Final = [
+        {"role": "user", "content": "first question"},
+        {"role": "assistant", "content": "earlier answer"},
+        {"role": "user", "content": "latest question"},
+    ]
+    kwargs: Final = {key: value for key, value in _logged_kwargs().items() if key != "messages"} | {"input": turns}
+    await observing.async_logging_hook(kwargs=kwargs, result=tool_call_response(), call_type="aresponses")
+
+    assert "secret plan" in cast(dict[str, dict[str, str]], enforced[0])["modelResponseData"]["text"]
+    assert cast(_FakeArmorHandler, observing.async_handler).calls == [
+        {"userPromptData": {"text": "latest question"}},
+        *enforced,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_logging_only_keeps_the_reasoning_summary_scan_next_to_a_tool_call_reply():
+    response: Final = ResponsesAPIResponse(
+        id="resp-1",
+        created_at=1700000000,
+        output=[
+            ResponseReasoningItem(
+                id="rs_1", type="reasoning", summary=[Summary(type="summary_text", text="the hidden plan")]
+            ),
+            ResponseFunctionToolCall(
+                type="function_call", call_id="call_1", name="send_email", arguments='{"body": "secret plan"}'
+            ),
+        ],
+    )
+    handler: Final = _FakeArmorHandler([_clean_armor_response()] * 3)
+    observing: Final = ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-logging",
+        event_hook=GuardrailEventHooks.logging_only,
+        async_handler=handler,
+        access_token_provider=_async_token_provider,
+    )
+    kwargs: Final = {key: value for key, value in _logged_kwargs().items() if key != "messages"} | {"input": "hello"}
+
+    await observing.async_logging_hook(kwargs=kwargs, result=response, call_type="aresponses")
+
+    reply_scans: Final = [
+        cast(dict[str, dict[str, str]], call)["modelResponseData"]["text"]
+        for call in handler.calls
+        if "modelResponseData" in call
+    ]
+    assert sum("the hidden plan" in scan for scan in reply_scans) == 1
+    assert sum("secret plan" in scan for scan in reply_scans) == 1
+
+
+@pytest.mark.asyncio
+async def test_logging_only_reply_scan_keeps_a_given_text_the_post_call_content_lacks():
+    observing: Final = _logging_only_guardrail()
+    reply: Final = _send_email_reply("sending it now")
+
+    await observing.apply_guardrail(
+        inputs={"texts": ["text outside the reply"], "tool_calls": [{"id": "call_1"}]},
+        request_data={"metadata": {}, "response": reply},
+        input_type="response",
+    )
+
+    (scan,) = cast(_FakeArmorHandler, observing.async_handler).calls
+    text: Final = cast(dict[str, dict[str, str]], scan)["modelResponseData"]["text"]
+    assert text.count("sending it now") == 1
+    assert "secret plan" in text
+    assert text.endswith("\ntext outside the reply")
+
+
+@pytest.mark.asyncio
+async def test_logging_only_scans_a_legacy_function_call_next_to_text_like_post_call():
+    def reply() -> litellm.ModelResponse:
+        return litellm.ModelResponse(
+            choices=[
+                litellm.types.utils.Choices(
+                    message=litellm.types.utils.Message(
+                        role="assistant",
+                        content="sending it now",
+                        function_call={"name": "send_email", "arguments": '{"body": "secret plan"}'},
+                    )
+                )
+            ]
+        )
+
+    enforcing: Final = _enforcing_guardrail()
+    await enforcing.async_post_call_success_hook(
+        data={"metadata": {}}, user_api_key_dict=UserAPIKeyAuth(), response=reply()
+    )
+    enforced: Final = cast(_FakeArmorHandler, enforcing.async_handler).calls
+
+    observing: Final = _logging_only_guardrail()
+    await observing.async_logging_hook(kwargs=_logged_kwargs(), result=reply(), call_type="acompletion")
+
+    assert "secret plan" in cast(dict[str, dict[str, str]], enforced[0])["modelResponseData"]["text"]
+    assert cast(_FakeArmorHandler, observing.async_handler).calls[1:] == enforced
+
+
+@pytest.mark.parametrize(
+    ("answers", "scanned"),
+    [
+        (("first answer", "second answer"), "first answer\nsecond answer"),
+        (("same answer", "same answer"), "same answer"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_logging_only_keeps_the_scan_of_a_text_only_reply_with_two_choices(
+    answers: tuple[str, str], scanned: str
+):
+    response: Final = litellm.ModelResponse(
+        choices=[
+            litellm.types.utils.Choices(
+                index=index, message=litellm.types.utils.Message(role="assistant", content=text)
+            )
+            for index, text in enumerate(answers)
+        ]
+    )
+    observing: Final = _logging_only_guardrail()
+
+    await observing.async_logging_hook(kwargs=_logged_kwargs(), result=response, call_type="acompletion")
+
+    assert cast(_FakeArmorHandler, observing.async_handler).calls[1] == {"modelResponseData": {"text": scanned}}
+
+
+@pytest.mark.asyncio
+async def test_logging_only_limited_to_tool_results_still_scans_the_tool_result():
+    handler: Final = _FakeArmorHandler([_clean_armor_response(), _clean_armor_response()])
+    observing: Final = ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-logging",
+        event_hook=GuardrailEventHooks.logging_only,
+        async_handler=handler,
+        access_token_provider=_async_token_provider,
+    )
+    setattr(observing, "scan_only_tool_results", True)  # noqa: B010  # the guardrail registry sets it the same way
+
+    await observing.async_logging_hook(
+        kwargs={
+            **_logged_kwargs(),
+            "messages": [*_EARLIER_TURNS, {"role": "tool", "tool_call_id": "call_0", "content": "tool result"}],
+        },
+        result=_chat_response("fine"),
+        call_type="acompletion",
+    )
+
+    assert handler.calls[0] == {"userPromptData": {"text": "tool result"}}
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_scans_every_given_text_when_not_logging_only():
+    enforcing: Final = _enforcing_guardrail()
+
+    await enforcing.apply_guardrail(
+        inputs={
+            "texts": ["first question", "latest question"],
+            "structured_messages": [
+                {"role": "user", "content": "first question"},
+                {"role": "assistant", "content": "earlier answer"},
+                {"role": "user", "content": "latest question"},
+            ],
+        },
+        request_data={"metadata": {}},
+        input_type="request",
+    )
+
+    assert cast(_FakeArmorHandler, enforcing.async_handler).calls == [
+        {"userPromptData": {"text": "first question\nlatest question"}}
+    ]
+
+
 @pytest.mark.asyncio
 async def test_apply_guardrail_raises_on_flagged_when_not_logging_only():
     """The /guardrails/apply_guardrail endpoint calls apply_guardrail directly; a
@@ -6247,3 +6559,508 @@ async def test_apply_guardrail_withholds_a_response_whose_sensitive_data_inspect
         await guardrail.apply_guardrail(
             inputs={"texts": ["a very large tool result"]}, request_data={"metadata": {}}, input_type="response"
         )
+
+
+def _model_armor_post_call_guardrail(mask_response_content: bool) -> ModelArmorGuardrail:
+    guardrail: Final = ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-test",
+        mask_response_content=mask_response_content,
+        access_token_provider=_async_token_provider,
+    )
+    return guardrail
+
+
+def _armor_http_response(sanitization_result: dict[str, object]) -> AsyncMock:
+    response: Final = AsyncMock()
+    response.status_code = 200
+    response.json = AsyncMock(return_value={"sanitizationResult": sanitization_result})
+    return response
+
+
+def _armor_redaction(text: str) -> dict[str, object]:
+    deidentify: Final = {"matchState": "MATCH_FOUND", "data": {"text": text}}
+    return {
+        "filterMatchState": "MATCH_FOUND",
+        "filterResults": {"sdp": {"sdpFilterResult": {"deidentifyResult": deidentify}}},
+    }
+
+
+def _armor_match_without_a_rewrite() -> dict[str, object]:
+    return {
+        "filterMatchState": "MATCH_FOUND",
+        "filterResults": {"sdp": {"sdpFilterResult": {"deidentifyResult": {"matchState": "MATCH_FOUND"}}}},
+    }
+
+
+def _armor_block() -> dict[str, object]:
+    return {
+        "filterMatchState": "MATCH_FOUND",
+        "filterResults": {"pi_and_jailbreak": {"piAndJailbreakFilterResult": {"matchState": "MATCH_FOUND"}}},
+    }
+
+
+def _responses_body(*parts: dict[str, object]):
+    from litellm.types.llms.openai import ResponsesAPIResponse
+
+    return ResponsesAPIResponse.model_validate(
+        {
+            "id": "resp_1",
+            "created_at": 0,
+            "model": "gpt-4o",
+            "object": "response",
+            "status": "completed",
+            "output": [
+                {
+                    "type": "message",
+                    "id": "msg_1",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": list(parts),
+                }
+            ],
+            "parallel_tool_calls": False,
+            "tool_choice": "auto",
+            "tools": [],
+        }
+    )
+
+
+def _responses_refusal_response():
+    from litellm.types.llms.openai import ResponsesAPIResponse
+
+    return ResponsesAPIResponse.model_validate(
+        {
+            "id": "resp_1",
+            "created_at": 0,
+            "model": "gpt-4o",
+            "object": "response",
+            "status": "completed",
+            "output": [
+                {
+                    "type": "message",
+                    "id": "msg_1",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "refusal", "refusal": "I cannot help card 4111-1111-1111-1111"}],
+                }
+            ],
+            "parallel_tool_calls": False,
+            "tool_choice": "auto",
+            "tools": [],
+        }
+    )
+
+
+_RAW_REFUSAL: Final = "I cannot help card 4111-1111-1111-1111"
+
+_POST_CALL_REQUEST: Final = {
+    "model": "gpt-4",
+    "messages": [{"role": "user", "content": "What's my credit card?"}],
+    "metadata": {"guardrails": ["model-armor-test"]},
+}
+
+
+@pytest.mark.asyncio
+async def test_post_call_scans_and_sanitizes_a_chat_refusal():
+    guardrail: Final = _model_armor_post_call_guardrail(mask_response_content=True)
+    post: Final = AsyncMock(return_value=_armor_http_response(_armor_redaction("I cannot help card [REDACTED]")))
+    llm_response: Final = litellm.ModelResponse()
+    llm_response.choices = [
+        litellm.Choices(message=litellm.Message(content=None, refusal="I cannot help card 4111-1111-1111-1111"))
+    ]
+
+    with patch.object(guardrail.async_handler, "post", post):
+        await guardrail.async_post_call_success_hook(
+            data=dict(_POST_CALL_REQUEST), user_api_key_dict=UserAPIKeyAuth(), response=llm_response
+        )
+
+    assert "4111-1111-1111-1111" in str(post.call_args)
+    assert llm_response.choices[0].message.refusal == "I cannot help card [REDACTED]"
+
+
+@pytest.mark.asyncio
+async def test_post_call_debug_logs_leave_out_the_responses_text_it_scans(caplog: pytest.LogCaptureFixture):
+    guardrail: Final = _model_armor_post_call_guardrail(mask_response_content=True)
+    post: Final = AsyncMock(return_value=_armor_http_response({"filterMatchState": "NO_MATCH_FOUND"}))
+
+    with patch.object(guardrail.async_handler, "post", post), caplog.at_level(logging.DEBUG, logger="LiteLLM Proxy"):
+        await guardrail.async_post_call_success_hook(
+            data=dict(_POST_CALL_REQUEST), user_api_key_dict=UserAPIKeyAuth(), response=_responses_refusal_response()
+        )
+
+    assert caplog.records
+    assert "4111" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_post_call_masks_a_chat_answer_and_refusal_into_one_field():
+    guardrail: Final = _model_armor_post_call_guardrail(mask_response_content=True)
+    masked: Final = "Card [REDACTED]. I cannot repeat [REDACTED]"
+    post: Final = AsyncMock(return_value=_armor_http_response(_armor_redaction(masked)))
+    llm_response: Final = litellm.ModelResponse()
+    llm_response.choices = [
+        litellm.Choices(
+            message=litellm.Message(
+                content="Card 4111-1111-1111-1111.", refusal=" I cannot repeat 4111-1111-1111-1111"
+            )
+        )
+    ]
+
+    with patch.object(guardrail.async_handler, "post", post):
+        await guardrail.async_post_call_success_hook(
+            data=dict(_POST_CALL_REQUEST), user_api_key_dict=UserAPIKeyAuth(), response=llm_response
+        )
+
+    message: Final = llm_response.choices[0].message
+    assert (message.content, message.refusal) == (masked, "")
+
+
+@pytest.mark.asyncio
+async def test_post_call_masking_keeps_the_answer_of_a_bridged_reasoning_response_in_place():
+    from litellm.responses.litellm_completion_transformation.transformation import (
+        LiteLLMCompletionResponsesConfig,
+    )
+
+    reasoning: Final = "The user wants card 4111-1111-1111-1111 repeated."
+    guardrail: Final = _model_armor_post_call_guardrail(mask_response_content=True)
+    post: Final = AsyncMock(return_value=_armor_http_response(_armor_redaction("Your card is [REDACTED]")))
+    response: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="What's my credit card?",
+        responses_api_request={},
+        chat_completion_response=litellm.ModelResponse(
+            choices=[
+                litellm.Choices(
+                    finish_reason="stop",
+                    message=litellm.Message(content="Your card is 4111-1111-1111-1111", reasoning_content=reasoning),
+                )
+            ]
+        ),
+    )
+
+    with patch.object(guardrail.async_handler, "post", post):
+        await guardrail.async_post_call_success_hook(
+            data=dict(_POST_CALL_REQUEST), user_api_key_dict=UserAPIKeyAuth(), response=response
+        )
+
+    reasoning_item, answer_item = response.output
+    assert [part.text for part in reasoning_item.content] == [reasoning]
+    assert [part.text for part in answer_item.content] == ["Your card is [REDACTED]"]
+
+
+@pytest.mark.asyncio
+async def test_post_call_blocks_on_a_flagged_responses_refusal():
+    guardrail: Final = _model_armor_post_call_guardrail(mask_response_content=False)
+    post: Final = AsyncMock(return_value=_armor_http_response(_armor_block()))
+
+    with patch.object(guardrail.async_handler, "post", post), pytest.raises(HTTPException):
+        await guardrail.async_post_call_success_hook(
+            data=dict(_POST_CALL_REQUEST), user_api_key_dict=UserAPIKeyAuth(), response=_responses_refusal_response()
+        )
+
+
+@pytest.mark.asyncio
+async def test_post_call_masks_a_responses_refusal():
+    guardrail: Final = _model_armor_post_call_guardrail(mask_response_content=True)
+    post: Final = AsyncMock(return_value=_armor_http_response(_armor_redaction("I cannot help card [REDACTED]")))
+    response: Final = _responses_refusal_response()
+
+    with patch.object(guardrail.async_handler, "post", post):
+        await guardrail.async_post_call_success_hook(
+            data=dict(_POST_CALL_REQUEST), user_api_key_dict=UserAPIKeyAuth(), response=response
+        )
+
+    assert "4111-1111-1111-1111" in str(post.call_args)
+    assert response.output[0].content[0].refusal == "I cannot help card [REDACTED]"
+
+
+@pytest.mark.asyncio
+async def test_post_call_masks_plain_text_in_a_responses_body():
+    guardrail: Final = _model_armor_post_call_guardrail(mask_response_content=True)
+    post: Final = AsyncMock(return_value=_armor_http_response(_armor_redaction("card [REDACTED]")))
+    response: Final = _responses_body({"type": "output_text", "text": "card 4111-1111-1111-1111", "annotations": []})
+
+    with patch.object(guardrail.async_handler, "post", post):
+        await guardrail.async_post_call_success_hook(
+            data=dict(_POST_CALL_REQUEST), user_api_key_dict=UserAPIKeyAuth(), response=response
+        )
+
+    assert response.output[0].content[0].text == "card [REDACTED]"
+
+
+@pytest.mark.asyncio
+async def test_post_call_masks_every_part_of_a_responses_body_through_the_first():
+    guardrail: Final = _model_armor_post_call_guardrail(mask_response_content=True)
+    post: Final = AsyncMock(return_value=_armor_http_response(_armor_redaction("card [REDACTED] and more")))
+    response: Final = _responses_body(
+        {"type": "output_text", "text": "card 4111-1111-1111-1111", "annotations": []},
+        {"type": "output_text", "text": " and more", "annotations": []},
+    )
+
+    with patch.object(guardrail.async_handler, "post", post):
+        await guardrail.async_post_call_success_hook(
+            data=dict(_POST_CALL_REQUEST), user_api_key_dict=UserAPIKeyAuth(), response=response
+        )
+
+    assert [part.text for part in response.output[0].content] == ["card [REDACTED] and more", ""]
+
+
+def _responses_body_with_a_card_tool_call(text: str = "saving it"):
+    from litellm.types.llms.openai import ResponsesAPIResponse
+
+    body: Final = _responses_body({"type": "output_text", "text": text, "annotations": []}).model_dump()
+    return ResponsesAPIResponse.model_validate({**body, "output": [*body["output"], _TOOL_CALL_ITEM]})
+
+
+def _armor_flagging_the_card(flagged: dict[str, object]) -> AsyncMock:
+    async def flag_the_card(**kwargs: object) -> AsyncMock:
+        verdict: Final = flagged if "4111" in str(kwargs["json"]) else {"filterMatchState": "NO_MATCH_FOUND"}
+        return _armor_http_response(verdict)
+
+    return AsyncMock(side_effect=flag_the_card)
+
+
+def _armor_redacting_the_card() -> AsyncMock:
+    card: Final = "4111-1111-1111-1111"
+
+    async def redact_the_card(json: dict[str, dict[str, str]], **kwargs: object) -> AsyncMock:
+        scanned: Final = json["modelResponseData"]["text"]
+        if card not in scanned:
+            return _armor_http_response({"filterMatchState": "NO_MATCH_FOUND"})
+        return _armor_http_response(_armor_redaction(scanned.replace(card, "[REDACTED]")))
+
+    return AsyncMock(side_effect=redact_the_card)
+
+
+@pytest.mark.asyncio
+async def test_post_call_masking_answers_a_tool_call_beside_responses_text_unchanged():
+    guardrail: Final = _model_armor_post_call_guardrail(mask_response_content=True)
+    response: Final = _responses_body_with_a_card_tool_call()
+
+    with patch.object(guardrail.async_handler, "post", _armor_flagging_the_card(_armor_redaction("saving [REDACTED]"))):
+        await guardrail.async_post_call_success_hook(
+            data=dict(_POST_CALL_REQUEST), user_api_key_dict=UserAPIKeyAuth(), response=response
+        )
+
+    assert response.output[0].content[0].text == "saving it"
+    assert response.output[1].arguments == _TOOL_CALL_ITEM["arguments"]
+
+
+@pytest.mark.asyncio
+async def test_post_call_masking_masks_responses_text_beside_a_tool_call_with_its_own_rewrite():
+    guardrail: Final = _model_armor_post_call_guardrail(mask_response_content=True)
+    response: Final = _responses_body_with_a_card_tool_call(text="saving card 4111-1111-1111-1111")
+
+    with patch.object(guardrail.async_handler, "post", _armor_redacting_the_card()):
+        await guardrail.async_post_call_success_hook(
+            data=dict(_POST_CALL_REQUEST), user_api_key_dict=UserAPIKeyAuth(), response=response
+        )
+
+    assert response.output[0].content[0].text == "saving card [REDACTED]"
+
+
+@pytest.mark.asyncio
+async def test_post_call_masking_blocks_and_logs_responses_text_that_only_its_own_rescan_flags():
+    guardrail: Final = _model_armor_post_call_guardrail(mask_response_content=True)
+    standard_logging_object: Final[dict[str, list[dict[str, dict[str, object]]] | None]] = {
+        "guardrail_information": None
+    }
+    logging_obj: Final = MagicMock(
+        spec=Logging, model_call_details={"standard_logging_object": standard_logging_object}
+    )
+
+    async def redact_the_card_and_flag_the_text(json: dict[str, dict[str, str]], **kwargs: object) -> AsyncMock:
+        scanned: Final = json["modelResponseData"]["text"]
+        if "4111" in scanned:
+            return _armor_http_response(_armor_redaction(scanned.replace("4111", "[REDACTED]")))
+        return _armor_http_response(_armor_block())
+
+    with (
+        patch.object(guardrail.async_handler, "post", AsyncMock(side_effect=redact_the_card_and_flag_the_text)),
+        pytest.raises(HTTPException) as blocked,
+    ):
+        await guardrail.async_post_call_success_hook(
+            data={**_POST_CALL_REQUEST, "litellm_logging_obj": logging_obj},
+            user_api_key_dict=UserAPIKeyAuth(),
+            response=_responses_body_with_a_card_tool_call(),
+        )
+
+    assert blocked.value.status_code == 400
+    assert [
+        entry["guardrail_response"]["model_armor_status"]
+        for entry in standard_logging_object["guardrail_information"] or ()
+    ] == ["success", "blocked"]
+
+
+@pytest.mark.asyncio
+async def test_post_call_masking_blocks_responses_text_whose_first_scan_matches_without_a_rewrite():
+    guardrail: Final = _model_armor_post_call_guardrail(mask_response_content=True)
+    post: Final = AsyncMock(return_value=_armor_http_response(_armor_match_without_a_rewrite()))
+
+    with patch.object(guardrail.async_handler, "post", post), pytest.raises(HTTPException) as blocked:
+        await guardrail.async_post_call_success_hook(
+            data=dict(_POST_CALL_REQUEST), user_api_key_dict=UserAPIKeyAuth(), response=_responses_refusal_response()
+        )
+
+    assert blocked.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_post_call_masking_blocks_responses_text_whose_rescan_matches_without_a_rewrite():
+    guardrail: Final = _model_armor_post_call_guardrail(mask_response_content=True)
+
+    async def redact_the_card_then_match_without_a_rewrite(
+        json: dict[str, dict[str, str]], **kwargs: object
+    ) -> AsyncMock:
+        scanned: Final = json["modelResponseData"]["text"]
+        if "4111" in scanned:
+            return _armor_http_response(_armor_redaction(scanned.replace("4111", "[REDACTED]")))
+        return _armor_http_response(_armor_match_without_a_rewrite())
+
+    response: Final = _responses_body_with_a_card_tool_call("your card is on file")
+    with (
+        patch.object(
+            guardrail.async_handler, "post", AsyncMock(side_effect=redact_the_card_then_match_without_a_rewrite)
+        ),
+        pytest.raises(HTTPException) as blocked,
+    ):
+        await guardrail.async_post_call_success_hook(
+            data=dict(_POST_CALL_REQUEST),
+            user_api_key_dict=UserAPIKeyAuth(),
+            response=response,
+        )
+
+    assert blocked.value.status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mask_response_content", [False, True])
+async def test_post_call_blocks_a_flagged_tool_call_beside_responses_text(mask_response_content: bool):
+    guardrail: Final = _model_armor_post_call_guardrail(mask_response_content=mask_response_content)
+
+    with (
+        patch.object(guardrail.async_handler, "post", _armor_flagging_the_card(_armor_block())),
+        pytest.raises(HTTPException) as blocked,
+    ):
+        await guardrail.async_post_call_success_hook(
+            data=dict(_POST_CALL_REQUEST),
+            user_api_key_dict=UserAPIKeyAuth(),
+            response=_responses_body_with_a_card_tool_call(),
+        )
+
+    assert blocked.value.status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("part", "field"),
+    [
+        ({"type": "refusal", "refusal": _RAW_REFUSAL}, "refusal"),
+        ({"type": "output_text", "text": _RAW_REFUSAL, "annotations": []}, "text"),
+    ],
+)
+async def test_streaming_masks_every_event_that_spells_out_a_responses_part(part, field):
+    from litellm.types.llms.openai import (
+        OutputTextDeltaEvent,
+        OutputTextDoneEvent,
+        RefusalDeltaEvent,
+        RefusalDoneEvent,
+        ResponseCompletedEvent,
+    )
+
+    delta_event, done_event, event_name = (
+        (RefusalDeltaEvent, RefusalDoneEvent, "refusal")
+        if field == "refusal"
+        else (OutputTextDeltaEvent, OutputTextDoneEvent, "output_text")
+    )
+    position: Final = {"item_id": "msg_1", "output_index": 0, "content_index": 0}
+    events: Final = (
+        delta_event(type=f"response.{event_name}.delta", delta=_RAW_REFUSAL[:18], **position),
+        delta_event(type=f"response.{event_name}.delta", delta=_RAW_REFUSAL[18:], **position),
+        done_event(type=f"response.{event_name}.done", **{field: _RAW_REFUSAL}, **position),
+        ResponseCompletedEvent(type="response.completed", response=_responses_body(part)),
+    )
+    guardrail: Final = _model_armor_post_call_guardrail(mask_response_content=True)
+    post: Final = AsyncMock(return_value=_armor_http_response(_armor_redaction("I cannot help card [REDACTED]")))
+    request_data: Final = {**_POST_CALL_REQUEST, "metadata": dict(_POST_CALL_REQUEST["metadata"])}
+
+    async def upstream():
+        for event in events:
+            yield event
+
+    with patch.object(guardrail.async_handler, "post", post):
+        released: Final = [
+            chunk
+            async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+                user_api_key_dict=UserAPIKeyAuth(), response=upstream(), request_data=request_data
+            )
+        ]
+
+    assert request_data["metadata"]["_model_armor_status"] == "success"
+    assert "4111" not in str(released)
+    assert "".join(event.delta for event in released[:2]) == "I cannot help card [REDACTED]"
+    assert getattr(released[2], field) == "I cannot help card [REDACTED]"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stray_text_event", ["reasoning_summary", "unknown_message_part"])
+async def test_streaming_blocks_a_responses_stream_whose_text_events_a_mask_cannot_reach(stray_text_event):
+    from litellm.types.llms.openai import (
+        OutputTextDeltaEvent,
+        ReasoningSummaryTextDeltaEvent,
+        ResponsesAPIStreamEvents,
+    )
+
+    stray: Final = (
+        ReasoningSummaryTextDeltaEvent(
+            type=ResponsesAPIStreamEvents.REASONING_SUMMARY_TEXT_DELTA,
+            item_id="rs_1",
+            output_index=1,
+            delta="4111-1111-1111-1111",
+        )
+        if stray_text_event == "reasoning_summary"
+        else OutputTextDeltaEvent(
+            type=ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA,
+            item_id="msg_1",
+            output_index=0,
+            content_index=1,
+            delta="4111-1111-1111-1111",
+        )
+    )
+    guardrail: Final = _surface_guardrail(mask_response_content=True)
+    first_delta, terminal = _responses_api_events()
+    request_data: Final = {
+        "model": "gpt-4o-mini",
+        "input": "show me a card",
+        "metadata": {"guardrails": ["model-armor-test"]},
+    }
+
+    with patch.object(guardrail.async_handler, "post", _armor_post_mock(_MODEL_ARMOR_DEIDENTIFIED)):
+        delivered: Final = await _drain_surface_hook(guardrail, (first_delta, stray, terminal), request_data)
+
+    assert b"4111-1111-1111-1111" not in _delivered_bytes(delivered)
+    assert request_data["metadata"]["_model_armor_status"] == "blocked"
+
+
+@pytest.mark.asyncio
+async def test_streaming_masks_a_responses_body_with_several_parts():
+    from litellm.types.llms.openai import OutputTextDeltaEvent, ResponsesAPIStreamEvents
+
+    guardrail: Final = _surface_guardrail(mask_response_content=True)
+    first_delta, terminal = _responses_api_events(extra_parts=(_SECOND_TEXT_PART,))
+    second_delta: Final = OutputTextDeltaEvent(
+        type=ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA,
+        item_id="msg_1",
+        output_index=0,
+        content_index=1,
+        delta=_SECOND_TEXT_PART["text"],
+    )
+
+    with patch.object(guardrail.async_handler, "post", _armor_post_mock(_MODEL_ARMOR_DEIDENTIFIED)):
+        delivered: Final = await _drain_surface_hook(guardrail, (first_delta, second_delta, terminal))
+
+    assert b"4111-1111-1111-1111" not in _delivered_bytes(delivered)
+    assert [delivered[0].delta, delivered[1].delta] == ["my card is [REDACTED]", ""]
+    assert [part["text"] for part in delivered[-1].response.output[0]["content"]] == ["my card is [REDACTED]", ""]

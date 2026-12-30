@@ -1,6 +1,9 @@
 import asyncio
 import functools
 import json
+import os
+import subprocess
+import sys
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timezone
@@ -27,6 +30,7 @@ from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.openai.live.handler import LiveAttach, LiveUpstream
 from litellm.llms.openai.workload_identity import _workload_identity_auth
+from litellm.llms.vertex_ai.common_utils import VertexAIError
 from litellm.models.credentials import CredentialItem
 from litellm.proxy.common_utils.callback_utils import initialize_callbacks_on_proxy
 from litellm.proxy.litellm_pre_call_utils import _apply_resolved_guardrails_to_metadata
@@ -45,6 +49,18 @@ def local_model_cost_map(monkeypatch):
     litellm.get_model_info.cache_clear()
     yield
     litellm.get_model_info.cache_clear()
+
+
+def test_litellm_imports_without_the_websockets_package():
+    result: Final = subprocess.run(
+        [sys.executable, "-I", "-c", "import sys; sys.modules['websockets'] = None; import litellm"],
+        env={**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
 
 
 class FakeLogging:
@@ -494,6 +510,61 @@ async def test_arealtime_live_session_rejects_matching_guardrail_before_dispatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("session_team", "rejected"),
+    [("team-a", True), ("team-b", False)],
+    ids=["own-team-refused", "other-team-unaffected"],
+)
+async def test_arealtime_live_session_applies_a_team_guardrail_to_its_own_team_only(
+    monkeypatch: pytest.MonkeyPatch,
+    session_team: str,
+    rejected: bool,
+) -> None:
+    class FakeLiveHandler:
+        def __init__(self) -> None:
+            self.called = False
+
+        async def async_live_session(self, **kwargs: object) -> None:
+            self.called = True
+
+    guardrail: Final = CustomGuardrail(
+        guardrail_name="team-live-guard",
+        event_hook=GuardrailEventHooks.realtime_input_transcription,
+        default_on=True,
+    )
+    guardrail.team_id = "team-a"
+    live_handler: Final = FakeLiveHandler()
+
+    def mock_get_llm_provider(
+        model: str,
+        api_base: str | None,
+        api_key: str | None,
+        custom_llm_provider: str | None = None,
+    ) -> tuple[str, str, str | None, str | None]:
+        return "gpt-live-1", "openai", "resolved-key", "https://live-gateway.example/v1"
+
+    monkeypatch.setattr(realtime_main, "get_llm_provider", mock_get_llm_provider)
+    monkeypatch.setattr(realtime_main, "openai_live_sessions", live_handler)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    session: Final = {
+        "model": "live-alias",
+        "websocket": MagicMock(),
+        "litellm_logging_obj": FakeLogging(),
+        "metadata": {"user_api_key_team_id": session_team},
+        "litellm_metadata": {},
+        "live_session_start": {"type": "session.start", "session": {"model": "live-alias"}},
+    }
+
+    if rejected:
+        with pytest.raises(ValueError, match="Guardrails are not supported on OpenAI Live sessions"):
+            await realtime_main._arealtime.__wrapped__(**session)
+    else:
+        await realtime_main._arealtime.__wrapped__(**session)
+
+    assert live_handler.called is not rejected
+
+
+@pytest.mark.asyncio
 async def test_arealtime_live_session_rejects_streaming_only_pre_call_guardrail(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -643,6 +714,9 @@ class _ServerEvents(Protocol):
 class _ScriptedConnection:
     def __init__(self, *frames: str) -> None:
         self._frames: Final = iter(frames)
+
+    async def send(self, message: str) -> None:
+        return None
 
     async def recv(self) -> str:
         return next(self._frames)
@@ -1375,6 +1449,47 @@ async def test_transcription_client_secret_sends_the_deployment_model_as_the_ses
     assert gateway.session["audio"] == {"input": {"transcription": {"model": "gpt-live-transcribe"}}}
 
 
+class _GatewayThatRecordsTheTraceHeader:
+    trace: str | None = None
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.trace = request.headers.get("x-caller-trace")
+        return httpx.Response(200, json={"value": "ek_test", "client_secret": {"value": "ek_test"}})
+
+
+@pytest.mark.asyncio
+async def test_client_secret_forwards_caller_extra_headers_upstream() -> None:
+    gateway: Final = _GatewayThatRecordsTheTraceHeader()
+
+    await realtime_main.acreate_realtime_client_secret.__wrapped__(
+        model="gpt-realtime",
+        api_key="fake-key",
+        api_base="https://upstream.example",
+        extra_headers={"x-caller-trace": "trace-1"},
+        litellm_logging_obj=_realtime_http_logging("client_secrets"),
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(gateway)),
+    )
+
+    assert gateway.trace == "trace-1"
+
+
+@pytest.mark.asyncio
+async def test_transcription_session_forwards_caller_extra_headers_upstream() -> None:
+    gateway: Final = _GatewayThatRecordsTheTraceHeader()
+
+    await realtime_main.acreate_realtime_transcription_session.__wrapped__(
+        model="openai/gpt-transcribe",
+        transcription_session={"input_audio_format": "pcm16"},
+        api_base="https://realtime-gateway.example/v1",
+        api_key="fake-key",
+        extra_headers={"x-caller-trace": "trace-1"},
+        litellm_logging_obj=FakeLogging(),
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(gateway)),
+    )
+
+    assert gateway.trace == "trace-1"
+
+
 class _ClientWebSocketWithHeaders:
     def __init__(self, headers: tuple[tuple[bytes, bytes], ...]) -> None:
         self.scope: Final = {"headers": headers}
@@ -1839,14 +1954,18 @@ async def test_arealtime_drops_model_from_the_upstream_url_only_for_transcriptio
     assert connect.url == expected_backend_url
 
 
-async def _vertex_health_check_connect_for(monkeypatch: pytest.MonkeyPatch, api_base: str | None) -> _CapturingConnect:
+def _use_fake_vertex_access_token(monkeypatch: pytest.MonkeyPatch) -> None:
     async def fake_token_resolver(
         credentials: object, project_id: str | None, custom_llm_provider: str
     ) -> tuple[str, str]:
         return "access-token", project_id or ""
 
     monkeypatch.setattr(realtime_main, "vertex_access_token_resolver", fake_token_resolver)
-    connect: Final = _CapturingConnect()
+
+
+async def _vertex_health_check_connect_for(monkeypatch: pytest.MonkeyPatch, api_base: str | None) -> _CapturingConnect:
+    _use_fake_vertex_access_token(monkeypatch)
+    connect: Final = _CapturingConnect(_ScriptedConnection('{"setupComplete": {}}'))
     with patch("websockets.connect", connect):
         assert await realtime_main._realtime_health_check(
             model="gemini-3.8-live",
@@ -1878,6 +1997,97 @@ async def test_vertex_health_check_keeps_tls_for_the_multi_region_host(monkeypat
         "wss://aiplatform.us.rep.googleapis.com/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent"
     )
     assert connect.kwargs["ssl"] is not None
+
+
+_VERTEX_LIVE_NOT_FOUND: Final = (
+    "Publisher model `projects/proj-1/locations/us-central1/publishers/google/models/gemini-3.5-transcribe-live` "
+    "not found."
+)
+
+
+async def _serve_vertex_live(setup_reply: str | None) -> tuple[object, list[object]]:
+    import websockets
+
+    received: list[object] = []
+
+    async def handler(connection) -> None:
+        received.append(json.loads(await connection.recv()))
+        if setup_reply is None:
+            await connection.close(1008, _VERTEX_LIVE_NOT_FOUND)
+            return
+        await connection.send(setup_reply)
+
+    return await websockets.serve(handler, "127.0.0.1", 0), received
+
+
+async def _vertex_live_health_check(
+    port: int, setup_reply_wait_seconds: float = realtime_main._VERTEX_LIVE_SETUP_REPLY_WAIT_SECONDS
+) -> bool:
+    return await realtime_main.realtime_health_check(
+        model="gemini-3.5-transcribe-live",
+        custom_llm_provider="vertex_ai",
+        api_key=None,
+        api_base=f"http://127.0.0.1:{port}",
+        model_params={
+            "vertex_project": "proj-1",
+            "vertex_credentials": "fake-credentials",
+            "vertex_location": "us-central1",
+        },
+        vertex_setup_reply_wait_seconds=setup_reply_wait_seconds,
+    )
+
+
+@pytest.mark.asyncio
+async def test_vertex_health_check_sends_the_session_setup_and_passes_once_live_completes_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.llms.vertex_ai.realtime.transformation import VertexAIRealtimeConfig
+
+    _use_fake_vertex_access_token(monkeypatch)
+    server, received = await _serve_vertex_live(json.dumps({"setupComplete": {}}))
+    port = next(iter(server.sockets)).getsockname()[1]
+    async with server:
+        healthy = await _vertex_live_health_check(port)
+
+    session_setup: Final = VertexAIRealtimeConfig(
+        access_token="access-token", project="proj-1", location="us-central1"
+    ).session_configuration_request("gemini-3.5-transcribe-live")
+    assert healthy is True
+    assert received == [json.loads(session_setup)]
+
+
+@pytest.mark.asyncio
+async def test_vertex_health_check_fails_when_live_closes_the_session_setup(monkeypatch: pytest.MonkeyPatch) -> None:
+    _use_fake_vertex_access_token(monkeypatch)
+    server, _ = await _serve_vertex_live(None)
+    port = next(iter(server.sockets)).getsockname()[1]
+    async with server:
+        with pytest.raises(ConnectionClosedError, match="not found"):
+            await _vertex_live_health_check(port)
+
+
+@pytest.mark.asyncio
+async def test_vertex_health_check_fails_when_live_never_answers_the_session_setup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import websockets
+
+    _use_fake_vertex_access_token(monkeypatch)
+    setup_received: Final = asyncio.Event()
+
+    async def handler(connection) -> None:
+        await connection.recv()
+        setup_received.set()
+        await connection.wait_closed()
+
+    server: Final = await websockets.serve(handler, "127.0.0.1", 0)
+    port: Final = next(iter(server.sockets)).getsockname()[1]
+    async with server:
+        with pytest.raises(VertexAIError, match="did not answer the session setup") as raised:
+            await asyncio.wait_for(_vertex_live_health_check(port, setup_reply_wait_seconds=0.05), timeout=5)
+
+    assert raised.value.status_code == 504
+    assert setup_received.is_set()
 
 
 BLOCKED_PHRASE = "XSECRETBLOCKTESTPHRASEX"
@@ -2787,6 +2997,77 @@ async def test_soniox_realtime_health_check_fails_when_soniox_closes_without_fin
             )
 
 
+@pytest.mark.parametrize(
+    ("api_base", "model_params", "message"),
+    [
+        pytest.param(
+            None,
+            {"model": "elevenlabs/scribe_v2_realtime", "vad_threshold": -1},
+            "Invalid ElevenLabs realtime options",
+            id="options",
+        ),
+        pytest.param(
+            "ws://127.0.0.1:1",
+            {"model": "elevenlabs/scribe_v2_realtime"},
+            "ElevenLabs api_base must be an absolute wss://",
+            id="api_base",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_elevenlabs_realtime_health_check_passes_the_deployment_settings_to_the_probe_before_connecting(
+    api_base: str | None, model_params: dict[str, object], message: str
+):
+    with pytest.raises(ValueError, match=message):
+        await realtime_main.realtime_health_check(
+            model="scribe_v2_realtime",
+            custom_llm_provider="elevenlabs",
+            api_key="elevenlabs-key",
+            api_base=api_base,
+            model_params=model_params,
+        )
+
+
+
+class _RefusedUpstreamConnect:
+    def __init__(self) -> None:
+        self.urls: tuple[str, ...] = ()
+
+    async def __call__(self, url: str, **kwargs: object) -> object:
+        self.urls = (*self.urls, url)
+        raise ConnectionRefusedError("upstream closed for this test")
+
+
+@pytest.mark.parametrize(
+    ("model", "refused"),
+    [
+        pytest.param("elevenlabs/eleven_v4_turbo", True, id="speech_streaming"),
+        pytest.param("elevenlabs/scribe_v2_realtime", False, id="transcription"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_elevenlabs_refuses_transcription_intent_only_for_models_that_stream_speech(
+    model: str, refused: bool
+) -> None:
+    websocket: Final = _RecordingClientWebSocket()
+    connect: Final = _RefusedUpstreamConnect()
+
+    with patch("websockets.asyncio.client.connect", connect):
+        await realtime_main._arealtime.__wrapped__(
+            model=model,
+            websocket=websocket,
+            api_key="elevenlabs-key",
+            query_params={"intent": "transcription"},
+            litellm_logging_obj=_realtime_websocket_logging(),
+        )
+
+    refusal: Final = f"{model.removeprefix('elevenlabs/')} does not support intent=transcription"
+    assert [json.loads(event)["type"] for event in websocket.sent] == (["error"] if refused else ["session.created"])
+    assert any(refusal in event for event in websocket.sent) is refused
+    assert (websocket.close_code == 1008) is refused
+    assert connect.urls == ()
+
+
 def test_session_metadata_keeps_the_proxy_caller_identity_for_bedrock_session_tags() -> None:
     request_data: Final = {
         "metadata": {
@@ -2880,3 +3161,127 @@ async def test_live_session_upstream_uses_the_deployment_stored_credential(monke
 @pytest.mark.asyncio
 async def test_live_session_upstream_is_none_for_a_provider_without_a_live_api() -> None:
     assert await realtime_main.live_session_upstream({"model": "xai/grok-voice", "api_key": "xai-key"}) is None
+
+
+@pytest.mark.asyncio
+async def test_arealtime_vertex_ignores_alias_project_and_credentials_that_are_not_strings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: Final = _CallCapture()
+
+    def mock_get_llm_provider(
+        model: str,
+        api_base: str | None,
+        api_key: str | None,
+        custom_llm_provider: str | None = None,
+    ) -> tuple[str, str, str | None, str | None]:
+        return model, "vertex_ai", None, api_base
+
+    async def failing_token_refresh(**kwargs: object) -> tuple[str, str]:
+        captured.values = kwargs
+        raise ValueError("stop after credential resolution")
+
+    monkeypatch.setattr(realtime_main, "get_llm_provider", mock_get_llm_provider)
+    monkeypatch.setattr(realtime_main, "vertex_access_token_resolver", failing_token_refresh)
+    monkeypatch.setattr(litellm, "vertex_project", None)
+    monkeypatch.delenv("VERTEXAI_PROJECT", raising=False)
+    monkeypatch.delenv("VERTEXAI_CREDENTIALS", raising=False)
+
+    with pytest.raises(ValueError, match="stop after credential resolution"):
+        await realtime_main._arealtime.__wrapped__(
+            model="gemini-live-2.5-flash",
+            websocket=MagicMock(),
+            litellm_logging_obj=FakeLogging(),
+            vertex_ai_credentials=123,
+            vertex_ai_project=456,
+            vertex_location="us-central1",
+        )
+
+    assert captured.values is not None
+    assert (captured.values["credentials"], captured.values["project_id"]) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_arealtime_calls_ignores_extra_headers_that_are_not_a_mapping(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: Final = _CallCapture()
+
+    async def capture_calls_handler(**kwargs: object) -> object:
+        captured.values = kwargs
+        return object()
+
+    def mock_get_llm_provider(
+        model: str,
+        api_base: str | None,
+        api_key: str | None,
+        custom_llm_provider: str | None = None,
+    ) -> tuple[str, str, str | None, str | None]:
+        return model, "openai", None, api_base
+
+    monkeypatch.setattr(realtime_main, "get_llm_provider", mock_get_llm_provider)
+    monkeypatch.setattr(realtime_main.base_llm_http_handler, "async_realtime_calls_handler", capture_calls_handler)
+
+    await realtime_main.arealtime_calls.__wrapped__(
+        openai_ephemeral_key="ek_test",
+        sdp_body=b"v=0",
+        model="gpt-realtime",
+        litellm_logging_obj=FakeLogging(),
+        extra_headers="not-a-mapping",
+    )
+
+    assert captured.values is not None
+    assert captured.values["extra_headers"] is None
+
+
+@pytest.mark.parametrize(("key_team", "kept"), [("team-a", "team-a"), (None, None)], ids=["key-team", "no-team"])
+def test_realtime_metadata_takes_the_team_from_the_key_not_the_client(key_team, kept):
+    from litellm.realtime_api.main import _build_litellm_metadata
+
+    built = _build_litellm_metadata(
+        {"metadata": {"user_api_key_team_id": key_team}, "litellm_metadata": {"user_api_key_team_id": "team-b"}}
+    )
+
+    assert built.get("user_api_key_team_id") == kept
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_authorization"),
+    (("cerebras/some-realtime-model", "Bearer cerebras-own-key"), ("openai/gpt-realtime", "Bearer openai-canary")),
+)
+def test_realtime_client_secret_sends_the_openai_key_only_to_openai(
+    monkeypatch: pytest.MonkeyPatch, model: str, expected_authorization: str
+):
+    for attribute in ("api_key", "openai_key"):
+        monkeypatch.setattr(litellm, attribute, None)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-canary")
+    monkeypatch.setenv("CEREBRAS_API_KEY", "cerebras-own-key")
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post("https://realtime.unit-test/v1/realtime/client_secrets").respond(
+            200, json={"value": "ephemeral", "expires_at": 1}
+        )
+        asyncio.run(litellm.acreate_realtime_client_secret(model=model, api_base="https://realtime.unit-test"))
+
+    assert route.calls.last.request.headers["authorization"] == expected_authorization
+
+
+def test_realtime_client_secret_for_another_provider_without_its_key_never_sends_the_openai_key(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    for attribute in ("api_key", "openai_key"):
+        monkeypatch.setattr(litellm, attribute, None)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-canary")
+    monkeypatch.delenv("CEREBRAS_API_KEY", raising=False)
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post("https://realtime.unit-test/v1/realtime/client_secrets").respond(
+            200, json={"value": "ephemeral", "expires_at": 1}
+        )
+        asyncio.run(
+            litellm.acreate_realtime_client_secret(
+                model="cerebras/some-realtime-model", api_base="https://realtime.unit-test"
+            )
+        )
+
+    assert "openai-canary" not in route.calls.last.request.headers.get("authorization", "")

@@ -7,18 +7,27 @@ litellm.acompletion() for transparent server-side web search execution.
 
 import datetime
 import json
-from typing import Final
+from collections.abc import Mapping
+from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 import respx
 
 import litellm
+from litellm.caching.dual_cache import DualCache
 from litellm.integrations.websearch_interception.handler import (
     WebSearchInterceptionLogger,
 )
+from litellm.integrations.websearch_interception.tools import get_litellm_web_search_tool_openai
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails.guardrail_hooks.tool_permission import ToolPermissionGuardrail
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import CallTypes, LlmProviders, ModelResponse
+
+from .conftest import FINAL_ANSWER, offered_tool_names, request_bodies
 
 
 @pytest.fixture
@@ -480,7 +489,10 @@ async def test_execute_chat_completion_agentic_loop_keeps_an_allowed_tools_choic
         (
             {
                 "type": "allowed_tools",
-                "allowed_tools": {"mode": "required", "tools": [{"type": "function", "function": {"name": "get_time"}}]},
+                "allowed_tools": {
+                    "mode": "required",
+                    "tools": [{"type": "function", "function": {"name": "get_time"}}],
+                },
             },
             {
                 "type": "allowed_tools",
@@ -568,3 +580,428 @@ async def test_chat_followup_reuses_the_model_the_caller_requested(
     assert plan.request_patch is not None
     assert plan.request_patch.model == requested_model
     assert perplexity_search.call_count == 1
+
+
+WEATHER_FUNCTION_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Get the current weather for a city",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+    },
+}
+SEARCH_TOOL_NAME = "litellm_web_search"
+NEWS_QUESTION = [{"role": "user", "content": "What's the latest AI news?"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("feature_max_loops", "deployment_max_loops", "searches"),
+    [(None, 4, 4), (4, None, 3), (1, None, 3)],
+    ids=["deployment cap above the default", "feature cap above the default", "feature cap below the default"],
+)
+async def test_anthropic_chat_turn_stops_at_the_deployment_cap_with_the_model_answer(
+    feature_max_loops: int | None,
+    deployment_max_loops: int | None,
+    searches: int,
+    monkeypatch: pytest.MonkeyPatch,
+    anthropic_model: respx.Route,
+    perplexity_search: respx.Route,
+):
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [WebSearchInterceptionLogger(enabled_providers=["anthropic"], max_agentic_loops=feature_max_loops)],
+    )
+
+    response = await litellm.acompletion(
+        model="anthropic/claude-sonnet-5-5",
+        messages=NEWS_QUESTION,
+        tools=[get_litellm_web_search_tool_openai(), WEATHER_FUNCTION_TOOL],
+        max_agentic_loops=deployment_max_loops,
+    )
+
+    assert response.choices[0].message.content == FINAL_ANSWER
+    assert not response.choices[0].message.tool_calls
+    assert [offered_tool_names(body) for body in request_bodies(anthropic_model)] == [
+        *[[SEARCH_TOOL_NAME, "get_weather"]] * (searches + 1),
+        ["get_weather"],
+    ]
+    assert perplexity_search.call_count == searches
+
+
+@pytest.mark.asyncio
+async def test_anthropic_chat_last_follow_up_blocks_tool_calls_when_search_was_the_only_tool(
+    monkeypatch, anthropic_model, perplexity_search
+):
+    """Claude can call a tool it saw earlier in the history even when the request offers none, so the call is blocked."""
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["anthropic"])])
+
+    response = await litellm.acompletion(
+        max_agentic_loops=1,
+        model="anthropic/claude-sonnet-5-5",
+        messages=NEWS_QUESTION,
+        tools=[get_litellm_web_search_tool_openai()],
+    )
+
+    last_request = request_bodies(anthropic_model)[-1]
+    assert response.choices[0].message.content == FINAL_ANSWER
+    assert SEARCH_TOOL_NAME not in offered_tool_names(last_request)
+    assert last_request["tool_choice"] == {"type": "none"}
+
+
+@pytest.mark.asyncio
+async def test_openai_chat_turn_at_the_cap_ends_with_the_model_answer(
+    monkeypatch, openai_chat_model, perplexity_search
+):
+    """reasoning_effort none keeps the request on /v1/chat/completions, where the loop runs inside the OpenAI handler."""
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+
+    response = await litellm.acompletion(
+        max_agentic_loops=2,
+        model="openai/gpt-5.6",
+        messages=NEWS_QUESTION,
+        tools=[get_litellm_web_search_tool_openai(), WEATHER_FUNCTION_TOOL],
+        reasoning_effort="none",
+        api_key="test-openai-key-capped-chat",
+    )
+
+    assert response.choices[0].message.content == FINAL_ANSWER
+    assert [offered_tool_names(body) for body in request_bodies(openai_chat_model)] == [
+        *[[SEARCH_TOOL_NAME, "get_weather"]] * 3,
+        ["get_weather"],
+    ]
+    assert perplexity_search.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_openai_chat_bridged_to_responses_at_the_cap_ends_with_the_model_answer(
+    monkeypatch, openai_responses_model, perplexity_search
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+
+    response = await litellm.acompletion(
+        max_agentic_loops=2,
+        model="openai/gpt-5.6",
+        messages=NEWS_QUESTION,
+        tools=[get_litellm_web_search_tool_openai(), WEATHER_FUNCTION_TOOL],
+        api_key="test-openai-key-bridged-chat",
+    )
+
+    assert response.choices[0].message.content == FINAL_ANSWER
+    assert [offered_tool_names(body) for body in request_bodies(openai_responses_model)] == [
+        *[[SEARCH_TOOL_NAME, "get_weather"]] * 3,
+        ["get_weather"],
+    ]
+    assert perplexity_search.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_openai_chat_last_follow_up_sends_no_tools_when_search_was_the_only_one(
+    monkeypatch, openai_chat_model, perplexity_search
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+
+    response = await litellm.acompletion(
+        max_agentic_loops=1,
+        model="openai/gpt-5.6",
+        messages=NEWS_QUESTION,
+        tools=[get_litellm_web_search_tool_openai()],
+        tool_choice="required",
+        reasoning_effort="none",
+        api_key="test-openai-key-search-only-chat",
+    )
+
+    last_request = request_bodies(openai_chat_model)[-1]
+    assert response.choices[0].message.content == FINAL_ANSWER
+    assert "tools" not in last_request
+    assert "tool_choice" not in last_request
+    assert len(request_bodies(openai_chat_model)) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_search_call_without_a_query_runs_no_search_and_says_so(perplexity_search):
+    plan = await WebSearchInterceptionLogger().async_build_chat_completion_agentic_loop_plan(
+        tools={
+            "tool_calls": [
+                {"id": "call_with_query", "name": SEARCH_TOOL_NAME, "input": {"query": "latest ai news"}},
+                {"id": "call_without_query", "name": SEARCH_TOOL_NAME, "input": {}},
+            ],
+            "response_format": "openai",
+        },
+        model="gpt-5.6",
+        messages=NEWS_QUESTION,
+        response=MagicMock(),
+        optional_params={},
+        logging_obj=None,
+        stream=False,
+        kwargs={"custom_llm_provider": "openai"},
+    )
+
+    assert plan.request_patch is not None
+    tool_results = {
+        message["tool_call_id"]: message["content"]
+        for message in plan.request_patch.messages
+        if message.get("role") == "tool"
+    }
+    assert tool_results["call_without_query"] == "No search query provided"
+    assert "AI news" in tool_results["call_with_query"]
+    assert perplexity_search.call_count == 1
+
+
+_CONVERSE_CLAUDE: Final = "bedrock/converse/us.anthropic.claude-haiku-4-5-20251001-v1:0"
+_INVOKE_CLAUDE: Final = "bedrock/invoke/us.anthropic.claude-haiku-4-5-20251001-v1:0"
+_HOSTED_SEARCH: Final = {"type": "web_search"}
+
+
+def _bedrock_replies(
+    content_of_each_turn: tuple[tuple[str, Mapping[str, object]], ...], converse: bool
+) -> list[httpx.Response]:
+    def reply(stop_reason: str, block: Mapping[str, object]) -> httpx.Response:
+        if converse:
+            return httpx.Response(
+                200,
+                json={
+                    "output": {"message": {"role": "assistant", "content": [block]}},
+                    "stopReason": stop_reason,
+                    "usage": {"inputTokens": 5, "outputTokens": 5, "totalTokens": 10},
+                    "metrics": {"latencyMs": 1},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-haiku-4-5",
+                "content": [block],
+                "stop_reason": stop_reason,
+                "usage": {"input_tokens": 5, "output_tokens": 5},
+            },
+        )
+
+    return [reply(stop_reason, block) for stop_reason, block in content_of_each_turn]
+
+
+def _claude_on_bedrock(respx_mock: respx.MockRouter, model: str, searches: bool = True) -> respx.Route:
+    converse: Final = "/converse/" in model
+    search_input: Final = {"name": SEARCH_TOOL_NAME, "input": {"query": "latest ai news"}}
+    search: Final = (
+        {"toolUse": {"toolUseId": "tool_1", **search_input}}
+        if converse
+        else {"type": "tool_use", "id": "tool_1", **search_input}
+    )
+    answer: Final = {"text": FINAL_ANSWER} if converse else {"type": "text", "text": FINAL_ANSWER}
+    turns: Final = (("tool_use", search), ("end_turn", answer)) if searches else (("end_turn", answer),)
+    return respx_mock.post(url__regex=r"^https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/").mock(
+        side_effect=_bedrock_replies(turns, converse)
+    )
+
+
+def _bedrock_tools_and_choice(body: Mapping[str, object]) -> tuple[list[str], object]:
+    if "toolConfig" in body:
+        config = body["toolConfig"]
+        choice = config.get("toolChoice") or {}
+        return [tool["toolSpec"]["name"] for tool in config["tools"]], choice.get("tool", {}).get("name")
+    return [tool.get("name") for tool in body.get("tools") or []], (body.get("tool_choice") or {}).get("name")
+
+
+@pytest.fixture
+def bedrock_search_interception(monkeypatch: pytest.MonkeyPatch, perplexity_search: respx.Route) -> respx.Route:
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+        monkeypatch.setenv(name, "unit-test")
+    for name in ("AWS_PROFILE", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["bedrock"])])
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    return perplexity_search
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [_CONVERSE_CLAUDE, _INVOKE_CLAUDE], ids=["converse", "invoke"])
+@pytest.mark.parametrize(
+    ("search_ask", "offered", "forced"),
+    [
+        ({"web_search_options": {}}, [SEARCH_TOOL_NAME], None),
+        ({"web_search_options": {}, "tools": [WEATHER_FUNCTION_TOOL]}, ["get_weather", SEARCH_TOOL_NAME], None),
+        ({"web_search_options": {}, "tools": [_HOSTED_SEARCH]}, [SEARCH_TOOL_NAME], None),
+        ({"web_search_options": {}, "tool_choice": _HOSTED_SEARCH}, [SEARCH_TOOL_NAME], SEARCH_TOOL_NAME),
+        ({"tools": [_HOSTED_SEARCH], "tool_choice": _HOSTED_SEARCH}, [SEARCH_TOOL_NAME], SEARCH_TOOL_NAME),
+        (
+            {"tools": [{"type": "web_search_preview"}], "tool_choice": {"type": "web_search_preview"}},
+            [SEARCH_TOOL_NAME],
+            SEARCH_TOOL_NAME,
+        ),
+    ],
+    ids=[
+        "options",
+        "options beside a client function",
+        "options beside a hosted tool",
+        "options with a forced search",
+        "forced search",
+        "forced search preview",
+    ],
+)
+async def test_bedrock_claude_chat_runs_the_search_the_client_asked_for_and_forces_it_only_once(
+    model: str,
+    search_ask: dict[str, object],
+    offered: list[str],
+    forced: str | None,
+    bedrock_search_interception: respx.Route,
+    respx_mock: respx.MockRouter,
+):
+    claude: Final = _claude_on_bedrock(respx_mock, model)
+
+    response: Final = await litellm.acompletion(
+        model=model, messages=NEWS_QUESTION, aws_region_name="us-east-1", **search_ask
+    )
+
+    assert response.choices[0].message.content == FINAL_ANSWER
+    assert [_bedrock_tools_and_choice(body) for body in request_bodies(claude)] == [(offered, forced), (offered, None)]
+    assert bedrock_search_interception.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_params",
+    [
+        {"additional_drop_params": ["web_search_options"]},
+        {"drop_params": True},
+        {"drop_params": True, "tool_choice": "none"},
+        {"drop_params": True, "tools": [WEATHER_FUNCTION_TOOL], "tool_choice": "required"},
+    ],
+    ids=["named drop", "drop_params", "drop_params and no tools", "drop_params and a forced function"],
+)
+async def test_bedrock_claude_chat_does_not_add_a_search_to_a_request_that_drops_web_search_options(
+    request_params: dict[str, object], bedrock_search_interception: respx.Route, respx_mock: respx.MockRouter
+):
+    claude: Final = _claude_on_bedrock(respx_mock, _CONVERSE_CLAUDE, searches=False)
+
+    response: Final = await litellm.acompletion(
+        model=_CONVERSE_CLAUDE,
+        messages=NEWS_QUESTION,
+        aws_region_name="us-east-1",
+        web_search_options={},
+        **request_params,
+    )
+
+    assert response.choices[0].message.content == FINAL_ANSWER
+    assert SEARCH_TOOL_NAME not in claude.calls.last.request.content.decode()
+    assert (claude.call_count, bedrock_search_interception.call_count) == (1, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_params",
+    [
+        {"stream": True},
+        {"tool_choice": "none"},
+        {"tools": [WEATHER_FUNCTION_TOOL], "tool_choice": "required"},
+        {
+            "tools": [WEATHER_FUNCTION_TOOL],
+            "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+        },
+    ],
+    ids=["streamed", "no tools", "any client function", "one client function"],
+)
+async def test_web_search_options_stay_refused_when_the_request_leaves_no_room_for_a_search(
+    request_params: dict[str, object], bedrock_search_interception: respx.Route
+):
+    with pytest.raises(litellm.UnsupportedParamsError, match="web_search_options"):
+        await litellm.acompletion(
+            model=_CONVERSE_CLAUDE,
+            messages=NEWS_QUESTION,
+            aws_region_name="us-east-1",
+            web_search_options={},
+            **request_params,
+        )
+
+    assert bedrock_search_interception.call_count == 0
+
+
+async def _web_search_options_request_after_tool_permission(
+    rules: list[dict[str, str]], on_disallowed_action: Literal["block", "rewrite"]
+) -> dict[str, object]:
+    guardrail: Final = ToolPermissionGuardrail(
+        guardrail_name="tools",
+        rules=rules,
+        default_action="deny",
+        on_disallowed_action=on_disallowed_action,
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+    )
+    return await guardrail.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(),
+        cache=DualCache(),
+        data={"model": _CONVERSE_CLAUDE, "messages": NEWS_QUESTION, "web_search_options": {}, "metadata": {}},
+        call_type="acompletion",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("on_disallowed_action", ["block", "rewrite"])
+@pytest.mark.parametrize(
+    "rules",
+    [
+        [{"id": "no_search", "tool_type": "^web_search$", "decision": "deny"}],
+        [{"id": "own_function", "tool_name": "^get_weather$", "decision": "allow"}],
+    ],
+    ids=["denied by rule", "denied by default"],
+)
+async def test_web_search_options_stay_refused_when_the_tool_permission_guardrail_denies_web_search(
+    rules: list[dict[str, str]],
+    on_disallowed_action: Literal["block", "rewrite"],
+    bedrock_search_interception: respx.Route,
+):
+    request: Final = await _web_search_options_request_after_tool_permission(rules, on_disallowed_action)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="web_search_options"):
+        await litellm.acompletion(**request, aws_region_name="us-east-1")
+
+    assert bedrock_search_interception.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_web_search_options_search_when_the_tool_permission_guardrail_allows_web_search(
+    bedrock_search_interception: respx.Route, respx_mock: respx.MockRouter
+):
+    _claude_on_bedrock(respx_mock, _CONVERSE_CLAUDE)
+    request: Final = await _web_search_options_request_after_tool_permission(
+        [{"id": "search", "tool_type": "^web_search$", "decision": "allow"}], "block"
+    )
+
+    response: Final = await litellm.acompletion(**request, aws_region_name="us-east-1")
+
+    assert response.choices[0].message.content == FINAL_ANSWER
+    assert bedrock_search_interception.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_forced_search_is_refused_rather_than_dropped_when_the_model_takes_no_tool_choice(
+    bedrock_search_interception: respx.Route,
+):
+    with pytest.raises(litellm.BadRequestError, match="web_search"):
+        await litellm.acompletion(
+            model="bedrock/converse/us.deepseek.r1-v1:0",
+            messages=NEWS_QUESTION,
+            aws_region_name="us-east-1",
+            tools=[_HOSTED_SEARCH],
+            tool_choice=_HOSTED_SEARCH,
+            drop_params=True,
+        )
+
+    assert bedrock_search_interception.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model", ["bedrock/claude_platform/claude-haiku-4-5", "bedrock/converse/us.amazon.nova-premier-v1:0"]
+)
+async def test_bedrock_routes_that_search_on_their_own_keep_web_search_options(model: str):
+    converted: Final = await WebSearchInterceptionLogger(enabled_providers=["bedrock"]).async_pre_call_deployment_hook(
+        {"model": model, "custom_llm_provider": "bedrock", "messages": NEWS_QUESTION, "web_search_options": {}},
+        CallTypes.acompletion,
+    )
+
+    assert converted is None

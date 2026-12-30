@@ -45,8 +45,8 @@
 {{- $uiPort := .Values.ui.service.port -}}
 {{- $proxyName := include "litellm.proxy.fullname" . -}}
 {{- $controller := .Values.ingress.controller | default "alb" -}}
-{{- if not (has $controller (list "alb" "nginx")) }}
-{{- fail (printf "ingress.controller: unknown controller %q, expected one of alb, nginx" $controller) }}
+{{- if not (has $controller (list "alb" "appgw" "nginx")) }}
+{{- fail (printf "ingress.controller: unknown controller %q, expected one of alb, appgw, nginx" $controller) }}
 {{- end }}
 {{/*
   Backends addressable from ingress.extraPaths, keyed by the `service` field.
@@ -100,8 +100,8 @@
     (list "/chat" "/v1/chat") (list "/completions" "/v1/completions") (list "/embeddings" "/v1/embeddings")
     (list "/moderations" "/v1/moderations") (list "/audio" "/v1/audio") (list "/images" "/v1/images")
     (list "/files" "/v1/files") (list "/batches" "/v1/batches") (list "/fine_tuning" "/v1/fine_tuning")
-    (list "/fine-tuning" "/v1/fine-tuning") (list "/responses" "/v1/responses") (list "/threads" "/v1/threads")
-    (list "/assistants" "/v1/assistants") (list "/vector_stores" "/v1/vector_stores") (list "/models" "/v1/models")
+    (list "/fine-tuning" "/v1/fine-tuning") (list "/responses" "/v1/responses")
+    (list "/vector_stores" "/v1/vector_stores") (list "/models" "/v1/models")
     (list "/messages" "/v1/messages") (list "/a2a" "/v1/a2a") (list "/rerank" "/v1/rerank")
     (list "/decisions" "/v1/decisions") (list "/systemone" "/v1/systemone") (list "/extraction" "/v1/extraction")
     (list "/ocr" "/v1/ocr") (list "/rag" "/v1/rag") (list "/video" "/v1/video")
@@ -112,15 +112,50 @@
     (list "/azure_ai" "/azure_speech") (list "/aws" "/bedrock") (list "/transcribe" "/comprehendmedical")
     (list "/cohere" "/gemini") (list "/google" "/gigachat") (list "/vertex_ai" "/vertex-ai")
     (list "/assemblyai" "/eu.assemblyai") (list "/fal_ai" "/deepgram") (list "/vllm" "/langfuse")
-    (list "/mistral" "/typesafe") (list "/openrouter" "/nvidia_nim") (list "/groq" "/voyage")
-    (list "/cursor" "/milvus") (list "/tinyfish" "/openai_passthrough") (list "/watsonx")
+    (list "/mistral" "/openrouter") (list "/nvidia_nim") (list "/groq" "/voyage")
+    (list "/cursor" "/milvus") (list "/tinyfish" "/openai_passthrough") (list "/watsonx") (list "/v1/interactions")
     (list "/health" "/metrics")
 -}}
 {{- $gatewayPrefixes := list -}}
 {{- range $gatewayPrefixGroups -}}
 {{- $gatewayPrefixes = concat $gatewayPrefixes . -}}
 {{- end -}}
+{{/*
+  Azure Application Gateway (AGIC) serves a Prefix path as the string pattern
+  <path>*, so /azure would also capture /azure_devops/mcp, a dynamic MCP server
+  route only the backend serves. Each gateway prefix therefore renders as
+  <prefix>/, except the ones the gateway serves at the bare path too:
+  $appgwExactPaths are served at nothing but the bare path (/files/ carries its
+  children), and a stem below is one open-ended rule, because a bare rule plus
+  a <prefix>/ rule for each would pass Azure's 100 path rules per URL map.
+  tests/unit/gateway/routes/test_allowlist.py fails when a pattern captures a
+  backend-served path, a gateway route loses its rule, or headroom runs out.
+*/}}
+{{- $appgwExactPaths := list "/completions" "/embeddings" "/moderations" "/rerank" "/decisions" "/systemone" "/extraction" "/ocr" "/files" -}}
+{{- $appgwStemPatterns := list
+    "/v1/a2a" "/v1/au" "/v1/b" "/v1/chat" "/v1/co" "/v1/d" "/v1/e" "/v1/f" "/v1/i" "/v1/live/sessions" "/v1/me"
+    "/v1/models" "/v1/moder" "/v1/o" "/v1/ra" "/v1/re" "/v1/s" "/v1/v" "/v2/rerank"
+    "/files/" "/batches" "/comprehendmedical" "/containers" "/health" "/interactions" "/live/sessions" "/messages"
+    "/metrics" "/models" "/realtime" "/responses" "/search" "/transcribe" "/vector_stores" "/videos"
+-}}
+{{- $appgwPrefixes := list -}}
+{{- if eq $controller "appgw" -}}
+{{- $appgwPrefixes = $appgwStemPatterns -}}
+{{- range $prefix := $gatewayPrefixes -}}
+{{- $covered := has $prefix $appgwExactPaths -}}
+{{- range $appgwStemPatterns -}}
+{{- if hasPrefix . $prefix -}}
+{{- $covered = true -}}
+{{- end -}}
+{{- end -}}
+{{- if not $covered -}}
+{{- $appgwPrefixes = append $appgwPrefixes (printf "%s/" $prefix) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $renderedGatewayPrefixes := ternary $appgwPrefixes $gatewayPrefixes (eq $controller "appgw") -}}
 {{- $gatewayExactPaths := list "/test" "/debug/memory/summary" "/eu_jev/v1/systemone" -}}
+{{- $renderedGatewayExactPaths := ternary (concat $gatewayExactPaths $appgwExactPaths) $gatewayExactPaths (eq $controller "appgw") -}}
 {{/*
   /test is gateway-only as an EXACT path (GATEWAY_EXACT_PATHS), but its
   children /test/connection and /test/tools/list are MCP-server management
@@ -260,7 +295,7 @@ spec:
           # /test/* MCP management endpoints fall to the backend catch-all.
           # Exact /debug/memory/summary reads a serving worker's RSS (the e2e memory
           # gate); the rest of /debug/* stays on the backend.
-          {{- range $gatewayExactPaths }}
+          {{- range $renderedGatewayExactPaths }}
           {{- $builtinPathKeys = append $builtinPathKeys (printf "%s|Exact" .) }}
           - path: {{ . }}
             pathType: Exact
@@ -284,7 +319,12 @@ spec:
                   name: use-annotation
           {{- end }}
           {{- end }}
-          {{- range (ternary list $gatewayPrefixes $albGrouping) }}
+          {{- if eq $controller "appgw" }}
+          {{- range $gatewayPrefixes }}
+          {{- $builtinPathKeys = append $builtinPathKeys (printf "%s|Prefix" .) }}
+          {{- end }}
+          {{- end }}
+          {{- range (ternary list $renderedGatewayPrefixes $albGrouping) }}
           {{- $pathType := include "litellm.ingress.pathType" (dict "controller" $controller "path" . "pathType" "Prefix") }}
           {{- $builtinPathKeys = append $builtinPathKeys (printf "%s|%s" . $pathType) }}
           - path: {{ . }}

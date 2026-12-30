@@ -7,9 +7,6 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, Final, Protocol
 
-import yaml
-from jinja2 import DictLoader, select_autoescape
-from jinja2.sandbox import ImmutableSandboxedEnvironment
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, require_attributes
@@ -102,6 +99,9 @@ class PromptManager:
         # Sandboxed env: templates can come from user input via /prompts/test,
         # so we must block access to unsafe Python attributes and mutation of
         # caller-supplied mutables.
+        from jinja2 import DictLoader, select_autoescape
+        from jinja2.sandbox import ImmutableSandboxedEnvironment
+
         self.jinja_env = ImmutableSandboxedEnvironment(
             loader=DictLoader({}),
             autoescape=select_autoescape(["html", "xml"]),
@@ -206,6 +206,8 @@ class PromptManager:
         match: Final = re.match(frontmatter_pattern, content, re.DOTALL)
 
         if match:
+            import yaml
+
             frontmatter_yaml: Final = match.group(1)
             template_content = match.group(2)
 
@@ -357,29 +359,6 @@ class PromptManager:
         frontmatter, template_content = self.parse_frontmatter(content)
 
         return {"content": template_content.strip(), "metadata": frontmatter}
-
-    def json_to_prompt_file(self, prompt_data: _PromptFileJson) -> str:
-        """Convert JSON prompt data to .prompt file format.
-
-        Args:
-            prompt_data: Dictionary with 'content' and 'metadata' keys
-
-        Returns:
-            String content in .prompt file format
-        """
-        content: Final = prompt_data.get("content", "")
-        metadata: Final = prompt_data.get("metadata", {})
-
-        if not metadata:
-            # No metadata, return just the content
-            return content
-
-        # Convert metadata to YAML frontmatter
-        import yaml
-
-        frontmatter_yaml: Final = yaml.dump(metadata, default_flow_style=False)
-
-        return f"---\n{frontmatter_yaml}---\n{content}"
 
     def get_all_prompts_as_json(self) -> dict[str, PromptJsonEntry]:
         """Get all loaded prompts in JSON format.

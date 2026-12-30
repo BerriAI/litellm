@@ -1,6 +1,5 @@
 import asyncio
 import json
-import time
 from typing import Final
 
 import httpx
@@ -274,7 +273,7 @@ class TestGetLatestReleaseInfo:
     async def test_success_is_cached_for_the_full_ttl(self):
         cache = _fresh_cache()
         await get_latest_release_info(client=_minor_release(), cache=cache, fetch_lock=asyncio.Lock())
-        remaining = await cache.async_get_ttl(LATEST_RELEASE_CACHE_KEY) - time.time()
+        remaining = await cache.async_get_ttl(LATEST_RELEASE_CACHE_KEY)
         assert LATEST_RELEASE_CACHE_TTL_SECONDS - 5 < remaining <= LATEST_RELEASE_CACHE_TTL_SECONDS
 
     @pytest.mark.asyncio
@@ -287,7 +286,7 @@ class TestGetLatestReleaseInfo:
         assert isinstance(first, LatestReleaseUnavailable)
         assert first == second
         assert len(client.calls) == 1
-        remaining = await cache.async_get_ttl(LATEST_RELEASE_CACHE_KEY) - time.time()
+        remaining = await cache.async_get_ttl(LATEST_RELEASE_CACHE_KEY)
         assert (
             LATEST_RELEASE_UNAVAILABLE_CACHE_TTL_SECONDS - 5 < remaining <= LATEST_RELEASE_UNAVAILABLE_CACHE_TTL_SECONDS
         )

@@ -10,14 +10,15 @@ All /tag management endpoints
 /tag/list
 """
 
-import asyncio
 import json
 from collections.abc import Mapping, Sequence
-from datetime import datetime
-from typing import TYPE_CHECKING, Final, Protocol, TypedDict, overload
+from contextlib import AbstractAsyncContextManager
+from datetime import datetime, timedelta
+from itertools import chain
+from typing import TYPE_CHECKING, Final, Protocol, TypedDict, overload, runtime_checkable
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import TypeAdapter
+from pydantic import ConfigDict, TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import (
@@ -30,16 +31,18 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.proxy._types import UserAPIKeyAuth, user_api_key_has_admin_view
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.config_sync_pubsub import publish_model_rows_written
 from litellm.proxy.management_endpoints.common_daily_activity import (
     SpendAnalyticsPaginatedResponse,
     get_daily_activity,
 )
-from litellm.proxy.management_endpoints.common_utils import validate_finite_spend
+from litellm.proxy.management_endpoints.common_utils import validate_budget_duration, validate_finite_spend
 from litellm.proxy.management_helpers.utils import handle_budget_for_entity
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import (
     tag_counter,
 )
+from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.daily_activity_buckets import api_key_from_bucket
 from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.table_repositories import (
@@ -49,6 +52,7 @@ from litellm.repositories.tag_repository import TagRepository
 from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
 )
+from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.tag_management import (
     TagConfig,
     TagDeleteRequest,
@@ -59,7 +63,6 @@ from litellm.types.tag_management import (
 
 if TYPE_CHECKING:
     from prisma.models import LiteLLM_BudgetTable as PrismaBudgetTable
-    from prisma.models import LiteLLM_ProxyModelTable as PrismaProxyModelTable
     from prisma.models import LiteLLM_TagTable as PrismaTagTable
     from prisma.models import LiteLLM_VerificationToken as PrismaVerificationToken
 
@@ -70,6 +73,7 @@ if TYPE_CHECKING:
 router: Final = APIRouter()
 
 _DECODED_JSON: Final = TypeAdapter(object)
+_NEW_TAG_TX_TIMEOUT: Final = timedelta(seconds=30)
 
 
 class _TagRecord(Protocol):
@@ -100,8 +104,46 @@ class _TagTableClient(Protocol):
     async def delete(self, where: Mapping[str, object]) -> "PrismaTagTable | None": ...
 
 
-class _ModelTableClient(Protocol):
-    async def find_many(self, where: Mapping[str, object] | None = None) -> "Sequence[PrismaProxyModelTable]": ...
+class _TaggableModelRow(Protocol):
+    @property
+    def litellm_params(self) -> object: ...
+
+
+class _TaggableModelTable(Protocol):
+    async def find_unique(self, where: Mapping[str, object]) -> "_TaggableModelRow | None": ...
+
+    async def update(self, where: Mapping[str, object], data: Mapping[str, object]) -> object: ...
+
+
+_LOCK_MODEL_ROWS: Final = (
+    'SELECT model_id FROM "LiteLLM_ProxyModelTable" WHERE model_id = ANY($1::text[]) '
+    'ORDER BY model_id COLLATE "C" FOR UPDATE'
+)
+
+
+class _NewTagTx(Protocol):
+    @property
+    def litellm_tagtable(self) -> _TagTableClient: ...
+
+    @property
+    def litellm_proxymodeltable(self) -> _TaggableModelTable: ...
+
+    async def query_raw(self, query: str, *args: object) -> object: ...
+
+
+@runtime_checkable
+class _NewTagTxFactory(Protocol):
+    def __call__(
+        self, *, max_wait: timedelta = ..., timeout: timedelta = ...
+    ) -> AbstractAsyncContextManager[_NewTagTx]: ...
+
+
+class _NewTagTxClient(LiteLLMBaseModel):
+    model_config = ConfigDict(
+        arbitrary_types_allowed=True, frozen=True, from_attributes=True, hide_input_in_errors=True
+    )
+
+    tx: _NewTagTxFactory
 
 
 class _VerificationTokenTableClient(Protocol):
@@ -132,10 +174,6 @@ def _table(repository: DailyTagSpendRepository) -> "_DailyTagSpendTableClient": 
 
 
 @overload
-def _table(repository: ModelRepository) -> "_ModelTableClient": ...
-
-
-@overload
 def _table(repository: TagRepository) -> "_TagTableClient": ...
 
 
@@ -144,7 +182,7 @@ def _table(repository: VerificationTokenRepository) -> "_VerificationTokenTableC
 
 
 def _table(
-    repository: DailyTagSpendRepository | ModelRepository | TagRepository | VerificationTokenRepository,
+    repository: DailyTagSpendRepository | TagRepository | VerificationTokenRepository,
 ) -> object:
     prisma_table: Final[object] = repository.table
     return prisma_table
@@ -172,7 +210,7 @@ async def _get_internal_user_api_keys(
     if user_role is None or not user_role.is_internal_user_role:
         return []
 
-    user_api_keys: Final = set()
+    user_api_keys: Final[set[str]] = set()
     if user_api_key_dict.api_key and user_api_key_dict.impersonated_by is None:
         user_api_keys.add(user_api_key_dict.api_key)
 
@@ -225,7 +263,9 @@ async def get_tag_daily_activity_api_key_filter(
 async def _get_model_names(prisma_client: "PrismaClient", model_ids: Sequence[str]) -> dict[str, str]:
     """Helper function to get model names from model IDs"""
     try:
-        models: Final = await _table(ModelRepository(prisma_client)).find_many(where={"model_id": {"in": model_ids}})
+        models: Final = await ModelRepository(prisma_client).writer_table.find_many(
+            where={"model_id": {"in": model_ids}}
+        )
         return {model.model_id: model.model_name for model in models}
     except Exception as e:
         verbose_proxy_logger.error("Error getting model names: %s", e)
@@ -296,11 +336,15 @@ async def new_tag(
         raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
     if llm_router is None:
         raise HTTPException(status_code=500, detail=CommonProxyErrors.no_llm_router.value)
+    validate_budget_duration(tag.budget_duration)
     try:
         # Check if tag already exists
         existing_tag: Final = await _table(TagRepository(prisma_client)).find_unique(where={"tag_name": tag.name})
         if existing_tag is not None:
             raise HTTPException(status_code=400, detail=f"Tag {tag.name} already exists")
+
+        model_ids: Final = await _deployment_model_ids(tag.models or [], llm_router)
+        await _require_models_in_database(prisma_client, model_ids)
 
         # Handle budget creation/assignment using common helper
         budget_id: Final = await handle_budget_for_entity(
@@ -314,37 +358,29 @@ async def new_tag(
         # Get model names for model_info
         model_info: Final = await _get_model_names(prisma_client, tag.models or [])
 
-        # Create new tag in database
-        new_tag_record: Final = await _table(TagRepository(prisma_client)).create(
-            data={
-                "tag_name": tag.name,
-                "description": tag.description,
-                "models": tag.models or [],
-                "model_info": json.dumps(model_info),
-                "spend": 0.0,
-                "budget_id": budget_id,
-                "created_by": user_api_key_dict.user_id,
-            }
-        )
+        async with _NewTagTxClient.model_validate(prisma_client).tx(
+            max_wait=_NEW_TAG_TX_TIMEOUT, timeout=_NEW_TAG_TX_TIMEOUT
+        ) as transaction:
+            new_tag_record: Final = await transaction.litellm_tagtable.create(
+                data={
+                    "tag_name": tag.name,
+                    "description": tag.description,
+                    "models": tag.models or [],
+                    "model_info": json.dumps(model_info),
+                    "spend": 0.0,
+                    "budget_id": budget_id,
+                    "created_by": user_api_key_dict.user_id,
+                }
+            )
+            if model_ids:
+                await transaction.query_raw(_LOCK_MODEL_ROWS, model_ids)
+            for model_id in model_ids:
+                await _add_tag_to_model(transaction=transaction, model_id=model_id, tag=tag.name)
 
         await _evict_tag_cache_keys((AuthObject.tag(tag.name).key, AuthObject.tag_registry().key))
         await invalidate_spend_counter(counter_key=tag_counter(tag.name))
-
-        # Update models with new tag
-        if tag.models:
-            tasks: Final = []
-            for model in tag.models:
-                deployments = await get_deployments_by_model(model, llm_router)
-                tasks.extend(
-                    [
-                        _add_tag_to_deployment(
-                            deployment=deployment,
-                            tag=tag.name,
-                        )
-                        for deployment in deployments
-                    ]
-                )
-            await asyncio.gather(*tasks)
+        if model_ids:
+            await publish_model_rows_written(model_ids)
 
         # Build response
         tag_config: Final = TagConfig(
@@ -361,6 +397,8 @@ async def new_tag(
             "message": f"Tag {tag.name} created successfully",
             "tag": tag_config,
         }
+    except HTTPException:
+        raise
     except Exception as e:
         verbose_proxy_logger.exception("Error creating tag: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
@@ -405,37 +443,37 @@ def _params_with_tag(params: object, tag: str) -> object:
     return _with_tags(params, _with_appended_tag(current_tags, tag))
 
 
-async def _add_tag_to_deployment(deployment: "Deployment", tag: str):
-    """Helper function to add tag to deployment"""
-    from litellm.proxy.proxy_server import prisma_client
-
-    if prisma_client is None:
-        raise HTTPException(status_code=500, detail="Database not connected")
-
-    try:
-        # Get current model from database to preserve encrypted fields
-        db_model = await ModelRepository(prisma_client).table.find_unique(where={"model_id": deployment.model_info.id})
-
-        if db_model is None:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Model {deployment.model_info.id} not found in database",
-            )
-
-        # Prisma returns litellm_params as dict (already parsed from JSON)
-        existing_params: Final = _decoded_litellm_params(db_model.litellm_params)
-
-        # Add tag to tags array (preserve encryption of other fields)
-        tagged_params: Final = _params_with_tag(existing_params, tag)
-
-        # Update database with modified params (keeps encrypted fields encrypted)
-        await ModelRepository(prisma_client).table.update(
-            where={"model_id": deployment.model_info.id},
-            data={"litellm_params": json.dumps(tagged_params)},
+async def _deployment_model_ids(models: Sequence[str], llm_router: "Router") -> tuple[str, ...]:
+    deployments_by_model: Final = [await get_deployments_by_model(model, llm_router) for model in models]
+    return tuple(
+        dict.fromkeys(
+            deployment.model_info.id
+            for deployment in chain.from_iterable(deployments_by_model)
+            if deployment.model_info.id is not None
         )
-    except Exception as e:
-        verbose_proxy_logger.exception("Error adding tag to deployment: %s", e)
-        raise HTTPException(status_code=500, detail=str(e))
+    )
+
+
+async def _require_models_in_database(prisma_client: "PrismaClient", model_ids: Sequence[str]) -> None:
+    if not model_ids:
+        return
+    stored: Final = await find_many_in(ModelRepository(prisma_client).writer_table, "model_id", model_ids)
+    stored_ids: Final = frozenset(model.model_id for model in stored)
+    missing: Final = next((model_id for model_id in model_ids if model_id not in stored_ids), None)
+    if missing is not None:
+        raise HTTPException(status_code=404, detail=f"Model {missing} not found in database")
+
+
+async def _add_tag_to_model(transaction: _NewTagTx, model_id: str, tag: str) -> None:
+    db_model: Final = await transaction.litellm_proxymodeltable.find_unique(where={"model_id": model_id})
+    if db_model is None:
+        raise HTTPException(status_code=404, detail=f"Model {model_id} not found in database")
+
+    tagged_params: Final = _params_with_tag(_decoded_litellm_params(db_model.litellm_params), tag)
+    await transaction.litellm_proxymodeltable.update(
+        where={"model_id": model_id},
+        data={"litellm_params": json.dumps(tagged_params)},
+    )
 
 
 @router.post(
@@ -472,6 +510,7 @@ async def update_tag(
         raise HTTPException(status_code=500, detail="Database not connected")
 
     validate_finite_spend(tag.spend)
+    validate_budget_duration(tag.budget_duration)
 
     try:
         # Check if tag exists
@@ -491,14 +530,12 @@ async def update_tag(
             cleared_budget_fields=frozenset(field for field in tag.model_fields_set if getattr(tag, field) is None),
         )
 
-        # Get model names for model_info
-        model_info: Final = await _get_model_names(prisma_client, tag.models or [])
+        models: Final = (tag.models or []) if "models" in tag.model_fields_set else (existing_tag.models or [])
+        model_info: Final = await _get_model_names(prisma_client, models)
 
-        # Prepare update data
         update_data: Final = {
-            "description": tag.description,
-            "models": tag.models or [],
-            "model_info": json.dumps(model_info),
+            **({"description": tag.description} if "description" in tag.model_fields_set else {}),
+            **({"models": models, "model_info": json.dumps(model_info)} if "models" in tag.model_fields_set else {}),
             **({"spend": tag.spend} if tag.spend is not None else {}),
             **({"budget_id": budget_id} if budget_id != existing_tag.budget_id else {}),
         }
@@ -529,6 +566,8 @@ async def update_tag(
             "message": f"Tag {tag.name} updated successfully",
             "tag": tag_config,
         }
+    except HTTPException:
+        raise
     except Exception as e:
         verbose_proxy_logger.exception("Error updating tag: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
@@ -568,7 +607,7 @@ async def info_tag(
             raise HTTPException(status_code=404, detail=f"Tags not found: {missing_tags}")
 
         # Build response
-        requested_tags: Final = {}
+        requested_tags: Final[dict[str, Mapping[str, object]]] = {}
         for tag_record in tag_records:
             # Parse model_info from JSON
             model_info: object = {}
@@ -595,6 +634,8 @@ async def info_tag(
             requested_tags[tag_record.tag_name] = tag_dict
 
         return requested_tags
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -689,8 +730,8 @@ async def list_tags(
             include={"litellm_budget_table": True},
         )
 
-        stored_tag_names: Final = set()
-        list_of_tags: Final = []
+        stored_tag_names: Final[set[str]] = set()
+        list_of_tags: Final[list[Mapping[str, object]]] = []
         for tag_record in tag_records:
             stored_tag_names.add(tag_record.tag_name)
             # Parse model_info from JSON
@@ -766,6 +807,8 @@ async def delete_tag(
         await _evict_tag_cache_keys((AuthObject.tag(data.name).key, AuthObject.tag_registry().key))
 
         return {"message": f"Tag {data.name} deleted successfully"}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

@@ -4,19 +4,19 @@
 //! The rules are the Python router core's (`_set_model_group_info`, `get_model_listing_info`,
 //! `get_configured_token_limits`, `get_configured_mode`, `get_configured_display_name`,
 //! `get_configured_service_tiers`). The host picks the deployments (the registry lookups) and
-//! answers what needs its objects as [`RegistryHost::model_info`] lookups asked while the query runs: a
+//! answers what needs its objects as [`RegistryHost::find_model_info`] lookups asked while the query runs: a
 //! deployment's validated params, its merged model info and provider, its capabilities, and the
 //! group's first entry as its model validates it. The core decides which deployments count and
 //! how their values combine.
 
+use litellm_python_compat::{json as python_json, number, truthy::json_truthy};
 use serde_json::{Map, Number, Value};
 
 use crate::{
     error::Error,
     host::{ModelInfoLookup, RegistryHost},
     model_info::{
-        discovered, is_opaque, lookup, malformed, python_float, python_int, raised, truthy,
-        without_digit_underscores,
+        find_discovered_info, is_opaque, lookup, malformed_lookup_error, model_info_error,
     },
 };
 
@@ -47,15 +47,10 @@ pub struct GroupInfo {
 
 /// The type name Python reports for a value, in its error messages.
 pub(crate) fn type_name(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "NoneType",
-        Value::Bool(_) => "bool",
-        Value::Number(number) if number.is_f64() => "float",
-        Value::Number(_) => "int",
-        Value::String(_) => "str",
-        Value::Array(_) => "list",
-        Value::Object(_) if is_opaque(value) => "object",
-        Value::Object(_) => "dict",
+    if is_opaque(value) {
+        "object"
+    } else {
+        python_json::type_name(value)
     }
 }
 
@@ -72,7 +67,7 @@ fn arithmetic(value: &Value) -> Option<Number> {
 fn add(total: Option<Value>, value: &Value) -> Result<Value, Error> {
     let total = total.unwrap_or_else(|| Value::Number(Number::from(0)));
     let (Some(left), Some(right)) = (arithmetic(&total), arithmetic(value)) else {
-        return Err(raised(
+        return Err(model_info_error(
             "TypeError",
             format!(
                 "unsupported operand type(s) for +=: '{}' and '{}'",
@@ -98,7 +93,7 @@ fn greater(left: &Value, right: &Value) -> Result<bool, Error> {
     if let (Value::String(left), Value::String(right)) = (left, right) {
         return Ok(left > right);
     }
-    Err(raised(
+    Err(model_info_error(
         "TypeError",
         format!(
             "'>' not supported between instances of '{}' and '{}'",
@@ -113,9 +108,7 @@ fn cost_as_float(value: Option<&Value>) -> Option<f64> {
     match value? {
         Value::Bool(flag) => Some(f64::from(u8::from(*flag))),
         Value::Number(number) => number.as_f64(),
-        Value::String(text) => {
-            without_digit_underscores(text.trim()).and_then(|digits| python_float(&digits))
-        }
+        Value::String(text) => number::float(text).filter(|value| value.is_finite()),
         _ => None,
     }
 }
@@ -130,7 +123,7 @@ fn float(value: Option<f64>) -> Value {
 fn get<'a>(value: &'a Value, key: &str) -> Result<Option<&'a Value>, Error> {
     match value {
         Value::Object(map) if !is_opaque(value) => Ok(map.get(key)),
-        other => Err(raised(
+        other => Err(model_info_error(
             "AttributeError",
             format!("'{}' object has no attribute 'get'", type_name(other)),
         )),
@@ -153,10 +146,10 @@ fn first_set(
     Ok(None)
 }
 
-fn object(answer: Value, kind: &str) -> Result<Map<String, Value>, Error> {
-    match answer {
+fn object(looked_up: Value, kind: &str) -> Result<Map<String, Value>, Error> {
+    match looked_up {
         Value::Object(map) => Ok(map),
-        _ => Err(malformed(kind)),
+        _ => Err(malformed_lookup_error(kind)),
     }
 }
 
@@ -194,7 +187,7 @@ impl Merged {
             return;
         };
         let current = self.get(field);
-        let floor = if truthy(current) {
+        let floor = if json_truthy(current) {
             current.as_f64().unwrap_or(0.0)
         } else {
             0.0
@@ -309,7 +302,7 @@ pub async fn model_group_info(
                 info.insert("supports_system_messages".to_owned(), Value::Null);
                 info
             }
-            Some(_) => return Err(malformed("group_deployment")),
+            Some(_) => return Err(malformed_lookup_error("group_deployment")),
         };
 
         match merged.as_mut() {
@@ -409,7 +402,7 @@ pub async fn model_group_info(
             .unwrap_or_default();
         let endpoints = union(group.get("supported_endpoints"), &endpoints);
         group.set("supported_endpoints", endpoints);
-        let fast_mode = truthy(group.get("supports_fast_mode"))
+        let fast_mode = json_truthy(group.get("supports_fast_mode"))
             && capabilities.get("supports_fast_mode") == Some(&Value::Bool(true));
         group.set("supports_fast_mode", Value::Bool(fast_mode));
         match capabilities
@@ -477,9 +470,7 @@ pub fn coerce_token_limit(value: Option<&Value>) -> Option<i64> {
                 .filter(|n| n.is_finite())
                 .map(|n| n.trunc() as i64)
         }),
-        Value::String(text) => without_digit_underscores(text.trim())
-            .and_then(|digits| python_int(&digits))
-            .and_then(|number| number.as_i64()),
+        Value::String(text) => number::int(text).and_then(|value| i64::try_from(&value).ok()),
         _ => None,
     }
 }
@@ -490,7 +481,7 @@ async fn effective_model_info(
     id: Value,
     configured: &Map<String, Value>,
 ) -> Result<Map<String, Value>, Error> {
-    let mut info = discovered(host, id).await?;
+    let mut info = find_discovered_info(host, id).await?;
     info.extend(
         configured
             .iter()
@@ -557,7 +548,7 @@ fn pricing_key(deployment: &Value) -> Option<String> {
     let info = block("model_info");
     let base_model = info
         .and_then(|info| info.get("base_model"))
-        .filter(|base| truthy(base))
+        .filter(|base| json_truthy(base))
         .or_else(|| params.and_then(|params| params.get("base_model")));
     named_text(base_model)
         .or_else(|| named_text(params.and_then(|params| params.get("model"))))
@@ -574,7 +565,7 @@ pub async fn model_listing_info(
     let empty = Value::Object(Map::new());
     for deployment in deployments {
         let info = match get(deployment, "model_info")? {
-            Some(info) if truthy(info) => info,
+            Some(info) if json_truthy(info) => info,
             _ => &empty,
         };
         let id = get(info, "id")?.cloned().unwrap_or(Value::Null);

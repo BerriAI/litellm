@@ -55,6 +55,7 @@ def test_bedrock_batch_retrieve_reports_lifecycle_status_in_order(gateway: Gatew
     environment: Final = {
         "SSL_VERIFY": "False",
         "AWS_EC2_METADATA_DISABLED": "true",
+        "PROXY_BATCH_POLLING_ENABLED": "false",
         "HTTP_PROXY": "",
         "NO_PROXY": "127.0.0.1,localhost",
     }

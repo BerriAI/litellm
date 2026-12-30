@@ -4,7 +4,8 @@ Common base config for all LLM providers
 
 import types
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Collection, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Union
 
 import httpx
@@ -70,6 +71,10 @@ class BaseLLMException(Exception):
         super().__init__(self.message)  # Call the base class constructor with the parameters it needs
 
 
+class RelayOnlyBodyLLMException(BaseLLMException):
+    pass
+
+
 _NO_ATTRIBUTION_HEADERS: Final[Mapping[str, str]] = types.MappingProxyType({})
 
 
@@ -103,9 +108,44 @@ def with_attribution_headers(
     }
 
 
+@dataclass(frozen=True, slots=True)
+class ChatCallTarget:
+    model: str
+    api_key: str | None
+    api_base: str | None
+    headers: dict[str, object] | None  # mutable-ok: the http handler adds the provider's auth headers to it
+    optional_params: dict[str, object]  # mutable-ok: the http handler pops extra_body and stream options off it
+    litellm_params: dict[str, object]  # mutable-ok: the http handler forwards it to logging as is
+    stream: bool | None
+    extra_headers: Mapping[str, object] | None
+
+
+def with_class_defaults(
+    optional_params: dict[str, object],  # mutable-ok: logging holds this dict, so the defaults are added in place
+    class_defaults: Mapping[str, object],
+    merged_keys: frozenset[str] = frozenset(),
+) -> dict[str, object]:  # mutable-ok: the http handler pops extra_body off the returned dict
+    """Adds a config class's defaults to the call's params. The caller's own value for a param wins."""
+    for name, default in class_defaults.items():
+        current = optional_params.get(name)
+        if name in merged_keys and isinstance(current, dict) and isinstance(default, Mapping):
+            current.update(default)
+        elif name not in optional_params:
+            optional_params[name] = default  # rebind-ok: logging holds this dict, so the defaults are added in place
+    return optional_params
+
+
 class BaseConfig(ABC):
     def __init__(self):
         pass
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        """Where completion() sends the call: the provider's own key, base, and header fallbacks."""
+        return target
+
+    def openai_params_unsupported_at_api_base(self, api_base: str | None) -> Collection[str]:
+        """The supported OpenAI params that the endpoint at `api_base` rejects, for providers with more than one API."""
+        return ()
 
     @classmethod
     def get_config(cls):
@@ -140,7 +180,7 @@ class BaseConfig(ABC):
     def get_json_schema_from_pydantic_object(self, response_format: type[BaseModel] | dict | None) -> dict | None:
         return type_to_response_format_param(response_format=response_format)
 
-    def is_thinking_enabled(self, non_default_params: dict) -> bool:
+    def is_thinking_enabled(self, non_default_params: Mapping[str, object]) -> bool:
         thinking: Final = non_default_params.get("thinking")
         thinking_type: Final = thinking.get("type") if isinstance(thinking, dict) else None
         return thinking is True or thinking_type == "enabled" or non_default_params.get("reasoning_effort") is not None
@@ -156,13 +196,15 @@ class BaseConfig(ABC):
             case _:
                 return False
 
-    def is_max_tokens_in_request(self, non_default_params: dict) -> bool:
+    def is_max_tokens_in_request(self, non_default_params: Mapping[str, object]) -> bool:
         """
         OpenAI spec allows max_tokens or max_completion_tokens to be specified.
         """
         return "max_tokens" in non_default_params or "max_completion_tokens" in non_default_params
 
-    def update_optional_params_with_thinking_tokens(self, non_default_params: dict, optional_params: dict):
+    def update_optional_params_with_thinking_tokens(
+        self, non_default_params: dict[str, object], optional_params: dict[str, object]
+    ):
         """
         Handles scenario where max tokens is not specified. For anthropic models (anthropic api/bedrock/vertex ai), this requires having the max tokens being set and being greater than the thinking token budget.
 
@@ -192,7 +234,7 @@ class BaseConfig(ABC):
         """
         return False
 
-    def _add_tools_to_optional_params(self, optional_params: dict, tools: list) -> dict:
+    def _add_tools_to_optional_params(self, optional_params: dict, tools: Sequence[object]) -> dict:
         """
         Helper util to add tools to optional_params.
         """
@@ -231,7 +273,7 @@ class BaseConfig(ABC):
         return map_developer_role_to_system_role(messages=messages)
 
     def should_retry_llm_api_inside_llm_translation_on_http_error(
-        self, e: httpx.HTTPStatusError, litellm_params: dict
+        self, e: httpx.HTTPStatusError, litellm_params: dict[str, object]
     ) -> bool:
         """
         Returns True if the model/provider should retry the LLM API on UnprocessableEntityError
@@ -240,7 +282,12 @@ class BaseConfig(ABC):
         """
         return False
 
-    def transform_request_on_unprocessable_entity_error(self, e: httpx.HTTPStatusError, request_data: dict) -> dict:
+    def get_http_error_retry_trigger(self, e: httpx.HTTPStatusError) -> str:
+        return "http_error_retry"
+
+    def transform_request_on_unprocessable_entity_error(
+        self, e: httpx.HTTPStatusError, request_data: dict[str, object]
+    ) -> dict[str, object]:
         """
         Transform the request data on UnprocessableEntityError
         """
@@ -265,7 +312,7 @@ class BaseConfig(ABC):
         value: dict,
         is_response_format_supported: bool,
         enforce_tool_choice: bool = True,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Follow similar approach to anthropic - translate to a single tool call.
 
@@ -327,6 +374,15 @@ class BaseConfig(ABC):
         api_base: str | None = None,
     ) -> dict:
         pass
+
+    def validate_extra_body(
+        self,
+        extra_body: Mapping[str, object],
+        headers: Mapping[str, object],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+    ) -> None:
+        return None
 
     def transform_extra_body(
         self,
@@ -398,7 +454,7 @@ class BaseConfig(ABC):
         model: str,
         messages: list[AllMessageValues],
         optional_params: dict,
-        litellm_params: dict,
+        litellm_params: dict[str, object],
         headers: dict,
     ) -> dict:
         """
@@ -431,7 +487,7 @@ class BaseConfig(ABC):
     ) -> "ModelResponse":
         pass
 
-    def transform_parsed_response_dict(self, parsed_response: dict) -> dict:
+    def transform_parsed_response_dict(self, parsed_response: dict[str, object]) -> dict[str, object]:
         """
         Repair a parsed OpenAI-format response dict before generic conversion.
 
@@ -461,6 +517,7 @@ class BaseConfig(ABC):
         json_mode: bool | None,
         optional_params: Mapping[str, object],
         logging_obj: LiteLLMLoggingObj | None = None,
+        litellm_params: Mapping[str, object] | None = None,
     ) -> object:
         if sync_stream:
             return self.get_model_response_iterator(
@@ -475,8 +532,8 @@ class BaseConfig(ABC):
         custom_llm_provider: str,
         logging_obj: LiteLLMLoggingObj,
         api_base: str,
-        headers: dict,
-        data: dict,
+        headers: dict[str, object],
+        data: dict[str, object],
         messages: list,
         client: AsyncHTTPHandler | None = None,
         json_mode: bool | None = None,
@@ -493,8 +550,8 @@ class BaseConfig(ABC):
         custom_llm_provider: str,
         logging_obj: LiteLLMLoggingObj,
         api_base: str,
-        headers: dict,
-        data: dict,
+        headers: dict[str, object],
+        data: dict[str, object],
         messages: list,
         client: HTTPHandler | AsyncHTTPHandler | None = None,
         json_mode: bool | None = None,

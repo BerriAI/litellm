@@ -197,11 +197,19 @@ class TestWhisperTranscriptionFormats:
             mode=Mode.NONSTREAM,
         )
     )
-    def test_vtt_format_returns_webvtt_transcript(self, proxy: ProxyClient, resources: ResourceManager) -> None:
-        form = _WhisperForm(model=f"e2e-whisper-vtt-{unique_marker()}", response_format="vtt")
-        transcript = self._upload(proxy, resources, form, _TranscriptionResult)
-        assert transcript.text.lstrip().startswith("WEBVTT"), f"vtt transcript is not WebVTT: {transcript.text[:200]!r}"
-        assert "weather" in transcript.text.lower(), f"vtt transcript lost the spoken words: {transcript.text!r}"
+    def test_vtt_format_returns_webvtt_transcript(
+        self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients
+    ) -> None:
+        model: Final = f"e2e-whisper-vtt-{unique_marker()}"
+        model_id: Final = proxy.create_model(
+            model, LiteLLMParamsBody(model=OPENAI_WHISPER_MODEL, api_key="os.environ/OPENAI_API_KEY")
+        )
+        resources.defer(lambda: proxy.delete_model(model_id))
+        transcript: Final = sdk.openai(resources.key()).audio.transcriptions.create(
+            model=model, file=(WEATHER_WAV.name, WEATHER_WAV.read_bytes(), "audio/wav"), response_format="vtt"
+        )
+        assert transcript.lstrip().startswith("WEBVTT"), f"vtt transcript is not WebVTT: {transcript[:200]!r}"
+        assert "weather" in transcript.lower(), f"vtt transcript lost the spoken words: {transcript!r}"
 
     @meta(
         Subject(

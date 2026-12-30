@@ -1,24 +1,21 @@
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 import httpx
-from typing_extensions import ReadOnly, TypedDict
 
 import litellm
-from litellm.litellm_core_utils.hidden_params import get_or_create_hidden_params
-from litellm.litellm_core_utils.llm_cost_calc.tool_call_cost_tracking import (
+from litellm.cost.shared.tool_call_cost_tracking import (
     StandardBuiltInToolCostTracking,
 )
+from litellm.litellm_core_utils.hidden_params import get_or_create_hidden_params
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.containers.main import (
     ContainerCreateOptionalRequestParams,
     ContainerFileListResponse,
-    ContainerFileObject,
     ContainerListResponse,
     ContainerObject,
     DeleteContainerResult,
-    ExpiresAfter,
 )
 from litellm.types.router import GenericLiteLLMParams
 
@@ -36,46 +33,6 @@ if TYPE_CHECKING:
 else:
     LiteLLMLoggingObj = Any
     BaseLLMException = Any
-
-
-class OpenAIContainerPayload(TypedDict):
-    """The JSON body OpenAI returns for a single container."""
-
-    id: ReadOnly[str]
-    object: ReadOnly[Literal["container"]]
-    created_at: ReadOnly[int]
-    status: ReadOnly[str]
-    expires_after: ReadOnly[ExpiresAfter | None]
-    last_active_at: ReadOnly[int | None]
-    name: ReadOnly[str | None]
-
-
-class OpenAIContainerListPayload(TypedDict):
-    """The JSON body OpenAI returns for a page of containers."""
-
-    object: ReadOnly[Literal["list"]]
-    data: ReadOnly[list[ContainerObject]]
-    first_id: ReadOnly[str | None]
-    last_id: ReadOnly[str | None]
-    has_more: ReadOnly[bool]
-
-
-class OpenAIContainerDeletedPayload(TypedDict):
-    """The JSON body OpenAI returns for a deleted container."""
-
-    id: ReadOnly[str]
-    object: ReadOnly[Literal["container.deleted"]]
-    deleted: ReadOnly[bool]
-
-
-class OpenAIContainerFileListPayload(TypedDict):
-    """The JSON body OpenAI returns for a page of container files."""
-
-    object: ReadOnly[Literal["list"]]
-    data: ReadOnly[list[ContainerFileObject]]
-    first_id: ReadOnly[str | None]
-    last_id: ReadOnly[str | None]
-    has_more: ReadOnly[bool]
 
 
 class OpenAIContainerConfig(BaseContainerConfig):
@@ -119,7 +76,7 @@ class OpenAIContainerConfig(BaseContainerConfig):
     def get_complete_url(
         self,
         api_base: str | None,
-        litellm_params: dict,
+        litellm_params: Mapping[str, object],
     ) -> str:
         """Get the complete URL for OpenAI container API."""
         api_base = (
@@ -362,7 +319,7 @@ class OpenAIContainerConfig(BaseContainerConfig):
         self,
         error_message: str,
         status_code: int,
-        headers: dict | httpx.Headers,
+        headers: dict[str, object] | httpx.Headers,
     ) -> BaseLLMException:
         from ...base_llm.chat.transformation import BaseLLMException
 

@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     error::{AttemptError, ConfigError},
+    pre_call_checks::PreCallChecks,
     registry::DeploymentSpec,
 };
 
@@ -29,17 +30,17 @@ pub const DEFAULT_ALLOWED_FAILS: u32 = 3;
 pub struct Op(Cow<'static, str>);
 
 impl Op {
-    pub const COMPLETION: Self = Self::named("acompletion");
-    pub const ANTHROPIC_MESSAGES: Self = Self::named("aanthropic_messages");
-    pub const RESPONSES: Self = Self::named("aresponses");
-    pub const TRANSCRIPTION: Self = Self::named("atranscription");
-    pub const OCR: Self = Self::named("aocr");
+    pub const COMPLETION: Self = Self::from_static("acompletion");
+    pub const ANTHROPIC_MESSAGES: Self = Self::from_static("aanthropic_messages");
+    pub const RESPONSES: Self = Self::from_static("aresponses");
+    pub const TRANSCRIPTION: Self = Self::from_static("atranscription");
+    pub const OCR: Self = Self::from_static("aocr");
 
     pub fn new(name: impl Into<String>) -> Self {
         Self(Cow::Owned(name.into()))
     }
 
-    const fn named(name: &'static str) -> Self {
+    const fn from_static(name: &'static str) -> Self {
         Self(Cow::Borrowed(name))
     }
 
@@ -184,6 +185,9 @@ pub struct RouterConfig {
     /// (`async_callback_filter_deployments`).
     pub callback_filters: bool,
     pub enable_health_check_routing: bool,
+    /// The `optional_pre_call_checks` the core runs itself. A host that runs Python's checks
+    /// leaves it empty, so no check runs twice.
+    pub pre_call_checks: PreCallChecks,
     /// How old (seconds) a background health check result may be and still count
     /// (`health_check_staleness_threshold`, else the default interval times its multiplier).
     pub health_check_staleness_threshold: Option<f64>,
@@ -257,7 +261,7 @@ fn alias_targets_of(aliases: &Map<String, Value>) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn decoded<T: DeserializeOwned>(
+fn decode_setting<T: DeserializeOwned>(
     setting: &'static str,
     value: Option<Value>,
 ) -> Result<Option<T>, ConfigError> {
@@ -284,12 +288,12 @@ impl RouterConfig {
             routing_groups: settings.routing_groups.clone().unwrap_or_default(),
             cooldown_time: settings.cooldown_time,
             disable_cooldowns: settings.disable_cooldowns.unwrap_or(false),
-            allowed_fails_policy: decoded(
+            allowed_fails_policy: decode_setting(
                 "allowed_fails_policy",
                 object(&settings.allowed_fails_policy),
             )?,
-            retry_policy: decoded("retry_policy", object(&settings.retry_policy))?,
-            model_group_retry_policy: decoded(
+            retry_policy: decode_setting("retry_policy", object(&settings.retry_policy))?,
+            model_group_retry_policy: decode_setting(
                 "model_group_retry_policy",
                 object(&settings.model_group_retry_policy),
             )?
@@ -299,6 +303,12 @@ impl RouterConfig {
             request_timeout: settings.request_timeout,
             enable_pre_call_checks: settings.enable_pre_call_checks.unwrap_or(false),
             enable_health_check_routing: settings.enable_health_check_routing.unwrap_or(false),
+            pre_call_checks: PreCallChecks::of(
+                settings
+                    .optional_pre_call_checks
+                    .as_deref()
+                    .unwrap_or_default(),
+            ),
             enable_weighted_failover: settings.enable_weighted_failover.unwrap_or(false),
             enable_cross_model_group_collision_check: settings
                 .enable_cross_model_group_collision_check

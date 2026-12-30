@@ -1,7 +1,7 @@
 from collections.abc import Coroutine, Mapping
 from typing import TYPE_CHECKING, Final
 
-from openai import AsyncAzureOpenAI, AsyncStream, AzureOpenAI, Stream
+from openai import AsyncAzureOpenAI, AsyncOpenAI, AsyncStream, AzureOpenAI, OpenAI, Stream
 from openai.types.audio import TranscriptionStreamEvent
 from pydantic import BaseModel
 
@@ -31,18 +31,18 @@ class AzureAudioTranscription(AzureChatCompletion):
         self,
         model: str,
         audio_file: FileTypes,
-        optional_params: dict,
+        optional_params: Mapping[str, object],
         logging_obj: "LiteLLMLoggingObj",
         model_response: TranscriptionResponse,
         timeout: float,
-        max_retries: int,
+        max_retries: int | None,
         api_key: str | None = None,
         api_base: str | None = None,
         api_version: str | None = None,
-        client=None,
+        client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = None,
         azure_ad_token: str | None = None,
         atranscription: bool = False,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
         custom_llm_provider: str = "azure",
     ) -> (
         TranscriptionResponse
@@ -51,6 +51,11 @@ class AzureAudioTranscription(AzureChatCompletion):
     ):
         data: Final = {"model": model, "file": audio_file, **optional_params}
         sdk_data: Final = sdk_compatible_transcription_request_data(data)
+        client_api_version: Final = (
+            None
+            if self.is_api_version_opt_out(api_version) or self.is_azure_v1_api_version((api_version or "").lower())
+            else api_version
+        )
 
         if atranscription is True:
             return self.async_audio_transcriptions(
@@ -60,6 +65,7 @@ class AzureAudioTranscription(AzureChatCompletion):
                 timeout=timeout,
                 api_key=api_key,
                 api_base=api_base,
+                api_version=client_api_version,
                 client=client,
                 max_retries=max_retries,
                 logging_obj=logging_obj,
@@ -69,13 +75,13 @@ class AzureAudioTranscription(AzureChatCompletion):
             )
 
         azure_client: Final = self.get_azure_openai_client(
-            api_version=None if self.is_azure_v1_api_version(api_version) else api_version,
+            api_version=client_api_version,
             api_base=api_base,
             api_key=api_key,
             model=model,
             _is_async=False,
             client=client,
-            litellm_params=litellm_params,
+            litellm_params={**(litellm_params or {}), "max_retries": max_retries},
         )
         if not isinstance(azure_client, AzureOpenAI):
             raise AzureOpenAIError(
@@ -131,9 +137,9 @@ class AzureAudioTranscription(AzureChatCompletion):
         api_version: str | None = None,
         api_key: str | None = None,
         api_base: str | None = None,
-        client=None,
-        max_retries=None,
-        litellm_params: dict | None = None,
+        client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = None,
+        max_retries: int | None = None,
+        litellm_params: dict[str, object] | None = None,
         custom_llm_provider: str = "azure",
     ) -> TranscriptionResponse | AsyncStream[TranscriptionStreamEvent]:
         response = None
@@ -145,7 +151,7 @@ class AzureAudioTranscription(AzureChatCompletion):
                 model=model,
                 _is_async=True,
                 client=client,
-                litellm_params=litellm_params,
+                litellm_params={**(litellm_params or {}), "max_retries": max_retries},
             )
             if not isinstance(async_azure_client, AsyncAzureOpenAI):
                 raise AzureOpenAIError(
