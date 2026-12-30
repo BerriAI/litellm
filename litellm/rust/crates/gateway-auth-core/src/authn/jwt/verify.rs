@@ -684,6 +684,13 @@ async fn refresh_or_serve_stale(
             .await?;
     }
     let refreshed = refresh_or_record_outage(host, cache_key, source, ttl, stale_ttl, now).await;
+    let refused =
+        stale_ttl > 0.0 && !matches!(refreshed, Ok(Ok(_) | Err(KeyFailure::Unreachable { .. })));
+    let recorded = if refused {
+        record_refusal(host, cache_key, ttl + stale_ttl, now).await
+    } else {
+        Ok(())
+    };
     if marks {
         host.cache_document(&refreshing_key, &Value::Bool(false), refresh_window)
             .await?;
@@ -691,9 +698,7 @@ async fn refresh_or_serve_stale(
     if let Some(marker) = marker {
         marker.settle();
     }
-    if stale_ttl > 0.0 && !matches!(refreshed, Ok(Ok(_) | Err(KeyFailure::Unreachable { .. }))) {
-        record_refusal(host, cache_key, ttl + stale_ttl, now).await?;
-    }
+    recorded?;
     match refreshed? {
         Err(KeyFailure::Unreachable { error }) => {
             stale_or_unreachable(host, cache_key, ttl, stale_ttl, now, error).await
@@ -2273,6 +2278,33 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
                 Err(Error::HostFailed),
                 vec![format!("fetch {JWKS}"), format!("fetch {JWKS}")]
             )
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_refresh_that_starts_as_a_refused_one_ends_serves_no_stale_copy(
+        settings: JwtSettings,
+    ) {
+        let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        let marker = format!("litellm_jwks_refreshing_{keys_key}");
+        let host = ScriptedHost {
+            hangs_after_write: Some((marker.clone(), json!(false))),
+            ..with_cache(host(&[]), &usable_copy(&keys_key))
+        };
+        let token = rs256(Some("k"), json!({}));
+
+        let mut refused = std::pin::pin!(verify(&host, &token, &settings, AT));
+        let ended = refused
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        host.json_cache.lock().unwrap().insert(marker, json!(true));
+        let during_next_refresh = verify(&host, &token, &settings, AT).await.map(|_| ());
+
+        assert!(ended.is_pending());
+        assert_eq!(
+            (during_next_refresh, fetches(&host)),
+            (Err(Error::HostFailed), vec![format!("fetch {JWKS}"); 2])
         );
     }
 

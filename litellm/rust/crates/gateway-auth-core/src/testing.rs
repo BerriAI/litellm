@@ -83,6 +83,8 @@ pub(crate) struct ScriptedHost {
     pub(crate) cache_changes_during_fetch: Option<fn(&mut HashMap<String, Value>)>,
     /// The fetch never answers, as when the request is dropped while it waits on the IdP.
     pub(crate) fetch_hangs: bool,
+    /// The document write its request never gets past, as when the shared cache is slow to confirm it.
+    pub(crate) hangs_after_write: Option<(String, Value)>,
     pub(crate) custom_validate_passes: bool,
     /// The host cannot run operator code, like one that does not embed Python.
     pub(crate) no_operator_hooks: bool,
@@ -351,6 +353,9 @@ impl AuthHost for ScriptedHost {
     }
     async fn cache_document(&self, key: &str, value: &Value, ttl: Duration) -> Result<(), Error> {
         self.cache("set", key, value, ttl);
+        if self.hangs_after_write.as_ref() == Some(&(key.to_owned(), value.clone())) {
+            std::future::pending::<()>().await;
+        }
         Ok(())
     }
     async fn replace_document(&self, key: &str, value: &Value, ttl: Duration) -> Result<(), Error> {
