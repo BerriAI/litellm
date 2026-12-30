@@ -146,6 +146,7 @@ _BEDROCK_TOO_LARGE_ERROR_SUBSTRINGS: Final = (
     "too large",
     "exceeds the maximum",
 )
+_BEDROCK_RATE_LIMIT_ERROR_SUBSTRINGS: Final = ("per second", "too many requests")
 _BEDROCK_APPLY_GUARDRAIL_MAX_THROTTLE_RETRIES: Final = 3
 _BEDROCK_APPLY_GUARDRAIL_BASE_BACKOFF_SECONDS: Final = 0.5
 _BEDROCK_WHITESPACE: Final = re.compile(r"\s")
@@ -1933,10 +1934,17 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         ``_parse_bedrock_guardrail_error_response``. Checking ``isinstance(detail,
         str)`` is therefore sufficient to never mistake a real block for a
         too-large error.
+
+        The per-second text-unit quota also mentions text units (``Too many
+        requests sent to ApplyGuardrail: ... text units per second limit
+        exceeded``) but is a transient throttle that smaller pieces cannot fix,
+        so it is never treated as too large.
         """
         if not isinstance(detail, str):
             return False
         lowered: Final = detail.lower()
+        if any(substring in lowered for substring in _BEDROCK_RATE_LIMIT_ERROR_SUBSTRINGS):
+            return False
         return any(substring in lowered for substring in _BEDROCK_TOO_LARGE_ERROR_SUBSTRINGS)
 
     @staticmethod

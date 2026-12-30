@@ -122,7 +122,7 @@ from litellm.integrations.agentops import AgentOps
 from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
 from litellm.integrations.arize.arize import ArizeLogger
 from litellm.integrations.custom_guardrail import CustomGuardrail
-from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
+from litellm.integrations.custom_logger import LITELLM_PACKAGES, CustomLogger, subclass_overrides_hook
 from litellm.integrations.custom_logger_v2 import derivations as v2_derive
 from litellm.integrations.custom_logger_v2.call import CallFacts, CallIds, CallKind, CallTarget, CallTiming
 from litellm.integrations.custom_logger_v2.dispatcher import RequestScope
@@ -221,6 +221,7 @@ from litellm.litellm_core_utils.redact_messages import (
     DEEPCOPY_REFUSALS,
     call_details_for_callbacks,
     fully_redacted_response_obj_for_custom_logger,
+    is_redacted_no_log_call,
     keeps_mcp_tool_arguments,
     logged_content_fingerprint,
     logs_without_prompt_fields_once_masked,
@@ -507,6 +508,7 @@ _RESPONSE_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO_CUSTOM_PRICING_KEYS: Final[frozenset[str]] = _CUSTOM_PRICING_KEYS | DEPLOYMENT_SCOPED_PRICING_FIELDS
 _LOGGING_OWNED_BILLING_FIELDS: Final = frozenset({"failed_attempts_billed_on_success", "cache_hit"})
 COMBINED_USAGE_BILLING_KWARGS: Final = frozenset({"failed_attempts_billed_on_success", "continued_partial_usage"})
+COMPLETED_INTERACTION_EVENT_TYPES: Final = frozenset({"interaction.completed", "interaction.complete"})
 
 
 def _without_logging_owned_billing_fields(request_fields: Mapping[str, object]) -> Mapping[str, object]:
@@ -551,7 +553,6 @@ in_memory_dynamic_logger_cache: Final = DynamicLoggingCache()
 
 _ORIGINAL_RESPONSE_NOT_RETAINED: Final = '{"litellm_note":"raw response not retained"}'
 _ORIGINAL_RESPONSE_READER_CALLBACK_NAMES: Final = frozenset({"athina", "sentry", "wandb"})
-_FIRST_PARTY_PACKAGES: Final = frozenset({"litellm", "litellm_enterprise"})
 
 
 def _attribute_defined_on(owner: object, name: str) -> object:
@@ -559,7 +560,7 @@ def _attribute_defined_on(owner: object, name: str) -> object:
 
 
 def _is_first_party_module_name(module_name: str) -> bool:
-    return module_name.partition(".")[0] in _FIRST_PARTY_PACKAGES
+    return module_name.partition(".")[0] in LITELLM_PACKAGES
 
 
 def _is_defined_by_litellm(definition: object) -> bool:
@@ -1835,6 +1836,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stash_failure_logged: bool = False
         self._stash_billed_by_continuation: bool = False
         self._failed_attempts_owed_on_success: tuple[ServedRound, ...] = ()
+        self._owes_discarded_success: bool = False
         self._failure_logged_cost_owed_on_success: float = 0.0
         self.failed_attempts_billed_on_success: tuple[ServedRound, ...] = ()
         self.shadow_eval_request_snapshot: GuardrailRequestSnapshot | None = None
@@ -4365,12 +4367,12 @@ class Logging(LiteLLMLoggingBaseClass):
 
         return dispatch()
 
-    def carry_failed_attempt_usage(self) -> None:
+    def carry_failed_attempt_usage(self, *, content_policy_fallback: bool = False) -> None:
         """Move what a failed earlier attempt stashed off the retry sharing this logging object, so the retry logs its
         own usage while the request's failure log still bills every attempt."""
         failure_logged: Final = self._stash_failure_logged
         self._stash_failure_logged = False
-        if self._carry_parked_success():
+        if self._carry_parked_success(content_policy_fallback):
             return
         usage: Final = self._model_call_details_view.get("combined_usage_object")
         response_cost: Final = self._model_call_details_view.get("response_cost")
@@ -4396,13 +4398,17 @@ class Logging(LiteLLMLoggingBaseClass):
         if failure_logged:
             self._failure_logged_cost_owed_on_success = self._failure_logged_cost_owed_on_success + attempt[1]
 
-    def _carry_parked_success(self) -> bool:
+    def _carry_parked_success(self, content_policy_fallback: bool) -> bool:
         """A billed response the router discards after its success log was parked (a safeguard refusal it falls
         back from) is owed by whichever attempt ends the request, instead of being logged in its place."""
         parked: Final = self.deferred_success_result
         if parked is None or not self.unpark_success_log():
             return False
         served: Final = self.served_round(parked[0])
+        if content_policy_fallback:
+            self.bridged_model_response = None
+            self._route_priced_cost = None
+            self._owes_discarded_success = True
         if served is None:
             return True
         self.model_call_details["failed_attempts_usage"] = (
@@ -4728,7 +4734,9 @@ class Logging(LiteLLMLoggingBaseClass):
         if self.v2_scope is not None or litellm.global_disable_no_log_param:
             return self.v2_scope
         litellm_params: Final[object] = self._model_call_details_view.get("litellm_params", {})
-        no_log: Final = require_attributes(litellm_params, _ParamsLookup, "get").get("no-log", False) is True
+        no_log: Final = require_attributes(litellm_params, _ParamsLookup, "get").get(
+            "no-log", False
+        ) is True or is_redacted_no_log_call(litellm_params)
         opt_outs: Final = self._v2_caller_opt_outs(litellm_params)
         if not (no_log or opt_outs):
             return None
@@ -4939,7 +4947,8 @@ class Logging(LiteLLMLoggingBaseClass):
             # Preserve response_cost if already calculated (e.g., by pass-through
             # handlers like Gemini/Vertex which call completion_cost directly).
             # Do not preserve 0 from failure_handler on intermediate router retries.
-            pass
+            if self._owes_discarded_success and not self.failed_attempts_billed_on_success:
+                self._add_failed_attempts_spend(_billed_usage(logging_result))
         else:
             self.model_call_details["response_cost"] = self.response_cost_calculator(result=logging_result)
             self._add_failed_attempts_spend(_billed_usage(logging_result))
@@ -5325,7 +5334,7 @@ class Logging(LiteLLMLoggingBaseClass):
             or isinstance(logging_result, ExtractionResponse)
             or (
                 isinstance(logging_result, InteractionsAPIResponse)
-                and logging_result.usage is not None
+                and (logging_result.usage is not None or logging_result.status == "completed")
                 and self._is_interactions_create_call_type()
             )
             or isinstance(logging_result, dict)
@@ -5349,9 +5358,10 @@ class Logging(LiteLLMLoggingBaseClass):
         (``create_interaction``/``acreate_interaction``); the SDK sets it from
         the decorated function name (``create``/``acreate``).
 
-        Recognition additionally requires a usage block (checked at the call
-        site): a ``background=true`` create returns ``in_progress`` without
-        usage, and billing it would write a $0 spend log under the interaction
+        Recognition additionally requires a usage block or a ``completed``
+        status (checked at the call site): a song is billed per output and
+        Vertex returns it without usage, while a ``background=true`` create
+        returns ``in_progress`` without usage, and billing it would write a $0 spend log under the interaction
         id that collides with the row the background poll task writes once the
         interaction completes (see
         ``litellm.interactions.background_cost_polling``).
@@ -7611,7 +7621,7 @@ class Logging(LiteLLMLoggingBaseClass):
         """
         completed: Final = (
             InteractionsAPIResponse.model_validate(result.interaction)
-            if result.event_type == "interaction.completed" and result.interaction is not None
+            if result.event_type in COMPLETED_INTERACTION_EVENT_TYPES and result.interaction is not None
             else InteractionsAPIResponse.model_validate(
                 result.model_dump(
                     exclude={
@@ -8435,14 +8445,20 @@ def build_custom_logger_compatible_class(
                 OpenTelemetryV2Config,
                 background_service_spans_from_yaml,
                 otel_v2_yaml_settings,
+                server_span_metadata_keys_from_yaml,
             )
 
             yaml_setting: Final = background_service_spans_from_yaml((litellm.callback_settings or {}).get("otel"))
+            yaml_server_span_keys: Final = server_span_metadata_keys_from_yaml(
+                (litellm.callback_settings or {}).get("otel")
+            )
             for callback in _in_memory_loggers:
                 if isinstance(callback, OpenTelemetryV2):
                     if yaml_setting is not None:
                         callback.config.emit_background_service_spans = yaml_setting
                         callback.background_service_spans_db_override = None
+                    if yaml_server_span_keys is not None:
+                        callback.config.server_span_metadata_keys = yaml_server_span_keys
                     return callback
             otel_settings: Final = otel_v2_yaml_settings((litellm.callback_settings or {}).get("otel"))
             otel_logger_v2: Final = build_otel_v2_logger(
