@@ -9,7 +9,6 @@ from itertools import chain
 from types import MappingProxyType
 from typing import Final, TypeVar
 
-import openai
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._internal_context import (
@@ -17,6 +16,7 @@ from litellm._internal_context import (
     billed_separately,
     internal_sub_call,
     is_internal_call,
+    serves_a_sync_caller,
 )
 from litellm._logging import verbose_logger
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items
@@ -43,7 +43,6 @@ from litellm.litellm_core_utils.hidden_params import get_hidden_params, served_f
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
 from litellm.litellm_core_utils.litellm_logging import UncachedPrice
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
-from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.responses.mcp.parked_stream_dispatch import SERVED_FROM_CACHE
 from litellm.responses.mcp.round_billing import billed_for_every_round, summed_cost_breakdown
 from litellm.types.integrations.custom_logger import (
@@ -140,10 +139,10 @@ def _owns_a_gated_chat_loop(callback: CustomLogger) -> bool:
     return runs_its_own_chat_completion_loop(callback) and _gate_overridden(callback)
 
 
-def _followup_call(request_kwargs: Mapping[str, object]) -> Callable[..., Awaitable[object]]:
+def _followup_call() -> Callable[..., Awaitable[object]]:
     import litellm
 
-    if isinstance(request_kwargs.get("client"), (openai.OpenAI, HTTPHandler)):
+    if serves_a_sync_caller():
         return partial(asyncio.to_thread, litellm.completion)
     return litellm.acompletion
 
@@ -568,7 +567,7 @@ async def _execute_chat_completion_agentic_plan(
 
     try:
         with _followup_billing_scope(logging_obj, kwargs):
-            response_followup = await _followup_call(kwargs_for_followup)(
+            response_followup = await _followup_call()(
                 model=full_model_name,
                 messages=patch.messages,
                 **optional_params_for_followup,

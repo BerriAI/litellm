@@ -40,7 +40,7 @@ from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, Union, cast, get_args
 
-from litellm._internal_context import is_resent_failure, resent_on
+from litellm._internal_context import is_resent_failure, resent_on, sync_caller
 from litellm._logging import redact_string
 from litellm._uuid import uuid
 
@@ -6155,22 +6155,23 @@ async def _chat_agentic_loop_answer(
     stream: bool,
 ) -> ModelResponse | CustomStreamWrapper | None:
     try:
-        return await bill_first_round_on_failure(
-            maybe_run_chat_completion_agentic_loop(
-                response=response,
-                model=model,
-                messages=messages,
-                optional_params=optional_params,
-                kwargs=kwargs,
+        with sync_caller():
+            return await bill_first_round_on_failure(
+                maybe_run_chat_completion_agentic_loop(
+                    response=response,
+                    model=model,
+                    messages=messages,
+                    optional_params=optional_params,
+                    kwargs=kwargs,
+                    logging_obj=logging_obj,
+                    custom_llm_provider=custom_llm_provider,
+                    stream=stream,
+                    only_loop_owners=True,
+                ),
                 logging_obj=logging_obj,
-                custom_llm_provider=custom_llm_provider,
+                response=response,
                 stream=stream,
-                only_loop_owners=True,
-            ),
-            logging_obj=logging_obj,
-            response=response,
-            stream=stream,
-        )
+            )
     finally:
         await litellm.in_memory_llm_clients_cache.close_clients_bound_to_running_loop()
 

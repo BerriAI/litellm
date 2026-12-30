@@ -53,6 +53,21 @@ _request_parent_otel_span: Final[ContextVar[Span | None]] = ContextVar("request_
 
 _service_call_requests: Final[ContextVar[tuple[Context, ...]]] = ContextVar("service_call_requests", default=())
 
+_sync_caller: Final[ContextVar[bool]] = ContextVar("sync_caller", default=False)
+
+
+@contextmanager
+def sync_caller() -> Generator[None]:
+    token: Final = _sync_caller.set(True)
+    try:
+        yield
+    finally:
+        _sync_caller.reset(token)
+
+
+def serves_a_sync_caller() -> bool:
+    return _sync_caller.get()
+
 
 @contextmanager
 def retrying_call(*, retries_itself: bool) -> Generator[None]:

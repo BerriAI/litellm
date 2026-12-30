@@ -1214,6 +1214,30 @@ def test_sync_completion_sends_the_litellm_system_prompt_once_in_every_round(
     assert [json.dumps(body["messages"]).count(system_prompt) for body in sent] == [1] * len(sent)
 
 
+@_SYNC_FALLBACKS
+def test_sync_completion_sends_every_round_through_litellm_client_session(
+    monkeypatch, openai_chat_model, perplexity_search, fallbacks
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+    sent_through_session: Final[list[httpx.Request]] = []
+    monkeypatch.setattr(litellm, "client_session", httpx.Client(event_hooks={"request": [sent_through_session.append]}))
+
+    response = litellm.completion(
+        max_agentic_loops=1,
+        model="openai/gpt-5.6",
+        messages=NEWS_QUESTION,
+        tools=[get_litellm_web_search_tool_openai()],
+        reasoning_effort="none",
+        api_key="test-openai-key-sync-client-session",
+        **fallbacks,
+    )
+
+    sent: Final = [call.request.url for call in openai_chat_model.calls]
+    assert response.choices[0].message.content == FINAL_ANSWER
+    assert len(sent) > 1
+    assert [request.url for request in sent_through_session if request.url.host == "api.openai.com"] == sent
+
+
 class _WeatherLoopLogger(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
