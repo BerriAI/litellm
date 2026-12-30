@@ -34,7 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from functools import lru_cache, partial, wraps
+from functools import lru_cache, partial, reduce, wraps
 from importlib import resources
 from inspect import iscoroutine
 from io import StringIO
@@ -103,6 +103,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     chat_allowed_tools_tool_choice,
     parse_allowed_tools_tool_choice_or_refuse,
 )
+from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.attempt_settlement import mark_attempt_answered
 from litellm.litellm_core_utils.clientside_credential_handler import is_blank_credential
 from litellm.litellm_core_utils.core_helpers import (
@@ -2676,6 +2677,41 @@ _SYNC_RETRIES_NEED_TENACITY: Final = (
 )
 
 
+def _asks_for_tools_or_a_search(kwargs: Mapping[str, object]) -> bool:
+    return bool(kwargs.get("tools")) or kwargs.get("web_search_options") is not None
+
+
+def _run_sync_chat_loop_hooks(
+    call_type: str,
+    model: str | None,
+    kwargs: dict[str, object],  # mutable-ok: the wrapper's own request dict, which the model call reads
+) -> None:
+    from litellm.litellm_core_utils.chat_completion_agentic_loop import runs_its_own_chat_completion_loop
+    from litellm.litellm_core_utils.fallback_utils import is_fallback_attempt
+
+    if call_type != CallTypes.completion.value or not _asks_for_tools_or_a_search(kwargs):
+        return
+    if uses_fallbacks(kwargs) or is_fallback_attempt(kwargs):
+        return
+    loop_owners: Final = tuple(
+        callback
+        for callback in litellm.callbacks
+        if isinstance(callback, CustomLogger) and runs_its_own_chat_completion_loop(callback)
+    )
+    if not loop_owners:
+        return
+    hooked: Final = reduce(
+        lambda request, owner: (
+            run_async_function(owner.async_pre_call_deployment_hook, request, CallTypes.completion) or request
+        ),
+        loop_owners,
+        {**kwargs, "model": model},
+    )
+    request: Final = {key: value for key, value in hooked.items() if key != "model" or "model" in kwargs}
+    kwargs.clear()
+    kwargs.update(request)
+
+
 _LoggedCall = TypeVar("_LoggedCall", bound=Callable[..., object])
 
 
@@ -2787,6 +2823,7 @@ def client(original_function):
             )
             if signature_free_messages is not None:
                 kwargs["messages"] = signature_free_messages
+            _run_sync_chat_loop_hooks(call_type, model, kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
 
             ## LOAD CREDENTIALS
             load_credentials_from_list(kwargs, call_type)

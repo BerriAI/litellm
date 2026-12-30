@@ -112,6 +112,7 @@ from litellm.litellm_core_utils.bridged_audio_output import (
 )
 from litellm.litellm_core_utils.chat_completion_agentic_loop import (
     bill_first_round_on_failure,
+    has_a_chat_completion_agentic_gate,
     maybe_run_chat_completion_agentic_loop,
 )
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout, StreamKind
@@ -237,6 +238,7 @@ from litellm.types.completion import (
     CompletionDispatchContext,
     _CompletionDispatchResult,
 )
+from litellm.types.integrations.custom_logger import converted_stream_requested
 from litellm.types.litellm_params import (
     PROMPT_MANAGEMENT_APPLIED,
     ControlOptions,
@@ -6046,6 +6048,17 @@ def completion(
         replay_as_stream: Final = (
             partial(_replayed_stream, logging_obj=logging, stream_options=stream_options) if replays_stream else None
         )
+        sync_chat_answer: Final = partial(
+            _after_sync_chat_agentic_loop,
+            acompletion=acompletion,
+            model=model,
+            messages=messages,
+            optional_params=args,
+            kwargs=kwargs,
+            logging_obj=logging,
+            custom_llm_provider=custom_llm_provider,
+            stream=bool(stream),
+        )
         responses_bridge_params: Final = _responses_bridge_request_params(
             serves_responses_api=responses_api_model_info.get("mode") == "responses",
             may_bridge_to_responses_api=may_bridge_to_responses_api,
@@ -6114,7 +6127,7 @@ def completion(
                 else first_attempt
             )
             return _replayed_as_stream(  # pyright: ignore[reportReturnType]  # bridge returns a coroutine on the acompletion path; awaited by the async caller
-                bridged, replay_as_stream
+                sync_chat_answer(bridged), replay_as_stream
             )
 
         reasoning_drop_warnings.log_unless_dropped_effort_sent(optional_params)
@@ -6184,7 +6197,7 @@ def completion(
             "Awaitable[_DispatchedAnswer] | _DispatchedAnswer", route(_dispatch_ctx)
         )
         return _replayed_as_stream(  # pyright: ignore[reportReturnType]  # a dispatch returns a coroutine on the acompletion path; awaited by the async caller
-            response, replay_as_stream
+            sync_chat_answer(response), replay_as_stream
         )
     except Exception as e:
         reasoning_drop_warnings.log_unless_dropped_effort_sent(MappingProxyType({}))
@@ -6199,6 +6212,79 @@ def completion(
 
 
 _COMPLETION_PARAMETERS: Final = frozenset(inspect.signature(completion).parameters)
+
+
+def _after_sync_chat_agentic_loop(
+    response: Awaitable[_DispatchedAnswer] | _DispatchedAnswer,
+    *,
+    acompletion: bool | None,
+    model: str,
+    messages: Sequence[Mapping[str, object]],
+    optional_params: Mapping[str, object],
+    kwargs: dict[str, object],  # mutable-ok: the agentic loop reads the request dict completion() received
+    logging_obj: LiteLLMLoggingObj,
+    custom_llm_provider: str,
+    stream: bool,
+) -> Awaitable[_DispatchedAnswer] | _DispatchedAnswer:
+    if acompletion is True or not isinstance(response, ModelResponse):
+        return response
+    if not (_calls_a_tool(response) or converted_stream_requested(kwargs)):
+        return response
+    if not has_a_chat_completion_agentic_gate(logging_obj):
+        return response
+    looped: Final = run_async_function(
+        _chat_agentic_loop_answer,
+        response,
+        model=model,
+        messages=[dict(message) for message in messages],
+        optional_params={
+            key: value
+            for key, value in optional_params.items()
+            if value is not None and key not in _NOT_AGENTIC_LOOP_OPTIONAL_PARAMS
+        },
+        kwargs=kwargs,
+        logging_obj=logging_obj,
+        custom_llm_provider=custom_llm_provider,
+        stream=stream,
+    )
+    return response if looped is None else looped
+
+
+def _calls_a_tool(response: ModelResponse) -> bool:
+    return any(choice.message.tool_calls for choice in response.choices)
+
+
+async def _chat_agentic_loop_answer(
+    response: ModelResponse,
+    *,
+    model: str,
+    messages: list[dict[str, object]],  # mutable-ok: the agentic loop takes the history as a list
+    optional_params: dict[str, object],  # mutable-ok: the agentic loop takes the params as a dict
+    kwargs: dict[str, object],  # mutable-ok: the agentic loop reads the request dict completion() received
+    logging_obj: LiteLLMLoggingObj,
+    custom_llm_provider: str,
+    stream: bool,
+) -> ModelResponse | CustomStreamWrapper | None:
+    return await bill_first_round_on_failure(
+        maybe_run_chat_completion_agentic_loop(
+            response=response,
+            model=model,
+            messages=messages,
+            optional_params=optional_params,
+            kwargs=kwargs,
+            logging_obj=logging_obj,
+            custom_llm_provider=custom_llm_provider,
+            stream=stream,
+        ),
+        logging_obj=logging_obj,
+        response=response,
+        stream=stream,
+    )
+
+
+_NOT_AGENTIC_LOOP_OPTIONAL_PARAMS: Final = frozenset(
+    {"model", "messages", "stream", "acompletion", "deployment_id", "kwargs"}
+)
 
 
 def _is_not_resent_failure(error: BaseException) -> bool:

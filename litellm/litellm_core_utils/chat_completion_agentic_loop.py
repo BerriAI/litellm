@@ -128,6 +128,10 @@ def runs_its_own_chat_completion_loop(callback: CustomLogger) -> bool:
     return callback.wants_chat_completion_hooks_on_bridged_chat
 
 
+def has_a_chat_completion_agentic_gate(logging_obj: object) -> bool:
+    return any(_gate_overridden(callback) for callback in _custom_loggers(logging_obj))
+
+
 def _post_hook_overridden(callback: CustomLogger) -> bool:
     return (
         type(callback).async_post_agentic_loop_response_hook is not CustomLogger.async_post_agentic_loop_response_hook
