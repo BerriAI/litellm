@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import ssl
 import time
 import types
 from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Iterator, Mapping, Sequence
@@ -14,6 +15,7 @@ if TYPE_CHECKING:
     from aiohttp import ClientSession
 
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
+    from litellm.types.llms.custom_http import VerifyTypes
 
 import openai
 from openai import AsyncOpenAI, AsyncStream, Omit, OpenAI, Stream
@@ -591,6 +593,10 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         keepalive_timeout: Final = (
             normalize_keepalive_timeout(litellm_params.get("keepalive_timeout")) if litellm_params is not None else None
         )
+        raw_ssl_verify: Final = litellm_params.get("ssl_verify") if litellm_params is not None else None
+        ssl_verify: Final[VerifyTypes | None] = (
+            raw_ssl_verify if isinstance(raw_ssl_verify, (bool, str, ssl.SSLContext)) else None
+        )
         client_initialization_params: Final[dict[str, object]] = locals()
         if client is None:
             if not isinstance(max_retries, int):
@@ -610,6 +616,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 async_http_client: Final = OpenAIChatCompletion._get_async_http_client(
                     shared_session=shared_session,
                     keepalive_timeout=keepalive_timeout,
+                    ssl_verify=ssl_verify,
                 )
                 http_client: httpx.Client | httpx.AsyncClient | None = async_http_client
                 _new_client: OpenAI | AsyncOpenAI = (
@@ -632,7 +639,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                     )
                 )
             else:
-                sync_http_client: Final = OpenAIChatCompletion._get_sync_http_client()
+                sync_http_client: Final = OpenAIChatCompletion._get_sync_http_client(ssl_verify=ssl_verify)
                 http_client = sync_http_client
                 _new_client = (
                     OpenAI(
