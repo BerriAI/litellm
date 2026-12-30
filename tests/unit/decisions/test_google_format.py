@@ -287,6 +287,16 @@ def test_an_untyped_google_image_has_its_type_read_so_a_guardrail_sees_it(data: 
     assert carried.unscreened == ()
 
 
+def test_an_untyped_google_image_behind_a_huge_run_of_whitespace_is_refused_without_reading_it_all() -> None:
+    data: Final = " " * 4_000_000 + base64.b64encode(b"\xff\xd8\xff\xe0" + bytes(60)).decode()
+
+    carried: Final = google_carry({"input": [{"type": "image", "data": data}], "questions": {"red": _NOUL}})
+
+    assert carried is not None
+    assert "images" not in carried.systemone_fields
+    assert carried.unscreened == ("image block without `mime_type`",)
+
+
 def test_an_untyped_google_image_that_only_starts_like_a_bmp_is_refused() -> None:
     data: Final = base64.b64encode(b"BMW owners manual, chapter one").decode()
 
