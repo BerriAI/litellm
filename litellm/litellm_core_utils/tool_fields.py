@@ -370,43 +370,6 @@ def _malformed_tool_fields(data: Mapping[str, object]) -> tuple[MalformedField |
     return (_malformed_tools(data), _malformed_web_search_options(data))
 
 
-_PROMPT_ROUTES: Final = frozenset(
-    {"aimage_edit", "avideo_generation", "avideo_edit", "avideo_extension", "avideo_remix"}
-)
-_PROMPT_FIELD_ROOTS: Final = frozenset({"prompt", "messages"})
-
-
-def _sends_prompt_outside_prompt(name: str) -> bool:
-    return name != "prompt" and name.split("[", 1)[0] in _PROMPT_FIELD_ROOTS
-
-
-def _without_field(name: str, data: Mapping[str, object]) -> Mapping[str, object]:
-    kept: Final = {key: value for key, value in data.items() if key != name}
-    extra_body: Final = as_str_mapping(data.get("extra_body"))
-    if extra_body is None or name not in extra_body:
-        return kept
-    return {**kept, "extra_body": {key: value for key, value in extra_body.items() if key != name}}
-
-
-def _prompt_fields_outside_prompt(data: Mapping[str, object]) -> tuple[MalformedField, ...]:
-    """
-    Input guardrails on these routes read only ``prompt``, while the provider gets every other field the caller sent,
-    ``extra_body`` included, and form parsers read ``prompt[]`` as ``prompt``. Prompt text under another ``prompt``
-    or ``messages`` field would reach the provider unguarded.
-    """
-    extra_body: Final = as_str_mapping(data.get("extra_body")) or {}
-    return tuple(
-        MalformedField(
-            name,
-            f"Unsupported parameter: '{name}'. Send the prompt as one string in 'prompt'. "
-            + _drop_params_hint(f"'{name}'"),
-            partial(_without_field, name),
-        )
-        for name in chain(data, extra_body)
-        if _sends_prompt_outside_prompt(name)
-    )
-
-
 def _resolve_malformed_fields(
     data: Mapping[str, object],
     checked: tuple[MalformedField | None, ...],
@@ -432,6 +395,69 @@ def resolve_tool_fields(
     data: Mapping[str, object], candidates: Callable[[], tuple[DropPolicy, ...]]
 ) -> Mapping[str, object] | MalformedField:
     return _resolve_malformed_fields(data, _malformed_tool_fields(data), candidates)
+
+
+_PROMPT_FIELD_ROOTS: Final = frozenset({"prompt", "messages"})
+
+
+def _is_prompt_field(name: str) -> bool:
+    return name.split("[", 1)[0] in _PROMPT_FIELD_ROOTS
+
+
+def _without_top_level_field(name: str, data: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in data.items() if key != name}
+
+
+def _without_extra_body_field(name: str, data: Mapping[str, object]) -> Mapping[str, object]:
+    extra_body: Final = as_str_mapping(data.get("extra_body")) or {}
+    return {**data, "extra_body": {key: value for key, value in extra_body.items() if key != name}}
+
+
+def _prompt_outside_prompt(
+    field: str, dropped: Callable[[Mapping[str, object]], Mapping[str, object]]
+) -> MalformedField:
+    return MalformedField(
+        field,
+        f"Unsupported parameter: '{field}'. Send the prompt as one string in 'prompt'. "
+        + _drop_params_hint(f"'{field}'"),
+        dropped,
+    )
+
+
+def _prompt_fields_outside_prompt(data: Mapping[str, object]) -> tuple[MalformedField, ...]:
+    extra_body: Final = as_str_mapping(data.get("extra_body")) or {}
+    top_level: Final = (
+        _prompt_outside_prompt(name, partial(_without_top_level_field, name))
+        for name in data
+        if name != "prompt" and _is_prompt_field(name)
+    )
+    nested: Final = (
+        _prompt_outside_prompt(f"extra_body.{name}", partial(_without_extra_body_field, name))
+        for name in extra_body
+        if _is_prompt_field(name)
+    )
+    return (*top_level, *nested)
+
+
+def resolve_prompt_fields(
+    data: Mapping[str, object], candidates: Callable[[], tuple[DropPolicy, ...]]
+) -> Mapping[str, object] | MalformedField:
+    """
+    Input guardrails on image edits and videos read only ``prompt``, while the provider gets every other field the
+    caller sent, ``extra_body`` included, and form parsers read ``prompt[]`` as ``prompt``. So prompt text under
+    another ``prompt`` or ``messages`` field is dropped only when every deployment the request can reach drops it,
+    and answers 400 otherwise, before a guardrail or a deployment sees the request.
+    """
+    misplaced: Final = _prompt_fields_outside_prompt(data)
+    if not misplaced:
+        return data
+    policies: Final = candidates()
+    rejected: Final = next(
+        (field for field in misplaced if not all(policy.drops(field.field) for policy in policies)), None
+    )
+    if rejected is not None:
+        return rejected
+    return reduce(lambda resolved, field: field.dropped(resolved), misplaced, data)
 
 
 def _the_call_holds_the_client_drop_list(kwargs: Mapping[str, object]) -> bool:
@@ -490,10 +516,7 @@ def resolve_deployment_request_fields(
     request: Final = kwargs if from_the_client else _with_a_configured_drop_list_the_call_can_read(kwargs)
     drop_list: Final = (_malformed_additional_drop_params(request),) if from_the_client else ()
     tool_fields: Final = _malformed_tool_fields(request) if route in ROUTES_WITH_TOOLS else ()
-    prompt_fields: Final = _prompt_fields_outside_prompt(request) if route in _PROMPT_ROUTES else ()
-    return _resolve_malformed_fields(
-        request, (*drop_list, *tool_fields, *prompt_fields), lambda: (_request_drop_policy(request),)
-    )
+    return _resolve_malformed_fields(request, (*drop_list, *tool_fields), lambda: (_request_drop_policy(request),))
 
 
 def _request_drop_policy(request: Mapping[str, object]) -> DropPolicy:

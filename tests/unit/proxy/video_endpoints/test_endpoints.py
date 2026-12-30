@@ -38,7 +38,7 @@ import pytest
 
 import litellm.proxy.proxy_server as proxy_server
 import litellm.proxy.video_endpoints.endpoints as endpoints
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.utils import ProxyLogging
 from litellm.router import Router
@@ -901,3 +901,101 @@ async def test_extension__restamps_new_video_id_with_source_model_id(harness: Ha
     resp: Final = await call_extension(harness, body={"prompt": "continue", "video": {"id": AZURE_VIDEO_ID}})
 
     _assert_id_resolves_to_deployment(resp)
+
+
+# =========================================================================== #
+#   Prompt text outside `prompt` on every video route that takes a prompt     #
+# =========================================================================== #
+
+_PROMPT_TEXT: Final = "a name tag for jane@example.com"
+
+
+async def _call_remix_of_plain_video(harness: Harness, *, body: Dict[str, Any]):
+    return await call_remix(harness, "video_plain", body=body)
+
+
+_PROMPT_VIDEO_ROUTES: Final = pytest.mark.parametrize(
+    "call",
+    [
+        pytest.param(call_generation, id="generation"),
+        pytest.param(call_edit, id="edit"),
+        pytest.param(_call_remix_of_plain_video, id="remix"),
+        pytest.param(call_extension, id="extension"),
+    ],
+)
+
+
+def _sora_router(*deployment_params: Dict[str, object]) -> Router:
+    return Router(
+        model_list=[
+            {"model_name": "sora-2", "litellm_params": {"model": "openai/sora-2", "api_key": "sk-test", **params}}
+            for params in deployment_params
+        ]
+    )
+
+
+def _video_body(**fields: object) -> Dict[str, object]:
+    return {"model": "sora-2", "prompt": "a sunset", "video": {"id": "video_plain"}, **fields}
+
+
+@pytest.mark.asyncio
+@_PROMPT_VIDEO_ROUTES
+@pytest.mark.parametrize(
+    ("fields", "misplaced"),
+    [
+        pytest.param({"prompt[]": _PROMPT_TEXT}, "prompt[]", id="prompt_array"),
+        pytest.param({"messages": _PROMPT_TEXT}, "messages", id="messages"),
+        pytest.param({"extra_body": {"messages": _PROMPT_TEXT}}, "extra_body.messages", id="extra_body_messages"),
+        pytest.param({"extra_body": {"prompt": _PROMPT_TEXT}}, "extra_body.prompt", id="extra_body_prompt"),
+    ],
+)
+async def test_video_prompt_text_outside_prompt_is_refused_before_the_request_is_processed(
+    harness: Harness,
+    call: Callable[..., Awaitable[object]],
+    fields: Dict[str, object],
+    misplaced: str,
+) -> None:
+    """regression: video input guardrails read only `prompt`, so prompt text under another field reached the provider unguarded."""
+    with patch.object(proxy_server, "llm_router", _sora_router({})), pytest.raises(ProxyException) as refused:
+        await call(harness, body=_video_body(**fields))
+
+    assert (refused.value.code, refused.value.type, refused.value.param) == ("400", "invalid_request_error", misplaced)
+    assert harness.base_process.call_count == 0
+
+
+@pytest.mark.asyncio
+@_PROMPT_VIDEO_ROUTES
+async def test_video_drop_params_drops_prompt_text_outside_prompt_before_any_deployment_sees_it(
+    harness: Harness, call: Callable[..., Awaitable[object]]
+) -> None:
+    sent: Final = _video_body(**{"prompt[]": _PROMPT_TEXT, "messages": _PROMPT_TEXT, "extra_body": {"prompt": _PROMPT_TEXT, "seed": 7}})
+
+    with patch.object(proxy_server, "llm_router", _sora_router({"drop_params": True})):
+        await call(harness, body=sent)
+
+    processed: Final = harness.processor_data()
+    assert "prompt[]" not in processed and "messages" not in processed
+    assert (processed["prompt"], processed["extra_body"]) == ("a sunset", {"seed": 7})
+
+
+@pytest.mark.asyncio
+async def test_video_prompt_text_outside_prompt_is_refused_when_one_deployment_of_the_model_keeps_it(
+    harness: Harness,
+) -> None:
+    with patch.object(proxy_server, "llm_router", _sora_router({"drop_params": True}, {})), pytest.raises(
+        ProxyException
+    ) as refused:
+        await call_generation(harness, body=_video_body(messages=_PROMPT_TEXT))
+
+    assert refused.value.param == "messages"
+    assert harness.base_process.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_video_fields_that_only_look_like_prompt_reach_the_processor_untouched(harness: Harness) -> None:
+    sent: Final = _video_body(negative_prompt="blurry", prompt_strength="0.4", extra_body={"seed": 7})
+
+    with patch.object(proxy_server, "llm_router", _sora_router({})):
+        await call_generation(harness, body=sent)
+
+    assert harness.processor_data() == sent

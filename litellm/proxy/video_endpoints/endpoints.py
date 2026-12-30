@@ -1,5 +1,6 @@
 #### Video Endpoints #####
 
+from collections.abc import Mapping
 from typing import Final
 
 from fastapi import APIRouter, Depends, File, Form, Request, Response, UploadFile
@@ -8,7 +9,7 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
-from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing, resolve_counted_prompt_fields
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     read_request_body,
@@ -38,6 +39,7 @@ from litellm.types.videos.utils import (
 
 router: Final = APIRouter()
 _OPAQUE_VALUE_ADAPTER: Final = TypeAdapter(object)
+_REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
 
 
 @router.post(
@@ -98,7 +100,12 @@ async def video_generation(
             data["input_reference"] = input_reference_file[0]
 
     # Process request using ProxyBaseLLMRequestProcessing
-    processor: Final = ProxyBaseLLMRequestProcessing(data=data)
+    prompt_fields: Final = resolve_counted_prompt_fields(
+        _REQUEST_FIELDS.validate_python(data), llm_router, user_api_key_dict.team_id
+    )
+    if isinstance(prompt_fields, ProxyException):
+        raise prompt_fields
+    processor: Final = ProxyBaseLLMRequestProcessing(data=dict(prompt_fields))
     try:
         generated: Final[object] = await processor.base_process_llm_request(
             request=request,
@@ -495,7 +502,12 @@ async def video_remix(
         data["model"] = resolved_model
 
     # Process request using ProxyBaseLLMRequestProcessing
-    processor: Final = ProxyBaseLLMRequestProcessing(data=data, served_model=decoded.get("served_model"))
+    prompt_fields: Final = resolve_counted_prompt_fields(
+        _REQUEST_FIELDS.validate_python(data), llm_router, user_api_key_dict.team_id
+    )
+    if isinstance(prompt_fields, ProxyException):
+        raise prompt_fields
+    processor: Final = ProxyBaseLLMRequestProcessing(data=dict(prompt_fields), served_model=decoded.get("served_model"))
     try:
         remixed: Final[object] = await processor.base_process_llm_request(
             request=request,
@@ -818,7 +830,12 @@ async def video_edit(
     if resolved_model:
         data["model"] = resolved_model
 
-    processor: Final = ProxyBaseLLMRequestProcessing(data=data, served_model=decoded.get("served_model"))
+    prompt_fields: Final = resolve_counted_prompt_fields(
+        _REQUEST_FIELDS.validate_python(data), llm_router, user_api_key_dict.team_id
+    )
+    if isinstance(prompt_fields, ProxyException):
+        raise prompt_fields
+    processor: Final = ProxyBaseLLMRequestProcessing(data=dict(prompt_fields), served_model=decoded.get("served_model"))
     try:
         edited: Final[object] = await processor.base_process_llm_request(
             request=request,
@@ -921,7 +938,12 @@ async def video_extension(
     if resolved_model:
         data["model"] = resolved_model
 
-    processor: Final = ProxyBaseLLMRequestProcessing(data=data, served_model=decoded.get("served_model"))
+    prompt_fields: Final = resolve_counted_prompt_fields(
+        _REQUEST_FIELDS.validate_python(data), llm_router, user_api_key_dict.team_id
+    )
+    if isinstance(prompt_fields, ProxyException):
+        raise prompt_fields
+    processor: Final = ProxyBaseLLMRequestProcessing(data=dict(prompt_fields), served_model=decoded.get("served_model"))
     try:
         extended: Final[object] = await processor.base_process_llm_request(
             request=request,

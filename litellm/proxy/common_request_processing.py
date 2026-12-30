@@ -162,7 +162,13 @@ from litellm.litellm_core_utils.streaming_handler import (
     CustomStreamWrapper,
     backfill_missing_cache_usage_fields,
 )
-from litellm.litellm_core_utils.tool_fields import DropPolicy, MalformedField, drop_policy, resolve_tool_fields
+from litellm.litellm_core_utils.tool_fields import (
+    DropPolicy,
+    MalformedField,
+    drop_policy,
+    resolve_prompt_fields,
+    resolve_tool_fields,
+)
 from litellm.llms.a2a.common_utils import extract_text_from_a2a_response
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.anthropic.messages.utils import MessagesKeyHashStamp, messages_key_hash_stamp
@@ -1421,18 +1427,27 @@ def counted_drop_policies(
     return tuple(drop_policy({**deployment, **requested}) for deployment in deployments)
 
 
+def _malformed_field_error(field: MalformedField) -> ProxyException:
+    return ProxyException(
+        message=field.message,
+        type="invalid_request_error",
+        param=field.field,
+        code=status.HTTP_400_BAD_REQUEST,
+    )
+
+
 def resolve_counted_tool_fields(
     data: Mapping[str, object], llm_router: Router | None, team_id: str | None
 ) -> Mapping[str, object] | ProxyException:
     resolved: Final = resolve_tool_fields(data, lambda: counted_drop_policies(data, llm_router, team_id))
-    if isinstance(resolved, MalformedField):
-        return ProxyException(
-            message=resolved.message,
-            type="invalid_request_error",
-            param=resolved.field,
-            code=status.HTTP_400_BAD_REQUEST,
-        )
-    return resolved
+    return _malformed_field_error(resolved) if isinstance(resolved, MalformedField) else resolved
+
+
+def resolve_counted_prompt_fields(
+    data: Mapping[str, object], llm_router: Router | None, team_id: str | None
+) -> Mapping[str, object] | ProxyException:
+    resolved: Final = resolve_prompt_fields(data, lambda: counted_drop_policies(data, llm_router, team_id))
+    return _malformed_field_error(resolved) if isinstance(resolved, MalformedField) else resolved
 
 
 def proxy_exception_from_http_exception(
