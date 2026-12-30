@@ -7,6 +7,7 @@ Router cooldown handlers
 """
 
 import asyncio
+import functools
 import itertools
 import math
 import os
@@ -150,6 +151,7 @@ _IMAGE_GENERATION_CALL_TYPES: Final = frozenset({"image_generation", "aimage_gen
 _PROVIDER_SPECIFIC_HEADER_CALL_TYPES: Final = (
     _CHAT_CALL_TYPES | _RESPONSES_CALL_TYPES | _TEXT_COMPLETION_CALL_TYPES | _NATIVE_MESSAGES_CALL_TYPES
 )
+_TEXT_COMPLETION_PROVIDERS_WITHOUT_PROVIDER_SPECIFIC_HEADERS: Final = frozenset({"openai"})
 _OPENAI_HEADER_CALL_TYPES: Final = (
     _PROVIDER_SPECIFIC_HEADER_CALL_TYPES | _EMBEDDING_CALL_TYPES | _IMAGE_GENERATION_CALL_TYPES
 )
@@ -181,7 +183,7 @@ _NO_HEADERS: Final[frozenset[str]] = frozenset()
 _PROVIDER_CREDENTIAL_HEADERS: Final = frozenset(
     itertools.chain.from_iterable(headers.names for headers in _CALLER_HEADERS_BY_PROVIDER.values())
 )
-_API_KEY_HEADERS: Final = ("x-api-key", "api-key", "x-goog-api-key")
+_API_KEY_HEADERS: Final = ("x-api-key", "x-goog-api-key")
 _HEADER_FIELDS: Final = ("extra_headers", "headers")
 _HEADERS_ADAPTER: Final = TypeAdapter(Mapping[object, object])
 _SCOPED_HEADER_ENTRIES_ADAPTER: Final = TypeAdapter(tuple[object, ...])
@@ -1161,7 +1163,9 @@ def is_caller_credential_failure(
     configured_by_precedence: Final = _configured_by_precedence(deployment, router_defaults)
     return any(
         call_params.get(field.name) != _configured_value(configured_by_precedence, field) for field in sent
-    ) or not _configured_credential_headers(configured_by_precedence).issuperset(sent_headers)
+    ) or not _configured_credential_headers(configured_by_precedence, provider or "", call_type).issuperset(
+        sent_headers
+    )
 
 
 def _caller_credential_headers(
@@ -1170,44 +1174,70 @@ def _caller_credential_headers(
     call_type: object,
     deployment_header_names: frozenset[str],
 ) -> tuple[tuple[str, str], ...]:
-    """The credential headers the caller sent that the provider authenticates the call with on this route: only
-    the provider and route pairs whose handler sends the caller's value in place of the deployment's own."""
-    native_messages: Final = call_type in _NATIVE_MESSAGES_CALL_TYPES and provider in _NATIVE_MESSAGES_PROVIDERS
+    """The credential headers the call sends that the provider authenticates it with on this route: only the
+    provider and route pairs whose handler sends a caller's value in place of the deployment's own. They merge as
+    the provider call merges them, ``headers`` then ``extra_headers`` then each ``provider_specific_header`` entry,
+    a later header of the same spelling replacing an earlier one, while two spellings of one header both go out."""
     caller_headers: Final = _CALLER_HEADERS_BY_PROVIDER.get(provider)
     read_by_provider: Final = (
         caller_headers.names if caller_headers is not None and call_type in caller_headers.call_types else _NO_HEADERS
     )
+    headers_field: Final = MappingProxyType(
+        {
+            name: value
+            for name, value in _spelled_credential_headers(call_params.get("headers")).items()
+            if name.lower() not in deployment_header_names
+        }
+    )
     scoped: Final = tuple(
-        _credential_headers(entry.get("extra_headers"))
-        for entry in _provider_specific_entries(
-            call_params.get("provider_specific_header") if call_type in _PROVIDER_SPECIFIC_HEADER_CALL_TYPES else None
+        _spelled_credential_headers(entry.get("extra_headers"))
+        for entry in _applied_provider_specific_entries(
+            call_params.get("provider_specific_header"), provider, call_type
         )
-        if provider in _entry_providers(entry, native_messages)
     )
-    headers_field: Final = tuple(
-        header
-        for header in _credential_headers(call_params.get("headers")).items()
-        if header[0] not in deployment_header_names
+    on_the_wire: Final = functools.reduce(
+        lambda merged, later: {**merged, **later},
+        (_spelled_credential_headers(call_params.get("extra_headers")), *scoped),
+        dict(headers_field),
     )
-    sent: Final = itertools.chain(
-        _credential_headers(call_params.get("extra_headers")).items(),
-        headers_field,
-        itertools.chain.from_iterable(headers.items() for headers in scoped),
-    )
-    return tuple(header for header in sent if header[0] in read_by_provider)
+    return tuple((name.lower(), value) for name, value in on_the_wire.items() if name.lower() in read_by_provider)
 
 
-def _configured_credential_headers(sources: Sequence[Mapping[str, object]]) -> frozenset[tuple[str, str]]:
+def _applied_provider_specific_entries(
+    value: object, provider: str, call_type: object
+) -> tuple[Mapping[str, object], ...]:
+    """The ``provider_specific_header`` entries the provider call sends on this route."""
+    if call_type not in _PROVIDER_SPECIFIC_HEADER_CALL_TYPES or (
+        call_type in _TEXT_COMPLETION_CALL_TYPES
+        and provider in _TEXT_COMPLETION_PROVIDERS_WITHOUT_PROVIDER_SPECIFIC_HEADERS
+    ):
+        return ()
+    native_messages: Final = call_type in _NATIVE_MESSAGES_CALL_TYPES and provider in _NATIVE_MESSAGES_PROVIDERS
+    return tuple(
+        entry for entry in _provider_specific_entries(value) if provider in _entry_providers(entry, native_messages)
+    )
+
+
+def _configured_credential_headers(
+    sources: Sequence[Mapping[str, object]], provider: str, call_type: object
+) -> frozenset[tuple[str, str]]:
     explicit: Final = itertools.chain.from_iterable(headers.items() for headers in _credential_header_mappings(sources))
+    scoped_entries: Final = itertools.chain.from_iterable(
+        _applied_provider_specific_entries(source.get("provider_specific_header"), provider, call_type)
+        for source in sources
+    )
+    scoped: Final = itertools.chain.from_iterable(
+        _credential_headers(entry.get("extra_headers")).items() for entry in scoped_entries
+    )
     from_params: Final = itertools.chain.from_iterable(map(_credential_params_as_headers, sources))
-    return frozenset(itertools.chain(explicit, from_params))
+    return frozenset(itertools.chain(explicit, scoped, from_params))
 
 
 def _credential_params_as_headers(source: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
-    api_key: Final = _non_blank_text(source.get("api_key"))
-    organization: Final = _non_blank_text(source.get("organization"))
+    api_key: Final = _resolved_text(source.get("api_key"))
+    organization: Final = _resolved_text(source.get("organization"))
     bearer_tokens: Final = tuple(
-        token for token in (api_key, _non_blank_text(source.get("azure_ad_token"))) if token is not None
+        token for token in (api_key, _resolved_text(source.get("azure_ad_token"))) if token is not None
     )
     return (
         *(((name, api_key) for name in _API_KEY_HEADERS) if api_key is not None else ()),
@@ -1218,6 +1248,13 @@ def _credential_params_as_headers(source: Mapping[str, object]) -> tuple[tuple[s
 
 def _non_blank_text(value: object) -> str | None:
     return value if isinstance(value, str) and value.strip() else None
+
+
+def _resolved_text(value: object) -> str | None:
+    """The value a configured ``oidc/`` or ``os.environ/`` reference puts on the wire, read as the reference checks
+    read it."""
+    text: Final = _non_blank_text(value)
+    return None if text is None else _non_blank_text(_read_key(text))
 
 
 def _provider_specific_entries(value: object) -> tuple[Mapping[str, object], ...]:
@@ -1242,14 +1279,18 @@ def _credential_header_mappings(sources: Sequence[Mapping[str, object]]) -> tupl
 
 
 def _credential_headers(headers: object) -> Mapping[str, str]:
-    """Values as they go on the wire, stripped, and a blank one still replaces any other value of that header, so it
-    is kept on both sides."""
+    return MappingProxyType({name.lower(): value for name, value in _spelled_credential_headers(headers).items()})
+
+
+def _spelled_credential_headers(headers: object) -> Mapping[str, str]:
+    """Values as they go on the wire, stripped, under the spelling they were sent with, and a blank one still
+    replaces any other value of that header, so it is kept on both sides."""
     mapping: Final = as_str_mapping(headers)
     if mapping is None:
         return MappingProxyType({})
     return MappingProxyType(
         {
-            name.lower(): value.strip()
+            name: value.strip()
             for name, value in _HEADERS_ADAPTER.validate_python(mapping).items()
             if isinstance(name, str) and name.lower() in _PROVIDER_CREDENTIAL_HEADERS and isinstance(value, str)
         }

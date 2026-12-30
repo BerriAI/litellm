@@ -5064,6 +5064,126 @@ def test_a_provider_specific_header_counts_only_on_routes_that_send_it(
 
 
 @pytest.mark.parametrize(
+    ("model", "caller_failure"),
+    [
+        pytest.param("openai/gpt-6.2-sol", False, id="openai_text_completions_never_send_the_entry"),
+        pytest.param("text-completion-openai/gpt-6.2-sol", True, id="text_completion_openai_sends_the_entry"),
+    ],
+)
+def test_a_provider_specific_header_counts_on_text_completions_only_where_the_provider_sends_it(
+    model: str, caller_failure: bool
+) -> None:
+    deployment: Final = Deployment(model_name="shared-model", litellm_params={"model": model, "api_key": "configured-key"})
+    sent: Final = {
+        "provider_specific_header": {
+            "custom_llm_provider": "openai,text-completion-openai",
+            "extra_headers": {"Authorization": "Bearer caller-value"},
+        }
+    }
+
+    details: Final = {"litellm_params": sent, "call_type": "atext_completion"}
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _KEY_REJECTED) is caller_failure
+
+
+@pytest.mark.parametrize(
+    ("extra_headers", "entry_headers", "caller_failure"),
+    [
+        pytest.param(
+            {"Authorization": "Bearer caller-value"},
+            {"Authorization": "Bearer configured-key"},
+            False,
+            id="entry_puts_the_deployment_key_back_over_the_caller_value",
+        ),
+        pytest.param(
+            {"Authorization": "Bearer configured-key"},
+            {"Authorization": "Bearer caller-value"},
+            True,
+            id="entry_replaces_the_deployment_key_with_the_caller_value",
+        ),
+        pytest.param(
+            {"Authorization": "Bearer caller-value"},
+            {"authorization": "Bearer configured-key"},
+            True,
+            id="another_spelling_sends_both_values",
+        ),
+    ],
+)
+def test_a_provider_specific_header_replaces_the_same_spelled_extra_header_it_is_sent_over(
+    extra_headers: Mapping[str, str], entry_headers: Mapping[str, str], caller_failure: bool
+) -> None:
+    deployment: Final = Deployment(
+        model_name="shared-model", litellm_params={"model": "openai/gpt-6.2-sol", "api_key": "configured-key"}
+    )
+    sent: Final = {
+        "extra_headers": extra_headers,
+        "provider_specific_header": {"custom_llm_provider": "openai", "extra_headers": entry_headers},
+    }
+
+    details: Final = {"litellm_params": sent, "call_type": "acompletion"}
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _KEY_REJECTED) is caller_failure
+
+
+_CONFIGURED_ENTRY: Final = {"custom_llm_provider": "openai", "extra_headers": {"Authorization": "Bearer configured-entry"}}
+
+
+@pytest.mark.parametrize(
+    ("router_defaults", "deployment_entry", "sent_entry", "caller_failure"),
+    [
+        pytest.param({"provider_specific_header": _CONFIGURED_ENTRY}, None, _CONFIGURED_ENTRY, False, id="router_default"),
+        pytest.param({}, _CONFIGURED_ENTRY, _CONFIGURED_ENTRY, False, id="deployment_param"),
+        pytest.param(
+            {"provider_specific_header": _CONFIGURED_ENTRY},
+            None,
+            {"custom_llm_provider": "openai", "extra_headers": {"Authorization": "Bearer caller-value"}},
+            True,
+            id="caller_entry_over_a_router_default",
+        ),
+    ],
+)
+def test_a_configured_provider_specific_header_is_the_deployment_own_credential(
+    router_defaults: Mapping[str, object],
+    deployment_entry: Mapping[str, object] | None,
+    sent_entry: Mapping[str, object],
+    caller_failure: bool,
+) -> None:
+    deployment: Final = Deployment(
+        model_name="shared-model",
+        litellm_params={
+            "model": "openai/gpt-6.2-sol",
+            "api_key": "configured-key",
+            **({"provider_specific_header": deployment_entry} if deployment_entry is not None else {}),
+        },
+    )
+    details: Final = {"litellm_params": {"provider_specific_header": sent_entry}, "call_type": "acompletion"}
+
+    assert is_caller_credential_failure(deployment, router_defaults, details, 401, _KEY_REJECTED) is caller_failure
+
+
+@pytest.mark.parametrize(
+    "api_key",
+    [
+        pytest.param("os.environ/QA_DEPLOYMENT_KEY", id="env_reference"),
+        pytest.param("oidc/env/QA_DEPLOYMENT_KEY", id="oidc_env_reference"),
+    ],
+)
+def test_a_caller_forwarding_the_key_a_deployment_reference_resolves_to_is_not_blamed(
+    api_key: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("QA_DEPLOYMENT_KEY", "deployment-revoked-key")
+    deployment: Final = Deployment(
+        model_name="shared-model", litellm_params={"model": "openai/gpt-6.2-sol", "api_key": api_key}
+    )
+    details: Final = {
+        "litellm_params": {"extra_headers": {"Authorization": "Bearer deployment-revoked-key"}},
+        "call_type": "acompletion",
+    }
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _KEY_REJECTED) is False
+
+
+@pytest.mark.parametrize(
     ("model", "header", "call_type", "caller_failure"),
     [
         pytest.param("openai/gpt-6.2-sol", "OpenAI-Organization", "acompletion", True, id="openai_chat"),
