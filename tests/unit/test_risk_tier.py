@@ -332,6 +332,34 @@ def test_removing_an_assert_eq_from_an_inline_rust_test_is_high(risk_tier, rules
     assert (factor.tier, factor.reason) == ("high", "1 assertion(s) removed")
 
 
+@pytest.mark.parametrize(
+    ("added", "deleted"),
+    [
+        ((), ("    mock_client.assert_called_once_with(model='gpt-x')",)),
+        (("    call()",), ("    with pytest.raises(ValueError):", "        call()")),
+        (("    assert 1 == 1",), ("    assert result.status == 200",)),
+        (("        self.assertTrue(True)",), ("        self.assertEqual(result.status, 200)",)),
+        (("  expect(true).toBe(true);",), ("  expect(screen.queryByText(notice)).toBeNull();",)),
+    ],
+)
+def test_hollowed_or_removed_assertions_of_any_style_are_high(risk_tier, rules, added, deleted):
+    path = "litellm/ui/litellm-dashboard/src/a.test.tsx" if "expect" in "".join(deleted) else "tests/unit/test_a.py"
+    factor = _factor(_verdict(risk_tier, rules, _file_diff(path, added=added, deleted=deleted)), "tests")
+    assert factor.tier == "high"
+
+
+@pytest.mark.parametrize(
+    ("path", "line"),
+    [
+        ("tests/unit/test_a.py", 'pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="posix")'),
+        ("litellm/ui/litellm-dashboard/e2e/login.spec.ts", "  test.skip(!process.env.UI_BASE_URL);"),
+    ],
+)
+def test_a_conditional_skip_on_existing_tests_is_silencing(risk_tier, rules, path, line):
+    factor = _factor(_verdict(risk_tier, rules, _file_diff(path, added=(line,))), "tests")
+    assert (factor.tier, factor.reason) == ("high", "1 skip call(s) added to existing tests")
+
+
 def test_removed_unittest_assertion_is_high(risk_tier, rules):
     diff = _file_diff("tests/unit/test_a.py", deleted=("        self.assertEqual(result.status, 200)",))
     factor = _factor(_verdict(risk_tier, rules, diff), "tests")
@@ -615,6 +643,30 @@ def test_docs_only_change_is_low_for_any_internal_author_and_high_from_a_fork(
         ("litellm/deploy/docker/tests/nonroot.yaml", "medium"),
         ("litellm/deploy/docker/entrypoint.sh", "high"),
         ("litellm/deploy/docker/build_admin_ui.sh", "medium"),
+        ("litellm/proxy/credential_endpoints/endpoints.py", "high"),
+        ("litellm/llms/anthropic/guardrail_translation/handler.py", "high"),
+        ("litellm/proxy/common_utils/user_api_key_cache.py", "high"),
+        ("litellm/proxy/common_utils/cache_invalidation_pubsub.py", "high"),
+        ("litellm/proxy/common_utils/key_rotation_manager.py", "high"),
+        ("litellm/proxy/common_utils/fips_jwt.py", "high"),
+        ("litellm/integrations/custom_sso_handler.py", "high"),
+        ("litellm/proxy/vertex_ai_endpoints/langfuse_endpoints.py", "high"),
+        ("litellm/llms/openai/processor.py", "medium"),
+        ("litellm/ui/litellm-dashboard/src/components/guardrail_table.test.tsx", "low"),
+        ("litellm/ui/litellm-dashboard/src/components/guardrail_table.tsx", "medium"),
+        ("litellm/scripts/README.md", "high"),
+        ("litellm/proxy/guardrails/README.md", "high"),
+        ("litellm/llms/anthropic/guardrail_translation/README.md", "low"),
+        ("litellm/deploy/helm/litellm/templates/poddisruptionbudget.yaml", "medium"),
+        ("litellm/integrations/secret_detect.png", "medium"),
+        ("litellm/rust/crates/llms/tests/auth_header.rs", "low"),
+        ("tests/typing/pyrightconfig.json", "high"),
+        ("tests/e2e/pytest.ini", "high"),
+        ("tests/e2e/ui/tests/integrationCritical/expected.json", "high"),
+        ("litellm/rust/.cargo/config.toml", "high"),
+        ("litellm/rust/clippy.toml", "high"),
+        ("litellm/rust/crates/python-bridge/build.rs", "high"),
+        ("litellm/ui/litellm-dashboard/eslint.config.mjs", "high"),
         ("CLAUDE.md", "medium"),
         ("AGENTS.md", "medium"),
         ("litellm/proxy/mcp_server/AGENTS.md", "medium"),
@@ -693,8 +745,40 @@ def test_a_new_provider_prefixed_row_over_an_existing_row_is_medium(risk_tier, r
     verdict = _guarded_verdict(risk_tier, rules, MODEL_MAP, base, head)
     assert verdict.tier == "medium"
     assert _factor(verdict, "paths").reason == (
-        f"1 new provider-prefixed row(s) take over an existing row's price in `{MODEL_MAP}`"
+        f"1 new row(s) change the price a name that already resolves gets in `{MODEL_MAP}`"
     )
+
+
+@pytest.mark.parametrize(
+    ("base", "head"),
+    [
+        (
+            {"bedrock/meta.llama3-70b": {"input_cost_per_token": 2.65e-6}},
+            {
+                "bedrock/meta.llama3-70b": {"input_cost_per_token": 2.65e-6},
+                "bedrock/eu-west-1/meta.llama3-70b": {"input_cost_per_token": 2.86e-6},
+            },
+        ),
+        (
+            {"gpt-4o-mini": {"input_cost_per_token": 1.5e-7}},
+            {"gpt-4o-mini": {"input_cost_per_token": 1.5e-7}, "gpt-4o-mini-2024-07-18": {"input_cost_per_token": 3e-7}},
+        ),
+    ],
+)
+def test_a_new_region_or_dated_row_priced_apart_from_the_name_it_shadows_is_medium(risk_tier, rules, base, head):
+    verdict = _guarded_verdict(risk_tier, rules, MODEL_MAP, json.dumps(base), json.dumps(head))
+    assert verdict.tier == "medium"
+
+
+def test_a_new_prefixed_row_priced_like_the_row_it_shadows_stays_low(risk_tier, rules):
+    base = json.dumps({"gpt-live-1.2": {"input_cost_per_second": 8.3e-4, "mode": "realtime"}})
+    head = json.dumps(
+        {
+            "gpt-live-1.2": {"input_cost_per_second": 8.3e-4, "mode": "realtime"},
+            "azure/gpt-live-1.2": {"input_cost_per_second": 8.3e-4, "mode": "realtime", "litellm_provider": "azure"},
+        }
+    )
+    assert _guarded_verdict(risk_tier, rules, MODEL_MAP, base, head).tier == "low"
 
 
 def test_new_model_map_file_or_broken_json_is_never_low(risk_tier, rules):

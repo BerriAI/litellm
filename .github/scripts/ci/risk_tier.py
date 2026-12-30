@@ -31,10 +31,14 @@ RUST_IGNORE_RE: Final = re.compile(r"^\s*#\[ignore\b")
 RUST_ASSERT_RE: Final = re.compile(r"\bassert(?:_eq|_ne)?!\(")
 SKIP_CALL_RE: Final = re.compile(
     r"\bpytest\.(?:skip|importorskip)\(|\b(?:it|test|describe)\.fixme\(|@pytest\.mark\.skipif\(|@unittest\.skip(?:If|Unless)\("
+    r"|\bpytestmark\s*=.*\bskipif\(|\btest\.skip\((?!\s*[\"'`])"
 )
 ASSERT_RE: Final = re.compile(
-    r"^\s*assert\b(?!\s+(?:True|1)\s*(?:[,#].*)?$)|\bexpect\(|\bself\.assert\w*\(|\bassert_(?:eq|ne)!\("
+    r"^\s*assert\b(?!\s+(?:True|1)\s*(?:[,#].*)?$)(?!\s+(\w+)\s*==\s*\1\s*(?:[,#].*)?$)"
+    r"|\bexpect\((?!\s*true\s*\)\.toBe\(\s*true\s*\))|\bself\.assert\w*\((?!\s*True\s*\))"
+    r"|\bassert_(?:eq|ne)!\(|\.assert_\w+\(|\bpytest\.raises\("
 )
+DATE_SUFFIX_RE: Final = re.compile(r"(?:-\d{4}-\d{2}-\d{2}|-\d{8}|@\d{8}|-\d{4})$")
 CONTROL_CHAR_RE: Final = re.compile(r"[\x00-\x1f\x7f]")
 GLOB_TOKEN_RE: Final = re.compile(r"(\*\*/|\*\*|\*|\?)")
 DIFF_BLOCK_SEPARATOR: Final = "\ndiff --git "
@@ -69,9 +73,16 @@ class ModuleRules(BaseModel):
     high_spans: Mapping[str, tuple[str, ...]] = MappingProxyType({})
 
 
+class HighCodeRules(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    suffixes: tuple[str, ...] = ()
+    globs: tuple[str, ...] = ()
+
+
 class PathRules(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     high: tuple[str, ...]
+    high_code: HighCodeRules = HighCodeRules()
     medium: tuple[str, ...] = ()
     low: tuple[str, ...]
 
@@ -134,6 +145,7 @@ class FileChange:
 class Rules:
     config: RiskConfig
     high_paths: PathMatcher
+    high_code_paths: PathMatcher
     medium_paths: PathMatcher
     low_paths: PathMatcher
     test_files: PathMatcher
@@ -146,6 +158,7 @@ class Rules:
         return Rules(
             config=config,
             high_paths=PathMatcher.from_globs(config.paths.high),
+            high_code_paths=PathMatcher.from_globs(config.paths.high_code.globs),
             medium_paths=PathMatcher.from_globs(config.paths.medium),
             low_paths=PathMatcher.from_globs(config.paths.low),
             test_files=PathMatcher.from_globs(config.tests.files),
@@ -161,6 +174,8 @@ class Rules:
             return "medium"
         if self.test_files.matches(path) or self.low_paths.matches(path):
             return "low"
+        if path.endswith(self.config.paths.high_code.suffixes) and self.high_code_paths.matches(path):
+            return "high"
         return "medium"
 
     def change_tier(self, change: FileChange) -> Tier:
@@ -444,6 +459,25 @@ def _json_object(text: str | None) -> Mapping[str, object] | None:
         return None
 
 
+def _costs(row: object) -> frozenset[tuple[str, str]]:
+    try:
+        fields: Final = JSON_OBJECT.validate_python(row)
+    except ValidationError:
+        return frozenset()
+    return frozenset((key, repr(value)) for key, value in fields.items() if "cost" in key)
+
+
+def _fallback_keys(key: str) -> frozenset[str]:
+    parts: Final = tuple(key.split("/"))
+    dropped: Final = frozenset("/".join(parts[:index] + parts[index + 1 :]) for index in range(len(parts) - 1))
+    return (dropped | frozenset((parts[-1], DATE_SUFFIX_RE.sub("", key)))) - frozenset((key,))
+
+
+def _reprices(key: str, head: Mapping[str, object], base: Mapping[str, object]) -> bool:
+    costs: Final = _costs(head[key])
+    return any(_costs(base[fallback]) != costs for fallback in _fallback_keys(key) if fallback in base)
+
+
 def rewritten_rows(base_text: str | None, head_text: str | None) -> str | None:
     if base_text is None:
         return None
@@ -452,12 +486,12 @@ def rewritten_rows(base_text: str | None, head_text: str | None) -> str | None:
     if base is None or head is None:
         return "not a JSON object on both sides"
     rewritten: Final = sum(1 for key, value in base.items() if key not in head or head[key] != value)
-    shadowing: Final = sum(1 for key in head if key not in base and key.partition("/")[2] in base)
+    repriced: Final = sum(1 for key in head if key not in base and _reprices(key, head, base))
     notes: Final = tuple(
         note
         for count, note in (
             (rewritten, f"{rewritten} existing row(s) changed or removed"),
-            (shadowing, f"{shadowing} new provider-prefixed row(s) take over an existing row's price"),
+            (repriced, f"{repriced} new row(s) change the price a name that already resolves gets"),
         )
         if count
     )
