@@ -630,6 +630,32 @@ def test_env_flag_is_off_when_unset():
     assert env_flag({}, "LITELLM_MODIFY_PARAMS", logging.getLogger("env-flag-test")) is False
 
 
+@pytest.mark.parametrize(
+    ("environ", "expected"),
+    [
+        ({}, False),
+        ({"LITELLM_USE_CHAT_COMPLETIONS_URL_FOR_ANTHROPIC_MESSAGES": ""}, False),
+        ({"LITELLM_USE_CHAT_COMPLETIONS_URL_FOR_ANTHROPIC_MESSAGES": "false"}, False),
+        ({"LITELLM_USE_CHAT_COMPLETIONS_URL_FOR_ANTHROPIC_MESSAGES": "0"}, False),
+        ({"LITELLM_USE_CHAT_COMPLETIONS_URL_FOR_ANTHROPIC_MESSAGES": "true"}, True),
+        ({"LITELLM_USE_CHAT_COMPLETIONS_URL_FOR_ANTHROPIC_MESSAGES": "1"}, True),
+    ],
+)
+def test_env_flag_parses_use_chat_completions_url_for_anthropic_messages_as_a_bool(
+    environ: Mapping[str, str], expected: bool, caplog: pytest.LogCaptureFixture
+):
+    with caplog.at_level(logging.WARNING, logger="env-flag-test"):
+        assert (
+            env_flag(
+                environ,
+                "LITELLM_USE_CHAT_COMPLETIONS_URL_FOR_ANTHROPIC_MESSAGES",
+                logging.getLogger("env-flag-test"),
+            )
+            is expected
+        )
+    assert caplog.text == ""
+
+
 class TestIsExpectedClientError:
     def test_status_ranges(self):
         from litellm.litellm_core_utils.core_helpers import is_expected_client_error
