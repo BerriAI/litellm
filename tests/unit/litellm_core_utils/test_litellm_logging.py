@@ -11746,6 +11746,36 @@ def test_a_one_round_answer_after_a_fallback_logs_its_own_tokens_not_the_rounds_
     assert (payload["prompt_tokens"], payload["completion_tokens"]) == (12, 7)
 
 
+def test_a_row_billed_across_paid_rounds_reads_cache_hit_like_a_one_round_row() -> None:
+    def prepared(every_round: bool) -> object:
+        logging_obj = LitellmLogging(
+            model="claude-haiku-5-5",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=False,
+            call_type="anthropic_messages",
+            start_time=time.time(),
+            litellm_call_id=f"rounds-cache-hit-{every_round}",
+            function_id=f"rounds-cache-hit-{every_round}",
+        )
+        logging_obj.update_environment_variables(
+            model="claude-haiku-5-5",
+            user="",
+            optional_params={},
+            litellm_params={"metadata": {}},
+            custom_llm_provider="anthropic",
+        )
+        if every_round:
+            logging_obj.record_every_round_usage(Usage(prompt_tokens=24, completion_tokens=14, total_tokens=38), False)
+        cost = logging_obj.prepare_response_cost(
+            _upstream_messages_reply({"input_tokens": 12, "output_tokens": 7}, "msg_rounds"),
+            datetime.datetime.now(datetime.timezone.utc),
+        )
+        assert cost is not None
+        return cost.payload["cache_hit"]
+
+    assert prepared(every_round=True) == prepared(every_round=False)
+
+
 def _upstream_messages_reply(usage: Mapping[str, object], message_id: str | None = None) -> dict[str, object]:
     return {
         **({} if message_id is None else {"id": message_id}),

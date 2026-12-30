@@ -4260,7 +4260,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.cost_breakdown = cost_breakdown
 
     def record_every_round_usage(self, usage: Usage | None, served_from_cache: bool) -> None:
-        self.model_call_details["cache_hit"] = served_from_cache
+        self.model_call_details["cache_hit"] = served_from_cache or None
         if usage is not None:
             self.model_call_details["combined_usage_object"] = usage
             self.every_round_usage = usage
