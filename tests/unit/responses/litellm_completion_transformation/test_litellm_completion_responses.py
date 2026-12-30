@@ -9871,3 +9871,76 @@ def test_a_tool_output_keeps_its_call_when_reasoning_sits_between_them(
         if message_field(message, "role") in ("tool", "user") and message_field(message, "content") != "list the files"
     ]
     assert outputs == expected
+
+
+_TOGETHER_CHAT_URL: Final = "https://api.together.ai/v1/chat/completions"
+_TOGETHER_USAGE: Final = MappingProxyType({"prompt_tokens": 44, "completion_tokens": 70, "total_tokens": 114})
+
+
+def _together_chunk(**fields: object) -> str:
+    return "data: " + json.dumps({"id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "m", **fields})
+
+
+def _together_stream(request: object) -> object:
+    import httpx
+
+    stream_options: Final = json.loads(cast(httpx.Request, request).read()).get("stream_options")
+    sends_usage: Final = isinstance(stream_options, dict) and stream_options.get("include_usage") is True
+    frames: Final = (
+        _together_chunk(choices=[{"index": 0, "delta": {"role": "assistant", "content": "27"}, "finish_reason": None}]),
+        _together_chunk(choices=[{"index": 0, "delta": {}, "finish_reason": "stop"}]),
+        *((_together_chunk(choices=[], usage=dict(_TOGETHER_USAGE)),) if sends_usage else ()),
+        "data: [DONE]",
+    )
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, text="\n\n".join(frames) + "\n\n")
+
+
+@pytest.mark.usefixtures(httpx_transport.__name__)
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    "stream_options",
+    [
+        pytest.param({"include_usage": False}, id="include-usage-false"),
+        pytest.param(None, id="null"),
+        pytest.param({"continuous_usage_stats": False}, id="no-include-usage-key"),
+        pytest.param("not-an-object", id="malformed"),
+    ],
+)
+async def test_extra_body_stream_options_cannot_turn_off_the_provider_usage_a_bridged_responses_stream_bills(
+    respx_mock: respx.MockRouter, stream_options: object
+) -> None:
+    respx_mock.post(_TOGETHER_CHAT_URL).mock(side_effect=_together_stream)
+
+    stream: Final = await litellm.aresponses(
+        model="together_ai/zai-org/GLM-5.3",
+        input="How many sheep are left?",
+        stream=True,
+        api_key="fake-key",
+        extra_body={"stream_options": stream_options},
+    )
+    completed: Final = [event async for event in stream if event.type == "response.completed"]
+
+    usage: Final = completed[-1].response.usage
+    assert usage.input_tokens == _TOGETHER_USAGE["prompt_tokens"]
+    assert usage.output_tokens == _TOGETHER_USAGE["completion_tokens"]
+
+
+@pytest.mark.usefixtures(httpx_transport.__name__)
+@pytest.mark.respx(assert_all_called=True)
+async def test_a_bridged_responses_stream_keeps_the_callers_other_stream_options_keys(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(_TOGETHER_CHAT_URL).mock(side_effect=_together_stream)
+
+    stream: Final = await litellm.aresponses(
+        model="together_ai/zai-org/GLM-5.3",
+        input="How many sheep are left?",
+        stream=True,
+        api_key="fake-key",
+        extra_body={"stream_options": {"include_usage": False, "include_obfuscation": False}, "top_k": 5},
+    )
+    _ = [event async for event in stream]
+
+    sent: Final = json.loads(route.calls.last.request.read())
+    assert sent["stream_options"] == {"include_usage": True, "include_obfuscation": False}
+    assert sent["top_k"] == 5
