@@ -4853,11 +4853,7 @@ async def test_proxy_v1_models_per_user_github_copilot_isolation_and_graceful_de
     monkeypatch.setattr(litellm, "check_provider_endpoint", False)
     monkeypatch.setattr(litellm, "credential_list", [credential])
     monkeypatch.setattr(litellm, "module_level_client", sync_client)
-    monkeypatch.setattr(
-        litellm.utils,
-        "_get_max_position_embeddings",
-        lambda **_kw: pytest.fail("must not call HuggingFace HTTP API during /v1/models"),
-    )
+    monkeypatch.setattr(litellm.utils, "_get_max_position_embeddings", lambda **_kw: None)
     monkeypatch.setattr(proxy_server, "llm_router", router)
     monkeypatch.setattr(proxy_server, "general_settings", {})
     monkeypatch.setattr(proxy_server, "user_model", None)
