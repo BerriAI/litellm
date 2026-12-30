@@ -12,7 +12,6 @@ from itertools import accumulate, chain, repeat
 from logging import Logger
 from types import MappingProxyType
 from typing import (
-    Annotated,
     Any,
     Final,
     Literal,
@@ -23,7 +22,7 @@ from typing import (
 )
 
 from fastapi import HTTPException, Request, status
-from pydantic import BaseModel, BeforeValidator, ConfigDict, PositiveInt, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, PositiveInt, TypeAdapter, ValidationError
 
 import litellm
 from litellm import Router, constants, provider_list
@@ -63,6 +62,7 @@ from litellm.llms.sap.credentials import (
     reject_credential_document_naming_server_files,
 )
 from litellm.proxy._types import *
+from litellm.proxy.auth.general_allowlists import configured_allowlist
 from litellm.proxy.auth.route_checks import GEMINI_V1_ACTION_ROUTE, RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import (
     ResolvedModelTarget,
@@ -345,7 +345,7 @@ def enforce_request_key_ip_allowlist(allowed_ips: Sequence[str] | None, request:
 
 
 def _check_valid_ip(
-    allowed_ips: list[str] | None,
+    allowed_ips: Sequence[str] | None,
     request: Request,
     use_x_forwarded_for: bool | None = False,
 ) -> tuple[bool, str | None]:
@@ -368,6 +368,10 @@ def _check_valid_ip(
     except ValueError:
         return False, client_ip
     return any(_is_address_in_entry(client_address, entry) for entry in allowed_ips), client_ip
+
+
+def _configured_allowed_ips(configured: object) -> tuple[str, ...] | None:
+    return None if configured is None else configured_allowlist("allowed_ips", configured)
 
 
 def check_complete_credentials(request_body: dict) -> bool:
@@ -2116,7 +2120,7 @@ async def pre_db_read_auth_checks(
 
     # Check 3. Check if IP address is allowed
     is_valid_ip, passed_in_ip = _check_valid_ip(
-        allowed_ips=general_settings.get("allowed_ips", None),
+        allowed_ips=_configured_allowed_ips(general_settings.get("allowed_ips")),
         use_x_forwarded_for=general_settings.get("use_x_forwarded_for", False),
         request=request,
     )
@@ -2139,44 +2143,6 @@ def require_proxy_allowed_route(route: str) -> None:
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Access forbidden: Route {route} not allowed",
         )
-
-
-def _bytearray_to_none(entry: object) -> object:
-    return None if isinstance(entry, bytearray) else entry
-
-
-_PUBLIC_ROUTES: Final = TypeAdapter(tuple[Annotated[str, BeforeValidator(_bytearray_to_none)], ...])
-
-
-@cache
-def _warn_public_routes_ignored(configured: str) -> None:
-    verbose_proxy_logger.warning(
-        "general_settings.public_routes must be a list of route strings, so %s makes no route public",
-        configured,
-    )
-
-
-def _is_route_collection(configured: object) -> bool:
-    return isinstance(configured, (Sequence, set, frozenset)) and not isinstance(configured, (str, bytes, bytearray))
-
-
-def _public_route_list(configured: object) -> tuple[str, ...] | None:
-    if not _is_route_collection(configured):
-        return None
-    try:
-        return _PUBLIC_ROUTES.validate_python(configured)
-    except ValidationError:
-        return None
-
-
-def _configured_public_routes(configured: object) -> tuple[str, ...]:
-    if not configured:
-        return ()
-    routes: Final = _public_route_list(configured)
-    if routes is None:
-        _warn_public_routes_ignored(repr(configured))
-        return ()
-    return routes
 
 
 def route_in_additonal_public_routes(current_route: str):
@@ -2209,7 +2175,7 @@ def route_in_additonal_public_routes(current_route: str):
             return False
 
         routes_defined: Final = RouteChecks.grants_reaching_route(
-            current_route, _configured_public_routes(general_settings.get("public_routes"))
+            current_route, configured_allowlist("public_routes", general_settings.get("public_routes"))
         )
 
         # Check exact match first

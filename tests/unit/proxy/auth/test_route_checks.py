@@ -3241,6 +3241,34 @@ def test_route_in_additional_public_routes_keeps_models_grants_off_gemini_v1(pub
         assert route_in_additonal_public_routes(route) is expected
 
 
+@pytest.mark.parametrize(
+    "allowed_routes",
+    ["/v1/chat/completions", None, ["/v1/chat/completions", 5], {"/v1/chat/completions": True}],
+    ids=["plain_string", "no_value", "list_with_non_string_entry", "mapping"],
+)
+@pytest.mark.parametrize("route", ["/v1/chat/completions", "/chat/completions", "/completions", "/"])
+def test_is_allowed_on_proxy_allows_nothing_when_allowed_routes_is_not_a_list_of_strings(
+    allowed_routes: object, route: str
+) -> None:
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"allowed_routes": allowed_routes}),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+    ):
+        assert RouteChecks.is_allowed_on_proxy(route) is False
+
+
+@pytest.mark.parametrize(
+    "route,allowed",
+    [("/v1/chat/completions", True), ("/chat/completions", False), ("/completions", False), ("/", False)],
+)
+def test_is_allowed_on_proxy_allows_only_the_listed_route(route: str, allowed: bool) -> None:
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"allowed_routes": ["/v1/chat/completions"]}),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+    ):
+        assert RouteChecks.is_allowed_on_proxy(route) is allowed
+
+
 def test_route_in_additional_public_routes_exact_match():
     """
     Test that route_in_additonal_public_routes supports exact matches.
@@ -3295,7 +3323,7 @@ def test_route_in_additional_public_routes_warns_once_about_a_malformed_value(
 
     warnings: Final = [record for record in caplog.records if repr(malformed) in record.getMessage()]
     assert len(warnings) == 1
-    assert "must be a list of route strings" in warnings[0].getMessage()
+    assert "general_settings.public_routes must be a list of strings" in warnings[0].getMessage()
 
 
 @pytest.mark.parametrize("general_settings", [{}, {"public_routes": None}, {"public_routes": ["/models*"]}])
