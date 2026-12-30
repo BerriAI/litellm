@@ -405,19 +405,20 @@ def _path_root_start(text: str, hint: re.Match[str]) -> int:
             return hint.start() - 1
 
 
-def _merged_spans(spans: Sequence[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
-    if not spans:
-        return ()
-    reach: Final = tuple(itertools.accumulate((end for _, end in spans), max))
-    firsts: Final = tuple(index for index, (start, _) in enumerate(spans) if index == 0 or start >= reach[index - 1])
-    lasts: Final = (*(index - 1 for index in firsts[1:]), len(spans) - 1)
-    return tuple((spans[first][0], reach[last]) for first, last in zip(firsts, lasts, strict=True))
+def _next_path_state(
+    text: str, state: tuple[int, tuple[int, int] | None], root: int
+) -> tuple[int, tuple[int, int] | None]:
+    covered_to, _ = state
+    path: Final = None if root < covered_to else WINDOWS_PATH.match(text, root)
+    if path is None:
+        return covered_to, None
+    return path.end(), path.span() if _is_unambiguous_path(path) else None
 
 
 def _windows_path_spans(text: str) -> tuple[tuple[int, int], ...]:
     roots: Final = frozenset(map(partial(_path_root_start, text), WINDOWS_PATH_HINT.finditer(text))) - frozenset((-1,))
-    paths: Final = (WINDOWS_PATH.match(text, root) for root in sorted(roots))
-    return _merged_spans(tuple(path.span() for path in paths if path is not None and _is_unambiguous_path(path)))
+    states: Final = itertools.accumulate(sorted(roots), partial(_next_path_state, text), initial=(0, None))
+    return tuple(span for _, span in states if span is not None)
 
 
 def _with_spans_as_written(text: str, unescaped: str, spans: Sequence[tuple[int, int]]) -> str:

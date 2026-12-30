@@ -12,6 +12,7 @@ import importlib
 import json
 import os
 import re
+import time
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final, Literal
@@ -2254,3 +2255,17 @@ async def test_value_right_after_an_escaped_line_break_that_follows_a_windows_fo
     )
 
     assert result["texts"] == ["Records:\\nC:\\exports\\data\\n[US_SSN_REDACTED]\\nend"]
+
+
+@pytest.mark.parametrize("separator", ["\\", "\\\\"])
+@pytest.mark.asyncio
+async def test_keyword_scan_stays_fast_on_a_long_chain_of_windows_variable_paths(separator: str) -> None:
+    text: Final = "Notes:\\n " + f"%APPDATA%{separator}-" * 2500
+    started: Final = time.perf_counter()
+    result: Final = await _gender_filter().apply_guardrail(
+        inputs={"texts": [text]}, request_data={"metadata": {}}, input_type="request"
+    )
+    elapsed: Final = time.perf_counter() - started
+
+    assert result["texts"] == [text]
+    assert elapsed < 1.0
