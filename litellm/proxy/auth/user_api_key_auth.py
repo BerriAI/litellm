@@ -151,6 +151,7 @@ from litellm.proxy.auth.auth_utils import (
     request_fallback_model_names,
     request_fields_for_body_check,
     route_in_additonal_public_routes,
+    router_settings_fallback_model_names,
 )
 from litellm.proxy.auth.customer_hierarchy_auth import (
     CustomerBudgetExceededError,
@@ -529,19 +530,17 @@ async def body_check_served_models(
         else None,
     )
     group_alias: Final = router_settings.get("model_group_alias")
-    served: Final = (
-        request_served_model(name, valid_token, group_alias, llm_router)
-        for name in selected
-        if isinstance(name, str) and name
-    )
+    selected_names: Final = tuple(name for name in selected if isinstance(name, str) and name)
+    served: Final = (request_served_model(name, valid_token, group_alias, llm_router) for name in selected_names)
     served_by_handler: Final = _handler_served_models(dispatch, general_settings, cli_model, valid_token, group_alias)
+    models: Final = tuple(dict.fromkeys((*served, *served_by_handler)))
     return BodyCheckServedModels(
-        models=tuple(dict.fromkeys((*served, *served_by_handler))),
+        models=models,
         fallback_models=tuple(
             dict.fromkeys(
                 (
                     *request_fallback_model_names(request_data),
-                    *request_fallback_model_names(MappingProxyType({"router_settings_override": router_settings})),
+                    *router_settings_fallback_model_names(router_settings, (*selected_names, *models)),
                 )
             )
         ),

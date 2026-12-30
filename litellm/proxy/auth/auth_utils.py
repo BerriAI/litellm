@@ -522,11 +522,9 @@ _AWS_CREDENTIAL_READING_PROVIDERS: Final[frozenset[str]] = frozenset(
         LlmProviders.STRANDS_DECIDER.value,
     )
 )
-_REQUEST_FORWARDING_PROVIDERS: Final[frozenset[str]] = frozenset((LlmProviders.AUTO_ROUTER.value,))
-_AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS: Final = (
-    _AWS_CREDENTIAL_READING_PROVIDERS | _REQUEST_FORWARDING_PROVIDERS
+_AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS: Final = _AWS_CREDENTIAL_READING_PROVIDERS | frozenset(
+    (LlmProviders.AUTO_ROUTER.value,)
 )
-_VERTEX_TARGET_READING_OR_FORWARDING_PROVIDERS: Final = _VERTEX_TARGET_READING_PROVIDERS | _REQUEST_FORWARDING_PROVIDERS
 
 
 def _is_prompt_management_prefix(prefix: str) -> bool:
@@ -1115,7 +1113,7 @@ def _resolve_opt_in_groups(
         vertex_target=tuple(
             group
             for group in dict.fromkeys((*every, *served))
-            if _model_group_reads(_VERTEX_TARGET_READING_OR_FORWARDING_PROVIDERS, group, llm_router, team_id)
+            if _model_group_reads(_VERTEX_TARGET_READING_PROVIDERS, group, llm_router, team_id)
         ),
         aws=tuple(group for group in served if _model_group_reads_aws(group, llm_router, team_id, unresolved))
         if aws_fields_reach_provider
@@ -1430,6 +1428,45 @@ def router_fallback_model_names(
 
 def model_name_holds_a_newline(name: object) -> bool:
     return isinstance(name, str) and "\n" in name
+
+
+def _keyed_fallback_targets(value: object, sources: frozenset[str]) -> Iterator[str | Mapping[str, object]]:
+    if not isinstance(value, list):
+        return
+    for entry in value:
+        if not (isinstance(entry, Mapping) and entry and all(isinstance(targets, list) for targets in entry.values())):
+            yield from _iter_fallback_targets([entry], 0)
+            continue
+        for primary, targets in entry.items():
+            if primary in sources or primary == "*":
+                yield from _iter_fallback_targets(targets, 0)
+
+
+def _router_settings_fallback_hop(
+    frontier_and_reached: tuple[frozenset[str], frozenset[str]], router_settings: Mapping[str, object]
+) -> tuple[frozenset[str], frozenset[str]]:
+    frontier, reached = frontier_and_reached
+    targets: Final = chain.from_iterable(
+        _keyed_fallback_targets(router_settings.get(field), frontier) for field in _FALLBACK_FIELDS
+    )
+    next_hop: Final = (
+        frozenset(name for target in targets if (name := fallback_target_model_name(target)) is not None) - reached
+    )
+    return next_hop, reached | next_hop
+
+
+def router_settings_fallback_model_names(
+    router_settings: Mapping[str, object], models: tuple[str, ...]
+) -> tuple[str, ...]:
+    defaults: Final = frozenset(
+        name
+        for target in _iter_fallback_targets(router_settings.get("default_fallbacks"), 0)
+        if (name := fallback_target_model_name(target)) is not None
+    )
+    start: Final = frozenset(models) | defaults
+    hops: Final = accumulate(repeat(router_settings), _router_settings_fallback_hop, initial=(start, start))
+    _, reached = next(hop for hop in hops if not hop[0])
+    return tuple(sorted(reached - frozenset(models)))
 
 
 def request_fallback_model_names(request_body: Mapping[str, object]) -> tuple[str, ...]:
@@ -1896,7 +1933,7 @@ def _deployment_opt_ins(deployment_params: Mapping[str, object]) -> _ClientsideA
 
 def _pinned_params_read_by(provider: str | None) -> tuple[str, ...]:
     reads_aws: Final = provider is None or provider in _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS
-    reads_vertex: Final = provider is None or provider in _VERTEX_TARGET_READING_OR_FORWARDING_PROVIDERS
+    reads_vertex: Final = provider is None or provider in _VERTEX_TARGET_READING_PROVIDERS
     return (
         *(AWS_CREDENTIAL_AND_REGION_PARAMS if reads_aws else ()),
         *(_ORDERED_VERTEX_TARGET_PARAMS if reads_vertex else ()),

@@ -3137,6 +3137,22 @@ def _pinned_and_project_opted_in_vertex_router() -> Router:
                     "configurable_clientside_auth_params": ["vertex_project"],
                 },
             },
+            {
+                "model_name": "router-not-opted-in",
+                "litellm_params": {
+                    "model": "auto_router/complexity_router/router-not-opted-in",
+                    "complexity_router_default_model": "pinned",
+                    "complexity_router_config": {"tiers": {"SIMPLE": "pinned", "MEDIUM": "pinned"}},
+                },
+            },
+            {
+                "model_name": "router-to-opted-in-tier",
+                "litellm_params": {
+                    "model": "auto_router/complexity_router/router-to-opted-in-tier",
+                    "complexity_router_default_model": "project-opted-in",
+                    "complexity_router_config": {"tiers": {"SIMPLE": "project-opted-in", "MEDIUM": "project-opted-in"}},
+                },
+            },
             {"model_name": "openai-down", "litellm_params": {"model": "openai/gpt-5.6", "api_key": "configured"}},
         ],
         fallbacks=[{"openai-down": ["pinned"]}],
@@ -3190,6 +3206,22 @@ def _pinned_and_project_opted_in_vertex_router() -> Router:
             {"caller_pinned_fields": ("vertex_project",)},
             "configured-project",
             id="proxy-opted-in-strategy-router-to-pinned-tier",
+        ),
+        pytest.param(
+            "router-not-opted-in",
+            _proxy_caller_metadata(),
+            {},
+            {"caller_pinned_fields": ("vertex_project",)},
+            "configured-project",
+            id="proxy-strategy-router-to-pinned-tier",
+        ),
+        pytest.param(
+            "router-to-opted-in-tier",
+            _proxy_caller_metadata(),
+            {},
+            {"caller_pinned_fields": ("vertex_project",)},
+            "caller-project",
+            id="proxy-strategy-router-to-opted-in-tier",
         ),
     ),
 )

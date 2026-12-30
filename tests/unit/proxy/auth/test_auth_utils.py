@@ -56,6 +56,7 @@ from litellm.proxy.auth.auth_utils import (
     normalize_request_route,
     pre_db_read_auth_checks,
     refusals_fail_authentication,
+    router_settings_fallback_model_names,
     warn_once_if_custom_auth_skips_common_checks,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
@@ -9344,7 +9345,7 @@ def test_is_request_body_safe_does_not_judge_the_deployment_params_an_admin_stor
     )
 
 
-def _no_vertex_pinned_vertex_and_strategy_router(router_opt_ins: tuple[str, ...] = ()) -> Router:
+def _no_vertex_pinned_vertex_and_strategy_router() -> Router:
     return Router(
         model_list=[
             {"model_name": "no-vertex", "litellm_params": {"model": "openai/gpt-5.6", "api_key": "configured"}},
@@ -9362,7 +9363,6 @@ def _no_vertex_pinned_vertex_and_strategy_router(router_opt_ins: tuple[str, ...]
                     "model": "auto_router/complexity_router/smart-router",
                     "complexity_router_default_model": "pinned-vertex",
                     "complexity_router_config": {"tiers": {"SIMPLE": "pinned-vertex"}},
-                    "configurable_clientside_auth_params": list(router_opt_ins),
                 },
             },
         ]
@@ -9398,18 +9398,37 @@ def test_after_the_key_lookup_vertex_fields_are_checked_against_every_served_mod
 
 
 @pytest.mark.parametrize("param", _VERTEX_TARGET_PARAMS)
-def test_a_strategy_router_group_needs_an_opt_in_before_it_forwards_vertex_fields(param: str) -> None:
+def test_a_strategy_router_group_leaves_vertex_fields_to_the_tier_it_picks(param: str) -> None:
     check: Final = partial(
         is_request_body_safe,
         request_body={"model": "smart-router", param: "caller-chosen"},
         general_settings={},
+        llm_router=_no_vertex_pinned_vertex_and_strategy_router(),
         model="smart-router",
     )
-    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
-        check(llm_router=_no_vertex_pinned_vertex_and_strategy_router())
-    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
-        check(llm_router=_no_vertex_pinned_vertex_and_strategy_router(), served_models=("smart-router",))
-    assert check(llm_router=_no_vertex_pinned_vertex_and_strategy_router((param,))) is True
+    assert check() is True
+    assert check(served_models=("smart-router",)) is True
+
+
+@pytest.mark.parametrize(
+    "router_settings, expected",
+    [
+        ({"fallbacks": [{"requested": ["first"]}, {"first": ["second"]}]}, ("first", "second")),
+        ({"fallbacks": [{"another-model": ["pinned"]}]}, ()),
+        ({"fallbacks": [{"*": ["generic"]}]}, ("generic",)),
+        ({"context_window_fallbacks": [{"requested": ["bigger"]}]}, ("bigger",)),
+        ({"content_policy_fallbacks": [{"requested": ["safer"]}]}, ("safer",)),
+        (
+            {"default_fallbacks": ["default"], "fallbacks": [{"default": ["after-default"]}]},
+            ("after-default", "default"),
+        ),
+    ],
+    ids=["chained", "another_models_fallback", "generic", "context_window", "content_policy", "default_fallbacks"],
+)
+def test_router_settings_fallbacks_count_only_what_the_requested_model_can_reach(
+    router_settings: dict[str, object], expected: tuple[str, ...]
+) -> None:
+    assert router_settings_fallback_model_names(router_settings, ("requested",)) == expected
 
 
 @pytest.mark.parametrize("param", _VERTEX_TARGET_PARAMS)

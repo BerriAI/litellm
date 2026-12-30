@@ -14186,7 +14186,9 @@ async def test_only_a_proxy_admin_may_name_a_stored_credential_in_a_request_body
         ({"router_settings": {"fallbacks": [{"no-vertex": ["pinned-vertex"]}]}}, "no-vertex", False),
         ({"router_settings": {"model_group_alias": {"no-vertex": "pinned-vertex"}}}, "no-vertex", False),
         ({"router_settings": {"fallbacks": [{"no-vertex": ["opted-in-vertex"]}]}}, "no-vertex", True),
-        ({}, "smart-router", False),
+        ({"router_settings": {"fallbacks": [{"no-vertex": ["pinned-vertex"]}]}}, "opted-in-vertex", True),
+        ({"router_settings": {"fallbacks": [{"*": ["pinned-vertex"]}]}}, "opted-in-vertex", False),
+        ({}, "smart-router", True),
     ],
     ids=[
         "plain_group",
@@ -14194,7 +14196,9 @@ async def test_only_a_proxy_admin_may_name_a_stored_credential_in_a_request_body
         "router_settings_fallback_to_pinned_vertex",
         "router_settings_alias_to_pinned_vertex",
         "router_settings_fallback_to_opted_in_vertex",
-        "strategy_router_to_pinned_vertex",
+        "another_models_router_settings_fallback_to_pinned_vertex",
+        "router_settings_generic_fallback_to_pinned_vertex",
+        "strategy_router_leaves_the_field_to_its_tiers",
     ],
 )
 async def test_body_vertex_fields_are_checked_against_every_model_the_key_can_be_served_by(
