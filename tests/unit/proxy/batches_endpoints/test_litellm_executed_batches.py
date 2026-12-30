@@ -1237,6 +1237,7 @@ async def run_rows_through_a_router(
     endpoint: BatchEndpoint = "/v1/responses",
     user: UserAPIKeyAuth | None = None,
     general_settings: Mapping[str, object] = MappingProxyType({}),
+    proxy_config: ProxyConfig | None = None,
 ) -> RoutedRows:
     upstream_endpoint: Final = UPSTREAM_ENDPOINTS[endpoint]
     router: Final = Router(
@@ -1256,7 +1257,9 @@ async def run_rows_through_a_router(
         {"custom_id": f"row-{number}", "method": "POST", "url": endpoint, "body": body}
         for number, body in enumerate(bodies, start=1)
     )
-    harness: Final = make_runner(content=jsonl(*lines), user=user, general_settings=general_settings)
+    harness: Final = make_runner(
+        content=jsonl(*lines), user=user, general_settings=general_settings, proxy_config=proxy_config
+    )
     getattr(harness.router, upstream_endpoint.router_method).side_effect = getattr(
         router, upstream_endpoint.router_method
     )
@@ -1590,9 +1593,13 @@ async def test_a_no_log_row_reaches_the_router_without_an_opt_out_even_when_the_
     assert (as_str_mapping(claimed.get("headers")) or {}) == {}
 
 
-def logging_that_redacts() -> list[dict[str, object]]:
+def logging_settings(turn_off_message_logging: str) -> list[dict[str, object]]:
     return [
-        {"callback_name": "langfuse", "callback_type": "failure", "callback_vars": {"turn_off_message_logging": "true"}}
+        {
+            "callback_name": "langfuse",
+            "callback_type": "failure",
+            "callback_vars": {"turn_off_message_logging": turn_off_message_logging},
+        }
     ]
 
 
@@ -1605,7 +1612,7 @@ async def test_rows_log_redacted_when_the_key_or_team_logging_settings_turn_reda
     monkeypatch.setattr(litellm, "callbacks", [call_log])
     monkeypatch.setattr(litellm, "turn_off_message_logging", False)
     user: Final = UserAPIKeyAuth.model_validate(
-        {"api_key": "batch-key", "team_id": "team-1", settings_owner: {"logging": logging_that_redacts()}}
+        {"api_key": "batch-key", "team_id": "team-1", settings_owner: {"logging": logging_settings("true")}}
     )
 
     rows: Final = await run_rows_through_a_router((prompt_body(endpoint, "private prompt"),), call_log, endpoint, user)
@@ -1631,7 +1638,7 @@ async def test_team_logging_redaction_wins_over_a_row_opt_out_even_for_a_key_all
         api_key="batch-key",
         team_id="team-1",
         metadata={"allow_client_message_redaction_opt_out": True},
-        team_metadata={"logging": logging_that_redacts()},
+        team_metadata={"logging": logging_settings("true")},
     )
 
     rows: Final = await run_rows_through_a_router(bodies, call_log, endpoint, user, ALLOW_CLIENT_SIDE_CREDENTIALS)
@@ -1666,17 +1673,68 @@ class UnreadableTeamConfig(ProxyConfig):
         raise RuntimeError("the team settings store is unreachable")
 
 
-async def test_a_row_whose_logging_settings_cannot_load_fails_before_reaching_the_provider() -> None:
-    harness: Final = make_runner(
-        content=jsonl(chat_row("row-1", "hi")),
-        user=UserAPIKeyAuth(api_key="batch-key", team_id="team-1"),
+async def test_a_row_whose_logging_settings_cannot_load_still_runs_and_logs_redacted(
+    httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call_log: Final = CallLog()
+    monkeypatch.setattr(litellm, "callbacks", [call_log])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+
+    rows: Final = await run_rows_through_a_router(
+        (prompt_body(CHAT_ENDPOINT, "private prompt"),),
+        call_log,
+        CHAT_ENDPOINT,
+        UserAPIKeyAuth(api_key="batch-key", team_id="team-1"),
         proxy_config=UnreadableTeamConfig(),
+    )
+
+    response: Final = as_str_mapping(rows.harness.uploads.calls[0].lines()["row-1"]["response"]) or {}
+    choices: Final = as_object_list((as_str_mapping(response.get("body")) or {}).get("choices")) or ()
+    answer: Final = as_str_mapping((as_str_mapping(choices[0]) or {}).get("message")) or {}
+    assert rows.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert answer.get("content") == "ok"
+    assert rows.logged_message_contents() == [REDACTED_BY_LITELLM]
+
+
+class CountingTeamConfig(ProxyConfig):
+    def __init__(self) -> None:
+        super().__init__()
+        self.team_config_loads = 0
+
+    def load_team_config(self, team_id: str) -> dict[str, object]:
+        self.team_config_loads += 1
+        return {}
+
+
+async def test_a_team_keys_batch_loads_the_team_logging_settings_once_for_all_its_rows() -> None:
+    team_config: Final = CountingTeamConfig()
+    harness: Final = make_runner(
+        content=jsonl(*(chat_row(f"row-{n}", f"hi {n}") for n in range(3))),
+        user=UserAPIKeyAuth(api_key="batch-key", team_id="team-1"),
+        proxy_config=team_config,
     )
 
     _, finished = await harness.create_and_finish()
 
-    assert finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
-    assert harness.router.acompletion.await_count == 0
+    assert finished.request_counts == BatchRequestCounts(completed=3, failed=0, total=3)
+    assert team_config.team_config_loads == 1
+
+
+async def test_rows_log_the_prompt_when_the_team_logging_settings_turn_redaction_off(
+    httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call_log: Final = CallLog()
+    monkeypatch.setattr(litellm, "callbacks", [call_log])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    user: Final = UserAPIKeyAuth(
+        api_key="batch-key", team_id="team-1", team_metadata={"logging": logging_settings("false")}
+    )
+
+    rows: Final = await run_rows_through_a_router(
+        (prompt_body(CHAT_ENDPOINT, "private prompt"),), call_log, CHAT_ENDPOINT, user
+    )
+
+    assert rows.logged_message_contents() == ["private prompt"]
 
 
 async def test_responses_row_cannot_claim_another_keys_semantic_cache_scope() -> None:

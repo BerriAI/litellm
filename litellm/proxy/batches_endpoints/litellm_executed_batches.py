@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -41,9 +42,9 @@ from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
     client_pricing_fields_stripped_for,
     client_pricing_metadata_fields_stripped_for,
-    key_and_team_logging_fields,
     metadata_variable_name_for_route,
     normalized_metadata_object,
+    refused_request_logging_fields,
     without_client_message_redaction_opt_outs,
 )
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
@@ -231,6 +232,7 @@ class _BatchRun:
     user_api_key_dict: UserAPIKeyAuth
     request_tags: tuple[str, ...]
     deadline: float
+    logging_fields: Mapping[str, object]
     cache_partition: str | None = None
 
 
@@ -590,6 +592,9 @@ class LiteLLMExecutedBatchRunner:
             user_api_key_dict=user_api_key_dict,
             request_tags=tuple(request_tags or ()),
             deadline=now + self.completion_window_seconds,
+            logging_fields=refused_request_logging_fields(
+                user_api_key_dict=user_api_key_dict, proxy_config=self.proxy_config
+            ),
             cache_partition=cache_partition,
         )
         task: Final = asyncio.create_task(self._run(run))
@@ -750,7 +755,7 @@ class LiteLLMExecutedBatchRunner:
                 **_without_proxy_owned_metadata(body),
                 "model": run.model,
                 **self._proxy_metadata(run, body),
-                **key_and_team_logging_fields(user_api_key_dict=run.user_api_key_dict, proxy_config=self.proxy_config),
+                **{key: copy.deepcopy(value) for key, value in run.logging_fields.items()},
                 "disable_fallbacks": True,
             }
         )
