@@ -87,6 +87,7 @@ _POST_ONLY: Final = ["POST"]
 
 class _GatewaySessionData(LiteLLMBaseModel):
     user_id: str
+    original_user_id: str | None = None
     user_role: LitellmUserRoles
     models: list[str] = Field(default_factory=list)
     teams: tuple[str, ...] = ()
@@ -98,6 +99,7 @@ class _GatewayLogin:
     user_info: LiteLLM_UserTable
     team_id: str | None
     team: CliSsoTeamDetail
+    original_user_id: str | None
 
 
 class _OAuthErrorBody(LiteLLMBaseModel):
@@ -325,7 +327,9 @@ def _validate_login(flow: Mapping[str, object]) -> _GatewayLogin | _OAuthError:
         user_role=session_data.user_role.value,
         models=session_data.models,
     )
-    return _GatewayLogin(user_info=user_info, team_id=team_id, team=selected_team)
+    return _GatewayLogin(
+        user_info=user_info, team_id=team_id, team=selected_team, original_user_id=session_data.original_user_id
+    )
 
 
 async def _verify_default_team_membership(login: _GatewayLogin, default_team_id: object) -> _GatewayLogin | _OAuthError:
@@ -345,7 +349,9 @@ async def _verify_default_team_membership(login: _GatewayLogin, default_team_id:
         return _OAuthError(
             status_code=400, error="invalid_grant", description=cli_sso_default_team_access_message(default_team_id)
         )
-    return _GatewayLogin(user_info=login.user_info, team_id=default_team_id, team=team)
+    return _GatewayLogin(
+        user_info=login.user_info, team_id=default_team_id, team=team, original_user_id=login.original_user_id
+    )
 
 
 def _mint_access_token(login: _GatewayLogin) -> str:
@@ -358,6 +364,7 @@ def _mint_access_token(login: _GatewayLogin) -> str:
         team_models=login.team.team_models,
         team_model_aliases=login.team.team_model_aliases,
         max_budget=None,
+        original_user_id=login.original_user_id,
     )
 
 
@@ -383,7 +390,11 @@ def _renewable_credential(login: _GatewayLogin, signing: SessionSigning) -> Resp
             team_id=login.team_id,
         ),
         SessionPrincipal(
-            user_id=user_id, client_id=CLAUDE_CODE_CLIENT_ID, audience=PROXY_API_AUDIENCE, team_id=login.team_id
+            user_id=user_id,
+            client_id=CLAUDE_CODE_CLIENT_ID,
+            audience=PROXY_API_AUDIENCE,
+            team_id=login.team_id,
+            original_user_id=login.original_user_id,
         ),
         signing,
     )

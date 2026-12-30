@@ -40,7 +40,12 @@ from litellm.proxy._types import (
 from litellm.proxy.agent_endpoints.identity import has_legacy_identity
 from litellm.proxy.agent_endpoints.identity_store import AgentIdentityStore, resolve_managed_agent
 from litellm.proxy.agent_endpoints.managed_identity import raise_identity_failure
-from litellm.proxy.agent_endpoints.okta_identity import OktaAgents, okta_issuers, stamped_agent_context
+from litellm.proxy.agent_endpoints.okta_identity import (
+    DelegatedPerson,
+    OktaAgents,
+    okta_issuers,
+    stamped_agent_context,
+)
 from litellm.proxy.auth.auth_checks import (
     ExperimentalUIJWTToken,
     TeamNotFoundError,
@@ -828,7 +833,7 @@ class PythonAuthHost:
             okta=OktaAgents(okta_issuers(self.litellm_jwtauth), self.okta_person),
         )
 
-    async def okta_person(self, claims: Mapping[str, object], /) -> str | AgentIdentityFailure | None:
+    async def okta_person(self, claims: Mapping[str, object], /) -> DelegatedPerson | AgentIdentityFailure | None:
         reading: Final = claims_reading(claims, self.litellm_jwtauth)
         if reading.valid_user_email is False:
             return AgentIdentityFailure(message="The delegated person's email domain is not allowed")
@@ -836,6 +841,7 @@ class PythonAuthHost:
         if not user_id:
             return NO_PERSON
         sent_user_id: Final = jwt_claims(dict(claims), self.litellm_jwtauth).effective_user_id
+        sent_as: Final = None if sent_user_id == user_id else sent_user_id
         forget_missing_user(user_id)
         try:
             resolved: Final = await self.resolve_user_identity(
@@ -845,7 +851,7 @@ class PythonAuthHost:
                 False,
                 None,
                 read_email_verified(claims.get("email_verified")),
-                None if sent_user_id == user_id else sent_user_id,
+                sent_as,
             )
         except (
             *DB_CONNECTION_ERROR_TYPES,
@@ -866,7 +872,7 @@ class PythonAuthHost:
             return NO_PERSON
         if deactivated(resolved[0]):
             return AgentIdentityFailure(message="The delegated person has been deactivated")
-        return resolved[0].user_id
+        return DelegatedPerson(resolved[0].user_id, sent_as)
 
     async def record_agent_authentication(self, agent: ManagedAgentContext) -> AgentIdentityFailure | None:
         return await AgentIdentityStore.from_client(self.prisma_client).record_authentication(agent)

@@ -163,7 +163,8 @@ def jwt_result(identity: RustIdentity.Jwt, token: str | None) -> JWTAuthBuilderR
         team_id=identity.team_id,
         team_object=identity.team,
         user_id=identity.user_id,
-        original_user_id=identity.original_user_id,
+        original_user_id=identity.original_user_id
+        or (None if identity.managed_agent is None else identity.managed_agent.original_user_id),
         user_email=identity.user_email,
         user_object=identity.user,
         org_id=identity.org_id,

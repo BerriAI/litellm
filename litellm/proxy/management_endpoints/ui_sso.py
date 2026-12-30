@@ -3117,6 +3117,7 @@ async def _complete_cli_sso_callback_session(
         key=key,
         flow=flow,
         user_id=resolved_user_id,
+        original_user_id=None if user_id is None else _strip_rule_user_id(user_id).original_user_id,
         user_role=user_info.user_role,
         models=_CLI_SSO_USER_MODELS_ADAPTER.validate_python(user_info.models),
         user_email=user_email,
@@ -3217,6 +3218,7 @@ def _store_cli_sso_session(
     attribution_metadata: Mapping[str, object],
     cli_sso_session_cache: DualCache,
     prefill_user_code: str | None,
+    original_user_id: str | None = None,
 ) -> HTMLResponse:
     team_choice_flow: Final = _CliSsoTeamChoiceFlow.model_validate(flow)
     default_team_id: Final = team_choice_flow.default_team_id
@@ -3236,6 +3238,7 @@ def _store_cli_sso_session(
             **flow,
             "session_data": {
                 "user_id": user_id,
+                "original_user_id": original_user_id,
                 "user_role": user_role or LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
                 "models": models,
                 "user_email": user_email,
@@ -3442,6 +3445,7 @@ async def cli_poll_key(
                 models=session_data.get("models", []),
             )
 
+            sent_as: Final = _CLI_SSO_FLOW_JSON_ADAPTER.validate_python(flow["session_data"]).get("original_user_id")
             jwt_token: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(
                 user_info=user_info,
                 team_id=team_id,
@@ -3449,6 +3453,7 @@ async def cli_poll_key(
                 team_models=selected_team.team_models,
                 team_model_aliases=selected_team.team_model_aliases,
                 max_budget=None,
+                original_user_id=sent_as if isinstance(sent_as, str) else None,
             )
 
             # Delete cache entry (single-use)
@@ -4663,6 +4668,11 @@ class SSOAuthenticationHandler:
             max_budget=user_defined_values["max_budget"],
             budget_duration=user_defined_values["budget_duration"],
             table_name="key",
+            actor=(
+                UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+                if user_info is not None and user_info.user_id == user_defined_values["user_id"]
+                else None
+            ),
         )
 
         key = response["token"]

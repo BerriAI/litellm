@@ -25,6 +25,7 @@ from litellm.models.team import LiteLLM_TeamTableCachedObj, Member
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_JWTAuth, LiteLLM_TeamTable
+from litellm.proxy.agent_endpoints.okta_identity import DelegatedPerson
 from litellm.proxy.auth import core
 from litellm.proxy.auth import denial as auth_denial
 from litellm.proxy.auth import jwt as proxy_jwt
@@ -211,7 +212,7 @@ async def test_an_okta_agents_delegated_person_resolves_to_the_user_its_claims_n
 
     person: Final = await _host(prisma_client=MagicMock(spec=PrismaClient)).okta_person({"sub": "person-1"})
 
-    assert person == "person-1"
+    assert person == DelegatedPerson("person-1", None)
 
 
 @pytest.mark.parametrize(
@@ -220,11 +221,14 @@ async def test_an_okta_agents_delegated_person_resolves_to_the_user_its_claims_n
         pytest.param(
             "ok1_example",
             {"user_id": "u-ok1", "sso_user_id": "ok1_example", "user_role": "internal_user"},
-            "u-ok1",
+            DelegatedPerson("u-ok1", "ok1_example"),
             id="sso id linked as sent",
         ),
         pytest.param(
-            "ok2_example", {"user_id": "ok2", "user_role": "internal_user"}, "ok2", id="plain row for the mapped id"
+            "ok2_example",
+            {"user_id": "ok2", "user_role": "internal_user"},
+            DelegatedPerson("ok2", "ok2_example"),
+            id="plain row for the mapped id",
         ),
         pytest.param(
             "ok3_example",
@@ -240,7 +244,7 @@ async def test_an_okta_agents_delegated_person_reaches_the_user_its_id_was_linke
     rust_auth_stores: RustAuthStores,
     sub: str,
     stored: dict[str, str],
-    person: str | AgentIdentityFailure,
+    person: DelegatedPerson | AgentIdentityFailure,
 ) -> None:
     loaded: Final = proxy_server.ProxyConfig()
     loaded._load_yaml_settings_stores({"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}]}})

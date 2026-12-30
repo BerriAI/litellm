@@ -20,11 +20,12 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth import auth_checks
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_builder
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.types.agents import AgentResponse
 from litellm.types.proxy.agent_identity import AgentExecutionMode, AgentIdentityBinding
 from tests.unit.proxy._prisma import prisma_with_empty_config
-from tests.unit.proxy.rust_auth_stores import RustAuthStores, install_rust_auth_stores
+from tests.unit.proxy.rust_auth_stores import RustAuthStores, SignInUserStore, install_rust_auth_stores
 
 ORG: Final = "acme"
 CUSTOM: Final = "https://acme.okta.example/oauth2/aus1agents"
@@ -518,6 +519,39 @@ async def test_row_08_person_token_without_a_delegated_binding_keeps_todays_plai
 
     assert await gateway.outcome(SIGN_IN) == today
     assert today[0] == "admitted" and today[1] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sub", "stored", "expected"),
+    [
+        pytest.param("maria_example", ("u-maria", "maria_example"), ("u-maria", "maria_example"), id="linked_as_sent"),
+        pytest.param("maria_example", ("maria", None), ("maria", "maria_example"), id="row_for_the_mapped_id"),
+        pytest.param("maria", ("maria", None), ("maria", None), id="id_no_rule_changes"),
+    ],
+)
+async def test_a_delegated_person_the_strip_rule_mapped_is_logged_as_the_id_the_token_sent(
+    gateway: Gateway,
+    monkeypatch: pytest.MonkeyPatch,
+    sub: str,
+    stored: tuple[str, str | None],
+    expected: tuple[str, str | None],
+) -> None:
+    rule: Final = {"strip_user_id_affixes": [{"suffix": "_example"}]}
+    loaded: Final = proxy_server.ProxyConfig()
+    loaded._load_yaml_settings_stores({"general_settings": rule})
+    monkeypatch.setattr(proxy_server, "proxy_config", loaded)
+    monkeypatch.setattr(proxy_server, "general_settings", {**proxy_server.general_settings, **rule})
+    gateway.bind(okta_agent(mode="delegated"))
+    _person(gateway)
+    gateway.configure(user_id_jwt_field="sub")
+    person: Final = {**gateway.stores.user.rows[MARIA], "user_id": stored[0], "sso_user_id": stored[1]}
+    gateway.stores.user = SignInUserStore(rows={stored[0]: person})
+
+    admitted: Final = await gateway.send({**SIGN_IN, "sub": sub})
+
+    logged: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(user_api_key_dict=admitted)
+    assert (admitted.user_id, logged.get("user_api_key_original_user_id")) == expected
 
 
 @pytest.mark.asyncio

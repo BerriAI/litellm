@@ -26520,14 +26520,26 @@ _SUFFIX_RULE: Final = ({"suffix": "_corp"},)
     ),
     ids=("login_or_invite", "org_admin", "team_admin"),
 )
+@pytest.mark.parametrize(
+    ("user_id", "affix_rules", "mapped_to"),
+    (
+        ("boss_corp", _SUFFIX_RULE, "boss"),
+        ("ext-boss", ({"suffix": "_corp"}, {"prefix": "ext-"}), "boss"),
+    ),
+    ids=("suffixed_id", "id_overlapping_rules_strip_to"),
+)
 async def test_only_a_proxy_admin_can_mint_for_an_id_a_strip_rule_maps_to_another_user(
-    request_type: Literal["key", "user"], actor: UserAPIKeyAuth | None
+    request_type: Literal["key", "user"],
+    actor: UserAPIKeyAuth | None,
+    user_id: str,
+    affix_rules: Sequence[Mapping[str, str]],
+    mapped_to: str,
 ) -> None:
     with pytest.raises(HTTPException) as refused:
-        await _mint_for("boss_corp", actor, _SUFFIX_RULE, request_type)
+        await _mint_for(user_id, actor, affix_rules, request_type)
 
     assert refused.value.status_code == 403
-    assert "Use 'boss' instead" in str(refused.value.detail)
+    assert f"Use '{mapped_to}' instead" in str(refused.value.detail)
 
 
 @pytest.mark.asyncio
