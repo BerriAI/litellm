@@ -333,22 +333,32 @@ def test_flux_3_row_prices_the_lowercase_resolution_older_releases_look_up_verba
     ) == pytest.approx(expected)
 
 
-@pytest.mark.parametrize("resolution", ["2k", "2K"])
-def test_a_custom_capital_size_price_wins_over_the_rows_lowercase_one(
-    monkeypatch: pytest.MonkeyPatch, resolution: str
+@pytest.mark.parametrize(
+    ("registered_size", "resolution", "expected"),
+    [
+        ("2K", "2k", 0.2),
+        ("2K", "2K", 0.2),
+        ("2k", "2k", 0.2),
+    ],
+)
+def test_a_registered_size_price_wins_over_the_rows_other_spelling_of_that_size(
+    registered_size: str, resolution: str, expected: float
 ) -> None:
     model: Final = "blackforestlabs/flux-3/text-to-image"
-    custom_price: Final = 0.2
-    monkeypatch.setitem(
-        litellm.model_cost,
-        f"fal_ai/{model}",
-        {**litellm.model_cost[f"fal_ai/{model}"], "output_cost_per_image_2K": custom_price},
+    litellm.register_model(
+        {f"fal_ai/{model}": {f"output_cost_per_image_{registered_size}": 0.2}}, persist_across_reloads=False
     )
-    litellm.get_model_info.cache_clear()
-    assert fal_ai_passthrough_cost(model, {"resolution": resolution}) == custom_price
+    assert fal_ai_passthrough_cost(model, {"resolution": resolution}) == expected
     assert cost_calculator(
         model=f"fal_ai/{model}", image_response=_image_response(), optional_params={"resolution": resolution}
-    ) == pytest.approx(custom_price)
+    ) == pytest.approx(expected)
+
+
+def test_a_registered_lowercase_size_price_leaves_the_capital_request_on_the_rows_price() -> None:
+    model: Final = "blackforestlabs/flux-3/text-to-image"
+    row_price: Final = litellm.model_cost[f"fal_ai/{model}"]["output_cost_per_image_2K"]
+    litellm.register_model({f"fal_ai/{model}": {"output_cost_per_image_2k": 0.2}}, persist_across_reloads=False)
+    assert fal_ai_passthrough_cost(model, {"resolution": "2K"}) == row_price != 0.2
 
 
 def test_passthrough_trellis_2_without_resolution_falls_back_to_default_rate():
