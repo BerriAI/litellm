@@ -270,19 +270,12 @@ def test_spend_not_yet_written_when_a_key_is_regenerated_still_counts_against_it
         assert denied.json()["error"]["type"] == "budget_exceeded"
 
 
-def _key_hashing_after(key: str) -> str:
-    return next(
-        candidate
-        for candidate in (f"sk-{uuid.uuid4().hex}" for _ in range(200))
-        if sha256(candidate.encode()).hexdigest() > sha256(key.encode()).hexdigest()
-    )
-
-
 def test_a_key_created_with_a_value_that_was_rotated_away_keeps_its_own_spend(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
-        reused: Final = f"sk-{uuid.uuid4().hex}"
-        successor: Final = _key_hashing_after(reused)
+        reused, successor = sorted(
+            (f"sk-{uuid.uuid4().hex}", f"sk-{uuid.uuid4().hex}"), key=lambda key: sha256(key.encode()).hexdigest()
+        )
         scenario.cleanups.callback(delete_key_if_present, gateway, reused)
         scenario.cleanups.callback(delete_key_if_present, gateway, successor)
         _ = gateway.post("/key/generate", {"key": reused, "models": [model]})
