@@ -1,3 +1,4 @@
+import io
 import json
 from collections.abc import Mapping
 from pathlib import Path
@@ -181,3 +182,118 @@ def test_hips_models_are_listed_for_the_provider_and_its_wildcard() -> None:
     assert _MODEL in _HIPS_ROWS
     assert set(litellm.models_by_provider["hips"]) == _HIPS_ROWS
     assert set(get_known_models_from_wildcard("hips/*")) == _HIPS_ROWS
+
+
+@pytest.fixture
+def hips_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HIPS_API_KEY", _KEY)
+    monkeypatch.delenv("HIPS_API_BASE", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-key-that-must-not-reach-hips")
+
+
+def _png() -> io.BytesIO:
+    image: Final = io.BytesIO(b"\x89PNG\r\n\x1a\n" + b"0" * 20)
+    image.name = "a.png"
+    return image
+
+
+@pytest.mark.usefixtures("local_model_cost_map", "hips_env")
+def test_hips_embedding_goes_to_the_embeddings_route_and_is_priced_per_token() -> None:
+    model: Final = "hips/qwen3-embedding-8b"
+    reply: Final = {
+        "object": "list",
+        "model": "qwen3-embedding-8b",
+        "data": [{"object": "embedding", "index": 0, "embedding": [0.1]}],
+        "usage": {"prompt_tokens": 1000, "total_tokens": 1000},
+    }
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_DEFAULT_API_BASE}/embeddings").respond(200, json=reply)
+        response: Final = litellm.embedding(model=model, input=["a"], dimensions=256)
+
+    request: Final = route.calls.last.request
+    body: Final = json.loads(request.content)
+    assert request.headers["authorization"] == f"Bearer {_KEY}"
+    assert (body["model"], body["input"], body["dimensions"]) == ("qwen3-embedding-8b", ["a"], 256)
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        1000 * _COST_MAP_ROWS[model]["input_cost_per_token"]
+    )
+
+
+@pytest.mark.usefixtures("local_model_cost_map", "hips_env")
+def test_hips_image_generation_is_priced_per_image() -> None:
+    model: Final = "hips/flux-2-pro"
+    reply: Final = {"created": 1, "data": [{"b64_json": "aGk="}, {"b64_json": "aGk="}]}
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_DEFAULT_API_BASE}/images/generations").respond(200, json=reply)
+        response: Final = litellm.image_generation(model=model, prompt="p", n=2, size="1024x1024")
+
+    request: Final = route.calls.last.request
+    assert request.headers["authorization"] == f"Bearer {_KEY}"
+    assert json.loads(request.content) == {"model": "flux-2-pro", "prompt": "p", "n": 2, "size": "1024x1024"}
+    assert response._hidden_params["response_cost"] == pytest.approx(2 * _COST_MAP_ROWS[model]["output_cost_per_image"])
+
+
+@pytest.mark.usefixtures("local_model_cost_map", "hips_env")
+def test_hips_image_edit_sends_a_multipart_form_and_is_priced_per_image() -> None:
+    model: Final = "hips/fibo-edit"
+    reply: Final = {"created": 1, "data": [{"b64_json": "aGk="}]}
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_DEFAULT_API_BASE}/images/edits").respond(200, json=reply)
+        response: Final = litellm.image_edit(model=model, image=_png(), prompt="p")
+
+    request: Final = route.calls.last.request
+    assert request.headers["authorization"] == f"Bearer {_KEY}"
+    assert request.headers["content-type"].startswith("multipart/form-data")
+    assert b'name="model"\r\n\r\nfibo-edit' in request.content
+    assert b'name="prompt"\r\n\r\np' in request.content
+    assert response._hidden_params["response_cost"] == pytest.approx(_COST_MAP_ROWS[model]["output_cost_per_image"])
+
+
+@pytest.mark.usefixtures("hips_env")
+def test_hips_image_edit_refuses_or_drops_quality() -> None:
+    reply: Final = {"created": 1, "data": [{"b64_json": "aGk="}]}
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_DEFAULT_API_BASE}/images/edits").respond(200, json=reply)
+        with pytest.raises(litellm.UnsupportedParamsError):
+            litellm.image_edit(model="hips/fibo-edit", image=_png(), prompt="p", quality="high")
+        assert route.call_count == 0
+
+        litellm.image_edit(model="hips/fibo-edit", image=_png(), prompt="p", quality="high", drop_params=True)
+
+    assert b'name="quality"' not in route.calls.last.request.content
+
+
+@pytest.mark.usefixtures("local_model_cost_map", "hips_env")
+def test_hips_speech_is_priced_per_character() -> None:
+    model: Final = "hips/kokoro-82m"
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_DEFAULT_API_BASE}/audio/speech").respond(
+            200, content=b"ID3", headers={"content-type": "audio/mpeg"}
+        )
+        response: Final = litellm.speech(model=model, input="hello", voice="af_heart")
+
+    request: Final = route.calls.last.request
+    assert request.headers["authorization"] == f"Bearer {_KEY}"
+    assert json.loads(request.content) == {"model": "kokoro-82m", "input": "hello", "voice": "af_heart"}
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        5 * _COST_MAP_ROWS[model]["input_cost_per_character"]
+    )
+
+
+@pytest.mark.usefixtures("local_model_cost_map", "hips_env")
+def test_hips_transcription_is_priced_by_the_seconds_hips_bills() -> None:
+    model: Final = "hips/whisper-large-v3"
+    audio: Final = io.BytesIO(b"RIFF")
+    audio.name = "a.wav"
+    reply: Final = {"text": "hi", "usage": {"type": "duration", "seconds": 60}}
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_DEFAULT_API_BASE}/audio/transcriptions").respond(200, json=reply)
+        response: Final = litellm.transcription(model=model, file=audio)
+
+    request: Final = route.calls.last.request
+    assert request.headers["authorization"] == f"Bearer {_KEY}"
+    assert b'name="model"\r\n\r\nwhisper-large-v3' in request.content
+    assert response.text == "hi"
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        60 * _COST_MAP_ROWS[model]["input_cost_per_second"]
+    )

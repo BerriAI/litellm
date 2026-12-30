@@ -502,7 +502,7 @@
       "n": [1],
       "store": [false]
     },
-    "supported_endpoints": ["/v1/chat/completions"]
+    "supported_endpoints": ["/v1/chat/completions", "/v1/embeddings"]
   },
   "vispark": {
     "base_url": "https://api.lab.vispark.in/v1",
