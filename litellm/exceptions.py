@@ -483,7 +483,7 @@ class AgenticLoopRefusedError(UnprocessableEntityError):
         self, rail: str, reason: str, refused_tools: tuple[str, ...], llm_provider: str | None, model: str | None
     ) -> None:
         message: Final = (
-            f"LiteLLM ended the agentic loop before the model answered ({rail}: {reason}). "
+            f"LiteLLM ended the agentic loop before the model answered, because {reason} ({rail}). "
             f"Dropping the unanswered {', '.join(refused_tools) or 'server-side tool'} calls "
             "left no answer or client tool call to return"
         )
@@ -494,6 +494,7 @@ class AgenticLoopRefusedError(UnprocessableEntityError):
             response=httpx.Response(status_code=422, request=httpx.Request(method="POST", url="https://litellm.ai")),
         )
         self.message = f"litellm.AgenticLoopRefusedError: {message}"
+        self.type = "agentic_loop_refused"
         self.rail = rail
         self.refused_tools = refused_tools
 

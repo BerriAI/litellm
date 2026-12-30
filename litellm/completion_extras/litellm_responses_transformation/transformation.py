@@ -44,12 +44,11 @@ from litellm.integrations.anthropic_cache_control_hook import (
     routed_model_info,
     supports_openai_prompt_cache_breakpoint,
 )
-from litellm.litellm_core_utils.agentic_loop_refusal import AgenticLoopRefusal, recorded_agentic_loop_refusal
+from litellm.litellm_core_utils.agentic_loop_refusal import recorded_agentic_loop_refusal
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     parse_allowed_tools_tool_choice,
     responses_allowed_tools_tool_choice,
 )
-from litellm.litellm_core_utils.chat_completion_agentic_loop import bill_served_round_on_failure
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
@@ -350,22 +349,18 @@ def _answers_the_caller(choice: "Choices") -> bool:
     return bool(message.content or message.tool_calls) or carries_tool_search_items(message.provider_specific_fields)
 
 
-def _billed_refusal_error(
-    refusal: AgenticLoopRefusal,
-    response: ResponsesAPIResponse,
-    model: str,
+def _leaves_the_caller_unanswered(
+    choices: Sequence["Choices"],
+    incomplete: bool,
+    status: object,
+    output_items: Sequence[object],
     litellm_params: Mapping[str, object],
-    logging_obj: object,
-) -> AgenticLoopRefusedError:
-    error: Final = AgenticLoopRefusedError(
-        rail=refusal.rail,
-        reason=refusal.reason,
-        refused_tools=refusal.refused_tools,
-        llm_provider=_served_provider(litellm_params),
-        model=model,
+) -> bool:
+    return (
+        not incomplete
+        and not any(map(_answers_the_caller, choices))
+        and not _is_a_bedrock_turn_of_reasoning_alone(status, output_items, litellm_params)
     )
-    bill_served_round_on_failure(error, logging_obj=logging_obj, response=response, stream=False)
-    return error
 
 
 def _is_a_bedrock_turn_of_reasoning_alone(
@@ -2449,8 +2444,16 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         response_is_incomplete: Final = raw_response.status == "incomplete" or incomplete_reason is not None
 
         refusal: Final = recorded_agentic_loop_refusal(raw_response)
-        if refusal is not None and not response_is_incomplete and not any(map(_answers_the_caller, choices)):
-            raise _billed_refusal_error(refusal, raw_response, model, litellm_params, logging_obj)
+        if refusal is not None and _leaves_the_caller_unanswered(
+            choices, response_is_incomplete, raw_response.status, tagged_output_items, litellm_params
+        ):
+            raise AgenticLoopRefusedError(
+                rail=refusal.rail,
+                reason=refusal.reason,
+                refused_tools=refusal.refused_tools,
+                llm_provider=_served_provider(litellm_params),
+                model=model,
+            )
 
         if len(choices) == 0 and not response_is_incomplete:
             if raw_response.status in _UNFINISHED_RUN_STATUSES and requests_background_run(request_data):

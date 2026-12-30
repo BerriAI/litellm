@@ -15,6 +15,7 @@ import httpx
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.litellm_core_utils.call_kwargs import optional_str
+from litellm.litellm_core_utils.chat_completion_agentic_loop import refused_turn_billed_on_failure
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.types.integrations.custom_logger import CHAT_COMPLETION_AGENTIC_SURFACE
 from litellm.types.litellm_params import PROMPT_MANAGEMENT_APPLIED
@@ -235,19 +236,20 @@ class ResponsesToCompletionBridgeHandler:
         stream: Final = self._resolve_stream_flag(optional_params, litellm_params)
         json_mode: Final = kwargs.get("json_mode") is True
         if isinstance(result, ResponsesAPIResponse):
-            completed_response: Final = self.transformation_handler.transform_response(
-                model=model,
-                raw_response=result,
-                model_response=model_response,
-                logging_obj=logging_obj,
-                request_data=request_data,
-                messages=messages,
-                optional_params=optional_params,
-                litellm_params=litellm_params,
-                encoding=validated_kwargs["encoding"],
-                api_key=optional_str(kwargs.get("api_key")),
-                json_mode=json_mode,
-            )
+            with refused_turn_billed_on_failure(logging_obj, result):
+                completed_response: Final = self.transformation_handler.transform_response(
+                    model=model,
+                    raw_response=result,
+                    model_response=model_response,
+                    logging_obj=logging_obj,
+                    request_data=request_data,
+                    messages=messages,
+                    optional_params=optional_params,
+                    litellm_params=litellm_params,
+                    encoding=validated_kwargs["encoding"],
+                    api_key=optional_str(kwargs.get("api_key")),
+                    json_mode=json_mode,
+                )
             if not stream:
                 return completed_response
             return self._completed_response_as_stream(
@@ -269,19 +271,20 @@ class ResponsesToCompletionBridgeHandler:
             )
         elif not stream:
             responses_api_response: Final = self._collect_response_from_stream(result)
-            return self.transformation_handler.transform_response(
-                model=model,
-                raw_response=responses_api_response,
-                model_response=model_response,
-                logging_obj=logging_obj,
-                request_data=request_data,
-                messages=messages,
-                optional_params=optional_params,
-                litellm_params=litellm_params,
-                encoding=validated_kwargs["encoding"],
-                api_key=optional_str(kwargs.get("api_key")),
-                json_mode=json_mode,
-            )
+            with refused_turn_billed_on_failure(logging_obj, responses_api_response):
+                return self.transformation_handler.transform_response(
+                    model=model,
+                    raw_response=responses_api_response,
+                    model_response=model_response,
+                    logging_obj=logging_obj,
+                    request_data=request_data,
+                    messages=messages,
+                    optional_params=optional_params,
+                    litellm_params=litellm_params,
+                    encoding=validated_kwargs["encoding"],
+                    api_key=optional_str(kwargs.get("api_key")),
+                    json_mode=json_mode,
+                )
         else:
             if self._is_preformatted_cached_chat_stream(result):
                 return self._apply_post_stream_processing(result, model, custom_llm_provider)
@@ -365,19 +368,20 @@ class ResponsesToCompletionBridgeHandler:
         stream: Final = self._resolve_stream_flag(optional_params, litellm_params)
         json_mode: Final = kwargs.get("json_mode") is True
         if isinstance(result, ResponsesAPIResponse):
-            completed_response: Final = self.transformation_handler.transform_response(
-                model=model,
-                raw_response=result,
-                model_response=model_response,
-                logging_obj=logging_obj,
-                request_data=request_data,
-                messages=messages,
-                optional_params=optional_params,
-                litellm_params=litellm_params,
-                encoding=validated_kwargs["encoding"],
-                api_key=optional_str(kwargs.get("api_key")),
-                json_mode=json_mode,
-            )
+            with refused_turn_billed_on_failure(logging_obj, result):
+                completed_response: Final = self.transformation_handler.transform_response(
+                    model=model,
+                    raw_response=result,
+                    model_response=model_response,
+                    logging_obj=logging_obj,
+                    request_data=request_data,
+                    messages=messages,
+                    optional_params=optional_params,
+                    litellm_params=litellm_params,
+                    encoding=validated_kwargs["encoding"],
+                    api_key=optional_str(kwargs.get("api_key")),
+                    json_mode=json_mode,
+                )
             if not stream:
                 return completed_response
             return self._completed_response_as_stream(
@@ -399,19 +403,20 @@ class ResponsesToCompletionBridgeHandler:
             )
         elif not stream:
             responses_api_response: Final = await self._collect_response_from_stream_async(result)
-            return self.transformation_handler.transform_response(
-                model=model,
-                raw_response=responses_api_response,
-                model_response=model_response,
-                logging_obj=logging_obj,
-                request_data=request_data,
-                messages=messages,
-                optional_params=optional_params,
-                litellm_params=litellm_params,
-                encoding=validated_kwargs["encoding"],
-                api_key=optional_str(kwargs.get("api_key")),
-                json_mode=json_mode,
-            )
+            with refused_turn_billed_on_failure(logging_obj, responses_api_response):
+                return self.transformation_handler.transform_response(
+                    model=model,
+                    raw_response=responses_api_response,
+                    model_response=model_response,
+                    logging_obj=logging_obj,
+                    request_data=request_data,
+                    messages=messages,
+                    optional_params=optional_params,
+                    litellm_params=litellm_params,
+                    encoding=validated_kwargs["encoding"],
+                    api_key=optional_str(kwargs.get("api_key")),
+                    json_mode=json_mode,
+                )
         else:
             if self._is_preformatted_cached_chat_stream(result):
                 return self._apply_post_stream_processing(result, model, custom_llm_provider)

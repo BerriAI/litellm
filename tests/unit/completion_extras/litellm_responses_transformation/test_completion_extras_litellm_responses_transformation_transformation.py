@@ -10097,9 +10097,10 @@ async def test_a_refused_agentic_rerun_with_nothing_left_raises_a_typed_error(
     assert upstream.call_count == 2
     assert isinstance(refused.value, litellm.AgenticLoopRefusedError)
     assert (refused.value.rail, refused.value.refused_tools) == ("AgenticLoopLimitError", ("lookup_rows",))
-    assert "max_agentic_loops=1" in str(refused.value)
+    assert "max_agentic_loops" in str(refused.value)
+    assert "gpt-6.3-astra" not in str(refused.value)
     assert "Unknown items" not in str(refused.value)
-    assert refused.value.status_code == 422
+    assert (refused.value.status_code, refused.value.type) == (422, "agentic_loop_refused")
 
 
 @pytest.mark.asyncio
@@ -10190,3 +10191,43 @@ async def test_a_router_falls_back_on_a_refused_agentic_rerun(monkeypatch: pytes
     assert backup.call_count == 1
     assert isinstance(answered, ModelResponse)
     assert answered.choices[0].message.content == "rec-0317 has code VC-1"
+
+
+@pytest.mark.parametrize(
+    "served_by, refused", [("bedrock", False), ("openai", True)], ids=["bedrock_keeps_converse_empty_answer", "openai"]
+)
+def test_a_refused_turn_of_reasoning_alone_raises_except_where_the_bridge_answers_it_empty(
+    served_by: str, refused: bool
+) -> None:
+    from types import SimpleNamespace
+
+    from litellm.litellm_core_utils.agentic_loop_refusal import with_agentic_loop_refusal
+    from litellm.types.integrations.custom_logger import AgenticLoopLimitError
+
+    reasoning_only: Final = ResponsesAPIResponse(
+        **{**_lookup_round("call_1", 100, 20), "output": [{"type": "reasoning", "id": "rs_call_1", "summary": []}]}
+    )
+    turn: Final = with_agentic_loop_refusal(
+        reasoning_only, AgenticLoopLimitError("Exceeded max_agentic_loops=1"), {"tool_calls": [{"id": "call_1", "name": "lookup_rows"}]}
+    )
+    assert isinstance(turn, ResponsesAPIResponse)
+
+    def transformed() -> ModelResponse:
+        return LiteLLMResponsesTransformationHandler().transform_response(
+            model="gpt-6.3-astra",
+            raw_response=turn,
+            model_response=ModelResponse(),
+            logging_obj=SimpleNamespace(model_call_details={}, bridged_chat_request=None),
+            request_data={},
+            messages=[],
+            optional_params={},
+            litellm_params={"custom_llm_provider": served_by},
+            encoding=None,
+        )
+
+    if refused:
+        with pytest.raises(litellm.AgenticLoopRefusedError):
+            transformed()
+        return
+    answered: Final = transformed()
+    assert (answered.choices[0].message.content, answered.choices[0].finish_reason) == ("", "stop")

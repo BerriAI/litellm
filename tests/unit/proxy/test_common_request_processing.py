@@ -5449,7 +5449,7 @@ class TestHandleLLMApiExceptionReportsWhatAFailedAgenticFollowUpBills:
             )
 
         price: Final = litellm.model_cost["gpt-6.3-astra"]
-        assert raised.value.code == "422"
+        assert (raised.value.code, raised.value.type) == ("422", "agentic_loop_refused")
         assert float(raised.value.headers["x-litellm-response-cost"]) == pytest.approx(
             (782 + 11391) * price["input_cost_per_token"] + (35 + 35) * price["output_cost_per_token"]
         )
