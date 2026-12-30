@@ -319,7 +319,7 @@ async def test_aim_anonymize_action_blocks_malformed_redacted_messages(
             )
 
     assert exc_info.value.code == "400"
-    assert {key: value for key, value in data.items() if key != "metadata"} == request_body
+    assert data == request_body
 
 
 _OUTPUT_REQUEST = {
