@@ -93,12 +93,18 @@ from litellm.litellm_core_utils.token_counter import offload_token_count, usage_
 from litellm.llms.azure_ai.common_utils import AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY
 from litellm.llms.base_llm.responses.codex_compat import is_codex_responses_lite_metadata_key
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
-from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup, SyncStreamCleanup, close_async_stream
+from litellm.llms.custom_httpx.stream_close import (
+    AsyncStreamCleanup,
+    SyncStreamCleanup,
+    aclose_if_supported,
+    close_async_stream,
+)
 from litellm.llms.vertex_ai.gemini.web_search_calls import is_gemini_web_search_call
 from litellm.responses.litellm_completion_transformation.missing_role import missing_message_role
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
 )
+from litellm.responses.mcp.parked_stream_dispatch import success_dispatcher
 from litellm.responses.utils import (
     ResponseAPILoggingUtils,
     ResponsesAPIRequestUtils,
@@ -2187,6 +2193,24 @@ def partial_responses_incomplete_event_on_disconnect(stream: object) -> Response
         verbose_logger.debug("Failed to build partial Responses API response for disconnect billing: %s", e)
         return None
     return partial if isinstance(partial, ResponseIncompleteEvent) else None
+
+
+def _logging_of_responses_stream(stream: object) -> LiteLLMLoggingObj | None:
+    logging_obj: Final[object] = getattr(stream, "logging_obj", getattr(stream, "litellm_logging_obj", None))
+    return logging_obj if isinstance(logging_obj, LiteLLMLoggingObj) else None
+
+
+async def bill_responses_stream_its_consumer_left(stream: object) -> bool:
+    """Log the partial response of a stream its consumer left before the terminal event, the success the proxy
+    logs for a stream its HTTP client cut. True when it had something to bill."""
+    logging_obj: Final = _logging_of_responses_stream(stream)
+    if logging_obj is None:
+        return False
+    partial: Final = await offload_token_count(partial_responses_incomplete_event_on_disconnect)(stream)
+    if partial is None:
+        return False
+    await success_dispatcher(logging_obj).dispatch_success_handlers(partial, prefer_async_handlers=True)
+    return True
 
 
 def provider_request_id_headers_of_responses_stream(stream: object) -> httpx.Headers | None:
@@ -4772,9 +4796,16 @@ class ManagedResponsesWebSocketHandler:
         directly (before serialization) to avoid a redundant JSON round-trip on every chunk. Returns the terminal
         event dict, or ``None``.
         """
-        terminal_event: object = None
         try:
             stream_response: Final = await litellm.aresponses(model=model, **call_kwargs)
+        except asyncio.CancelledError:
+            self._report_unfinished_turn(reservation)
+            raise
+        return await self._forward_turn_stream(stream_response, reservation)
+
+    async def _forward_turn_stream(self, stream_response: object, reservation: Mapping[str, object]) -> object:
+        terminal_event: object = None
+        try:
             async for chunk in cast(AsyncIterable[object], stream_response):  # cast-ok: aresponses returns a stream
                 if chunk is None:
                     continue
@@ -4792,16 +4823,33 @@ class ManagedResponsesWebSocketHandler:
                     await self.websocket.send_text(self._unmask_for_client(serialized))
                 except Exception as send_exc:
                     verbose_logger.debug("ManagedResponsesWS: error sending chunk to client: %s", send_exc)
-                    self._report_unfinished_turn(terminal_event, reservation)
+                    if terminal_event is None:
+                        await self._settle_cut_turn(stream_response, reservation)
                     return terminal_event  # Client disconnected
         except asyncio.CancelledError:
-            self._report_unfinished_turn(terminal_event, reservation)
+            if terminal_event is None:
+                _ = await asyncio.wait(
+                    (
+                        spawn_logging_task(
+                            asyncio.get_running_loop(),
+                            self._settle_cut_turn(stream_response, reservation),
+                            task_name="Responses WebSocket cut turn billing",
+                        ),
+                    )
+                )
             raise
         return terminal_event
 
-    def _report_unfinished_turn(self, terminal_event: object, reservation: Mapping[str, object]) -> None:
-        if terminal_event is not None:
-            return
+    async def _settle_cut_turn(self, stream_response: object, reservation: Mapping[str, object]) -> None:
+        """A turn cut before its terminal event bills what its stream relayed, as an HTTP stream its client cuts
+        does, and only a turn with nothing to bill leaves its socket holding the turn's token reservation."""
+        try:
+            if not await bill_responses_stream_its_consumer_left(stream_response):
+                self._report_unfinished_turn(reservation)
+        finally:
+            await aclose_if_supported(stream_response)
+
+    def _report_unfinished_turn(self, reservation: Mapping[str, object]) -> None:
         forget_turn_give_backs(reservation.values())
         if self.on_unfinished_turn is not None:
             self.on_unfinished_turn()

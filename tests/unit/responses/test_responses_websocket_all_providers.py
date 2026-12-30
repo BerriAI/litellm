@@ -3934,6 +3934,118 @@ class TestWebSocketTurnAdmission:
         assert unfinished_reports == (["unfinished"] if left_unfinished else [])
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("cut", ["client_left", "session_limit"])
+    async def test_managed_turn_cut_before_its_terminal_event_is_billed_for_what_the_provider_streamed(
+        self, cut: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler, drain_logging_tasks
+
+        def sse(event: Mapping[str, object]) -> bytes:
+            return f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
+
+        def text_delta(text: str) -> bytes:
+            return sse({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}})
+
+        provider_stream_closed: Final = asyncio.Event()
+
+        class ProviderStillGenerating(httpx.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                async for frame in provider_frames():
+                    yield frame
+
+            async def aclose(self) -> None:
+                provider_stream_closed.set()
+
+        async def provider_frames() -> AsyncIterator[bytes]:
+            yield sse(
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_cut_turn",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-5-6",
+                        "content": [],
+                        "usage": {"input_tokens": 21, "output_tokens": 1},
+                    },
+                }
+            )
+            yield sse({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
+            for text in ("The printing ", "press changed ", "how ideas ", "moved."):
+                yield text_delta(text)
+            await asyncio.Event().wait()
+
+        respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+            return_value=httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, stream=ProviderStillGenerating()
+            )
+        )
+
+        class SpendRows(CustomLogger):
+            def __init__(self) -> None:
+                super().__init__()
+                self.rows: list[Mapping[str, object]] = []
+
+            async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+                self.rows.append(kwargs["standard_logging_object"])
+
+        spend_rows: Final = SpendRows()
+        monkeypatch.setattr(litellm, "callbacks", [spend_rows])
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        litellm.in_memory_llm_clients_cache.flush_cache()
+        deltas_sent: Final[list[str]] = []
+        delta_sent: Final = asyncio.Event()
+
+        async def send_text(data: str) -> None:
+            if cut == "client_left" and deltas_sent:
+                raise RuntimeError("WebSocket is not connected")
+            if json.loads(data)["type"] == "response.output_text.delta":
+                deltas_sent.append(data)
+                delta_sent.set()
+
+        websocket: Final = MagicMock()
+        websocket.send_text = AsyncMock(side_effect=send_text)
+        unfinished_reports: Final[list[str]] = []
+        handler: Final = ManagedResponsesWebSocketHandler(
+            websocket=websocket,
+            model="anthropic/claude-sonnet-5-6",
+            api_key="mock_api_key",
+            logging_obj=Logging(
+                model="anthropic/claude-sonnet-5-6",
+                messages=[],
+                stream=True,
+                call_type="aresponses",
+                start_time=0,
+                litellm_call_id="connection-call",
+                function_id="connection-call",
+            ),
+            on_unfinished_turn=lambda: unfinished_reports.append("unfinished"),
+        )
+        turn: Final = asyncio.ensure_future(
+            handler._process_response_create(
+                json.dumps({"type": "response.create", "input": "Tell me about the printing press."})
+            )
+        )
+        await asyncio.wait_for(delta_sent.wait(), timeout=10)
+        if cut == "session_limit":
+            turn.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await turn
+        else:
+            await asyncio.wait_for(turn, timeout=10)
+        await drain_logging_tasks()
+
+        assert len(spend_rows.rows) == 1
+        row: Final = spend_rows.rows[0]
+        assert row["prompt_tokens"] == 21
+        assert row["completion_tokens"] > 0
+        assert row["response_cost"] > 0
+        assert unfinished_reports == []
+        assert provider_stream_closed.is_set()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("first_turn_end", "first_turn_tokens"),
         [
