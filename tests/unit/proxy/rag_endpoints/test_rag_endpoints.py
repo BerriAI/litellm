@@ -1350,9 +1350,7 @@ def test_rag_query_refuses_an_s3_image_in_a_bucket_the_proxy_does_not_list(
     response, search = _rag_query_with_s3_image(client_team_a, respx_mock, {})
 
     assert response.status_code == 403, response.json()
-    error: Final = response.json()["error"]
-    assert error["code"] == "403"
-    assert "allowed_client_side_s3_buckets" in error["message"]
+    assert "allowed_client_side_s3_buckets" in response.json()["detail"]
     assert search.call_count == 0
 
 

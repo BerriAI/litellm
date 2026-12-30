@@ -465,10 +465,22 @@ def _first_choice_search_results(response: ModelResponse) -> Mapping[str, object
 
 
 @runtime_checkable
-class _ChatMessageFileAccessChecker(Protocol):
-    async def check_chat_messages_file_access(
-        self, messages: Sequence[object], user_api_key_dict: UserAPIKeyAuth
+class _MessageFileAccessChecker(Protocol):
+    def get_file_ids_from_messages(self, messages: Sequence[Mapping[str, object]]) -> Sequence[str]: ...
+
+    async def check_file_ids_access(
+        self,
+        file_ids: Sequence[str],
+        user_api_key_dict: UserAPIKeyAuth,
+        *,
+        include_gemini_files_api_uris: bool = False,
     ) -> None: ...
+
+
+class _MessageFileRefused(Exception):
+    def __init__(self, error: ProxyException) -> None:
+        super().__init__(error.message)
+        self.error: Final = error
 
 
 async def _refuse_files_the_key_may_not_read(
@@ -477,15 +489,17 @@ async def _refuse_files_the_key_may_not_read(
     general_settings: Mapping[str, object],
     managed_files_obj: object | None,
 ) -> None:
+    await refuse_s3_media_the_key_may_not_read(data, user_api_key_dict, general_settings, managed_files_obj)
     messages: Final = _as_list(data.get("messages"))
+    if messages is None or not isinstance(managed_files_obj, _MessageFileAccessChecker):
+        return
+    file_ids: Final = managed_files_obj.get_file_ids_from_messages(
+        tuple(filter(None, map(_as_string_keyed_mapping, messages)))
+    )
     try:
-        await refuse_s3_media_the_key_may_not_read(data, user_api_key_dict, general_settings, managed_files_obj)
-        if messages is not None and isinstance(managed_files_obj, _ChatMessageFileAccessChecker):
-            await managed_files_obj.check_chat_messages_file_access(
-                tuple(filter(None, map(_as_string_keyed_mapping, messages))), user_api_key_dict
-            )
+        await managed_files_obj.check_file_ids_access(file_ids, user_api_key_dict, include_gemini_files_api_uris=True)
     except HTTPException as error:
-        raise proxy_exception_from_route_error(error) from error
+        raise _MessageFileRefused(proxy_exception_from_route_error(error)) from error
 
 
 async def _with_managed_search_result_ids(
@@ -1302,7 +1316,9 @@ async def rag_query(
         fastapi_response.headers.update(custom_headers_for(response))
         return await _with_managed_search_result_ids(response, managed_files_obj, user_api_key_dict)
 
-    except (HTTPException, ProxyException):
+    except _MessageFileRefused as refused:
+        raise refused.error from refused
+    except HTTPException:
         raise
     except Exception as e:
         verbose_proxy_logger.exception("RAG Query failed: %s", e)
