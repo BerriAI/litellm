@@ -259,16 +259,9 @@ class OneEndpointShardedRedis(RedisCache):
         self._refuse_keys_across_slots(keys)
         return super().run_sync_script(script, keys, args)
 
-    def async_register_script(self, script: str) -> Callable[..., Awaitable[object]]:
-        run: Final = super().async_register_script(script)
-
-        async def checked(
-            keys: Sequence[str], args: Sequence[str | bytes | int | float], client: object = None
-        ) -> object:
-            self._refuse_keys_across_slots(keys)
-            return await run(keys, args, client)
-
-        return checked
+    async def async_run_script(self, script: str, keys: Sequence[str], args: Sequence[str | int]) -> object:
+        self._refuse_keys_across_slots(keys)
+        return await super().async_run_script(script, keys, args)
 
     def _refuse_keys_across_slots(self, keys: Sequence[str]) -> None:
         if len({key_slot(key.encode()) for key in keys}) > 1:
@@ -374,6 +367,15 @@ async def test_behind_a_proxy_that_spreads_keys_a_worker_picks_from_the_shared_c
     ]
 
     assert [pick["model_info"]["id"] for pick in picks if pick is not None] == ["dep-b", "dep-b", "dep-a"]
+
+
+async def test_behind_a_proxy_over_one_server_an_async_pick_reserves_in_one_call(redis_server: OwnedRedis) -> None:
+    server: Final = RedisCache(host=redis_server.host, port=redis_server.port)
+    picks: Final = RedisPicks(FirstKeyRoutingProxy((server, server), host=redis_server.host, port=redis_server.port))
+    counters: Final = _counters("ab")
+
+    assert await picks.async_pick(_IDLE, counters, _token()) == 0
+    assert await picks.async_pick(_IDLE, counters, "") == 1
 
 
 async def test_behind_a_proxy_that_spreads_keys_a_pick_answers_with_every_counter_and_reserves_nothing(

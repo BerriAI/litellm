@@ -148,8 +148,7 @@ def _picks_keys(deployment_ids: Sequence[str]) -> tuple[str, ...]:
 
 
 def _one_server_probe_keys() -> tuple[str, ...]:
-    probe: Final = uuid.uuid4().hex
-    return tuple(f"least_busy_one_server:{probe}:{index}" for index in range(_ONE_SERVER_PROBES))
+    return tuple(f"least_busy_one_server:{uuid.uuid4().hex}" for _ in range(_ONE_SERVER_PROBES))
 
 
 class Candidate(NamedTuple):
@@ -237,8 +236,8 @@ class RedisPicks:
     or a Redis proxy answers it with an error, after which this store splits for ``rejoin_after`` seconds before
     it tries the one call again, since a proxy's error may pass. A proxy that sends a script to its first key's
     server without checking the others answers no error, so before its first one-call pick the store writes probe
-    keys one command each and runs one script, with EVAL since such a proxy may refuse SCRIPT LOAD, that must find
-    them all. When it finds some missing the keys are spread over servers, picks included, so for ``rejoin_after``
+    keys one command each and runs one script that must find them all. Every script runs with EVAL, since such a
+    proxy may close the connection on SCRIPT LOAD. When it finds some missing the keys are spread over servers, picks included, so for ``rejoin_after``
     seconds the store shares no picks and answers with the counters' totals. A refusal Redis gives every worker for
     a while, such as OOM, only fails that call. Split, it reads the live picks, then the counters, then reserves, counting
     each candidate's picks as the larger of its two reads, so a call another worker starts between the reads
@@ -338,11 +337,12 @@ class RedisPicks:
     async def async_pick(
         self, candidates: Sequence[Candidate], counter_keys: Sequence[str], token: str
     ) -> int | SharedCounts:
-        script: Final = self.redis.async_register_script(_PICK_SCRIPT)
         picks: Final = _picks_keys([candidate.deployment_id for candidate in candidates])
         if await self._async_joins_on_one_server():
             joined: Final = await async_outcome(
-                script((*picks, *counter_keys), _script_args(candidates, token, self.ttl_ms))
+                self.redis.async_run_script(
+                    _PICK_SCRIPT, (*picks, *counter_keys), _script_args(candidates, token, self.ttl_ms)
+                )
             )
             if not _refused_across_slots(joined):
                 return _picked_index(_answer(joined), candidates)
@@ -351,9 +351,12 @@ class RedisPicks:
             return _shared_counts(
                 _at_least_counted(candidates, await self.redis.async_batch_get_counts(list(counter_keys)))
             )
-        seen: Final = _live_picks(await self.redis.async_register_script(_LIVE_PICKS_SCRIPT)(picks, ()), candidates)
+        seen: Final = _live_picks(await self.redis.async_run_script(_LIVE_PICKS_SCRIPT, picks, ()), candidates)
         counted: Final = _at_least_counted(candidates, await self.redis.async_batch_get_counts(list(counter_keys)))
-        return _picked_index(await script(picks, _script_args(counted, token, self.ttl_ms, seen)), candidates)
+        return _picked_index(
+            await self.redis.async_run_script(_PICK_SCRIPT, picks, _script_args(counted, token, self.ttl_ms, seen)),
+            candidates,
+        )
 
     def start(self, deployment_id: str, token: str, counter_key: str, counter_ttl: int) -> None:
         picks: Final = picks_key(deployment_id)
@@ -375,4 +378,4 @@ class RedisPicks:
         self.redis.run_sync_script(_RELEASE_SCRIPT, _picks_keys(deployment_ids), (token,))
 
     async def async_release(self, deployment_ids: Sequence[str], token: str) -> None:
-        await self.redis.async_register_script(_RELEASE_SCRIPT)(_picks_keys(deployment_ids), (token,))
+        await self.redis.async_run_script(_RELEASE_SCRIPT, _picks_keys(deployment_ids), (token,))
