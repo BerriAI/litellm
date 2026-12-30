@@ -169,6 +169,30 @@ def test_a_queued_call_records_the_provider_credential_fields_the_caller_sent(
     assert recorded["caller_credential_fields"] == expected
 
 
+def test_a_queued_call_masks_the_provider_credentials_the_caller_sent_in_its_request_snapshot(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_queue: MagicMock,
+) -> None:
+    secret: Final = "-".join(("caller", "aws", "secret", "0123456789abcdef"))
+    bearer: Final = " ".join(("Bearer", "-".join(("caller", "provider", "key", "0123456789abcdef"))))
+    payload: Final = {
+        "model": "gpt-4",
+        "messages": [{"role": "user", "content": "hi"}],
+        "aws_secret_access_key": secret,
+        "extra_headers": {"Authorization": bearer, "anthropic-beta": "context-1m"},
+    }
+
+    with auth_as():
+        response: Final = client.post("/queue/chat/completions", json=payload)
+
+    assert response.status_code == 200, response.text
+    queued: Final = patched_queue.schedule_acompletion.call_args.kwargs
+    logged: Final = json.dumps(queued["proxy_server_request"]["body"], default=str)
+    assert (secret in logged, bearer in logged, "context-1m" in logged) == (False, False, True)
+    assert (queued["aws_secret_access_key"], queued["extra_headers"]["Authorization"]) == (secret, bearer)
+
+
 def test_queue_chat_completions_no_router_error(client, auth_as, queue_no_router):
     """Pins ``POST /queue/chat/completions`` (error: no llm_router)."""
     payload = {"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]}

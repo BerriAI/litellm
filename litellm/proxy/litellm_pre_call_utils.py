@@ -80,6 +80,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     is_blank_configurable_credential,
     is_blank_credential,
     is_whitespace_only,
+    with_caller_credentials_masked,
 )
 from litellm.litellm_core_utils.core_helpers import (
     apply_best_effort_alias,
@@ -3678,7 +3679,9 @@ def refresh_proxy_server_request_body_snapshot(
         | _CALLBACK_CREDENTIAL_KEYS
     )
     body: Final = {
-        **{k: v for k, v in without_server_streaming_classification(data).items() if k not in _body_snapshot_exclude},
+        **with_caller_credentials_masked(
+            {k: v for k, v in without_server_streaming_classification(data).items() if k not in _body_snapshot_exclude}
+        ),
         **({"no-log": True} if is_redacted_no_log_call(data) else {}),
     }
     proxy_server_request["body"] = body

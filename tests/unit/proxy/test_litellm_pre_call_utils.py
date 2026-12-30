@@ -1415,6 +1415,36 @@ async def test_refreshed_body_fields_follow_a_blank_endpoint_a_hook_filled() -> 
 
 
 @pytest.mark.asyncio
+async def test_body_snapshot_masks_the_provider_credentials_a_caller_sends_but_the_request_keeps_them() -> None:
+    secrets: Final = {
+        name: "-".join(("caller", name, "0123456789abcdef"))
+        for name in ("aws_access_key_id", "aws_secret_access_key", "aws_session_token", "azure_ad_token")
+    }
+    bearer: Final = " ".join(("Bearer", "-".join(("caller", "provider", "key", "0123456789abcdef"))))
+    sent: Final = {
+        **secrets,
+        "extra_headers": {"Authorization": bearer, "anthropic-beta": "context-1m"},
+        "extra_body": {"azure_ad_token": secrets["azure_ad_token"], "prompt_cache_key": "conversation-7"},
+    }
+
+    updated: Final = await _request_data_added_by_the_proxy(sent, {}, {"allow_client_side_credentials": True})
+
+    body: Final = updated["proxy_server_request"]["body"]
+    logged: Final = json.dumps(body, default=str)
+    assert [value for value in (*secrets.values(), bearer) if value in logged] == []
+    assert {name: bool(body.get(name)) for name in secrets} == dict.fromkeys(secrets, True)
+    assert (body["extra_headers"]["anthropic-beta"], body["extra_body"]["prompt_cache_key"]) == (
+        "context-1m",
+        "conversation-7",
+    )
+    assert {name: updated[name] for name in secrets} == secrets
+    assert (updated["extra_headers"]["Authorization"], updated["extra_body"]["azure_ad_token"]) == (
+        bearer,
+        secrets["azure_ad_token"],
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("blank", [None, ""])
 async def test_credential_fields_leave_out_a_blank_api_key(blank: str | None) -> None:
     updated: Final = await _request_data_added_by_the_proxy({"api_key": blank}, {}, {})

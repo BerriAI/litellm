@@ -19,7 +19,9 @@ from typing import Final, cast  # noqa: TID251  # narrows the untyped request di
 from pydantic import TypeAdapter
 
 from litellm.exceptions import BadRequestError
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, sends_api_key_secret_reference
+from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker, mask_credentials_in_payload
 from litellm.types.utils import LlmProviders, server_owned_wif_litellm_params
 
 clientside_credential_keys: Final = ["api_key", "api_base", "base_url"]
@@ -88,6 +90,26 @@ def _admin_config_fields_to_clear_on_base_override() -> list[str]:
 
 _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE: Final = _admin_config_fields_to_clear_on_base_override()
 UPSTREAM_BOUND_PARAMS: Final = frozenset((*clientside_credential_keys, *_ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE))
+_LOGGED_MASKED_PARAMS: Final = frozenset(
+    (
+        *(name for name in UPSTREAM_BOUND_PARAMS if SensitiveDataMasker().is_sensitive_key(name)),
+        "extra_headers",
+        "default_headers",
+    )
+)
+
+
+def _with_credential_params_masked(fields: Mapping[str, object]) -> Mapping[str, object]:
+    credential_params: Final = {name: value for name, value in fields.items() if name in _LOGGED_MASKED_PARAMS}
+    return {**fields, **(as_str_mapping(mask_credentials_in_payload(credential_params)) or {})}
+
+
+def with_caller_credentials_masked(request: Mapping[str, object]) -> Mapping[str, object]:
+    extra_body: Final = as_str_mapping(request.get("extra_body"))
+    return {
+        **_with_credential_params_masked(request),
+        **({"extra_body": _with_credential_params_masked(extra_body)} if extra_body is not None else {}),
+    }
 
 
 def is_clientside_credential(request_kwargs: Mapping[str, object]) -> bool:
