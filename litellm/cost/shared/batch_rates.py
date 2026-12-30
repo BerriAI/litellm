@@ -6,8 +6,8 @@ from itertools import chain
 from types import MappingProxyType
 from typing import Final, NamedTuple
 
-from litellm.cost.shared.rate_keys import get_cost_per_unit
-from litellm.types.utils import ModelInfo
+from litellm.cost.shared.rate_keys import get_batch_cost_rates, get_cost_per_unit, get_modality_token_cost_key
+from litellm.types.utils import ModelInfo, Usage
 
 BATCH_DISCOUNT: Final = 0.5
 _SUFFIX: Final = "_batches"
@@ -143,6 +143,27 @@ def with_batch_rates(model_info: ModelInfo, *, input_rate_is_set: bool = False) 
     if not derived:
         return model_info
     return {**model_info, **{field: rate.rate for field, rate in derived.items()}}  # pyright: ignore[reportReturnType]  # batch rate fields of ModelInfo
+
+
+def batch_text_rates(
+    row: Mapping[str, object], prompt_tokens: int, custom_llm_provider: str | None
+) -> tuple[float | None, float | None]:
+    """The rates a batch bills the text tokens of a ``prompt_tokens`` prompt at, fresh first and cached second, as the
+    batch cost calculator resolves them for a row that sets its own input or output price"""
+    model_info: Final[ModelInfo] = row  # pyright: ignore[reportAssignmentType]  # reads a row by key, as _rate does
+    usage: Final = Usage(prompt_tokens=prompt_tokens, completion_tokens=0, total_tokens=prompt_tokens)
+    priced: Final = with_batch_rates(
+        model_info, input_rate_is_set=get_batch_cost_rates(model_info, usage, custom_llm_provider).input is not None
+    )
+    rates: Final = get_batch_cost_rates(priced, usage, custom_llm_provider)
+    cache_read: Final = (
+        get_cost_per_unit(
+            priced, get_modality_token_cost_key(priced, "cache_read_input_token_cost", prompt_tokens), None
+        )
+        if rates.cache_read is None
+        else rates.cache_read
+    )
+    return rates.input, cache_read
 
 
 def own_batch_rates(custom: Mapping[str, object], row: Mapping[str, object] | None) -> Mapping[str, DerivedRate]:

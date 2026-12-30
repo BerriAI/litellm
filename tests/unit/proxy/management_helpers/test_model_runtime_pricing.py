@@ -482,3 +482,23 @@ def test_a_cache_read_price_capped_at_the_deployment_input_price_names_that_pric
     row: Final = _listed({"input_cost_per_token": own_input_rate}, {"id": "rp-below-cache-rate"})
 
     assert _sources(row)["cache_read_input_token_cost"] == (own_input_rate, "litellm_params")
+
+
+def test_a_tier_cache_read_price_capped_at_a_tier_input_price_names_where_that_input_price_is_set(
+    catalog: None,
+) -> None:
+    tier_input_rate: Final = CATALOG_CACHE_READ / 5
+    row: Final = _listed(
+        {"input_cost_per_token": CATALOG_CACHE_READ / 2},
+        {"id": "rp-tier-below-cache-rate", "input_cost_per_token_priority": tier_input_rate},
+    )
+
+    assert _sources(row)["cache_read_input_token_cost_priority"] == (tier_input_rate, "model_info")
+
+
+def test_a_batch_cache_read_price_capped_at_the_deployment_input_price_names_that_price_as_its_source(
+    catalog: None,
+) -> None:
+    row: Final = _listed({"input_cost_per_token": CATALOG_CACHE_READ / 2}, {"id": "rp-batch-below-cache-rate"})
+
+    assert _batch_sources(row)["cache_read_input_token_cost_batches"][1] == "litellm_params"

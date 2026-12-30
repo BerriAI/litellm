@@ -9,7 +9,7 @@ from typing import Final, TypeAlias
 
 from pydantic import TypeAdapter
 
-from litellm.cost.shared.batch_rates import BATCH_DISCOUNT
+from litellm.cost.shared.batch_rates import BATCH_DISCOUNT, batch_text_rates
 from litellm.cost.shared.billed_usage import call_context
 from litellm.cost.shared.rate_keys import SERVICE_TIER_COST_KEY_SUFFIXES
 from litellm.rust_bridge._rust import RustPrices, RustQuote
@@ -199,59 +199,59 @@ def _service_tier_fallbacks(rates: Mapping[str, object], flat_input: float) -> M
     }
 
 
-def _batch_fallback(rates: Mapping[str, object], own: Mapping[str, object]) -> Mapping[str, object]:
-    """The standard cache read rate a batch bills beside a batch input rate when no batch cache read rate is set,
-    written under the batch field where it bills above that batch input rate, so it can be capped there while
-    real-time cached tokens keep it"""
-    batch_cache_read: Final = f"{_CACHE_READ}{_BATCH_SUFFIX}"
-    batch_input: Final = _rate_value(rates.get(f"{_INPUT_RATE}{_BATCH_SUFFIX}"))
-    standard: Final = _rate_value(rates.get(_CACHE_READ))
-    if rates.get(batch_cache_read) is not None or batch_input is None or standard is None:
-        return {}
-    if own.get(_CACHE_READ) is not None or not _above(standard, batch_input):
-        return {}
-    return {batch_cache_read: rates[_CACHE_READ]}
-
-
-def _band_batch_fallback(rates: Mapping[str, object], own: Mapping[str, object], band: str) -> Mapping[str, object]:
-    """The cache read rate a long-prompt batch bills when its band has a batch input rate and no batch cache read rate
-    (the flat batch cache read rate, else the standard one), written under the band's batch field where it bills above
-    that band's batch input rate"""
-    band_cache_read: Final = f"{_CACHE_READ}{band}{_BATCH_SUFFIX}"
-    band_input: Final = _rate_value(rates.get(f"{_INPUT_RATE}{band}{_BATCH_SUFFIX}"))
-    source: Final = next(
-        (
-            field
-            for field in (f"{_CACHE_READ}{_BATCH_SUFFIX}", f"{_CACHE_READ}{band}", _CACHE_READ)
-            if rates.get(field) is not None
-        ),
-        None,
+def _is_batch_text_cache_read(field: str) -> bool:
+    return (
+        field.startswith(_CACHE_READ)
+        and field.endswith(_BATCH_SUFFIX)
+        and _TOKEN_THRESHOLD.sub("", field.removeprefix(_CACHE_READ).removesuffix(_BATCH_SUFFIX)) == ""
     )
-    if rates.get(band_cache_read) is not None or band_input is None or source is None:
-        return {}
-    if own.get(source) is not None:
-        return {}
-    billed: Final = _rate_value(rates[source])
-    if billed is None or not _above(billed, band_input):
-        return {}
-    return {band_cache_read: rates[source]}
 
 
-def _batch_fallbacks(rates: Mapping[str, object], own: Mapping[str, object]) -> Mapping[str, object]:
-    flat: Final = _batch_fallback(rates, own)
-    with_flat: Final = {**rates, **flat}
-    batch_input_fields: Final = (
-        field for field in rates if field.startswith(_INPUT_RATE) and field.endswith(_BATCH_SUFFIX)
-    )
-    bands: Final = sorted(
-        {match.group(0) for field in batch_input_fields if (match := _TOKEN_THRESHOLD.search(field)) is not None}
-    )
-    return dict(
-        itertools.chain(
-            flat.items(),
-            itertools.chain.from_iterable(_band_batch_fallback(with_flat, own, band).items() for band in bands),
+def _batch_bands(rates: Mapping[str, object]) -> tuple[str, ...]:
+    """The base band and every prompt band a text input or cache read rate of ``rates`` names, batch or real-time"""
+    priced: Final = (field for field in rates if field.startswith((_INPUT_RATE, _CACHE_READ)))
+    return tuple(
+        sorted(
+            {"", *(match.group(0) for field in priced if (match := _TOKEN_THRESHOLD.search(field)) is not None)},
+            key=_band_floor,
         )
     )
+
+
+def _batch_quotes(
+    rates: Mapping[str, object], provider: str | None, bands: tuple[str, ...]
+) -> Mapping[str, tuple[float | None, float | None]]:
+    return {band: batch_text_rates(rates, _band_floor(band) + 1, provider) for band in bands}
+
+
+def _capped_batch(billed: tuple[float | None, float | None], inherited: bool) -> float | None:
+    fresh, cached = billed
+    if cached is None or fresh is None or not inherited:
+        return cached
+    return fresh if _above(cached, fresh) else cached
+
+
+def _pinned_batch_cache_reads(
+    rates: Mapping[str, object], own: Mapping[str, object], provider: str | None
+) -> Mapping[str, object] | None:
+    """The text cache read rate a batch bills in every prompt band, as the batch cost calculator bills it, lowered to that
+    band's batch input rate where it bills above it and the deployment did not set the price in force there. Every band
+    gets its own field once one is lowered, since a field added for one band moves the band a longer prompt reads. None
+    for a row with a tier table or a time window, which the per-field cap handles"""
+    if rates.get(_TIERS) is not None or any(rates.get(window) is not None for window in _TIME_WINDOWS):
+        return None
+    bands: Final = _batch_bands(rates)
+    billed: Final = _batch_quotes(rates, provider, bands)
+    own_fields: Final = frozenset(field for field in rates if field.startswith(_CACHE_READ) and _set_by(own, field))
+    own_marked: Final = (
+        _batch_quotes({k: _marked(v) if k in own_fields else v for k, v in rates.items()}, provider, bands)
+        if own_fields
+        else billed
+    )
+    capped: Final = {band: _capped_batch(billed[band], billed[band][1] == own_marked[band][1]) for band in bands}
+    if all(capped[band] == billed[band][1] for band in bands):
+        return {}
+    return {f"{_CACHE_READ}{band}{_BATCH_SUFFIX}": rate for band, rate in capped.items() if rate is not None}
 
 
 def _with_capped_off_peak_window(rates: Mapping[str, object], own: Mapping[str, object]) -> Mapping[str, object]:
@@ -270,14 +270,28 @@ def _with_capped_off_peak_window(rates: Mapping[str, object], own: Mapping[str, 
         return rates
     if own.get(_CACHE_READ) is not None or not _above(standard, window_input):
         return rates
-    return {**rates, _OFF_PEAK: {**window, _CACHE_READ: window_input}}
+    return {
+        **rates,
+        _OFF_PEAK: {
+            **window,
+            _CACHE_READ: window_input,
+            **_window_explicit_cache_read(window, rates, own, window_input),
+        },
+    }
 
 
-def _fresh_rate(rates: Mapping[str, object], flat_input: float, cache_read_field: str) -> float | None:
-    """The rate a fresh token bills under the condition ``cache_read_field`` prices a cached one at (a prompt size,
-    service tier, or batch), falling back the way the cost calculator does: a batch rate to the flat batch rate, any
-    other rate to the same prompt size outside the tier, then to the tier's flat rate, and an audio or image rate to
-    the text rate of the same condition"""
+def _window_explicit_cache_read(
+    window: Mapping[str, object], rates: Mapping[str, object], own: Mapping[str, object], window_input: float
+) -> Mapping[str, object]:
+    """The explicit cache read rate an off-peak window keeps once it gets an implicit one, since the biller reads a
+    window's implicit rate for explicit cache reads it does not price, which would replace a listed explicit rate"""
+    listed: Final = _rate_value(rates.get(_EXPLICIT_CACHE_READ))
+    if listed is None or window.get(_EXPLICIT_CACHE_READ) is not None:
+        return {}
+    return {_EXPLICIT_CACHE_READ: listed if own.get(_EXPLICIT_CACHE_READ) is not None else min(listed, window_input)}
+
+
+def _fresh_rate_candidates(cache_read_field: str) -> tuple[tuple[str, ...], bool] | None:
     pair: Final = _cache_read_and_fresh_rate(cache_read_field)
     if pair is None:
         return None
@@ -288,11 +302,30 @@ def _fresh_rate(rates: Mapping[str, object], flat_input: float, cache_read_field
     suffix: Final = condition.removeprefix(threshold)
     batch: Final = suffix == _BATCH_SUFFIX
     conditions: Final = (condition, _BATCH_SUFFIX) if batch else (condition, threshold, suffix, "")
-    candidates: Final = tuple(
-        f"{rate}{fallback}" for rate, fallback in itertools.product(dict.fromkeys((fresh, _INPUT_RATE)), conditions)
+    return (
+        tuple(
+            f"{rate}{fallback}" for rate, fallback in itertools.product(dict.fromkeys((fresh, _INPUT_RATE)), conditions)
+        ),
+        batch,
     )
+
+
+def fresh_rate_fields(cache_read_field: str) -> tuple[str, ...]:
+    """The fields a fresh token's rate is read from under the condition ``cache_read_field`` prices a cached one at (a
+    prompt size, service tier, or batch), most specific first, falling back the way the cost calculator does: a batch
+    rate to the flat batch rate, any other rate to the same prompt size outside the tier, then to the tier's flat rate,
+    and an audio or image rate to the text rate of the same condition"""
+    candidates: Final = _fresh_rate_candidates(cache_read_field)
+    return () if candidates is None else candidates[0]
+
+
+def _fresh_rate(rates: Mapping[str, object], flat_input: float, cache_read_field: str) -> float | None:
+    candidates: Final = _fresh_rate_candidates(cache_read_field)
+    if candidates is None:
+        return None
+    fields, batch = candidates
     flat: Final = flat_input * BATCH_DISCOUNT if batch else flat_input
-    return next((rate for field in candidates if (rate := _rate_value(rates.get(field))) is not None), flat)
+    return next((rate for field in fields if (rate := _rate_value(rates.get(field))) is not None), flat)
 
 
 def _capped(field: str, value: object, rates: Mapping[str, object], flat_input: float) -> object:
@@ -347,15 +380,22 @@ def cache_reads_capped_at_fresh_rates(
     if not sets_an_input_rate or flat_input is None:
         return windowed
     pinned: Final = _pinned_online_cache_reads(windowed, own, provider)
+    pinned_batch: Final = _pinned_batch_cache_reads(windowed, own, provider)
     with_fallbacks: Final = {
         **windowed,
         **_service_tier_fallbacks(windowed, flat_input),
-        **_batch_fallbacks(windowed, own),
         **(pinned or {}),
+        **(pinned_batch or {}),
     }
     return {
         field: value
-        if pinned is not None and _is_online_text_cache_read(field)
+        if _pinned_here(field, pinned is not None, pinned_batch is not None)
         else _capped_field(field, value, with_fallbacks, own, flat_input)
         for field, value in with_fallbacks.items()
     }
+
+
+def _pinned_here(field: str, online_pinned: bool, batch_pinned: bool) -> bool:
+    if _is_online_text_cache_read(field):
+        return online_pinned
+    return batch_pinned and _is_batch_text_cache_read(field)

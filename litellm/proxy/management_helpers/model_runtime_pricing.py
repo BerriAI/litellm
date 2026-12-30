@@ -9,8 +9,8 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import litellm
-from litellm.cost.shared.batch_rates import DerivedRate, derived_batch_rates, own_batch_rates
-from litellm.cost.shared.inherited_cache_reads import is_cache_read_rate
+from litellm.cost.shared.batch_rates import BATCH_DISCOUNT, DerivedRate, derived_batch_rates, own_batch_rates
+from litellm.cost.shared.inherited_cache_reads import fresh_rate_fields, is_cache_read_rate
 from litellm.cost.shared.model_resolution import (
     base_model_for_pricing,
     base_model_pricing_provider,
@@ -177,6 +177,7 @@ def _video_input_image_rate(model: str | None, provider: str | None, server: Mod
 
 
 _INPUT_RATE: Final = "input_cost_per_token"
+_BATCH_SUFFIX: Final = "_batches"
 
 
 def _capped_cache_reads(
@@ -189,12 +190,42 @@ def _capped_cache_reads(
     )
     if published is None or not own_input_rates:
         return frozenset()
+    batch_input_rates: Final = frozenset({*own_input_rates, *(rate * BATCH_DISCOUNT for rate in own_input_rates)})
     lowered: Final = (
         field
         for field, value in entry.items()
         if is_cache_read_rate(field) and own.get(field) is None and value != published.get(field)
     )
-    return frozenset(field for field in lowered if entry[field] in own_input_rates)
+    return frozenset(
+        field
+        for field in lowered
+        if entry[field] in (batch_input_rates if field.endswith(_BATCH_SUFFIX) else own_input_rates)
+    )
+
+
+def _capping_input(field: str, entry: Mapping[str, object], own: Mapping[str, object]) -> str:
+    """The deployment's input price field that a capped cache read price ``field`` was lowered to"""
+    return next(
+        (fresh for fresh in fresh_rate_fields(field) if own.get(fresh) is not None and own.get(fresh) == entry[field]),
+        _INPUT_RATE,
+    )
+
+
+def _source_field(
+    field: str,
+    capped: frozenset[str],
+    batch_rates: Mapping[str, DerivedRate],
+    entry: Mapping[str, object],
+    own: Mapping[str, object],
+) -> str:
+    """The field whose place of setting a listed price ``field`` reports: the input price a capped cache read price was
+    lowered to, the price a derived batch rate halves, else the field itself"""
+    if field in capped:
+        return _capping_input(field, entry, own)
+    if field not in batch_rates:
+        return field
+    discounted: Final = batch_rates[field].discounted_field
+    return _capping_input(discounted, entry, own) if discounted in capped else discounted
 
 
 def runtime_pricing(
@@ -284,11 +315,7 @@ def runtime_pricing(
             field=field,
             value=value,
             source=_price_source(
-                batch_rates[field].discounted_field
-                if field in batch_rates
-                else _INPUT_RATE
-                if field in capped
-                else field,
+                _source_field(field, capped, batch_rates, entry, {**own_model_info, **own_params}),
                 own_params,
                 own_model_info,
             ),
