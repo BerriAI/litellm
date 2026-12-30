@@ -331,6 +331,8 @@ class PrismaAgentsAutomationCreatorStore:
     timeout_seconds: float = BACKGROUND_RESPONSE_SETTLEMENT_TIMEOUT_SECONDS
 
     async def register(self, creator: AgentsAutomationCreator, first_due: int | None = None) -> bool:
+        if self.table() is None:
+            return True
         new_row: Final = _NewCreatorRow(
             automation_id=creator.automation_id,
             upstream_url=creator.upstream_url,
@@ -456,6 +458,8 @@ class PrismaAgentsAutomationCreatorStore:
     async def reassign(
         self, automation_id: str, upstream_url: str, payer: AgentsAutomationPayer, changed_at: int, at: datetime
     ) -> bool:
+        if self.table() is None:
+            return True
         return await self._reassign(automation_id, upstream_url, payer, changed_at, at, _REASSIGN_ATTEMPTS)
 
     async def _reassign(

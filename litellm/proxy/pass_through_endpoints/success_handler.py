@@ -21,6 +21,7 @@ from litellm.constants import (
     AZURE_SPEECH_CUSTOM_LLM_PROVIDER,
     BACKGROUND_RESPONSE_SETTLEMENT_TIMEOUT_SECONDS,
     JWT_SESSION_KEY_PREFIX,
+    OPENAI_AGENTS_AUTOMATION_DELETE_BILLING_TIMEOUT_SECONDS,
     OPENAI_AGENTS_AUTOMATION_REGISTER_RETRY_SECONDS,
     OPENAI_AGENTS_AUTOMATION_SWEEP_INTERVAL_SECONDS,
     OPENAI_AGENTS_TURN_POLL_TIMEOUT_SECONDS,
@@ -370,9 +371,11 @@ class PassThroughEndpointLogging:
         key_lookup: KeyLookup | None = None,
         clock: Callable[[], datetime] = _utc_now,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        delete_billing_timeout_seconds: float = OPENAI_AGENTS_AUTOMATION_DELETE_BILLING_TIMEOUT_SECONDS,
     ):
         self.clock: Final = clock
         self._sleep: Final = sleep
+        self._delete_billing_timeout_seconds: Final = delete_billing_timeout_seconds
         self._registration_retries: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: asyncio holds tasks weakly
         self.creator_logging_wiring: Final = creator_logging_wiring
         self.agents_automation_creators: Final[AgentsAutomationCreatorStore] = (
@@ -708,7 +711,17 @@ class PassThroughEndpointLogging:
         if automation_id is None:
             return
         try:
-            await self.agents_automation_sweep(target_url).bill_before_delete(automation_id)
+            await asyncio.wait_for(
+                self.agents_automation_sweep(target_url).bill_before_delete(automation_id),
+                timeout=self._delete_billing_timeout_seconds,
+            )
+        except asyncio.TimeoutError:
+            verbose_proxy_logger.warning(
+                "OpenAI Agents passthrough: OpenAI did not list the runs of automation %s within %ss, so the delete "
+                "goes out and runs not billed by then stay unbilled",
+                automation_id,
+                self._delete_billing_timeout_seconds,
+            )
         except Exception:  # noqa: BLE001  # billing first must never block or fail the delete it runs before
             verbose_proxy_logger.exception("Could not bill the runs of automation %s before deleting it", automation_id)
 

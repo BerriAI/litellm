@@ -2556,7 +2556,7 @@ model LiteLLM_AgentsAutomationCreator {
   earlier_payers         Json      @default("[]")
   payer_version          Int       @default(0)
   missing_since          DateTime?
-  creator_unknown_before Int?
+  creator_unknown_before BigInt?
   created_at             DateTime  @default(now())
   poll_lease_expires_at  DateTime  @default(now())
 
@@ -2580,8 +2580,8 @@ model LiteLLM_AgentsAutomationWatch {
   upstream_url           String
   upstream_origin        String
   create_context         Json
-  created_from           Int
-  created_before         Int
+  created_from           BigInt
+  created_before         BigInt
   sweep_lease_expires_at DateTime
   created_at             DateTime @default(now())
 

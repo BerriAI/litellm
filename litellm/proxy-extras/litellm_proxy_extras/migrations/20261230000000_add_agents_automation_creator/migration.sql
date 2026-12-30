@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS "LiteLLM_AgentsAutomationCreator" (
     "earlier_payers" JSONB NOT NULL DEFAULT '[]',
     "payer_version" INTEGER NOT NULL DEFAULT 0,
     "missing_since" TIMESTAMP(3),
-    "creator_unknown_before" INTEGER,
+    "creator_unknown_before" BIGINT,
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "poll_lease_expires_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
@@ -45,8 +45,8 @@ CREATE TABLE IF NOT EXISTS "LiteLLM_AgentsAutomationWatch" (
     "upstream_url" TEXT NOT NULL,
     "upstream_origin" TEXT NOT NULL,
     "create_context" JSONB NOT NULL,
-    "created_from" INTEGER NOT NULL,
-    "created_before" INTEGER NOT NULL,
+    "created_from" BIGINT NOT NULL,
+    "created_before" BIGINT NOT NULL,
     "sweep_lease_expires_at" TIMESTAMP(3) NOT NULL,
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 

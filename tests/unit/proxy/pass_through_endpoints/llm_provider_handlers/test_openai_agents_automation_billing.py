@@ -538,6 +538,8 @@ def _proxy(
     key_lookup: KeyLookup = NO_KEY_TABLES,
     watches: _WatchTable | None = None,
     sleep: Callable[[float], Awaitable[None]] = _no_wait,
+    database: bool = True,
+    delete_billing_timeout_seconds: float = 30,
 ) -> _Proxy:
     clock: Final = _Clock()
     released_slots: Final[list[str]] = []
@@ -567,7 +569,7 @@ def _proxy(
             log_dispatch=rows.log,
             agents_turn_biller=biller,
             agents_automation_creators=PrismaAgentsAutomationCreatorStore(
-                table=lambda: creator_table, timeout_seconds=5
+                table=lambda: creator_table if database else None, timeout_seconds=5
             ),
             agents_automation_runs=PrismaAgentsAutomationRunStore(
                 table=lambda: run_table, timeout_seconds=5, now=lambda: SWEEP_TIME
@@ -577,6 +579,7 @@ def _proxy(
             key_lookup=key_lookup,
             clock=lambda: SWEEP_TIME,
             sleep=sleep,
+            delete_billing_timeout_seconds=delete_billing_timeout_seconds,
         ),
         released_slots=released_slots,
         billing_tasks=[],
@@ -1965,6 +1968,49 @@ async def test_no_run_is_billed_while_the_key_that_first_held_an_automation_is_u
     await proxy.logging.settle_before_delete("DELETE", f"{AUTOMATIONS_URL}/{AUTOMATION_ID}", {})
 
     assert await proxy.billed() == {}
+    assert all(run.claimed_at is None for run in proxy.runs.rows.values())
+
+
+@pytest.mark.asyncio
+async def test_a_proxy_with_no_database_schedules_no_retry_for_automations_it_cannot_record(
+    local_model_cost_map: None,
+):
+    sleeps: Final = _HeldSleeps()
+    proxy: Final = _proxy(_AgentsApi({}), sleep=sleeps.sleep, database=False)
+
+    await _create_automation(proxy)
+    await _relay(
+        proxy,
+        f"{AUTOMATIONS_URL}/{AUTOMATION_ID}",
+        {"expression": "* * * * *"},
+        _automation(NEW_SESSION_TARGET),
+        key_hash=OTHER_KEY_HASH,
+        team_id=OTHER_TEAM_ID,
+    )
+    await asyncio.sleep(0.05)
+
+    assert sleeps.held == []
+
+
+class _HangingRunListApi(_AgentsApi):
+    async def get(self, base_url: str, path: str, scope_headers: Mapping[str, str]) -> httpx.Response:
+        if "/invocations" in path:
+            await asyncio.Event().wait()
+        return await super().get(base_url, path, scope_headers)
+
+
+@pytest.mark.asyncio
+async def test_a_delete_goes_out_within_its_billing_cap_when_openai_never_lists_the_runs(local_model_cost_map: None):
+    proxy: Final = _proxy(
+        _HangingRunListApi(_new_session_run_replies((_invocation("ainv_new_1", NEW_SESSION_ID),))),
+        delete_billing_timeout_seconds=0.05,
+    )
+    await _create_automation(proxy)
+
+    await asyncio.wait_for(
+        proxy.logging.settle_before_delete("DELETE", f"{AUTOMATIONS_URL}/{AUTOMATION_ID}", {}), timeout=5
+    )
+
     assert all(run.claimed_at is None for run in proxy.runs.rows.values())
 
 
