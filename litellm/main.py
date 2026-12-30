@@ -6130,31 +6130,12 @@ def _after_sync_chat_agentic_loop(
             for key, value in optional_params.items()
             if value is not None and key not in _NOT_AGENTIC_LOOP_OPTIONAL_PARAMS
         },
-        kwargs=_without_a_sync_only_client(kwargs, optional_params),
+        kwargs=kwargs,
         logging_obj=logging_obj,
         custom_llm_provider=custom_llm_provider,
         stream=stream,
     )
     return response if looped is None else looped
-
-
-def _without_a_sync_only_client(
-    kwargs: dict[str, object],  # mutable-ok: the agentic loop reads the request dict completion() received
-    optional_params: Mapping[str, object],
-) -> dict[str, object]:  # mutable-ok: the agentic loop takes the request as a dict
-    client: Final = kwargs.get("client")
-    if not isinstance(client, openai.OpenAI):
-        return kwargs
-    caller_endpoint: Final = optional_params.get("api_base") or optional_params.get("base_url")
-    endpoint: Final[Mapping[str, object]] = (
-        {"api_base": str(client.base_url)} if type(client) is openai.OpenAI and not caller_endpoint else {}
-    )
-    credentials: Final[Mapping[str, object]] = {
-        key: value
-        for key, value in (("api_key", client.api_key), ("organization", client.organization))
-        if optional_params.get(key) is None
-    }
-    return {**{key: value for key, value in kwargs.items() if key != "client"}, **credentials, **endpoint}
 
 
 def _calls_a_tool(response: ModelResponse) -> bool:

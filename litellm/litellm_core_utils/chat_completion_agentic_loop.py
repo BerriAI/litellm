@@ -1,12 +1,15 @@
 # this is a patch to allow for agentic loops covering llm_http_handler.py and openai sdk based calling flows for the .completion() api
 
+import asyncio
 import json
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
+from functools import partial
 from itertools import chain
 from types import MappingProxyType
 from typing import Final, TypeVar
 
+import openai
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._internal_context import (
@@ -134,6 +137,14 @@ def has_a_chat_completion_loop_owner(logging_obj: object) -> bool:
 
 def _owns_a_gated_chat_loop(callback: CustomLogger) -> bool:
     return runs_its_own_chat_completion_loop(callback) and _gate_overridden(callback)
+
+
+def _followup_call(request_kwargs: Mapping[str, object]) -> Callable[..., Awaitable[object]]:
+    import litellm
+
+    if isinstance(request_kwargs.get("client"), openai.OpenAI):
+        return partial(asyncio.to_thread, litellm.completion)
+    return litellm.acompletion
 
 
 def _post_hook_overridden(callback: CustomLogger) -> bool:
@@ -529,7 +540,6 @@ async def _execute_chat_completion_agentic_plan(
     fingerprints: Sequence[str],
     fingerprint: str,
 ) -> object:
-    import litellm
 
     patch: Final = plan.request_patch or AgenticLoopRequestPatch()
     if patch.messages is None:
@@ -557,7 +567,7 @@ async def _execute_chat_completion_agentic_plan(
 
     try:
         with _followup_billing_scope(logging_obj, kwargs):
-            response_followup = await litellm.acompletion(
+            response_followup = await _followup_call(kwargs_for_followup)(
                 model=full_model_name,
                 messages=patch.messages,
                 **optional_params_for_followup,

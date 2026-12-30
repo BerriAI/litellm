@@ -1129,12 +1129,20 @@ def test_sync_completion_that_searches_keeps_the_callers_event_loop(
         caller_loop.close()
 
 
-def test_sync_completion_with_its_own_openai_client_runs_the_search(
-    monkeypatch, openai_chat_model, perplexity_search
+@_SYNC_FALLBACKS
+@pytest.mark.parametrize("stream", [False, True], ids=["no_stream", "stream"])
+def test_sync_completion_sends_every_round_through_the_callers_openai_client(
+    monkeypatch, openai_chat_model, perplexity_search, fallbacks, stream
 ):
     monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
-
     client_key: Final = "test-openai-key-sync-client"
+    sent_through_client: Final[list[httpx.Request]] = []
+    client: Final = openai.OpenAI(
+        api_key=client_key,
+        default_headers={"X-Tenant": "search-team"},
+        default_query={"tenant": "search-team"},
+        http_client=httpx.Client(event_hooks={"request": [sent_through_client.append]}),
+    )
 
     response = litellm.completion(
         max_agentic_loops=1,
@@ -1142,14 +1150,20 @@ def test_sync_completion_with_its_own_openai_client_runs_the_search(
         messages=NEWS_QUESTION,
         tools=[get_litellm_web_search_tool_openai()],
         reasoning_effort="none",
-        client=openai.OpenAI(api_key=client_key),
+        client=client,
+        stream=stream,
+        **fallbacks,
     )
 
-    assert response.choices[0].message.content == FINAL_ANSWER
+    assert (_streamed_text(response) if stream else response.choices[0].message.content) == FINAL_ANSWER
     assert perplexity_search.call_count == 1
-    assert {call.request.headers["authorization"].removeprefix("Bearer ") for call in openai_chat_model.calls} == {
-        client_key
-    }
+    sent: Final = [call.request for call in openai_chat_model.calls]
+    assert len(sent) > 1
+    assert [request.url for request in sent_through_client] == [request.url for request in sent]
+    assert {
+        (request.headers["authorization"], request.headers["x-tenant"], request.url.params["tenant"])
+        for request in sent
+    } == {(f"Bearer {client_key}", "search-team", "search-team")}
 
 
 class _WeatherLoopLogger(CustomLogger):
