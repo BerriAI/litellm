@@ -2750,7 +2750,7 @@ def _router_aliases(llm_router: Router | None) -> Mapping[str, object]:
 
 def _socket_model_check(
     websocket: WebSocket,
-    opened_as: str,
+    opened_as: object,
     routed_as: object,
     user_api_key_dict: UserAPIKeyAuth,
     caller_group_alias: Mapping[str, object],
@@ -2760,7 +2760,11 @@ def _socket_model_check(
     group: Final = (
         resolve_model_group_alias(opening_aliases, routed_as) or routed_as
         if isinstance(routed_as, str)
-        else _served_group(opened_as, user_api_key_dict, caller_group_alias, opening_aliases, llm_router)
+        else (
+            _served_group(opened_as, user_api_key_dict, caller_group_alias, opening_aliases, llm_router)
+            if isinstance(opened_as, str)
+            else None
+        )
     )
 
     async def is_socket_model(name: str, turn: Mapping[str, object]) -> bool | ProxyException:
@@ -3139,24 +3143,26 @@ async def _responses_websocket_session(
             )
         if not _is_response_create(first_message):
             await _release_admission_budget_hold(user_api_key_dict)
-        data, _ = await ProxyBaseLLMRequestProcessing(
-            data={"model": routed_model, "websocket": websocket, "first_message": first_message}
-        ).common_processing_pre_call_logic(
-            request=request,
-            general_settings=general_settings,
-            user_api_key_dict=user_api_key_dict,
-            version=version,
-            proxy_logging_obj=proxy_logging_obj,
-            proxy_config=proxy_config,
-            user_model=user_model,
-            user_temperature=user_temperature,
-            user_request_timeout=user_request_timeout,
-            user_max_tokens=user_max_tokens,
-            user_api_base=user_api_base,
-            route_type="_aresponses_websocket",
-            skip_guardrails=True,
-            model_group_alias_router=llm_router,
-        )
+        data: Final[dict[str, object]] = (
+            await ProxyBaseLLMRequestProcessing(
+                data={"model": routed_model, "websocket": websocket, "first_message": first_message}
+            ).common_processing_pre_call_logic(
+                request=request,
+                general_settings=general_settings,
+                user_api_key_dict=user_api_key_dict,
+                version=version,
+                proxy_logging_obj=proxy_logging_obj,
+                proxy_config=proxy_config,
+                user_model=user_model,
+                user_temperature=user_temperature,
+                user_request_timeout=user_request_timeout,
+                user_max_tokens=user_max_tokens,
+                user_api_base=user_api_base,
+                route_type="_aresponses_websocket",
+                skip_guardrails=True,
+                model_group_alias_router=llm_router,
+            )
+        )[0]
         socket_model_check: Final = _socket_model_check(
             websocket,
             resolved_model,
