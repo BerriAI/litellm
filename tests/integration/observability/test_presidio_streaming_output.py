@@ -13,6 +13,7 @@ import httpx
 import pytest
 import yaml
 from integration._support.client import Gateway, eventually
+from integration._support.database import read_rows, scratch_database
 from integration._support.process import OwnedProxy, owned_proxy_process
 from integration._support.wire import Reply, Request, Wire, wire_server
 from openai import OpenAI
@@ -140,6 +141,10 @@ def broken(request: Request) -> Reply:
     return Reply(status=500, body=b'{"error": "scripted outage"}')
 
 
+def unreachable(request: Request) -> Reply:
+    return Reply(drop_connection=True)
+
+
 @dataclass(frozen=True, slots=True)
 class Received:
     status: int
@@ -216,6 +221,7 @@ def presidio_rig(
     analyze: Callable[[Request], Reply] = analyzer,
     anonymize: Callable[[Request], Reply] = anonymizer,
     default_on: bool = True,
+    environment: Mapping[str, str] | None = None,
 ) -> Iterator[Rig]:
     guardrail: Final = "presidio" + uuid.uuid4().hex
     with ExitStack() as stack:
@@ -238,7 +244,9 @@ def presidio_rig(
         ]
         path: Final = tmp_path / f"{guardrail}.yaml"
         path.write_text(yaml.safe_dump(config))
-        proxy: Final = stack.enter_context(owned_proxy_process(gateway, tmp_path, {}, config=path, workers=2))
+        proxy: Final = stack.enter_context(
+            owned_proxy_process(gateway, tmp_path, environment or {}, config=path, workers=2)
+        )
         scenario: Final = stack.enter_context(proxy.gateway.scenario())
         yield Rig(
             proxy=proxy,
@@ -636,6 +644,34 @@ def test_chat_completions_stream_cut_by_the_provider_mid_reply_sends_no_raw_text
         )
         assert PERSON not in received.text, received.text
         assert "error" in received.text, received.text
+
+
+def test_chat_completions_stream_refused_while_analyzer_is_unreachable_logs_a_failure(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    identity: Final = "chatcmpl-" + uuid.uuid4().hex
+    with (
+        scratch_database() as database_url,
+        presidio_rig(
+            gateway,
+            tmp_path,
+            openai_provider(identity),
+            analyze=unreachable,
+            environment={"DATABASE_URL": database_url},
+        ) as rig,
+    ):
+        received: Final = rig.stream(
+            "/v1/chat/completions",
+            {"model": rig.openai, "stream": True, "messages": [{"role": "user", "content": "who designed it"}]},
+        )
+        assert received.status == 500, received.text
+        assert PERSON not in received.text, received.text
+        rows: Final = eventually(
+            lambda: read_rows('SELECT status FROM "LiteLLM_SpendLogs"', (), database_url=database_url),
+            lambda values: len(values) == 1,
+            seconds=70,
+        )
+        assert rows[0]["status"] == "failure", rows
 
 
 def test_mixed_burst_survives_anonymizer_outage_and_recovers(gateway: Gateway, tmp_path: Path) -> None:

@@ -5075,6 +5075,40 @@ def _presidio_app_with_an_unsupported_language() -> web.Application:
     return app
 
 
+def _presidio_app_that_cuts_off_its_analyzer_reply() -> web.Application:
+    async def analyze(request: web.Request) -> web.Response:
+        return web.Response(body=b'[{"entity_type": "PHONE_NUMBER", "start": 11', content_type="application/json")
+
+    app: Final = web.Application()
+    app.router.add_post("/analyze", analyze)
+    return app
+
+
+def _presidio_app_with_a_failing_anonymizer() -> web.Application:
+    async def analyze(request: web.Request) -> web.Response:
+        text: Final = _ANALYZE_REQUEST.validate_json(await request.read()).get("text") or ""
+        return web.json_response(
+            [
+                PresidioAnalyzeResponseItem(
+                    entity_type=PiiEntityType.PHONE_NUMBER.value,
+                    start=match.start(),
+                    end=match.end(),
+                    score=0.75,
+                    analysis_explanation=None,
+                )
+                for match in _PHONE_PATTERN.finditer(text)
+            ]
+        )
+
+    async def anonymize(request: web.Request) -> web.Response:
+        return web.Response(status=500, text="anonymizer is restarting")
+
+    app: Final = web.Application()
+    app.router.add_post("/analyze", analyze)
+    app.router.add_post("/anonymize", anonymize)
+    return app
+
+
 def _cached_text_completion_request_data() -> dict[str, object]:
     logging_obj: Final = Logging(
         model="gpt-4",
@@ -5108,26 +5142,33 @@ def _cached_text_completion_request_data() -> dict[str, object]:
     ids=["chat_completion_stream", "cached_text_completion_stream"],
 )
 @pytest.mark.parametrize(
-    ("analyzer_is_reachable", "expected_error", "match"),
+    ("presidio_app", "expected_status", "match"),
     [
-        (True, GuardrailRaisedException, "HTTP 500 from Presidio analyzer"),
-        (False, Exception, "Presidio PII analysis failed"),
+        (_presidio_app_with_an_unsupported_language, 400, "HTTP 500 from Presidio analyzer"),
+        (None, 500, "Presidio PII analysis failed"),
+        (_presidio_app_that_cuts_off_its_analyzer_reply, 500, "Presidio PII analysis failed"),
+        (_presidio_app_with_a_failing_anonymizer, 500, "Presidio anonymizer returned HTTP 500"),
     ],
-    ids=["analyzer_answers_http_500", "analyzer_is_unreachable"],
+    ids=[
+        "analyzer_answers_http_500",
+        "analyzer_is_unreachable",
+        "analyzer_cuts_its_reply_off",
+        "anonymizer_answers_http_500",
+    ],
 )
 async def test_apply_to_output_streaming_refuses_the_reply_instead_of_sending_it_raw_when_masking_fails(
     upstream_chunks: Callable[[], tuple[object, ...]],
     request_data: Callable[[], dict[str, object]],
-    analyzer_is_reachable: bool,
-    expected_error: type[Exception],
+    presidio_app: Callable[[], web.Application] | None,
+    expected_status: int,
     match: str,
 ) -> None:
     async def upstream() -> AsyncIterator[object]:
         for chunk in upstream_chunks():
             yield chunk
 
-    async with TestServer(_presidio_app_with_an_unsupported_language()) as server:
-        presidio_base: Final = str(server.make_url("/")) if analyzer_is_reachable else "http://127.0.0.1:9/"
+    async with TestServer(presidio_app() if presidio_app else web.Application()) as server:
+        presidio_base: Final = str(server.make_url("/")) if presidio_app else "http://127.0.0.1:9/"
         guardrail: Final = OPTIONAL_PresidioPIIMasking(
             apply_to_output=True,
             presidio_analyzer_api_base=presidio_base,
@@ -5138,10 +5179,12 @@ async def test_apply_to_output_streaming_refuses_the_reply_instead_of_sending_it
             user_api_key_dict=UserAPIKeyAuth(api_key="test-key"), response=upstream(), request_data=request_data()
         )
         try:
-            with pytest.raises(expected_error, match=match):
+            with pytest.raises(GuardrailRaisedException, match=match) as refusal:
                 await anext(masked_stream)
         finally:
             await guardrail._close_http_session()
+
+    assert refusal.value.status_code == expected_status
 
 
 @pytest.mark.asyncio

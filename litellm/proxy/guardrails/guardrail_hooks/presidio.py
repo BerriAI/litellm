@@ -1068,7 +1068,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         except Exception as e:
             # Sanitize exception to avoid leaking the original text (which may
             # contain API keys or other secrets) in error responses.
-            raise Exception(f"Presidio PII analysis failed: {type(e).__name__}") from e
+            raise self._presidio_unavailable(f"Presidio PII analysis failed: {type(e).__name__}") from e
 
     async def _analyze_text_chunked(
         self,
@@ -1291,7 +1291,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             ) as response:
                 if response.status >= 400:
                     error_body = await response.text()
-                    raise Exception(f"Presidio anonymizer returned HTTP {response.status}: {error_body[:200]}")
+                    raise self._presidio_unavailable(
+                        f"Presidio anonymizer returned HTTP {response.status}: {error_body[:200]}"
+                    )
                 content_type: Final = getattr(
                     response,
                     "content_type",
@@ -1299,7 +1301,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 )
                 if "application/json" not in content_type:
                     error_body = await response.text()
-                    raise Exception(
+                    raise self._presidio_unavailable(
                         f"Presidio anonymizer returned non-JSON Content-Type '{content_type}'; body: '{error_body[:200]}'"
                     )
                 return _PRESIDIO_ANONYMIZE_ADAPTER.validate_python(await response.json())
@@ -1401,7 +1403,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
 
             redacted_text: Final = await self._post_presidio_anonymize(text, analyze_results)
             if redacted_text is None:
-                raise Exception("Invalid anonymizer response: received None")
+                raise self._presidio_unavailable("Invalid anonymizer response: received None")
 
             verbose_proxy_logger.debug("redacted_text: %s", redacted_text)
 
@@ -1411,13 +1413,17 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             return self._finalize_presidio_anonymize_numbered_tokens(
                 text, analyze_results, request_data, masked_entity_count
             )
+        except GuardrailRaisedException:
+            raise
         except Exception as e:
             # Sanitize exception to avoid leaking the original text (which may
             # contain API keys or other secrets) in error responses.
-            error_str: Final = str(e)
-            if "Invalid anonymizer response" in error_str or "Presidio anonymizer returned" in error_str:
-                raise
-            raise Exception(f"Presidio PII anonymization failed: {type(e).__name__}") from e
+            raise self._presidio_unavailable(f"Presidio PII anonymization failed: {type(e).__name__}") from e
+
+    def _presidio_unavailable(self, message: str) -> GuardrailRaisedException:
+        return GuardrailRaisedException(
+            guardrail_name=self.guardrail_name, message=message, should_wrap_with_default_message=False, status_code=500
+        )
 
     def filter_analyze_results_by_score(
         self, analyze_results: list[PresidioAnalyzeResponseItem] | _PresidioAnonymizeResponse
