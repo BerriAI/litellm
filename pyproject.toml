@@ -157,7 +157,7 @@ semantic-router = [
     "semantic-router>=0.1.15,<1.0; python_version < '3.14'",
     "aurelio-sdk>=0.0.19,<1.0; python_version < '3.14'",
 ]
-mlflow = ["mlflow>=3.17.2,<4.0"]
+mlflow = ["mlflow>=3.17.2,<4.0", "numpy>=2.0; python_version >= '3.11'"]
 grpc = [
     # First release whose bundled roots.pem drops the compromised eMudhra roots, ahead of the 30-day cutoff
     "grpcio==1.84.1",
@@ -313,6 +313,7 @@ ci = [
     "pytest-retry==1.7.0",
     "pyarrow==25.0.1; python_version < '3.11'",
     "pyarrow==26.0.1; python_version >= '3.11'",
+    "numpy>=2.0; python_version >= '3.11'",
     "langchain==1.3.9",
     "lunary==1.4.36; python_version == '3.10'",
     "lunary==1.4.37; python_version >= '3.11'",
