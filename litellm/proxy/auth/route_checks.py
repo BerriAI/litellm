@@ -446,7 +446,7 @@ class RouteChecks:
                 valid_token=valid_token,
                 jwt_team_allowed_routes=RouteChecks._jwt_team_allowed_routes(valid_token=valid_token),
             )
-        elif RouteChecks._served_by_pass_through_without_auth_opt_out(route=route, request=request):
+        elif RouteChecks.served_by_pass_through_that_keeps_auth(route=route, request=request):
             RouteChecks._configured_pass_through_access_check(
                 user_obj=user_obj,
                 _user_role=_user_role,
@@ -708,7 +708,7 @@ class RouteChecks:
         return forwarding is not None and forwarding["type"] == "exact"
 
     @staticmethod
-    def _served_by_pass_through_without_auth_opt_out(route: str, request: Request) -> bool:
+    def served_by_pass_through_that_keeps_auth(route: str, request: Request | None) -> bool:
         if not RouteChecks._dispatched_to_configured_pass_through(request):
             return False
         from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass_through_endpoints imports the auth stack

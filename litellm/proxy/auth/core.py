@@ -98,6 +98,7 @@ def request(
     end_user_id: str | None = None,
     pass_through_open: bool = False,
     from_custom_auth: bool = False,
+    served_by_pass_through_that_keeps_auth: bool = False,
 ) -> AuthRequest:
     return AuthRequest(
         route=route,
@@ -107,7 +108,7 @@ def request(
         end_user_id=end_user_id,
         team_header=team_header(headers),
         is_llm_api_route=RouteChecks.is_llm_api_route(route=route),
-        runs_inference_checks=RouteChecks.runs_inference_checks(route=route),
+        runs_inference_checks=RouteChecks.runs_inference_checks(route=route) or served_by_pass_through_that_keeps_auth,
         auth_enforced_pass_through=RouteChecks.is_auth_enforced_pass_through_route(
             route=route, method=method.upper() if isinstance(method, str) else None
         ),

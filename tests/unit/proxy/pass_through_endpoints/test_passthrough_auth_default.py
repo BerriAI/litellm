@@ -21,10 +21,12 @@ defaults to ``True`` so a config dict (raw, not Pydantic) without an
 
 from collections.abc import Iterator
 from typing import Final
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import respx
+
+import litellm
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
@@ -42,14 +44,17 @@ from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import (
     get_api_key,
     run_centralized_common_checks,
+    user_api_key_auth_builder,
 )
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 
 from litellm.proxy.auth.user_api_key_auth import pass_through_auth_off, pass_through_key
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     InitPassThroughEndpointHelpers,
     _register_pass_through_endpoint,
 )
-from litellm.proxy.proxy_server import openai_exception_handler
+from litellm.proxy.proxy_server import hash_token, openai_exception_handler
+from litellm.redis.stores.auth_cache import AuthObject
 
 
 def test_passthrough_auth_defaults_to_true():
@@ -320,6 +325,87 @@ async def test_a_key_the_proxy_refuses_elsewhere_is_refused_on_the_own_path_unle
         answered = refused.status_code
 
     assert answered == status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("max_budget", "refused"), [(0.0, True), (10.0, False)], ids=["over-budget", "under-budget"])
+async def test_a_key_over_its_own_budget_is_refused_on_the_own_path_of_an_entry_without_auth(
+    registry_cleanup: None, monkeypatch: pytest.MonkeyPatch, max_budget: float, refused: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    request: Final = await _dispatched_request(monkeypatch, _endpoint(_MISSING))
+    api_key: Final = "sk-own-path-budget-test"
+    key_cache: Final = UserApiKeyCache()
+    await key_cache.async_set_cache(
+        key=AuthObject.virtual_key(hash_token(api_key)),
+        value=UserAPIKeyAuth(
+            api_key=api_key,
+            token=hash_token(api_key),
+            user_role=LitellmUserRoles.INTERNAL_USER,
+            max_budget=max_budget,
+            spend=0.0,
+        ),
+        model_type=UserAPIKeyAuth,
+    )
+    logging_obj: Final = MagicMock()
+    logging_obj.internal_usage_cache.dual_cache = AsyncMock()
+    logging_obj.budget_alerts = AsyncMock()
+    logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+    for name, value in {
+        "prisma_client": MagicMock(),
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": logging_obj,
+        "llm_model_list": [],
+        "open_telemetry_logger": None,
+        "model_max_budget_limiter": MagicMock(),
+    }.items():
+        monkeypatch.setattr(proxy_server, name, value)
+
+    try:
+        await user_api_key_auth_builder(
+            request=request,
+            api_key=f"Bearer {api_key}",
+            azure_api_key_header="",
+            anthropic_api_key_header=None,
+            google_ai_studio_api_key_header=None,
+            azure_apim_header=None,
+            request_data={},
+        )
+        answered = "admitted"
+    except ProxyException as refusal:
+        answered = refusal.type
+
+    assert answered == ("budget_exceeded" if refused else "admitted")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("max_budget", "refused"), [(0.0, True), (10.0, False)], ids=["over-budget", "under-budget"])
+async def test_a_custom_auth_key_over_its_own_budget_is_refused_on_the_own_path_of_an_entry_without_auth(
+    registry_cleanup: None, monkeypatch: pytest.MonkeyPatch, max_budget: float, refused: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    endpoint: Final = _endpoint(_MISSING)
+    request: Final = await _dispatched_request(monkeypatch, endpoint)
+    monkeypatch.setattr(proxy_server, "user_custom_auth", MagicMock())
+    monkeypatch.setattr(
+        proxy_server,
+        "general_settings",
+        {"pass_through_endpoints": [endpoint], "custom_auth_run_common_checks": True},
+    )
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", MagicMock(budget_alerts=AsyncMock()))
+    key: Final = _internal_user_key(max_budget=max_budget, spend=0.0).model_copy(
+        update={"authenticated_by_custom_auth": True}
+    )
+
+    try:
+        await _run_checks_as(key, request)
+        answered = "admitted"
+    except litellm.BudgetExceededError:
+        answered = "budget_exceeded"
+
+    assert answered == ("budget_exceeded" if refused else "admitted")
 
 
 _OVERLAP_ID: Final = "auth-spelling-overlap"

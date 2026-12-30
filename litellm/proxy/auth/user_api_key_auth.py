@@ -1636,6 +1636,7 @@ def _auth_request(
         end_user_id=get_end_user_id_from_request_body(request_data, headers),
         pass_through_open=pass_through_open,
         from_custom_auth=from_custom_auth,
+        served_by_pass_through_that_keeps_auth=RouteChecks.served_by_pass_through_that_keeps_auth(route, request),
     )
 
 

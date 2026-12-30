@@ -1795,7 +1795,10 @@ async def common_checks(
                 )
                 if valid_token is not None
                 and valid_token.authenticated_by_custom_auth
-                and RouteChecks.runs_inference_checks(route=route)
+                and (
+                    RouteChecks.runs_inference_checks(route=route)
+                    or RouteChecks.served_by_pass_through_that_keeps_auth(route=route, request=request)
+                )
                 else None,
                 _virtual_key_multi_budget_check(valid_token=valid_token) if valid_token is not None else None,
                 _team_soft_budget_check(
