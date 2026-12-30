@@ -301,6 +301,11 @@ class SafeguardsEvaluator:
                     "safeguards classifier %s is not served by this proxy: %s", self.classifier_model, error
                 )
                 return ClassifierNotServed()
+            if _caller_tags_rule_out_every_deployment(error):
+                verbose_logger.warning(
+                    "safeguards classifier %s has no deployment the caller's tags allow", self.classifier_model
+                )
+                return ClassifierNotServed()
             verbose_logger.warning("safeguards classifier %s failed: %s", self.classifier_model, error)
             return _every_tool_use_unavailable(tool_uses, "error")
         if verdicts is None:
@@ -1041,6 +1046,10 @@ def _proxy_cannot_serve(error: Exception) -> bool:
     except ValidationError:
         return False
     return not refusal.llm_provider and RouterErrors.no_healthy_deployments.value in refusal.message
+
+
+def _caller_tags_rule_out_every_deployment(error: Exception) -> bool:
+    return RouterErrors.no_deployments_with_tag_routing.value in str(error)
 
 
 def _every_tool_use_unavailable(

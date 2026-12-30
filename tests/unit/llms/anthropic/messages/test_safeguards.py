@@ -710,6 +710,36 @@ async def test_the_classifier_call_routes_on_the_same_tags_the_parent_request_di
     assert _verdicts(await evaluator.evaluate((LS,))) == expected
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("classifier_tags", "expected"),
+    ((None, UNSUPPORTED), (["default"], BACKEND_VERDICTS)),
+    ids=("untagged-classifier-group", "classifier-group-tagged-default"),
+)
+async def test_a_classifier_group_without_a_deployment_for_the_callers_tags_answers_unsupported(
+    classifier_tags: list[str] | None, expected: Sequence[Mapping[str, object]]
+) -> None:
+    router: Final = Router(
+        model_list=[
+            _team_classifier("team-a", 1, {} if classifier_tags is None else {"tags": classifier_tags}),
+        ],
+        enable_tag_filtering=True,
+        num_retries=0,
+    )
+    with patch("litellm.proxy.proxy_server.general_settings", {"safeguards_classifier_model": "classifier"}):
+        evaluator: Final = build_safeguards_evaluator(
+            safeguards=DANGEROUS_TOOL_USE_REQUEST,
+            messages=[{"role": "user", "content": "list the files"}],
+            litellm_metadata={"user_api_key": "hashed", "tags": ["team-b"]},
+            user_api_key_auth=None,
+            llm_router=router,
+            logging_kwargs={},
+        )
+    assert evaluator is not None
+
+    assert await evaluator.evaluate((LS,)) == expected
+
+
 def test_build_evaluator_without_a_router_calls_litellm_directly():
     with patch("litellm.proxy.proxy_server.general_settings", {"safeguards_classifier_model": "classifier"}):
         evaluator: Final = build_safeguards_evaluator(
