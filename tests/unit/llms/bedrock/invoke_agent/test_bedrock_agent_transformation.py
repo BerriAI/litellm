@@ -585,3 +585,34 @@ async def test_invoke_agent_reply_with_trace_events_returns_its_text(
     content: Final = await _invoke_agent(respx_mock, body, sync_mode, stream)
 
     assert content == "Hello world"
+
+
+_AGENT_RUNTIME_URL: Final = "https://bedrock-agent-runtime.us-east-1.amazonaws.com/agents/AGENT1/agentAliases/ALIAS1/sessions/s/text"
+_AGENT_GATEWAY_URL: Final = "https://agents-gateway.example.internal/agents/AGENT1/agentAliases/ALIAS1/sessions/s/text"
+
+
+@pytest.mark.parametrize(
+    ("api_key", "api_base", "expected_authorization"),
+    [
+        (None, _AGENT_RUNTIME_URL, "AWS4-HMAC-SHA256 Credential=host-key-id/"),
+        ("caller-token", _AGENT_RUNTIME_URL, "Bearer caller-token"),
+        (None, _AGENT_GATEWAY_URL, "Bearer env-token"),
+    ],
+    ids=["aws_endpoint_signs_with_aws_credentials", "the_call_s_own_api_key_is_kept", "gateway_keeps_the_env_token"],
+)
+def test_sign_request_sends_the_env_bedrock_api_key_only_to_a_non_aws_endpoint(
+    monkeypatch: pytest.MonkeyPatch, api_key: str | None, api_base: str, expected_authorization: str
+) -> None:
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "env-token")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "host-key-id")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "host-secret")
+
+    headers, _ = AmazonInvokeAgentConfig().sign_request(
+        headers={},
+        optional_params={"aws_region_name": "us-east-1"},
+        request_data={"inputText": "hi"},
+        api_base=api_base,
+        api_key=api_key,
+    )
+
+    assert str(headers["Authorization"]).startswith(expected_authorization)

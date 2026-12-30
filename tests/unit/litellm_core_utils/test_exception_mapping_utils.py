@@ -4905,7 +4905,7 @@ def _botocore_credential_errors() -> tuple[Exception, ...]:
     )
 
 
-@pytest.mark.parametrize("custom_llm_provider", ["bedrock", "bedrock_mantle"])
+@pytest.mark.parametrize("custom_llm_provider", ["bedrock", "bedrock_mantle", "s3_vectors"])
 @pytest.mark.parametrize("credential_error", _botocore_credential_errors(), ids=lambda error: type(error).__name__)
 def test_bedrock_unusable_aws_credentials_answer_401_without_a_bug_report(
     credential_error: Exception, custom_llm_provider: str
@@ -4923,7 +4923,7 @@ def test_bedrock_unusable_aws_credentials_answer_401_without_a_bug_report(
     assert "github.com/BerriAI/litellm/issues/new" not in excinfo.value.message
 
 
-@pytest.mark.parametrize("custom_llm_provider", ["bedrock", "bedrock_mantle"])
+@pytest.mark.parametrize("custom_llm_provider", ["bedrock", "bedrock_mantle", "s3_vectors"])
 def test_bedrock_aws_login_without_permission_answers_403(custom_llm_provider: str) -> None:
     from botocore.exceptions import LoginInsufficientPermissions
 
