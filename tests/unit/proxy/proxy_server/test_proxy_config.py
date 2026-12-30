@@ -1717,10 +1717,7 @@ async def test_two_file_mode_saves_from_one_worker_at_once_keep_both_changes(
     assert saved["openai_system_messages_first"] is True
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32" or not hasattr(os, "posix_fallocate"),
-    reason="needs RLIMIT_FSIZE and posix_fallocate to fail the save before it writes",
-)
+@pytest.mark.skipif(sys.platform == "win32", reason="needs RLIMIT_FSIZE, which Windows lacks")
 @pytest.mark.asyncio
 async def test_a_file_mode_save_that_runs_out_of_space_leaves_the_config_file_whole(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

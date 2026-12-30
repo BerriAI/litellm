@@ -1,5 +1,4 @@
 import contextlib
-import errno
 import functools
 import io
 import os
@@ -10,8 +9,6 @@ from typing import IO, Final
 import yaml
 
 from litellm._logging import verbose_proxy_logger
-
-_SPACE_RESERVATION_UNSUPPORTED: Final = frozenset({errno.EOPNOTSUPP, errno.ENOSYS, errno.EINVAL})
 
 
 class _ConfigFileContents(io.BytesIO):
@@ -53,14 +50,13 @@ def open_config_file(path: str) -> io.BufferedReader:
 def write_config_file(path: str, config: Mapping[str, object]) -> None:
     data: Final = yaml.dump(dict(config), default_flow_style=False).replace("\n", os.linesep).encode()
     with (
-        os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT, 0o666), "wb") as config_file,
+        open(os.open(path, os.O_WRONLY | os.O_CREAT, 0o666), "wb", buffering=0) as config_file,
         _file_lock(config_file, path, exclusive=True),
     ):
         old_size: Final = os.fstat(config_file.fileno()).st_size
-        _reserve_space(config_file.fileno(), len(data))
-        config_file.write(data + blank_padding(old_size - len(data)))
+        _reserve_space(config_file, old_size, len(data))
+        _write_at(config_file, data + blank_padding(old_size - len(data)), 0)
         config_file.truncate(len(data))
-        config_file.flush()
         os.fsync(config_file.fileno())
 
 
@@ -68,11 +64,20 @@ def blank_padding(length: int) -> bytes:
     return b" " * max(length, 0)
 
 
-def _reserve_space(fd: int, size: int) -> None:
-    if size == 0 or not hasattr(os, "posix_fallocate"):
+def _reserve_space(config_file: io.FileIO, old_size: int, new_size: int) -> None:
+    if new_size <= old_size:
         return
     try:
-        os.posix_fallocate(fd, 0, size)
-    except OSError as reserve_error:
-        if reserve_error.errno not in _SPACE_RESERVATION_UNSUPPORTED:
-            raise
+        _write_at(config_file, blank_padding(new_size - old_size), old_size)
+        os.fsync(config_file.fileno())
+    except OSError:
+        config_file.truncate(old_size)
+        raise
+
+
+def _write_at(config_file: io.FileIO, data: bytes, offset: int) -> None:
+    config_file.seek(offset)
+    view: Final = memoryview(data)
+    sent: int = 0  # rebind-ok: a write to a file can land only part of the buffer, so the loop sends the rest
+    while sent < len(view):
+        sent += config_file.write(view[sent:])
