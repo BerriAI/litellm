@@ -3759,7 +3759,7 @@ def _setup_for(session: Mapping[str, object], config: GeminiRealtimeConfig | Non
 @pytest.mark.parametrize(
     ("session", "expected"),
     [
-        ({"context_window_compression": {}}, {}),
+        ({"context_window_compression": {}}, {"slidingWindow": {}}),
         ({"context_window_compression": {"sliding_window": {}}}, {"slidingWindow": {}}),
         ({"contextWindowCompression": {"slidingWindow": {}}}, {"slidingWindow": {}}),
         (
@@ -3775,15 +3775,15 @@ def _setup_for(session: Mapping[str, object], config: GeminiRealtimeConfig | Non
                 "context_window_compression": {"trigger_tokens": 9000},
                 "contextWindowCompression": {"triggerTokens": 5000},
             },
-            {"triggerTokens": 9000},
+            {"triggerTokens": 9000, "slidingWindow": {}},
         ),
         (
             {"context_window_compression": None, "contextWindowCompression": {"triggerTokens": 5000}},
-            {"triggerTokens": 5000},
+            {"triggerTokens": 5000, "slidingWindow": {}},
         ),
         (
             {"context_window_compression": {"trigger_tokens": 9000, "triggerTokens": 5000}},
-            {"triggerTokens": 9000},
+            {"triggerTokens": 9000, "slidingWindow": {}},
         ),
         (
             {"context_window_compression": {"sliding_window": {"target_tokens": 512, "targetTokens": 256}}},
@@ -3891,16 +3891,16 @@ def test_a_token_count_too_long_for_int_is_forwarded_without_crashing() -> None:
     session: Final = {"context_window_compression": {"trigger_tokens": trigger_tokens}}
 
     assert GeminiRealtimeConfig().setup_session_update_rejection(_NATIVE_AUDIO_MODEL, session, setup_sent=False) is None
-    assert _setup_for(session)["contextWindowCompression"] == {"triggerTokens": trigger_tokens}
+    assert _setup_for(session)["contextWindowCompression"] == {"triggerTokens": trigger_tokens, "slidingWindow": {}}
 
 
 @pytest.mark.parametrize(
     ("compression", "expected"),
     [
         ({"trigger_tokens": 0, "sliding_window": {"target_tokens": 512}}, {"slidingWindow": {"targetTokens": 512}}),
-        ({"trigger_tokens": 25600, "sliding_window": []}, {"triggerTokens": 25600}),
+        ({"trigger_tokens": 25600, "sliding_window": []}, {"triggerTokens": 25600, "slidingWindow": {}}),
         ({"sliding_window": {"target_tokens": True}}, {"slidingWindow": {}}),
-        ({"window": {}, "trigger_tokens": 25600}, {"triggerTokens": 25600}),
+        ({"window": {}, "trigger_tokens": 25600}, {"triggerTokens": 25600, "slidingWindow": {}}),
     ],
 )
 def test_drop_params_forwards_only_the_well_formed_compression_keys(

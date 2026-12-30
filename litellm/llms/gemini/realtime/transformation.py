@@ -300,11 +300,8 @@ def _malformed_compression_param(path: str, value: object) -> tuple[str, str] | 
     )
 
 
-def _sliding_window(value: object) -> _SlidingWindow | None:
-    window: Final = as_str_mapping(value)
-    if window is None:
-        return None
-    target: Final = _token_count(_present_value(window, _TARGET_TOKENS_KEYS))
+def _sliding_window(value: object) -> _SlidingWindow:
+    target: Final = _token_count(_present_value(as_str_mapping(value) or {}, _TARGET_TOKENS_KEYS))
     sliding_window: Final[_SlidingWindow] = {"targetTokens": target} if target is not None else {}
     return sliding_window
 
@@ -315,10 +312,11 @@ def _context_window_compression_setup(session: Mapping[str, object]) -> _Context
         empty: Final[_ContextWindowCompressionSetup] = {}
         return empty
     trigger: Final = _token_count(_present_value(settings, _TRIGGER_TOKENS_KEYS))
-    window: Final = _sliding_window(_present_value(settings, _SLIDING_WINDOW_KEYS))
     trigger_part: Final[_ContextWindowCompression] = {"triggerTokens": trigger} if trigger is not None else {}
-    window_part: Final[_ContextWindowCompression] = {"slidingWindow": window} if window is not None else {}
-    setup: Final[_ContextWindowCompressionSetup] = {"contextWindowCompression": {**trigger_part, **window_part}}
+    window: Final = _sliding_window(_present_value(settings, _SLIDING_WINDOW_KEYS))
+    setup: Final[_ContextWindowCompressionSetup] = {
+        "contextWindowCompression": {**trigger_part, "slidingWindow": window}
+    }
     return setup
 
 
