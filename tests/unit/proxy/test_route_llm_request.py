@@ -32,6 +32,7 @@ from litellm.proxy.route_llm_request import (
     ProxyCommaSeparatedModelsStreamError,
     ProxyMistypedBodyParamError,
     ProxyModelNotFoundError,
+    RouteType,
     UserConfigRouters,
     endpoint_unsupported_by_model,
     raise_if_body_param_mistyped,
@@ -2131,7 +2132,7 @@ async def test_route_request_refuses_a_model_name_holding_a_newline() -> None:
     with pytest.raises(ProxyModelNotFoundError) as exc_info:
         await route_request({"model": "openai/gpt-5.4-mini\nfoo", "messages": messages}, llm_router, None, "acompletion")
 
-    assert exc_info.value.status_code == 400
+    assert exc_info.value.status_code == 404
     assert "model=openai/gpt-5.4-mini\nfoo" in exc_info.value.detail["error"]
     served: Final = await (
         await route_request(
@@ -2441,6 +2442,32 @@ def test_proxy_model_not_found_error_keeps_the_raw_model_only_in_the_client_resp
     assert raw_model in error.detail["error"]
     assert raw_model not in error.spend_log_error_message
     assert error.spend_log_error_message.startswith("/chat/completions: Invalid model name passed in")
+
+
+@pytest.mark.parametrize("stream", (False, True))
+@pytest.mark.parametrize(
+    ("route_type", "body"),
+    (
+        ("acompletion", {"messages": [{"role": "user", "content": "hi"}]}),
+        ("aresponses", {"input": "hi"}),
+        ("anthropic_messages", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}),
+    ),
+)
+@pytest.mark.asyncio
+async def test_unknown_model_is_not_found_before_inference(
+    route_type: RouteType, body: dict[str, object], stream: bool
+) -> None:
+    router: Final = litellm.Router(model_list=[])
+
+    with pytest.raises(ProxyModelNotFoundError) as raised:
+        await route_request({"model": "does-not-exist", "stream": stream, **body}, router, None, route_type)
+
+    assert raised.value.status_code == 404
+    assert (raised.value.type, raised.value.param, raised.value.code) == (
+        "invalid_request_error",
+        "model",
+        "model_not_found",
+    )
 
 
 @pytest.mark.asyncio

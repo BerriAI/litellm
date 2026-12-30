@@ -182,18 +182,22 @@ def test_listed_moderation_model_merges_the_router_default(
 
 
 @pytest.mark.parametrize(
-    ("path", "body", "message"),
+    ("path", "body", "message", "expected_status", "expected_type"),
     (
         pytest.param(
             "/v1/images/generations",
             {"model": "audit-unknown-model"},
             "/image/generations: Missing required parameter: 'prompt'.",
+            400,
+            "invalid_request_error",
             id="image-unknown-model",
         ),
         pytest.param(
             "/v1/images/generations",
             {"model": "a2a/audit-unknown-agent"},
             "/image/generations: Missing required parameter: 'prompt'.",
+            400,
+            "invalid_request_error",
             id="image-a2a-model",
         ),
         pytest.param(
@@ -201,17 +205,19 @@ def test_listed_moderation_model_merges_the_router_default(
             {"model": "a2a/audit-unknown-agent", "messages": USER_MESSAGES},
             "anthropic_messages: Invalid model name passed in model=a2a/audit-unknown-agent. "
             "Call `/v1/models` to view available models for your key.",
+            404,
+            "not_found_error",
             id="messages-a2a-model",
         ),
     ),
 )
 def test_model_outside_the_router_with_a_router_default_param(
-    rig: _Rig, path: str, body: dict[str, JsonValue], message: str
+    rig: _Rig, path: str, body: dict[str, JsonValue], message: str, expected_status: int, expected_type: str
 ) -> None:
     response: Final = post(rig.gateway, path, body)
-    assert response.status_code == 400, response.text
+    assert response.status_code == expected_status, response.text
     error: Final = error_body(response)
-    assert error.get("type") == "invalid_request_error", response.text
+    assert error.get("type") == expected_type, response.text
     assert error.get("message") == message, response.text
 
 
