@@ -24,6 +24,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import Cache, DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy._types import UserAPIKeyAuth
@@ -3532,7 +3533,7 @@ class _LoggedMetadataRecorder(_SuccessRecorder):
         self.request_metadata: Final[list[object]] = []
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
-        self.request_metadata.append(dict(kwargs["litellm_params"]["metadata"]))
+        self.request_metadata.append(dict(get_litellm_metadata_from_kwargs(kwargs)))
         await super().async_log_success_event(kwargs, response_obj, start_time, end_time)
 
 
@@ -3547,8 +3548,11 @@ _PROXY_SET_METADATA: Final = MappingProxyType(
 )
 
 
+@pytest.mark.parametrize("default_name", ["metadata", "litellm_metadata"])
 @pytest.mark.asyncio
-async def test_a_user_config_object_default_keeps_the_metadata_the_proxy_set(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_user_config_object_default_keeps_the_metadata_the_proxy_set(
+    monkeypatch: pytest.MonkeyPatch, default_name: str
+) -> None:
     recorder: Final = _LoggedMetadataRecorder()
     monkeypatch.setattr(litellm, "callbacks", [recorder])
     data: Final = {
@@ -3557,7 +3561,7 @@ async def test_a_user_config_object_default_keeps_the_metadata_the_proxy_set(mon
         "metadata": dict(_PROXY_SET_METADATA),
         "user_config": {
             "model_list": [_mock_deployment("qa-mini")],
-            "default_litellm_params": {"metadata": dict.fromkeys(_PROXY_SET_METADATA, {"k": "v"})},
+            "default_litellm_params": {default_name: dict.fromkeys(_PROXY_SET_METADATA, {"k": "v"})},
         },
     }
 
@@ -3567,7 +3571,10 @@ async def test_a_user_config_object_default_keeps_the_metadata_the_proxy_set(mon
     logged: Final = recorder.standard_logging_objects[-1]
     assert isinstance(logged, dict), logged
     post_call_guardrail: Final = CustomGuardrail(guardrail_name="key-guard", event_hook=GuardrailEventHooks.post_call)
-    assert recorder.request_metadata[-1] == {**recorder.request_metadata[-1], **_PROXY_SET_METADATA}
+    logged_metadata: Final = recorder.request_metadata[-1]
+    assert {key: logged_metadata.get(key) for key in _PROXY_SET_METADATA if key != "guardrails"} == {
+        key: value for key, value in _PROXY_SET_METADATA.items() if key != "guardrails"
+    }
     assert logged["request_tags"] == ["key-tag"]
     assert post_call_guardrail.should_run_guardrail(data=data, event_type=GuardrailEventHooks.post_call)
 

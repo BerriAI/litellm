@@ -67,6 +67,7 @@ def without_router_only_kwargs(kwargs: Mapping[str, _V]) -> dict[str, _V]:
 _ROUTER_OWNED_METADATA_KEYS: Final = frozenset({"caching_groups", "redis_namespace"})
 _PRIVATE_SETTING_BY_FLAG: Final = MappingProxyType({"mask_input": True, "mask_output": True, "trace_public": False})
 _JOINED_LIST_METADATA_KEYS: Final = frozenset({"tags", "guardrails"})
+_NAMED_ENTRY_METADATA_KEYS: Final = frozenset({"guardrails"})
 
 
 def metadata_defaults_under_request(
@@ -84,7 +85,7 @@ def _default_under_request(key: str, default: object, requested: object) -> obje
     if _PRIVATE_SETTING_BY_FLAG.get(key) is _is_flag_on(default):
         return default
     if key in _JOINED_LIST_METADATA_KEYS:
-        return _request_items_then_default_items(default=default, requested=requested)
+        return _request_items_then_default_items(key=key, default=default, requested=requested)
     return _request_value_over_default(default=default, requested=requested)
 
 
@@ -93,15 +94,25 @@ def _is_flag_on(value: object) -> bool:
     return bool(value) if parsed is None else parsed
 
 
-def _request_items_then_default_items(default: object, requested: object) -> object:
-    default_items: Final = as_object_list(default)
+def _request_items_then_default_items(key: str, default: object, requested: object) -> object:
+    default_items: Final = _metadata_entries(key=key, value=default)
     if default_items is None:
         return _request_value_over_default(default=default, requested=requested)
     default_names: Final = frozenset(chain.from_iterable(_entry_names(item) for item in default_items))
     request_items: Final = tuple(
-        chain.from_iterable(_without_entries_named(item, default_names) for item in as_object_list(requested) or ())
+        chain.from_iterable(
+            _without_entries_named(item, default_names) for item in _metadata_entries(key=key, value=requested) or ()
+        )
     )
     return [*request_items, *(item for item in default_items if item not in request_items)]
+
+
+def _metadata_entries(key: str, value: object) -> Sequence[object] | None:
+    items: Final = as_object_list(value)
+    if items is not None or key not in _NAMED_ENTRY_METADATA_KEYS:
+        return items
+    entries_by_name: Final = as_str_mapping(value)
+    return None if entries_by_name is None else [{name: entry} for name, entry in entries_by_name.items()]
 
 
 def _entry_names(entry: object) -> frozenset[str]:

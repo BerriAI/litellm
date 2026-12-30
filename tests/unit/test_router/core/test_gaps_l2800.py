@@ -17,6 +17,7 @@ import pytest
 
 import litellm
 from litellm.constants import BAGGAGE_MAPPED_TAGS_METADATA_KEY, KUBERNETES_POD_ROUTING_KEY
+from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs
 from litellm.router_api import ChangeSet
 from litellm.router_core import RouterCore
 from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
@@ -559,24 +560,46 @@ async def test_a_default_tags_that_is_not_a_list_yields_to_the_request_tags(
     assert _metadata(host.calls[0].kwargs)["tags"] == sent_tags
 
 
+@pytest.mark.parametrize("default_name", ["metadata", "litellm_metadata"])
 @pytest.mark.parametrize(
-    ("key", "request_value"),
+    ("key", "request_value", "sent_value"),
     [
-        ("tags", ["key-tag"]),
-        ("guardrails", ["key-guard"]),
-        ("requester_ip_address", "10.0.0.1"),
-        ("user_agent", "OpenAI/Python 2.0"),
-        ("agent_id", "agent-1"),
+        ("tags", ["key-tag"], ["key-tag"]),
+        ("guardrails", ["key-guard"], ["key-guard", {"k": "v"}]),
+        ("requester_ip_address", "10.0.0.1", "10.0.0.1"),
+        ("user_agent", "OpenAI/Python 2.0", "OpenAI/Python 2.0"),
+        ("agent_id", "agent-1", "agent-1"),
     ],
 )
 async def test_an_object_default_does_not_replace_a_value_the_request_set(
-    make_core: MakeCore, host: ScriptedHost, key: str, request_value: object
+    make_core: MakeCore, host: ScriptedHost, default_name: str, key: str, request_value: object, sent_value: object
 ) -> None:
     core: Final = make_core(
-        model_list=[deployment("g", "d1")], default_litellm_params={"metadata": {key: {"k": "v"}}}
+        model_list=[deployment("g", "d1")], default_litellm_params={default_name: {key: {"k": "v"}}}
     )
     await core.acompletion(model="g", messages=MESSAGES, metadata={key: request_value})  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
-    assert _metadata(host.calls[0].kwargs)[key] == request_value
+    assert get_litellm_metadata_from_kwargs({"litellm_params": host.calls[0].kwargs})[key] == sent_value
+
+
+@pytest.mark.parametrize(
+    ("route", "default_name", "request_metadata"),
+    [
+        ("acompletion", "metadata", {"metadata": {"team": "t1"}}),
+        ("acompletion", "litellm_metadata", {"metadata": {"team": "t1"}}),
+        ("aresponses", "metadata", {"litellm_metadata": {"team": "t1"}}),
+        ("aresponses", "litellm_metadata", {"litellm_metadata": {"team": "t1"}}),
+    ],
+)
+async def test_a_default_under_either_metadata_name_fills_only_the_keys_the_request_leaves_unset(
+    make_core: MakeCore, host: ScriptedHost, route: str, default_name: str, request_metadata: Mapping[str, object]
+) -> None:
+    core: Final = make_core(
+        model_list=[deployment("g", "d1")], default_litellm_params={default_name: {"team": "default", "env": "prod"}}
+    )
+    request: Final = {"messages": MESSAGES} if route == "acompletion" else {"input": "hi"}
+    await getattr(core, route)(model="g", **request, **request_metadata)
+    sent: Final = get_litellm_metadata_from_kwargs({"litellm_params": host.calls[0].kwargs})
+    assert (sent["team"], sent["env"]) == ("t1", "prod")
 
 
 @pytest.mark.parametrize(
@@ -629,6 +652,28 @@ async def test_a_default_guardrail_stays_on_with_its_own_settings_whatever_the_r
 ) -> None:
     core: Final = make_core(
         model_list=[deployment("g", "d1")], default_litellm_params={"metadata": {"guardrails": ["admin-guard"]}}
+    )
+    await core.acompletion(model="g", messages=MESSAGES, metadata=dict(request_metadata))  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert _metadata(host.calls[0].kwargs)["guardrails"] == sent_guardrails
+
+
+_ADMIN_GUARDRAIL_ENTRY: Final = {"admin-guard": {"extra_body": {"threshold": 1}}}
+
+
+@pytest.mark.parametrize(
+    ("request_metadata", "sent_guardrails"),
+    [
+        ({}, [_ADMIN_GUARDRAIL_ENTRY]),
+        ({"guardrails": []}, [_ADMIN_GUARDRAIL_ENTRY]),
+        ({"guardrails": ["caller-guard"]}, ["caller-guard", _ADMIN_GUARDRAIL_ENTRY]),
+        ({"guardrails": {"caller-guard": {}}}, [{"caller-guard": {}}, _ADMIN_GUARDRAIL_ENTRY]),
+    ],
+)
+async def test_a_default_guardrail_given_by_name_stays_on_whatever_the_request_lists(
+    make_core: MakeCore, host: ScriptedHost, request_metadata: Mapping[str, object], sent_guardrails: list[object]
+) -> None:
+    core: Final = make_core(
+        model_list=[deployment("g", "d1")], default_litellm_params={"metadata": {"guardrails": _ADMIN_GUARDRAIL_ENTRY}}
     )
     await core.acompletion(model="g", messages=MESSAGES, metadata=dict(request_metadata))  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
     assert _metadata(host.calls[0].kwargs)["guardrails"] == sent_guardrails
