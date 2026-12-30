@@ -28,6 +28,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
 )
 from litellm.litellm_core_utils.internal_call_metadata import inherits_parent_session
+from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call
 from litellm.router_strategy.adaptive_router.adaptive_router import AdaptiveRouter
 from litellm.router_strategy.adaptive_router.classifier import classify_prompt
 from litellm.router_strategy.adaptive_router.config import (
@@ -276,6 +277,8 @@ class AdaptiveRouterPostCallHook(CustomLogger):
         response_obj: object,
         response_status: int,
     ) -> None:
+        if is_redacted_no_log_call(kwargs.get("litellm_params")):
+            return
         try:
             messages: Final = kwargs.get("messages") or []
             session_key: Final = _resolve_session_key(kwargs)

@@ -55,7 +55,12 @@ async function openVisibility(page: BrowserPage) {
 
 async function openTelemetry(page: BrowserPage) {
   await page.goto("/ui/telemetry");
-  await expect(page.getByRole("heading", { name: "Telemetry", exact: true })).toBeVisible();
+  await expect(
+    page
+      .getByRole("main")
+      .locator('[data-slot="page-header"]')
+      .getByRole("heading", { name: "Telemetry", exact: true }),
+  ).toBeVisible();
   await dismissFeedbackPopup(page);
 }
 
