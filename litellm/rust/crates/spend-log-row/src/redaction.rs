@@ -14,8 +14,8 @@ use crate::consts::{
     BEDROCK_GUARDRAIL_TRACE_FIELDS, CLASSIFIER_AUDIT_FIELDS, MATCHED_TEXT_KEYS,
     MESSAGE_REDACTION_ENABLE_HEADERS, NESTED_REQUEST_FIELDS, NUMERIC_COMPRESSION_STAT_KEYS,
     PROMPT_CARRYING_GUARDRAIL_FIELDS, REDACTED_REQUEST_FIELDS, REDACTED_RERANK_REQUEST_FIELDS,
-    RERANK_CALL_TYPES, VERTEX_AI_PROVIDER_METADATA_FIELDS, WEB_ACTION_LIST_FIELDS,
-    WEB_ACTION_TEXT_FIELDS,
+    REDACTED_SEARCH_REQUEST_FIELDS, RERANK_CALL_TYPES, SEARCH_CALL_TYPES,
+    VERTEX_AI_PROVIDER_METADATA_FIELDS, WEB_ACTION_LIST_FIELDS, WEB_ACTION_TEXT_FIELDS,
 };
 use crate::input::{RequestMetadata, RowInput};
 use crate::privacy::json_serializable;
@@ -356,16 +356,22 @@ fn is_rerank(call_type: &Value) -> bool {
     matches!(call_type, Value::Str(kind) if RERANK_CALL_TYPES.contains(&kind.as_str()))
 }
 
+/// `_call_type_request_fields(call_type)`.
+fn call_type_request_fields(call_type: &Value) -> &'static [&'static str] {
+    match call_type {
+        _ if is_rerank(call_type) => &REDACTED_RERANK_REQUEST_FIELDS,
+        Value::Str(kind) if SEARCH_CALL_TYPES.contains(&kind.as_str()) => {
+            &REDACTED_SEARCH_REQUEST_FIELDS
+        }
+        _ => &[],
+    }
+}
+
 /// `_request_field_redactions(params, call_type)`.
 fn request_field_redactions(params: &Value, call_type: &Value) -> Vec<(&'static str, Value)> {
-    let rerank_fields: &[&'static str] = if is_rerank(call_type) {
-        &REDACTED_RERANK_REQUEST_FIELDS
-    } else {
-        &[]
-    };
     let mut redactions: Vec<(&'static str, Value)> = REDACTED_REQUEST_FIELDS
         .iter()
-        .chain(rerank_fields)
+        .chain(call_type_request_fields(call_type))
         .copied()
         .filter(|field| is_set(params, field))
         .map(|field| (field, redaction_marker()))
@@ -774,9 +780,9 @@ mod tests {
     #[case::search_call(
         "asearch",
         r#"{"model":"m","query":"q","documents":["d"],"instruction":"i","extra_body":{"query":"q"}}"#,
-        r#"{"model":"m","query":"q","documents":["d"],"instruction":"i","extra_body":{"query":"q"},"messages":[{"role":"user","content":"redacted-by-litellm"}],"prompt":"","input":""}"#
+        r#"{"model":"m","query":"redacted-by-litellm","documents":["d"],"instruction":"i","extra_body":{"query":"redacted-by-litellm"},"messages":[{"role":"user","content":"redacted-by-litellm"}],"prompt":"","input":""}"#
     )]
-    fn query_and_documents_are_redacted_only_on_rerank_calls(
+    fn documents_are_redacted_only_on_rerank_calls(
         #[case] call_type: &str,
         #[case] body: &str,
         #[case] expected: &str,

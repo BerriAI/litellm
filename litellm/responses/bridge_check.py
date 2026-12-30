@@ -155,6 +155,11 @@ def bridge_reasoning_effort(
     return nested if nested is not None and (reasoning_effort is None or reaches_openai) else reasoning_effort
 
 
+def resolved_openai_api_host(api_base: str | None) -> str | None:
+    resolved_api_base: Final = _resolve_openai_api_base(api_base).strip()
+    return urlsplit(resolved_api_base if "://" in resolved_api_base else f"https://{resolved_api_base}").hostname
+
+
 def _targets_openai_api(api_base: str | None) -> bool:
     resolved_api_base: Final = _resolve_openai_api_base(api_base).strip()
     return resolved_api_base == "" or _is_openai_backed_api_base(resolved_api_base)
@@ -666,6 +671,7 @@ def chat_completion_ends_in_responses_api(
     tools: Sequence[Mapping[str, object]] | None = None,
     reasoning_effort: str | Mapping[str, object] | None = None,
     reasoning_summary: object | None = None,
+    web_search_options: OpenAIWebSearchOptions | None = None,
     api_base: str | None = None,
     base_model: str | None = None,
 ) -> bool:
@@ -687,6 +693,7 @@ def chat_completion_ends_in_responses_api(
     model_info, _resolved = responses_api_bridge_check(
         model=resolved_model,
         custom_llm_provider=provider,
+        web_search_options=web_search_options,
         tools=tools,
         reasoning_effort=reasoning_effort,
         reasoning_summary=reasoning_summary,
@@ -751,6 +758,7 @@ def chat_request_ends_in_responses_api(chat_kwargs: Mapping[str, object]) -> boo
             resolved_effort, chat_kwargs.get("extra_body"), custom_llm_provider=provider, api_base=api_base
         ),
         reasoning_summary=peek_reasoning_summary_aliases(chat_kwargs),
+        web_search_options=None if chat_kwargs.get("web_search_options") is None else OpenAIWebSearchOptions(),
         api_base=api_base,
         base_model=base_model,
     )

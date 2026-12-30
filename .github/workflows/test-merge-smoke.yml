@@ -108,14 +108,11 @@ jobs:
 
       - name: Install and check every interpreter
         run: |
-          cp rust-bridge-dist/litellm/rust_bridge/_rust.abi3.so litellm/rust_bridge/_rust.abi3.so
           install_core() {
-            UV_PROJECT_ENVIRONMENT=".venv-$1" .github/scripts/uv_sync_with_retries.sh --frozen --extra proxy --extra cli --group dev --group proxy-dev --python "$1" --no-install-project &&
-            uv pip install --no-deps --python ".venv-$1/bin/python" rust-bridge-dist/litellm-*.whl
+            UV_PROJECT_ENVIRONMENT=".venv-$1" .github/scripts/ci/sync_with_rust_bridge.sh --frozen --extra proxy --extra cli --group dev --group proxy-dev --python "$1"
           }
           install_all_extras() {
-            UV_PROJECT_ENVIRONMENT=".venv-all-extras-$1" .github/scripts/uv_sync_with_retries.sh --frozen --all-groups --all-extras --python "$1" --no-install-project --no-install-package litellm-proxy &&
-            uv pip install --no-deps --python ".venv-all-extras-$1/bin/python" rust-bridge-dist/*.whl
+            UV_PROJECT_ENVIRONMENT=".venv-all-extras-$1" .github/scripts/ci/sync_with_rust_bridge.sh --gateway --frozen --all-groups --all-extras --python "$1"
           }
           smoke_core() {
             local python=".venv-$1/bin/python"
@@ -139,9 +136,8 @@ jobs:
         env:
           UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/litellm-sdk-venv
         run: |
-          .github/scripts/uv_sync_with_retries.sh --frozen --no-default-groups --no-install-project --python 3.12
+          .github/scripts/ci/sync_with_rust_bridge.sh --frozen --no-default-groups --python 3.12
           python="$UV_PROJECT_ENVIRONMENT/bin/python"
-          uv pip install --no-deps --python "$python" rust-bridge-dist/litellm-*.whl
           "$IN_NETNS" "$python" -I - <<'PY'
           from importlib.util import find_spec
 
@@ -207,8 +203,31 @@ jobs:
         with:
           version: "0.10.9"
 
-      - name: Install dependencies
-        run: .github/scripts/uv_sync_with_retries.sh --frozen --group dev --python 3.11
+      - name: Set up Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version-file: litellm/ui/litellm-dashboard/.nvmrc
+          cache: "npm"
+          cache-dependency-path: litellm/ui/litellm-dashboard/package-lock.json
+
+      - name: Build the dashboard that release wheels ship
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+        run: |
+          (cd litellm/ui/litellm-dashboard && npm ci && npm run build)
+          rm -rf litellm/proxy/_experimental/out
+          cp -r litellm/ui/litellm-dashboard/out litellm/proxy/_experimental/out
+
+      - name: Build both Windows installation artifacts
+        run: |
+          .github/scripts/uv_sync_with_retries.sh --frozen --group dev --python 3.11 --no-install-package litellm-runtime
+          uv build --wheel --python 3.11 --out-dir dist
+          uv build --package litellm-runtime --wheel --python 3.11 --out-dir dist \
+            --config-setting "maturin.build-args=--profile dev --strip"
+          uv pip install --no-deps --python .venv/Scripts/python.exe dist/litellm_runtime-*.whl
+
+      - name: Install the SDK and runtime with pip under a deep Windows path
+        run: uv run --no-sync python tests/windows_tests/check_windows_wheel_install.py
 
       - name: Run the Windows tests
         run: uv run --no-sync python -m pytest --tb=short -v tests/windows_tests

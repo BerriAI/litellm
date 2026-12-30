@@ -170,16 +170,19 @@ const formatGate = (gate: InheritedBudgetGate, t: TFunction): string =>
 
 interface InheritedBudgetHintProps {
   gates: readonly InheritedBudgetGate[];
+  keyHasBudget?: boolean;
 }
 
-export function InheritedBudgetHint({ gates }: InheritedBudgetHintProps) {
+export function InheritedBudgetHint({ gates, keyHasBudget = false }: InheritedBudgetHintProps) {
   const { t } = useTranslation();
   if (gates.length === 0) return null;
   return (
     <SimpleTooltip
       content={
         <div data-testid="inherited-budget-hint" className="flex flex-col gap-1">
-          <span>{t("shared.inheritedBudgetHint.intro")}</span>
+          <span>
+            {keyHasBudget ? t("shared.inheritedBudgetHint.introWithKeyBudget") : t("shared.inheritedBudgetHint.intro")}
+          </span>
           {gates.map((gate) => (
             <span key={gate.scope}>{formatGate(gate, t)}</span>
           ))}

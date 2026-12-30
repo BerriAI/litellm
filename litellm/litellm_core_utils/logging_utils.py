@@ -3,11 +3,14 @@ import functools
 import inspect
 import re
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Final, TypeAlias, TypeVar, cast
 
 from pydantic import BaseModel
+from typing_extensions import TypeIs  # noqa: TID251  # TypeIs reaches typing only on 3.13
 
 from litellm._logging import format_base64_size, verbose_logger
 from litellm.constants import (
@@ -382,6 +385,51 @@ def _iter_string_leaves(value: _StringTree) -> Iterator[str]:
                 stack.extend(items)
             case None:
                 pass
+
+
+def _is_object_mapping(
+    value: object,
+) -> TypeIs[Mapping[object, object]]:  # guard-ok: isinstance decides it, keys and values stay object
+    return isinstance(value, Mapping)
+
+
+def _is_object_sequence(
+    value: object,
+) -> TypeIs[Sequence[object]]:  # guard-ok: isinstance decides it, items stay object
+    return isinstance(value, list | tuple)
+
+
+def _content_children(value: object) -> Iterable[object] | None:
+    if isinstance(value, BaseModel):
+        fields: Final[Mapping[str, object]] = vars(value)
+        extra: Final[Mapping[str, object]] = value.__pydantic_extra__ or {}
+        return chain.from_iterable((*fields.items(), *extra.items()))
+    if _is_object_mapping(value):
+        return chain.from_iterable(value.items())
+    return value if _is_object_sequence(value) else None
+
+
+@dataclass(frozen=True, slots=True)
+class _RevisitedContainer:
+    container_id: int
+
+
+def content_leaves(value: object) -> tuple[object, ...]:
+    stack: Final[list[object]] = [value]  # mutable-ok: explicit stack, recursive functions are banned in litellm/
+    walked: Final[set[int]] = set()  # mutable-ok: ids of the containers already walked, so a cycle ends the walk
+    leaves: Final[list[object]] = []  # mutable-ok: collected in walk order, returned as a tuple
+    while stack:
+        match stack.pop():
+            case str() | int() | float() | None as scalar:
+                leaves.append(scalar)
+            case container if id(container) in walked:
+                leaves.append(_RevisitedContainer(id(container)))
+            case container if (children := _content_children(container)) is not None:
+                walked.add(id(container))
+                stack.extend(children)
+            case leaf:
+                leaves.append(leaf)
+    return tuple(leaves)
 
 
 def _is_few_plain_strings(leaves: tuple[str, ...]) -> bool:

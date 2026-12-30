@@ -229,9 +229,7 @@ def test_bivia_noul_abstention_criteria_folding_urlsafe_b64_and_max_images() -> 
     request: Final = DecisionsIRRequest(
         input=DecisionsIRState(
             state="Check this image.",
-            images=(
-                DecisionsBase64Image(content_type="image/png", base64="abc-123_xyz=="),
-            ),
+            images=(DecisionsBase64Image(content_type="image/png", base64="abc-123_xyz=="),),
         ),
         questions=(
             DecisionsIRPredicateQuestion(
@@ -426,9 +424,7 @@ def test_bivia_refuses_an_asset_over_25_mib_before_any_http(respx_mock: respx.Mo
     assert not route.called
 
 
-_OPENAI_URGENT: Final = (
-    {"type": "predicate", "name": "urgent", "instructions": "Is this urgent?"},
-)
+_OPENAI_URGENT: Final = ({"type": "predicate", "name": "urgent", "instructions": "Is this urgent?"},)
 
 
 def _bivia_call(route: str, **kwargs: object) -> DecisionsResponse | OpenAIDecisionResponse:
@@ -494,16 +490,30 @@ _BIVIA_REQUEST_OPTIONS: Final = {
 
 
 @pytest.mark.parametrize("route", ("systemone", "decisions"))
-def test_bivia_forwards_its_documented_request_options(route: str, respx_mock: respx.MockRouter) -> None:
+@pytest.mark.parametrize(
+    "documents",
+    (
+        [{"b64": "SGVsbG8=", "filename": "note.txt", "mime": "text/plain"}],
+        ["https://example.com/a.pdf"],
+        [{"content_type": "application/pdf", "base64": "JVBERi0xLjQ="}],
+    ),
+    ids=("bivia_dict", "url_list", "base64_pdf_dict"),
+)
+def test_bivia_forwards_its_documented_request_options(
+    route: str,
+    documents: list[object],
+    respx_mock: respx.MockRouter,
+) -> None:
     sent: Final = respx_mock.post(_SYSTEMONE_URL).respond(json=_ANSWERED)
+    options: Final = {**_BIVIA_REQUEST_OPTIONS, "documents": documents}
 
-    _bivia_call(route, **_BIVIA_REQUEST_OPTIONS)
+    _bivia_call(route, **options)
     with_options: Final = json.loads(sent.calls.last.request.content)
     _bivia_call(route)
     without_options: Final = json.loads(sent.calls.last.request.content)
 
-    assert {name: with_options[name] for name in _BIVIA_REQUEST_OPTIONS} == _BIVIA_REQUEST_OPTIONS
-    assert not _BIVIA_REQUEST_OPTIONS.keys() & without_options.keys()
+    assert {name: with_options[name] for name in options} == options
+    assert not options.keys() & without_options.keys()
 
 
 _JEV: Final = ("hosted_vllm/jev-fake", "http://127.0.0.1:4010")
