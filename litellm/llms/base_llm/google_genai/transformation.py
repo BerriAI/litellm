@@ -215,6 +215,16 @@ class BaseGoogleGenAIGenerateContentConfig(ABC):
             Transformed response data
         """
 
+    def answers_through_chat_completion(
+        self, request_kwargs: Mapping[str, object], generation_config: Mapping[str, object]
+    ) -> bool:
+        """Whether this request goes through the chat completion path instead of the native call."""
+        return False
+
+    def stream_event_error(self, event: bytes) -> Exception | None:
+        """The upstream error a stream event carries, for providers that report failures inside a 200 stream."""
+        return None
+
     def get_error_class(
         self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers
     ) -> Exception:
