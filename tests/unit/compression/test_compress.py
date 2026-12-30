@@ -613,6 +613,30 @@ def test_a_multi_line_message_is_cut_at_line_breaks() -> None:
     assert set(tail.split("\n")) <= whole_lines
 
 
+def test_a_cut_still_stubs_a_short_chat_completions_image_message() -> None:
+    image_url: Final = "data:image/png;base64," + "iVBORw0KGgo" * 4000
+    messages: Final = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Here is the scan."},
+                {"type": "image_url", "image_url": {"url": image_url}},
+            ],
+        },
+        {"role": "assistant", "content": "I see the scan."},
+        {"role": "user", "content": _ONE_LINE_RECORDS},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "which record shipped"},
+    ]
+
+    result: Final = compress(
+        messages, model="gpt-4o", call_type=CallTypes.completion, compression_trigger=1_000, compression_target=2_000
+    )
+
+    assert _CUT_MARKER.search(str(result["messages"][2]["content"]))
+    assert image_url not in json.dumps(result["messages"])
+
+
 def _incident_report(topic: str, root_cause: str) -> str:
     return f"{topic} incident report. Root cause: {root_cause}.\n" + "\n".join(
         f"Incident {topic} {i}: the billing service timed out while the payment gateway retried the charge."

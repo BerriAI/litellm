@@ -45,6 +45,7 @@ _SUPPORTED_CALL_TYPES: Final = frozenset(
 )
 _THINKING_BLOCK_TYPES: Final = frozenset({"thinking", "redacted_thinking"})
 _ATTACHMENT_BLOCK_TYPES: Final = frozenset({"image", "document"})
+_MEDIA_BLOCK_TYPES: Final = _ATTACHMENT_BLOCK_TYPES | frozenset({"image_url", "input_audio", "file"})
 _MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MAPPING_LIST: Final = TypeAdapter(list[Mapping[str, object]])
 
@@ -568,7 +569,8 @@ def _room_held_for_left_out_messages(
     small: Final = frozenset(
         i
         for i in left_out_indices
-        if not _has_attachment(original_messages[i].get("content")) and costs.text(i) <= costs.stub(i)
+        if not _has_attachment(original_messages[i].get("content"), _MEDIA_BLOCK_TYPES)
+        and costs.text(i) <= costs.stub(i)
     )
     return _HeldRoom(
         kept_whole=small,
@@ -584,7 +586,7 @@ def _truncate_leaving_room_for_stubs(
     normalized_messages: Sequence[Mapping[str, object]],
     index: int,
     remaining: int,
-    left_out_indices: Sequence[int],
+    left_out_indices: Callable[[], Sequence[int]],
     costs: _MessageCosts,
     model: str,
     notes_removed_parts: bool,
@@ -596,7 +598,7 @@ def _truncate_leaving_room_for_stubs(
     """
     if remaining < _MIN_TRUNCATION_TOKENS:
         return None
-    held: Final = _room_held_for_left_out_messages(original_messages, index, left_out_indices, costs, model)
+    held: Final = _room_held_for_left_out_messages(original_messages, index, left_out_indices(), costs, model)
     with_stubs: Final = remaining - held.whole_tokens - held.stub_tokens - held.hint_tokens
     budget: Final = (
         with_stubs if with_stubs >= _MIN_TRUNCATION_TOKENS else remaining - held.whole_tokens - held.hint_tokens
@@ -621,15 +623,29 @@ def _truncate_leaving_room_for_stubs(
     )
 
 
-def _attachment_held_as_stub(
+def _attachment_stays_stub_after_cut(
     original_messages: Sequence[Mapping[str, object]], indices: tuple[int, ...], cut_made: bool
 ) -> bool:
     """
-    A cut holds room for every left-out message, planning one with an image or
-    document as a stub, since its text does not show its size, so it is kept
-    out of the room the cut leaves.
+    After a cut, a left-out message with an image or document stays a stub,
+    since its text does not show its size and the room the cut leaves would
+    let it through whole.
     """
-    return cut_made and len(indices) == 1 and _has_attachment(original_messages[indices[0]].get("content"))
+    return (
+        cut_made
+        and len(indices) == 1
+        and _has_attachment(original_messages[indices[0]].get("content"), _MEDIA_BLOCK_TYPES)
+    )
+
+
+def _left_out_single_messages(
+    candidate_units: Sequence[tuple[float, tuple[int, ...], bool, int | None]],
+    kept_indices: AbstractSet[int],
+    index: int,
+) -> tuple[int, ...]:
+    return tuple(
+        unit[1][0] for unit in candidate_units if unit[2] and unit[1][0] != index and unit[1][0] not in kept_indices
+    )
 
 
 def _select_kept_indices_for_budget(
@@ -690,7 +706,7 @@ def _select_kept_indices_for_budget(
     for _score, indices, can_truncate, extra_tokens in candidate_units:
         if any(idx in kept_indices for idx in indices):
             continue
-        if _attachment_held_as_stub(original_messages, indices, cut_made=bool(truncated_overrides)):
+        if _attachment_stays_stub_after_cut(original_messages, indices, cut_made=bool(truncated_overrides)):
             continue
         msg_tokens = extra_tokens if extra_tokens is not None else sum(costs.text(idx) for idx in indices)
         remaining = compression_target - current_tokens
@@ -711,11 +727,7 @@ def _select_kept_indices_for_budget(
                     normalized_messages,
                     index=indices[0],
                     remaining=remaining,
-                    left_out_indices=tuple(
-                        unit[1][0]
-                        for unit in candidate_units
-                        if unit[2] and unit[1][0] != indices[0] and unit[1][0] not in kept_indices
-                    ),
+                    left_out_indices=partial(_left_out_single_messages, candidate_units, kept_indices, indices[0]),
                     costs=costs,
                     model=model,
                     notes_removed_parts=notes_removed_parts,
@@ -984,12 +996,12 @@ def _message_as_sent(
     return _left_out_message(message, index=index, normalized=normalized, taken_keys=taken_keys)
 
 
-def _has_attachment(content: object) -> bool:
+def _has_attachment(content: object, block_types: AbstractSet[str] = _ATTACHMENT_BLOCK_TYPES) -> bool:
     try:
         blocks: Final = _MAPPING_LIST.validate_python(content)
     except ValidationError:
         return False
-    return any(block.get("type") in _ATTACHMENT_BLOCK_TYPES for block in blocks)
+    return any(block.get("type") in block_types for block in blocks)
 
 
 def _left_out_message(
