@@ -1238,10 +1238,7 @@ def stream_usage_tracking_updates(
     if route_type not in _STREAM_USAGE_TRACKED_ROUTES or extra_body is None or "stream_options" not in extra_body:
         return for_top_level
     if _drops_like_an_unsupported_param(data, general_settings, extra_body["stream_options"], supports_stream_options):
-        return {
-            **for_top_level,
-            "extra_body": {key: value for key, value in extra_body.items() if key != "stream_options"},
-        }
+        return {**for_top_level, "extra_body": _without_usage_opt_out(extra_body)}
     for_extra_body: Final = sent_body_stream_usage_updates(
         {**data, "stream_options": extra_body["stream_options"]}, general_settings, route_type, supports_stream_options
     )
@@ -1272,6 +1269,16 @@ def _drops_like_an_unsupported_param(
         and not _asks_for_usage(sent_stream_options)
         and not supports_stream_options()
     )
+
+
+def _without_usage_opt_out(extra_body: Mapping[str, object]) -> Mapping[str, object]:
+    stream_options: Final = as_str_mapping(extra_body["stream_options"])
+    if stream_options is None:
+        return {key: value for key, value in extra_body.items() if key != "stream_options"}
+    return {
+        **extra_body,
+        "stream_options": {key: value for key, value in stream_options.items() if key != "include_usage"},
+    }
 
 
 def _asks_for_usage(stream_options: object) -> bool:

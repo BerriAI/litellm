@@ -15175,26 +15175,44 @@ class TestApplyStreamUsageTracking:
         assert sent_in_extra_body["_litellm_strip_stream_usage"] is sent_top_level["_litellm_strip_stream_usage"] is True
 
     @pytest.mark.parametrize(
-        ("extra_body_stream_options", "general_settings", "kept"),
+        ("extra_body_stream_options", "general_settings", "provider_receives"),
         [
-            pytest.param({"include_usage": False}, {}, False, id="usage-off-dropped"),
-            pytest.param({"include_usage": 0}, {}, False, id="non-boolean-dropped"),
-            pytest.param(None, {}, False, id="null-dropped"),
-            pytest.param({"include_usage": True}, {}, True, id="usage-request-kept"),
-            pytest.param({"include_usage": False}, {"always_include_stream_usage": False}, True, id="tracking-off-kept"),
+            pytest.param(
+                {"include_usage": False, "continuous_usage_stats": True},
+                {},
+                {"stream_options": {"continuous_usage_stats": True}, "top_k": 5},
+                id="usage-off-dropped-other-keys-kept",
+            ),
+            pytest.param({"include_usage": 0}, {}, {"stream_options": {}, "top_k": 5}, id="non-boolean-dropped"),
+            pytest.param(
+                {"include_obfuscation": False},
+                {},
+                {"stream_options": {"include_obfuscation": False}, "top_k": 5},
+                id="object-without-usage-kept",
+            ),
+            pytest.param(None, {}, {"top_k": 5}, id="null-dropped"),
+            pytest.param("off", {}, {"top_k": 5}, id="non-object-dropped"),
+            pytest.param(
+                {"include_usage": True}, {}, {"stream_options": {"include_usage": True}, "top_k": 5}, id="usage-request-kept"
+            ),
+            pytest.param(
+                {"include_usage": False},
+                {"always_include_stream_usage": False},
+                {"stream_options": {"include_usage": False}, "top_k": 5},
+                id="tracking-off-kept",
+            ),
         ],
     )
     def test_a_model_without_stream_options_support_drops_an_extra_body_usage_opt_out_like_the_top_level_field(
-        self, extra_body_stream_options: object, general_settings: dict[str, bool], kept: bool
+        self, extra_body_stream_options: object, general_settings: dict[str, bool], provider_receives: dict[str, object]
     ):
-        sent: Final = {"stream_options": extra_body_stream_options, "top_k": 5}
-        data: Final = {"stream": True, "extra_body": dict(sent)}
+        data: Final = {"stream": True, "extra_body": {"stream_options": extra_body_stream_options, "top_k": 5}}
 
         _apply_stream_usage_tracking(
             data=data, general_settings=general_settings, route_type="acompletion", supports_stream_options=lambda: False
         )
 
-        assert data["extra_body"] == (sent if kept else {"top_k": 5})
+        assert data["extra_body"] == provider_receives
 
     @pytest.mark.parametrize("route_type", ["aresponses", "anthropic_messages", "agenerate_content_stream"])
     def test_extra_body_stream_options_stays_as_sent_on_routes_that_do_not_bill_chat_stream_usage(self, route_type: str):
