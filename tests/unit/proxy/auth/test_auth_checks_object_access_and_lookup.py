@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
-from fastapi import Request, status
+from fastapi import HTTPException, Request, status
 from prisma.errors import DataError
 
 import litellm
@@ -60,6 +60,7 @@ from litellm.proxy.agent_endpoints.auth.agent_access_groups import AgentAccessGr
 from litellm.types.agents import AgentCaller
 from litellm.proxy.auth import auth_checks
 from litellm.repositories import rust_database
+from litellm.repositories.strict_cache_refill import release_strict_cache_refill, require_strict_cache_refill
 from litellm.rust_bridge._rust import (
     RustDatabaseFailure,
     RustJwtKeyMappingRepository,
@@ -2519,6 +2520,36 @@ async def test_a_writer_miss_that_started_before_another_request_created_the_tea
 
 
 @pytest.mark.asyncio
+async def test_a_miss_on_a_single_database_that_started_before_the_team_was_created_does_not_hide_it(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    team_id: Final = "team-created-during-a-slower-miss"
+    prisma_client: Final = MagicMock()
+
+    async def miss_while_another_request_creates_the_team() -> None:
+        await _create_team_on_upsert(team_id, prisma_client)
+
+    async def miss() -> None:
+        return None
+
+    async def find_the_team() -> str:
+        return _team_json(team_id=team_id)
+
+    answers: Final = iter((miss_while_another_request_creates_the_team, miss, find_the_team))
+
+    async def read(*_args: object, **_kwargs: object) -> str | None:
+        return await next(answers)()
+
+    _install_store(monkeypatch, RustTeamRepository, AsyncMock(side_effect=read))
+    with pytest.raises(auth_checks.TeamNotFoundError):
+        await _look_up_team_for_auth(team_id, prisma_client)
+
+    team: Final = await _look_up_team_for_auth(team_id, prisma_client)
+
+    assert team.team_id == team_id
+
+
+@pytest.mark.asyncio
 async def test_a_team_no_database_has_is_looked_up_only_on_the_read_replica(monkeypatch: pytest.MonkeyPatch):
     reader: Final = AsyncMock(return_value=None)
     writer: Final = AsyncMock(return_value=None)
@@ -2563,6 +2594,7 @@ async def test_a_team_deleted_since_this_worker_saw_it_on_the_writer_is_looked_u
     for _ in range(2):
         with pytest.raises(auth_checks.TeamNotFoundError):
             await _look_up_team_for_auth(team_id, prisma_client)
+        auth_checks.forget_missing_team(team_id)
 
     assert (reader.await_count, writer.await_count - 1) == (2, writer_reads_after_the_delete)
 
@@ -5505,6 +5537,129 @@ async def test_get_team_object_distinguishes_absent_team_from_unreadable_row(
     assert unreadable_info.value.detail == "Team policy is unavailable"
     assert unreadable_info.value.__cause__ is error
     assert not isinstance(unreadable_info.value, TeamNotFoundError)
+
+
+@dataclass
+class _Clock:
+    now: float = 1_000_000.0
+
+    def time(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def team_miss_clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    clock: Final = _Clock()
+    monkeypatch.setattr("time.time", clock.time)
+    return clock
+
+
+async def _team_read_outcome(team_id: str, **options: bool) -> str:
+    try:
+        await auth_checks.get_team_object(
+            team_id=team_id, prisma_client=MagicMock(), user_api_key_cache=UserApiKeyCache(), **options
+        )
+    except auth_checks.TeamNotFoundError:
+        return "absent"
+    except HTTPException as error:
+        return f"HTTP {error.status_code}"
+    return "found"
+
+
+@pytest.mark.asyncio
+async def test_unknown_teams_are_read_from_the_database_once_per_window(
+    rust_auth_stores: RustAuthStores, team_miss_clock: _Clock
+) -> None:
+    unknown: Final = ("ghost-a", "ghost-b", "ghost-c")
+
+    first: Final = [await _team_read_outcome(team_id) for team_id in unknown]
+    second: Final = [await _team_read_outcome(team_id) for team_id in unknown]
+
+    assert (first, second) == (["absent"] * 3, ["absent"] * 3)
+    assert [team_id for team_id, _ in rust_auth_stores.team.lookups] == list(unknown)
+
+    rust_auth_stores.team.rows["ghost-a"] = LiteLLM_TeamTable(team_id="ghost-a")
+    team_miss_clock.now += auth_checks.db_cache_expiry
+
+    assert await _team_read_outcome("ghost-a") == "found"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answered_after",
+    [auth_checks.db_cache_expiry - 1, auth_checks.db_cache_expiry + 4],
+    ids=["within-the-window", "past-the-window"],
+)
+async def test_a_team_created_elsewhere_during_a_slow_read_is_found_one_window_after_that_read_was_asked(
+    monkeypatch: pytest.MonkeyPatch, team_miss_clock: _Clock, answered_after: float
+) -> None:
+    asked_at: Final = team_miss_clock.now
+    rows: Final = iter((None, _team_json(team_id="team-a")))
+
+    async def read(*_args: object, **_kwargs: object) -> str | None:
+        row: Final = next(rows)
+        team_miss_clock.now = max(team_miss_clock.now, asked_at + answered_after)
+        return row
+
+    _install_store(monkeypatch, RustTeamRepository, AsyncMock(side_effect=read))
+    assert await _team_read_outcome("team-a") == "absent"
+
+    team_miss_clock.now = max(team_miss_clock.now, asked_at + auth_checks.db_cache_expiry)
+
+    assert await _team_read_outcome("team-a") == "found"
+
+
+@pytest.mark.asyncio
+async def test_a_team_deleted_after_it_was_served_is_read_from_a_single_database_once_per_window(
+    rust_auth_stores: RustAuthStores, team_miss_clock: _Clock
+) -> None:
+    rust_auth_stores.team.rows["team-a"] = LiteLLM_TeamTable(team_id="team-a")
+    assert await _team_read_outcome("team-a") == "found"
+    del rust_auth_stores.team.rows["team-a"]
+
+    assert [await _team_read_outcome("team-a") for _ in range(3)] == ["absent"] * 3
+    assert rust_auth_stores.team.lookups == [("team-a", False)] * 2
+
+    team_miss_clock.now += auth_checks.db_cache_expiry
+
+    assert await _team_read_outcome("team-a") == "absent"
+    assert rust_auth_stores.team.lookups == [("team-a", False)] * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [ConnectionError("db unreachable"), asyncio.TimeoutError(), native_database_failure("unreachable")],
+    ids=["failed", "timed-out", "lost-connection"],
+)
+async def test_a_team_read_that_failed_is_not_remembered_as_a_missing_team(
+    rust_auth_stores: RustAuthStores, team_miss_clock: _Clock, error: Exception
+) -> None:
+    rust_auth_stores.team.rows["team-a"] = error
+    assert await _team_read_outcome("team-a") == "HTTP 503"
+
+    rust_auth_stores.team.rows["team-a"] = LiteLLM_TeamTable(team_id="team-a")
+
+    assert await _team_read_outcome("team-a") == "found"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read", ["check_db_only", "team_id_upsert", "strict_cache_refill"])
+async def test_a_read_that_must_reach_the_database_ignores_a_remembered_missing_team(
+    rust_auth_stores: RustAuthStores, team_miss_clock: _Clock, read: str
+) -> None:
+    assert await _team_read_outcome("team-a") == "absent"
+    rust_auth_stores.team.rows["team-a"] = LiteLLM_TeamTable(team_id="team-a")
+    assert await _team_read_outcome("team-a") == "absent"
+
+    if read != "strict_cache_refill":
+        assert await _team_read_outcome("team-a", **{read: True}) == "found"
+        return
+    strict: Final = require_strict_cache_refill()
+    try:
+        assert await _team_read_outcome("team-a") == "found"
+    finally:
+        release_strict_cache_refill(strict)
 
 
 # Reject Client-Side Metadata Tags Tests
