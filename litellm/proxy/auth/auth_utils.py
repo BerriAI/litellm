@@ -2255,8 +2255,11 @@ def get_request_route(request: Request) -> str:
         if not isinstance(scope, dict):
             return str(request.url.path)
         scope_fields: Final[Mapping[str, object]] = MappingProxyType(scope)
+        raw_path: Final = scope_fields.get("path")
+        if not isinstance(raw_path, str):
+            return str(request.url.path)
         return route_without_root_path(
-            str(scope_fields.get("path", request.url.path)),
+            raw_path,
             str(scope_fields.get("app_root_path", scope_fields.get("root_path", ""))),
         )
     except Exception as e:
