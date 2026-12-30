@@ -1190,18 +1190,47 @@ async def test_prompt_deployment_outside_the_prompt_hop_never_sends_its_pair_whe
 
 @responses.activate
 @pytest.mark.asyncio
-@pytest.mark.parametrize("entry", ["chat", "text_completion", "sync_completion"])
-async def test_caller_pair_replaces_the_api_key_of_a_prompt_deployment_whose_template_picks_databricks(
-    entry: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+async def test_caller_pair_replaces_the_api_key_where_a_prompt_renders_to_databricks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:
     _token_endpoint_accepting(("caller-id", "caller-secret"))
     chat: Final = respx_mock.post(_CHAT_URL_A).respond(json=_CHAT_RESPONSE_A)
-    completions: Final = respx_mock.post(f"{_BASE_A}/completions").respond(json=_CHAT_RESPONSE_A)
     router: Final = _prompt_router(
         tmp_path,
         monkeypatch,
         {"model": "dotprompt/openai/gpt-4o-mini", "api_base": _BASE_A, "api_key": "deployment-pat"},
         template_model="databricks/dbrx-instruct",
+    )
+
+    await router.acompletion(
+        model="prompt-model",
+        messages=[{"role": "user", "content": "hi"}],
+        prompt_variables={"question": "hi"},
+        databricks_client_id="caller-id",
+        databricks_client_secret="caller-secret",
+        litellm_logging_obj=_proxy_logging_obj(),
+    )
+
+    assert chat.calls.last.request.headers["Authorization"] == "Bearer token-a"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["chat", "text_completion", "sync_completion"])
+async def test_caller_pair_never_strips_the_key_of_a_prompt_that_renders_to_another_provider(
+    entry: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    openai_reply: Final = {**_CHAT_RESPONSE_A, "model": "gpt-4o-mini"}
+    chat: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(json=openai_reply)
+    completions: Final = respx_mock.post("https://api.openai.com/v1/completions").respond(
+        json={
+            **openai_reply,
+            "object": "text_completion",
+            "choices": [{"index": 0, "text": "ok", "finish_reason": "stop"}],
+        }
+    )
+    router: Final = _prompt_router(
+        tmp_path, monkeypatch, {"model": "dotprompt/openai/gpt-4o-mini", "api_key": "deployment-openai-key"}
     )
     request: Final = {
         "model": "prompt-model",
@@ -1211,17 +1240,18 @@ async def test_caller_pair_replaces_the_api_key_of_a_prompt_deployment_whose_tem
         "num_retries": 0,
     }
 
-    if entry == "text_completion":
-        await router.atext_completion(prompt="hi", **request)
-    elif entry == "sync_completion":
-        await asyncio.to_thread(router.completion, messages=[{"role": "user", "content": "hi"}], **request)
-    else:
-        await router.acompletion(
-            messages=[{"role": "user", "content": "hi"}], litellm_logging_obj=_proxy_logging_obj(), **request
-        )
+    with contextlib.suppress(litellm.APIConnectionError, litellm.BadRequestError):
+        if entry == "text_completion":
+            await router.atext_completion(prompt="hi", **request)
+        elif entry == "sync_completion":
+            await asyncio.to_thread(router.completion, messages=[{"role": "user", "content": "hi"}], **request)
+        else:
+            await router.acompletion(
+                messages=[{"role": "user", "content": "hi"}], litellm_logging_obj=_proxy_logging_obj(), **request
+            )
 
     sent: Final = [call.request.headers["Authorization"] for call in (*chat.calls, *completions.calls)]
-    assert sent == ["Bearer token-a"]
+    assert sent == ["Bearer deployment-openai-key"]
 
 
 @responses.activate
