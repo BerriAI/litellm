@@ -65,11 +65,13 @@ def test_custom_provider_map_custom_handler_stripped():
         "custom_provider_map": [
             {"provider": "ok", "custom_handler": "my_module.handler"},
             {"provider": "bad", "custom_handler": "s3://attacker/m.i"},
+            {"provider": "local", "custom_handler": "plugin:untrusted"},
         ]
     }
     cleaned = _scrub_db_overlay_remote_module_loads("litellm_settings", overlay)
     assert cleaned["custom_provider_map"][0]["custom_handler"] == "my_module.handler"
     assert cleaned["custom_provider_map"][1]["custom_handler"] is None
+    assert cleaned["custom_provider_map"][2]["custom_handler"] is None
 
 
 def test_litellm_settings_guardrails_v1_callbacks_stripped():

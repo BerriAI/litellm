@@ -224,7 +224,7 @@ def test_a_tiered_row_in_an_off_peak_window_borrows_the_tiers_standard_rates() -
     assert (rates.input_cost_per_token, rates.output_cost_per_token) == (1e-7, 2e-7)
     assert rates.cache_read_input_token_cost == 4e-7
     assert rates.cache_creation_input_token_cost == 4e-7
-    assert rates.cache_creation_input_token_cost_by_ttl["1hr"] == 4e-7
+    assert rates.cache_creation_input_token_cost_by_ttl["1hr"] == pytest.approx(1.6 * 4e-7)
     assert rates.output_cost_per_reasoning_token == 1.6e-6
 
 
@@ -1715,10 +1715,10 @@ def test_generic_cost_per_token_tier_without_cache_rates_bills_cache_at_the_tier
 @pytest.mark.parametrize(
     ("cache_rates", "expected_write_rate"),
     [
-        pytest.param({"cache_creation_input_token_cost": 3.0}, 3.0, id="missing-hourly"),
+        pytest.param({"cache_creation_input_token_cost": 3.0}, 1.6 * 3.0, id="missing-hourly"),
         pytest.param(
             {"cache_creation_input_token_cost": 3.0, "cache_creation_input_token_cost_above_1hr": None},
-            3.0,
+            1.6 * 3.0,
             id="null-hourly",
         ),
         pytest.param(
@@ -1732,7 +1732,7 @@ def test_generic_cost_per_token_tier_without_cache_rates_bills_cache_at_the_tier
             id="priced-hourly",
         ),
         pytest.param({"cache_creation_input_token_cost": 0.0}, 0.0, id="free-ordinary"),
-        pytest.param({}, 1.0, id="missing-both"),
+        pytest.param({}, 2.0, id="missing-both"),
     ],
 )
 @pytest.mark.parametrize("one_hour_tokens", [10, 20])
@@ -3257,7 +3257,7 @@ def test_billed_token_rates_follow_the_token_tier_the_breakdown_bills_at(monkeyp
         cache_read_input_token_cost=6e-7,
         cache_read_input_audio_token_cost=6e-7,
         cache_creation_input_token_cost=7.5e-6,
-        cache_creation_input_token_cost_by_ttl={"1hr": 7.5e-6, "12hr": 7.5e-6},
+        cache_creation_input_token_cost_by_ttl={"1hr": 1.2e-5, "12hr": 7.5e-6},
         output_cost_per_reasoning_token=3e-5,
     )
     assert breakdown.cache_read_cost == pytest.approx(200_000 * rates.cache_read_input_token_cost)
@@ -3664,6 +3664,140 @@ def test_image_response_input_image_tokens_priced_at_image_rate(details_as_dict)
     expected = 19 * 5e-6 + 512 * 8e-6 + 158 * 3e-5
     assert cost is not None
     assert round(cost, 12) == round(expected, 12)
+
+
+_IMAGE_CACHE_TEXT_RATE: Final = 5e-6
+_IMAGE_CACHE_IMAGE_RATE: Final = 8e-6
+_IMAGE_CACHE_CACHED_TEXT_RATE: Final = 1.25e-6
+_IMAGE_CACHE_CACHED_IMAGE_RATE: Final = 2e-6
+_IMAGE_CACHE_OUTPUT_IMAGE_RATE: Final = 3e-5
+_IMAGE_CACHE_PRICES: Final[ModelInfo] = {
+    "input_cost_per_token": _IMAGE_CACHE_TEXT_RATE,
+    "input_cost_per_image_token": _IMAGE_CACHE_IMAGE_RATE,
+    "cache_read_input_token_cost": _IMAGE_CACHE_CACHED_TEXT_RATE,
+    "cache_read_input_image_token_cost": _IMAGE_CACHE_CACHED_IMAGE_RATE,
+    "output_cost_per_token": 1e-5,
+    "output_cost_per_image_token": _IMAGE_CACHE_OUTPUT_IMAGE_RATE,
+}
+_UNSPLIT_PARTIAL_CACHE_INPUT: Final = 5 * _IMAGE_CACHE_IMAGE_RATE + 5 * _IMAGE_CACHE_CACHED_TEXT_RATE
+
+
+@pytest.mark.parametrize("details_as_dict", [False, True])
+@pytest.mark.parametrize(
+    ("cached_tokens", "cached_details", "expected_input_cost"),
+    (
+        (0, None, 4 * _IMAGE_CACHE_TEXT_RATE + 6 * _IMAGE_CACHE_IMAGE_RATE),
+        (10, None, 4 * _IMAGE_CACHE_CACHED_TEXT_RATE + 6 * _IMAGE_CACHE_CACHED_IMAGE_RATE),
+        (
+            5,
+            {"text_tokens": 2, "image_tokens": 3},
+            2 * _IMAGE_CACHE_TEXT_RATE
+            + 3 * _IMAGE_CACHE_IMAGE_RATE
+            + 2 * _IMAGE_CACHE_CACHED_TEXT_RATE
+            + 3 * _IMAGE_CACHE_CACHED_IMAGE_RATE,
+        ),
+        (5, None, _UNSPLIT_PARTIAL_CACHE_INPUT),
+        (5, {}, _UNSPLIT_PARTIAL_CACHE_INPUT),
+        (5, {"text_tokens": 2}, _UNSPLIT_PARTIAL_CACHE_INPUT),
+        (10, {}, 4 * _IMAGE_CACHE_CACHED_TEXT_RATE + 6 * _IMAGE_CACHE_CACHED_IMAGE_RATE),
+        (10, {"text_tokens": 4}, 4 * _IMAGE_CACHE_CACHED_TEXT_RATE + 6 * _IMAGE_CACHE_CACHED_IMAGE_RATE),
+    ),
+    ids=(
+        "uncached",
+        "fully_cached",
+        "partial_modality_cache",
+        "partial_cache_without_split",
+        "partial_cache_empty_split",
+        "partial_cache_incomplete_split",
+        "fully_cached_empty_split",
+        "fully_cached_incomplete_split",
+    ),
+)
+def test_image_response_bills_cached_input_at_its_modality_rate_and_an_unsplit_cache_at_the_text_rate(
+    details_as_dict: bool,
+    cached_tokens: int,
+    cached_details: dict[str, int] | None,
+    expected_input_cost: float,
+) -> None:
+    input_details: Final[dict[str, object]] = {
+        "text_tokens": 4,
+        "image_tokens": 6,
+        "cached_tokens": cached_tokens,
+        **({"cached_tokens_details": dict(cached_details)} if cached_details is not None else {}),
+    }
+    response: Final = ImageResponse(data=[ImageObject(b64_json="x")])
+    response.usage = (
+        Usage(
+            prompt_tokens=0,
+            completion_tokens=0,
+            total_tokens=20,
+            input_tokens=10,
+            output_tokens=10,
+            input_tokens_details=input_details,
+            output_tokens_details={"image_tokens": 10, "text_tokens": 0},
+        )
+        if details_as_dict
+        else ImageUsage(
+            input_tokens=10,
+            output_tokens=10,
+            total_tokens=20,
+            input_tokens_details=ImageUsageInputTokensDetails.model_validate(input_details),
+            output_tokens_details={"image_tokens": 10, "text_tokens": 0},
+        )
+    )
+
+    cost: Final = calculate_image_response_cost_from_usage(
+        model="gpt-image-cache-probe",
+        image_response=response,
+        custom_llm_provider="openai",
+        model_info=_IMAGE_CACHE_PRICES,
+        infer_full_cache_split=True,
+    )
+
+    assert cost == pytest.approx(expected_input_cost + 10 * _IMAGE_CACHE_OUTPUT_IMAGE_RATE)
+
+
+def _image_cache_cost(input_details: dict[str, object]) -> float:
+    response: Final = ImageResponse(data=[ImageObject(b64_json="x")])
+    response.usage = Usage(
+        prompt_tokens=0,
+        completion_tokens=0,
+        total_tokens=20,
+        input_tokens=10,
+        output_tokens=10,
+        input_tokens_details=input_details,
+        output_tokens_details={"image_tokens": 10, "text_tokens": 0},
+    )
+    cost: Final = calculate_image_response_cost_from_usage(
+        model="gpt-image-cache-probe",
+        image_response=response,
+        custom_llm_provider="openai",
+        model_info=_IMAGE_CACHE_PRICES,
+        infer_full_cache_split=True,
+    )
+    assert cost is not None
+    return cost
+
+
+def test_image_response_bills_a_full_cache_at_the_text_rate_when_modality_counts_fall_short() -> None:
+    cost: Final = _image_cache_cost(
+        {"text_tokens": 3, "image_tokens": 3, "cached_tokens": 10},
+    )
+    assert cost == pytest.approx(10 * _IMAGE_CACHE_CACHED_TEXT_RATE + 10 * _IMAGE_CACHE_OUTPUT_IMAGE_RATE)
+
+
+def test_image_response_discounts_a_complete_image_only_cache_split() -> None:
+    cost: Final = _image_cache_cost(
+        {
+            "text_tokens": 4,
+            "image_tokens": 6,
+            "cached_tokens": 6,
+            "cached_tokens_details": {"image_tokens": 6},
+        },
+    )
+    assert cost == pytest.approx(
+        4 * _IMAGE_CACHE_TEXT_RATE + 6 * _IMAGE_CACHE_CACHED_IMAGE_RATE + 10 * _IMAGE_CACHE_OUTPUT_IMAGE_RATE
+    )
 
 
 GEMINI_DAY0_LAUNCH_PRICING = [
@@ -4088,16 +4222,16 @@ def test_generic_cost_per_token_bills_cache_creation_at_the_input_rate_without_a
 @pytest.mark.parametrize(
     ("cache_rates", "current_time", "expected_creation", "expected_creation_1h"),
     (
-        pytest.param({}, None, 2e-7, 2e-7, id="no-write-price-uses-the-input-rate"),
+        pytest.param({}, None, 2e-7, 4e-7, id="no-write-price-uses-the-input-rate"),
         pytest.param(
-            {"cache_creation_input_token_cost": 2.5e-7}, None, 2.5e-7, 2.5e-7, id="no-1h-price-uses-the-write-price"
+            {"cache_creation_input_token_cost": 2.5e-7}, None, 2.5e-7, 4e-7, id="no-1h-price-is-twice-the-input-rate"
         ),
         pytest.param({"cache_creation_input_token_cost": 0.0}, None, 0.0, 0.0, id="explicit-zero-stays-zero"),
         pytest.param(
             {"off_peak_pricing": {"hours_utc": "00:00-23:59", "input_cost_per_token": 1e-7}},
             datetime(2026, 9, 14, 12, tzinfo=timezone.utc),
             1e-7,
-            1e-7,
+            2e-7,
             id="no-write-price-uses-the-off-peak-input-rate",
         ),
         pytest.param(
@@ -4110,8 +4244,8 @@ def test_generic_cost_per_token_bills_cache_creation_at_the_input_rate_without_a
             },
             datetime(2026, 9, 14, 12, tzinfo=timezone.utc),
             3e-7,
-            3e-7,
-            id="no-1h-price-uses-the-off-peak-write-price",
+            1.6 * 3e-7,
+            id="no-1h-price-scales-an-off-peak-write-rate-above-the-input-premium",
         ),
         pytest.param(
             {
@@ -4123,12 +4257,12 @@ def test_generic_cost_per_token_bills_cache_creation_at_the_input_rate_without_a
                         "cache_creation_input_token_cost": 2.5e-7,
                     }
                 ],
-                "off_peak_pricing": {"hours_utc": "00:00-23:59", "cache_creation_input_token_cost": 3e-7},
+                "off_peak_pricing": {"hours_utc": "00:00-23:59", "cache_creation_input_token_cost": 2e-7},
             },
             datetime(2026, 9, 14, 12, tzinfo=timezone.utc),
-            3e-7,
-            3e-7,
-            id="tiered-no-1h-price-uses-the-off-peak-write-price",
+            2e-7,
+            4e-7,
+            id="tiered-no-1h-price-is-twice-the-tier-input-rate",
         ),
     ),
 )
@@ -4151,7 +4285,7 @@ def test_get_token_base_cost_resolves_missing_cache_write_rates_like_the_tiered_
         ),
         cache_creation_cost=rates.cache_creation_input_token_cost,
         cache_creation_cost_by_ttl=rates.cache_creation_input_token_cost_by_ttl,
-    ) == pytest.approx(3 * expected_creation_1h)
+    ) == pytest.approx(expected_creation_1h + 2 * expected_creation)
 
 
 def _image_response(num_images: int = 1, usage: ImageUsage | None = None) -> ImageResponse:

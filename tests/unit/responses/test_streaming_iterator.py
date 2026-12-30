@@ -4,6 +4,7 @@ completion_start_time on the first chunk so downstream TTFT consumers
 completion_start_time = end_time."""
 
 import asyncio, importlib
+import copy
 import functools
 import gc
 import json
@@ -26,7 +27,8 @@ import litellm
 from litellm.exceptions import MidStreamFallbackError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import UPSTREAM_USAGE_COST, billed_usage_cost
-from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj, StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.model_cost_table import changed_in_place
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.llms.bigmodel.responses.transformation import BigModelResponsesAPIConfig
@@ -96,6 +98,7 @@ def _make_iterator(
     config: Mock | None = None,
     request_data: dict | None = None,
     litellm_metadata: dict[str, object] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> ResponsesAPIStreamingIterator:
     async def aiter_bytes():
         for evt in sse_events:
@@ -104,7 +107,7 @@ def _make_iterator(
             raise trailing_error
 
     mock_response = Mock()
-    mock_response.headers = {}
+    mock_response.headers = headers or {}
     mock_response.aiter_bytes = aiter_bytes
 
     return ResponsesAPIStreamingIterator(
@@ -123,6 +126,7 @@ def _make_sync_iterator(
     sse_events: list[bytes],
     logging_obj: LiteLLMLoggingObj,
     trailing_error: Optional[Exception] = None,
+    headers: dict[str, str] | None = None,
 ) -> SyncResponsesAPIStreamingIterator:
     def iter_bytes():
         for evt in sse_events:
@@ -131,7 +135,7 @@ def _make_sync_iterator(
             raise trailing_error
 
     mock_response = Mock()
-    mock_response.headers = {}
+    mock_response.headers = headers or {}
     mock_response.iter_bytes = iter_bytes
 
     return SyncResponsesAPIStreamingIterator(
@@ -376,6 +380,78 @@ def test_sync_transport_read_timeout_raises_litellm_timeout(prefix):
 
     assert exc_info.value.status_code == 408
     assert "Request timed out. Error_str: ReadTimeout" in str(exc_info.value)
+
+
+def _logged_provider_request_id(error: Exception) -> object:
+    return StandardLoggingPayloadSetup.get_error_information(error).get("error_provider_request_id")
+
+
+_BROKEN_STREAM_ERRORS: Final = [
+    pytest.param(httpx.ReadTimeout(""), id="read-timeout"),
+    pytest.param(httpx.RemoteProtocolError("peer closed connection"), id="connection-cut"),
+    pytest.param(None, id="ends-early"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", _READ_TIMEOUT_PREFIXES)
+@pytest.mark.parametrize("trailing_error", _BROKEN_STREAM_ERRORS)
+async def test_a_broken_stream_reports_the_provider_request_id_on_the_logged_and_the_raised_error(
+    prefix: list[bytes], trailing_error: Exception | None
+) -> None:
+    logging_obj: Final = _failure_tracking_logging_obj()
+    logging_obj.call_type = "aresponses"
+    iterator: Final = _make_iterator(
+        sse_events=prefix,
+        logging_obj=logging_obj,
+        trailing_error=copy.copy(trailing_error),
+        headers={"x-request-id": "req_broken", "x-served-by": "edge"},
+    )
+
+    with pytest.raises(Exception) as exc_info:  # noqa: PT011  # each break raises its own class
+        async for _ in iterator:
+            pass
+    await asyncio.sleep(0)
+
+    logged: Final = logging_obj.async_failure_handler.call_args.kwargs["exception"]
+    assert _logged_provider_request_id(logged) == "req_broken"
+    assert _logged_provider_request_id(exc_info.value) == "req_broken"
+    assert "x-served-by" not in exc_info.value.litellm_response_headers
+
+
+@pytest.mark.parametrize("trailing_error", _BROKEN_STREAM_ERRORS)
+def test_a_broken_sync_stream_reports_the_provider_request_id(trailing_error: Exception | None) -> None:
+    logging_obj: Final = _logging_obj_stub()
+    logging_obj.call_type = "responses"
+    iterator: Final = _make_sync_iterator(
+        sse_events=_PARTIAL_OUTPUT_EVENTS,
+        logging_obj=logging_obj,
+        trailing_error=copy.copy(trailing_error),
+        headers={"apim-request-id": "azure-broken"},
+    )
+
+    with pytest.raises(Exception) as exc_info:  # noqa: PT011  # each break raises its own class
+        for _ in iterator:
+            pass
+
+    assert _logged_provider_request_id(exc_info.value) == "azure-broken"
+
+
+@pytest.mark.asyncio
+async def test_a_chat_call_bridged_to_responses_keeps_the_error_headers_its_client_gets() -> None:
+    logging_obj: Final = _failure_tracking_logging_obj()
+    logging_obj.call_type = "acompletion"
+    iterator: Final = _make_iterator(
+        sse_events=[],
+        logging_obj=logging_obj,
+        trailing_error=httpx.ReadTimeout(""),
+        headers={"x-request-id": "req_bridged"},
+    )
+
+    with pytest.raises(litellm.Timeout) as exc_info:
+        await anext(iterator)
+
+    assert not getattr(exc_info.value, "litellm_response_headers", None)
 
 
 @pytest.mark.asyncio
@@ -1286,18 +1362,12 @@ def _responses_api_response_with_usage() -> ResponsesAPIResponse:
             {
                 "input_cost_per_token": 0.01,
                 "output_cost_per_token": 0.02,
-                "tiered_pricing": [
-                    {"range": [0, 128000], "input_cost_per_token": 0.0, "output_cost_per_token": 0.0}
-                ],
+                "tiered_pricing": [{"range": [0, 128000], "input_cost_per_token": 0.0, "output_cost_per_token": 0.0}],
             },
             0.0,
         ),
         (
-            {
-                "tiered_pricing": [
-                    {"range": [0, 128000], "input_cost_per_token": 0.0, "output_cost_per_token": 0.0}
-                ]
-            },
+            {"tiered_pricing": [{"range": [0, 128000], "input_cost_per_token": 0.0, "output_cost_per_token": 0.0}]},
             0.0,
         ),
     ],
@@ -1327,6 +1397,198 @@ def test_responses_stream_usage_distinguishes_free_from_unpriced_calls(
 
     assert getattr(response.usage, "cost", None) == (
         pytest.approx(expected_cost) if expected_cost is not None else None
+    )
+
+
+def test_streamed_usage_cost_prices_an_unpriced_azure_deployment_from_the_served_model_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.responses.streaming_iterator import stamp_responses_usage_cost
+
+    rates: Final = {"input_cost_per_token": 3e-6, "output_cost_per_token": 5e-6}
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "azure/served-stream-cost-2026-01-01",
+        {**rates, "litellm_provider": "azure", "mode": "responses"},
+    )
+    response: Final = _responses_api_response_with_usage().model_copy(update={"model": "team-suffixed-deployment"})
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="azure/team-suffixed-deployment",
+        messages=[],
+        stream=True,
+        call_type="responses",
+        start_time=1.0,
+        litellm_call_id="azure-served-model",
+        function_id="test",
+    )
+    logging_obj.optional_params = {}
+    logging_obj.litellm_params = {}
+    logging_obj.model_call_details["custom_llm_provider"] = "azure"
+
+    stamp_responses_usage_cost(response, logging_obj, {"x-ms-served-model": "served-stream-cost-2026-01-01"})
+
+    usage: Final = response.usage
+    assert usage is not None
+    assert getattr(usage, "cost", None) == pytest.approx(
+        usage.input_tokens * rates["input_cost_per_token"] + usage.output_tokens * rates["output_cost_per_token"]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True])
+@pytest.mark.parametrize("status", ["completed", "incomplete"])
+@pytest.mark.parametrize("served", [True, False], ids=["served_model", "missing_header"])
+async def test_faked_azure_stream_reports_the_served_model_charge(
+    monkeypatch: pytest.MonkeyPatch, sync: bool, status: str, served: bool
+) -> None:
+    from litellm.llms.azure.responses.transformation import AzureOpenAIResponsesAPIConfig
+
+    deployment: Final = "team-suffixed-deployment"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "azure/served-stream-cost-2026-01-01",
+        {"input_cost_per_token": 3e-6, "output_cost_per_token": 5e-6, "litellm_provider": "azure", "mode": "responses"},
+    )
+    recorder: Final = _SuccessRecordingLogger()
+    logging_obj: Final = _real_logging_obj(callbacks=(recorder,))
+    logging_obj.update_environment_variables(
+        litellm_params={"aresponses": True},
+        optional_params={},
+        model=f"azure/{deployment}",
+        custom_llm_provider="azure",
+    )
+    body: Final = {**_responses_api_response_with_usage().model_dump(), "model": deployment, "status": status}
+    headers: Final = {"x-ms-served-model": "served-stream-cost-2026-01-01"} if served else {}
+    stream: Final = MockResponsesAPIStreamingIterator(
+        response=httpx.Response(200, json=body, headers=headers),
+        model=deployment,
+        responses_api_provider_config=AzureOpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        custom_llm_provider="azure",
+    )
+
+    events: Final = list(stream) if sync else [event async for event in stream]
+    await _wait_until(lambda: len(recorder.logged_payloads) == 1)
+
+    expected: Final = 20 * 3e-6 + 60 * 5e-6 if served else 0.0
+    assert _billed(recorder.logged_payloads[0]) == (20, 60, 80, pytest.approx(expected))
+    assert events[-1].type == f"response.{status}"
+    assert events[-1].response.usage.cost == (pytest.approx(expected) if served else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True])
+@pytest.mark.parametrize("status", ["completed", "incomplete"])
+@pytest.mark.parametrize(
+    ("deployment_price", "price_at_replay", "replayed_cost"),
+    [
+        (None, None, None),
+        (
+            {"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+            {"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+            20 * 1e-6 + 60 * 2e-6,
+        ),
+        (
+            {"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+            {"input_cost_per_token": 2e-6, "output_cost_per_token": 4e-6},
+            20 * 1e-6 + 60 * 2e-6,
+        ),
+        ({"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6}, None, 20 * 1e-6 + 60 * 2e-6),
+    ],
+    ids=["unpriced_deployment", "priced_deployment", "price_raised_before_replay", "replay_on_unpriced_deployment"],
+)
+async def test_cache_hit_on_a_faked_azure_stream_shows_only_what_the_deployment_price_billed_first(
+    monkeypatch: pytest.MonkeyPatch,
+    sync: bool,
+    status: str,
+    deployment_price: dict[str, float] | None,
+    price_at_replay: dict[str, float] | None,
+    replayed_cost: float | None,
+) -> None:
+    from litellm.llms.azure.responses.transformation import AzureOpenAIResponsesAPIConfig
+
+    deployment: Final = "team-suffixed-deployment"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "azure/served-stream-cost-2026-01-01",
+        {"input_cost_per_token": 3e-6, "output_cost_per_token": 5e-6, "litellm_provider": "azure", "mode": "responses"},
+    )
+    if deployment_price is not None:
+        monkeypatch.setitem(
+            litellm.model_cost,
+            f"azure/{deployment}",
+            {**deployment_price, "litellm_provider": "azure", "mode": "responses"},
+        )
+    written: Final[list[str]] = []
+
+    async def async_add_cache(result: str, **_: object) -> None:
+        written.append(result)
+
+    monkeypatch.setattr(
+        litellm,
+        "cache",
+        SimpleNamespace(add_cache=lambda result, **_: written.append(result), async_add_cache=async_add_cache),
+    )
+
+    def azure_logging_obj() -> LiteLLMLoggingObj:
+        logging_obj: Final = _real_logging_obj()
+        logging_obj.update_environment_variables(
+            litellm_params={"aresponses": True},
+            optional_params={},
+            model=f"azure/{deployment}",
+            custom_llm_provider="azure",
+        )
+        logging_obj.llm_caching_handler = SimpleNamespace(
+            request_kwargs={"model": deployment, "input": "hello", "stream": True},
+            preset_cache_key="faked-azure-stream",
+            original_function=litellm.aresponses,
+            _should_store_result_in_cache=lambda original_function, kwargs: True,
+        )
+        return logging_obj
+
+    body: Final = {
+        **_responses_api_response_with_usage().model_dump(),
+        "model": deployment,
+        "status": status,
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_1",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "hello there", "annotations": []}],
+            }
+        ],
+    }
+    first: Final = MockResponsesAPIStreamingIterator(
+        response=httpx.Response(200, json=body, headers={"x-ms-served-model": "served-stream-cost-2026-01-01"}),
+        model=deployment,
+        responses_api_provider_config=AzureOpenAIResponsesAPIConfig(),
+        logging_obj=azure_logging_obj(),
+        custom_llm_provider="azure",
+    )
+    first_events: Final = list(first) if sync else [event async for event in first]
+    await _wait_until(lambda: len(written) == 1)
+
+    if price_at_replay is None:
+        monkeypatch.delitem(litellm.model_cost, f"azure/{deployment}", raising=False)
+    else:
+        monkeypatch.setitem(
+            litellm.model_cost,
+            f"azure/{deployment}",
+            {**price_at_replay, "litellm_provider": "azure", "mode": "responses"},
+        )
+    changed_in_place()
+    replay: Final = CachedResponsesAPIStreamingIterator(
+        response=ResponsesAPIResponse(**json.loads(written[0])), logging_obj=azure_logging_obj()
+    )
+    replayed_events: Final = list(replay) if sync else [event async for event in replay]
+
+    first_cost: Final = 20 * 3e-6 + 60 * 5e-6 if deployment_price is None else replayed_cost
+    assert first_events[-1].response.usage.cost == pytest.approx(first_cost)
+    assert replayed_events[-1].type == f"response.{status}"
+    assert replayed_events[-1].response.usage.cost == (
+        None if replayed_cost is None else pytest.approx(replayed_cost)
     )
 
 
@@ -2779,7 +3041,7 @@ def test_content_part_done_event_supports_refusal_and_reasoning_text():
         item_id="msg_1",
         output_index=0,
         content_index=1,
-        part_payload={"type": "reasoning_text", "reasoning": "because"},
+        part_payload={"type": "reasoning_text", "text": "because"},
     )
     unsupported_event = streaming_module._build_content_part_done_event(
         item_id="msg_1",
@@ -2791,7 +3053,7 @@ def test_content_part_done_event_supports_refusal_and_reasoning_text():
     assert refusal_event.part.type == "refusal"
     assert refusal_event.part.refusal == "no"
     assert reasoning_event.part.type == "reasoning_text"
-    assert reasoning_event.part.reasoning == "because"
+    assert reasoning_event.part.text == "because"
     assert unsupported_event is None
 
 

@@ -100,7 +100,9 @@ const CONTEXT_MANAGEMENT_EDITS: [(&str, &str); 3] = [
 const BEDROCK_ROUTE_REQUEST_SETTINGS: InvokeRequestSettings = InvokeRequestSettings {
     beta_headers_provider: BetaProvider::BedrockMantle,
     filters_caller_betas: false,
+    keeps_task_budgets_beta_with_a_task_budget: false,
     drops_dangerous_tool_use_beta_without_safeguards: false,
+    adds_interleaved_beta_for_injected_thinking: true,
     extra_allowed_top_level_fields: &MANTLE_ALLOWED_TOP_LEVEL_FIELDS,
     ..BEDROCK_INVOKE_REQUEST_SETTINGS
 };
@@ -833,9 +835,9 @@ impl MessagesDialect for BedrockMantleMessagesConfig {
     fn logged_params(
         &self,
         params: MessagesOptionalParams,
-        context: &MessagesTransformContext,
+        _context: &MessagesTransformContext,
     ) -> Result<MessagesOptionalParams, Error> {
-        with_logged_tools(params, context)
+        with_logged_tools(params)
     }
 
     fn native_output_fallback(
@@ -1481,9 +1483,43 @@ mod tests {
     }
 
     #[rstest]
+    #[case::enabled_thinking(false)]
+    #[case::adaptive_thinking(true)]
+    fn mantle_adds_the_interleaved_beta_to_the_thinking_clear_thinking_turns_on(
+        #[case] adaptive: bool,
+    ) {
+        let request: MessagesRequest = serde_json::from_value(request(
+            "anthropic.claude-opus-4-5",
+            json!({"max_tokens": 32000, "context_management": {"edits": [{"type": "clear_thinking_20251015"}]}}),
+        ))
+        .unwrap();
+        let capabilities = MessagesModelCapabilities {
+            supports_adaptive_thinking: adaptive,
+            bedrock: crate::base_llm::messages::context::BedrockCapabilities {
+                supports_adaptive_thinking: adaptive,
+                ..Default::default()
+            },
+            ..MessagesModelCapabilities::default()
+        };
+        let (_, headers) = BEDROCK_MANTLE_MESSAGES_CONFIG
+            .finalize_request(
+                request,
+                vec![],
+                &MessagesTransformContext::new(capabilities, false),
+            )
+            .unwrap();
+        assert_eq!(
+            header(&headers, "anthropic-beta"),
+            vec!["context-management-2025-06-27,interleaved-thinking-2025-05-14"]
+        );
+    }
+
+    #[rstest]
     #[case::bedrock_mantle(&BEDROCK_MANTLE_MESSAGES_CONFIG)]
     #[case::bedrock_mantle_route(&BEDROCK_MANTLE_ROUTE_MESSAGES_CONFIG)]
-    fn mantle_logs_the_tools_the_invoke_transform_shapes(#[case] config: &dyn BaseMessagesConfig) {
+    fn mantle_logs_the_tools_the_invoke_transform_shapes_with_their_cache_ttls(
+        #[case] config: &dyn BaseMessagesConfig,
+    ) {
         let request: MessagesRequest = serde_json::from_value(request(
             "claude-test",
             json!({"tools": [{
@@ -1506,7 +1542,7 @@ mod tests {
                 "name": "litellm_unnamed_tool_0",
                 "description": "d",
                 "input_schema": {"type": "object"},
-                "cache_control": {"type": "ephemeral"},
+                "cache_control": {"type": "ephemeral", "ttl": "1h"},
             }])
         );
     }
@@ -1541,6 +1577,45 @@ mod tests {
         assert_eq!(
             header(&headers, "anthropic-beta"),
             vec!["dangerous-tool-use-2026-09-03"]
+        );
+    }
+
+    #[rstest]
+    #[case::bedrock_mantle(&BEDROCK_MANTLE_MESSAGES_CONFIG)]
+    #[case::bedrock_mantle_route(&BEDROCK_MANTLE_ROUTE_MESSAGES_CONFIG)]
+    fn a_task_budget_does_not_change_the_betas_mantle_sends(
+        #[case] config: &dyn BaseMessagesConfig,
+    ) {
+        let context = MessagesTransformContext::new(
+            MessagesModelCapabilities {
+                bedrock: crate::base_llm::messages::context::BedrockCapabilities {
+                    supports_output_config: true,
+                    ..crate::base_llm::messages::context::BedrockCapabilities::default()
+                },
+                ..MessagesModelCapabilities::default()
+            },
+            false,
+        );
+        let betas_sent_with = |params: Value| {
+            let request: MessagesRequest =
+                serde_json::from_value(request("claude-test", params)).unwrap();
+            let (_, headers) = config
+                .finalize_request(
+                    request,
+                    headers(&[("anthropic-beta", "task-budgets-2026-03-13")]),
+                    &context,
+                )
+                .unwrap();
+            header(&headers, "anthropic-beta")
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            betas_sent_with(
+                json!({"output_config": {"task_budget": {"type": "tokens", "total": 20000}}})
+            ),
+            betas_sent_with(json!({}))
         );
     }
 

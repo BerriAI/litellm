@@ -1,5 +1,6 @@
 """Tests for litellm/llms/a2a/chat/transformation.py response transform."""
 
+import json
 import uuid
 from typing import Final
 from unittest.mock import MagicMock
@@ -8,9 +9,11 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
+import litellm
 from litellm.llms.a2a.chat.streaming_iterator import A2AModelResponseIterator
 from litellm.llms.a2a.chat.transformation import A2AConfig
 from litellm.llms.a2a.common_utils import A2AError
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
 
@@ -77,6 +80,29 @@ def test_transform_request_streams_without_a_send_configuration():
 
     assert request["method"] == "message/stream"
     assert "configuration" not in request["params"]
+
+
+def test_streaming_completion_posts_only_jsonrpc_members_to_the_agent():
+    posted_bodies: Final[list[dict[str, object]]] = []
+
+    def agent(request: httpx.Request) -> httpx.Response:
+        posted_bodies.append(json.loads(request.content))
+        event: Final = {"jsonrpc": "2.0", "id": "1", "result": {"kind": "message", "parts": [{"kind": "text", "text": "pong"}]}}
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=f"data: {json.dumps(event)}\n\n".encode()
+        )
+
+    chunks: Final = litellm.completion(
+        model="a2a/test-agent",
+        api_base="http://agent.example.com",
+        messages=[{"role": "user", "content": "ping"}],
+        stream=True,
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(agent))),
+    )
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "pong"
+    assert [sorted(body) for body in posted_bodies] == [["id", "jsonrpc", "method", "params"]]
+    assert posted_bodies[0]["method"] == "message/stream"
 
 
 @pytest.mark.parametrize("optional_params", [{}, {"stream": True}])

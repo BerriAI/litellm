@@ -17,6 +17,7 @@ from typing import Final
 
 from litellm._logging import print_startup_message, verbose_proxy_logger
 from litellm.constants import PROMETHEUS_ADMITTED_SERIES_FILE_PREFIX
+from litellm.integrations.prometheus_helpers.metrics_export_mode import settings_export_mode
 
 _LIVE_GAUGE_PID: Final = re.compile(r"gauge_live[a-z]*_(\d+)\.db$")
 
@@ -36,9 +37,31 @@ def prometheus_callback_configured(litellm_settings: Mapping[str, object] | None
     )
 
 
+def prometheus_scrape_configured(litellm_settings: Mapping[str, object] | None) -> bool:
+    """Whether config.yaml asks for metrics a Prometheus scrape reads: the prometheus callback, unless
+    ``prometheus_metrics_export_mode: otlp`` has each worker push them over OTLP instead."""
+    return prometheus_callback_configured(litellm_settings) and settings_export_mode(litellm_settings) != "otlp"
+
+
 def configured_directory(environ: Mapping[str, str]) -> str | None:
     """The multiprocess directory the operator set, under either spelling ``prometheus_client`` honors."""
     return environ.get("PROMETHEUS_MULTIPROC_DIR") or environ.get("prometheus_multiproc_dir") or None
+
+
+def metrics_only_pushed(litellm_settings: Mapping[str, object] | None) -> bool:
+    """Whether config.yaml has each worker push its metrics over OTLP and serve none for a scrape."""
+    return settings_export_mode(litellm_settings) == "otlp"
+
+
+def forget_directory_when_only_pushed(
+    litellm_settings: Mapping[str, object] | None,
+    environ: MutableMapping[str, str],  # mutable-ok: the variable is dropped for every process started after this
+) -> None:
+    """Drop the operator's multiprocess directory from the environment when metrics are only pushed over OTLP,
+    so no worker writes sample files that nothing scrapes."""
+    if metrics_only_pushed(litellm_settings):
+        environ.pop("PROMETHEUS_MULTIPROC_DIR", None)
+        environ.pop("prometheus_multiproc_dir", None)
 
 
 _created_directories: Final[dict[str, int]] = {}  # mutable-ok: filled once at boot, read again at shutdown

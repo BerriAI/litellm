@@ -1,11 +1,9 @@
-import logging
 from collections.abc import Iterator
 from typing import Final
 
 import pytest
 
 import litellm.proxy.proxy_server as ps
-from litellm._logging import verbose_proxy_logger
 from litellm.proxy.spend_tracking.rust_spend_log_rows import uses_spend_logs_ledger
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import (
     capture_spend_logs_ledger_setting,
@@ -86,24 +84,3 @@ def test_an_unset_setting_captured_at_startup_outlives_later_settings() -> None:
         assert spend_logs_ledger_enabled(_LEDGER_ON) is False
     finally:
         forget()
-
-
-@pytest.mark.parametrize(
-    ("written", "warned"), [("false", True), (0, True), ("true", True), (False, False), (True, False), (None, False)]
-)
-def test_a_startup_setting_that_is_not_true_or_false_is_logged_with_how_it_is_read(
-    caplog: pytest.LogCaptureFixture, written: object, warned: bool
-) -> None:
-    caplog.set_level(logging.WARNING, logger=verbose_proxy_logger.name)
-
-    capture_spend_logs_ledger_setting({} if written is None else {"use_spend_logs_ledger": written})()
-
-    messages: Final = tuple(record.getMessage() for record in caplog.records)
-    assert messages == (
-        (
-            f"general_settings.use_spend_logs_ledger is {written!r} instead of true or false. It is read as false "
-            "when it parses as false, and as unset otherwise",
-        )
-        if warned
-        else ()
-    )

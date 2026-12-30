@@ -40,6 +40,10 @@ def _lint(tmp_path: Path, text: str, environ: dict[str, str] | None = None) -> l
     ]
 
 
+def test_scim_id_mapping_has_no_findings(tmp_path: Path) -> None:
+    assert _lint(tmp_path, VALID + "scim_settings:\n  attribute_mapping:\n    userName: user_id\n") == []
+
+
 def test_valid_config_has_no_findings(tmp_path: Path) -> None:
     assert _lint(tmp_path, VALID) == []
 

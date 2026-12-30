@@ -57,7 +57,9 @@ from litellm.types.utils import (
     Function,
     ModelResponse,
     ModelResponseStream,
+    ServerToolUse,
     StreamingChoices,
+    UnreportedUsage,
     Usage,
 )
 from litellm.types.utils import GenericStreamingChunk as GChunk
@@ -81,7 +83,7 @@ from ..common_utils import (
 )
 
 bedrock_tool_name_mappings: Final[InMemoryCache] = InMemoryCache(max_size_in_memory=50, default_ttl=600)
-from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
+from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig, is_nova_grounding_tool_use
 
 if TYPE_CHECKING:
     from botocore.eventstream import EventStreamMessage
@@ -661,9 +663,12 @@ class AWSEventStreamDecoder:
         self.response_id: str | None = None
         self.json_mode = json_mode
         self._current_tool_name: str | None = None
+        self._used_nova_grounding = False
+        self._blocked_by_filter = False
         self._thinking_ran = False
         self._thinking_block_index = -1
         self._thinking_content_block_index: int | None = None
+        self._unsent_thinking_text_offset = 0
         self._provider_reasoning_tokens: int | None = None
         self._llama_prompt_tokens: int | None = None
         self._streamed_content_length = 0
@@ -716,6 +721,8 @@ class AWSEventStreamDecoder:
 
         thinking_blocks_list: Final[list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]] = []
         _thinking_block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock | None = None
+        if self._thinking_content_block_index != content_block_index:
+            self._unsent_thinking_text_offset = self._streamed_content_length
         index: Final = self._thinking_block_index_for(content_block_index)
 
         if "text" in thinking_block:
@@ -732,7 +739,22 @@ class AWSEventStreamDecoder:
                 index=index,
             )
         if _thinking_block is not None:
-            thinking_blocks_list.append(_thinking_block)
+            # A thinking block is signed over the text written before it, so a block
+            # that follows text carries the length of that text on its first fragment
+            # that has content. An empty fragment with a length reads as a block placed
+            # after it ended.
+            has_content: Final = bool(
+                thinking_block.get("text") or thinking_block.get("signature") or "redactedContent" in thinking_block
+            )
+            text_offset: Final = self._unsent_thinking_text_offset if has_content else 0
+            if has_content:
+                self._unsent_thinking_text_offset = 0
+            if not text_offset:
+                thinking_blocks_list.append(_thinking_block)
+            elif _thinking_block["type"] == "thinking":
+                thinking_blocks_list.append({**_thinking_block, "text_offset": text_offset})
+            else:
+                thinking_blocks_list.append({**_thinking_block, "text_offset": text_offset})
         return thinking_blocks_list
 
     def _initialize_converse_response_id(self, chunk_data: dict):
@@ -767,6 +789,9 @@ class AWSEventStreamDecoder:
                 _response_tool_name: Final = start_obj["toolUse"]["name"]
                 response_tool_name: Final = get_bedrock_tool_name(response_tool_name=_response_tool_name)
                 self._current_tool_name = response_tool_name
+                self._used_nova_grounding = self._used_nova_grounding or is_nova_grounding_tool_use(
+                    start_obj["toolUse"]
+                )
 
                 # When json_mode is True, suppress the internal json_tool_call
                 # and convert its content to text in delta events instead
@@ -887,6 +912,23 @@ class AWSEventStreamDecoder:
             for citation in citations
         )
 
+    def _converse_stream_usage(self, usage_block: ConverseTokenUsageBlock) -> Usage:
+        server_tool_use: Final = ServerToolUse(web_search_requests=1) if self._used_nova_grounding else None
+        usage: Final = converse_config.transform_usage(
+            usage_block,
+            thinking_ran=self._thinking_ran,
+            provider_reasoning_tokens=self._provider_reasoning_tokens,
+        )
+        # Bedrock ends a few streams per 1000 with all-zero usage that AWS still meters, so treat it as unreported,
+        # while a stream a guardrail or content filter blocked keeps its 0/0
+        if not usage.prompt_tokens and not usage.completion_tokens and not self._blocked_by_filter:
+            return UnreportedUsage(
+                prompt_tokens=0, completion_tokens=0, total_tokens=0, server_tool_use=server_tool_use
+            )
+        if server_tool_use is not None:
+            usage.server_tool_use = server_tool_use
+        return usage
+
     def converse_chunk_parser(self, chunk_data: dict) -> ModelResponseStream:
         try:
             # Capture the conversationId from the first messageStart event
@@ -930,15 +972,16 @@ class AWSEventStreamDecoder:
                 annotations = self._flush_content_block_annotations()
             elif "stopReason" in chunk_data:
                 finish_reason = map_finish_reason(chunk_data.get("stopReason", "stop"))
+                match chunk_data:
+                    case {"stopReason": "guardrail_intervened" | "content_filtered"}:
+                        self._blocked_by_filter = True
+                    case dict():
+                        self._blocked_by_filter = False
                 self._provider_reasoning_tokens = AmazonConverseConfig.thinking_tokens_from_additional_fields(
                     chunk_data.get("additionalModelResponseFields")
                 )
             elif "usage" in chunk_data:
-                usage = converse_config.transform_usage(
-                    chunk_data.get("usage", {}),
-                    thinking_ran=self._thinking_ran,
-                    provider_reasoning_tokens=self._provider_reasoning_tokens,
-                )
+                usage = self._converse_stream_usage(chunk_data.get("usage", {}))
             if thinking_blocks:
                 self._thinking_ran = True
             self._streamed_content_length += len(text)
@@ -967,15 +1010,18 @@ class AWSEventStreamDecoder:
                 ],
                 id=self.response_id,
                 model=self.model,
-                usage=usage,
+                usage=None if isinstance(usage, UnreportedUsage) else usage,
                 provider_specific_fields=model_response_provider_specific_fields,
+            )
+            parsed: Final = (
+                response.model_copy(update={"usage": usage}) if isinstance(usage, UnreportedUsage) else response
             )
 
             match chunk_data:
                 case {"serviceTier": {"type": str(tier)}} if tier:
-                    return _with_served_service_tier(response, tier)
+                    return _with_served_service_tier(parsed, tier)
                 case dict():
-                    return response
+                    return parsed
         except Exception as e:
             raise Exception(f"Received streaming error - {e}")
 
