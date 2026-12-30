@@ -43,7 +43,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_f
 from litellm.llms.anthropic.common_utils import AnthropicModelInfo, validated_object_mapping
 from litellm.types.llms.anthropic import AnthropicThinkingParam
 from litellm.types.llms.openai import REASONING_EFFORT
-from litellm.utils import catalog_with_runtime_registrations
+from litellm.utils import catalog_with_runtime_registrations, reads_bare_row_capabilities
 
 RequestedReasoningEffort: TypeAlias = str | Mapping[str, object] | None
 
@@ -66,11 +66,14 @@ _UNCONDITIONAL_EFFORTS: Final = frozenset(("medium", "high"))
 def _bare_model_entry(model_info: Mapping[str, object]) -> Mapping[str, object]:
     """The unprefixed twin of a provider-prefixed map entry, which is where the flags often live:
     azure/gpt-5-mini carries none of them while gpt-5-mini carries all three. The request-path
-    gates resolve through the same twin (_supports_factory, #20885), so reading it here is what
-    keeps the advertisement and the gate on the same answer."""
+    gates resolve through the same twin (_supports_factory, #20885), and skip it the same way for an
+    Ollama model without an Ollama row, so reading it here is what keeps the advertisement and the gate
+    on the same answer."""
     key: Final = model_info.get("key")
     provider: Final = model_info.get("litellm_provider")
     if not isinstance(key, str) or not isinstance(provider, str) or not key.startswith(f"{provider}/"):
+        return _EMPTY_ENTRY
+    if not reads_bare_row_capabilities(key, provider):
         return _EMPTY_ENTRY
     entry: Final[Mapping[str, object] | None] = litellm.model_cost.get(key.removeprefix(f"{provider}/"))
     return entry if entry is not None else _EMPTY_ENTRY

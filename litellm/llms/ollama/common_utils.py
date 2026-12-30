@@ -18,6 +18,7 @@ from litellm.constants import (
     RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS,
 )
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, require_attributes
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.model_cost_table import (
     AliasedCostEntry,
     AnsweredLate,
@@ -95,6 +96,12 @@ def _holds_a_loaded_value(row: object) -> bool:
     written: Final = row.registered_fields if isinstance(row, AliasedCostEntry) else frozenset()
     return fields is not None and any(
         value is not None for name, value in fields.items() if name not in _ROW_IDENTITY_FIELDS | written
+    )
+
+
+def _is_loaded_row(key: str, row: object) -> bool:
+    return _holds_a_loaded_value(row) and (
+        not isinstance(row, AliasedCostEntry) or GetModelCostMap.loaded_model_cost_map_key(key) is not None
     )
 
 
@@ -347,7 +354,9 @@ class OllamaModelInfo(BaseLLMModelInfo):
     def is_in_loaded_cost_map(model: str) -> bool:
         """Whether the loaded cost map has a row for the model. A row that holds only what a router or
         ``register_model`` wrote does not count."""
-        return any(_holds_a_loaded_value(row) for row in OllamaModelInfo._static_rows(model))
+        table: Final = published()
+        rows: Final = ((key, table.get(key)) for key in _KEYS_NAMING(model))
+        return any(_is_row_of(row) and _is_loaded_row(key, row) for key, row in rows)
 
     def look_up_server_reported_model_info(
         self, model: str, api_base: str | None, api_key: str | None
