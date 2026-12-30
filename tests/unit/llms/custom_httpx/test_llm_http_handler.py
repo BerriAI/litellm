@@ -24,6 +24,7 @@ from h2.events import ConnectionTerminated
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.proxy.utils import _provider_billed_the_failure
 from litellm._logging import verbose_logger
 from litellm.constants import MAX_IMAGE_FAN_OUT_REQUESTS
 from litellm.images.fan_out import merge_image_responses
@@ -108,6 +109,7 @@ from litellm.types.utils import (
     TranscriptionResponse,
 )
 from tests.unit.llms.bedrock.event_loop_probe import host_in_loop_probing_vault
+from tests.unit.llms.reject_then_hold_host import StartRejectThenHoldHost
 
 _ACTIVE_KEY = "_code_interpreter_interception_active"
 _SANDBOX_KEY = "_code_interpreter_interception_sandbox_key"
@@ -9864,3 +9866,26 @@ async def test_a_binding_mismatch_retry_after_a_strip_is_recorded_as_a_thinking_
         "thinking_strip",
         "thinking_strip",
     ]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+async def test_a_timed_out_resend_without_rejected_reasoning_is_billed_like_a_first_call_timeout(
+    reject_then_hold_host: StartRejectThenHoldHost, stream: bool
+) -> None:
+    host: Final = await reject_then_hold_host(_ENCRYPTED_CONTENT_REJECTION)
+
+    with pytest.raises(litellm.Timeout) as raised:
+        await litellm.aresponses(
+            model="openai/gpt-5.6",
+            api_base=host.url,
+            api_key="unused",
+            input=_switched_thread(),
+            timeout=0.5,
+            stream=stream,
+        )
+
+    assert [_carries_foreign_reasoning(_SENT_INPUT.validate_python(body["input"])) for body in host.bodies] == [
+        True,
+        False,
+    ]
+    assert _provider_billed_the_failure(raised.value)

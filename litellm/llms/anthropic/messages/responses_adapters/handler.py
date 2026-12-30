@@ -990,8 +990,8 @@ async def _aresponses_dropping_refused_fields(
             model=model,
             retried_request_kwargs=retry.retry_kwargs,
         )
-        with preserving_original_request_for_replay(logging_obj):
-            return await _aresponses_dropping_refused_fields(retry.retry_kwargs, drop_params=drop_params)
+    with preserving_original_request_for_replay(logging_obj):
+        return await _aresponses_dropping_refused_fields(retry.retry_kwargs, drop_params=drop_params)
 
 
 def _responses_dropping_refused_fields(
@@ -1057,8 +1057,8 @@ async def _aresponses_without_rejected_reasoning(
             model=_kwarg_text(responses_kwargs, "model"),
             retried_request_kwargs=replay_kwargs,
         )
-        with preserving_original_request_for_replay(logging_obj):
-            return replay_kwargs, await _aresponses_dropping_refused_fields(replay_kwargs, drop_params=drop_params)
+    with preserving_original_request_for_replay(logging_obj):
+        return replay_kwargs, await _aresponses_dropping_refused_fields(replay_kwargs, drop_params=drop_params)
 
 
 def _responses_without_rejected_reasoning(
