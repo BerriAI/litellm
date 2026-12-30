@@ -13,7 +13,6 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.utils import (
-    Delta,
     EmbeddingResponse,
     ModelResponse,
     ModelResponseStream,
@@ -25,6 +24,7 @@ SERVED_OUTPUT_TEXTS_KEY: Final = "served_output_texts"
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _JSON_LIST: Final = TypeAdapter(list[object])
+_PROXY_TOOL_RUN_FIELDS: Final = frozenset(("mcp_tool_calls", "mcp_call_results"))
 
 
 class ServedChoiceText(NamedTuple):
@@ -180,67 +180,44 @@ def served_stream_output_texts(chunks: Sequence[object]) -> ServedTexts | None:
 
 
 def _chat_stream_texts(chunks: Sequence[ModelResponseStream]) -> ServedTexts | None:
-    from litellm.litellm_core_utils.streaming_chunk_builder_utils import (  # noqa: PLC0415  # import cycle
-        combined_tool_calls_by_choice,
-    )
-
     indexed_texts: Final = tuple(chain.from_iterable(_chat_chunk_texts(chunk) for chunk in chunks))
     choice_count: Final = max((index + 1 for index, _ in indexed_texts), default=0)
+    streamed: Final = tuple(chain.from_iterable(chunk.choices for chunk in chunks))
     return _served_or_none(
         tuple(
-            _joined_choice_text(indexed_texts, index)._replace(
-                tool_calls=tuple(
-                    call.model_dump()
-                    for call in combined_tool_calls_by_choice(_final_round(chunks, index)).get(index, ())
-                ),
-                finish_reason=_last_finish_reason(chunks, index),
-            )
+            _with_served_tool_calls(_joined_choice_text(indexed_texts, index), _choices_at(streamed, index))
             for index in range(choice_count)
         )
     )
 
 
-def _choice_deltas(chunk: ModelResponseStream, index: int) -> tuple[StreamingChoices, ...]:
-    return tuple(choice for choice in chunk.choices if (choice.index or 0) == index)
+def _choices_at(streamed: Sequence[StreamingChoices], index: int) -> tuple[StreamingChoices, ...]:
+    return tuple(choice for choice in streamed if (choice.index or 0) == index)
 
 
-def _delta_carries_output(delta: Delta) -> bool:
-    texts: Final = _payload_texts(delta)
-    return bool(texts.content or texts.refusal or delta.tool_calls)
-
-
-def _carries_round_output(chunk: ModelResponseStream, index: int) -> bool:
-    return any(_delta_carries_output(choice.delta) for choice in _choice_deltas(chunk, index))
-
-
-def _finishes_round(chunk: ModelResponseStream, index: int) -> bool:
-    return any(choice.finish_reason is not None for choice in _choice_deltas(chunk, index))
-
-
-def _final_round(chunks: Sequence[ModelResponseStream], index: int) -> Sequence[ModelResponseStream]:
-    """A proxy that runs a tool itself (MCP auto-execution) streams each model call as its own round ending in a
-    finish reason, while the logged reply holds only the last call, so tool calls come from the last round alone."""
-    last_output: Final = max(
-        (position for position, chunk in enumerate(chunks) if _carries_round_output(chunk, index)), default=-1
+def _with_served_tool_calls(served: ServedChoiceText, choices: Sequence[StreamingChoices]) -> ServedChoiceText:
+    from litellm.litellm_core_utils.streaming_chunk_builder_utils import (  # noqa: PLC0415  # import cycle
+        combined_stream_tool_calls,
     )
-    start: Final = max(
-        (
-            position + 1
-            for position, chunk in enumerate(chunks)
-            if position < last_output and _finishes_round(chunk, index)
+
+    return served._replace(
+        tool_calls=tuple(call.model_dump() for call in combined_stream_tool_calls(_last_model_round(choices))),
+        finish_reason=next(
+            (choice.finish_reason for choice in reversed(choices) if choice.finish_reason is not None), None
         ),
-        default=0,
     )
-    return chunks[start:]
 
 
-def _last_finish_reason(chunks: Sequence[ModelResponseStream], index: int) -> str | None:
-    reasons: Final = tuple(
-        choice.finish_reason
-        for choice in chain.from_iterable(_choice_deltas(chunk, index) for chunk in chunks)
-        if choice.finish_reason is not None
-    )
-    return reasons[-1] if reasons else None
+def _ran_proxy_tools(choice: StreamingChoices) -> bool:
+    fields: Final = attribute_or_none(choice.delta, "provider_specific_fields")
+    return isinstance(fields, Mapping) and any(field in fields for field in _PROXY_TOOL_RUN_FIELDS)
+
+
+def _last_model_round(choices: Sequence[StreamingChoices]) -> Sequence[StreamingChoices]:
+    """When the proxy runs MCP tools itself inside a streamed chat call, each model call streams in turn and the chunk
+    that ends a round marks the tools it ran, while the logged reply holds only the last model call."""
+    start: Final = max((position + 1 for position, choice in enumerate(choices) if _ran_proxy_tools(choice)), default=0)
+    return choices[start:]
 
 
 def _chat_chunk_texts(chunk: ModelResponseStream) -> tuple[tuple[int, ServedChoiceText], ...]:
@@ -366,7 +343,7 @@ def _choice_with_message_texts(
 ) -> object:
     changed: Final = _changed_message_texts(message, served)
     served_calls: Final = _served_tool_calls(message, served.tool_calls)
-    served_finish: Final = _served_finish_reason(choice_obj, served)
+    served_finish: Final[Mapping[str, object]] = _served_finish_reason(choice_obj, served) if served_calls else {}
     if not changed and not served_calls and not served_finish:
         return choice
     served_choice: Final = {**choice_obj, **served_finish}

@@ -454,7 +454,16 @@ def _finished_round(finish_reason: str) -> ModelResponseStream:
 
 
 def _proxy_run_tool_round() -> tuple[ModelResponseStream, ...]:
-    return (*_tool_call_chunks('{"key": "alpha"}', call_id="call_proxy_run")[:-1], _finished_round("tool_calls"))
+    ran_tools: Final = Delta(
+        provider_specific_fields={
+            "mcp_tool_calls": [{"id": "call_proxy_run", "function": {"name": "lookup", "arguments": "{}"}}],
+            "mcp_call_results": [{"tool_call_id": "call_proxy_run", "result": "7731"}],
+        }
+    )
+    return (
+        *_tool_call_chunks('{"key": "alpha"}', call_id="call_proxy_run")[:-1],
+        ModelResponseStream(choices=[StreamingChoices(index=0, delta=ran_tools, finish_reason="tool_calls")]),
+    )
 
 
 def _logged_choice(tool_calls: list[object] | None, content: str | None, finish_reason: str) -> dict[str, object]:
@@ -481,8 +490,16 @@ def _logged_shell_call(arguments: str) -> dict[str, object]:
             _logged_choice([_logged_shell_call(SECRET_ARGUMENTS)], None, "tool_calls"),
         ),
         ((_stream_chunk("alpha is 7731"), _finished_round("stop")), _logged_choice(None, "alpha is 7731", "stop")),
+        ((_stream_chunk(""), _finished_round("stop")), _logged_choice(None, "", "stop")),
+        (
+            (
+                ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(reasoning_content="done"))]),
+                _finished_round("stop"),
+            ),
+            _logged_choice(None, None, "stop"),
+        ),
     ),
-    ids=("a-client-tool-call-follows", "an-answer-follows"),
+    ids=("a-client-tool-call-follows", "an-answer-follows", "an-empty-turn-follows", "a-reasoning-only-turn-follows"),
 )
 def test_a_tool_the_proxy_ran_in_an_earlier_round_of_the_stream_stays_out_of_the_logged_choice(
     final_round: tuple[ModelResponseStream, ...], logged_choice: dict[str, object]
@@ -502,3 +519,11 @@ def test_a_masked_tool_call_in_the_last_round_of_the_stream_masks_the_logged_cal
     )
 
     assert choice["message"]["tool_calls"] == [_logged_shell_call(MASKED_ARGUMENTS)]
+
+
+def test_a_finish_reason_a_guardrail_served_without_changing_tool_calls_leaves_the_logged_one():
+    served: Final = served_stream_output_texts((_stream_chunk("Blocked by policy"), _finished_round("content_filter")))
+
+    (choice,) = _overlaid_choices([_logged_choice(None, "Blocked by policy", "stop")], served)
+
+    assert choice["finish_reason"] == "stop"

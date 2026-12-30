@@ -2066,28 +2066,17 @@ def _choice_streams(chunks: Sequence[_BaseChunk]) -> tuple[tuple[int, Sequence[_
     return tuple((index, _narrowed_to_choice(chunks, index)) for index in indices)
 
 
-def combined_tool_calls_by_choice(
-    chunks: Sequence[ModelResponseStream],
-) -> Mapping[int, tuple[ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall, ...]]:
-    tool_call_chunks: Final = tuple(
-        _ToolCallChunk(choices=[_ToolCallChoice(index=choice.index or 0, delta=_ToolCallDelta(tool_calls=calls))])
-        for choice in chain.from_iterable(chunk.choices for chunk in chunks)
-        if (calls := choice.delta.tool_calls)
-    )
-    return MappingProxyType(
-        {index: _combined_choice_tool_calls(tool_call_chunks, index) for index in _choice_indices(tool_call_chunks)}
-    )
-
-
-def _choice_indices(tool_call_chunks: Sequence[_ToolCallChunk]) -> frozenset[int]:
-    return frozenset(choice.get("index", 0) for choice in chain.from_iterable(c["choices"] for c in tool_call_chunks))
-
-
-def _combined_choice_tool_calls(
-    tool_call_chunks: Sequence[_ToolCallChunk], index: int
+def combined_stream_tool_calls(
+    choices: Sequence[StreamingChoices],
 ) -> tuple[ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall, ...]:
-    choice_chunks: Final = [chunk for chunk in tool_call_chunks if chunk["choices"][0].get("index", 0) == index]
-    return tuple(ChunkProcessor(choice_chunks).get_combined_tool_content(choice_chunks))
+    tool_call_chunks: Final = [
+        _ToolCallChunk(choices=[_ToolCallChoice(index=choice.index or 0, delta=_ToolCallDelta(tool_calls=calls))])
+        for choice in choices
+        if (calls := choice.delta.tool_calls)
+    ]
+    if not tool_call_chunks:
+        return ()
+    return tuple(ChunkProcessor(tool_call_chunks).get_combined_tool_content(tool_call_chunks))
 
 
 def _narrowed_to_choice(chunks: Sequence[_BaseChunk], index: int) -> tuple[_BaseChunk, ...]:
