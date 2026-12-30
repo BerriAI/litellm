@@ -630,9 +630,12 @@ class TestModelRateLimitingCheckIOTokens:
         assert itpm_counter == valid_kwargs["metadata"][ITPM_RESERVED_KEY]
 
     @pytest.mark.asyncio
-    async def test_explicit_max_tokens_above_default_share_is_reserved_in_full(self):
+    async def test_explicit_max_tokens_above_default_share_is_reserved_in_full(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(
+            "litellm.router_utils.pre_call_checks.io_token_rate_limit_check.get_utc_datetime", lambda: _TURN_AT
+        )
         usage: Final = _memory_usage()
-        check: Final = ModelRateLimitingCheck(usage=usage)
+        check: Final = ModelRateLimitingCheck(usage=usage, clock=lambda: _TURN_AT)
         deployment: Final = {
             "litellm_params": {"model": MANTLE_OPUS, "otpm": 100},
             "model_info": {"id": "io-explicit-max-tokens-id"},

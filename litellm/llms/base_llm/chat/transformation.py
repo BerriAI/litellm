@@ -4,7 +4,7 @@ Common base config for all LLM providers
 
 import types
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Union
 
@@ -142,6 +142,10 @@ class BaseConfig(ABC):
     def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
         """Where completion() sends the call: the provider's own key, base, and header fallbacks."""
         return target
+
+    def openai_params_unsupported_at_api_base(self, api_base: str | None) -> Collection[str]:
+        """The supported OpenAI params that the endpoint at `api_base` rejects, for providers with more than one API."""
+        return ()
 
     @classmethod
     def get_config(cls):
@@ -370,6 +374,15 @@ class BaseConfig(ABC):
         api_base: str | None = None,
     ) -> dict:
         pass
+
+    def validate_extra_body(
+        self,
+        extra_body: Mapping[str, object],
+        headers: Mapping[str, object],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+    ) -> None:
+        return None
 
     def transform_extra_body(
         self,

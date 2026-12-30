@@ -237,6 +237,21 @@ async def test_subject_budget_is_copied_to_user_budget_fields_only() -> None:
     assert result.impersonated_by == "control-plane"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap", [2, None])
+async def test_subject_parallel_request_cap_rides_with_its_rate_limits(cap: int | None) -> None:
+    capped: Final = ALICE.model_copy(update={"tpm_limit": 100, "rpm_limit": 10, "max_parallel_requests": cap})
+
+    result: Final = await impersonate(
+        _service_key({"impersonate": True}),
+        ImpersonationRequest("alice", None),
+        lambda user_id: _return_subject(capped, user_id),
+    )
+
+    assert isinstance(result, UserAPIKeyAuth)
+    assert (result.user_tpm_limit, result.user_rpm_limit, result.user_max_parallel_requests) == (100, 10, cap)
+
+
 def test_impersonated_by_is_not_set_from_auth_input() -> None:
     auth: Final = UserAPIKeyAuth(impersonated_by="forged")
     assert auth.impersonated_by is None
