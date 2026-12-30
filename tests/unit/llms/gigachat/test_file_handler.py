@@ -15,6 +15,7 @@ import pytest
 from litellm.llms.gigachat import file_handler
 from litellm.llms.gigachat.file_handler import (
     _file_cache,
+    _file_cache_key,
     _get_url_hash,
     _parse_data_url,
     upload_file_async,
@@ -253,9 +254,6 @@ class TestUploadFileSync:
         )
 
         assert result == "file-12345"
-        # Verify it was cached
-        url_hash = _get_url_hash(_RED_PNG_DATA_URL)
-        assert _file_cache[url_hash] == "file-12345"
 
         # Check the upload request — url is passed as first positional arg
         call_args = mock_client.post.call_args
@@ -272,15 +270,15 @@ class TestUploadFileSync:
     def test_returns_cached_file_id(
         self, mock_http_handler_cls, mock_get_token, mock_get_api_base
     ):
-        # Pre-populate the cache
-        url_hash = _get_url_hash(_RED_PNG_DATA_URL)
-        _file_cache[url_hash] = "cached-file-id"
+        mock_client = MagicMock()
+        mock_client.post.return_value.json.return_value = {"id": "cached-file-id"}
+        mock_http_handler_cls.return_value = mock_client
+        upload_file_sync(image_url=_RED_PNG_DATA_URL, credentials="creds")
 
         result = upload_file_sync(image_url=_RED_PNG_DATA_URL, credentials="creds")
 
         assert result == "cached-file-id"
-        # No upload call was made
-        mock_http_handler_cls.return_value.post.assert_not_called()
+        assert mock_client.post.call_count == 1
 
     @patch(f"{FILE_MODULE}.get_httpx_client")
     @patch(f"{FILE_MODULE}.get_access_token", return_value="test-token")
@@ -345,10 +343,45 @@ class TestUploadFileSync:
         assert result is None
 
 
+@pytest.mark.parametrize(
+    ("second_credentials", "second_litellm_params", "expected_uploads"),
+    (
+        ("caller-a-creds", None, 1),
+        ("caller-b-creds", None, 2),
+        ("caller-a-creds", {"gigachat_access_token": "caller-b-token"}, 2),
+    ),
+    ids=("same caller reuses its upload", "other credentials upload again", "other access token uploads again"),
+)
+@patch(f"{FILE_MODULE}.get_api_base", return_value="https://api.example.com")
+@patch(f"{FILE_MODULE}.get_httpx_client")
+def test_an_uploaded_image_is_reused_only_by_the_caller_that_uploaded_it(
+    mock_http_handler_cls,
+    mock_get_api_base,
+    second_credentials,
+    second_litellm_params,
+    expected_uploads,
+):
+    mock_client = MagicMock()
+    mock_client.post.side_effect = lambda url, headers, **kwargs: MagicMock(
+        json=MagicMock(return_value={"id": f"file-of-{headers['Authorization']}"})
+    )
+    mock_http_handler_cls.return_value = mock_client
 
-# ---------------------------------------------------------------------------
-# upload_file_async
-# ---------------------------------------------------------------------------
+    with patch(
+        f"{FILE_MODULE}.get_access_token",
+        side_effect=lambda credentials, litellm_params: (litellm_params or {}).get("gigachat_access_token")
+        or f"token-of-{credentials}",
+    ):
+        first = upload_file_sync(image_url=_RED_PNG_DATA_URL, credentials="caller-a-creds")
+        second = upload_file_sync(
+            image_url=_RED_PNG_DATA_URL,
+            credentials=second_credentials,
+            litellm_params=second_litellm_params,
+        )
+
+    assert first == "file-of-Bearer token-of-caller-a-creds"
+    assert mock_client.post.call_count == expected_uploads
+    assert second == mock_client.post.call_args.kwargs["headers"]["Authorization"].join(("file-of-", ""))
 
 
 class TestUploadFileAsync:
@@ -374,8 +407,9 @@ class TestUploadFileAsync:
 
         assert result == "async-file-1"
         # Verify cache
-        url_hash = _get_url_hash(_RED_PNG_DATA_URL)
-        assert _file_cache[url_hash] == "async-file-1"
+        assert _file_cache[_file_cache_key(_RED_PNG_DATA_URL, "creds", "https://custom.example.com", None)] == (
+            "async-file-1"
+        )
 
         # Check upload request details — url is first positional arg
         call_args = mock_client.post.call_args
@@ -391,8 +425,7 @@ class TestUploadFileAsync:
     async def test_returns_cached_file_id(
         self, mock_get_client, mock_get_token, mock_get_api_base
     ):
-        url_hash = _get_url_hash(_RED_PNG_DATA_URL)
-        _file_cache[url_hash] = "cached-async-id"
+        _file_cache[_file_cache_key(_RED_PNG_DATA_URL, "creds", None, None)] = "cached-async-id"
 
         result = await upload_file_async(image_url=_RED_PNG_DATA_URL, credentials="creds")
 
