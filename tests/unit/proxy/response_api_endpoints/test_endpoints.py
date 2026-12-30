@@ -3578,17 +3578,37 @@ class TestResponsesWSFirstFrameModelAuth:
         assert sent_models == ["claude-sonnet-5-6", "claude-sonnet-5-6"]
 
     @pytest.mark.parametrize(
+        "path", ["/v1/responses?model=managed-backup", "/v1/responses"], ids=["query", "first-frame"]
+    )
+    def test_managed_websocket_opened_on_a_router_settings_alias_serves_every_turn_from_its_target(
+        self, monkeypatch: pytest.MonkeyPatch, path: str
+    ) -> None:
+        _serve_managed_fallback(
+            monkeypatch,
+            UserAPIKeyAuth(
+                api_key="hashed-fixture-key",
+                router_settings={"model_group_alias": {"managed-backup": "managed-group"}},
+            ),
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-haiku-5-5"),
+        )
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            with TestClient(app).websocket_connect(path) as websocket:
+                turn_endings: Final = (
+                    _turn_ending(websocket, "managed-backup", "one"),
+                    _turn_ending(websocket, "managed-group", "two"),
+                )
+            sent_models: Final = [json.loads(call.request.content)["model"] for call in transport.calls]
+
+        assert turn_endings == ("response.completed", "response.completed")
+        assert sent_models == ["claude-sonnet-5-6", "claude-sonnet-5-6"]
+
+    @pytest.mark.parametrize(
         ("caller", "path", "turn_models", "socket_model"),
         [
-            (
-                UserAPIKeyAuth(
-                    api_key="hashed-fixture-key",
-                    router_settings={"model_group_alias": {"managed-backup": "managed-group"}},
-                ),
-                "/v1/responses?model=managed-backup",
-                ("managed-backup", "managed-group"),
-                "claude-haiku-5-5",
-            ),
             (
                 UserAPIKeyAuth(api_key="hashed-fixture-key", models=["router-alias"]),
                 "/v1/responses",
@@ -3596,7 +3616,7 @@ class TestResponsesWSFirstFrameModelAuth:
                 "claude-sonnet-5-6",
             ),
         ],
-        ids=["group-the-opening-routes-away-from", "group-the-key-cannot-call"],
+        ids=["group-the-key-cannot-call"],
     )
     def test_managed_websocket_later_turn_naming_a_group_http_would_not_serve_from_the_socket_is_not_answered(
         self,
@@ -3657,8 +3677,9 @@ class TestResponsesWSFirstFrameModelAuth:
         assert turn_endings == ("response.completed", "response.completed")
         assert sent_models == ["claude-sonnet-5-6", "claude-sonnet-5-6"]
 
-    def test_managed_websocket_later_turn_naming_the_opening_name_http_routes_elsewhere_is_not_answered(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("path", ["/v1/responses?model=fast", "/v1/responses"], ids=["query", "first-frame"])
+    def test_managed_websocket_on_a_key_alias_the_router_settings_also_alias_follows_the_router_settings_like_http(
+        self, monkeypatch: pytest.MonkeyPatch, path: str
     ) -> None:
         _serve_managed_fallback(
             monkeypatch,
@@ -3674,15 +3695,15 @@ class TestResponsesWSFirstFrameModelAuth:
         with respx.mock(assert_all_called=False) as transport:
             transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
             transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
-            with TestClient(app).websocket_connect("/v1/responses?model=fast") as websocket:
+            with TestClient(app).websocket_connect(path) as websocket:
                 turn_endings: Final = (
-                    _turn_ending(websocket, "managed-group", "one"),
-                    _turn_ending(websocket, "fast", "two"),
+                    _turn_ending(websocket, "fast", "one"),
+                    _turn_ending(websocket, "managed-group", "two"),
                 )
             sent_models: Final = [json.loads(call.request.content)["model"] for call in transport.calls]
 
         assert turn_endings == ("response.completed", "error")
-        assert sent_models == ["claude-sonnet-5-6"]
+        assert sent_models == ["claude-haiku-5-5"]
 
     def test_managed_websocket_alias_turns_hold_no_budget_beyond_the_sockets_own(
         self, monkeypatch: pytest.MonkeyPatch
