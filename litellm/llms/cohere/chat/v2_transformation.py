@@ -115,10 +115,16 @@ _REQUEST_BODY: Final = TypeAdapter(dict[str, object])
 _NOT_SET: Final = object()
 
 
+def _is_signed(block: object) -> bool:
+    match block:
+        case {"signature": str(signature)}:
+            return bool(signature)
+        case _:
+            return False
+
+
 def _thinking_block_text(block: object) -> str:
     match block:
-        case {"signature": str(signature)} if signature:
-            return ""
         case {"type": "thinking", "thinking": str(thinking)}:
             return thinking
         case _:
@@ -126,10 +132,12 @@ def _thinking_block_text(block: object) -> str:
 
 
 def _replayed_reasoning(message: Mapping[str, object]) -> str:
+    blocks: Final = as_object_list(message.get("thinking_blocks")) or ()
+    if any(map(_is_signed, blocks)):
+        return ""
     reasoning_content: Final = message.get("reasoning_content")
     if isinstance(reasoning_content, str) and reasoning_content:
         return reasoning_content
-    blocks: Final = as_object_list(message.get("thinking_blocks")) or ()
     return "\n".join(text for block in blocks if (text := _thinking_block_text(block)))
 
 
