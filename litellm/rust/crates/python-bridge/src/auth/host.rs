@@ -241,6 +241,12 @@ pub(crate) enum AuthHostCall {
         shared: bool,
         reply: Reply<Option<Value>>,
     },
+    CachedCopy {
+        key: String,
+        written_at_key: String,
+        shared: bool,
+        reply: Reply<Option<(Value, Value)>>,
+    },
     CacheDocument {
         key: String,
         value: Box<Value>,
@@ -392,6 +398,22 @@ impl PythonAuthHost {
         let key = key.to_owned();
         self.call_host(|reply| AuthHostCall::CachedDocument { key, shared, reply })
             .await
+    }
+
+    async fn read_copy(
+        &self,
+        key: &str,
+        written_at_key: &str,
+        shared: bool,
+    ) -> Result<Option<(Value, Value)>, Error> {
+        let (key, written_at_key) = (key.to_owned(), written_at_key.to_owned());
+        self.call_host(|reply| AuthHostCall::CachedCopy {
+            key,
+            written_at_key,
+            shared,
+            reply,
+        })
+        .await
     }
 
     async fn write_document(
@@ -613,6 +635,20 @@ impl AuthHost for PythonAuthHost {
     }
     async fn shared_document(&self, key: &str) -> Result<Option<Value>, Error> {
         self.read_document(key, true).await
+    }
+    async fn cached_copy(
+        &self,
+        key: &str,
+        written_at_key: &str,
+    ) -> Result<Option<(Value, Value)>, Error> {
+        self.read_copy(key, written_at_key, false).await
+    }
+    async fn shared_copy(
+        &self,
+        key: &str,
+        written_at_key: &str,
+    ) -> Result<Option<(Value, Value)>, Error> {
+        self.read_copy(key, written_at_key, true).await
     }
     async fn cache_document(&self, key: &str, value: &Value, ttl: Duration) -> Result<(), Error> {
         self.write_document(key, value, ttl, false).await

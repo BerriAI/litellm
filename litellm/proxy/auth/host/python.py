@@ -70,6 +70,7 @@ from litellm.proxy.auth.auth_object_prefetch import prefetch_identity_keys
 from litellm.proxy.auth.auth_utils import refusals_fail_authentication
 from litellm.proxy.auth.host.facts import (
     AliasMissing,
+    DocumentCopy,
     EndUserRow,
     FetchUnreachable,
     FoundTeam,
@@ -133,6 +134,7 @@ JWKS_FETCH_RETRY_BACKOFF_SECONDS: Final = 0.25
 OIDC_DISCOVERY_PATH: Final = ".well-known/openid-configuration"
 _DECODED_JSON: Final = TypeAdapter(object)
 _REFRESH_STATE_KEY_PREFIXES: Final = ("litellm_jwks_refreshing_", "litellm_jwks_refused_")
+_SHARED_COPY_KEY_PREFIX: Final = "litellm_shared_copy_"
 
 
 async def _shared_read(redis: RedisCache, key: str) -> object:
@@ -141,6 +143,10 @@ async def _shared_read(redis: RedisCache, key: str) -> object:
     except Exception as e:  # noqa: BLE001  # a tripped breaker or client is a miss here, as on every DualCache read
         log_redis_failure(verbose_proxy_logger, logging.ERROR, "JWT auth could not read the shared auth cache", e)
         return None
+
+
+def _whole_copy(document: object, written_at: object) -> DocumentCopy | None:
+    return None if document is None or written_at is None else DocumentCopy(document, written_at)
 
 
 class AgentLookup(Protocol):
@@ -597,6 +603,37 @@ class PythonAuthHost:
         if newest is not None:
             return newest
         return _DECODED_JSON.validate_python(await documents.async_get_cache(key, local_only=redis is not None))
+
+    @with_service_target(AUTH_OBJECTS_TARGET)
+    async def cached_copy(self, key: str, written_at_key: str, shared: bool) -> DocumentCopy | None:
+        redis: Final = self.jwks_cache.redis_cache if shared else None
+        if redis is not None:
+            return await self._shared_copy(redis, key, written_at_key)
+        own: Final = _whole_copy(self._own_document(key), self._own_document(written_at_key))
+        if own is not None:
+            return own
+        borrowed: Final = self._own_document(f"{_SHARED_COPY_KEY_PREFIX}{key}")
+        return borrowed if isinstance(borrowed, DocumentCopy) else None
+
+    def _own_document(self, key: str) -> object:
+        return _DECODED_JSON.validate_python(self.jwks_cache.get_cache(key, local_only=True))
+
+    async def _shared_copy(self, redis: RedisCache, key: str, written_at_key: str) -> DocumentCopy | None:
+        """Writers store the document before its copy time, so reading the time first never dates an older document as
+        newer. A worker with no copy of its own keeps this one as a single entry, apart from the two its own refresh
+        writes, so a reply that arrives after that refresh cannot replace either."""
+        written_at: Final = await _shared_read(redis, written_at_key)
+        document: Final = await _shared_read(redis, key)
+        own_document: Final = self._own_document(key)
+        own_written_at: Final = self._own_document(written_at_key)
+        copy: Final = _whole_copy(document, written_at)
+        if copy is None:
+            return _whole_copy(
+                own_document if document is None else document, own_written_at if written_at is None else written_at
+            )
+        if own_document is None or own_written_at is None:
+            self.jwks_cache.set_cache(f"{_SHARED_COPY_KEY_PREFIX}{key}", copy, local_only=True)
+        return copy
 
     @with_service_target(AUTH_OBJECTS_TARGET)
     async def cache_document(self, key: str, value: object, ttl_seconds: float, replace_ttl: bool) -> None:

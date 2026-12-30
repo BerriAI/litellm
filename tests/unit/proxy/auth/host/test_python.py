@@ -2,7 +2,7 @@ import asyncio
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
@@ -66,6 +66,7 @@ from tests.unit.redis.stores.test_router_cooldowns import FakeCooldowns
 JWKS_URL: Final = "https://idp.example/jwks"
 JWT_AUTH: Final = LiteLLM_JWTAuth(user_id_jwt_field="sub")
 SIGNING_KEY: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+ROTATED_KEY: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 store: Final = refusal_tests.store
 
 
@@ -303,6 +304,7 @@ async def _authorize(
     jwks: _Jwks,
     shared_fetches: SharedFetches | None = None,
     jwks_cache: DualCache | None = None,
+    jwks_refresh_cache: DualCache | None = None,
 ):
     settings: Final = RustAuthSettings(
         {"enable_jwt_auth": True},
@@ -313,6 +315,7 @@ async def _authorize(
         route=route,
         cache=cache,
         jwks_cache=jwks_cache,
+        jwks_refresh_cache=jwks_refresh_cache,
         http_handler=jwks,  # pyright: ignore[reportArgumentType]  # serves only the GET the host makes
         shared_fetches=shared_fetches,
         api_key=token,
@@ -429,6 +432,212 @@ async def test_a_shared_document_read_answers_from_the_workers_own_copy_while_th
     await worker.cache_document("refused", 1.0, 600, replace_ttl=True)
 
     assert await worker.cached_document("refused", shared=True) == 1.0
+
+
+_KEYS_KEY: Final = f"litellm_jwt_auth_keys_{JWKS_URL}"
+_STALE_KEY: Final = f"litellm_stale_{_KEYS_KEY}"
+_STALE_WRITTEN_AT_KEY: Final = f"litellm_stale_written_at_{_KEYS_KEY}"
+_UNREACHABLE_KEY: Final = f"litellm_jwks_unreachable_{_KEYS_KEY}"
+
+
+@dataclass(frozen=True, slots=True)
+class _Hold:
+    """Stops one Redis reply on its way to a worker, before or after Redis runs the command."""
+
+    key: str
+    after_redis_ran_it: bool
+    reached: asyncio.Event = field(default_factory=asyncio.Event)
+    released: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def wait(self) -> None:
+        self.reached.set()
+        await self.released.wait()
+
+
+class _WorkersRedis(_SharedRedis):
+    """One worker's connection to the shared Redis, which can hold a reply back or stop answering."""
+
+    def __init__(self, server: _SharedRedis) -> None:
+        self.held = server.held
+        self.hold: _Hold | None = None
+        self.write_hold: _Hold | None = None
+        self.answers = True
+
+    async def async_set_cache(self, key: str | None, value: object, **kwargs: object) -> None:
+        await super().async_set_cache(key, value, **kwargs)
+        if self.write_hold is not None and self.write_hold.key == key:
+            await self.write_hold.wait()
+
+    async def async_get_cache(self, key: str, parent_otel_span: object = None, **kwargs: object) -> object:
+        if not self.answers:
+            raise RedisCircuitBreakerOpenError("Redis circuit breaker is open")
+        hold: Final = self.hold if self.hold is not None and self.hold.key == key else None
+        if hold is None:
+            return self.held.get(key)
+        self.hold = None
+        if not hold.after_redis_ran_it:
+            await hold.wait()
+            return self.held.get(key)
+        value: Final = self.held.get(key)
+        await hold.wait()
+        return value
+
+
+class _RotatingIdp:
+    """Serves the JWKS of one signing key at a time, or a failure status, once `answering` is set."""
+
+    def __init__(self) -> None:
+        self.kid = "old"
+        self.status = 200
+        self.asked: Final = asyncio.Event()
+        self.answering: Final = asyncio.Event()
+        self.answering.set()
+
+    async def get(self, url: str, params: object = None, headers: object = None) -> httpx.Response:
+        self.asked.set()
+        await self.answering.wait()
+        public_key: Final = _KEYS_BY_KID[self.kid].public_key()
+        jwk: Final = {**jwt.algorithms.RSAAlgorithm.to_jwk(public_key, as_dict=True), "kid": self.kid}
+        return httpx.Response(self.status, json={"keys": [jwk]}, request=httpx.Request("GET", url))
+
+
+_KEYS_BY_KID: Final = {"old": SIGNING_KEY, "new": ROTATED_KEY}
+
+
+class _Worker:
+    """A proxy worker with its own memory, on the Redis and the IdP it shares with its peers."""
+
+    def __init__(self, server: _SharedRedis, idp: _RotatingIdp) -> None:
+        self.redis: Final = _WorkersRedis(server)
+        self.idp: Final = idp
+        self.documents: Final = DualCache(in_memory_cache=InMemoryCache(), redis_cache=self.redis)
+        self.refresh_state: Final = DualCache(in_memory_cache=InMemoryCache(), redis_cache=self.redis)
+        self.fetches: Final = SharedFetches()
+
+    async def accepts(self, kid: str) -> bool:
+        claims: Final = {"exp": int(time.time()) + 600, "sub": "admin-1", "scope": "litellm_proxy_admin"}
+        outcome: Final = await _authorize(
+            jwt.encode(claims, _KEYS_BY_KID[kid], algorithm="RS256", headers={"kid": kid}),
+            "/key/generate",
+            UserApiKeyCache(),
+            self.idp,  # pyright: ignore[reportArgumentType]  # serves only the GET the host makes
+            self.fetches,
+            self.documents,
+            self.refresh_state,
+        )
+        return not outcome.is_denied
+
+
+def _expire(key: str, *workers: _Worker) -> None:
+    for worker in workers:
+        worker.redis.held.pop(key, None)
+        worker.documents.in_memory_cache.delete_cache(key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held_key", [_STALE_KEY, _STALE_WRITTEN_AT_KEY], ids=["keys", "copy_time"])
+@pytest.mark.parametrize("after_redis_ran_it", [True, False], ids=["reply_late", "request_late"])
+@pytest.mark.parametrize("refresh_ended", [True, False], ids=["after_the_refresh", "between_its_two_writes"])
+@pytest.mark.parametrize(
+    ("refreshed_by_itself", "redis_answers_in_the_outage"),
+    [(True, True), (True, False), (False, True)],
+    ids=["own_refresh", "own_refresh_then_redis_down", "peer_refresh"],
+)
+async def test_a_stale_copy_read_that_overlaps_a_rotating_refresh_never_brings_the_removed_key_back(
+    held_key: str,
+    after_redis_ran_it: bool,
+    refresh_ended: bool,
+    refreshed_by_itself: bool,
+    redis_answers_in_the_outage: bool,
+) -> None:
+    server: Final = _SharedRedis()
+    idp: Final = _RotatingIdp()
+    peer: Final = _Worker(server, idp)
+    worker: Final = _Worker(server, idp)
+    assert await peer.accepts("old")
+    _expire(_KEYS_KEY, peer, worker)
+
+    idp.kid = "new"
+    idp.asked.clear()
+    idp.answering.clear()
+    refresher: Final = worker if refreshed_by_itself else peer
+    first_write: Final = _Hold(_STALE_KEY, after_redis_ran_it=True)
+    refresher.redis.write_hold = first_write
+    refresh: Final = asyncio.create_task(refresher.accepts("new"))
+    await idp.asked.wait()
+    hold: Final = _Hold(held_key, after_redis_ran_it)
+    worker.redis.hold = hold
+    overlapping: Final = asyncio.create_task(worker.accepts("old"))
+    await hold.reached.wait()
+    idp.answering.set()
+    await first_write.reached.wait()
+    if refresh_ended:
+        first_write.released.set()
+        assert await refresh
+    hold.released.set()
+    _ = await overlapping
+    first_write.released.set()
+    assert await refresh
+
+    _expire(_KEYS_KEY, peer, worker)
+    idp.status = 503
+    worker.redis.answers = redis_answers_in_the_outage
+
+    assert (await worker.accepts("new"), await worker.accepts("old")) == (True, False)
+
+
+async def _worker_serving_a_copy_it_read_from_redis(idp: _RotatingIdp) -> _Worker:
+    server: Final = _SharedRedis()
+    peer: Final = _Worker(server, idp)
+    worker: Final = _Worker(server, idp)
+    assert await peer.accepts("old")
+    _expire(_KEYS_KEY, peer, worker)
+    idp.status = 503
+    assert await worker.accepts("old")
+    worker.redis.answers = False
+    return worker
+
+
+@pytest.mark.asyncio
+async def test_an_outage_still_serves_the_copy_a_worker_read_from_redis_once_redis_stops_answering() -> None:
+    worker: Final = await _worker_serving_a_copy_it_read_from_redis(_RotatingIdp())
+
+    assert await worker.accepts("old")
+
+
+@pytest.mark.asyncio
+async def test_a_workers_own_refresh_replaces_the_copy_it_read_from_redis_once_redis_stops_answering() -> None:
+    idp: Final = _RotatingIdp()
+    worker: Final = await _worker_serving_a_copy_it_read_from_redis(idp)
+    _expire(_UNREACHABLE_KEY, worker)
+    idp.kid = "new"
+    idp.status = 200
+    assert await worker.accepts("new")
+
+    _expire(_KEYS_KEY, worker)
+    idp.status = 503
+
+    assert (await worker.accepts("new"), await worker.accepts("old")) == (True, False)
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_ends_the_grace_of_a_copy_read_from_redis_once_redis_stops_answering() -> None:
+    idp: Final = _RotatingIdp()
+    worker: Final = await _worker_serving_a_copy_it_read_from_redis(idp)
+    _expire(_UNREACHABLE_KEY, worker)
+    idp.status = 404
+    with pytest.raises(Exception, match="returned status 404"):
+        _ = await worker.accepts("old")
+
+    idp.asked.clear()
+    idp.answering.clear()
+    refresh: Final = asyncio.create_task(worker.accepts("old"))
+    await idp.asked.wait()
+    during_refresh: Final = asyncio.create_task(worker.accepts("old"))
+    idp.answering.set()
+
+    outcomes: Final = await asyncio.gather(refresh, during_refresh, return_exceptions=True)
+    assert all("returned status 404" in str(outcome) for outcome in outcomes)
 
 
 @pytest.mark.asyncio

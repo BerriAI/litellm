@@ -354,6 +354,11 @@ pub(crate) enum AuthStep {
         key: String,
         shared: bool,
     },
+    CachedCopy {
+        key: String,
+        written_at_key: String,
+        shared: bool,
+    },
     CacheDocument {
         key: String,
         value: Py<PyAny>,
@@ -1112,6 +1117,16 @@ impl AuthStep {
                 key: key.clone(),
                 shared: *shared,
             },
+            AuthHostCall::CachedCopy {
+                key,
+                written_at_key,
+                shared,
+                ..
+            } => Self::CachedCopy {
+                key: key.clone(),
+                written_at_key: written_at_key.clone(),
+                shared: *shared,
+            },
             AuthHostCall::CacheDocument {
                 key,
                 value,
@@ -1690,6 +1705,28 @@ impl AuthCall {
                 | AuthHostCall::CachedDocument { reply, .. }
                 | AuthHostCall::CachedKeyMapping { reply, .. } => {
                     reply.send(value);
+                    Ok(())
+                }
+                other => Err(other),
+            })
+    }
+
+    #[pyo3(signature = (document = None, written_at = None))]
+    fn document_copy(
+        &self,
+        document: Option<Bound<'_, PyAny>>,
+        written_at: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let copy: Option<(Value, Value)> = document
+            .zip(written_at)
+            .map(|(document, written_at)| {
+                Ok::<_, PyErr>((from_py(&document)?, from_py(&written_at)?))
+            })
+            .transpose()?;
+        self.stepper
+            .respond("a document's copy", |host_call| match host_call {
+                AuthHostCall::CachedCopy { reply, .. } => {
+                    reply.send(copy);
                     Ok(())
                 }
                 other => Err(other),

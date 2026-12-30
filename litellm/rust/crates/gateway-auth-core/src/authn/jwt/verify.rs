@@ -740,11 +740,17 @@ async fn record_refusal(
     now: Timestamp,
 ) -> Result<(), Error> {
     let written_at_key = format!("{STALE_WRITTEN_AT_CACHE_KEY_PREFIX}{cache_key}");
-    let copies = [
-        host.cached_document(&written_at_key).await?,
+    let own_copy = host
+        .cached_copy(
+            &format!("{STALE_CACHE_KEY_PREFIX}{cache_key}"),
+            &written_at_key,
+        )
+        .await?;
+    let copy_times = [
+        own_copy.map(|(_, written_at)| written_at),
         host.shared_document(&written_at_key).await?,
     ];
-    let Some(written_at) = copies
+    let Some(written_at) = copy_times
         .iter()
         .flatten()
         .filter_map(Value::as_f64)
@@ -781,9 +787,24 @@ async fn stale_copies(
     stale_ttl: f64,
     now: Timestamp,
 ) -> Result<[Option<(Value, f64)>; 2], Error> {
+    if stale_ttl <= 0.0 {
+        return Ok([None, None]);
+    }
+    let stale_key = format!("{STALE_CACHE_KEY_PREFIX}{cache_key}");
+    let written_at_key = format!("{STALE_WRITTEN_AT_CACHE_KEY_PREFIX}{cache_key}");
+    let usable = |(stale, written_at): (Value, Value)| {
+        written_at
+            .as_f64()
+            .filter(|written_at| epoch_seconds(now) - written_at <= ttl + stale_ttl)
+            .map(|written_at| (stale, written_at))
+    };
     Ok([
-        usable_stale_copy(host, CacheRead::Nearest, cache_key, ttl, stale_ttl, now).await?,
-        usable_stale_copy(host, CacheRead::Shared, cache_key, ttl, stale_ttl, now).await?,
+        host.cached_copy(&stale_key, &written_at_key)
+            .await?
+            .and_then(usable),
+        host.shared_copy(&stale_key, &written_at_key)
+            .await?
+            .and_then(usable),
     ])
 }
 
@@ -792,49 +813,6 @@ fn newest(copies: &[Option<(Value, f64)>; 2]) -> Option<&(Value, f64)> {
         .iter()
         .flatten()
         .reduce(|newest, copy| if copy.1 > newest.1 { copy } else { newest })
-}
-
-#[derive(Clone, Copy)]
-enum CacheRead {
-    Nearest,
-    Shared,
-}
-
-impl CacheRead {
-    async fn document(self, host: &impl AuthHost, key: &str) -> Result<Option<Value>, Error> {
-        match self {
-            Self::Nearest => host.cached_document(key).await,
-            Self::Shared => host.shared_document(key).await,
-        }
-    }
-}
-
-async fn usable_stale_copy(
-    host: &impl AuthHost,
-    read: CacheRead,
-    cache_key: &str,
-    ttl: f64,
-    stale_ttl: f64,
-    now: Timestamp,
-) -> Result<Option<(Value, f64)>, Error> {
-    if stale_ttl <= 0.0 {
-        return Ok(None);
-    }
-    let stale = read
-        .document(host, &format!("{STALE_CACHE_KEY_PREFIX}{cache_key}"))
-        .await?;
-    let written_at = read
-        .document(
-            host,
-            &format!("{STALE_WRITTEN_AT_CACHE_KEY_PREFIX}{cache_key}"),
-        )
-        .await?;
-    Ok(match (stale, written_at.as_ref().and_then(Value::as_f64)) {
-        (Some(stale), Some(written_at)) if epoch_seconds(now) - written_at <= ttl + stale_ttl => {
-            Some((stale, written_at))
-        }
-        _ => None,
-    })
 }
 
 /// `_refresh_or_record_outage`, once the caller has found no live backoff: an unreachable IdP starts one.

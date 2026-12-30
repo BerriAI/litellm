@@ -173,6 +173,34 @@ pub trait AuthHost: Send + Sync {
         key: &str,
     ) -> impl Future<Output = Result<Option<Value>, Error>> + Send;
 
+    /// The copy of a document this process holds under `key`, with the copy time stored under `written_at_key`.
+    /// A host that fills its own cache from a shared one overrides both copy reads, so that a shared reply that
+    /// arrives late never pairs one copy's document with another's time.
+    fn cached_copy(
+        &self,
+        key: &str,
+        written_at_key: &str,
+    ) -> impl Future<Output = Result<Option<(Value, Value)>, Error>> + Send {
+        async move {
+            let document = self.cached_document(key).await?;
+            let written_at = self.cached_document(written_at_key).await?;
+            Ok(document.zip(written_at))
+        }
+    }
+
+    /// `cached_copy` as the processes sharing this cache last wrote it.
+    fn shared_copy(
+        &self,
+        key: &str,
+        written_at_key: &str,
+    ) -> impl Future<Output = Result<Option<(Value, Value)>, Error>> + Send {
+        async move {
+            let document = self.shared_document(key).await?;
+            let written_at = self.shared_document(written_at_key).await?;
+            Ok(document.zip(written_at))
+        }
+    }
+
     fn cache_document(
         &self,
         key: &str,

@@ -32,6 +32,12 @@ class FetchUnreachable:
 
 
 @dataclass(frozen=True, slots=True)
+class DocumentCopy:
+    document: object
+    written_at: object
+
+
+@dataclass(frozen=True, slots=True)
 class KeyFacts:
     token: str | None
     blocked: bool
