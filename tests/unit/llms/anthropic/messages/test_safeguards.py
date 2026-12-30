@@ -15,7 +15,7 @@ import respx
 
 import litellm
 from litellm.caching.dual_cache import DualCache
-from litellm.constants import SESSION_ID_INHERITED_METADATA_KEY
+from litellm.constants import BAGGAGE_MAPPED_TAGS_METADATA_KEY, SESSION_ID_INHERITED_METADATA_KEY
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.anthropic.messages.caller_model_checks import (
@@ -61,7 +61,7 @@ from litellm.types.decisions import (
 )
 from litellm.types.llms.anthropic import AnthropicResponseContentBlockToolUse
 from litellm.types.proxy.guardrails.guardrail_hooks.decision_model import DecisionModelCheck
-from litellm.types.router import RouterErrors
+from litellm.types.router import BaggageMappedTagsStamp, RouterErrors
 from litellm.types.utils import Choices, Message, ModelResponse
 from tests.unit.llms.anthropic.messages.conftest import ProxyAuthState
 
@@ -620,6 +620,94 @@ async def test_the_classifier_call_charges_the_team_members_classifier_budget_so
     )
     assert member_spend is not None and member_spend > 0
     assert await evaluator.evaluate((LS,)) == UNSUPPORTED
+
+
+def _team_classifier(team: str, order: int, routing: Mapping[str, object]) -> dict[str, object]:
+    reply: Final = (
+        {"call_ls": {"flagged": False}}
+        if team == "team-a"
+        else {"call_ls": {"flagged": True, "explanation": f"answered by {team}"}}
+    )
+    return {
+        "model_name": "classifier",
+        "litellm_params": {
+            "model": "openai/gpt-5.4-mini",
+            "api_key": "sk-fake",
+            "mock_response": json.dumps({"verdicts": reply}),
+            "order": order,
+            **routing,
+        },
+    }
+
+
+ON_TEAM_A: Final = {"call_ls": {"type": "evaluated", "outcome": "not_flagged"}}
+ON_TEAM_B: Final = {"call_ls": {"type": "evaluated", "outcome": "flagged", "explanation": "answered by team-b"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_a_routing", "router_settings", "parent_metadata", "expected"),
+    (
+        (
+            {"tag_regex": ["^User-Agent: claude-code/"]},
+            {},
+            {"user_agent": "claude-code/2.1.0"},
+            ON_TEAM_A,
+        ),
+        (
+            {"tags": ["team-a"]},
+            {"tag_routing_prefix": "route:"},
+            {"tags": ["team-a"], "inherited_tags": ["team-a"]},
+            ON_TEAM_A,
+        ),
+        (
+            {"tags": ["team-a"]},
+            {},
+            {
+                "tags": ["team-a"],
+                "caller_tags": ("team-a",),
+                BAGGAGE_MAPPED_TAGS_METADATA_KEY: BaggageMappedTagsStamp(tags=("team-a",)),
+            },
+            ON_TEAM_A,
+        ),
+        (
+            {"tags": ["team-a"]},
+            {},
+            {"tags": ["team-a"], BAGGAGE_MAPPED_TAGS_METADATA_KEY: BaggageMappedTagsStamp(tags=("team-a",))},
+            ON_TEAM_B,
+        ),
+    ),
+    ids=(
+        "user-agent-matched-by-a-tag-regex",
+        "key-tag-under-a-routing-prefix",
+        "baggage-tag-the-caller-also-sent",
+        "baggage-tag-nobody-asked-for",
+    ),
+)
+async def test_the_classifier_call_routes_on_the_same_tags_the_parent_request_did(
+    team_a_routing: Mapping[str, object],
+    router_settings: Mapping[str, object],
+    parent_metadata: Mapping[str, object],
+    expected: Mapping[str, object],
+) -> None:
+    router: Final = Router(
+        model_list=[_team_classifier("team-a", 2, team_a_routing), _team_classifier("team-b", 1, {"tags": ["team-b"]})],
+        enable_tag_filtering=True,
+        num_retries=0,
+        **router_settings,
+    )
+    with patch("litellm.proxy.proxy_server.general_settings", {"safeguards_classifier_model": "classifier"}):
+        evaluator: Final = build_safeguards_evaluator(
+            safeguards=DANGEROUS_TOOL_USE_REQUEST,
+            messages=[{"role": "user", "content": "list the files"}],
+            litellm_metadata={"user_api_key": "hashed", **parent_metadata},
+            user_api_key_auth=None,
+            llm_router=router,
+            logging_kwargs={},
+        )
+    assert evaluator is not None
+
+    assert _verdicts(await evaluator.evaluate((LS,))) == expected
 
 
 def test_build_evaluator_without_a_router_calls_litellm_directly():

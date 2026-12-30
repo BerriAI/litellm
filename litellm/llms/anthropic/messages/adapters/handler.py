@@ -75,7 +75,7 @@ from litellm.llms.anthropic.messages.utils import (
     litellm_logging_obj_from_kwargs,
     local_model_name,
     preserving_original_request_for_replay,
-    proxy_sub_call_logging_kwargs,
+    proxy_sub_call_kwargs,
     proxy_sub_call_trace_id,
     record_recovered_messages_adapter_error,
     requested_reasoning_summary,
@@ -382,7 +382,7 @@ def request_safeguards_evaluator(
         litellm_metadata=proxy_litellm_metadata,
         user_api_key_auth=user_api_key_auth,
         llm_router=_router_or_proxy_fallback(_requested_router(kwargs)),
-        logging_kwargs=proxy_sub_call_logging_kwargs(kwargs),
+        logging_kwargs=proxy_sub_call_kwargs(kwargs),
         parent_trace_id=proxy_sub_call_trace_id(kwargs),
     )
 
@@ -1266,7 +1266,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         reject_malformed_text(messages, model, request_kwargs)
         reject_background_on_messages(model, request_kwargs)
         drop_invalid_edits: Final = drops_unsupported_params(request_kwargs.get("drop_params"))
-        sub_call_logging_kwargs: Final = proxy_sub_call_logging_kwargs(request_kwargs)
+        sub_call_logging_kwargs: Final = proxy_sub_call_kwargs(request_kwargs)
         sub_call_trace_id: Final = proxy_sub_call_trace_id(request_kwargs)
 
         polyfill_result: Final = await prepare_context_managed_request(
@@ -1439,7 +1439,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
                 additional_drop_params=additional_drop_params,
                 llm_router=litellm_router,
                 user_api_key_auth=user_api_key_auth,
-                sub_call_logging_kwargs=proxy_sub_call_logging_kwargs(request_kwargs),
+                sub_call_logging_kwargs=proxy_sub_call_kwargs(request_kwargs),
                 parent_trace_id=proxy_sub_call_trace_id(request_kwargs),
                 drop_invalid_edits=drop_invalid_edits,
             )

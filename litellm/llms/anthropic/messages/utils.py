@@ -17,7 +17,9 @@ from typing_extensions import ReadOnly
 import litellm
 from litellm._logging import redact_string
 from litellm.constants import (
+    BAGGAGE_MAPPED_TAGS_METADATA_KEY,
     CALLER_SESSION_ID_METADATA_KEY,
+    ROUTING_REQUEST_TAGS_METADATA_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_INHERITED_METADATA_KEY,
     X_LITELLM_DISABLE_CALLBACKS,
@@ -352,6 +354,10 @@ PROXY_SUB_CALL_METADATA_KEYS: Final = (
     "headers",
     SESSION_ID_GENERATED_METADATA_KEY,
     CALLER_SESSION_ID_METADATA_KEY,
+    "inherited_tags",
+    "caller_tags",
+    "user_agent",
+    BAGGAGE_MAPPED_TAGS_METADATA_KEY,
 )
 _LANGFUSE_EXISTING_TRACE_HEADER: Final = "langfuse_existing_trace_id"
 _USER_API_KEY_AUTH_METADATA_KEY: Final = "user_api_key_auth"
@@ -381,11 +387,13 @@ def proxy_sub_call_metadata(
     just as they do on the parent, and the caller's session an ``x-litellm-trace-id`` header displaced, so the
     sub-call logs in the session the parent does. The sub-call is marked as inheriting that session, so session-keyed
     routers never count it as a turn of the parent's conversation. The caller's auth object goes without its budget
-    reservation, which belongs to the parent request."""
+    reservation, which belongs to the parent request. The request's own tags and what tag-based routing reads beside
+    them go too, so the sub-call can only land on a deployment the caller's tags allow."""
     if not parent_litellm_metadata:
         return {SESSION_ID_INHERITED_METADATA_KEY: True}
     carried: Final = {
         **{key: parent_litellm_metadata[key] for key in PROXY_SUB_CALL_METADATA_KEYS if key in parent_litellm_metadata},
+        **_request_tags(parent_litellm_metadata),
         **minted_session_metadata(parent_litellm_metadata),
         SESSION_ID_INHERITED_METADATA_KEY: True,
     }
@@ -395,11 +403,20 @@ def proxy_sub_call_metadata(
     return {**carried, _USER_API_KEY_AUTH_METADATA_KEY: sanitize_user_api_key_auth(caller)}
 
 
+def _request_tags(parent_litellm_metadata: Mapping[str, object]) -> Mapping[str, object]:
+    """The tags the request came with. Once routed, the parent's ``tags`` also hold its serving deployment's, so
+    the copy the router kept from before that merge is read first."""
+    routed: Final = parent_litellm_metadata.get(ROUTING_REQUEST_TAGS_METADATA_KEY)
+    tags: Final = routed if routed is not None else parent_litellm_metadata.get("tags")
+    return {"tags": _OBJECT_LIST.validate_python(tags)} if isinstance(tags, (list, tuple)) else {}
+
+
 class ProxySubCallLoggingKwargs(StandardCallbackDynamicParams, total=False):
     litellm_trusted_callback_vars: ReadOnly[Mapping[str, object]]
     proxy_server_request: ReadOnly[Mapping[str, Mapping[str, str]]]
     litellm_session_id: ReadOnly[str]
     litellm_trace_id: ReadOnly[str]
+    enable_tag_filtering: ReadOnly[bool]
 
 
 def proxy_sub_call_logging_kwargs(parent_kwargs: Mapping[str, object]) -> ProxySubCallLoggingKwargs:
@@ -430,6 +447,15 @@ def proxy_sub_call_logging_kwargs(parent_kwargs: Mapping[str, object]) -> ProxyS
     if trusted_vars is None:
         return dynamic_params
     return {**dynamic_params, "litellm_trusted_callback_vars": trusted_vars}
+
+
+def proxy_sub_call_kwargs(parent_kwargs: Mapping[str, object]) -> ProxySubCallLoggingKwargs:
+    """``proxy_sub_call_logging_kwargs`` for a sub-call the router serves, plus the tag filtering a key's or team's
+    router settings turned on for the parent, so the sub-call is held to the same tag routing."""
+    logging_kwargs: Final = proxy_sub_call_logging_kwargs(parent_kwargs)
+    if parent_kwargs.get("enable_tag_filtering") is not True:
+        return logging_kwargs
+    return {**logging_kwargs, "enable_tag_filtering": True}
 
 
 def proxy_sub_call_trace_id(parent_kwargs: Mapping[str, object]) -> str | None:
