@@ -23,7 +23,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.auth_checks import _is_api_route_allowed
 from litellm.proxy.auth.auth_checks_organization import user_is_org_admin
 from litellm.proxy.auth.login_utils import PASSWORD_RESET_ALLOWED_ROUTES
-from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.auth.route_checks import RouteChecks, request_handler_scope
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import router as llm_passthrough_router
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     InitPassThroughEndpointHelpers,
@@ -6002,22 +6002,68 @@ def live_sessions_pass_through() -> Iterator[None]:
 def test_a_pass_through_configured_on_the_live_path_keeps_the_route_checks_its_subpaths_had(
     live_sessions_pass_through: None, action: str
 ) -> None:
+    route: Final = f"/v1/live/sessions/live_abc/{action}"
+    served: Final = _served_by_configured_pass_through(route)
     ordinary: Final = UserAPIKeyAuth(token="ordinary", user_role=LitellmUserRoles.INTERNAL_USER)
 
-    with pytest.raises(ProxyException, match="Only proxy admin can be used"):
-        _check_non_admin_route(f"/v1/live/sessions/live_abc/{action}", ordinary)
+    with request_handler_scope(served), pytest.raises(ProxyException, match="Only proxy admin can be used"):
+        RouteChecks.non_proxy_admin_allowed_routes_check(
+            user_obj=None,
+            _user_role=LitellmUserRoles.INTERNAL_USER,
+            route=route,
+            request=served,
+            valid_token=ordinary,
+            request_data={},
+        )
 
 
-@pytest.mark.parametrize("action", ["accept", "fork"])
-def test_a_pass_through_configured_on_the_live_path_leaves_billed_live_controls_their_budget_checks(
+@pytest.mark.parametrize("action", ["accept", "reject", "hangup", "refer", "fork", "content"])
+def test_a_pass_through_configured_on_the_live_path_gives_its_control_subpaths_the_checks_they_had_before(
     live_sessions_pass_through: None, action: str
 ) -> None:
     from litellm.proxy.auth.auth_checks import route_skips_budget_checks
 
-    billed: Final = f"/v1/live/sessions/live_abc/{action}"
+    route: Final = f"/v1/live/sessions/live_abc/{action}"
 
-    assert RouteChecks.runs_inference_checks(route=billed) is True
-    assert route_skips_budget_checks(billed) is False
+    with request_handler_scope(_served_by_configured_pass_through(route)):
+        assert RouteChecks.is_llm_api_route(route=route) is False
+        assert RouteChecks.runs_inference_checks(route=route) is False
+        assert RouteChecks.is_live_session_inbound_route(route) is False
+        assert RouteChecks.is_unbilled_live_session_control(route) is False
+        assert route_skips_budget_checks(route) is False
+
+
+def test_a_pass_through_configured_on_the_live_path_leaves_attach_an_llm_api_route(
+    live_sessions_pass_through: None,
+) -> None:
+    attach: Final = "/v1/live/sessions/live_abc/attach"
+
+    with request_handler_scope(_served_by_configured_pass_through(attach)):
+        assert RouteChecks.is_llm_api_route(route=attach) is True
+
+
+def test_the_built_in_websocket_fork_keeps_its_checks_under_a_configured_pass_through(
+    live_sessions_pass_through: None,
+) -> None:
+    fork: Final = "/v1/live/sessions/live_abc/fork"
+
+    with request_handler_scope(_served_by_builtin_handler(fork)):
+        assert RouteChecks.is_llm_api_route(route=fork) is True
+        assert RouteChecks.runs_inference_checks(route=fork) is True
+
+
+@pytest.mark.parametrize("action", ["accept", "fork", "hangup"])
+def test_an_auth_enforced_pass_through_keeps_its_live_control_subpaths_llm_api_routes(
+    live_sessions_pass_through: None, action: str
+) -> None:
+    route: Final = f"/v1/live/sessions/live_abc/{action}"
+    wildcard: Final = "/v1/live/sessions/*"
+    LiteLLMRoutes.openai_routes.value.append(wildcard)
+    try:
+        with request_handler_scope(_served_by_configured_pass_through(route)):
+            assert RouteChecks.is_llm_api_route(route=route) is True
+    finally:
+        LiteLLMRoutes.openai_routes.value.remove(wildcard)
 
 
 def test_with_built_in_routes_first_the_live_controls_keep_their_own_route_checks(

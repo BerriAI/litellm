@@ -3289,3 +3289,26 @@ def test_enforce_user_param_spares_only_live_controls_that_start_no_session(rout
             _enforce_user_param_check({"enforce_user_param": True}, request, {}, route)
     else:
         _enforce_user_param_check({"enforce_user_param": True}, request, {}, route)
+
+
+def _served_by_operator_pass_through(route: str) -> Request:
+    from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
+
+    def operator_pass_through() -> None: ...
+
+    setattr(operator_pass_through, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
+    return Request({"type": "http", "method": "POST", "path": route, "endpoint": operator_pass_through})
+
+
+@pytest.mark.parametrize("action", ["accept", "fork"])
+def test_enforce_user_param_leaves_live_controls_a_configured_pass_through_serves_as_they_were(action: str) -> None:
+    from litellm.proxy.auth.auth_checks import _enforce_user_param_check
+    from litellm.proxy.auth.route_checks import request_handler_scope
+
+    route: Final = f"/v1/live/sessions/live_abc/{action}"
+    native: Final = Request({"type": "http", "method": "POST", "path": route})
+    served: Final = _served_by_operator_pass_through(route)
+    with pytest.raises(Exception, match="'user' param not passed"):
+        _enforce_user_param_check({"enforce_user_param": True}, native, {}, route)
+    with request_handler_scope(served):
+        assert _enforce_user_param_check({"enforce_user_param": True}, served, {}, route) is None

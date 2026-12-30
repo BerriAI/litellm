@@ -179,7 +179,7 @@ from litellm.proxy.auth.oauth2_check import Oauth2Handler
 from litellm.proxy.auth.oauth2_proxy_hook import handle_oauth2_proxy_request
 from litellm.proxy.auth.resolvers import CredentialRef, Principal
 from litellm.proxy.auth.resolvers.store import IdentityStore
-from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.auth.route_checks import RouteChecks, request_handler_scope
 from litellm.proxy.auth.trusted_proxy_utils import get_trusted_proxy_cidrs
 from litellm.proxy.common_utils.cache_coordinator import EventDrivenCacheCoordinator
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
@@ -4247,6 +4247,7 @@ async def user_api_key_auth(
         phase_span(f"auth {route}"),
         service_target(AUTH_OBJECTS_TARGET),
         spend_counter_batch_scope(_spend_counter_store()),
+        request_handler_scope(request),
     ):
         try:
             authenticated: Final = await user_api_key_auth_builder(

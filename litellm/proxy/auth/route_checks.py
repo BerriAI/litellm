@@ -1,6 +1,8 @@
 import posixpath
 import re
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Generator, Iterable, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from itertools import accumulate, chain
 from typing import Final, cast
 
@@ -24,7 +26,6 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
-from litellm.proxy.route_priority import builtin_pass_through_routes_first
 from litellm.rust_bridge._rust import (
     auth_allowed_routes_grant,
     auth_first_denied_route,
@@ -145,6 +146,7 @@ _LIVE_SESSION_ROUTE_PREFIXES: Final = ("/live/sessions/", "/v1/live/sessions/")
 _UNBILLED_LIVE_SESSION_ACTIONS: Final = frozenset({"hangup", "reject", "refer", "content"})
 _INBOUND_LIVE_SESSION_ACTIONS: Final = frozenset({"accept", "reject"})
 _OWNER_BOUND_LIVE_SESSION_ACTIONS: Final = frozenset({"hangup", "refer", "fork", "content"})
+_LIVE_SESSION_CONTROL_ACTIONS: Final = _INBOUND_LIVE_SESSION_ACTIONS | _OWNER_BOUND_LIVE_SESSION_ACTIONS
 _TOKEN_COUNTING_SEGMENTS: Final[frozenset[str]] = frozenset({"count_tokens", "count-tokens"})
 _TOKEN_COUNTING_ACTION: Final = "countTokens"
 GEMINI_V1_ACTION_ROUTE: Final = re.compile(r"^/v1/models/(.*):(?:countTokens|generateContent|streamGenerateContent)$")
@@ -183,26 +185,31 @@ def _live_session_route_action(route: str) -> str | None:
     return action if session_id and action and "/" not in action else None
 
 
-def _served_by_configured_pass_through(route: str) -> bool:
-    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass_through_endpoints imports the auth stack
-        InitPassThroughEndpointHelpers,
-    )
+_REQUEST_SERVED_BY_PASS_THROUGH: Final[ContextVar[bool]] = ContextVar(
+    "litellm_request_served_by_pass_through", default=False
+)
 
-    return not builtin_pass_through_routes_first() and InitPassThroughEndpointHelpers.is_registered_pass_through_route(
-        route=route
-    )
+
+@contextmanager
+def request_handler_scope(request: Request | None) -> Generator[None]:
+    """Record, for the checks this request's auth runs, whether a configured pass-through serves it."""
+    from .auth_utils import request_dispatched_to_pass_through_endpoint  # noqa: PLC0415  # import cycle
+
+    token: Final = _REQUEST_SERVED_BY_PASS_THROUGH.set(request_dispatched_to_pass_through_endpoint(request))
+    try:
+        yield
+    finally:
+        _REQUEST_SERVED_BY_PASS_THROUGH.reset(token)
 
 
 def _live_session_action(route: str) -> str | None:
-    return _live_session_route_action(route)
+    return None if _live_control_outranked_by_pass_through(route) else _live_session_route_action(route)
 
 
 def _live_control_outranked_by_pass_through(route: str) -> bool:
-    """A configured pass-through serves this Live control path over HTTP, so an ordinary key gets the access it had
-    there before the built-in route existed. Budget and inference checks keep the built-in route's classification,
-    since the pass-through never serves the same path over a WebSocket."""
-    action: Final = _live_session_route_action(route)
-    return action is not None and _served_by_configured_pass_through(route)
+    """A configured pass-through serves this request on a Live control path, so every check treats the path as it
+    was before the built-in control route existed."""
+    return _REQUEST_SERVED_BY_PASS_THROUGH.get() and _live_session_route_action(route) in _LIVE_SESSION_CONTROL_ACTIONS
 
 
 def _allowed_passthrough_routes(metadata: Mapping[str, object] | None) -> object:
@@ -441,9 +448,7 @@ class RouteChecks:
             user_role = user_obj.user_role or "unknown"
             user_id = user_obj.user_id or "unknown"
 
-        if _live_session_action(route) in _INBOUND_LIVE_SESSION_ACTIONS and not _live_control_outranked_by_pass_through(
-            route
-        ):
+        if _live_session_action(route) in _INBOUND_LIVE_SESSION_ACTIONS:
             raise ProxyException(
                 message=(
                     "Authentication Error, only a proxy admin or a key whose allowed_routes include "
@@ -502,10 +507,7 @@ class RouteChecks:
                 valid_token=valid_token,
                 request_data=request_data,
             )
-        elif RouteChecks.is_llm_api_route(route=route) and not (
-            _live_session_route_action(route) in _OWNER_BOUND_LIVE_SESSION_ACTIONS
-            and _live_control_outranked_by_pass_through(route)
-        ):
+        elif RouteChecks.is_llm_api_route(route=route):
             pass
         elif RouteChecks.is_info_route(route=route):
             # check if user allowed to call an info route
@@ -659,6 +661,8 @@ class RouteChecks:
         if RouteChecks.is_raw_provider_fine_tuning_job_route(route=route):
             return False
 
+        outranked_live_control: Final = _live_control_outranked_by_pass_through(route)
+
         if route in LiteLLMRoutes.openai_routes.value:
             return True
 
@@ -680,6 +684,8 @@ class RouteChecks:
         # fuzzy match routes like "/v1/threads/thread_49EIN5QF32s4mH20M7GFKdlZ"
         # Check for routes with placeholders or wildcard patterns
         for openai_route in LiteLLMRoutes.openai_routes.value:
+            if outranked_live_control and _live_session_route_action(openai_route) in _LIVE_SESSION_CONTROL_ACTIONS:
+                continue
             # Replace placeholders with regex pattern
             # placeholders are written as "/threads/{thread_id}"
             if "{" in openai_route:
