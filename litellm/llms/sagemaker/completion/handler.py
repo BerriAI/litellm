@@ -619,7 +619,9 @@ class SagemakerLLM(BaseAWSLLM):
         body_params: Final = without_dropped_jumpstart_fields(
             provider_config,
             {
-                **cohere_extra_body_params(provider_config, input, extra_body),
+                **cohere_extra_body_params(
+                    provider_config, endpoint_name, input, extra_body, (*embedding_params, *extra_body)
+                ),
                 **jumpstart_extra_body_params(provider_config, extra_body),
                 **{k: v for k, v in embedding_params.items() if k not in ("model_id", "extra_body")},
             },
@@ -627,7 +629,12 @@ class SagemakerLLM(BaseAWSLLM):
         )
         request_data: Final = without_dropped_jumpstart_fields(
             provider_config,
-            {**extra_body, **provider_config.transform_embedding_request(endpoint_name, input, body_params, {})},
+            {
+                **extra_body,
+                **provider_config.transform_embedding_request_for_call(
+                    endpoint_name, input, body_params, {}, api_base=None, extra_body=extra_body
+                ),
+            },
             dropped,
         )
         data: Final = json.dumps(request_data).encode("utf-8")

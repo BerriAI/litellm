@@ -30,6 +30,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE,  # pyright: ignore[reportPrivateUsage]  # one canonical list, shared with the router path
     blank_request_credentials_over_configured,
     clientside_credential_keys,
+    is_blank_configurable_credential,
     is_blank_credential,
 )
 from litellm.litellm_core_utils.custom_logger_registry import CustomLoggerRegistry
@@ -58,6 +59,7 @@ from litellm.proxy.auth.auth_checks import (
     key_model_aliases_for_auth_check,
     model_matches_any_wildcard_pattern_in_list,
     team_model_aliases_for_auth_check,
+    teamless_caller_auth,
 )
 from litellm.proxy.auth.auth_exception_handler import (
     _as_proxy_exception,  # pyright: ignore[reportPrivateUsage]  # one auth-failure mapping, shared with user_api_key_auth
@@ -205,9 +207,7 @@ def _request_inherits_config_credentials(
     if allow_client_side_credentials:
         return True
     set_params: Final = frozenset(
-        key
-        for key, value in request_params.items()
-        if key not in clientside_credential_keys or not is_blank_credential(value)
+        key for key, value in request_params.items() if not is_blank_configurable_credential(key, value)
     )
     return not any(param in set_params for param in _BANNED_CONNECTION_PARAMS)
 
@@ -1238,6 +1238,7 @@ async def _key_may_call_model(
             llm_router=llm_router,
             user_object=owner,
             key_model_aliases=key_model_aliases_for_auth_check(user_api_key_dict),
+            teamless_caller=teamless_caller_auth(user_api_key_dict),
         )
     except ModelAccessDeniedProxyException:
         return False

@@ -106,17 +106,6 @@ class _GenAIFileData(TypedDict, total=False):
     mimeType: ReadOnly[str]
 
 
-class _GenAIFunctionDeclaration(TypedDict, total=False):
-    name: ReadOnly[str]
-    description: ReadOnly[str]
-    parameters: ReadOnly[object]
-    parametersJsonSchema: ReadOnly[object]
-
-
-class _GenAITool(TypedDict, total=False):
-    functionDeclarations: ReadOnly[Sequence[_GenAIFunctionDeclaration]]
-
-
 class _GenAISystemInstruction(TypedDict, total=False):
     parts: ReadOnly[Sequence[Mapping[str, str]]]
 
@@ -124,7 +113,12 @@ class _GenAISystemInstruction(TypedDict, total=False):
 _EMPTY_STR_MAPPING: Final[Mapping[str, str]] = MappingProxyType({})
 _RESPONSE_MIME_TYPE_KEYS: Final = ("responseMimeType", "response_mime_type")
 _RESPONSE_SCHEMA_KEYS: Final = ("responseJsonSchema", "response_json_schema", "responseSchema", "response_schema")
-_TOOL_PARAMETERS_KEYS: Final = ("parametersJsonSchema", "parameters")
+_TOOL_PARAMETERS_KEYS: Final = ("parametersJsonSchema", "parameters_json_schema", "parameters")
+_FUNCTION_DECLARATIONS_KEYS: Final = ("functionDeclarations", "function_declarations")
+_FUNCTION_CALLING_CONFIG_KEYS: Final = ("functionCallingConfig", "function_calling_config")
+_TOOL_CHOICE_BY_MODE: Final[Mapping[str, ChatCompletionToolChoiceValues]] = MappingProxyType(
+    {"AUTO": "auto", "ANY": "required", "NONE": "none"}
+)
 _JSON_MIME_TYPE: Final = "application/json"
 _TEXT_MIME_TYPE: Final = "text/plain"
 _RESPONSE_FORMAT_CONFIG_KEYS: Final = frozenset({*_RESPONSE_MIME_TYPE_KEYS, *_RESPONSE_SCHEMA_KEYS})
@@ -193,6 +187,22 @@ def _config_system_instruction(config: Mapping[str, object]) -> _GenAISystemInst
     parts: Final = _genai_message_parts(content.get("parts")) if content is not None else ()
     texts: Final = tuple({"text": part["text"]} for part in parts if part["type"] == "text")
     return _GenAISystemInstruction(parts=texts) if texts else None
+
+
+def _function_declarations(tool: object) -> tuple[Mapping[str, object], ...]:
+    declarations: Final = _first_present(as_str_mapping(tool) or _EMPTY_STR_MAPPING, _FUNCTION_DECLARATIONS_KEYS)
+    if not isinstance(declarations, (list, tuple)):
+        return ()
+    items: Final = _GENAI_CONTENT_PARTS.validate_python(declarations)
+    return tuple(mapping for item in items if (mapping := as_str_mapping(item)) is not None)
+
+
+def _tool_choice(tool_config: object) -> ChatCompletionToolChoiceValues:
+    calling_config: Final = as_str_mapping(
+        _first_present(as_str_mapping(tool_config) or _EMPTY_STR_MAPPING, _FUNCTION_CALLING_CONFIG_KEYS)
+    )
+    mode: Final = calling_config.get("mode") if calling_config is not None else None
+    return _TOOL_CHOICE_BY_MODE.get(mode, "auto") if isinstance(mode, str) else "auto"
 
 
 GOOGLE_GENAI_CONFIG_FIELDS: Final = ("config", "generationConfig", "generation_config")
@@ -720,9 +730,7 @@ class GoogleGenAIAdapter:
 
         # Handle tool_config (tool choice)
         if tool_config:
-            tool_choice: Final = self._transform_google_genai_tool_config_to_openai(tool_config)
-            if tool_choice:
-                completion_request["tool_choice"] = tool_choice
+            completion_request["tool_choice"] = self._transform_google_genai_tool_config_to_openai(tool_config)
 
         #########################################################
         # forward any litellm specific params
@@ -769,26 +777,23 @@ class GoogleGenAIAdapter:
 
     def _transform_google_genai_tools_to_openai(
         self,
-        tools: Sequence[_GenAITool],
+        tools: Sequence[object],
     ) -> list[ChatCompletionToolParam]:
         """Transform Google GenAI tools to OpenAI tools format"""
         openai_tools: Final = list[_JsonDict]()
 
         for tool in tools:
-            if "functionDeclarations" in tool:
-                for func_decl in tool["functionDeclarations"]:
-                    function_chunk: _JsonDict = {
-                        "name": func_decl.get("name", ""),
-                    }
+            for func_decl in _function_declarations(tool):
+                function_chunk: _JsonDict = {"name": name if isinstance(name := func_decl.get("name"), str) else ""}
 
-                    if "description" in func_decl:
-                        function_chunk["description"] = func_decl["description"]
-                    parameters = _validated(_JSON_OBJECT_SCHEMA, _first_present(func_decl, _TOOL_PARAMETERS_KEYS))
-                    if parameters is not None:
-                        function_chunk["parameters"] = parameters
+                if isinstance(description := func_decl.get("description"), str):
+                    function_chunk["description"] = description
+                parameters = _validated(_JSON_OBJECT_SCHEMA, _first_present(func_decl, _TOOL_PARAMETERS_KEYS))
+                if parameters is not None:
+                    function_chunk["parameters"] = parameters
 
-                    openai_tool: _JsonDict = {"type": "function", "function": function_chunk}
-                    openai_tools.append(openai_tool)
+                openai_tool: _JsonDict = {"type": "function", "function": function_chunk}
+                openai_tools.append(openai_tool)
 
         # normalize the tool schemas
         normalized_tools: Final = [normalize_tool_schema(tool) for tool in openai_tools]
@@ -798,16 +803,9 @@ class GoogleGenAIAdapter:
     def _transform_google_genai_tool_config_to_openai(
         self,
         tool_config: object,
-    ) -> ChatCompletionToolChoiceValues | None:
+    ) -> ChatCompletionToolChoiceValues:
         """Transform Google GenAI tool_config to OpenAI tool_choice"""
-        fields: Final = as_str_mapping(tool_config) or _EMPTY_STR_MAPPING
-        function_calling_config: Final = as_str_mapping(fields.get("functionCallingConfig")) or _EMPTY_STR_MAPPING
-        mode: Final = function_calling_config.get("mode", "AUTO")
-
-        mode_mapping: Final = {"AUTO": "auto", "ANY": "required", "NONE": "none"}
-
-        tool_choice: Final = mode_mapping.get(mode, "auto") if isinstance(mode, str) else "auto"
-        return cast(ChatCompletionToolChoiceValues, tool_choice)
+        return _tool_choice(tool_config)
 
     def _transform_contents_to_messages(
         self,
