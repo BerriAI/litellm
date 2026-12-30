@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import timezone
 from decimal import Decimal
@@ -4028,6 +4029,64 @@ def test_get_logging_payload_litellm_call_id_when_response_has_no_id():
 
     assert json.loads(payload["metadata"])["litellm_call_id"] == trace_call_id
     assert payload["request_id"] == trace_call_id
+
+
+@pytest.mark.parametrize(
+    "response_obj,litellm_call_id,logging_id,expected",
+    [
+        pytest.param(
+            ValueError("blocked by the content filter"),
+            "call-blocked-cached",
+            "call-blocked-cached_cache_hit1797048962.22",
+            r"call-blocked-cached_cache_hit1797048962\.22",
+            id="failed_hit_logging_id_already_suffixed",
+        ),
+        pytest.param(
+            ValueError("blocked by the content filter"),
+            "call-blocked-cached",
+            "call-blocked-cached",
+            r"call-blocked-cached_cache_hit[0-9.]+",
+            id="failed_hit_logging_id_unsuffixed",
+        ),
+        pytest.param(
+            litellm.ModelResponse(id="chatcmpl-1_cache_hit123", model="gpt-4.1-mini"),
+            "call-served-cached",
+            "chatcmpl-1_cache_hit123_cache_hit1797048962.22",
+            r"chatcmpl-1_cache_hit123_cache_hit[0-9.]+",
+            id="provider_id_shaped_like_a_hit_suffix",
+        ),
+        pytest.param(
+            ValueError("blocked by the content filter"),
+            "call_cache_hit123",
+            "",
+            r"call_cache_hit123_cache_hit[0-9.]+",
+            id="call_id_shaped_like_a_hit_suffix",
+        ),
+    ],
+)
+def test_a_cache_hit_row_id_gets_one_fresh_cache_hit_suffix(
+    response_obj: object, litellm_call_id: str, logging_id: str, expected: str
+):
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+    payload: Final = get_logging_payload(
+        kwargs={
+            "model": "openai/gpt-4.1-mini",
+            "call_type": "acompletion",
+            "litellm_call_id": litellm_call_id,
+            "cache_hit": True,
+            "litellm_params": {"metadata": {"user_api_key": "sk-test"}},
+            "standard_logging_object": {
+                **_make_standard_logging_payload_with_usage_object(usage_object={}),
+                "id": logging_id,
+                "status": "failure" if isinstance(response_obj, Exception) else "success",
+            },
+        },
+        response_obj=response_obj,
+        start_time=now,
+        end_time=now,
+    )
+
+    assert re.fullmatch(expected, payload["request_id"])
 
 
 def test_get_logging_payload_cache_hit_keeps_raw_litellm_call_id():

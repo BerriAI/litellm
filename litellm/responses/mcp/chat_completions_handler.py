@@ -13,6 +13,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     raise_if_mcp_tool_choice_forces_a_gateway_server,
 )
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, set_hidden_params
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.responses.mcp.litellm_proxy_mcp_handler import (
     LiteLLM_Proxy_MCP_Handler,
 )
@@ -363,15 +364,15 @@ async def acompletion_with_mcp(
 
                         if is_final:
                             self.stream_exhausted = True
-                            await self._process_tool_calls()
-                            chunk = self._add_mcp_tool_metadata_to_final_chunk(chunk)
-                            if self.tool_results and self.complete_response:
-                                await self._prepare_follow_up_call()
                             # Drain inner stream so CustomStreamWrapper fires its
                             # end-of-stream handler (dispatch_success_handlers →
                             # _ProxyDBLogger → LiteLLM_SpendLogs).  The CSW may
                             # yield one usage chunk before raising StopAsyncIteration.
                             await self._drain_inner_stream()
+                            await self._process_tool_calls()
+                            chunk = self._add_mcp_tool_metadata_to_final_chunk(chunk)
+                            if self.tool_results and self.complete_response:
+                                await self._prepare_follow_up_call()
 
                         return chunk
                     except StopAsyncIteration:
@@ -493,6 +494,9 @@ async def acompletion_with_mcp(
                 # This ensures the patch works correctly in tests
                 import litellm
 
+                round_one_logging: Final[object | None] = getattr(initial_stream, "logging_obj", None)
+                if isinstance(round_one_logging, Logging):
+                    await round_one_logging.stream_success_logged()
                 follow_up_response: Final = await litellm.acompletion(**follow_up_call_args)
 
                 # Ensure follow-up response is a CustomStreamWrapper
@@ -552,6 +556,18 @@ async def acompletion_with_mcp(
 
             def __aiter__(self):
                 return self._custom_iterator
+
+            @property
+            def _recording_stream(self) -> CustomStreamWrapper:
+                follow_up: Final = self._custom_iterator.follow_up_stream
+                return self._original_wrapper if follow_up is None else follow_up
+
+            @property
+            def has_streamed_usage_to_record(self) -> bool:
+                return self._recording_stream.has_streamed_usage_to_record
+
+            def record_streamed_usage_for_failure(self) -> bool:
+                return self._recording_stream.record_streamed_usage_for_failure()
 
             def __iter__(self):
                 # For synchronous iteration, create a sync wrapper
