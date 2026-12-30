@@ -10,12 +10,13 @@ use serde_json::{Value, json};
 use crate::{
     Error, ErrorDetail,
     anthropic::common_utils::{
+        drop_non_string_system_texts, drop_non_string_user_texts, drop_raw_non_string_user_texts,
         fill_empty_raw_tool_use_ids, fill_empty_tool_use_ids,
         flatten_unencrypted_raw_web_search_results, flatten_unencrypted_web_search_results,
-        map_messages, non_string_system_text_path, non_string_user_text_path,
-        sanitize_raw_tool_use_ids, sanitize_tool_use_ids, strip_empty_content_blocks,
-        strip_empty_raw_content_blocks, strip_provider_specific_fields,
-        strip_raw_provider_specific_fields,
+        map_messages, map_messages_rejecting_emptied, non_string_system_text_path,
+        non_string_user_text_path, replay_gateway_calls, sanitize_raw_tool_use_ids,
+        sanitize_tool_use_ids, strip_empty_content_blocks, strip_empty_raw_content_blocks,
+        strip_provider_specific_fields, strip_raw_provider_specific_fields,
     },
     base_llm::messages::context::MessagesShapeOptions,
 };
@@ -69,7 +70,7 @@ fn shape_messages_request(
             |message| sanitize_raw_anthropic_message(message, rewrites_tool_use_ids),
         )
     };
-    Ok(MessagesRequest {
+    let shaped = MessagesRequest {
         messages,
         params: MessagesOptionalParams {
             metadata: request
@@ -85,6 +86,26 @@ fn shape_messages_request(
             ..request.params
         },
         ..request
+    };
+    if options.drops_unsupported_params && !options.presanitized {
+        without_non_string_texts(shaped)
+    } else {
+        Ok(shaped)
+    }
+}
+
+pub(super) fn without_non_string_texts(request: MessagesRequest) -> Result<MessagesRequest, Error> {
+    Ok(MessagesRequest {
+        messages: map_messages_rejecting_emptied(
+            request.messages,
+            drop_non_string_user_texts,
+            drop_raw_non_string_user_texts,
+        )?,
+        params: MessagesOptionalParams {
+            system: request.params.system.and_then(drop_non_string_system_texts),
+            ..request.params
+        },
+        ..request
     })
 }
 
@@ -92,7 +113,7 @@ fn sanitize_anthropic_messages(
     messages: Vec<Message>,
     rewrites_tool_use_ids: bool,
 ) -> Vec<Message> {
-    let stripped = strip_empty_content_blocks(messages);
+    let stripped = strip_empty_content_blocks(replay_gateway_calls(messages));
     let identified = if rewrites_tool_use_ids {
         sanitize_tool_use_ids(stripped)
     } else {
@@ -265,6 +286,113 @@ mod tests {
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "functions_Bash_0", "content": "ok"}]}
         ]),
     )]
+    #[case::mcp_gateway_call_made_beside_a_client_call(
+        json!([
+            {"role": "user", "content": "add 2 and 3, and read /etc/hostname"},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "Adding and reading."},
+                {"type": "mcp_tool_use", "id": "litellm_mcp_0_toolu_add", "name": "add", "server_name": "math", "input": {"a": 2, "b": 3}},
+                {"type": "mcp_tool_result", "tool_use_id": "litellm_mcp_0_toolu_add", "is_error": false, "content": [{"type": "text", "text": "5"}]},
+                {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/etc/hostname"}}
+            ]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}]}
+        ]),
+        json!([
+            {"role": "user", "content": "add 2 and 3, and read /etc/hostname"},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "Adding and reading."},
+                {"type": "tool_use", "id": "toolu_add", "name": "add", "input": {"a": 2, "b": 3}},
+                {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/etc/hostname"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_add", "content": [{"type": "text", "text": "5"}], "is_error": false},
+                {"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}
+            ]}
+        ]),
+    )]
+    #[case::mcp_gateway_calls_from_earlier_rounds(
+        json!([
+            {"role": "user", "content": "add 2 and 3 and 4 and 5, add 1 and 1, then read /etc/hostname"},
+            {"role": "assistant", "content": [
+                {"type": "mcp_tool_use", "id": "litellm_mcp_2_toolu_add", "name": "add", "server_name": "math", "input": {"a": 2, "b": 3}},
+                {"type": "mcp_tool_result", "tool_use_id": "litellm_mcp_2_toolu_add", "is_error": false, "content": [{"type": "text", "text": "5"}]},
+                {"type": "mcp_tool_use", "id": "litellm_mcp_2_toolu_add_more", "name": "add", "server_name": "math", "input": {"a": 4, "b": 5}},
+                {"type": "mcp_tool_result", "tool_use_id": "litellm_mcp_2_toolu_add_more", "is_error": false, "content": [{"type": "text", "text": "9"}]},
+                {"type": "mcp_tool_use", "id": "litellm_mcp_1_toolu_add_ones", "name": "add", "server_name": "math", "input": {"a": 1, "b": 1}},
+                {"type": "mcp_tool_result", "tool_use_id": "litellm_mcp_1_toolu_add_ones", "is_error": false, "content": [{"type": "text", "text": "2"}]},
+                {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/etc/hostname"}}
+            ]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}]}
+        ]),
+        json!([
+            {"role": "user", "content": "add 2 and 3 and 4 and 5, add 1 and 1, then read /etc/hostname"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_add", "name": "add", "input": {"a": 2, "b": 3}},
+                {"type": "tool_use", "id": "toolu_add_more", "name": "add", "input": {"a": 4, "b": 5}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_add", "content": [{"type": "text", "text": "5"}], "is_error": false},
+                {"type": "tool_result", "tool_use_id": "toolu_add_more", "content": [{"type": "text", "text": "9"}], "is_error": false}
+            ]},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_add_ones", "name": "add", "input": {"a": 1, "b": 1}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_add_ones", "content": [{"type": "text", "text": "2"}], "is_error": false}
+            ]},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "/etc/hostname"}}
+            ]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}]}
+        ]),
+    )]
+    #[case::mcp_gateway_call_with_the_clients_cache_breakpoints(
+        json!([
+            {"role": "assistant", "content": [
+                {"type": "mcp_tool_use", "id": "litellm_mcp_0_toolu_add", "name": "add", "server_name": "math", "input": {"a": 2, "b": 3}, "cache_control": {"type": "ephemeral"}},
+                {"type": "mcp_tool_result", "tool_use_id": "litellm_mcp_0_toolu_add", "is_error": false, "content": [{"type": "text", "text": "5"}], "cache_control": {"type": "ephemeral"}},
+                {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {}}
+            ]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}]}
+        ]),
+        json!([
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_add", "name": "add", "input": {"a": 2, "b": 3}, "cache_control": {"type": "ephemeral"}},
+                {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_add", "content": [{"type": "text", "text": "5"}], "is_error": false, "cache_control": {"type": "ephemeral"}},
+                {"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}
+            ]}
+        ]),
+    )]
+    #[case::mcp_gateway_call_that_lost_its_result(
+        json!([
+            {"role": "assistant", "content": [
+                {"type": "mcp_tool_use", "id": "litellm_mcp_0_toolu_add", "name": "add", "server_name": "math", "input": {}},
+                {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {}}
+            ]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}]}
+        ]),
+        json!([
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_read", "content": "laptop"}]}
+        ]),
+    )]
+    #[case::mcp_blocks_from_anthropics_own_connector(
+        json!([
+            {"role": "assistant", "content": [
+                {"type": "mcp_tool_use", "id": "mcptoolu_01", "name": "add", "server_name": "math", "input": {}},
+                {"type": "mcp_tool_result", "tool_use_id": "mcptoolu_01", "is_error": false, "content": [{"type": "text", "text": "5"}]}
+            ]}
+        ]),
+        json!([
+            {"role": "assistant", "content": [
+                {"type": "mcp_tool_use", "id": "mcptoolu_01", "name": "add", "server_name": "math", "input": {}},
+                {"type": "mcp_tool_result", "tool_use_id": "mcptoolu_01", "is_error": false, "content": [{"type": "text", "text": "5"}]}
+            ]}
+        ]),
+    )]
     fn sanitize_anthropic_messages_cleans_replayed_history(
         #[case] history: Value,
         #[case] expected: Value,
@@ -399,7 +527,6 @@ mod tests {
         false,
         json!([
             {"role": "user", "content": "hi"},
-            {"role": "user", "content": [{"type": "text", "text": 5}]},
             {"role": "assistant", "content": [
                 {"type": "tool_use", "id": "functions_Bash_0", "name": "Bash", "input": {}}
             ]}

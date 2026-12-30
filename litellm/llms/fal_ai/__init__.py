@@ -1,4 +1,5 @@
-from .cost_calculator import cost_calculator
+from litellm.cost.image.providers.fal_ai import cost_calculator
+
 from .image_generation import (
     FalAIBaseConfig,
     FalAIBriaConfig,

@@ -183,10 +183,14 @@ fn operation(operation: &ReservationOp) -> Op {
     }
 }
 
-fn guarded_failure(counter: &StoreCounter) -> String {
+fn queued(operation: &ReservationOp) -> bool {
+    !matches!(operation, ReservationOp::Guarded { backend, .. } if backend == "local")
+}
+
+fn python_counter(counter: &StoreCounter) -> String {
     let kind: &'static str = counter.kind.into();
     format!(
-        "Window-guarded token adjustment failed for RateLimitCounter(scope=RateLimitScope(descriptor_key={}, descriptor_value={}), kind={})",
+        "RateLimitCounter(scope=RateLimitScope(descriptor_key={}, descriptor_value={}), kind={})",
         str_repr(&counter.scope.descriptor),
         str_repr(&counter.scope.value),
         str_repr(kind)
@@ -228,7 +232,7 @@ impl StoreLimiter {
                     amount: increment.amount,
                     ttl: increment.ttl,
                 },
-                guarded_failure(&increment.counter),
+                python_counter(&increment.counter),
             );
         }
         if !local.is_empty() {
@@ -344,14 +348,23 @@ impl CounterStore for StoreLimiter {
         &'a self,
         operations: &'a [ReservationOp],
         redis: Option<&'a RequestRedis>,
-    ) -> SeamFuture<'a, ()> {
+    ) -> SeamFuture<'a, Vec<ReservationOp>> {
         Box::pin(async move {
-            let operations: Vec<Op> = operations.iter().map(operation).collect();
+            let converted: Vec<Op> = operations.iter().map(operation).collect();
             match redis.filter(|_| self.engine.has_redis()) {
-                Some(request) => self.apply_batched(&operations, request).await,
-                None => self.engine.reservation_aware(&operations).await,
+                Some(request) => {
+                    self.apply_batched(&converted, request).await;
+                    Ok(operations
+                        .iter()
+                        .filter(|operation| queued(operation))
+                        .cloned()
+                        .collect())
+                }
+                None => {
+                    self.engine.reservation_aware(&converted).await;
+                    Ok(Vec::new())
+                }
             }
-            Ok(())
         })
     }
 }

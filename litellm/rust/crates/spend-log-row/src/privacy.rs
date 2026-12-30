@@ -45,6 +45,33 @@ impl SpendLogRowBuilder {
         self.tokens.redact(&stripped, REDACTED).unwrap_or(stripped)
     }
 
+    /// `_logprobs_spell_a_token(logprobs)`: a token split over logprob entries is only seen once
+    /// their text is joined.
+    fn logprobs_spell_a_token(&self, logprobs: &Value) -> bool {
+        match logprobs {
+            Value::Dict(fields) => ["content", "refusal", "tokens"]
+                .iter()
+                .filter_map(|name| lookup(fields, name))
+                .any(|tokens| self.tokens_spell_a_token(tokens)),
+            tokens => self.tokens_spell_a_token(tokens),
+        }
+    }
+
+    fn tokens_spell_a_token(&self, tokens: &Value) -> bool {
+        let Value::List(items) = tokens else {
+            return false;
+        };
+        let spelled = items
+            .iter()
+            .filter_map(|item| match item {
+                Value::Dict(entry) => lookup(entry, "token").and_then(as_str),
+                other => as_str(other),
+            })
+            .collect::<String>()
+            .replace('\0', "");
+        self.without_tokens(&spelled) != spelled
+    }
+
     pub(crate) fn truncated_for_db(&self, value: &str) -> String {
         truncate_for_db(value, self.config.max_string_length_prompt_in_db)
     }
@@ -80,7 +107,8 @@ impl SpendLogRowBuilder {
 
     /// `_sanitize_request_body_for_spend_logs_payload(body, mask_credentials=...,
     /// keep_compaction_blocks=...)`: drops `secret_fields`, masks credential-named string values
-    /// outside tool payloads, redacts tokens and truncates every string.
+    /// outside tool payloads, redacts tokens, drops logprobs whose tokens join into one and
+    /// truncates every string.
     pub(crate) fn sanitize_body(
         &self,
         body: &[(Value, Value)],
@@ -98,6 +126,8 @@ impl SpendLogRowBuilder {
             let stored =
                 if mask_credentials && matches!(value, Value::Str(_)) && is_sensitive_key(name) {
                     text(REDACTED)
+                } else if name == "logprobs" && self.logprobs_spell_a_token(value) {
+                    Value::None
                 } else if let Some(bounded) = compaction
                     .then(|| self.bounded_compaction_summary(body, name, value))
                     .flatten()
@@ -198,6 +228,16 @@ impl SpendLogRowBuilder {
                     let redacted = redact_prompt_leaks_in_error_string(content);
                     sanitized.set(field, Value::Str(redacted));
                 }
+            }
+            if let Some(provider_fields @ Value::Dict(_)) =
+                sanitized.get("provider_specific_fields")
+            {
+                let redacted = map_nested_error_strings(
+                    provider_fields,
+                    PROMPT_BEARING_PROVIDER_ERROR_KEYS,
+                    &redact_prompt_leaks_in_error_string,
+                );
+                sanitized.set("provider_specific_fields", redacted);
             }
         }
         let sanitized = self.sanitize_body(&dict_entries(sanitized.into_value()), true, false);
@@ -405,6 +445,53 @@ fn redacted_vector_store_result(result: &Value) -> Value {
     stored.into_value()
 }
 
+pub(crate) const PROMPT_BEARING_PROVIDER_ERROR_KEYS: &[&str] = &[
+    "input",
+    "messages",
+    "prompt",
+    "input_value",
+    "contents",
+    "system",
+    "instructions",
+    "content",
+];
+
+pub(crate) fn map_nested_error_strings(
+    value: &Value,
+    redacted_keys: &[&str],
+    transform: &dyn Fn(&str) -> String,
+) -> Value {
+    match value {
+        Value::Str(content) => Value::Str(transform(content)),
+        Value::Dict(items) => Value::Dict(
+            items
+                .iter()
+                .map(|(key, item)| {
+                    if let Value::Str(name) = key
+                        && redacted_keys
+                            .iter()
+                            .any(|candidate| name.eq_ignore_ascii_case(candidate))
+                    {
+                        (key.clone(), text(REDACTED))
+                    } else {
+                        (
+                            key.clone(),
+                            map_nested_error_strings(item, redacted_keys, transform),
+                        )
+                    }
+                })
+                .collect(),
+        ),
+        Value::List(items) => Value::List(
+            items
+                .iter()
+                .map(|item| map_nested_error_strings(item, redacted_keys, transform))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 pub(crate) fn error_information_without_ip_addresses(information: &Value) -> Value {
     let Some(items) = entries(information) else {
         return information.clone();
@@ -418,6 +505,10 @@ pub(crate) fn error_information_without_ip_addresses(information: &Value) -> Val
                 {
                     (key.clone(), Value::Str(masked_ip_text(content)))
                 }
+                (Value::Str(name), Value::Dict(_)) if name == "provider_specific_fields" => (
+                    key.clone(),
+                    map_nested_error_strings(value, &[], &masked_ip_text),
+                ),
                 _ => (key.clone(), value.clone()),
             })
             .collect(),
@@ -449,6 +540,14 @@ mod tests {
             Value::Int(length) => i64::try_from(length).expect("length fits"),
             other => panic!("{other:?} is not a length"),
         }
+    }
+
+    fn json_value(document: &str) -> Value {
+        litellm_python_compat::json::loads(document).expect("valid JSON")
+    }
+
+    fn logprobs_body(logprobs: Value) -> Vec<(Value, Value)> {
+        vec![(Value::Str("logprobs".to_owned()), logprobs)]
     }
 
     fn entry_with(value: Value) -> Vec<(Value, Value)> {
@@ -510,5 +609,111 @@ mod tests {
                 case(&record)
             );
         }
+    }
+
+    #[rstest]
+    #[case::chat_content(
+        r#"{"content":[{"token":"key gh"},{"token":"p_"},{"token":"BODY"}],"refusal":null}"#
+    )]
+    #[case::chat_refusal(
+        r#"{"content":null,"refusal":[{"token":"gh"},{"token":"p_"},{"token":"BODY"}]}"#
+    )]
+    #[case::text_completion(r#"{"tokens":["gh","p_","BODY"],"token_logprobs":[-0.1,-0.1,-0.1]}"#)]
+    #[case::responses(r#"[{"token":"gh"},{"token":"p_"},{"token":"BODY"}]"#)]
+    fn logprobs_that_spell_a_token_are_stored_as_null_only_when_tokens_are_redacted(
+        #[case] logprobs: &str,
+        #[values(true, false)] redact_tokens: bool,
+    ) {
+        let logprobs = json_value(&logprobs.replace("BODY", &"A1b2C3d4E5".repeat(4)));
+        let builder = SpendLogRowBuilder::new(
+            RowConfig {
+                redact_tokens,
+                ..RowConfig::default()
+            },
+            token_redactor(),
+        );
+        let stored = builder.sanitize_body(&logprobs_body(logprobs.clone()), true, false);
+        let expected = if redact_tokens { Value::None } else { logprobs };
+        assert_eq!(stored, Value::Dict(logprobs_body(expected)));
+    }
+
+    #[rstest]
+    fn logprobs_that_spell_no_token_are_kept_when_tokens_are_redacted() {
+        let body = logprobs_body(json_value(
+            r#"{"content":[{"token":"gh","logprob":-0.1},{"token":"p_short","logprob":-0.2}]}"#,
+        ));
+        let builder = SpendLogRowBuilder::new(
+            RowConfig {
+                redact_tokens: true,
+                ..RowConfig::default()
+            },
+            token_redactor(),
+        );
+        assert_eq!(builder.sanitize_body(&body, true, false), Value::Dict(body));
+    }
+
+    #[rstest]
+    fn sanitize_error_information_redacts_nested_provider_prompts_and_ips() {
+        use super::REDACTED;
+        use crate::RowInput;
+        use crate::py::{lookup, text};
+
+        let builder = SpendLogRowBuilder::new(
+            RowConfig {
+                drop_requester_ip_address: true,
+                ..RowConfig::default()
+            },
+            token_redactor(),
+        );
+        let input = RowInput::from_json(
+            r#"{
+                "now": 1,
+                "fallback_session_id": "session",
+                "start_time": {"utc": "2026-01-01T00:00:00+00:00", "raw": "2026-01-01T00:00:00+00:00"},
+                "end_time": {"utc": "2026-01-01T00:00:01+00:00", "raw": "2026-01-01T00:00:01+00:00"},
+                "stores_prompts": false,
+                "metadata": {},
+                "kwargs": {},
+                "cache_key": "Cache OFF"
+            }"#,
+        )
+        .expect("row input");
+        let provider_fields = Value::Dict(vec![
+            (
+                text("innererror"),
+                Value::Dict(vec![
+                    (text("code"), text("ContentFiltered")),
+                    (text("source_ip"), text("blocked from 203.0.113.42")),
+                ]),
+            ),
+            (
+                text("input"),
+                Value::List(vec![Value::Dict(vec![(
+                    text("content"),
+                    text("private user prompt"),
+                )])]),
+            ),
+        ]);
+        let error_information = Value::Dict(vec![
+            (text("error_code"), text("400")),
+            (text("error_message"), text("Filtered")),
+            (text("provider_specific_fields"), provider_fields),
+        ]);
+
+        let sanitized = builder.sanitize_error_information(&error_information, None, &input);
+        let stored_fields = entries(&sanitized)
+            .and_then(|items| lookup(items, "provider_specific_fields"))
+            .expect("provider_specific_fields preserved");
+        let stored_entries = entries(stored_fields).expect("provider_specific_fields is dict");
+
+        assert_eq!(lookup(stored_entries, "input"), Some(&text(REDACTED)));
+        let inner = lookup(stored_entries, "innererror")
+            .and_then(entries)
+            .expect("innererror preserved");
+        assert_eq!(lookup(inner, "code"), Some(&text("ContentFiltered")));
+        assert_eq!(
+            lookup(inner, "source_ip"),
+            Some(&text(&format!("blocked from {REDACTED}")))
+        );
     }
 }

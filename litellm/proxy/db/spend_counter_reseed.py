@@ -20,28 +20,19 @@ from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, Optional
 
-from pydantic import ValidationError
-
 from litellm._internal_context import with_service_target
-from litellm._logging import verbose_proxy_logger
-from litellm.constants import SPEND_COUNTER_RESEED_LOCKS_MAX_SIZE
+from litellm._logging import verbose_db_logger
+from litellm.constants import JWT_SESSION_KEY_PREFIX, SPEND_COUNTER_RESEED_LOCKS_MAX_SIZE
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
 from litellm.proxy._types import Litellm_EntityType
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup, db_lookup_gate
 from litellm.proxy.management_helpers.customer_hierarchy import customer_row_reset_at
-from litellm.proxy.spend_tracking.ai_tool_budget import (
-    AI_TOOL_COUNTER_PREFIX,
-    AI_TOOL_SPEND_KEY,
-    AI_TOOL_WINDOW_KEY,
-    TEAM_AI_TOOL_COUNTER_PREFIX,
-    AIToolBudgetStore,
-)
 from litellm.proxy.spend_tracking.spend_counter_batch import (
     read_batched_spend_counter,
     record_spend_counter_value,
 )
 from litellm.redis.stores.spend_counters import END_USER_COUNTER_PREFIX, SPEND_COUNTERS_TARGET, SpendCounterStore
-from litellm.redis.stores.spend_counters.types import parse_customer_window_counter
+from litellm.redis.stores.spend_counters.types import parse_customer_window_counter, parse_team_member_counter
 from litellm.repositories.end_user_repository import EndUserRepository
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.project_repository import ProjectRepository
@@ -198,16 +189,14 @@ class SpendCounterReseed:
         # or tag names that merely contain ":window:".
         if SpendCounterReseed._is_key_or_team_window_counter(counter_key):
             return None
+        if counter_key.startswith(f"spend:key:{JWT_SESSION_KEY_PREFIX}-"):
+            return None
         try:
-            if counter_key.startswith((AI_TOOL_COUNTER_PREFIX, TEAM_AI_TOOL_COUNTER_PREFIX)):
-                return await bounded_db_lookup(
-                    SpendCounterReseed._ai_tool_spend(prisma_client, counter_key), name="spend_counter"
-                )
             row: Final = await bounded_db_lookup(
                 SpendCounterReseed._counter_row(prisma_client, counter_key), name="spend_counter"
             )
         except Exception:
-            verbose_proxy_logger.exception("SpendCounterReseed.from_db: failed for %s", counter_key)
+            verbose_db_logger.exception("SpendCounterReseed.from_db: failed for %s", counter_key)
             return None
         if row is None:
             return None
@@ -215,26 +204,6 @@ class SpendCounterReseed:
         if customer is not None and not _customer_counter_period_matches(row, customer.group(3)):
             return None
         return float(getattr(row, "spend", 0.0) or 0.0)
-
-    @staticmethod
-    async def _ai_tool_spend(prisma_client: "PrismaClient", counter_key: str) -> float:
-        raw_key: Final = counter_key.removeprefix(AI_TOOL_COUNTER_PREFIX).removeprefix(TEAM_AI_TOOL_COUNTER_PREFIX)
-        try:
-            team_id, user_id, tool_id = AI_TOOL_SPEND_KEY.validate_json(raw_key)
-        except ValidationError:
-            return await SpendCounterReseed._ai_tool_window_spend(prisma_client, raw_key)
-        async with db_lookup_gate.current():
-            budget: Final = await AIToolBudgetStore(prisma_client).get(team_id, user_id, tool_id)
-        return budget.spend if budget is not None else 0.0
-
-    @staticmethod
-    async def _ai_tool_window_spend(prisma_client: "PrismaClient", raw_key: str) -> float:
-        team_id, user_id, tool_id, duration, reset_at = AI_TOOL_WINDOW_KEY.validate_json(raw_key)
-        async with db_lookup_gate.current():
-            budget: Final = await AIToolBudgetStore(prisma_client).get(team_id, user_id, tool_id)
-        if budget is None or budget.budget_duration != duration or budget.window_end != reset_at:
-            return 0.0
-        return budget.window_spend or 0.0
 
     @staticmethod
     async def _group_counter_row(prisma_client: "PrismaClient", family: str, entity_id: str) -> object | None:
@@ -300,10 +269,10 @@ class SpendCounterReseed:
                 token: Final = counter_key[len("spend:key:") :]
                 return await VerificationTokenRepository(prisma_client).table.find_unique(where={"token": token})
             if counter_key.startswith("spend:team_member:"):
-                suffix: Final = counter_key[len("spend:team_member:") :]
-                if ":" not in suffix:
+                member: Final = parse_team_member_counter(counter_key)
+                if member is None:
                     return None
-                user_id, team_id = suffix.rsplit(":", 1)
+                user_id, team_id = member
                 return await TeamMembershipRepository(prisma_client).table.find_unique(
                     where={"user_id_team_id": {"user_id": user_id, "team_id": team_id}}
                 )
@@ -335,7 +304,7 @@ class SpendCounterReseed:
                 EndUserRepository(prisma_client).table.find_unique(where=where), name="end_user_spend"
             )
         except Exception:  # noqa: BLE001  # a failed floor read falls back to the cached spend, like from_db
-            verbose_proxy_logger.exception("SpendCounterReseed.end_user_from_db: failed for %s", counter_key)
+            verbose_db_logger.exception("SpendCounterReseed.end_user_from_db: failed for %s", counter_key)
             return None
         if row is None:
             return None
@@ -395,7 +364,7 @@ class SpendCounterReseed:
             try:
                 seeded: Final = await spend_counter_store.seed(counter_key, db_spend, increment_if_lost=False)
             except Exception:
-                verbose_proxy_logger.exception(
+                verbose_db_logger.exception(
                     "SpendCounterReseed.coalesced: failed to warm counter %s",
                     counter_key,
                 )
@@ -457,7 +426,7 @@ class SpendCounterReseed:
                 }
             )
         except Exception:  # noqa: BLE001  # any read failure (DB, stale prisma client) must degrade to the aggregate path
-            verbose_proxy_logger.exception(
+            verbose_db_logger.exception(
                 "SpendCounterReseed.window_from_table: failed for %s=%s window=%s",
                 entity_type,
                 entity_id,
@@ -525,7 +494,7 @@ class SpendCounterReseed:
                 sum={"spend": True},
             )
         except Exception:
-            verbose_proxy_logger.exception(
+            verbose_db_logger.exception(
                 "SpendCounterReseed.window_from_spend_logs: failed for %s=%s",
                 entity_type,
                 entity_id,
@@ -574,7 +543,7 @@ class SpendCounterReseed:
             try:
                 seeded: Final = await spend_counter_store.seed(counter_key, window_spend, increment_if_lost=True)
             except Exception:
-                verbose_proxy_logger.exception(
+                verbose_db_logger.exception(
                     "SpendCounterReseed.coalesced_window: failed to warm counter %s",
                     counter_key,
                 )

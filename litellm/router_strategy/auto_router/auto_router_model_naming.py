@@ -12,17 +12,23 @@ the router silently dropping the deployment at load time under
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from types import MappingProxyType
-from typing import Final, Literal, TypeAlias
+from typing import Final, Literal, TypeAlias, overload
 
+from pydantic import TypeAdapter, ValidationError
+
+from litellm.litellm_core_utils.core_helpers import attribute_or_none, iter_items
 from litellm.router_strategy.complexity_router.config import (
     COMPLEXITY_ROUTER_CONFIG_KEYS,
     DEFAULT_JEV_INSTRUCTIONS,
     LLM_CLASSIFIER_TYPES,
+    ComplexityRouterConfig,
     ComplexityTier,
     configured_local_heuristic,
     normalize_classifier_config_aliases,
 )
+from litellm.router_strategy.switchyard_router.config import SwitchyardRouterConfig
 
 AUTO_ROUTER_MODEL_PREFIX: Final = "auto_router/"
 
@@ -39,6 +45,11 @@ class StrategyRouterDependency:
 
     model_name: str
     role: StrategyRouterDependencyRole
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyRouterDependencyFailure:
+    reason: Literal["file_backed_config", "invalid_config"]
 
 
 STRATEGY_ROUTER_PARAM_FIELDS: Final[frozenset[str]] = frozenset(
@@ -111,15 +122,59 @@ def _pool(value: object, role: StrategyRouterDependencyRole) -> tuple[StrategyRo
 
 
 _NO_CONFIG: Final[Mapping[str, object]] = MappingProxyType({})
+_SEMANTIC_ROUTE_NAMES: Final = TypeAdapter(tuple[str, ...])
 
 
 def _mapping(value: object) -> Mapping[str, object]:
     return value if isinstance(value, Mapping) else _NO_CONFIG
 
 
+def _semantic_route_dependencies(
+    inline: object,
+) -> tuple[StrategyRouterDependency, ...] | StrategyRouterDependencyFailure:
+    if not isinstance(inline, str) or not inline:
+        return StrategyRouterDependencyFailure("invalid_config")
+    try:
+        from litellm.router_strategy.auto_router.auto_router import (
+            load_inline_semantic_router_routes,  # pyright: ignore[reportUnknownVariableType]  # optional semantic-router extra
+        )
+
+        routes: Final[object] = load_inline_semantic_router_routes(inline)
+        names: Final = _SEMANTIC_ROUTE_NAMES.validate_python(
+            tuple(attribute_or_none(route, "name") for route in iter_items(routes)), strict=True
+        )
+    except (AttributeError, ImportError, RecursionError, TypeError, ValueError):
+        return StrategyRouterDependencyFailure("invalid_config")
+    return tuple(StrategyRouterDependency(name, "tier") for name in names)
+
+
+def _switchyard_write_dependencies(
+    config: object,
+) -> tuple[StrategyRouterDependency, ...] | StrategyRouterDependencyFailure:
+    try:
+        models: Final = SwitchyardRouterConfig.model_validate(config).models
+    except ValidationError:
+        return StrategyRouterDependencyFailure("invalid_config")
+    return _named(models.capable, "tier") + _named(models.efficient, "tier") + _named(models.judge, "classifier")
+
+
+@overload
+def strategy_router_dependencies(
+    litellm_params: Mapping[str, object], *, include_inline_targets: Literal[False] = False
+) -> tuple[StrategyRouterDependency, ...]: ...
+
+
+@overload
+def strategy_router_dependencies(
+    litellm_params: Mapping[str, object], *, include_inline_targets: bool
+) -> tuple[StrategyRouterDependency, ...] | StrategyRouterDependencyFailure: ...
+
+
 def strategy_router_dependencies(
     litellm_params: Mapping[str, object],
-) -> tuple[StrategyRouterDependency, ...]:
+    *,
+    include_inline_targets: bool = False,
+) -> tuple[StrategyRouterDependency, ...] | StrategyRouterDependencyFailure:
     """The model names a strategy-router deployment must reach, in no particular order.
 
     A field is a dependency only under the condition the runtime itself reads it: the
@@ -129,28 +184,39 @@ def strategy_router_dependencies(
     The two default-model spellings are not symmetric. A quality router falls back to its
     config's `default_model`, so both are read. A complexity router ignores that field and
     derives its default from the tiers instead (`fallback_tier`, then MEDIUM, then SIMPLE),
-    overwriting the config value at init, so only the `litellm_params` spelling is a
-    dependency here; the derived one is already covered as a tier.
+    and the derived one is already covered as a tier. Management writes also check
+    the config default when there is no deployment override.
 
-    Returns empty for a regular deployment, and for any name this module cannot reach from
-    the deployment dict alone: a semantic router's routes live in an `auto_router_config`
-    JSON string or an `auto_router_config_path` file, so only its default and embedding
-    models are enumerable here. Every field is read defensively, since a caller may hold a
-    config the router itself would refuse, and a health check must not raise on one.
+    Returns empty for a regular deployment. Management writes can opt into resolving
+    effective complexity defaults, enumerating inline semantic routes, and normalizing
+    Switchyard targets. The default path stays defensive: health checks must not raise
+    on a configuration the router would refuse.
     """
     kind: Final = classify_strategy_router_model(str(litellm_params.get("model", "")))
     if kind is None:
         return ()
     if kind == "switchyard":
-        models: Final = _mapping(_mapping(litellm_params.get("switchyard_router_config")).get("models"))
+        config: Final = litellm_params.get("switchyard_router_config")
+        if include_inline_targets:
+            return _switchyard_write_dependencies(config)
+        models: Final = _mapping(_mapping(config).get("models"))
         return (
             _named(models.get("capable"), "tier")
             + _named(models.get("efficient"), "tier")
             + _named(models.get("judge"), "classifier")
         )
     if kind == "semantic":
-        return _named(litellm_params.get("auto_router_default_model"), "default") + _named(
-            litellm_params.get("auto_router_embedding_model"), "embedding"
+        if include_inline_targets and litellm_params.get("auto_router_config_path"):
+            return StrategyRouterDependencyFailure("file_backed_config")
+        routes: Final = (
+            _semantic_route_dependencies(litellm_params.get("auto_router_config")) if include_inline_targets else ()
+        )
+        if isinstance(routes, StrategyRouterDependencyFailure):
+            return routes
+        return (
+            routes
+            + _named(litellm_params.get("auto_router_default_model"), "default")
+            + _named(litellm_params.get("auto_router_embedding_model"), "embedding")
         )
     if kind == "adaptive":
         return _pool(_mapping(litellm_params.get("adaptive_router_config")).get("available_models"), "tier")
@@ -165,15 +231,30 @@ def strategy_router_dependencies(
                 )
             )
         )
-    complexity: Final = normalize_classifier_config_aliases(_mapping(litellm_params.get("complexity_router_config")))
+    raw_complexity: Final = normalize_classifier_config_aliases(
+        _mapping(litellm_params.get("complexity_router_config"))
+    )
+    try:
+        complexity: Final[Mapping[str, object]] = (
+            ComplexityRouterConfig.model_validate(raw_complexity).model_dump(exclude_none=True)
+            if include_inline_targets
+            else raw_complexity
+        )
+    except ValidationError:
+        return StrategyRouterDependencyFailure("invalid_config")
     classifier: Final = _mapping(complexity.get("classifier_llm_config"))
     decision_classifier: Final = _mapping(complexity.get("opensource_classifier_config"))
     decision_provider: Final = decision_classifier.get("provider", "jev")
     accounting_provider: Final = "typesafe" if decision_provider == "jev" else decision_provider
+    tier_dependencies: Final = (_pool(tier, "tier") for tier in _mapping(complexity.get("tiers")).values())
     return tuple(
         dict.fromkeys(
-            tuple(dep for tier in _mapping(complexity.get("tiers")).values() for dep in _pool(tier, "tier"))
-            + _named(litellm_params.get("complexity_router_default_model"), "default")
+            tuple(chain.from_iterable(tier_dependencies))
+            + _named(
+                litellm_params.get("complexity_router_default_model")
+                or (complexity.get("default_model") if include_inline_targets else None),
+                "default",
+            )
             + _named(_mapping(complexity.get("context_compaction")).get("model"), "compactor")
             + (
                 _named(classifier.get("model"), "classifier")

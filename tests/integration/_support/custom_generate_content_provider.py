@@ -1,6 +1,7 @@
 """Customer-owned providers for the proxy's `custom_provider_map`, one for each way generateContent reaches them."""
 
-from collections.abc import Mapping
+import json
+from collections.abc import AsyncIterator, Mapping
 from typing import Final
 
 import httpx
@@ -23,6 +24,17 @@ class RelayChatProvider(CustomLLM):
 class RelayGenerateContentProvider(CustomLLM):
     async def agenerate_content(self, model: str, contents: object, **kwargs: object) -> Mapping[str, object]:
         return await _relay(kwargs.get("api_base"), "generate", model)
+
+    async def agenerate_content_stream(
+        self, model: str, contents: object, **kwargs: object
+    ) -> AsyncIterator[Mapping[str, object]]:
+        async with (
+            httpx.AsyncClient(trust_env=False) as client,
+            client.stream("POST", f"{kwargs.get('api_base')}/stream-generate", json={"model": model}) as reply,
+        ):
+            async for line in reply.aiter_lines():
+                if line.startswith("data: "):
+                    yield json.loads(line.removeprefix("data: "))
 
 
 CHAT_HANDLER: Final = RelayChatProvider()

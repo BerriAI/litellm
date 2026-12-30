@@ -203,7 +203,7 @@ const EntityUsage: React.FC<EntityUsageProps> = ({
     errorMessage,
     reload,
   } = useAggregatedDailyActivity({
-    fetch: () => api.aggregated(request as DailyActivityRequest),
+    fetch: (signal) => api.aggregated({ ...(request as DailyActivityRequest), signal }),
     enabled: enabled && request !== null,
     deps: [entityType, accessToken, startTime, endTime, selectedTags],
   });
@@ -224,7 +224,7 @@ const EntityUsage: React.FC<EntityUsageProps> = ({
     errorMessage: agentErrorMessage,
     reload: reloadAgent,
   } = useAggregatedDailyActivity({
-    fetch: () => ENTITY_API.agent.aggregated(agentRequest as DailyActivityRequest),
+    fetch: (signal) => ENTITY_API.agent.aggregated({ ...(agentRequest as DailyActivityRequest), signal }),
     enabled: enabled && showAgentBreakdown && agentRequest !== null,
     deps: [accessToken, startTime, endTime, showAgentBreakdown],
   });
@@ -253,12 +253,12 @@ const EntityUsage: React.FC<EntityUsageProps> = ({
     [api, request],
   );
   const fetchKeyDetail = useCallback(
-    (apiKey: string) =>
-      request === null
-        ? Promise.resolve(undefined)
-        : api
-            .aggregated({ ...request, apiKey, apiKeyLimit: 1 })
-            .then((response) => keyDetailFromResponse(response, apiKey, teamList)),
+    async (apiKey: string, signal: AbortSignal) => {
+      if (request === null) return undefined;
+      const detailRequest = { ...request, apiKey, apiKeyLimit: 1, signal };
+      const response = await api.aggregated(detailRequest);
+      return keyDetailFromResponse(response, apiKey, teamList);
+    },
     [api, request, teamList],
   );
 

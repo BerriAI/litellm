@@ -1,5 +1,4 @@
 from collections.abc import Mapping
-from enum import Enum
 from typing import Final, Literal
 
 from typing_extensions import Required, TypedDict
@@ -13,35 +12,6 @@ from .vertex_ai import (
 )
 
 GEMINI_SEARCH_TOOL_ID_PREFIX: Final = "gsearch_"
-
-
-class GeminiFilesState(Enum):
-    STATE_UNSPECIFIED = "STATE_UNSPECIFIED"
-    PROCESSING = "PROCESSING"
-    ACTIVE = "ACTIVE"
-    FAILED = "FAILED"
-
-
-class GeminiFilesSource(Enum):
-    SOURCE_UNSPECIFIED = "SOURCE_UNSPECIFIED"
-    UPLOADED = "UPLOADED"
-    GENERATED = "GENERATED"
-
-
-class GeminiCreateFilesResponseObject(TypedDict):
-    name: str
-    displayName: str
-    mimeType: str
-    sizeBytes: str
-    createTime: str
-    updateTime: str
-    expirationTime: str
-    sha256Hash: str
-    uri: str
-    state: GeminiFilesState
-    source: GeminiFilesSource
-    error: dict
-    metadata: dict
 
 
 class BidiGenerateContentTranscription(TypedDict):
@@ -163,82 +133,6 @@ class BidiGenerateContentSetup(TypedDict, total=False):
 
 # Image Generation Types
 from litellm.types.llms.base import LiteLLMBaseModel
-
-
-class GeminiImageGenerationInstance(TypedDict):
-    """Instance data for Gemini image generation request"""
-
-    prompt: str
-
-
-class GeminiImageGenerationParameters(LiteLLMBaseModel):
-    """Parameters for Gemini image generation request"""
-
-    sampleCount: int | None = None
-    """Number of images to generate (maps to OpenAI 'n' parameter)"""
-
-    aspectRatio: str | None = None
-    """Aspect ratio for generated images (e.g., '1:1', '16:9', '9:16', '4:3', '3:4')"""
-
-    imageSize: str | None = None
-    """Image size for generated images (e.g., '1K', '2K')"""
-
-    personGeneration: str | None = None
-    """Controls person generation in images"""
-
-    # Additional parameters that might be passed through
-    background: str | None = None
-    """Background specification"""
-
-    input_fidelity: str | None = None
-    """Input fidelity specification"""
-
-    moderation: str | None = None
-    """Moderation settings"""
-
-    output_compression: str | None = None
-    """Output compression settings"""
-
-    output_format: str | None = None
-    """Output format specification"""
-
-    quality: str | None = None
-    """Quality settings"""
-
-    response_format: str | None = None
-    """Response format specification"""
-
-    style: str | None = None
-    """Style specification"""
-
-    user: str | None = None
-    """User specification"""
-
-
-class GeminiImageGenerationRequest(LiteLLMBaseModel):
-    """Complete request body for Gemini image generation"""
-
-    instances: list[GeminiImageGenerationInstance]
-    parameters: GeminiImageGenerationParameters
-
-
-class GeminiGeneratedImage(TypedDict):
-    """Individual generated image data from Gemini response"""
-
-    bytesBase64Encoded: str
-    """Base64 encoded image data"""
-
-
-class GeminiImageGenerationPrediction(TypedDict):
-    """Prediction object containing generated images"""
-
-    generatedImages: list[GeminiGeneratedImage]
-
-
-class GeminiImageGenerationResponse(TypedDict):
-    """Complete response body from Gemini image generation API"""
-
-    predictions: list[GeminiImageGenerationPrediction]
 
 
 # Video Generation Types

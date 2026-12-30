@@ -2,7 +2,7 @@
 Helpers for the construction / pre-call characterization tests.
 
 ``CallbackHost`` is a ``ScriptedHost`` whose callback manager also has
-``remove_callback_from_list_by_object`` (litellm's ``LoggingCallbackManager`` has it; ``HostCallbacks``
+``remove_callback_from_all_lists`` (litellm's ``LoggingCallbackManager`` has it; ``HostCallbacks``
 does not), so the path that switches optional pre-call checks off at runtime can run.
 """
 
@@ -17,21 +17,15 @@ from tests.unit.test_router.core.scripted_host import HostCallbacks, ScriptedHos
 
 
 class RemovingHostCallbacks(HostCallbacks):
-    def remove_callback_from_list_by_object(
-        self,
-        callback_list: object,
-        obj: object,
-        require_self: bool = True,
-    ) -> None:
-        """``LoggingCallbackManager.remove_callback_from_list_by_object``, on the host's lists."""
-        if not isinstance(callback_list, list):
-            return
-        if require_self:
-            doomed = [c for c in callback_list if getattr(c, "__self__", None) is obj]
-        else:
-            doomed = [c for c in callback_list if c == obj]
-        for callback in doomed:
-            callback_list.remove(callback)
+    def __init__(self, host: "CallbackHost") -> None:
+        super().__init__(host)
+        self._owner: Final = host
+
+    def remove_callback_from_all_lists(self, obj: object, require_self: bool = False) -> None:
+        """``LoggingCallbackManager.remove_callback_from_all_lists``, on the host's lists."""
+        del require_self
+        for callbacks in self._owner.lists.values():
+            callbacks[:] = [callback for callback in callbacks if callback is not obj]
 
 
 class CallbackHost(ScriptedHost):

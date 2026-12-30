@@ -10,6 +10,7 @@ _BACKEND: Final = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
 _TOKEN: Final = "synthetic-bedrock-bearer"
 _CONTEXT_BETA: Final = "context-1m-2025-08-07"
 _THINKING_BETA: Final = "interleaved-thinking-2025-05-14"
+_BEDROCK_UNSUPPORTED_BETA: Final = "advisor-tool-2026-03-01"
 _REPLY_TEXT: Final = "beta header control"
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 _INVOKE_REPLY: Final = json.dumps(
@@ -118,7 +119,7 @@ def test_bedrock_invoke_messages_sends_a_comma_separated_anthropic_beta_header_a
             "POST",
             "/v1/messages",
             {"model": model, "messages": [{"role": "user", "content": "synthetic beta request"}], "max_tokens": 16},
-            headers=_beta_header(f"{_CONTEXT_BETA}, {_THINKING_BETA}"),
+            headers=_beta_header(f"{_CONTEXT_BETA}, {_BEDROCK_UNSUPPORTED_BETA}"),
         )
         assert response.status_code == 200, response.text
         payload: Final = _JSON_OBJECT.validate_json(response.content)
@@ -143,7 +144,7 @@ def test_bedrock_converse_chat_sends_a_comma_separated_anthropic_beta_header_as_
             "POST",
             "/v1/chat/completions",
             {"model": model, "messages": [{"role": "user", "content": "synthetic beta request"}], "max_tokens": 16},
-            headers=_beta_header(f"{_CONTEXT_BETA}, {_THINKING_BETA}"),
+            headers=_beta_header(f"{_CONTEXT_BETA}, {_BEDROCK_UNSUPPORTED_BETA}"),
         )
         assert response.status_code == 200, response.text
         payload: Final = _JSON_OBJECT.validate_json(response.content)

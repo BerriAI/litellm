@@ -26,6 +26,7 @@ from litellm.llms.anthropic.messages.convertible_blocks import (
     reject_non_string_system_text,
     reject_non_string_user_text,
 )
+from litellm.llms.anthropic.messages.native.mcp_gateway_calls import with_gateway_calls_replayed
 from litellm.llms.anthropic.messages.utils import is_reasoning_auto_summary_enabled
 from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropicMessagesConfig
 from litellm.types.llms.anthropic import (
@@ -272,7 +273,7 @@ def normalize_native_messages(
     messages: Sequence[object], *, rewrites_tool_use_ids: bool = True
 ) -> list[dict[str, object]]:
     """Apply the block rewrites every /v1/messages request gets before it reaches a provider."""
-    stripped: Final = strip_empty_content_blocks_from_anthropic_messages(messages)
+    stripped: Final = strip_empty_content_blocks_from_anthropic_messages(with_gateway_calls_replayed(messages))
     rename: Final = normalize_anthropic_tool_use_id if rewrites_tool_use_ids else fill_empty_tool_use_id
     return flatten_unencrypted_web_search_results_in_anthropic_messages(
         sanitize_tool_use_ids_in_anthropic_messages(stripped, rename)
@@ -486,7 +487,10 @@ class AnthropicMessagesRequestUtils:
         filtered_params: Final = {k: v for k, v in params.items() if k in valid_keys and v is not None}
         if model is not None:
             from litellm.llms.anthropic.chat.transformation import AnthropicConfig
-            from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+            from litellm.llms.anthropic.common_utils import (
+                AnthropicModelInfo,
+                drop_clear_thinking_edits_for_dropped_thinking,
+            )
 
             AnthropicConfig.maybe_drop_speed_param(
                 model=model,
@@ -509,6 +513,10 @@ class AnthropicMessagesRequestUtils:
                         drop_params=drop_params,
                         output_key=param,
                     )
+            if params.get("thinking") is not None and "thinking" not in valid_keys:
+                drop_clear_thinking_edits_for_dropped_thinking(
+                    filtered_params, model, custom_llm_provider or "anthropic"
+                )
         if is_reasoning_auto_summary_enabled():
             thinking_param: Final = filtered_params.get("thinking")
             thinking_mapping: Final = as_str_mapping(thinking_param)

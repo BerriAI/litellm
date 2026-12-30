@@ -31,13 +31,13 @@ from tests.unit.test_router.core.streaming_helpers import (
     collect_event_types,
     collect_texts,
     collect_texts_sync,
-    install_orjson_stub_if_missing,
+    install_meteorjson_stub_if_missing,
     responses_stream,
     sse,
     text_delta,
 )
 
-install_orjson_stub_if_missing()
+install_meteorjson_stub_if_missing()
 
 MakeCore = Callable[..., RouterCore]
 USAGE: Final = {"prompt_tokens": 4, "completion_tokens": 8, "total_tokens": 12}

@@ -1,9 +1,12 @@
+import pytest
+
 from litellm.litellm_core_utils.audio_utils.subtitle_utils import (
     SubtitleToken,
     _merge_tokens_into_words,
     render_subtitle_tokens_as_srt,
     render_subtitle_tokens_as_vtt,
     synthesize_subtitle_document,
+    synthesize_transcription_segments,
 )
 
 
@@ -167,3 +170,34 @@ class TestSynthesizeSubtitleDocument:
     def test_malformed_words_return_none(self):
         assert synthesize_subtitle_document("not words", "srt") is None
         assert synthesize_subtitle_document([{"word": "ok", "start": "not-a-number"}], "srt") is None
+
+
+class TestSynthesizeTranscriptionSegments:
+    def test_segments_break_at_sentence_ends_and_speaker_changes(self):
+        words = [
+            {"word": "Hello", "start": 0.1, "end": 0.4, "speaker": "spk:0"},
+            {"word": "there.", "start": 0.5, "end": 0.9, "speaker": "spk:0"},
+            {"word": "How", "start": 1.0, "end": 1.2, "speaker": "spk:0"},
+            {"word": "so", "start": 1.3, "end": 1.6, "speaker": "spk:1"},
+        ]
+        assert list(synthesize_transcription_segments(words)) == [
+            {"id": 0, "start": 0.1, "end": 0.9, "text": "Hello there.", "speaker": "spk:0"},
+            {"id": 1, "start": 1.0, "end": 1.2, "text": "How", "speaker": "spk:0"},
+            {"id": 2, "start": 1.3, "end": 1.6, "text": "so", "speaker": "spk:1"},
+        ]
+
+    def test_a_sentence_with_pauses_that_spans_several_subtitle_cues_stays_one_segment(self):
+        words = [{"word": "word", "start": float(second), "end": second + 0.2} for second in range(0, 28, 2)]
+        assert len(synthesize_subtitle_document(words, "srt").split("\n\n")) > 1
+        segments = synthesize_transcription_segments(words)
+        assert [(segment["start"], segment["end"]) for segment in segments] == [(0.0, 26.2)]
+
+    def test_unpunctuated_speech_is_split_once_a_segment_spans_thirty_seconds(self):
+        words = [{"word": "word", "start": float(second), "end": second + 0.5} for second in range(0, 70, 5)]
+        segments = synthesize_transcription_segments(words)
+        assert [(segment["start"], segment["end"]) for segment in segments] == [(0.0, 25.5), (30.0, 55.5), (60.0, 65.5)]
+        assert [segment["id"] for segment in segments] == [0, 1, 2]
+
+    @pytest.mark.parametrize("words", [None, [], [{"word": "Hello"}], "not words"])
+    def test_words_without_usable_timings_give_no_segments(self, words):
+        assert synthesize_transcription_segments(words) == ()

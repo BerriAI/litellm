@@ -366,17 +366,19 @@ mod tests {
     #[pyfunction]
     fn sentinel(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
         crate::execution::run_async_value(py, async {
+            tokio::task::yield_now().await;
             tracing::error!(
                 target: "litellm_callbacks_parallel_request_limiter::sentinel",
                 "log sentinel"
             );
+            super::wait_until_delivered().await;
             Ok(())
         })
     }
 
     fn event(level: litellm_tracing::Level, target: &'static str) -> bool {
         let floors = super::Floors::new();
-        floors.refresh([20, 40, 10]);
+        floors.refresh([20, 40, 10, 40]);
         let callsite = tracing::callsite::Identifier(&CALLSITE);
         let fields = tracing::field::FieldSet::new(&[], callsite);
         let metadata = litellm_tracing::Metadata::new(
@@ -444,6 +446,7 @@ mod tests {
                     "--nocapture",
                 ])
                 .env("LITELLM_LOGGER_TEST_PROCESS", "1")
+                .env("LITELLM_LOCAL_MODEL_COST_MAP", "True")
                 .output()
                 .unwrap();
             assert!(
@@ -542,8 +545,10 @@ import logging
 import sys
 import time
 sys.path.insert(0, repo_root)
-sys.modules['litellm.rust_bridge._rust'] = rust
+sys.modules['litellm_runtime._rust'] = rust
 import litellm
+from litellm.rust_bridge import _rust
+assert _rust is rust
 from litellm._logging import verbose_logger, verbose_proxy_logger, session_id_var, trace_id_var
 
 class Capture(logging.Handler):

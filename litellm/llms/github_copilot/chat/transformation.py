@@ -1,6 +1,7 @@
 import json
 import os
 from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, cast  # noqa: TID251  # spread dict loses the role literal without a cast
 
 import httpx
@@ -8,7 +9,15 @@ from pydantic import TypeAdapter
 
 from litellm.exceptions import AuthenticationError
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
-from litellm.litellm_core_utils.prompt_templates.common_utils import handle_messages_with_text_only_content_lists_as_str
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    handle_messages_with_text_only_content_lists_as_str,
+    without_text_offsets,
+)
+from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
+    drop_non_python_regex_patterns,
+    schema_has_node_matching,
+    tool_with_sanitized_parameters,
+)
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.openai.common_utils import decoded_json_object
 from litellm.llms.openai.openai import OpenAIConfig
@@ -21,6 +30,7 @@ from ..common_utils import (
     GetAccessTokenError,
     get_copilot_default_headers,
     pin_session_authorization,
+    with_caller_headers,
 )
 from ..per_user_auth import require_github_copilot_user_session
 from ..usage import chat_usage_with_copilot_cache
@@ -30,6 +40,19 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding
 
 _DECODED_JSON: Final = TypeAdapter(object)
+_UNSAFE_SCHEMA_KEYWORDS: Final = frozenset({"$ref", "oneOf", "not", "if", "then", "else"})
+
+
+def _skip_schema_sanitization(node: Mapping[str, object]) -> bool:
+    return not _UNSAFE_SCHEMA_KEYWORDS.isdisjoint(node) or (
+        isinstance(node.get("additionalProperties"), dict) and bool(as_str_mapping(node.get("patternProperties")))
+    )
+
+
+def _sanitize_tool_schema(schema: Mapping[str, object]) -> Mapping[str, object]:
+    if schema_has_node_matching(schema, _skip_schema_sanitization):
+        return schema
+    return drop_non_python_regex_patterns(schema)
 
 
 def _block_cache_control(message: Mapping[str, object]) -> object:
@@ -55,6 +78,26 @@ def _system_message_for_copilot(message: AllMessageValues, role: str) -> AllMess
         AllMessageValues,
         {**normalized, "role": role, **({"cache_control": cache_control} if cache_control is not None else {})},
     )
+
+
+def _tool_message_for_copilot(message: AllMessageValues) -> AllMessageValues:
+    (normalized,) = handle_messages_with_text_only_content_lists_as_str((message,))
+    cache_control: Final = _block_cache_control(message) if normalized is not message else None
+    if cache_control is None:
+        return normalized
+    return cast(  # cast-ok: keeps the flattened tool message with the cache marker its text parts carried
+        AllMessageValues, {**normalized, "cache_control": cache_control}
+    )
+
+
+def _message_for_copilot(message: AllMessageValues, system_role: str) -> AllMessageValues:
+    match message.get("role"):
+        case "system":
+            return _system_message_for_copilot(message, system_role)
+        case "tool":
+            return _tool_message_for_copilot(message)
+        case _:
+            return message
 
 
 class GithubCopilotConfig(OpenAIConfig):
@@ -110,10 +153,21 @@ class GithubCopilotConfig(OpenAIConfig):
         import litellm
 
         role: Final = "system" if litellm.disable_copilot_system_to_assistant else "assistant"
-        return [
-            _system_message_for_copilot(message, role) if message.get("role") == "system" else message
-            for message in messages
+        return [_message_for_copilot(without_text_offsets(message), role) for message in messages]
+
+    def _transform_chat_request_params(
+        self, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        tools: Final = as_object_list(optional_params.get("tools"))
+        if litellm_params.get("custom_llm_provider") != "github_copilot" or tools is None:
+            return optional_params
+        sanitized: Final = [
+            tool_with_sanitized_parameters(tool_map, _sanitize_tool_schema)
+            if (tool_map := as_str_mapping(tool)) is not None
+            else tool
+            for tool in tools
         ]
+        return MappingProxyType({**optional_params, "tools": sanitized})
 
     def _copilot_headers(self, session_token: str | None) -> Mapping[str, str]:
         if session_token is not None:
@@ -141,7 +195,7 @@ class GithubCopilotConfig(OpenAIConfig):
             cast("dict[str, object]", litellm_params)  # cast-ok: litellm_params arrives as an untyped request dict
         )
         session_token: Final = user_session.token if user_session is not None else None
-        validated_headers: Final = {**self._copilot_headers(session_token), **parent_headers}
+        validated_headers: Final = with_caller_headers(self._copilot_headers(session_token), parent_headers)
         if user_session is not None:
             # the caller's stored session token wins unconditionally, even over a
             # caller-supplied api_key or the parent's placeholder Authorization
