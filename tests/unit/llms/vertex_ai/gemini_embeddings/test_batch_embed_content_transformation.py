@@ -1631,6 +1631,18 @@ def test_a_usage_detail_entry_without_a_token_count_keeps_googles_other_counts(u
     ) == (261, 3, 258)
 
 
+def _embed_content_request_for(optional_params: Mapping[str, object]) -> Mapping[str, object]:
+    return transform_openai_input_gemini_embed_content(
+        input=["hello"], model="gemini-embedding-2", optional_params=optional_params
+    )
+
+
+def _batch_embed_contents_request_for(optional_params: Mapping[str, object]) -> Mapping[str, object]:
+    return transform_openai_input_gemini_content(
+        input=["hello"], model="gemini-embedding-2", optional_params=optional_params
+    )["requests"][0]
+
+
 class TestEmbedContentConfigParams:
     """`document_ocr`, `audio_track_extraction` and `auto_truncate` only exist inside `embedContentConfig`."""
 
@@ -1701,6 +1713,36 @@ class TestEmbedContentConfigParams:
             "documentOcr": True,
             "autoTruncate": False,
         }
+
+    @pytest.mark.parametrize("request_for", [_embed_content_request_for, _batch_embed_contents_request_for])
+    @pytest.mark.parametrize(
+        "caller_config",
+        [{"embedContentConfig": {"audioTrackExtraction": True}}, {"audio_track_extraction": True}],
+        ids=["top-level-config", "named-param"],
+    )
+    def test_a_snake_case_extra_body_config_merges_into_the_one_config_sent(
+        self,
+        request_for: Callable[[Mapping[str, object]], Mapping[str, object]],
+        caller_config: dict[str, object],
+    ) -> None:
+        request: Final = request_for(
+            {
+                **caller_config,
+                "extra_body": {"embed_content_config": {"auto_truncate": False, "audio_track_extraction": False}},
+            }
+        )
+
+        assert "embed_content_config" not in request
+        assert request["embedContentConfig"] == {"autoTruncate": False, "audioTrackExtraction": True}
+
+    @pytest.mark.parametrize("request_for", [_embed_content_request_for, _batch_embed_contents_request_for])
+    def test_a_snake_case_extra_body_config_alone_is_sent_as_given(
+        self, request_for: Callable[[Mapping[str, object]], Mapping[str, object]]
+    ) -> None:
+        request: Final = request_for({"extra_body": {"embed_content_config": {"auto_truncate": False}}})
+
+        assert request["embed_content_config"] == {"auto_truncate": False}
+        assert "embedContentConfig" not in request
 
     def test_requests_without_the_named_params_carry_no_config(self) -> None:
         request: Final = transform_openai_input_gemini_embed_content(

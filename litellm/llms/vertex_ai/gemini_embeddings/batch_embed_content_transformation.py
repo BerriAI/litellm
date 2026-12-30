@@ -598,10 +598,10 @@ def _google_config_field(key: object) -> object:
     return _EMBED_CONTENT_CONFIG_FIELD_BY_PARAM.get(key, key) if isinstance(key, str) else key
 
 
-def _top_level_embed_content_config(optional_params: Mapping[str, object]) -> Mapping[object, object]:
+def _spelled_embed_content_config(fields: Mapping[str, object]) -> Mapping[object, object]:
     configs: Final = tuple(
         _ANY_KEYED_FIELDS.validate_python(config)
-        for config in (optional_params.get(spelling) for spelling in reversed(_EMBED_CONTENT_CONFIG_SPELLINGS))
+        for config in (fields.get(spelling) for spelling in reversed(_EMBED_CONTENT_CONFIG_SPELLINGS))
         if isinstance(config, Mapping)
     )
     return {
@@ -618,16 +618,24 @@ def _embed_content_config(optional_params: Mapping[str, object]) -> Mapping[str,
         for param, field in _EMBED_CONTENT_CONFIG_FIELD_BY_PARAM.items()
         if optional_params.get(param) is not None
     }
-    top_level_config: Final = _top_level_embed_content_config(optional_params)
+    top_level_config: Final = _spelled_embed_content_config(optional_params)
     if not named_config and not top_level_config:
         return {}
     return {
         _EMBED_CONTENT_CONFIG_FIELD: {
-            **embed_content_config_fields(extra_body_fields(optional_params)),
+            **_spelled_embed_content_config(extra_body_fields(optional_params)),
             **top_level_config,
             **named_config,
         }
     }
+
+
+def _extra_body_beside_config(extra_body: Mapping[str, object], sends_config: bool) -> Mapping[str, object]:
+    """The `extra_body` fields to send, without the config spellings a request that `sends_config` already merged,
+    since Google rejects a request that sets `embedContentConfig` in both spellings."""
+    if not sends_config:
+        return extra_body
+    return {k: v for k, v in extra_body.items() if k not in _EMBED_CONTENT_CONFIG_SPELLINGS}
 
 
 def _filter_embed_params(optional_params: Mapping[str, object]) -> dict:
@@ -727,7 +735,13 @@ def transform_openai_input_gemini_content(
     return VertexAIBatchEmbeddingsRequestBody(
         requests=cast(  # cast-ok: extra_body carries raw Gemini fields the TypedDict does not list
             list[EmbedContentRequest],
-            over_extra_body_items(input_extra_bodies, requests),
+            over_extra_body_items(
+                [
+                    _extra_body_beside_config(extra, _EMBED_CONTENT_CONFIG_FIELD in request)
+                    for request, extra in zip(requests, input_extra_bodies)
+                ],
+                requests,
+            ),
         )
     )
 
@@ -781,7 +795,7 @@ def transform_openai_input_gemini_embed_content(
         )
 
     request_body: Final[dict[str, object]] = {
-        **extra_body_fields(optional_params),
+        **_extra_body_beside_config(extra_body_fields(optional_params), _EMBED_CONTENT_CONFIG_FIELD in gemini_params),
         "content": ContentType(parts=parts),
         **gemini_params,
     }
