@@ -4,6 +4,7 @@ import { Page } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription } from "@/components/shared/PageHeader";
 import i18n from "@/i18n/i18n";
 import { AgentHubData, getAgentHubTableColumns } from "@/components/AIHub/AgentHubTableColumns";
+import type { Agent } from "@/components/agents/types";
 import MakeAgentPublicForm from "@/components/AIHub/forms/MakeAgentPublicForm";
 import MakeMCPPublicForm from "@/components/AIHub/forms/MakeMCPPublicForm";
 import MakeModelPublicForm from "@/components/AIHub/forms/MakeModelPublicForm";
@@ -105,11 +106,11 @@ function HubEmptyState({ title, body }: { title: string; body: string }) {
   );
 }
 
-const toAgentHubRows = (agents: any[]): AgentHubData[] =>
+const toAgentHubRows = (agents: readonly Agent[]): AgentHubData[] =>
   agents.map((agent) => ({
     agent_id: agent.agent_id,
-    ...agent.agent_card_params,
-    is_public: agent.litellm_params.is_public,
+    ...(agent.agent_card_params as AgentHubData),
+    is_public: agent.litellm_params?.is_public === true,
   }));
 
 const ModelHubTable: React.FC<ModelHubTableProps> = ({
