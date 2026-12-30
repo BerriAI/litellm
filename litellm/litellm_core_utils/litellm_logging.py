@@ -1665,6 +1665,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.passthrough_model_parameters: Mapping[str, object] | None = None
         self.recovered_provider_errors: Sequence[StandardLoggingRecoveredProviderError] | None = None
         self.replaying_recovered_request: bool = False
+        self.current_attempt_resent: bool = False
         self._in_retry_request: bool = False
         self._retry_original_complete_input_dict: object = None
         self._has_retry_original_complete_input_dict: bool = False
@@ -2710,9 +2711,11 @@ class Logging(LiteLLMLoggingBaseClass):
             )
             if complete_input_dict is not None:
                 self.model_call_details["retried_request_body"] = _copy_mapping_for_retry(complete_input_dict)
+                self.current_attempt_resent = True
             if "input" in self.model_call_details and "additional_args" in self.model_call_details:
                 return
 
+        self.current_attempt_resent = False
         self._has_retry_original_complete_input_dict = False
         self._retry_original_complete_input_dict = None
         self._pending_retried_request_body = None
