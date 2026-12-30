@@ -3483,6 +3483,22 @@ _NEVER_STREAMING_CALL_TYPES: Final = _SPEECH_CALL_TYPES | frozenset(
         CallTypes.asystemone.value,
         CallTypes.embedding,
         CallTypes.aembedding,
+        CallTypes.moderation,
+        CallTypes.amoderation,
+        CallTypes.rerank,
+        CallTypes.arerank,
+        CallTypes.create_container,
+        CallTypes.acreate_container,
+        CallTypes.list_containers,
+        CallTypes.alist_containers,
+        CallTypes.retrieve_container,
+        CallTypes.aretrieve_container,
+        CallTypes.delete_container,
+        CallTypes.adelete_container,
+        CallTypes.list_container_files,
+        CallTypes.alist_container_files,
+        CallTypes.upload_container_file,
+        CallTypes.aupload_container_file,
         CallTypes.ocr,
         CallTypes.aocr,
         CallTypes.search,
@@ -3540,19 +3556,19 @@ def _is_streaming_request(
         - if "stream=True" in kwargs  (litellm chat completion, litellm text completion, litellm messages)
         - if call_type is generate_content_stream or agenerate_content_stream (litellm google genai)
 
-    Speech, extraction, decisions, embeddings, OCR, search, vector store search, and videos are excluded. All
-    but speech never stream, and "stream=True" on speech asks for the audio bytes to be forwarded as they
-    arrive while the return value is still a single response object, so all of them are logged like any
-    other non-streaming call.
+    Speech, extraction, decisions, embeddings, moderation, rerank, OCR, search, vector store search,
+    containers, and videos are excluded. All but speech never stream, and "stream=True" on speech asks for
+    the audio bytes to be forwarded as they arrive while the return value is still a single response object,
+    so all of them are logged like any other non-streaming call.
     """
-    if call_type_never_streams(call_type) or call_type in _RESULT_DECIDES_STREAMING_CALL_TYPES:
+    if call_type_returns_one_response(call_type) or call_type in _RESULT_DECIDES_STREAMING_CALL_TYPES:
         return False
     if "stream" in kwargs and kwargs["stream"] is True:
         return True
     return call_type in _STREAMING_CALL_TYPES
 
 
-def call_type_never_streams(call_type: CallTypes | str) -> bool:
+def call_type_returns_one_response(call_type: CallTypes | str) -> bool:
     return call_type in _NEVER_STREAMING_CALL_TYPES
 
 
