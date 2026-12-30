@@ -326,8 +326,10 @@ def install_logged_header_redactor(redactor: LoggedHeaderRedactor | None) -> Log
 
 
 def _logged_extra_headers(headers: Mapping[str, object], redactor: LoggedHeaderRedactor) -> Mapping[str, object]:
-    redacted: Final = redactor({name: value for name, value in headers.items() if isinstance(value, str)})
-    return {name: redacted.get(name, value) if isinstance(value, str) else value for name, value in headers.items()}
+    redacted: Final = redactor({str(name): value for name, value in headers.items() if isinstance(value, str)})
+    return {
+        name: redacted.get(str(name), value) if isinstance(value, str) else value for name, value in headers.items()
+    }
 
 
 def logged_provider_request(body: _LoggedValue) -> _LoggedValue | Mapping[str, object]:

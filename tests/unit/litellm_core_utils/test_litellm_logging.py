@@ -21979,6 +21979,41 @@ def test_logged_provider_request_is_the_request_itself_without_an_installed_reda
     assert logging_obj.model_call_details["additional_args"]["complete_input_dict"] is body
 
 
+
+def test_logged_provider_request_is_the_request_itself_when_no_header_needs_masking(
+    logging_obj: LitellmLogging, proxy_logged_header_redactor: None
+) -> None:
+    body: Final = _provider_body({"x-team-tag": "blue"})
+
+    logging_obj.pre_call(input=body["messages"], api_key="", additional_args={"complete_input_dict": body})
+
+    assert logging_obj.model_call_details["additional_args"]["complete_input_dict"] is body
+
+
+def test_logged_provider_request_masks_credential_headers_beside_a_bytes_header_name(
+    logging_obj: LitellmLogging, proxy_logged_header_redactor: None
+) -> None:
+    caller_key: Final = secrets.token_hex(16)
+    body: Final = _provider_body({b"x-raw-name": "raw", "x-api-key": caller_key})
+
+    logging_obj.record_recovered_provider_errors([_FORWARDED_ERROR], retried_request_body=body)
+
+    assert logging_obj.model_call_details["retried_request_body"]["extra_headers"] == {
+        b"x-raw-name": "raw",
+        "x-api-key": REDACTED_HEADER_VALUE,
+    }
+
+
+def test_raw_request_body_keeps_a_provider_body_that_is_not_a_mapping(
+    logging_obj: LitellmLogging, proxy_logged_header_redactor: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "log_raw_request_response", True)
+    files: Final = [("image[]", ("a.png", b"first", "image/png")), ("image[]", ("b.png", b"second", "image/png"))]
+
+    logging_obj.pre_call(input="edit", api_key="", additional_args={"complete_input_dict": files})
+
+    assert logging_obj.model_call_details["raw_request_typed_dict"]["raw_request_body"] == files
+
 def test_replayed_request_logs_forwarded_credential_headers_masked(
     logging_obj: LitellmLogging, proxy_logged_header_redactor: None
 ) -> None:
