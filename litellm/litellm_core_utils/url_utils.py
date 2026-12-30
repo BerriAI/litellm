@@ -23,10 +23,11 @@ import asyncio
 import os
 import socket
 from collections.abc import Collection, Mapping, Sequence
+from functools import reduce
 from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
 from types import MappingProxyType
 from typing import Final, Protocol, TypeAlias
-from urllib.parse import quote, urlparse, urlsplit, urlunparse
+from urllib.parse import quote, unquote, urlparse, urlsplit, urlunparse
 
 import httpx
 from typing_extensions import ReadOnly, TypedDict, Unpack
@@ -182,6 +183,15 @@ def encode_url_path_segments(value: object, *, field_name: str = "path") -> str:
         raise ValueError(f"{field_name} is required")
 
     return "/".join(encode_url_path_segment(segment, field_name=field_name) for segment in value_str.split("/"))
+
+
+_MAX_URL_PATH_DECODE_ROUNDS: Final = 8
+OVER_ENCODED_URL_PATH_DETAIL: Final = "The request path is percent-encoded too many times"
+
+
+def fully_decoded_url_path(path: str) -> str | None:
+    decoded: Final = reduce(lambda current, _: unquote(current), range(_MAX_URL_PATH_DECODE_ROUNDS), path)
+    return decoded if unquote(decoded) == decoded else None
 
 
 def _strip_trailing_slashes_keeping_the_scheme(api_base: str) -> str:

@@ -2,8 +2,11 @@ import asyncio, base64, datetime, litellm
 import json
 from collections.abc import AsyncIterator, Iterable
 from unittest.mock import AsyncMock, MagicMock
+from functools import reduce
+from urllib.parse import quote
 
 import pytest
+from fastapi import HTTPException
 
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.pass_through_endpoints.managed_id_codec import(
@@ -228,6 +231,26 @@ async def test_streamed_response_is_owned_and_rewritten_across_chunk_boundaries(
     assert decode(managed_id).raw_provider_id == RAW_RESPONSE_ID
     assert list(_response_ids(output)) == [managed_id, managed_id]
     assert RAW_RESPONSE_ID.encode() not in output
+    assert output == _response_stream_bytes(managed_id)
+
+
+@pytest.mark.asyncio
+async def test_streamed_response_on_a_percent_encoded_route_is_owned_and_rewritten():
+    pc = _prisma_client()
+
+    output = await _collect(
+        rewrite_streamed_response_ids(
+            stream=_chunks(_response_stream_bytes(), 4096),
+            provider="openai",
+            method="POST",
+            route="/openai_passthrough/v1/%72esponses",
+            user_api_key_dict=_user(),
+            prisma_client=pc,
+        )
+    )
+
+    managed_id = pc.db.litellm_managedobjecttable.upsert.await_args.kwargs["data"]["create"]["unified_object_id"]
+    assert decode(managed_id).raw_provider_id == RAW_RESPONSE_ID
     assert output == _response_stream_bytes(managed_id)
 
 
@@ -669,6 +692,19 @@ class TestRewriteResponseIds:
             user_api_key_dict=_user_passthrough_managed(),
             prisma_client=pc,
             managed_files_hook=hook,
+        )
+        assert decode(result["id"]).raw_provider_id == "resp_abc"  # type: ignore[union-attr]
+
+    @pytest.mark.asyncio
+    async def test_response_create_on_a_percent_encoded_route_mints_id(self):
+        result = await rewrite_response_ids(
+            provider="openai",
+            method="POST",
+            route="/openai/v1/%72esponses",
+            body={"id": "resp_abc", "object": "response"},
+            user_api_key_dict=_user_passthrough_managed(),
+            prisma_client=_prisma_client_passthrough_managed(),
+            managed_files_hook=_managed_files_hook(),
         )
         assert decode(result["id"]).raw_provider_id == "resp_abc"  # type: ignore[union-attr]
 
@@ -1858,6 +1894,47 @@ class TestListPassthroughIdsFromDb:
 
     def test_is_passthrough_list_route_not_for_azure_single_resource(self):
         assert is_passthrough_list_route("azure", "GET", "/azure/openai/files/file-abc") is False
+
+    @pytest.mark.parametrize(
+        ("provider", "route"),
+        [
+            ("openai", "/openai/v1/%66iles"),
+            ("openai", "/openai/v1/%62atches"),
+            ("openai", "/openai_passthrough/v1/%2566iles"),
+            ("azure", "/azure/openai/%66iles"),
+        ],
+    )
+    def test_is_passthrough_list_route_sees_through_a_percent_encoded_resource_segment(self, provider, route):
+        assert is_passthrough_list_route(provider, "GET", route) is True
+
+    def test_is_passthrough_list_route_refuses_a_route_that_never_finishes_decoding(self):
+        over_encoded = reduce(lambda segment, _: quote(segment, safe=""), range(9), "%66iles")
+        with pytest.raises(HTTPException) as refused:
+            is_passthrough_list_route("openai", "GET", f"/openai/v1/{over_encoded}")
+        assert refused.value.status_code == 400
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("route", "raw_id", "object_kind"),
+        [("/openai/v1/%66iles", "file-abc", "file"), ("/openai/v1/%62atches", "batch_abc", "batch")],
+    )
+    async def test_list_on_a_percent_encoded_route_returns_owned_rows(self, route, raw_id, object_kind):
+        managed_id = new_managed_id("openai", raw_id)
+        pc = (
+            _prisma_with_list(file_rows=[_fake_file_row(managed_id)])
+            if object_kind == "file"
+            else _prisma_with_list(batch_rows=[_fake_batch_row(managed_id)])
+        )
+
+        result = await list_passthrough_ids_from_db(
+            provider="openai",
+            route=route,
+            user_api_key_dict=_user_passthrough_managed("user-1", "team-1"),
+            prisma_client=pc,
+        )
+
+        assert result is not None
+        assert [(item["id"], item["object"]) for item in result["data"]] == [(managed_id, object_kind)]
 
     @pytest.mark.asyncio
     async def test_list_files_returns_owned_rows(self):

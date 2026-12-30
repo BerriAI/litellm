@@ -46,6 +46,7 @@ from fastapi import HTTPException
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.url_utils import OVER_ENCODED_URL_PATH_DETAIL, fully_decoded_url_path
 from litellm.llms.base_llm.managed_resources.isolation import (
     build_owner_filter,
     can_access_resource,
@@ -283,11 +284,12 @@ def _canonical_path(route: str) -> str:
       /azure/openai/files            -> /v1/files   (Azure omits /v1/)
       /azure/openai/batches/batch_x  -> /v1/batches/batch_x
     """
-    stripped = _PASSTHROUGH_PREFIX_RE.sub("", route) or "/"
+    decoded: Final = fully_decoded_url_path(route)
+    if decoded is None:
+        raise HTTPException(status_code=400, detail=OVER_ENCODED_URL_PATH_DETAIL)
+    stripped: Final = _PASSTHROUGH_PREFIX_RE.sub("", decoded) or "/"
     # Azure API paths don't include /v1/ — add it so they match the map keys.
-    if not stripped.startswith("/v1/") and stripped != "/":
-        stripped = "/v1" + stripped
-    return stripped
+    return stripped if stripped.startswith("/v1/") or stripped == "/" else "/v1" + stripped
 
 
 # ---------------------------------------------------------------------------
