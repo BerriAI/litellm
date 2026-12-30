@@ -158,3 +158,4 @@ async def test_tag_summary_caps_the_tags_read_from_the_database(monkeypatch: pyt
     sql_query, *params = prisma.db.query_raw.await_args.args
     assert params == ["2026-08-01", "2026-08-31", "prod", "dev", 25]
     assert "LIMIT $5" in sql_query
+    assert "ORDER BY (dts.tag LIKE 'User-Agent:%') DESC, total_requests DESC, dts.tag" in sql_query

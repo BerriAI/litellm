@@ -579,7 +579,7 @@ async def get_tag_summary(
     ),
     limit: int = Query(
         default=constants.USAGE_TOP_TAGS_DEFAULT,
-        description="Number of tags to return, most requests first",
+        description="Number of tags to return, User-Agent tags first and then most requests first",
         ge=1,
         le=constants.USAGE_TOP_TAGS_MAX,
     ),
@@ -593,7 +593,7 @@ async def get_tag_summary(
         end_date: End date for the analytics period (YYYY-MM-DD)
         tag_filter: Optional filter to specific tag (legacy)
         tag_filters: Optional filter to multiple specific tags (takes precedence over tag_filter)
-        limit: Number of tags to return, most requests first
+        limit: Number of tags to return, User-Agent tags first and then most requests first
 
     Returns:
         TagSummaryResponse: Summary analytics data by tag
@@ -640,7 +640,7 @@ async def get_tag_summary(
         LEFT JOIN "LiteLLM_VerificationToken" vt ON dts.api_key = vt.token
         {where_clause}
         GROUP BY dts.tag
-        ORDER BY total_requests DESC, dts.tag
+        ORDER BY (dts.tag LIKE 'User-Agent:%') DESC, total_requests DESC, dts.tag
         LIMIT ${len(params) + 1}
         """
 

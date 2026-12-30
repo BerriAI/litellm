@@ -667,6 +667,19 @@ def _validate_tag_list_date_range(start_date: str | None, end_date: str | None) 
         )
 
 
+async def _stored_tags_used_in_scope(
+    prisma_client: "PrismaClient", tag_records: "Sequence[_TagRecord]", scoped_where: Mapping[str, object]
+) -> "Sequence[_TagRecord]":
+    if not tag_records:
+        return []
+    used_rows: Final = await _table(DailyTagSpendRepository(prisma_client)).group_by(
+        by=["tag"],
+        where={**scoped_where, "tag": {"in": [record.tag_name for record in tag_records]}},
+    )
+    used_names: Final = {row["tag"] for row in used_rows}
+    return [record for record in tag_records if record.tag_name in used_names]
+
+
 @router.get(
     "/tag/list",
     tags=["tag management"],
@@ -729,16 +742,14 @@ async def list_tags(
             take=limit,
         )
 
-        used_tag_names: Final = [row["tag"] for row in dynamic_tag_rows if row["tag"]]
-        if tag_scope is not None and not used_tag_names:
-            return []
-
-        stored_tag_where: Final = {"tag_name": {"in": used_tag_names}} if tag_scope is not None else None
-
         ## QUERY STORED TAGS ##
-        tag_records: Final = await _table(TagRepository(prisma_client)).find_many(
-            where=stored_tag_where,
+        all_tag_records: Final = await _table(TagRepository(prisma_client)).find_many(
             include={"litellm_budget_table": True},
+        )
+        tag_records: Final = (
+            all_tag_records
+            if tag_scope is None
+            else await _stored_tags_used_in_scope(prisma_client, all_tag_records, dynamic_tag_where)
         )
 
         stored_tag_names: Final[set[str]] = set()

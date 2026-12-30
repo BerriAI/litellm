@@ -19170,7 +19170,7 @@ export interface paths {
          *         end_date: End date for the analytics period (YYYY-MM-DD)
          *         tag_filter: Optional filter to specific tag (legacy)
          *         tag_filters: Optional filter to multiple specific tags (takes precedence over tag_filter)
-         *         limit: Number of tags to return, most requests first
+         *         limit: Number of tags to return, User-Agent tags first and then most requests first
          *
          *     Returns:
          *         TagSummaryResponse: Summary analytics data by tag
@@ -89823,7 +89823,7 @@ export interface operations {
                 tag_filter?: string | null;
                 /** @description Filter by multiple specific tags (optional, takes precedence over tag_filter) */
                 tag_filters?: string[] | null;
-                /** @description Number of tags to return, most requests first */
+                /** @description Number of tags to return, User-Agent tags first and then most requests first */
                 limit?: number;
             };
             header?: never;
