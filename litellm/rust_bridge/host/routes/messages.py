@@ -34,7 +34,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm import anthropic_beta_headers_manager
-from litellm._logging import redact_aws_sigv4_echoes, verbose_logger
+from litellm._logging import verbose_logger
 from litellm.caching.caching_handler import LLMCachingHandler
 from litellm.constants import (
     ANTHROPIC_MESSAGES_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS,
@@ -143,6 +143,7 @@ from litellm.rust_bridge.execution import AsyncStream
 from litellm.rust_bridge.host import cache, callbacks_legacy_python, http_transport
 from litellm.rust_bridge.messages.entrypoints import MessagesStreamHead
 from litellm.rust_bridge.public_call import NativeCall, known_params, optional_sequence, optional_str
+from litellm.rust_bridge.runtime import without_signing_details
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.integrations.custom_logger import WEBSEARCH_CONVERTED_STREAM_KEY
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
@@ -1273,16 +1274,8 @@ def _public_provider_error(
             extra_kwargs=_mapped_kwargs(request, request_provider),
         )
     except Exception as mapped:  # noqa: BLE001  # exception_type raises the mapped public error
-        mapped.__context__ = _without_signing_details(error)
+        mapped.__context__ = without_signing_details(error)
         return mapped
-
-
-def _without_signing_details(error: Exception) -> Exception:
-    args: Final[tuple[object, ...]] = error.args
-    error.args = tuple(  # rebind-ok: the chained native error keeps its type but not AWS's signing echo
-        redact_aws_sigv4_echoes(arg) if isinstance(arg, str) else arg for arg in args
-    )
-    return error
 
 
 def _provider_model(error: Exception, request: Mapping[str, object], request_provider: str) -> str:

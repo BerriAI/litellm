@@ -16,6 +16,7 @@ from litellm.rust_bridge.response_metadata import mark_rust_response
 
 NativeT = TypeVar("NativeT")
 ResultT = TypeVar("ResultT")
+ErrorT = TypeVar("ErrorT", bound=BaseException)
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,9 +162,10 @@ def attempt(
         return RustDeclined(reason=_decline_reason(error))
     except _rust.RustUpstreamError as error:
         failure: Final = _upstream_failure(error, context)
+        cause: Final = without_signing_details(error)
     else:
         return RustHandled(adapt(value))
-    raise failure
+    raise failure from cause
 
 
 async def aattempt(
@@ -180,9 +182,18 @@ async def aattempt(
         return RustDeclined(reason=_decline_reason(error))
     except _rust.RustUpstreamError as error:
         failure: Final = _upstream_failure(error, context)
+        cause: Final = without_signing_details(error)
     else:
         return RustHandled(adapt(value))
-    raise failure
+    raise failure from cause
+
+
+def without_signing_details(error: ErrorT) -> ErrorT:
+    args: Final[tuple[object, ...]] = error.args
+    error.args = tuple(  # rebind-ok: a chained native error keeps its status and headers, not AWS's signing echo
+        redact_aws_sigv4_echoes(arg) if isinstance(arg, str) else arg for arg in args
+    )
+    return error
 
 
 def _decline_reason(error: BaseException) -> str:

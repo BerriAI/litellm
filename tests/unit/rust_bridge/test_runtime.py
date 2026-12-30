@@ -357,6 +357,9 @@ def test_upstream_error_maps_to_api_error_without_fallback() -> None:
 
     assert caught.value.status_code == 429
     assert calls.calls == (RUST,)
+    native_error: Final = caught.value.__cause__
+    assert isinstance(native_error, RustUpstreamError)
+    assert native_error.args == (429, "rate limited")
 
 
 @pytest.mark.asyncio
@@ -396,6 +399,11 @@ async def test_an_upstream_aws_signing_error_reaches_the_caller_without_its_sign
     assert canonical_request not in str(caught.value)
     assert session_token not in logged_traceback
     assert "x-amz-security-token" not in logged_traceback
+    native_error: Final = caught.value.__cause__
+    assert isinstance(native_error, RustUpstreamError)
+    assert native_error.args[0] == 403
+    assert "The request signature we calculated does not match" in str(native_error.args[1])
+    assert session_token not in str(native_error)
 
 
 def test_other_native_errors_propagate_without_fallback() -> None:
