@@ -1831,9 +1831,7 @@ async def test_streamable_http_skips_preflight_for_disabled_methods(  # test-qua
         "tp_server",
         extra_headers=request_headers,
     )
-    body: Final[bytes] = json.dumps(
-        {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
-    ).encode()
+    body: Final[bytes] = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
     receive: Final = AsyncMock(return_value={"type": "http.request", "body": body, "more_body": False})
     send: Final = AsyncMock()
     user_auth: Final = UserAPIKeyAuth()
@@ -1890,3 +1888,61 @@ async def test_streamable_http_skips_preflight_for_disabled_methods(  # test-qua
     assert mock_passthrough_auth.await_count == expected_preflight_calls
     assert mock_modern_preflight.await_count == expected_modern_preflight_calls
     assert mock_handle_request.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_signal", ["SIGTERM", "SIGINT"])
+async def test_idle_stateful_get_stream_ends_when_the_proxy_gets_an_exit_signal(exit_signal: str) -> None:
+    import signal
+
+    from uvicorn import Config, Server
+
+    from litellm.proxy.mcp_server.server import handle_streamable_http_mcp, session_manager_stateful
+    from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+
+    session_id: Final = "idle-stream-session"
+    scope: Final = {
+        "type": "http",
+        "method": "GET",
+        "path": "/mcp",
+        "headers": [
+            (b"accept", b"text/event-stream"),
+            (b"mcp-session-id", session_id.encode()),
+            (b"authorization", b"Bearer test-key"),
+        ],
+    }
+    stream_open: Final = asyncio.Event()
+
+    async def idle_stream(scope: object, receive: object, send: object) -> None:
+        stream_open.set()
+        await asyncio.Event().wait()
+
+    uvicorn_server: Final = Server(Config("unused:app"))
+    original_sigterm: Final = signal.signal(signal.SIGTERM, uvicorn_server.handle_exit)
+    original_sigint: Final = signal.signal(signal.SIGINT, uvicorn_server.handle_exit)
+    GracefulShutdownManager.reset()
+    try:
+        with (
+            patch(
+                "litellm.proxy.mcp_server.server.extract_mcp_auth_context",
+                new_callable=AsyncMock,
+                return_value=(UserAPIKeyAuth(), None, None, None, None, None),
+            ),
+            patch("litellm.proxy.mcp_server.server.set_auth_context"),
+            patch("litellm.proxy.mcp_server.server._SESSION_MANAGERS_INITIALIZED", True),
+            patch.object(session_manager_stateful, "handle_request", side_effect=idle_stream),
+            patch.object(session_manager_stateful, "_server_instances", {session_id: MagicMock()}),
+            GracefulShutdownManager.drain_sse_responses_on_exit_signal(),
+        ):
+            request: Final = asyncio.create_task(handle_streamable_http_mcp(scope, AsyncMock(), AsyncMock()))
+            await asyncio.wait_for(stream_open.wait(), timeout=5)
+            signal.raise_signal(getattr(signal, exit_signal))
+            await asyncio.wait((request,), timeout=5)
+            ended: Final = request.done()
+            request.cancel()
+    finally:
+        signal.signal(signal.SIGTERM, original_sigterm)
+        signal.signal(signal.SIGINT, original_sigint)
+        GracefulShutdownManager.reset()
+
+    assert ended, "the idle GET stream was still open 5 seconds after the exit signal"

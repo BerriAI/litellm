@@ -3363,6 +3363,20 @@ async def test_token_endpoint_respects_x_forwarded_host():
             None,
             "https://proxy.example.com",
         ),
+        (
+            "http://localhost:4000/",
+            "https",
+            "[1:2]",
+            None,
+            "https://localhost:4000",
+        ),
+        (
+            "http://localhost:4000/",
+            None,
+            "[ffff:1]:8080",
+            "8443",
+            "http://localhost:4000",
+        ),
     ],
 )
 def test_get_request_base_url_comprehensive(

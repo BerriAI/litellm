@@ -1,3 +1,4 @@
+import asyncio
 import dataclasses
 import datetime
 import json
@@ -11,6 +12,7 @@ from pydantic import ValidationError
 
 import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.cohere.embed.transformation import CohereEmbeddingConfig
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
@@ -445,6 +447,292 @@ async def test_cohere_embed_v4_image_embedding(respx_mock: respx.MockRouter, syn
         "input_type": "image",
     }
     assert response.data == [{"object": "embedding", "index": 0, "embedding": [0.125, -0.375]}]
+
+
+ONE_PIXEL_PNG_CONTENT: Final = {"type": "image_url", "image_url": {"url": ONE_PIXEL_PNG}}
+CAPTION_CONTENT: Final = {"type": "text", "text": "a red pixel"}
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("embed_input", "expected_contents"),
+    [
+        ([ONE_PIXEL_PNG, "a red pixel"], [ONE_PIXEL_PNG_CONTENT, CAPTION_CONTENT]),
+        (["a red pixel", ONE_PIXEL_PNG], [CAPTION_CONTENT, ONE_PIXEL_PNG_CONTENT]),
+    ],
+)
+async def test_cohere_embed_v4_sends_a_mixed_image_and_text_list_as_inputs_in_order(
+    respx_mock: respx.MockRouter, embed_input: list[str], expected_contents: list[dict[str, object]]
+) -> None:
+    route: Final = respx_mock.post(COHERE_V2_EMBED_URL).mock(
+        return_value=httpx.Response(200, json=_cohere_v2_embed_response([[0.1, 0.2], [0.3, 0.4]], []))
+    )
+
+    await _embed(False, input=embed_input)
+
+    assert json.loads(route.calls.last.request.content) == {
+        "model": "embed-v4.0",
+        "inputs": [{"content": [content]} for content in expected_contents],
+        "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+    }
+
+
+class _OptedOutOfMessageLogging(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__(message_logging=False)
+        self.logged: asyncio.Queue[str] = asyncio.Queue()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        await self.logged.put(json.dumps(kwargs, default=str))
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+async def test_a_logger_opted_out_of_message_logging_never_sees_the_mixed_list_litellm_sent(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    respx_mock.post(COHERE_V2_EMBED_URL).mock(
+        return_value=httpx.Response(200, json=_cohere_v2_embed_response(FLOAT_VECTORS, []))
+    )
+    opted_out: Final = _OptedOutOfMessageLogging()
+    monkeypatch.setattr(litellm, "callbacks", [opted_out])
+
+    await _embed(False, input=[ONE_PIXEL_PNG, "a red pixel"])
+    logged: Final = await asyncio.wait_for(opted_out.logged.get(), timeout=5)
+
+    image_base64: Final = ONE_PIXEL_PNG.split(",", 1)[1]
+    assert [secret for secret in (image_base64, "a red pixel") if secret in logged] == []
+
+
+OCTET_STREAM_PNG: Final = ONE_PIXEL_PNG.replace("data:image/png", "data:application/octet-stream", 1)
+TEXT_DATA_URI: Final = "data:text/plain;base64,aGVsbG8gd29ybGQ="
+SVG_DATA_URI: Final = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnLz4="
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("embed_input", "expected_body"),
+    [
+        ([OCTET_STREAM_PNG], {"images": [OCTET_STREAM_PNG], "input_type": "image"}),
+        (
+            [OCTET_STREAM_PNG, "a red pixel"],
+            {
+                "inputs": [
+                    {"content": [{"type": "image_url", "image_url": {"url": OCTET_STREAM_PNG}}]},
+                    {"content": [CAPTION_CONTENT]},
+                ],
+                "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+            },
+        ),
+        (
+            [TEXT_DATA_URI, "a red pixel"],
+            {"texts": [TEXT_DATA_URI, "a red pixel"], "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE},
+        ),
+        (
+            [ONE_PIXEL_PNG, TEXT_DATA_URI],
+            {"images": [ONE_PIXEL_PNG, TEXT_DATA_URI], "input_type": "image"},
+        ),
+        (
+            [ONE_PIXEL_PNG, TEXT_DATA_URI, "a red pixel"],
+            {
+                "texts": [ONE_PIXEL_PNG, TEXT_DATA_URI, "a red pixel"],
+                "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+            },
+        ),
+        (
+            [ONE_PIXEL_PNG, "a red pixel", SVG_DATA_URI],
+            {"images": [ONE_PIXEL_PNG, "a red pixel", SVG_DATA_URI], "input_type": "image"},
+        ),
+    ],
+)
+async def test_cohere_embed_counts_a_base64_data_uri_as_an_image_only_when_it_holds_image_bytes(
+    respx_mock: respx.MockRouter, embed_input: list[str], expected_body: dict[str, object]
+) -> None:
+    route: Final = respx_mock.post(COHERE_V2_EMBED_URL).mock(
+        return_value=httpx.Response(200, json=_cohere_v2_embed_response(FLOAT_VECTORS[: len(embed_input)], []))
+    )
+
+    await _embed(False, input=embed_input)
+
+    assert json.loads(route.calls.last.request.content) == {"model": "embed-v4.0", **expected_body}
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    "data_text", ["data: name,john", "data:2024,abcd", "data:text/plain,hello", "image/png;base64,aGVsbG8="]
+)
+@pytest.mark.parametrize("model", ["embed-v4.0", "embed-english-v3.0"])
+async def test_cohere_embed_sends_text_that_is_no_base64_data_uri_as_text(
+    respx_mock: respx.MockRouter, data_text: str, model: str
+) -> None:
+    route: Final = respx_mock.post(COHERE_V2_EMBED_URL).mock(
+        return_value=httpx.Response(200, json=_cohere_v2_embed_response(FLOAT_VECTORS[:2], []))
+    )
+
+    await litellm.aembedding(model=f"cohere/{model}", api_key="cohere-test-key", input=[data_text, "a red pixel"])
+
+    assert json.loads(route.calls.last.request.content) == {
+        "model": model,
+        "texts": [data_text, "a red pixel"],
+        "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+    }
+
+
+UNENCODED_IMAGE_DATA_URI: Final = "data:image/png,%89PNG%0D%0A"
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("embed_input", "expected_body"),
+    [
+        (
+            [UNENCODED_IMAGE_DATA_URI],
+            {"texts": [UNENCODED_IMAGE_DATA_URI], "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE},
+        ),
+        (
+            ["a red pixel", UNENCODED_IMAGE_DATA_URI],
+            {
+                "texts": ["a red pixel", UNENCODED_IMAGE_DATA_URI],
+                "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+            },
+        ),
+        (
+            [ONE_PIXEL_PNG, UNENCODED_IMAGE_DATA_URI],
+            {
+                "inputs": [
+                    {"content": [ONE_PIXEL_PNG_CONTENT]},
+                    {"content": [{"type": "text", "text": UNENCODED_IMAGE_DATA_URI}]},
+                ],
+                "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+            },
+        ),
+    ],
+)
+async def test_cohere_embed_sends_an_image_data_uri_without_base64_as_text(
+    respx_mock: respx.MockRouter, embed_input: list[str], expected_body: dict[str, object]
+) -> None:
+    route: Final = respx_mock.post(COHERE_V2_EMBED_URL).mock(
+        return_value=httpx.Response(200, json=_cohere_v2_embed_response(FLOAT_VECTORS[: len(embed_input)], []))
+    )
+
+    await _embed(False, input=embed_input)
+
+    assert json.loads(route.calls.last.request.content) == {"model": "embed-v4.0", **expected_body}
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("embed_input", "expected_body"),
+    [
+        (
+            [ONE_PIXEL_PNG, "a red pixel"],
+            {"texts": [ONE_PIXEL_PNG, "a red pixel"], "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE},
+        ),
+        (["a red pixel", ONE_PIXEL_PNG], {"images": ["a red pixel", ONE_PIXEL_PNG], "input_type": "image"}),
+        (
+            [UNENCODED_IMAGE_DATA_URI, "a red pixel"],
+            {
+                "texts": [UNENCODED_IMAGE_DATA_URI, "a red pixel"],
+                "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+            },
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "model",
+    [
+        "embed-english-v3.0",
+        "embed-multilingual-light-v3.0",
+        "embed-english-v2.0",
+        "Cohere-embed-v3-english",
+        "Cohere-embed-v3-multilingual",
+        "my-embedder",
+    ],
+)
+async def test_cohere_embed_v3_sends_a_mixed_image_and_text_list_by_its_last_item_like_before(
+    respx_mock: respx.MockRouter, embed_input: list[str], expected_body: dict[str, object], model: str
+) -> None:
+    route: Final = respx_mock.post(COHERE_V2_EMBED_URL).mock(
+        return_value=httpx.Response(200, json=_cohere_v2_embed_response(FLOAT_VECTORS, []))
+    )
+
+    await litellm.aembedding(model=f"cohere/{model}", api_key="cohere-test-key", input=embed_input)
+
+    assert json.loads(route.calls.last.request.content) == {"model": model, **expected_body}
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("embed_url", "expected_body"),
+    [
+        (
+            "https://gateway.example.com/v1/embed",
+            {"texts": [ONE_PIXEL_PNG, "a red pixel"], "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE},
+        ),
+        (
+            "https://gateway.example.com/cohere/V1/embed/",
+            {"texts": [ONE_PIXEL_PNG, "a red pixel"], "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE},
+        ),
+        (
+            "https://gateway.example.com/v2/embed",
+            {
+                "inputs": [{"content": [ONE_PIXEL_PNG_CONTENT]}, {"content": [CAPTION_CONTENT]}],
+                "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+            },
+        ),
+    ],
+)
+async def test_cohere_embed_sends_a_mixed_list_to_a_v1_embed_url_the_way_main_does(
+    respx_mock: respx.MockRouter, embed_url: str, expected_body: dict[str, object]
+) -> None:
+    route: Final = respx_mock.post(embed_url).mock(
+        return_value=httpx.Response(200, json=_cohere_v2_embed_response(FLOAT_VECTORS[:2], []))
+    )
+
+    await litellm.aembedding(
+        model="cohere/embed-v4.0", api_key="cohere-test-key", api_base=embed_url, input=[ONE_PIXEL_PNG, "a red pixel"]
+    )
+
+    assert json.loads(route.calls.last.request.content) == {"model": "embed-v4.0", **expected_body}
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("extra_body", "expected_body"),
+    [
+        ({"texts": ["from the caller"]}, {"texts": ["from the caller"]}),
+        (
+            {"inputs": [{"content": [{"type": "text", "text": "from the caller"}]}]},
+            {"texts": [ONE_PIXEL_PNG, "a red pixel"], "inputs": [{"content": [{"type": "text", "text": "from the caller"}]}]},
+        ),
+    ],
+    ids=["texts", "inputs"],
+)
+async def test_cohere_embed_sends_a_mixed_list_with_a_callers_extra_body_input_field_the_way_main_does(
+    respx_mock: respx.MockRouter, extra_body: dict[str, object], expected_body: dict[str, object]
+) -> None:
+    route: Final = respx_mock.post(COHERE_V2_EMBED_URL).mock(
+        return_value=httpx.Response(200, json=_cohere_v2_embed_response(FLOAT_VECTORS[:2], []))
+    )
+
+    await litellm.aembedding(
+        model="cohere/embed-v4.0", api_key="cohere-test-key", input=[ONE_PIXEL_PNG, "a red pixel"], extra_body=extra_body
+    )
+
+    assert json.loads(route.calls.last.request.content) == {
+        "model": "embed-v4.0",
+        "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+        **expected_body,
+    }
 
 
 @pytest.mark.parametrize(

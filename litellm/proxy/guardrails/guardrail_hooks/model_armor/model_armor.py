@@ -29,7 +29,10 @@ from litellm.litellm_core_utils.core_helpers import (
     get_metadata_variable_name_from_kwargs,
     get_or_create_metadata_bucket,
 )
-from litellm.litellm_core_utils.prompt_templates.common_utils import get_last_user_message
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    convert_content_list_to_str,
+    get_last_user_message,
+)
 from litellm.llms.base_llm.guardrail_translation.utils import (
     choice_refusal,
     effective_scan_only_tool_results_for_guardrail,
@@ -1170,6 +1173,15 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             else self._extract_content_from_response(response)
         )
 
+    @staticmethod
+    def _latest_turn_text(messages: Sequence[AllMessageValues]) -> str:
+        roles: Final = tuple(message["role"] for message in messages)
+        if roles[-1] in ("user", "tool", "function"):
+            return get_last_user_message(list(messages)) or ""
+        latest_user: Final = max((index for index, role in enumerate(roles) if role == "user"), default=0)
+        turn_start: Final = next((index + 1 for index in range(latest_user - 1, -1, -1) if roles[index] != "user"), 0)
+        return "\n".join(filter(None, map(convert_content_list_to_str, messages[turn_start:])))
+
     def _logged_content(
         self,
         inputs: GenericGuardrailAPIInputs,
@@ -1179,7 +1191,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
     ) -> str:
         if input_type == "request":
             messages: Final = inputs.get("structured_messages")
-            return (get_last_user_message(messages) or "") if messages else "\n".join(texts)
+            return self._latest_turn_text(messages) if messages else "\n".join(texts)
         response: Final = request_data.get("response")
         legacy_function_call: Final = isinstance(response, litellm.ModelResponse) and any(
             choice.message.function_call for choice in response.choices

@@ -2443,6 +2443,7 @@ async def test_tools_listing_preserves_explicit_spend_log_policy(log_enabled):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("listing_reader")
 @pytest.mark.parametrize(("listing_kwargs", "recorded"), [({}, False), ({"record_listing": True}, True)])
 async def test_list_mcp_tools_records_the_catalog_only_when_asked(
     listing_kwargs: dict[str, bool], recorded: bool
@@ -3409,9 +3410,7 @@ async def test_database_free_custom_auth_lists_plain_tools_with_an_inline_permis
     monkeypatch: pytest.MonkeyPatch, fields: Mapping[str, object]
 ) -> None:
     from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
-    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import mcp_jwt_signer
 
-    monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", None)
     install_profile_manager(monkeypatch, profile_manager(plain_server(), ProfileUpstream()))
     monkeypatch.setattr(proxy_server, "database_url_configured", False)
     permission: Final = LiteLLM_ObjectPermissionTable.model_validate(

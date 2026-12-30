@@ -166,7 +166,10 @@ class TestS3VectorsVectorStoreConfig:
         )
 
         router.aembedding.assert_awaited_once_with(
-            model="team-embeddings", input=["test query"], metadata=request_metadata
+            model="team-embeddings",
+            input=["test query"],
+            metadata=request_metadata,
+            proxy_server_request={"caller_aws_fields": ()},
         )
         assert request_body["queryVector"]["float32"] == QUERY_VECTOR
 

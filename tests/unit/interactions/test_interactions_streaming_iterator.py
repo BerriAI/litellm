@@ -25,6 +25,7 @@ from litellm.interactions.streaming_iterator import (
 from litellm.litellm_core_utils import thread_pool_executor as thread_pool_executor_module
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.llms.gemini.interactions.transformation import GoogleAIStudioInteractionsConfig
+from litellm.llms.vertex_ai.interactions.transformation import VertexAIInteractionsConfig
 from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.interactions import InteractionsAPIStreamingResponse
 
@@ -229,6 +230,71 @@ async def test_a_streamed_interaction_costs_the_rows_flat_price_for_the_song_it_
     assert recorder.costs == [pytest.approx(songs * litellm.model_cost[model]["output_cost_per_image"])]
     assert events[-1].interaction is not None and "steps" not in events[-1].interaction
     assert recorder.logged_steps == [None], "the logged response is the provider's, with no steps added to it"
+
+
+def _vertex_song_stream(audio_deltas: int) -> tuple[dict[str, object], ...]:
+    return (
+        {"event_type": "interaction.start", "interaction": {"id": "", "status": "in_progress"}},
+        {"event_type": "content.start", "index": 0, "content": {"type": "text"}},
+        {"event_type": "content.delta", "index": 0, "delta": {"type": "text", "text": "lyrics"}},
+        {"event_type": "content.stop", "index": 0},
+        *(
+            {
+                "event_type": "content.delta",
+                "index": 1,
+                "delta": {"type": "audio", "mime_type": "audio/mpeg", "data": ""},
+            }
+            for _ in range(audio_deltas)
+        ),
+        {
+            "event_type": "interaction.complete",
+            "interaction": {
+                "id": "",
+                "status": "completed",
+                "usage": {"total_input_tokens": 0, "total_output_tokens": 533, "total_tokens": 533},
+            },
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("audio_deltas", "songs"), [(1, 1), (0, 0), (2, 1)])
+async def test_a_streamed_vertex_interaction_costs_the_rows_flat_price_for_the_song_it_streams(
+    monkeypatch: pytest.MonkeyPatch, audio_deltas: int, songs: int
+):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    model: Final = "vertex_ai/lyria-3-clip-preview"
+    recorder: Final = _CostRecorder()
+    logging_obj: Final = LitellmLogging(
+        model=model,
+        messages=[{"role": "user", "content": "a song"}],
+        stream=True,
+        call_type="acreate_interaction",
+        start_time=datetime(2026, 12, 15, 12, 0, 0),
+        litellm_call_id="vertex-interactions-song-stream",
+        function_id="vertex-interactions-song-stream",
+        dynamic_async_success_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(
+        model=model, optional_params={}, litellm_params={}, custom_llm_provider="vertex_ai"
+    )
+    iterator: Final = InteractionsAPIStreamingIterator(
+        response=httpx.Response(
+            200, content="".join(f"data: {json.dumps(e)}\n\n" for e in _vertex_song_stream(audio_deltas)).encode()
+        ),
+        model=model,
+        interactions_api_config=VertexAIInteractionsConfig(),
+        logging_obj=logging_obj,
+        custom_llm_provider="vertex_ai",
+    )
+    tasks_before: Final = asyncio.all_tasks()
+
+    events: Final = [event async for event in iterator]
+    await asyncio.gather(*(asyncio.all_tasks() - tasks_before))
+
+    assert recorder.costs == [pytest.approx(songs * litellm.model_cost[model]["output_cost_per_image"])]
+    assert events[-1].event_type == "interaction.complete", "the client reads the provider's own terminal event"
 
 
 def _priced_text_stream(usage: dict[str, object] | None, *, legacy: bool) -> tuple[dict[str, object], ...]:

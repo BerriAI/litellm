@@ -1,6 +1,5 @@
 # ruff: noqa: T201
 import functools
-import importlib.metadata
 import itertools
 import json
 import logging.config
@@ -26,6 +25,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 import litellm
 from litellm._logging import StartupOutputSettings, print_startup_message, print_startup_warning, terminal_text
 from litellm._logging_facilities import LoggingSettings, configure_logging_facilities, server_logs_debug
+from litellm._version import version as litellm_version
 from litellm.constants import (
     DEFAULT_MAX_REQUEST_HEADER_SIZE,
     DEFAULT_NUM_WORKERS_LITELLM_PROXY,
@@ -419,8 +419,7 @@ def _gunicorn_settings() -> _GunicornSettings:
 class ProxyInitializationHelpers:
     @staticmethod
     def echo_litellm_version():
-        pkg_version: Final = importlib.metadata.version("litellm")
-        click.echo(f"\nLiteLLM: Current Version = {pkg_version}\n")
+        click.echo(f"\nLiteLLM: Current Version = {litellm_version}\n")
 
     _echo_litellm_version = echo_litellm_version
 
@@ -1786,6 +1785,7 @@ def run_server(
 
     args: Final = locals()
     try:
+        from litellm.proxy.auth.auth_utils import record_forwarded_allow_ips_at_server_start
         from litellm.proxy.proxy_server import (
             KeyManagementSettings,
             ProxyConfig,
@@ -1887,6 +1887,7 @@ def run_server(
             DatabaseURLSettings.from_env().apply_writer_url_to_env()
 
         _decrypt_kms_env_vars(dependencies.decrypt_env)
+        record_forwarded_allow_ips_at_server_start()
         litellm_settings = None
         env_config_file: Final = os.environ.get("CONFIG_FILE_PATH")
         if (

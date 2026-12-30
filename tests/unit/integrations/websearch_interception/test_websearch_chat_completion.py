@@ -22,8 +22,9 @@ from litellm.integrations.websearch_interception.handler import (
 )
 from litellm.integrations.websearch_interception.tools import get_litellm_web_search_tool_openai
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.tool_permission import ToolPermissionGuardrail
+from litellm.router_api import RouterSettings
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import CallTypes, LlmProviders, ModelResponse
 
@@ -863,15 +864,63 @@ async def test_bedrock_claude_chat_runs_the_search_the_client_asked_for_and_forc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model", [_CONVERSE_CLAUDE, _INVOKE_CLAUDE], ids=["converse", "invoke"])
+@pytest.mark.parametrize("drops_globally", [False, True], ids=["drop_params on the request", "litellm.drop_params"])
+async def test_bedrock_claude_chat_searches_for_web_search_options_with_drop_params_on(
+    model: str,
+    drops_globally: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    bedrock_search_interception: respx.Route,
+    respx_mock: respx.MockRouter,
+):
+    claude: Final = _claude_on_bedrock(respx_mock, model)
+    monkeypatch.setattr(litellm, "drop_params", drops_globally)
+    request_drop_params: Final = {} if drops_globally else {"drop_params": True}
+
+    response: Final = await litellm.acompletion(
+        model=model, messages=NEWS_QUESTION, aws_region_name="us-east-1", web_search_options={}, **request_drop_params
+    )
+
+    assert response.choices[0].message.content == FINAL_ANSWER
+    assert [_bedrock_tools_and_choice(body) for body in request_bodies(claude)] == [([SEARCH_TOOL_NAME], None)] * 2
+    assert bedrock_search_interception.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [_CONVERSE_CLAUDE, _INVOKE_CLAUDE], ids=["converse", "invoke"])
+@pytest.mark.parametrize("request_params", [{}, {"drop_params": True}], ids=["streamed", "streamed with drop_params"])
+async def test_bedrock_claude_chat_streams_the_answer_to_the_search_web_search_options_asked_for(
+    model: str,
+    request_params: dict[str, object],
+    bedrock_search_interception: respx.Route,
+    respx_mock: respx.MockRouter,
+):
+    claude: Final = _claude_on_bedrock(respx_mock, model)
+
+    stream: Final = await litellm.acompletion(
+        model=model,
+        messages=NEWS_QUESTION,
+        aws_region_name="us-east-1",
+        web_search_options={},
+        stream=True,
+        **request_params,
+    )
+    streamed_text: Final = "".join([chunk.choices[0].delta.content or "" async for chunk in stream if chunk.choices])
+
+    assert streamed_text == FINAL_ANSWER
+    assert [_bedrock_tools_and_choice(body) for body in request_bodies(claude)] == [([SEARCH_TOOL_NAME], None)] * 2
+    assert bedrock_search_interception.call_count == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "request_params",
     [
         {"additional_drop_params": ["web_search_options"]},
-        {"drop_params": True},
         {"drop_params": True, "tool_choice": "none"},
         {"drop_params": True, "tools": [WEATHER_FUNCTION_TOOL], "tool_choice": "required"},
     ],
-    ids=["named drop", "drop_params", "drop_params and no tools", "drop_params and a forced function"],
+    ids=["named drop", "drop_params and no tools", "drop_params and a forced function"],
 )
 async def test_bedrock_claude_chat_does_not_add_a_search_to_a_request_that_drops_web_search_options(
     request_params: dict[str, object], bedrock_search_interception: respx.Route, respx_mock: respx.MockRouter
@@ -895,7 +944,6 @@ async def test_bedrock_claude_chat_does_not_add_a_search_to_a_request_that_drops
 @pytest.mark.parametrize(
     "request_params",
     [
-        {"stream": True},
         {"tool_choice": "none"},
         {"tools": [WEATHER_FUNCTION_TOOL], "tool_choice": "required"},
         {
@@ -903,7 +951,7 @@ async def test_bedrock_claude_chat_does_not_add_a_search_to_a_request_that_drops
             "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
         },
     ],
-    ids=["streamed", "no tools", "any client function", "one client function"],
+    ids=["no tools", "any client function", "one client function"],
 )
 async def test_web_search_options_stay_refused_when_the_request_leaves_no_room_for_a_search(
     request_params: dict[str, object], bedrock_search_interception: respx.Route
@@ -992,6 +1040,192 @@ async def test_a_forced_search_is_refused_rather_than_dropped_when_the_model_tak
         )
 
     assert bedrock_search_interception.call_count == 0
+
+
+_TOOLLESS_BEDROCK_MODELS: Final = ("bedrock/converse/us.deepseek.r1-v1:0", "bedrock/amazon.titan-text-express-v1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", _TOOLLESS_BEDROCK_MODELS)
+async def test_a_streamed_web_search_options_request_stays_refused_on_a_model_that_cannot_call_the_search_tool(
+    model: str, bedrock_search_interception: respx.Route
+):
+    with pytest.raises(litellm.UnsupportedParamsError, match="web_search_options"):
+        await litellm.acompletion(
+            model=model, messages=NEWS_QUESTION, aws_region_name="us-east-1", web_search_options={}, stream=True
+        )
+
+    assert bedrock_search_interception.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"),
+    [
+        *((model, "bedrock") for model in _TOOLLESS_BEDROCK_MODELS),
+        ("bedrock/converse/mistral.mistral-7b-instruct-v0:2", "bedrock"),
+        ("watsonx/ibm/granite-13b-chat-v2", "watsonx"),
+    ],
+)
+async def test_a_model_that_cannot_call_tools_keeps_its_live_stream_when_drop_params_drops_web_search_options(
+    model: str, custom_llm_provider: str
+):
+    converted: Final = await WebSearchInterceptionLogger(
+        enabled_providers=[custom_llm_provider]
+    ).async_pre_call_deployment_hook(
+        {
+            "model": model,
+            "custom_llm_provider": custom_llm_provider,
+            "messages": NEWS_QUESTION,
+            "web_search_options": {},
+            "stream": True,
+            "drop_params": True,
+        },
+        CallTypes.acompletion,
+    )
+
+    assert converted is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"),
+    [("crusoe/deepseek-ai/DeepSeek-V3-0324", "crusoe"), ("aihubmix/claude-haiku-4-5", "aihubmix")],
+)
+async def test_a_plain_web_search_options_request_still_searches_where_litellm_lists_no_params_for_the_model(
+    model: str, custom_llm_provider: str
+):
+    converted: Final = await WebSearchInterceptionLogger(
+        enabled_providers=[custom_llm_provider]
+    ).async_pre_call_deployment_hook(
+        {
+            "model": model,
+            "custom_llm_provider": custom_llm_provider,
+            "messages": NEWS_QUESTION,
+            "web_search_options": {},
+        },
+        CallTypes.acompletion,
+    )
+
+    assert converted is not None
+    assert offered_tool_names(converted) == [SEARCH_TOOL_NAME]
+    assert "web_search_options" not in converted
+
+
+_PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/wso-test"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_info", "searches"),
+    [({"base_model": "us.anthropic.claude-sonnet-5-6"}, True), ({}, False)],
+    ids=["base_model names a tool-calling model", "no base_model"],
+)
+async def test_a_streamed_drop_params_request_to_an_inference_profile_searches_only_when_its_base_model_calls_tools(
+    model_info: dict[str, str], searches: bool
+):
+    converted: Final = await WebSearchInterceptionLogger(enabled_providers=["bedrock"]).async_pre_call_deployment_hook(
+        {
+            "model": f"bedrock/converse/{_PROFILE_ARN}",
+            "custom_llm_provider": "bedrock",
+            "messages": NEWS_QUESTION,
+            "web_search_options": {},
+            "stream": True,
+            "drop_params": True,
+            "model_info": model_info,
+        },
+        CallTypes.acompletion,
+    )
+
+    assert (converted is not None) is searches
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deny_by_default", [False, True], ids=["fallback allowed", "deny by default"])
+async def test_drop_params_web_search_options_skip_the_search_when_the_unregistered_fallback_is_denied(
+    deny_by_default: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    perplexity_search: respx.Route,
+    respx_mock: respx.MockRouter,
+):
+    from litellm.proxy import proxy_server
+
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+        monkeypatch.setenv(name, "unit-test")
+    for name in ("AWS_PROFILE", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK"):
+        monkeypatch.delenv(name, raising=False)
+    router: Final = MagicMock()
+    router.settings.return_value = RouterSettings(search_tools=[])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "general_settings", {"search_tool_deny_by_default": deny_by_default})
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["bedrock"])])
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    searches: Final = not deny_by_default
+    claude: Final = _claude_on_bedrock(respx_mock, _CONVERSE_CLAUDE, searches=searches)
+
+    response: Final = await litellm.acompletion(
+        model=_CONVERSE_CLAUDE,
+        messages=NEWS_QUESTION,
+        aws_region_name="us-east-1",
+        web_search_options={},
+        drop_params=True,
+        metadata={"user_api_key_auth": UserAPIKeyAuth(api_key="virtual-key-hash")},
+    )
+
+    assert response.choices[0].message.content == FINAL_ANSWER
+    assert (SEARCH_TOOL_NAME in claude.calls[0].request.content.decode()) is searches
+    assert (claude.call_count, perplexity_search.call_count) == ((2, 1) if searches else (1, 0))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key_search_tools", "searches"),
+    [(["router-search"], True), (["another-search"], False)],
+    ids=["key may search", "key may not search"],
+)
+async def test_drop_params_web_search_options_search_only_for_a_key_allowed_the_search_tool(
+    key_search_tools: list[str],
+    searches: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    perplexity_search: respx.Route,
+    respx_mock: respx.MockRouter,
+):
+    from litellm.proxy import proxy_server
+
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+        monkeypatch.setenv(name, "unit-test")
+    for name in ("AWS_PROFILE", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK"):
+        monkeypatch.delenv(name, raising=False)
+    router: Final = MagicMock()
+    router.settings.return_value = RouterSettings(
+        search_tools=[{"search_tool_name": "router-search", "litellm_params": {"search_provider": "perplexity"}}]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [WebSearchInterceptionLogger(enabled_providers=["bedrock"], search_tool_name="router-search")],
+    )
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    claude: Final = _claude_on_bedrock(respx_mock, _CONVERSE_CLAUDE, searches=searches)
+    key: Final = UserAPIKeyAuth(
+        object_permission=LiteLLM_ObjectPermissionTable(
+            object_permission_id="op-key-search", search_tools=key_search_tools
+        )
+    )
+
+    response: Final = await litellm.acompletion(
+        model=_CONVERSE_CLAUDE,
+        messages=NEWS_QUESTION,
+        aws_region_name="us-east-1",
+        web_search_options={},
+        drop_params=True,
+        metadata={"user_api_key_auth": key},
+    )
+
+    assert response.choices[0].message.content == FINAL_ANSWER
+    assert (SEARCH_TOOL_NAME in claude.calls[0].request.content.decode()) is searches
+    assert (claude.call_count, perplexity_search.call_count) == ((2, 1) if searches else (1, 0))
 
 
 @pytest.mark.asyncio

@@ -105,6 +105,28 @@ class UnsupportedContentTypeError(ValueError):
     pass
 
 
+def _deployment_token_limit(
+    model: str, custom_llm_provider: str | None, deployment_model_info: Mapping[str, object] | None, field: str
+) -> int | None:
+    from litellm.utils import own_token_limit, own_token_limit_applies
+
+    own: Final = own_token_limit(deployment_model_info, field)
+    return own if own is not None and own_token_limit_applies(model, custom_llm_provider, field) else None
+
+
+def _looked_up_max_input_tokens(
+    model: str, api_base: str | None, api_key: str | None, has_own_output_limit: bool
+) -> object:
+    from litellm.utils import get_model_info_for_call
+
+    try:
+        return get_model_info_for_call(model, None, api_base, api_key)["max_input_tokens"]
+    except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for an unmapped model
+        if has_own_output_limit:
+            return None
+        raise
+
+
 def get_modified_max_tokens(
     model: str,
     base_model: str,
@@ -114,6 +136,8 @@ def get_modified_max_tokens(
     buffer_num: float | None,
     api_base: str | None = None,
     api_key: str | None = None,
+    deployment_model_info: Mapping[str, object] | None = None,
+    custom_llm_provider: str | None = None,
 ) -> int | None:
     """
     Params:
@@ -121,20 +145,23 @@ def get_modified_max_tokens(
     Returns the user's max output tokens, adjusted for:
     - the size of input - for models where input + output can't exceed X
     - model max output tokens - for models where there is a separate output token limit
+
+    A limit the deployment's own ``model_info`` sets counts where the catalog sets none for ``model``.
     """
     try:
         if user_max_tokens is None:
             return None
 
-        from litellm.utils import get_model_info_for_call
-
-        max_output_tokens: Final = litellm.get_max_tokens(model=base_model)  # assume min context window is 4k tokens
+        own_max_output_tokens: Final = _deployment_token_limit(
+            model, custom_llm_provider, deployment_model_info, "max_output_tokens"
+        )
+        max_output_tokens: Final = (
+            own_max_output_tokens if own_max_output_tokens is not None else litellm.get_max_tokens(model=base_model)
+        )
 
         ## UNKNOWN MAX OUTPUT TOKENS - return user defined amount
         if max_output_tokens is None:
             return user_max_tokens
-
-        _model_info: Final = get_model_info_for_call(model, None, api_base, api_key)
 
         input_tokens = litellm.token_counter(model=base_model, messages=messages)
 
@@ -150,7 +177,15 @@ def get_modified_max_tokens(
         input_tokens += int(token_buffer)
         verbose_logger.debug("max_output_tokens: %s, user_max_tokens: %s", max_output_tokens, user_max_tokens)
         ## CASE 1: model input + output can't exceed X - happens when max input = max output, e.g. gpt-3.5-turbo
-        if _model_info["max_input_tokens"] == max_output_tokens:
+        own_max_input_tokens: Final = _deployment_token_limit(
+            model, custom_llm_provider, deployment_model_info, "max_input_tokens"
+        )
+        max_input_tokens: Final = (
+            own_max_input_tokens
+            if own_max_input_tokens is not None
+            else _looked_up_max_input_tokens(model, api_base, api_key, own_max_output_tokens is not None)
+        )
+        if max_input_tokens == max_output_tokens:
             verbose_logger.debug("input_tokens: %s, max_output_tokens: %s", input_tokens, max_output_tokens)
             if input_tokens > max_output_tokens:
                 pass  # allow call to fail normally - don't set max_tokens to negative.
@@ -1588,6 +1623,39 @@ def _named_function_definitions(tools: Sequence[object]) -> Iterable[Mapping[str
 
 def sends_function_tools(tools: Sequence[object] | None) -> bool:
     return tools is not None and any(_named_function_definitions(tools))
+
+
+def _block_type(block: object) -> object:
+    fields: Final = as_str_mapping(block)
+    return None if fields is None else fields.get("type")
+
+
+def _is_user_turn(message: Mapping[str, object]) -> bool:
+    if message.get("role") != "user":
+        return False
+    blocks: Final = as_object_list(message.get("content"))
+    return not blocks or any(_block_type(block) != "tool_result" for block in blocks)
+
+
+def _tool_call_count(message: Mapping[str, object]) -> int:
+    if message.get("role") != "assistant":
+        return 0
+    tool_calls: Final = as_object_list(message.get("tool_calls")) or ()
+    tool_use_blocks: Final = sum(
+        _block_type(block) == "tool_use" for block in as_object_list(message.get("content")) or ()
+    )
+    return len(tool_calls) + int(message.get("function_call") is not None) + tool_use_blocks
+
+
+@dataclass(frozen=True, slots=True)
+class TurnFraming:
+    user_turn: int = 0
+    tool_call: int = 0
+
+    def tokens(self, messages: Sequence[object] | None) -> int:
+        conversation: Final = tuple(message for message in map(as_str_mapping, messages or ()) if message is not None)
+        later_user_turns: Final = max(sum(map(_is_user_turn, conversation)) - 1, 0)
+        return self.user_turn * later_user_turns + self.tool_call * sum(map(_tool_call_count, conversation))
 
 
 def _without_false_strict(function: Mapping[str, object]) -> Mapping[str, object]:

@@ -704,7 +704,7 @@ def test_a_tag_created_while_a_customer_organizations_background_response_runs_i
     tag: Final = f"tag-created-mid-job-{uuid.uuid4().hex}"
     organization: Final = f"tag-mid-job-org-{uuid.uuid4().hex}"
     with gateway.scenario() as scenario:
-        upstream: Final = scripted_upstream(scenario, background_routes("completed"))
+        upstream: Final = scripted_upstream(scenario, background_routes("queued"))
         key: Final = scenario.key(metadata={"customer_org_id": organization})
         scenario.cleanups.callback(
             gateway.request,
@@ -730,6 +730,7 @@ def test_a_tag_created_while_a_customer_organizations_background_response_runs_i
         assert [row["status"] for row in managed_rows(response_id)] == ["queued"], (
             "the tag must exist before the job ends"
         )
+        upstream.script(background_routes("completed"))
         eventually(
             lambda: read_rows('SELECT spend FROM "LiteLLM_TagTable" WHERE tag_name=%s', (tag,)),
             lambda rows: [float(row["spend"]) for row in rows] == [pytest.approx(PRICE)],

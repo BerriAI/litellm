@@ -1927,11 +1927,13 @@ class BaseLLMHTTPHandler:
             litellm_params=litellm_params,
         )
 
-        data: Final = provider_config.transform_embedding_request(
+        data: Final = provider_config.transform_embedding_request_for_call(
             model=model,
             input=input,
             optional_params=optional_params,
             headers=headers,
+            api_base=api_base,
+            extra_body=embedding_extra_body,
         )
         if embedding_extra_body:
             data.update(embedding_extra_body)
@@ -3316,7 +3318,8 @@ class BaseLLMHTTPHandler:
             headers = update_headers_with_filtered_beta(
                 headers=headers,
                 provider=custom_llm_provider,
-                keep=anthropic_messages_provider_config.model_specific_anthropic_betas(model, litellm_params),
+                keep=anthropic_messages_provider_config.model_specific_anthropic_betas(model, litellm_params)
+                | anthropic_messages_provider_config.request_specific_anthropic_betas(request_params),
             )
 
         from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
@@ -7229,7 +7232,7 @@ class BaseLLMHTTPHandler:
                         await callback.async_post_agentic_loop_response_hook(
                             response=self._finalize_refused_agentic_response(response=response, tool_calls=tool_calls),
                             plan=plan,
-                            kwargs=kwargs_with_provider,
+                            kwargs={**kwargs_with_provider, "stream": stream},
                         )
                     ),
                     logging_obj,

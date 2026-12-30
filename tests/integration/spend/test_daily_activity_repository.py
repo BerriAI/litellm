@@ -525,6 +525,52 @@ async def test_tag_entity_rollups_bound_keys_and_preserve_full_scope_totals() ->
 
 
 @pytest.mark.asyncio
+async def test_tag_entity_rollups_return_only_the_highest_spend_tags_and_keep_full_totals() -> None:
+    async with _daily_activity_database(include_tag_activity=True) as database:
+        scope: Final = DailyActivityScope(
+            table=DailyActivityTable.TAG,
+            entity_id_field="tag",
+            entity_ids=None,
+            exclude_entity_ids=(),
+            api_keys=None,
+            start_date="2026-06-01",
+            end_date="2026-06-02",
+            model=None,
+            timezone_offset_minutes=None,
+        )
+        tag_spend: Final = _TAG_ROLLUP_METRICS_ADAPTER.validate_python(
+            await database.query_raw(
+                """
+                SELECT tag, '' AS date, SUM(spend)::float AS spend,
+                       SUM(api_requests)::bigint AS api_requests,
+                       SUM(prompt_tokens)::bigint AS prompt_tokens
+                FROM "LiteLLM_DailyTagSpend"
+                WHERE date >= $1 AND date <= $2
+                GROUP BY tag
+                ORDER BY SUM(spend) DESC
+                """,
+                "2026-06-01",
+                "2026-06-02",
+            )
+        )
+        assert len(tag_spend) == 4
+        assert len({row.spend for row in tag_spend}) == 4
+
+        response: Final = await get_daily_activity_aggregated(
+            _repository(database), scope, include_entity_breakdown=True, api_key_limit=3, entity_limit=2
+        )
+
+        assert set().union(*(day.breakdown.entities for day in response.results)) == {row.tag for row in tag_spend[:2]}
+
+        uncapped: Final = await get_daily_activity_aggregated(
+            _repository(database), scope, include_entity_breakdown=True, api_key_limit=3
+        )
+        assert set().union(*(day.breakdown.entities for day in uncapped.results)) == {row.tag for row in tag_spend}
+        assert isclose(response.metadata.total_spend, sum(row.spend for row in tag_spend), rel_tol=1e-9)
+        assert response.metadata.total_api_requests == sum(row.api_requests for row in tag_spend)
+
+
+@pytest.mark.asyncio
 async def test_key_pages_match_full_tag_ranking_and_aggregate_top_keys() -> None:
     async with _daily_activity_database(include_tag_activity=True) as database:
         scope: Final = DailyActivityScope(

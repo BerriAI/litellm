@@ -343,3 +343,36 @@ def test_unmatched_local_mode_model_matches_prefix_patterns_like_router(
         )
         == "anthropic/claude-sonnet-4-6"
     )
+
+
+@pytest.mark.parametrize(
+    ("requested_model", "expected"),
+    [
+        ("claude-opus-5", None),
+        ("claude-haiku-4-5", None),
+        ("gpt-4o-mini", None),
+        ("mistral-small-latest", "mistral-small-latest"),
+        ("not-a-real-model-xyz", "not-a-real-model-xyz"),
+    ],
+)
+def test_unmatched_local_mode_model_tries_provider_prefixed_name_like_router(
+    monkeypatch: pytest.MonkeyPatch,
+    requested_model: str,
+    expected: str | None,
+) -> None:
+    from litellm.proxy.route_llm_request import _unmatched_local_mode_model
+    from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
+
+    monkeypatch.setenv("LITELLM_LOCAL_MODE", "true")
+    pattern_router = PatternMatchRouter()
+    for wildcard in ("anthropic/*", "openai/*"):
+        pattern_router.add_pattern(wildcard, {"model_name": wildcard, "litellm_params": {"model": wildcard}})
+
+    assert (
+        _unmatched_local_mode_model(
+            requested_model=requested_model,
+            default_deployment=None,
+            patterns=pattern_router.patterns,
+        )
+        == expected
+    )

@@ -18,6 +18,7 @@ from typing_extensions import ReadOnly
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.custom_llm import CustomLLM
 from litellm.types.utils import CallTypes, StandardLoggingPayload
@@ -913,6 +914,47 @@ async def test_custom_handler_image_edit_is_logged_with_its_routed_deployment(
         "model_id": "flare-1@studio",
         "model_group": "client-alias",
         "optional_params": {"size": "1024x1536"},
+    }
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_custom_handler_image_edit_keeps_caller_metadata_next_to_router_metadata(
+    custom_image_params: SimpleQueue[dict[str, object]], is_async: bool
+) -> None:
+    logging_obj: Final = Logging(
+        model="client-alias",
+        messages=[],
+        stream=False,
+        call_type=CallTypes.aimage_edit.value if is_async else CallTypes.image_edit.value,
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="created-before-routing",
+        function_id="custom-image-edit",
+    )
+    request: Final = {
+        "model": "studio/flare-1",
+        "prompt": "draw",
+        "image": b"input-image",
+        "metadata": {
+            "requester_ip_address": "203.0.113.7",
+            "user_agent": "edit-client/1.0",
+            "user_api_end_user_max_budget": 25.0,
+            "user_api_key_end_user_id": "customer-1",
+            "model_group": "caller-relabel",
+        },
+        "litellm_metadata": {"model_group": "client-alias", "deployment": "studio/flare-1"},
+        "litellm_logging_obj": logging_obj,
+    }
+
+    _ = await litellm.aimage_edit(**request) if is_async else litellm.image_edit(**request)
+
+    assert get_litellm_metadata_from_kwargs(logging_obj.model_call_details) == {
+        "requester_ip_address": "203.0.113.7",
+        "user_agent": "edit-client/1.0",
+        "user_api_end_user_max_budget": 25.0,
+        "user_api_key_end_user_id": "customer-1",
+        "model_group": "client-alias",
+        "deployment": "studio/flare-1",
     }
 
 

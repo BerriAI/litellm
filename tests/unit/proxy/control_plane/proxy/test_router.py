@@ -295,7 +295,10 @@ def test_a_change_request_call_is_forwarded_to_a_dataplane_that_reports_the_swit
 def test_a_roles_call_is_forwarded_only_to_a_dataplane_that_reports_roles_on(reported: object, status: int) -> None:
     path: Final = "/management/v1/users/me/permissions"
     client, transport, minter = rig(
-        {f"{EU}/get/ui_settings": [response(200, {"enable_roles": reported})] * 3, f"{EU}{path}": [response(200, {})]}
+        {
+            f"{EU}/get/ui_settings": [response(200, {"enable_custom_roles": reported})] * 3,
+            f"{EU}{path}": [response(200, {})],
+        }
     )
 
     result: Final = client.get(f"/api/v1/dataplanes/eu/proxy{path}", headers=minter.headers("eu", role=EDITOR_ROLE))

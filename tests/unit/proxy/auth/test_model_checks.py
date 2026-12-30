@@ -3317,6 +3317,89 @@ def test_bare_catch_all_with_its_own_key_under_a_name_naming_no_provider_lists_n
     assert respx.calls.call_count == 0
 
 
+@respx.mock
+@pytest.mark.usefixtures("fresh_available_models_cache")
+@pytest.mark.parametrize(
+    ("name_pattern", "models_url", "served_id", "listed_id"),
+    [
+        ("openai/team-a/*", "https://api.openai.com/v1/models", "gpt-4o-mini", "openai/team-a/gpt-4o-mini"),
+        ("xai/team-a/*", "https://api.x.ai/v1/models", "grok-own-key-model", "xai/team-a/xai/grok-own-key-model"),
+    ],
+    ids=["id-routes-by-name", "id-needs-its-provider"],
+)
+def test_bare_catch_all_with_its_own_key_under_a_team_scoped_provider_name_lists_ids_that_route_to_that_provider(
+    monkeypatch: pytest.MonkeyPatch, name_pattern: str, models_url: str, served_id: str, listed_id: str
+) -> None:
+    from litellm.types.router import LiteLLM_Params
+
+    monkeypatch.setenv("OPENAI_API_KEY", _ENV_OPENAI_KEY)
+    models_route: Final = respx.get(models_url).mock(
+        return_value=httpx.Response(200, json={"data": [{"id": served_id}]})
+    )
+    respx.route().mock(return_value=httpx.Response(401))
+
+    listed: Final = get_known_models_from_wildcard(
+        name_pattern, LiteLLM_Params(model="*", api_key=_DEPLOYMENT_KEY, check_provider_endpoint=True)
+    )
+
+    assert listed == [listed_id]
+    assert [str(call.request.url) for call in respx.calls] == [models_url]
+    assert models_route.calls.last.request.headers["authorization"] == f"Bearer {_DEPLOYMENT_KEY}"
+    provider: Final = name_pattern.partition("/")[0]
+    routed_model: Final = listed_id.removeprefix(name_pattern.removesuffix("*"))
+    assert litellm.get_llm_provider(routed_model)[1] == provider, f"{listed_id} routes to {routed_model}"
+
+
+@respx.mock
+@pytest.mark.usefixtures("fresh_available_models_cache")
+def test_bare_catch_all_without_its_own_key_under_a_team_scoped_provider_name_lists_the_env_providers_ids_as_served(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.types.router import LiteLLM_Params
+
+    monkeypatch.setenv("OPENAI_API_KEY", _ENV_OPENAI_KEY)
+    respx.get("https://api.openai.com/v1/models").mock(
+        return_value=httpx.Response(200, json={"data": [{"id": "gpt-4o-mini"}]})
+    )
+    respx.route().mock(return_value=httpx.Response(401))
+
+    listed: Final = get_known_models_from_wildcard(
+        "openai/team-a/*", LiteLLM_Params(model="*", check_provider_endpoint=True)
+    )
+
+    assert listed == ["openai/team-a/gpt-4o-mini"]
+
+
+@respx.mock
+@pytest.mark.usefixtures("fresh_available_models_cache")
+def test_catch_all_pinned_to_an_openai_compatible_server_lists_the_ids_that_server_serves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.types.router import LiteLLM_Params
+
+    monkeypatch.setenv("OPENAI_API_KEY", _ENV_OPENAI_KEY)
+    server_route: Final = respx.get("http://deployment-own.test/v1/models").mock(
+        return_value=httpx.Response(200, json={"data": [{"id": "served-by-own-base"}]})
+    )
+    respx.route().mock(return_value=httpx.Response(401))
+
+    listed: Final = get_known_models_from_wildcard(
+        "team-c/*",
+        LiteLLM_Params(
+            model="*",
+            custom_llm_provider="custom_openai",
+            api_key=_DEPLOYMENT_KEY,
+            api_base="http://deployment-own.test/v1",
+            check_provider_endpoint=True,
+        ),
+    )
+
+    assert listed == ["team-c/served-by-own-base"]
+    assert [str(call.request.url) for call in respx.calls] == ["http://deployment-own.test/v1/models"]
+    assert server_route.calls.last.request.headers["authorization"] == f"Bearer {_DEPLOYMENT_KEY}"
+    assert _hosts_sent(_ENV_OPENAI_KEY) == frozenset()
+
+
 @pytest.mark.usefixtures("fresh_available_models_cache")
 def test_bare_catch_all_without_a_deployment_lists_the_env_providers(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy.auth.model_checks import get_provider_models

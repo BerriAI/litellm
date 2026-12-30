@@ -71,7 +71,7 @@ class AzureOpenAIFilesAPI(BaseAzureLLM):
             litellm_params=litellm_params or {},
             api_key=api_key,
             api_base=api_base,
-            api_version=api_version,
+            api_version=self.client_api_version(api_base, api_version),
             client=client,
             _is_async=_is_async,
         )
@@ -117,7 +117,7 @@ class AzureOpenAIFilesAPI(BaseAzureLLM):
             litellm_params=litellm_params or {},
             api_key=api_key,
             api_base=api_base,
-            api_version=api_version,
+            api_version=self.client_api_version(api_base, api_version),
             client=client,
             _is_async=_is_async,
         )
@@ -163,7 +163,7 @@ class AzureOpenAIFilesAPI(BaseAzureLLM):
             litellm_params=litellm_params or {},
             api_key=api_key,
             api_base=api_base,
-            api_version=api_version,
+            api_version=self.client_api_version(api_base, api_version),
             client=client,
             _is_async=_is_async,
         )
@@ -213,7 +213,7 @@ class AzureOpenAIFilesAPI(BaseAzureLLM):
             litellm_params=litellm_params or {},
             api_key=api_key,
             api_base=api_base,
-            api_version=api_version,
+            api_version=self.client_api_version(api_base, api_version),
             client=client,
             _is_async=_is_async,
         )
@@ -265,7 +265,7 @@ class AzureOpenAIFilesAPI(BaseAzureLLM):
             litellm_params=litellm_params or {},
             api_key=api_key,
             api_base=api_base,
-            api_version=api_version,
+            api_version=self.client_api_version(api_base, api_version),
             client=client,
             _is_async=_is_async,
         )

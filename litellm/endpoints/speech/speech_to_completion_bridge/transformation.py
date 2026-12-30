@@ -286,7 +286,7 @@ class SpeechToCompletionBridgeTransformationHandler:
         from litellm.types.llms.openai import HttpxBinaryResponseContent
         from litellm.types.utils import Choices
 
-        audio_part: Final = cast(Choices, model_response.choices[0]).message.audio
+        audio_part: Final = getattr(cast(Choices, model_response.choices[0]).message, "audio", None)
         if audio_part is None:
             raise ValueError("No audio part found in the response")
         decoded_audio: Final = base64.b64decode(audio_part.data)

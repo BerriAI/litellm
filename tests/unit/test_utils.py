@@ -7,6 +7,7 @@ import copy
 import importlib
 import io
 import itertools
+import dataclasses
 import json
 import logging
 import os
@@ -16,6 +17,7 @@ import threading
 import time
 import uuid
 import wave
+from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -54,7 +56,7 @@ from litellm.integrations.custom_logger_v2 import Abort, CallContext, CustomLogg
 from litellm.integrations.custom_logger_v2.host import V2Outcome
 from litellm.integrations.humanloop import HumanloopLogger
 from litellm.integrations.langfuse.langfuse_prompt_management import LangfusePromptManagement
-from litellm.litellm_core_utils import litellm_logging
+from litellm.litellm_core_utils import fallback_generalizations, litellm_logging
 from litellm.litellm_core_utils.duration_parser import (
     _extract_from_regex,
     duration_in_seconds,
@@ -395,6 +397,41 @@ def test_a_served_id_named_like_another_providers_model_keeps_its_rule_based_mod
 
     assert served_id_info["litellm_provider"] == provider
     assert served_id_info["input_cost_per_token"] != litellm.model_cost[other_providers_model]["input_cost_per_token"]
+
+
+class _CountedPattern:
+    def __init__(self, rule: int, pattern: re.Pattern[str], searched: Counter[tuple[int, str]]) -> None:
+        self.rule: Final = rule
+        self.pattern: Final = pattern
+        self.searched: Final = searched
+
+    def search(self, model: str) -> re.Match[str] | None:
+        self.searched[(self.rule, model)] += 1
+        return self.pattern.search(model)
+
+
+def test_one_model_info_lookup_of_an_unmapped_model_runs_each_capability_rule_over_each_name_once(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    searched: Final[Counter[tuple[int, str]]] = Counter()
+    registry: Final = fallback_generalizations._registry
+    monkeypatch.setattr(
+        registry,
+        "capability_rules",
+        tuple(
+            dataclasses.replace(rule, pattern=_CountedPattern(index, rule.pattern, searched))
+            for index, rule in enumerate(registry.capability_rules)
+        ),
+    )
+    monkeypatch.setattr(registry, "capability_matches", {}, raising=False)
+    unmapped: Final = f"openai.gpt-{uuid.uuid4().int}"
+
+    with pytest.raises(litellm.ModelNotMappedError):
+        litellm.get_model_info(f"bedrock/{unmapped}")
+
+    repeated: Final = {probe: count for probe, count in searched.items() if count > 1}
+    assert searched, "no capability rule was consulted, so the lookup never reached the rules"
+    assert repeated == {}, f"{len(repeated)} rule and name pairs were matched more than once: {sorted(repeated)[:3]}"
 
 
 @pytest.mark.parametrize("provider", ["azure_ai", "github"])
@@ -967,6 +1004,10 @@ def validate_model_cost_values(model_data, exceptions=None):
         "output_cost_per_image_1.5K",
         "output_cost_per_image_2K",
         "output_cost_per_image_4K",
+        "output_cost_per_image_1k",
+        "output_cost_per_image_1.5k",
+        "output_cost_per_image_2k",
+        "output_cost_per_image_4k",
         "output_cost_per_billable_unit",
         "cost_per_additional_result",
         "input_cost_per_pixel",
@@ -1246,6 +1287,8 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "annotation_cost_per_page_batches": {"type": "number"},
             "ocr_cost_per_page": {"type": "number"},
             "ocr_cost_per_page_batches": {"type": "number"},
+            "ocr_add_on_cost_per_page": {"type": "number"},
+            "ocr_query_fields_cost_per_page": {"type": "number"},
             "ocr_cost_per_credit": {"type": "number"},
             "code_interpreter_cost_per_session": {"type": "number"},
             "inference_geo": {"type": "string"},
@@ -1292,6 +1335,10 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "output_cost_per_image_1.5K": {"type": "number"},
             "output_cost_per_image_2K": {"type": "number"},
             "output_cost_per_image_4K": {"type": "number"},
+            "output_cost_per_image_1k": {"type": "number"},
+            "output_cost_per_image_1.5k": {"type": "number"},
+            "output_cost_per_image_2k": {"type": "number"},
+            "output_cost_per_image_4k": {"type": "number"},
             "output_cost_per_billable_unit": {"type": "number"},
             "output_cost_per_image_token": {"type": "number"},
             "output_cost_per_image_token_batches": {"type": "number"},
@@ -1355,6 +1402,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "gemini_audio_only_live": {"type": "boolean"},
             "supports_embedding_image_input": {"type": "boolean"},
             "supports_embedding_dimensions": {"type": "boolean"},
+            "supports_embedding_mixed_input": {"type": "boolean"},
             "supports_forced_tool_use": {"type": "boolean"},
             "supports_function_calling": {"type": "boolean"},
             "supports_image_input": {"type": "boolean"},
@@ -1381,6 +1429,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_prompt_cache_breakpoint": {"type": "boolean"},
             "supports_bedrock_converse_cache_point": {"type": "boolean"},
             "supports_bedrock_tool_cache_point": {"type": "boolean"},
+            "bedrock_supports_prompt_cache_ttl": {"type": "boolean"},
             "supports_openai_prompt_cache_breakpoint": {"type": "boolean"},
             "supports_thinking_cache_preservation": {"type": "boolean"},
             "supports_thinking_block_binding": {"type": "boolean"},
@@ -1399,6 +1448,9 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "token_count_tool_framing": {"type": "integer"},
             "token_count_responses_framing": {"type": "integer"},
             "token_count_responses_tool_framing": {"type": "integer"},
+            "token_count_user_turn_framing": {"type": "integer"},
+            "token_count_tool_call_framing": {"type": "integer"},
+            "token_count_host_rendered_tool_framing": {"type": "integer"},
             "token_count_thinking_framing": {"type": "integer"},
             "token_count_non_thinking_framing": {"type": "integer"},
             "token_count_thinking_on_by_default": {"type": "boolean"},
@@ -1411,12 +1463,15 @@ _COST_MAP_ROW_SCHEMA: Final = {
             },
             "token_count_tokenizer": {"type": "string", "enum": ["kimi_k3"]},
             "token_count_tool_template": {"type": "string", "enum": ["grok-4.1", "grok-4.3"]},
+            "token_count_host_tool_template": {"type": "string", "enum": ["grok-4.3-mantle"]},
             "supports_bedrock_runtime_chat_completions_tools_with_reasoning": {"type": "boolean"},
             "supports_bedrock_converse_reasoning_effort_block": {"type": "boolean"},
             "supports_bedrock_chat_completions_minimal_reasoning_effort": {"type": "boolean"},
             "supports_bedrock_runtime_chat_completions_response_format": {"type": "boolean"},
             "supports_bedrock_runtime_chat_completions_inline_reasoning": {"type": "boolean"},
             "supports_bedrock_converse_tool_result_images": {"type": "boolean"},
+            "bedrock_converse_reasoning_signer": {"type": "string", "enum": ["oai", "amazon", "xai"]},
+            "bedrock_supports_converse_cache_point_after_non_pdf_document": {"type": "boolean"},
             "bedrock_supports_converse_tool_max_items_above_10000": {"type": "boolean"},
             "bedrock_supports_converse_ultrafast_service_tier": {"type": "boolean"},
             "bedrock_supports_converse_unsigned_reasoning_replay": {"type": "boolean"},
@@ -1674,6 +1729,22 @@ def test_aaamodel_prices_and_context_window_json_is_valid():
 def test_cost_map_schema_requires_boolean_between_tools_capability(value: object, valid: bool) -> None:
     row: Final = {"supports_between_tools_thinking": value}
     assert Draft7Validator(_COST_MAP_ROW_SCHEMA).is_valid({"synthetic-thinking-model": row}) is valid
+
+
+@pytest.mark.parametrize(
+    ("extra_fields", "valid"),
+    [
+        pytest.param({"bedrock_supports_prompt_cache_ttl": True}, True, id="flag-on"),
+        pytest.param({"bedrock_supports_prompt_cache_ttl": False}, True, id="flag-off"),
+        pytest.param({"bedrock_supports_prompt_cache_ttl": "true"}, False, id="flag-not-a-bool"),
+        pytest.param({"bedrock_supports_prompt_cache_ttl_typo": True}, False, id="unknown-key"),
+    ],
+)
+def test_cost_map_schema_accepts_a_boolean_bedrock_prompt_cache_ttl_flag(
+    extra_fields: Mapping[str, object], valid: bool
+) -> None:
+    row: Final = {"litellm_provider": "bedrock", "mode": "chat", **extra_fields}
+    assert Draft7Validator(_COST_MAP_ROW_SCHEMA).is_valid({"anthropic.claude-ttl-probe-9": row}) is valid
 
 
 def test_cost_map_schema_accepts_vertex_modality_and_context_tiers() -> None:

@@ -10,7 +10,7 @@ be of type Object`.
 Reference: https://docs.cohere.com/v2/reference/embed
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, cast
 
 if TYPE_CHECKING:
@@ -27,6 +27,7 @@ from litellm.llms.base_llm.embedding.transformation import BaseEmbeddingConfig
 from litellm.llms.bedrock.embed.cohere_transformation import (
     BedrockCohereEmbeddingConfig,
 )
+from litellm.llms.cohere.embed.transformation import sends_cohere_inputs
 from litellm.llms.cohere.embed.v1_transformation import CohereEmbeddingConfig
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import EmbeddingResponse
@@ -46,14 +47,19 @@ def _cohere_embed_body(response_json: object) -> dict[str, object]:
 
 
 def cohere_extra_body_params(
-    config: BaseEmbeddingConfig, input: Sequence[object], extra_body: Mapping[str, object]
+    config: BaseEmbeddingConfig,
+    endpoint_name: str,
+    input: Sequence[object],
+    extra_body: Mapping[str, object],
+    caller_fields: Iterable[str],
 ) -> Mapping[str, object]:
     """The ``extra_body`` ``input_type`` for a Cohere endpoint, passed as a param so the default is skipped while an
     explicit argument still wins. Image input keeps the ``image`` type the transform sets."""
     if not isinstance(config, SagemakerCohereEmbeddingConfig) or "input_type" not in extra_body:
         return {}
-    if any(
-        isinstance(item, str) and is_base64_encoded(item) for item in ([input] if isinstance(input, str) else input)
+    items: Final = (input,) if isinstance(input, str) else input
+    if not sends_cohere_inputs(endpoint_name, items, "sagemaker", caller_fields) and any(
+        isinstance(item, str) and is_base64_encoded(item) for item in items
     ):
         return {}
     return {"input_type": extra_body["input_type"]}
@@ -98,6 +104,17 @@ class SagemakerCohereEmbeddingConfig(BaseEmbeddingConfig):
         """
         Transform embedding request for Cohere models on SageMaker
         """
+        return self.transform_embedding_request_for_call(model, input, optional_params, headers, None, None)
+
+    def transform_embedding_request_for_call(
+        self,
+        model: str,
+        input: "AllEmbeddingInputValues",
+        optional_params: dict[str, object],  # mutable-ok: forwarded to BedrockCohereEmbeddingConfig.transform_request
+        headers: Mapping[str, object],
+        api_base: str | None,
+        extra_body: Mapping[str, object] | None,
+    ) -> dict[str, object]:  # mutable-ok: the SageMaker handler merges extra_body into the returned body
         if isinstance(input, str):
             input_list: list[str] = [input]
         elif isinstance(input, list):
@@ -112,6 +129,8 @@ class SagemakerCohereEmbeddingConfig(BaseEmbeddingConfig):
                 model=model,
                 input=input_list,
                 inference_params=optional_params,
+                custom_llm_provider="sagemaker",
+                extra_body_fields=tuple(extra_body or ()),
             )
         )
 

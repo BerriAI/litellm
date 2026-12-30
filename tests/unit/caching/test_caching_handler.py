@@ -30,6 +30,7 @@ from litellm.caching.caching_handler import (
     _should_defer_streaming_cache_hit_callbacks,
 )
 from litellm.caching import DualCache, InMemoryCache
+from litellm.caching.in_memory_cache import content_size_kb
 from litellm.caching.caching import LiteLLMCacheType
 from litellm.types.caching import CACHED_STREAM_EVENTS_KEY
 from litellm.types.utils import CallTypes
@@ -4643,6 +4644,22 @@ def test_stream_rebuilt_logprobs_are_cached_outside_the_response_an_older_proxy_
     )
     hit: Final = cache.get_cache(**request)
     assert [token["token"] for token in hit["choices"][0]["logprobs"]["content"]] == ["Yes"]
+
+
+def test_reply_whose_logprobs_pass_the_memory_limit_is_still_cached_without_them() -> None:
+    request: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}], "stream": True}
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    cache.add_cache(_stream_rebuilt_reply(), **request)
+    whole: Final = cache.cache.get_cache(cache.get_cache_key(**request))
+    without_logprobs: Final = {name: value for name, value in whole.items() if name != "litellm_stream_logprobs"}
+
+    small_cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    small_cache.cache = InMemoryCache(max_size_per_item=content_size_kb(without_logprobs), size_kb=content_size_kb)
+    small_cache.add_cache(_stream_rebuilt_reply(), **request)
+
+    hit: Final = small_cache.get_cache(**request)
+    assert hit["choices"][0]["message"]["content"] == "Yes"
+    assert hit["choices"][0]["logprobs"] is None
 
 
 def test_cached_reply_replayed_as_a_stream_keeps_its_logprobs(monkeypatch: pytest.MonkeyPatch) -> None:

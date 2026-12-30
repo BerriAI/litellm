@@ -3087,6 +3087,142 @@ def test_a_gpt_5_base_model_keeps_the_params_a_known_foundry_deployment_name_lis
     assert set(by_name) <= set(with_base_model)
 
 
+_KNOWN_NAMES: Final = ("model-router", "Phi-4")
+_GPT_5_BASE_MODELS: Final = ("azure_ai/gpt-5.6-terra", "azure_ai/gpt-chat-latest")
+_REASONING_BASE_MODELS: Final = (*_GPT_5_BASE_MODELS, "azure/o4-mini", "azure/o3")
+_BASE_MODEL_ONLY_REQUESTS: Final = (
+    *(
+        MappingProxyType({"reasoning_effort": level})
+        for level in ("none", "minimal", "low", "medium", "high", "xhigh")
+    ),
+    MappingProxyType({"verbosity": "low"}),
+)
+
+
+@pytest.mark.parametrize("model", _KNOWN_NAMES)
+@pytest.mark.parametrize("base_model", _REASONING_BASE_MODELS)
+@pytest.mark.parametrize("request_params", _BASE_MODEL_ONLY_REQUESTS)
+def test_a_known_foundry_deployment_name_never_silently_drops_what_its_base_model_offers(
+    local_model_cost_map: None,
+    model: str,
+    base_model: str,
+    request_params: MappingProxyType[str, object],
+) -> None:
+    strict: Final = _foundry_outcome(model, base_model, request_params, drop_params=False)
+    lenient: Final = _foundry_outcome(model, base_model, request_params, drop_params=True)
+
+    assert isinstance(lenient, dict)
+    if isinstance(strict, str):
+        assert not request_params.keys() & lenient.keys()
+    else:
+        assert request_params.items() <= strict.items()
+        assert request_params.items() <= lenient.items()
+
+
+@pytest.mark.parametrize("model", _KNOWN_NAMES)
+@pytest.mark.parametrize(
+    ("base_model", "request_params"),
+    [
+        ("azure_ai/gpt-5.6-terra", MappingProxyType({"reasoning_effort": "none"})),
+        ("azure_ai/gpt-5.6-terra", MappingProxyType({"verbosity": "low"})),
+        ("azure_ai/gpt-chat-latest", MappingProxyType({"reasoning_effort": "medium"})),
+        ("azure_ai/gpt-chat-latest", MappingProxyType({"verbosity": "low"})),
+        ("azure/o4-mini", MappingProxyType({"reasoning_effort": "none"})),
+    ],
+)
+def test_a_known_foundry_deployment_name_refuses_the_base_model_params_its_request_does_not_carry(
+    local_model_cost_map: None, model: str, base_model: str, request_params: MappingProxyType[str, object]
+) -> None:
+    declared_levels: Final = litellm.model_cost.get(base_model, {}).get("reasoning_effort_levels") or ()
+    refused: Final = _foundry_outcome(model, base_model, request_params, drop_params=False)
+    dropped: Final = _foundry_outcome(model, base_model, request_params, drop_params=True)
+
+    if request_params.get("reasoning_effort") in declared_levels:
+        assert isinstance(refused, dict) and request_params.items() <= refused.items()
+    else:
+        assert isinstance(refused, str)
+        assert isinstance(dropped, dict) and not request_params.keys() & dropped.keys()
+
+
+@pytest.mark.parametrize("model", ("my-o4-mini", "model_router/my-router"))
+@pytest.mark.parametrize("base_model", ("azure/o4-mini", "azure/o3"))
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_a_custom_named_foundry_deployment_never_silently_drops_the_effort_its_o_series_base_model_offers(
+    local_model_cost_map: None, model: str, base_model: str, drop_params: bool
+) -> None:
+    outcome: Final = _foundry_outcome(model, base_model, MappingProxyType({"reasoning_effort": "high"}), drop_params)
+
+    if drop_params:
+        assert isinstance(outcome, dict) and "reasoning_effort" not in outcome
+    else:
+        assert isinstance(outcome, str)
+
+
+@pytest.mark.parametrize(
+    ("model", "base_model", "request_params"),
+    [
+        ("gpt-chat-latest", "azure_ai/gpt-5.5", MappingProxyType({"top_p": 0.5})),
+        ("gpt-chat-latest", "azure_ai/gpt-5.5", MappingProxyType({"logprobs": True})),
+        ("gpt-5.5", "azure_ai/Phi-4", MappingProxyType({"frequency_penalty": 0.1})),
+    ],
+)
+def test_a_known_gpt_5_foundry_deployment_name_refuses_what_only_its_base_model_offers(
+    local_model_cost_map: None, model: str, base_model: str, request_params: MappingProxyType[str, object]
+) -> None:
+    without_base_model: Final = _foundry_outcome(model, None, request_params, drop_params=False)
+    refused: Final = _foundry_outcome(model, base_model, request_params, drop_params=False)
+    dropped: Final = _foundry_outcome(model, base_model, request_params, drop_params=True)
+
+    assert isinstance(without_base_model, str)
+    assert isinstance(refused, str)
+    assert isinstance(dropped, dict) and not request_params.keys() & dropped.keys()
+
+
+def test_a_known_gpt_5_foundry_deployment_name_still_takes_tool_choice_from_a_base_model_that_supports_it(
+    local_model_cost_map: None,
+) -> None:
+    params: Final = litellm.get_optional_params(
+        model="gpt-5.5-2026-04-24",
+        custom_llm_provider="azure_ai",
+        base_model="azure_ai/DeepSeek-V4-Flash-0731",
+        tools=[_GET_WEATHER_TOOL],
+        tool_choice="required",
+    )
+
+    assert params["tool_choice"] == "required"
+
+
+@pytest.mark.parametrize("model", _KNOWN_NAMES)
+@pytest.mark.parametrize("base_model", _GPT_5_BASE_MODELS)
+@pytest.mark.parametrize("request_params", _BASE_MODEL_ONLY_REQUESTS)
+def test_allowed_openai_params_still_sends_a_gpt_5_param_to_a_known_foundry_deployment_name(
+    local_model_cost_map: None, model: str, base_model: str, request_params: MappingProxyType[str, object]
+) -> None:
+    params: Final = litellm.get_optional_params(
+        model=model,
+        custom_llm_provider="azure_ai",
+        base_model=base_model,
+        allowed_openai_params=list(request_params),
+        **request_params,
+    )
+
+    assert request_params.items() <= params.items()
+
+
+def test_model_router_still_takes_tool_choice_from_a_gpt_5_base_model_that_supports_it(
+    local_model_cost_map: None,
+) -> None:
+    params: Final = litellm.get_optional_params(
+        model="model-router",
+        custom_llm_provider="azure_ai",
+        base_model="azure_ai/gpt-chat-latest",
+        tools=[_GET_WEATHER_TOOL],
+        tool_choice="required",
+    )
+
+    assert params["tool_choice"] == "required"
+
+
 _GET_TIME_TOOL: Final = {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}
 
 

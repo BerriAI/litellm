@@ -12605,6 +12605,9 @@
         },
         "realmlabs": {
           "description": "RealmGuard 按您的 Realm Labs 策略检查每条提示词和回复，并拦截或脱敏不允许的内容。"
+        },
+        "trendai": {
+          "description": "TrendAI Vision One AI Guard。扫描每一条提示词和响应的消息文本中的提示词攻击、有害内容和敏感数据，并按照您的 Vision One 策略进行脱敏或拦截。"
         }
       },
       "subcategories": {
@@ -19351,6 +19354,7 @@
     },
     "addModelModes": {
       "chat": "对话 - /chat/completions",
+      "interactions": "交互 - /v1beta/interactions",
       "completion": "文本补全 - /completions",
       "embedding": "向量嵌入 - /embeddings",
       "audioSpeech": "语音合成 - /audio/speech",

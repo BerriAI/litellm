@@ -280,3 +280,148 @@ def test_azure_entra_credentials_never_reach_the_bridged_responses_request_body(
         "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
         **expected_extra,
     }, body
+
+
+@pytest.mark.parametrize(
+    ("chat_params", "expected"),
+    [
+        pytest.param({"extra_body": {"verbosity": "low"}}, {"text": {"verbosity": "low"}}, id="verbosity"),
+        pytest.param(
+            {"verbosity": "high", "extra_body": {"verbosity": "low"}},
+            {"text": {"verbosity": "low"}},
+            id="verbosity_beside_a_top_level_one",
+        ),
+        pytest.param(
+            {"extra_body": {"verbosity": "low", "access_programs": {"cyber": "standard"}}},
+            {"text": {"verbosity": "low"}, "access_programs": {"cyber": "standard"}},
+            id="verbosity_beside_an_unknown_field",
+        ),
+        pytest.param(
+            {"extra_body": {"verbosity": "low", "text": {"format": {"type": "text"}}}},
+            {"text": {"verbosity": "low", "format": {"type": "text"}}},
+            id="verbosity_before_text",
+        ),
+        pytest.param(
+            {"extra_body": {"text": {"format": {"type": "text"}}, "verbosity": "low"}},
+            {"text": {"verbosity": "low", "format": {"type": "text"}}},
+            id="verbosity_after_text",
+        ),
+        pytest.param(
+            {"verbosity": "low", "extra_body": {"text": {"format": {"type": "text"}}}},
+            {"text": {"verbosity": "low", "format": {"type": "text"}}},
+            id="top_level_verbosity_beside_nested_text",
+        ),
+        pytest.param({"extra_body": {"max_tokens": 900}}, {"max_output_tokens": 900}, id="max_tokens"),
+        pytest.param(
+            {"extra_body": {"max_completion_tokens": 900}}, {"max_output_tokens": 900}, id="max_completion_tokens"
+        ),
+        pytest.param(
+            {
+                "response_format": {"type": "json_object"},
+                "messages": [{"role": "user", "content": "json"}],
+                "extra_body": {"verbosity": "low"},
+            },
+            {"text": {"verbosity": "low", "format": {"type": "json_object"}}},
+            id="verbosity_beside_a_response_format",
+        ),
+    ],
+)
+@respx.mock
+def test_chat_params_in_extra_body_reach_the_bridged_responses_request_under_their_responses_names(
+    chat_params: dict[str, object], expected: dict[str, object]
+) -> None:
+    route: Final = respx.post(url__regex=r"https://example\.openai\.azure\.com/.*responses.*").mock(
+        return_value=httpx.Response(200, json=_AZURE_RESPONSES_REPLY)
+    )
+
+    litellm.completion(
+        **{
+            "model": "azure/responses/gpt-5.4-mini",
+            "messages": [{"role": "user", "content": "hi"}],
+            "api_base": "https://example.openai.azure.com",
+            "api_version": "2025-04-01-preview",
+            "api_key": "<API_KEY>",
+            **chat_params,
+        }
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert {key: value for key, value in body.items() if key not in ("model", "input")} == expected
+
+
+_MESSAGES_FIELDS_WITHOUT_RESPONSES_EQUIVALENT: Final = {
+    "top_k": 5,
+    "cache_control": {"type": "ephemeral"},
+    "speed": "standard",
+    "server_timeout_minutes": 5,
+}
+
+
+@pytest.mark.parametrize(
+    ("model", "request_fields"),
+    [
+        pytest.param("azure/responses/gpt-5.4-mini", {}, id="responses_deployment"),
+        pytest.param(
+            "azure/gpt-5.4-mini",
+            {
+                "thinking": {"type": "enabled", "budget_tokens": 1024},
+                "tools": [{"name": "get_weather", "input_schema": {"type": "object", "properties": {}}}],
+            },
+            id="chat_deployment_bridged_for_reasoning_with_tools",
+        ),
+    ],
+)
+@respx.mock
+async def test_messages_fields_without_a_responses_equivalent_stay_out_of_the_bridged_request(
+    model: str, request_fields: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx.post(url__regex=r"https://example\.openai\.azure\.com/.*responses.*").mock(
+        return_value=httpx.Response(200, json=_AZURE_RESPONSES_REPLY)
+    )
+
+    async def sent_body(fields: dict[str, object]) -> dict[str, object]:
+        await litellm.anthropic.messages.acreate(
+            model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=2000,
+            api_base="https://example.openai.azure.com",
+            api_version="2025-04-01-preview",
+            api_key="<API_KEY>",
+            extra_body={"access_programs": {"cyber": "standard"}},
+            **fields,
+        )
+        return json.loads(route.calls.last.request.content)
+
+    plain: Final = await sent_body(request_fields)
+    assert plain["access_programs"] == {"cyber": "standard"}
+    assert await sent_body({**request_fields, **_MESSAGES_FIELDS_WITHOUT_RESPONSES_EQUIVALENT}) == plain
+    assert await sent_body({**request_fields, "inference_geo": "us"}) == {**plain, "inference_geo": "us"}
+
+
+@respx.mock
+async def test_messages_fields_still_reach_a_chat_completions_deployment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx.post("https://vllm.example.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "qwen",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+    await litellm.anthropic.messages.acreate(
+        model="hosted_vllm/qwen",
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=100,
+        api_base="https://vllm.example.com/v1",
+        top_k=5,
+    )
+
+    assert json.loads(route.calls.last.request.content)["top_k"] == 5

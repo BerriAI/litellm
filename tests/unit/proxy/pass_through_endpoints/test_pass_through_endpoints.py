@@ -12810,6 +12810,35 @@ async def test_pass_through_request_wires_team_callbacks():
     assert ("langfuse_public_key", "pk_test") in logging_obj._trusted_callback_vars
 
 
+_LANGSMITH_LOGGING: Final = {
+    "callback_name": "langsmith",
+    "callback_type": "success",
+    "callback_vars": {"langsmith_api_key": "ls_test"},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("logging_metadata", "langsmith_api_key"),
+    [
+        pytest.param({}, None, id="no-callbacks-of-its-own"),
+        pytest.param({"logging": [_LANGSMITH_LOGGING]}, "ls_test", id="own-callback"),
+        pytest.param({"logging": 5}, None, id="callbacks-fail-to-load"),
+    ],
+)
+async def test_pass_through_request_honors_the_key_disabled_callbacks(
+    logging_metadata: dict[str, object], langsmith_api_key: str | None
+) -> None:
+    status_code, logging_obj = await _drive_passthrough_request_and_capture_logging(
+        UserAPIKeyAuth(api_key="test-key", metadata={**logging_metadata, "litellm_disabled_callbacks": ["Langfuse"]})
+    )
+
+    assert status_code == 200
+    assert logging_obj is not None
+    assert logging_obj.standard_callback_dynamic_params.get("litellm_disabled_callbacks") == ["langfuse"]
+    assert logging_obj.standard_callback_dynamic_params.get("langsmith_api_key") == langsmith_api_key
+
+
 @pytest.mark.asyncio
 async def test_pass_through_request_survives_malformed_team_logging_metadata():
     """LIT-5152 fail-open: a malformed team ``logging`` value (here a non-iterable)

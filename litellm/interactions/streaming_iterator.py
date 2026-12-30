@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
     stream_cost_injection_requested,
 )
+from litellm.litellm_core_utils.litellm_logging import COMPLETED_INTERACTION_EVENT_TYPES
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_base
 from litellm.litellm_core_utils.thread_pool_executor import executor
@@ -45,6 +46,7 @@ _INTERACTIONS_STREAMING_CHUNK_ADAPTER: Final = TypeAdapter(
     object, config=ConfigDict(strict=True, hide_input_in_errors=True)
 )
 _OPAQUE_LITELLM_PARAMS: Final = TypeAdapter(object)
+_DELTA_EVENT_TYPES: Final = frozenset({"step.delta", "content.delta"})
 
 
 class _SupportsGet(Protocol):
@@ -130,7 +132,7 @@ class BaseInteractionsAPIStreamingIterator:
                 self._remember_streamed_audio(streaming_response)
                 if streaming_response and (
                     getattr(streaming_response, "status", None) == "completed"
-                    or getattr(streaming_response, "event_type", None) == "interaction.completed"
+                    or getattr(streaming_response, "event_type", None) in COMPLETED_INTERACTION_EVENT_TYPES
                 ):
                     self.completed_response = streaming_response
                     self._handle_logging_completed_response()
@@ -146,7 +148,7 @@ class BaseInteractionsAPIStreamingIterator:
 
     def _remember_streamed_audio(self, event: InteractionsAPIStreamingResponse) -> None:
         delta: Final = event.delta
-        if event.event_type == "step.delta" and delta is not None and delta.get("type") == "audio":
+        if event.event_type in _DELTA_EVENT_TYPES and delta is not None and delta.get("type") == "audio":
             self._audio_steps = self._audio_steps | {event.index}
 
     def _completed_response_for_logging(self) -> InteractionsAPIStreamingResponse | None:
@@ -168,7 +170,7 @@ class BaseInteractionsAPIStreamingIterator:
         ``include_cost_in_streaming_usage`` or its request header reads litellm's bill for the call on the
         terminal event's ``usage.cost``, priced the way the spend row is.
         """
-        nested: Final = event.event_type == "interaction.completed" and event.interaction is not None
+        nested: Final = event.event_type in COMPLETED_INTERACTION_EVENT_TYPES and event.interaction is not None
         usage: Final = event.interaction.get("usage") if nested and event.interaction is not None else event.usage
         if not isinstance(usage, Mapping):
             return event

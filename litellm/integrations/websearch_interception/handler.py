@@ -8,6 +8,7 @@ server-side using litellm router's search tools.
 
 import asyncio
 import math
+import sys
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -107,7 +108,7 @@ from litellm.types.utils import (
     LlmProviders,
     StandardLoggingUserAPIKeyMetadata,
 )
-from litellm.utils import ProviderConfigManager
+from litellm.utils import ProviderConfigManager, supports_function_calling
 
 if TYPE_CHECKING:
     from aiohttp import ClientSession
@@ -587,14 +588,30 @@ def _tool_choice_leaves_room_for_a_search(tool_choice: object) -> bool:
 
 
 def _request_rules_out_an_added_search(kwargs: Mapping[str, object]) -> bool:
-    drops_the_options: Final = drops_unsupported_params(
-        kwargs.get("drop_params")
-    ) or _deployment_drops_web_search_options(kwargs)
-    return (
-        bool(kwargs.get("stream"))
-        or drops_the_options
-        or not _tool_choice_leaves_room_for_a_search(kwargs.get("tool_choice"))
+    return _deployment_drops_web_search_options(kwargs) or not _tool_choice_leaves_room_for_a_search(
+        kwargs.get("tool_choice")
     )
+
+
+def _streams_or_drops_unsupported_params(kwargs: Mapping[str, object]) -> bool:
+    return bool(kwargs.get("stream")) or drops_unsupported_params(kwargs.get("drop_params"))
+
+
+def _model_can_call_the_search_tool(kwargs: Mapping[str, object], model: str, custom_llm_provider: str) -> bool:
+    model_info: Final = str_keyed_mapping(kwargs.get("model_info"))
+    deployment_base_model: Final = model_info.get("base_model") if model_info is not None else None
+    cost_map_model: Final = _optional_str(kwargs.get("base_model")) or _optional_str(deployment_base_model) or model
+    return _model_accepts_param("tools", kwargs, model, custom_llm_provider) and supports_function_calling(
+        cost_map_model, custom_llm_provider
+    )
+
+
+def _proxy_llm_router() -> "Router | None":
+    if "litellm.proxy.proxy_server" not in sys.modules:
+        return None
+    from litellm.proxy.proxy_server import llm_router
+
+    return llm_router
 
 
 def _needs_interception_to_search_through_web_search_options(
@@ -611,6 +628,10 @@ def _needs_interception_to_search_through_web_search_options(
         kwargs.get("web_search_options") is None
         or model is None
         or custom_llm_provider in _PROVIDERS_VERIFIED_TO_SEARCH_THROUGH_WEB_SEARCH_OPTIONS
+    ):
+        return False
+    if _streams_or_drops_unsupported_params(kwargs) and not _model_can_call_the_search_tool(
+        kwargs, model, custom_llm_provider
     ):
         return False
     return _is_bedrock_invoke_claude(model, custom_llm_provider) or not _model_accepts_param(
@@ -653,6 +674,19 @@ def _with_web_search_options_as_a_web_search_tool(
     }
 
 
+def _uses_native_messages_streaming(
+    model: str,
+    kwargs: Mapping[str, object],
+    call_type: CallTypes | None,
+    custom_llm_provider: str,
+) -> bool:
+    if call_type != CallTypes.anthropic_messages:
+        return False
+    from litellm.llms.anthropic.messages.native.handler import serves_messages_natively
+
+    return serves_messages_natively(model, {**kwargs, "custom_llm_provider": custom_llm_provider})
+
+
 class WebSearchInterceptionLogger(CustomLogger):
     """
     CustomLogger that intercepts WebSearch tool calls for models that don't
@@ -666,6 +700,7 @@ class WebSearchInterceptionLogger(CustomLogger):
     """
 
     wants_chat_completion_hooks_on_bridged_chat: ClassVar[bool] = True
+    server_fulfilled_tool_names: ClassVar[frozenset[str]] = frozenset({LITELLM_WEB_SEARCH_TOOL_NAME})
 
     def __init__(
         self,
@@ -963,7 +998,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         tools: Final[Sequence[dict[str, object]] | None] = kwargs.get("tools")
         if call_type == CallTypes.acompletion and (
             _searches_through_web_search_options_on_the_responses_api(kwargs, tools or (), custom_llm_provider)
-            or _needs_interception_to_search_through_web_search_options(kwargs, custom_llm_provider)
+            or await self._adds_a_search_for_web_search_options(kwargs, custom_llm_provider)
         ):
             return await self.async_pre_call_deployment_hook(
                 dict(_with_web_search_options_as_a_web_search_tool(kwargs, tools or ())), call_type
@@ -1015,11 +1050,39 @@ class WebSearchInterceptionLogger(CustomLogger):
             converted_request if call_type == CallTypes.acompletion else self._with_max_agentic_loops(converted_request)
         )
 
-        if kwargs.get("stream"):
+        if kwargs.get("stream") and not _uses_native_messages_streaming(
+            model=call_kwargs_view["model"],
+            kwargs=converted_kwargs,
+            call_type=call_type,
+            custom_llm_provider=custom_llm_provider,
+        ):
             verbose_logger.debug("WebSearchInterception: deployment hook converting stream=True to stream=False")
             return as_converted_stream(converted_kwargs, WEBSEARCH_INTERCEPTION_PREFIX)
 
         return converted_kwargs
+
+    async def _adds_a_search_for_web_search_options(
+        self, kwargs: Mapping[str, object], custom_llm_provider: str
+    ) -> bool:
+        if not _needs_interception_to_search_through_web_search_options(kwargs, custom_llm_provider):
+            return False
+        return not _streams_or_drops_unsupported_params(kwargs) or await self._caller_may_use_the_search_tool(kwargs)
+
+    async def _caller_may_use_the_search_tool(self, kwargs: Mapping[str, object]) -> bool:
+        from litellm.proxy._types import ProxyException
+
+        search_tool: Final = self._select_search_tool_from_router(llm_router=_proxy_llm_router())
+        registered_search_provider: Final = (
+            None if search_tool is None else (search_tool.get("litellm_params", {}) or {}).get("search_provider")
+        )
+        try:
+            if search_tool is not None:
+                await self._authorize_search_tool(search_tool=search_tool, kwargs=kwargs)
+            if not registered_search_provider:
+                self._authorize_unregistered_search_fallback(kwargs=kwargs)
+        except ProxyException:
+            return False
+        return True
 
     def _convert_responses_tools(
         self, kwargs: Mapping[str, object], tools: Sequence[dict[str, object]]
@@ -1202,8 +1265,12 @@ class WebSearchInterceptionLogger(CustomLogger):
         if "tool_choice" in kwargs:
             kwargs["tool_choice"] = self._sync_forced_tool_choice(kwargs.get("tool_choice"), converted_tools)
 
-        # Also convert here for direct callers that bypass the deployment hook.
-        if kwargs.get("stream"):
+        if kwargs.get("stream") and not _uses_native_messages_streaming(
+            model=model,
+            kwargs=kwargs,  # pyright: ignore[reportUnknownArgumentType]  # async_pre_request_hook receives untyped dict kwargs
+            call_type=CallTypes.anthropic_messages,
+            custom_llm_provider=custom_llm_provider,
+        ):
             verbose_logger.debug("WebSearchInterception: Converting stream=True to stream=False")
             kwargs["stream"] = False
             kwargs[WEBSEARCH_CONVERTED_STREAM_KEY] = True
@@ -1477,7 +1544,7 @@ class WebSearchInterceptionLogger(CustomLogger):
 
     async def async_build_agentic_loop_plan(
         self,
-        tools: dict,
+        tools: dict[str, Any],
         model: str,
         messages: list[dict],
         response: object,
@@ -1570,7 +1637,18 @@ class WebSearchInterceptionLogger(CustomLogger):
         native_blocks: Final = metadata_view["websearch_native_blocks"]
         if not native_blocks:
             return response
-        return self._inject_native_blocks(response, native_blocks)
+        if isinstance(response, AsyncIterator):
+            from litellm.llms.anthropic.messages.native.agentic_streaming_iterator import (
+                prepend_blocks_to_anthropic_stream,
+            )
+
+            async_stream: Final[AsyncIterator[object]] = response  # pyright: ignore[reportUnknownVariableType]  # AsyncIterator element type is narrowed at runtime in prepend_blocks_to_anthropic_stream
+            return prepend_blocks_to_anthropic_stream(async_stream, native_blocks)
+        return self._inject_native_blocks(
+            response,
+            native_blocks,
+            append=bool(plan.terminate and kwargs.get("stream")),
+        )
 
     @staticmethod
     def _build_native_result_blocks(
@@ -1614,17 +1692,28 @@ class WebSearchInterceptionLogger(CustomLogger):
         )
 
     @staticmethod
-    def _inject_native_blocks(response: _ResponseT, native_blocks: Sequence[Mapping[str, object]]) -> _ResponseT:
-        """Prepend native blocks to response content, dict or object form."""
+    def _inject_native_blocks(
+        response: _ResponseT,
+        native_blocks: Sequence[Mapping[str, object]],
+        *,
+        append: bool = False,
+    ) -> _ResponseT:
+        """Inject native blocks into response content, dict or object form."""
         if not native_blocks:
             return response
         if isinstance(response, dict):
             existing = response.get(_RESPONSE_CONTENT_FIELD) or []
-            response[_RESPONSE_CONTENT_FIELD] = list(native_blocks) + list(existing)
+            response[_RESPONSE_CONTENT_FIELD] = (
+                list(existing) + list(native_blocks) if append else list(native_blocks) + list(existing)  # pyright: ignore[reportUnknownArgumentType]  # untyped response content list
+            )
             return response
         existing = getattr(response, _RESPONSE_CONTENT_FIELD, None) or []
         try:
-            setattr(response, _RESPONSE_CONTENT_FIELD, list(native_blocks) + list(existing))
+            setattr(
+                response,
+                _RESPONSE_CONTENT_FIELD,
+                list(existing) + list(native_blocks) if append else list(native_blocks) + list(existing),  # pyright: ignore[reportUnknownArgumentType]  # untyped response content list
+            )
         except (AttributeError, TypeError):
             # Object refused write — fall through and leave the response
             # untouched rather than crash the request.

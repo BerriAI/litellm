@@ -12,6 +12,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Callable, Container, Coroutine, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
@@ -23,6 +24,8 @@ from pytest_socket import enable_socket, socket_allow_hosts
 
 if TYPE_CHECKING:
     from unittest.mock import MagicMock
+
+    from prometheus_client.samples import Sample
 
     from litellm.caching.redis_cache import RedisCache
 
@@ -653,6 +656,38 @@ def declare_mid_conversation_system(monkeypatch: pytest.MonkeyPatch) -> Callable
     return declare
 
 
+BEDROCK_TTL_PROBE: Final = "anthropic.claude-ttl-probe-9"
+ONE_HOUR_CACHE_WRITE_PRICE: Final = MappingProxyType({"cache_creation_input_token_cost_above_1hr": 6e-06})
+REGIONAL_ROW_TTL_VERDICTS: Final = (
+    pytest.param(
+        {f"us.{BEDROCK_TTL_PROBE}": {"bedrock_supports_prompt_cache_ttl": True}},
+        True,
+        id="regional-flag-on-without-a-base-row",
+    ),
+    pytest.param(
+        {
+            f"us.{BEDROCK_TTL_PROBE}": {"bedrock_supports_prompt_cache_ttl": False},
+            BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE,
+        },
+        False,
+        id="regional-flag-off-over-the-base-hour-price",
+    ),
+    pytest.param({f"us.{BEDROCK_TTL_PROBE}": ONE_HOUR_CACHE_WRITE_PRICE}, True, id="regional-hour-price-alone"),
+)
+
+
+@pytest.fixture
+def map_bedrock_rows(monkeypatch: pytest.MonkeyPatch) -> Callable[[Mapping[str, Mapping[str, object]]], None]:
+    def write(rows: Mapping[str, Mapping[str, object]]) -> None:
+        for model_cost_key, fields in rows.items():
+            monkeypatch.setitem(
+                litellm.model_cost, model_cost_key, {"litellm_provider": "bedrock", "mode": "chat", **fields}
+            )
+        litellm.get_model_info.cache_clear()
+
+    return write
+
+
 NativeStructuredOutputKey: TypeAlias = Literal["legacy", "bedrock", "default"] | None
 
 
@@ -754,6 +789,60 @@ def fake_provider_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 async def drained_logging_worker() -> None:
     await asyncio.wait_for(GLOBAL_LOGGING_WORKER.clear_queue(), timeout=10)
+
+
+@pytest.fixture
+def isolated_prometheus_registry() -> Iterator[None]:
+    from prometheus_client import REGISTRY
+
+    registered: Final = tuple(REGISTRY._collector_to_names)
+    for collector in registered:
+        REGISTRY.unregister(collector)
+    yield
+    for collector in tuple(REGISTRY._collector_to_names):
+        REGISTRY.unregister(collector)
+    for collector in registered:
+        REGISTRY.register(collector)
+
+
+@pytest.fixture
+def proxy_server_imported() -> None:
+    """
+    Imports ``litellm.proxy.proxy_server`` before the test. PrometheusLogger's first success in a process imports it
+    inside the logged callback, which can then run past the logging worker's per-callback time limit and be
+    cancelled before it writes the deployment metrics.
+    """
+    import litellm.proxy.proxy_server  # noqa: F401  # imported for its import cost only
+
+
+@pytest.fixture
+def deployment_state_samples() -> Callable[[str], list["Sample"]]:
+    from prometheus_client import REGISTRY
+
+    def read(model_id: str) -> list["Sample"]:
+        families: Final = (family for family in REGISTRY.collect() if family.name == "litellm_deployment_state")
+        samples: Final = chain.from_iterable(family.samples for family in families)
+        return [sample for sample in samples if sample.labels["model_id"] == model_id]
+
+    return read
+
+
+@pytest.fixture
+def deployment_state_values(deployment_state_samples: Callable[[str], list["Sample"]]) -> Callable[[str], list[float]]:
+    def read(model_id: str) -> list[float]:
+        return sorted(sample.value for sample in deployment_state_samples(model_id))
+
+    return read
+
+
+@pytest.fixture
+def deployment_states_by_name(
+    deployment_state_samples: Callable[[str], list["Sample"]],
+) -> Callable[[str], dict[str, float]]:
+    def read(model_id: str) -> dict[str, float]:
+        return {sample.labels["litellm_model_name"]: sample.value for sample in deployment_state_samples(model_id)}
+
+    return read
 
 
 def pytest_sessionfinish() -> None:

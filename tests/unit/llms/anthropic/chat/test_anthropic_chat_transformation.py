@@ -1692,8 +1692,6 @@ def test_tool_search_usage_tracking():
     assert usage.server_tool_use.tool_search_requests == 2
 
 
-
-
 def test_defer_loading_preserved_in_transformation():
     """Test that defer_loading parameter is preserved when transforming tools"""
     config = AnthropicConfig()
@@ -2630,7 +2628,12 @@ def test_anthropic_chat_request_drop_params_on_a_registered_model_name_prefers_t
     monkeypatch.setitem(
         litellm.model_cost,
         "claude-house-opus",
-        {"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06, "litellm_provider": "anthropic", "mode": "chat"},
+        {
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_token": 2e-06,
+            "litellm_provider": "anthropic",
+            "mode": "chat",
+        },
     )
 
     result: Final = AnthropicConfig().transform_request(
@@ -2752,6 +2755,7 @@ _PRICES_ONLY_ROW: Final = {
     "litellm_provider": "anthropic",
     "mode": "chat",
 }
+_EFFORT_TEST_FORMAT: Final = {"type": "json_schema", "schema": {"type": "object", "properties": {}}}
 
 
 @pytest.mark.parametrize(
@@ -2787,6 +2791,74 @@ def test_anthropic_chat_request_keeps_an_effort_level_the_name_supports_over_a_n
     )
 
     assert result.get("output_config") == {"effort": "xhigh"}
+
+
+@pytest.mark.parametrize(
+    ("model", "litellm_params"),
+    [
+        pytest.param("deepseek-chat", {"drop_params": True}, id="name_listed_for_another_provider"),
+        pytest.param("glm-latest", {"drop_params": True}, id="alias_listed_for_another_provider"),
+        pytest.param("kimi-latest", {"drop_params": True}, id="second_alias_listed_for_another_provider"),
+        pytest.param(
+            "house-alias", {"drop_params": True, "base_model": "deepseek-chat"}, id="base_model_listed_elsewhere"
+        ),
+        pytest.param(
+            "house-alias", {"drop_params": True, "base_model": "kimi-latest"}, id="base_model_is_an_alias_listed_elsewhere"
+        ),
+        pytest.param(
+            "house-alias", {"drop_params": True, "base_model": "zai.glm-5"}, id="base_model_listed_for_bedrock"
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("output_config", "expected"),
+    [
+        pytest.param({"effort": "low"}, {"effort": "low"}, id="accepted_level_is_sent"),
+        pytest.param(
+            {"effort": "low", "format": _EFFORT_TEST_FORMAT},
+            {"effort": "low", "format": _EFFORT_TEST_FORMAT},
+            id="accepted_level_is_sent_with_format",
+        ),
+        pytest.param({"effort": "xhigh"}, None, id="rejected_level_is_dropped"),
+        pytest.param(
+            {"effort": "xhigh", "format": _EFFORT_TEST_FORMAT},
+            {"format": _EFFORT_TEST_FORMAT},
+            id="rejected_level_is_dropped_keeping_format",
+        ),
+    ],
+)
+def test_anthropic_chat_request_drop_params_keeps_an_accepted_effort_on_a_name_listed_for_another_provider(
+    model: str,
+    litellm_params: dict[str, object],
+    output_config: dict[str, object],
+    expected: dict[str, object] | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    result: Final = AnthropicConfig().transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": output_config},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert result.get("output_config") == expected
+
+
+def test_anthropic_chat_request_global_drop_params_still_drops_effort_on_a_name_listed_for_another_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    result: Final = AnthropicConfig().transform_request(
+        model="deepseek-chat",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": "low"}},
+        litellm_params={"drop_params": True},
+        headers={},
+    )
+
+    assert "output_config" not in result
 
 
 @pytest.mark.parametrize(
@@ -2891,9 +2963,7 @@ def test_anthropic_chat_request_drop_params_keeps_an_effort_the_deployment_model
     "litellm_params",
     [
         pytest.param({"model_info": {"supports_xhigh_reasoning_effort": False}}, id="no_drop_params"),
-        pytest.param(
-            {"drop_params": True, "model_info": {"supports_xhigh_reasoning_effort": False}}, id="drop_params"
-        ),
+        pytest.param({"drop_params": True, "model_info": {"supports_xhigh_reasoning_effort": False}}, id="drop_params"),
     ],
 )
 def test_anthropic_chat_request_on_a_shipped_name_keeps_a_level_its_call_model_info_disables(

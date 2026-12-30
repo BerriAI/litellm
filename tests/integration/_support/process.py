@@ -32,7 +32,7 @@ from pydantic import TypeAdapter
 from litellm.proxy.db.connection_budget import MIN_CONNECTION_LIMIT, ConnectionBudget, rust_writer_reserve
 from tests.integration._support.budget import import_seconds, readiness_for, readiness_seconds
 from tests.integration._support.client import GATEWAY_LIMITS, Gateway, gateway_from_environment
-from tests.integration._support.database import scratch_database
+from tests.integration._support.database import SCHEMA_TEMPLATE_VARIABLE, scratch_database
 from tests.integration._support.ports import allocate_port
 from tests.integration._support.redis_process import owned_redis
 from tests.integration._support.workers import gateway_profile, replica_urls
@@ -74,8 +74,13 @@ def boots_private_state(
 
 
 @contextmanager
-def private_state(directory: Path, inherited: Mapping[str, str]) -> Iterator[PrivateState]:
-    with scratch_database("owned") as database, owned_redis(directory, inherited=inherited) as cache:
+def private_state(
+    directory: Path, inherited: Mapping[str, str], *, template: str | None = None
+) -> Iterator[PrivateState]:
+    with (
+        scratch_database("owned", template=template) as database,
+        owned_redis(directory, inherited=inherited) as cache,
+    ):
         replica: Final = replica_urls(database, inherited) if gateway_profile(inherited).replica else None
         yield PrivateState(
             database,
@@ -89,9 +94,16 @@ def private_state(directory: Path, inherited: Mapping[str, str]) -> Iterator[Pri
                     ),
                     "REDIS_HOST": cache.host,
                     "REDIS_PORT": str(cache.port),
+                    **({} if template is None else {"DISABLE_SCHEMA_UPDATE": "true"}),
                 }
             ),
         )
+
+
+def pushed_schema_template(database_setup: tuple[str, ...], inherited: Mapping[str, str]) -> str | None:
+    if database_setup != DB_PUSH or gateway_profile(inherited).replica:
+        return None
+    return inherited.get(SCHEMA_TEMPLATE_VARIABLE) or None
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,11 +120,16 @@ def owned_environment(
     state: OwnedState | None,
     inherited: Mapping[str, str],
     private: PrivateStateFactory = private_state,
+    template: str | None = None,
 ) -> Iterator[OwnedEnvironment]:
     if not boots_private_state(state, overrides, remove_environment, inherited):
         yield OwnedEnvironment(overrides, None)
         return
-    with private(directory, inherited) as booted:
+    with (
+        private(directory, inherited)
+        if template is None
+        else private_state(directory, inherited, template=template) as booted
+    ):
         kept: Final = {name: value for name, value in booted.environment.items() if name not in remove_environment}
         yield OwnedEnvironment(MappingProxyType({**kept, **overrides}), booted.database_url)
 
@@ -413,6 +430,11 @@ def stop_process_group(process: subprocess.Popen[bytes] | subprocess.Popen[str],
     except subprocess.TimeoutExpired:
         signal_group(process.pid, signal.SIGKILL)
         process.wait(timeout=grace_seconds)
+
+
+def kill_run(process: subprocess.Popen[bytes] | subprocess.Popen[str]) -> None:
+    signal_group(process.pid, signal.SIGKILL)
+    process.wait(timeout=STRICT_HEALTHCHECK_SECONDS)
 
 
 def kill_process_group(process: subprocess.Popen[bytes] | subprocess.Popen[str]) -> None:
@@ -889,7 +911,14 @@ def owned_proxy_process(
 ) -> Iterator[OwnedProxy]:
     assert "--timeout_worker_healthcheck" not in extra_arguments, "Choose the worker healthcheck with `healthcheck`"
     root: Final = _proxy_root()
-    with owned_environment(directory, overrides, remove_environment, state, inherited) as owned:
+    with owned_environment(
+        directory,
+        overrides,
+        remove_environment,
+        state,
+        inherited,
+        template=pushed_schema_template(database_setup, inherited),
+    ) as owned:
         configured: Final = worker_configuration(
             config or root / "tests/integration/proxy_config.yaml", directory, inherited
         )

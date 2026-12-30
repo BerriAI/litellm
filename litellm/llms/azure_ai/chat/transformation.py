@@ -400,6 +400,22 @@ class AzureAIStudioConfig(OpenAIConfig):
         name: Final = base_model.rsplit("/", 1)[-1]
         return name if azureAIGPT5Config.is_model_gpt_5_model(name) else None
 
+    def params_from_base_model(self, model: str, base_model: str) -> tuple[str, ...]:
+        """The params a base_model adds to a deployment's own: only those the deployment's request carries,
+        since the request keeps the deployment name's shape."""
+        base_model_params: Final = tuple(self.get_supported_openai_params(base_model))
+        carried: Final = frozenset(
+            azureAIGPT5Config.supported_openai_params(model, refuses_tool_choice=lambda _: False)
+            if azureAIGPT5Config.is_model_gpt_5_model(model)
+            else (
+                *cast(  # cast-ok: OpenAIConfig returns parameter names but leaves the list elements untyped
+                    Sequence[str], super().get_supported_openai_params(model)
+                ),
+                *((_REASONING_EFFORT,) if _catalog_levels(base_model) else ()),
+            )
+        )
+        return tuple(param for param in base_model_params if param in carried)
+
     @staticmethod
     def raise_if_base_model_bridge_would_drop_a_param(
         optional_params: Mapping[str, object], *, model: str, base_model: str | None, drop_params: bool

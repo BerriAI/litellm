@@ -13,6 +13,7 @@ import respx
 
 import litellm
 from litellm.litellm_core_utils.token_counter import REPLY_PRIMER_TOKENS
+from litellm.types.utils import TokenCountResponse
 from tests.unit.llms.anthropic_google_cloud.gateway import GOOGLE_TOKEN, MESSAGES_URL, PROJECT, WORKSPACE
 
 
@@ -263,6 +264,53 @@ def test_acount_tokens_adds_the_tool_framing_to_an_xai_count_that_carries_tools(
     tool_framing = info["token_count_tool_framing"]
     assert isinstance(tool_framing, int) and tool_framing != info["token_count_framing"]
     assert result.total_tokens == 5 + REPLY_PRIMER_TOKENS + tool_framing
+
+
+# xAI answers its retired grok-3 and grok-4 names with grok-4.3
+# (https://docs.x.ai/developers/migration/may-15-retirement), and POST /v1/tokenize-text returned the same token ids for
+# grok-4-1-fast-reasoning and grok-4.3 on 2026-12-23
+@pytest.mark.parametrize(
+    "tools",
+    [
+        None,
+        [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get the current weather for a city",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+                },
+            }
+        ],
+    ],
+    ids=["no-tools", "one-tool"],
+)
+@pytest.mark.parametrize(
+    "xai_reply",
+    [
+        httpx.Response(200, json={"token_ids": [{"token_id": i} for i in range(5)]}),
+        httpx.Response(401, json={"error": "Incorrect API key provided"}),
+    ],
+    ids=["xai-counts", "xai-refuses"],
+)
+@pytest.mark.usefixtures("httpx_transport_clients")
+def test_acount_tokens_counts_a_retired_xai_name_like_the_grok_4_3_xai_serves(
+    tools: list[dict[str, object]] | None, xai_reply: httpx.Response
+) -> None:
+    def count(model: str) -> tuple[TokenCountResponse, bytes]:
+        with respx.mock(assert_all_called=True) as router:
+            route: Final = router.post("https://api.x.ai/v1/tokenize-text").mock(return_value=xai_reply)
+            result: Final = asyncio.run(
+                litellm.acount_tokens(model=model, messages=[{"role": "user", "content": "hi"}], tools=tools, api_key="k")
+            )
+        return result, route.calls.last.request.content
+
+    retired, retired_sent = count("xai/grok-4-1-fast-reasoning")
+    served, served_sent = count("xai/grok-4.3")
+
+    assert (retired.total_tokens, retired.tokenizer_type) == (served.total_tokens, served.tokenizer_type)
+    assert json.loads(retired_sent) == {**json.loads(served_sent), "model": "grok-4-1-fast-reasoning"}
 
 
 def test_acount_tokens_counts_mistral_on_the_mistral_count_endpoint(httpx_transport_clients, monkeypatch):

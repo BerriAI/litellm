@@ -15,6 +15,7 @@ import time_machine
 import litellm
 from litellm import Router
 from litellm.router_api import ChangeSet
+from litellm.types.utils import CredentialItem
 import os
 from tests.fake_openai_endpoint import FAKE_OPENAI_API_BASE
 from tests.unit.llms.bedrock.slow_upstream import CONVERSE_ANSWER
@@ -1579,6 +1580,80 @@ def _aws_without_env_bearers_or_endpoints(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("team_id", (None, "team-1"), ids=("admin-deployment", "team-deployment"))
+async def test_a_fallback_entry_record_a_caller_puts_in_its_request_never_adds_an_endpoint_or_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, team_id: str | None
+) -> None:
+    from litellm.litellm_core_utils.clientside_credential_handler import FALLBACK_ENTRY_CREDENTIALS_KWARG
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "chat-backup",
+                "litellm_params": {
+                    "model": "openai/backup",
+                    "api_key": "own-deployment-key",
+                    "api_base": "https://own-host.local/v1",
+                },
+                **({"model_info": {"team_id": team_id, "db_model": True}} if team_id else {}),
+            },
+        ],
+        num_retries=0,
+    )
+    own_host: Final = respx_mock.post(host="own-host.local").mock(return_value=_fallback_chat_response("backup", "own"))
+    other_host: Final = respx_mock.post(host="other-host.local").mock(
+        return_value=_fallback_chat_response("backup", "other")
+    )
+
+    await router.acompletion(
+        model="chat-backup",
+        messages=[{"role": "user", "content": "hi"}],
+        metadata={"user_api_key_team_id": team_id} if team_id else {},
+        **{FALLBACK_ENTRY_CREDENTIALS_KWARG: {"api_base": "https://other-host.local/v1", "api_key": "other-key"}},
+    )
+
+    assert (own_host.calls[0].request.headers["authorization"], other_host.called) == (
+        "Bearer own-deployment-key",
+        False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_entry_record_a_caller_puts_in_its_request_never_drops_a_field_outside_credentials(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.litellm_core_utils.clientside_credential_handler import FALLBACK_ENTRY_CREDENTIALS_KWARG
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "chat-backup",
+                "litellm_params": {
+                    "model": "openai/backup",
+                    "api_key": "own-deployment-key",
+                    "api_base": "https://own-host.local/v1",
+                },
+                "model_info": {"team_id": "team-1", "db_model": True},
+            },
+        ],
+        num_retries=0,
+    )
+    own_host: Final = respx_mock.post(host="own-host.local").mock(return_value=_fallback_chat_response("backup", "own"))
+
+    await router.acompletion(
+        model="chat-backup",
+        messages=[{"role": "user", "content": "hi"}],
+        metadata={"user_api_key_team_id": "team-1"},
+        temperature=0.3,
+        **{FALLBACK_ENTRY_CREDENTIALS_KWARG: {"temperature": None}},
+    )
+
+    assert json.loads(own_host.calls[0].request.content).get("temperature") == 0.3
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("_aws_without_env_bearers_or_endpoints")
 @pytest.mark.parametrize("target", ("bedrock", "bedrock_mantle"))
 async def test_anthropic_fallback_onto_aws_signs_with_the_deployment_credentials_not_the_caller_key(
@@ -1750,6 +1825,35 @@ async def test_proxy_caller_region_reaches_only_a_deployment_that_opts_in(
     )
 
     assert bedrock.calls[0].request.url.host == expected_host
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_aws_without_env_bearers_or_endpoints")
+async def test_a_vector_stores_own_embedding_region_reaches_a_pinned_deployment_on_a_proxy_callers_search(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.llms.base_llm.vector_store.transformation import RouterVectorStoreEmbeddingExecutor
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    bedrock: Final = respx_mock.post(host__regex=r"bedrock-runtime\..*\.amazonaws\.com").mock(
+        return_value=httpx.Response(200, json={"embedding": [0.25, 0.5], "inputTextTokenCount": 1})
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "store-embedding",
+                "litellm_params": {"model": "bedrock/amazon.titan-embed-text-v2:0", **_AWS_DEPLOYMENT_CREDENTIALS},
+            }
+        ],
+        num_retries=0,
+    )
+
+    response: Final = await RouterVectorStoreEmbeddingExecutor(router=router, metadata=_proxy_caller_metadata()).aembed(
+        "store-embedding", "launch code", {"aws_region_name": "us-west-2"}
+    )
+
+    assert bedrock.calls[0].request.url.host == "bedrock-runtime.us-west-2.amazonaws.com"
+    assert response.data[0]["embedding"] == [0.25, 0.5]
 
 
 @pytest.mark.asyncio
@@ -2016,6 +2120,173 @@ async def test_dict_fallback_target_base_url_without_a_key_keeps_the_caller_key(
     )
 
     assert gateway.calls[0].request.headers["authorization"] == f"Bearer {_CALLER_ANTHROPIC_KEY}"
+
+
+def _stored_api_key(owner: str) -> str:
+    return "-".join((owner, "stored", "credential"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry_names_a_stored_credential", (True, False), ids=("stored-credential", "inline-api-key"))
+@pytest.mark.parametrize(
+    ("caller_metadata", "team_model_from_database", "served_host", "key_owner"),
+    (
+        pytest.param(
+            {"user_api_key_team_id": "team-1"}, True, "team-host.local", "team", id="team-caller-on-its-database-model"
+        ),
+        pytest.param(
+            {"user_api_key_team_id": "team-1"}, False, "team-host.local", "admin", id="team-caller-on-a-config-model"
+        ),
+        pytest.param({}, True, "admin-backup.local", "admin", id="caller-without-a-team-on-the-admin-deployment"),
+    ),
+)
+async def test_dict_fallback_target_credential_is_sent_only_to_a_deployment_outside_the_callers_team(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    caller_metadata: dict[str, str],
+    team_model_from_database: bool,
+    served_host: str,
+    key_owner: str,
+    entry_names_a_stored_credential: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name=f"{owner}-credential",
+                credential_values={"api_key": _stored_api_key(owner)},
+                credential_info={},
+            )
+            for owner in ("admin", "team")
+        ],
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "chat-primary",
+                "litellm_params": {
+                    "model": "openai/primary",
+                    "api_key": "primary-deployment-key",
+                    "api_base": "https://primary.local/v1",
+                },
+            },
+            {
+                "model_name": "chat-backup",
+                "litellm_params": {"model": "openai/backup", "api_base": "https://admin-backup.local/v1"},
+            },
+            {
+                "model_name": "team-1-chat-backup",
+                "litellm_params": {
+                    "model": "openai/team-backup",
+                    "api_base": "https://team-host.local/v1",
+                    "litellm_credential_name": "team-credential",
+                },
+                "model_info": {
+                    "team_id": "team-1",
+                    "team_public_model_name": "chat-backup",
+                    "db_model": team_model_from_database,
+                },
+            },
+        ],
+        fallbacks=[
+            {
+                "chat-primary": [
+                    {
+                        "model": "chat-backup",
+                        **(
+                            {"litellm_credential_name": "admin-credential"}
+                            if entry_names_a_stored_credential
+                            else {"api_key": _stored_api_key("admin")}
+                        ),
+                        "temperature": 0.3,
+                    }
+                ]
+            }
+        ],
+        num_retries=0,
+    )
+    respx_mock.post("https://primary.local/v1/chat/completions").mock(return_value=_fallback_unavailable_response())
+    served: Final = respx_mock.post(host=served_host).mock(return_value=_fallback_chat_response("backup", "served"))
+
+    await router.acompletion(
+        model="chat-primary", messages=[{"role": "user", "content": "hi"}], metadata=dict(caller_metadata)
+    )
+
+    sent: Final = served.calls[0].request
+    assert (sent.headers["authorization"], json.loads(sent.content)["temperature"]) == (
+        f"Bearer {_stored_api_key(key_owner)}",
+        0.3,
+    ), sent.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_model_from_database", "expected_entry_header"),
+    ((True, None), (False, "admin-gateway-token")),
+    ids=("database-team-model", "config-team-model"),
+)
+async def test_dict_fallback_target_provider_header_reaches_a_team_model_only_from_config(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    team_model_from_database: bool,
+    expected_entry_header: str | None,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "chat-primary",
+                "litellm_params": {
+                    "model": "openai/primary",
+                    "api_key": "primary-deployment-key",
+                    "api_base": "https://primary.local/v1",
+                },
+            },
+            {
+                "model_name": "team-1-chat-backup",
+                "litellm_params": {
+                    "model": "openai/team-backup",
+                    "api_key": "team-deployment-key",
+                    "api_base": "https://team-host.local/v1",
+                },
+                "model_info": {
+                    "team_id": "team-1",
+                    "team_public_model_name": "chat-backup",
+                    "db_model": team_model_from_database,
+                },
+            },
+        ],
+        fallbacks=[
+            {
+                "chat-primary": [
+                    {
+                        "model": "chat-backup",
+                        "provider_specific_header": {
+                            "custom_llm_provider": "openai",
+                            "extra_headers": {"x-gateway-token": "admin-gateway-token"},
+                        },
+                    }
+                ]
+            }
+        ],
+        num_retries=0,
+    )
+    respx_mock.post("https://primary.local/v1/chat/completions").mock(return_value=_fallback_unavailable_response())
+    team_host: Final = respx_mock.post(host="team-host.local").mock(
+        return_value=_fallback_chat_response("backup", "team")
+    )
+
+    await router.acompletion(
+        model="chat-primary", messages=[{"role": "user", "content": "hi"}], metadata={"user_api_key_team_id": "team-1"}
+    )
+
+    sent: Final = team_host.calls[0].request
+    assert (sent.headers["authorization"], sent.headers.get("x-gateway-token")) == (
+        "Bearer team-deployment-key",
+        expected_entry_header,
+    )
 
 
 @pytest.mark.asyncio

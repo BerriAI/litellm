@@ -3738,6 +3738,27 @@ async def test_bucket_config_reload_keeps_a_startup_only_general_setting_in_use_
     assert "luna-region" not in environment_changed
 
 
+@pytest.mark.parametrize("at_startup", [False, True], ids=["upload turns it on", "upload turns it off"])
+@pytest.mark.asyncio
+async def test_bucket_config_reload_keeps_resource_discovery_as_it_started(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, at_startup: bool
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.agent_discovery.flag import resource_discovery_enabled
+
+    bucket: Final = _FakeBucket({**_LUNA_V1, "general_settings": {"enable_resource_discovery": at_startup}})
+    proxy_config, _ = await _boot_from_bucket(monkeypatch, bucket)
+    bucket.config = {**_LUNA_V1, "general_settings": {"enable_resource_discovery": not at_startup}}
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await proxy_config.reload_bucket_config_models()
+
+    assert proxy_server.general_settings.get("enable_resource_discovery") is at_startup
+    assert resource_discovery_enabled() is at_startup
+    (needing_restart,) = _reload_warnings(caplog, "proxy restart")
+    assert "['general_settings.enable_resource_discovery']" in needing_restart
+
+
 @pytest.mark.asyncio
 async def test_bucket_config_reload_leaves_jwt_auth_off_until_a_restart_can_apply_its_restrictions(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
