@@ -589,6 +589,210 @@ async fn additional_drop_params_remove_fields_before_sending(call: MessagesCall)
     assert_eq!(sent["top_k"], 3);
 }
 
+const BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+
+fn adaptive_model() -> MessagesModelCapabilities {
+    MessagesModelCapabilities {
+        supports_adaptive_thinking: true,
+        supports_legacy_thinking: true,
+        ..MessagesModelCapabilities::default()
+    }
+}
+
+fn adaptive_model_thinking_by_default() -> MessagesModelCapabilities {
+    MessagesModelCapabilities {
+        supports_adaptive_thinking: true,
+        thinking_on_by_default: true,
+        ..MessagesModelCapabilities::default()
+    }
+}
+
+#[rstest]
+#[case::adaptive(
+    true,
+    adaptive_model(),
+    json!({"type": "adaptive"}),
+    json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}),
+    Some(BINDING_BETA)
+)]
+#[case::enabled(
+    true,
+    adaptive_model(),
+    json!({"type": "enabled", "budget_tokens": 1024}),
+    json!({"type": "enabled", "budget_tokens": 1024, "block_binding": {"prefix_mismatch_behavior": "drop_block"}}),
+    Some(BINDING_BETA)
+)]
+#[case::omitted_on_a_model_that_thinks_by_default(
+    true,
+    adaptive_model_thinking_by_default(),
+    Value::Null,
+    json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}),
+    Some(BINDING_BETA)
+)]
+#[case::omitted_on_a_model_that_thinks_only_when_asked(
+    true,
+    adaptive_model(),
+    Value::Null,
+    Value::Null,
+    None
+)]
+#[case::a_model_without_adaptive_thinking(
+    true,
+    MessagesModelCapabilities::default(),
+    json!({"type": "enabled", "budget_tokens": 1024}),
+    json!({"type": "enabled", "budget_tokens": 1024}),
+    None
+)]
+#[case::the_callers_binding(
+    true,
+    adaptive_model(),
+    json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}}),
+    json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}}),
+    Some(BINDING_BETA)
+)]
+#[case::disabled(
+    true,
+    adaptive_model(),
+    json!({"type": "disabled"}),
+    json!({"type": "disabled"}),
+    None
+)]
+#[case::only_the_callers_tools(
+    false,
+    adaptive_model_thinking_by_default(),
+    Value::Null,
+    Value::Null,
+    None
+)]
+#[tokio::test]
+async fn a_tool_litellm_runs_lets_the_provider_drop_thinking_bound_to_another_prefix(
+    call: MessagesCall,
+    #[case] litellm_runs_a_tool: bool,
+    #[case] capabilities: MessagesModelCapabilities,
+    #[case] thinking: Value,
+    #[case] sent_thinking: Value,
+    #[case] beta: Option<&str>,
+) {
+    let upstream = upstream([message_response()]).await;
+
+    run_message(MessagesCall {
+        api_key: Some("sk".into()),
+        api_base: Some(upstream.uri()),
+        shaping: MessagesShaping {
+            settings: MessagesSettings {
+                litellm_runs_a_tool,
+                ..MessagesSettings::default()
+            },
+            capabilities,
+            ..MessagesShaping::default()
+        },
+        ..with_fields(call, json!({"max_tokens": 4096, "thinking": thinking}))
+    })
+    .await;
+
+    let sent = only_request(&upstream).await;
+    assert_eq!(sent.json()["thinking"], sent_thinking);
+    assert_eq!(sent.header("anthropic-beta"), beta);
+}
+
+fn adaptive_model_that_cannot_turn_thinking_off() -> MessagesModelCapabilities {
+    MessagesModelCapabilities {
+        supports_adaptive_thinking: true,
+        thinking_always_on: true,
+        thinking_on_by_default: true,
+        ..MessagesModelCapabilities::default()
+    }
+}
+
+#[rstest]
+#[case::effort_on_a_model_that_thinks_by_default(
+    adaptive_model_thinking_by_default(),
+    json!({"reasoning_effort": "high"}),
+    json!({"type": "adaptive", "display": "summarized", "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
+)]
+#[case::effort_on_a_model_that_thinks_only_when_asked(
+    adaptive_model(),
+    json!({"reasoning_effort": "low"}),
+    json!({"type": "adaptive", "display": "summarized", "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
+)]
+#[case::disabled_on_a_model_that_cannot_turn_thinking_off(
+    adaptive_model_that_cannot_turn_thinking_off(),
+    json!({"thinking": {"type": "disabled"}}),
+    json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
+)]
+#[tokio::test]
+async fn a_tool_litellm_runs_drops_thinking_on_the_setting_the_call_sends(
+    call: MessagesCall,
+    #[case] capabilities: MessagesModelCapabilities,
+    #[case] fields: Value,
+    #[case] sent_thinking: Value,
+) {
+    let upstream = upstream([message_response()]).await;
+
+    run_message(MessagesCall {
+        api_key: Some("sk".into()),
+        api_base: Some(upstream.uri()),
+        shaping: MessagesShaping {
+            settings: MessagesSettings {
+                litellm_runs_a_tool: true,
+                ..MessagesSettings::default()
+            },
+            capabilities,
+            ..MessagesShaping::default()
+        },
+        ..with_fields(with_fields(call, json!({"max_tokens": 4096})), fields)
+    })
+    .await;
+
+    let sent = only_request(&upstream).await;
+    assert_eq!(sent.json()["thinking"], sent_thinking);
+    assert_eq!(sent.header("anthropic-beta"), Some(BINDING_BETA));
+}
+
+#[rstest]
+#[case::thinking(
+    adaptive_model_thinking_by_default(),
+    Value::Null,
+    "thinking",
+    Value::Null
+)]
+#[case::block_binding(
+    adaptive_model(),
+    json!({"type": "adaptive"}),
+    "thinking.block_binding",
+    json!({"type": "adaptive"})
+)]
+#[tokio::test]
+async fn a_deployment_dropping_thinking_keeps_it_out_of_a_request_carrying_a_tool_litellm_runs(
+    call: MessagesCall,
+    #[case] capabilities: MessagesModelCapabilities,
+    #[case] thinking: Value,
+    #[case] drop_path: &str,
+    #[case] sent_thinking: Value,
+) {
+    let upstream = upstream([message_response()]).await;
+
+    run_message(MessagesCall {
+        api_key: Some("sk".into()),
+        api_base: Some(upstream.uri()),
+        shaping: MessagesShaping {
+            settings: MessagesSettings {
+                litellm_runs_a_tool: true,
+                additional_drop_params: vec![drop_path.into()],
+                ..MessagesSettings::default()
+            },
+            capabilities,
+            ..MessagesShaping::default()
+        },
+        ..with_fields(call, json!({"max_tokens": 4096, "thinking": thinking}))
+    })
+    .await;
+
+    let sent = only_request(&upstream).await;
+    assert_eq!(sent.json()["thinking"], sent_thinking);
+    assert_eq!(sent.header("anthropic-beta"), None);
+}
+
 #[rstest]
 #[case::thinking_dropped(
     MessagesModelCapabilities::default(),

@@ -26,7 +26,7 @@ use crate::{
     base_llm::{
         auth::{AuthScheme, Headers, ValidatedEnvironment},
         messages::{
-            context::{MessagesShapeOptions, MessagesTransformContext},
+            context::{MessagesModelCapabilities, MessagesShapeOptions, MessagesTransformContext},
             tools::ToolCustomField,
             transformation::{MessagesAuth, MessagesDialect, MessagesEndpoint, MessagesReply},
         },
@@ -156,6 +156,14 @@ impl MessagesDialect for BedrockClaudePlatformMessagesConfig {
         context: &MessagesTransformContext,
     ) -> MessagesRequest {
         ANTHROPIC_MESSAGES_CONFIG.without_dropped_thinking(request, context)
+    }
+
+    fn dropping_mismatched_thinking(
+        &self,
+        request: MessagesRequest,
+        capabilities: &MessagesModelCapabilities,
+    ) -> MessagesRequest {
+        ANTHROPIC_MESSAGES_CONFIG.dropping_mismatched_thinking(request, capabilities)
     }
 
     fn shape_request(

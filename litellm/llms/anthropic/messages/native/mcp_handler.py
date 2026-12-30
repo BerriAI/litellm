@@ -65,6 +65,19 @@ def _build_tool_result_message(tool_results: Sequence[Mapping[str, object]]) -> 
     )
 
 
+async def _send_loop_turn(
+    loop_call_args: Mapping[str, object], working_messages: Sequence[Mapping[str, object]]
+) -> AnthropicMessagesResponse | Iterator[bytes] | AsyncIterator[object]:
+    import litellm
+    from litellm.llms.anthropic.common_utils import send_dropping_mismatched_thinking
+
+    return await send_dropping_mismatched_thinking(
+        lambda request: _AnthropicMessagesCall(fn=litellm.anthropic_messages).fn(**request),
+        {**loop_call_args, "messages": list(working_messages), "stream": False},
+        caller_request=loop_call_args,
+    )
+
+
 async def anthropic_messages_with_mcp(
     max_tokens: int,
     messages: Sequence[Mapping[str, object]],
@@ -150,9 +163,7 @@ async def anthropic_messages_with_mcp(
         else base_call_args
     )
     working_messages: Sequence[Mapping[str, object]] = tuple(messages)
-    response: AnthropicMessagesResponse = await _AnthropicMessagesCall(fn=litellm.anthropic_messages).fn(
-        messages=list(working_messages), stream=False, **loop_call_args
-    )
+    response: AnthropicMessagesResponse = await _send_loop_turn(loop_call_args, working_messages)
 
     for _ in range(MAX_MCP_TOOL_USE_ITERATIONS):
         if _get_stop_reason(response) != "tool_use":
@@ -188,9 +199,7 @@ async def anthropic_messages_with_mcp(
             {"role": "assistant", "content": list(_get_response_content(response))},
             _build_tool_result_message(tool_results),
         )
-        response = await _AnthropicMessagesCall(fn=litellm.anthropic_messages).fn(
-            messages=list(working_messages), stream=False, **loop_call_args
-        )
+        response = await _send_loop_turn(loop_call_args, working_messages)
     else:
         verbose_logger.warning(
             "MCP tool loop hit its %s iteration cap for model %s; returning the last response",
