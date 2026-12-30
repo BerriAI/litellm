@@ -5237,7 +5237,10 @@ def test_loading_the_config_leaves_no_openai_base_url_read_running_for_a_forked_
     monkeypatch.setattr(litellm, "_key_management_settings", litellm._key_management_settings)
     config_file: Final = tmp_path / "config.yaml"
     config_file.write_text(
-        "model_list: []\n"
+        "model_list:\n"
+        "  - model_name: gpt\n"
+        "    litellm_params:\n"
+        "      model: openai/gpt-6.3-astra\n"
         "general_settings:\n"
         "  key_management_system: custom\n"
         "  key_management_settings:\n"
