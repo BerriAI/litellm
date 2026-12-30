@@ -2182,19 +2182,31 @@ def test_model_group_info_lists_batch_only_to_the_team_that_owns_the_batch_deplo
     assert ("/v1/batch" in (groups["gpt-mixed"]["supported_endpoints"] or ())) is lists_batch
 
 
+_SHARED_LIMITS: Final = {"terra": [922000, None], "terra-alias": [922000, None], "plain": [None], "stale": [None]}
+_TEAM_A_LIMITS: Final = {
+    "terra": [922000, None, 400000],
+    "terra-alias": [922000, None, 400000],
+    "plain": [None],
+    "stale": [None],
+}
+
+
 @pytest.mark.parametrize(
-    ("team_id", "expected"),
+    ("team_id", "params", "expected"),
     [
-        (None, {"terra": [922000, None], "terra-alias": [922000, None], "plain": [None], "stale": [None]}),
-        (
-            "team-a",
-            {"terra": [922000, None, 400000], "terra-alias": [922000, None, 400000], "plain": [None], "stale": [None]},
-        ),
+        (None, {}, _SHARED_LIMITS),
+        ("team-a", {}, _TEAM_A_LIMITS),
+        (None, {"team_id": "team-a"}, _TEAM_A_LIMITS),
     ],
-    ids=["no_team", "team_deployment_included"],
+    ids=["no_team", "team_deployment_included", "requested_team_deployment_included"],
 )
 def test_model_group_info_lists_the_max_input_tokens_each_routable_deployment_sets_itself(
-    client, auth_as, monkeypatch, team_id: str | None, expected: dict[str, list[int | None]]
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[object]],
+    monkeypatch: pytest.MonkeyPatch,
+    team_id: str | None,
+    params: dict[str, str],
+    expected: dict[str, list[int | None]],
 ):
     from litellm.proxy._types import LitellmUserRoles
     from litellm.proxy.agent_endpoints import model_list_helpers
@@ -2239,7 +2251,7 @@ def test_model_group_info_lists_the_max_input_tokens_each_routable_deployment_se
     )
 
     with auth_as(LitellmUserRoles.PROXY_ADMIN, team_id=team_id):
-        response: Final = client.get("/model_group/info")
+        response: Final = client.get("/model_group/info", params=params)
 
     assert response.status_code == 200
     groups: Final = {group["model_group"]: group for group in response.json()["data"]}
