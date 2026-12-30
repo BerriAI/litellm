@@ -29,6 +29,7 @@ import { modelOrAccessGroupHref, orgDetailHref, teamDetailHref, userDetailHref }
 import { BadgeLink } from "@/components/shared/BadgeLink";
 import { KeyInfoHeader, type KeyStatus } from "./KeyInfoHeader";
 import { usedUpBudget } from "./key_detail/canStillSpend";
+import { formatMoney } from "./key_detail/formatters";
 import { KeyOverview } from "./key_detail/KeyOverview";
 import { KeyTabsList } from "./key_detail/KeyTabsList";
 import KeySavingsTab from "./KeySavingsTab";
@@ -325,9 +326,11 @@ export default function KeyInfoView({
       }
 
       // Handle object_permission updates
+      // An update refuses the account map a key reads back, and keeps the stored one when it is left out.
+      const { mcp_auth_profiles: _storedAccounts, ...storedPermission } = currentKeyData.object_permission ?? {};
       if (formValues.vector_stores !== undefined) {
         formValues.object_permission = {
-          ...currentKeyData.object_permission,
+          ...storedPermission,
           vector_stores: formValues.vector_stores || [],
         };
         // Remove vector_stores from the top level as it should be in object_permission
@@ -348,7 +351,7 @@ export default function KeyInfoView({
           return;
         }
         formValues.object_permission = {
-          ...(formValues.object_permission ?? currentKeyData.object_permission),
+          ...(formValues.object_permission ?? storedPermission),
           ...mcpEntitlement,
         };
       }
@@ -620,6 +623,11 @@ export default function KeyInfoView({
   );
   const budgetDisplay = (() => {
     if (hasOwnBudget) return `$${formatNumberWithCommas(currentKeyData.max_budget, 2)}`;
+    if (currentKeyData.budget_limits?.length) {
+      return currentKeyData.budget_limits
+        .map((window) => `${formatMoney(window.max_budget)} / ${window.budget_duration}`)
+        .join(", ");
+    }
     if (memberGate)
       return t("keyDetail.keyInfoView.budget.teamMemberBudget", {
         budget: formatNumberWithCommas(memberGate.maxBudget, 2),

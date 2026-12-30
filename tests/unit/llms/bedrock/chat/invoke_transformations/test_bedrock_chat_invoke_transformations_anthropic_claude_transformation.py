@@ -444,6 +444,28 @@ def test_output_config_forwarded_for_bedrock_chat_invoke_request():
     assert result["max_tokens"] == 100
 
 
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_bedrock_chat_invoke_custom_name_keeps_an_effort_level_its_base_model_supports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    base_model: Final = next(
+        name
+        for name, row in litellm.model_cost.items()
+        if name.startswith("claude-") and row.get("supports_xhigh_reasoning_effort") is True
+    )
+
+    result: Final = AmazonAnthropicClaudeConfig().transform_request(
+        model="anthropic.house-opus",
+        messages=[{"role": "user", "content": "test"}],
+        optional_params={"max_tokens": 100, "output_config": {"effort": "xhigh"}},
+        litellm_params={"base_model": base_model},
+        headers={},
+    )
+
+    assert result.get("output_config") == {"effort": "xhigh"}
+
+
 def test_output_config_format_converted_for_bedrock_chat_invoke_request():
     """Bedrock Invoke chat path inlines ``output_config.format`` for models
     without native structured-output support and keeps the effort key."""
