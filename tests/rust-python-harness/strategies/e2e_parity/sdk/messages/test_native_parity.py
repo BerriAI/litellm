@@ -5344,8 +5344,8 @@ def _gateway(case: Case, runs: list[Mapping[str, object]]) -> Generator[None]:  
     async def split(tools: Iterable[Mapping[str, object]] | None) -> object:
         return await split_mcp_tools(tools, served)
 
-    async def listed(**_: object) -> tuple[list[MCPTool], list[str]]:
-        return [MCPTool.model_validate(dict(WIKI_MCP_TOOL))], ["deepwiki"]
+    async def listed(**_: object) -> tuple[list[MCPTool], list[str], tuple[()]]:
+        return [MCPTool.model_validate(dict(WIKI_MCP_TOOL))], ["deepwiki"], ()
 
     async def executed(**kwargs: object) -> list[dict[str, object]]:
         calls: Final = cast(list[Mapping[str, object]], kwargs["tool_calls"])
