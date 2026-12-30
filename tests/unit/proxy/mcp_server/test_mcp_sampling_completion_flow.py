@@ -279,6 +279,33 @@ def _shared_and_team_b_router(*, shared_fails: bool) -> Router:
     )
 
 
+def _shared_failover_and_team_b_router() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "sampler",
+                "litellm_params": {
+                    "model": "openai/shared-model",
+                    "api_key": "test",
+                    "mock_response": Exception("shared deployment down"),
+                    "order": 1,
+                },
+            },
+            {
+                "model_name": "sampler",
+                "litellm_params": {"model": "openai/shared-backup", "api_key": "test", "mock_response": "shared-backup", "order": 2},
+            },
+            {
+                "model_name": "model_name_team-b_1",
+                "litellm_params": {"model": "openai/team-b-model", "api_key": "test", "mock_response": "team-b"},
+                "model_info": {"team_id": "team-b", "team_public_model_name": "sampler"},
+            },
+        ],
+        num_retries=0,
+        disable_cooldowns=True,
+    )
+
+
 def _teamless_auth_with_trusted_header_team() -> UserAPIKeyAuth:
     return UserAPIKeyAuth(api_key="hashed-teamless-key").model_copy(update={"mcp_passthrough_team_id": "team-b"})
 
@@ -306,6 +333,16 @@ class TestTrustedPassthroughTeamHeaderRouting:
 
         with pytest.raises(Exception, match="shared deployment down"):
             await _sample_through_router(auth, _shared_and_team_b_router(shared_fails=True))
+
+    async def test_header_team_fails_over_to_the_next_shared_order_like_a_teamless_key(self) -> None:
+        router: Final = _shared_failover_and_team_b_router()
+        teamless: Final = UserAPIKeyAuth(api_key="hashed-teamless-key")
+
+        with_header: Final = [await _sample_through_router(_teamless_auth_with_trusted_header_team(), router) for _ in range(3)]
+        without_header: Final = [await _sample_through_router(teamless, router) for _ in range(3)]
+
+        assert with_header == [("shared-backup", "team-b")] * 3
+        assert without_header == [("shared-backup", None)] * 3
 
     async def test_member_key_of_the_team_still_reaches_its_private_deployment(self) -> None:
         auth: Final = UserAPIKeyAuth(api_key="hashed-team-b-key", team_id="team-b")

@@ -184,16 +184,21 @@ def team_may_use_deployment(owner_team_id: object, team_id: str | None) -> bool:
     return owner_team_id is None or owner_team_id == team_id
 
 
+def routing_team_id_in(bucket: object) -> object:
+    """A metadata bucket's ``user_api_key_team_id``, unless the proxy marked it a spend-only label, which is not the
+    caller's team."""
+    metadata: Final = as_str_mapping(bucket)
+    if metadata is None or metadata.get(SPEND_ONLY_TEAM_ID_METADATA_KEY) is True:
+        return None
+    return metadata.get("user_api_key_team_id")
+
+
 def get_request_team_id(request_kwargs: Mapping[str, object] | None) -> str | None:
-    """The caller's team id, from whichever metadata bucket this surface writes to. A team id the proxy
-    marked as a spend-only label is not the caller's team."""
+    """The caller's team id, from whichever metadata bucket this surface writes to."""
     if request_kwargs is None:
         return None
     for bucket_name in ("metadata", "litellm_metadata"):
-        bucket = as_str_mapping(request_kwargs.get(bucket_name))
-        if bucket is None or bucket.get(SPEND_ONLY_TEAM_ID_METADATA_KEY) is True:
-            continue
-        team_id = bucket.get("user_api_key_team_id")
+        team_id = routing_team_id_in(request_kwargs.get(bucket_name))
         if isinstance(team_id, str) and team_id:
             return team_id
     return None
