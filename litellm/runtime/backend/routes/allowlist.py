@@ -29,6 +29,7 @@ BACKEND_PATH_PREFIXES: tuple[str, ...] = (
     "/v3/login",
     "/logout",
     "/session/logout",
+    "/setup/first_admin",
     "/token",
     "/onboarding/",
     "/audit",
