@@ -4778,6 +4778,73 @@ class TestTranslateAnthropicOutputFormatToOpenAI:
         assert self.adapter.translate_anthropic_output_format_to_openai({"type": "text"}) is None
         assert self.adapter.translate_anthropic_output_format_to_openai({"type": "json_schema"}) is None
 
+    def test_explicit_strict_false_is_preserved_without_rewriting_schema(self):
+        schema = {
+            "type": "object",
+            "properties": {"name": {"type": "string"}, "nickname": {"type": "string"}},
+            "required": ["name"],
+        }
+        result = self.adapter.translate_anthropic_output_format_to_openai(
+            {"type": "json_schema", "schema": schema, "strict": False}
+        )
+        assert result == {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "structured_output",
+                "schema": schema,
+                "strict": False,
+            },
+        }
+
+    @pytest.mark.parametrize(
+        "schema",
+        [
+            pytest.param(
+                {
+                    "type": "object",
+                    "properties": {"meta": {"type": "object"}},
+                    "required": ["meta"],
+                    "additionalProperties": False,
+                },
+                id="free-form-object",
+            ),
+            pytest.param(
+                {
+                    "type": "object",
+                    "properties": {"labels": {"type": "object", "additionalProperties": {"type": "string"}}},
+                    "required": ["labels"],
+                    "additionalProperties": False,
+                },
+                id="map-object",
+            ),
+            pytest.param(
+                {
+                    "type": "object",
+                    "properties": {"homepage": {"type": "string", "format": "uri"}},
+                    "required": ["homepage"],
+                    "additionalProperties": False,
+                },
+                id="unsupported-strict-format",
+            ),
+            pytest.param(
+                {"type": "object", "properties": {"size": {"enum": ("s", "m")}}},
+                id="non-json-schema-value",
+            ),
+        ],
+    )
+    def test_schema_rejected_by_openai_strict_mode_falls_back_to_strict_false(self, schema):
+        result = self.adapter.translate_anthropic_output_format_to_openai(
+            {"type": "json_schema", "schema": schema}
+        )
+        assert result == {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "structured_output",
+                "schema": schema,
+                "strict": False,
+            },
+        }
+
 
 class TestAnthropicStreamWrapperToolArgs:
     """

@@ -328,9 +328,26 @@ class TestOutputConfigStructuredOutput:
         self, fields: Dict[str, object], expected_format: Dict[str, object] | None
     ):
         """Strict mode requires every property, so an optional one becomes required. Output that fills it still
-        matches the caller's schema, which a nullable optional would not."""
-        kwargs = _ADAPTER.translate_request(_make_request(**fields))
+        matches the caller's schema, which a nullable optional would not. Both the Responses and Chat bridges
+        must make the same strict/loose choice."""
+        request: Final = _make_request(**fields)
+        kwargs = _ADAPTER.translate_request(request)
         assert kwargs.get("text", {}).get("format") == expected_format
+
+        chat, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
+        expected_chat_format = (
+            None
+            if expected_format is None
+            else {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": expected_format["name"],
+                    "schema": expected_format["schema"],
+                    "strict": expected_format["strict"],
+                },
+            }
+        )
+        assert chat.get("response_format") == expected_chat_format
 
     _ANSWER: Final = {"type": "object", "properties": {"text": {"type": "string"}}}
     _CLOSED_ANSWER: Final = {**_ANSWER, "required": ["text"], "additionalProperties": False}
@@ -355,16 +372,31 @@ class TestOutputConfigStructuredOutput:
         assert _ADAPTER.translate_request(request)["text"]["format"]["schema"] == expected_schema
         assert chat["response_format"]["json_schema"]["schema"] == expected_schema
 
-    def test_chat_strict_schema_leaves_maps_and_free_form_objects_open(self):
-        schema: Final = {"type": "object", "properties": {"labels": self._LABELS, "extra": {"type": "object"}}}
-        request: Final = _make_request(output_format={"type": "json_schema", "schema": schema})
-        chat, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
+    def test_chat_bridge_falls_back_to_loose_for_maps_and_free_form_objects_while_strict_helper_leaves_them_open(self):
+        from litellm.llms.anthropic.messages.utils import openai_strict_json_schema
 
-        assert chat["response_format"]["json_schema"]["schema"] == {
+        schema: Final = {"type": "object", "properties": {"labels": self._LABELS, "extra": {"type": "object"}}}
+        assert openai_strict_json_schema(schema) == {
             "type": "object",
             "properties": {"labels": self._LABELS, "extra": {"type": "object"}},
             "required": ["labels", "extra"],
             "additionalProperties": False,
+        }
+
+        request: Final = _make_request(output_format={"type": "json_schema", "schema": schema})
+        chat, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
+        responses: Final = _ADAPTER.translate_request(request)
+
+        assert chat["response_format"]["json_schema"] == {
+            "name": "structured_output",
+            "schema": schema,
+            "strict": False,
+        }
+        assert responses["text"]["format"] == {
+            "type": "json_schema",
+            "name": "structured_output",
+            "schema": schema,
+            "strict": False,
         }
 
     def test_strict_schema_keeps_properties_named_like_schema_keywords(self):

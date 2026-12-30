@@ -25,6 +25,7 @@ from litellm.constants import (
 from litellm.exceptions import BadRequestError, MalformedRequestFieldError, MissingMessageRoleError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.internal_call_metadata import minted_session_metadata, sanitize_user_api_key_auth
+from litellm.llms.base_llm.base_utils import as_json_object
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import REASONING_EFFORT
 from litellm.types.utils import (
@@ -209,6 +210,26 @@ _OPENAI_STRICT_MODE_FORMATS: Final = frozenset(
     {"date-time", "time", "date", "duration", "email", "hostname", "ipv4", "ipv6", "uuid"}
 )
 _OPENAI_STRICT_MODE_TYPE_KEYWORDS: Final = frozenset({"type", "anyOf", "enum"})
+
+
+def openai_json_schema_payload(output_format: object, *, name: str = "structured_output") -> dict[str, object] | None:
+    """Build the OpenAI ``json_schema`` payload shared by the Messages-to-Chat and Messages-to-Responses bridges.
+
+    A ``json_schema`` format goes up strict, matching Anthropic structured outputs, unless the caller
+    explicitly sets ``strict: false``, the schema is not JSON, or it uses constructs OpenAI strict mode
+    rejects (such as maps or free-form objects). In those cases the schema goes up unchanged with
+    ``strict: false``.
+    """
+    output_format_object: Final = object_mapping(output_format)
+    if output_format_object is None or output_format_object.get("type") != "json_schema":
+        return None
+    schema: Final = output_format_object.get("schema")
+    if not schema:
+        return None
+    strict_schema: Final = None if output_format_object.get("strict") is False else as_json_object(schema)
+    if strict_schema is None or not fits_openai_strict_mode(strict_schema):
+        return {"name": name, "schema": schema, "strict": False}
+    return {"name": name, "schema": openai_strict_json_schema(strict_schema), "strict": True}
 
 
 def fits_openai_strict_mode(schema: object) -> bool:
