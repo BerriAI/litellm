@@ -78,6 +78,16 @@ class _SyncRedisEval(Protocol):
     def eval(self, script: str, numkeys: int, *args: str | int) -> object: ...
 
 
+class _SyncRedisPipeline(Protocol):
+    def set(self, name: str, value: int, *, ex: int) -> object: ...
+
+    def execute(self) -> object: ...
+
+
+class _SyncRedisPipelines(Protocol):
+    def pipeline(self, transaction: bool = True) -> _SyncRedisPipeline: ...
+
+
 class _AsyncRedisCommands(Protocol):
     """Async redis commands this cache issues.
 
@@ -1000,10 +1010,13 @@ class RedisCache(BaseCache):
     def set_present(self, keys: Sequence[str], ttl: int) -> None:
         """Write each of ``keys`` for ``ttl`` seconds with its own SET, all in one pipelined round trip, so a Redis
         proxy routes every key to its own server."""
-        with self.redis_client.pipeline(transaction=False) as pipe:
-            for key in keys:
-                pipe.set(self.check_and_fix_namespace(key), 1, ex=ttl)
-            pipe.execute()
+        client: Final[object] = getattr(self, "redis_client", None)
+        if not has_attributes(client, _SyncRedisPipelines, "pipeline"):
+            raise NotImplementedError("Redis client does not support pipelines")
+        pipe: Final = client.pipeline(transaction=False)
+        for key in keys:
+            pipe.set(self.check_and_fix_namespace(key), 1, ex=ttl)
+        pipe.execute()
 
     @_redis_circuit_breaker_guard_sync
     def batch_get_counts(self, key_list: list[str]) -> tuple[int | None, ...]:
