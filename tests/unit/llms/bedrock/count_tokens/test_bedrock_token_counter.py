@@ -2385,6 +2385,50 @@ async def test_claude_converse_messages_count_follows_inference_when_bedrock_rej
     assert [_tool_name(tool) for tool in _sent_tools(_count_body(bedrock.requests[-1]))] == ["lookup", "bash"]
 
 
+class _MantleRejectsStrictTools:
+    def __init__(self) -> None:
+        self.requests: tuple[httpx.Request, ...] = ()
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests = (*self.requests, request)
+        if not request.url.path.endswith("/messages/count_tokens"):
+            return httpx.Response(400, json=UNSUPPORTED, request=request)
+        if any(isinstance(tool, dict) and "strict" in tool for tool in _sent_tools(_count_body(request))):
+            return httpx.Response(400, json={"message": _STRICT_TOOL_REJECTION}, request=request)
+        return httpx.Response(200, json={"input_tokens": 27}, request=request)
+
+
+@pytest.mark.asyncio
+async def test_claude_converse_messages_count_recounts_without_strict_when_mantle_rejects_it_after_runtime_cannot_count() -> (
+    None
+):
+    bedrock: Final = _MantleRejectsStrictTools()
+
+    result: Final = await BedrockTokenCounter(
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(bedrock))
+    ).count_tokens(
+        model_to_use=_OPUS_4_1,
+        messages=[{"role": "user", "content": "Weather in SF?"}],
+        contents=None,
+        deployment={
+            "litellm_params": {
+                **DEPLOYMENT["litellm_params"],
+                "model": f"bedrock/converse/{_OPUS_4_1}",
+                "drop_params": True,
+            }
+        },
+        request_model=_OPUS_4_1,
+        tools=[
+            {"name": "lookup", "input_schema": {"type": "object", "properties": {}}, "strict": True},
+            {"type": "bash_20250124", "name": "bash"},
+        ],
+    )
+
+    assert result is not None
+    assert (result.error, result.status_code, result.total_tokens) == (False, None, 27)
+    assert not any("strict" in tool for tool in _sent_tools(_count_body(bedrock.requests[-1])) if isinstance(tool, dict))
+
+
 @pytest.mark.asyncio
 async def test_claude_converse_messages_count_sends_the_client_tools_when_the_adapter_cannot_translate_them() -> None:
     bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 27}), mantle=(200, {"input_tokens": 27}))

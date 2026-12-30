@@ -554,6 +554,12 @@ def _provider_failed_to_count(outcome: CountTokensOutcome) -> bool:
     return isinstance(outcome, CountTokensFailure) and outcome.answered_by_provider and outcome.status_code == 500
 
 
+def _is_strict_tools_rejection(outcome: CountTokensOutcome) -> bool:
+    return isinstance(outcome, CountTokensFailure) and is_claude_strict_tools_rejection(
+        outcome.status_code, outcome.message
+    )
+
+
 def _runtime_rejected_claude_model(outcome: CountTokensOutcome, resolved_model: str) -> bool:
     return (
         isinstance(outcome, CountTokensFailure)
@@ -893,23 +899,30 @@ class BedrockTokenCounter(BaseTokenCounter):
         )
         strict_free_tools: Final = (
             tools_without_strict(counted_tools)
-            if converse_bridge is not None
-            and drops_unsupported_params(litellm_params.get("drop_params"))
-            and isinstance(primary, CountTokensFailure)
-            and is_claude_strict_tools_rejection(primary.status_code, primary.message)
+            if converse_bridge is not None and drops_unsupported_params(litellm_params.get("drop_params"))
             else None
         )
         strict_free: Final = None if strict_free_tools is None else count_requests(sent_output, strict_free_tools.tools)
-        outcome: Final = (
+        recounted: Final = (
+            await self._count_primary(use_mantle, strict_free, litellm_params, resolved_model)
+            if strict_free is not None and _is_strict_tools_rejection(primary)
+            else None
+        )
+        counted: Final = (
             await self._with_mantle_retry(use_mantle, sent, primary, litellm_params, resolved_model)
-            if strict_free is None
-            else await self._with_mantle_retry(
+            if recounted is None or strict_free is None
+            else await self._with_mantle_retry(use_mantle, strict_free, recounted, litellm_params, resolved_model)
+        )
+        outcome: Final = (
+            await self._with_mantle_retry(
                 use_mantle,
                 strict_free,
                 await self._count_primary(use_mantle, strict_free, litellm_params, resolved_model),
                 litellm_params,
                 resolved_model,
             )
+            if strict_free is not None and recounted is None and _is_strict_tools_rejection(counted)
+            else counted
         )
         match outcome:
             case CountedTokens():
