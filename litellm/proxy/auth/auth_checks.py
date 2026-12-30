@@ -5371,10 +5371,11 @@ def _can_object_call_model(
             )
         return True
 
-    from litellm.proxy.common_utils.http_parsing_utils import AsWrittenModel, ResolvedModelTarget
+    from litellm.proxy.common_utils.http_parsing_utils import AsWrittenModel, ProviderModelName, ResolvedModelTarget
     from litellm.router_strategy.complexity_router.context_compaction import native_compaction_parent
 
-    resolved_target: Final = isinstance(model, ResolvedModelTarget)
+    unaliased: Final = isinstance(model, ProviderModelName)
+    resolved_target: Final = unaliased or isinstance(model, ResolvedModelTarget)
     global_aliases_apply: Final = not resolved_target and not isinstance(model, AsWrittenModel)
     compaction_parent: Final = None if resolved_target else native_compaction_parent(model)
     after_team_alias: Final = (
@@ -5386,11 +5387,11 @@ def _can_object_call_model(
     )
     global_or_router_alias_target: Final = (
         _global_or_router_alias_target(model, llm_router, include_global_aliases=global_aliases_apply)
-        if live_team_alias_target == model
+        if live_team_alias_target == model and not unaliased
         else None
     )
     model_chain: Final = (
-        (model, *_alias_hops(model, llm_router, include_global_aliases=global_aliases_apply))
+        (model, *(() if unaliased else _alias_hops(model, llm_router, include_global_aliases=global_aliases_apply)))
         if live_team_alias_target == model
         else (model, live_team_alias_target, *_alias_hops(live_team_alias_target, llm_router))
     )

@@ -2000,6 +2000,27 @@ async def test_an_access_group_on_a_provider_wildcard_is_judged_on_the_group_an_
 
 
 @pytest.mark.parametrize(
+    ("key_models", "router_aliases", "allowed"),
+    [
+        (["openai/*"], {"gpt-4o-mini": _OUTSIDE_TARGET}, True),
+        ([_OUTSIDE_TARGET], {"gpt-4o-mini": _OUTSIDE_TARGET}, False),
+        (["openai/*"], {}, True),
+    ],
+    ids=["wildcard-covers-the-name-past-a-router-alias", "router-alias-target-does-not-grant-the-name", "no-alias"],
+)
+@pytest.mark.asyncio
+async def test_a_name_the_provider_receives_as_written_is_judged_without_any_alias(
+    monkeypatch: pytest.MonkeyPatch, key_models: list[str], router_aliases: dict[str, str], allowed: bool
+):
+    from litellm.proxy.common_utils.http_parsing_utils import ProviderModelName
+
+    monkeypatch.setattr(litellm, "model_alias_map", {"gpt-4o-mini": _OUTSIDE_TARGET})
+    key: Final = UserAPIKeyAuth(token="test-token", models=key_models)
+
+    assert await _can_call(ProviderModelName("gpt-4o-mini"), key, _rerouting_router(router_aliases)) is allowed
+
+
+@pytest.mark.parametrize(
     ("key_models", "global_aliases", "router_aliases", "allowed"),
     [
         (["openai/*"], {"gpt-4o-mini": _OUTSIDE_TARGET}, {}, True),

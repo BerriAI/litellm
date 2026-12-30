@@ -2968,8 +2968,10 @@ async def test_batch_file_model_is_judged_by_the_model_the_batch_runs(monkeypatc
     router = litellm.Router(
         model_list=[
             {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "k"}},
+            {"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o", "api_key": "k"}},
             {"model_name": "claude-outside", "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "k"}},
-        ]
+        ],
+        model_group_alias={"gpt-4o": "claude-outside"},
     )
     rate_limiter = PROXY_BatchRateLimiter(
         internal_usage_cache=MagicMock(),
@@ -2981,15 +2983,22 @@ async def test_batch_file_model_is_judged_by_the_model_the_batch_runs(monkeypatc
     def lines(model: str) -> list[str]:
         return _models([{"body": {"model": model, "messages": [{"role": "user", "content": "x"}]}}])
 
-    with patch("litellm.proxy.proxy_server.llm_router", router):
-        await rate_limiter._enforce_batch_file_model_access(user_api_key_dict=wildcard, models=lines("gpt-4o-mini"))
-        with pytest.raises(HTTPException) as outside:
-            await rate_limiter._enforce_batch_file_model_access(
-                user_api_key_dict=wildcard, models=lines("claude-outside")
-            )
-        with pytest.raises(HTTPException) as served_as_written:
-            await rate_limiter._enforce_batch_file_model_access(
-                user_api_key_dict=alias_target_only, models=lines("gpt-4o-mini")
-            )
+    async def refusal(user: UserAPIKeyAuth, **models: list[str]) -> int | None:
+        try:
+            await rate_limiter._enforce_batch_file_model_access(user_api_key_dict=user, **models)
+        except HTTPException as denied:
+            return denied.status_code
+        return None
 
-    assert (outside.value.status_code, served_as_written.value.status_code) == (403, 403)
+    with patch("litellm.proxy.proxy_server.llm_router", router):
+        verdicts = (
+            await refusal(wildcard, models=lines("gpt-4o-mini")),
+            await refusal(wildcard, models=lines("gpt-4o")),
+            await refusal(wildcard, models=lines("claude-outside")),
+            await refusal(alias_target_only, models=lines("gpt-4o-mini")),
+            await refusal(alias_target_only, models=lines("gpt-4o")),
+            await refusal(wildcard, target_model_names=["gpt-4o"]),
+            await refusal(alias_target_only, target_model_names=["gpt-4o"]),
+        )
+
+    assert verdicts == (None, None, 403, 403, 403, 403, None)
