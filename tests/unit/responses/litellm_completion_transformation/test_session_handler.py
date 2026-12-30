@@ -2883,592 +2883,6 @@ async def test_previous_response_on_turns_stored_redacted_answers_from_the_histo
     assert REDACTED_BY_LITELLM not in sent_body
 
 
-_NOTES_TEXT: Final = "".join(f"Note {number}: Project Heron ships on Friday.\n" for number in range(200))
-_NOTES_DATA_URL: Final = "data:text/plain;base64," + base64.b64encode(_NOTES_TEXT.encode()).decode()
-_PNG_DATA_URL: Final = "data:image/png;base64," + base64.b64encode(bytes(range(256)) * 12).decode()
-_NOTES_QUESTION: Final = "Read the attached notes and tell me when Project Heron ships."
-_NOTES_LOOKUP: Final = {"type": "function_call", "call_id": "call_notes", "name": "open_notes", "arguments": "{}"}
-_WAV_BASE64: Final = base64.b64encode(b"RIFF" + bytes(range(256)) * 12).decode()
-_ANY_GEMINI_MODEL_URL: Final = r"https://generativelanguage\.googleapis\.com/v1[a-z]*/models/.*"
-_MEDIA_READER: Final = "gemini/qa-media-reader"
-
-
-def _register_model(monkeypatch: pytest.MonkeyPatch, name: str, **capabilities: bool) -> None:
-    provider: Final = name.split("/", 1)[0]
-    monkeypatch.setitem(
-        litellm.model_cost,
-        name,
-        {"litellm_provider": provider, "mode": "chat", "input_cost_per_token": 0.0, "output_cost_per_token": 0.0, **capabilities},
-    )
-
-
-def _register_media_reader(monkeypatch: pytest.MonkeyPatch) -> None:
-    _register_model(
-        monkeypatch, _MEDIA_READER, supports_vision=True, supports_pdf_input=True, supports_audio_input=True
-    )
-
-
-def _notes_turn(file_part: Mapping[str, object]) -> list[dict[str, object]]:
-    return [{"role": "user", "content": [{"type": "input_text", "text": _NOTES_QUESTION}, file_part]}]
-
-
-def _turn_stored_through_spend_logs(response_id: str, turn_input: list[dict[str, object]]) -> dict[str, object]:
-    with patch(
-        "litellm.proxy.spend_tracking.spend_tracking_utils.should_store_prompts_and_responses_in_spend_logs",
-        return_value=True,
-    ):
-        stored_request: Final = json.loads(
-            _get_proxy_server_request_for_spend_logs_payload(
-                metadata={},
-                litellm_params={"proxy_server_request": {"body": {"model": "gemini-bridge", "input": turn_input}}},
-            )
-        )
-    return {
-        "request_id": response_id,
-        "call_type": "aresponses",
-        "session_id": "notes-session",
-        "proxy_server_request": stored_request,
-        "response": _chat_completion_response(response_id, "Friday."),
-    }
-
-
-_STORED_FILE_INPUTS: Final = (
-    pytest.param(
-        _notes_turn({"type": "input_file", "filename": "notes.txt", "file_data": _NOTES_DATA_URL}), id="input_file"
-    ),
-    pytest.param(_notes_turn({"type": "input_image", "image_url": _PNG_DATA_URL}), id="input_image"),
-    pytest.param(_notes_turn({"type": "input_image", "url": _PNG_DATA_URL}), id="input_image_under_url"),
-    pytest.param(
-        _notes_turn({"type": "input_audio", "input_audio": {"data": _WAV_BASE64, "format": "wav"}}), id="input_audio"
-    ),
-    pytest.param(
-        [
-            {"role": "user", "content": "Open my notes."},
-            _NOTES_LOOKUP,
-            {
-                "type": "function_call_output",
-                "call_id": "call_notes",
-                "output": [{"type": "input_file", "filename": "notes.txt", "file_data": _NOTES_DATA_URL}],
-            },
-        ],
-        id="function_call_output_file",
-    ),
-    pytest.param(
-        [
-            {"role": "user", "content": "Open my notes."},
-            _NOTES_LOOKUP,
-            {
-                "type": "function_call_output",
-                "call_id": "call_notes",
-                "output": [{"type": "input_image", "image_url": _PNG_DATA_URL}],
-            },
-        ],
-        id="function_call_output_image",
-    ),
-    pytest.param(
-        [
-            {"role": "user", "content": "Take a screenshot."},
-            {
-                "type": "computer_call",
-                "call_id": "call_screen",
-                "action": {"type": "screenshot"},
-                "pending_safety_checks": [],
-                "status": "completed",
-            },
-            {
-                "type": "computer_call_output",
-                "call_id": "call_screen",
-                "output": {"type": "computer_screenshot", "image_url": _PNG_DATA_URL},
-            },
-        ],
-        id="computer_call_output_screenshot",
-    ),
-)
-
-
-@pytest.mark.parametrize("turn_input", _STORED_FILE_INPUTS)
-async def test_previous_response_refuses_to_replay_a_file_spend_logs_stored_cut(
-    turn_input: list[dict[str, object]], monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    _register_media_reader(monkeypatch)
-    response_id: Final = _gemini_response_id("chatcmpl-notes-turn")
-    stored: Final = _StoredSpendLogs((_turn_stored_through_spend_logs(response_id, turn_input),))
-
-    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
-        route: Final = respx.post(url__regex=_ANY_GEMINI_MODEL_URL).mock(return_value=_gemini_answer())
-        with pytest.raises(litellm.BadRequestError, match="MAX_STRING_LENGTH_PROMPT_IN_DB") as refusal:
-            await litellm.aresponses(
-                model=_MEDIA_READER,
-                input="Which day was that again?",
-                previous_response_id=response_id,
-                api_key="test-gemini-key",
-            )
-
-    assert not route.called
-    assert (refusal.value.status_code, refusal.value.param) == (400, "previous_response_id")
-    assert response_id in refusal.value.message
-
-
-async def test_previous_response_replays_a_file_spend_logs_stored_whole(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setenv("MAX_STRING_LENGTH_PROMPT_IN_DB", str(len(_NOTES_DATA_URL)))
-    response_id: Final = _gemini_response_id("chatcmpl-notes-turn")
-    turn_input: Final = _notes_turn({"type": "input_file", "filename": "notes.txt", "file_data": _NOTES_DATA_URL})
-    stored: Final = _StoredSpendLogs((_turn_stored_through_spend_logs(response_id, turn_input),))
-
-    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
-        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
-        await litellm.aresponses(
-            model="gemini/gemini-3.5-flash",
-            input="Which day was that again?",
-            previous_response_id=response_id,
-            api_key="test-gemini-key",
-        )
-        sent_body: Final = route.calls.last.request.content.decode()
-
-    assert _NOTES_DATA_URL.split(",", 1)[1] in sent_body
-
-
-@pytest.mark.parametrize(
-    "follow_up_input",
-    [
-        pytest.param(
-            [
-                *_notes_turn({"type": "input_file", "filename": "notes.txt", "file_data": _NOTES_DATA_URL}),
-                {"role": "assistant", "content": "Friday."},
-                {"role": "user", "content": "Which day was that again?"},
-            ],
-            id="whole_conversation_resent",
-        ),
-        pytest.param(
-            [
-                {"role": "user", "content": "Answer in one word, like this: what color is the sky?"},
-                {"role": "assistant", "content": "Blue."},
-                {"role": "user", "content": "Which day does Project Heron ship?"},
-            ],
-            id="sample_exchange",
-        ),
-    ],
-)
-async def test_previous_response_on_a_file_spend_logs_stored_cut_refuses_input_that_holds_earlier_replies(
-    follow_up_input: list[dict[str, object]], monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    _register_media_reader(monkeypatch)
-    response_id: Final = _gemini_response_id("chatcmpl-notes-turn")
-    turn_input: Final = _notes_turn({"type": "input_file", "filename": "notes.txt", "file_data": _NOTES_DATA_URL})
-    stored: Final = _StoredSpendLogs((_turn_stored_through_spend_logs(response_id, turn_input),))
-
-    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
-        route: Final = respx.post(url__regex=_ANY_GEMINI_MODEL_URL).mock(return_value=_gemini_answer())
-        with pytest.raises(litellm.BadRequestError, match="without previous_response_id"):
-            await litellm.aresponses(
-                model=_MEDIA_READER,
-                input=follow_up_input,
-                previous_response_id=response_id,
-                api_key="test-gemini-key",
-            )
-
-    assert not route.called
-
-
-@pytest.mark.parametrize(
-    ("turn_input", "replayed_text"),
-    [
-        pytest.param([{"role": "user", "content": _NOTES_TEXT}], "Project Heron ships on Friday", id="long_prompt"),
-        pytest.param(
-            [{"role": "user", "content": [{"type": "input_text", "text": _NOTES_DATA_URL}]}],
-            _NOTES_DATA_URL[:200],
-            id="data_url_written_as_text",
-        ),
-        pytest.param(
-            [
-                {"role": "user", "content": "Open my notes."},
-                _NOTES_LOOKUP,
-                {"type": "function_call_output", "call_id": "call_notes", "output": _NOTES_DATA_URL},
-            ],
-            _NOTES_DATA_URL[:200],
-            id="tool_text_holding_a_data_url",
-        ),
-        pytest.param(
-            [{"role": "user", "content": [{"type": "input_text", "text": _NOTES_QUESTION, "file_data": _NOTES_DATA_URL}]}],
-            _NOTES_QUESTION,
-            id="text_part_with_a_stray_file_data_key",
-        ),
-        pytest.param(
-            [
-                {"role": "user", "content": [{"type": "input_file", "file_data": _NOTES_DATA_URL}]},
-                _COMPACTION_ITEM_SENT,
-                {"role": "user", "content": "Plan a Tokyo trip."},
-            ],
-            "Plan a Tokyo trip.",
-            id="file_before_a_compaction_item",
-        ),
-        pytest.param(
-            _notes_turn(
-                {
-                    "type": "input_file",
-                    "file_data": "data:text/plain;name=litellm_truncated.txt;base64,"
-                    + base64.b64encode(b"Project Heron ships on Friday.").decode(),
-                }
-            ),
-            base64.b64encode(b"Project Heron ships on Friday.").decode(),
-            id="whole_file_named_after_the_marker",
-        ),
-    ],
-)
-async def test_previous_response_still_replays_text_spend_logs_stored_cut(
-    turn_input: list[dict[str, object]], replayed_text: str, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    response_id: Final = _gemini_response_id("chatcmpl-notes-turn")
-    stored: Final = _StoredSpendLogs((_turn_stored_through_spend_logs(response_id, turn_input),))
-
-    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
-        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
-        await litellm.aresponses(
-            model="gemini/gemini-3.5-flash",
-            input="Which day was that again?",
-            previous_response_id=response_id,
-            api_key="test-gemini-key",
-        )
-        sent_body: Final = route.calls.last.request.content.decode()
-
-    assert replayed_text in sent_body
-
-
-async def test_previous_response_still_replays_a_long_image_link_spend_logs_stored_cut(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    image_link: Final = "https://images.example.com/chart.png?" + "&".join(f"part{number}=x" for number in range(500))
-    response_id: Final = ResponsesAPIRequestUtils._build_responses_api_response_id(
-        custom_llm_provider="mistral", model_id=None, response_id="chatcmpl-chart-turn"
-    )
-    stored: Final = _StoredSpendLogs(
-        (_turn_stored_through_spend_logs(response_id, _notes_turn({"type": "input_image", "image_url": image_link})),)
-    )
-    mistral_answer: Final = {
-        "id": "chatcmpl-follow-up",
-        "object": "chat.completion",
-        "created": 1798000000,
-        "model": "mistral-large-latest",
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Friday."}, "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
-    }
-
-    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
-        route: Final = respx.post("https://api.mistral.ai/v1/chat/completions").mock(
-            return_value=httpx.Response(200, json=mistral_answer)
-        )
-        await litellm.aresponses(
-            model="mistral/mistral-large-latest",
-            input="Which day was that again?",
-            previous_response_id=response_id,
-            api_key="test-mistral-key",
-        )
-        sent_body: Final = route.calls.last.request.content.decode()
-
-    assert "https://images.example.com/chart.png?part0=x" in sent_body
-
-
-async def test_previous_response_still_replays_a_cut_file_to_a_model_that_never_reads_files(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    response_id: Final = ResponsesAPIRequestUtils._build_responses_api_response_id(
-        custom_llm_provider="deepseek", model_id=None, response_id="chatcmpl-notes-turn"
-    )
-    turn_input: Final = _notes_turn({"type": "input_file", "filename": "notes.txt", "file_data": _NOTES_DATA_URL})
-    stored: Final = _StoredSpendLogs((_turn_stored_through_spend_logs(response_id, turn_input),))
-    deepseek_answer: Final = {
-        "id": "chatcmpl-follow-up",
-        "object": "chat.completion",
-        "created": 1798000000,
-        "model": "deepseek-v4-pro",
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Friday."}, "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
-    }
-
-    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
-        route: Final = respx.post(url__regex=r"https://api\.deepseek\.com/.*chat/completions").mock(
-            return_value=httpx.Response(200, json=deepseek_answer)
-        )
-        await litellm.aresponses(
-            model="deepseek/deepseek-v4-pro",
-            input="Which day was that again?",
-            previous_response_id=response_id,
-            api_key="test-deepseek-key",
-        )
-        sent_body: Final = route.calls.last.request.content.decode()
-
-    assert _NOTES_QUESTION in sent_body
-
-
-@pytest.mark.parametrize(
-    ("turn_input", "refused"),
-    [
-        pytest.param(
-            _notes_turn({"type": "input_audio", "input_audio": {"data": _WAV_BASE64, "format": "wav"}}),
-            True,
-            id="audio_it_reads",
-        ),
-        pytest.param(_notes_turn({"type": "input_image", "image_url": _PNG_DATA_URL}), False, id="image_it_never_reads"),
-    ],
-)
-async def test_previous_response_refuses_a_cut_file_only_for_the_kinds_the_model_reads(
-    turn_input: list[dict[str, object]], refused: bool, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    _register_model(monkeypatch, "mistral/qa-audio-reader", supports_audio_input=True, supports_vision=False)
-    response_id: Final = ResponsesAPIRequestUtils._build_responses_api_response_id(
-        custom_llm_provider="mistral", model_id=None, response_id="chatcmpl-notes-turn"
-    )
-    stored: Final = _StoredSpendLogs((_turn_stored_through_spend_logs(response_id, turn_input),))
-    mistral_answer: Final = {
-        "id": "chatcmpl-follow-up",
-        "object": "chat.completion",
-        "created": 1798000000,
-        "model": "qa-audio-reader",
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Friday."}, "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
-    }
-
-    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
-        route: Final = respx.post("https://api.mistral.ai/v1/chat/completions").mock(
-            return_value=httpx.Response(200, json=mistral_answer)
-        )
-        follow_up: Final = litellm.aresponses(
-            model="mistral/qa-audio-reader",
-            input="Which day was that again?",
-            previous_response_id=response_id,
-            api_key="test-mistral-key",
-        )
-        if refused:
-            with pytest.raises(litellm.BadRequestError, match="MAX_STRING_LENGTH_PROMPT_IN_DB"):
-                await follow_up
-        else:
-            await follow_up
-
-    assert route.called is not refused
-
-
-@pytest.mark.parametrize(
-    ("request_kwargs", "refused"),
-    [
-        pytest.param({"model_info": {"base_model": _MEDIA_READER}}, True, id="model_info_base_model"),
-        pytest.param({"base_model": _MEDIA_READER}, True, id="request_base_model"),
-        pytest.param({}, False, id="no_base_model"),
-    ],
-)
-async def test_previous_response_reads_an_unlisted_deployments_media_support_from_its_base_model(
-    request_kwargs: dict[str, object], refused: bool, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    _register_media_reader(monkeypatch)
-    response_id: Final = _gemini_response_id("chatcmpl-notes-turn")
-    turn_input: Final = _notes_turn({"type": "input_file", "filename": "notes.txt", "file_data": _NOTES_DATA_URL})
-    stored: Final = _StoredSpendLogs((_turn_stored_through_spend_logs(response_id, turn_input),))
-
-    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
-        route: Final = respx.post(url__regex=_ANY_GEMINI_MODEL_URL).mock(return_value=_gemini_answer())
-        follow_up: Final = litellm.aresponses(
-            model="gemini/qa-unlisted-deployment",
-            input="Which day was that again?",
-            previous_response_id=response_id,
-            api_key="test-gemini-key",
-            **request_kwargs,
-        )
-        if refused:
-            with pytest.raises(litellm.BadRequestError, match="MAX_STRING_LENGTH_PROMPT_IN_DB"):
-                await follow_up
-        else:
-            await follow_up
-
-    assert route.called is not refused
-
-
-@pytest.mark.parametrize(
-    ("turn_input", "refused"),
-    [
-        pytest.param(
-            _notes_turn({"type": "input_file", "filename": "notes.txt", "file_data": _NOTES_DATA_URL}),
-            True,
-            id="file",
-        ),
-        pytest.param(_notes_turn({"type": "input_image", "image_url": _PNG_DATA_URL}), True, id="image"),
-        pytest.param(
-            _notes_turn({"type": "input_audio", "input_audio": {"data": _WAV_BASE64, "format": "wav"}}),
-            False,
-            id="audio_converse_has_no_path_for",
-        ),
-    ],
-)
-async def test_previous_response_refuses_a_cut_file_or_image_on_any_bedrock_converse_model(
-    turn_input: list[dict[str, object]], refused: bool, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    response_id: Final = ResponsesAPIRequestUtils._build_responses_api_response_id(
-        custom_llm_provider="bedrock", model_id=None, response_id="chatcmpl-notes-turn"
-    )
-    stored: Final = _StoredSpendLogs((_turn_stored_through_spend_logs(response_id, turn_input),))
-
-    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock(
-        assert_all_called=False
-    ) as router:
-        bedrock: Final = router.post(url__regex=r"https://bedrock-runtime\..*").mock(
-            return_value=httpx.Response(400, json={"message": "the request reached Bedrock"})
-        )
-        with pytest.raises(litellm.BadRequestError) as refusal:
-            await litellm.aresponses(
-                model="bedrock/converse/qa-unlisted-converse-model",
-                input="Which day was that again?",
-                previous_response_id=response_id,
-                aws_access_key_id="test-access-key-id",
-                aws_secret_access_key="test-secret-access-key",
-                aws_region_name="us-east-1",
-            )
-
-    assert ("cannot be replayed" in refusal.value.message) is refused
-    assert bedrock.called is not refused
-
-
-_CUT_TOOL_RESULT_IMAGE_TURN: Final = [
-    {"role": "user", "content": "Open my notes."},
-    _NOTES_LOOKUP,
-    {
-        "type": "function_call_output",
-        "call_id": "call_notes",
-        "output": [{"type": "input_image", "image_url": _PNG_DATA_URL}],
-    },
-]
-_OPEN_NOTES_TOOL: Final = {
-    "type": "function",
-    "name": "open_notes",
-    "parameters": {"type": "object", "properties": {}},
-}
-_CONVERSE_ANSWER: Final = {
-    "output": {"message": {"role": "assistant", "content": [{"text": "Friday."}]}},
-    "stopReason": "end_turn",
-    "usage": {"inputTokens": 12, "outputTokens": 1, "totalTokens": 13},
-    "metrics": {"latencyMs": 5},
-}
-
-
-def _bedrock_turn_with_a_cut_tool_result_image() -> tuple[str, _StoredSpendLogs]:
-    response_id: Final = ResponsesAPIRequestUtils._build_responses_api_response_id(
-        custom_llm_provider="bedrock", model_id=None, response_id="chatcmpl-notes-turn"
-    )
-    return response_id, _StoredSpendLogs((_turn_stored_through_spend_logs(response_id, _CUT_TOOL_RESULT_IMAGE_TURN),))
-
-
-async def test_previous_response_without_tools_replays_a_cut_tool_result_image_bedrock_converse_sends_as_text(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    response_id, stored = _bedrock_turn_with_a_cut_tool_result_image()
-
-    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
-        bedrock: Final = respx.post(url__regex=r"https://bedrock-runtime\..*").mock(
-            return_value=httpx.Response(200, json=_CONVERSE_ANSWER)
-        )
-        response: Final = await litellm.aresponses(
-            model="bedrock/converse/qa-unlisted-converse-model",
-            input="Which day was that again?",
-            previous_response_id=response_id,
-            aws_access_key_id="test-access-key-id",
-            aws_secret_access_key="test-secret-access-key",
-            aws_region_name="us-east-1",
-        )
-        sent_body: Final = json.loads(bedrock.calls.last.request.content)
-
-    assert response.output_text == "Friday."
-    assert "image" not in json.dumps(sent_body["messages"])
-    assert "tool result for call_notes" in json.dumps(sent_body["messages"])
-
-
-@pytest.mark.parametrize(
-    ("tools", "neutralizes_tool_blocks"),
-    [
-        pytest.param([_OPEN_NOTES_TOOL], True, id="tools_sent"),
-        pytest.param([], False, id="tool_block_neutralizing_turned_off"),
-    ],
-)
-async def test_previous_response_refuses_a_cut_tool_result_image_bedrock_converse_would_send(
-    tools: list[dict[str, object]], neutralizes_tool_blocks: bool, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setattr(litellm, "bedrock_neutralize_orphaned_tool_blocks", neutralizes_tool_blocks)
-    response_id, stored = _bedrock_turn_with_a_cut_tool_result_image()
-
-    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock(
-        assert_all_called=False
-    ) as router:
-        bedrock: Final = router.post(url__regex=r"https://bedrock-runtime\..*").mock(
-            return_value=httpx.Response(200, json=_CONVERSE_ANSWER)
-        )
-        with pytest.raises(litellm.BadRequestError, match="cannot be replayed") as refusal:
-            await litellm.aresponses(
-                model="bedrock/converse/qa-unlisted-converse-model",
-                input="Which day was that again?",
-                previous_response_id=response_id,
-                tools=tools,
-                aws_access_key_id="test-access-key-id",
-                aws_secret_access_key="test-secret-access-key",
-                aws_region_name="us-east-1",
-            )
-
-    assert refusal.value.param == "previous_response_id"
-    assert not bedrock.called
-
-
-async def test_previous_response_refused_for_a_cut_file_falls_back_to_a_model_that_never_reads_files(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    _register_media_reader(monkeypatch)
-    _register_model(
-        monkeypatch,
-        "deepseek/qa-text-only",
-        supports_vision=False,
-        supports_pdf_input=False,
-        supports_audio_input=False,
-    )
-    response_id: Final = _gemini_response_id("chatcmpl-notes-turn")
-    turn_input: Final = _notes_turn({"type": "input_file", "filename": "notes.txt", "file_data": _NOTES_DATA_URL})
-    stored: Final = _StoredSpendLogs((_turn_stored_through_spend_logs(response_id, turn_input),))
-    deepseek_answer: Final = {
-        "id": "chatcmpl-fallback",
-        "object": "chat.completion",
-        "created": 1798000000,
-        "model": "qa-text-only",
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Friday."}, "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
-    }
-    router: Final = litellm.Router(
-        model_list=[
-            {"model_name": "reader", "litellm_params": {"model": _MEDIA_READER, "api_key": "test-gemini-key"}},
-            {
-                "model_name": "text-only",
-                "litellm_params": {"model": "deepseek/qa-text-only", "api_key": "test-deepseek-key"},
-            },
-        ],
-        fallbacks=[{"reader": ["text-only"]}],
-        num_retries=0,
-    )
-
-    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
-        reader: Final = respx.post(url__regex=_ANY_GEMINI_MODEL_URL).mock(return_value=_gemini_answer())
-        text_only: Final = respx.post(url__regex=r"https://api\.deepseek\.com/.*chat/completions").mock(
-            return_value=httpx.Response(200, json=deepseek_answer)
-        )
-        response: Final = await router.aresponses(
-            model="reader", input="Which day was that again?", previous_response_id=response_id
-        )
-
-    assert response.output_text == "Friday."
-    assert text_only.called and not reader.called
-
-
 _TOKYO_REPLY: Final = [{"role": "assistant", "content": "Day 1: Asakusa."}]
 _CODE_WORD_QUESTION: Final = [{"role": "user", "content": "What is my code word?"}]
 _FEW_SHOT_INPUT: Final = [{"role": "user", "content": "Plan a Tokyo trip."}, *_TOKYO_REPLY, *_CODE_WORD_QUESTION]
@@ -4195,3 +3609,74 @@ def test_a_stored_chat_reply_that_offered_remote_mcp_replays_only_its_newest_thi
     assistants: Final = [message for message in history if message["role"] == "assistant"]
     assert [message["thinking_blocks"] for message in assistants] == [blocks[-kept_blocks:]]
     assert [message["provider_specific_fields"]["thinking_blocks"] for message in assistants] == [blocks[-kept_blocks:]]
+
+
+_NOTES_DATA_URL: Final = "data:text/plain;base64," + base64.b64encode(
+    "".join(f"Note {number}: Project Heron ships on Friday.\n" for number in range(200)).encode()
+).decode()
+_PNG_DATA_URL: Final = "data:image/png;base64," + base64.b64encode(bytes(range(256)) * 12).decode()
+
+
+def _bedrock_turn_stored_through_spend_logs(file_part: Mapping[str, object]) -> tuple[str, _StoredSpendLogs]:
+    response_id: Final = ResponsesAPIRequestUtils._build_responses_api_response_id(
+        custom_llm_provider="bedrock", model_id=None, response_id="chatcmpl-notes-turn"
+    )
+    turn_input: Final = [
+        {"role": "user", "content": [{"type": "input_text", "text": "When does Project Heron ship?"}, file_part]}
+    ]
+    with patch(
+        "litellm.proxy.spend_tracking.spend_tracking_utils.should_store_prompts_and_responses_in_spend_logs",
+        return_value=True,
+    ):
+        stored_request: Final = json.loads(
+            _get_proxy_server_request_for_spend_logs_payload(
+                metadata={},
+                litellm_params={"proxy_server_request": {"body": {"model": "bedrock-bridge", "input": turn_input}}},
+            )
+        )
+    return response_id, _StoredSpendLogs(
+        (
+            {
+                "request_id": response_id,
+                "call_type": "aresponses",
+                "session_id": "notes-session",
+                "proxy_server_request": stored_request,
+                "response": _chat_completion_response(response_id, "Friday."),
+            },
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "file_part",
+    [
+        pytest.param({"type": "input_file", "filename": "notes.txt", "file_data": _NOTES_DATA_URL}, id="input_file"),
+        pytest.param({"type": "input_image", "image_url": _PNG_DATA_URL}, id="input_image"),
+    ],
+)
+async def test_previous_response_on_bedrock_converse_after_a_file_spend_logs_stored_cut_answers_400(
+    file_part: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_id, stored = _bedrock_turn_stored_through_spend_logs(file_part)
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock(
+        assert_all_called=False
+    ) as router:
+        bedrock: Final = router.post(url__regex=r"https://bedrock-runtime\..*").mock(
+            return_value=httpx.Response(200, json={})
+        )
+        with pytest.raises(litellm.BadRequestError, match="MAX_STRING_LENGTH_PROMPT_IN_DB") as refusal:
+            await litellm.aresponses(
+                model="bedrock/converse/us.anthropic.claude-sonnet-5-6",
+                input="Which day was that again?",
+                previous_response_id=response_id,
+                aws_access_key_id="test-access-key-id",
+                aws_secret_access_key="test-secret-access-key",
+                aws_region_name="us-east-1",
+                num_retries=0,
+            )
+
+    assert refusal.value.status_code == 400
+    assert "previous_response_id" in refusal.value.message
+    assert not bedrock.called

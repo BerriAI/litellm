@@ -2539,8 +2539,12 @@ async def test_bedrock_process_image_async_factory():
             "data:text/plain;base64,TGluZSAx... (litellm_truncated skipped 9 chars. Full, untruncated data) ...IGVuZA==",
             "cut to the MAX_STRING_LENGTH_PROMPT_IN_DB limit",
         ),
+        (
+            "data:image/png;base64,iVBORw0KGgo... (litellm_truncated skipped 4096 chars.) ...RU5ErkJggg==",
+            "cut to the MAX_STRING_LENGTH_PROMPT_IN_DB limit",
+        ),
     ],
-    ids=["comma_inside_the_data", "no_comma", "stored_cut"],
+    ids=["comma_inside_the_data", "no_comma", "stored_cut", "stored_cut_with_one_comma"],
 )
 def test_bedrock_converse_answers_400_for_a_base64_data_url_it_cannot_split(image_url: str, reason: str):
     with respx.mock(assert_all_called=False) as router:
@@ -2604,6 +2608,42 @@ def test_bedrock_converse_fetches_an_image_link_whose_path_says_base64(monkeypat
         )
 
     assert image.called
+    assert base64.b64encode(png).decode() in bedrock.calls.last.request.content.decode()
+
+
+def test_bedrock_converse_reads_a_data_url_whose_parameters_name_a_link():
+    png: Final = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    )
+    converse_answer: Final = {
+        "output": {"message": {"role": "assistant", "content": [{"text": "A dot."}]}},
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 5, "outputTokens": 2, "totalTokens": 7},
+    }
+    data_url: Final = "data:image/png;src=https://cdn.example.com/dot.png;base64," + base64.b64encode(png).decode()
+    with respx.mock(assert_all_called=False) as router:
+        link: Final = router.get(url__regex=r"https://cdn\.example\.com/.*").mock(return_value=httpx.Response(404))
+        bedrock: Final = router.post(url__regex=r"https://bedrock-runtime\..*").mock(
+            return_value=httpx.Response(200, json=converse_answer)
+        )
+        litellm.completion(
+            model="bedrock/converse/us.anthropic.claude-sonnet-5-6",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "What does this show?"},
+                        {"type": "image_url", "image_url": {"url": data_url}},
+                    ],
+                }
+            ],
+            aws_access_key_id="test-access-key-id",
+            aws_secret_access_key="test-secret-access-key",
+            aws_region_name="us-east-1",
+            num_retries=0,
+        )
+
+    assert not link.called
     assert base64.b64encode(png).decode() in bedrock.calls.last.request.content.decode()
 
 

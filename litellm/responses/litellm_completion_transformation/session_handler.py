@@ -1,12 +1,11 @@
 import asyncio
 import json
-import re
 import sys
 from bisect import bisect_left
 from collections.abc import Awaitable, Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial, reduce
-from itertools import accumulate, chain, filterfalse, repeat, takewhile
+from itertools import accumulate, chain, repeat
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
@@ -17,7 +16,6 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     DEFAULT_MAX_RECURSE_DEPTH,
     LITELLM_TRUNCATED_PAYLOAD_FIELD,
-    LITELLM_TRUNCATION_MARKER_PATTERN,
     PREVIOUS_RESPONSE_IDS_METADATA_KEY,
     REDACTED_BY_LITELLM,
     REDACTED_TOOL_CALL_ARGUMENTS_PLACEHOLDER,
@@ -655,63 +653,6 @@ def _is_redacted_request(proxy_server_request: Mapping[str, object] | None) -> b
     )
 
 
-def _nested_values(value: object) -> tuple[object, ...]:
-    fields: Final = as_str_mapping(value)
-    if fields is not None:
-        return tuple(fields.values())
-    items: Final = as_object_list(value)
-    return () if items is None else tuple(items)
-
-
-_STORED_CUT_MARKER: Final = re.compile(LITELLM_TRUNCATION_MARKER_PATTERN)
-
-
-def _inline_media(part: Mapping[str, object]) -> object:
-    image_url: Final = part.get("image_url")
-    image_url_fields: Final = as_str_mapping(image_url)
-    link: Final = image_url if image_url_fields is None else image_url_fields.get("url")
-    if isinstance(link, str):
-        return link if link.startswith("data:") else None
-    file_fields: Final = as_str_mapping(part.get("file")) or {}
-    audio_fields: Final = as_str_mapping(part.get("input_audio")) or {}
-    return file_fields.get("file_data") or audio_fields.get("data")
-
-
-def _cut_media_kind(value: object) -> str | None:
-    from litellm.responses.litellm_completion_transformation.transformation import decode_responses_media
-
-    fields: Final = as_str_mapping(value)
-    part: Final = None if fields is None else as_str_mapping(decode_responses_media(fields))
-    if part is None:
-        return None
-    media: Final = _inline_media(part)
-    kind: Final = part.get("type")
-    stored_cut: Final = (
-        isinstance(media, str)
-        and LITELLM_TRUNCATED_PAYLOAD_FIELD in media
-        and _STORED_CUT_MARKER.search(media) is not None
-    )
-    return kind if stored_cut and isinstance(kind, str) else None
-
-
-def _cut_media_kinds(message: object) -> frozenset[str]:
-    levels: Final = accumulate(
-        repeat(None, DEFAULT_MAX_RECURSE_DEPTH),
-        lambda level, _: tuple(chain.from_iterable(map(_nested_values, level))),
-        initial=(message,),
-    )
-    return frozenset(filter(None, map(_cut_media_kind, chain.from_iterable(takewhile(bool, levels)))))
-
-
-def _is_tool_result(message: object) -> bool:
-    fields: Final = as_str_mapping(message)
-    return fields is not None and fields.get("role") in ("tool", "function")
-
-
-def _cut_media_kinds_in(messages: Iterable[object]) -> frozenset[str]:
-    return frozenset(chain.from_iterable(map(_cut_media_kinds, messages)))
-
-
 _STORED_METADATA_ADAPTER: Final = TypeAdapter(dict[str, object])
 _REQUEST_IDS_ADAPTER: Final = TypeAdapter(list[str])
 
@@ -905,8 +846,6 @@ class ResponsesSessionHandler:
             litellm_session_id=None if referenced_turn is None else referenced_turn.get("session_id"),
             instructions=_latest_replayable_instructions(proxy_server_requests),
             replays_redacted_turns=any(map(_is_redacted_request, proxy_server_requests[start.index : replayed_turns])),
-            cut_media_kinds=_cut_media_kinds_in(filterfalse(_is_tool_result, chat_completion_message_history)),
-            cut_tool_result_media_kinds=_cut_media_kinds_in(filter(_is_tool_result, chat_completion_message_history)),
             replayed_replies=_replies_through(start, replayed_turns),
             previous_response_ids=(
                 tuple(

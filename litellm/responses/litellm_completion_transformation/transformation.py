@@ -785,13 +785,9 @@ def previous_response_not_found(
 
 
 def _previous_response_refused(
-    client_response_ids: tuple[str, ...],
-    message: str,
-    model: str,
-    provider: str | None,
-    refusal: type[UnresolvablePreviousResponseError] | None = None,
+    client_response_ids: tuple[str, ...], message: str, model: str, provider: str | None
 ) -> UnresolvablePreviousResponseError:
-    return (refusal or previous_response_refusal(client_response_ids))(
+    return previous_response_refusal(client_response_ids)(
         message=message,
         model=model,
         llm_provider=provider,
@@ -1546,8 +1542,6 @@ class ChatCompletionSession(TypedDict, total=False):
     litellm_session_id: object
     instructions: ReadOnly[str | None]
     replays_redacted_turns: ReadOnly[bool]
-    cut_media_kinds: ReadOnly[frozenset[str]]
-    cut_tool_result_media_kinds: ReadOnly[frozenset[str]]
     replayed_replies: ReadOnly[int]
     previous_response_ids: ReadOnly[tuple[str, ...]]
     """Spend log request ids of the replayed turns, root first, stored on the new turn so a follow-up or a fork
@@ -1567,65 +1561,6 @@ def _redacted_history_error(
         "Send the whole conversation in input, starting from its first user message."
     )
     return _previous_response_refused(client_response_ids, message, model, provider)
-
-
-def _cut_file_history_error(
-    client_response_ids: tuple[str, ...], model: str, provider: str | None
-) -> UnresolvablePreviousResponseError:
-    message: Final = (
-        f"Previous response with id '{client_response_ids[-1]}' cannot be replayed. LiteLLM stored a file, image, or "
-        "audio clip from an earlier turn of this conversation cut to the MAX_STRING_LENGTH_PROMPT_IN_DB limit, so it "
-        "can no longer send it whole. Send the whole conversation in input without previous_response_id on every turn "
-        "from here, starting from its first user message, or ask the proxy admin to raise "
-        "MAX_STRING_LENGTH_PROMPT_IN_DB so new turns store their files whole."
-    )
-    return _previous_response_refused(
-        client_response_ids, message, model, provider, refusal=UnresolvablePreviousResponseError
-    )
-
-
-_CUT_MEDIA_CAPABILITIES: Final = MappingProxyType(
-    {"image_url": "supports_vision", "file": "supports_pdf_input", "input_audio": "supports_audio_input"}
-)
-
-
-_CONVERSE_INLINE_MEDIA: Final = frozenset(("image_url", "file"))
-
-
-def _target_reads_cut_media(
-    cut_media_kinds: frozenset[str], model: str, custom_llm_provider: str | None, base_model: object
-) -> bool:
-    from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
-    from litellm.utils import supports_factory
-
-    if not cut_media_kinds.isdisjoint(_CONVERSE_INLINE_MEDIA) and isinstance(
-        _resolved_chat_config(model, custom_llm_provider), AmazonConverseConfig
-    ):
-        return True
-    capability_model: Final = base_model if isinstance(base_model, str) and base_model else model
-    return any(
-        supports_factory(
-            model=capability_model, custom_llm_provider=custom_llm_provider, key=_CUT_MEDIA_CAPABILITIES[kind]
-        )
-        for kind in cut_media_kinds
-    )
-
-
-def _route_sends_tool_result_media(
-    model: str, custom_llm_provider: str | None, chat_params: Mapping[str, object], request_kwargs: Mapping[str, object]
-) -> bool:
-    from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
-    from litellm.llms.bedrock.common_utils import bedrock_capability_model, strip_bedrock_routing_prefix
-
-    chat_config: Final = _resolved_chat_config(model, custom_llm_provider)
-    if not isinstance(chat_config, AmazonConverseConfig):
-        return True
-    return chat_config.keeps_tool_blocks(
-        _OBJECT_LIST_ADAPTER.validate_python(chat_params.get("tools") or []),
-        chat_params,
-        bedrock_capability_model(strip_bedrock_routing_prefix(model), _routed_base_model(request_kwargs)),
-        routed_model_info(request_kwargs.get("model_info")),
-    )
 
 
 def _chain_session_metadata(chain_session: object, request_kwargs: Mapping[str, object]) -> Mapping[str, object]:
@@ -2302,23 +2237,12 @@ class LiteLLMCompletionResponsesConfig:
         resent_over_redacted_turns: Final = replays_redacted_turns and _resends_the_conversation(
             request_input, chat_completion_session.get("replayed_replies", 0)
         )
-        stored_history_replaced: Final = input_replaces_history or resent_over_redacted_turns
-        if previous_response_id and replays_redacted_turns and not stored_history_replaced:
-            raise _redacted_history_error(previous_response_client_ids or (previous_response_id,), model, provider)
-        cut_tool_result_media_kinds: Final = chat_completion_session.get(
-            "cut_tool_result_media_kinds", frozenset[str]()
-        )
-        cut_media_kinds: Final = chat_completion_session.get("cut_media_kinds", frozenset[str]()) | (
-            cut_tool_result_media_kinds
-            if cut_tool_result_media_kinds
-            and _route_sends_tool_result_media(model, provider, request_fields, request_kwargs)
-            else frozenset[str]()
-        )
-        resends_cut_media: Final = bool(previous_response_id and cut_media_kinds) and not stored_history_replaced
-        if resends_cut_media and _target_reads_cut_media(
-            cut_media_kinds, model, provider, _routed_base_model(request_kwargs)
+        if (
+            previous_response_id
+            and replays_redacted_turns
+            and not (input_replaces_history or resent_over_redacted_turns)
         ):
-            raise _cut_file_history_error(previous_response_client_ids or (previous_response_id,), model, provider)
+            raise _redacted_history_error(previous_response_client_ids or (previous_response_id,), model, provider)
         _messages: Final = litellm_completion_request.get("messages") or []
         route: Final = CompletionRoute(model=model, custom_llm_provider=provider)
         session_history: Final = _history_for_slices(
@@ -2328,7 +2252,9 @@ class LiteLLMCompletionResponsesConfig:
         if previous_response_id and not session_history and not input_stands_alone:
             raise previous_response_not_found(previous_response_client_ids or (previous_response_id,), model, provider)
         stored_messages: Final = LiteLLMCompletionResponsesConfig._with_compaction_blocks_the_route_takes(
-            _instruction_messages(session_history) if stored_history_replaced else session_history,
+            _instruction_messages(session_history)
+            if input_replaces_history or resent_over_redacted_turns
+            else session_history,
             route,
             request_fields.get("context_management"),
         )
