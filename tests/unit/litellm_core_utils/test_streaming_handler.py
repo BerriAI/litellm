@@ -53,6 +53,7 @@ from litellm.llms.openai.chat.gpt_transformation import OpenAIChatCompletionStre
 from litellm.llms.openai_like.chat.handler import make_call as openai_like_make_call
 from litellm.llms.openrouter.chat.transformation import OpenRouterChatCompletionStreamingHandler
 from litellm.llms.vertex_ai.common_utils import VertexAIError
+from litellm.llms.xai.chat.transformation import XAIChatCompletionStreamingHandler
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
     ModelResponseIterator as GeminiModelResponseIterator,
 )
@@ -2139,6 +2140,32 @@ async def test_in_body_error_frame_usage_is_billed_on_the_failed_attempt(
     billed: Final = logging_obj.model_call_details["combined_usage_object"]
     assert (billed.prompt_tokens, billed.completion_tokens) == (11, 7)
     assert billed.prompt_tokens_details.cached_tokens == 9
+
+
+@pytest.mark.parametrize("async_stream", [False, True])
+async def test_xai_in_body_error_frame_with_null_choices_keeps_its_status_and_message(
+    async_stream: bool, logging_obj: Logging
+) -> None:
+    raw_response: Final = httpx.Response(
+        200,
+        content='data: {"choices": null, "error": {"message": "Upstream overloaded", "code": 503}}\n\ndata: [DONE]\n\n',
+        headers={"content-type": "text/event-stream"},
+        request=httpx.Request("POST", "https://provider.example/v1/chat/completions"),
+    )
+    response: Final = CustomStreamWrapper(
+        completion_stream=XAIChatCompletionStreamingHandler(
+            streaming_response=raw_response.aiter_lines() if async_stream else raw_response.iter_lines(),
+            sync_stream=not async_stream,
+        ),
+        model="test-model",
+        logging_obj=logging_obj,
+        custom_llm_provider="xai",
+    )
+
+    with pytest.raises(MidStreamFallbackError, match="Upstream overloaded") as excinfo:
+        _chunks: Final = [chunk async for chunk in response] if async_stream else list(response)
+
+    assert getattr(excinfo.value.original_exception, "status_code", None) == 503
 
 
 @pytest.mark.parametrize("async_stream", [False, True])

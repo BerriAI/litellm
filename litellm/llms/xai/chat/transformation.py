@@ -471,7 +471,7 @@ class XAIChatCompletionStreamingHandler(OpenAIChatCompletionStreamingHandler):
          "choices":[],"usage":{"prompt_tokens":171,"completion_tokens":2,"total_tokens":173,...}}
         """
         # Handle chunks with empty choices but with usage data
-        choices: Final = chunk.get("choices", [])
+        choices: Final = chunk.get("choices") or []
         if len(choices) == 0 and "usage" in chunk:
             # xAI sends usage in a chunk with empty choices array
             # Add a dummy choice with empty delta to ensure proper processing
