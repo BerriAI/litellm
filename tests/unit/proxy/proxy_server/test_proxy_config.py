@@ -3464,12 +3464,6 @@ async def test_bucket_config_reload_serves_what_a_fresh_worker_serves_once_a_ref
         {"general_settings": ["enforce_user_param"]},
         {"litellm_settings": "drop_params"},
         {"router_settings": ["num_retries"]},
-        {"litellm_settings": {"default_internal_user_params": {"budget_duration": "banana"}}},
-        {
-            "litellm_settings": {
-                "default_internal_user_params": {"budget_limits": [{"budget_duration": "banana", "max_budget": 5}]}
-            }
-        },
     ],
     ids=[
         "responses-ttl",
@@ -3478,8 +3472,6 @@ async def test_bucket_config_reload_serves_what_a_fresh_worker_serves_once_a_ref
         "general-settings-not-a-mapping",
         "litellm-settings-not-a-mapping",
         "router-settings-not-a-mapping",
-        "default-user-budget-duration",
-        "default-user-budget-window",
     ],
 )
 async def test_bucket_config_reload_refuses_an_upload_with_a_bad_setting_before_changing_anything(
@@ -5864,6 +5856,106 @@ async def test_a_worker_keeps_serving_on_a_default_user_budget_user_new_refuses_
 
     assert litellm.default_internal_user_params == applied
     assert any(record.getMessage().endswith(f": {expected_error}") for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("stored_value", "expected_error"),
+    [
+        (
+            {
+                "max_budget": 5,
+                "budget_limits": [
+                    {"budget_duration": "1d", "max_budget": 2},
+                    {"budget_duration": "1 week", "max_budget": 50},
+                ],
+            },
+            f"default_internal_user_params.budget_limits: Value error, {budget_duration_error('1 week')}",
+        ),
+        (
+            {"user_role": "internal_user_viewer", "max_budget": 5, "budget_duration": "1 day"},
+            f"default_internal_user_params.budget_duration: {budget_duration_error('1 day')}",
+        ),
+        ("banana", "default_internal_user_params: Input should be an object"),
+    ],
+    ids=["bad-window", "bad-scalar", "not-an-object"],
+)
+def test_a_db_stored_default_user_budget_that_user_new_refuses_applies_as_before_and_is_logged_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, stored_value: object, expected_error: str
+):
+    monkeypatch.setattr(litellm, "default_internal_user_params", {"budget_duration": "7d"})
+    proxy_config: Final = ProxyConfig()
+    stored_row: Final = {"default_internal_user_params": stored_value}
+
+    with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"):
+        for _ in range(2):
+            proxy_config._apply_litellm_settings_db_values(
+                proxy_config._prepared_db_settings_values("litellm_settings", stored_row)
+            )
+        proxy_config._apply_litellm_settings_db_values(
+            proxy_config._prepared_db_settings_values(
+                "litellm_settings", {"default_internal_user_params": {"budget_duration": "30d"}}
+            )
+        )
+
+    refusals: Final = [
+        record.getMessage() for record in caplog.records if "default_internal_user_params" in record.getMessage()
+    ]
+    assert len(refusals) == 1
+    assert refusals[0].endswith(f": {expected_error}")
+    assert litellm.default_internal_user_params == {"budget_duration": "30d"}
+
+    proxy_config._apply_litellm_settings_db_values(
+        proxy_config._prepared_db_settings_values("litellm_settings", stored_row)
+    )
+    assert litellm.default_internal_user_params == stored_value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("default_user_params", "expected_error"),
+    [
+        (
+            {"budget_limits": [{"budget_duration": "banana", "max_budget": 5}]},
+            f"default_internal_user_params.budget_limits: Value error, {budget_duration_error('banana')}",
+        ),
+        ("banana", "default_internal_user_params: Input should be an object"),
+    ],
+    ids=["bad-window", "not-an-object"],
+)
+async def test_bucket_config_reload_applies_a_default_user_budget_user_new_refuses_and_logs_it(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    default_user_params: object,
+    expected_error: str,
+) -> None:
+    bucket: Final = _FakeBucket(_LUNA_V1)
+    proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+    bucket.config = {**_LUNA_V2, "litellm_settings": {"default_internal_user_params": default_user_params}}
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await proxy_config.reload_bucket_config_models()
+
+    assert _model_names(router) == {"luna-fast", "luna-new"}
+    assert litellm.default_internal_user_params == default_user_params
+    assert not _reload_warnings(caplog, "keeping the last good config")
+    assert any(record.getMessage().endswith(f": {expected_error}") for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_bucket_reload_that_drops_the_default_user_budget_logs_only_a_refused_db_value(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(litellm, "default_internal_user_params", None)
+    bucket: Final = _FakeBucket(
+        {**_LUNA_V1, "litellm_settings": {"default_internal_user_params": {"budget_duration": "30d"}}}
+    )
+    proxy_config, _router = await _boot_from_bucket(monkeypatch, bucket)
+
+    bucket.config = {**_LUNA_V2}
+    with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"):
+        await proxy_config.reload_bucket_config_models()
+
+    assert not [record for record in caplog.records if "default_internal_user_params" in record.getMessage()]
 
 
 @pytest.mark.asyncio

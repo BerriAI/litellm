@@ -4715,6 +4715,43 @@ class TestValidateConfigFlag:
         assert result.exit_code == 1, f"exit_code={result.exit_code}, output={result.output}"
         assert expected_error in result.output
 
+    @pytest.mark.parametrize(
+        ("environment_duration", "expected_exit", "expected_output"),
+        [("30d", 0, "config OK"), ("1 day", 1, "Invalid budget_duration '1 day'")],
+        ids=["resolves-to-valid", "resolves-to-refused"],
+    )
+    def test_validate_config_checks_a_default_user_budget_after_resolving_environment_references(
+        self, tmp_path, monkeypatch, environment_duration, expected_exit, expected_output
+    ):
+        from click.testing import CliRunner
+
+        from litellm.proxy.proxy_cli import run_server
+
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        monkeypatch.delenv("DIRECT_URL", raising=False)
+        monkeypatch.setenv("QA_DEFAULT_BUDGET_DURATION", environment_duration)
+        config_path: Final = tmp_path / "config.yaml"
+        config_path.write_text(
+            yaml.safe_dump(
+                {
+                    "model_list": [],
+                    "litellm_settings": {
+                        "default_internal_user_params": {
+                            "budget_duration": "os.environ/QA_DEFAULT_BUDGET_DURATION",
+                            "budget_limits": [
+                                {"budget_duration": "os.environ/QA_DEFAULT_BUDGET_DURATION", "max_budget": 5}
+                            ],
+                        }
+                    },
+                }
+            )
+        )
+
+        result: Final = CliRunner().invoke(run_server, ["--config", str(config_path), "--validate_config"])
+
+        assert result.exit_code == expected_exit, f"exit_code={result.exit_code}, output={result.output}"
+        assert expected_output in result.output
+
     @pytest.mark.parametrize("config_source", ["flag", "env"])
     @patch("uvicorn.run")
     def test_start_refuses_a_default_user_budget_user_new_refuses_before_any_worker_starts(
@@ -4728,9 +4765,15 @@ class TestValidateConfigFlag:
         monkeypatch.delenv("DIRECT_URL", raising=False)
         monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
         config_path: Final = tmp_path / "config.yaml"
+        monkeypatch.setenv("QA_DEFAULT_BUDGET_DURATION", "24H")
         config_path.write_text(
             yaml.safe_dump(
-                {"model_list": [], "litellm_settings": {"default_internal_user_params": {"budget_duration": "24H"}}}
+                {
+                    "model_list": [],
+                    "litellm_settings": {
+                        "default_internal_user_params": {"budget_duration": "os.environ/QA_DEFAULT_BUDGET_DURATION"}
+                    },
+                }
             )
         )
         if config_source == "env":

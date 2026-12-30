@@ -293,9 +293,13 @@ def _refuse_a_default_user_budget_user_new_refuses(litellm_settings: object) -> 
     default_user_params: Final = _LITELLM_SETTINGS.validate_python(litellm_settings).get("default_internal_user_params")
     if default_user_params is None:
         return
+    from litellm.proxy.proxy_server import ProxyConfig
     from litellm.types.proxy.management_endpoints.user_requests import default_internal_user_params_error
 
-    budget_error: Final = default_internal_user_params_error(default_user_params)
+    resolved: Final = ProxyConfig().with_environment_references_resolved(
+        {"default_internal_user_params": default_user_params}
+    )
+    budget_error: Final = default_internal_user_params_error(resolved.get("default_internal_user_params"))
     if budget_error is not None:
         raise click.ClickException(budget_error)
 

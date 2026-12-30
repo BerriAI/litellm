@@ -6725,6 +6725,9 @@ class ProxyConfig:
             if isinstance(config.get(section), Mapping):
                 store.apply_runtime_values(_as_settings_mapping(config[section]))
 
+    def with_environment_references_resolved(self, config: Mapping[str, object]) -> Mapping[str, object]:
+        return _RESOLVED_CONFIG.validate_python(self._check_for_os_environ_vars(config=dict(config)))
+
     def is_yaml(self, config_file_path: str) -> bool:
         if not os.path.isfile(config_file_path):
             return False
@@ -9918,7 +9921,7 @@ class ProxyConfig:
         in_use: Final = self._with_general_settings_in_use(content)
         raw: Final = MappingProxyType({section: in_use.get(section) for section in _RELOADED_BUCKET_SECTIONS})
         try:
-            resolved: Final = _RESOLVED_CONFIG.validate_python(self._check_for_os_environ_vars(config=dict(raw)))
+            resolved: Final = self.with_environment_references_resolved(raw)
             model_list: Final = _CONFIG_MODEL_LIST.validate_python(resolved.get("model_list") or [])
             prepare_config_models(model_list, capability_limit=_license_check.auto_router_capability_limit())
             models: Final = config_models_by_id(model_list)
@@ -9989,11 +9992,6 @@ class ProxyConfig:
         self, content: Mapping[str, object], settings: Mapping[Section, Mapping[str, SettingsJsonValue]]
     ) -> None:
         _ = _background_response_settings(settings["litellm_settings"].get("responses", {}))
-        default_user_params: Final = settings["litellm_settings"].get("default_internal_user_params")
-        if isinstance(default_user_params, Mapping) and (
-            budget_error := default_internal_user_params_error(default_user_params)
-        ):
-            raise ValueError(budget_error)
         trial_router: Final = Router()
         try:
             trial_router.apply(
