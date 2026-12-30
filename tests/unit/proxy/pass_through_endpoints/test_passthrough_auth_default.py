@@ -236,14 +236,14 @@ async def test_a_keyless_request_gets_the_same_answer_for_every_spelling_of_auth
 
 
 async def _dispatched_request(
-    monkeypatch: pytest.MonkeyPatch, endpoint: dict[str, object], route: str = _ROUTE
+    monkeypatch: pytest.MonkeyPatch, *endpoints: dict[str, object], route: str = _ROUTE
 ) -> Request:
     from litellm.proxy import proxy_server
 
     for name, value in {
         "prisma_client": None,
         "user_api_key_cache": DualCache(),
-        "general_settings": {"pass_through_endpoints": [endpoint]},
+        "general_settings": {"pass_through_endpoints": list(endpoints)},
         "llm_router": None,
         "user_custom_auth": None,
         "litellm_proxy_admin_name": "admin",
@@ -251,7 +251,8 @@ async def _dispatched_request(
     }.items():
         monkeypatch.setattr(proxy_server, name, value)
     app: Final = FastAPI()
-    await _register_pass_through_endpoint(endpoint=endpoint, app=app, premium_user=False, visited_endpoints=set())
+    for endpoint in endpoints:
+        await _register_pass_through_endpoint(endpoint=endpoint, app=app, premium_user=False, visited_endpoints=set())
     handler: Final = next(
         api_route.endpoint
         for api_route in app.routes
@@ -319,6 +320,34 @@ async def test_a_key_the_proxy_refuses_elsewhere_is_refused_on_the_own_path_unle
         answered = refused.status_code
 
     assert answered == status
+
+
+_OVERLAP_ID: Final = "auth-spelling-overlap"
+
+
+@pytest.fixture
+def overlap_cleanup(registry_cleanup: None) -> Iterator[None]:
+    yield
+    InitPassThroughEndpointHelpers.remove_endpoint_routes(endpoint_id=_OVERLAP_ID)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auth_false_first", [True, False], ids=["auth-false-first", "auth-missing-first"])
+async def test_a_key_reaches_a_path_shared_by_an_entry_without_auth_and_an_auth_false_entry(
+    overlap_cleanup: None, monkeypatch: pytest.MonkeyPatch, auth_false_first: bool
+) -> None:
+    without_auth: Final = _endpoint(_MISSING)
+    auth_false: Final = _endpoint(False) | {"id": _OVERLAP_ID}
+    entries: Final = (auth_false, without_auth) if auth_false_first else (without_auth, auth_false)
+    request: Final = await _dispatched_request(monkeypatch, *entries)
+
+    try:
+        await _run_checks_as(_internal_user_key(), request)
+        answered = 200
+    except ProxyException as refused:
+        answered = int(refused.code)
+
+    assert answered == 200
 
 
 @pytest.mark.asyncio
