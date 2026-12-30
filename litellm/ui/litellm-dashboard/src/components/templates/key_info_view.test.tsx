@@ -1404,6 +1404,25 @@ describe("KeyInfoView", () => {
       vi.mocked(keyUpdateCall).mockResolvedValue({});
     });
 
+    it.each([{ "067002ed-server": "build" }, "unreadable", "unavailable"] as const)(
+      "saves a key whose account map reads %o without sending it back",
+      async (stored) => {
+        const keyData: KeyResponse = {
+          ...MOCK_KEY_DATA,
+          user_id: "proxy-admin-user",
+          object_permission: { ...MOCK_KEY_DATA.object_permission, mcp_auth_profiles: stored },
+        };
+
+        await enterEditMode(keyData);
+        await editViewMocks.onSubmit!({ key: keyData.token, token: keyData.token, vector_stores: ["store-1"] });
+
+        expect(vi.mocked(keyUpdateCall).mock.calls.at(-1)?.[1].object_permission).toStrictEqual({
+          ...MOCK_KEY_DATA.object_permission,
+          vector_stores: ["store-1"],
+        });
+      },
+    );
+
     it("should drop an empty policies field when the key previously had no policies", async () => {
       // Reproduces the real bug: after a successful /key/update, the response echoes
       // top-level `policies: []` into client state. Without stripping, the next save
