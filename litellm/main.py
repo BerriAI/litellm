@@ -8051,16 +8051,10 @@ async def amoderation(
 ##### Transcription #######################
 
 
-def _uploaded_transcription_duration(
-    file: FileTypes, provider: str | None, params: Mapping[str, object]
-) -> float | None:
-    if provider == "sarvam":
-        from litellm.llms.sarvam.audio_transcription.transformation import raw_pcm_duration
-
-        pcm_seconds: Final = raw_pcm_duration(file, params)
-        if pcm_seconds is not None:
-            return pcm_seconds
-    return calculate_request_duration(file)
+def _transcription_duration(response: object) -> object:
+    if isinstance(response, TranscriptionResponse) and "audio_transcription_duration" in response.hidden_params:
+        return response.hidden_params["audio_transcription_duration"]
+    return getattr(response, "duration", None)
 
 
 @client
@@ -8078,7 +8072,6 @@ async def atranscription(
     ### PASS ARGS TO Image Generation ###
     kwargs["atranscription"] = True
     file: Final = kwargs.get("file", None)
-    request_kwargs: Final = _REQUEST_KWARGS_ADAPTER.validate_python(kwargs)
     try:
         provider_hints: Final = _PROVIDER_ROUTING_HINTS.validate_python(kwargs)
         api_base_hint: Final = provider_hints.get("api_base") or _BASE_URL_HINT.validate_python(kwargs).get("base_url")
@@ -8114,7 +8107,7 @@ async def atranscription(
             response = await loop.run_in_executor(None, func_with_context)
         if isinstance(response, AsyncStream):
             if file is not None:
-                calculated_duration = _uploaded_transcription_duration(file, custom_llm_provider, request_kwargs)
+                calculated_duration = calculate_request_duration(file)
                 if calculated_duration is not None:
                     response._litellm_audio_duration = (  # pyright: ignore[reportAttributeAccessIssue]  # SDK omits it
                         calculated_duration
@@ -8130,11 +8123,9 @@ async def atranscription(
         # tricks the OpenAI SDK's "best match deserialization" into thinking
         # a plain Transcription is a TranscriptionVerbose/Diarized type.
         if response is not None and not isinstance(response, Coroutine) and file is not None:
-            existing_duration: Final[object] = getattr(response, "duration", None)
+            existing_duration: Final[object] = _transcription_duration(response)
             if existing_duration is None:
-                sync_calculated_duration: Final = _uploaded_transcription_duration(
-                    file, custom_llm_provider, request_kwargs
-                )
+                sync_calculated_duration: Final = calculate_request_duration(file)
                 if sync_calculated_duration is not None:
                     response.set_audio_transcription_duration(sync_calculated_duration)
                     response.report_duration_usage_when_provider_sent_none(sync_calculated_duration)
@@ -8244,6 +8235,7 @@ def transcription(
 
     model_response: Final = litellm.utils.TranscriptionResponse()
 
+    caller_api_key: Final = api_key
     caller_api_base: Final = api_base or base_url
     model, custom_llm_provider, dynamic_api_key, api_base = get_llm_provider(
         model=model,
@@ -8471,6 +8463,13 @@ def transcription(
                 timeout=timeout,
             )
     elif provider_config is not None:
+        from litellm.llms.sarvam import speech_api_base
+
+        resolved_base: Final = (
+            speech_api_base(model, caller_api_base, caller_api_key, request_kwargs.get("proxy_server_request"))
+            if custom_llm_provider == "sarvam"
+            else api_base
+        )
         try:
             response = base_llm_http_handler.audio_transcriptions(
                 model=model,
@@ -8487,7 +8486,7 @@ def transcription(
                 timeout=timeout,
                 max_retries=resolved_max_retries,
                 logging_obj=litellm_logging_obj,
-                api_base=caller_api_base if custom_llm_provider == "sarvam" else api_base,
+                api_base=resolved_base,
                 api_key=api_key,
                 custom_llm_provider=custom_llm_provider,
                 headers=dict(as_str_mapping(request_kwargs.get("extra_headers")) or {})
@@ -8510,9 +8509,9 @@ def transcription(
     # Store duration in _hidden_params for cost calculation without
     # exposing it in the response body (see sync path comment above).
     if not isinstance(response, Coroutine) and (
-        isinstance(response, (Stream, AsyncStream)) or getattr(response, "duration", None) is None
+        isinstance(response, (Stream, AsyncStream)) or _transcription_duration(response) is None
     ):
-        calculated_duration: Final = _uploaded_transcription_duration(file, custom_llm_provider, request_kwargs)
+        calculated_duration: Final = calculate_request_duration(file)
         if isinstance(response, (Stream, AsyncStream)):
             if calculated_duration is not None:
                 response._litellm_audio_duration = (  # pyright: ignore[reportAttributeAccessIssue]  # SDK omits it
@@ -8522,7 +8521,7 @@ def transcription(
             response.set_audio_transcription_duration(calculated_duration)
             response.report_duration_usage_when_provider_sent_none(calculated_duration)
     elif isinstance(response, TranscriptionResponse):
-        response.report_duration_usage_when_provider_sent_none(getattr(response, "duration", None))
+        response.report_duration_usage_when_provider_sent_none(_transcription_duration(response))
 
     return response
 

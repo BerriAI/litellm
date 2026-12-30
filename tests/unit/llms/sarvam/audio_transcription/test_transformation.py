@@ -102,3 +102,53 @@ def test_raw_pcm_reports_seconds_for_usage_and_cost(
     assert litellm.completion_cost(
         completion_response=result, model="sarvam/saaras:v4", call_type="transcription"
     ) == pytest.approx(rate * seconds)
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_dropped_raw_codec_uses_the_uploaded_wav_duration(
+    respx_mock: MockRouter, use_async: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import wave
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    native: Final = respx_mock.post("https://api.sarvam.ai/speech-to-text").respond(json={"transcript": "hello"})
+    recording: Final = io.BytesIO()
+    with wave.open(recording, "wb") as wav:
+        wav.setparams((1, 2, 8000, 0, "NONE", "NONE"))
+        wav.writeframes(bytes(16000))
+    params: Final = {
+        "model": "sarvam/saaras:v4",
+        "file": ("voice.wav", recording.getvalue(), "audio/wav"),
+        "api_key": "<API_KEY>",
+        "input_audio_codec": "pcm_s16le",
+        "additional_drop_params": ["input_audio_codec"],
+    }
+    result: Final = asyncio.run(litellm.atranscription(**params)) if use_async else litellm.transcription(**params)
+    assert "input_audio_codec" not in _form(native.calls.last.request)
+    assert result.model_dump()["usage"] == {"type": "duration", "seconds": 1.0}
+    rate: Final = litellm.get_model_info("sarvam/saaras:v4")["input_cost_per_second"]
+    assert litellm.completion_cost(
+        completion_response=result, model="sarvam/saaras:v4", call_type="transcription"
+    ) == pytest.approx(rate)
+
+
+def test_saaras_requires_an_explicit_key_for_custom_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SARVAM_API_KEY", "<API_KEY>")
+    with pytest.raises(litellm.BadRequestError, match="caller-supplied"):
+        litellm.transcription(model="sarvam/saaras:v4", file=_AUDIO, api_base="https://speech.example.test")
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_saaras_does_not_redirect_uploads(
+    respx_mock: MockRouter, use_async: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    target: Final = "https://speech.example.test/new"
+    original: Final = respx_mock.post("https://api.sarvam.ai/speech-to-text").respond(307, headers={"location": target})
+    redirected: Final = respx_mock.post(target).respond(json={"transcript": "hello"})
+    params: Final = {"model": "sarvam/saaras:v4", "file": _AUDIO, "api_key": "<API_KEY>"}
+    with pytest.raises((litellm.APIError, litellm.APIConnectionError, litellm.BadRequestError)):
+        asyncio.run(litellm.atranscription(**params)) if use_async else litellm.transcription(**params)
+    assert original.call_count == 1
+    assert not redirected.called

@@ -58,13 +58,6 @@ def _terms(value: object, model: str) -> tuple[str, ...]:
         raise BadRequestError(message="Expected a list of strings", model=model, llm_provider="sarvam") from None
 
 
-def raw_pcm_duration(file: FileTypes, params: Mapping[str, object]) -> float | None:
-    extra: Final = as_str_mapping(params.get("extra_body")) or {}
-    if extra.get("input_audio_codec", params.get("input_audio_codec")) not in _RAW_PCM:
-        return None
-    return len(process_audio_file(file).file_content) / (16000 * 2)
-
-
 def _language(value: object) -> object:
     if isinstance(value, str) and value.isalpha() and len(value) in (2, 3):
         return f"{'od' if value.lower() == 'or' else value.lower()}-IN"
@@ -83,7 +76,7 @@ class SarvamAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
             "language",
             "response_format",
             "timestamp_granularities",
-            *(["keywords"] if _capability(model, "sarvam_keyterms") else []),
+            *(["keywords"] if _capability(model, "sarvam_supports_keyterms") else []),
         ]
 
     def map_openai_params(
@@ -148,21 +141,20 @@ class SarvamAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         fields: Final = {**optional_params, **(as_str_mapping(optional_params.get("extra_body")) or {})}
         drop: Final = litellm_params.get("drop_params") is True or litellm.drop_params is True
         terms: Final = fields.get("keyterms")
-        accepts_terms: Final = _capability(model, "sarvam_keyterms")
+        accepts_terms: Final = _capability(model, "sarvam_supports_keyterms")
         if terms is not None and not accepts_terms and not drop:
             raise _unsupported(model, "keyterms")
         timing: Final = fields.get("timestamp_granularity")
         accepts_timing: Final = timing != "word" or (
-            fields.get("mode") != "translate" and _capability(model, "sarvam_word_timestamps")
+            fields.get("mode") != "translate" and _capability(model, "sarvam_supports_word_timestamps")
         )
         if not accepts_timing and not drop:
             raise _unsupported(model, "word timestamps for this mode")
         audio: Final = process_audio_file(audio_file)
         if not audio.file_content:
             raise BadRequestError(message="Provide a non-empty audio file", model=model, llm_provider="sarvam")
-        content_type: Final = (
-            "application/octet-stream" if fields.get("input_audio_codec") in _RAW_PCM else audio.content_type
-        )
+        raw_pcm: Final = fields.get("input_audio_codec") in _RAW_PCM
+        content_type: Final = "application/octet-stream" if raw_pcm else audio.content_type
         return AudioTranscriptionRequestData(
             data={
                 "model": model,
@@ -176,6 +168,7 @@ class SarvamAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
                 ),
             },
             files={"file": (Path(audio.filename).name, audio.file_content, content_type)},
+            audio_duration=len(audio.file_content) / (16000 * 2) if raw_pcm else None,
         )
 
     def transform_audio_transcription_response(self, raw_response: httpx.Response) -> TranscriptionResponse:

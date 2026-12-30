@@ -76106,8 +76106,8 @@
         "litellm_provider": "sarvam",
         "mode": "audio_transcription",
         "provider_specific_entry": {
-            "sarvam_keyterms": 0,
-            "sarvam_word_timestamps": 0
+            "sarvam_supports_keyterms": 0,
+            "sarvam_supports_word_timestamps": 0
         },
         "source": "https://docs.sarvam.ai/api/getting-started/pricing",
         "supported_endpoints": [
@@ -76120,8 +76120,8 @@
         "litellm_provider": "sarvam",
         "mode": "audio_transcription",
         "provider_specific_entry": {
-            "sarvam_keyterms": 1,
-            "sarvam_word_timestamps": 1
+            "sarvam_supports_keyterms": 1,
+            "sarvam_supports_word_timestamps": 1
         },
         "source": "https://docs.sarvam.ai/api/getting-started/pricing",
         "supported_endpoints": [
