@@ -462,6 +462,49 @@ async def test_a_call_that_ends_before_it_names_its_model_ends_its_session_unmet
     assert [type(reason) for reason in reasons_at_session_end] == [BadRequestError]
 
 
+@pytest.mark.asyncio
+async def test_a_call_that_named_its_model_by_another_name_stays_metered_when_that_name_stops_counting() -> None:
+    names_counted: Final = {"gpt-realtime"}
+    reasons_at_session_end: Final[list[Exception | None]] = []
+    expected: Final = ExpectedCallModel(
+        name="gpt-realtime-2025-08-28", is_translation=False, also_named=lambda model: model in names_counted
+    )
+
+    async def _session(client: SidebandClientWebSocket, _metered_seconds: float) -> None:
+        _ = await client.receive_text()
+        await client.send_text(json.dumps({"type": "session.updated", "session": {"model": "gpt-realtime"}}))
+        await asyncio.sleep(0.05)
+        names_counted.clear()
+        await client.send_text(json.dumps({"type": "session.closed"}))
+        reasons_at_session_end.append(client.unmetered_reason)
+
+    async with _sideband_tasks_finished():
+        joined: Final = await join_sideband("/v1/realtime", "rtc_test", _session, timeout=1, expected_model=expected)
+
+    assert joined == SidebandJoined()
+    assert reasons_at_session_end == [None]
+
+
+@_in_virtual_time
+async def test_a_model_answer_after_the_sideband_gave_up_waiting_leaves_the_call_unmetered() -> None:
+    reasons_at_session_end: Final[list[Exception | None]] = []
+
+    async def _session(client: SidebandClientWebSocket, _metered_seconds: float) -> None:
+        _ = await client.receive_text()
+        await client.send_text(json.dumps({"type": "response.done", "response": {"usage": {"total_tokens": 7}}}))
+        await asyncio.sleep(2)
+        await client.send_text(json.dumps({"type": "session.updated", "session": {"model": "gpt-realtime"}}))
+        reasons_at_session_end.append(client.unmetered_reason)
+
+    async with _sideband_tasks_finished():
+        joined: Final = await join_sideband(
+            "/v1/realtime", "rtc_test", _session, timeout=1, wind_down=5, expected_model=_GPT_REALTIME
+        )
+
+    assert joined == SidebandRunsOtherModel(model=None)
+    assert [type(reason) for reason in reasons_at_session_end] == [BadRequestError]
+
+
 @pytest.mark.parametrize(
     ("expected_model", "joined"),
     [

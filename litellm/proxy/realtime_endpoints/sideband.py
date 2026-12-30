@@ -130,7 +130,11 @@ class ExpectedCallModel:
 
 _UNMETERED_CALL_REASON: Final = (
     "The proxy left this call without metering it, since the call runs another model or session type than the "
-    "deployment it was attached with, or ended before it said which"
+    "deployment it was attached with"
+)
+_UNNAMED_MODEL_REASON: Final = (
+    "The proxy left this call without metering it, since the call did not say which model it runs before the proxy "
+    "gave up waiting or the call ended"
 )
 
 
@@ -149,6 +153,7 @@ class SidebandClientWebSocket:
         self._question_refused: Final = asyncio.Event()
         self._unnamed_refusal: Final = asyncio.Event()
         self._models: Final[list[str]] = []  # mutable-ok: written once, when the call first names its model
+        self._verdicts: Final[list[bool]] = []  # mutable-ok: written once, by the call's answer or the sideband leaving
         self._closed: Final = asyncio.Event()
         self._settled: Final = asyncio.Event()
         self._settlement: Final[list[_Settlement]] = []  # mutable-ok: written once, by the first frame or the close
@@ -177,9 +182,25 @@ class SidebandClientWebSocket:
     def unmetered_reason(self) -> Exception | None:
         """Why the sideband leaves the call without metering it, so its session logs a refusal instead of a call,
         as it does whenever the call runs another model than expected or ended before it said which."""
-        if self._expected_model is None or self._expected_model.runs(self.call_model):
+        if self._expected_model is None or self.runs_expected_model:
             return None
-        return BadRequestError(_UNMETERED_CALL_REASON, model=self._expected_model.name, llm_provider=None)
+        reason: Final = (
+            _UNNAMED_MODEL_REASON if self.call_model is None and not self.question_refused else _UNMETERED_CALL_REASON
+        )
+        return BadRequestError(reason, model=self._expected_model.name, llm_provider=None)
+
+    @property
+    def runs_expected_model(self) -> bool:
+        """Whether the call named the expected model, decided once when it answered, so a later change to which
+        names count as that model, or an answer after the sideband left, never changes it."""
+        return bool(self._verdicts) and self._verdicts[0]
+
+    def leave_unmetered(self) -> None:
+        self._decide(meters=False)
+
+    def _decide(self, *, meters: bool) -> None:
+        if not self._verdicts:
+            self._verdicts.append(meters)
 
     @property
     def refused(self) -> bool:
@@ -275,9 +296,11 @@ class SidebandClientWebSocket:
         match _event(data):
             case {"type": "session.updated", "session": {"model": str() as model}}:
                 self._models.append(model)
+                self._decide(meters=self._expected_model is not None and self._expected_model.runs(model))
                 self._answered.set()
             case {"type": "error", "error": {"event_id": str() as event_id}} if event_id == _MODEL_QUESTION_EVENT_ID:
                 self._question_refused.set()
+                self._decide(meters=False)
                 self._answered.set()
             case {"type": "error", "error": {"code": "invalid_parameter", "event_id": None}} if self._asked.is_set():
                 self._unnamed_refusal.set()
@@ -852,7 +875,8 @@ async def join_sideband(
         except asyncio.CancelledError:
             await _stopped(joined.task, wind_down)
             raise
-        if not expected_model.runs(model):
+        if not joined.client.runs_expected_model:
+            joined.client.leave_unmetered()
             await _left(joined, wind_down)
             return SidebandRunsOtherKind() if joined.client.question_refused else SidebandRunsOtherModel(model=model)
     stopped: Final = asyncio.Event()
