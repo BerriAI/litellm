@@ -2082,7 +2082,7 @@ def test_the_indexes_of_one_run_share_its_time_limit(scratch_database: str, capl
     give each of them a full time limit of its own and run past that deadline with a build cut off partway."""
     time_limit_seconds: Final = 3.0
     with psycopg.connect(scratch_database, autocommit=True) as connection:
-        connection.execute(f'DROP INDEX "{CALL_ID_INDEX}"')
+        connection.execute(f'DROP INDEX IF EXISTS "{CALL_ID_INDEX}"')
     with psycopg.connect(scratch_database) as open_write:
         _insert_spend_log(open_write, "held-open", "2026-08-15")
         committer: Final = threading.Timer(time_limit_seconds * 4, open_write.commit)
