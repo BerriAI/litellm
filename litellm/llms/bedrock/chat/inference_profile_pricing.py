@@ -31,8 +31,11 @@ _FOUNDATION_MODEL_ARN: Final = re.compile(
     r"\Aarn:aws(?:-[a-z0-9-]+)?:bedrock:(?P<region>[a-z0-9-]*):[0-9]*:foundation-model/(?P<model_id>[^/]+)\Z"
 )
 _GEO_BY_REGION_PREFIX: Final = (("us-gov-", "us-gov"), ("us-", "us"), ("eu-", "eu"), ("ca-", "ca"), ("ap-", "apac"))
-_JAPAN_REGIONS: Final = frozenset({"ap-northeast-1", "ap-northeast-3"})
-_AUSTRALIA_REGIONS: Final = frozenset({"ap-southeast-2", "ap-southeast-4"})
+_COUNTRY_GEOS: Final = (
+    ("jp", frozenset({"ap-northeast-1", "ap-northeast-3"})),
+    ("au", frozenset({"ap-southeast-2", "ap-southeast-4"})),
+    ("in", frozenset({"ap-south-1", "ap-south-2"})),
+)
 
 _Dispatched = TypeVar("_Dispatched")
 
@@ -50,9 +53,7 @@ def _geo_prefixes(regions: frozenset[str]) -> tuple[str, ...]:
     geo: Final = next(iter(geos)) if len(geos) == 1 else "global"
     if geo != "apac":
         return (geo,)
-    japan: Final = ("jp",) if regions <= _JAPAN_REGIONS else ()
-    australia: Final = ("au",) if regions <= _AUSTRALIA_REGIONS else ()
-    return (*japan, *australia, "apac")
+    return (*(country for country, members in _COUNTRY_GEOS if regions <= members), "apac")
 
 
 def _priced_model_id(model_id: str, regions: frozenset[str]) -> str:

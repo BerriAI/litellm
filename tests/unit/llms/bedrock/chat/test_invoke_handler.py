@@ -3751,6 +3751,7 @@ async def test_a_streamed_converse_call_is_priced_for_the_region_that_served_it(
 
 
 _PROFILE_MODEL: Final = "anthropic.claude-sonnet-5-5"
+_INDIA_ONLY_MODEL: Final = "anthropic.claude-sonnet-5-6"
 _CONVERSE_STREAM: Final = b"".join(
     (
         _converse_event_frame("messageStart", {"role": "assistant"}),
@@ -3889,18 +3890,23 @@ def test_an_application_profile_arn_without_base_model_costs_what_its_model_cost
 
 @pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
 @pytest.mark.parametrize(
-    ("profile_regions", "priced_as"),
+    ("profile_regions", "model_id", "priced_as"),
     [
-        pytest.param(("us-east-1", "us-east-2", "us-west-2"), f"us.{_PROFILE_MODEL}", id="us-geo"),
-        pytest.param(("ap-northeast-1", "ap-northeast-3"), f"jp.{_PROFILE_MODEL}", id="japan-geo"),
-        pytest.param(("",), f"global.{_PROFILE_MODEL}", id="global"),
+        pytest.param(
+            ("us-east-1", "us-east-2", "us-west-2"), _PROFILE_MODEL, f"us.{_PROFILE_MODEL}", id="us-geo"
+        ),
+        pytest.param(("ap-northeast-1", "ap-northeast-3"), _PROFILE_MODEL, f"jp.{_PROFILE_MODEL}", id="japan-geo"),
+        pytest.param(
+            ("ap-south-1", "ap-south-2"), _INDIA_ONLY_MODEL, f"in.{_INDIA_ONLY_MODEL}", id="india-geo-without-apac-row"
+        ),
+        pytest.param(("",), _PROFILE_MODEL, f"global.{_PROFILE_MODEL}", id="global"),
     ],
 )
 def test_a_profile_copied_from_a_cross_region_profile_costs_what_that_cross_region_model_costs(
-    profile_regions: tuple[str, ...], priced_as: str, respx_mock: respx.MockRouter
+    profile_regions: tuple[str, ...], model_id: str, priced_as: str, respx_mock: respx.MockRouter
 ) -> None:
     arn: Final = _fresh_application_profile_arn(profile_regions[0] or "us-east-1")
-    profile: Final = _profile_runs(*(_foundation_model_arn(region) for region in profile_regions))
+    profile: Final = _profile_runs(*(_foundation_model_arn(region, model_id) for region in profile_regions))
     transport, _ = _bedrock_with_control_plane(arn, profile, respx_mock)
 
     cost: Final = _cost(_chat(f"bedrock/converse/{arn}"), transport, is_async=False)
