@@ -37,6 +37,7 @@ from litellm.llms import get_guardrail_translation_mapping, load_guardrail_trans
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields
 from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails.client_system_prompt import scanned_client_system_prompt
 from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.tool_descriptions import scanned_request_tools
 from litellm.types.guardrails import GuardrailEventHooks
@@ -400,6 +401,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         if event_type is GuardrailEventHooks.pre_call:
             scanned: Final = await scanned_request_tools(guardrail_to_apply, data, data.get("litellm_logging_obj"))  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # hook data is an untyped dict
             data |= scanned  # pyright: ignore[reportUnknownVariableType]  # hook data is an untyped dict  # rebind-ok: pre_call hooks rewrite the request dict in place
+            data |= await scanned_client_system_prompt(guardrail_to_apply, data, data.get("litellm_logging_obj"))  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType, reportUnknownVariableType]  # hook data is an untyped dict  # rebind-ok: pre_call hooks rewrite the request dict in place
 
         data = await endpoint_translation.process_input_messages(
             data=data,

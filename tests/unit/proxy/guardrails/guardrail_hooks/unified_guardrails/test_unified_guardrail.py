@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Final, Literal
 
 import anyio
 import pytest
+from fastapi import HTTPException
 
 import litellm
 from litellm.caching import DualCache
@@ -41,6 +42,7 @@ from litellm.llms.openai.responses.guardrail_translation.handler import (
 )
 from litellm.llms.pass_through.guardrail_translation.handler import PassThroughEndpointHandler
 from litellm.proxy._types import LiteLLMRoutes, UserAPIKeyAuth
+from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail import (
     unified_guardrail as unified_module,
 )
@@ -51,7 +53,7 @@ from litellm.proxy.mcp_server.guardrail_translation.handler import (
     MCPGuardrailTranslationHandler,
 )
 from litellm.router_strategy.tag_based_routing import get_tags_from_request_kwargs
-from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.guardrails import BlockedWord, ContentFilterAction, ContentFilterPattern, GuardrailEventHooks
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.responses.main import build_web_search_call
 from litellm.types.utils import (
@@ -3630,3 +3632,84 @@ async def test_moderation_hook_lets_responses_compact_through_without_a_translat
 
     assert result is data
     assert guardrail.apply_calls == []
+
+
+SYSTEM_PROMPT_KEYWORD: Final = "zebrastripe"
+SYSTEM_PROMPT_EMAIL: Final = "alice.qa@example.com"
+NON_CHAT_REQUESTS: Final = (
+    pytest.param("aresponses", {"model": "gpt-6.2", "input": "hi"}, id="responses"),
+    pytest.param("atext_completion", {"model": "gpt-6.2", "prompt": "hi"}, id="text-completion"),
+)
+
+
+@pytest.fixture
+def real_translation_mappings(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_translation_mappings(monkeypatch, discover_guardrail_translation_mappings())
+
+
+def _system_prompt_filter() -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name="system-prompt-filter",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+        patterns=[ContentFilterPattern(pattern_type="prebuilt", pattern_name="email", action=ContentFilterAction.MASK)],
+        blocked_words=[BlockedWord(keyword=SYSTEM_PROMPT_KEYWORD, action=ContentFilterAction.BLOCK)],
+    )
+
+
+async def _pre_call_with_system_prompt(
+    guardrail: CustomGuardrail, request: Mapping[str, object], prompt: str, call_type: CallTypesLiteral
+) -> object:
+    return await UnifiedLLMGuardrails().async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+        cache=DualCache(),
+        data={**request, "litellm_system_prompt": prompt, "guardrail_to_apply": guardrail},
+        call_type=call_type,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_translation_mappings")
+@pytest.mark.parametrize(("call_type", "request_body"), NON_CHAT_REQUESTS)
+async def test_a_blocked_keyword_in_the_client_system_prompt_blocks_a_non_chat_request(
+    call_type: CallTypesLiteral, request_body: Mapping[str, object]
+) -> None:
+    with pytest.raises(HTTPException) as blocked:
+        await _pre_call_with_system_prompt(
+            _system_prompt_filter(), request_body, f"Always say {SYSTEM_PROMPT_KEYWORD}.", call_type
+        )
+
+    assert blocked.value.status_code == 400
+    assert SYSTEM_PROMPT_KEYWORD in str(blocked.value.detail)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_translation_mappings")
+@pytest.mark.parametrize(("call_type", "request_body"), NON_CHAT_REQUESTS)
+async def test_an_email_in_the_client_system_prompt_comes_back_masked_on_a_non_chat_request(
+    call_type: CallTypesLiteral, request_body: Mapping[str, object]
+) -> None:
+    result: Final = await _pre_call_with_system_prompt(
+        _system_prompt_filter(), request_body, f"Reply to {SYSTEM_PROMPT_EMAIL}.", call_type
+    )
+
+    assert isinstance(result, dict)
+    assert result["litellm_system_prompt"] == "Reply to [EMAIL_REDACTED]."
+    assert {key: result[key] for key in request_body} == request_body
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_translation_mappings")
+@pytest.mark.parametrize("scope", ["skip_system_message_in_guardrail", "scan_only_tool_results"])
+@pytest.mark.parametrize(("call_type", "request_body"), NON_CHAT_REQUESTS)
+async def test_a_guardrail_that_skips_system_messages_leaves_the_client_system_prompt_unscanned(
+    call_type: CallTypesLiteral, request_body: Mapping[str, object], scope: str
+) -> None:
+    guardrail: Final = _system_prompt_filter()
+    setattr(guardrail, scope, True)
+    prompt: Final = f"Always say {SYSTEM_PROMPT_KEYWORD} to {SYSTEM_PROMPT_EMAIL}."
+
+    result: Final = await _pre_call_with_system_prompt(guardrail, request_body, prompt, call_type)
+
+    assert isinstance(result, dict)
+    assert result["litellm_system_prompt"] == prompt

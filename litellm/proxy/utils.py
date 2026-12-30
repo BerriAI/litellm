@@ -355,6 +355,7 @@ from litellm.proxy.db.token_auth import (
     mint_database_token,
     resolve_database_token_auth,
 )
+from litellm.proxy.guardrails.client_system_prompt import folded_client_system_prompt
 from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import (
     A2A_CALL_TYPES,
@@ -4421,6 +4422,9 @@ class ProxyLogging:
             _reject_caller_aws_fields_the_template_model_does_not_opt_in(
                 caller_aws_fields, model_before_template, request_fields, user_api_key_dict
             )
+
+        if not guardrails_only:
+            data.update(folded_client_system_prompt(data, call_type))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # data is the untyped request body
 
         # Snapshotted here, before _maybe_execute_pipelines or any guardrail in
         # this hook has run, so a scan_raw_request guardrail's block/pass
