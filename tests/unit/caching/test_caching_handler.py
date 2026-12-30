@@ -3276,7 +3276,7 @@ async def test_background_embedding_write_respects_a_cache_that_declines_storage
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("location", ["input", "extra-body", "ordered"])
+@pytest.mark.parametrize("location", ["input", "extra-body", "ordered", "nested"])
 async def test_background_embedding_write_accepts_read_only_and_ordered_mappings(
     length_embedder: _LengthEmbedder, location: str
 ) -> None:
@@ -3284,6 +3284,11 @@ async def test_background_embedding_write_accepts_read_only_and_ordered_mappings
     from types import MappingProxyType
 
     async def embed() -> EmbeddingResponse:
+        if location == "nested":
+            options: Final = MappingProxyType({"input_type": "document"})
+            return await litellm.aembedding(
+                model=_EMBEDDER_MODEL, input=["aa"], extra_body={"settings": OrderedDict(options=options)}
+            )
         if location == "ordered":
             return await litellm.aembedding(
                 model=_EMBEDDER_MODEL, input=["aa"], extra_body={"settings": OrderedDict(input_type="document")}

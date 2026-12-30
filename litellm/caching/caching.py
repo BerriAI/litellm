@@ -14,6 +14,7 @@ import logging
 import math
 import time
 import traceback
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
@@ -185,6 +186,8 @@ def _copy_embedding_option(value: object) -> object:
         mapping: Final = as_str_mapping(value)
         if mapping is not None:
             fields: Final = {key: _copy_embedding_option(item) for key, item in mapping.items()}
+            if isinstance(value, OrderedDict):
+                return OrderedDict(fields)
             return fields if isinstance(value, dict) else MappingProxyType(fields)
         items: Final = _concrete_sequence(value)
         if items is None:
