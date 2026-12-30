@@ -110,11 +110,12 @@ CLAUDE_OPUS_5_5_PARAM_CONTRACTS: Final[Mapping[str, ParamContract]] = {
         drop_params_on=Forwarded({"tools": [_WEATHER_TOOL], "tool_choice": {"type": "auto"}}),
     ),
     "mcp_servers": _unsupported_by_vertex("mcp_servers"),
-    "container": _forwarded(
-        {
-            "tools": [{"type": "code_execution_20250825", "name": "code_execution"}],
-            "container": "container_synthetic_01",
-        }
+    "container": ParamContract(
+        drop_params_off=Rejected(
+            "litellm.UnsupportedParamsError: container is not supported for provider vertex_ai. Send the request "
+            "without container, or set drop_params to drop it"
+        ),
+        drop_params_on=Forwarded({"tools": [{"type": "code_execution_20250825", "name": "code_execution"}]}),
     ),
     "context_management": _forwarded(
         {"context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}},
@@ -138,6 +139,8 @@ KNOWN_BUGS: Final[Mapping[str, str]] = {
     "rejects it before the provider call and downgrades it to auto under drop_params",
     "mcp_servers": "`mcp_servers` reaches Vertex unchanged with or without drop_params, and Vertex answers 400 "
     "`mcp_servers: Extra inputs are not permitted`",
+    "container": "`container` reaches Vertex unchanged with or without drop_params, and Vertex answers 400 "
+    "`container: Extra inputs are not permitted`",
     "inference_geo": "`inference_geo` reaches Vertex unchanged with or without drop_params, and Vertex answers 400 "
     "`inference_geo: Extra inputs are not permitted`",
 }
