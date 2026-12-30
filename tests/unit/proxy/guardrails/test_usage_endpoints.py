@@ -751,6 +751,29 @@ async def test_logs_reports_post_call_flag_when_pre_call_allowed():
     ]
 
 
+@pytest.mark.asyncio
+async def test_logs_report_the_latency_a_during_run_added_and_the_whole_run_otherwise() -> None:
+    during: Final = _spend_log("r-during", "success")
+    during.metadata["guardrail_information"][0]["latency_added"] = 0.0012
+    unstamped: Final = _spend_log("r-unstamped", "success")
+    unstamped.metadata["guardrail_information"][0]["latency_added"] = None
+    prisma = _prisma(index_find_many=[_index_row("r-during"), _index_row("r-unstamped"), _index_row("r-pre")])
+    prisma.db.litellm_spendlogs.find_many = AsyncMock(return_value=[during, unstamped, _spend_log("r-pre", "success")])
+    p1, p2 = _patches(prisma, _config_handler())
+    with p1, p2:
+        resp = await guardrails_usage_logs(
+            guardrail_id="cc-flag",
+            policy_id=None,
+            page=1,
+            page_size=50,
+            action=None,
+            start_date=START,
+            end_date=END,
+            user_api_key_dict=ADMIN,
+        )
+    assert [(log.id, log.latency_ms) for log in resp.logs] == [("r-during", 1.0), ("r-unstamped", 2.0), ("r-pre", 2.0)]
+
+
 # ---- date window cap (LIT-5762) ---------------------------------------------
 
 

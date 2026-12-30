@@ -357,6 +357,13 @@ def _mean_ms(runs: Sequence[Mapping[str, JsonValue]], field: str) -> float:
     return 1000 * sum(_seconds(run, field) for run in runs) / len(runs)
 
 
+def _logged_ms(rig: _Rig, cell: str) -> list[float]:
+    logs: Final = list_value(
+        rig.owned.gateway.get("/guardrails/usage/logs", {"guardrail_id": rig.names[cell], **rig.window})["logs"]
+    )
+    return sorted(_seconds(object_value(log), "latency_ms") for log in logs)
+
+
 def _timings(runs: Sequence[Mapping[str, JsonValue]]) -> tuple[tuple[JsonValue, JsonValue], ...]:
     return tuple((run.get("duration"), run.get("latency_added")) for run in runs)
 
@@ -392,6 +399,7 @@ def _assert_only_its_own_loop_time_counts(rig: _Rig, cell: str, runs: int) -> No
     assert all(_skips_the_vendor_wait(run, cell) for run in stored), _timings(stored)
     assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "latency_added"), abs=0.1), (detail, stored)
     assert _overview_latency(rig, cell) == detail["avgLatency"]
+    assert _logged_ms(rig, cell) == sorted(round(_seconds(run, "latency_added") * 1000, 0) for run in stored), stored
 
 
 def _assert_whole_runs_averaged(rig: _Rig, cell: str, runs: int) -> None:
