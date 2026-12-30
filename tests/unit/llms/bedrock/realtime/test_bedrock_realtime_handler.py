@@ -2129,8 +2129,25 @@ class TestBedrockRealtimeGuardrails:
             assert (len(pre_call_copy.checked), len(post_call_copy.checked)) == (5 * sessions, 0)
 
     @pytest.mark.asyncio
-    async def test_a_session_screens_its_instructions_with_the_one_copy_it_picked_from_a_balanced_pool(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        "client_event",
+        [
+            pytest.param(
+                json.dumps({"type": "session.update", "session": {"instructions": CLEAN_TEXT}}), id="instructions"
+            ),
+            pytest.param(
+                json.dumps(
+                    {
+                        "type": "conversation.item.create",
+                        "item": {"type": "function_call_output", "call_id": "tool_1", "output": CLEAN_TEXT},
+                    }
+                ),
+                id="function_call_output",
+            ),
+        ],
+    )
+    async def test_a_session_screens_instructions_and_tool_results_with_the_one_copy_it_picked(
+        self, monkeypatch: pytest.MonkeyPatch, client_event: str
     ) -> None:
         copies: Final = (self._guardrail(), self._guardrail())
         monkeypatch.setattr(
@@ -2147,7 +2164,7 @@ class TestBedrockRealtimeGuardrails:
             session: Final = BedrockRealtimeGuardrails(callbacks=lambda: copies)
             before: Final = tuple(len(member.checked) for member in copies)
             for _ in range(3):
-                await self._screen(session, self._session_update(self.CLEAN_TEXT), AsyncMock())
+                await self._screen(session, client_event, AsyncMock())
             assert sorted(len(member.checked) - checked for member, checked in zip(copies, before)) == [0, 3]
         assert all(member.checked for member in copies)
 

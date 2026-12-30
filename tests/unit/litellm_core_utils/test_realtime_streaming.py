@@ -2866,10 +2866,25 @@ async def test_a_realtime_session_screens_typed_turns_with_the_pre_call_copy_of_
         assert (pre_call_copy.calls, post_call_copy.calls) == (5 * sessions, 0)
 
 
+_TOOL_OUTPUT_EVENT: Final = json.dumps(
+    {
+        "type": "conversation.item.create",
+        "item": {"type": "function_call_output", "call_id": "call_1", "output": "It is sunny."},
+    }
+)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("event_type", ["session.update", "response.create"])
-async def test_a_realtime_session_screens_its_instructions_with_the_one_copy_it_picked_from_a_balanced_pool(
-    monkeypatch: pytest.MonkeyPatch, event_type: str
+@pytest.mark.parametrize(
+    "client_event",
+    [
+        pytest.param(_instructions_event("session.update", "Answer in French."), id="session.update"),
+        pytest.param(_instructions_event("response.create", "Answer in French."), id="response.create"),
+        pytest.param(_TOOL_OUTPUT_EVENT, id="function_call_output"),
+    ],
+)
+async def test_a_realtime_session_screens_instructions_and_tool_results_with_the_one_copy_it_picked(
+    monkeypatch: pytest.MonkeyPatch, client_event: str
 ) -> None:
     class CountingGuardrail(CustomGuardrail):
         def __init__(self) -> None:
@@ -2901,7 +2916,7 @@ async def test_a_realtime_session_screens_its_instructions_with_the_one_copy_it_
     for _ in range(20):
         before: Final = tuple(member.calls for member in copies)
 
-        await _screened_client_events([_instructions_event(event_type, "Answer in French.")] * 3)
+        await _screened_client_events([client_event] * 3)
 
         assert sorted(member.calls - calls for member, calls in zip(copies, before)) == [0, 3]
     assert all(member.calls > 0 for member in copies)
