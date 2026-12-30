@@ -1918,6 +1918,42 @@ async def test_a_guardrail_with_its_own_post_call_hook_checks_a_row_answer_once(
     assert len(guardrail.checked_answers) == 1
 
 
+RESTORED_ANSWER: Final = "the answer with the caller's own values put back"
+
+
+class RestoringGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(
+            guardrail_name=GUARDRAIL_NAME,
+            event_hook=[GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call],
+            default_on=False,
+        )
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        data["restore_vault"] = RESTORED_ANSWER
+        return data
+
+    async def async_post_call_success_hook(
+        self, data: dict[str, object], user_api_key_dict: UserAPIKeyAuth, response: object
+    ) -> object:
+        vault: Final = data.get("restore_vault")
+        return chat_answer(vault) if isinstance(vault, str) else response
+
+
+async def test_a_guardrail_that_redacts_before_the_call_restores_the_rows_answer_after_it(
+    registered_callbacks: list[object],
+) -> None:
+    registered_callbacks.append(RestoringGuardrail())
+    rows: Final = jsonl(chat_row("row-1", "hi 1", guardrails=[GUARDRAIL_NAME]))
+    harness: Final = make_runner(content=rows, llm_router=mock_router("the answer with placeholders"))
+    _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert output_line_contents(harness) == {"row-1": RESTORED_ANSWER}
+
+
 async def test_the_provider_call_of_a_row_a_named_guardrail_blocks_still_reaches_success_logging(
     registered_callbacks: list[object],
 ) -> None:

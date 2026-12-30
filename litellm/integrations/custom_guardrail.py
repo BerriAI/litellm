@@ -101,6 +101,7 @@ _PRE_CALL_EXECUTED_TOKEN: Final = secrets.token_hex(16)
 _WEB_SEARCH_DENIED_MARKER: Final = f"web_search_denied:{_PRE_CALL_EXECUTED_TOKEN}"
 _PRE_CALL_RAISED_TOKEN: Final = secrets.token_hex(16)
 _DEPLOYMENT_HOOK_RAN_TOKEN: Final = secrets.token_hex(16)
+_DEPLOYMENT_PRE_CALL_RAN_TOKEN: Final = secrets.token_hex(16)
 _POST_CALL_CHECKED_TOKEN: Final = secrets.token_hex(16)
 
 _GUARDRAIL_BLOCK_STATUS_CODES: Final = frozenset({400, 403, 422})
@@ -1437,6 +1438,7 @@ class CustomGuardrail(CustomLogger):
                 )
             finally:
                 self._record_deployment_hook_run(kwargs)
+            _record_guardrail_marker(kwargs, self._marker(_DEPLOYMENT_PRE_CALL_RAN_TOKEN))
 
             if result is not None and isinstance(result, dict):
                 result_messages: Final = result.get("messages")
@@ -1494,9 +1496,12 @@ class CustomGuardrail(CustomLogger):
     def runs_post_call_deployment_hook(self, request_data: Mapping[str, object]) -> bool:
         return (
             isinstance(request_data.get("guardrails"), list)
-            and not _post_call_guardrails_run_by_caller(request_data)
+            and (not _post_call_guardrails_run_by_caller(request_data) or self._deployment_pre_call_ran(request_data))
             and self.should_run_guardrail(data=request_data, event_type=GuardrailEventHooks.post_call) is True
         )
+
+    def _deployment_pre_call_ran(self, data: Mapping[str, object]) -> bool:
+        return _request_carries_marker(data, self._marker(_DEPLOYMENT_PRE_CALL_RAN_TOKEN))
 
     async def async_post_call_success_deployment_hook(
         self,
