@@ -4302,6 +4302,79 @@ async def test_partly_overlapping_names_in_a_text_with_a_literal_escape_are_both
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tail", [" " + "y" * 20, " yy\\nZ" + "y" * 16], ids=["no-escape", "with-escape"])
+async def test_a_name_cut_short_at_a_chunk_edge_never_takes_the_next_word_into_the_mask(tail: str):
+    names_and_a_cut_short_one: Final = (
+        re.compile(r"John Ronald Reuel Tolkien|\bJohn\b(?! Ronald)"),
+        re.compile(r"^\w+ Name"),
+    )
+    async with TestServer(_regex_presidio_app(PiiEntityType.PERSON, *names_and_a_cut_short_one)) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.PERSON: PiiAction.MASK},
+            presidio_analyze_chunk_size_bytes=64,
+        )
+        try:
+            masked: Final = await guardrail.check_pii(
+                text="x" * 13 + " John Ronald Reuel Tolkien Name: John today" + tail,
+                output_parse_pii=False,
+                presidio_config=None,
+                request_data={},
+            )
+        finally:
+            await guardrail._close_http_session()
+
+    assert masked == "x" * 13 + " <PERSON> Name: <PERSON> today" + tail
+
+
+@pytest.mark.asyncio
+async def test_a_name_the_second_reading_extends_inside_a_chunk_is_masked_whole():
+    first_reading_only: Final = re.compile(r"Jane Doe(?! Smithers\n)")
+    second_reading_only: Final = re.compile(r"Doe Smithers(?=\n)")
+    async with TestServer(_regex_presidio_app(PiiEntityType.PERSON, first_reading_only, second_reading_only)) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.PERSON: PiiAction.MASK},
+            presidio_analyze_chunk_size_bytes=64,
+        )
+        try:
+            masked: Final = await guardrail.check_pii(
+                text="x" * 60 + " Name: Jane Doe Smithers\\nPhone",
+                output_parse_pii=False,
+                presidio_config=None,
+                request_data={},
+            )
+        finally:
+            await guardrail._close_http_session()
+
+    assert masked == "x" * 60 + " Name: <PERSON>\\nPhone"
+
+
+@pytest.mark.asyncio
+async def test_a_phone_the_second_reading_finds_as_two_overlapping_matches_is_masked_whole():
+    after_a_line_break: Final = re.compile(r"(?<=\n)\d{3}-\d{3}")
+    before_a_line_break: Final = re.compile(r"\d{3}-\d{4}(?=\n)")
+    async with TestServer(
+        _regex_presidio_app(PiiEntityType.PHONE_NUMBER, after_a_line_break, before_a_line_break)
+    ) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.PHONE_NUMBER: PiiAction.MASK},
+        )
+        try:
+            masked: Final = await guardrail.check_pii(
+                text="Phone:\\n212-555-0147\\nNext", output_parse_pii=False, presidio_config=None, request_data={}
+            )
+        finally:
+            await guardrail._close_http_session()
+
+    assert masked == "Phone:\\n<PHONE_NUMBER>\\nNext"
+
+
+@pytest.mark.asyncio
 async def test_the_decoded_reading_keeps_each_analyzer_call_within_the_chunk_size():
     async with TestServer(
         _regex_presidio_app(PiiEntityType.PHONE_NUMBER, _WHOLE_WORD_PHONE_PATTERN, max_text_bytes=200)

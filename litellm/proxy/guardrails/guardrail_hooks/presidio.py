@@ -865,6 +865,15 @@ def _overlaps_joined(same_type: Sequence[PresidioAnalyzeResponseItem]) -> Iterat
     )
 
 
+def _same_type_overlaps_joined(
+    found: Sequence[PresidioAnalyzeResponseItem],
+) -> list[PresidioAnalyzeResponseItem]:  # mutable-ok: matches the chunk results it replaces
+    unplaced: Final = tuple(item for item in found if not _has_a_span(item))
+    by_type: Final = groupby(sorted(filter(_has_a_span, found), key=_detection_type_and_start), key=_detection_type)
+    joined: Final = chain.from_iterable(_overlaps_joined(tuple(same_type)) for _, same_type in by_type)
+    return sorted((*unplaced, *joined), key=_detection_position)
+
+
 def _escape_runs_before_a_value(text: str) -> tuple[tuple[int, int], ...]:
     return tuple(escapes.span() for escapes in _ESCAPE_RUN.finditer(text) if _is_before_a_value(escapes))
 
@@ -1301,7 +1310,11 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 "Presidio second scan around escaped line breaks failed, so only the first scan applies: %s", failure
             )
             return ()
-        kept: Final = tuple(self._kept_by_score(result) for result in found if not isinstance(result, BaseException))
+        kept: Final = tuple(
+            _same_type_overlaps_joined(self._kept_by_score(result))
+            for result in found
+            if not isinstance(result, BaseException)
+        )
         merged: Final = self._merge_chunked_analyze_results(text_chunks=pieces, chunk_results=kept)
         return tuple(chain.from_iterable(map(decoded.at_original_offsets, merged)))
 
@@ -1310,7 +1323,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         pieces: Sequence[tuple[int, str]],
         presidio_config: PresidioPerRequestConfig | None,
         request_data: dict[str, object],  # mutable-ok: shared per-request state dict, matching analyze_text's parameter
-    ) -> AsyncIterator[list[PresidioAnalyzeResponseItem] | BaseException]:
+    ) -> AsyncIterator[Sequence[PresidioAnalyzeResponseItem] | BaseException]:
         for _, piece in pieces:
             (result,) = await asyncio.gather(
                 self._analyze_text_once(piece, presidio_config, request_data), return_exceptions=True
@@ -1490,7 +1503,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             return_exceptions=True,
         )
         chunk_results: Final = []
-        for result in gathered:
+        for (_, chunk_text), result in zip(text_chunks, gathered, strict=True):
             if isinstance(result, BaseException):
                 raise result
             # analyze_text only returns a non-list shape when mock_redacted_text
@@ -1501,9 +1514,13 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             # resolution against one the thresholds would keep. The same filter
             # runs again downstream in check_pii, where it is a no-op for the
             # already-filtered items.
-            filtered_result = self.filter_analyze_results_by_score(analyze_results=typed_result)
+            filtered_result = cast(  # cast-ok: list input yields list
+                "list[PresidioAnalyzeResponseItem]", self.filter_analyze_results_by_score(analyze_results=typed_result)
+            )
             chunk_results.append(
-                cast("list[PresidioAnalyzeResponseItem]", filtered_result)  # cast-ok: list input yields list
+                _same_type_overlaps_joined(filtered_result)
+                if _escape_runs_before_a_value(chunk_text)
+                else filtered_result
             )
         return self._merge_chunked_analyze_results(text_chunks=text_chunks, chunk_results=chunk_results)
 
@@ -1593,10 +1610,10 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         A detection in an overlap region is reported by both neighbouring
         chunks, and a boundary entity can additionally be reported truncated by
         the chunk that saw only its head or tail. Same-entity-type detections
-        with overlapping remapped spans are therefore joined into one detection
-        covering all of them, with the highest score, as Presidio's anonymizer
-        joins them after a single call. That keeps overlapping spans from
-        corrupting the numbered-token rewriter without unmasking either span.
+        with overlapping remapped spans are therefore resolved by keeping the
+        longest span (highest score on ties) — mirroring the same-type conflict
+        removal Presidio's AnalyzerEngine applies within a single call, and
+        keeping overlapping spans from corrupting the numbered-token rewriter.
         Detections of DIFFERENT entity types may still overlap, exactly as in a
         single-call response. The merged list is sorted by position.
         """
@@ -1611,12 +1628,26 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                     item["end"] = item_end + char_offset
                 remapped.append(item)
 
-        unplaced: Final = tuple(item for item in remapped if not _has_a_span(item))
-        by_type: Final = groupby(
-            sorted(filter(_has_a_span, remapped), key=_detection_type_and_start), key=_detection_type
-        )
-        joined: Final = chain.from_iterable(_overlaps_joined(tuple(same_type)) for _, same_type in by_type)
-        return sorted((*unplaced, *joined), key=_detection_position)
+        def _priority(item: PresidioAnalyzeResponseItem) -> tuple[int, float]:
+            span_start: Final = item.get("start") or 0
+            span_end: Final = item.get("end") or 0
+            return (-(span_end - span_start), -(item.get("score") or 0.0))
+
+        merged: Final[list[PresidioAnalyzeResponseItem]] = []
+        kept_spans_by_type: Final[dict[str, list[tuple[int, int]]]] = {}
+        for item in sorted(remapped, key=_priority):
+            item_start = item.get("start")
+            item_end = item.get("end")
+            if item_start is None or item_end is None:
+                merged.append(item)
+                continue
+            kept_spans = kept_spans_by_type.setdefault(str(item.get("entity_type")), [])
+            if any(item_start < kept_end and kept_start < item_end for kept_start, kept_end in kept_spans):
+                continue
+            kept_spans.append((item_start, item_end))
+            merged.append(item)
+        merged.sort(key=lambda r: (r.get("start") or 0, r.get("end") or 0))
+        return merged
 
     async def _post_presidio_anonymize(
         self,
