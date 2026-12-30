@@ -77,6 +77,7 @@ from litellm.integrations.custom_logger_v2.host import enter_request_scope
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.selection import RequestSelection
 from litellm.litellm_core_utils.clientside_credential_handler import (
+    FALLBACK_ENTRY_CREDENTIALS_KWARG,
     is_blank_configurable_credential,
     is_blank_credential,
     is_whitespace_only,
@@ -657,6 +658,7 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "pillar_response_headers",
     "_guardrail_pipelines",
     "_pipeline_managed_guardrails",
+    FALLBACK_ENTRY_CREDENTIALS_KWARG,
     # Callback-registration fields. ``callbacks``, ``service_callback``,
     # and ``logger_fn`` are read by ``litellm.utils.function_setup`` and
     # appended to process-wide ``litellm.{input,success,failure,_async_*,
@@ -1093,6 +1095,14 @@ def client_pricing_metadata_fields_stripped_for(user_api_key_dict: UserAPIKeyAut
         if _key_or_team_allows_client_pricing_override(user_api_key_dict)
         else _CLIENT_PRICING_METADATA_FIELDS
     )
+
+
+def without_client_callback_credentials(body: Mapping[str, object]) -> Mapping[str, object]:
+    cleaned: Final[dict[str, object]] = copy.deepcopy(  # mutable-ok: _strip_client_callback_credentials strips in place
+        dict(body)
+    )
+    _strip_client_callback_credentials(cleaned)
+    return MappingProxyType(cleaned)
 
 
 def _opts_out_of_message_redaction(fields: Mapping[str, object]) -> bool:
@@ -3814,6 +3824,7 @@ def refresh_proxy_server_request_body_snapshot(
                 "_litellm_strip_stream_usage",
                 "_headroom_request_context",
                 SENT_SESSION_ID_PARAM_KEY,
+                FALLBACK_ENTRY_CREDENTIALS_KWARG,
             }
         )
         | _TRANSPORT_ONLY_CREDENTIAL_KEYS

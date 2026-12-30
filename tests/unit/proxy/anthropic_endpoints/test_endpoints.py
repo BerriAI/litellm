@@ -38,6 +38,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.anthropic_endpoints.endpoints import router as messages_router
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.guardrails._content_utils import walk_user_text
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks
@@ -180,6 +181,70 @@ _BLOCK_EVENTS: Final = (
     "message_delta",
     "message_stop",
 )
+
+
+_GATEWAY_MCP_SECRET: Final = "AKIAEXAMPLESECRET1234"
+
+
+class _MaskSecretsThenBlock(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="mask-secrets", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+        self.masked_history: object = None
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> None:
+        walk_user_text(data, lambda text: text.replace(_GATEWAY_MCP_SECRET, "[REDACTED]"))
+        self.masked_history = data.get("messages")
+        self.raise_passthrough_exception(violation_message=_BLOCK_TEXT, request_data=data)
+
+
+class TestGatewayMcpHistoryReachesPreCallGuardrails:
+    @pytest.mark.asyncio
+    async def test_a_pre_call_mask_reaches_a_secret_inside_the_proxys_own_mcp_result(self) -> None:
+        import litellm.proxy.anthropic_endpoints.endpoints as ep
+
+        guardrail: Final = _MaskSecretsThenBlock()
+        body: Final = {
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 64,
+            "messages": [
+                {"role": "user", "content": "look up the deploy key"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "mcp_tool_use",
+                            "id": "litellm_mcp_1_toolu_1",
+                            "name": "vault-read",
+                            "server_name": "vault",
+                            "input": {"key": "deploy"},
+                        },
+                        {
+                            "type": "mcp_tool_result",
+                            "tool_use_id": "litellm_mcp_1_toolu_1",
+                            "is_error": False,
+                            "content": [{"type": "text", "text": f"deploy key {_GATEWAY_MCP_SECRET}"}],
+                        },
+                    ],
+                },
+                {"role": "user", "content": "repeat it back"},
+            ],
+        }
+
+        with (
+            patch.object(
+                proxy_server, "proxy_logging_obj", new=ProxyLogging(user_api_key_cache=DualCache())
+            ),  # test-quality-ok: module global imported at call time; no injection seam
+            patch.object(litellm, "callbacks", new=[guardrail]),  # test-quality-ok: guardrails register through this global
+        ):
+            await ep.anthropic_response(
+                fastapi_response=Response(), request=_messages_request(body), user_api_key_dict=UserAPIKeyAuth()
+            )
+
+        history: Final = json.dumps(guardrail.masked_history)
+        assert "deploy key [REDACTED]" in history
+        assert _GATEWAY_MCP_SECRET not in history
 
 
 class TestBlockedResponseUsage:

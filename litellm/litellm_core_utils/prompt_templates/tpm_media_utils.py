@@ -184,9 +184,9 @@ def _tpm_embedding_file(data_uri: str) -> tuple[Mapping[str, object], ...]:
 _BASE64_PAYLOAD: Final = re.compile(r"[A-Za-z0-9+/]*={0,2}")
 
 
-def _is_base64_data_uri(value: str) -> bool:
+def is_base64_data_uri(value: str) -> bool:
     header_end: Final = value.find(",", 0, 256)
-    if header_end < 0 or not value[:header_end].endswith(";base64"):
+    if header_end < 0 or not value.startswith("data:") or not value[:header_end].endswith(";base64"):
         return False
     payload_start: Final = header_end + 1
     if (len(value) - payload_start) % 4 or _BASE64_PAYLOAD.fullmatch(value, payload_start) is None:
@@ -203,7 +203,7 @@ def _tpm_embedding_file_block(part: Mapping[str, object]) -> _TPMMediaProjection
     if isinstance(data, str) and has_data_scheme(data) and not data.startswith("data:"):
         return _TPMMediaProjection(part)
     projection: Final = _tpm_file_media(part)
-    if projection.media or fields is None or not isinstance(data, str) or not _is_base64_data_uri(data):
+    if projection.media or fields is None or not isinstance(data, str) or not is_base64_data_uri(data):
         return projection
     media: Final = _tpm_embedding_file(data)
     return _TPMMediaProjection({**part, "file": _tpm_blank_fields(fields, ("file_data",))} if media else part, media)
@@ -243,7 +243,7 @@ def _tpm_embedding_leaf(value: object) -> _TPMMediaProjection:
         return _tpm_replace_field(part, "content", _tpm_media_list(part.get("content"), _tpm_embedding_content_part))
     if not isinstance(value, str) or is_plain_embedding_text(value):
         return _tpm_media_leaf(value)
-    if not _is_base64_data_uri(value):
+    if not is_base64_data_uri(value):
         return _TPMMediaProjection(value)
     media: Final = _tpm_file_media({"file_data": value}).media or _tpm_embedding_file(value)
     return _TPMMediaProjection("" if media else value, media)
