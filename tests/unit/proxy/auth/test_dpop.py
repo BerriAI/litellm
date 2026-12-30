@@ -157,20 +157,26 @@ async def test_a_key_bound_credential_authenticates_only_with_a_proof_from_its_k
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("path", "fixed_model"), [("/soniox", True), ("/v1/realtime", False)])
 @pytest.mark.parametrize(
-    ("websocket_scheme", "proof_scheme", "accepted"),
+    ("path", "fixed_model", "websocket_scheme", "proof_scheme", "accepted"),
     [
-        ("ws", "http", True),
-        ("ws", "ws", True),
-        ("ws", "wss", True),
-        ("wss", "https", True),
-        ("wss", "wss", True),
-        ("wss", "http", False),
-        ("wss", "ws", False),
+        ("/soniox", True, "ws", "http", True),
+        ("/soniox", True, "ws", "ws", True),
+        ("/soniox", True, "ws", "wss", True),
+        ("/soniox", True, "wss", "https", True),
+        ("/soniox", True, "wss", "wss", True),
+        ("/soniox", True, "wss", "http", False),
+        ("/soniox", True, "wss", "ws", False),
+        ("/v1/realtime", False, "ws", "http", False),
+        ("/v1/realtime", False, "ws", "ws", True),
+        ("/v1/realtime", False, "ws", "wss", False),
+        ("/v1/realtime", False, "wss", "https", False),
+        ("/v1/realtime", False, "wss", "wss", True),
+        ("/v1/realtime", False, "wss", "http", False),
+        ("/v1/realtime", False, "wss", "ws", False),
     ],
 )
-async def test_websocket_upgrade_accepts_dpop_proof_for_its_http_or_ws_url(
+async def test_only_the_native_websocket_accepts_dpop_proofs_for_its_http_or_ws_url(
     monkeypatch: pytest.MonkeyPatch,
     path: str,
     fixed_model: bool,

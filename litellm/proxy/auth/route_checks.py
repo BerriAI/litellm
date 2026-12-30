@@ -572,11 +572,11 @@ class RouteChecks:
         )
 
     @staticmethod
-    def runs_inference_checks(route: str) -> bool:
-        return route in _QUEUED_INFERENCE_ROUTES or RouteChecks.is_llm_api_route(route=route)
+    def runs_inference_checks(route: str, *, over_http: bool = False) -> bool:
+        return route in _QUEUED_INFERENCE_ROUTES or RouteChecks.is_llm_api_route(route=route, over_http=over_http)
 
     @staticmethod
-    def is_llm_api_route(route: str) -> bool:
+    def is_llm_api_route(route: str, *, over_http: bool = False) -> bool:
         """
         Helper to checks if provided route is an OpenAI route
 
@@ -608,6 +608,9 @@ class RouteChecks:
             return True
 
         if RouteChecks.check_route_access(route=route, allowed_routes=LiteLLMRoutes.litellm_native_routes.value):
+            return True
+
+        if not over_http and route in LiteLLMRoutes.native_websocket_routes.value:
             return True
 
         # fuzzy match routes like "/v1/threads/thread_49EIN5QF32s4mH20M7GFKdlZ"

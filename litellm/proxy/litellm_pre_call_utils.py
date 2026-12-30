@@ -1456,7 +1456,8 @@ def _get_bedrock_session_id_from_request_metadata(
 
 def _is_llm_inference_route(request: Request) -> bool:
     route: Final = get_request_route(request)
-    return RouteChecks.is_llm_api_route(route=route) and not RouteChecks.check_route_access(
+    over_http: Final = RouteChecks.get_request_method(request) != "WEBSOCKET"
+    return RouteChecks.is_llm_api_route(route=route, over_http=over_http) and not RouteChecks.check_route_access(
         route=route, allowed_routes=LiteLLMRoutes.mcp_routes.value
     )
 

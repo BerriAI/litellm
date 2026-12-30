@@ -12,6 +12,7 @@ from litellm.caching.dual_cache import DualCache
 from litellm.proxy import proxy_server
 from litellm.proxy._types import (
     LiteLLM_JWTAuth,
+    LiteLLMRoutes,
     LiteLLM_TeamTableCachedObj,
     LitellmUserRoles,
     ProxyErrorTypes,
@@ -388,3 +389,20 @@ async def test_a_refusal_writes_a_spend_row_only_once_the_credential_authenticat
             custom_litellm_key_header=None,
         )
     assert len(written.written) == rows
+
+
+@pytest.mark.parametrize(("method", "native"), [("GET", False), ("POST", False), (None, False), ("WEBSOCKET", True)])
+def test_the_soniox_path_runs_inference_checks_only_for_its_websocket(method: str | None, native: bool) -> None:
+    planned: Final = core.request("sk-caller", "/soniox", method)
+
+    assert (planned.is_llm_api_route, planned.runs_inference_checks) == (native, native)
+
+
+def test_an_auth_enforced_http_passthrough_on_the_soniox_path_keeps_its_inference_checks() -> None:
+    LiteLLMRoutes.openai_routes.value.append("/soniox")
+    try:
+        planned: Final = core.request("sk-caller", "/soniox", "GET")
+    finally:
+        LiteLLMRoutes.openai_routes.value.remove("/soniox")
+
+    assert (planned.is_llm_api_route, planned.runs_inference_checks) == (True, True)

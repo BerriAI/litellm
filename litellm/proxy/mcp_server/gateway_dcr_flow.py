@@ -68,6 +68,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
 from litellm.proxy.common_utils.html_forms.native_client_consent import (
     render_native_client_consent_page,
 )
+from litellm.proxy.common_utils.realtime_utils import is_fixed_model_websocket
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
 from litellm.proxy.mcp_server.oauth_utils import (
     TOKEN_NO_CACHE_HEADERS,
@@ -2093,7 +2094,7 @@ async def _unreplayed_proof(
         url=f"{get_request_base_url(request)}{route}",
         now=datetime.now(timezone.utc).timestamp(),
         access_token=access_token,
-        websocket_upgrade=request.url.scheme in ("ws", "wss"),
+        websocket_upgrade=is_fixed_model_websocket(request),
     )
     if proof is None:
         return "invalid"

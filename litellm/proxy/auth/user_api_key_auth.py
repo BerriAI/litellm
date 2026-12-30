@@ -1729,11 +1729,12 @@ async def user_api_key_auth_websocket_with_model(
     # ``websocket.url``, which Starlette reconstructs from the (poisonable)
     # Host header. Carry the ASGI scope's path / root_path so the lookup
     # never reaches the fallback.
+    upgrade_scheme: Final = "https" if ws_scope.get("scheme") in ("https", "wss") else "http"
     synthetic_scope: Final[dict[str, object]] = {
         "type": "http",
         # DPoP verifies the HTTP upgrade method. Route checks read the WebSocket marker.
         "method": "GET",
-        "scheme": "https" if ws_scope.get("scheme") in ("https", "wss") else "http",
+        "scheme": upgrade_scheme if fixed_model else ws_scope.get("scheme", "http"),
         FIXED_MODEL_WEBSOCKET_SCOPE_KEY: fixed_model,
         "query_string": ws_scope.get("query_string", b""),
         "headers": scope_headers,

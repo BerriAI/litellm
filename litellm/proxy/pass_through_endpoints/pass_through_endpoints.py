@@ -4092,10 +4092,9 @@ async def websocket_passthrough_request(
         if prepare_session is not None
         else frozenset()
     )
+    header_pairs: Final = dict(websocket.headers).items() if prepare_session is not None else websocket.headers.items()
     request_headers: Final = dict(
-        redact_credential_headers(
-            {name: value for name, value in dict(websocket.headers).items() if name not in credential_header_names}
-        )
+        redact_credential_headers({name: value for name, value in header_pairs if name not in credential_header_names})
     )
     dummy_request: Final = DummyRequest(
         url=logged_target,

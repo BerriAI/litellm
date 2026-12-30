@@ -39,17 +39,22 @@ def _with_scheme(url: str, forms: MappingProxyType[str, str]) -> str | None:
 
 def _names_endpoint(htu: object, url: str) -> bool:
     """Whether a proof's ``htu`` names this server's ``url``. A server behind a proxy that ends TLS sees its
-    own URL as http (or ws) on the same host and path, so the https (or wss) form of that URL is this endpoint
-    too. A proof made for http never satisfies a server that sees https."""
+    own URL as http on the same host and path, so the https form of that URL is this endpoint too. A proof
+    made for http never satisfies a server that sees https."""
+    return htu == url or (url.startswith("http://") and htu == "https://" + url.removeprefix("http://"))
+
+
+def _names_tls_endpoint(htu: object, url: str) -> bool:
     tls_form: Final = _with_scheme(url, _TLS_FORMS)
     return htu == url or (tls_form is not None and htu == tls_form)
 
 
 def _names_upgrade_endpoint(htu: object, url: str) -> bool:
-    """A WebSocket upgrade is an HTTP GET to the http form of the URL, while clients that sign what they
-    dial use the ws form, so either names the endpoint."""
+    """A native WebSocket upgrade is an HTTP GET to the http form of the URL, while clients that sign what they
+    dial use the ws form, so either names the endpoint, and so does the https or wss form behind a proxy that
+    ends TLS."""
     websocket_form: Final = _with_scheme(url, _WEBSOCKET_FORMS)
-    return _names_endpoint(htu, url) or (websocket_form is not None and _names_endpoint(htu, websocket_form))
+    return _names_tls_endpoint(htu, url) or (websocket_form is not None and _names_tls_endpoint(htu, websocket_form))
 
 
 def open_dpop_proof(

@@ -58,6 +58,7 @@ from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.fireworks_ai.common_utils import get_fireworks_session_id
 from litellm.proxy._types import AddTeamCallback, LitellmUserRoles, ProxyException, TeamCallbackMetadata, UserAPIKeyAuth
+from litellm.proxy.common_utils.realtime_utils import FIXED_MODEL_WEBSOCKET_SCOPE_KEY
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.litellm_pre_call_utils import (
     UNTRUSTED_REQUEST_HEADER_CONTROL_FIELDS,
@@ -73,6 +74,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     _resolve_provider_from_deployment,
     _update_model_if_key_alias_exists,
     add_guardrails_from_policy_engine,
+    apply_missing_session_id_policy,
     add_litellm_data_to_request,
     add_provider_specific_headers_to_request,
     check_if_token_is_service_account,
@@ -15593,3 +15595,32 @@ async def test_add_litellm_data_to_request_keeps_a_team_credential_holding_a_ser
     )
 
     assert updated["api_key"] == _SERVICE_KEY_TEXT
+
+
+def _soniox_path_request(*, fixed_model_websocket: bool) -> Request:
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/soniox",
+            "headers": [],
+            FIXED_MODEL_WEBSOCKET_SCOPE_KEY: fixed_model_websocket,
+        }
+    )
+
+
+def test_missing_session_id_reject_leaves_an_operator_http_passthrough_on_the_soniox_path_alone() -> None:
+    data: Final[dict[str, object]] = {"metadata": {}}
+
+    apply_missing_session_id_policy(
+        data, "metadata", {"missing_session_id": "reject"}, _soniox_path_request(fixed_model_websocket=False)
+    )
+
+    assert "litellm_session_id" not in data
+
+
+def test_missing_session_id_reject_still_refuses_the_soniox_websocket() -> None:
+    with pytest.raises(ProxyException):
+        apply_missing_session_id_policy(
+            {"metadata": {}}, "metadata", {"missing_session_id": "reject"}, _soniox_path_request(fixed_model_websocket=True)
+        )

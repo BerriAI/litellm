@@ -505,8 +505,9 @@ class LiteLLMRoutes(enum.Enum):
         "/skill-hub/submissions/{submission_id}/scan",
     )
 
+    native_websocket_routes = ("/soniox",)
+
     litellm_native_routes = [
-        "/soniox",
         "/rag/ingest",
         "/v1/rag/ingest",
         "/rag/query",
@@ -655,6 +656,7 @@ class LiteLLMRoutes(enum.Enum):
         + apply_guardrail_routes
         + mcp_inference_routes
         + litellm_native_routes
+        + list(native_websocket_routes)
         + list(agent_inference_routes)
         + model_info_routes
     )

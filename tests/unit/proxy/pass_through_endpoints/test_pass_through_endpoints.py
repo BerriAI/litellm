@@ -12116,14 +12116,14 @@ async def _relay_deepgram_listen(upstream_ws, client_receive, headers: Headers |
     return websocket, success_handler
 
 
-async def test_deepgram_websocket_passthrough_uses_first_repeated_tags_header() -> None:
+async def test_deepgram_websocket_passthrough_keeps_the_last_repeated_tags_header() -> None:
     upstream: Final = FakeUpstreamWebSocket(DEEPGRAM_FINAL_FRAME)
     headers: Final = Headers(raw=[(b"tags", b"first"), (b"tags", b"second")])
 
     _, success_handler = await _relay_deepgram_listen(upstream, _pending_receive, headers)
 
     details: Final = success_handler.call_args.kwargs["logging_obj"].model_call_details
-    assert details["litellm_params"]["metadata"]["tags"] == ["first"]
+    assert details["litellm_params"]["metadata"]["tags"] == ["second"]
 
 
 @pytest.mark.asyncio
