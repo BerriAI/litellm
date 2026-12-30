@@ -496,9 +496,11 @@ def _send(
         ({"custom-llm-provider": "azure"}, None, None),
         (None, {"custom_llm_provider": "azure"}, None),
         (None, None, {"custom_llm_provider": "azure"}),
+        ({"custom-llm-provider": "azure"}, {"custom_llm_provider": "openai"}, None),
+        (None, {"custom_llm_provider": "azure"}, {"custom_llm_provider": "openai"}),
         ({"custom-llm-provider": "azure"}, None, {"custom_llm_provider": "openai"}),
     ],
-    ids=["header", "query", "body", "header-over-body"],
+    ids=["header", "query", "body", "header-over-query", "query-over-body", "header-over-body"],
 )
 def test_a_fine_tuning_route_sends_the_job_to_the_provider_the_caller_names(
     admin_proxy_client: TestClient,
