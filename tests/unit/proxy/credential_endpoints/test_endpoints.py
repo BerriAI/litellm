@@ -1694,7 +1694,10 @@ def test_delete_credential_gives_back_the_config_credential_the_deleted_one_shad
 ):
     """A stored credential that shares its name with one in the config file shadows it. Deleting the
     stored copy dropped the name from this worker's memory, so calls that named it ran on the pod's own
-    provider key until restart."""
+    provider key until restart. The config comes from what the worker last read, so a config file
+    removed from disk since then neither fails the delete nor shows its path."""
+    from litellm.proxy.proxy_server import ProxyConfig
+
     monkeypatch.setenv("SHADOWED_FILE_KEY", "file-key")
     monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
     config_file = tmp_path / "config.yaml"
@@ -1713,6 +1716,11 @@ def test_delete_credential_gives_back_the_config_credential_the_deleted_one_shad
     )
     monkeypatch.setattr("litellm.proxy.proxy_server.user_config_file_path", str(config_file))
     monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    worker_config = ProxyConfig()
+    asyncio.run(worker_config.get_config(config_file_path=str(config_file)))
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", worker_config)
+    config_file.unlink()
     stored_copy = CredentialItem(
         credential_name="shadowed",
         credential_values={"api_key": "db-key"},

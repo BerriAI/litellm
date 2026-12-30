@@ -11424,9 +11424,21 @@ class ProxyConfig:
 
     async def config_credentials(self) -> Mapping[str, CredentialItem]:
         if ProxyStartupEvent.bucket_config_reload_enabled():
-            return MappingProxyType({cred.credential_name: cred for cred in self._bucket_credentials_accepted})
-        config: Final = await self.get_config(config_file_path=user_config_file_path)
-        return MappingProxyType({cred.credential_name: cred for cred in self.load_credential_list(config=config)})
+            return self._config_credentials_in(MappingProxyType({}))
+        return self._config_credentials_in(
+            _RESOLVED_CONFIG.validate_python(await self.get_config(config_file_path=user_config_file_path))
+        )
+
+    def loaded_config_credential(self, credential_name: str) -> CredentialItem | None:
+        return self._config_credentials_in(self.get_config_state()).get(credential_name)
+
+    def _config_credentials_in(self, config: Mapping[str, object]) -> Mapping[str, CredentialItem]:
+        credentials: Final = (
+            self._bucket_credentials_accepted
+            if ProxyStartupEvent.bucket_config_reload_enabled()
+            else self.load_credential_list(config=dict(config))
+        )
+        return MappingProxyType({cred.credential_name: cred for cred in credentials})
 
     async def delete_credentials(self, db_credentials: list[CredentialItem]):
         """
