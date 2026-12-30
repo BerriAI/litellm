@@ -18,6 +18,7 @@ from integration._support.redis_process import OwnedRedis, owned_redis
 from integration._support.wire import Reply, Request, wire_server
 from redis import Redis
 from redis.crc import key_slot
+from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import OutOfMemoryError, ResponseError
 
 import litellm
@@ -27,7 +28,7 @@ from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache
 from litellm.caching.redis_cluster_cache import RedisClusterCache
 from litellm.router_strategy.least_busy import LeastBusyLoggingHandler
-from litellm.router_strategy.least_busy_picks import Candidate, RedisPicks, picks_key
+from litellm.router_strategy.least_busy_picks import Candidate, RedisPicks, SharedCounts, picks_key
 
 pytestmark = pytest.mark.timeout(240)
 
@@ -310,7 +311,8 @@ def test_a_split_pick_counts_a_call_a_joined_worker_starts_between_its_reads(red
 
 class FirstKeyRoutingProxy(RedisCache):
     """A Redis proxy over two servers, as twemproxy is: each key's command goes to the server that key hashes to,
-    and a whole script to its first key's server, with no check that its other keys live there."""
+    and a whole script sent with EVAL to its first key's server, with no check that its other keys live there.
+    Like twemproxy it closes the connection on SCRIPT LOAD, which a script run by its SHA needs."""
 
     def __init__(self, servers: tuple[RedisCache, RedisCache], *args: object, **kwargs: object) -> None:
         super().__init__(*args, **kwargs)
@@ -328,10 +330,26 @@ class FirstKeyRoutingProxy(RedisCache):
     def run_sync_script(self, script: str, keys: Sequence[str], args: Sequence[str | int]) -> object:
         return self.server_of(keys[0]).run_sync_script(script, keys, args)
 
+    async def async_increment_with_floor(self, key: str, value: int, ttl: int) -> int:
+        return await self.server_of(key).async_increment_with_floor(key, value, ttl)
 
-def test_behind_a_proxy_that_sends_a_script_to_its_first_keys_server_a_pick_still_reads_every_counter(
-    tmp_path: Path,
-) -> None:
+    async def async_batch_get_counts(self, key_list: list[str]) -> tuple[int | None, ...]:
+        return tuple([(await self.server_of(key).async_batch_get_counts([key]))[0] for key in key_list])
+
+    async def async_run_script(self, script: str, keys: Sequence[str], args: Sequence[str | int]) -> object:
+        return await self.server_of(keys[0]).async_run_script(script, keys, args)
+
+    def async_register_script(self, script: str) -> Callable[..., Awaitable[object]]:
+        async def closes_the_connection(
+            keys: Sequence[str], args: Sequence[str | bytes | int | float], client: object = None
+        ) -> object:
+            raise RedisConnectionError("Connection closed by server.")
+
+        return closes_the_connection
+
+
+@pytest.fixture
+def two_servers_behind_one_proxy(tmp_path: Path) -> Iterator[FirstKeyRoutingProxy]:
     (tmp_path / "first").mkdir()
     (tmp_path / "second").mkdir()
     with owned_redis(tmp_path / "first") as first, owned_redis(tmp_path / "second") as second:
@@ -339,15 +357,39 @@ def test_behind_a_proxy_that_sends_a_script_to_its_first_keys_server_a_pick_stil
             RedisCache(host=first.host, port=first.port),
             RedisCache(host=second.host, port=second.port),
         )
-        proxy: Final = FirstKeyRoutingProxy(servers, host=first.host, port=first.port)
-        busy: Final = next(
-            key
-            for key in (f"least-busy-count-a-{index}" for index in range(64))
-            if proxy.server_of(key) is not proxy.server_of(picks_key("a"))
-        )
-        proxy.increment_with_floor(busy, 3, 600)
+        yield FirstKeyRoutingProxy(servers, host=first.host, port=first.port)
 
-        assert RedisPicks(proxy).pick(_IDLE, (busy, "least-busy-count-b"), "") == 1
+
+async def test_behind_a_proxy_that_spreads_keys_a_worker_picks_from_the_shared_counts_and_holds_its_own_picks(
+    two_servers_behind_one_proxy: FirstKeyRoutingProxy,
+) -> None:
+    other: Final = _worker(two_servers_behind_one_proxy)
+    worker: Final = _worker(two_servers_behind_one_proxy)
+    other.log_pre_api_call(model="m", messages=[], kwargs=_started("dep-a", "busy-0"))
+    other.log_pre_api_call(model="m", messages=[], kwargs=_started("dep-a", "busy-1"))
+
+    picks: Final = [
+        await worker.async_get_available_deployments(_GROUP, _DEPLOYMENTS, reserve=True, call_id=f"pick-{index}")
+        for index in range(3)
+    ]
+
+    assert [pick["model_info"]["id"] for pick in picks if pick is not None] == ["dep-b", "dep-b", "dep-a"]
+
+
+async def test_behind_a_proxy_that_spreads_keys_a_pick_answers_with_every_counter_and_reserves_nothing(
+    two_servers_behind_one_proxy: FirstKeyRoutingProxy,
+) -> None:
+    proxy: Final = two_servers_behind_one_proxy
+    busy: Final = next(
+        key
+        for key in (f"least-busy-count-a-{index}" for index in range(64))
+        if proxy.server_of(key) is not proxy.server_of(picks_key("a"))
+    )
+    await proxy.async_increment_with_floor(busy, 3, 600)
+
+    assert RedisPicks(proxy).pick(_IDLE, (busy, "least-busy-count-b"), _token()) == SharedCounts((3, 0))
+    assert await RedisPicks(proxy).async_pick(_IDLE, (busy, "least-busy-count-b"), _token()) == SharedCounts((3, 0))
+    assert sum(int(server.redis_client.exists(picks_key("a"), picks_key("b"))) for server in proxy.servers) == 0
 
 
 class RefusesOneScript(RedisCache):

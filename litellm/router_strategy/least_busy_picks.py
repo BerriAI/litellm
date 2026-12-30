@@ -161,12 +161,21 @@ class Candidate(NamedTuple):
     unshared: int
 
 
+class SharedCounts(NamedTuple):
+    """A store that shares no picks on its server's layout answers with each candidate's in-flight count at
+    least, its own floor or the shared counters, for the caller to pick and reserve in this process."""
+
+    counts: tuple[int, ...]
+
+
 class SharedPicks(Protocol):
     """Picks the least loaded candidate and reserves it for every worker sharing the store, in one step."""
 
-    def pick(self, candidates: Sequence[Candidate], counter_keys: Sequence[str], token: str) -> int: ...
+    def pick(self, candidates: Sequence[Candidate], counter_keys: Sequence[str], token: str) -> int | SharedCounts: ...
 
-    async def async_pick(self, candidates: Sequence[Candidate], counter_keys: Sequence[str], token: str) -> int: ...
+    async def async_pick(
+        self, candidates: Sequence[Candidate], counter_keys: Sequence[str], token: str
+    ) -> int | SharedCounts: ...
 
     def start(self, deployment_id: str, token: str, counter_key: str, counter_ttl: int) -> None:
         """Count the pick's request in flight under ``counter_key`` and drop its reservation."""
@@ -201,6 +210,10 @@ def _live_picks(reply: object, candidates: Sequence[Candidate]) -> tuple[int, ..
     return live
 
 
+def _shared_counts(counted: Sequence[Candidate]) -> SharedCounts:
+    return SharedCounts(tuple(candidate.floor for candidate in counted))
+
+
 def _picked_index(reply: object, candidates: Sequence[Candidate]) -> int:
     index: Final = _SCRIPT_INDEX.validate_python(reply)
     if not 0 <= index < len(candidates):
@@ -224,12 +237,23 @@ class RedisPicks:
     or a Redis proxy answers it with an error, after which this store splits for ``rejoin_after`` seconds before
     it tries the one call again, since a proxy's error may pass. A proxy that sends a script to its first key's
     server without checking the others answers no error, so before its first one-call pick the store writes probe
-    keys one command each and splits unless one script finds them all. A refusal Redis gives every worker for a
-    while, such as OOM, only fails that call. Split, it reads the live picks, then the counters, then reserves, counting
+    keys one command each and runs one script, with EVAL since such a proxy may refuse SCRIPT LOAD, that must find
+    them all. When it finds some missing the keys are spread over servers, picks included, so for ``rejoin_after``
+    seconds the store shares no picks and answers with the counters' totals. A refusal Redis gives every worker for
+    a while, such as OOM, only fails that call. Split, it reads the live picks, then the counters, then reserves, counting
     each candidate's picks as the larger of its two reads, so a call another worker starts between the reads
     counts as its pick or its count whichever way that worker started it."""
 
-    __slots__ = ("_clock", "_cluster", "_joined_from", "_one_server", "redis", "rejoin_after", "ttl_ms")
+    __slots__ = (
+        "_clock",
+        "_cluster",
+        "_joined_from",
+        "_one_server",
+        "_spread_until",
+        "redis",
+        "rejoin_after",
+        "ttl_ms",
+    )
 
     def __init__(
         self,
@@ -245,6 +269,7 @@ class RedisPicks:
         self._cluster: Final = isinstance(redis, RedisClusterCache)
         self._joined_from = 0.0
         self._one_server = False
+        self._spread_until = 0.0
 
     def _joins(self) -> bool:
         return not self._cluster and self._clock() >= self._joined_from
@@ -271,16 +296,23 @@ class RedisPicks:
         await asyncio.gather(
             *(self.redis.async_increment_with_floor(key, 1, _ONE_SERVER_PROBE_TTL_SECONDS) for key in probe)
         )
-        return self._settle_probe(await async_outcome(self.redis.async_register_script(_ONE_SERVER_SCRIPT)(probe, ())))
+        return self._settle_probe(await async_outcome(self.redis.async_run_script(_ONE_SERVER_SCRIPT, probe, ())))
 
     def _settle_probe(self, answer: object) -> bool:
-        if not _refused_across_slots(answer) and _SCRIPT_INDEX.validate_python(_answer(answer)) == 1:
+        if _refused_across_slots(answer):
+            self._split_for_a_while()
+            return False
+        if _SCRIPT_INDEX.validate_python(_answer(answer)) == 1:
             self._one_server = True
             return True
         self._split_for_a_while()
+        self._spread_until = self._joined_from
         return False
 
-    def pick(self, candidates: Sequence[Candidate], counter_keys: Sequence[str], token: str) -> int:
+    def _spreads(self) -> bool:
+        return self._clock() < self._spread_until
+
+    def pick(self, candidates: Sequence[Candidate], counter_keys: Sequence[str], token: str) -> int | SharedCounts:
         picks: Final = _picks_keys([candidate.deployment_id for candidate in candidates])
         if self._joins_on_one_server():
             joined: Final = outcome(
@@ -294,6 +326,8 @@ class RedisPicks:
             if not _refused_across_slots(joined):
                 return _picked_index(_answer(joined), candidates)
             self._split_for_a_while()
+        if self._spreads():
+            return _shared_counts(_at_least_counted(candidates, self.redis.batch_get_counts(list(counter_keys))))
         seen: Final = _live_picks(self.redis.run_sync_script(_LIVE_PICKS_SCRIPT, picks, ()), candidates)
         counted: Final = _at_least_counted(candidates, self.redis.batch_get_counts(list(counter_keys)))
         return _picked_index(
@@ -301,7 +335,9 @@ class RedisPicks:
             candidates,
         )
 
-    async def async_pick(self, candidates: Sequence[Candidate], counter_keys: Sequence[str], token: str) -> int:
+    async def async_pick(
+        self, candidates: Sequence[Candidate], counter_keys: Sequence[str], token: str
+    ) -> int | SharedCounts:
         script: Final = self.redis.async_register_script(_PICK_SCRIPT)
         picks: Final = _picks_keys([candidate.deployment_id for candidate in candidates])
         if await self._async_joins_on_one_server():
@@ -311,6 +347,10 @@ class RedisPicks:
             if not _refused_across_slots(joined):
                 return _picked_index(_answer(joined), candidates)
             self._split_for_a_while()
+        if self._spreads():
+            return _shared_counts(
+                _at_least_counted(candidates, await self.redis.async_batch_get_counts(list(counter_keys)))
+            )
         seen: Final = _live_picks(await self.redis.async_register_script(_LIVE_PICKS_SCRIPT)(picks, ()), candidates)
         counted: Final = _at_least_counted(candidates, await self.redis.async_batch_get_counts(list(counter_keys)))
         return _picked_index(await script(picks, _script_args(counted, token, self.ttl_ms, seen)), candidates)

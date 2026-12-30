@@ -29,6 +29,7 @@ from litellm.router_strategy.least_busy_picks import (
     SELECTION_RESERVATION_TTL_SECONDS,
     Candidate,
     RedisPicks,
+    SharedCounts,
     SharedPicks,
     async_outcome,
     in_event_loop,
@@ -549,12 +550,13 @@ class LeastBusyLoggingHandler(CustomLogger):
         keys: tuple[str, ...],
         reserve: bool,
         call_id: str | None,
+        shared_counts: SharedCounts | None = None,
     ) -> Mapping[str, object] | None:
         if not healthy_deployments:
             return None
         with _RESERVATIONS_LOCK:
             now: Final = self._clock()
-            counts: Final = self._this_workers_counts(keys)
+            counts: Final = self._this_workers_counts(keys) if shared_counts is None else shared_counts.counts
             live: Final = tuple(self._live_reservations(deployment_id, now) for deployment_id in deployment_ids)
             index: Final = _least_busy_index(tuple(count + len(r) for count, r in zip(counts, live, strict=True)))
             if reserve:
@@ -726,6 +728,8 @@ class LeastBusyLoggingHandler(CustomLogger):
             _warn_unreadable(model_group, index)
             _forget_unanswered(picks, deployment_ids, token)
             return self._select(healthy_deployments, deployment_ids, keys, reserve, call_id)
+        if isinstance(index, SharedCounts):
+            return self._select(healthy_deployments, deployment_ids, keys, reserve, call_id, index)
         return self._picked(
             healthy_deployments, deployment_ids, index, call_id, _shared_pick(picks, token, deployment_ids[index])
         )
@@ -757,6 +761,8 @@ class LeastBusyLoggingHandler(CustomLogger):
             _warn_unreadable(model_group, index)
             _forget_unanswered(picks, deployment_ids, token)
             return self._select(healthy_deployments, deployment_ids, keys, reserve, call_id)
+        if isinstance(index, SharedCounts):
+            return self._select(healthy_deployments, deployment_ids, keys, reserve, call_id, index)
         return self._picked(
             healthy_deployments, deployment_ids, index, call_id, _shared_pick(picks, token, deployment_ids[index])
         )

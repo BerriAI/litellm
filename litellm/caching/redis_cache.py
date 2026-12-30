@@ -1070,6 +1070,13 @@ class RedisCache(BaseCache):
             raise NotImplementedError("Redis client does not support scripts")
         return client.eval(script, len(keys), *(self.check_and_fix_namespace(key) for key in keys), *args)
 
+    @_redis_circuit_breaker_guard
+    async def async_run_script(self, script: str, keys: Sequence[str], args: Sequence[str | int]) -> object:
+        """Run ``script`` with EVAL, as ``run_sync_script`` does, for a server or proxy that may not take SCRIPT LOAD."""
+        return await self._async_commands().eval(
+            script, len(keys), *(self.check_and_fix_namespace(key) for key in keys), *args
+        )
+
     def async_register_script(self, script: str) -> Callable[..., Awaitable[object]]:
         """
         Register a Lua script with Redis asynchronously.
