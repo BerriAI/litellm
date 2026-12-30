@@ -40,8 +40,7 @@ from litellm.llms.anthropic.messages.utils import (
     maps_bare_output_effort,
     model_excludes_effort,
     normalize_reasoning_effort_value,
-    object_mapping,
-    openai_strict_json_schema,
+    openai_json_schema_format,
     prompt_cache_key_from_user_id,
     reasoning_off_level,
     reject_malformed_anthropic_tool_choice,
@@ -1224,22 +1223,8 @@ class LiteLLMAnthropicMessagesAdapter:
         Returns:
             OpenAI-compatible response_format dict, or None if invalid
         """
-        output_format_object: Final = object_mapping(output_format)
-        if output_format_object is None or output_format_object.get("type") != "json_schema":
-            return None
-
-        schema: Final = output_format_object.get("schema")
-        if not schema:
-            return None
-
-        return {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "structured_output",
-                "schema": openai_strict_json_schema(schema),
-                "strict": True,
-            },
-        }
+        json_schema: Final = openai_json_schema_format(output_format, name="structured_output")
+        return None if json_schema is None else {"type": "json_schema", "json_schema": json_schema}
 
     def _translate_midturn_system_message_to_openai(
         self,
