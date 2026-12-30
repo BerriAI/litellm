@@ -257,6 +257,7 @@ CLEARABLE_LITELLM_PARAMS: Final = frozenset(
     {"cache_control_injection_points", "keepalive_timeout", "litellm_credential_name"}
 )
 NULL_CLEARABLE_LITELLM_PARAMS: Final = frozenset((*SPECIAL_MODEL_INFO_PARAMS, *CLEARABLE_LITELLM_PARAMS))
+_TEAM_ACCESS_DISPLAY_FIELDS: Final = frozenset({"access_via_team_ids", "direct_access"})
 _STR_OBJECT_DICT: Final = TypeAdapter(dict[str, object])
 _OBJECT_LIST: Final = TypeAdapter(list[object])
 
@@ -1768,7 +1769,7 @@ def update_db_model(
     prisma_compatible_model_dict: Final = PrismaCompatibleUpdateDBModel(
         model_name=merged_model_name,
         litellm_params=json.dumps(merged_litellm_params),
-        model_info=_STR_OBJECT_DICT.dump_json(merged_model_info).decode(),
+        model_info=_STR_OBJECT_DICT.dump_json(merged_model_info, exclude=set(_TEAM_ACCESS_DISPLAY_FIELDS)).decode(),
     )
 
     if updated_patch.blocked is not None:
@@ -2469,7 +2470,9 @@ async def add_model_to_db(
         "model_id": model_params.model_info.id,
         "model_name": model_params.model_name,
         "litellm_params": model_params.litellm_params.model_dump_json(exclude_none=True),
-        "model_info": model_params.model_info.model_dump_json(exclude_none=True),
+        "model_info": model_params.model_info.model_dump_json(
+            exclude_none=True, exclude=set(_TEAM_ACCESS_DISPLAY_FIELDS)
+        ),
         "created_by": user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
         "updated_by": user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
     }

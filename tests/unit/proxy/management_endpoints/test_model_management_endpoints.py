@@ -2240,6 +2240,23 @@ class TestUpdateModel:
         assert {key: persisted.get(key) for key in stored} == stored
 
     @pytest.mark.asyncio
+    async def test_update_model_drops_stale_team_access_fields_when_only_rpm_changes(self):
+        stored: Final = {
+            "id": "m1",
+            "access_groups": ["prod"],
+            "access_via_team_ids": ["old-team"],
+            "direct_access": False,
+        }
+
+        db: Final = await self._update_model(stored, ModelInfo(id="m1"), incoming_params={"rpm": 7})
+
+        persisted: Final = db.row.model_info
+        assert persisted is not None
+        assert db.row.litellm_params["rpm"] == 7
+        assert persisted["access_groups"] == ["prod"]
+        assert not {"access_via_team_ids", "direct_access"}.intersection(persisted)
+
+    @pytest.mark.asyncio
     async def test_update_model_resending_the_stored_model_info_keeps_it(self):
         stored: Final = {"id": "m1", "tier": "paid", "mode": "chat"}
 
@@ -2331,6 +2348,7 @@ class TestUpdateModel:
         assert posted.row.model_info is not None
         assert posted.row.model_info["base_model"] == "test-provider/test-model"
         assert posted.row.model_info["tier"] == "paid"
+        assert not {"access_via_team_ids", "direct_access"}.intersection(posted.row.model_info)
         without_ciphertext: Final = lambda row: {k: v for k, v in row.litellm_params.items() if k != "api_key"}
         assert without_ciphertext(posted.row) == without_ciphertext(patched.row)
         assert posted.row.litellm_params["rpm"] == 7
@@ -5926,6 +5944,8 @@ class TestModelInfoServerDerivedPricingFilter:
                     model_info={
                         "id": model_id,
                         "access_groups": ["prod"],
+                        "access_via_team_ids": ["team-a"],
+                        "direct_access": True,
                         "input_cost_per_token": 0.0000008,
                     },
                 ),
@@ -5938,6 +5958,7 @@ class TestModelInfoServerDerivedPricingFilter:
         assert written["input_cost_per_token"] == 0.0000008
         assert written["id"] == model_id, "filtering must not mint a fresh deployment id"
         assert written["access_groups"] == ["prod"]
+        assert not {"access_via_team_ids", "direct_access"}.intersection(written)
 
 
 class TestModelInfoCostMapEchoFilter:
