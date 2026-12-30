@@ -1279,7 +1279,9 @@ def _caller_metadata_buckets(data: Mapping[str, object]) -> tuple[object, ...]:
         if caller_litellm_params is None
         else (caller_litellm_params.get("metadata"), caller_litellm_params.get("litellm_metadata"))
     )
-    return data.get("metadata"), data.get("litellm_metadata"), *nested
+    extra_body: Final = object_mapping(data.get("extra_body"))
+    passthrough: Final = () if extra_body is None else (extra_body.get("metadata"),)
+    return data.get("metadata"), data.get("litellm_metadata"), *nested, *passthrough
 
 
 def _strip_router_reserved_metadata(
