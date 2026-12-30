@@ -1782,6 +1782,51 @@ async def test_a_vector_stores_own_embedding_region_reaches_a_pinned_deployment_
 
 
 @pytest.mark.asyncio
+async def test_a_vector_stores_own_vertex_project_reaches_a_pinned_deployment_on_a_proxy_callers_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import responses
+
+    from litellm.llms.base_llm.vector_store.transformation import RouterVectorStoreEmbeddingExecutor
+    from tests.integration._support.vertex import service_account_json
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "store-embedding",
+                "litellm_params": {
+                    "model": "vertex_ai/text-embedding-005",
+                    "vertex_credentials": service_account_json("configured-project", "https://oauth2.test"),
+                    "vertex_project": "configured-project",
+                    "vertex_location": "us-central1",
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    with responses.RequestsMock(assert_all_requests_are_fired=False) as token_endpoint, respx.mock:
+        token_endpoint.add(
+            responses.POST,
+            "https://oauth2.test/_oauth/token",
+            json={"access_token": "configured-token", "token_type": "Bearer", "expires_in": 3600},
+        )
+        vertex: Final = respx.post(url__startswith="https://us-central1-aiplatform.googleapis.com").mock(
+            return_value=httpx.Response(
+                200,
+                json={"predictions": [{"embeddings": {"values": [0.25, 0.5], "statistics": {"token_count": 1}}}]},
+            )
+        )
+        response: Final = await RouterVectorStoreEmbeddingExecutor(
+            router=router, metadata=_proxy_caller_metadata()
+        ).aembed("store-embedding", "launch code", {"vertex_project": "store-project"})
+
+    assert "/projects/store-project/" in str(vertex.calls.last.request.url)
+    assert response.data[0]["embedding"] == [0.25, 0.5]
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("_aws_without_env_bearers_or_endpoints")
 async def test_proxy_caller_region_reaches_only_the_batch_members_that_opt_in(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch

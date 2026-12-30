@@ -123,7 +123,7 @@ async def test_vector_store_embedding_executors_preserve_explicit_configuration(
         model="team-alias",
         input=["query"],
         metadata={"user_api_key_team_id": "team-a"},
-        proxy_server_request={"caller_aws_fields": ()},
+        proxy_server_request={"caller_pinned_fields": ()},
     )
 
     with (
@@ -144,14 +144,14 @@ async def test_vector_store_embedding_executors_preserve_explicit_configuration(
         "input": ["query"],
         "api_key": "store-key",
         "metadata": {"user_api_key_team_id": "team-a"},
-        "proxy_server_request": {"caller_aws_fields": ()},
+        "proxy_server_request": {"caller_pinned_fields": ()},
     }
     mock_router.aembedding.assert_awaited_once_with(
         model="openai/model",
         input=["query"],
         api_key="store-key",
         metadata={"user_api_key_team_id": "team-a"},
-        proxy_server_request={"caller_aws_fields": ()},
+        proxy_server_request={"caller_pinned_fields": ()},
     )
 
 

@@ -119,8 +119,8 @@ class RouterVectorStoreEmbeddingExecutor:
         }
 
     def _router_embedding_kwargs(self, embedding_kwargs: Mapping[str, object]) -> Mapping[str, object]:
-        """The store's embedding settings, recorded as set by the admin so its AWS fields are not dropped as the caller's."""
-        return {**embedding_kwargs, "proxy_server_request": {"caller_aws_fields": ()}}
+        """The store's embedding settings, marked as the admin's so the router keeps their pinned fields."""
+        return {**embedding_kwargs, "proxy_server_request": {"caller_pinned_fields": ()}}
 
     def _router_serves(self, model: str) -> bool:
         team_id: Final = self.metadata.get("user_api_key_team_id")
