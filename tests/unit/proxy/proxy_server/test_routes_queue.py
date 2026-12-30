@@ -7,6 +7,7 @@ Pins (PR2):
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AbstractContextManager
@@ -25,7 +26,9 @@ from starlette.types import Message
 
 from litellm import Router
 from litellm.exceptions import BadRequestError, ServiceUnavailableError
+from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
@@ -65,6 +68,9 @@ def test_queue_chat_completions_no_router_error(client, auth_as, queue_no_router
     assert len(response.content) > 0
 
 
+QUEUE_DEPLOYMENT_ID: Final = "queue-test-deployment"
+
+
 def _queue_router(
     monkeypatch: pytest.MonkeyPatch, default_priority: int | None, mock_response: str = "queued"
 ) -> Router:
@@ -73,6 +79,7 @@ def _queue_router(
             {
                 "model_name": "gpt-4",
                 "litellm_params": {"model": "openai/gpt-4", "api_key": "sk-queue-test", "mock_response": mock_response},
+                "model_info": {"id": QUEUE_DEPLOYMENT_ID},
             }
         ],
         default_priority=default_priority,
@@ -533,35 +540,159 @@ class _ChatPipelineObserver(CustomLogger):
         return data
 
     def log_pre_api_call(self, model: str, messages: object, kwargs: dict[str, object]) -> None:
-        self.provider_calls.put(kwargs)
+        self.provider_calls.put(_what_the_provider_and_loggers_saw(kwargs))
 
     def next_provider_call(self) -> dict[str, object] | None:
         return None if self.provider_calls.empty() else self.provider_calls.get_nowait()
 
 
-def _what_the_provider_and_loggers_saw(provider_call: dict[str, object] | None) -> object:
-    if provider_call is None:
-        return None
-    litellm_params: Final = provider_call.get("litellm_params")
-    metadata: Final = litellm_params.get("metadata") if isinstance(litellm_params, dict) else None
+FORGED: Final = "forged-by-the-caller"
+
+CALLER_CONTROL_FIELDS: Final = (
+    "mock_response",
+    "mock_tool_calls",
+    "weights",
+    "_excluded_deployment_ids",
+    "standard_logging_object",
+    "litellm_disabled_callbacks",
+    "service_callback",
+    "logger_fn",
+    "input_cost_per_token",
+    "output_cost_per_token",
+    "base_model",
+    "turn_off_message_logging",
+    "litellm_trusted_callback_vars",
+)
+
+CALLBACK_LISTS: Final = (
+    "callbacks",
+    "service_callback",
+    "input_callback",
+    "success_callback",
+    "failure_callback",
+    "_async_input_callback",
+    "_async_success_callback",
+    "_async_failure_callback",
+)
+
+
+def _fields(value: object) -> dict[str, object]:
+    return value if isinstance(value, dict) else {}
+
+
+def _caller_control_fields_in(fields: dict[str, object]) -> dict[str, object]:
+    return {field: fields[field] for field in CALLER_CONTROL_FIELDS if fields.get(field) is not None}
+
+
+def _what_the_provider_and_loggers_saw(provider_call: dict[str, object]) -> dict[str, object]:
+    litellm_params: Final = _fields(provider_call.get("litellm_params"))
+    metadata: Final = _fields(litellm_params.get("metadata"))
+    stored_body: Final = _fields(litellm_params.get("proxy_server_request")).get("body")
+    sent_to_the_provider: Final = _fields(_fields(provider_call.get("optional_params")).get("extra_body"))
+    logger_settings: Final = _fields(provider_call.get("standard_callback_dynamic_params"))
     return {
         "model": provider_call.get("model"),
         "messages": provider_call.get("messages"),
         "user": provider_call.get("user"),
-        "metadata_fields": sorted(metadata) if isinstance(metadata, dict) else None,
+        "metadata_fields": sorted(metadata),
+        "tags": metadata.get("tags"),
+        "caller_control_fields": {
+            **_caller_control_fields_in(provider_call),
+            **_caller_control_fields_in(litellm_params),
+            **_caller_control_fields_in(sent_to_the_provider),
+            **_caller_control_fields_in(logger_settings),
+        },
+        "stored_body_keeps_forged_values": FORGED in json.dumps(stored_body, default=str),
+        "loggers_redact_messages": should_redact_message_logging(provider_call),
     }
 
 
+_RouteOutcome = tuple[int, object, dict[str, object] | None]
+
+
+def _send_to_both_routes(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    monkeypatch: pytest.MonkeyPatch,
+    key_fields: dict[str, object],
+    body: dict[str, object],
+    headers: dict[str, str] | None = None,
+) -> tuple[_RouteOutcome, _RouteOutcome]:
+    observer: Final = _ChatPipelineObserver()
+    for name in CALLBACK_LISTS:
+        monkeypatch.setattr(litellm, name, [observer] if name == "callbacks" else [])
+    request: Final = {"model": "gpt-4", **body}
+
+    def send(route: str) -> _RouteOutcome:
+        with auth_as(**key_fields):
+            response: Final = client.post(route, json=request, headers=headers)
+        return response.status_code, normalize(response.json()), observer.next_provider_call()
+
+    return send("/v1/chat/completions"), send("/queue/chat/completions")
+
+
+HI: Final = [{"role": "user", "content": "hi"}]
+CALLER_PRICES: Final = {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0, "base_model": "gpt-3.5-turbo"}
+ALLOWS_CLIENT_PRICES: Final = {"allow_client_pricing_override": True}
+ALLOWS_CLIENT_MOCKS: Final = {"allow_client_mock_response": True}
+FORGED_TOOL_CALLS: Final = [{"type": "function", "function": {"name": FORGED, "arguments": "{}"}}]
+SYSTEM_TAGS_AND_ONE_OF_THE_CALLERS: Final = [f"litellm:{FORGED}", f"LITELLM_AI_TOOL:{FORGED}", "callers-own-tag"]
+
 SAME_REQUEST_ON_BOTH_ROUTES: Final = {
-    "plain": ({}, {"messages": [{"role": "user", "content": "hi"}]}),
+    "plain": ({}, {"messages": HI}),
     "pre_call_hook_refusal": ({}, {"messages": [{"role": "user", "content": REFUSED_BY_A_PRE_CALL_HOOK}]}),
-    "key_alias": (
-        {"aliases": {"team-gpt": "gpt-4"}},
-        {"model": "team-gpt", "messages": [{"role": "user", "content": "hi"}]},
-    ),
-    "end_user": ({}, {"messages": [{"role": "user", "content": "hi"}], "user": "end-user-1"}),
-    "mock_testing_param": ({}, {"messages": [{"role": "user", "content": "hi"}], "mock_testing_fallbacks": True}),
+    "key_alias": ({"aliases": {"team-gpt": "gpt-4"}}, {"model": "team-gpt", "messages": HI}),
+    "end_user": ({}, {"messages": HI, "user": "end-user-1"}),
+    "mock_testing_param": ({}, {"messages": HI, "mock_testing_fallbacks": True}),
     "malformed_messages_item": ({}, {"messages": ["not-a-message-object"]}),
+    "mock_response": ({}, {"messages": HI, "mock_response": FORGED}),
+    "mock_tool_calls": ({}, {"messages": HI, "mock_tool_calls": FORGED_TOOL_CALLS}),
+    "mock_fields_on_a_key_allowed_to_send_them": (
+        {"metadata": ALLOWS_CLIENT_MOCKS},
+        {"messages": HI, "mock_response": FORGED, "mock_tool_calls": FORGED_TOOL_CALLS},
+    ),
+    "mock_fields_on_a_team_allowed_to_send_them": (
+        {"team_metadata": ALLOWS_CLIENT_MOCKS},
+        {"messages": HI, "mock_response": FORGED, "mock_tool_calls": FORGED_TOOL_CALLS},
+    ),
+    "weights": ({}, {"messages": HI, "weights": [100]}),
+    "excluded_deployment_ids": ({}, {"messages": HI, "_excluded_deployment_ids": [QUEUE_DEPLOYMENT_ID]}),
+    "proxy_server_request": ({}, {"messages": HI, "proxy_server_request": {"body": {"note": FORGED}}}),
+    "standard_logging_object": ({}, {"messages": HI, "standard_logging_object": {"response_cost": 0, "id": FORGED}}),
+    "litellm_disabled_callbacks": ({}, {"messages": HI, "litellm_disabled_callbacks": ["langfuse"]}),
+    "service_callback": ({}, {"messages": HI, "service_callback": ["prometheus_system"]}),
+    "logger_fn": ({}, {"messages": HI, "logger_fn": FORGED}),
+    "client_prices": (
+        {},
+        {
+            "messages": HI,
+            **CALLER_PRICES,
+            "metadata": {"model_info": {"input_cost_per_token": 0.0}},
+            "litellm_metadata": {"model_info": {"output_cost_per_token": 0.0}},
+        },
+    ),
+    "client_prices_on_a_key_allowed_to_send_them": (
+        {"metadata": ALLOWS_CLIENT_PRICES},
+        {"messages": HI, **CALLER_PRICES},
+    ),
+    "client_prices_on_a_team_allowed_to_send_them": (
+        {"team_metadata": ALLOWS_CLIENT_PRICES},
+        {"messages": HI, **CALLER_PRICES},
+    ),
+    "system_tags_in_body_tags": ({}, {"messages": HI, "tags": SYSTEM_TAGS_AND_ONE_OF_THE_CALLERS}),
+    "system_tags_in_metadata": ({}, {"messages": HI, "metadata": {"tags": SYSTEM_TAGS_AND_ONE_OF_THE_CALLERS}}),
+    "user_api_key_fields_in_metadata": (
+        {},
+        {"messages": HI, "metadata": {"user_api_key_alias": FORGED, "user_api_key_team_id": FORGED}},
+    ),
+    "user_api_key_fields_in_litellm_metadata": (
+        {},
+        {"messages": HI, "litellm_metadata": {"user_api_key_alias": FORGED, "user_api_key_team_id": FORGED}},
+    ),
+    "trusted_callback_vars": (
+        {},
+        {"messages": HI, "litellm_trusted_callback_vars": {"dd_api_key": FORGED, "newrelic_api_key": FORGED}},
+    ),
 }
 
 
@@ -576,20 +707,66 @@ def test_the_queue_answers_and_calls_the_provider_as_chat_does_for_the_same_requ
     body: dict[str, object],
 ) -> None:
     _queue_router(monkeypatch, default_priority=0)
-    observer: Final = _ChatPipelineObserver()
-    monkeypatch.setattr(litellm, "callbacks", [observer])
-    request: Final = {"model": "gpt-4", **body}
+    chat, queued = _send_to_both_routes(client, auth_as, monkeypatch, key_fields, body)
+    chat_status, chat_body, chat_call = chat
+    queue_status, queue_body, queue_call = queued
 
-    def send(route: str) -> tuple[int, object, object]:
-        with auth_as(**key_fields):
-            response: Final = client.post(route, json=request)
-        return response.status_code, normalize(response.json()), observer.next_provider_call()
-
-    chat_status, chat_body, chat_call = send("/v1/chat/completions")
-    queue_status, queue_body, queue_call = send("/queue/chat/completions")
-
+    assert queue_call == chat_call
     assert (queue_status, queue_body) == (chat_status, chat_body)
-    assert _what_the_provider_and_loggers_saw(queue_call) == _what_the_provider_and_loggers_saw(chat_call)
+
+
+MESSAGE_REDACTION_OPT_OUTS: Final = {
+    "body_field": ({}, {"turn_off_message_logging": False}),
+    "metadata_field": ({}, {"metadata": {"turn_off_message_logging": False}}),
+    "header": ({"litellm-disable-message-redaction": "true"}, {}),
+}
+
+
+@pytest.mark.parametrize("allowed", [False, True], ids=["not_allowed", "allowed_on_the_key"])
+@pytest.mark.parametrize(
+    ("headers", "opt_out"), MESSAGE_REDACTION_OPT_OUTS.values(), ids=MESSAGE_REDACTION_OPT_OUTS.keys()
+)
+def test_the_queue_redacts_logged_messages_as_chat_does_when_the_caller_opts_out(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    monkeypatch: pytest.MonkeyPatch,
+    headers: dict[str, str],
+    opt_out: dict[str, object],
+    allowed: bool,
+) -> None:
+    _queue_router(monkeypatch, default_priority=0)
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    key_fields: Final = {"metadata": {"allow_client_message_redaction_opt_out": True}} if allowed else {}
+    chat, queued = _send_to_both_routes(client, auth_as, monkeypatch, key_fields, {"messages": HI, **opt_out}, headers)
+
+    chat_status, _, chat_call = chat
+    queue_status, _, queue_call = queued
+    assert (chat_status, queue_status) == (200, 200)
+    assert chat_call is not None
+    assert queue_call is not None
+    redacted: Final = (chat_call["loggers_redact_messages"], queue_call["loggers_redact_messages"])
+    assert redacted == (not allowed, not allowed)
+
+
+def test_a_callback_the_caller_names_on_the_queue_never_registers_a_logger(
+    client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _queue_router(monkeypatch, default_priority=0)
+    for name in CALLBACK_LISTS:
+        monkeypatch.setattr(litellm, name, [])
+    with auth_as():
+        response: Final = client.post(
+            "/queue/chat/completions",
+            json={"model": "gpt-4", "messages": HI, "callbacks": ["anthropic_cache_control_hook"]},
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["choices"][0]["message"]["content"] == "queued"
+    registered: Final = [
+        callback
+        for callback in itertools.chain.from_iterable(getattr(litellm, name) for name in CALLBACK_LISTS)
+        if isinstance(callback, AnthropicCacheControlHook)
+    ]
+    assert registered == []
 
 
 class _SetsAPriorityTierHeader(CustomLogger):
