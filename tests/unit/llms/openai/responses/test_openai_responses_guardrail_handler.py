@@ -938,6 +938,21 @@ class TestOpenAIResponsesHandlerInputProcessing:
         assert blocked.value.status_code == 400
 
     @pytest.mark.asyncio
+    async def test_list_instructions_rewrite_installs_new_parts_and_leaves_the_callers_parts_untouched(self) -> None:
+        parts: Final = [{"type": "text", "text": "Be terse"}, {"type": "input_image", "image_url": "https://x/y.png"}]
+        data: Final = {"model": "gpt-4", "instructions": parts, "input": "Hello"}
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(
+            data, RecordingMaskingGuardrail(guardrail_name="test")
+        )
+
+        assert result["instructions"] == [
+            {"type": "text", "text": "Be terse [GUARDRAILED]"},
+            {"type": "input_image", "image_url": "https://x/y.png"},
+        ]
+        assert parts == [{"type": "text", "text": "Be terse"}, {"type": "input_image", "image_url": "https://x/y.png"}]
+
+    @pytest.mark.asyncio
     async def test_text_answer_missing_a_list_instructions_row_is_rejected_and_leaves_request_untouched(self) -> None:
         guardrail: Final = LastTextDroppingGuardrail(guardrail_name="dropper")
         data: Final = {

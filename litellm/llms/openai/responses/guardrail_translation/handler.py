@@ -1859,9 +1859,13 @@ class OpenAIResponsesHandler(BaseTranslation):
     def _guardrailed_instructions(instructions: object, texts: Sequence[str]) -> object:
         if isinstance(instructions, str):
             return texts[0]
-        for (part, _), text in zip(_instruction_text_parts(instructions), texts, strict=True):
-            OpenAIResponsesHandler._write_event_field(part, "text", text)
-        return instructions
+        parts: Final = as_object_list(instructions) or ()
+        scanned: Final = tuple(index for index, part in enumerate(parts) if _instruction_part_text(part) is not None)
+        replacements: Final = dict(zip(scanned, texts, strict=True))
+        return [
+            {**(as_str_mapping(part) or {}), "text": replacements[index]} if index in replacements else part
+            for index, part in enumerate(parts)
+        ]
 
     def _extract_guardrail_inputs(
         self,
