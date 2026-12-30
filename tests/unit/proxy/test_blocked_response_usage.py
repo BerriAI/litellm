@@ -3,7 +3,7 @@ Token usage on synthetic guardrail-blocked responses for the OpenAI-format
 proxy endpoints (/v1/chat/completions, /v1/completions, and /v1/responses).
 
 A post-call block replaces the LLM response with the violation message, but the
-upstream call already consumed tokens. `_blocked_response_usage` (and its
+upstream call already consumed tokens. `blocked_reply_usage` (and its
 Responses API counterpart `blocked_responses_api_usage`) reports that real
 usage (carried on `ModifyResponseException.original_response`) rather than
 zero; a pre-call block never invoked the LLM, so usage is zero.
@@ -12,7 +12,7 @@ zero; a pre-call block never invoked the LLM, so usage is zero.
 import pytest
 
 import litellm
-from litellm.proxy.proxy_server import _blocked_response_usage
+from litellm.proxy.guardrails.passthrough_replies import blocked_reply_usage
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 
 
@@ -20,7 +20,7 @@ def test_uses_original_response_usage():
     resp = litellm.ModelResponse()
     resp.usage = litellm.Usage(prompt_tokens=42, completion_tokens=7, total_tokens=49)
 
-    usage = _blocked_response_usage(resp)
+    usage = blocked_reply_usage(resp)
 
     assert usage.prompt_tokens == 42
     assert usage.completion_tokens == 7
@@ -28,7 +28,7 @@ def test_uses_original_response_usage():
 
 
 def test_zero_usage_when_no_original_response():
-    usage = _blocked_response_usage(None)
+    usage = blocked_reply_usage(None)
 
     assert usage.prompt_tokens == 0
     assert usage.completion_tokens == 0

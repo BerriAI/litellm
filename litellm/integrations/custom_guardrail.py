@@ -1503,6 +1503,8 @@ class CustomGuardrail(CustomLogger):
         if not self.runs_post_call_deployment_hook(request_data):
             return None
 
+        from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context
+
         target: Final = self._post_call_success_hook_target()
         try:
             if target is not self:
@@ -1512,6 +1514,9 @@ class CustomGuardrail(CustomLogger):
                 data=request_data,
                 response=response,
             )
+        except Exception as e:
+            enrich_http_exception_with_guardrail_context(e, self)
+            raise
         finally:
             if target is not self:
                 request_data.pop("guardrail_to_apply", None)

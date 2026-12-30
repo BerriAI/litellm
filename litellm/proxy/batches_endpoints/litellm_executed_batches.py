@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, runtime_checkable
 
 import httpx
+from fastapi import HTTPException
 from openai.types.batch import Errors
 from openai.types.batch_error import BatchError
 from openai.types.batch_request_counts import BatchRequestCounts
@@ -26,22 +27,28 @@ from litellm.constants import (
     LOGGING_INTEGRATION_ID_METADATA_KEYS,
     ROUTING_REQUEST_TAGS_METADATA_KEY,
 )
+from litellm.exceptions import GuardrailRaisedException, ModifyResponseException
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.llms.base_llm.files.storage_backend import BaseFileStorageBackend
 from litellm.llms.base_llm.files.storage_backend_factory import get_storage_backend
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+from litellm.llms.openai.responses.guardrail_translation.handler import build_blocked_response
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import is_request_body_safe
+from litellm.proxy.common_request_processing import proxy_exception_from_route_error
 from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
+from litellm.proxy.common_utils.error_body_call_id import JSON_OBJECT
+from litellm.proxy.guardrails.passthrough_replies import chat_passthrough_reply, text_completion_passthrough_reply
 from litellm.proxy.litellm_pre_call_utils import (
     ROUTER_RESERVED_METADATA_FIELDS,
     LiteLLMProxyRequestSetup,
     client_pricing_fields_stripped_for,
     client_pricing_metadata_fields_stripped_for,
     metadata_variable_name_for_route,
+    move_guardrails_to_metadata,  # pyright: ignore[reportUnknownVariableType]  # it takes an untyped request dict
     normalized_metadata_object,
 )
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
@@ -83,6 +90,13 @@ _ROUTER_METHODS: Final[Mapping[BatchEndpoint, str]] = MappingProxyType(
         "/v1/completions": "atext_completion",
         "/v1/embeddings": "aembedding",
         "/v1/responses": "aresponses",
+    }
+)
+_PASSTHROUGH_REPLIES: Final[Mapping[BatchEndpoint, Callable[[ModifyResponseException], BaseModel]]] = MappingProxyType(
+    {
+        "/v1/chat/completions": chat_passthrough_reply,
+        "/v1/completions": text_completion_passthrough_reply,
+        "/v1/responses": build_blocked_response,
     }
 )
 _CANCELLING_TRANSITIONS: Final[Mapping[BatchStatus, BatchStatus]] = MappingProxyType(
@@ -226,6 +240,7 @@ class _BatchRun:
     endpoint: BatchEndpoint
     lines: tuple[BatchInputLine, ...]
     user_api_key_dict: UserAPIKeyAuth
+    row_auth: UserAPIKeyAuth
     request_tags: tuple[str, ...]
     deadline: float
     cache_partition: str | None = None
@@ -428,6 +443,25 @@ def _status_code_of(error: Exception) -> int:
     return status_code if isinstance(status_code, int) else 500
 
 
+def _guardrail_error_outcome(custom_id: str, error: HTTPException | GuardrailRaisedException) -> RowOutcome:
+    proxy_error: Final = proxy_exception_from_route_error(error)
+    detail: Final = JSON_OBJECT.validate_python(
+        proxy_error.to_dict()  # pyright: ignore[reportUnknownMemberType]  # ProxyException.to_dict returns a bare dict
+    )
+    return RowOutcome(custom_id=custom_id, status_code=int(proxy_error.code), body={"error": detail}, succeeded=False)
+
+
+def _provider_error_outcome(custom_id: str, error: Exception) -> RowOutcome:
+    return RowOutcome(custom_id=custom_id, status_code=_status_code_of(error), body=_error_body(error), succeeded=False)
+
+
+def _passthrough_outcome(custom_id: str, endpoint: BatchEndpoint, block: ModifyResponseException) -> RowOutcome:
+    reply: Final = _PASSTHROUGH_REPLIES.get(endpoint)
+    if reply is None:
+        return _provider_error_outcome(custom_id, block)
+    return RowOutcome(custom_id=custom_id, status_code=200, body=_dump(reply(block)), succeeded=True)
+
+
 def _error_body(error: Exception) -> _ErrorBody:
     if isinstance(error, ProxyException):
         proxy_body: Final[_ErrorBody] = {
@@ -583,6 +617,7 @@ class LiteLLMExecutedBatchRunner:
             endpoint=endpoint,
             lines=parsed,
             user_api_key_dict=user_api_key_dict,
+            row_auth=user_api_key_dict.model_copy(update=MappingProxyType({"request_route": endpoint})),
             request_tags=tuple(request_tags or ()),
             deadline=now + self.completion_window_seconds,
             cache_partition=cache_partition,
@@ -730,10 +765,12 @@ class LiteLLMExecutedBatchRunner:
     async def _row_outcome(self, run: _BatchRun, line: BatchInputLine) -> RowOutcome:
         try:
             body: Final = await self._dispatch(run, line)
+        except (HTTPException, GuardrailRaisedException) as e:
+            return _guardrail_error_outcome(line.custom_id, e)
+        except ModifyResponseException as e:
+            return _passthrough_outcome(line.custom_id, run.endpoint, e)
         except Exception as e:  # noqa: BLE001  # a provider error becomes the row's error line, never a crashed batch
-            return RowOutcome(
-                custom_id=line.custom_id, status_code=_status_code_of(e), body=_error_body(e), succeeded=False
-            )
+            return _provider_error_outcome(line.custom_id, e)
         return RowOutcome(custom_id=line.custom_id, status_code=200, body=body, succeeded=True)
 
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
@@ -746,7 +783,13 @@ class LiteLLMExecutedBatchRunner:
                 "disable_fallbacks": True,
             }
         )
-        return _dump(await self._router_call(run.endpoint)(**params))
+        response: Final = await self._router_call(run.endpoint)(**params)
+        guarded: Final = await self.proxy_logging_obj.post_call_guardrail_hook(
+            data=await _guardrail_request(params, run.endpoint, run.row_auth),
+            response=response,  # pyright: ignore[reportArgumentType]  # an endpoint's reply model, TextCompletionResponse included, which LLMResponseTypes omits
+            user_api_key_dict=run.row_auth,
+        )
+        return _dump(guarded)
 
     def _proxy_metadata(self, run: _BatchRun, body: Mapping[str, object]) -> Mapping[str, object]:
         if metadata_variable_name_for_route(run.endpoint) == "metadata":
@@ -778,12 +821,12 @@ class LiteLLMExecutedBatchRunner:
 
     def _row_metadata(self, run: _BatchRun) -> dict[str, object]:  # mutable-ok: router updates metadata in place
         return {
-            **LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(run.user_api_key_dict),
-            **LiteLLMProxyRequestSetup.get_tenant_logging_metadata(run.user_api_key_dict),
-            "user_api_key": LiteLLMProxyRequestSetup.get_logged_api_key(run.user_api_key_dict),
-            "user_api_end_user_max_budget": run.user_api_key_dict.end_user_max_budget,
+            **LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(run.row_auth),
+            **LiteLLMProxyRequestSetup.get_tenant_logging_metadata(run.row_auth),
+            "user_api_key": LiteLLMProxyRequestSetup.get_logged_api_key(run.row_auth),
+            "user_api_end_user_max_budget": run.row_auth.end_user_max_budget,
             "tags": list(run.request_tags),
-            "inherited_tags": LiteLLMProxyRequestSetup.get_inherited_tags(run.user_api_key_dict),
+            "inherited_tags": LiteLLMProxyRequestSetup.get_inherited_tags(run.row_auth),
             "batch_id": run.unified_batch_id,
             **({} if run.cache_partition is None else {EXACT_CACHE_PARTITION_METADATA_KEY: run.cache_partition}),
         }
@@ -827,6 +870,16 @@ class LiteLLMExecutedBatchRunner:
         if await self.batches.compare_and_set(updated, unchanged, run.user_api_key_dict.user_id):
             return status
         return await self._advance(run, requested, fields)
+
+
+async def _guardrail_request(
+    params: Mapping[str, object], endpoint: BatchEndpoint, row_auth: UserAPIKeyAuth
+) -> dict[str, object]:  # mutable-ok: the post-call guardrail hook records what ran into the request
+    slot: Final = metadata_variable_name_for_route(endpoint)
+    proxy_metadata: Final = as_str_mapping(params.get(slot)) or {}
+    request: Final[dict[str, object]] = {**params, slot: dict(proxy_metadata)}  # mutable-ok: guardrails move in
+    await move_guardrails_to_metadata(request, slot, row_auth)
+    return request
 
 
 def _record_batch_created(model: str, provider: str, user_api_key_dict: UserAPIKeyAuth) -> None:
