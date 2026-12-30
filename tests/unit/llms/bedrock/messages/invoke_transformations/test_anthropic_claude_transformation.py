@@ -1,7 +1,7 @@
 import copy
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Final
@@ -2166,6 +2166,43 @@ def test_bedrock_invoke_forwards_the_thinking_token_count_beta_only_where_the_mo
     )
 
     assert (THINKING_TOKEN_COUNT_BETA in result.get("anthropic_beta", [])) is forwarded
+
+
+TASK_BUDGETS_BETA: Final = "task-budgets-2026-03-13"
+
+
+@pytest.mark.parametrize(
+    ("output_config", "sent_betas"),
+    [
+        pytest.param(
+            {"effort": "low", "task_budget": {"type": "tokens", "total": 20000}}, [TASK_BUDGETS_BETA], id="with_budget"
+        ),
+        pytest.param({"effort": "low"}, [], id="without_budget"),
+        pytest.param(None, [], id="without_output_config"),
+    ],
+)
+def test_bedrock_invoke_sends_the_task_budgets_beta_only_with_a_task_budget(
+    local_model_cost_map: None,
+    output_config: Mapping[str, object] | None,
+    sent_betas: Sequence[str],
+) -> None:
+    """On 2026-12-29 Bedrock Invoke answered 400 invalid beta flag to task-budgets-2026-03-13 on Opus 4.1 with no
+    task budget in the request, and 400 Extra inputs are not permitted to a task budget without the beta."""
+    from litellm.types.router import GenericLiteLLMParams
+
+    result: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model="us.anthropic.claude-opus-4-7",
+        messages=[{"role": "user", "content": "hi"}],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 2000,
+            "thinking": {"type": "adaptive"},
+            **({"output_config": output_config} if output_config is not None else {}),
+        },
+        litellm_params=GenericLiteLLMParams(),
+        headers={"anthropic-beta": TASK_BUDGETS_BETA},
+    )
+
+    assert [beta for beta in result.get("anthropic_beta", []) if beta == TASK_BUDGETS_BETA] == sent_betas
 
 
 def test_bedrock_invoke_transform_converts_mid_conversation_system_for_older_claude(local_model_cost_map):

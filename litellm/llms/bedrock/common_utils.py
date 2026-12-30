@@ -2438,6 +2438,17 @@ def _bedrock_supports_beta_capability(model: str, model_info: Mapping[str, objec
     return AnthropicModelInfo.supports_model_capability(model, capability, "bedrock")
 
 
+TASK_BUDGET_BETAS: Final = frozenset({ANTHROPIC_BETA_HEADER_VALUES.TASK_BUDGETS_2026_03_13.value})
+
+
+def task_budget_betas(output_config: object) -> frozenset[str]:
+    """Bedrock takes the task budgets beta only next to a task budget and answers 400 "invalid beta flag" to it on
+    a Claude without task budgets such as Opus 4.1, so the beta is forwarded per request and not by the beta table."""
+    if isinstance(output_config, Mapping) and output_config.get("task_budget") is not None:  # pyright: ignore[reportUnknownMemberType]  # a bare request mapping
+        return TASK_BUDGET_BETAS
+    return frozenset()
+
+
 def bedrock_supports_per_turn_control(model: str, model_info: Mapping[str, object] | None) -> bool:
     return _bedrock_supports_beta_capability(model, model_info, "supports_per_turn_control")
 
