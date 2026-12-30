@@ -69,6 +69,7 @@ from litellm.types.llms.openai import AllMessageValues, HttpxBinaryResponseConte
 from litellm.types.prompts.init_prompts import PromptSpec
 from litellm.types.router import ForwardedClientHeaders, RetryPolicy
 from litellm.types.utils import (
+    CallTypes,
     ChatCompletionMessageToolCall,
     ChoiceLogprobs,
     Delta,
@@ -16597,6 +16598,73 @@ async def test_completion_retry_policy_count_only_retries_its_own_error_class(
     assert route.call_count == 2
 
 
+def _prompt_too_long_for_the_small_model(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content)["model"] == "test-model-large":
+        return httpx.Response(200, json=_ANTHROPIC.ok_body)
+    return httpx.Response(
+        400,
+        json={
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": "prompt is too long: 250000 tokens > 200000 maximum",
+            },
+        },
+    )
+
+
+_CONTEXT_WINDOW_FALLBACK_MAP: Final = MappingProxyType({_ANTHROPIC.model: "anthropic/test-model-large"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize("retry_settings", [{}, {"num_retries": 2}], ids=["no-retries", "num-retries"])
+async def test_context_window_fallback_answer_still_goes_through_post_call_rules(
+    retry_upstream: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    sync_mode: bool,
+    retry_settings: Mapping[str, object],
+):
+    monkeypatch.setattr(litellm, "post_call_rules", [lambda answer: answer != "ok"])
+    retry_upstream.post(_ANTHROPIC.url).mock(side_effect=_prompt_too_long_for_the_small_model)
+
+    with patch("time.sleep"), patch("asyncio.sleep", new_callable=AsyncMock):
+        with pytest.raises(litellm.APIResponseValidationError, match="post-call-rule"):
+            await _completion_with_retries_kwargs(
+                sync_mode,
+                _ANTHROPIC,
+                context_window_fallback_dict=_CONTEXT_WINDOW_FALLBACK_MAP,
+                **retry_settings,
+            )
+
+
+class _RedactsDeploymentAnswers(CustomLogger):
+    async def async_post_call_success_deployment_hook(
+        self, request_data: dict, response: object, call_type: CallTypes | None
+    ) -> object:
+        if isinstance(response, litellm.ModelResponse):
+            response.choices[0].message.content = "[redacted]"
+        return response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_settings", [{}, {"num_retries": 2}], ids=["no-retries", "num-retries"])
+async def test_async_context_window_fallback_answer_goes_through_the_deployment_success_hook(
+    retry_upstream: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, retry_settings: Mapping[str, object]
+):
+    monkeypatch.setattr(litellm, "callbacks", [_RedactsDeploymentAnswers()])
+    route: Final = retry_upstream.post(_ANTHROPIC.url).mock(side_effect=_prompt_too_long_for_the_small_model)
+
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        response: Final = await _completion_with_retries_kwargs(
+            False, _ANTHROPIC, context_window_fallback_dict=_CONTEXT_WINDOW_FALLBACK_MAP, **retry_settings
+        )
+
+    assert isinstance(response, litellm.ModelResponse)
+    assert response.choices[0].message.content == "[redacted]"
+    assert [json.loads(call.request.content)["model"] for call in route.calls] == ["test-model", "test-model-large"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sync_mode", [True, False])
 @pytest.mark.parametrize("positional_model", [False, True], ids=["model-keyword", "model-positional"])
@@ -16613,21 +16681,7 @@ async def test_completion_retries_keep_the_context_window_fallback(
     retry_settings: Mapping[str, object],
     fallback_map_type: Callable[[Mapping[str, str]], Mapping[str, str]],
 ):
-    def prompt_too_long_for_the_small_model(request: httpx.Request) -> httpx.Response:
-        if json.loads(request.content)["model"] == "test-model-large":
-            return httpx.Response(200, json=_ANTHROPIC.ok_body)
-        return httpx.Response(
-            400,
-            json={
-                "type": "error",
-                "error": {
-                    "type": "invalid_request_error",
-                    "message": "prompt is too long: 250000 tokens > 200000 maximum",
-                },
-            },
-        )
-
-    route: Final = retry_upstream.post(_ANTHROPIC.url).mock(side_effect=prompt_too_long_for_the_small_model)
+    route: Final = retry_upstream.post(_ANTHROPIC.url).mock(side_effect=_prompt_too_long_for_the_small_model)
 
     request: Final = {
         "messages": [{"role": "user", "content": "hi"}],

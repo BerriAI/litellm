@@ -1282,9 +1282,15 @@ def _iter_user_config_litellm_params(user_config: object) -> Iterator[Mapping[st
             yield params
 
 
+def _iter_context_window_fallback_dict_targets(request_body: Mapping[str, object]) -> Iterator[str]:
+    fallback_map: Final = _coerce_metadata_to_dict(request_body.get("context_window_fallback_dict")) or {}
+    yield from (target for target in fallback_map.values() if isinstance(target, str))
+
+
 def iter_request_fallback_targets(request_body: Mapping[str, object]) -> Iterator[str | Mapping[str, object]]:
     for value in _iter_fallback_field_values(request_body):
         yield from _iter_fallback_targets(value, 0)
+    yield from _iter_context_window_fallback_dict_targets(request_body)
 
 
 def fallback_target_model_name(target: object) -> str | None:
