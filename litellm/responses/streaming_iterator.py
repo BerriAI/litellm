@@ -583,6 +583,12 @@ class BaseResponsesAPIStreamingIterator:
         )  # GUARANTEE OPENAI HEADERS IN RESPONSE
         self._raw_response_headers: Mapping[str, str] = MappingProxyType(dict(self.response.headers or {}))
 
+    def _past_max_streaming_duration(self) -> bool:
+        return (
+            LITELLM_MAX_STREAMING_DURATION_SECONDS is not None
+            and time.time() - self._stream_created_time > LITELLM_MAX_STREAMING_DURATION_SECONDS
+        )
+
     def _check_max_streaming_duration(self) -> None:
         """Raise litellm.Timeout if the stream has exceeded LITELLM_MAX_STREAMING_DURATION_SECONDS."""
         if LITELLM_MAX_STREAMING_DURATION_SECONDS is None:
@@ -1729,12 +1735,13 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             raise e
 
     async def _drop_events_after_the_terminal_event(self) -> None:
-        dropped: Final = [sse async for sse in self._upstream_events_left() if _carries_an_event(sse)]
+        dropped: Final = sum([1 async for sse in self._upstream_events_left() if _carries_an_event(sse)])
         self.finished = True
-        self._warn_about_events_after_the_terminal_event(len(dropped))
+        self._warn_about_events_after_the_terminal_event(dropped)
+        await self._close_upstream()
 
     async def _upstream_events_left(self) -> AsyncIterator[ServerSentEvent]:
-        while (sse := await self._read_upstream_event()) is not None:
+        while not self._past_max_streaming_duration() and (sse := await self._read_upstream_event()) is not None:
             yield sse
 
     def _handle_logging_completed_response(self):
@@ -1845,9 +1852,14 @@ class SyncResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             raise e
 
     def _drop_events_after_the_terminal_event(self) -> None:
-        dropped: Final = sum(1 for sse in self.stream_iterator if _carries_an_event(sse))
+        dropped: Final = sum(1 for sse in self._upstream_events_left() if _carries_an_event(sse))
         self.finished = True
         self._warn_about_events_after_the_terminal_event(dropped)
+        self.close()
+
+    def _upstream_events_left(self) -> Iterator[ServerSentEvent]:
+        while not self._past_max_streaming_duration() and (sse := next(self.stream_iterator, None)) is not None:
+            yield sse
 
     def _handle_logging_completed_response(self):
         """Handle logging for completed responses in sync context"""
