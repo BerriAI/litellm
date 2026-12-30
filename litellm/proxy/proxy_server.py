@@ -60,6 +60,7 @@ from typing import (
     overload,
 )
 from urllib.parse import urlparse
+from weakref import WeakKeyDictionary
 
 import anyio
 import anyio.lowlevel
@@ -23677,23 +23678,70 @@ async def update_config_general_settings(
             "update": {"param_value": json.dumps(general_settings)},
         },
     )
-    await invalidate_config_param("general_settings")
-    proxy_config.settings.apply_db_row("general_settings", general_settings)
-    _bind_general_settings_store(proxy_config.settings)
-    if is_resource_list("general_settings", data.field_name):
-        stored_endpoints: Final = general_settings.get("pass_through_endpoints")
-        await proxy_config.serve_pass_through_endpoints(stored_endpoints if isinstance(stored_endpoints, list) else ())
-    asyncio.create_task(
-        create_config_audit_log(
-            "general_settings", "updated", before_general_settings, general_settings, user_api_key_dict
-        )
-    )
-
-    if data.field_name == "plugins":
-        register_plugins_from_config(cast(dict[str, object], general_settings))  # cast-ok: the callee only reads it
-    _apply_ssrf_general_settings(general_settings)
+    await _apply_saved_general_settings(data.field_name, before_general_settings, general_settings, user_api_key_dict)
 
     return response
+
+
+_FieldEditT = TypeVar("_FieldEditT")
+_SavedGeneralSettings: TypeAlias = tuple[Mapping[str, JsonValue], Mapping[str, JsonValue]]
+_GENERAL_SETTINGS_EDIT_TURNS: Final[WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]] = WeakKeyDictionary()
+
+
+async def _apply_saved_general_settings(
+    field_name: str,
+    before: Mapping[str, JsonValue],
+    after: Mapping[str, JsonValue],
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    await invalidate_config_param("general_settings")
+    proxy_config.settings.apply_db_row("general_settings", after)
+    _bind_general_settings_store(proxy_config.settings)
+    if is_resource_list("general_settings", field_name):
+        stored_endpoints: Final = after.get("pass_through_endpoints")
+        await proxy_config.serve_pass_through_endpoints(stored_endpoints if isinstance(stored_endpoints, list) else ())
+    asyncio.create_task(
+        create_config_audit_log("general_settings", "updated", dict(before), dict(after), user_api_key_dict)
+    )
+
+    if field_name == "plugins":
+        register_plugins_from_config(dict[str, object](after))
+    _apply_ssrf_general_settings(after)
+
+
+async def edit_general_settings_field(
+    field_name: str,
+    edit: Callable[[JsonValue | None], tuple[JsonValue | None, _FieldEditT]],
+    user_api_key_dict: UserAPIKeyAuth,
+    after_commit: Callable[[], None] = lambda: None,
+) -> _FieldEditT:
+    """Change one general_settings field starting from the value stored when this edit gets the row's lock, so
+    concurrent edits from any worker or replica all land. ``edit`` returns the value to save, or None to save
+    nothing, with what to answer. ``after_commit`` runs once a change is saved, before this worker applies it."""
+    if prisma_client is None:
+        raise HTTPException(status_code=400, detail={"error": CommonProxyErrors.db_not_connected_error.value})
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(status_code=400, detail={"error": CommonProxyErrors.not_allowed_access.value})
+
+    def edit_row(
+        stored: object,
+    ) -> tuple[Mapping[str, JsonValue] | None, tuple[_SavedGeneralSettings | None, _FieldEditT]]:
+        before: Final[Mapping[str, JsonValue]] = {} if stored is None else _SETTINGS_MAPPING.validate_python(stored)
+        value, answer = edit(before.get(field_name))
+        if value is None:
+            return None, (None, answer)
+        proxy_config.reject_config_owned_writes(section_name="general_settings", changed_keys={field_name: value})
+        after: Final = {**before, field_name: value}
+        return after, ((before, after), answer)
+
+    # One edit per worker holds a connection while it waits for the row lock, so a burst cannot drain the pool,
+    # and this worker applies its own saves in the order they committed
+    async with _GENERAL_SETTINGS_EDIT_TURNS.setdefault(asyncio.get_running_loop(), asyncio.Lock()):
+        saved, answer = await ConfigRepository(prisma_client).edit_param("general_settings", edit_row)
+        if saved is not None:
+            after_commit()
+            await _apply_saved_general_settings(field_name, *saved, user_api_key_dict)
+    return answer
 
 
 def _is_secret_general_setting_field(field_name: str) -> bool:

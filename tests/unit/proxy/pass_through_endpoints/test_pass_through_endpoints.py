@@ -116,6 +116,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
 from tests._master_key import MASTER_KEY
 from tests._support.rust_parallel_request_limiter import RustParallelRequestLimiter
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
+from tests.unit.proxy._prisma import serve_config_transactions
 from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation
 from tests.unit.test_router.core.scripted_host import ScriptedHost, completion_response, rust_core
 
@@ -3238,6 +3239,37 @@ async def test_pass_through_request_streamed_response_is_owned_by_the_caller():
     assert streamed == upstream_body.replace(raw_id.encode(), managed_id.encode())
 
 
+class _StoredPassThroughEndpoints:
+    """Stands in for proxy_server.edit_general_settings_field over one in-memory pass_through_endpoints value."""
+
+    def __init__(
+        self,
+        endpoints: list[dict[str, object]] | None,
+        on_save: Callable[[list[object]], Coroutine[object, object, None]] | None = None,
+    ) -> None:
+        self.endpoints: list[object] | None = list(endpoints) if endpoints is not None else None
+        self.saves: list[list[object]] = []
+        self._on_save: Final = on_save
+
+    async def edit(
+        self,
+        field_name: str,
+        edit: Callable[[object], tuple[list[object] | None, object]],
+        user_api_key_dict: object,
+        after_commit: Callable[[], None] = lambda: None,
+    ) -> object:
+        assert field_name == "pass_through_endpoints"
+        value, answer = edit(self.endpoints)
+        if value is None:
+            return answer
+        self.endpoints = value
+        self.saves.append(value)
+        after_commit()
+        if self._on_save is not None:
+            await self._on_save(value)
+        return answer
+
+
 @pytest.mark.asyncio
 async def test_create_pass_through_endpoint():
     """
@@ -3250,7 +3282,6 @@ async def test_create_pass_through_endpoint():
     4. Returns the created endpoint with the generated ID
     """
     from litellm.proxy._types import (
-        ConfigFieldInfo,
         PassThroughEndpointResponse,
         PassThroughGenericEndpoint,
         UserAPIKeyAuth,
@@ -3259,55 +3290,45 @@ async def test_create_pass_through_endpoint():
         create_pass_through_endpoints,
     )
 
-    # Mock the database functions
-    with patch("litellm.proxy.proxy_server.get_config_general_settings") as mock_get_config:
-        with patch("litellm.proxy.proxy_server.update_config_general_settings") as mock_update_config:
-            # Mock existing config (empty list)
-            mock_get_config.return_value = ConfigFieldInfo(field_name="pass_through_endpoints", field_value=[])
+    stored: Final = _StoredPassThroughEndpoints([])
+    with patch("litellm.proxy.proxy_server.edit_general_settings_field", stored.edit):
+        # Create test endpoint data
+        test_endpoint = PassThroughGenericEndpoint(
+            path="/test/endpoint",
+            target="http://example.com/api",
+            headers={"Authorization": "Bearer test-token"},
+            include_subpath=True,
+            cost_per_request=0.50,
+        )
 
-            # Create test endpoint data
-            test_endpoint = PassThroughGenericEndpoint(
-                path="/test/endpoint",
-                target="http://example.com/api",
-                headers={"Authorization": "Bearer test-token"},
-                include_subpath=True,
-                cost_per_request=0.50,
-            )
+        # Mock user API key dict
+        mock_user_api_key_dict = MagicMock(spec=UserAPIKeyAuth)
 
-            # Mock user API key dict
-            mock_user_api_key_dict = MagicMock(spec=UserAPIKeyAuth)
+        # Call the create function
+        result = await create_pass_through_endpoints(
+            data=test_endpoint,
+            request=MagicMock(spec=Request),
+            user_api_key_dict=mock_user_api_key_dict,
+        )
 
-            # Call the create function
-            result = await create_pass_through_endpoints(
-                data=test_endpoint,
-                request=MagicMock(spec=Request),
-                user_api_key_dict=mock_user_api_key_dict,
-            )
+        # Verify the result
+        assert isinstance(result, PassThroughEndpointResponse)
+        assert len(result.endpoints) == 1
 
-            # Verify the result
-            assert isinstance(result, PassThroughEndpointResponse)
-            assert len(result.endpoints) == 1
+        created_endpoint = result.endpoints[0]
+        assert created_endpoint.path == "/test/endpoint"
+        assert created_endpoint.target == "http://example.com/api"
+        assert created_endpoint.headers == {"Authorization": "Bearer test-token"}
+        assert created_endpoint.include_subpath is True
+        assert created_endpoint.cost_per_request == 0.50
+        assert created_endpoint.id is not None  # Should be auto-generated
 
-            created_endpoint = result.endpoints[0]
-            assert created_endpoint.path == "/test/endpoint"
-            assert created_endpoint.target == "http://example.com/api"
-            assert created_endpoint.headers == {"Authorization": "Bearer test-token"}
-            assert created_endpoint.include_subpath is True
-            assert created_endpoint.cost_per_request == 0.50
-            assert created_endpoint.id is not None  # Should be auto-generated
-
-            # Verify database calls
-            mock_get_config.assert_called_once_with(
-                field_name="pass_through_endpoints",
-                user_api_key_dict=mock_user_api_key_dict,
-            )
-
-            mock_update_config.assert_called_once()
-            update_call_args = mock_update_config.call_args[1]
-            assert update_call_args["data"].field_name == "pass_through_endpoints"
-            assert len(update_call_args["data"].field_value) == 1
-            assert update_call_args["data"].field_value[0]["path"] == "/test/endpoint"
-            assert update_call_args["data"].field_value[0]["id"] is not None
+        # Verify the saved endpoint list
+        assert len(stored.saves) == 1
+        assert stored.endpoints is not None
+        assert len(stored.endpoints) == 1
+        assert stored.endpoints[0]["path"] == "/test/endpoint"
+        assert stored.endpoints[0]["id"] is not None
 
 
 @pytest.mark.asyncio
@@ -3323,7 +3344,6 @@ async def test_update_pass_through_endpoint():
     5. Returns the updated endpoint
     """
     from litellm.proxy._types import (
-        ConfigFieldInfo,
         PassThroughEndpointResponse,
         PassThroughGenericEndpoint,
         UserAPIKeyAuth,
@@ -3332,79 +3352,67 @@ async def test_update_pass_through_endpoint():
         update_pass_through_endpoints,
     )
 
-    # Mock the database functions
-    with patch("litellm.proxy.proxy_server.get_config_general_settings") as mock_get_config:
-        with patch("litellm.proxy.proxy_server.update_config_general_settings") as mock_update_config:
-            # Create existing endpoint data
-            existing_endpoint_id = "test-endpoint-123"
-            existing_endpoints = [
-                {
-                    "id": existing_endpoint_id,
-                    "path": "/test/endpoint",
-                    "target": "http://example.com/api",
-                    "headers": {"Authorization": "Bearer old-token"},
-                    "include_subpath": False,
-                    "cost_per_request": 0.25,
-                }
-            ]
+    # Create existing endpoint data
+    existing_endpoint_id = "test-endpoint-123"
+    existing_endpoints = [
+        {
+            "id": existing_endpoint_id,
+            "path": "/test/endpoint",
+            "target": "http://example.com/api",
+            "headers": {"Authorization": "Bearer old-token"},
+            "include_subpath": False,
+            "cost_per_request": 0.25,
+        }
+    ]
+    stored: Final = _StoredPassThroughEndpoints(existing_endpoints)
 
-            # Mock existing config
-            mock_get_config.return_value = ConfigFieldInfo(
-                field_name="pass_through_endpoints", field_value=existing_endpoints
-            )
-
-            # Create update data (partial update)
-            update_data = PassThroughGenericEndpoint(
-                path="/test/endpoint",  # Keep same path
-                target="http://newapi.com/v2",  # Update target
-                headers={
-                    "Authorization": "Bearer new-token",
-                    "X-Custom": "header",
-                },  # Update headers
-                cost_per_request=0.75,  # Update cost
-                # include_subpath not provided - should preserve existing value
-            )
-
-            # Mock user API key dict
-            mock_user_api_key_dict = MagicMock(spec=UserAPIKeyAuth)
-
-            # Call the update function
-            result = await update_pass_through_endpoints(
-                endpoint_id=existing_endpoint_id,
-                data=update_data,
-                request=MagicMock(spec=Request),
-                user_api_key_dict=mock_user_api_key_dict,
-            )
-
-            # Verify the result
-            assert isinstance(result, PassThroughEndpointResponse)
-            assert len(result.endpoints) == 1
-
-            updated_endpoint = result.endpoints[0]
-            assert updated_endpoint.id == existing_endpoint_id  # ID preserved
-            assert updated_endpoint.path == "/test/endpoint"
-            assert updated_endpoint.target == "http://newapi.com/v2"  # Updated
-            assert updated_endpoint.headers == {
+    with patch("litellm.proxy.proxy_server.edit_general_settings_field", stored.edit):
+        # Create update data (partial update)
+        update_data = PassThroughGenericEndpoint(
+            path="/test/endpoint",  # Keep same path
+            target="http://newapi.com/v2",  # Update target
+            headers={
                 "Authorization": "Bearer new-token",
                 "X-Custom": "header",
-            }  # Updated
-            assert updated_endpoint.include_subpath is False  # Preserved existing value
-            assert updated_endpoint.cost_per_request == 0.75  # Updated
+            },  # Update headers
+            cost_per_request=0.75,  # Update cost
+            # include_subpath not provided - should preserve existing value
+        )
 
-            # Verify database calls
-            mock_get_config.assert_called_once_with(
-                field_name="pass_through_endpoints",
-                user_api_key_dict=mock_user_api_key_dict,
-            )
+        # Mock user API key dict
+        mock_user_api_key_dict = MagicMock(spec=UserAPIKeyAuth)
 
-            mock_update_config.assert_called_once()
-            update_call_args = mock_update_config.call_args[1]
-            assert update_call_args["data"].field_name == "pass_through_endpoints"
-            assert len(update_call_args["data"].field_value) == 1
-            updated_data = update_call_args["data"].field_value[0]
-            assert updated_data["id"] == existing_endpoint_id
-            assert updated_data["target"] == "http://newapi.com/v2"
-            assert updated_data["cost_per_request"] == 0.75
+        # Call the update function
+        result = await update_pass_through_endpoints(
+            endpoint_id=existing_endpoint_id,
+            data=update_data,
+            request=MagicMock(spec=Request),
+            user_api_key_dict=mock_user_api_key_dict,
+        )
+
+        # Verify the result
+        assert isinstance(result, PassThroughEndpointResponse)
+        assert len(result.endpoints) == 1
+
+        updated_endpoint = result.endpoints[0]
+        assert updated_endpoint.id == existing_endpoint_id  # ID preserved
+        assert updated_endpoint.path == "/test/endpoint"
+        assert updated_endpoint.target == "http://newapi.com/v2"  # Updated
+        assert updated_endpoint.headers == {
+            "Authorization": "Bearer new-token",
+            "X-Custom": "header",
+        }  # Updated
+        assert updated_endpoint.include_subpath is False  # Preserved existing value
+        assert updated_endpoint.cost_per_request == 0.75  # Updated
+
+        # Verify the saved endpoint list
+        assert len(stored.saves) == 1
+        assert stored.endpoints is not None
+        assert len(stored.endpoints) == 1
+        updated_data = stored.endpoints[0]
+        assert updated_data["id"] == existing_endpoint_id
+        assert updated_data["target"] == "http://newapi.com/v2"
+        assert updated_data["cost_per_request"] == 0.75
 
 
 @pytest.mark.asyncio
@@ -3419,7 +3427,6 @@ async def test_create_pass_through_endpoint_auth_true_enforces_allowlist():
     from fastapi import HTTPException
 
     from litellm.proxy._types import (
-        ConfigFieldInfo,
         PassThroughGenericEndpoint,
         UserAPIKeyAuth,
     )
@@ -3431,15 +3438,12 @@ async def test_create_pass_through_endpoint_auth_true_enforces_allowlist():
     registry: dict = {}
 
     with (
-        patch("litellm.proxy.proxy_server.get_config_general_settings") as mock_get_config,
-        patch("litellm.proxy.proxy_server.update_config_general_settings"),
+        patch("litellm.proxy.proxy_server.edit_general_settings_field", _StoredPassThroughEndpoints([]).edit),
         patch(
             "litellm.proxy.pass_through_endpoints.pass_through_endpoints._registered_pass_through_routes",
             registry,
         ),
     ):
-        mock_get_config.return_value = ConfigFieldInfo(field_name="pass_through_endpoints", field_value=[])
-
         # auth is not passed -> defaults to True on PassThroughGenericEndpoint
         endpoint = PassThroughGenericEndpoint(
             path="/secure-passthrough",
@@ -3493,7 +3497,6 @@ async def test_update_pass_through_endpoint_auth_true_enforces_allowlist():
     from fastapi import HTTPException
 
     from litellm.proxy._types import (
-        ConfigFieldInfo,
         PassThroughGenericEndpoint,
         UserAPIKeyAuth,
     )
@@ -3515,17 +3518,15 @@ async def test_update_pass_through_endpoint_auth_true_enforces_allowlist():
     ]
 
     with (
-        patch("litellm.proxy.proxy_server.get_config_general_settings") as mock_get_config,
-        patch("litellm.proxy.proxy_server.update_config_general_settings"),
+        patch(
+            "litellm.proxy.proxy_server.edit_general_settings_field",
+            _StoredPassThroughEndpoints(existing_endpoints).edit,
+        ),
         patch(
             "litellm.proxy.pass_through_endpoints.pass_through_endpoints._registered_pass_through_routes",
             registry,
         ),
     ):
-        mock_get_config.return_value = ConfigFieldInfo(
-            field_name="pass_through_endpoints", field_value=existing_endpoints
-        )
-
         update_data = PassThroughGenericEndpoint(
             path="/edited-passthrough",
             target="http://newapi.com/v2",
@@ -3563,7 +3564,6 @@ async def test_update_pass_through_endpoint_preserves_auth_false():
     rejecting every team/key that lacks allowed_passthrough_routes.
     """
     from litellm.proxy._types import (
-        ConfigFieldInfo,
         PassThroughGenericEndpoint,
         UserAPIKeyAuth,
     )
@@ -3583,19 +3583,15 @@ async def test_update_pass_through_endpoint_preserves_auth_false():
             "methods": ["POST"],
         }
     ]
+    stored: Final = _StoredPassThroughEndpoints(existing_endpoints)
 
     with (
-        patch("litellm.proxy.proxy_server.get_config_general_settings") as mock_get_config,
-        patch("litellm.proxy.proxy_server.update_config_general_settings") as mock_update_config,
+        patch("litellm.proxy.proxy_server.edit_general_settings_field", stored.edit),
         patch(
             "litellm.proxy.pass_through_endpoints.pass_through_endpoints._registered_pass_through_routes",
             registry,
         ),
     ):
-        mock_get_config.return_value = ConfigFieldInfo(
-            field_name="pass_through_endpoints", field_value=existing_endpoints
-        )
-
         update_data = PassThroughGenericEndpoint(
             path="/public-passthrough",
             target="http://newapi.com/v2",
@@ -3610,15 +3606,15 @@ async def test_update_pass_through_endpoint_preserves_auth_false():
 
         assert result.endpoints[0].auth is False
 
-        persisted = mock_update_config.call_args[1]["data"].field_value[0]
-        assert persisted["auth"] is False
+        (saved_endpoints,) = stored.saves
+        assert saved_endpoints[0]["auth"] is False
 
         assert RouteChecks.is_auth_enforced_pass_through_route(route="/public-passthrough", method="POST") is False
 
 
 @pytest.mark.asyncio
 async def test_update_pass_through_endpoint_keeps_serving_the_old_route_until_the_new_one_is_registered():
-    from litellm.proxy._types import ConfigFieldInfo, PassThroughGenericEndpoint, UserAPIKeyAuth
+    from litellm.proxy._types import PassThroughGenericEndpoint, UserAPIKeyAuth
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
         InitPassThroughEndpointHelpers,
         update_pass_through_endpoints,
@@ -3630,12 +3626,15 @@ async def test_update_pass_through_endpoint_keeps_serving_the_old_route_until_th
 
     targets_during_db_write: Final[list[object]] = []
 
-    async def record_registered_target(**_: object) -> None:
+    async def record_registered_target(_: list[object]) -> None:
         targets_during_db_write.append(registered_target())
 
+    stored: Final = _StoredPassThroughEndpoints(
+        [{"id": "operator-route", "path": "/operator", "target": "http://old.example/api", "methods": ["POST"]}],
+        on_save=record_registered_target,
+    )
     with (
-        patch("litellm.proxy.proxy_server.get_config_general_settings") as mock_get_config,
-        patch("litellm.proxy.proxy_server.update_config_general_settings", side_effect=record_registered_target),
+        patch("litellm.proxy.proxy_server.edit_general_settings_field", stored.edit),
         patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints._registered_pass_through_routes", {}),
     ):
         InitPassThroughEndpointHelpers.add_exact_path_route(
@@ -3649,12 +3648,6 @@ async def test_update_pass_through_endpoint_keeps_serving_the_old_route_until_th
             cost_per_request=None,
             endpoint_id="operator-route",
             methods=["POST"],
-        )
-        mock_get_config.return_value = ConfigFieldInfo(
-            field_name="pass_through_endpoints",
-            field_value=[
-                {"id": "operator-route", "path": "/operator", "target": "http://old.example/api", "methods": ["POST"]}
-            ],
         )
         await update_pass_through_endpoints(
             endpoint_id="operator-route",
@@ -3674,7 +3667,6 @@ async def test_update_pass_through_endpoint_not_found():
     from fastapi import HTTPException
 
     from litellm.proxy._types import (
-        ConfigFieldInfo,
         PassThroughGenericEndpoint,
         UserAPIKeyAuth,
     )
@@ -3682,10 +3674,9 @@ async def test_update_pass_through_endpoint_not_found():
         update_pass_through_endpoints,
     )
 
-    # Mock the database functions
-    with patch("litellm.proxy.proxy_server.get_config_general_settings") as mock_get_config:
-        # Mock existing config with different endpoint
-        existing_endpoints = [
+    # Existing config with a different endpoint
+    stored: Final = _StoredPassThroughEndpoints(
+        [
             {
                 "id": "different-endpoint-456",
                 "path": "/different/endpoint",
@@ -3695,11 +3686,8 @@ async def test_update_pass_through_endpoint_not_found():
                 "cost_per_request": 0.0,
             }
         ]
-
-        mock_get_config.return_value = ConfigFieldInfo(
-            field_name="pass_through_endpoints", field_value=existing_endpoints
-        )
-
+    )
+    with patch("litellm.proxy.proxy_server.edit_general_settings_field", stored.edit):
         # Create update data
         update_data = PassThroughGenericEndpoint(path="/test/endpoint", target="http://newapi.com/v2")
 
@@ -3718,6 +3706,7 @@ async def test_update_pass_through_endpoint_not_found():
         # Verify the exception
         assert exc_info.value.status_code == 404
         assert "not found" in str(exc_info.value.detail).lower()
+        assert stored.saves == []
 
 
 @pytest.mark.asyncio
@@ -3731,7 +3720,6 @@ async def test_delete_pass_through_endpoint():
     3. Returns the deleted endpoint
     """
     from litellm.proxy._types import (
-        ConfigFieldInfo,
         PassThroughEndpointResponse,
         UserAPIKeyAuth,
     )
@@ -3739,71 +3727,59 @@ async def test_delete_pass_through_endpoint():
         delete_pass_through_endpoints,
     )
 
-    # Mock the database functions
-    with patch("litellm.proxy.proxy_server.get_config_general_settings") as mock_get_config:
-        with patch("litellm.proxy.proxy_server.update_config_general_settings") as mock_update_config:
-            # Create existing endpoint data
-            endpoint_to_delete_id = "test-endpoint-123"
-            other_endpoint_id = "other-endpoint-456"
-            existing_endpoints = [
-                {
-                    "id": endpoint_to_delete_id,
-                    "path": "/test/endpoint",
-                    "target": "http://example.com/api",
-                    "headers": {"Authorization": "Bearer test-token"},
-                    "include_subpath": True,
-                    "cost_per_request": 0.50,
-                },
-                {
-                    "id": other_endpoint_id,
-                    "path": "/other/endpoint",
-                    "target": "http://other.com/api",
-                    "headers": {},
-                    "include_subpath": False,
-                    "cost_per_request": 0.25,
-                },
-            ]
+    # Create existing endpoint data
+    endpoint_to_delete_id = "test-endpoint-123"
+    other_endpoint_id = "other-endpoint-456"
+    existing_endpoints = [
+        {
+            "id": endpoint_to_delete_id,
+            "path": "/test/endpoint",
+            "target": "http://example.com/api",
+            "headers": {"Authorization": "Bearer test-token"},
+            "include_subpath": True,
+            "cost_per_request": 0.50,
+        },
+        {
+            "id": other_endpoint_id,
+            "path": "/other/endpoint",
+            "target": "http://other.com/api",
+            "headers": {},
+            "include_subpath": False,
+            "cost_per_request": 0.25,
+        },
+    ]
+    stored: Final = _StoredPassThroughEndpoints(existing_endpoints)
 
-            # Mock existing config
-            mock_get_config.return_value = ConfigFieldInfo(
-                field_name="pass_through_endpoints", field_value=existing_endpoints
-            )
+    with patch("litellm.proxy.proxy_server.edit_general_settings_field", stored.edit):
+        # Mock user API key dict
+        mock_user_api_key_dict = MagicMock(spec=UserAPIKeyAuth)
 
-            # Mock user API key dict
-            mock_user_api_key_dict = MagicMock(spec=UserAPIKeyAuth)
+        # Call the delete function
+        result = await delete_pass_through_endpoints(
+            endpoint_id=endpoint_to_delete_id,
+            user_api_key_dict=mock_user_api_key_dict,
+        )
 
-            # Call the delete function
-            result = await delete_pass_through_endpoints(
-                endpoint_id=endpoint_to_delete_id,
-                user_api_key_dict=mock_user_api_key_dict,
-            )
+        # Verify the result
+        assert isinstance(result, PassThroughEndpointResponse)
+        assert len(result.endpoints) == 1
 
-            # Verify the result
-            assert isinstance(result, PassThroughEndpointResponse)
-            assert len(result.endpoints) == 1
+        deleted_endpoint = result.endpoints[0]
+        assert deleted_endpoint.id == endpoint_to_delete_id
+        assert deleted_endpoint.path == "/test/endpoint"
+        assert deleted_endpoint.target == "http://example.com/api"
+        assert deleted_endpoint.headers == {"Authorization": "Bearer test-token"}
+        assert deleted_endpoint.include_subpath is True
+        assert deleted_endpoint.cost_per_request == 0.50
 
-            deleted_endpoint = result.endpoints[0]
-            assert deleted_endpoint.id == endpoint_to_delete_id
-            assert deleted_endpoint.path == "/test/endpoint"
-            assert deleted_endpoint.target == "http://example.com/api"
-            assert deleted_endpoint.headers == {"Authorization": "Bearer test-token"}
-            assert deleted_endpoint.include_subpath is True
-            assert deleted_endpoint.cost_per_request == 0.50
-
-            # Verify database calls
-            mock_get_config.assert_called_once_with(
-                field_name="pass_through_endpoints",
-                user_api_key_dict=mock_user_api_key_dict,
-            )
-
-            mock_update_config.assert_called_once()
-            update_call_args = mock_update_config.call_args[1]
-            assert update_call_args["data"].field_name == "pass_through_endpoints"
-            # Should only have the other endpoint remaining
-            assert len(update_call_args["data"].field_value) == 1
-            remaining_endpoint = update_call_args["data"].field_value[0]
-            assert remaining_endpoint["id"] == other_endpoint_id
-            assert remaining_endpoint["path"] == "/other/endpoint"
+        # Verify the saved endpoint list
+        assert len(stored.saves) == 1
+        assert stored.endpoints is not None
+        # Should only have the other endpoint remaining
+        assert len(stored.endpoints) == 1
+        remaining_endpoint = stored.endpoints[0]
+        assert remaining_endpoint["id"] == other_endpoint_id
+        assert remaining_endpoint["path"] == "/other/endpoint"
 
 
 @pytest.mark.asyncio
@@ -3812,7 +3788,7 @@ async def test_delete_pass_through_endpoint_removes_its_starlette_route(monkeypa
     from starlette.routing import Route
 
     from litellm.proxy import proxy_server
-    from litellm.proxy._types import ConfigFieldInfo, UserAPIKeyAuth
+    from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import delete_pass_through_endpoints
     from litellm.types.passthrough_endpoints.pass_through_endpoints import (
         LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
@@ -3836,17 +3812,10 @@ async def test_delete_pass_through_endpoint_removes_its_starlette_route(monkeypa
             endpoint_id=endpoint_id,
             methods=["GET"],
         )
-        monkeypatch.setattr(
-            proxy_server,
-            "get_config_general_settings",
-            AsyncMock(
-                return_value=ConfigFieldInfo(
-                    field_name="pass_through_endpoints",
-                    field_value=[{"id": endpoint_id, "path": "/delete-route", "target": "http://example.com"}],
-                )
-            ),
+        stored: Final = _StoredPassThroughEndpoints(
+            [{"id": endpoint_id, "path": "/delete-route", "target": "http://example.com"}]
         )
-        monkeypatch.setattr(proxy_server, "update_config_general_settings", AsyncMock(return_value=None))
+        monkeypatch.setattr(proxy_server, "edit_general_settings_field", stored.edit)
 
         await delete_pass_through_endpoints(
             endpoint_id=endpoint_id,
@@ -3871,15 +3840,14 @@ async def test_delete_pass_through_endpoint_not_found():
     """
     from fastapi import HTTPException
 
-    from litellm.proxy._types import ConfigFieldInfo, UserAPIKeyAuth
+    from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
         delete_pass_through_endpoints,
     )
 
-    # Mock the database functions
-    with patch("litellm.proxy.proxy_server.get_config_general_settings") as mock_get_config:
-        # Mock existing config with different endpoint
-        existing_endpoints = [
+    # Existing config with a different endpoint
+    stored: Final = _StoredPassThroughEndpoints(
+        [
             {
                 "id": "different-endpoint-456",
                 "path": "/different/endpoint",
@@ -3889,11 +3857,8 @@ async def test_delete_pass_through_endpoint_not_found():
                 "cost_per_request": 0.0,
             }
         ]
-
-        mock_get_config.return_value = ConfigFieldInfo(
-            field_name="pass_through_endpoints", field_value=existing_endpoints
-        )
-
+    )
+    with patch("litellm.proxy.proxy_server.edit_general_settings_field", stored.edit):
         # Mock user API key dict
         mock_user_api_key_dict = MagicMock(spec=UserAPIKeyAuth)
 
@@ -3907,6 +3872,7 @@ async def test_delete_pass_through_endpoint_not_found():
         # Verify the exception
         assert exc_info.value.status_code == 400
         assert "not found" in str(exc_info.value.detail).lower()
+        assert stored.saves == []
 
 
 @pytest.mark.asyncio
@@ -4037,16 +4003,13 @@ async def test_delete_pass_through_endpoint_empty_list():
     """
     from fastapi import HTTPException
 
-    from litellm.proxy._types import ConfigFieldInfo, UserAPIKeyAuth
+    from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
         delete_pass_through_endpoints,
     )
 
-    # Mock the database functions
-    with patch("litellm.proxy.proxy_server.get_config_general_settings") as mock_get_config:
-        # Mock empty config
-        mock_get_config.return_value = ConfigFieldInfo(field_name="pass_through_endpoints", field_value=None)
-
+    stored: Final = _StoredPassThroughEndpoints(None)
+    with patch("litellm.proxy.proxy_server.edit_general_settings_field", stored.edit):
         # Mock user API key dict
         mock_user_api_key_dict = MagicMock(spec=UserAPIKeyAuth)
 
@@ -4059,6 +4022,7 @@ async def test_delete_pass_through_endpoint_empty_list():
         # Verify the exception
         assert exc_info.value.status_code == 400
         assert "no pass-through endpoints setup" in str(exc_info.value.detail).lower()
+        assert stored.saves == []
 
 
 @pytest.mark.asyncio
@@ -14391,18 +14355,21 @@ class _InMemoryConfigTable:
         self.rows: dict[str, Mapping[str, object]] = dict(rows)
         self.db: Final = MagicMock(litellm_config=self)
         self.writer_db: Final = MagicMock(litellm_config=self)
+        serve_config_transactions(self.writer_db)
 
     def _row(self, param_name: str) -> _StoredConfigRow | None:
         value: Final = self.rows.get(param_name)
-        return None if value is None else _StoredConfigRow(param_name=param_name, param_value=value)
+        return None if value is None else _StoredConfigRow(param_name=param_name, param_value=copy.deepcopy(value))
 
     async def get_generic_data(self, key: str, value: str, table_name: str) -> _StoredConfigRow | None:
         return self._row(value)
 
     async def find_first(self, where: Mapping[str, str]) -> _StoredConfigRow | None:
+        await asyncio.sleep(0)
         return self._row(where["param_name"])
 
     async def find_unique(self, where: Mapping[str, str]) -> _StoredConfigRow | None:
+        await asyncio.sleep(0)
         return self._row(where["param_name"])
 
     async def upsert(self, where: Mapping[str, str], data: Mapping[str, Mapping[str, str]]) -> _StoredConfigRow:
@@ -14491,6 +14458,163 @@ async def _send_through_proxy(
         cleanup()
         await fake_client.aclose()
     return response, upstream_requests
+
+
+def _pass_through_admin(role: str = "proxy_admin") -> UserAPIKeyAuth:
+    from litellm.proxy._types import LitellmUserRoles
+
+    return UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles(role))
+
+
+def _admin_save_request() -> Request:
+    request: Final = MagicMock(spec=Request)
+    request.app = FastAPI()
+    return request
+
+
+def _stored_pass_through_paths(proxy: _DbBackedProxy) -> list[object]:
+    endpoints: Final = proxy.config_table.rows.get("general_settings", {}).get("pass_through_endpoints") or []
+    return sorted(endpoint["path"] for endpoint in endpoints)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_pass_through_creates_all_persist(tmp_path, monkeypatch):
+    from litellm.proxy._types import PassThroughGenericEndpoint
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import create_pass_through_endpoints
+
+    proxy: Final = await _boot_db_backed_proxy(
+        tmp_path, monkeypatch, config_pass_through_endpoints=[], db_pass_through_endpoints=[]
+    )
+    paths: Final = [f"/concurrent-create-{index:02d}" for index in range(12)]
+
+    responses: Final = await asyncio.gather(
+        *(
+            create_pass_through_endpoints(
+                data=PassThroughGenericEndpoint(path=path, target="http://example.com/api"),
+                request=_admin_save_request(),
+                user_api_key_dict=_pass_through_admin(),
+            )
+            for path in paths
+        )
+    )
+
+    assert sorted(response.endpoints[0].path for response in responses) == paths
+    assert _stored_pass_through_paths(proxy) == paths
+
+
+@pytest.mark.asyncio
+async def test_concurrent_pass_through_creates_updates_and_deletes_each_keep_their_change(tmp_path, monkeypatch):
+    from litellm.proxy._types import PassThroughGenericEndpoint
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        create_pass_through_endpoints,
+        delete_pass_through_endpoints,
+        update_pass_through_endpoints,
+    )
+
+    seeded: Final = [
+        {"id": f"seeded-{index}", "path": f"/seeded-{index}", "target": "http://example.com/before"} for index in range(8)
+    ]
+    proxy: Final = await _boot_db_backed_proxy(
+        tmp_path, monkeypatch, config_pass_through_endpoints=[], db_pass_through_endpoints=seeded
+    )
+    deletes: Final = [
+        delete_pass_through_endpoints(endpoint_id=f"seeded-{index}", user_api_key_dict=_pass_through_admin())
+        for index in range(4)
+    ]
+    updates: Final = [
+        update_pass_through_endpoints(
+            endpoint_id=f"seeded-{index}",
+            data=PassThroughGenericEndpoint(path=f"/seeded-{index}", target=f"http://example.com/after-{index}"),
+            request=_admin_save_request(),
+            user_api_key_dict=_pass_through_admin(),
+        )
+        for index in range(4, 8)
+    ]
+    creates: Final = [
+        create_pass_through_endpoints(
+            data=PassThroughGenericEndpoint(path=f"/created-{index}", target="http://example.com/new"),
+            request=_admin_save_request(),
+            user_api_key_dict=_pass_through_admin(),
+        )
+        for index in range(4)
+    ]
+
+    await asyncio.gather(*(call for trio in zip(deletes, updates, creates) for call in trio))
+
+    stored: Final = {
+        endpoint["path"]: endpoint["target"]
+        for endpoint in proxy.config_table.rows["general_settings"]["pass_through_endpoints"]
+    }
+    assert stored == {
+        **{f"/seeded-{index}": f"http://example.com/after-{index}" for index in range(4, 8)},
+        **{f"/created-{index}": "http://example.com/new" for index in range(4)},
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_refused_pass_through_delete_keeps_the_endpoint_stored_and_served(tmp_path, monkeypatch):
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import delete_pass_through_endpoints
+
+    proxy: Final = await _boot_db_backed_proxy(
+        tmp_path,
+        monkeypatch,
+        config_pass_through_endpoints=[],
+        db_pass_through_endpoints=[{"id": "kept", "path": "/kept", "target": "http://example.com/api", "auth": False}],
+    )
+    await _run_db_sync_cycle(proxy)
+
+    with pytest.raises(HTTPException) as refused:
+        await delete_pass_through_endpoints(
+            endpoint_id="kept", user_api_key_dict=_pass_through_admin("proxy_admin_viewer")
+        )
+    response, upstream_requests = await _send_through_proxy("/kept", {})
+
+    assert (refused.value.status_code, _stored_pass_through_paths(proxy)) == (400, ["/kept"])
+    assert (response.status_code, len(upstream_requests)) == (200, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_burst_of_pass_through_saves_succeeds_when_the_database_admits_two_open_transactions(
+    tmp_path, monkeypatch
+):
+    from contextlib import asynccontextmanager
+
+    from litellm.proxy._types import PassThroughGenericEndpoint
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import create_pass_through_endpoints
+
+    proxy: Final = await _boot_db_backed_proxy(
+        tmp_path, monkeypatch, config_pass_through_endpoints=[], db_pass_through_endpoints=[]
+    )
+    open_transactions: Final[set[int]] = set()
+    locked_transaction: Final = proxy.config_table.writer_db.tx
+
+    @asynccontextmanager
+    async def pooled_transaction(**options: object) -> AsyncIterator[object]:
+        if len(open_transactions) >= 2:
+            raise RuntimeError("Unable to start a transaction in the given time.")
+        holder: Final = object()
+        open_transactions.add(id(holder))
+        try:
+            async with locked_transaction(**options) as transaction:
+                yield transaction
+        finally:
+            open_transactions.discard(id(holder))
+
+    proxy.config_table.writer_db.tx = pooled_transaction
+    paths: Final = [f"/burst-{index:02d}" for index in range(12)]
+
+    await asyncio.gather(
+        *(
+            create_pass_through_endpoints(
+                data=PassThroughGenericEndpoint(path=path, target="http://example.com/api"),
+                request=_admin_save_request(),
+                user_api_key_dict=_pass_through_admin(),
+            )
+            for path in paths
+        )
+    )
+
+    assert _stored_pass_through_paths(proxy) == paths
 
 
 @pytest.mark.asyncio
@@ -16187,8 +16311,6 @@ async def test_update_pass_through_endpoint_keeps_llm_api_route_checks_on_the_up
 ) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy._types import (
-        ConfigFieldInfo,
-        ConfigFieldUpdate,
         LiteLLMRoutes,
         PassThroughGenericEndpoint,
         UserAPIKeyAuth,
@@ -16196,8 +16318,8 @@ async def test_update_pass_through_endpoint_keeps_llm_api_route_checks_on_the_up
     from litellm.proxy.auth.route_checks import RouteChecks
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import update_pass_through_endpoints
 
-    async def serve_stored_endpoints(data: ConfigFieldUpdate, **_: object) -> None:
-        await initialize_pass_through_endpoints(data.field_value)
+    async def serve_stored_endpoints(saved: list[object]) -> None:
+        await initialize_pass_through_endpoints(saved)
 
     stored_endpoint: Final = {
         "id": "moved-route",
@@ -16214,13 +16336,8 @@ async def test_update_pass_through_endpoint_keeps_llm_api_route_checks_on_the_up
         monkeypatch.setattr(proxy_server, "premium_user", True)
         monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
         await initialize_pass_through_endpoints([stored_endpoint])
-        with (
-            patch(
-                "litellm.proxy.proxy_server.get_config_general_settings",
-                return_value=ConfigFieldInfo(field_name="pass_through_endpoints", field_value=[stored_endpoint]),
-            ),
-            patch("litellm.proxy.proxy_server.update_config_general_settings", side_effect=serve_stored_endpoints),
-        ):
+        stored: Final = _StoredPassThroughEndpoints([stored_endpoint], on_save=serve_stored_endpoints)
+        with patch("litellm.proxy.proxy_server.edit_general_settings_field", stored.edit):
             await update_pass_through_endpoints(
                 endpoint_id="moved-route",
                 data=PassThroughGenericEndpoint.model_validate({"target": "http://example.com/api", **update}),
@@ -16247,8 +16364,6 @@ async def test_update_pass_through_endpoint_keeps_llm_api_route_checks_on_a_path
 ) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy._types import (
-        ConfigFieldInfo,
-        ConfigFieldUpdate,
         LiteLLMRoutes,
         PassThroughGenericEndpoint,
         UserAPIKeyAuth,
@@ -16256,8 +16371,8 @@ async def test_update_pass_through_endpoint_keeps_llm_api_route_checks_on_a_path
     from litellm.proxy.auth.route_checks import RouteChecks
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import update_pass_through_endpoints
 
-    async def serve_stored_endpoints(data: ConfigFieldUpdate, **_: object) -> None:
-        await initialize_pass_through_endpoints(data.field_value)
+    async def serve_stored_endpoints(saved: list[object]) -> None:
+        await initialize_pass_through_endpoints(saved)
 
     stored_endpoints: Final = [
         {
@@ -16277,13 +16392,8 @@ async def test_update_pass_through_endpoint_keeps_llm_api_route_checks_on_a_path
         monkeypatch.setattr(proxy_server, "premium_user", True)
         monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
         await initialize_pass_through_endpoints(stored_endpoints)
-        with (
-            patch(
-                "litellm.proxy.proxy_server.get_config_general_settings",
-                return_value=ConfigFieldInfo(field_name="pass_through_endpoints", field_value=stored_endpoints),
-            ),
-            patch("litellm.proxy.proxy_server.update_config_general_settings", side_effect=serve_stored_endpoints),
-        ):
+        stored: Final = _StoredPassThroughEndpoints(stored_endpoints, on_save=serve_stored_endpoints)
+        with patch("litellm.proxy.proxy_server.edit_general_settings_field", stored.edit):
             await update_pass_through_endpoints(
                 endpoint_id="shared-get",
                 data=PassThroughGenericEndpoint.model_validate(
@@ -16877,7 +16987,7 @@ def _served_by_a_configured_pass_through(route: str) -> Request:
 async def test_an_auth_false_pass_through_saved_through_the_api_keeps_its_answer_for_an_ordinary_key(
     saved_through: str,
 ):
-    from litellm.proxy._types import ConfigFieldInfo, PassThroughGenericEndpoint
+    from litellm.proxy._types import PassThroughGenericEndpoint
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
         create_pass_through_endpoints,
         update_pass_through_endpoints,
@@ -16888,7 +16998,7 @@ async def test_an_auth_false_pass_through_saved_through_the_api_keeps_its_answer
     saved: Final = PassThroughGenericEndpoint(
         path="/v1/live", target="http://example.com/live", include_subpath=True, auth=False
     )
-    stored: Final = [
+    existing: Final = [
         {
             "id": endpoint_id,
             "path": "/v1/live",
@@ -16897,16 +17007,13 @@ async def test_an_auth_false_pass_through_saved_through_the_api_keeps_its_answer
             "auth": True,
         }
     ]
+    stored: Final = _StoredPassThroughEndpoints([] if saved_through == "create" else existing)
 
     with (
-        patch("litellm.proxy.proxy_server.get_config_general_settings") as mock_get_config,
-        patch("litellm.proxy.proxy_server.update_config_general_settings"),
+        patch("litellm.proxy.proxy_server.edit_general_settings_field", stored.edit),
         patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints._registered_pass_through_routes", registry),
         patch("litellm.proxy.utils.get_server_root_path", return_value="/"),
     ):
-        mock_get_config.return_value = ConfigFieldInfo(
-            field_name="pass_through_endpoints", field_value=[] if saved_through == "create" else stored
-        )
         if saved_through == "create":
             await create_pass_through_endpoints(
                 data=saved, request=MagicMock(spec=Request), user_api_key_dict=MagicMock(spec=UserAPIKeyAuth)

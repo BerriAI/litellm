@@ -48,7 +48,7 @@ from fastapi import (
 )
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
-from pydantic import TypeAdapter, ValidationError
+from pydantic import JsonValue, TypeAdapter, ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.requests import HTTPConnection
 from starlette.routing import BaseRoute, Match, Route
@@ -94,7 +94,6 @@ from litellm.litellm_core_utils.core_helpers import (
     get_or_create_metadata_bucket,
     iter_items,
     require_attributes,
-    set_item,
 )
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import validate_no_callback_env_reference
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
@@ -124,7 +123,6 @@ from litellm.passthrough import BasePassthroughUtils
 from litellm.proxy._lazy_features import lazy_owned_routes
 from litellm.proxy._types import (
     ConfigFieldInfo,
-    ConfigFieldUpdate,
     LiteLLMRoutes,
     PassThroughEndpointResponse,
     PassThroughGenericEndpoint,
@@ -5567,13 +5565,32 @@ class _IdentifiedEndpoint(Protocol):
     def id(self) -> object: ...
 
 
-class _PopsIndex(Protocol):
-    def pop(self, index: int, /) -> object: ...
-
-
 def _stored_endpoint_id(endpoint: object) -> object:
     stored: Final = PassThroughGenericEndpoint.model_validate(endpoint) if isinstance(endpoint, dict) else endpoint
     return require_attributes(stored, _IdentifiedEndpoint, "id").id
+
+
+_STORED_ENDPOINTS: Final = TypeAdapter(list[JsonValue])
+_ENDPOINT_ENTRY: Final = TypeAdapter(dict[str, JsonValue])
+
+
+@dataclass(frozen=True, slots=True)
+class _EndpointNotStored:
+    status_code: int
+    error: str
+
+
+_StoredEndpointEdit: TypeAlias = PassThroughGenericEndpoint | _EndpointNotStored
+
+
+def _stored_endpoint_or_raise(edit: _StoredEndpointEdit) -> PassThroughGenericEndpoint:
+    if isinstance(edit, _EndpointNotStored):
+        raise HTTPException(status_code=edit.status_code, detail={"error": edit.error})
+    return edit
+
+
+def _stored_endpoint_index(entries: Sequence[JsonValue], endpoint_id: str) -> int | None:
+    return next((index for index, entry in enumerate(entries) if _stored_endpoint_id(entry) == endpoint_id), None)
 
 
 def _request_app(request: Request) -> FastAPI:
@@ -5749,85 +5766,31 @@ async def update_pass_through_endpoints(
     """
     Update a pass-through endpoint by ID.
     """
-    from litellm.proxy.proxy_server import (
-        get_config_general_settings,
-        update_config_general_settings,
-    )
-
-    ## Get existing pass-through endpoint field value
-    try:
-        response: Final[ConfigFieldInfo] = await get_config_general_settings(
-            field_name="pass_through_endpoints", user_api_key_dict=user_api_key_dict
-        )
-    except Exception:
-        raise HTTPException(
-            status_code=404,
-            detail={"error": "No pass-through endpoints found"},
-        )
-
-    pass_through_endpoint_data: Final = response.field_value
-    if pass_through_endpoint_data is None:
-        raise HTTPException(
-            status_code=404,
-            detail={"error": "No pass-through endpoints found"},
-        )
-
-    # Find the endpoint to update
-    found_endpoint: Final = _find_endpoint_by_id(pass_through_endpoint_data, endpoint_id)
-
-    if found_endpoint is None:
-        raise HTTPException(
-            status_code=404,
-            detail={"error": f"Endpoint with ID '{endpoint_id}' not found"},
-        )
-
-    # Find the index for updating the list
-    endpoint_index = None
-    for idx, endpoint in enumerate(iter_items(pass_through_endpoint_data)):
-        if _stored_endpoint_id(endpoint) == endpoint_id:
-            endpoint_index = idx
-            break
-
-    if endpoint_index is None:
-        raise HTTPException(
-            status_code=404,
-            detail={"error": f"Could not find index for endpoint with ID '{endpoint_id}'"},
-        )
+    from litellm.proxy.proxy_server import edit_general_settings_field
 
     # Only merge fields the caller explicitly sent so omitted fields keep their
     # stored value. Without exclude_unset, defaults like auth=True would overwrite
     # an existing auth=false entry on any unrelated edit.
     # Exclude is_from_config as it's a response-only field (computed at read time)
-    update_data: Final = data.model_dump(exclude_unset=True, exclude_none=True, exclude={"is_from_config"})
+    update_data: Final = data.model_dump(mode="json", exclude_unset=True, exclude_none=True, exclude={"is_from_config"})
 
-    # Start with existing endpoint data
-    endpoint_dict: Final = found_endpoint.model_dump()
+    def replace_endpoint(stored: JsonValue | None) -> tuple[JsonValue | None, _StoredEndpointEdit]:
+        if stored is None:
+            return None, _EndpointNotStored(404, "No pass-through endpoints found")
+        entries: Final = _STORED_ENDPOINTS.validate_python(stored)
+        index: Final = _stored_endpoint_index(entries, endpoint_id)
+        if index is None:
+            return None, _EndpointNotStored(404, f"Endpoint with ID '{endpoint_id}' not found")
+        stored_endpoint: Final = PassThroughGenericEndpoint.model_validate(entries[index])
+        entry: Final = _ENDPOINT_ENTRY.validate_python(
+            {**stored_endpoint.model_dump(mode="json", exclude={"is_from_config"}), **update_data}
+        )
+        return [*entries[:index], entry, *entries[index + 1 :]], PassThroughGenericEndpoint.model_validate(entry)
 
-    # Update with new data (only explicitly provided values)
-    endpoint_dict.update(update_data)
-
-    # Preserve existing ID if not provided in update and endpoint has ID
-    if "id" not in update_data and found_endpoint.id is not None:
-        endpoint_dict["id"] = found_endpoint.id
-
-    # Remove is_from_config before saving - it's a response-only field (computed at read time)
-    endpoint_dict.pop("is_from_config", None)
-
-    # Create updated endpoint object
-    updated_endpoint: Final = PassThroughGenericEndpoint.model_validate(endpoint_dict)
-
-    # Update the list
-    set_item(pass_through_endpoint_data, endpoint_index, endpoint_dict)
     replaced_llm_api_routes: Final = InitPassThroughEndpointHelpers.llm_api_routes_of_endpoint(endpoint_id)
-
-    ## Update db
-    updated_data: Final = ConfigFieldUpdate(
-        field_name="pass_through_endpoints",
-        field_value=pass_through_endpoint_data,
-        config_type="general_settings",
+    updated_endpoint: Final = _stored_endpoint_or_raise(
+        await edit_general_settings_field("pass_through_endpoints", replace_endpoint, user_api_key_dict)
     )
-
-    await update_config_general_settings(data=updated_data, user_api_key_dict=user_api_key_dict)
 
     # Re-register the route with updated headers
     _custom_headers: dict[str, object] | None = updated_endpoint.headers or {}
@@ -5893,44 +5856,21 @@ async def create_pass_through_endpoints(
     """
     Create new pass-through endpoint
     """
-    from litellm._uuid import uuid
-    from litellm.proxy.proxy_server import (
-        get_config_general_settings,
-        update_config_general_settings,
-    )
+    from litellm.proxy.proxy_server import edit_general_settings_field
 
-    ## Get existing pass-through endpoint field value
-
-    try:
-        response: ConfigFieldInfo = await get_config_general_settings(
-            field_name="pass_through_endpoints", user_api_key_dict=user_api_key_dict
-        )
-    except Exception:
-        response = ConfigFieldInfo(field_name="pass_through_endpoints", field_value=None)
-
-    ## Auto-generate ID if not provided
     # Exclude is_from_config as it's a response-only field (computed at read time)
-    data_dict: Final = data.model_dump(exclude={"is_from_config"})
-    if data_dict.get("id") is None:
-        data_dict["id"] = str(uuid.uuid4())
-
-    stored_endpoints: Final = response.field_value
-    endpoints_to_store: Final = [data_dict] if stored_endpoints is None else stored_endpoints
-    if stored_endpoints is None:
-        response.field_value = endpoints_to_store
-    elif isinstance(stored_endpoints, list):
-        stored_endpoints.append(data_dict)
-
-    ## Update db
-    updated_data: Final = ConfigFieldUpdate(
-        field_name="pass_through_endpoints",
-        field_value=endpoints_to_store,
-        config_type="general_settings",
+    entry: Final = _ENDPOINT_ENTRY.validate_python(
+        {
+            **data.model_dump(mode="json", exclude={"is_from_config"}),
+            "id": data.id if data.id is not None else str(uuid.uuid4()),
+        }
     )
-    await update_config_general_settings(data=updated_data, user_api_key_dict=user_api_key_dict)
-
-    # Return the created endpoint with the generated ID
-    created_endpoint: Final = PassThroughGenericEndpoint.model_validate(data_dict)
+    await edit_general_settings_field(
+        "pass_through_endpoints",
+        lambda stored: ([*([] if stored is None else _STORED_ENDPOINTS.validate_python(stored)), entry], None),
+        user_api_key_dict,
+    )
+    created_endpoint: Final = PassThroughGenericEndpoint.model_validate(entry)
 
     # Register the new route
     _custom_headers: dict[str, object] | None = created_endpoint.headers or {}
@@ -5995,69 +5935,30 @@ async def delete_pass_through_endpoints(
 
     Returns - the deleted endpoint
     """
-    from litellm.proxy.proxy_server import (
-        app,
-        get_config_general_settings,
-        update_config_general_settings,
+    from litellm.proxy.proxy_server import app, edit_general_settings_field
+
+    def remove_endpoint(stored: JsonValue | None) -> tuple[JsonValue | None, _StoredEndpointEdit]:
+        if stored is None:
+            return None, _EndpointNotStored(400, "There are no pass-through endpoints setup.")
+        entries: Final = _STORED_ENDPOINTS.validate_python(stored)
+        index: Final = _stored_endpoint_index(entries, endpoint_id)
+        if index is None:
+            return None, _EndpointNotStored(
+                400, f"Endpoint with ID '{endpoint_id}' was not found in pass-through endpoint list."
+            )
+        return [*entries[:index], *entries[index + 1 :]], PassThroughGenericEndpoint.model_validate(entries[index])
+
+    def stop_serving() -> None:
+        InitPassThroughEndpointHelpers.remove_endpoint_routes(endpoint_id)
+        if not builtin_pass_through_routes_first():
+            SafeRouteAdder.remove_unregistered_routes(app)
+
+    deleted_endpoint: Final = _stored_endpoint_or_raise(
+        await edit_general_settings_field(
+            "pass_through_endpoints", remove_endpoint, user_api_key_dict, after_commit=stop_serving
+        )
     )
-
-    ## Get existing pass-through endpoint field value
-
-    try:
-        response: ConfigFieldInfo = await get_config_general_settings(
-            field_name="pass_through_endpoints", user_api_key_dict=user_api_key_dict
-        )
-    except Exception:
-        response = ConfigFieldInfo(field_name="pass_through_endpoints", field_value=None)
-
-    ## Update field by removing endpoint
-    pass_through_endpoint_data: Final = response.field_value
-    if pass_through_endpoint_data is None:
-        raise HTTPException(
-            status_code=400,
-            detail={"error": "There are no pass-through endpoints setup."},
-        )
-
-    # Find the endpoint to delete
-    found_endpoint: Final = _find_endpoint_by_id(pass_through_endpoint_data, endpoint_id)
-
-    if found_endpoint is None:
-        raise HTTPException(
-            status_code=400,
-            detail={"error": f"Endpoint with ID '{endpoint_id}' was not found in pass-through endpoint list."},
-        )
-
-    # Find the index for deleting from the list
-    endpoint_index = None
-    for idx, endpoint in enumerate(iter_items(pass_through_endpoint_data)):
-        if _stored_endpoint_id(endpoint) == endpoint_id:
-            endpoint_index = idx
-            break
-
-    if endpoint_index is None:
-        raise HTTPException(
-            status_code=400,
-            detail={"error": f"Could not find index for endpoint with ID '{endpoint_id}'"},
-        )
-
-    # Remove the endpoint
-    require_attributes(pass_through_endpoint_data, _PopsIndex, "pop").pop(endpoint_index)
-    response_obj: Final = found_endpoint
-
-    # Remove routes from registry
-    InitPassThroughEndpointHelpers.remove_endpoint_routes(endpoint_id)
-    if not builtin_pass_through_routes_first():
-        SafeRouteAdder.remove_unregistered_routes(app)
-
-    ## Update db
-    updated_data: Final = ConfigFieldUpdate(
-        field_name="pass_through_endpoints",
-        field_value=pass_through_endpoint_data,
-        config_type="general_settings",
-    )
-    await update_config_general_settings(data=updated_data, user_api_key_dict=user_api_key_dict)
-
-    return PassThroughEndpointResponse(endpoints=[response_obj])
+    return PassThroughEndpointResponse(endpoints=[deleted_endpoint])
 
 
 def _find_endpoint_by_id(
