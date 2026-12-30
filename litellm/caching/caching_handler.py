@@ -549,11 +549,12 @@ class LLMCachingHandler:
         original_function: Callable[..., object],
         request_kwargs: dict[str, object],
         start_time: datetime.datetime,
+        preset_cache_key: object = None,
     ):
         self.async_streaming_chunks: list[object] = []
         self.sync_streaming_chunks: list[object] = []
         self.request_kwargs = _drop_logging_obj_from_kwargs(request_kwargs)
-        self.preset_cache_key: object = None
+        self.preset_cache_key: object = preset_cache_key
         self.original_function = original_function
         self.start_time = start_time
         self.dual_cache: DualCache | None = response_cache_tiers(litellm.cache)

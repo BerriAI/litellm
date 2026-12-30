@@ -128,8 +128,13 @@ async def _served_body(result: object) -> bytes:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("redis_flush_size", [None, 1])
 async def test_a_no_cache_call_replaces_the_entry_the_next_plain_call_is_served(
-    monkeypatch: pytest.MonkeyPatch, server: RecordingServer, router_redis: "RouterRedis", stream: bool
+    monkeypatch: pytest.MonkeyPatch,
+    server: RecordingServer,
+    router_redis: "RouterRedis",
+    stream: bool,
+    redis_flush_size: int | None,
 ) -> None:
     monkeypatch.setattr(
         litellm,
@@ -138,6 +143,7 @@ async def test_a_no_cache_call_replaces_the_entry_the_next_plain_call_is_served(
             type=LiteLLMCacheType.REDIS,
             url=router_redis[0].redis_kwargs["url"],
             supported_call_types=["anthropic_messages"],
+            redis_flush_size=redis_flush_size,
         ),
     )
     prompt: Final = {"messages": [{"role": "user", "content": f"Pick a number {uuid.uuid4()}"}]}
@@ -189,6 +195,38 @@ async def test_a_repeat_of_a_no_cache_call_whose_max_tokens_was_clamped_is_serve
 
     assert await _served_body(refreshed) == b"msg_refreshed"
     assert await _served_body(repeat) == b"msg_refreshed"
+
+
+@pytest.mark.asyncio
+async def test_a_repeat_of_a_plain_call_whose_max_tokens_was_clamped_is_served_from_the_cache(
+    monkeypatch: pytest.MonkeyPatch, server: RecordingServer, router_redis: "RouterRedis"
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "cache",
+        Cache(
+            type=LiteLLMCacheType.REDIS,
+            url=router_redis[0].redis_kwargs["url"],
+            supported_call_types=["anthropic_messages"],
+        ),
+    )
+    monkeypatch.setattr(litellm, "modify_params", True)
+    max_output_tokens: Final = litellm.get_model_info("azure_ai/claude-sonnet-4-5")["max_output_tokens"]
+    assert max_output_tokens is not None
+    request: Final = {
+        "messages": [{"role": "user", "content": f"Pick a number {uuid.uuid4()}"}],
+        "max_tokens": max_output_tokens * 10,
+    }
+    server.expected_requests = 1
+    server.enqueue(_reply("msg_first", False))
+
+    first: Final = await _amessages(_azure_ai_call(server, False, "first", request))
+    await asyncio.sleep(0)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    repeat: Final = await _amessages(_azure_ai_call(server, False, "repeat", request))
+
+    assert await _served_body(first) == b"msg_first"
+    assert await _served_body(repeat) == b"msg_first"
 
 
 class _AgenticHook(CustomLogger):

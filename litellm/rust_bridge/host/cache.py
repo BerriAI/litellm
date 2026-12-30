@@ -149,7 +149,7 @@ def caching_handler(
 
 
 def wrap_stream(
-    _cache: Cache,
+    cache: Cache,
     original_function: Callable[..., object],
     stream: object,
     read_handler: object | None,
@@ -166,7 +166,10 @@ def wrap_stream(
         read_handler
         if isinstance(read_handler, LLMCachingHandler)
         else LLMCachingHandler(
-            original_function=original_function, request_kwargs=dict(kwargs), start_time=logging_obj.start_time
+            original_function=original_function,
+            request_kwargs=dict(kwargs),
+            start_time=logging_obj.start_time,
+            preset_cache_key=_stored_entry(cache, kwargs).cache_key,
         )
     )
     return handler.wrap_streaming_result_for_cache(result=stream, call_type=original_function.__name__)

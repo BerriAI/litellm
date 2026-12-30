@@ -14,6 +14,7 @@ from litellm.rust_bridge.host.cache import (
     caching_handler,
     configured_cache,
     lookup,
+    remember_unclamped,
     store_response,
     store_verbatim,
     stream_hit,
@@ -154,6 +155,41 @@ def test_wrap_stream_writes_through_the_handler_that_read_the_cache_over_a_later
 
     assert isinstance(wrapped, AnthropicMessagesStreamCacheWriter)
     assert wrapped.caching_handler is read
+
+
+async def _message_events() -> AsyncIterator[bytes]:
+    yield b'event: message_start\ndata: {"type": "message_start", "message": {"id": "msg_7", "content": []}}\n\n'
+    yield b'event: content_block_delta\ndata: {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "7"}}\n\n'
+    yield b'event: message_stop\ndata: {"type": "message_stop"}\n\n'
+
+
+@pytest.mark.asyncio
+async def test_a_clamped_no_cache_stream_python_serves_is_stored_where_the_next_plain_call_reads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=["anthropic_messages"])
+    monkeypatch.setattr(litellm, "cache", cache)
+    asked: Final = {**_REQUEST, "max_tokens": 640000}
+    refresh_logging: Final = _logging()
+    remember_unclamped(refresh_logging, asked["max_tokens"])
+
+    wrapped: Final = wrap_stream(
+        cache,
+        anthropic_messages,
+        _message_events(),
+        None,
+        **{**asked, "max_tokens": 64000},
+        cache={"no-cache": True},
+        litellm_logging_obj=refresh_logging,
+    )
+    assert isinstance(wrapped, AnthropicMessagesStreamCacheWriter)
+    served: Final = [chunk async for chunk in wrapped]
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    plain_logging: Final = _logging()
+
+    assert len(served) == 3
+    assert await lookup(cache, anthropic_messages, **asked, litellm_logging_obj=plain_logging) is not None
+    assert stream_hit(plain_logging) is not None
 
 
 def test_caching_handler_is_the_one_the_logging_object_holds() -> None:

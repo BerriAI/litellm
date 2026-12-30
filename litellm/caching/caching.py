@@ -1395,7 +1395,7 @@ class Cache:
             with response_cache_phase("set"):
                 if self.type == "redis" and self.redis_flush_size is not None:
                     # high traffic - fill in results in memory and then flush
-                    await self.batch_cache_write(result, **kwargs)
+                    await self.batch_cache_write(result, dynamic_cache_object=dynamic_cache_object, **kwargs)
                 else:
                     cache_key, cached_data, kwargs = self._add_cache_logic(result=result, **kwargs)
                     if dynamic_cache_object is not None:
@@ -1626,9 +1626,11 @@ class Cache:
                 return False
         return policy is not None and policy.params is not None and policy.params.enabled is True
 
-    async def batch_cache_write(self, result: object, **kwargs: object):
+    async def batch_cache_write(self, result: object, dynamic_cache_object: BaseCache | None = None, **kwargs: object):
         scoped_ttl: Final = response_cache_policy_ttl(kwargs)
         cache_key, cached_data, kwargs = self._add_cache_logic(result=result, **kwargs)
+        if isinstance(dynamic_cache_object, DualCache) and isinstance(cache_key, str):
+            await dynamic_cache_object.async_set_cache(cache_key, cached_data, local_only=True, **kwargs)
         await self.cache.batch_cache_write(cache_key, cached_data, **{**kwargs, "scoped_ttl": scoped_ttl})
 
     async def ping(self) -> object:
