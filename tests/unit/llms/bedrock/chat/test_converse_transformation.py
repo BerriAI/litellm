@@ -6154,6 +6154,8 @@ def _conversation_ending_in(shape: str) -> list[AllMessageValues]:
             return [question, {"role": "assistant", "content": "Sure."}, {"role": "user", "content": None}, reply_rule]
         case "empty_user_turn_after_tool_result":
             return [*_conversation_ending_in("tool_result"), {"role": "user", "content": ""}]
+        case "system_after_image_only_user_turn_after_tool_result":
+            return [*_conversation_ending_in("tool_result"), {"role": "user", "content": [_IMAGE_PART]}, reply_rule]
         case "empty_user_turn_after_user_turn":
             return [*_conversation_ending_in("user_turn"), {"role": "user", "content": ""}]
         case "user_turn_with_an_empty_text_part":
@@ -6197,6 +6199,7 @@ def _conversation_ending_in(shape: str) -> list[AllMessageValues]:
         ("system_after_image_only_user_turn", ()),
         ("system_after_empty_user_turn", ()),
         ("system_after_null_user_turn", ()),
+        ("system_after_image_only_user_turn_after_tool_result", ()),
         ("empty_user_turn_after_user_turn", (_REPLY_RULE,)),
         ("user_turn_with_an_empty_text_part", (_REPLY_RULE,)),
         ("empty_user_turn_after_guarded_question", (_BLOCKED_QUESTION,)),
@@ -6230,6 +6233,7 @@ async def test_trailing_guard_wrap_never_shrinks_the_input_check_to_turns_withou
         ("tool_result", ()),
         ("system_after_tool_result", ()),
         ("empty_user_turn_after_tool_result", ()),
+        ("system_after_image_only_user_turn_after_tool_result", ()),
         ("tool_result_after_guarded_question", (_BLOCKED_QUESTION, "[tool result for call_1: Sunny.]")),
         (
             "guarded_tool_call_after_guarded_question",
