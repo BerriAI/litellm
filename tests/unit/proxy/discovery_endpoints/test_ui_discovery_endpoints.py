@@ -85,6 +85,10 @@ def test_ui_discovery_endpoints_with_proxy_base_url_when_set():
         ("https://us.example.com,https://eu.example.com", None),
         ("https://us.example.com, https://eu.example.com", None),
         ("https://us.example.com/v1,HTTPS://eu.example.com/v1", None),
+        ("https://us.example.com,eu.example.com", None),
+        ("  https://us.example.com,eu.example.com", None),
+        ("us.example.com,eu.example.com", None),
+        ("https://us.example.com,", None),
         ("  ", None),
         (None, None),
     ],
@@ -116,13 +120,14 @@ def test_ui_discovery_endpoints_normalizes_gateway_base_url(
     assert response.json()["gateway_base_url"] == expected_gateway_url
 
 
+@pytest.mark.parametrize("path", ["/a,b", "/v1,eu/v1"])
 def test_gateway_url_with_a_comma_in_its_path_is_served_without_a_warning(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, path: str
 ) -> None:
     app: Final[FastAPI] = FastAPI()
     app.include_router(router)
     client: Final[TestClient] = TestClient(app)
-    gateway_url: Final = f"https://{uuid.uuid4().hex}.example.com/a,b"
+    gateway_url: Final = f"https://{uuid.uuid4().hex}.example.com{path}"
     monkeypatch.setenv("LITELLM_GATEWAY_URL", gateway_url)
 
     with caplog.at_level("WARNING", logger="LiteLLM Proxy"):
