@@ -412,15 +412,19 @@ class CohereChatConfig(BaseConfig, MapsAllowedOpenAIParams):
             },
         }
         """
+        function: Final = openai_tool["function"]
         cohere_tool: Final = {
-            "name": openai_tool["function"]["name"],
-            "description": openai_tool["function"]["description"],
+            "name": function["name"],
+            "description": function.get("description") or "",
             "parameter_definitions": {},
         }
 
-        for param_name, param_def in openai_tool["function"]["parameters"]["properties"].items():
-            required_params = openai_tool.get("function", {}).get("parameters", {}).get("required", [])
-            cohere_param_def = {
+        parameters: Final = function.get("parameters") or {}
+        properties: Final = parameters.get("properties") or {}
+        required_params: Final = parameters.get("required") or []
+
+        for param_name, param_def in properties.items():
+            cohere_param_def: Final = {
                 "description": param_def.get("description", ""),
                 "type": param_def.get("type", ""),
                 "required": param_name in required_params,
