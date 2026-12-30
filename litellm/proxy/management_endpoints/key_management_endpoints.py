@@ -1751,6 +1751,8 @@ def _enterprise_member_key_request(
         verbose_proxy_logger.debug(
             "litellm.proxy.proxy_server.generate_key_fn(): Enterprise key management params not applied - %s", e
         )
+        if team_table is not None and strict_org_membership_enabled():
+            return data.model_copy(update={"organization_id": team_table.organization_id}), None
         return data, None
     if requested_duration is None or configured.duration is None or requested_duration == configured.duration:
         return configured, None

@@ -68,6 +68,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
     _effective_key_for_generate,
     _enforce_custom_key_policy,
     _enforce_upperbound_key_params,
+    _enterprise_member_key_request,
     _execute_virtual_key_regeneration,
     _get_and_validate_existing_key,
     _hash_token_if_needed,
@@ -26925,6 +26926,27 @@ async def test_a_permission_save_that_finds_its_key_gone_writes_nothing():
 
     assert (refused.value.status_code, "may have just been rotated" in str(refused.value.detail)) == (404, True)
     tx.litellm_objectpermissiontable.upsert.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("strict", "team_org", "expected"),
+    (
+        pytest.param(True, "org-team", "org-team", id="team-organization"),
+        pytest.param(True, None, None, id="team-with-no-organization"),
+        pytest.param(False, "org-team", "org-requested", id="setting-off"),
+    ),
+)
+def test_new_team_keys_follow_strict_membership_without_enterprise(
+    monkeypatch: pytest.MonkeyPatch, strict: bool, team_org: str | None, expected: str | None
+) -> None:
+    monkeypatch.setitem(litellm.proxy.proxy_server.general_settings, "strict_organization_membership", strict)
+    team: Final = LiteLLM_TeamTableCachedObj(team_id="team-a", organization_id=team_org)
+    request: Final = GenerateKeyRequest(team_id=team.team_id, organization_id="org-requested")
+
+    with patch.dict("sys.modules", {"litellm_enterprise.proxy.management_endpoints.key_management_endpoints": None}):
+        generated, _ = _enterprise_member_key_request(request, team, None)
+
+    assert generated.organization_id == expected
 
 
 _KEY_IN_TEAM_A: Final = LiteLLM_VerificationToken(token="hashed", team_id="team-a", organization_id="org-pinned")
