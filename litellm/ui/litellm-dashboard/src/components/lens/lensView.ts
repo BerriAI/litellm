@@ -65,7 +65,7 @@ export const useLensView = (): readonly [LensView, (next: LensView) => void] => 
   const view = linkedView(section, workspace, insights) ?? opened ?? remembered;
   const select = (next: LensView) => {
     remember(next);
-    setOpened(next);
+    setOpened(null);
     void setParams(
       next === "traces"
         ? { ...cleared(insightsParsers), section: next }

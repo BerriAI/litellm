@@ -1560,12 +1560,12 @@ class TestBedrockRealtimeUserEventsAndUsage:
             ({"input_audio_format": "g711_alaw"}, False),
         ],
     )
-    def test_session_update_rejection_locked_settings(self, session, expects_conflict):
+    def test_locked_settings_rejection(self, session, expects_conflict):
         config: Final = BedrockRealtimeConfig()
         config.transform_session_update_event({"type": "session.update", "session": {"tools": [CONFLICT_TOOL]}})
         assert config.prompt_started
 
-        conflict: Final = config.session_update_rejection({"type": "session.update", "session": session})
+        conflict: Final = config.locked_settings_rejection({"type": "session.update", "session": session})
         assert (conflict.code if conflict else None) == ("session_update_not_applied" if expects_conflict else None)
 
     def test_session_update_with_inf_max_tokens_omits_max_tokens_from_session_start(self):
@@ -1586,12 +1586,12 @@ class TestBedrockRealtimeUserEventsAndUsage:
             ({"max_response_output_tokens": "inf"}, {"max_response_output_tokens": 2048}, True),
         ],
     )
-    def test_session_update_rejection_inf_max_tokens(self, first_session, later_session, expects_conflict):
+    def test_locked_settings_rejection_inf_max_tokens(self, first_session, later_session, expects_conflict):
         config: Final = BedrockRealtimeConfig()
         config.transform_session_update_event({"type": "session.update", "session": first_session})
         assert config.prompt_started
 
-        conflict: Final = config.session_update_rejection({"type": "session.update", "session": later_session})
+        conflict: Final = config.locked_settings_rejection({"type": "session.update", "session": later_session})
         assert (conflict is not None) == expects_conflict
 
     def test_session_update_after_start_leaves_locked_attributes_unchanged(self):

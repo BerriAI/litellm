@@ -6,9 +6,9 @@ import math
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import chain, islice
+from itertools import accumulate, chain, islice, repeat
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypeAlias
 
 from fastapi import HTTPException
 from openai import OpenAIError
@@ -16,6 +16,7 @@ from pydantic import ConfigDict, TypeAdapter
 
 from litellm.constants import ROUTING_REQUEST_TAGS_METADATA_KEY
 from litellm.exceptions import BudgetExceededError, ContextWindowExceededError
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -95,19 +96,109 @@ def embedding_spend_metadata(user_api_key_dict: UserAPIKeyAuth) -> dict[str, obj
 _TAGS: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
 
 
-def _with_only_constraint_tag_routing(
-    metadata: Mapping[str, object], tag_routing_prefix: str
-) -> dict[str, object]:  # mutable-ok: router mutates it
-    """Spend tags only label the call. The caller's `&tag` and `!tag` policy still limits where the text is sent."""
-    tags: Final = metadata.get("tags")
-    if not isinstance(tags, list):
-        return dict(metadata)
-    constraints: Final = tuple(
-        tag
-        for tag in _TAGS.validate_python(tags)
-        if isinstance(tag, str) and tag.removeprefix(tag_routing_prefix).startswith(("&", "!"))
+def _is_constraint(tag: object, tag_routing_prefix: str) -> bool:
+    return isinstance(tag, str) and tag.removeprefix(tag_routing_prefix).startswith(("&", "!"))
+
+
+_NO_PARAMS: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+def _deployment_tags(deployments: Sequence[Mapping[str, object]]) -> frozenset[str]:
+    params: Final = (as_str_mapping(deployment.get("litellm_params")) or _NO_PARAMS for deployment in deployments)
+    tags: Final = chain.from_iterable(_TAGS.validate_python(param.get("tags") or ()) for param in params)
+    return frozenset(tag for tag in tags if isinstance(tag, str))
+
+
+def _fallback_targets(targets: object) -> tuple[object, ...]:
+    """A fallback entry's targets, which the router accepts as one group name or as a list of them."""
+    return _TAGS.validate_python(targets) if isinstance(targets, (list, tuple)) else (targets,)
+
+
+def _configured_fallbacks(router: Router) -> list[dict[str, list[str]]]:  # mutable-ok: fallback_chain's input shape
+    """The router's `fallbacks` setting with every target reduced to the group it names."""
+    from litellm.router_api import fallback_target_name
+
+    configured: Final = router.settings().as_dict().get("fallbacks")
+    entries: Final = (as_str_mapping(entry) for entry in _fallback_targets(configured or ()))
+    return [
+        {
+            group: [name for name in map(fallback_target_name, _fallback_targets(targets)) if name is not None]
+            for group, targets in entry.items()
+        }
+        for entry in entries
+        if entry
+    ]
+
+
+def _next_groups(
+    router: Router,
+    fallbacks: list[dict[str, list[str]]],  # mutable-ok: fallback_chain's input shape
+    name: str,
+) -> frozenset[str]:
+    from litellm.router_api import fallback_chain
+
+    alias: Final = router.registry().resolve(name, kind="alias")
+    named, generic = fallback_chain(fallbacks, name)
+    targets: Final = named or (() if generic is None else fallbacks[generic].get("*", ()))
+    return frozenset((*targets, *((alias,) if isinstance(alias, str) else ())))
+
+
+class _Walk(NamedTuple):
+    reached: frozenset[str]
+    newest: frozenset[str]
+
+
+def _reachable_groups(router: Router, model: str) -> frozenset[str]:
+    """`model` plus every group reached from it through an alias or a configured fallback, however many hops away."""
+    fallbacks: Final = _configured_fallbacks(router)
+
+    def widened(walk: _Walk, _: None) -> _Walk:
+        found: Final = frozenset[str]().union(*(_next_groups(router, fallbacks, name) for name in walk.newest))
+        return _Walk(walk.reached | found, found - walk.reached)
+
+    start: Final = frozenset({model})
+    return next(
+        walk.reached for walk in accumulate(repeat(None), widened, initial=_Walk(start, start)) if not walk.newest
     )
-    return {**metadata, ROUTING_REQUEST_TAGS_METADATA_KEY: constraints, "inherited_tags": constraints}
+
+
+def _reachable_deployments(router: Router, model: str, team_id: str | None) -> tuple[Mapping[str, object], ...]:
+    """The deployments an embedding call for `model` can reach: its own, its alias target's (which may match only a
+    wildcard deployment), and those of every group the router falls back to from them."""
+    groups: Final = _reachable_groups(router, model)
+    return tuple(chain.from_iterable(router.registry().deployments(group, team_id=team_id) or () for group in groups))
+
+
+def _routing_tags_after_hooks(
+    metadata: Mapping[str, object],
+    inherited: tuple[object, ...] | None,
+    tag_routing_prefix: str,
+    deployment_tags: frozenset[str],
+) -> dict[str, object]:  # mutable-ok: router mutates it
+    """Spend tags only label the call. The caller's `&tag` and `!tag` policy routes, and so does a tag a pre-call
+    hook added when it is a constraint or a deployment the call can reach carries it."""
+    tags: Final = metadata.get("tags")
+    if inherited is None and not isinstance(tags, list):
+        return dict(metadata)
+    caller_tags: Final = inherited or ()
+    constraints: Final = tuple(tag for tag in caller_tags if _is_constraint(tag, tag_routing_prefix))
+    kept: Final = frozenset(tag for tag in caller_tags if isinstance(tag, str))
+    added: Final = (
+        tuple(
+            tag
+            for tag in _TAGS.validate_python(tags)
+            if isinstance(tag, str)
+            and tag not in kept
+            and (
+                _is_constraint(tag, tag_routing_prefix)
+                or (bool(tag_routing_prefix) and tag.startswith(tag_routing_prefix))
+                or tag in deployment_tags
+            )
+        )
+        if isinstance(tags, list)
+        else ()
+    )
+    return {**metadata, ROUTING_REQUEST_TAGS_METADATA_KEY: (*constraints, *added), "inherited_tags": constraints}
 
 
 def router_embedder(
@@ -123,12 +214,13 @@ def router_embedder(
     async def embed(texts: Sequence[str]) -> Sequence[Vector]:
         if check_model is not None:
             await check_model(embedding_model)
+        spend_metadata: Final = embedding_spend_metadata(user_api_key_dict)
+        spend_tags: Final = spend_metadata.get("tags")
+        key_tags: Final = _TAGS.validate_python(spend_tags) if isinstance(spend_tags, list) else None
         request: Final = {
             "model": embedding_model,
             "input": list(texts),
-            "metadata": _with_only_constraint_tag_routing(
-                embedding_spend_metadata(user_api_key_dict), router.settings().tag_routing_prefix or ""
-            ),
+            "metadata": {**spend_metadata, **({} if key_tags is None else {"tags": list(key_tags)})},
         }
         processed: Final = _EmbeddingRequest.model_validate(
             await proxy_logging_obj.pre_call_hook(
@@ -142,7 +234,12 @@ def router_embedder(
         response: Final = await router.aembedding(
             model=processed.model,
             input=list(processed.input),
-            metadata=processed.metadata,
+            metadata=_routing_tags_after_hooks(
+                processed.metadata,
+                key_tags,
+                router.settings().tag_routing_prefix or "",
+                _deployment_tags(_reachable_deployments(router, processed.model, user_api_key_dict.team_id)),
+            ),
             **routing,
         )
         return tuple(item.embedding for item in _EmbeddingData.model_validate(response.model_dump()).data)

@@ -10,12 +10,14 @@ from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 
 OATHBREAKER_MODELS: Final = (
     "oathbreaker-glm-5.3",
+    "oathbreaker-glm-5.4",
     "oathbreaker-glm-5.3-flash",
     "oathbreaker-deepseek-v4.1-flash",
     "oathbreaker-deepseek-v4.1-flash-1214",
     "oathbreaker-deepseek-v4.1-flash-fast",
     "oathbreaker-kimi-k3.1-pro",
     "oathbreaker-qwen4-35b-a3b",
+    "oathbreaker-hy4.1-flash",
 )
 
 

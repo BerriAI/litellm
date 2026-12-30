@@ -12,7 +12,6 @@ from io import BytesIO
 from typing import Final
 
 from litellm._logging import verbose_logger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.models.skills import LiteLLM_SkillsTable
 
 
@@ -186,97 +185,6 @@ class SkillPromptInjectionHandler:
 
         data["messages"] = messages
         return data
-
-    def create_execute_code_tool(self, skill_modules: list[str]) -> Mapping[str, object]:
-        """
-        Create the execute_code tool definition.
-
-        This tool allows the model to execute Python code with access
-        to the skill's modules (e.g., 'from core.gif_builder import GIFBuilder').
-
-        Args:
-            skill_modules: List of available module paths (e.g., ["core/gif_builder.py"])
-
-        Returns:
-            OpenAI-style tool definition
-        """
-        # Format module list for description
-        module_examples: Final[list[str]] = []
-        for mod in skill_modules[:5]:  # Limit to 5 examples
-            if mod.endswith(".py"):
-                # Convert path to import: "core/gif_builder.py" -> "from core.gif_builder import ..."
-                import_path = mod.replace("/", ".").replace(".py", "")
-                module_examples.append(f"from {import_path} import ...")
-
-        module_hint = ""
-        if module_examples:
-            module_hint = f" Available modules: {', '.join(module_examples)}"
-
-        return {
-            "type": "function",
-            "function": {
-                "name": "execute_code",
-                "description": f"Execute Python code in a sandboxed environment. Generated files will be returned.{module_hint}",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "code": {
-                            "type": "string",
-                            "description": "Python code to execute. You can import skill modules and use standard libraries.",
-                        }
-                    },
-                    "required": ["code"],
-                },
-            },
-        }
-
-    def convert_skill_to_tool(self, skill: LiteLLM_SkillsTable) -> Mapping[str, object]:
-        """
-        Convert a LiteLLM skill to an OpenAI-style tool.
-
-        The skill's instructions are used as the function description,
-        allowing the model to understand when and how to use the skill.
-
-        Args:
-            skill: The skill from LiteLLM database
-
-        Returns:
-            OpenAI-style tool definition
-        """
-        # Create a function name from skill_id (sanitize for function naming)
-        func_name: Final = skill.skill_id.replace("-", "_").replace(" ", "_")
-
-        # Use instructions as description, fall back to description or title
-        description = skill.instructions or skill.description or skill.display_title or f"Skill: {skill.skill_id}"
-
-        # Truncate description if too long (OpenAI has limits)
-        max_desc_length: Final = 1024
-        if len(description) > max_desc_length:
-            description = description[: max_desc_length - 3] + "..."
-
-        params: Final = (
-            as_str_mapping(skill.metadata.get("parameters"))
-            if skill.metadata and isinstance(skill.metadata, dict)
-            else None
-        )
-        parameters: Final[Mapping[str, object]] = (
-            params
-            if params and isinstance(params, dict)
-            else {
-                "type": "object",
-                "properties": {},
-                "required": [],
-            }
-        )
-
-        return {
-            "type": "function",
-            "function": {
-                "name": func_name,
-                "description": description,
-                "parameters": parameters,
-            },
-        }
 
     def convert_skill_to_anthropic_tool(self, skill: LiteLLM_SkillsTable) -> Mapping[str, object]:
         """

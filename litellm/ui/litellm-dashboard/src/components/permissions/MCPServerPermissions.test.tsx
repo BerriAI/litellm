@@ -157,6 +157,23 @@ describe("MCPServerPermissions", () => {
     expect(screen.queryByText(/tool/)).not.toBeInTheDocument();
   });
 
+  it("should show a server whose stored tool list is null as allowing no tools", async () => {
+    vi.mocked(networking.fetchMCPServers).mockRejectedValue(new Error("catalog unavailable"));
+    const storedPermissions = JSON.parse(JSON.stringify({ [mockServerId1]: null })) as Record<string, string[]>;
+
+    render(
+      <MCPServerPermissions
+        mcpServers={[mockServerId1]}
+        mcpAccessGroups={[]}
+        mcpToolPermissions={storedPermissions}
+        accessToken={mockAccessToken}
+      />,
+    );
+
+    expect(await screen.findByText(mockServerId1)).toBeInTheDocument();
+    expect(screen.getByText("0 tools (all denied)")).toBeInTheDocument();
+  });
+
   it("should mark a server whose tool list is explicitly empty as denying every tool", async () => {
     vi.mocked(networking.fetchMCPServers).mockResolvedValue([
       { server_id: mockServerId1, server_name: mockServerName1, alias: mockServerName1 },
