@@ -677,6 +677,48 @@ async def test_a_cache_hit_logs_the_same_litellm_metadata_as_the_miss(
     assert logged == [(None, *expected), (True, *expected)], logged
 
 
+@pytest.mark.asyncio
+async def test_a_responses_cache_hit_keeps_the_key_and_team_a_caller_sent_in_metadata_beside_litellm_metadata(
+    monkeypatch: pytest.MonkeyPatch, copilot_response_cache: Cache
+) -> None:
+    logged: Final[list[tuple[object, object, object, object]]] = []
+
+    class Recorder(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            payload: Final = TypeAdapter(Mapping[str, object]).validate_python(kwargs["standard_logging_object"])
+            metadata: Final = TypeAdapter(Mapping[str, object]).validate_python(payload["metadata"])
+            logged.append(
+                (
+                    payload["cache_hit"],
+                    metadata["user_api_key_hash"],
+                    metadata["user_api_key_team_id"],
+                    metadata["spend_logs_metadata"],
+                )
+            )
+
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "callbacks", [Recorder()])
+
+    for _ in range(2):
+        await aresponses(
+            model="openai/gpt-6.3-astra",
+            input="batch row metadata",
+            mock_response="ok",
+            caching=True,
+            metadata={"user_api_key_hash": "row-key-hash", "user_api_key_team_id": "row-team"},
+            litellm_metadata={"spend_logs_metadata": {"source": "litellm_metadata"}},
+        )
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        await drain_logging_tasks()
+        await GLOBAL_LOGGING_WORKER.flush()
+
+    assert [row[0] for row in logged] == [None, True], logged
+    assert logged[1][1:] == ("row-key-hash", "row-team", {"source": "litellm_metadata"}), logged
+
+
 @pytest.mark.parametrize(
     "send",
     [

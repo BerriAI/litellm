@@ -244,7 +244,7 @@ def _failure_row_bucket(
 
 def _failure_row_metadata(
     request_data: Mapping[str, object], request_route: str | None
-) -> dict[str, object]:  # mutable-ok: the failure hook stamps the caller's metadata dict in place
+) -> dict[str, object]:  # mutable-ok: the hook stamps this dict, the request's own on metadata routes, a copy otherwise
     if _failure_row_bucket(request_data, request_route) == "litellm_metadata":
         return dict(_str_keyed_fields(request_data.get("litellm_metadata")))
     return cast(  # cast-ok: the hook updates the request metadata dictionary in place

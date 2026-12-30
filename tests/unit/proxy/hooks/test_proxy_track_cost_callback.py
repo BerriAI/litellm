@@ -822,6 +822,34 @@ async def test_the_failure_row_logs_spend_logs_metadata_from_the_routes_own_lite
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("request_route", ["/v1/messages", "/v1/responses"])
+async def test_a_failed_messages_or_responses_call_keeps_the_clients_metadata_as_sent_and_logs_the_error_on_its_row(
+    request_route: str,
+):
+    client_metadata: Final = {"user_id": "u", "spend_logs_metadata": {"source": "metadata"}}
+    request_data: Final[dict[str, object]] = {
+        "model": "claude-sonnet-5-6",
+        "messages": [{"role": "user", "content": "Hello"}],
+        "metadata": dict(client_metadata),
+        "litellm_metadata": {"spend_logs_metadata": {"source": "litellm_metadata"}},
+        "proxy_server_request": {"request_id": "test_request_id"},
+    }
+
+    row: Final = await _failure_hook_row(
+        request_data, UserAPIKeyAuth(api_key="test_api_key", request_route=request_route)
+    )
+
+    row_metadata: Final = json.loads(
+        get_logging_payload(kwargs=dict(row), response_obj={}, start_time=_TIMED_OUT_AT, end_time=_TIMED_OUT_AT)[
+            "metadata"
+        ]
+    )
+    assert row_metadata["status"] == "failure"
+    assert row_metadata["error_information"]["error_message"] == "max_tokens: must be at least 1"
+    assert request_data["metadata"] == client_metadata, "the stored request body keeps the provider metadata as sent"
+
+
+@pytest.mark.asyncio
 async def test_async_post_call_failure_hook_bills_guardrail_cost_on_blocked_request() -> None:
     """LIT-5651: a request blocked by a guardrail never reaches the LLM, but the
     guardrail invocation itself is billed by the provider. The failure row must
