@@ -2655,6 +2655,46 @@ def test_cohere_v2_resent_history_sends_a_repeated_tool_call_once(respx_mock: re
 
 @pytest.mark.usefixtures("_cohere_httpx_transport")
 @pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    "history",
+    [
+        pytest.param(
+            [
+                WEATHER_QUESTION,
+                {"role": "assistant", "tool_calls": [PARIS_TOOL_CALL]},
+                {"role": "assistant", "tool_calls": [{"id": "get_weather_0", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Rome"}'}}]},
+                {"role": "tool", "tool_call_id": "get_weather_0", "content": "18 C and sunny"},
+            ],
+            id="same-id-different-call",
+        ),
+        pytest.param(
+            [
+                WEATHER_QUESTION,
+                {"role": "assistant", "tool_calls": [PARIS_TOOL_CALL]},
+                {"role": "tool", "tool_call_id": "get_weather_0", "content": "18 C and sunny"},
+                {"role": "assistant", "tool_calls": [PARIS_TOOL_CALL]},
+                {"role": "tool", "tool_call_id": "get_weather_0", "content": "18 C and sunny"},
+            ],
+            id="whole-tool-turn-repeated",
+        ),
+    ],
+)
+def test_cohere_v2_resent_history_leaves_other_repeated_tool_ids_for_cohere_to_reject(
+    respx_mock: respx.MockRouter, history: list[Mapping[str, object]]
+) -> None:
+    route: Final = respx_mock.post(COHERE_V2_CHAT_URL).mock(
+        return_value=httpx.Response(200, json=_cohere_v2_response({"content": [{"type": "text", "text": "18 C"}]}))
+    )
+
+    litellm.completion(
+        model=f"cohere_chat/v2/{REASONING_MODEL}", messages=history, tools=[WEATHER_TOOL], api_key="cohere-test-key"
+    )
+
+    assert _sent_body(route)["messages"] == history
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
 def test_cohere_v2_drops_litellm_reply_fields_from_non_assistant_messages(respx_mock: respx.MockRouter) -> None:
     reply_fields: Final = {
         "provider_specific_fields": {"citations": None},
