@@ -874,8 +874,8 @@ def _call_before(
         finally:
             wakes.put(None)
 
-    threading.Thread(target=contextvars.copy_context().run, args=(read,), daemon=True).start()
     try:
+        threading.Thread(target=contextvars.copy_context().run, args=(read,), daemon=True).start()
         for wake in iter(functools.partial(_next_wake_before, wakes, due), None):
             wake()
     except BaseException:

@@ -1521,8 +1521,10 @@ class _ConnectionBody(httpx.SyncByteStream):
     def __init__(self, connection: socket.socket) -> None:
         self._connection: Final = connection
         self.closed: Final = threading.Event()
+        self.reading: Final = threading.Event()
 
     def __iter__(self) -> Iterator[bytes]:
+        self.reading.set()
         while chunk := self._connection.recv(65536):
             yield chunk
 
@@ -1606,17 +1608,21 @@ def test_a_sync_chat_stream_interrupted_before_its_first_output_shuts_down_its_s
     upstream, connection = socket.socketpair()
     main_thread: Final = threading.main_thread().ident
     assert main_thread is not None
-    interrupt: Final = threading.Timer(0.3, signal.pthread_kill, (main_thread, signal.SIGINT))
     with upstream, connection:
         body: Final = _ConnectionBody(connection)
+        attempt: Final = _chat_attempt(stream_attempt)
+        stream: Final = _cached_chat_stream(_openai_sdk_stream(_response_over(body, connection)))
+        deadline: Final = _deadline_in(stream_attempt, 30)
+
+        def interrupt_once_the_read_began() -> None:
+            assert body.reading.wait(timeout=30), "the stream's first read never began"
+            signal.pthread_kill(main_thread, signal.SIGINT)
+
+        interrupt: Final = threading.Thread(target=interrupt_once_the_read_began)
         interrupt.start()
 
         with pytest.raises(KeyboardInterrupt):
-            open_attempt_stream_sync(
-                _chat_attempt(stream_attempt),
-                _cached_chat_stream(_openai_sdk_stream(_response_over(body, connection))),
-                _deadline_in(stream_attempt, 30),
-            )
+            open_attempt_stream_sync(attempt, stream, deadline)
         interrupt.join()
         readable, _, _ = select.select([upstream], [], [], 2)
 
