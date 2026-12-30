@@ -6084,27 +6084,28 @@ class TestAnthropicPassthroughVirtualKeyLeak:
 
     @pytest.mark.asyncio
     async def test_a_callers_own_anthropic_key_forwards_when_the_pass_through_credential_is_not_loaded(
-        self, monkeypatch
-    ):
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        callers_key: Final = "-".join(("sk", "ant", "api03", "callers", "own", "key"))
         monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
         monkeypatch.setattr("litellm.proxy.proxy_server.user_custom_auth", None)
         raised, forwarded = await self._run(
             monkeypatch,
-            [(b"x-api-key", b"sk-ant-api03-callers-own-key"), (b"content-type", b"application/json")],
-            authenticated=UserAPIKeyAuth(
-                api_key="sk-ant-api03-callers-own-key", user_role=LitellmUserRoles.INTERNAL_USER
-            ),
+            [(b"x-api-key", callers_key.encode()), (b"content-type", b"application/json")],
+            authenticated=UserAPIKeyAuth(api_key=callers_key, user_role=LitellmUserRoles.INTERNAL_USER),
             master_key=None,
             proxy_api_key=self.PROXY_KEY,
             llm_router=self._router_with_unloaded_pass_through_credential(),
         )
         assert raised is None
         assert forwarded is not None
-        assert forwarded.get("x-api-key") == "sk-ant-api03-callers-own-key"
+        assert forwarded.get("x-api-key") == callers_key
         assert self.PROXY_KEY not in self._blob(forwarded)
 
     @pytest.mark.asyncio
-    async def test_a_virtual_key_caller_is_refused_naming_the_unloaded_pass_through_credential(self, monkeypatch):
+    async def test_a_virtual_key_caller_is_refused_naming_the_unloaded_pass_through_credential(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         with pytest.raises(UnloadedCredentialError, match="No credential named 'not-loaded' is loaded"):
             await self._run(
                 monkeypatch,

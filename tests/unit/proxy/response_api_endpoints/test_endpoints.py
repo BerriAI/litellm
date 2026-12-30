@@ -6515,9 +6515,17 @@ class TestResponsesWSFirstFrameModelAuth:
 
     @pytest.mark.asyncio
     async def test_a_turn_on_a_model_naming_an_unloaded_credential_closes_1008_naming_it(self):
+        from litellm import Router
         from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
-        from litellm.utils import unloaded_credential_error
 
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "gpt-4o-mini",
+                    "litellm_params": {"model": "openai/gpt-4o-mini", "litellm_credential_name": "gone-cred"},
+                }
+            ]
+        )
         ws: Final = MagicMock()
         ws.headers = {}
         ws.query_params = {}
@@ -6546,19 +6554,17 @@ class TestResponsesWSFirstFrameModelAuth:
                 "litellm.proxy.response_api_endpoints.endpoints.ProxyBaseLLMRequestProcessing",
                 return_value=processor,
             ),
-            patch(  # test-quality-ok: routing is the seam that refuses a deployment naming a credential that is not loaded
-                "litellm.proxy.route_llm_request.route_request",
-                new_callable=AsyncMock,
-                side_effect=unloaded_credential_error(
-                    {"litellm_credential_name": "gone-cred", "model": "openai/gpt-4o-mini"}
-                ),
-            ),
             patch(  # test-quality-ok: the failure hook is the proxy's only path to a failed spend log row
                 "litellm.proxy.proxy_server.proxy_logging_obj",
                 proxy_logging_obj,
             ),
+            patch(  # test-quality-ok: the proxy's router global is how the endpoint reaches a real Router
+                "litellm.proxy.proxy_server.llm_router",
+                router,
+            ),
         ):
             await responses_websocket_endpoint(websocket=ws, model=None, user_api_key_dict=MagicMock())
+        router.retire()
 
         frame: Final = json.loads(ws.send_text.await_args.args[0])
         assert frame["error"]["type"] == "invalid_request_error"

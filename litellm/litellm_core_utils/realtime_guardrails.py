@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
-from litellm.exceptions import ModifyResponseException
+from litellm.exceptions import ModifyResponseException, UnloadedCredentialError
 
 if TYPE_CHECKING:
     from litellm.integrations.custom_guardrail import CustomGuardrail
@@ -259,6 +259,8 @@ def _violation_text(error: Exception) -> str:
 
 
 def _is_guardrail_block(error: Exception) -> bool:
+    if isinstance(error, UnloadedCredentialError):
+        return False
     return hasattr(error, "status_code") or isinstance(error, (ValueError, ModifyResponseException))
 
 

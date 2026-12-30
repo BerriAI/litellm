@@ -8380,6 +8380,11 @@ class ProxyConfig:
         default_vertex_config: Final = config.get("default_vertex_config", None)
         passthrough_endpoint_router.set_default_vertex_config(config=default_vertex_config)
 
+        ## CREDENTIALS
+        credential_list_dict: Final = self.load_credential_list(config=config)
+        litellm.credential_list = credential_list_dict
+        self._bucket_credentials_accepted = tuple(credential_list_dict)
+
         ## ROUTER SETTINGS (e.g. routing_strategy, ...)
         router_settings: Final = config.get("router_settings", None)
 
@@ -8461,11 +8466,6 @@ class ProxyConfig:
             from litellm.proxy.prompts.init_prompts import init_prompts
 
             init_prompts(all_prompts=prompts, config_file_path=config_file_path)
-
-        ## CREDENTIALS
-        credential_list_dict: Final = self.load_credential_list(config=config)
-        litellm.credential_list = credential_list_dict
-        self._bucket_credentials_accepted = tuple(credential_list_dict)
 
         ## NON-LLM CONFIGS eg. MCP tools, vector stores, etc.
         await self._init_non_llm_configs(config=config, config_file_path=config_file_path)

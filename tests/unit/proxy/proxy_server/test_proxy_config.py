@@ -5800,7 +5800,7 @@ async def test_load_config_refuses_to_start_when_a_guardrail_setting_has_the_wro
         "      mode: pre_call\n"
         "      decision_model: decision-model\n"
         "      checks:\n"
-        "        - name: off-topic\n"
+        "        - route_name: off-topic\n"
         "          instructions: Flag requests that are not about billing.\n"
         "      streaming_end_of_stream_only: 'yes'\n"
         "general_settings:\n"
@@ -5814,6 +5814,59 @@ async def test_load_config_refuses_to_start_when_a_guardrail_setting_has_the_wro
         await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
 
     assert isinstance(refused.value.__cause__, TypeError), f"got {refused.value.__cause__!r}"
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_that_embeds_at_startup_reads_a_credential_from_the_config_credential_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    def embeddings(request: httpx.Request) -> httpx.Response:
+        inputs: Final = json.loads(request.content)["input"]
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [{"object": "embedding", "index": i, "embedding": [1.0, 0.0]} for i in range(len(inputs))],
+                "model": "text-embedding-3-small",
+                "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            },
+        )
+
+    upstream: Final = respx_mock.post("https://embeddings.example.test/v1/embeddings").mock(side_effect=embeddings)
+    config_file: Final = tmp_path / "semantic_guard.yaml"
+    config_file.write_text(
+        "credential_list:\n"
+        "  - credential_name: embed-cred\n"
+        "    credential_values:\n"
+        "      api_key: credential-key-from-config\n"
+        "    credential_info: {}\n"
+        "model_list:\n"
+        "  - model_name: guard-embeddings\n"
+        "    litellm_params:\n"
+        "      model: openai/text-embedding-3-small\n"
+        "      api_base: https://embeddings.example.test/v1\n"
+        "      litellm_credential_name: embed-cred\n"
+        "guardrails:\n"
+        "  - guardrail_name: sg-good\n"
+        "    litellm_params:\n"
+        "      guardrail: semantic_guard\n"
+        "      mode: pre_call\n"
+        "      embedding_model: guard-embeddings\n"
+        "      custom_routes:\n"
+        "        - route_name: off-topic\n"
+        "          utterances: [tell me a joke]\n"
+        "general_settings:\n"
+        "  fail_startup_on_invalid_guardrail: true\n"
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+
+    await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+
+    assert "sg-good" in loaded_guardrail_names()
+    assert upstream.calls.last.request.headers["authorization"] == "Bearer credential-key-from-config"
 
 
 @pytest.mark.asyncio
