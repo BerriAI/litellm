@@ -6748,6 +6748,39 @@ async def test_application_inference_profile_counts_like_the_same_deployment_wit
     assert not any(arn.rpartition("/")[2] in path for path in profile_paths)
 
 
+def _claude_rows_without_a_count_model() -> tuple[str, ...]:
+    return tuple(
+        sorted(
+            row
+            for row, info in litellm.model_cost.items()
+            if row.startswith("anthropic.claude") and info.get("mode") == "chat" and not info.get("token_count_model")
+        )
+    )[:1]
+
+
+@pytest.mark.parametrize("fronted_model", _claude_rows_without_a_count_model())
+@pytest.mark.asyncio
+async def test_an_arn_in_front_of_a_claude_model_without_a_count_model_counts_like_that_model_id(
+    monkeypatch: pytest.MonkeyPatch, fronted_model: str
+):
+    arn: Final = _profile_arn(f"no count model {fronted_model}")
+    bedrock: Final = _BedrockWithProfiles({arn: fronted_model})
+    _serve_profile_deployments(
+        monkeypatch,
+        {
+            "profile": (f"bedrock/{arn}", {}),
+            "based": (f"bedrock/{arn}", {"base_model": fronted_model}),
+            "direct": (f"bedrock/{fronted_model}", {}),
+        },
+    )
+
+    with _serving_bedrock(bedrock):
+        counts: Final = tuple([await _count_on(name) for name in ("profile", "based", "direct")])
+
+    assert {(counted.total_tokens, counted.count_source) for counted in counts} == {(42, "provider")}
+    assert len(set(bedrock.count_paths)) == 1
+
+
 @pytest.mark.parametrize(
     "model",
     [

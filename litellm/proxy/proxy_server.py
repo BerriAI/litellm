@@ -17333,27 +17333,38 @@ def _tokenizer_base_model(deployment: _TokenCountDeployment) -> str | None:
     return base_model.split("/", 1)[-1]
 
 
-async def _token_count_settings_model(
-    deployment: _TokenCountDeployment, request_model: str, xai_model: str | None, counts_on_provider: bool
-) -> tuple[str, str | None]:
+async def _model_behind_arn(deployment: _TokenCountDeployment, counts_on_provider: bool) -> str | None:
     from litellm.llms.bedrock.application_inference_profile import aclaude_model_behind_deployment_profile
+    from litellm.llms.bedrock.common_utils import bedrock_arn_names_no_model
 
+    params: Final = deployment.get("litellm_params", {})
+    model: Final = _non_empty_str(params.get("model"))
+    if (
+        model is None
+        or not bedrock_arn_names_no_model(model)
+        or configures_token_count(deployment.get("model_info", {}))
+    ):
+        return None
+    base_model: Final = _deployment_base_model(deployment)
+    if base_model is not None:
+        return base_model.rsplit("/", 1)[-1]
+    return await aclaude_model_behind_deployment_profile(model, params) if counts_on_provider else None
+
+
+def _token_count_settings_model(
+    deployment: _TokenCountDeployment, request_model: str, xai_model: str | None, model_behind_arn: str | None
+) -> tuple[str, str | None]:
     params: Final = deployment.get("litellm_params", {})
     if xai_model is not None:
         return xai_model, None
     base_model: Final = _deployment_base_model(deployment)
     if base_model is not None:
         return base_model, None
+    if model_behind_arn is not None:
+        return model_behind_arn, None
     model: Final = _non_empty_str(params.get("model"))
     if model is None:
         return request_model, None
-    profile_model: Final = (
-        await aclaude_model_behind_deployment_profile(model, params)
-        if counts_on_provider and not configures_token_count(deployment.get("model_info", {}))
-        else None
-    )
-    if profile_model is not None:
-        return profile_model, None
     return model, _non_empty_str(params.get("custom_llm_provider"))
 
 
@@ -18317,15 +18328,11 @@ async def _count_request_tokens(
     )
     served_model: Final = _deployment_served_model(deployment_view, request.model, responses_request)
     xai_model: Final = _xai_count_model(served_model, _deployment_base_model(deployment_view))
+    model_behind_arn: Final = await _model_behind_arn(
+        deployment_view, counts_on_provider=call_endpoint is True and deployment is not None
+    )
     cost_map_row: Final = await asyncify(cost_map_entry)(
-        *(
-            await _token_count_settings_model(
-                deployment_view,
-                request.model,
-                xai_model,
-                counts_on_provider=call_endpoint is True and deployment is not None,
-            )
-        )
+        *_token_count_settings_model(deployment_view, request.model, xai_model, model_behind_arn)
     )
     settings: Final = await asyncify(resolve_token_count_settings)(
         configured=deployment_view.get("model_info", {}),
@@ -18606,7 +18613,7 @@ async def _count_request_tokens(
                 chat_params=chat_params,
                 count_options=forwarded_count_options,
             ),
-            model_to_use=model_to_use,
+            model_to_use=model_to_use if model_behind_arn is None else model_behind_arn,
             request_model=request.model,
             settings=settings,
             local_estimate_allowed=litellm.disable_token_counter is not True and contents_estimable,
