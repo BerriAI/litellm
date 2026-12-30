@@ -434,8 +434,14 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
             and self.bridge.holds_parallel_slot(shared)
         ):
             stash.parallel_slot_reused_at = current_time(limiter)
+        takes_over_request_slot: Final = (
+            call_type == CallTypes.arealtime.value and stash.parallel_slot_passes_to_realtime_session
+        )
+        if takes_over_request_slot:
+            stash.parallel_slot_passes_to_realtime_session = False
         common: Final = {
             "call_id": _call_id(data),
+            "takes_over_request_slot": takes_over_request_slot,
             # A nested call without an id keeps the outer request's identity, which the native holds already.
             "identity": request_identity(data) or (None if shared is not None else uuid.uuid4().hex),
             "nested": shared is not None,
@@ -446,6 +452,7 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         if batch_limiter is not None:
             stash.call_type = call_type
             stash.native_state = state
+            stash.native_limiter = self.bridge
             prepared: Final = None if auth is None else await _prepared_batch(batch_limiter, data, auth)  # pyright: ignore[reportArgumentType]  # only the batch limiter is keyed by call type
             if isinstance(prepared, Abort):
                 return prepared
@@ -463,6 +470,7 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         lookups, ceiling = await _lookups(limiter, view, data, ctx)
         stash.call_type = call_type
         stash.native_state = state
+        stash.native_limiter = self.bridge
         try:
             return await self._hosted(
                 reads,

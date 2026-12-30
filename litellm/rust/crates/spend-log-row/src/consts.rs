@@ -246,6 +246,17 @@ pub(crate) const REDACTED_RERANK_REQUEST_FIELDS: [&str; 10] = [
     "task",
 ];
 
+/// `_SEARCH_CALL_TYPES` from `redact_messages.py`.
+pub(crate) const SEARCH_CALL_TYPES: [&str; 4] = [
+    "asearch",
+    "avector_store_search",
+    "search",
+    "vector_store_search",
+];
+
+/// `_REDACTED_SEARCH_REQUEST_FIELDS` from `redact_messages.py`.
+pub(crate) const REDACTED_SEARCH_REQUEST_FIELDS: [&str; 1] = ["query"];
+
 /// `_NESTED_REQUEST_FIELDS` from `redact_messages.py`.
 pub(crate) const NESTED_REQUEST_FIELDS: [&str; 3] =
     ["extra_body", "additional_args", "complete_input_dict"];
@@ -291,7 +302,7 @@ pub(crate) const GUARDRAIL_METADATA_FIELDS: [&str; 2] = [
 ];
 
 /// `_ACCOUNTING_FIELDS` from `accounting/snapshot.py`: the row columns the payload keeps.
-pub(crate) const ACCOUNTING_FIELDS: [&str; 24] = [
+pub(crate) const ACCOUNTING_FIELDS: [&str; 25] = [
     "request_id",
     "call_type",
     "api_key",
@@ -299,6 +310,7 @@ pub(crate) const ACCOUNTING_FIELDS: [&str; 24] = [
     "prompt_tokens",
     "completion_tokens",
     "startTime",
+    "endTime",
     "model",
     "model_group",
     "custom_llm_provider",
@@ -362,6 +374,11 @@ mod tests {
     #[case::redacted_rerank_request_fields(
         "_REDACTED_RERANK_REQUEST_FIELDS",
         &REDACTED_RERANK_REQUEST_FIELDS
+    )]
+    #[case::search_call_types("_SEARCH_CALL_TYPES", &SEARCH_CALL_TYPES)]
+    #[case::redacted_search_request_fields(
+        "_REDACTED_SEARCH_REQUEST_FIELDS",
+        &REDACTED_SEARCH_REQUEST_FIELDS
     )]
     #[case::nested_request_fields("_NESTED_REQUEST_FIELDS", &NESTED_REQUEST_FIELDS)]
     #[case::web_action_text_fields("_WEB_ACTION_TEXT_FIELDS", &WEB_ACTION_TEXT_FIELDS)]

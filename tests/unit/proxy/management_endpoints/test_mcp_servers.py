@@ -11,38 +11,11 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.management_endpoints.mcp_management_endpoints import (
     _redact_mcp_credentials,
-    does_mcp_server_exist,
     raise_mcp_write_failure,
     validate_and_normalize_mcp_server_payload,
 )
 from litellm.proxy.mcp_server.db import McpIdentifierConflict
 from litellm.proxy.mcp_server.utils import validate_mcp_server_name
-
-
-def test_does_mcp_server_exist() -> None:
-    created_at: Final = datetime(2025, 1, 1)
-    records: Final = (
-        LiteLLM_MCPServerTable(
-            server_id="server-1",
-            alias="first",
-            url="https://first.example.com/mcp",
-            transport=MCPTransport.sse,
-            created_at=created_at,
-            updated_at=created_at,
-        ),
-        LiteLLM_MCPServerTable(
-            server_id="server-2",
-            alias="second",
-            url="https://second.example.com/mcp",
-            transport=MCPTransport.http,
-            created_at=created_at,
-            updated_at=created_at,
-        ),
-    )
-
-    assert does_mcp_server_exist(records, "server-1")
-    assert does_mcp_server_exist(records, "server-2")
-    assert not does_mcp_server_exist(records, "missing-server")
 
 
 def test_create_duplicate_mcp_server_returns_conflict_error() -> None:

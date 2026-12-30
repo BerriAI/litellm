@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, Optional, TypeAlias, TypedDict, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, Optional, TypeAlias, TypedDict, TypeVar, overload
 
 from openai.types.chat import ChatCompletionToolParam
 from openai.types.responses.function_tool_param import FunctionToolParam
@@ -29,6 +29,10 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
 )
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.redact_messages import (
+    REDACTED_MCP_TOOL_ERROR,
+    mcp_tool_log_settings,
+)
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
 from litellm.proxy.mcp_server.result_conversion import url_elicitation_as_error_result
 from litellm.proxy.mcp_server.utils import (
@@ -90,6 +94,9 @@ class MCPToolResult(TypedDict):
 
 class _AresponsesOptions(ExtraItemsTypedDict, total=False, extra_items=object):
     pass
+
+
+_V = TypeVar("_V")
 
 
 def _registered_mcp_servers() -> Collection[MCPServer]:
@@ -188,6 +195,7 @@ class _LabelScope:
 
 
 _OBJECT_LIST: Final = TypeAdapter(list[object])
+_STR_OBJECT_MAPPING: Final = TypeAdapter(Mapping[str, object])
 
 
 def _listed_allowed_tools(tool: Mapping[str, object]) -> frozenset[str] | None:
@@ -260,6 +268,18 @@ async def _group_granted_servers(user_api_key_auth: "UserAPIKeyAuth") -> frozens
     except Exception as e:  # noqa: BLE001  # treated as no servers, so the caller drops the groups
         verbose_logger.warning("Could not resolve the MCP servers the key's access groups grant: %s", e)
         return frozenset()
+
+
+def _with_text_first(turn_items: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
+    text_parts: Final = tuple(
+        chain.from_iterable(
+            _OBJECT_LIST.validate_python(item["content"]) for item in turn_items if item.get("type") == "message"
+        )
+    )
+    return (
+        *(({"type": "message", "role": "assistant", "content": list(text_parts)},) if text_parts else ()),
+        *(item for item in turn_items if item.get("type") != "message"),
+    )
 
 
 class LiteLLM_Proxy_MCP_Handler:
@@ -1034,6 +1054,7 @@ class LiteLLM_Proxy_MCP_Handler:
         guardrail_context: Mapping[str, object] | None = None,
         served_tools: Sequence[MCPTool] | None = None,
         request_trace_id: str | None = None,
+        request_logging_obj: object = None,
     ) -> list[MCPToolResult]:
         """Execute tool calls and return results."""
         from fastapi import HTTPException
@@ -1052,6 +1073,7 @@ class LiteLLM_Proxy_MCP_Handler:
         tool_call_id: str | None = None
         rules_obj: Final = Rules()
         logging_safe_headers: Final = logging_safe_mcp_headers(raw_headers)
+        log_settings: Final = mcp_tool_log_settings(request_logging_obj)
         typed_user_api_key_auth: Final[UserAPIKeyAuth | None] = user_api_key_auth
         for tool_call in tool_calls:
             logging_request_data: dict[str, object] = {}
@@ -1170,6 +1192,7 @@ class LiteLLM_Proxy_MCP_Handler:
                 logging_request_data["arguments"] = parsed_arguments
 
                 if litellm_logging_obj:
+                    litellm_logging_obj.standard_callback_dynamic_params.update(log_settings)  # pyright: ignore[reportCallIssue, reportArgumentType]  # the type leaves the internal flag out
                     try:
                         litellm_logging_obj.pre_call(
                             input=logging_input,
@@ -1178,15 +1201,19 @@ class LiteLLM_Proxy_MCP_Handler:
                     except Exception:
                         verbose_logger.exception("Failed to run pre_call for MCP tool logging")
 
+                logged_server = (
+                    global_mcp_server_manager.server_for_tool_call(server_name, sanitized_tool_name) or mcp_server
+                )
                 standard_logging_mcp_tool_call: StandardLoggingMCPToolCall = {
                     "name": sanitized_tool_name,
                     "arguments": parsed_arguments,
                     "namespaced_tool_name": tool_name,
+                    "mcp_server_id": logged_server.server_id if logged_server else None,
                 }
-                if mcp_server:
-                    mcp_info = mcp_server.mcp_info or {}
+                if logged_server:
+                    mcp_info = logged_server.mcp_info or {}
                     standard_logging_mcp_tool_call["mcp_server_name"] = (
-                        mcp_info.get("server_name") or getattr(mcp_server, "server_name", None) or server_name
+                        mcp_info.get("server_name") or getattr(logged_server, "server_name", None) or server_name
                     )
                     logo_url = mcp_info.get("logo_url")
                     if logo_url:
@@ -1253,13 +1280,28 @@ class LiteLLM_Proxy_MCP_Handler:
                     except Exception:
                         verbose_logger.exception("Failed to run post-call logging for MCP tool call %s", tool_name)
                     try:
-                        await litellm_logging_obj.async_success_handler(
-                            result=result,
-                            start_time=start_time,
-                            end_time=datetime.now(),
+                        from mcp.types import InputRequiredResult
+
+                        from litellm.proxy.mcp_server.operations import (
+                            log_mcp_tool_result,
+                            suppress_completed_success_logging,
                         )
+
+                        if isinstance(result, InputRequiredResult):
+                            suppress_completed_success_logging(litellm_logging_obj)
+                        else:
+                            with nested_tool_call_failure(spares_request_span=True):
+                                await log_mcp_tool_result(
+                                    litellm_logging_obj,
+                                    result,
+                                    start_time,
+                                    datetime.now(),
+                                    typed_user_api_key_auth,
+                                    logging_request_data,
+                                    error_in_place_of_result_text=REDACTED_MCP_TOOL_ERROR,
+                                )
                     except Exception:
-                        verbose_logger.exception("Failed to log MCP tool call success for %s", tool_name)
+                        verbose_logger.exception("Failed to log MCP tool call result for %s", tool_name)
 
                 # Format result for inclusion in response
                 result_text = LiteLLM_Proxy_MCP_Handler._parse_mcp_result(result)
@@ -1411,8 +1453,13 @@ class LiteLLM_Proxy_MCP_Handler:
         tool_results: Sequence[Mapping[str, object]],
         original_input: str | ResponseInputParam | None = None,
         preserve_reasoning: bool = False,
+        text_before_reasoning: bool = False,
     ) -> list[object]:
-        """Create follow-up input with tool results in proper format."""
+        """Create follow-up input with tool results in proper format.
+
+        ``text_before_reasoning`` moves the turn's text ahead of its reasoning and tool calls,
+        the order every target got before the turn was replayed as written.
+        """
         follow_up_input: Final[list[object]] = []
 
         # Add original user input if available to maintain conversation context
@@ -1424,8 +1471,8 @@ class LiteLLM_Proxy_MCP_Handler:
             else:
                 follow_up_input.append(original_input)
 
-        # Add the assistant message with function calls
-        assistant_message_content: Final[list[object]] = []
+        # Replay the assistant turn in the order the model wrote it: a provider that signs
+        # its reasoning rejects reasoning sent back on the other side of the text it sat next to
         turn_items: Final[list[Mapping[str, object]]] = []
 
         for output_item in response.output:
@@ -1451,26 +1498,19 @@ class LiteLLM_Proxy_MCP_Handler:
                 elif output_item.get("type") == "reasoning" and preserve_reasoning:
                     turn_items.append(output_item)
                 elif output_item.get("type") == "message":
-                    # Extract content from message
                     content = output_item.get("content", [])
-                    if isinstance(content, list):
-                        assistant_message_content.extend(content)
-                    else:
-                        assistant_message_content.append(content)
+                    # For example, gemini requires that function call turns come immediately after user turns,
+                    # so we should not add empty assistant messages
+                    if content:
+                        turn_items.append(
+                            {
+                                "type": "message",
+                                "role": "assistant",
+                                "content": content if isinstance(content, list) else [content],
+                            }
+                        )
 
-        # Add assistant message only if there's actual content (not empty)
-        # For example, gemini requires that function call turns come immediately after user turns,
-        # so we should not add empty assistant messages
-        if assistant_message_content:
-            follow_up_input.append(
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "content": assistant_message_content,
-                }
-            )
-
-        follow_up_input.extend(turn_items)
+        follow_up_input.extend(_with_text_first(turn_items) if text_before_reasoning else turn_items)
 
         # Add tool results (function call outputs)
         for tool_result in tool_results:
@@ -1518,11 +1558,13 @@ class LiteLLM_Proxy_MCP_Handler:
         if proxy_logging_obj is None or user_api_key_auth is None:
             return
 
+        from litellm.proxy.mcp_server.operations import failed_tool_call_request_data
+
         try:
             traceback_str: Final = traceback.format_exc(limit=MAXIMUM_TRACEBACK_LINES_TO_LOG)
             with nested_tool_call_failure():
                 await proxy_logging_obj.post_call_failure_hook(
-                    request_data=request_data,
+                    request_data=failed_tool_call_request_data(request_data),
                     original_exception=error,
                     user_api_key_dict=user_api_key_auth,
                     route="/responses/mcp/call_tool",
@@ -1677,7 +1719,9 @@ class LiteLLM_Proxy_MCP_Handler:
         For auto-execute scenarios, we need to disable streaming for the initial call
         so we can process the tool calls before streaming the final response.
         """
-        initial_params: Final = _AresponsesOptions(**call_params)
+        initial_params: Final = _AresponsesOptions(
+            **(LiteLLM_Proxy_MCP_Handler.gateway_round_params(call_params) if should_auto_execute else call_params)
+        )
 
         if should_auto_execute:
             # Disable streaming for initial call when auto-executing tools
@@ -1688,12 +1732,43 @@ class LiteLLM_Proxy_MCP_Handler:
     _prepare_initial_call_params = prepare_initial_call_params
 
     @staticmethod
+    def round_cache_controls(params: Mapping[str, object]) -> Mapping[str, Mapping[str, object]]:
+        """A keyed request's rounds skip the response cache, so only the client's own call reads and writes its key."""
+        if params.get("cache_key") is None:
+            return MappingProxyType({})
+        caller_cache: Final = params.get("cache")
+        return MappingProxyType(
+            {
+                "cache": {
+                    **(_STR_OBJECT_MAPPING.validate_python(caller_cache) if isinstance(caller_cache, Mapping) else {}),
+                    "no-cache": True,
+                    "no-store": True,
+                }
+            }
+        )
+
+    @staticmethod
+    def gateway_round_params(params: Mapping[str, _V]) -> Mapping[str, _V | Mapping[str, object]]:
+        if params.get("cache_key") is None:
+            return params
+        return MappingProxyType(
+            {
+                **{key: value for key, value in params.items() if key != "cache_key"},
+                **LiteLLM_Proxy_MCP_Handler.round_cache_controls(params),
+            }
+        )
+
+    @staticmethod
     def prepare_follow_up_call_params(
         call_params: Mapping[str, object], original_stream_setting: bool
     ) -> _AresponsesOptions:
         """Prepare call parameters for the follow-up LLM call after tool execution."""
         return _AresponsesOptions(
-            **{key: value for key, value in call_params.items() if key not in ("stream", "tool_choice")},
+            **{
+                key: value
+                for key, value in LiteLLM_Proxy_MCP_Handler.gateway_round_params(call_params).items()
+                if key not in ("stream", "tool_choice")
+            },
             **allowed_tools_tool_choice_kept_on_follow_up(call_params.get("tool_choice")),
             stream=original_stream_setting,
         )

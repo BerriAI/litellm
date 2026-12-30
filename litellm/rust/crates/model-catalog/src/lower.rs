@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::num::NonZeroU64;
 
-use litellm_cost::call::{InferenceGeo, Speed};
+use litellm_cost::call::{CompletionWindow, InferenceGeo, Speed};
 use litellm_cost::money::{Multiplier, UnitPrice};
 use litellm_cost::price::{
     Adjustments, Band, BandEdge, Billing, CacheReadFallback, CacheReadMode, CacheTtl,
@@ -111,10 +111,13 @@ impl EntryWire {
 }
 
 fn tiers_price(wire: &EntryWire, meter: &Meter) -> bool {
-    wire.tier_rows
-        .iter()
-        .flatten()
-        .any(|row| row.range.is_some() && row.prices.iter().any(|price| price.flat.meter == *meter))
+    wire.tier_rows.iter().flatten().any(|row| {
+        row.range.is_some()
+            && row
+                .prices
+                .iter()
+                .any(|price| price.flat.meter == *meter && !price.flat.is_latency_optimized())
+    })
 }
 
 /// Whether Python ignores a flat price because the row has token tiers. A tier supplies input and
@@ -307,6 +310,14 @@ impl From<&EntryWire> for Adjustments {
                 (Uplift::Residency(Residency::Eu), wire.residency_uplift_eu),
                 (Uplift::Residency(Residency::Us), wire.residency_uplift_us),
                 (Uplift::FedrampEndpoint, wire.fedramp_uplift),
+                (
+                    Uplift::CompletionWindow(CompletionWindow::TwoHours),
+                    wire.completion_window_discount_2h.map(Multiplier::from),
+                ),
+                (
+                    Uplift::CompletionWindow(CompletionWindow::EightHours),
+                    wire.completion_window_discount_8h.map(Multiplier::from),
+                ),
             ]
             .into_iter()
             .filter_map(|(uplift, factor)| Some((uplift, factor?)))
@@ -760,6 +771,10 @@ mod tests {
         json!({"input_cost_per_token_batches": 1e-6}),
         Price { meter: TEXT_INPUT, channel: Channel::Batch, when: When::default() }
     )]
+    #[case::latency_optimized(
+        json!({"input_cost_per_token_latency_optimized": 1e-6}),
+        online(TEXT_INPUT, ServiceTier::LatencyOptimized, Band::Base)
+    )]
     #[case::first_token_tier_is_the_base_band(
         json!({"tiered_pricing": [{"range": [0.0, 256000.0], "input_cost_per_token": 1e-6}]}),
         online(TEXT_INPUT, ServiceTier::Standard, Band::Base)
@@ -1013,6 +1028,42 @@ mod tests {
                 (CACHE_WRITE, Standard, Band::Base, 1e-6),
                 (CACHE_WRITE, Standard, second, 3e-6),
             ]
+        );
+    }
+
+    #[rstest]
+    fn a_tier_that_prices_input_only_at_latency_optimized_keeps_the_flat_prices() {
+        use ServiceTier::Standard;
+
+        assert_eq!(
+            billed(json!({
+                "input_cost_per_token": 8e-7,
+                "output_cost_per_token": 3.2e-6,
+                "tiered_pricing": [{"range": [0, 256000], "input_cost_per_token_latency_optimized": 1e-6}]
+            })),
+            [
+                (TEXT_INPUT, Standard, Band::Base, 8e-7),
+                (TEXT_OUTPUT, Standard, Band::Base, 3.2e-6),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn a_tier_that_prices_output_only_at_latency_optimized_keeps_the_flat_output() {
+        use ServiceTier::Standard;
+
+        assert_eq!(
+            billed(json!({
+                "input_cost_per_token": 8e-7,
+                "output_cost_per_token": 3.2e-6,
+                "tiered_pricing": [
+                    {"range": [0, 256000], "input_cost_per_token": 1e-6, "output_cost_per_token_latency_optimized": 9e-6}
+                ]
+            }))
+            .into_iter()
+            .filter(|(meter, ..)| *meter == TEXT_OUTPUT)
+            .collect::<Vec<_>>(),
+            [(TEXT_OUTPUT, Standard, Band::Base, 3.2e-6)]
         );
     }
 
@@ -1295,6 +1346,31 @@ mod tests {
     }
 
     #[rstest]
+    fn a_registered_reasoning_map_naming_the_latency_tier_is_left_out_as_before_the_tier_existed() {
+        let Value::Object(fields) = json!({
+            "off_peak_pricing": {
+                "hours_utc": "01:00-02:00",
+                "input_cost_per_token": 1,
+                "output_cost_per_reasoning_token": 2,
+                "_registered_reasoning_by_tier": {"priority": 4, "latency_optimized": 9}
+            }
+        }) else {
+            panic!("entry must be an object")
+        };
+        let wire = EntryWire::read(&fields);
+
+        assert_eq!(wire.problems.len(), 1, "{:?}", wire.problems);
+        assert!(
+            wire.problems[0]
+                .path()
+                .ends_with("_registered_reasoning_by_tier")
+        );
+        let billed = billed_prices(&wire);
+        let rates = billed.for_prompt(1).off_peak().unwrap().rates();
+        assert!(rates.reasoning_by_tier.is_empty());
+    }
+
+    #[rstest]
     fn uplifts_are_adjustments_not_prices() {
         let wire = wire(json!({
             "regional_endpoint_uplift_multiplier": 1.1,
@@ -1322,6 +1398,24 @@ mod tests {
                 .get(&Uplift::FedrampEndpoint)
                 .map(Multiplier::get),
             Some(1.1)
+        );
+    }
+
+    #[rstest]
+    #[case::two_hours(CompletionWindow::TwoHours, Some(0.7))]
+    #[case::eight_hours_not_on_the_row(CompletionWindow::EightHours, None)]
+    fn a_completion_window_discount_is_an_adjustment_not_a_price(
+        #[case] window: CompletionWindow,
+        #[case] expected: Option<f64>,
+    ) {
+        let wire = wire(json!({"background_completion_window_discount_multiplier_2h": 0.7}));
+
+        assert_eq!(Prices::try_from(&wire).unwrap().iter().count(), 0);
+        assert_eq!(
+            Adjustments::from(&wire)
+                .get(&Uplift::CompletionWindow(window))
+                .map(Multiplier::get),
+            expected
         );
     }
 

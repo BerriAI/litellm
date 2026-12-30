@@ -2,7 +2,8 @@ import asyncio
 import copy
 import json
 import sys
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -47,7 +48,10 @@ from litellm.proxy.auth.auth_exception_handler import (
 )
 from litellm.proxy.auth.auth_utils import is_invalid_virtual_key_error
 from litellm.proxy.auth.model_access_denied import ModelAccessDeniedHTTPException
+from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded, bounded_db_lookup
+from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+from litellm.proxy.db.log_db_metrics import log_db_metrics
 from litellm.proxy.db.request_error_tracking import RequestErrorAccumulator
 from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 from litellm.proxy.utils import PrismaClient, dequeue_spend_logs
@@ -94,6 +98,51 @@ async def test_handle_authentication_error_db_unavailable_connectivity(db_error)
         )
         assert result.key_name == "failed-to-connect-to-db"
         assert result.token == "failed-to-connect-to-db"
+
+
+async def _timed_out_in_a_span() -> None:
+    async with db_span("_get_team_db_check", "LiteLLM_TeamTable"):
+        await bounded_db_lookup(asyncio.Event().wait(), name="team", deadline_seconds=0.01)
+
+
+@log_db_metrics
+async def _timed_out_in_a_decorated_read() -> None:
+    await bounded_db_lookup(asyncio.Event().wait(), name="user", deadline_seconds=0.01)
+
+
+async def _timed_out_again_after_a_swallowed_timeout() -> None:
+    with suppress(DBLookupDeadlineExceeded):
+        await _timed_out_in_a_decorated_read()
+    await _timed_out_in_a_decorated_read()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "read",
+    [
+        pytest.param(_timed_out_in_a_span, id="db_span"),
+        pytest.param(_timed_out_in_a_decorated_read, id="log_db_metrics"),
+        pytest.param(_timed_out_again_after_a_swallowed_timeout, id="second-read-of-one-request"),
+    ],
+)
+async def test_a_lookup_timeout_let_through_as_db_unavailable_is_counted_once_as_get_key_object(
+    read: Callable[[], Awaitable[None]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    failure_hook: Final = AsyncMock()
+    monkeypatch.setattr(proxy_server.proxy_logging_obj.service_logging_obj, "async_service_failure_hook", failure_hook)
+    monkeypatch.setattr(proxy_server, "general_settings", {"allow_requests_on_db_unavailable": True})
+    with pytest.raises(DBLookupDeadlineExceeded) as timed_out:
+        await read()
+
+    admitted: Final = await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
+        timed_out.value, MagicMock(), {}, "/test", None, "test-key"
+    )
+    await asyncio.sleep(0)
+
+    assert admitted.user_id == DB_UNAVAILABLE_FALLBACK_USER_ID
+    assert [event.kwargs["call_type"] for event in failure_hook.await_args_list] == ["get_key_object"]
 
 
 @pytest.mark.asyncio
@@ -1570,6 +1619,7 @@ def _denied_jwt_exception() -> ModelAccessDeniedHTTPException:
         "Allowed models=['internal-models']",
         status_code=status.HTTP_403_FORBIDDEN,
         detail=_DENIED_CLIENT_MESSAGE,
+        error_type=ProxyErrorTypes.key_model_access_denied,
     )
 
 
@@ -1609,18 +1659,19 @@ async def test_handle_authentication_error_keeps_internal_message_on_model_acces
     assert [r for r in caplog.records if r.levelname == "WARNING" and "internal-models" in r.getMessage()] == []
 
 
-def test_as_proxy_exception_keeps_jwt_scope_denial_message_shape():
+def test_as_proxy_exception_keeps_jwt_scope_denial_message_shape_and_types_it_as_a_model_denial():
     detail = {"error": _DENIED_CLIENT_MESSAGE}
     denial = ModelAccessDeniedHTTPException(
         internal_message="model=gpt-5.6 not allowed. Allowed_models=['internal-models']",
         status_code=status.HTTP_403_FORBIDDEN,
         detail=detail,
+        error_type=ProxyErrorTypes.key_model_access_denied,
     )
     plain = _as_proxy_exception(HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail))
 
     converted = _as_proxy_exception(denial)
 
-    assert converted.to_dict() == plain.to_dict()
+    assert converted.to_dict() == {**plain.to_dict(), "type": ProxyErrorTypes.key_model_access_denied}
     assert converted.internal_message == denial.internal_message
 
 

@@ -260,6 +260,9 @@ async fn run_on(
 
 const SEARCH_COUNTER_TOTAL_AFTER: f64 = 6.0;
 
+/// A tag the proxy finds was created after the request finished.
+const TAG_CREATED_LATER: &str = "created-later";
+
 /// The proxy's answer to a host call, with nothing cached or stored.
 fn host_response(call: &str, request: &Json, chains: bool) -> Json {
     match call {
@@ -271,6 +274,9 @@ fn host_response(call: &str, request: &Json, chains: bool) -> Json {
             "committed_tracked": [],
             "customer_entities": [],
             "chains_through_db": chains,
+            "counted_tags": request["tags"].as_array().map(|tags| {
+                tags.iter().filter(|tag| *tag != TAG_CREATED_LATER).collect::<Vec<_>>()
+            }),
         }),
         "increment_search_free_tier" => json!(SEARCH_COUNTER_TOTAL_AFTER),
         "enrich_key_identity" => {
@@ -408,6 +414,34 @@ async fn a_priced_success_queues_one_ledger_row_under_the_typed_request_id(golde
         json!(0.25)
     );
     assert_eq!(harness.wakes.load(Ordering::Relaxed), 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_tag_created_after_the_request_finished_is_not_charged(golden: (Json, Json)) {
+    let (config, mut row) = golden;
+    row["standard_logging_object"]["request_tags"] = json!(["created-earlier", TAG_CREATED_LATER]);
+    let harness = harness(Store::default());
+
+    run(
+        &harness,
+        input(
+            Hook::AttemptEnded,
+            success(&config, row),
+            priced(0.25),
+            None,
+        ),
+        false,
+    )
+    .await;
+
+    assert_eq!(
+        (
+            counter(&harness, "spend:tag:created-earlier"),
+            counter(&harness, "spend:tag:created-later"),
+        ),
+        (Some(0.25), None)
+    );
 }
 
 #[rstest]

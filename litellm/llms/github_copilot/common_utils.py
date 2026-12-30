@@ -3,7 +3,9 @@ Constants for Copilot integration
 """
 
 import os
+import re
 from collections.abc import Mapping, MutableMapping
+from functools import lru_cache
 from types import MappingProxyType
 from typing import Final
 from uuid import uuid4
@@ -11,6 +13,7 @@ from uuid import uuid4
 import httpx
 from openai import Omit
 
+from litellm._logging import verbose_logger
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 
 # Constants
@@ -20,6 +23,7 @@ USER_AGENT: Final = f"GitHubCopilotChat/{COPILOT_VERSION}"
 API_VERSION: Final = "2025-04-01"
 DEFAULT_GITHUB_COPILOT_API_BASE: Final = "https://api.githubcopilot.com"
 DEFAULT_GITHUB_CLIENT_ID: Final = "Iv1.b507a08c87ecfe98"
+_API_VERSION_PATTERN: Final = re.compile(r"\d{4}-\d{2}-\d{2}")
 VSCODE_CHAT_INTEGRATION_ID: Final = "vscode-chat"
 COPILOT_CLI_INTEGRATION_ID: Final = "copilot-developer-cli"
 # Families VS Code's Copilot client forwards to Copilot (microsoft/vscode anthropicBetas.ts and chatEndpoint.ts),
@@ -92,11 +96,28 @@ def copilot_integration_id() -> str:
     return COPILOT_CLI_INTEGRATION_ID
 
 
-def _client_header(configured: str | None, default: str) -> str | None:
-    """An unset variable keeps the default, and an empty or whitespace-only one leaves the header out."""
+def _is_sendable_api_version(value: str) -> bool:
+    """Copilot rejects versions older than the one these requests are built for with 400 invalid apiVersion."""
+    return _API_VERSION_PATTERN.fullmatch(value) is not None and value >= API_VERSION
+
+
+@lru_cache(maxsize=64)
+def _client_header(variable: str, configured: str | None, default: str) -> str | None:
+    """Unset keeps the default, empty or whitespace-only leaves the header out, and an unusable value falls back."""
     if configured is None:
         return default
-    return configured.strip() or None
+    value: Final = configured.strip()
+    if not value:
+        return None
+    sendable: Final = value.isascii() and value.isprintable()
+    if sendable and (variable != "GITHUB_COPILOT_API_VERSION" or _is_sendable_api_version(value)):
+        return value
+    verbose_logger.warning("Ignoring %s=%r, which Copilot cannot accept. Sending %s instead", variable, value, default)
+    return default
+
+
+def _configured_client_header(variable: str, default: str) -> str | None:
+    return _client_header(variable, os.getenv(variable), default)
 
 
 def get_copilot_default_headers(
@@ -106,19 +127,19 @@ def get_copilot_default_headers(
     client_headers: Final = (
         (
             "copilot-integration-id",
-            _client_header(os.getenv("GITHUB_COPILOT_INTEGRATION_ID"), copilot_integration_id()),
+            _configured_client_header("GITHUB_COPILOT_INTEGRATION_ID", copilot_integration_id()),
         ),
-        ("editor-version", _client_header(os.getenv("GITHUB_COPILOT_EDITOR_VERSION"), "vscode/1.95.0")),
+        ("editor-version", _configured_client_header("GITHUB_COPILOT_EDITOR_VERSION", "vscode/1.95.0")),
         (
             "editor-plugin-version",
-            _client_header(os.getenv("GITHUB_COPILOT_EDITOR_PLUGIN_VERSION"), EDITOR_PLUGIN_VERSION),
+            _configured_client_header("GITHUB_COPILOT_EDITOR_PLUGIN_VERSION", EDITOR_PLUGIN_VERSION),
         ),
-        ("user-agent", _client_header(os.getenv("GITHUB_COPILOT_USER_AGENT"), USER_AGENT)),
-        ("openai-intent", _client_header(os.getenv("GITHUB_COPILOT_OPENAI_INTENT"), "conversation-panel")),
-        ("x-github-api-version", _client_header(os.getenv("GITHUB_COPILOT_API_VERSION"), API_VERSION)),
+        ("user-agent", _configured_client_header("GITHUB_COPILOT_USER_AGENT", USER_AGENT)),
+        ("openai-intent", _configured_client_header("GITHUB_COPILOT_OPENAI_INTENT", "conversation-panel")),
+        ("x-github-api-version", _configured_client_header("GITHUB_COPILOT_API_VERSION", API_VERSION)),
         (
             "x-vscode-user-agent-library-version",
-            _client_header(os.getenv("GITHUB_COPILOT_USER_AGENT_LIBRARY_VERSION"), "electron-fetch"),
+            _configured_client_header("GITHUB_COPILOT_USER_AGENT_LIBRARY_VERSION", "electron-fetch"),
         ),
     )
     return {
