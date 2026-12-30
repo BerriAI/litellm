@@ -490,5 +490,15 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "abliteratedai": {
+    "base_url": "https://api.abliteratedai.io/v1",
+    "api_key_env": "ABLITERATEDAI_API_KEY",
+    "api_base_env": "ABLITERATEDAI_API_BASE",
+    "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"],
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_vision": true
+    }
   }
 }
