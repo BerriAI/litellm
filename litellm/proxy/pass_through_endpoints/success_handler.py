@@ -500,7 +500,7 @@ class PassThroughEndpointLogging:
     ) -> None:
         deleted: Final = deleted_agents_automation_call(url_route, custom_llm_provider, httpx_response)
         if deleted is not None:
-            await self._write_without_holding_the_response(self.agents_automation_creators.retire(deleted))
+            _ = self._write_in_background(self.agents_automation_creators.retire(deleted))
             return
         created: Final = created_agents_automation(url_route, custom_llm_provider, httpx_response, response_body)
         changed: Final = changed_agents_automation(url_route, custom_llm_provider, httpx_response, response_body)
@@ -513,10 +513,14 @@ class PassThroughEndpointLogging:
             )
         )
 
-    async def _write_without_holding_the_response(self, write: Coroutine[object, object, None]) -> None:
+    def _write_in_background(self, write: Coroutine[object, object, None]) -> "asyncio.Task[None]":
         task: Final = asyncio.create_task(write)
         self._background_writes.add(task)
         task.add_done_callback(self._background_writes.discard)
+        return task
+
+    async def _write_without_holding_the_response(self, write: Coroutine[object, object, None]) -> None:
+        task: Final = self._write_in_background(write)
         try:
             await asyncio.wait_for(asyncio.shield(task), timeout=self._record_wait_seconds)
         except asyncio.TimeoutError:

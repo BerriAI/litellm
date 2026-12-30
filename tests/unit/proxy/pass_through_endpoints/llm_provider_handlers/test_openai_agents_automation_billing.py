@@ -825,7 +825,9 @@ async def test_an_automation_deleted_through_the_proxy_stops_being_swept_at_once
         {"id": AUTOMATION_ID, "object": "agent.automation.deleted", "deleted": True},
         method="DELETE",
     )
+    await proxy.sweep(at=SWEEP_TIME + timedelta(minutes=2)).sweep()
 
+    assert not [url for url in proxy.api.urls if "/invocations" in url]
     assert proxy.creators.rows == {}
 
 
@@ -2096,6 +2098,37 @@ async def test_a_run_claim_that_lands_after_the_database_limit_is_released_and_b
     await proxy.sweep(at=SWEEP_TIME + timedelta(minutes=2)).sweep()
 
     assert list(await proxy.billed()) == ["ainv_new_1"]
+
+
+class _SlowDeleteCreatorTable(_CreatorTable):
+    def __init__(self) -> None:
+        super().__init__()
+        self.answer: Final = asyncio.Event()
+
+    async def delete_many(self, *, where: Mapping[str, str]) -> int:
+        await self.answer.wait()
+        return await super().delete_many(where=where)
+
+
+@pytest.mark.asyncio
+async def test_a_delete_answers_without_waiting_for_its_creator_record_to_be_forgotten(local_model_cost_map: None):
+    creators: Final = _SlowDeleteCreatorTable()
+    proxy: Final = _proxy(_AgentsApi({}), creators=creators)
+    await _create_automation(proxy)
+
+    await asyncio.wait_for(
+        _relay(
+            proxy,
+            f"{AUTOMATIONS_URL}/{AUTOMATION_ID}",
+            {},
+            {"id": AUTOMATION_ID, "object": "agent.automation.deleted", "deleted": True},
+            method="DELETE",
+        ),
+        timeout=1,
+    )
+    creators.answer.set()
+
+    await _until(lambda: AUTOMATION_ID not in creators.rows)
 
 
 class _FailingFirstUpdateCreatorTable(_CreatorTable):
