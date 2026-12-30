@@ -13,6 +13,8 @@ vi.mock("@/components/networking", () => ({
   createAgentCall: vi.fn(),
   getProxyBaseUrl: () => "http://admin.test:4000/",
   getGatewayBaseUrl: () => "http://gw.test:4000/",
+  isGatewayPinnedByControlPlane: () => false,
+  getUiSettings: vi.fn(async () => ({ values: {} })),
   getAgentCreateMetadata: vi.fn(),
   getAgentsList: vi.fn(),
   keyCreateForAgentCall: vi.fn(),

@@ -1,11 +1,16 @@
-import React, { useState } from "react";
+import React, { useId, useState } from "react";
 import { CopyToClipboard } from "react-copy-to-clipboard";
 import { ChevronDown, ChevronUp } from "lucide-react";
 import { Trans, useTranslation } from "react-i18next";
 import anthropicLogo from "../../../public/assets/logos/anthropic.svg";
 import openaiLogo from "../../../public/assets/logos/openai_small.svg";
-import { getGatewayBaseUrl } from "@/components/networking";
+import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
+import { getGatewayBaseUrl, isGatewayPinnedByControlPlane } from "@/components/networking";
 import { Button } from "@/components/ui/button";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Skeleton } from "@/components/ui/skeleton";
+import { parseGatewayUrls, selectedGatewayUrlIndex, type GatewayUrl } from "@/lib/gatewayUrls";
 import { toast } from "@/lib/toast";
 import { productNames } from "@/i18n/untranslated/productNames";
 
@@ -47,7 +52,16 @@ const CreatedKeyDisplay: React.FC<CreatedKeyDisplayProps> = ({ apiKey }) => {
   const [copied, setCopied] = useState(false);
   const [instructionsCopied, setInstructionsCopied] = useState(false);
   const [showInstructions, setShowInstructions] = useState(false);
-  const baseUrl = getGatewayBaseUrl().replace(/\/+$/, "");
+  const [pickedGateway, setPickedGateway] = useState<GatewayUrl | null>(null);
+  const regionSelectId = useId();
+  const { data: uiSettings, isLoading, isFetched, failureCount } = useUISettings();
+  const defaultBaseUrl = getGatewayBaseUrl().replace(/\/+$/, "");
+  const isPinned = isGatewayPinnedByControlPlane();
+  const isFirstAttempt = !isFetched && failureCount === 0;
+  const isGatewayPending = isLoading && isFirstAttempt && !isPinned;
+  const gatewayUrls = isPinned ? [] : parseGatewayUrls(uiSettings?.values);
+  const selectedIndex = selectedGatewayUrlIndex(gatewayUrls, pickedGateway, defaultBaseUrl);
+  const baseUrl = gatewayUrls[selectedIndex]?.url ?? defaultBaseUrl;
   const instructions = buildAgentInstructions(baseUrl, apiKey);
 
   const handleCopy = () => {
@@ -79,14 +93,42 @@ const CreatedKeyDisplay: React.FC<CreatedKeyDisplayProps> = ({ apiKey }) => {
         </Button>
       </CopyToClipboard>
 
+      {gatewayUrls.length > 0 && (
+        <div className="mt-4">
+          <Label htmlFor={regionSelectId} className="mb-1 font-normal text-muted-foreground">
+            {t("shared.createdKeyDisplay.region")}
+          </Label>
+          <Select
+            value={selectedIndex}
+            items={gatewayUrls.map((gateway, index) => ({ value: index, label: gateway.name }))}
+            onValueChange={(index) => setPickedGateway(index === null ? null : gatewayUrls[index])}
+          >
+            <SelectTrigger id={regionSelectId} className="w-full">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {gatewayUrls.map((gateway, index) => (
+                <SelectItem key={index} value={index}>
+                  {gateway.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+      )}
+
       <p className="text-sm text-muted-foreground mt-4 mb-1">{t("shared.createdKeyDisplay.gatewayUrl")}</p>
       <div className="bg-muted rounded-md p-2.5 mb-2.5 flex items-center justify-between gap-2">
-        <pre className="m-0 whitespace-normal break-words text-foreground">{baseUrl}</pre>
+        {isGatewayPending ? (
+          <Skeleton className="h-5 w-64" />
+        ) : (
+          <pre className="m-0 whitespace-normal break-words text-foreground">{baseUrl}</pre>
+        )}
         <CopyToClipboard
           text={baseUrl}
           onCopy={() => toast.success(t("shared.createdKeyDisplay.toasts.gatewayUrlCopied"))}
         >
-          <Button type="button" variant="outline" className="shrink-0">
+          <Button type="button" variant="outline" className="shrink-0" disabled={isGatewayPending}>
             {t("shared.createdKeyDisplay.copyUrl")}
           </Button>
         </CopyToClipboard>
@@ -111,7 +153,7 @@ const CreatedKeyDisplay: React.FC<CreatedKeyDisplayProps> = ({ apiKey }) => {
           </div>
           <div className="flex items-center gap-2">
             <CopyToClipboard text={instructions} onCopy={handleCopyInstructions}>
-              <Button type="button">
+              <Button type="button" disabled={isGatewayPending}>
                 {instructionsCopied
                   ? t("shared.createdKeyDisplay.copied")
                   : t("shared.createdKeyDisplay.copyInstructions")}
@@ -120,6 +162,7 @@ const CreatedKeyDisplay: React.FC<CreatedKeyDisplayProps> = ({ apiKey }) => {
             <Button
               type="button"
               variant="outline"
+              disabled={isGatewayPending}
               aria-expanded={showInstructions}
               onClick={() => setShowInstructions((expanded) => !expanded)}
             >

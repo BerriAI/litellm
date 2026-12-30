@@ -1,4 +1,5 @@
 import os
+import uuid
 from typing import Final
 from unittest.mock import MagicMock, patch
 
@@ -81,6 +82,13 @@ def test_ui_discovery_endpoints_with_proxy_base_url_when_set():
     ("gateway_url", "expected_gateway_url"),
     [
         ("https://gw.example.com/", "https://gw.example.com"),
+        ("https://us.example.com,https://eu.example.com", None),
+        ("https://us.example.com, https://eu.example.com", None),
+        ("https://us.example.com/v1,HTTPS://eu.example.com/v1", None),
+        ("https://us.example.com,eu.example.com", None),
+        ("  https://us.example.com,eu.example.com", None),
+        ("us.example.com,eu.example.com", None),
+        ("https://us.example.com,", None),
         ("  ", None),
         (None, None),
     ],
@@ -110,6 +118,63 @@ def test_ui_discovery_endpoints_normalizes_gateway_base_url(
     assert response.status_code == 200
     assert response.json()["proxy_base_url"] == "https://proxy.example.com"
     assert response.json()["gateway_base_url"] == expected_gateway_url
+
+
+@pytest.mark.parametrize("path", ["/a,b", "/v1,eu/v1"])
+def test_gateway_url_with_a_comma_in_its_path_is_served_without_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, path: str
+) -> None:
+    app: Final[FastAPI] = FastAPI()
+    app.include_router(router)
+    client: Final[TestClient] = TestClient(app)
+    gateway_url: Final = f"https://{uuid.uuid4().hex}.example.com{path}"
+    monkeypatch.setenv("LITELLM_GATEWAY_URL", gateway_url)
+
+    with caplog.at_level("WARNING", logger="LiteLLM Proxy"):
+        response: Final = client.get("/.well-known/litellm-ui-config")
+
+    assert response.json()["gateway_base_url"] == gateway_url
+    assert "LITELLM_GATEWAY_URL" not in caplog.text
+
+
+def test_comma_joined_gateway_url_logs_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    app: Final[FastAPI] = FastAPI()
+    app.include_router(router)
+    client: Final[TestClient] = TestClient(app)
+
+    monkeypatch.setenv("LITELLM_GATEWAY_URL", "https://gw.example.com")
+    with caplog.at_level("WARNING", logger="LiteLLM Proxy"):
+        client.get("/.well-known/litellm-ui-config")
+        assert "LITELLM_GATEWAY_URL" not in caplog.text
+
+        monkeypatch.setenv("LITELLM_GATEWAY_URL", f"https://{uuid.uuid4().hex}.example.com,https://eu.example.com")
+        client.get("/.well-known/litellm-ui-config")
+
+    assert "Ignoring LITELLM_GATEWAY_URL" in caplog.text
+
+
+def test_comma_joined_gateway_url_is_ignored_on_every_request_but_logged_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    app: Final[FastAPI] = FastAPI()
+    app.include_router(router)
+    client: Final[TestClient] = TestClient(app)
+    monkeypatch.setenv("LITELLM_GATEWAY_URL", f"https://{uuid.uuid4().hex}.example.com,https://eu.example.com")
+
+    with caplog.at_level("WARNING", logger="LiteLLM Proxy"):
+        responses: Final = tuple(
+            client.get(path)
+            for path in (
+                "/.well-known/litellm-ui-config",
+                "/litellm/.well-known/litellm-ui-config",
+                "/.well-known/litellm-ui-config",
+            )
+        )
+
+    assert [response.json()["gateway_base_url"] for response in responses] == [None, None, None]
+    assert sum("Ignoring LITELLM_GATEWAY_URL" in record.getMessage() for record in caplog.records) == 1
 
 
 def test_ui_discovery_endpoints_with_sso_configured_and_auto_redirect_enabled():

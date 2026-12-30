@@ -6471,6 +6471,23 @@
       "save": "保存页面可见性设置",
       "reset": "恢复默认（所有页面）"
     },
+    "gatewayUrls": {
+      "title": "网关 URL",
+      "description": "用户创建密钥后可选择的各区域网关 URL。所选 URL 会显示为网关 URL，并用于智能体指令。此选择不会将密钥限制在该区域。列表留空时显示单个默认网关 URL。",
+      "name": "名称",
+      "url": "URL",
+      "add": "添加网关 URL",
+      "remove": "移除网关 URL {{position}}",
+      "saving": "保存中...",
+      "save": "保存",
+      "errors": {
+        "nameRequired": "请输入名称",
+        "urlInvalid": "请输入一个 http 或 https URL，不得包含凭据、查询参数或片段"
+      },
+      "toasts": {
+        "updated": "网关 URL 已成功更新"
+      }
+    },
     "teamAdminEditableFields": {
       "title": "团队管理员可编辑的字段",
       "enabledCount_one": "已启用 {{count}} 个字段",
@@ -10159,6 +10176,7 @@
       "virtualKey": "虚拟密钥：",
       "copied": "已复制！",
       "copyVirtualKey": "复制虚拟密钥",
+      "region": "区域：",
       "gatewayUrl": "网关 URL：",
       "copyUrl": "复制 URL",
       "agentInstructions": "智能体指令",
