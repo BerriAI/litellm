@@ -18,7 +18,6 @@ from integration._support.client import Gateway, Scenario, eventually
 from integration._support.database import read_rows, write_rows
 from integration._support.mcp_roles import (
     ADMIN_ONLY,
-    ROLES_ON,
     holder,
     person,
     saved_server,
@@ -26,20 +25,21 @@ from integration._support.mcp_roles import (
     two_role_proxies,
 )
 from integration._support.process import OwnedState, owned_proxy
+from integration._support.roles import roles_on
 
 CREATE: Final = "mcp.server.create"
 CONNECTION: Final = "mcp.server.connection.update"
 LIMITS: Final = "mcp.server.limits.update"
 DELETE: Final = "mcp.server.delete"
-TOOLSETS: Final = ("mcp.toolset.read", "mcp.toolset.write")
-REVIEW: Final = ("mcp.submission.read", "mcp.submission.decide")
+TOOLSETS: Final = ("mcp.toolset.read", "mcp.toolset.create", "mcp.toolset.update", "mcp.toolset.delete")
+REVIEW: Final = ("mcp.submission.read", "mcp.submission.approve")
 CHANGED_MEANWHILE: Final = "This server changed while you were editing it. Reload it and try again."
 CHANGED_SUBMISSION: Final = "This submission was changed or decided already. Reload it and try again."
 STATIC: Final = {"id": "build", "auth_type": "bearer_token"}
 MACHINE: Final = {"id": "robot", "auth_type": "oauth2", "oauth2_flow": "client_credentials", "client_id": "stub"}
-ADMINS_SET_ACCOUNTS: Final = {"detail": {"error": "Only a proxy admin can set additional_auth."}}
+ADMINS_SET_ACCOUNTS: Final = {"detail": {"error": "Only a proxy admin can set auth_profiles."}}
 ADMINS_CHANGE_ACCOUNTS: Final = {
-    "detail": {"error": "Only a proxy admin can change additional_auth. No role includes it."}
+    "detail": {"error": "Only a proxy admin can change auth_profiles. No role includes it."}
 }
 SENT_SETS: Final = {
     "static": [{**STATIC, "authentication_token": "stub"}],
@@ -267,14 +267,16 @@ def test_a_role_adds_no_tool_of_a_config_server_with_accounts(
     }
     account: Final = {**MACHINE, "client_secret": "stub-secret", "token_url": "https://issuer.invalid/token"}
     servers: Final = {
-        "with_account": {**signs_in_people, "server_id": "with-account", "additional_auth": [account]},
+        "with_account": {**signs_in_people, "server_id": "with-account", "auth_profiles": [account]},
         "without_account": {**signs_in_people, "server_id": "without-account"},
     }
     defaults: Final = yaml.safe_load((Path(__file__).parents[1] / "proxy_config.yaml").read_text())
     config: Final = tmp_path / "config.yaml"
     config.write_text(yaml.safe_dump({**defaults, "mcp_servers": servers}))
 
-    with owned_proxy(session_gateway, tmp_path, ROLES_ON, config=config, state=OwnedState.SHARED_WITH_WORKER) as proxy:
+    with owned_proxy(
+        session_gateway, tmp_path, {}, config=roles_on(tmp_path, config), state=OwnedState.SHARED_WITH_WORKER
+    ) as proxy:
         key: Final = holder(scenario, *TOOLSETS)
         refused: Final = _add_to_toolset(proxy, scenario, key, "with-account")
         allowed: Final = _add_to_toolset(proxy, scenario, key, "without-account")
@@ -304,12 +306,12 @@ def test_a_role_adds_a_server_only_without_accounts(
     key: Final = holder(scenario, CREATE, CONNECTION)
     body: Final = _new_server()
 
-    refused: Final = first.request("POST", "/v1/mcp/server", {**body, "additional_auth": SENT_SETS[sent]}, key=key)
+    refused: Final = first.request("POST", "/v1/mcp/server", {**body, "auth_profiles": SENT_SETS[sent]}, key=key)
     saved: Final = _remove_named(first, scenario, body["server_name"])
     added: Final = first.request("POST", "/v1/mcp/server", body, key=key)
     (server_id,) = _remove_named(first, scenario, body["server_name"])
     edited: Final = first.request(
-        "PUT", "/v1/mcp/server", {"server_id": server_id, "additional_auth": SENT_SETS[sent]}, key=key
+        "PUT", "/v1/mcp/server", {"server_id": server_id, "auth_profiles": SENT_SETS[sent]}, key=key
     )
 
     assert (refused.status_code, refused.json()) == (403, ADMINS_SET_ACCOUNTS), refused.text
@@ -323,7 +325,7 @@ def test_a_role_sends_no_accounts_to_an_import_or_a_test(
     path: str, scenario: Scenario, two_proxies: tuple[Gateway, Gateway]
 ) -> None:
     first, _ = two_proxies
-    server: Final = {**_new_server(), "additional_auth": SENT_SETS["static"]}
+    server: Final = {**_new_server(), "auth_profiles": SENT_SETS["static"]}
     body: Final = {"mcpServers": {server["server_name"]: server}} if path.endswith("import") else server
 
     refused: Final = first.request("POST", path, body, key=holder(scenario, CREATE))

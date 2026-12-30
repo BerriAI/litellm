@@ -66,6 +66,8 @@ _MAX_CUSTOM_VOCABULARY_CHARACTERS: Final = 10_000
 # Past this length Vertex drops passages from the transcript, or repeats itself until it runs out
 # of output, more often once customVocabulary is set, and its reply does not say so.
 _MAX_CUSTOM_VOCABULARY_AUDIO_SECONDS: Final = 30 * 60
+# An encoder pads a recording cut at the limit by a few frames, so an MP3 of it measures slightly over.
+_ENCODER_PADDING_SECONDS: Final = 1
 
 
 class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexBase):
@@ -283,7 +285,8 @@ def _keywords_for_audio(keywords: object, audio: bytes) -> object:
     if not _custom_vocabulary(keywords):
         return None
     duration: Final = audio_bytes_duration_seconds(audio)
-    return None if duration is not None and duration > _MAX_CUSTOM_VOCABULARY_AUDIO_SECONDS else keywords
+    longest_with_keywords: Final = _MAX_CUSTOM_VOCABULARY_AUDIO_SECONDS + _ENCODER_PADDING_SECONDS
+    return None if duration is not None and duration > longest_with_keywords else keywords
 
 
 def _audio_transcription_config(

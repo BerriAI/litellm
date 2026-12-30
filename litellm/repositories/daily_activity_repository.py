@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, StrictStr, TypeAdapter, ValidationEr
 from typing_extensions import assert_never
 
 from litellm import constants
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.constants import UNKNOWN_MODEL_SPEND_LOG_MODEL
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker, redact_credentials_in_payload
 from litellm.repositories.chunked_in import find_many_in
@@ -391,7 +391,7 @@ class DailyActivityRepository:
         from litellm.proxy.db.prisma_query_span import sql_relation
 
         first_line: Final = query.sql.lstrip().splitlines()[0].lstrip("(").strip()
-        verbose_proxy_logger.debug("DailyActivityRepository query: %s", first_line)
+        verbose_db_logger.debug("DailyActivityRepository query: %s", first_line)
         async with db_span("daily_activity_query", sql_relation(query.sql)):
             result: Sequence[Mapping[str, object]] | None = await self._prisma_client.db.query_raw(
                 query.sql, *query.params
@@ -401,7 +401,13 @@ class DailyActivityRepository:
         return tuple(result)
 
     async def report_snapshot(
-        self, scope: DailyActivityScope, *, api_key_limit: int, include_entity_breakdown: bool, include_guardrails: bool
+        self,
+        scope: DailyActivityScope,
+        *,
+        api_key_limit: int,
+        entity_limit: int | None = None,
+        include_entity_breakdown: bool,
+        include_guardrails: bool,
     ) -> DailyReportSnapshot:
         from prisma.errors import PrismaError
 
@@ -421,7 +427,7 @@ class DailyActivityRepository:
             entities: Final = (
                 await _pack_rollups(
                     transaction,
-                    build_entity_rollup_sql(scope, api_key_limit=api_key_limit),
+                    build_entity_rollup_sql(scope, api_key_limit=api_key_limit, entity_limit=entity_limit),
                     _ENTITY_ADAPTER,
                     with_entity_ids=True,
                 )
@@ -444,7 +450,7 @@ class DailyActivityRepository:
                     raise
                 async with db_span("daily_activity_transaction", None):
                     await transaction.execute_raw("ROLLBACK TO SAVEPOINT optional_guardrails")
-                verbose_proxy_logger.warning("Returning daily activity without its guardrail breakdown: %s", exc)
+                verbose_db_logger.warning("Returning daily activity without its guardrail breakdown: %s", exc)
                 return DailyReportSnapshot(groups, entities, None)
 
     async def aggregated(
@@ -453,11 +459,14 @@ class DailyActivityRepository:
         *,
         include_entity_breakdown: bool,
         api_key_limit: int,
+        entity_limit: int | None = None,
         page_dates: tuple[str, str] | None = None,
     ) -> AggregatedRows:
         grouping_query: Final = build_aggregated_sql(scope, api_key_limit=api_key_limit, page_dates=page_dates)
         entity_query: Final = (
-            build_entity_rollup_sql(scope, api_key_limit=api_key_limit, page_dates=page_dates)
+            build_entity_rollup_sql(
+                scope, api_key_limit=api_key_limit, entity_limit=entity_limit, page_dates=page_dates
+            )
             if include_entity_breakdown
             else None
         )
@@ -569,7 +578,7 @@ class DailyActivityRepository:
         try:
             return await find_many_in(self._prisma_client.db.litellm_deletedverificationtoken, "token", values)
         except Exception as exc:
-            verbose_proxy_logger.warning("Could not read deleted verification token metadata: %s", exc)
+            verbose_db_logger.warning("Could not read deleted verification token metadata: %s", exc)
             return ()
 
     async def key_metadata(
