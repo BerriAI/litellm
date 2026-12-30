@@ -3693,13 +3693,14 @@ async def prepare_key_update_data(
             prisma_client=prisma_client,
             llm_router=llm_router,
         )
-    reject_unsafe_router_settings_fallbacks(
-        data.router_settings,
-        actor=user_api_key_dict,
-        team_id=data.team_id if "team_id" in data.model_fields_set else existing_key_row.team_id,
-        general_settings=_general_settings(),
-        llm_router=llm_router,
-    )
+    if data.router_settings is not None:
+        reject_unsafe_router_settings_fallbacks(
+            data.router_settings,
+            actor=user_api_key_dict,
+            team_id=data.team_id if "team_id" in data.model_fields_set else existing_key_row.team_id,
+            general_settings=_general_settings(),
+            llm_router=llm_router,
+        )
     excluded_fields: Final = (
         frozenset({LENS_ENABLED_METADATA_KEY, "allowed_ips"})
         if data.allowed_ips is None
