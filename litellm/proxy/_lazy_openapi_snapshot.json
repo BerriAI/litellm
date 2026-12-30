@@ -15626,7 +15626,7 @@
       },
       "/extraction": {
         "post": {
-          "description": "Read a `state` text and up to 4 images and get one typed answer per named field in `fields`.\n\nField types are `text`, `number`, `date`, `time`, `datetime`, `duration`, `list` (set `items`), `estimate`\n(set `min` and `max`) and `forecast` (set `min`, `max` and `horizon`). Each answer carries its `value`, which is\nnull when the input does not determine it, plus `confidence`, `p_null`, text `span`s into the state and, for\nestimates, `mean`, `median`, `p10` and `p90`. Images are data URLs or `{content_type, base64}` objects, remote\nURLs are not accepted. An unknown field type, a field name that is not 1 to 64 letters, digits, `_`, `.` or `-`\nstarting with a letter or `_`, a remote image URL or more than 4 images is rejected with a 400 before any\nprovider is called. Any other top-level key, `stream: true` and OpenAI generation settings such as `temperature`\nincluded, is rejected with a 400 naming it unless `drop_params` or the deployment's `additional_drop_params`\ndrops it. Settings inside `fields` and `options` go to the provider as sent, so a field missing a setting its\ntype needs or an empty `state` with no images comes back with the provider's own error. `model` is any\nextraction model in the proxy model list, such as Cloudflare Clairic. The request and the answers keep the\nprovider's format.",
+          "description": "Read a `state` text, up to 4 images and up to 4 PDF documents and get one typed answer per named field in `fields`.\n\nField types are `text`, `number`, `date`, `time`, `datetime`, `duration`, `list` (set `items`), `estimate`\n(set `min` and `max`) and `forecast` (set `min`, `max` and `horizon`). Each answer carries its `value`, which is\nnull when the input does not determine it, plus `confidence`, `p_null`, text `span`s into the state and, for\nestimates, `mean`, `median`, `p10` and `p90`. Images are data URLs or `{content_type, base64}` objects, remote\nURLs are not accepted. Documents are embedded PDFs as data URLs or `{content_type: 'application/pdf', base64}`\nobjects (up to 4, max 4 MiB each). An unknown field type, a field name that is not 1 to 64 letters, digits,\n`_`, `.` or `-` starting with a letter or `_`, a remote image URL, more than 4 images, or more than 4 documents\nis rejected with a 400 before any provider is called. Any other top-level key, `stream: true` and OpenAI\ngeneration settings such as `temperature` included, is rejected with a 400 naming it unless `drop_params`\nor the deployment's `additional_drop_params` drops it. Settings inside `fields` and `options` go to the provider\nas sent, so a field missing a setting its type needs or an empty `state` with no images or documents comes back\nwith the provider's own error. `model` is any extraction model in the proxy model list, such as Cloudflare\nClairic. The request and the answers keep the provider's format.",
           "operationId": "extraction_extraction_post",
           "requestBody": {
             "content": {
@@ -15661,6 +15661,51 @@
                 "schema": {
                   "additionalProperties": true,
                   "properties": {
+                    "documents": {
+                      "anyOf": [
+                        {
+                          "items": {
+                            "anyOf": [
+                              {
+                                "description": "PDF as a base64 data URL",
+                                "pattern": "^[Dd][Aa][Tt][Aa]:[Aa][Pp][Pp][Ll][Ii][Cc][Aa][Tt][Ii][Oo][Nn]/[Pp][Dd][Ff];[Bb][Aa][Ss][Ee]64,",
+                                "type": "string"
+                              },
+                              {
+                                "additionalProperties": true,
+                                "properties": {
+                                  "base64": {
+                                    "description": "Base64-encoded PDF bytes",
+                                    "title": "Base64",
+                                    "type": "string"
+                                  },
+                                  "content_type": {
+                                    "const": "application/pdf",
+                                    "description": "The document media type, application/pdf",
+                                    "title": "Content Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "content_type",
+                                  "base64"
+                                ],
+                                "title": "ExtractionBase64Document",
+                                "type": "object"
+                              }
+                            ]
+                          },
+                          "maxItems": 4,
+                          "type": "array"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "description": "Up to 4 embedded PDFs as data URLs or content_type plus base64, max 4 MiB each",
+                      "title": "Documents"
+                    },
                     "fields": {
                       "description": "Field name to typed field spec. Each name becomes a key in the answers",
                       "minProperties": 1,
@@ -15680,6 +15725,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "description": "Numbers, durations and number lists only, 0 to 6",
                               "title": "Decimals"
                             },
@@ -15695,6 +15741,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "description": "Forecast only, number of steps",
                               "title": "Horizon"
                             },
@@ -15707,6 +15754,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "description": "What the field should contain",
                               "title": "Instructions"
                             },
@@ -15719,6 +15767,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "description": "Numbers and durations only",
                               "title": "Integer"
                             },
@@ -15741,6 +15790,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "title": "Interval"
                             },
                             "items": {
@@ -15757,6 +15807,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "description": "Item type, required for list fields",
                               "title": "Items"
                             },
@@ -15775,6 +15826,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "description": "Estimate and forecast upper bound",
                               "title": "Max"
                             },
@@ -15793,6 +15845,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "description": "Estimate and forecast lower bound",
                               "title": "Min"
                             },
@@ -15808,6 +15861,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "description": "Probability of null above which the value is null",
                               "title": "Null Threshold"
                             },
@@ -15824,6 +15878,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "title": "Scale"
                             },
                             "step": {
@@ -15841,6 +15896,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "description": "Estimate grid step, or month or year",
                               "title": "Step"
                             },
@@ -15869,6 +15925,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "description": "Unit label. For durations, seconds through years",
                               "title": "Unit"
                             }
@@ -15922,6 +15979,7 @@
                           "type": "null"
                         }
                       ],
+                      "default": null,
                       "description": "Up to 4 images as data URLs or content_type plus base64, no remote URLs",
                       "title": "Images"
                     },
@@ -15944,6 +16002,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "description": "Add 99 percentiles to estimates",
                               "title": "Include Quantiles"
                             },
@@ -15956,6 +16015,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "description": "Return the text that spans index into",
                               "title": "Return State Text"
                             }
@@ -15966,7 +16026,8 @@
                         {
                           "type": "null"
                         }
-                      ]
+                      ],
+                      "default": null
                     },
                     "reference_date": {
                       "anyOf": [
@@ -15977,12 +16038,13 @@
                           "type": "null"
                         }
                       ],
+                      "default": null,
                       "description": "ISO date that anchors dates written without a year",
                       "title": "Reference Date"
                     },
                     "state": {
                       "default": "",
-                      "description": "The text to read. Must be non-empty unless images are sent. Text answers are spans of it",
+                      "description": "The text to read. Must be non-empty unless images or documents are sent. Text answers are spans of it",
                       "title": "State",
                       "type": "string"
                     }
@@ -17857,7 +17919,7 @@
       },
       "/v1/extraction": {
         "post": {
-          "description": "Read a `state` text and up to 4 images and get one typed answer per named field in `fields`.\n\nField types are `text`, `number`, `date`, `time`, `datetime`, `duration`, `list` (set `items`), `estimate`\n(set `min` and `max`) and `forecast` (set `min`, `max` and `horizon`). Each answer carries its `value`, which is\nnull when the input does not determine it, plus `confidence`, `p_null`, text `span`s into the state and, for\nestimates, `mean`, `median`, `p10` and `p90`. Images are data URLs or `{content_type, base64}` objects, remote\nURLs are not accepted. An unknown field type, a field name that is not 1 to 64 letters, digits, `_`, `.` or `-`\nstarting with a letter or `_`, a remote image URL or more than 4 images is rejected with a 400 before any\nprovider is called. Any other top-level key, `stream: true` and OpenAI generation settings such as `temperature`\nincluded, is rejected with a 400 naming it unless `drop_params` or the deployment's `additional_drop_params`\ndrops it. Settings inside `fields` and `options` go to the provider as sent, so a field missing a setting its\ntype needs or an empty `state` with no images comes back with the provider's own error. `model` is any\nextraction model in the proxy model list, such as Cloudflare Clairic. The request and the answers keep the\nprovider's format.",
+          "description": "Read a `state` text, up to 4 images and up to 4 PDF documents and get one typed answer per named field in `fields`.\n\nField types are `text`, `number`, `date`, `time`, `datetime`, `duration`, `list` (set `items`), `estimate`\n(set `min` and `max`) and `forecast` (set `min`, `max` and `horizon`). Each answer carries its `value`, which is\nnull when the input does not determine it, plus `confidence`, `p_null`, text `span`s into the state and, for\nestimates, `mean`, `median`, `p10` and `p90`. Images are data URLs or `{content_type, base64}` objects, remote\nURLs are not accepted. Documents are embedded PDFs as data URLs or `{content_type: 'application/pdf', base64}`\nobjects (up to 4, max 4 MiB each). An unknown field type, a field name that is not 1 to 64 letters, digits,\n`_`, `.` or `-` starting with a letter or `_`, a remote image URL, more than 4 images, or more than 4 documents\nis rejected with a 400 before any provider is called. Any other top-level key, `stream: true` and OpenAI\ngeneration settings such as `temperature` included, is rejected with a 400 naming it unless `drop_params`\nor the deployment's `additional_drop_params` drops it. Settings inside `fields` and `options` go to the provider\nas sent, so a field missing a setting its type needs or an empty `state` with no images or documents comes back\nwith the provider's own error. `model` is any extraction model in the proxy model list, such as Cloudflare\nClairic. The request and the answers keep the provider's format.",
           "operationId": "extraction_v1_extraction_post",
           "requestBody": {
             "content": {
@@ -17892,6 +17954,51 @@
                 "schema": {
                   "additionalProperties": true,
                   "properties": {
+                    "documents": {
+                      "anyOf": [
+                        {
+                          "items": {
+                            "anyOf": [
+                              {
+                                "description": "PDF as a base64 data URL",
+                                "pattern": "^[Dd][Aa][Tt][Aa]:[Aa][Pp][Pp][Ll][Ii][Cc][Aa][Tt][Ii][Oo][Nn]/[Pp][Dd][Ff];[Bb][Aa][Ss][Ee]64,",
+                                "type": "string"
+                              },
+                              {
+                                "additionalProperties": true,
+                                "properties": {
+                                  "base64": {
+                                    "description": "Base64-encoded PDF bytes",
+                                    "title": "Base64",
+                                    "type": "string"
+                                  },
+                                  "content_type": {
+                                    "const": "application/pdf",
+                                    "description": "The document media type, application/pdf",
+                                    "title": "Content Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "content_type",
+                                  "base64"
+                                ],
+                                "title": "ExtractionBase64Document",
+                                "type": "object"
+                              }
+                            ]
+                          },
+                          "maxItems": 4,
+                          "type": "array"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null,
+                      "description": "Up to 4 embedded PDFs as data URLs or content_type plus base64, max 4 MiB each",
+                      "title": "Documents"
+                    },
                     "fields": {
                       "description": "Field name to typed field spec. Each name becomes a key in the answers",
                       "minProperties": 1,
@@ -17911,6 +18018,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "description": "Numbers, durations and number lists only, 0 to 6",
                               "title": "Decimals"
                             },
@@ -17926,6 +18034,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "description": "Forecast only, number of steps",
                               "title": "Horizon"
                             },
@@ -17938,6 +18047,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "description": "What the field should contain",
                               "title": "Instructions"
                             },
@@ -17950,6 +18060,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "description": "Numbers and durations only",
                               "title": "Integer"
                             },
@@ -17972,6 +18083,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "title": "Interval"
                             },
                             "items": {
@@ -17988,6 +18100,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "description": "Item type, required for list fields",
                               "title": "Items"
                             },
@@ -18006,6 +18119,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "description": "Estimate and forecast upper bound",
                               "title": "Max"
                             },
@@ -18024,6 +18138,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "description": "Estimate and forecast lower bound",
                               "title": "Min"
                             },
@@ -18039,6 +18154,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "description": "Probability of null above which the value is null",
                               "title": "Null Threshold"
                             },
@@ -18055,6 +18171,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "title": "Scale"
                             },
                             "step": {
@@ -18072,6 +18189,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "description": "Estimate grid step, or month or year",
                               "title": "Step"
                             },
@@ -18100,6 +18218,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "description": "Unit label. For durations, seconds through years",
                               "title": "Unit"
                             }
@@ -18153,6 +18272,7 @@
                           "type": "null"
                         }
                       ],
+                      "default": null,
                       "description": "Up to 4 images as data URLs or content_type plus base64, no remote URLs",
                       "title": "Images"
                     },
@@ -18175,6 +18295,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "description": "Add 99 percentiles to estimates",
                               "title": "Include Quantiles"
                             },
@@ -18187,6 +18308,7 @@
                                   "type": "null"
                                 }
                               ],
+                              "default": null,
                               "description": "Return the text that spans index into",
                               "title": "Return State Text"
                             }
@@ -18197,7 +18319,8 @@
                         {
                           "type": "null"
                         }
-                      ]
+                      ],
+                      "default": null
                     },
                     "reference_date": {
                       "anyOf": [
@@ -18208,12 +18331,13 @@
                           "type": "null"
                         }
                       ],
+                      "default": null,
                       "description": "ISO date that anchors dates written without a year",
                       "title": "Reference Date"
                     },
                     "state": {
                       "default": "",
-                      "description": "The text to read. Must be non-empty unless images are sent. Text answers are spans of it",
+                      "description": "The text to read. Must be non-empty unless images or documents are sent. Text answers are spans of it",
                       "title": "State",
                       "type": "string"
                     }
