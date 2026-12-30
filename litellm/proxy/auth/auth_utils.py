@@ -46,7 +46,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     is_credential_string,
 )
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS, STORED_S3_BUCKET_PARAM
-from litellm.litellm_core_utils.core_helpers import prompt_management_callback_names
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, prompt_management_callback_names
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, reject_api_key_secret_reference
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
@@ -58,6 +58,10 @@ from litellm.litellm_core_utils.url_utils import (
 )
 from litellm.llms.azure.passthrough.transformation import AZURE_DEPLOYMENT_SEGMENT, azure_router_model_in_endpoint
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
+from litellm.llms.sap.credentials import (
+    credential_document_names_server_files,
+    reject_credential_document_naming_server_files,
+)
 from litellm.proxy._types import *
 from litellm.proxy.auth.route_checks import GEMINI_V1_ACTION_ROUTE, RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import (
@@ -1165,6 +1169,22 @@ def _is_credential_document(api_key: object) -> bool:
         return True
 
 
+def reject_non_admin_server_file_key(values: Mapping[str, object] | None, user_api_key_dict: UserAPIKeyAuth) -> None:
+    if values is None or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return
+    embedding_config: Final = as_str_mapping(values.get("litellm_embedding_config")) or {}
+    if any(credential_document_names_server_files(saved.get("api_key")) for saved in (values, embedding_config)):
+        raise ProxyException(
+            message=(
+                "Only proxy admins can save an api_key credential document that names certificate or key files on "
+                "the server. Put the PEM inline in the document's certificate and key fields instead."
+            ),
+            type=ProxyErrorTypes.auth_error.value,
+            code=status.HTTP_403_FORBIDDEN,
+            param="api_key",
+        )
+
+
 def reject_unopted_credential_document(api_key: object, general_settings: Mapping[str, object]) -> None:
     """A fallback may use a different provider, so a model group's permission cannot authorize a document."""
     if general_settings.get("allow_client_side_credentials") is not True and _is_credential_document(api_key):
@@ -1208,6 +1228,7 @@ def _check_banned_params(
             _reject_secret_references(body)
     if "api_key" in body:
         reject_unopted_credential_document(body["api_key"], general_settings)
+        reject_credential_document_naming_server_files(body["api_key"])
     for param in banned_params:
         if param not in body:
             continue
@@ -1635,6 +1656,7 @@ def is_request_body_safe(
             )
     for user_config_params in _user_config_litellm_params(request_body):
         reject_api_key_secret_reference(user_config_params)
+        reject_credential_document_naming_server_files(user_config_params.get("api_key"))
         _reject_user_config_secret_references(user_config_params)
     _reject_gigachat_auth_url_without_own_credential(request_body)
     return True

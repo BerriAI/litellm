@@ -115,6 +115,7 @@ from litellm.llms.anthropic.messages.utils import (
     MessagesKeyHashStamp,
     prompt_cache_key_from_user_id,
 )
+from litellm.llms.sap.credentials import reject_credential_document_naming_server_files
 from litellm.proxy._types import (
     STORED_CALLBACK_ENTRY,
     AddTeamCallback,
@@ -3696,6 +3697,7 @@ def refresh_proxy_server_request_body_snapshot(
 def _reject_unopted_credential_document(api_key: str, general_settings: Mapping[str, object] | None) -> None:
     try:
         reject_unopted_credential_document(api_key, general_settings or {})
+        reject_credential_document_naming_server_files(api_key)
     except ValueError as e:
         raise ProxyException(
             message=f"Authentication Error, {e}", type=ProxyErrorTypes.auth_error, param=None, code=401
