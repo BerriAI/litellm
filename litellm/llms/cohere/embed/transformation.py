@@ -48,9 +48,6 @@ _DECODED_JSON: Final = TypeAdapter(object)
 COHERE_DEFAULT_EMBED_URL: Final = "https://api.cohere.ai/v2/embed"
 _COHERE_ROUTE_SUFFIX: Final = re.compile(r"(?:/v\d+)?(?:/(?:chat|rerank))?/*$", re.IGNORECASE)
 _COHERE_V1_EMBED_PATH: Final = re.compile(r"/v1/embed/*$", re.IGNORECASE)
-_COHERE_EMBED_MODEL_WITHOUT_MIXED_INPUT: Final = re.compile(
-    r"embed-(?:(?:english|multilingual)(?:-light)?-)?v[23]\b", re.IGNORECASE
-)
 _COHERE_EMBED_MODEL_WITH_MIXED_INPUT: Final = re.compile(r"embed-v(?:[4-9]|[1-9]\d)", re.IGNORECASE)
 _MIXED_INPUT_FLAG: Final = "supports_embedding_mixed_input"
 _COHERE_IMAGE_TYPES: Final = frozenset(("png", "jpeg", "gif", "webp"))
@@ -200,9 +197,7 @@ def takes_mixed_input(model: str, custom_llm_provider: str) -> bool:
         return True
     if is_explicitly_disabled_factory(model, custom_llm_provider, _MIXED_INPUT_FLAG):
         return False
-    if custom_llm_provider == "sagemaker":
-        return _COHERE_EMBED_MODEL_WITH_MIXED_INPUT.search(model) is not None
-    return _COHERE_EMBED_MODEL_WITHOUT_MIXED_INPUT.search(model) is None
+    return _COHERE_EMBED_MODEL_WITH_MIXED_INPUT.search(model) is not None
 
 
 def _is_other_base64_data(item: object, is_image: bool) -> bool:

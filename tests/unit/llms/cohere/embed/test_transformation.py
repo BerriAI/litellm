@@ -653,6 +653,7 @@ async def test_cohere_embed_sends_an_image_data_uri_without_base64_as_text(
         "embed-english-v2.0",
         "Cohere-embed-v3-english",
         "Cohere-embed-v3-multilingual",
+        "my-embedder",
     ],
 )
 async def test_cohere_embed_v3_sends_a_mixed_image_and_text_list_by_its_last_item_like_before(

@@ -4,6 +4,7 @@ import json
 import asyncio
 import os
 import struct
+import urllib.parse
 import wave
 from datetime import datetime, timezone
 from typing import Final
@@ -3081,14 +3082,17 @@ def test_bedrock_cohere_drops_a_callers_own_inputs_field_like_before(
 
 
 
+_V3_INFERENCE_PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/my-v3-profile"
+
 @pytest.mark.parametrize(
     ("model_id", "mixed_input_flag", "expected_keys"),
     [
         ("cohere.embed-english-v3", None, {"texts", "input_type"}),
         ("cohere.embed-v4:0", None, {"inputs", "input_type"}),
         ("cohere.embed-v4:0", False, {"texts", "input_type"}),
+        (_V3_INFERENCE_PROFILE_ARN, None, {"texts", "input_type"}),
     ],
-    ids=["v3-model-id", "v4-model-id", "alias-flag-off"],
+    ids=["v3-model-id", "v4-model-id", "alias-flag-off", "inference-profile-arn"],
 )
 def test_bedrock_cohere_decides_mixed_input_by_model_id_unless_the_alias_sets_the_flag(
     respx_mock: respx.MockRouter,
@@ -3103,9 +3107,9 @@ def test_bedrock_cohere_decides_mixed_input_by_model_id_unless_the_alias_sets_th
             "bedrock/my-cohere-alias",
             {"litellm_provider": "bedrock", "mode": "embedding", "supports_embedding_mixed_input": mixed_input_flag},
         )
-    route: Final = respx_mock.post(f"https://bedrock-runtime.us-east-1.amazonaws.com/model/{model_id}/invoke").mock(
-        return_value=httpx.Response(200, json={"embeddings": [[0.1, 0.2], [0.3, 0.4]], "inputTextTokenCount": 10})
-    )
+    route: Final = respx_mock.post(
+        f"https://bedrock-runtime.us-east-1.amazonaws.com/model/{urllib.parse.quote(model_id, safe='')}/invoke"
+    ).mock(return_value=httpx.Response(200, json={"embeddings": [[0.1, 0.2], [0.3, 0.4]], "inputTextTokenCount": 10}))
 
     litellm.embedding(
         model="bedrock/my-cohere-alias",
