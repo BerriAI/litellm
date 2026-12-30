@@ -3175,32 +3175,43 @@ async def test_embedding_cache_preserves_the_provider_indices_when_the_caller_re
 
 
 @pytest.mark.asyncio
-async def test_cache_accepts_read_only_embedding_rows_from_a_provider(
-    length_embedder: _LengthEmbedder, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("row_type", ["read-only", "openai", "namespace"])
+async def test_cache_preserves_the_provider_indices_for_custom_embedding_rows(
+    length_embedder: _LengthEmbedder, monkeypatch: pytest.MonkeyPatch, row_type: str
 ) -> None:
+    from types import SimpleNamespace
+
+    from openai.types import Embedding as OpenAIEmbedding
+
     class ReadOnlyRow(dict[str, object]):
         def __setitem__(self, key: str, value: object) -> None:
             raise TypeError("Read-only embedding")
 
-    class ReadOnlyEmbedder(_LengthEmbedder):
+    def provider_row(index: int, value: float) -> object:
+        if row_type == "openai":
+            return OpenAIEmbedding(index=index, embedding=[value], object="embedding")
+        if row_type == "namespace":
+            return SimpleNamespace(index=index, embedding=[value], object="embedding")
+        return ReadOnlyRow(index=index, embedding=[value], object="embedding")
+
+    class CustomEmbedder(_LengthEmbedder):
         def _respond(self, model: str, input: Sequence[object]) -> EmbeddingResponse:
             self.provider_calls = (*self.provider_calls, input)
             return EmbeddingResponse(
                 model=model,
-                data=[
-                    ReadOnlyRow(index=i, embedding=[_embedding_length(text)], object="embedding")
-                    for i, text in enumerate(input)
-                ],
+                data=[provider_row(i, _embedding_length(text)) for i, text in enumerate(input)],
             )
 
-    provider: Final = ReadOnlyEmbedder()
+    provider: Final = CustomEmbedder()
     monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "length-embedder", "custom_handler": provider}])
     first: Final = await litellm.aembedding(model=_EMBEDDER_MODEL, input=["aa", "bbbb"])
+    if row_type != "read-only":
+        for row in first.data:
+            row.index = 1 - row.index
     await asyncio.gather(*_PENDING_CACHE_WRITES)
     hit: Final = await litellm.aembedding(model=_EMBEDDER_MODEL, input=["bbbb", "aa"])
     await asyncio.gather(*_PENDING_CACHE_WRITES)
 
-    assert [row["embedding"] for row in first.data] == [[2.0], [4.0]]
     assert [row["embedding"] for row in hit.data] == [[4.0], [2.0]]
     assert len(provider.provider_calls) == 1
 

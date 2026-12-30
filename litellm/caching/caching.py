@@ -55,7 +55,6 @@ from litellm.types.caching import CallerMessageCount
 from litellm.types.litellm_params import prompt_management_applied
 from litellm.types.semantic_cache import response_cache_policy_ttl, semantic_cache_policy
 from litellm.types.utils import (
-    Embedding,
     EmbeddingResponse,
     ModelResponse,
     RebuiltStreamLogprobs,
@@ -151,10 +150,13 @@ def embedding_row_positions(response: _SupportsEmbeddingData) -> Sequence[int]:
 
 
 def _row_for_write(row: object) -> object:
-    if isinstance(row, Embedding):
+    if isinstance(row, BaseModel):
         return row.model_copy()
     mapping: Final = as_str_mapping(row)
-    return dict(mapping) if mapping is not None else row
+    if mapping is not None:
+        return dict(mapping)
+    attributes: Final = as_str_mapping(getattr(row, "__dict__", None))
+    return dict(attributes) if attributes is not None else row
 
 
 def embedding_rows_for_write(result: _SupportsEmbeddingData) -> Sequence[object]:
