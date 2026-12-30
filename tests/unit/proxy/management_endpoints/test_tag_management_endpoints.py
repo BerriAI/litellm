@@ -1628,9 +1628,9 @@ async def test_get_tag_daily_activity_requires_database_connection():
 
 @pytest.mark.parametrize(
     ("query", "expected_take"),
-    [("", constants.USAGE_TOP_TAGS_DEFAULT), ("?limit=25", 25)],
+    [("", None), ("?limit=25", 25)],
 )
-def test_list_tags_caps_the_dynamic_tags_read_from_the_database(query: str, expected_take: int) -> None:
+def test_list_tags_caps_the_dynamic_tags_only_when_a_limit_is_passed(query: str, expected_take: int | None) -> None:
     from unittest.mock import AsyncMock, Mock
 
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth

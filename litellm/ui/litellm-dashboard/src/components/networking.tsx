@@ -86,6 +86,7 @@ export const getAutoRouterAssembledPromptCall = async (
 /**
  * Helper file for calls being made to proxy
  */
+import { USAGE_TOP_TAGS_LIMIT } from "@/lib/usageTagLimit";
 import i18n from "@/i18n/i18n";
 import { toast } from "@/lib/toast";
 import { clearTokenCookies, getCookie, storeLoginToken } from "@/utils/cookieUtils";
@@ -1470,6 +1471,7 @@ export const dailyActivityAggregatedCall = (
       query: dailyActivityQuery(entity, req, {
         page,
         api_key_limit: req.apiKeyLimit,
+        entity_limit: entity === "tag" ? USAGE_TOP_TAGS_LIMIT : undefined,
         include_entity_breakdown: req.includeEntityBreakdown,
       }),
     });
@@ -5162,15 +5164,11 @@ export const tagListCall = async (
   endTime?: Date | null,
 ): Promise<TagListResponse> => {
   try {
-    let url = proxyBaseUrl ? `${proxyBaseUrl}/tag/list` : `/tag/list`;
-
-    if (startTime && endTime) {
-      const params = new URLSearchParams({
-        start_date: formatYmd(startTime),
-        end_date: formatYmd(endTime),
-      });
-      url = `${url}?${params.toString()}`;
-    }
+    const params = new URLSearchParams({
+      ...(startTime && endTime ? { start_date: formatYmd(startTime), end_date: formatYmd(endTime) } : {}),
+      limit: String(USAGE_TOP_TAGS_LIMIT),
+    });
+    const url = `${proxyBaseUrl ? `${proxyBaseUrl}/tag/list` : `/tag/list`}?${params.toString()}`;
 
     const response = await fetch(url, {
       method: "GET",
@@ -6783,6 +6781,7 @@ export const userAgentSummaryCall = async (
         start_date: formatDate(startTime),
         end_date: formatDate(endTime),
         tag_filters: tagFilters && tagFilters.length > 0 ? tagFilters : undefined,
+        limit: USAGE_TOP_TAGS_LIMIT,
       },
     });
   } catch (error) {

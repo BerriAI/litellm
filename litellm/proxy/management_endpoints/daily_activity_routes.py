@@ -289,13 +289,9 @@ def _register_aggregated_route(router: APIRouter, resolver: EntityScopeResolver,
                 ge=1,
                 le=constants.USAGE_TOP_ENTITIES_MAX,
                 description="Number of entities, highest spend first, in the per-entity usage and key counts. "
-                + (
-                    f"Defaults to {constants.USAGE_TOP_TAGS_DEFAULT} tags."
-                    if resolver.entity == "tag"
-                    else "Omit to return every entity."
-                ),
+                "Omit to return every entity.",
             ),
-        ] = constants.USAGE_TOP_TAGS_DEFAULT if resolver.entity == "tag" else None,
+        ] = None,
         include_entity_breakdown: Annotated[bool, Query(description="Include per-entity usage and key counts.")] = True,
         page: Annotated[
             int | None, Query(ge=1, description="Newest-first date page. Omit to return the entire range.")

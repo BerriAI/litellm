@@ -192,6 +192,16 @@ describe("dailyActivityAggregatedCall", () => {
     expect(requestedUrl(mockFetch, 0).searchParams.has("api_key_limit")).toBe(false);
     expect(requestedUrl(mockFetch, 1).searchParams.get("api_key_limit")).toBe("250");
   });
+
+  it("caps the entities it asks for on the tag view only", async () => {
+    const mockFetch = captureFetch();
+
+    await dailyActivityAggregatedCall("tag", req());
+    await dailyActivityAggregatedCall("team", req());
+
+    expect(requestedUrl(mockFetch, 0).searchParams.get("entity_limit")).toBe("1000");
+    expect(requestedUrl(mockFetch, 1).searchParams.has("entity_limit")).toBe(false);
+  });
 });
 
 describe("dailyActivityKeySearchCall", () => {

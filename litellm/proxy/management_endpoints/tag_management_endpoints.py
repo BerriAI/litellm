@@ -720,9 +720,10 @@ async def list_tags(
         None,
         description="Optional end date (YYYY-MM-DD). Must be given with start_date.",
     ),
-    limit: int = Query(
-        constants.USAGE_TOP_TAGS_DEFAULT,
-        description="Number of dynamic tags to return, highest spend first. Stored tags are always returned.",
+    limit: int | None = Query(
+        None,
+        description="Number of dynamic tags to return, highest spend first. Omit to return every dynamic tag. "
+        "Stored tags are always returned.",
         ge=1,
         le=constants.USAGE_TOP_TAGS_MAX,
     ),
