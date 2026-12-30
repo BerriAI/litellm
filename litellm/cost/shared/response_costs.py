@@ -73,7 +73,11 @@ _TRANSCRIPTION_CALL_TYPES: Final = frozenset({CallTypes.transcription.value, Cal
 
 PROVIDER_STATED_COST_CALL_TYPES: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
     {
-        "litellm_proxy": _CHAT_CALL_TYPES | _EMBEDDING_CALL_TYPES | _DECISIONS_CALL_TYPES | _SEARCH_CALL_TYPES,
+        "litellm_proxy": _CHAT_CALL_TYPES
+        | _EMBEDDING_CALL_TYPES
+        | _DECISIONS_CALL_TYPES
+        | _SEARCH_CALL_TYPES
+        | _TRANSCRIPTION_CALL_TYPES,
         "opencode": _CHAT_CALL_TYPES
         | _EMBEDDING_CALL_TYPES
         | _DECISIONS_CALL_TYPES
@@ -85,7 +89,7 @@ PROVIDER_STATED_COST_CALL_TYPES: Final[Mapping[str, frozenset[str]]] = MappingPr
         "perplexity": _CHAT_CALL_TYPES | _EMBEDDING_CALL_TYPES,
         "nadir": _CHAT_CALL_TYPES,
         "empiriolabs": _CHAT_CALL_TYPES | _EMBEDDING_CALL_TYPES,
-        "edenai": _CHAT_CALL_TYPES | _EMBEDDING_CALL_TYPES | _TRANSCRIPTION_CALL_TYPES,
+        "edenai": _CHAT_CALL_TYPES | _EMBEDDING_CALL_TYPES | _TRANSCRIPTION_CALL_TYPES | SPEECH_CALL_TYPES,
         "vercel_ai_gateway": _DECISIONS_CALL_TYPES,
     }
 )
