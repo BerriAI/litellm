@@ -121,10 +121,11 @@ class LookaheadBudget:
         self.keeping: Final[dict[_Hold, None]] = {}  # mutable-ok: kept bodies join and leave as requests come and go
 
     def try_hold(self, size: int) -> bool:
-        for keeper in tuple(self.keeping):
-            if self.held_bytes + size <= self.max_bytes:
-                break
-            keeper.give_back_kept()
+        if self.held_bytes + size > self.max_bytes:
+            for keeper in tuple(self.keeping):
+                keeper.give_back_kept()
+                if self.held_bytes + size <= self.max_bytes:
+                    break
         if self.held_bytes + size > self.max_bytes:
             return False
         self.held_bytes += size
