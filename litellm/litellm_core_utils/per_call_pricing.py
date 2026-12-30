@@ -6,7 +6,10 @@ from typing import Final, Literal
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.cost.shared.rate_keys import without_cache_thresholds_the_entry_replaces
+from litellm.cost.shared.rate_keys import (
+    latency_optimized_rates_the_entry_replaces,
+    without_cache_thresholds_the_entry_replaces,
+)
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.utils import CustomPricingLiteLLMParams, ModelInfo
 
@@ -119,9 +122,11 @@ def per_call_model_info(
         if registered
         else row
     )
+    caller_rates: Final = {**{key: value for key, value in (registered or {}).items() if value is not None}, **custom}
     return _MODEL_INFO.validate_python(
         {
             **catalog,
+            **dict.fromkeys(latency_optimized_rates_the_entry_replaces(row, caller_rates)),
             **_token_rates_cleared_for_per_second_overrides(custom),
             **custom,
             **_tiers_with_flat_overrides(catalog, custom),

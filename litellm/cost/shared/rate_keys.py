@@ -41,6 +41,27 @@ def without_cache_thresholds_the_entry_replaces(
     }
 
 
+_FLAT_RATE_OF_LATENCY_OPTIMIZED_RATE: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        f"input_cost_per_token_{LATENCY_OPTIMIZED_SERVICE_TIER}": "input_cost_per_token",
+        f"output_cost_per_token_{LATENCY_OPTIMIZED_SERVICE_TIER}": "output_cost_per_token",
+    }
+)
+
+
+def latency_optimized_rates_the_entry_replaces(
+    row: Mapping[str, object], entry: Mapping[str, object]
+) -> frozenset[str]:
+    """The latency-optimized rates of ``row`` that give way to a flat input or output rate ``entry`` sets over it, so
+    an optimized call bills the caller's own price in that direction, as a custom priced deployment, which inherits
+    none, does. A latency-optimized rate ``entry`` sets itself stays."""
+    return frozenset(
+        latency_rate
+        for latency_rate, flat_rate in _FLAT_RATE_OF_LATENCY_OPTIMIZED_RATE.items()
+        if row.get(latency_rate) is not None and entry.get(latency_rate) is None and entry.get(flat_rate) is not None
+    )
+
+
 _CACHE_WRITE_RATE_KEYS: Final[Mapping[str, str]] = MappingProxyType(
     {
         "5m": _BASE_CACHE_WRITE_RATE_KEY,

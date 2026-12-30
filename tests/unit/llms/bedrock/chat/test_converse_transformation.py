@@ -9,6 +9,7 @@ import re
 import struct
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from itertools import chain
+from types import MappingProxyType
 from typing import Final, Literal, TypeAlias, cast
 from unittest.mock import MagicMock, Mock, patch
 
@@ -16658,7 +16659,11 @@ LATENCY_PRICED_PROFILE: Final = "us.amazon.nova-pro-v1:0"
 
 
 def _latency_billed_converse_reply(
-    model: str, reply_fields: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+    model: str,
+    reply_fields: Mapping[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+    send: Callable[..., object] = completion,
+    **request_fields: object,
 ) -> tuple[ModelResponse, list[object]]:
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIATEST")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
@@ -16676,12 +16681,13 @@ def _latency_billed_converse_reply(
             },
         )
 
-    response: Final = completion(
+    response: Final = send(
         model=f"bedrock/{model}",
         messages=[{"role": "user", "content": "hi"}],
         aws_region_name="us-east-1",
         performanceConfig={"latency": "optimized"},
         client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
+        **request_fields,
     )
     assert isinstance(response, ModelResponse)
     return response, sent
@@ -16734,6 +16740,77 @@ def test_converse_reply_is_billed_at_the_latency_bedrock_served(
     assert response._hidden_params["response_cost"] == pytest.approx(
         9 * row[f"input_cost_per_token{rate_suffix}"] + 12 * row[f"output_cost_per_token{rate_suffix}"]
     )
+
+
+OPTIMIZED_REPLY: Final = MappingProxyType({"performanceConfig": {"latency": "optimized"}})
+
+
+@pytest.mark.parametrize(
+    ("request_prices", "billed_input_rate", "billed_output_rate"),
+    [
+        pytest.param({"input_cost_per_token": 5e-7, "output_cost_per_token": 2e-6}, 5e-7, 2e-6, id="both-directions"),
+        pytest.param({"input_cost_per_token": 5e-7}, 5e-7, None, id="input-only"),
+        pytest.param(
+            {
+                "input_cost_per_token": 5e-7,
+                "output_cost_per_token": 2e-6,
+                "input_cost_per_token_latency_optimized": 7e-7,
+                "output_cost_per_token_latency_optimized": 3e-6,
+            },
+            7e-7,
+            3e-6,
+            id="own-latency-prices",
+        ),
+    ],
+)
+def test_an_optimized_converse_call_bills_the_prices_its_request_sets(
+    monkeypatch: pytest.MonkeyPatch,
+    request_prices: Mapping[str, float],
+    billed_input_rate: float,
+    billed_output_rate: float | None,
+) -> None:
+    response, _ = _latency_billed_converse_reply(
+        LATENCY_PRICED_PROFILE, OPTIMIZED_REPLY, monkeypatch, completion, **request_prices
+    )
+    output_rate: Final = (
+        litellm.model_cost[LATENCY_PRICED_PROFILE]["output_cost_per_token_latency_optimized"]
+        if billed_output_rate is None
+        else billed_output_rate
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(9 * billed_input_rate + 12 * output_rate)
+
+
+def test_an_optimized_call_keeps_its_deployments_prices_when_the_request_sets_another_rate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": f"bedrock/{LATENCY_PRICED_PROFILE}",
+                "litellm_params": {
+                    "model": f"bedrock/{LATENCY_PRICED_PROFILE}",
+                    "input_cost_per_token": 5e-7,
+                    "output_cost_per_token": 2e-6,
+                },
+            }
+        ]
+    )
+    response, _ = _latency_billed_converse_reply(
+        LATENCY_PRICED_PROFILE, OPTIMIZED_REPLY, monkeypatch, router.completion, cache_read_input_token_cost=1e-8
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(9 * 5e-7 + 12 * 2e-6)
+
+
+@pytest.mark.parametrize("registered_key", [LATENCY_PRICED_PROFILE, f"bedrock/{LATENCY_PRICED_PROFILE}"])
+def test_an_optimized_converse_call_bills_the_prices_registered_over_its_cost_map_row(
+    monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None, registered_key: str
+) -> None:
+    litellm.register_model({registered_key: {"input_cost_per_token": 5e-7, "output_cost_per_token": 2e-6}})
+    response, _ = _latency_billed_converse_reply(LATENCY_PRICED_PROFILE, OPTIMIZED_REPLY, monkeypatch)
+
+    assert response._hidden_params["response_cost"] == pytest.approx(9 * 5e-7 + 12 * 2e-6)
 
 
 @pytest.mark.parametrize("async_mode", [False, True])

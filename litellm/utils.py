@@ -96,6 +96,7 @@ from litellm.constants import (
     TOOL_CHOICE_OBJECT_TOKEN_COUNT,
 )
 from litellm.cost.row_configs import with_row_configs
+from litellm.cost.shared.rate_keys import latency_optimized_rates_the_entry_replaces
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
 from litellm.litellm_core_utils.agentic_followup_failure import is_agentic_followup_failure
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
@@ -5120,7 +5121,13 @@ def base_fields_replaced_by(
         and _has_search_tiers(previous)
         else frozenset()
     )
-    return explicit_cache_read | flat_video_price | search_price | search_tiers
+    return (
+        explicit_cache_read
+        | flat_video_price
+        | search_price
+        | search_tiers
+        | latency_optimized_rates_the_entry_replaces(previous or {}, value)
+    )
 
 
 def model_cost_registration_write(
