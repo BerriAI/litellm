@@ -667,6 +667,34 @@ async def test_memory_embeds_whatever_else_the_memory_request_carries(
     assert await embed("note", store.encode) == (1.0,), f"{headers} kept the memory from being embedded"
 
 
+@pytest.mark.asyncio
+async def test_memory_embeddings_keep_the_callers_redaction_opt_in_but_not_the_opt_out(
+    proxy_auth_state: ProxyAuthState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.memory import scoped
+
+    router: Final = Router(
+        model_list=[{"model_name": _EMBED, "litellm_params": {"model": "openai/embed", "api_key": "placeholder"}}]
+    )
+    provider: Final = AsyncMock(return_value=MagicMock())
+    provider.return_value.model_dump.return_value = {"data": [{"embedding": [1.0]}]}
+    monkeypatch.setattr(router, "aembedding", provider)
+    proxy_auth_state.serve(router)
+    monkeypatch.setattr(litellm, "beta_memory_features_enabled", True)
+    monkeypatch.setattr(litellm, "memory_embedding_model", _EMBED)
+    caller: Final = UserAPIKeyAuth(api_key="key-redact", user_id="user-1", request_route="/v1/memory")
+    headers: Final = {
+        "X-LiteLLM-Enable-Message-Redaction": "true",
+        "litellm-disable-message-redaction": "true",
+        "authorization": "Bearer secret",
+    }
+
+    store: Final = await scoped.store_for(caller, headers)
+
+    assert await embed("note", store.encode) == (1.0,)
+    assert provider.await_args.kwargs["metadata"]["headers"] == {"x-litellm-enable-message-redaction": "true"}
+
+
 @pytest.mark.parametrize(
     "headers",
     ({}, {"X-LiteLLM-Trace-Id": "trace-1"}, {"x-litellm-trace-id": ""}),

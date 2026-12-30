@@ -8,6 +8,7 @@ before the sub-call runs.
 """
 
 import functools
+import uuid
 from collections.abc import Awaitable, Mapping
 from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias
 
@@ -180,6 +181,50 @@ def _sub_call_request_data(
         **({"user": end_user_id} if isinstance(end_user_id, str) else {}),
         **({"litellm_trace_id": trace_id} if isinstance(trace_id, str) and trace_id else {}),
     }
+
+
+async def _required_customer_headers(caller: "UserAPIKeyAuth") -> tuple[str, ...]:
+    from litellm.proxy.auth.auth_checks import required_customer_header_names
+    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+
+    try:
+        return await required_customer_header_names(caller, prisma_client, user_api_key_cache)
+    except Exception:  # noqa: BLE001  # the common checks decide what a team that cannot be read means
+        teamless: Final = caller.model_copy(update={"team_id": None})
+        return await required_customer_header_names(teamless, prisma_client, user_api_key_cache)
+
+
+async def caller_within_budget(
+    user_api_key_auth: "UserAPIKeyAuth",
+    model: str,
+    llm_router: "Router",
+) -> CallerModelVerdict:
+    """Check the caller's budgets, and no model allowlist, for a ``model`` the admin picked for every caller.
+
+    The proxy checks run without a model, because naming one also applies the allowlists. ``denied`` answers
+    a spent budget and ``denied_for_now`` a check that could not run. A free model is always ``allowed``.
+
+    The parent request was admitted already, so its trace, customer header and user requirements are met here
+    with values of our own. The empty end user keeps those values from naming a customer."""
+    from litellm.proxy.auth.auth_checks import is_model_cost_zero
+    from litellm.proxy.auth.user_api_key_auth import run_centralized_common_checks
+
+    if is_model_cost_zero(model=model, llm_router=llm_router):
+        return "allowed"
+    route: Final = user_api_key_auth.request_route or _DEFAULT_SUB_CALL_ROUTE
+    caller: Final = user_api_key_auth.model_copy(
+        update={"budget_reservation": None, "end_user_id": user_api_key_auth.end_user_id or ""}
+    )
+    try:
+        required: Final = await _required_customer_headers(caller)
+        headers: Final = {**dict.fromkeys(required, "unset"), "x-litellm-trace-id": str(uuid.uuid4())}
+        request: Final = _sub_call_request(route, {"headers": headers})
+        await run_centralized_common_checks(caller, request, {"user": ""}, route, sub_call=True)
+    except litellm.BudgetExceededError:
+        return "denied"
+    except Exception as e:  # noqa: BLE001  # a budget check that cannot run must not let the call spend
+        return _check_failed_this_turn(model, e)
+    return await caller_within_model_budget(user_api_key_auth=user_api_key_auth, model=model)
 
 
 async def caller_within_model_budget(

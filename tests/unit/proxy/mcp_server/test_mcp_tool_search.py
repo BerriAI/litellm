@@ -16,23 +16,36 @@ import json
 import os
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 import respx
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 from mcp.types import CallToolResult, ListToolsResult, Tool
 from pydantic import JsonValue
 
 import litellm
+import litellm.proxy.proxy_server as proxy_server
+from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
+from litellm.caching.dual_cache import DualCache
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
-from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy._types import (
+    LiteLLM_TeamTableCachedObj,
+    LiteLLM_UserTable,
+    LitellmUserRoles,
+    UserAPIKeyAuth,
+    hash_token,
+)
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.common_utils.rerank_shortlist import RERANK_SHORTLIST_SIZE, RerankScore
 from litellm.proxy.common_utils.semantic_text_index import EmbeddingFailed, SemanticTextIndex, Vector
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.hooks.model_max_budget_limiter import PROXY_VirtualKeyModelMaxBudgetLimiter
+from litellm.proxy.mcp_server import rest_endpoints
 from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing
 from litellm.proxy.mcp_server.mcp_server_manager import ListedToolsCaller
 from litellm.proxy.mcp_server.tool_search import (
@@ -54,14 +67,22 @@ from litellm.proxy.mcp_server.tool_search import (
     search_tools,
     with_mcp_proxy_identity,
 )
+from litellm.proxy.utils import ProxyLogging
+from litellm.redis.stores.auth_cache import AuthObject
+from litellm.redis.stores.connection import connect
+from litellm.redis.stores.spend_counters import SpendCounterStore
 from litellm.types.mcp import MCPToolSearchSettings, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 
 
 def _make_tools(specs: list[tuple[str, str]]) -> tuple[Tool, ...]:
     return tuple(
         Tool(name=name, description=desc, inputSchema={"type": "object", "properties": {}}) for name, desc in specs
     )
+
+
+_SEARCH_KEY: Final = "-".join(("sk", "search"))
 
 
 def _make_perm(**kwargs: Any) -> LiteLLM_ObjectPermissionTable:
@@ -2256,3 +2277,299 @@ async def test_an_unresolvable_ranking_is_a_tool_error_on_either_search_route(
         "mcp_tool_search_ranking is embedding but no mcp_tool_search_embedding_model is set "
         "on the key, its team or litellm_settings.mcp_tool_search",
     )
+
+
+class _LoggedEmbeddings(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.inputs: Final[asyncio.Queue[object]] = asyncio.Queue()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, Any], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.inputs.put_nowait(kwargs["standard_logging_object"]["messages"])
+
+
+def _serve_priced_search(
+    key: UserAPIKeyAuth,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    *,
+    cost_per_token: float = 0.001,
+    team: LiteLLM_TeamTableCachedObj | None = None,
+    user: LiteLLM_UserTable | None = None,
+    general_settings: Mapping[str, object] = MappingProxyType({}),
+) -> respx.Route:
+    """A proxy with a stored virtual key and a priced embedding model behind a fake provider."""
+
+    def embed(request: httpx.Request) -> httpx.Response:
+        texts: Final = json.loads(request.content)["input"]
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "model": "text-embedding-3-small",
+                "data": [
+                    {"object": "embedding", "index": index, "embedding": list(FAKE_VECTORS[text])}
+                    for index, text in enumerate(texts)
+                ],
+                "usage": {"prompt_tokens": 5, "total_tokens": 5},
+            },
+        )
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    cache: Final = UserApiKeyCache()
+    cache.set_cache(key=AuthObject.virtual_key(hash_token(_SEARCH_KEY)), value=key)
+    if team is not None:
+        cache.set_cache(key=AuthObject.team(team.team_id), value=team)
+    if user is not None:
+        cache.set_cache(key=AuthObject.user(user.user_id), value=user)
+    database: Final = MagicMock()
+    database.db.litellm_config.find_unique = AsyncMock(return_value=None)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "emb",
+                "litellm_params": {
+                    "model": "openai/text-embedding-3-small",
+                    "api_key": "test-key",
+                    "api_base": "https://embed.test/v1",
+                    "input_cost_per_token": cost_per_token,
+                    "output_cost_per_token": 0.0,
+                },
+            }
+        ]
+    )
+    for name, value in {
+        "master_key": "-".join(("sk", "test", "master")),
+        "prisma_client": database,
+        "user_api_key_cache": cache,
+        "spend_counter_cache": DualCache(),
+        "spend_counter_store": SpendCounterStore(connect(None).spend_counters()),
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=cache),
+        "general_settings": {"supported_db_objects": ["models"], **general_settings},
+        "user_custom_auth": None,
+        "llm_router": router,
+        "llm_model_list": router.model_list,
+    }.items():
+        monkeypatch.setattr(proxy_server, name, value)
+    monkeypatch.setattr(litellm, "mcp_tool_search", {"embedding_model": "emb", "similarity_threshold": 0.5})
+    monkeypatch.setattr("litellm.proxy.mcp_server.operations._list_mcp_tools", AsyncMock(side_effect=_catalog_for))
+    return respx_mock.post("https://embed.test/v1/embeddings").mock(side_effect=embed)
+
+
+async def _search_over_http(headers: Mapping[str, str] = MappingProxyType({})) -> Mapping[str, Any]:
+    """POST /mcp-rest/tools/call with the stored key, so the proxy's own key auth admits the search."""
+    app: Final = FastAPI()
+    app.include_router(rest_endpoints.router)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy") as client:
+        response: Final = await client.post(
+            "/mcp-rest/tools/call",
+            headers={"Authorization": f"Bearer {_SEARCH_KEY}", **headers},
+            json={"name": MCP_TOOL_SEARCH_TOOL_NAME, "arguments": {"query": "FX"}},
+        )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _search_key(**fields: Any) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(
+        api_key=_SEARCH_KEY,
+        token=hash_token(_SEARCH_KEY),
+        object_permission=_make_perm(mcp_tool_search_enabled=True),
+        **fields,
+    )
+
+
+_SPENT_TEAM: Final = LiteLLM_TeamTableCachedObj(team_id="team-1", models=["gpt-4o"], spend=2.0, max_budget=1.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key, team",
+    [
+        pytest.param(_search_key(models=["gpt-4o"], spend=2.0, max_budget=1.0), None, id="key_budget"),
+        pytest.param(_search_key(team_id="team-1"), _SPENT_TEAM, id="team_budget"),
+        pytest.param(
+            _search_key(model_max_budget={"emb": {"budget_limit": 0.0, "time_period": "1d"}}), None, id="model_budget"
+        ),
+    ],
+)
+async def test_a_caller_over_budget_cannot_spend_on_the_tool_search_embedding(
+    key: UserAPIKeyAuth,
+    team: LiteLLM_TeamTableCachedObj | None,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+) -> None:
+    provider: Final = _serve_priced_search(key, monkeypatch, respx_mock, team=team)
+    result: Final = await _search_over_http()
+
+    assert provider.call_count == 0
+    assert result["isError"] is True
+    assert "over budget" in result["content"][0]["text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/mcp/proxy", "/mcp/group/server"])
+async def test_a_caller_over_budget_cannot_spend_on_the_proxy_search_tools_embedding(
+    route: str, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    key: Final = _search_key(spend=2.0, max_budget=1.0, request_route=route)
+    provider: Final = _serve_priced_search(key, monkeypatch, respx_mock)
+    result: Final = await _proxy_search(key, "FX")
+
+    assert provider.call_count == 0
+    assert (result.is_error, "over budget" in result.content[0].text) == (True, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key, cost_per_token",
+    [
+        pytest.param(_search_key(models=["gpt-4o"], spend=0.5, max_budget=1.0), 0.001, id="within_budget"),
+        pytest.param(_search_key(models=["gpt-4o"], spend=2.0, max_budget=1.0), 0.0, id="over_budget_free_model"),
+        pytest.param(_search_key(allowed_routes=["/mcp-rest/tools/call"]), 0.001, id="key_limited_to_the_rest_route"),
+    ],
+)
+async def test_the_proxy_embedding_model_needs_budget_but_not_a_place_on_the_key_models(
+    key: UserAPIKeyAuth, cost_per_token: float, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    provider: Final = _serve_priced_search(key, monkeypatch, respx_mock, cost_per_token=cost_per_token)
+    result: Final = await _search_over_http()
+
+    assert provider.call_count == 1
+    assert result["isError"] is False
+    assert [hit["name"] for hit in json.loads(result["content"][0]["text"])] == [FX_TOOL.name]
+
+
+@pytest.mark.asyncio
+async def test_a_search_with_the_headers_its_team_requires_still_embeds(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    team: Final = LiteLLM_TeamTableCachedObj(team_id="team-1", metadata={"require_trace_id": True})
+    provider: Final = _serve_priced_search(_search_key(team_id="team-1"), monkeypatch, respx_mock, team=team)
+    result: Final = await _search_over_http({"x-litellm-trace-id": "trace-1"})
+
+    assert (provider.call_count, result["isError"]) == (1, False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "redact_everywhere, headers, logged",
+    [
+        (False, {}, "FX"),
+        (False, {"x-litellm-enable-message-redaction": "true"}, "redacted-by-litellm"),
+        (True, {"litellm-disable-message-redaction": "true"}, "redacted-by-litellm"),
+    ],
+    ids=["no_header", "opt_in", "opt_out_is_ignored"],
+)
+async def test_the_callers_redaction_opt_in_covers_the_logged_search_query(
+    redact_everywhere: bool,
+    headers: Mapping[str, str],
+    logged: str,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+) -> None:
+    logger: Final = _LoggedEmbeddings()
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", redact_everywhere)
+    _ = _serve_priced_search(_search_key(), monkeypatch, respx_mock)
+    result: Final = await _search_over_http(headers)
+
+    assert result["isError"] is False
+    text: Final = json.dumps(await asyncio.wait_for(logger.inputs.get(), timeout=10))
+    assert logged in text
+    assert ("FX" in text) is (logged == "FX")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spend, provider_calls", [(0.5, 1), (2.0, 0)], ids=["within_budget", "over_budget"])
+async def test_a_dashboard_search_only_needs_budget_when_the_proxy_enforces_a_user_param(
+    spend: float, provider_calls: int, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    user: Final = LiteLLM_UserTable(
+        user_id="user-1",
+        user_email=None,
+        user_role=LitellmUserRoles.INTERNAL_USER.value,
+        spend=spend,
+        max_budget=1.0,
+        object_permission=_make_perm(mcp_tool_search_enabled=True),
+    )
+    key: Final = _search_key(
+        team_id=UI_SESSION_TOKEN_TEAM_ID, user_id="user-1", user_role=LitellmUserRoles.INTERNAL_USER
+    )
+    provider: Final = _serve_priced_search(
+        key, monkeypatch, respx_mock, user=user, general_settings={"enforce_user_param": True}
+    )
+    result: Final = await _search_over_http()
+
+    assert (provider.call_count, result["isError"]) == (provider_calls, provider_calls == 0)
+    assert ("over budget" in result["content"][0]["text"]) is (provider_calls == 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller, team, general_settings",
+    [
+        pytest.param(
+            MCPUnsignedCaller(), None, {"required_customer_headers": ["x-litellm-customer-id"]}, id="customer_header"
+        ),
+        pytest.param(
+            MCPUnsignedCaller(team_id="team-1"),
+            LiteLLM_TeamTableCachedObj(team_id="team-1", metadata={"require_trace_id": True}),
+            {},
+            id="trace_id",
+        ),
+    ],
+)
+async def test_a_header_the_proxy_did_not_ask_the_search_for_is_not_a_budget_refusal(
+    caller: UserAPIKeyAuth,
+    team: LiteLLM_TeamTableCachedObj | None,
+    general_settings: Mapping[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+) -> None:
+    provider: Final = _serve_priced_search(
+        _search_key(), monkeypatch, respx_mock, team=team, general_settings=general_settings
+    )
+    result: Final = await _proxy_search(caller, "FX")
+
+    assert (provider.call_count, result.is_error) == (1, False)
+
+
+@pytest.mark.asyncio
+async def test_custom_auth_without_a_database_can_still_search(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    caller: Final = _search_key(team_id="team-1")
+
+    async def custom_auth(request: object, api_key: str) -> UserAPIKeyAuth:
+        return caller
+
+    provider: Final = _serve_priced_search(caller, monkeypatch, respx_mock)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "user_custom_auth", custom_auth)
+    result: Final = await _search_over_http()
+
+    assert (provider.call_count, result["isError"]) == (1, False)
+
+
+@pytest.mark.asyncio
+async def test_tool_search_spend_counts_toward_the_keys_model_budget(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    key: Final = _search_key(model_max_budget={"emb": {"budget_limit": 0.001, "time_period": "1d"}})
+    provider: Final = _serve_priced_search(key, monkeypatch, respx_mock)
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    monkeypatch.setattr(proxy_server, "model_max_budget_limiter", limiter)
+    logger: Final = _LoggedEmbeddings()
+    monkeypatch.setattr(litellm, "callbacks", [limiter, logger])
+
+    first: Final = await _search_over_http()
+    _ = await asyncio.wait_for(logger.inputs.get(), timeout=10)
+    calls_before: Final = provider.call_count
+    second: Final = await _search_over_http()
+
+    assert (first["isError"], calls_before) == (False, 1)
+    assert (second["isError"], provider.call_count) == (True, 1)
+    assert "over budget" in second["content"][0]["text"]
