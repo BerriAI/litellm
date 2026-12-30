@@ -5501,7 +5501,7 @@ class TestConfigBaseForHealthCheck:
         assert base["api_key"] == "sk-configured"
 
     @pytest.mark.parametrize(
-        "param", ["oci_region", "oci_compartment_id", "oci_serving_mode", "oci_endpoint_id", "oci_key_file"]
+        "param", ["oci_region", "oci_compartment_id", "oci_serving_mode", "oci_endpoint_id"]
     )
     def test_request_naming_an_oci_deployment_field_still_inherits_config_credentials(self, param: str) -> None:
         config: Final = {

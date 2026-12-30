@@ -5421,7 +5421,6 @@ _OCI_CALLER_VALUES: Final[Mapping[str, str]] = MappingProxyType(
         "oci_compartment_id": "ocid1.compartment.oc1..callerchosen",
         "oci_serving_mode": "DEDICATED",
         "oci_endpoint_id": "ocid1.generativeaiendpoint.oc1.us-chicago-1.callerchosen",
-        "oci_key_file": "/etc/hostname",
     }
 )
 

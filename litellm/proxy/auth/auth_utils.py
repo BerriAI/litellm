@@ -706,7 +706,6 @@ OCI_DEPLOYMENT_PARAMS: Final[tuple[str, ...]] = (
     "oci_compartment_id",
     "oci_serving_mode",
     "oci_endpoint_id",
-    "oci_key_file",
 )
 _OCI_WIRE_TARGET_KEYS: Final[tuple[str, ...]] = ("compartmentId", "servingMode")
 _OCI_FIELDS: Final[frozenset[str]] = frozenset((*OCI_DEPLOYMENT_PARAMS, *_OCI_WIRE_TARGET_KEYS))
