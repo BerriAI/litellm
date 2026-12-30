@@ -2609,6 +2609,10 @@ def test_is_model_cost_zero_judges_an_alias_chain_by_the_deployment_its_entry_ro
         ("/v1/images/generations", "litellm_proxy/image-real", False),
         ("/v1/embeddings", "openrouter/openai/text-embedding-3-small", False),
         ("/v1/audio/transcriptions", "xai/grok-voice-transcribe-2.0", False),
+        ("/v1/completions", "openrouter/openai/gpt-6.2-sol", True),
+        ("/v1/responses", "xai/grok-4.20-0309-non-reasoning", True),
+        ("/v1/embeddings", "empiriolabs/embed-real", True),
+        ("/v1/messages/count_tokens", "litellm_proxy/gpt-real", False),
     ],
 )
 @pytest.mark.asyncio
@@ -2655,23 +2659,25 @@ async def test_an_over_budget_team_is_refused_a_zero_priced_deployment_billed_at
         await run_checks()
 
 
-def test_a_zero_priced_deployment_sent_through_a_litellm_proxy_by_flag_is_not_free() -> None:
+@pytest.mark.parametrize(
+    "litellm_params",
+    [
+        {"model": "openai/gpt-real", "api_base": "http://127.0.0.1:4000", "use_litellm_proxy": True},
+        {"model": "sonar", "api_base": "https://api.perplexity.ai"},
+    ],
+    ids=["use_litellm_proxy", "perplexity_api_base"],
+)
+def test_a_zero_priced_deployment_is_judged_by_the_provider_its_calls_go_to(litellm_params: dict) -> None:
     router: Final = litellm.Router(
         model_list=[
             {
-                "model_name": "flagged-proxy",
-                "litellm_params": {
-                    "model": "openai/gpt-real",
-                    "api_base": "http://127.0.0.1:4000",
-                    "use_litellm_proxy": True,
-                    "input_cost_per_token": 0,
-                    "output_cost_per_token": 0,
-                },
+                "model_name": "zero-priced",
+                "litellm_params": {**litellm_params, "input_cost_per_token": 0, "output_cost_per_token": 0},
             }
         ]
     )
 
-    assert is_model_cost_zero(model="flagged-proxy", llm_router=router, call_types=("acompletion",)) is False
+    assert is_model_cost_zero(model="zero-priced", llm_router=router, call_types=("acompletion",)) is False
 
 
 MCP_DISCOVERY_REST_ROUTES = [

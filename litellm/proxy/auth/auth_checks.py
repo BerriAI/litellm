@@ -44,7 +44,6 @@ from litellm.constants import (
     REGISTRY_ERROR_NEGATIVE_CACHE_TTL,
     TAG_REGISTRY_MAX_SIZE,
 )
-from litellm.cost.shared.constants import MODE_CALL_TYPES
 from litellm.cost.shared.decisions_pricing import decisions_pricing_fields, decisions_request_price
 from litellm.cost.shared.pricing_bridge import rate_card
 from litellm.cost.shared.response_costs import deployment_price_yields_to_provider_stated_cost
@@ -577,7 +576,7 @@ def is_model_cost_zero(
         model: The model name or list of model names
         llm_router: The LiteLLM router instance
         call_types: The request's call types, read from its route, which decide whether a provider's stated cost
-            bills over a zero price. Empty judges each deployment by its own ``mode``
+            bills over a zero price. Empty counts no stated cost, so the zero price waives budgets as it always has
 
     Returns:
         bool: True if all costs for the model are zero, False otherwise
@@ -734,9 +733,7 @@ def _has_ptu_flat_cost(deployments: Sequence[DeploymentTypedDict]) -> bool:
 
 
 def _bills_a_provider_stated_cost(deployments: Sequence[DeploymentTypedDict], call_types: Sequence[str]) -> bool:
-    """Whether a call of these types to any of the deployments bills the cost its provider states over its own price.
-
-    With no call types known, the deployment's own ``mode`` stands in for the call."""
+    """Whether a call of these types to any of the deployments bills the cost its provider states over its own price."""
     return any(_deployment_bills_provider_stated_cost(deployment, call_types) for deployment in deployments)
 
 
@@ -750,14 +747,14 @@ def _deployment_bills_provider_stated_cost(deployment: DeploymentTypedDict, call
     if not use_custom_pricing_for_model({**litellm_params, "metadata": {"model_info": model_info}}):
         return False
     model_id: Final = model_info.get("id")
-    served_call_types: Final = call_types or (MODE_CALL_TYPES.get(model_info.get("mode")),)
+    provider: Final = _deployment_billing_provider(litellm_params)
     return any(
         deployment_price_yields_to_provider_stated_cost(
-            custom_llm_provider=_deployment_billing_provider(litellm_params),
+            custom_llm_provider=provider,
             router_model_id=model_id if isinstance(model_id, str) else None,
             call_type=call_type,
         )
-        for call_type in served_call_types
+        for call_type in call_types
     )
 
 
@@ -816,7 +813,20 @@ def _deployment_provider(litellm_params: Mapping[str, object]) -> object:
 
 
 def _deployment_billing_provider(litellm_params: Mapping[str, object]) -> object:
-    return "litellm_proxy" if litellm_params.get("use_litellm_proxy") is True else _deployment_provider(litellm_params)
+    """The provider a deployment's calls are sent to and billed by, resolved the way routing resolves it."""
+    if litellm_params.get("use_litellm_proxy") is True:
+        return "litellm_proxy"
+    model: Final = litellm_params.get("model")
+    provider: Final = litellm_params.get("custom_llm_provider")
+    api_base: Final = litellm_params.get("api_base")
+    try:
+        return get_llm_provider(
+            model=str(model),
+            custom_llm_provider=provider if isinstance(provider, str) else None,
+            api_base=api_base if isinstance(api_base, str) else None,
+        )[1]
+    except litellm.exceptions.BadRequestError:
+        return _deployment_provider(litellm_params)
 
 
 def _deployment_query_price(litellm_params: Mapping[str, object], cost_entry: Mapping[str, object]) -> float | None:

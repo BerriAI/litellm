@@ -52,48 +52,54 @@ def provider_stated_cost_is_overridden(
 
 
 _CHAT_CALL_TYPES: Final = frozenset(
-    {CallTypes.completion.value, CallTypes.acompletion.value, CallTypes.anthropic_messages.value}
+    call_type.value
+    for call_type in (
+        CallTypes.completion,
+        CallTypes.acompletion,
+        CallTypes.text_completion,
+        CallTypes.atext_completion,
+        CallTypes.responses,
+        CallTypes.aresponses,
+        CallTypes.anthropic_messages,
+        CallTypes.generate_content,
+        CallTypes.agenerate_content,
+        CallTypes.agenerate_content_stream,
+    )
 )
-_RESPONSES_CALL_TYPES: Final = frozenset({CallTypes.responses.value, CallTypes.aresponses.value})
+_EMBEDDING_CALL_TYPES: Final = frozenset({CallTypes.embedding.value, CallTypes.aembedding.value})
 _DECISIONS_CALL_TYPES: Final = frozenset({CallTypes.decisions.value, CallTypes.adecisions.value})
+_SEARCH_CALL_TYPES: Final = frozenset({CallTypes.search.value, CallTypes.asearch.value})
+_TRANSCRIPTION_CALL_TYPES: Final = frozenset({CallTypes.transcription.value, CallTypes.atranscription.value})
 
-PROVIDERS_STATING_EVERY_CALL_COST: Final = frozenset({"litellm_proxy", "opencode", "opencode_go"})
 PROVIDER_STATED_COST_CALL_TYPES: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
     {
-        "openrouter": _CHAT_CALL_TYPES | _RESPONSES_CALL_TYPES | _DECISIONS_CALL_TYPES,
+        "litellm_proxy": _CHAT_CALL_TYPES | _EMBEDDING_CALL_TYPES | _DECISIONS_CALL_TYPES | _SEARCH_CALL_TYPES,
+        "opencode": _CHAT_CALL_TYPES
+        | _EMBEDDING_CALL_TYPES
+        | _DECISIONS_CALL_TYPES
+        | _TRANSCRIPTION_CALL_TYPES
+        | SPEECH_CALL_TYPES,
+        "opencode_go": _CHAT_CALL_TYPES | _EMBEDDING_CALL_TYPES | _DECISIONS_CALL_TYPES | _TRANSCRIPTION_CALL_TYPES,
+        "openrouter": _CHAT_CALL_TYPES | _DECISIONS_CALL_TYPES,
         "xai": _CHAT_CALL_TYPES,
         "perplexity": _CHAT_CALL_TYPES,
-        "empiriolabs": _CHAT_CALL_TYPES,
+        "nadir": _CHAT_CALL_TYPES,
+        "empiriolabs": _CHAT_CALL_TYPES | _EMBEDDING_CALL_TYPES,
+        "edenai": _CHAT_CALL_TYPES | _EMBEDDING_CALL_TYPES,
         "vercel_ai_gateway": _DECISIONS_CALL_TYPES,
     }
 )
-
-
-def _provider_states_the_call_cost(custom_llm_provider: object, call_type: str | None) -> bool:
-    if not isinstance(custom_llm_provider, str):
-        return False
-    if custom_llm_provider in PROVIDERS_STATING_EVERY_CALL_COST:
-        return True
-    return (call_type or CallTypes.completion.value) in PROVIDER_STATED_COST_CALL_TYPES.get(
-        custom_llm_provider, frozenset()
-    )
-
-
-def provider_states_its_own_speech_cost(custom_llm_provider: object) -> bool:
-    return custom_llm_provider == "opencode"
 
 
 def deployment_price_yields_to_provider_stated_cost(
     *, custom_llm_provider: object, router_model_id: str | None, call_type: str | None
 ) -> bool:
     """Whether a call of this type to a Router deployment that sets its own price bills the cost its provider states
-    instead: an upstream LiteLLM proxy's ``x-litellm-response-cost`` and OpenCode's usage cost on every call,
-    OpenRouter's ``usage.cost`` and the usage fields of xAI, Perplexity and EmpirioLabs on chat calls, and the decisions
-    cost OpenRouter and Vercel AI Gateway report. A call with no known type counts as a chat call. A speech call bills a
-    stated cost only from a provider that states its own speech cost."""
-    if not _provider_states_the_call_cost(custom_llm_provider, call_type):
-        return False
-    if call_type in SPEECH_CALL_TYPES and not provider_states_its_own_speech_cost(custom_llm_provider):
+    instead, for the calls each provider states one on: an upstream LiteLLM proxy's ``x-litellm-response-cost``,
+    OpenRouter's ``usage.cost``, or a provider's own usage fields. A call of no known type counts no stated cost."""
+    if not isinstance(custom_llm_provider, str) or call_type not in PROVIDER_STATED_COST_CALL_TYPES.get(
+        custom_llm_provider, frozenset()
+    ):
         return False
     return not provider_stated_cost_is_overridden(
         custom_pricing=True,

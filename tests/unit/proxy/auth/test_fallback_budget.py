@@ -94,6 +94,34 @@ def _member_budget_spend_keys(models: Sequence[str]) -> tuple[str, ...]:
     )
 
 
+@pytest.mark.parametrize(("request_route", "within_budget"), (("/v1/embeddings", True), ("/v1/chat/completions", False)))
+@pytest.mark.asyncio
+async def test_an_over_budget_key_falls_back_to_a_zero_priced_target_only_on_calls_it_bills_nothing(
+    request_route: str, within_budget: bool
+) -> None:
+    """OpenRouter states no cost for embeddings, so that zero-priced fallback stays free, while chat bills its stated
+    cost over the zero price and the spent key is refused, read from the route auth stamped on the key."""
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "zero-priced-openrouter",
+                "litellm_params": {
+                    "model": "openrouter/openai/text-embedding-3-small",
+                    "api_key": "k",
+                    "input_cost_per_token": 0.0,
+                    "output_cost_per_token": 0.0,
+                },
+            }
+        ]
+    )
+    token: Final = _token(spend=100.0, max_budget=50.0, request_route=request_route)
+
+    assert (
+        await is_token_within_budget_for_model(model="zero-priced-openrouter", valid_token=token, llm_router=router)
+        is within_budget
+    )
+
+
 ENFORCED = RouterFallbackBudgetCheck(is_enforced=lambda: True)
 NOT_ENFORCED = RouterFallbackBudgetCheck(is_enforced=lambda: False)
 

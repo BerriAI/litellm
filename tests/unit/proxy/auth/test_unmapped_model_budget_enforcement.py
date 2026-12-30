@@ -19,7 +19,7 @@ from litellm.router import Router
 UNPRICED_ZERO_COST_MODEL = "ollama/unpriced-zero-cost-target"
 
 
-def _explicitly_free(name: str, model: str = "gpt-3.5-turbo", **model_info: float | str) -> dict:
+def _explicitly_free(name: str, model: str = "gpt-3.5-turbo", **model_info: float) -> dict:
     return {
         "model_name": name,
         "litellm_params": {
@@ -755,13 +755,13 @@ class TestUnmappedModelBudgetEnforcement:
         )
         router = Router(model_list=[_explicitly_free("proxied", model="litellm_proxy/gpt-real")])
 
-        assert is_model_cost_zero(model="proxied", llm_router=router) is True
+        assert is_model_cost_zero(model="proxied", llm_router=router, call_types=("acompletion",)) is True
 
-    @pytest.mark.parametrize("mode", ["image_generation", "video_generation", "audio_speech"])
-    def test_zero_priced_proxy_media_deployment_judged_without_a_route_stays_free(self, mode: str):
-        router = Router(model_list=[_explicitly_free("proxied", model="litellm_proxy/media-real", mode=mode)])
+    def test_zero_priced_proxy_deployment_judged_with_no_known_call_type_stays_free(self):
+        router = Router(model_list=[_explicitly_free("proxied", model="litellm_proxy/gpt-real")])
 
         assert is_model_cost_zero(model="proxied", llm_router=router) is True
+        assert is_model_cost_zero(model="proxied", llm_router=router, call_types=("acompletion",)) is False
 
     def test_handles_router_without_zero_cost_cache_attribute(self):
         """Tolerate router-like objects (e.g. ``MagicMock`` stand-ins) that
