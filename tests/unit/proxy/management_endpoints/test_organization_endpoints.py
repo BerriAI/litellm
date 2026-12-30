@@ -1,5 +1,4 @@
 from copy import copy
-import asyncio
 import json
 import re
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -21,12 +20,10 @@ from litellm.proxy._types import (
     LitellmUserRoles,
     OrganizationAddMemberResponse,
     OrganizationMemberAddRequest,
-    OrgMember,
     ProxyErrorTypes,
     ProxyException,
     UserAPIKeyAuth,
 )
-from litellm.proxy.common_utils.openai_error_payload import proxy_exception_for
 from tests.unit.proxy.management_endpoints.jwt_key_mapping_doubles import (
     CascadingJWTMappingTable,
     JWTMappingRow,
@@ -2556,7 +2553,7 @@ class _OrgMemberTables:
         self.memberships: tuple[LiteLLM_OrganizationMembershipTable, ...] = ()
         self.db = SimpleNamespace(
             litellm_organizationtable=SimpleNamespace(find_unique=self._organization),
-            litellm_budgettable=SimpleNamespace(create=self._create_budget, delete=self._delete_budget),
+            litellm_budgettable=SimpleNamespace(create=self._create_budget),
             litellm_usertable=SimpleNamespace(
                 find_unique=AsyncMock(return_value=None), find_many=AsyncMock(return_value=[])
             ),
@@ -2564,7 +2561,6 @@ class _OrgMemberTables:
                 create=self._create_membership, find_unique=AsyncMock(return_value=None)
             ),
         )
-        self.db.tx = self.tx
         self.writer_db = SimpleNamespace(
             litellm_usertable=SimpleNamespace(find_unique=self._user_by_id, find_many=self._users_by_email),
             litellm_organizationmembership=SimpleNamespace(
@@ -2620,12 +2616,12 @@ class _OrgMemberTables:
         self.users = (*self.users, user)
         return user
 
+    async def _upsert_user(self, where: dict[str, str], data: dict[str, dict[str, object]]) -> LiteLLM_UserTable:
+        return await self._user_by_id(where) or await self.insert_data(data["create"], "user")
+
     async def _create_budget(self, data: dict[str, object]) -> SimpleNamespace:
         self.budgets = (*self.budgets, (cast(str, data["budget_id"]), cast(float, data["max_budget"])))
         return SimpleNamespace(**data)
-
-    async def _delete_budget(self, where: dict[str, str]) -> None:
-        self.budgets = tuple(budget for budget in self.budgets if budget[0] != where["budget_id"])
 
     @asynccontextmanager
     async def tx(self, *, timeout: timedelta, **_: object) -> AsyncIterator[SimpleNamespace]:
@@ -2633,11 +2629,12 @@ class _OrgMemberTables:
         yield SimpleNamespace(
             execute_raw=AsyncMock(return_value=0),
             litellm_budgettable=SimpleNamespace(create=staged._create_budget),
+            litellm_usertable=SimpleNamespace(upsert=staged._upsert_user),
             litellm_organizationmembership=SimpleNamespace(create=staged._create_membership),
         )
         if self.lock_wait > timeout:
             raise TimeoutError("transaction expired while waiting on a lock")
-        self.budgets, self.memberships = staged.budgets, staged.memberships
+        self.users, self.budgets, self.memberships = staged.users, staged.budgets, staged.memberships
 
 
 async def _add_org_members(
@@ -2856,16 +2853,12 @@ async def test_a_negative_member_budget_is_refused_before_the_user_is_created(mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("connections", (1, 8), ids=("one connection", "eight connections"))
 @pytest.mark.parametrize(
-    ("failure", "users_left"),
-    (("outage", []), ("user", []), ("membership outage", ["newcomer"])),
-    ids=("the budget", "the user", "the membership"),
+    "failure", ("outage", "user", "membership outage"), ids=("the budget", "the user", "the membership")
 )
-async def test_a_new_user_stays_only_when_the_membership_is_what_failed(
-    monkeypatch: pytest.MonkeyPatch, failure: str, users_left: list[str], connections: int
+async def test_a_new_member_who_cannot_be_saved_leaves_nothing_behind(
+    monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
-    monkeypatch.setenv("DATABASE_URL", f"postgresql://db:5432/litellm?connection_limit={connections}")
     tables: Final = _FailingOrgMemberTables(users=(), failure=failure)
 
     with pytest.raises(ProxyException):
@@ -2876,207 +2869,23 @@ async def test_a_new_user_stays_only_when_the_membership_is_what_failed(
             max_budget_in_organization=7.0,
         )
 
-    assert [user.user_id for user in tables.users] == users_left
-    assert (tables.budgets, tables.memberships) == ((), ())
-
-
-class _OneConnectionOrgMemberTables(_OrgMemberTables):
-    """An open transaction holds the only connection, so nothing outside it can be saved until it ends"""
-
-    transaction_is_open = False
-
-    @asynccontextmanager
-    async def tx(self, *, timeout: timedelta, **_: object) -> AsyncIterator[SimpleNamespace]:
-        async with super().tx(timeout=timeout) as db:
-            self.transaction_is_open = True
-            yield db
-        self.transaction_is_open = False
-
-    async def insert_data(self, data: dict[str, object], table_name: str) -> LiteLLM_UserTable:
-        if self.transaction_is_open:
-            raise ClientNotConnectedError()
-        return await super().insert_data(data, table_name)
+    assert (tables.users, tables.budgets, tables.memberships) == ((), (), ())
 
 
 @pytest.mark.asyncio
-async def test_a_new_user_with_a_budget_is_added_when_prisma_has_one_connection(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("DATABASE_URL", "postgresql://db:5432/litellm?connection_limit=1&pool_timeout=60")
-    tables: Final = _OneConnectionOrgMemberTables(users=())
+async def test_a_new_user_is_saved_with_their_budget_and_membership(monkeypatch: pytest.MonkeyPatch) -> None:
+    tables: Final = _OrgMemberTables(users=())
 
     await _add_org_members(
-        monkeypatch, tables, member={"role": "internal_user", "user_id": "newcomer"}, max_budget_in_organization=7.0
+        monkeypatch,
+        tables,
+        member={"role": "internal_user", "user_email": " new@example.com "},
+        max_budget_in_organization=7.0,
     )
 
-    assert [user.user_id for user in tables.users] == ["newcomer"]
-    assert [(row.user_id, row.budget_id) for row in tables.memberships] == [("newcomer", tables.budgets[0][0])]
-
-
-class _HeldOrgMemberTables(_OrgMemberTables):
-    """Every transaction waits for its event before it saves anything, like one stuck on another database lock"""
-
-    def __init__(self, users: tuple[LiteLLM_UserTable, ...]) -> None:
-        super().__init__(users)
-        self.open_transactions: tuple[asyncio.Event, ...] = ()
-
-    @asynccontextmanager
-    async def tx(self, *, timeout: timedelta, **_: object) -> AsyncIterator[SimpleNamespace]:
-        release: Final = asyncio.Event()
-        self.open_transactions = (*self.open_transactions, release)
-        await release.wait()
-        async with super().tx(timeout=timeout) as db:
-            yield db
-
-
-async def _run_until_blocked() -> None:
-    for _ in range(200):
-        await asyncio.sleep(0)
-
-
-@pytest.mark.asyncio
-async def test_a_fifth_budgeted_add_starts_once_one_of_the_four_before_it_ends(monkeypatch: pytest.MonkeyPatch) -> None:
-    users: Final = tuple(LiteLLM_UserTable(user_id=f"u{number}") for number in range(5))
-    tables: Final = _HeldOrgMemberTables(users=users)
-    adds: Final = [
-        asyncio.create_task(
-            _add_org_members(
-                monkeypatch,
-                tables,
-                member={"role": "internal_user", "user_id": user.user_id},
-                max_budget_in_organization=7.0,
-            )
-        )
-        for user in users
-    ]
-
-    await _run_until_blocked()
-    assert len(tables.open_transactions) == 4
-
-    tables.open_transactions[0].set()
-    await _run_until_blocked()
-    assert len(tables.open_transactions) == 5
-
-    for release in tables.open_transactions:
-        release.set()
-    await asyncio.gather(*adds)
-    assert {row.user_id for row in tables.memberships} == {user.user_id for user in users}
-
-
-@pytest.mark.asyncio
-async def test_a_budgeted_add_that_finds_no_place_in_time_gives_up_without_taking_one(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from litellm.proxy.management_endpoints.organization_endpoints import _MemberBudget, add_member_to_organization
-
-    users: Final = tuple(LiteLLM_UserTable(user_id=f"u{number}") for number in range(10))
-    tables: Final = _HeldOrgMemberTables(users=users)
-
-    def start(user: LiteLLM_UserTable) -> asyncio.Task[object]:
-        return asyncio.create_task(
-            _add_org_members(
-                monkeypatch,
-                tables,
-                member={"role": "internal_user", "user_id": user.user_id},
-                max_budget_in_organization=7.0,
-            )
-        )
-
-    stuck: Final = [start(user) for user in users[:4]]
-    await _run_until_blocked()
-    late: Final = asyncio.create_task(
-        add_member_to_organization(
-            member=OrgMember(role=LitellmUserRoles.INTERNAL_USER, user_id="u4"),
-            organization_id="org-1",
-            prisma_client=tables,
-            member_budget=_MemberBudget(7.0, created_by=UserAPIKeyAuth(user_id="admin")),
-            budget_wait=timedelta(milliseconds=50),
-        )
-    )
-    await asyncio.wait((late,), timeout=1)
-
-    assert late.done()
-    refused: Final = proxy_exception_for(cast(Exception, late.exception()), default_status_code=500)
-    assert (refused.type, refused.code) == (ProxyErrorTypes.no_db_connection, "503")
-
-    for release in tables.open_transactions:
-        release.set()
-    await asyncio.gather(*stuck)
-    again: Final = [start(user) for user in users[5:]]
-    await _run_until_blocked()
-    assert len(tables.open_transactions) == 4 + 4
-
-    for release in tables.open_transactions:
-        release.set()
-    await _run_until_blocked()
-    for release in tables.open_transactions:
-        release.set()
-    await asyncio.gather(*again)
-    assert "u4" not in {row.user_id for row in tables.memberships}
-
-
-@pytest.mark.asyncio
-async def test_budgeted_adds_that_create_a_user_run_one_at_a_time_beside_the_others(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    tables: Final = _HeldOrgMemberTables(users=(LiteLLM_UserTable(user_id="u1"),))
-    adds: Final = [
-        asyncio.create_task(
-            _add_org_members(
-                monkeypatch,
-                tables,
-                member={"role": "internal_user", "user_id": user_id},
-                max_budget_in_organization=7.0,
-            )
-        )
-        for user_id in ("newcomer-1", "newcomer-2", "u1")
-    ]
-
-    await _run_until_blocked()
-    assert len(tables.open_transactions) == 2
-    assert not adds[1].done()
-
-    for release in tables.open_transactions:
-        release.set()
-    await _run_until_blocked()
-    assert [add.done() for add in adds] == [True, False, True]
-    assert len(tables.open_transactions) == 3
-
-    tables.open_transactions[2].set()
-    await asyncio.gather(*adds)
-    assert {row.user_id for row in tables.memberships} == {"newcomer-1", "newcomer-2", "u1"}
-
-
-@pytest.mark.asyncio
-async def test_an_add_without_a_budget_finishes_while_four_budgeted_adds_are_stuck(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    users: Final = tuple(LiteLLM_UserTable(user_id=f"u{number}") for number in range(5))
-    tables: Final = _HeldOrgMemberTables(users=users)
-    stuck: Final = [
-        asyncio.create_task(
-            _add_org_members(
-                monkeypatch,
-                tables,
-                member={"role": "internal_user", "user_id": user.user_id},
-                max_budget_in_organization=7.0,
-            )
-        )
-        for user in users[:4]
-    ]
-    await _run_until_blocked()
-    assert len(tables.open_transactions) == 4
-
-    without_a_budget: Final = asyncio.create_task(
-        _add_org_members(monkeypatch, tables, member={"role": "internal_user", "user_id": "u4"})
-    )
-    await _run_until_blocked()
-
-    assert without_a_budget.done()
-    assert [row.user_id for row in tables.memberships] == ["u4"]
-    for release in tables.open_transactions:
-        release.set()
-    await asyncio.gather(*stuck, without_a_budget)
+    [user], [(budget_id, max_budget)], [membership] = tables.users, tables.budgets, tables.memberships
+    assert (user.user_email, max_budget) == ("new@example.com", 7.0)
+    assert (membership.user_id, membership.budget_id) == (user.user_id, budget_id)
 
 
 def _assert_already_in_organization(error: ProxyException) -> None:

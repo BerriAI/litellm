@@ -158,12 +158,6 @@ def _share(environ: Mapping[str, str], name: str, reserve: int) -> int:
     return int(share) if share.isascii() and share.isdigit() else reserve
 
 
-def prisma_connection_limit(database_url: str) -> int | None:
-    """How many connections Prisma may open per worker, or None when the URL leaves that to Prisma."""
-    limits: Final = tuple(value for key, value in parse_qsl(urlsplit(database_url).query) if key == "connection_limit")
-    return _whole_number(limits[-1]) if limits else None
-
-
 def _whole_number(connection_limit: str | float) -> int | None:
     if isinstance(connection_limit, bool):
         return None

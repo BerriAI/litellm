@@ -293,7 +293,7 @@ def _refusing(table: str, column: str, value: str | float) -> Iterator[None]:
 
 
 @pytest.mark.parametrize("refused", ("budget", "user", "membership"))
-def test_a_new_member_who_cannot_be_saved_leaves_no_budget_and_a_user_only_if_the_membership_failed(
+def test_a_new_member_who_cannot_be_saved_leaves_nothing_behind_and_can_be_added_again(
     gateway: Gateway, refused: str
 ) -> None:
     max_budget: Final = _unique_budget()
@@ -310,15 +310,17 @@ def test_a_new_member_who_cannot_be_saved_leaves_no_budget_and_a_user_only_if_th
                 gateway, organization_id, {"user_id": user_id, "role": "internal_user"}, max_budget
             )
         leftover: Final = _budget_ids(max_budget)
-        for budget_id in leftover:
-            scenario.cleanups.callback(scenario.delete_budget, string_value(budget_id))
         users: Final = read_rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = %s', (user_id,))
-        for _ in users:
-            scenario.cleanups.callback(scenario.delete_user, user_id)
+        retried: Final = _add_members(
+            gateway, organization_id, {"user_id": user_id, "role": "internal_user"}, max_budget
+        )
+        for budget_id in _budget_ids(max_budget):
+            scenario.cleanups.callback(scenario.delete_budget, string_value(budget_id))
+        scenario.cleanups.callback(scenario.delete_user, user_id)
 
         assert response.status_code >= 500, response.text
-        assert leftover == []
-        assert users == ([{"user_id": user_id}] if refused == "membership" else [])
+        assert (leftover, users) == ([], [])
+        assert retried.status_code == 200, retried.text
 
 
 def _observed(upstream: httpx.Client) -> list[dict[str, JsonValue]]:

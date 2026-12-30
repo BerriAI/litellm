@@ -260,7 +260,7 @@ async def _upsert_user_row(
     )
 
 
-async def _create_user_row(
+async def create_user_row(
     prisma_client: PrismaClient, tx: MemberWriteTx | None, user_data: dict[str, object]
 ) -> _PrismaUserRecord | None:
     if tx is not None:
@@ -645,7 +645,7 @@ async def add_new_member(
         )
         if len(existing_user_row) == 0:
             new_user_defaults["teams"] = [team_id]
-            _returned_user = await _create_user_row(prisma_client, tx, new_user_defaults)
+            _returned_user = await create_user_row(prisma_client, tx, new_user_defaults)
 
             if _returned_user is not None:
                 returned_user = LiteLLM_UserTable.model_validate(_returned_user.model_dump())
