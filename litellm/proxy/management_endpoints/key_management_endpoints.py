@@ -103,7 +103,10 @@ from litellm.proxy.auth.auth_utils import (
 )
 from litellm.proxy.auth.customer_hierarchy_auth import validate_required_customer_headers_metadata
 from litellm.proxy.auth.master_key_boot_check import SALT_KEY_ENV_VAR
-from litellm.proxy.auth.router_settings_fallbacks import reject_unsafe_router_settings_fallbacks
+from litellm.proxy.auth.router_settings_fallbacks import (
+    RouterSettingsFallbackRefused,
+    reject_unsafe_router_settings_fallbacks,
+)
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.chat_store import PrismaChatStore
 from litellm.proxy.common_utils.cache_invalidation_pubsub import (
@@ -2239,7 +2242,7 @@ async def _common_key_generation_helper(
             actor=user_api_key_dict,
             key_writer=grants_writer or key_writer,
         )
-    except (KeyProjectBindingError, KeyPersistenceError, KeyAliasConflictError):
+    except (KeyProjectBindingError, KeyPersistenceError, KeyAliasConflictError, RouterSettingsFallbackRefused):
         if prisma_client is not None:
             if created_object_permission_id is not None:
                 await ObjectPermissionRepository(prisma_client).table.delete(
@@ -3696,7 +3699,7 @@ async def prepare_key_update_data(
     if data.router_settings is not None:
         reject_unsafe_router_settings_fallbacks(
             data.router_settings,
-            actor=user_api_key_dict,
+            stored_row=existing_key_row,
             team_id=data.team_id if "team_id" in data.model_fields_set else existing_key_row.team_id,
             general_settings=_general_settings(),
             llm_router=llm_router,
@@ -6360,7 +6363,6 @@ async def generate_key_helper_fn(
     )
     reject_unsafe_router_settings_fallbacks(
         router_settings,
-        actor=actor,
         team_id=team_id,
         general_settings=_general_settings(),
         llm_router=llm_router,

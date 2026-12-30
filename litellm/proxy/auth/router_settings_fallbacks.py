@@ -1,14 +1,16 @@
-from collections.abc import Mapping, Sequence
+import json
+import weakref
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import chain
 from typing import TYPE_CHECKING, Final
 
+from cachetools import TTLCache
 from fastapi import HTTPException
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_proxy_logger
-from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import (
     fallback_target_model_name,
     is_request_body_safe,
@@ -21,7 +23,14 @@ if TYPE_CHECKING:
 ROUTER_SETTINGS_FALLBACK_FIELDS: Final = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
 _TARGET: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _ENTRIES: Final[TypeAdapter[Sequence[object]]] = TypeAdapter(Sequence[object])
+_OBJECT: Final[TypeAdapter[object]] = TypeAdapter(object)
 _MALFORMED_TARGET: Final = "Rejected Request: a fallback target must be a JSON object with string keys."
+_TOO_DEEP: Final = "Rejected Request: fallback nesting exceeds the allowed validation depth."
+_SCREENED_TTL_SECONDS: Final = 5
+
+
+class RouterSettingsFallbackRefused(HTTPException):
+    pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,24 +59,37 @@ class FallbackTargetJudge:
             return str(error)
         return None
 
+    def stripped(self, target: Mapping[str, object]) -> Mapping[str, object] | None:
+        name: Final = fallback_target_model_name(target)
+        if name is None or self.refusal(name) is not None:
+            return None
+        kept: Final = {
+            key: value
+            for key, value in target.items()
+            if key == "model" or self.refusal({"model": name, key: value}) is None
+        }
+        return kept if self.refusal(kept) is None else None
+
+
+@dataclass(frozen=True, slots=True)
+class _Refused:
+    target: str
+    reason: str
+
 
 @dataclass(frozen=True, slots=True)
 class _Kept:
     value: object
-    refusals: tuple[str, ...] = field(default=())
+    refused: tuple[_Refused, ...] = field(default=())
 
 
 @dataclass(frozen=True, slots=True)
 class _Dropped:
-    refusal: str
+    refused: tuple[_Refused, ...]
 
 
-def _refusals_of(screened: _Kept | _Dropped) -> tuple[str, ...]:
-    match screened:
-        case _Kept(refusals=refusals):
-            return refusals
-        case _Dropped(refusal=refusal):
-            return (refusal,)
+def _fingerprint(target: object) -> str:
+    return json.dumps(target, sort_keys=True, default=str)
 
 
 def _is_target_map(entry: Mapping[str, object]) -> bool:
@@ -75,16 +97,24 @@ def _is_target_map(entry: Mapping[str, object]) -> bool:
     return bool(values) and all(isinstance(value, list) for value in values)
 
 
+def _judged_target(target: str | Mapping[str, object], judge: FallbackTargetJudge) -> _Kept | _Dropped:
+    reason: Final = judge.refusal(target)
+    if reason is None:
+        return _Kept(target)
+    refused: Final = (_Refused(_fingerprint(target), reason),)
+    replacement: Final = judge.stripped(target) if isinstance(target, Mapping) else None
+    return _Dropped(refused) if replacement is None else _Kept(replacement, refused)
+
+
 def _screen_mapping(entry: Mapping[str, object], judge: FallbackTargetJudge, depth: int) -> _Kept | _Dropped:
-    refusal: Final = None if _is_target_map(entry) else judge.refusal(entry)
-    if refusal is not None:
-        return _Dropped(refusal)
-    if isinstance(entry.get("model"), str):
-        return _Kept(entry)
+    if not _is_target_map(entry):
+        judged: Final = _judged_target(entry, judge)
+        if isinstance(judged, _Dropped) or judged.refused or isinstance(entry.get("model"), str):
+            return judged
     screened: Final = {key: _screen_list(value, judge, depth + 1) for key, value in entry.items()}
     return _Kept(
         {key: kept.value for key, kept in screened.items()},
-        tuple(chain.from_iterable(kept.refusals for kept in screened.values())),
+        tuple(chain.from_iterable(kept.refused for kept in screened.values())),
     )
 
 
@@ -93,90 +123,146 @@ def _screen_entry(entry: object, judge: FallbackTargetJudge, depth: int) -> _Kep
         try:
             return _screen_mapping(_TARGET.validate_python(entry), judge, depth)
         except ValidationError:
-            return _Dropped(_MALFORMED_TARGET)
-    refusal: Final = judge.refusal(entry) if isinstance(entry, str) else None
-    return _Kept(entry) if refusal is None else _Dropped(refusal)
+            return _Dropped((_Refused(_fingerprint(_OBJECT.validate_python(entry)), _MALFORMED_TARGET),))
+    if isinstance(entry, str):
+        return _judged_target(entry, judge)
+    return _Kept(entry)
 
 
 def _screen_list(value: object, judge: FallbackTargetJudge, depth: int) -> _Kept:
     if not isinstance(value, list):
         return _Kept(value)
-    if depth > 2 * litellm.ROUTER_MAX_FALLBACKS:
-        return _Kept([], ("Rejected Request: fallback nesting exceeds the allowed validation depth.",))
     entries: Final = _ENTRIES.validate_python(value)
+    if depth > 2 * litellm.ROUTER_MAX_FALLBACKS:
+        return _Kept(list[object](), (_Refused(_fingerprint(entries), _TOO_DEEP),))
     screened: Final = tuple(_screen_entry(entry, judge, depth) for entry in entries)
     return _Kept(
         [kept.value for kept in screened if isinstance(kept, _Kept)],
-        tuple(chain.from_iterable(map(_refusals_of, screened))),
+        tuple(chain.from_iterable(kept.refused for kept in screened)),
     )
 
 
-def _screen_settings(
-    settings: Mapping[str, object], judge: FallbackTargetJudge
-) -> tuple[Mapping[str, object], tuple[str, ...]]:
-    screened: Final = {
+def _screen_fields(settings: Mapping[str, object], judge: FallbackTargetJudge) -> Mapping[str, _Kept]:
+    return {
         name: _screen_list(settings[name], judge, 0) for name in ROUTER_SETTINGS_FALLBACK_FIELDS if name in settings
     }
-    refusals: Final = tuple(
+
+
+def _named_refusals(settings: Mapping[str, object], judge: FallbackTargetJudge) -> tuple[tuple[str, _Refused], ...]:
+    return tuple(
         chain.from_iterable(
-            tuple(f"router_settings.{name}: {refusal}" for refusal in kept.refusals) for name, kept in screened.items()
+            ((name, refused) for refused in kept.refused) for name, kept in _screen_fields(settings, judge).items()
         )
     )
-    return {**settings, **{name: kept.value for name, kept in screened.items()}}, refusals
 
 
-def _is_proxy_admin(user: UserAPIKeyAuth | None) -> bool:
-    return user is not None and user.user_role == LitellmUserRoles.PROXY_ADMIN
+def _settings_mapping(value: object) -> Mapping[str, object]:
+    if isinstance(value, BaseModel):
+        return _settings_mapping(value.model_dump(exclude_none=True))
+    try:
+        return _TARGET.validate_json(value) if isinstance(value, str) else _TARGET.validate_python(value)
+    except ValidationError:
+        return {}
 
 
-def router_settings_for_caller(
+@dataclass(frozen=True, slots=True)
+class _Screened:
+    router: "Callable[[], Router | None]"
+    fields_json: str
+
+
+def _no_router() -> None:
+    return None
+
+
+def _router_ref(llm_router: "Router | None") -> "Callable[[], Router | None]":
+    return _no_router if llm_router is None else weakref.ref(llm_router)
+
+
+_SCREENED: Final = TTLCache[str, _Screened](maxsize=1000, ttl=_SCREENED_TTL_SECONDS)
+
+
+def _cache_key(
+    fields: Mapping[str, object],
+    team_id: str | None,
+    general_settings: Mapping[str, object],
+    llm_router: "Router | None",
+) -> str:
+    return _fingerprint(
+        (
+            fields,
+            team_id,
+            general_settings.get("allow_client_side_credentials"),
+            getattr(litellm, "provider_url_destination_allowed_hosts", None),
+            id(llm_router),
+        )
+    )
+
+
+def router_settings_with_safe_fallbacks(
     settings: Mapping[str, object],
-    caller: UserAPIKeyAuth,
+    *,
+    team_id: str | None,
     general_settings: Mapping[str, object],
     llm_router: "Router | None",
 ) -> Mapping[str, object]:
-    if not any(name in settings for name in ROUTER_SETTINGS_FALLBACK_FIELDS) or _is_proxy_admin(caller):
+    fields: Final = {name: settings[name] for name in ROUTER_SETTINGS_FALLBACK_FIELDS if name in settings}
+    if not fields:
         return settings
-    kept, refusals = _screen_settings(settings, FallbackTargetJudge(general_settings, llm_router, caller.team_id))
-    for refusal in refusals:
-        verbose_proxy_logger.warning("Skipping a key or team fallback target: %s", refusal)
-    return kept
+    cache_key: Final = _cache_key(fields, team_id, general_settings, llm_router)
+    cached: Final = _SCREENED.get(cache_key)
+    if cached is not None and cached.router() is llm_router:
+        return {**settings, **_TARGET.validate_json(cached.fields_json)}
+    screened: Final = _screen_fields(fields, FallbackTargetJudge(general_settings, llm_router, team_id))
+    for name, kept in screened.items():
+        for refused in kept.refused:
+            verbose_proxy_logger.warning("Ignoring a key or team fallback target in %s: %s", name, refused.reason)
+    kept_fields: Final = {name: kept.value for name, kept in screened.items()}
+    _SCREENED[cache_key] = _Screened(_router_ref(llm_router), _fingerprint(kept_fields))
+    return {**settings, **kept_fields}
 
 
 def router_settings_fallback_refusal(
     router_settings: BaseModel | Mapping[str, object] | None,
     *,
-    actor: UserAPIKeyAuth | None,
+    stored_row: BaseModel | None = None,
     team_id: str | None,
     general_settings: Mapping[str, object],
     llm_router: "Router | None",
 ) -> str | None:
-    if router_settings is None or _is_proxy_admin(actor):
+    if router_settings is None:
         return None
-    settings: Final = (
-        _TARGET.validate_python(router_settings.model_dump(exclude_none=True))
-        if isinstance(router_settings, BaseModel)
-        else router_settings
-    )
-    _, refusals = _screen_settings(settings, FallbackTargetJudge(general_settings, llm_router, team_id))
-    if not refusals:
+    judge: Final = FallbackTargetJudge(general_settings, llm_router, team_id)
+    refused: Final = _named_refusals(_settings_mapping(router_settings), judge)
+    if not refused:
         return None
+    stored: Final = _settings_mapping(_settings_mapping(stored_row).get("router_settings"))
+    already_saved: Final = frozenset(saved.target for _, saved in _named_refusals(stored, judge))
+    new: Final = tuple((name, target) for name, target in refused if target.target not in already_saved)
+    if not new:
+        return None
+    name, first = new[0]
     return (
-        f"{refusals[0]} A fallback target in key or team router_settings follows the request body rules, "
-        "and only a proxy admin may set it otherwise."
+        f"router_settings.{name}: {first.reason} A fallback target in key or team router_settings follows the "
+        "request body rules, which only the deployment's configurable_clientside_auth_params or "
+        "general_settings.allow_client_side_credentials relax."
     )
 
 
 def reject_unsafe_router_settings_fallbacks(
     router_settings: BaseModel | Mapping[str, object] | None,
     *,
-    actor: UserAPIKeyAuth | None,
+    stored_row: BaseModel | None = None,
     team_id: str | None,
     general_settings: Mapping[str, object],
     llm_router: "Router | None",
 ) -> None:
     refusal: Final = router_settings_fallback_refusal(
-        router_settings, actor=actor, team_id=team_id, general_settings=general_settings, llm_router=llm_router
+        router_settings,
+        stored_row=stored_row,
+        team_id=team_id,
+        general_settings=general_settings,
+        llm_router=llm_router,
     )
     if refusal is not None:
-        raise HTTPException(status_code=400, detail={"error": refusal})
+        raise RouterSettingsFallbackRefused(status_code=400, detail={"error": refusal})

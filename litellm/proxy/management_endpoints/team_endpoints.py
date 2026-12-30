@@ -2282,7 +2282,6 @@ async def new_team(
         )
         reject_unsafe_router_settings_fallbacks(
             data.router_settings,
-            actor=user_api_key_dict,
             team_id=data.team_id,
             general_settings=_general_settings(),
             llm_router=llm_router,
@@ -2993,7 +2992,7 @@ async def update_team(
         )
         reject_unsafe_router_settings_fallbacks(
             data.router_settings,
-            actor=user_api_key_dict,
+            stored_row=existing_team,
             team_id=data.team_id,
             general_settings=_general_settings(),
             llm_router=llm_router,
