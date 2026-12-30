@@ -461,6 +461,29 @@
     },
     "supported_endpoints": ["/v1/chat/completions", "/v1/embeddings"]
   },
+  "sinfano": {
+    "base_url": "https://sinfano.com/v1",
+    "api_key_env": "SINFANO_API_KEY",
+    "api_base_env": "SINFANO_API_BASE",
+    "supported_endpoints": ["/v1/chat/completions"],
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_tool_choice": true,
+      "supports_reasoning": true
+    },
+    "unsupported_params": [
+      "n",
+      "logprobs",
+      "top_logprobs",
+      "logit_bias",
+      "functions",
+      "function_call",
+      "modalities",
+      "audio",
+      "prediction",
+      "web_search_options"
+    ]
+  },
   "vispark": {
     "base_url": "https://api.lab.vispark.in/v1",
     "api_key_env": "VISPARK_LAB_API_KEY",
