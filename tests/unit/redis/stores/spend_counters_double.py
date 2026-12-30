@@ -261,14 +261,14 @@ class FakeSpendCounters:
             self.redis.pop(counter, None)
         return _done(None)
 
-    def pending_committed(self, counter: str) -> asyncio.Future[float | None]:
+    def committed_spend(self, counter: str) -> asyncio.Future[float | None]:
         _check(counter)
         twin: Final = _committed_twin(counter)
         if twin is None or self.redis is None:
             return _done(None)
         if self.fail:
             return _failed(unavailable(self.failure))
-        self.commands.append(f"PENDING {twin}")
+        self.commands.append(f"GET {twin}")
         pending: Final = self.redis.get(twin)
         return _done(None if pending is None else float(pending))
 

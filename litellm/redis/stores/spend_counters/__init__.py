@@ -165,10 +165,9 @@ class SpendCounterStore:
         await self._handle.delete_after_reset(resets)
 
     @with_service_target(SPEND_COUNTERS_TARGET)
-    async def pending_committed(self, counter: str) -> float | None:
-        """What the counter's committed twin holds while a charge in it may still be waiting on its batched DB write,
-        None for a counter with no twin, without Redis, or once every charge in the twin has reached the row."""
-        return await self._handle.pending_committed(counter)
+    async def committed_spend(self, counter: str) -> float | None:
+        """What the counter's committed twin holds in Redis, None for a counter with no twin or without Redis."""
+        return await self._handle.committed_spend(counter)
 
     async def refresh_ttl(self, counter: str) -> bool:
         return await self._handle.refresh_ttl(counter)

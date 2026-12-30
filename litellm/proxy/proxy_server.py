@@ -3783,7 +3783,7 @@ async def _committed_spend_floor(counter_key: str) -> float | None:
     """A counter with no row to reseed from (an end user, or a failed DB read) still has its charges-only twin,
     which outlives the batched DB write the fallback spend is still missing."""
     try:
-        return await spend_counter_store.pending_committed(counter_key)
+        return await spend_counter_store.committed_spend(counter_key)
     except RedisStoreError:
         return None
 
