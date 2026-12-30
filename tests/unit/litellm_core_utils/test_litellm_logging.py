@@ -6484,6 +6484,7 @@ async def _log_through_a_logging_only_guardrail(
     prompt_content: object = _PROMPT_WITH_PHONE,
     reply_logprobs: ChoiceLogprobs | None = None,
     note: str | None = None,
+    served_note: str | None = None,
 ) -> tuple[_LoggedSuccess, ModelResponse]:
     from litellm.litellm_core_utils.served_output_texts import (
         record_served_output_texts,
@@ -6518,7 +6519,9 @@ async def _log_through_a_logging_only_guardrail(
         dynamic_async_success_callbacks=callbacks if is_async else None,
     )
     logging_obj.update_environment_variables(litellm_params={"acompletion": is_async}, optional_params={})
-    served: Final = _chat_reply(reply if served_reply is None else served_reply, note=note)
+    served: Final = _chat_reply(
+        reply if served_reply is None else served_reply, note=note if served_note is None else served_note
+    )
     record_served_output_texts(
         logging_obj.model_call_details, served_output_texts(served), served_output_commentary(served)
     )
@@ -6652,6 +6655,27 @@ async def test_a_logging_only_guardrail_that_masks_the_note_logs_the_masked_note
     assert logged_message["provider_specific_fields"]["commentary"] == _phone_masked(note)
     assert logged_message["content"] == _phone_masked(_REPLY_WITH_PHONE)
     assert client_response.choices[0].message.provider_specific_fields == {"commentary": note}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_logging_only_guardrail_masks_the_note_a_post_call_guardrail_already_masked_for_the_caller(
+    is_async: bool, stream: bool
+) -> None:
+    raw_note: Final = f"Writing to jane@example.com, then calling {_PHONE}"
+    served_note: Final = f"Writing to <EMAIL_ADDRESS>, then calling {_PHONE}"
+    guardrail: Final = _logging_only_guardrail(lambda kwargs, result: (kwargs, _reply_and_note_phone_masked(result)))
+
+    logged, client_response = await _log_through_a_logging_only_guardrail(
+        is_async, stream, guardrail, note=raw_note, served_note=served_note
+    )
+
+    logged_message: Final = (
+        ModelResponse.model_validate(logged.standard_logging_object["response"]).choices[0].model_dump()["message"]
+    )
+    assert logged_message["provider_specific_fields"]["commentary"] == _phone_masked(served_note)
+    assert client_response.choices[0].message.provider_specific_fields == {"commentary": raw_note}
 
 
 @pytest.mark.asyncio

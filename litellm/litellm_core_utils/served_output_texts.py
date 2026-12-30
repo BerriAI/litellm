@@ -310,16 +310,26 @@ def overlay_served_output_commentary(response_obj: LoggedResponse, served_commen
     return _overlay_choices(response_obj, served_commentary, _NOTES, _choice_with_commentary)
 
 
-def with_served_output_texts(response: object, served_texts: object) -> object:
-    if served_texts is None or not isinstance(response, ModelResponse):
+def _with_overlaid_choices(
+    response: object, served_output: object, overlay: Callable[[LoggedResponse, object], LoggedResponse]
+) -> object:
+    if served_output is None or not isinstance(response, ModelResponse):
         return response
     logged: Final = _as_json_object(response)
-    served: Final = overlay_served_output_texts(logged, served_texts)
+    served: Final = overlay(logged, served_output)
     if not isinstance(served, dict) or served == logged:
         return response
     return response.model_copy(
         update={"choices": ModelResponse(choices=_JSON_LIST.validate_python(served["choices"])).choices}
     )
+
+
+def with_served_output_texts(response: object, served_texts: object) -> object:
+    return _with_overlaid_choices(response, served_texts, overlay_served_output_texts)
+
+
+def with_served_output_commentary(response: object, served_commentary: object) -> object:
+    return _with_overlaid_choices(response, served_commentary, overlay_served_output_commentary)
 
 
 def _without_token_data(holder: Mapping[str, object]) -> Mapping[str, object]:

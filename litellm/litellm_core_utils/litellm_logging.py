@@ -240,6 +240,7 @@ from litellm.litellm_core_utils.served_output_texts import (
     overlay_served_output_texts,
     served_output_commentary,
     served_output_texts,
+    with_served_output_commentary,
     with_served_output_texts,
 )
 from litellm.litellm_core_utils.service_tier_utils import get_served_service_tier, usage_with_service_tier
@@ -3160,7 +3161,12 @@ class Logging(LiteLLMLoggingBaseClass):
         self.shadow_eval_request_snapshot = None
         rewrites_content: Final = subclass_overrides_hook(type(callback), hook_name, CustomGuardrail)
         hook_input: Final = (
-            with_served_output_texts(result, details.get(SERVED_OUTPUT_TEXTS_KEY)) if rewrites_content else result
+            with_served_output_commentary(
+                with_served_output_texts(result, details.get(SERVED_OUTPUT_TEXTS_KEY)),
+                details.get(SERVED_OUTPUT_COMMENTARY_KEY),
+            )
+            if rewrites_content
+            else result
         )
         run: Final = _GuardrailHookRun(
             details=details,
