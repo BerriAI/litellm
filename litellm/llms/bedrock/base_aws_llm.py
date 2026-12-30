@@ -1122,9 +1122,13 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             "Policy": self._effective_web_identity_session_policy_document,
         }
 
-        # Add ExternalId parameter if provided
-        if aws_external_id is not None:
-            assume_role_params["ExternalId"] = aws_external_id
+        if aws_external_id:
+            verbose_logger.warning(
+                "Ignoring the external id (aws_external_id or AWS_EXTERNAL_ID) for web identity auth on role %s, "
+                "since STS AssumeRoleWithWebIdentity takes no ExternalId. If the role's trust policy requires "
+                "sts:ExternalId, this login is denied.",
+                aws_role_name,
+            )
 
         try:
             sts_response: Final = sts_client.assume_role_with_web_identity(**assume_role_params)
@@ -1134,6 +1138,24 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             raise AwsAuthError(
                 status_code=401,
                 message=f"AWS STS rejected the web identity token: {e}.{detail}",
+            ) from e
+        except sts_client.exceptions.ClientError as e:
+            error: Final = e.response.get("Error", {})
+            if not aws_external_id or error.get("Code") != "AccessDenied":
+                raise
+            raise sts_client.exceptions.ClientError(
+                {
+                    **e.response,
+                    "Error": {
+                        **error,
+                        "Message": (
+                            f"{error.get('Message', '').rstrip('.')}. An external id is set (aws_external_id or "
+                            "AWS_EXTERNAL_ID) but is never sent, since web identity logins cannot carry one, so if "
+                            "this role's trust policy requires sts:ExternalId, no web identity login can pass it."
+                        ),
+                    },
+                },
+                e.operation_name,
             ) from e
 
         iam_creds_dict: Final = {
