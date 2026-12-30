@@ -11,7 +11,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from queue import SimpleQueue
+from types import MappingProxyType
 from typing import Final, Literal
+from urllib.parse import urlparse
 
 import anthropic
 import httpx
@@ -29,8 +31,9 @@ from integration._support.client import (
     string_value,
 )
 from integration._support.database import read_rows, scratch_database
+from integration._support.mcp import INITIALIZE, McpCaller, echo_tool, register_mcp, scripted_peer
 from integration._support.otlp_sink import Span as SinkSpan
-from integration._support.otlp_sink import SpanSinks, recorded_spans
+from integration._support.otlp_sink import SpanSinks, langfuse_callback_variables, recorded_requests, recorded_spans
 from integration._support.process import owned_proxy, owned_proxy_process
 from integration._support.timing import assert_cut_short, assert_within_factor_of_control, timed
 from integration._support.wire import Reply, Request, Wire, wire_server
@@ -518,6 +521,13 @@ def _answer_responses_socket(connection: ServerConnection) -> None:
         )
 
 
+@contextmanager
+def _responses_socket() -> Iterator[str]:
+    with serve(_answer_responses_socket, "127.0.0.1", 0) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield f"http://127.0.0.1:{server.socket.getsockname()[1]}"
+
+
 def _anthropic_message(_: Request) -> Reply:
     return Reply(
         body=json.dumps(
@@ -620,6 +630,38 @@ class _OtelBackends:
     scenario: Scenario
     model: str
     sinks: SpanSinks
+    provider: Wire
+
+
+_WORD_BLOCK: Final = MappingProxyType(
+    {
+        "guardrail_name": "word-block",
+        "litellm_params": {
+            "guardrail": "litellm_content_filter",
+            "mode": "pre_call",
+            "default_on": True,
+            "blocked_words": [{"keyword": "guardrail-block", "action": "BLOCK"}],
+        },
+    }
+)
+
+
+def _any_surface(request: Request) -> Reply:
+    if b"provider-error" in request.body:
+        return Reply(status=400, body=b'{"error":{"message":"refused by the provider","type":"invalid_request_error"}}')
+    if request.target.endswith("/messages"):
+        return _anthropic_message(request)
+    identity: Final = uuid.uuid4().hex
+    streamed: Final = bool(request.body) and object_value(json.loads(request.body)).get("stream") is True
+    if request.target.endswith("/responses"):
+        return (
+            Reply(content_type="text/event-stream", chunks=_responses_stream_frames(f"resp_{identity}"))
+            if streamed
+            else _responses_result(f"resp_{identity}")
+        )
+    if streamed:
+        return Reply(content_type="text/event-stream", chunks=_chat_stream_frames(f"chatcmpl-{identity}"))
+    return _completion("answer")
 
 
 @contextmanager
@@ -628,24 +670,38 @@ def _otel_backends(
     callbacks: Sequence[str],
     environment: Mapping[str, str],
     directory: Path,
-    guardrails: Sequence[Mapping[str, JsonValue]] = (),
+    extra_settings: Mapping[str, JsonValue] = MappingProxyType({}),
 ) -> Iterator[_OtelBackends]:
     assert os.environ.get("LITELLM_LICENSE"), (
         "LITELLM_LICENSE must be set: disabling callbacks is an enterprise feature"
     )
     config: Final = _PROXY_CONFIG.validate_python(yaml.safe_load(STOCK_CONFIG.read_text()))
-    settings: Final = {**_SETTINGS.validate_python(config["litellm_settings"]), "callbacks": list(callbacks)}
+    settings: Final = {
+        **_SETTINGS.validate_python(config["litellm_settings"]),
+        "callbacks": list(callbacks),
+        "provider_url_destination_allowed_hosts": [urlparse(sinks.tenant).netloc],
+        **extra_settings,
+    }
+    general: Final = {
+        **_SETTINGS.validate_python(config["general_settings"]),
+        "enable_openai_websocket_passthrough": True,
+    }
     path: Final = directory / "otel-backends.yaml"
-    path.write_text(yaml.safe_dump({**config, "litellm_settings": settings, "guardrails": list(guardrails)}))
-
-    def upstream(request: Request) -> Reply:
-        if b"provider-error" in request.body:
-            return Reply(status=400, body=b'{"error":{"message":"refused by the provider","type":"invalid_request_error"}}')
-        return _completion("answer")
+    path.write_text(
+        yaml.safe_dump(
+            {
+                **config,
+                "litellm_settings": settings,
+                "general_settings": general,
+                "guardrails": [dict(_WORD_BLOCK)],
+            }
+        )
+    )
 
     with (
         gateway_from_environment() as gateway,
-        wire_server(upstream) as provider,
+        wire_server(_any_surface) as provider,
+        _responses_socket() as socket_url,
         owned_proxy(
             gateway,
             directory,
@@ -660,6 +716,10 @@ def _otel_backends(
                 "ARIZE_HTTP_ENDPOINT": sinks.arize + "/v1/traces",
                 "ARIZE_API_KEY": "synthetic",
                 "ARIZE_SPACE_ID": "synthetic",
+                "ANTHROPIC_API_KEY": "synthetic",
+                "ANTHROPIC_API_BASE": provider.url,
+                "OPENAI_API_KEY": "synthetic",
+                "OPENAI_API_BASE": socket_url,
                 **environment,
             },
             config=path,
@@ -667,7 +727,7 @@ def _otel_backends(
         candidate.scenario() as scenario,
     ):
         yield _OtelBackends(
-            candidate, scenario, scenario.model(api_base=provider.url + "/v1", api_key="synthetic"), sinks
+            candidate, scenario, scenario.model(api_base=provider.url + "/v1", api_key="synthetic"), sinks, provider
         )
 
 
@@ -689,17 +749,37 @@ def otel_v1_backends(audit_sinks: SpanSinks, tmp_path_factory: pytest.TempPathFa
         ("otel", "langfuse_otel", "arize"),
         {"LITELLM_OTEL_V2": "false"},
         tmp_path_factory.mktemp("otel-v1-backends"),
-        guardrails=(
-            {
-                "guardrail_name": "word-block",
-                "litellm_params": {
-                    "guardrail": "litellm_content_filter",
-                    "mode": "pre_call",
-                    "default_on": True,
-                    "blocked_words": [{"keyword": "guardrail-block", "action": "BLOCK"}],
-                },
-            },
-        ),
+    ) as rig:
+        yield rig
+
+
+@pytest.fixture(scope="module")
+def otel_v2_presets(audit_sinks: SpanSinks, tmp_path_factory: pytest.TempPathFactory) -> Iterator[_OtelBackends]:
+    with _otel_backends(
+        audit_sinks,
+        ("langtrace", "signoz", "arize"),
+        {
+            "LITELLM_OTEL_V2": "true",
+            "LANGTRACE_API_KEY": "synthetic",
+            "SIGNOZ_INGESTION_ENDPOINT": audit_sinks.tenant,
+        },
+        tmp_path_factory.mktemp("otel-v2-presets"),
+    ) as rig:
+        yield rig
+
+
+@pytest.fixture(scope="module")
+def otel_v1_plain(audit_sinks: SpanSinks, tmp_path_factory: pytest.TempPathFactory) -> Iterator[_OtelBackends]:
+    with _otel_backends(
+        audit_sinks,
+        ("otel", "signoz", "langtrace"),
+        {
+            "LITELLM_OTEL_V2": "false",
+            "LANGTRACE_API_KEY": "synthetic",
+            "LANGTRACE_API_HOST": audit_sinks.operator,
+            "SIGNOZ_INGESTION_ENDPOINT": audit_sinks.operator,
+        },
+        tmp_path_factory.mktemp("otel-v1-plain"),
     ) as rig:
         yield rig
 
@@ -832,6 +912,357 @@ def test_otel_v1_disabled_callback_exports_nothing_of_the_request_however_it_end
     eventually(lambda: names(sinks[silent], control), arrived, seconds=30)
     exported: Final = names(sinks[silent], disabled)
     assert (tuple(name for name in exported if name in _V1_LOGGER_SPANS) if silent == "operator" else exported) == ()
+
+
+_SURFACES: Final[Mapping[str, tuple[str, Mapping[str, JsonValue]]]] = MappingProxyType(
+    {
+        "chat-stream": ("/v1/chat/completions", {"stream": True, "cache": {"no-cache": True}}),
+        "chat-cache-hit": ("/v1/chat/completions", {}),
+        "chat-provider-error": ("/v1/chat/completions", {"cache": {"no-cache": True}}),
+        "messages": ("/v1/messages", {"max_tokens": 16, "cache": {"no-cache": True}}),
+        "responses-stream": ("/v1/responses", {"stream": True, "cache": {"no-cache": True}}),
+        "http-passthrough": ("/anthropic/v1/messages", {"max_tokens": 16}),
+    }
+)
+_ALL_SURFACES: Final = (*_SURFACES, "websocket-passthrough")
+_PROVIDER_CALLS: Final = MappingProxyType({"chat-cache-hit": 1, "websocket-passthrough": 0})
+
+
+def _traceparent(trace_id: str) -> Mapping[str, str]:
+    return {"traceparent": f"00-{trace_id}-{uuid.uuid4().hex[:16]}-01"}
+
+
+def _call_surface(rig: _OtelBackends, surface: str, key: str, headers: Mapping[str, str], prompt: str) -> str:
+    """One request on ``surface``; returns the trace id the caller sent."""
+    trace_id: Final = uuid.uuid4().hex
+    traced: Final = {**_traceparent(trace_id), **headers}
+    if surface == "websocket-passthrough":
+        url: Final = str(rig.gateway.client.base_url).rstrip("/").replace("http://", "ws://")
+        with connect(
+            url + "/openai_passthrough/v1/responses",
+            additional_headers={"Authorization": f"Bearer {key}", **traced},
+        ) as connection:
+            connection.send(json.dumps({"type": "response.create", "model": "gpt-4o-mini", "input": prompt}))
+            assert json.loads(connection.recv(timeout=20))["type"] == "response.completed"
+        return trace_id
+    path, extra = _SURFACES[surface]
+    text: Final = f"{prompt} provider-error" if surface == "chat-provider-error" else prompt
+    asked: Final[Mapping[str, JsonValue]] = (
+        {"input": text} if surface == "responses-stream" else {"messages": [{"role": "user", "content": text}]}
+    )
+    model: Final = "claude-haiku-5-5" if surface == "http-passthrough" else rig.model
+    response: Final = rig.gateway.request("POST", path, {"model": model, **asked, **extra}, key=key, headers=traced)
+    assert response.status_code == (400 if surface == "chat-provider-error" else 200), response.text
+    return trace_id
+
+
+def _spans_with(sink: str, prompt: str, trace_ids: frozenset[str]) -> tuple[SinkSpan, ...]:
+    return tuple(
+        span
+        for span in recorded_spans(sink)[1]
+        if span["trace_id"] in trace_ids or prompt in json.dumps(span["attributes"])
+    )
+
+
+def _after_key_lookup(spans: Sequence[SinkSpan]) -> tuple[str, ...]:
+    """The names of the spans that end after auth accepted the key, which leaves out the reads of an uncached key."""
+    return tuple(
+        span["name"] for span in spans if span["attributes"].get("db.system") not in ("redis", "postgresql", "postgres")
+    )
+
+
+def _has_v1_model_call(spans: Sequence[SinkSpan]) -> bool:
+    return any(span["name"] == "litellm_request" for span in spans)
+
+
+def _model_calls(spans: Sequence[SinkSpan]) -> int:
+    return len({span["span_id"] for span in spans if "gen_ai.operation.name" in span["attributes"]})
+
+
+@pytest.mark.parametrize("surface", _ALL_SURFACES)
+def test_otel_v2_key_list_and_header_together_silence_both_backends_on_every_surface(
+    otel_v2_backends: _OtelBackends, surface: str
+) -> None:
+    rig: Final = otel_v2_backends
+    key: Final = rig.scenario.key(metadata={"litellm_disabled_callbacks": ["langfuse_otel"]})
+    headers: Final = {"x-litellm-disable-callbacks": "otel"}
+    prompt: Final = f"prompt-{uuid.uuid4().hex}"
+    sent: Final = frozenset(_call_surface(rig, surface, key, headers, prompt) for _ in range(2))
+    kept: Final = eventually(
+        lambda: _spans_with(rig.sinks.arize, prompt, sent), lambda spans: _model_calls(spans) >= 2, seconds=30
+    )
+    traces: Final = sent | {span["trace_id"] for span in kept}
+    calls: Final = sum(prompt.encode() in request.body for request in rig.provider.drain())
+    assert calls == _PROVIDER_CALLS.get(surface, 2)
+
+    control_prompt: Final = f"prompt-{uuid.uuid4().hex}"
+    control: Final = frozenset({_call_surface(rig, surface, rig.scenario.key(), {}, control_prompt)})
+    for sink in (rig.sinks.operator, rig.sinks.tenant):
+        eventually(lambda sink=sink: _spans_with(sink, control_prompt, control), _has_model_call, seconds=30)
+        assert _after_key_lookup(_spans_with(sink, prompt, traces)) == ()
+
+
+@pytest.mark.parametrize("surface", _ALL_SURFACES)
+def test_otel_v1_key_list_and_header_together_silence_both_backends_on_every_surface(
+    otel_v1_backends: _OtelBackends, surface: str
+) -> None:
+    rig: Final = otel_v1_backends
+    key: Final = rig.scenario.key(metadata={"litellm_disabled_callbacks": ["langfuse_otel"]})
+    headers: Final = {"x-litellm-disable-callbacks": "arize"}
+    prompt: Final = f"prompt-{uuid.uuid4().hex}"
+    sent: Final = frozenset(_call_surface(rig, surface, key, headers, prompt) for _ in range(2))
+    kept: Final = eventually(
+        lambda: _spans_with(rig.sinks.operator, prompt, sent),
+        lambda spans: sum(span["name"] == "litellm_request" for span in spans) >= 2,
+        seconds=30,
+    )
+    traces: Final = sent | {span["trace_id"] for span in kept}
+
+    control_prompt: Final = f"prompt-{uuid.uuid4().hex}"
+    control: Final = frozenset({_call_surface(rig, surface, rig.scenario.key(), {}, control_prompt)})
+    for sink in (rig.sinks.tenant, rig.sinks.arize):
+        eventually(lambda sink=sink: _spans_with(sink, control_prompt, control), _has_v1_model_call, seconds=30)
+        assert tuple(span["name"] for span in _spans_with(sink, prompt, traces)) == ()
+
+
+@pytest.mark.parametrize(
+    ("refusal", "status", "reaches_the_disabled_backend"),
+    [
+        pytest.param("guardrail-block", 400, False, id="guardrail-after-auth"),
+        pytest.param("model-not-allowed", 403, False, id="model-access-after-auth"),
+        pytest.param("blocked-key", 401, True, id="blocked-key-inside-auth"),
+    ],
+)
+def test_otel_v2_disabled_backend_sees_a_refused_request_only_when_auth_itself_refused_the_key(
+    otel_v2_backends: _OtelBackends, refusal: str, status: int, reaches_the_disabled_backend: bool
+) -> None:
+    rig: Final = otel_v2_backends
+    key: Final = rig.scenario.key(
+        metadata={"litellm_disabled_callbacks": ["langfuse_otel"]},
+        **({"models": ["another-model"]} if refusal == "model-not-allowed" else {}),
+    )
+    if refusal == "blocked-key":
+        rig.gateway.post("/key/block", {"key": key})
+    refused: Final = _marked_chat(rig, key, {}, word=refusal, status=status)
+    eventually(
+        lambda: _spans_of(rig.sinks.operator, refused),
+        lambda spans: any(span["kind"] == 2 for span in spans),
+        seconds=30,
+    )
+    control: Final = _marked_chat(rig, rig.scenario.key(), {})
+    eventually(lambda: _spans_of(rig.sinks.tenant, control), _has_request_tree, seconds=30)
+
+    received: Final = _spans_of(rig.sinks.tenant, refused)
+    assert bool(_after_key_lookup(received)) is reaches_the_disabled_backend, received
+    assert f"prompt-{refused}" not in json.dumps([span["attributes"] for span in received])
+
+
+def test_otel_v2_requests_in_flight_together_each_follow_their_own_disabled_list(
+    otel_v2_backends: _OtelBackends,
+) -> None:
+    rig: Final = otel_v2_backends
+    lists: Final = (("langfuse_otel",), ("otel",), ())
+    keys: Final = tuple(rig.scenario.key(metadata={"litellm_disabled_callbacks": list(names)}) for names in lists)
+    for key in keys:
+        _marked_chat(rig, key, {})
+    order: Final = tuple(range(len(lists))) * 8
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        traces: Final = tuple(pool.map(lambda index: (index, _marked_chat(rig, keys[index], {})), order))
+
+    def reached(sink: str) -> frozenset[str]:
+        seen: Final = frozenset(span["trace_id"] for span in recorded_spans(sink)[1])
+        return frozenset(trace for _, trace in traces if trace in seen)
+
+    def allowed(name: str) -> frozenset[str]:
+        return frozenset(trace for index, trace in traces if name not in lists[index])
+
+    everyone: Final = frozenset(trace for _, trace in traces)
+    eventually(lambda: reached(rig.sinks.arize), lambda seen: seen == everyone, seconds=60)
+    held(lambda: reached(rig.sinks.tenant), lambda seen: seen >= allowed("langfuse_otel"), holding=2, seconds=60)
+    held(lambda: reached(rig.sinks.operator), lambda seen: seen >= allowed("otel"), holding=2, seconds=60)
+    assert reached(rig.sinks.tenant) == allowed("langfuse_otel")
+    assert reached(rig.sinks.operator) == allowed("otel")
+
+
+def test_otel_v2_disabled_backend_gets_nothing_at_the_keys_own_account_either(otel_v2_backends: _OtelBackends) -> None:
+    rig: Final = otel_v2_backends
+    own_account: Final[JsonValue] = [
+        {
+            "callback_name": "langfuse_otel",
+            "callback_type": "success",
+            "callback_vars": langfuse_callback_variables(rig.sinks),
+        }
+    ]
+    credentials: Final = "Basic " + base64.b64encode(b"pk-lf-audit:sk-lf-audit").decode()
+
+    def at_own_account(trace_id: str) -> tuple[str, ...]:
+        delivered: Final = frozenset(
+            span_id
+            for export in recorded_requests(rig.sinks.tenant)
+            if credentials in object_value(export["headers"]).values()
+            for span_id in TypeAdapter(list[str]).validate_python(export["span_ids"])
+        )
+        return tuple(span["name"] for span in _spans_of(rig.sinks.tenant, trace_id) if span["span_id"] in delivered)
+
+    silent_key: Final = rig.scenario.key(
+        metadata={"logging": own_account, "litellm_disabled_callbacks": ["langfuse_otel"]}
+    )
+    _marked_chat(rig, silent_key, {})
+    silent: Final = _marked_chat(rig, silent_key, {})
+    eventually(lambda: _spans_of(rig.sinks.operator, silent), _has_request_tree, seconds=30)
+    control: Final = _marked_chat(rig, rig.scenario.key(metadata={"logging": own_account}), {})
+    eventually(lambda: at_own_account(control), bool, seconds=30)
+    assert tuple(span["name"] for span in _spans_of(rig.sinks.tenant, silent)) == ()
+
+
+def _is_tool_call(span: SinkSpan) -> bool:
+    return "echo" in span["name"] or "mcp.method.name" in span["attributes"]
+
+
+@pytest.mark.parametrize("session", [True, False], ids=["later-message-of-a-session", "no-session"])
+def test_otel_v2_mcp_tool_call_follows_the_list_of_its_own_message(
+    otel_v2_backends: _OtelBackends, session: bool
+) -> None:
+    rig: Final = otel_v2_backends
+    alias: Final = f"disabledmcp{uuid.uuid4().hex[:8]}"
+    with scripted_peer(echo_tool("echo")) as peer, rig.gateway.scenario() as scenario:
+        server_id: Final = register_mcp(scenario, peer, alias)
+        key: Final = scenario.key(object_permission={"mcp_servers": [server_id]})
+
+        def opened_session() -> Mapping[str, str]:
+            opened: Final = McpCaller(
+                rig.gateway, key, "root", alias, headers={"x-litellm-disable-callbacks": "otel"}
+            ).rpc("initialize", INITIALIZE)
+            assert opened.status_code == 200, opened.text
+            identity: Final = {"Mcp-Session-Id": opened.headers["mcp-session-id"]}
+            initialized: Final = rig.gateway.client.post(
+                "/mcp/",
+                headers={
+                    "x-litellm-api-key": key,
+                    "Accept": "application/json, text/event-stream",
+                    "x-litellm-disable-callbacks": "otel",
+                    **identity,
+                },
+                json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+            )
+            assert initialized.status_code == 202, initialized.text
+            return identity
+
+        carried: Final = opened_session() if session else {}
+
+        def call_tool(headers: Mapping[str, str]) -> str:
+            trace_id: Final = uuid.uuid4().hex
+            outcome: Final = McpCaller(
+                rig.gateway, key, "root", alias, headers={**carried, **_traceparent(trace_id), **headers}
+            ).call(f"{alias}-echo", {"note": "hi"}, server_id=server_id)
+            assert outcome.error is None, outcome.raw
+            return trace_id
+
+        call_tool({"x-litellm-disable-callbacks": "langfuse_otel"})
+        disabled: Final = call_tool({"x-litellm-disable-callbacks": "langfuse_otel"})
+        eventually(
+            lambda: _spans_of(rig.sinks.operator, disabled), lambda spans: any(map(_is_tool_call, spans)), seconds=30
+        )
+        control: Final = call_tool({})
+        for sink in (rig.sinks.operator, rig.sinks.tenant):
+            eventually(
+                lambda sink=sink: _spans_of(sink, control), lambda spans: any(map(_is_tool_call, spans)), seconds=30
+            )
+    received: Final = _spans_of(rig.sinks.tenant, disabled)
+    assert _after_key_lookup(received) == (), received
+
+
+@pytest.mark.parametrize("by_header", [False, True], ids=["key-list", "header"])
+def test_otel_v1_mcp_tool_call_exports_nothing_to_the_disabled_backend(
+    otel_v1_backends: _OtelBackends, by_header: bool
+) -> None:
+    rig: Final = otel_v1_backends
+    alias: Final = f"disabledmcp{uuid.uuid4().hex[:8]}"
+    with scripted_peer(echo_tool("echo")) as peer, rig.gateway.scenario() as scenario:
+        server_id: Final = register_mcp(scenario, peer, alias)
+
+        def call_tool(metadata: Mapping[str, JsonValue], headers: Mapping[str, str]) -> str:
+            key: Final = scenario.key(object_permission={"mcp_servers": [server_id]}, metadata=dict(metadata))
+            trace_id: Final = uuid.uuid4().hex
+            outcome: Final = McpCaller(
+                rig.gateway, key, "mcp", alias, headers={**_traceparent(trace_id), **headers}
+            ).call(f"{alias}-echo", {"note": f"prompt-{trace_id}"}, server_id=server_id)
+            assert outcome.error is None, outcome.raw
+            return trace_id
+
+        disabled: Final = call_tool(
+            {} if by_header else {"litellm_disabled_callbacks": ["langfuse_otel"]},
+            {"x-litellm-disable-callbacks": "langfuse_otel"} if by_header else {},
+        )
+        eventually(lambda: _spans_of(rig.sinks.operator, disabled), _has_v1_model_call, seconds=30)
+        control: Final = call_tool({}, {})
+        eventually(lambda: _spans_of(rig.sinks.tenant, control), _has_v1_model_call, seconds=30)
+    assert tuple(span["name"] for span in _spans_of(rig.sinks.tenant, disabled)) == ()
+
+
+@pytest.mark.parametrize(
+    ("listed", "stopped"),
+    [
+        pytest.param("langtrace", "operator", id="langtrace-on-the-operator-exporter-it-uses"),
+        pytest.param("signoz", "tenant", id="signoz-on-its-own-exporter"),
+    ],
+)
+def test_otel_v2_langtrace_and_signoz_each_answer_to_their_own_name(
+    otel_v2_presets: _OtelBackends, listed: str, stopped: Literal["operator", "tenant"]
+) -> None:
+    rig: Final = otel_v2_presets
+    sinks: Final = {"operator": rig.sinks.operator, "tenant": rig.sinks.tenant, "arize": rig.sinks.arize}
+    key: Final = rig.scenario.key(metadata={"litellm_disabled_callbacks": [listed]})
+    _marked_chat(rig, key, {})
+    disabled: Final = _marked_chat(rig, key, {})
+    for name, sink in sinks.items():
+        if name != stopped:
+            eventually(lambda sink=sink: _spans_of(sink, disabled), _has_model_call, seconds=30)
+    control: Final = _marked_chat(rig, rig.scenario.key(), {})
+    eventually(lambda: _spans_of(sinks[stopped], control), _has_model_call, seconds=30)
+    assert tuple(span["name"] for span in _spans_of(sinks[stopped], disabled)) == ()
+
+
+@pytest.mark.parametrize(
+    ("listed", "still_logging"),
+    [
+        pytest.param((), 3, id="nothing"),
+        pytest.param(("otel",), 2, id="otel"),
+        pytest.param(("signoz",), 2, id="signoz"),
+        pytest.param(("langtrace",), 2, id="langtrace"),
+        pytest.param(("otel", "signoz", "langtrace"), 0, id="each-by-name"),
+        pytest.param(("opentelemetry",), 0, id="opentelemetry-stops-every-plain-logger"),
+    ],
+)
+def test_otel_v1_loggers_sharing_one_collector_each_stop_for_their_own_name(
+    otel_v1_plain: _OtelBackends, listed: tuple[str, ...], still_logging: int
+) -> None:
+    rig: Final = otel_v1_plain
+
+    def model_calls(trace_id: str) -> int:
+        return sum(span["name"] == "litellm_request" for span in _spans_of(rig.sinks.operator, trace_id))
+
+    disabled: Final = _marked_chat(rig, rig.scenario.key(metadata={"litellm_disabled_callbacks": list(listed)}), {})
+    control: Final = _marked_chat(rig, rig.scenario.key(), {})
+    eventually(lambda: model_calls(control), lambda count: count == 3, seconds=30)
+    held(lambda: model_calls(disabled), lambda count: count >= still_logging, holding=2, seconds=30)
+    assert model_calls(disabled) == still_logging
+
+
+def test_otel_v2_exports_to_every_backend_when_the_admin_turned_dynamic_disabling_off(
+    audit_sinks: SpanSinks, tmp_path: Path
+) -> None:
+    with _otel_backends(
+        audit_sinks,
+        ("langfuse_otel", "arize"),
+        {"LITELLM_OTEL_V2": "true"},
+        tmp_path,
+        {"allow_dynamic_callback_disabling": False},
+    ) as rig:
+        key: Final = rig.scenario.key(metadata={"litellm_disabled_callbacks": ["langfuse_otel", "arize"]})
+        trace: Final = _marked_chat(rig, key, {"x-litellm-disable-callbacks": "otel"})
+        for sink in (rig.sinks.operator, rig.sinks.tenant, rig.sinks.arize):
+            assert _has_model_call(eventually(lambda sink=sink: _spans_of(sink, trace), _has_model_call, seconds=30))
 
 
 def test_prompt_fetch_encodes_the_name_retries_a_5xx_once_and_keeps_langfuse_headers_off_the_client(
