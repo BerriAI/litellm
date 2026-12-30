@@ -254,6 +254,10 @@ def test_a_guardrail_attachment_check_sees_every_google_document_block_it_would_
     assert carried.unsupported == ("document block `uri` that is not an http(s) URL",)
 
 
+def _wrapped(text: str, width: int) -> tuple[str, ...]:
+    return tuple(text[start : start + width] for start in range(0, len(text), width))
+
+
 @pytest.mark.parametrize(
     ("data", "content_type"),
     (
@@ -261,8 +265,10 @@ def test_a_guardrail_attachment_check_sees_every_google_document_block_it_would_
         (base64.b64encode(b"BM" + (70).to_bytes(4, "little") + bytes(58)).decode(), "image/bmp"),
         (base64.b64encode(b"II*\x00" + bytes(60)).decode(), "image/tiff"),
         (base64.b64encode(b"MM\x00*" + bytes(60)).decode(), "image/tiff"),
+        ("\n".join(_wrapped(base64.b64encode(b"\xff\xd8\xff\xe0" + bytes(60)).decode(), 60)), "image/jpeg"),
+        (" " + base64.b64encode(b"\xff\xd8\xff\xe0" + bytes(60)).decode(), "image/jpeg"),
     ),
-    ids=("url_safe_jpeg", "bmp", "little_endian_tiff", "big_endian_tiff"),
+    ids=("url_safe_jpeg", "bmp", "little_endian_tiff", "big_endian_tiff", "wrapped_at_60_chars", "leading_space"),
 )
 def test_an_untyped_google_image_has_its_type_read_so_a_guardrail_sees_it(data: str, content_type: str) -> None:
     carried: Final = google_carry({"input": [{"type": "image", "data": data}], "questions": {"red": _NOUL}})
