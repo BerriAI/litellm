@@ -20,6 +20,7 @@ from pydantic import JsonValue, TypeAdapter
 
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.core_helpers import iter_items
+from litellm.litellm_core_utils.served_output_texts import keeps_original_output
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
     changed_server_tool_call_arguments,
@@ -294,8 +295,8 @@ def _part_text(part: Mapping[str, object]) -> str | None:
 
 
 def _text_rewrite(part: Mapping[str, object], text: str) -> Mapping[str, object]:
-    describes_old_text: Final = text != part.get("text") and isinstance(part.get("logprobs"), list)
-    return {"text": text, "logprobs": []} if describes_old_text else {"text": text}
+    hides_original: Final = not keeps_original_output(part.get("text"), text) and isinstance(part.get("logprobs"), list)
+    return {"text": text, "logprobs": []} if hides_original else {"text": text}
 
 
 def _is_json_part(part: Mapping[str, object]) -> bool:

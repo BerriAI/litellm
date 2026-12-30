@@ -331,6 +331,20 @@ def test_walk_user_text_drops_the_logprobs_of_a_masked_answer_part_and_keeps_tho
     ]
 
 
+@pytest.mark.parametrize(
+    ("wrap", "unwrap"),
+    [(_in_assistant_message, _assistant_message_parts), (_bare_parts, lambda input_items: input_items)],
+    ids=["assistant-message", "bare-part"],
+)
+def test_walk_user_text_keeps_the_logprobs_of_an_answer_part_it_only_appends_to(wrap, unwrap):
+    tokens: Final = ("the fruit", " is a ", "persimmon")
+    data: Final = {"input": wrap(_scored_answer_part(*tokens))}
+
+    walk_user_text(data, lambda text: f"{text} [footer]")
+
+    assert unwrap(data["input"]) == [{**_scored_answer_part(*tokens), "text": "the fruit is a persimmon [footer]"}]
+
+
 def test_walk_user_text_redacts_function_call_output_text():
     """LIT-4294: tool-call round-trips carry secrets in
     ``function_call_output.output``; the redact walker must descend into it

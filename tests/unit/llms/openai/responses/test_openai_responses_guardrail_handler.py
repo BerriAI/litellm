@@ -8812,6 +8812,29 @@ def _mask_persimmon() -> ContentFilterGuardrail:
     )
 
 
+class FooterAppendingGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {**inputs, "texts": [f"{text} [footer]" for text in inputs.get("texts", [])]}
+
+
+def _with_footer(part: dict[str, object]) -> dict[str, object]:
+    return {**part, "text": f"{part['text']} [footer]"}
+
+
+def _without_text_fields(fields: dict[str, object]) -> dict[str, object]:
+    return {key: value for key, value in fields.items() if key not in ("text", "delta")}
+
+
+def _without_texts(event: dict[str, object]) -> object:
+    return json.loads(json.dumps(event), object_hook=_without_text_fields)
+
+
 class TestLogprobsOfMaskedAnswerText:
     @pytest.mark.asyncio
     async def test_a_masked_replayed_answer_part_drops_its_logprobs_and_a_clean_one_keeps_them(self) -> None:
@@ -8832,6 +8855,19 @@ class TestLogprobsOfMaskedAnswerText:
         assert result["input"][1]["content"] == [_masked_part(), _scored_part(_CLEAN_TOKENS)]
 
     @pytest.mark.asyncio
+    async def test_a_replayed_answer_part_a_guardrail_only_appends_to_keeps_its_logprobs(self) -> None:
+        data: Final = {
+            "model": "gpt-4.1",
+            "input": [{"type": "message", "role": "assistant", "content": [_scored_part(_MASKED_TOKENS)]}],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(
+            data, FooterAppendingGuardrail(guardrail_name="footer")
+        )
+
+        assert result["input"][0]["content"] == [_with_footer(_scored_part(_MASKED_TOKENS))]
+
+    @pytest.mark.asyncio
     async def test_a_masked_answer_part_drops_its_logprobs_and_a_clean_one_keeps_them(self) -> None:
         response: Final = _response(_scored_message(0, _MASKED_TOKENS), _scored_message(1, _CLEAN_TOKENS))
 
@@ -8840,6 +8876,18 @@ class TestLogprobsOfMaskedAnswerText:
         assert [item["content"] for item in response.model_dump(mode="json")["output"]] == [
             [_masked_part()],
             [_scored_part(_CLEAN_TOKENS)],
+        ]
+
+    @pytest.mark.asyncio
+    async def test_an_answer_part_a_guardrail_only_appends_to_keeps_its_logprobs(self) -> None:
+        response: Final = _response(_scored_message(0, _MASKED_TOKENS))
+
+        await OpenAIResponsesHandler().process_output_response(
+            response, FooterAppendingGuardrail(guardrail_name="footer")
+        )
+
+        assert response.model_dump(mode="json")["output"][0]["content"] == [
+            _with_footer(_scored_part(_MASKED_TOKENS))
         ]
 
     @pytest.mark.asyncio
@@ -8868,3 +8916,28 @@ class TestLogprobsOfMaskedAnswerText:
             [masked_part],
             [_scored_part(_CLEAN_TOKENS)],
         ]
+
+    @pytest.mark.asyncio
+    async def test_a_streamed_answer_a_guardrail_only_appends_to_keeps_logprobs_on_every_event(self) -> None:
+        events: Final = _parsed_events(_scored_stream())
+
+        await OpenAIResponsesHandler().process_output_streaming_response(
+            responses_so_far=events,
+            guardrail_to_apply=FooterAppendingGuardrail(guardrail_name="footer"),
+            deliver_ended_stream_rewrites=True,
+        )
+
+        sent: Final = [json.loads(event.model_dump_json()) for event in events]
+        expected: Final = [json.loads(event.model_dump_json()) for event in _parsed_events(_scored_stream())]
+        assert [event.get("delta", event.get("text")) for event in sent[:4]] == [
+            "the fruit is a persimmon [footer]",
+            "",
+            "",
+            "the fruit is a persimmon [footer]",
+        ]
+        assert sent[5]["item"]["content"] == [_with_footer(_scored_part(_MASKED_TOKENS))]
+        assert [item["content"] for item in sent[11]["response"]["output"]] == [
+            [_with_footer(_scored_part(_MASKED_TOKENS))],
+            [_with_footer(_scored_part(_CLEAN_TOKENS))],
+        ]
+        assert [_without_texts(event) for event in sent] == [_without_texts(event) for event in expected]
