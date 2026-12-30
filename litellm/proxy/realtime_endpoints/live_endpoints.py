@@ -38,7 +38,6 @@ from litellm.proxy.realtime_endpoints.sideband import (
     run_detached,
     webrtc_calls_are_metered,
 )
-from litellm.proxy.route_priority import ahead_of_builtin_claim
 from litellm.realtime_api.main import live_guardrails_configured, live_session_upstream
 from litellm.types.llms.custom_http import httpxSpecialProvider
 
@@ -247,7 +246,6 @@ async def _end_unmetered_session(
 @router.post("/v1/live/sessions", tags=["realtime"])
 @router.post("/live/sessions", tags=["realtime"], include_in_schema=False)
 @router.post("/openai/v1/live/sessions", tags=["realtime"], include_in_schema=False)
-@ahead_of_builtin_claim
 async def create_live_session(
     request: Request,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
@@ -353,7 +351,6 @@ async def create_live_session(
 @router.websocket("/v1/live/sessions/{session_id}/attach")
 @router.websocket("/live/sessions/{session_id}/attach")
 @router.websocket("/openai/v1/live/sessions/{session_id}/attach")
-@ahead_of_builtin_claim
 async def attach_live_session(
     websocket: WebSocket,
     session_id: str,

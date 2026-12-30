@@ -28,7 +28,6 @@ from litellm.litellm_core_utils.core_helpers import has_attributes, require_attr
 from litellm.proxy.route_metadata import RouteCategory, include_router, mark_routes
 from litellm.proxy.route_priority import (
     builtin_pass_through_routes_first,
-    builtin_routes_ahead_of_their_claim,
     configured_pass_through_routes_first,
     hot_routes_first,
 )
@@ -623,10 +622,11 @@ def _route_table(
     features: tuple[LazyFeature, ...],
 ) -> list[BaseRoute]:  # mutable-ok: assigned to Router.routes, a list
     ordered: Final = _in_registry_order(routes, lazy_routes, features, _lazy_slots(app))
-    builtin: Final = tuple(chain.from_iterable(lazy_routes.values()))
     if builtin_pass_through_routes_first():
-        return hot_routes_first(builtin_routes_ahead_of_their_claim(ordered, builtin))
-    return hot_routes_first(configured_pass_through_routes_first(ordered, builtin))
+        return hot_routes_first(ordered)
+    return hot_routes_first(
+        configured_pass_through_routes_first(ordered, tuple(chain.from_iterable(lazy_routes.values())))
+    )
 
 
 async def _force_load(app: "FastAPI", feat: LazyFeature, features: tuple[LazyFeature, ...] = LAZY_FEATURES) -> bool:

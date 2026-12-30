@@ -37,7 +37,6 @@ class DeploymentPricingResolver:
 # custom path that collides with a built-in route never suppresses model-access checks:
 # on a collision FastAPI dispatches the built-in handler, which does not carry this flag.
 LITELLM_PASS_THROUGH_ENDPOINT_MARKER: Final = "__litellm_pass_through_endpoint__"
-LITELLM_AHEAD_OF_BUILTIN_CLAIM: Final = "__litellm_ahead_of_builtin_claim__"
 
 SETTLES_BACKGROUND_RESPONSE_KWARG: Final = "settles_background_response"
 
