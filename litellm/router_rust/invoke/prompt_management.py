@@ -13,7 +13,6 @@ from litellm.litellm_core_utils.core_helpers import prompt_management_callback_n
 from litellm.router_rust.invoke.cache_controls import report_ignored_cache_controls, with_model_cache_controls
 from litellm.router_rust.invoke.endpoints import PLANS, EndpointCore
 from litellm.router_rust.invoke.shaping import (
-    DEPLOYMENT_HOP_ONLY_DEFAULTS,
     as_dict,
     configured_databricks_auth_a_caller_overrides,
     update_kwargs_with_deployment,
@@ -85,7 +84,6 @@ async def prompt_management_acompletion(
         kwargs,  # pyright: ignore[reportUnknownArgumentType]  # the request kwargs
         usage=core.router_usage,
         splits_stream_timeout=True,
-        caller_only_keys=DEPLOYMENT_HOP_ONLY_DEFAULTS,
     )
     params: Final = as_dict(deployment.get("litellm_params"))
     data: Final = dict(params)
@@ -133,16 +131,10 @@ async def prompt_management_acompletion(
     final["prompt_label"] = prompt_label
     if calls_directly:
         _ = final.pop("original_function")
-        defaults: Final = core.shaping.default_litellm_params
         final.update(
-            {
-                **{
-                    key: defaults[key]
-                    for key in DEPLOYMENT_HOP_ONLY_DEFAULTS
-                    if defaults.get(key) is not None and key not in caller_kwargs
-                },
-                **configured_databricks_auth_a_caller_overrides(target_params, defaults, caller_kwargs),
-            }
+            configured_databricks_auth_a_caller_overrides(
+                target_params, core.shaping.default_litellm_params, caller_kwargs, core.host
+            )
         )
         response: Final = await core.host.invoke("acompletion")(**final)  # pyright: ignore[reportUnknownMemberType]  # the core's host
         report_ignored_cache_controls(response, ignored)
