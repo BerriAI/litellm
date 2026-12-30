@@ -733,9 +733,13 @@ async def get_per_user_analytics(
             SELECT DISTINCT ON (vt.user_id) vt.user_id, rollup.tag
             FROM "LiteLLM_DailyTagSpend" rollup
             JOIN "LiteLLM_VerificationToken" vt ON vt.token = rollup.api_key
-            WHERE rollup.date >= $1 AND rollup.date <= $2 AND {tag_condition or "rollup.tag LIKE 'User-Agent:%'"}
+            WHERE rollup.date >= $1 AND rollup.date <= $2 AND {tag_condition or "TRUE"}
             GROUP BY vt.user_id, rollup.tag
-            ORDER BY vt.user_id, SUM(rollup.api_requests) DESC, rollup.tag
+            ORDER BY
+                vt.user_id,
+                {"" if tag_condition else "(rollup.tag LIKE 'User-Agent:%') DESC,"}
+                SUM(rollup.api_requests) DESC,
+                rollup.tag
         )
         SELECT
             ut.user_id,

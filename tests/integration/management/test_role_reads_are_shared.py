@@ -17,6 +17,7 @@ from integration._support.database import read_rows, write_rows
 from integration._support.prisma_clients import connected_prisma
 from integration._support.process import OwnedState, owned_proxy
 from integration._support.sign_in import signed_in
+from integration._support.roles import roles_on
 
 from litellm.proxy.proxy_cli import LiteLLMDatabaseConnectionPool
 from litellm.repositories.role_repository import RoleRepository
@@ -43,8 +44,8 @@ def proxy(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) ->
     with owned_proxy(
         session_gateway,
         directory,
-        {"LITELLM_ENABLE_ROLES": "true"},
-        config=_config_with_the_default_pool(directory),
+        {},
+        config=roles_on(directory, _config_with_the_default_pool(directory)),
         state=OwnedState.PRIVATE,
     ) as owned:
         word: Final = {"keyword": "osprey", "action": "BLOCK"}
@@ -132,7 +133,7 @@ async def test_one_statement_answers_many_people_and_any_id(proxy: Gateway, peop
         read: Final = await repository.held_roles((tester_id, reader_id, *odd), timedelta(seconds=5))
         for user_id in odd:
             write_rows(CREATE_USER, (user_id,), database_url=proxy.database_url)
-            write_rows(ASSIGN, (user_id, "mcp-viewer", "admin"), database_url=proxy.database_url)
+            write_rows(ASSIGN, (user_id, "some-role", "admin"), database_url=proxy.database_url)
         with_roles: Final = await repository.held_roles(odd, timedelta(seconds=5))
         for user_id in odd:
             write_rows(DELETE_USER, (user_id,), database_url=proxy.database_url)
@@ -141,7 +142,7 @@ async def test_one_statement_answers_many_people_and_any_id(proxy: Gateway, peop
         ("guardrail.read",),
     ]
     assert [read[user_id] for user_id in odd] == [()] * len(odd)
-    assert [tuple(map(attrgetter("role_id"), with_roles[user_id])) for user_id in odd] == [("mcp-viewer",)] * len(odd)
+    assert [tuple(map(attrgetter("role_id"), with_roles[user_id])) for user_id in odd] == [("some-role",)] * len(odd)
 
 
 def test_a_lock_of_six_seconds_is_waited_out(proxy: Gateway, people: list[tuple[str, str]]) -> None:

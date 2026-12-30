@@ -106,6 +106,19 @@ def anthropic_tool_choice_to_send(
     return tool_choice
 
 
+def is_chat_format_named_function_choice(tool_choice: object) -> bool:
+    """A deployment's saved ``tool_choice`` is in chat completions format, which the router fills into a
+    ``/v1/messages`` request that sends none."""
+    choice: Final = as_str_mapping(tool_choice)
+    function: Final = as_str_mapping(choice.get("function")) if choice is not None else None
+    return (
+        choice is not None
+        and choice.get("type") == "function"
+        and function is not None
+        and isinstance(function.get("name"), str)
+    )
+
+
 ThinkingOffSwitch: TypeAlias = Literal["disabled", "between_tools"]
 
 
