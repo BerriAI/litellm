@@ -4344,6 +4344,16 @@ class TestTokenMapReplies:
         assert (restored["name"], json.loads(restored["body"])) == (QUOTED_NAME, [QUOTED_NAME])
 
     @pytest.mark.asyncio
+    async def test_a_quote_in_a_reply_that_is_not_json_does_not_hide_a_placeholder_with_quotes(self) -> None:
+        _, request = _restoring_request({'<PERSON id="1">': "Bob"}, response_format={"type": "json_object"})
+        written: Final = 'The screen is 12" wide. ' + json.dumps({"to": '<PERSON id="1">'})
+
+        served: Final = await UnifiedLLMGuardrails().restored_reply(_reply(written), request, CHAT_KEY)
+
+        assert isinstance(served, ModelResponse)
+        assert served.choices[0].message.content == 'The screen is 12" wide. {"to": "Bob"}'
+
+    @pytest.mark.asyncio
     async def test_a_streamed_json_reply_stays_valid_json_once_restored(self) -> None:
         _, request = _restoring_request(
             {PLACEHOLDER: QUOTED_NAME}, stream=True, response_format={"type": "json_object"}

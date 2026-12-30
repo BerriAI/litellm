@@ -7,7 +7,7 @@ from bisect import bisect_right
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from functools import reduce
-from itertools import chain
+from itertools import chain, groupby
 from types import MappingProxyType
 from typing import Annotated, Final, NamedTuple
 
@@ -152,13 +152,22 @@ def restored_text(text: str, token_map: TokenMap, *, as_json: bool = False) -> R
     return reduce(_with_one_answer_undone, lookups, RestoredText(text, 0))
 
 
+def _is_json_document(text: str) -> bool:
+    if not text.lstrip().startswith(("{", "[")):
+        return False
+    try:
+        _ = _JSON_DOCUMENT.validate_json(text)
+    except ValidationError:
+        return False
+    return True
+
+
 def _json_held_in(json_string: str) -> str | None:
     try:
         held: Final = _JSON_STRING.validate_json(json_string)
-        _ = _JSON_DOCUMENT.validate_json(held)
     except ValidationError:
         return None
-    return held
+    return held if _is_json_document(held) else None
 
 
 def _restored_string(json_string: str, token_map: TokenMap) -> str:
@@ -180,12 +189,26 @@ def _restored_part(part: str, token_map: TokenMap) -> str:
     return rewritten
 
 
+def _restored_parts(parts: Iterable[str], token_map: TokenMap, *, are_escaped: bool) -> str:
+    if not are_escaped:
+        return restored_text("".join(parts), token_map, as_json=True).text
+    return "".join(_restored_part(part, token_map) for part in parts)
+
+
 def restored_json(document: str, token_map: TokenMap) -> str:
     """A whole JSON document with its values restored. In a string that holds JSON itself, such as the body of an HTTP
     tool, a value is escaped for both documents, so it cannot end the string it lands in."""
     if "\\" not in document:
         return restored_text(document, token_map, as_json=True).text
-    return "".join(_restored_part(part, token_map) for part in _JSON_STRINGS.split(document))
+    runs: Final = groupby(_JSON_STRINGS.split(document), key=lambda part: "\\" in part)
+    return "".join(_restored_parts(parts, token_map, are_escaped=are_escaped) for are_escaped, parts in runs)
+
+
+def restored_json_reply(text: str, token_map: TokenMap) -> str:
+    """A model asked for JSON can still answer in prose, where quotes do not mark strings."""
+    if not _is_json_document(text):
+        return restored_text(text, token_map, as_json=True).text
+    return restored_json(text, token_map)
 
 
 class GuardrailTokenMaps:

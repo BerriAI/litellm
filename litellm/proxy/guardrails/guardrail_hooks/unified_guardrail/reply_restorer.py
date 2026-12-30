@@ -10,6 +10,7 @@ from litellm.litellm_core_utils.guardrail_token_map import (
     RestoredText,
     TokenMap,
     restored_json,
+    restored_json_reply,
     restored_text,
     token_maps_of,
 )
@@ -52,7 +53,7 @@ class ReplyRestorer(CustomGuardrail):
         as_json: Final = _asks_for_a_json_reply(request_data, logging_obj)
         is_whole_json: Final = as_json and not token_maps.serves_a_stream
         texts: Final = tuple(
-            RestoredText(restored_json(text, token_map), 0)
+            RestoredText(restored_json_reply(text, token_map), 0)
             if is_whole_json
             else restored_text(text, token_map, as_json=as_json)
             for text in inputs.get("texts", [])

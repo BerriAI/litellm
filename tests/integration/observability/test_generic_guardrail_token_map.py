@@ -669,6 +669,8 @@ def test_a_value_is_restored_when_a_second_guardrail_masks_part_of_the_placehold
 def test_a_complete_json_reply_is_restored_when_two_guardrails_masked_a_placeholder_json_has_to_escape(
     rig: Rig,
 ) -> None:
+    _ = rig.provider.drain()
+
     served: Final = _chat(
         rig,
         _marker(),
@@ -679,6 +681,8 @@ def test_a_complete_json_reply_is_restored_when_two_guardrails_masked_a_placehol
 
     assert served.status == 200, served.raw
     assert json.loads(served.text) == {"recipients": [EMAIL]}
+    (sent,) = _provider_bodies(rig)
+    assert "\u27e8EMAIL_[END_1]" in json.dumps(json.loads(sent), ensure_ascii=False)
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
