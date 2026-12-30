@@ -4,7 +4,7 @@ import pytest
 
 from litellm.proxy import proxy_server
 
-_SETTING: Final = "enable_roles"
+_SETTING: Final = "enable_custom_roles"
 
 
 def switch_roles(monkeypatch: pytest.MonkeyPatch, on: bool | str | None) -> None:
