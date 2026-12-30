@@ -6041,8 +6041,8 @@ async def test_anthropic_chat_bills_a_resend_that_times_out_over_the_default_tra
     threading.Thread(target=host.serve_forever, daemon=True).start()
     request: Final = {
         **_unsigned_reasoning_request(f"http://127.0.0.1:{host.server_port}", stream),
-        "timeout": 0.5,
-        "client": AsyncHTTPHandler(timeout=0.5) if is_async else HTTPHandler(timeout=0.5),
+        "timeout": 3.0,
+        "client": AsyncHTTPHandler(timeout=3.0) if is_async else HTTPHandler(timeout=3.0),
     }
     try:
         with pytest.raises(litellm.Timeout) as caught, caplog.at_level(logging.DEBUG, logger="LiteLLM"):
