@@ -518,6 +518,179 @@ async def test_history_tool_call_answer_that_cannot_be_written_back_is_ignored_w
     assert data["input"] == original["input"]
 
 
+_SEARCHES_CARRYING_PERSIMMON: Final = {
+    "query": {"type": "search", "query": "persimmon harvest"},
+    "queries": {"type": "search", "query": "fruit harvest", "queries": ["fruit harvest", "persimmon harvest"]},
+    "sources": {
+        "type": "search",
+        "query": "fruit harvest",
+        "sources": [{"type": "url", "url": "https://example.com/persimmon"}],
+    },
+    "open_page": {"type": "open_page", "url": "https://example.com/persimmon"},
+    "find_in_page": {"type": "find_in_page", "url": "https://example.com/fruit", "pattern": "persimmon"},
+}
+_SEARCH_ITEM_SHAPES: Final = {
+    "openai_id": {"id": "ws_68a1f0", "status": "completed"},
+    "claude_id": {"id": "ws_srvtoolu_01abc", "status": "completed"},
+    "still_searching": {"id": "ws_68a1f1", "status": "searching"},
+}
+
+
+def _search_request(search_item: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "model": "gpt-6.3-astra",
+        "input": [
+            {"role": "user", "content": "How is the harvest going?"},
+            search_item,
+            {"role": "user", "content": "Summarize it."},
+        ],
+    }
+
+
+def _persimmon_content_filter(action: ContentFilterAction, *keywords: str) -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name="persimmon",
+        blocked_words=[BlockedWord(keyword=keyword, action=action) for keyword in keywords or ("persimmon",)],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", _SEARCH_ITEM_SHAPES.values(), ids=_SEARCH_ITEM_SHAPES.keys())
+@pytest.mark.parametrize("action", _SEARCHES_CARRYING_PERSIMMON.values(), ids=_SEARCHES_CARRYING_PERSIMMON.keys())
+async def test_a_blocked_word_anywhere_in_a_resent_web_search_call_blocks_the_request(
+    action: Mapping[str, object], shape: Mapping[str, object]
+) -> None:
+    data: Final = _search_request({"type": "web_search_call", **shape, "action": dict(action)})
+
+    with pytest.raises(HTTPException) as blocked:
+        await OpenAIResponsesHandler().process_input_messages(data, _persimmon_content_filter(ContentFilterAction.BLOCK))
+
+    assert blocked.value.status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", _SEARCH_ITEM_SHAPES.values(), ids=_SEARCH_ITEM_SHAPES.keys())
+@pytest.mark.parametrize("action", _SEARCHES_CARRYING_PERSIMMON.values(), ids=_SEARCHES_CARRYING_PERSIMMON.keys())
+async def test_a_masked_word_anywhere_in_a_resent_web_search_call_is_masked_in_place(
+    action: Mapping[str, object], shape: Mapping[str, object]
+) -> None:
+    search_item: Final = {"type": "web_search_call", **shape, "action": dict(action)}
+    data: Final = _search_request(copy.deepcopy(search_item))
+
+    await OpenAIResponsesHandler().process_input_messages(data, _persimmon_content_filter(ContentFilterAction.MASK))
+
+    assert data["input"][1] == json.loads(json.dumps(search_item).replace("persimmon", "[KEYWORD_REDACTED]"))
+
+
+@pytest.mark.asyncio
+async def test_masking_a_resent_web_search_call_leaves_its_id_status_and_type_fields_as_sent() -> None:
+    search_item: Final = {
+        "type": "web_search_call",
+        "id": "ws_search_completed",
+        "status": "completed",
+        "action": {
+            "type": "search",
+            "query": "search for a url that completed",
+            "sources": [{"type": "url", "url": "https://example.com/a"}],
+        },
+    }
+    data: Final = _search_request(copy.deepcopy(search_item))
+
+    await OpenAIResponsesHandler().process_input_messages(
+        data, _persimmon_content_filter(ContentFilterAction.MASK, "search", "url", "completed", "query", "action")
+    )
+
+    assert data["input"][1] == {
+        **search_item,
+        "action": {
+            **search_item["action"],
+            "query": "[KEYWORD_REDACTED] for a [KEYWORD_REDACTED] that [KEYWORD_REDACTED]",
+        },
+    }
+
+
+def _nested_note(depth: int, text: str) -> object:
+    return reduce(lambda inner, _: {"note": [inner]}, range(depth), text)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("depth", [3, 60], ids=["shallow", "past-the-depth-bound"])
+async def test_text_in_an_extra_web_search_call_field_is_scanned_at_any_depth(depth: int) -> None:
+    search_item: Final = {
+        "type": "web_search_call",
+        "id": "ws_1",
+        "status": "completed",
+        "action": {"type": "search", "query": "fruit harvest"},
+        "notes": _nested_note(depth, "persimmon orchard"),
+    }
+    blocked_request: Final = _search_request(copy.deepcopy(search_item))
+    masked_request: Final = _search_request(copy.deepcopy(search_item))
+
+    with pytest.raises(HTTPException):
+        await OpenAIResponsesHandler().process_input_messages(
+            blocked_request, _persimmon_content_filter(ContentFilterAction.BLOCK)
+        )
+    await OpenAIResponsesHandler().process_input_messages(
+        masked_request, _persimmon_content_filter(ContentFilterAction.MASK)
+    )
+
+    assert masked_request["input"][1] == {**search_item, "notes": _nested_note(depth, "[KEYWORD_REDACTED] orchard")}
+
+
+class SearchArgumentsAnsweringGuardrail(CustomGuardrail):
+    def __init__(self, answer: str, **kwargs: object) -> None:
+        super().__init__(**kwargs)
+        self.answer: Final = answer
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        tool_calls = [
+            {**tool_call, "function": {**tool_call["function"], "arguments": self.answer}}
+            for tool_call in inputs.get("tool_calls", [])
+        ]
+        return {**inputs, "tool_calls": tool_calls}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict", [False, True], ids=["ignored", "rejected-with-tool-call-text-flag"])
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "[REDACTED]",
+        '{"query": "fruit", "queries": ["fruit"]}',
+        '["fruit"]',
+        '["fruit", "fruit", "fruit"]',
+        '["fruit", 1]',
+    ],
+    ids=["not-json", "object", "text-dropped", "text-added", "text-became-number"],
+)
+async def test_a_web_search_call_answer_in_another_shape_is_never_written_back(answer: str, strict: bool) -> None:
+    guardrail: Final = SearchArgumentsAnsweringGuardrail(answer, guardrail_name="reshape")
+    guardrail.scan_tool_calls_as_text = strict
+    data: Final = _search_request(
+        {
+            "type": "web_search_call",
+            "id": "ws_1",
+            "status": "completed",
+            "action": {"type": "search", "query": "persimmon", "queries": ["persimmon"]},
+        }
+    )
+    original: Final = copy.deepcopy(data)
+
+    if strict:
+        with pytest.raises(UnappliableRequestRewrite):
+            await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+    else:
+        await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+    assert data["input"] == original["input"]
+
+
 class TextAndCallMaskingGuardrail(PersimmonMaskingGuardrail):
     async def apply_guardrail(
         self,

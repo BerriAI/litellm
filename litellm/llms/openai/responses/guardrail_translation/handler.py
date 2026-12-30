@@ -106,6 +106,11 @@ from litellm.llms.openai.responses.guardrail_translation.tool_merge import (
     append_returned_tools,
     merge_guardrailed_tools,
 )
+from litellm.llms.openai.responses.guardrail_translation.web_search_calls import (
+    WEB_SEARCH_CALL_TYPE,
+    scanned_web_search_call,
+    web_search_call_rewrite,
+)
 from litellm.responses.additional_tools import additional_tools_in_input, additional_tools_items
 from litellm.responses.litellm_completion_transformation.compaction_items import (
     compaction_summary,
@@ -425,12 +430,11 @@ _CLIENT_RUN_TOOL_CALL_ITEM_TYPES: Final = _TOOL_CALL_ITEM_TYPES | {
     "apply_patch_call",
 }
 _TOOL_SEARCH_CALL_TYPE: Final = "tool_search_call"
-_WEB_SEARCH_CALL_TYPE: Final = "web_search_call"
-_ITEM_ID_KEYED_TOOL_CALL_TYPES: Final = frozenset({_TOOL_SEARCH_CALL_TYPE, _WEB_SEARCH_CALL_TYPE})
+_ITEM_ID_KEYED_TOOL_CALL_TYPES: Final = frozenset({_TOOL_SEARCH_CALL_TYPE, WEB_SEARCH_CALL_TYPE})
 _OUTPUT_TOOL_CALL_ITEM_TYPES: Final = _TOOL_CALL_ITEM_TYPES | {_TOOL_SEARCH_CALL_TYPE}
 _MCP_CALL_TYPE: Final = "mcp_call"
 _MCP_CALL_ID_PREFIX: Final = "mcp_litellm_"
-_INPUT_TOOL_CALL_ITEM_TYPES: Final = _OUTPUT_TOOL_CALL_ITEM_TYPES | {_MCP_CALL_TYPE}
+_INPUT_TOOL_CALL_ITEM_TYPES: Final = _OUTPUT_TOOL_CALL_ITEM_TYPES | {_MCP_CALL_TYPE, WEB_SEARCH_CALL_TYPE}
 _SCANNED_TOOL_SEARCH_NAME: Final = "tool_search"
 _TOOL_SEARCH_ARGUMENTS_ADAPTER: Final = TypeAdapter(dict[str, object])
 _RAW_ITEMS_ADAPTER: Final = TypeAdapter(tuple[object, ...])
@@ -649,6 +653,12 @@ def _write_back_history_tool_calls(
             if strict:
                 raise unappliable_request_rewrite(guardrail_name)
             continue
+        if item.get("type") == WEB_SEARCH_CALL_TYPE:
+            if (rewritten_search := web_search_call_rewrite(item, returned_arguments)) is not None:
+                item.update(rewritten_search)
+            elif strict:
+                raise unappliable_request_rewrite(guardrail_name)
+            continue
         if item.get("type") != _TOOL_SEARCH_CALL_TYPE:
             item[_TOOL_CALL_PAYLOAD_FIELDS.get(str(item.get("type")), "arguments")] = returned_arguments
             continue
@@ -657,6 +667,12 @@ def _write_back_history_tool_calls(
         except json.JSONDecodeError:
             if strict:
                 raise unappliable_request_rewrite(guardrail_name) from None
+
+
+def _scanned_history_tool_call(item: Mapping[str, object], index: int) -> ChatCompletionToolCallChunk:
+    if item.get("type") == WEB_SEARCH_CALL_TYPE:
+        return scanned_web_search_call(item, index)
+    return _scanned_tool_call(item, index)
 
 
 def _scanned_tool_call(item: Mapping[str, object], index: int) -> ChatCompletionToolCallChunk:
@@ -1755,7 +1771,7 @@ class OpenAIResponsesHandler(BaseTranslation):
             else ()
         )
         history_tool_calls: Final = [
-            _scanned_tool_call(
+            _scanned_history_tool_call(
                 item if mcp_call_ids[item_idx] is None else {**item, "id": mcp_call_ids[item_idx]}, item_idx
             )
             for item_idx, item in history_tool_call_items
@@ -2905,7 +2921,7 @@ class OpenAIResponsesHandler(BaseTranslation):
             return item
         if item_type == _TOOL_SEARCH_CALL_TYPE:
             return _rewritten_tool_search_call(item, payload)
-        if item_type == _WEB_SEARCH_CALL_TYPE:
+        if item_type == WEB_SEARCH_CALL_TYPE:
             return _rewritten_web_search_call(item, payload)
         if name is not None:
             OpenAIResponsesHandler._write_event_field(item, "name", name)
