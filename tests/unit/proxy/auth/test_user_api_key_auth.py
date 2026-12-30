@@ -49,6 +49,7 @@ from litellm.proxy.auth.user_api_key_auth import (
     _authorize_authenticated_request,
     get_api_key,
     get_api_key_from_custom_header,
+    is_model_allowed_for_key,
     user_api_key_auth,
     user_api_key_auth_builder,
 )
@@ -63,6 +64,7 @@ from litellm.types.proxy.auth.customer_hierarchy import (
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy._prisma import prisma_with_empty_config
 from tests.unit.proxy.auth._user_table import UserTable, prisma_over, user_row
+from tests.unit.proxy.auth.test_auth_checks import _TEAM_B_INTERNAL_NAME, _router_where_team_b_shares_access_groups
 from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
@@ -143,6 +145,75 @@ async def test_customer_identity_is_retained_only_after_ownership_authorization(
     assert denied.value.code == code
     assert header is None or denied.value.param == header
     assert identity.customer_hierarchy == (hierarchy if denial == "budget" else None)
+
+
+@pytest.mark.asyncio
+async def test_customer_admission_refuses_a_teamless_key_another_teams_deployment_through_a_levels_access_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server: Final = litellm.proxy.proxy_server
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.customer_member("customer-member-b"),
+        value=CustomerHierarchyAuth(
+            customer_org_id="customer-org-b",
+            customer_member_id="customer-member-b",
+            scopes=(
+                CustomerScopeAuth(
+                    key="customer_org",
+                    entity_id="customer-org-b",
+                    spend=1,
+                    max_budget=10,
+                    allowed_models=("nova-group",),
+                ),
+            ),
+        ),
+    )
+    database: Final = MagicMock()
+    database.db.litellm_customerorganizationtable.find_many = AsyncMock(return_value=[])
+    monkeypatch.setattr(server, "prisma_client", database)
+    monkeypatch.setattr(server, "user_api_key_cache", cache)
+    monkeypatch.setattr(server, "llm_router", _router_where_team_b_shares_access_groups())
+    monkeypatch.setattr(server, "general_settings", {})
+    request: Final = StarletteRequest(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/responses",
+            "headers": ((b"x-litellm-customer-member-id", b"customer-member-b"),),
+        }
+    )
+
+    with pytest.raises(ProxyException) as denied:
+        await _authorize_authenticated_request(
+            UserAPIKeyAuth(token="verified-customer-key", metadata={"customer_org_id": "customer-org-b"}),
+            request,
+            {"model": _TEAM_B_INTERNAL_NAME, "input": "Hello"},
+            "/v1/responses",
+            "verified-customer-key",
+        )
+
+    assert (denied.value.code, denied.value.type) == ("403", ProxyErrorTypes.customer_model_access_denied)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "allowed"), [("nova", True), (_TEAM_B_INTERNAL_NAME, False)])
+async def test_a_teamless_personal_keys_owner_group_reaches_only_deployments_no_team_owns(
+    monkeypatch: pytest.MonkeyPatch, model: str, allowed: bool
+) -> None:
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.user("key-owner"), value=LiteLLM_UserTable(user_id="key-owner", models=["nova-group"])
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "user_api_key_cache", cache)
+
+    may_call: Final = await is_model_allowed_for_key(
+        model,
+        UserAPIKeyAuth(api_key="hashed-key", models=[], user_id="key-owner"),
+        _router_where_team_b_shares_access_groups(),
+    )
+
+    assert may_call is allowed
 
 
 @pytest.mark.asyncio

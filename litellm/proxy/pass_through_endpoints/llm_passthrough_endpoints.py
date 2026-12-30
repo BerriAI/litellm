@@ -100,6 +100,7 @@ from litellm.llms.azure.passthrough.transformation import (
     foreign_azure_deployment,
     is_azure_body_model_inference_endpoint,
 )
+from litellm.llms.base_llm.passthrough.transformation import replace_path_segment
 from litellm.llms.bedrock.passthrough.transformation import is_bedrock_streaming_endpoint
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.llms.deepgram.common_utils import (
@@ -209,6 +210,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     PARALLEL_REQUEST_SLOT_TTL_SECONDS,
     ParallelRequestLimiterHook,
 )
+from litellm.proxy.middleware.billable_request_metrics_middleware import mark_model_group_relay
 from litellm.proxy.middleware.request_size_limit_middleware import (
     max_request_size_bytes,
     websocket_message_exceeds_limit,
@@ -1010,6 +1012,7 @@ async def vllm_proxy_route(
     is_router_model: Final = is_passthrough_request_using_router_model(request_body, llm_router)
     is_streaming_request: Final = is_passthrough_request_streaming(request_body)
     if is_router_model and llm_router:
+        _mark_a_relay_that_rewrites_the_path(request, endpoint, str(request_body.get("model")))
         is_json_request: Final = is_json_content_type(request.headers.get("content-type", ""))
         relay: Final = stream_usage_relay(
             endpoint=endpoint,
@@ -3072,6 +3075,11 @@ async def _relay_azure_router_model(
     )
 
 
+def _mark_a_relay_that_rewrites_the_path(request: Request, endpoint: str, model_group: str) -> None:
+    if replace_path_segment(endpoint, model_group, "") != endpoint:
+        mark_model_group_relay(request)
+
+
 async def _relay_router_model(
     llm_router: litellm.Router,
     model: str,
@@ -3083,6 +3091,7 @@ async def _relay_router_model(
 ) -> Response:
     from litellm.proxy.litellm_pre_call_utils import passthrough_request_headers
 
+    _mark_a_relay_that_rewrites_the_path(request, endpoint, model)
     try:
         result: Final = _DECODED_JSON.validate_python(
             await llm_router.allm_passthrough_route(
@@ -6116,6 +6125,7 @@ async def gigachat_proxy_route(
     # If router model, use dedicated router passthrough handler
     # This uses the same common processing path as non-router models
     if model and is_router_model and llm_router:
+        _mark_a_relay_that_rewrites_the_path(request, endpoint, model)
         return await handle_gigachat_passthrough_router_model(
             model=model,
             endpoint=endpoint,

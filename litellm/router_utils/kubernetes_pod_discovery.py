@@ -333,8 +333,8 @@ class KubernetesPodDiscovery:
         return _cooled_ips(pods, await self._cooldowns.active(tuple(pods), batch=Batch.NONE))
 
     def _attempt_candidates(
-        self, deployment: object, resolved: object, request: Mapping[str, object]
-    ) -> tuple[httpx.URL, _CacheKey, Mapping[str, object], str | None, tuple[str, ...], int] | None:
+        self, deployment: object, resolved: object, request: Mapping[str, object], failed_pod: KubernetesPod | None
+    ) -> tuple[httpx.URL, _CacheKey, Mapping[str, object], str | None, tuple[str, ...], int, str | None] | None:
         resolved_mapping: Final = as_str_mapping(resolved)
         if resolved is deployment or resolved_mapping is None:
             return None
@@ -348,7 +348,7 @@ class KubernetesPodDiscovery:
             return None
         session: Final = self._session_id(request)
         if session is None:
-            return url, key, mapping, None, (ip,), 0
+            return url, key, mapping, None, (ip,), 0, None
         with self._lock:
             cached: Final = self._cache.get(key)
         if cached is None:
@@ -360,26 +360,40 @@ class KubernetesPodDiscovery:
             return None
         caller: Final = DeploymentAffinityCheck.get_user_key_from_request_kwargs(request)
         scoped_session: Final = f"{len(caller or '')}:{caller or ''}{session}"
+        deployment_id: Final = _deployment_id(mapping)
+        failed_here: Final = (
+            failed_pod is not None
+            and failed_pod.deployment_id == deployment_id
+            and (failed_pod.service_host, failed_pod.port) == key
+        )
         return (
             url,
             key,
             mapping,
             scoped_session,
             _rank_ips(reachable_ips, session),
-            self._session_retry_count(request, _deployment_id(mapping)),
+            self._request_retry_count(request) if failed_here else self._session_retry_count(request, deployment_id),
+            failed_pod.ip if failed_here and failed_pod is not None else None,
         )
 
     def resolve_attempt(
-        self, deployment: _DeploymentT, request: Mapping[str, object], attempt: str, redis: "RedisCache | None"
+        self,
+        deployment: _DeploymentT,
+        request: Mapping[str, object],
+        attempt: str,
+        redis: "RedisCache | None",
+        failed_pod: KubernetesPod | None = None,
     ) -> tuple[_DeploymentT, PodReservation | None]:
         resolved: Final = self.resolve_deployment(deployment, request)
-        candidates: Final = self._attempt_candidates(deployment, resolved, request)
+        candidates: Final = self._attempt_candidates(deployment, resolved, request, failed_pod)
         if candidates is None:
             return resolved, None
-        url, key, mapping, session, ranked, retry = candidates
+        url, key, mapping, session, ranked, retry, failed_ip = candidates
         cooled: Final = frozenset[str]() if session is None else self._cooled_ips_sync(key, _deployment_id(mapping))
         try:
-            reservation: Final = self.pod_sessions.reserve(str(key), session, ranked, retry, attempt, redis, cooled)
+            reservation: Final = self.pod_sessions.reserve(
+                str(key), session, ranked, retry, attempt, redis, cooled, failed_ip
+            )
         except Exception as error:  # noqa: BLE001  # Redis is optional for serving a request
             verbose_router_logger.warning("Kubernetes pod reservation failed for %s: %s", key[0], type(error).__name__)
             return resolved, None
@@ -396,26 +410,33 @@ class KubernetesPodDiscovery:
         )
 
     async def async_resolve_attempt(
-        self, deployment: _DeploymentT, request: Mapping[str, object], attempt: str, redis: "RedisCache | None"
+        self,
+        deployment: _DeploymentT,
+        request: Mapping[str, object],
+        attempt: str,
+        redis: "RedisCache | None",
+        failed_pod: KubernetesPod | None = None,
     ) -> tuple[_DeploymentT, PodReservation | None]:
         resolved: Final = await self.async_resolve_deployment(deployment, request)
-        candidates: Final = self._attempt_candidates(deployment, resolved, request)
+        candidates: Final = self._attempt_candidates(deployment, resolved, request, failed_pod)
         if candidates is None:
             return resolved, None
-        url, key, mapping, session, ranked, retry = candidates
+        url, key, mapping, session, ranked, retry, failed_ip = candidates
         cooled: Final = (
             frozenset[str]() if session is None else await self._async_cooled_ips(key, _deployment_id(mapping))
         )
         pending: Final = (
             asyncio.create_task(
-                self.pod_sessions.async_reserve(str(key), session, ranked, retry, attempt, redis, cooled)
+                self.pod_sessions.async_reserve(str(key), session, ranked, retry, attempt, redis, cooled, failed_ip)
             )
             if redis is not None
             else None
         )
         try:
             reservation: Final = (
-                await self.pod_sessions.async_reserve(str(key), session, ranked, retry, attempt, cooled=cooled)
+                await self.pod_sessions.async_reserve(
+                    str(key), session, ranked, retry, attempt, cooled=cooled, failed_ip=failed_ip
+                )
                 if pending is None
                 else await asyncio.shield(pending)
             )
