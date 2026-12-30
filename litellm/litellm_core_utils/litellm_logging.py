@@ -4502,7 +4502,11 @@ class Logging(LiteLLMLoggingBaseClass):
         breakdown: Final = price.cost_breakdown
         priced_by_breakdown: Final = breakdown is not None and math.isclose(breakdown.get("total_cost", 0.0), cost)
         fee: Final = min(_fixed_margin(breakdown), cost) if priced_by_breakdown else 0.0
-        has_own_price: Final = cost > fee or self.custom_pricing_for(discarded.response)
+        has_own_price: Final = (
+            self.custom_pricing_for(discarded.response)
+            or get_base_model_from_metadata(model_call_details=self.model_call_details) is not None
+            or (breakdown is not None and breakdown.get("original_cost", 0.0) > 0)
+        )
         return _DiscardedRound(usage, cost if has_own_price else cost + (discarded.upstream_charge or 0.0), fee)
 
     def _discarded_rounds(self, replies: tuple[_ServedReply, ...]) -> tuple[ServedRound, ...]:
