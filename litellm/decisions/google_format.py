@@ -146,7 +146,8 @@ _SYSTEMONE_MEDIA_FIELDS: Final = ("images", "audio", "videos", "documents")
 _NOT_FORWARDED_FIELDS: Final = _GOOGLE_FIELDS | {"state", "assets", *_SYSTEMONE_MEDIA_FIELDS, GOOGLE_REQUEST_KEY}
 _STATE_SEPARATOR: Final = "\n\n"
 _HTTP_URL: Final = re.compile(r"(?i)https?://\S+")
-_TYPE_SCAN_CHARS: Final = 65536
+_TYPE_SCAN_CHARS: Final = 4096
+_URL_SAFE_TO_STANDARD_BASE64: Final = str.maketrans("-_", "+/")
 
 
 def _blocks(body: GoogleDecisionsRequestBody) -> tuple[GoogleDecisionsText | GoogleDecisionsMedia, ...]:
@@ -177,7 +178,9 @@ def _mime_type(block: GoogleDecisionsMedia) -> str | None:
     if block.mime_type is not None or block.type != "image" or block.data is None:
         return block.mime_type
     try:
-        head: Final = base64.urlsafe_b64decode("".join(block.data[:_TYPE_SCAN_CHARS].lstrip()[:256].split())[:64])
+        head: Final = base64.b64decode(
+            "".join(block.data[:_TYPE_SCAN_CHARS].lstrip()[:256].split())[:64].translate(_URL_SAFE_TO_STANDARD_BASE64)
+        )
     except ValueError:
         return None
     detected: Final = get_image_type(head) or _bmp_or_tiff(head)
