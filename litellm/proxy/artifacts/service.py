@@ -29,6 +29,7 @@ from typing_extensions import ReadOnly, TypedDict, assert_never
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
+from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.llms.base_llm.files.s3_storage_backend import S3_STORAGE_URL_PREFIX, S3StorageBackend, S3StorageSettings
 from litellm.llms.base_llm.files.storage_backend import BaseFileStorageBackend
@@ -38,6 +39,7 @@ from litellm.proxy.artifacts.domains import ArtifactDomains
 from litellm.proxy.artifacts.limits import UNLIMITED, Audience, Limit, Scope
 from litellm.proxy.list_api.common import escape_like
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.repeatable_read_transaction import RepeatableReadConnection, repeatable_read_transaction
 from litellm.repositories.table_repositories import ArtifactCommentRepository, ArtifactRepository
 from litellm.repositories.user_repository import UserRepository
 
@@ -288,21 +290,26 @@ class ArtifactSettingsError(Enum):
         return "Artifacts are not enabled on your gateway. Ask your gateway admin to turn them on."
 
 
+def artifacts_disabled_by_config(config: Mapping[str, object]) -> bool:
+    return _set_by_config(config) and config.get("artifacts_enabled") is not True
+
+
+def _set_by_config(config: Mapping[str, object]) -> bool:
+    from litellm.proxy.config_resolvers import SettingsStore
+
+    if isinstance(config, SettingsStore):
+        return config.owned_by_config("artifacts_enabled")
+    return "artifacts_enabled" in config
+
+
 async def resolve_artifact_settings(
     prisma_client: "PrismaClient", config: Mapping[str, object]
 ) -> ArtifactSettings | ArtifactSettingsError:
-    from litellm.proxy.config_resolvers import SettingsStore
     from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import ui_setting_from_primary
 
-    configured: Final = (
-        config.owned_by_config("artifacts_enabled")
-        if isinstance(config, SettingsStore)
-        else "artifacts_enabled" in config
-    )
-    if configured:
-        if config.get("artifacts_enabled") is not True:
-            return ArtifactSettingsError.DISABLED_BY_CONFIG
-    else:
+    if artifacts_disabled_by_config(config):
+        return ArtifactSettingsError.DISABLED_BY_CONFIG
+    if not _set_by_config(config):
         try:
             enabled: Final = await ui_setting_from_primary(prisma_client, "artifacts_enabled")
         except Exception:  # noqa: BLE001  # database errors can contain private connection details
@@ -1172,7 +1179,8 @@ async def list_visible(
     page, changed = await read(prisma_client)
     if not changed:
         return page
-    async with prisma_client.tx() as tx:
+    writer: Final = require_attributes(prisma_client.writer_db, RepeatableReadConnection, "_copy")
+    async with repeatable_read_transaction(writer, max_wait=timedelta(seconds=2), timeout=timedelta(seconds=5)) as tx:
         snapshot: Final = await limits.ListingSnapshot.start(tx)
         refreshed, _ = await read(snapshot)
         return refreshed

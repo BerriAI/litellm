@@ -185,6 +185,22 @@ def test_arize_set_attributes():
     span.set_attribute.assert_any_call(SpanAttributes.LLM_TOKEN_COUNT_PROMPT, 40)
 
 
+def test_arize_labels_a_request_with_no_resolved_provider_unknown() -> None:
+    from unittest.mock import MagicMock
+
+    span: Final = MagicMock()
+    kwargs: Final = {
+        "model": "gpt-4o",
+        "standard_logging_object": {"model_parameters": {}, "metadata": {}, "call_type": "pass_through_endpoint"},
+        "optional_params": {},
+        "litellm_params": {"custom_llm_provider": None},
+    }
+
+    ArizeLogger.set_arize_attributes(span, kwargs, {})
+
+    span.set_attribute.assert_any_call(SpanAttributes.LLM_PROVIDER, "Unknown")
+
+
 def test_arize_set_attributes_responses_api():
     """
     Test setting attributes for Responses API with mixed output (reasoning + message).
@@ -1738,3 +1754,32 @@ def test_arize_input_messages_drop_attachments_only_when_strip_base64_files_from
         "llm.input_messages.0.message.contents.0.message_content.text": "What does this chart show?",
         **image_contents,
     }
+
+
+@pytest.mark.parametrize(
+    ("usage", "prompt", "completion", "total"),
+    [
+        ({"input_tokens": 12, "output_tokens": 0}, 12, 0, 12),
+        ({"prompt_tokens": 0, "completion_tokens": 5}, 0, 5, 5),
+        ({"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 25}, 7, 3, 25),
+        ({"prompt_tokens": 0, "completion_tokens": 0, "input_tokens": 275, "output_tokens": 196, "total_tokens": 471}, 275, 196, 471),
+        ({"prompt_tokens": 0, "input_tokens": 0, "completion_tokens": 0, "output_tokens": 0}, 0, 0, 0),
+        ({"input_tokens": 10, "output_tokens": 2, "cache_read_input_tokens": 30, "cache_creation_input_tokens": 5}, 10, 2, 47),
+        ({"prompt_tokens": 40, "completion_tokens": 2, "cache_read_input_tokens": 30}, 40, 2, 42),
+    ],
+    ids=["input_output_only", "zero_prompt", "reported_total_wins", "image_usage_alias_beats_default_zero", "all_zero_stays_zero", "anthropic_cache_tokens", "inclusive_prompt_tokens"],
+)
+def test_usage_outputs_keep_zero_counts_and_derive_a_total_the_provider_did_not_report(
+    usage: Mapping[str, int], prompt: int, completion: int, total: int
+) -> None:
+    from litellm.integrations.arize._utils import _set_usage_outputs
+
+    span: Final = TracerProvider().get_tracer(__name__).start_span("litellm_request")
+    _set_usage_outputs(span, {"usage": usage}, SpanAttributes)
+
+    attrs: Final = dict(getattr(span, "attributes", None) or {})
+    assert (
+        attrs.get(SpanAttributes.LLM_TOKEN_COUNT_PROMPT),
+        attrs.get(SpanAttributes.LLM_TOKEN_COUNT_COMPLETION),
+        attrs.get(SpanAttributes.LLM_TOKEN_COUNT_TOTAL),
+    ) == (prompt, completion, total)

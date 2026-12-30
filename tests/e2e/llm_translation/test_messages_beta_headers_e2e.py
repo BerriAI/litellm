@@ -1,4 +1,5 @@
-from importlib.resources import files
+from importlib.util import find_spec
+from pathlib import Path
 from typing import Final
 
 import pytest
@@ -13,7 +14,6 @@ from sdk_clients import NO_PROXY_CACHE, SdkClients
 
 pytestmark = pytest.mark.e2e
 
-_BETA_CONFIG: Final = files("litellm").joinpath("anthropic_beta_headers_config.json")
 _ANTHROPIC_MODEL: Final = "anthropic/claude-sonnet-5-5"
 _VERTEX_MODEL: Final = "vertex_ai/claude-sonnet-5-5"
 _VERTEX_LOCATION: Final = "global"
@@ -30,8 +30,14 @@ _NEWEST_MCP_CLIENT_BETA: Final = frozenset({"mcp-client-2026-11-21"})
 _OLDER_MCP_CLIENT_BETAS: Final = frozenset({"mcp-client-2025-04-04", "mcp-client-2025-11-20", "mcp-client-2026-09-15"})
 
 
+def _beta_config() -> Path:
+    litellm: Final = find_spec("litellm")
+    assert litellm is not None and litellm.submodule_search_locations, "the litellm source tree must be on sys.path"
+    return Path(litellm.submodule_search_locations[0]) / "anthropic_beta_headers_config.json"
+
+
 def _mapped_beta_headers(provider: str, left_out: frozenset[str]) -> str:
-    config: Final = _BETA_CONFIG_FILE.validate_json(_BETA_CONFIG.read_text())
+    config: Final = _BETA_CONFIG_FILE.validate_json(_beta_config().read_text())
     mapping: Final = _BETA_MAPPING.validate_python(config[provider])
     header_only: Final = _BETA_MAPPING.validate_python(config.get(f"{provider}_header_only", {}))
     forwarded: Final = {name for name, value in {**mapping, **header_only}.items() if value is not None}

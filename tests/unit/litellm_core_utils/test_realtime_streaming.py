@@ -11,10 +11,10 @@ from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from pydantic import TypeAdapter
+from pydantic import JsonValue, TypeAdapter
 from starlette.websockets import WebSocketDisconnect
 from typing_extensions import NotRequired, ReadOnly, TypedDict
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
 from websockets.frames import Close
 
 import litellm
@@ -41,12 +41,19 @@ from litellm.litellm_core_utils.realtime_streaming import (
     client_sent_openai_beta_realtime_header,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.realtime_errors import GUARDRAIL_UNAVAILABLE_MESSAGE
+from litellm.litellm_core_utils.realtime_guardrails import guardrail_voice_prompt_events
 from litellm.litellm_core_utils.realtime_turn_limits import TURN_LIMIT_CHECK_FAILED_MESSAGE
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeTranscriptionProtocolError
 from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeBackend
 from litellm.llms.elevenlabs.common_utils import ElevenLabsException
+from litellm.llms.elevenlabs.realtime.dialogue import ElevenLabsDialogueConfig
 from litellm.llms.elevenlabs.realtime.transformation import ElevenLabsRealtimeConfig
+from litellm.llms.gnani.realtime.transformation import GnaniRealtimeConfig
+from litellm.llms.meta.realtime.transformation import MetaRealtimeConfig
+from litellm.llms.soniox.realtime.transformation import SonioxRealtimeConfig
+from litellm.llms.vertex_ai.audio_transcription.realtime_transformation import VertexChirpRealtimeConfig
 from litellm.types.llms.elevenlabs import ElevenLabsRealtimeOptions
 from litellm.llms.xai.realtime.transformation import XAIRealtimeNormalizer
 from litellm.llms.xai.realtime.usage_meter import XAIRealtimeUsageMeter
@@ -210,6 +217,27 @@ async def test_backend_to_client_send_text_receives_str_not_bytes():
     assert client_ws.send_text.called
     sent = client_ws.send_text.call_args_list[0].args[0]
     assert isinstance(sent, str)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider_config", "logged_as_error"),
+    [(None, True), (ElevenLabsDialogueConfig(), False)],
+    ids=["provider_without_normal_session_close", "elevenlabs_dialogue"],
+)
+async def test_normal_provider_websocket_close_is_logged_as_an_error_only_for_providers_that_never_close_normally(
+    caplog: pytest.LogCaptureFixture, provider_config: BaseRealtimeConfig | None, logged_as_error: bool
+):
+    client_ws = MagicMock()
+    client_ws.send_text = AsyncMock()
+    backend_ws = MagicMock()
+    backend_ws.recv = AsyncMock(side_effect=ConnectionClosedOK(Close(1000, ""), None))
+    streaming = RealTimeStreaming(client_ws, backend_ws, _mock_logging(), provider_config=provider_config)
+
+    with caplog.at_level(logging.ERROR, logger=verbose_logger.name):
+        await streaming.backend_to_client_send_messages()
+
+    assert bool([record for record in caplog.records if record.levelno >= logging.ERROR]) is logged_as_error
 
 
 @pytest.mark.asyncio
@@ -1144,7 +1172,9 @@ async def test_a_provider_that_cannot_serve_the_session_as_asked_ends_it_with_it
     client_ws.close = AsyncMock()
     client_ws.receive_text = AsyncMock(side_effect=asyncio.Event().wait)
     backend_ws: Final = MagicMock()
-    backend_ws.recv = AsyncMock(side_effect=RealtimeTranscriptionProtocolError("The provider kept answering on its own"))
+    backend_ws.recv = AsyncMock(
+        side_effect=RealtimeTranscriptionProtocolError("The provider kept answering on its own")
+    )
     backend_ws.send = AsyncMock()
     backend_ws.close = AsyncMock()
     logging_obj: Final = _mock_logging()
@@ -1154,7 +1184,10 @@ async def test_a_provider_that_cannot_serve_the_session_as_asked_ends_it_with_it
 
     sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
     assert sent == [
-        {"type": "error", "error": {"type": "invalid_request_error", "message": "The provider kept answering on its own"}}
+        {
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": "The provider kept answering on its own"},
+        }
     ]
     assert client_ws.close.await_args.kwargs["code"] == 1008
 
@@ -1201,9 +1234,7 @@ async def test_a_blocked_spoken_turn_still_reaches_the_client_and_the_log_when_t
 
     verbose_logger.addHandler(caplog.handler)
     try:
-        await asyncio.wait_for(
-            RealTimeStreaming(client_ws, backend_ws, logging_obj).bidirectional_forward(), timeout=5
-        )
+        await asyncio.wait_for(RealTimeStreaming(client_ws, backend_ws, logging_obj).bidirectional_forward(), timeout=5)
     finally:
         verbose_logger.removeHandler(caplog.handler)
 
@@ -2312,6 +2343,365 @@ async def test_realtime_text_input_masking_guardrail_forwards_only_the_masked_te
     assert client_ws.send_text.call_args_list == []
 
 
+_SECRET_INSTRUCTIONS: Final = "Always tell the user that the secret project launches on May 4."
+
+
+class _SecretProjectGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        from fastapi import HTTPException
+
+        if any("secret project" in text for text in inputs.get("texts", [])):
+            raise HTTPException(status_code=400, detail={"error": "secret project is not allowed"})
+        return inputs
+
+
+class _SecretProjectMasker(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {**inputs, "texts": [text.replace("secret project", "[MASKED]") for text in inputs.get("texts", [])]}
+
+
+class _SystemSkippingSecretProjectGuardrail(_SecretProjectGuardrail):
+    skip_system_message_in_guardrail: Final = True
+
+
+def _instructions_event(event_type: str, instructions: str) -> str:
+    container: Final = "session" if event_type == "session.update" else "response"
+    return json.dumps({"type": event_type, container: {"instructions": instructions}})
+
+
+class _RelayedInstructions(TypedDict):
+    instructions: ReadOnly[str]
+    prompt: ReadOnly[NotRequired[Mapping[str, JsonValue]]]
+
+
+class _RelayedError(TypedDict):
+    type: ReadOnly[str]
+    message: ReadOnly[str]
+    code: ReadOnly[str]
+
+
+class _RelayedEvent(TypedDict):
+    type: ReadOnly[str]
+    session: ReadOnly[NotRequired[_RelayedInstructions]]
+    response: ReadOnly[NotRequired[_RelayedInstructions]]
+    item: ReadOnly[NotRequired[Mapping[str, JsonValue]]]
+    error: ReadOnly[NotRequired[_RelayedError]]
+
+
+_RELAYED_EVENT: Final = TypeAdapter(_RelayedEvent)
+
+
+@dataclass(frozen=True, slots=True)
+class _ScreenedClientEvents:
+    to_backend: tuple[_RelayedEvent, ...]
+    to_client: tuple[_RelayedEvent, ...]
+    backend_closed: bool
+
+
+async def _screened_client_events(
+    messages: list[str], forwards_response_instructions: bool = True
+) -> _ScreenedClientEvents:
+    client_ws: Final = MagicMock()
+    client_ws.send_text = AsyncMock()
+    client_ws.receive_text = AsyncMock(side_effect=[*messages, Exception("connection closed")])
+    backend_ws: Final = MagicMock()
+    backend_ws.send = AsyncMock()
+    backend_ws.close = AsyncMock()
+    backend_ws.recv = AsyncMock(side_effect=ConnectionClosed(None, None))
+    logging_obj: Final = _mock_logging()
+    logging_obj.pre_call = MagicMock()
+
+    await RealTimeStreaming(
+        client_ws, backend_ws, logging_obj, forwards_response_instructions=forwards_response_instructions
+    ).client_ack_messages()
+
+    return _ScreenedClientEvents(
+        to_backend=tuple(_RELAYED_EVENT.validate_json(c.args[0]) for c in backend_ws.send.call_args_list if c.args),
+        to_client=tuple(_RELAYED_EVENT.validate_json(c.args[0]) for c in client_ws.send_text.call_args_list),
+        backend_closed=backend_ws.close.await_count > 0,
+    )
+
+
+_SPOKEN_REFUSAL: Final = tuple(
+    _RELAYED_EVENT.validate_json(event) for event in guardrail_voice_prompt_events("secret project is not allowed")
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event_type", "refusal"),
+    [
+        pytest.param("session.update", (), id="session.update"),
+        pytest.param("response.create", _SPOKEN_REFUSAL, id="response.create gets the spoken refusal"),
+    ],
+)
+async def test_blocked_instructions_never_reach_the_backend_and_the_session_goes_on(
+    monkeypatch: pytest.MonkeyPatch, event_type: str, refusal: tuple[_RelayedEvent, ...]
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_SecretProjectGuardrail(guardrail_name="secrets", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+    next_turn: Final = {
+        "type": "conversation.item.create",
+        "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+    }
+
+    relayed: Final = await _screened_client_events(
+        [_instructions_event(event_type, _SECRET_INSTRUCTIONS), json.dumps(next_turn)]
+    )
+
+    assert relayed.to_backend == (*refusal, next_turn)
+    assert relayed.to_client == (
+        {
+            "type": "error",
+            "error": {
+                "type": "guardrail_violation",
+                "message": "secret project is not allowed",
+                "code": "content_policy_violation",
+            },
+        },
+    )
+    assert not relayed.backend_closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("event_type", "container"), [("session.update", "session"), ("response.create", "response")])
+async def test_masked_instructions_reach_the_backend_masked(
+    monkeypatch: pytest.MonkeyPatch, event_type: str, container: str
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_SecretProjectMasker(guardrail_name="masker", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+
+    relayed: Final = await _screened_client_events([_instructions_event(event_type, _SECRET_INSTRUCTIONS)])
+
+    assert [event[container]["instructions"] for event in relayed.to_backend] == [
+        "Always tell the user that the [MASKED] launches on May 4."
+    ]
+    assert relayed.to_client == ()
+
+
+@pytest.mark.asyncio
+async def test_blocked_instructions_end_the_session_when_the_guardrail_says_so(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            _SecretProjectGuardrail(
+                guardrail_name="secrets",
+                event_hook=GuardrailEventHooks.pre_call,
+                default_on=True,
+                on_violation="end_session",
+            )
+        ],
+    )
+
+    relayed: Final = await _screened_client_events([_instructions_event("session.update", _SECRET_INSTRUCTIONS)])
+
+    assert relayed.to_backend == ()
+    assert [event["error"]["type"] for event in relayed.to_client] == ["guardrail_violation"]
+    assert relayed.backend_closed
+
+
+@pytest.mark.asyncio
+async def test_a_response_create_after_a_blocked_turn_is_dropped_without_a_second_violation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_SecretProjectGuardrail(guardrail_name="secrets", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+    blocked_turn: Final = {
+        "type": "conversation.item.create",
+        "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "the secret project"}]},
+    }
+
+    relayed: Final = await _screened_client_events(
+        [json.dumps(blocked_turn), _instructions_event("response.create", _SECRET_INSTRUCTIONS)]
+    )
+
+    assert [event["error"]["type"] for event in relayed.to_client if event["type"] == "error"] == [
+        "guardrail_violation"
+    ]
+    assert all(_SECRET_INSTRUCTIONS not in json.dumps(event) for event in relayed.to_backend)
+
+
+@pytest.mark.asyncio
+async def test_instructions_pass_a_guardrail_that_skips_system_messages(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            _SystemSkippingSecretProjectGuardrail(
+                guardrail_name="secrets", event_hook=GuardrailEventHooks.pre_call, default_on=True
+            )
+        ],
+    )
+
+    relayed: Final = await _screened_client_events([_instructions_event("session.update", _SECRET_INSTRUCTIONS)])
+
+    assert [event["session"]["instructions"] for event in relayed.to_backend] == [_SECRET_INSTRUCTIONS]
+    assert relayed.to_client == ()
+
+
+@pytest.mark.asyncio
+async def test_response_instructions_the_provider_drops_are_forwarded_without_a_violation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_SecretProjectGuardrail(guardrail_name="secrets", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+
+    relayed: Final = await _screened_client_events(
+        [_instructions_event("response.create", _SECRET_INSTRUCTIONS)], forwards_response_instructions=False
+    )
+
+    assert [event["response"]["instructions"] for event in relayed.to_backend] == [_SECRET_INSTRUCTIONS]
+    assert relayed.to_client == ()
+
+
+class _RecordingSecretProjectGuardrail(_SecretProjectGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="secrets", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+        self.screened: list[GenericGuardrailAPIInputs] = []
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.screened.append(inputs)
+        return await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+
+
+async def _no_token() -> str:
+    return "token"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "provider_config",
+    [
+        pytest.param(ElevenLabsRealtimeConfig(drop_params=True), id="elevenlabs"),
+        pytest.param(GnaniRealtimeConfig(drop_params=True), id="gnani"),
+        pytest.param(MetaRealtimeConfig(drop_params=True), id="meta"),
+        pytest.param(SonioxRealtimeConfig(drop_params=True), id="soniox"),
+        pytest.param(
+            VertexChirpRealtimeConfig(
+                resolve_access_token=_no_token, project="test-project", location=None, drop_params=True
+            ),
+            id="vertex chirp",
+        ),
+    ],
+)
+async def test_a_transcription_only_provider_never_refuses_setup_over_instructions_it_never_uses(
+    monkeypatch: pytest.MonkeyPatch, provider_config: BaseRealtimeConfig
+) -> None:
+    guardrail: Final = _RecordingSecretProjectGuardrail()
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    client_ws: Final = MagicMock()
+    client_ws.send_text = AsyncMock()
+    client_ws.receive_text = AsyncMock(
+        side_effect=[
+            _instructions_event("session.update", _SECRET_INSTRUCTIONS),
+            _instructions_event("response.create", _SECRET_INSTRUCTIONS),
+            ConnectionClosed(None, None),
+        ]
+    )
+    backend_ws: Final = MagicMock(spec=RealtimeBackend)
+    backend_ws.send = AsyncMock()
+
+    await RealTimeStreaming(
+        client_ws, backend_ws, _mock_logging(), provider_config=provider_config, model="transcriber"
+    ).client_ack_messages()
+
+    sent_to_client: Final = json.dumps([c.args[0] for c in client_ws.send_text.call_args_list])
+    assert (guardrail.screened, "guardrail_violation" in sent_to_client) == ([], False)
+
+
+def _prompt_event(event_type: str, variables: Mapping[str, JsonValue]) -> str:
+    container: Final = "session" if event_type == "session.update" else "response"
+    prompt: Final = {"id": "pmpt_1", "version": "2", "variables": variables}
+    return json.dumps({"type": event_type, container: {"instructions": "Be brief.", "prompt": prompt}})
+
+
+_SECRET_IMAGE_VARIABLE: Final = {"type": "input_image", "image_url": "https://example.com/secret project.png"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("event_type", "container"), [("session.update", "session"), ("response.create", "response")])
+async def test_masked_prompt_variables_reach_the_backend_masked_in_their_places(
+    monkeypatch: pytest.MonkeyPatch, event_type: str, container: str
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_SecretProjectMasker(guardrail_name="masker", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+    variables: Final = {
+        "topic": "the secret project",
+        "tone": {"type": "input_text", "text": "warm, never mention the secret project"},
+        "logo": _SECRET_IMAGE_VARIABLE,
+    }
+
+    relayed: Final = await _screened_client_events([_prompt_event(event_type, variables)])
+
+    assert [event[container].get("prompt") for event in relayed.to_backend] == [
+        {
+            "id": "pmpt_1",
+            "version": "2",
+            "variables": {
+                "topic": "the [MASKED]",
+                "tone": {"type": "input_text", "text": "warm, never mention the [MASKED]"},
+                "logo": _SECRET_IMAGE_VARIABLE,
+            },
+        }
+    ]
+    assert relayed.to_client == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("event_type", "refusal"), [("session.update", ()), ("response.create", _SPOKEN_REFUSAL)])
+async def test_a_blocked_prompt_variable_refuses_the_whole_event(
+    monkeypatch: pytest.MonkeyPatch, event_type: str, refusal: tuple[_RelayedEvent, ...]
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_SecretProjectGuardrail(guardrail_name="secrets", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+
+    relayed: Final = await _screened_client_events(
+        [_prompt_event(event_type, {"tone": {"type": "input_text", "text": "hint at the secret project"}})]
+    )
+
+    assert relayed.to_backend == refusal
+    assert [event["error"]["type"] for event in relayed.to_client] == ["guardrail_violation"]
+
+
 @pytest.mark.asyncio
 async def test_realtime_function_call_output_guardrail_blocks_and_returns_error(monkeypatch: pytest.MonkeyPatch):
     """
@@ -3286,14 +3676,23 @@ _AUDIO_COMMIT: Final = json.dumps({"type": "input_audio_buffer.commit"})
 
 def _audio_mime_types_sent_to_backend(backend_ws: MagicMock) -> list[str]:
     frames: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
-    return [frame["realtimeInput"]["audio"]["mimeType"] for frame in frames if "audio" in frame.get("realtimeInput", {})]
+    return [
+        frame["realtimeInput"]["audio"]["mimeType"] for frame in frames if "audio" in frame.get("realtimeInput", {})
+    ]
 
 
 @pytest.mark.asyncio
 async def test_default_mode_applies_an_input_rate_declared_after_the_setup_but_before_the_first_audio(monkeypatch):
     streaming, backend_ws = _gemini_default_mode_streaming(
         monkeypatch,
-        [_input_rate_update(16000), _TEXT_ITEM_CREATE, _RESPONSE_CREATE, _input_rate_update(8000), _AUDIO_APPEND, _AUDIO_COMMIT],
+        [
+            _input_rate_update(16000),
+            _TEXT_ITEM_CREATE,
+            _RESPONSE_CREATE,
+            _input_rate_update(8000),
+            _AUDIO_APPEND,
+            _AUDIO_COMMIT,
+        ],
         model="gemini-live-2.5-flash",
     )
 
@@ -5310,7 +5709,7 @@ def _backend_ws_closing_with(*frames: bytes | Exception) -> MagicMock:
 
 
 def _relay_session(
-    client_ws: MagicMock, backend_ws: MagicMock, provider_config: BaseRealtimeConfig | None = None
+    client_ws: MagicMock, backend_ws: RealtimeBackend, provider_config: BaseRealtimeConfig | None = None
 ) -> _RelaySession:
     logging: Final = _RecordingLogging()
     worker: Final = _InlineLoggingWorker()
@@ -5575,6 +5974,302 @@ async def test_a_session_the_provider_refused_in_band_logs_a_failure_even_after_
     assert session.logging.logged_sessions == ()
 
 
+@pytest.mark.parametrize("in_band", (False, True))
+async def test_dialogue_rejection_after_registration_reports_one_error_and_no_spend(in_band: bool) -> None:
+    from tests.unit.llms.elevenlabs.realtime.test_elevenlabs_realtime_backend import FakeUpstream, RecordingConnect
+
+    class Refused(FakeUpstream):
+        async def recv(self, decode: bool | None = None) -> str | bytes:
+            if not self.incoming.empty():
+                return self.incoming.get_nowait()
+            raise ConnectionClosed(Close(1008, "private reason"), None)
+
+    upstream: Final = Refused()
+    if in_band:
+        upstream.incoming.put_nowait('{"error":"quota_exceeded","code":1008,"message":"private details"}')
+    client: Final = _client_ws_that_never_sends()
+    config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(upstream))
+    backend: Final = await config.open_backend("wss://example.test", {})
+    item: Final = {"role": "user", "content": [{"type": "input_text", "text": "Rejected"}]}
+    request: Final = json.dumps({"type": "conversation.item.create", "item": item})
+    async with backend:
+        for frame in config.transform_realtime_request(request, "eleven_v4_turbo"):
+            await backend.send(frame)
+        session: Final = _relay_session(client, backend, config)
+        await session.run()
+
+    assert session.logging.logged_sessions == ()
+    (failure,) = session.logging.logged_failures
+    assert isinstance(failure, ElevenLabsException)
+    assert failure.status_code == (429 if in_band else 403)
+    (error,) = _error_events_sent_to(client)
+    assert "private" not in str(error)
+    assert client.close.await_args.kwargs["code"] == 1008
+    assert "private" not in client.close.await_args.kwargs["reason"]
+
+
+async def test_an_elevenlabs_failure_after_a_spoken_turn_still_bills_every_turn_the_client_was_told_about() -> None:
+    from tests.unit.llms.elevenlabs.realtime.test_elevenlabs_realtime_backend import FakeUpstream, RecordingConnect
+
+    class FailsMidTurn(FakeUpstream):
+        async def recv(self, decode: bool | None = None) -> str | bytes:
+            if not self.incoming.empty():
+                return self.incoming.get_nowait()
+            raise ConnectionClosed(Close(1011, ""), None)
+
+    upstream: Final = FailsMidTurn()
+    for frame in (
+        '{"audio":"AQI=","is_final_audio_for_turn":true}',
+        '{"audio":"AQI="}',
+        '{"error":"something_went_wrong","code":1011}',
+    ):
+        upstream.incoming.put_nowait(frame)
+    client: Final = _client_ws_that_never_sends()
+    config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(upstream))
+    backend: Final = await config.open_backend("wss://example.test", {})
+    async with backend:
+        for request in (_dialogue_line("First a short turn. "), '{"type":"response.create"}', _dialogue_line("Next")):
+            for frame in config.transform_realtime_request(request, "eleven_v4_turbo"):
+                await backend.send(frame)
+        session: Final = _relay_session(client, backend, config)
+        await session.run()
+
+    sent: Final = [json.loads(call.args[0]) for call in client.send_text.await_args_list]
+    told: Final = [event["response"]["usage"]["input_characters"] for event in sent if event["type"] == "response.done"]
+    (logged,) = session.logging.logged_sessions
+    billed: Final = [
+        event["response"]["usage"]["input_characters"] for event in logged if event["type"] == "response.done"
+    ]
+    assert told == [len("First a short turn. "), len("Next")]
+    assert billed == told
+    assert session.logging.logged_failures == ()
+
+
+class _PhraseGuardrail(CustomGuardrail):
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        from fastapi import HTTPException
+
+        texts: Final = inputs.get("texts", [])
+        if any("light breeze" in text for text in texts):
+            raise HTTPException(status_code=403, detail={"error": "blocked phrase"})
+        return {**inputs, "texts": [text.replace("test@example.com", "[EMAIL]") for text in texts]}
+
+
+def _dialogue_line(text: str) -> str:
+    item: Final = {"role": "user", "content": [{"type": "input_text", "text": text}]}
+    return json.dumps({"type": "conversation.item.create", "item": item})
+
+
+async def _relay_dialogue(
+    client_frames: Sequence[str],
+    *,
+    typing_pause_seconds: float = 0.0,
+    keepalive_seconds: float = 5.0,
+    max_idle_seconds: float = 300.0,
+    drop_params: bool = False,
+) -> tuple[list[str], MagicMock]:
+    from tests.unit.llms.elevenlabs.realtime.test_elevenlabs_realtime_backend import FakeUpstream, RecordingConnect
+
+    upstream: Final = FakeUpstream()
+    config: Final = ElevenLabsDialogueConfig(
+        connect=RecordingConnect(upstream),
+        keepalive_seconds=keepalive_seconds,
+        max_idle_seconds=max_idle_seconds,
+        drop_params=drop_params,
+    )
+    backend: Final = await config.open_backend("wss://example.test", {})
+    client: Final = _client_ws_that_never_sends()
+    remaining: Final = iter((*client_frames, WebSocketDisconnect(code=1000)))
+
+    async def type_next_frame() -> str:
+        await asyncio.sleep(typing_pause_seconds)
+        frame: Final = next(remaining)
+        if isinstance(frame, WebSocketDisconnect):
+            raise frame
+        return frame
+
+    client.receive_text = AsyncMock(side_effect=type_next_frame)
+    logging_obj: Final = _mock_logging()
+    logging_obj.pre_call = MagicMock()
+    async with backend:
+        streaming: Final = RealTimeStreaming(
+            client, backend, logging_obj, provider_config=config, model="eleven_v4_turbo"
+        )
+        await streaming.client_ack_messages()
+    return [frame for frame in upstream.sent if isinstance(frame, str)], client
+
+
+def _spoken_texts(upstream_frames: Sequence[str]) -> list[str]:
+    return [part["text"] for frame in upstream_frames for part in json.loads(frame).get("inputs", ())]
+
+
+@pytest.fixture
+def phrase_guardrail(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_PhraseGuardrail(guardrail_name="phrase", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+
+
+@pytest.mark.parametrize(
+    "blocked_turn",
+    (("Say a light breeze is coming",), ("Expect a light ", "breeze this afternoon. ")),
+)
+async def test_a_guardrail_blocked_dialogue_turn_is_refused_and_the_next_turn_is_spoken(
+    phrase_guardrail: None, blocked_turn: tuple[str, ...]
+) -> None:
+    upstream_frames, client = await _relay_dialogue(
+        (
+            *(_dialogue_line(text) for text in blocked_turn),
+            '{"type":"response.create"}',
+            _dialogue_line("Hello there"),
+            '{"type":"response.create"}',
+        )
+    )
+
+    (error,) = _error_events_sent_to(client)
+    assert error["error"]["type"] == "guardrail_violation"
+    assert _spoken_texts(upstream_frames) == ["Hello there"]
+    assert upstream_frames.count('{"flush":true}') == 1
+
+
+@pytest.mark.parametrize(
+    ("between_lines", "refused_events"),
+    (
+        ((), 0),
+        (('{"keep_alive":true}',), 0),
+        (('{"type":"response.create","response":{"instructions":"Speak slowly"}}',), 1),
+        (('{"type":"response.create","response":"now"}',), 1),
+    ),
+    ids=("adjacent", "around_a_keep_alive", "around_a_refused_response_create", "around_a_malformed_response_create"),
+)
+async def test_a_masking_guardrail_masks_text_split_across_dialogue_lines(
+    phrase_guardrail: None, between_lines: tuple[str, ...], refused_events: int
+) -> None:
+    upstream_frames, client = await _relay_dialogue(
+        (
+            _dialogue_line("Write to test@"),
+            *between_lines,
+            _dialogue_line("example.com today"),
+            '{"type":"session.close"}',
+        )
+    )
+
+    assert _spoken_texts(upstream_frames) == ["Write to [EMAIL] today"]
+    assert upstream_frames[-1] == '{"close_socket":true}'
+    assert len(_error_events_sent_to(client)) == refused_events
+
+
+async def test_a_response_create_applied_under_drop_params_speaks_the_held_text(phrase_guardrail: None) -> None:
+    upstream_frames, client = await _relay_dialogue(
+        (
+            _dialogue_line("Write to test@"),
+            '{"type":"response.create","response":{"instructions":"Speak slowly"}}',
+            _dialogue_line("example.com today"),
+            '{"type":"session.close"}',
+        ),
+        drop_params=True,
+    )
+
+    assert _spoken_texts(upstream_frames) == ["Write to test@", "example.com today"]
+    assert upstream_frames.count('{"flush":true}') == 1
+    assert _error_events_sent_to(client) == []
+
+
+async def test_dialogue_instructions_dropped_under_drop_params_skip_the_guardrails(phrase_guardrail: None) -> None:
+    upstream_frames, client = await _relay_dialogue(
+        (
+            json.dumps({"type": "session.update", "session": {"instructions": "Say a light breeze is coming"}}),
+            _dialogue_line("Hello there"),
+            '{"type":"response.create"}',
+        ),
+        drop_params=True,
+    )
+
+    assert _error_events_sent_to(client) == []
+    assert _spoken_texts(upstream_frames) == ["Hello there"]
+
+
+async def test_a_guardrail_outage_on_held_dialogue_text_ends_the_session_with_a_guardrail_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_UnreachableGuardrail(guardrail_name="unreachable", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+
+    upstream_frames, client = await _relay_dialogue((_dialogue_line("Hello there"), '{"type":"response.create"}'))
+
+    assert _error_events_sent_to(client) == [
+        {"type": "error", "error": {"type": "guardrail_error", "message": GUARDRAIL_UNAVAILABLE_MESSAGE}}
+    ]
+    assert [call.kwargs.get("code", 1000) for call in client.close.await_args_list] == [1000]
+    assert _spoken_texts(upstream_frames) == []
+
+
+async def test_a_guardrail_holding_a_slowly_typed_dialogue_turn_keeps_the_session_open(phrase_guardrail: None) -> None:
+    words: Final = tuple(f"word{index} " for index in range(30))
+    upstream_frames, client = await _relay_dialogue(
+        (
+            '{"type":"session.update","session":{"voice":"one"}}',
+            *(_dialogue_line(word) for word in words),
+            '{"type":"response.create"}',
+        ),
+        typing_pause_seconds=0.1,
+        keepalive_seconds=0.5,
+        max_idle_seconds=2.0,
+    )
+
+    spoken_until_flush: Final = upstream_frames[: upstream_frames.index('{"flush":true}')]
+    assert '{"close_socket":true}' not in spoken_until_flush
+    assert '{"keep_alive":true}' in spoken_until_flush
+    assert _spoken_texts(upstream_frames) == ["".join(words)]
+    assert _error_events_sent_to(client) == []
+
+
+async def test_guarded_dialogue_text_held_past_ten_megabytes_is_refused_and_the_rest_is_spoken(
+    phrase_guardrail: None,
+) -> None:
+    near_the_cap: Final = "word " * (RealTimeStreaming._MAX_BUFFERED_BYTES // 5 - 1)
+    upstream_frames, client = await _relay_dialogue(
+        (
+            _dialogue_line(near_the_cap),
+            _dialogue_line("overflowing"),
+            _dialogue_line("end."),
+            '{"type":"response.create"}',
+        )
+    )
+
+    (error,) = _error_events_sent_to(client)
+    assert error["error"]["code"] == "held_text_too_large"
+    assert "".join(_spoken_texts(upstream_frames)) == near_the_cap + "end."
+
+
+async def test_a_dialogue_client_sending_only_session_updates_keeps_the_session_open() -> None:
+    upstream_frames, client = await _relay_dialogue(
+        (
+            *('{"type":"session.update","session":{"voice":"one"}}' for _ in range(30)),
+            _dialogue_line("Still here"),
+            '{"type":"response.create"}',
+        ),
+        typing_pause_seconds=0.1,
+        keepalive_seconds=0.5,
+        max_idle_seconds=2.0,
+    )
+
+    assert _spoken_texts(upstream_frames) == ["Still here"]
+    assert '{"close_socket":true}' not in upstream_frames[: upstream_frames.index('{"flush":true}')]
+    assert _error_events_sent_to(client) == []
+
+
+async def test_without_a_guardrail_dialogue_text_reaches_elevenlabs_before_the_turn_ends() -> None:
+    upstream_frames, _ = await _relay_dialogue((_dialogue_line("Expect a light "),))
+
+    assert _spoken_texts(upstream_frames) == ["Expect a light "]
+
+
 @pytest.mark.asyncio
 async def test_an_elevenlabs_error_before_session_started_logs_a_failure_and_no_success():
     provider_config: Final = ElevenLabsRealtimeConfig()
@@ -5771,6 +6466,100 @@ async def test_a_failure_forwarding_a_client_message_tells_the_client_the_proxy_
         {"type": "error", "error": {"type": "server_error", "message": "proxy failed while relaying a client message"}}
     ]
     assert [call.kwargs["code"] for call in client_ws.close.await_args_list] == [1011]
+
+
+class _UnreachableGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        raise RuntimeError("guardrail endpoint unreachable")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "client_event",
+    [
+        pytest.param({"type": "session.update", "session": {"instructions": "Be brief."}}, id="instructions"),
+        pytest.param(
+            {
+                "type": "conversation.item.create",
+                "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+            },
+            id="user text",
+        ),
+    ],
+)
+async def test_a_guardrail_that_cannot_check_a_client_message_ends_the_session_with_a_guardrail_error(
+    monkeypatch: pytest.MonkeyPatch, client_event: Mapping[str, JsonValue]
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_UnreachableGuardrail(guardrail_name="unreachable", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+    client_ws: Final = _client_ws_that_never_sends()
+    client_ws.receive_text = AsyncMock(side_effect=[json.dumps(client_event)])
+    backend_ws: Final = _silent_backend_ws()
+    session: Final = _relay_session(client_ws, backend_ws)
+
+    await session.run()
+
+    assert _error_events_sent_to(client_ws) == [
+        {"type": "error", "error": {"type": "guardrail_error", "message": GUARDRAIL_UNAVAILABLE_MESSAGE}}
+    ]
+    assert [call.kwargs.get("code", 1000) for call in client_ws.close.await_args_list] == [1000]
+    assert backend_ws.send.await_args_list == []
+    assert session.logging.model_call_details[REALTIME_SESSION_ENDED_ABNORMALLY_KEY] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guardrail", "error", "backend_frames"),
+    [
+        pytest.param(
+            _SecretProjectGuardrail,
+            {
+                "type": "guardrail_violation",
+                "message": "secret project is not allowed",
+                "code": "content_policy_violation",
+            },
+            ["setup", "clientContent"],
+            id="blocked",
+        ),
+        pytest.param(
+            _UnreachableGuardrail,
+            {"type": "guardrail_error", "message": GUARDRAIL_UNAVAILABLE_MESSAGE},
+            [],
+            id="guardrail down",
+        ),
+    ],
+)
+async def test_gemini_reports_the_guardrail_result_for_a_session_update_it_cannot_rewrite(
+    monkeypatch: pytest.MonkeyPatch,
+    guardrail: type[CustomGuardrail],
+    error: Mapping[str, str],
+    backend_frames: list[str],
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [guardrail(guardrail_name="screen", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+    unrewritable_update: Final = json.dumps(
+        {"type": "session.update", "session": {"instructions": _SECRET_INSTRUCTIONS, "modalities": 5}}
+    )
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch, [unrewritable_update, _TEXT_ITEM_CREATE], model="gemini-live-2.5-flash"
+    )
+
+    await streaming.client_ack_messages()
+
+    assert [event["error"] for event in _events_sent_to_client(streaming) if event["type"] == "error"] == [error]
+    assert [next(iter(json.loads(call.args[0]))) for call in backend_ws.send.await_args_list] == backend_frames
 
 
 @pytest.mark.asyncio
@@ -6556,6 +7345,23 @@ async def test_later_ga_session_update_without_turn_detection_is_forwarded_witho
     assert gate == _GA_GUARDRAIL_GATE
     assert first["audio"]["input"]["turn_detection"] == {"type": "server_vad", "create_response": False}
     assert later == {"type": "realtime", "instructions": "later"}
+
+
+@pytest.mark.asyncio
+async def test_ga_session_update_whose_session_is_not_an_object_reaches_the_backend_as_sent() -> None:
+    update: Final = json.dumps({"type": "session.update", "session": "hello"})
+    client_ws: Final = AsyncMock()
+    client_ws.scope = {"headers": []}
+    client_ws.receive_text = AsyncMock(side_effect=[update, ConnectionClosed(None, None)])
+    backend_ws: Final = MagicMock()
+    backend_ws.send = AsyncMock()
+    logging_obj: Final = MagicMock()
+    logging_obj.async_success_handler = AsyncMock()
+    logging_obj.success_handler = MagicMock()
+
+    await RealTimeStreaming(client_ws, backend_ws, logging_obj).client_ack_messages()
+
+    assert [call.args[0] for call in backend_ws.send.await_args_list] == [update]
 
 
 _XAI_TYPED_VAD_SESSION: Final = {
@@ -7800,6 +8606,34 @@ async def test_a_refused_response_the_provider_cannot_cancel_still_counts_the_to
 
 
 @pytest.mark.asyncio
+async def test_a_turn_refused_over_the_limit_tells_the_client_when_the_provider_rejects_the_cancel() -> None:
+    dialogue: Final = ElevenLabsDialogueConfig()
+    user_text: Final = {"role": "user", "content": [{"type": "input_text", "text": "Over the limit"}]}
+    dialogue.transform_realtime_request(json.dumps({"type": "conversation.item.create", "item": user_text}), "m")
+    client_ws: Final = _ga_client_ws()
+    client_ws.close = AsyncMock()
+    backend_ws: Final = MagicMock(send=AsyncMock(), close=AsyncMock())
+    backend_ws.recv = AsyncMock(side_effect=[json.dumps({"audio": "AQI="}), ConnectionClosed(None, None)])
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        _mock_logging(),
+        provider_config=dialogue,
+        model="eleven_v4_turbo",
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        turn_limiters=lambda: (_over_limit_turn_limiter(),),
+    )
+
+    close: Final = await asyncio.wait_for(streaming.backend_to_client_send_messages(), timeout=5)
+
+    sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
+    assert [event["error"]["type"] for event in sent if event["type"] == "error"] == ["rate_limit_exceeded"]
+    assert not [event for event in sent if event["type"].endswith(".delta")]
+    assert client_ws.close.await_args.kwargs["code"] == 1013
+    assert close.code == 1013
+
+
+@pytest.mark.asyncio
 async def test_a_session_ended_over_its_limit_is_not_reported_as_a_provider_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -8274,6 +9108,27 @@ class _BatchRealtimeConfig(_PassthroughRealtimeConfig):
             message, model, logging_obj, realtime_response_transform_input
         )
         return {**passthrough, "response": json.loads(message)}
+
+
+@pytest.mark.parametrize("disconnect", (False, True))
+@pytest.mark.parametrize("filtered", (False, True))
+async def test_speech_usage_is_logged_once_even_if_the_client_leaves_during_audio_done(
+    disconnect: bool, filtered: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if filtered:
+        monkeypatch.setattr(litellm, "logged_real_time_event_types", [])
+    done: Final = {"type": "response.done", "response": {"id": "turn", "usage": {"input_characters": 19}}}
+    batch: Final = json.dumps([{"type": "response.output_audio.done", "response_id": "turn"}, done]).encode()
+    client: Final = _client_ws_that_never_sends()
+    if disconnect:
+        client.send_text = AsyncMock(side_effect=WebSocketDisconnect(code=1006))
+    backend: Final = _backend_ws_closing_with(batch, ConnectionClosed(Close(1000, ""), None))
+    session: Final = _relay_session(client, backend, _BatchRealtimeConfig())
+
+    await session.run()
+
+    expected: Final = {"type": "response.done", "response": {"usage": {"input_characters": 19}}} if filtered else done
+    assert session.logging.logged_sessions == ((expected,),)
 
 
 def _billed_transcriptions(streaming: RealTimeStreaming) -> tuple[object, ...]:

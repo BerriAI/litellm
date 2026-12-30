@@ -55,6 +55,7 @@ from litellm.types.decisions import (
     NoulAnswer,
     NoulQuestion,
     OpenAIDecisionContentPart,
+    OpenAIDecisionInputFile,
     OpenAIDecisionInputImage,
     OpenAIDecisionInputJSON,
     OpenAIDecisionInputMessage,
@@ -123,6 +124,7 @@ def systemone_request_to_ir(request: DecisionsRequestBody) -> DecisionsIRRequest
         assets=MappingProxyType(dict(request.assets or {})),
         audio=request.audio,
         videos=request.videos,
+        documents=request.documents,
         questions=tuple(_ir_question(name, question) for name, question in request.questions.items()),
     )
 
@@ -230,6 +232,26 @@ def without_json_input(
     return _messages_with_parts_where(decision_input, lambda part: not _is_json_part(part))
 
 
+def _is_file_part(part: OpenAIDecisionContentPart) -> bool:
+    return isinstance(part, OpenAIDecisionInputFile)
+
+
+def _has_file_part(message: OpenAIDecisionInputMessage) -> bool:
+    return not isinstance(message.content, str) and any(map(_is_file_part, message.content))
+
+
+def has_file_input(decision_input: DecisionsIRState | DecisionsIRMessages) -> bool:
+    return isinstance(decision_input, DecisionsIRMessages) and any(map(_has_file_part, decision_input.messages))
+
+
+def without_file_input(
+    decision_input: DecisionsIRState | DecisionsIRMessages,
+) -> DecisionsIRState | DecisionsIRMessages:
+    if isinstance(decision_input, DecisionsIRState):
+        return decision_input
+    return _messages_with_parts_where(decision_input, lambda part: not _is_file_part(part))
+
+
 def remote_image_urls(decision_input: DecisionsIRState | DecisionsIRMessages) -> tuple[str, ...]:
     return tuple(
         dict.fromkeys(
@@ -327,7 +349,7 @@ def _raw_part_with_readable_breakpoint(part: object) -> object:
     if fields is None or marker is None:
         return part
     without_breakpoint: Final = {key: value for key, value in fields.items() if key != "prompt_cache_breakpoint"}
-    if fields.get("type") == "input_json":
+    if fields.get("type") in {"input_json", "input_file"}:
         return without_breakpoint
     marker_fields: Final = _raw_fields(marker)
     readable: Final = prompt_cache_breakpoint_for_wire(
@@ -448,6 +470,11 @@ def ir_to_systemone_request(model: str, request: DecisionsIRRequest) -> Mapping[
         **(
             {"videos": [clip if isinstance(clip, str) else clip.model_dump() for clip in request.videos]}
             if request.videos
+            else {}
+        ),
+        **(
+            {"documents": [doc if isinstance(doc, str) else doc.model_dump() for doc in request.documents]}
+            if request.documents
             else {}
         ),
         "questions": {key: _systemone_question(question) for key, question in keyed_questions},
@@ -715,6 +742,7 @@ class BaseDecisionsConfig(ABC):
     api_base_env: tuple[str, ...] = ()
     api_key_required: bool = True
     supports_safety_identifier: bool = False
+    safety_identifier_max_length: int | None = None
     supports_prompt_cache: bool = False
     supports_developer_and_system_messages: bool = False
     supports_images: bool = False
@@ -724,6 +752,7 @@ class BaseDecisionsConfig(ABC):
     max_total_image_bytes: int | None = None
     image_media_types: frozenset[str] | None = None
     inlines_remote_images: bool = False
+    takes_google_requests: bool = False
     sends_images_as_assets: bool = False
     openai_evidence_fields: frozenset[str] = frozenset()
     provider_request_fields: tuple[str, ...] = ()
@@ -869,6 +898,13 @@ class BaseDecisionsConfig(ABC):
         if deployment_flag is not None:
             return deployment_flag
         return _is_decisions_model(model, custom_llm_provider) and litellm.supports_video_input(
+            model=model, custom_llm_provider=custom_llm_provider
+        )
+
+    def supports_pdf_input(self, model: str, custom_llm_provider: str, deployment_flag: bool | None) -> bool:
+        if deployment_flag is not None:
+            return deployment_flag
+        return _is_decisions_model(model, custom_llm_provider) and litellm.supports_pdf_input(
             model=model, custom_llm_provider=custom_llm_provider
         )
 

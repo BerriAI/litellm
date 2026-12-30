@@ -9,7 +9,12 @@ from starlette.websockets import WebSocketDisconnect
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.realtime_errors import close_after_upstream_handshake_refusal
-from litellm.proxy.realtime_endpoints.sideband import SidebandClientWebSocket, join_sideband, realtime_call_id
+from litellm.proxy.realtime_endpoints.sideband import (
+    SidebandClientWebSocket,
+    end_call,
+    join_sideband,
+    realtime_call_id,
+)
 
 
 @pytest.mark.parametrize(
@@ -137,20 +142,16 @@ async def test_a_joined_sideband_is_reopened_when_it_drops_while_the_call_still_
 ) -> None:
     remaining: Final = iter(sessions)
     opened: Final[list[str]] = []
-    idle: Final = asyncio.Event()
 
     async def _session(client: SidebandClientWebSocket, _metered_seconds: float) -> None:
         frames: Final = next(remaining)
         opened.append(client.url.path)
         for frame in frames:
             await client.send_text(frame)
-        if len(opened) == sessions_opened:
-            idle.set()
 
+    tasks_before_join: Final = asyncio.all_tasks()
     assert await join_sideband("/v1/realtime", "rtc_test", _session, rejoin_delays=(0, 0, 0, 0, 0)) is True
-    await asyncio.wait_for(idle.wait(), 1)
-    for _ in range(20):
-        await asyncio.sleep(0)
+    await asyncio.gather(*(asyncio.all_tasks() - tasks_before_join))
 
     assert opened == ["/v1/realtime"] * sessions_opened
 
@@ -263,6 +264,46 @@ async def test_a_sideband_that_joins_logs_no_warning(
 async def _background_work_done() -> None:
     _, pending = await asyncio.wait(asyncio.all_tasks() - {asyncio.current_task()}, timeout=1)
     assert not pending, "the sideband kept rejoining the call"
+
+
+@pytest.mark.asyncio
+async def test_ending_a_call_answers_once_the_provider_says_it_is_over_while_its_billing_finishes_behind_it() -> None:
+    provider_closed_the_socket: Final = asyncio.Event()
+    billed: Final[list[float]] = []
+
+    async def _closing_session(client: SidebandClientWebSocket, _metered_seconds: float) -> None:
+        await client.send_text('{"type":"session.closed","usage":{"seconds":15}}')
+        await provider_closed_the_socket.wait()
+        billed.append(15.0)
+
+    assert await asyncio.wait_for(end_call("/v1/live/sessions", _closing_session), 1) is True
+    assert billed == [], "the caller must not wait for the provider to close its socket"
+    provider_closed_the_socket.set()
+    await _background_work_done()
+    assert billed == [15.0], "the session must still finish and bill once the caller has its answer"
+
+
+async def _says_it_is_over_too_late(client: SidebandClientWebSocket) -> None:
+    await asyncio.sleep(0.05)
+    await client.send_text('{"type":"session.closed","usage":{"seconds":15}}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("session", "timeout"),
+    [
+        (_refused_by_the_provider, 1.0),
+        (_not_admitted_by_the_proxy, 1.0),
+        (_ends_without_a_word, 1.0),
+        (_says_it_is_over_too_late, 0.0),
+    ],
+    ids=["provider-refused-the-handshake", "proxy-did-not-admit", "ended-silently", "answered-too-late"],
+)
+async def test_ending_a_call_reports_it_may_still_run_when_the_provider_did_not_say_it_is_over_in_time(
+    session: Callable[[SidebandClientWebSocket], Awaitable[None]], timeout: float
+) -> None:
+    assert await end_call("/v1/live/sessions", lambda client, _metered_seconds: session(client), timeout=timeout) is False
+    await _background_work_done()
 
 
 _STOPPED_REJOINING: Final = (

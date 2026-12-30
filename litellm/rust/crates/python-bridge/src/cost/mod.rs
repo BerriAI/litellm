@@ -2,10 +2,12 @@
 //! whole-call entry points over the live table
 
 mod query;
+mod shared;
 
 pub(crate) use query::{
     AdjustedCost, RateCard, RoutePricing, adjust, adjustment_config, bound, price, rates,
 };
+pub(crate) use shared::cost_per_second;
 
 use std::time::Duration;
 

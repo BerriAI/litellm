@@ -9,6 +9,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 
+import brotli
 import pytest
 import yaml
 from integration._support.anthropic_sse import error_body, message_json, message_stream, stream_reply
@@ -29,8 +30,14 @@ _REJECTED: Final = "mode=provider-400"
 _RAW_PROVIDER_REQUEST: Final = "llm.openai."
 
 
+_DECOMPRESS: Final[Mapping[str, Callable[[bytes], bytes]]] = MappingProxyType(
+    {"gzip": gzip.decompress, "br": brotli.decompress}
+)
+
+
 def _decoded(request: Request) -> bytes:
-    return gzip.decompress(request.body) if request.headers.get("content-encoding") == "gzip" else request.body
+    encoding: Final = request.headers.get("content-encoding")
+    return _DECOMPRESS[encoding](request.body) if encoding else request.body
 
 
 def _whole_body(request: Request) -> tuple[str, ...]:
