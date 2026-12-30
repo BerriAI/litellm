@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 from typing_extensions import ReadOnly
 
 import litellm
-from litellm._logging import verbose_logger, verbose_proxy_logger
+from litellm._logging import verbose_db_logger, verbose_logger, verbose_proxy_logger
 from litellm.constants import HEALTH_CHECK_TIMEOUT_SECONDS, PROXY_DB_LOOKUP_STALL_WINDOW_SECONDS
 from litellm.integrations.SlackAlerting.ms_teams import (
     MS_TEAMS_ALERT_HEADERS,
@@ -30,6 +30,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE,  # pyright: ignore[reportPrivateUsage]  # one canonical list, shared with the router path
     blank_request_credentials_over_configured,
     clientside_credential_keys,
+    is_blank_configurable_credential,
     is_blank_credential,
 )
 from litellm.litellm_core_utils.custom_logger_registry import CustomLoggerRegistry
@@ -58,12 +59,15 @@ from litellm.proxy.auth.auth_checks import (
     key_model_aliases_for_auth_check,
     model_matches_any_wildcard_pattern_in_list,
     team_model_aliases_for_auth_check,
+    teamless_caller_auth,
 )
 from litellm.proxy.auth.auth_exception_handler import (
     _as_proxy_exception,  # pyright: ignore[reportPrivateUsage]  # one auth-failure mapping, shared with user_api_key_auth
 )
 from litellm.proxy.auth.auth_utils import (
     _BANNED_REQUEST_BODY_PARAMS,  # pyright: ignore[reportPrivateUsage]  # one canonical list, shared with the request-body check
+    AWS_CREDENTIAL_AND_REGION_PARAMS,
+    STORED_CREDENTIAL_PARAM,
     VERTEX_TARGET_PARAMS,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -170,7 +174,10 @@ _CONFIG_CONNECTION_FIELDS: Final[frozenset[str]] = frozenset(
 _BANNED_CONNECTION_PARAMS: Final[tuple[str, ...]] = tuple(
     param
     for param in _BANNED_REQUEST_BODY_PARAMS
-    if param not in VERTEX_TARGET_PARAMS and param not in CustomPricingLiteLLMParams.model_fields
+    if param not in VERTEX_TARGET_PARAMS
+    and param not in AWS_CREDENTIAL_AND_REGION_PARAMS
+    and param not in CustomPricingLiteLLMParams.model_fields
+    and param != STORED_CREDENTIAL_PARAM
 )
 
 
@@ -200,9 +207,7 @@ def _request_inherits_config_credentials(
     if allow_client_side_credentials:
         return True
     set_params: Final = frozenset(
-        key
-        for key, value in request_params.items()
-        if key not in clientside_credential_keys or not is_blank_credential(value)
+        key for key, value in request_params.items() if not is_blank_configurable_credential(key, value)
     )
     return not any(param in set_params for param in _BANNED_CONNECTION_PARAMS)
 
@@ -1233,6 +1238,7 @@ async def _key_may_call_model(
             llm_router=llm_router,
             user_object=owner,
             key_model_aliases=key_model_aliases_for_auth_check(user_api_key_dict),
+            teamless_caller=teamless_caller_auth(user_api_key_dict),
         )
     except ModelAccessDeniedProxyException:
         return False
@@ -2130,7 +2136,7 @@ async def _database_status_within_probe_deadline(database: Database) -> Literal[
 async def _database_status(database: Database) -> Literal["connected", "disconnected"]:
     unreachable: Final = await database.unreachable_pools(DB_READINESS_CHECK_TIMEOUT_SECONDS)
     for failure in unreachable:
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "_db_health_readiness_check: the %s database pool is unreachable: %s", failure.pool, failure.cause
         )
     return "disconnected" if unreachable else "connected"
@@ -2662,6 +2668,7 @@ async def test_model_connection(
         "rerank",
         "realtime",
         "responses",
+        "interactions",
         "anthropic_messages",
         "ocr",
         "evaluation",

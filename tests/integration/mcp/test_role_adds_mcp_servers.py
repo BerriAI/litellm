@@ -13,6 +13,7 @@ from integration._support.mcp import mcp_peer
 from integration._support.process import OwnedState, owned_proxy
 from integration._support.sign_in import signed_in
 from integration._support.wire import Reply, Request, wire_server
+from integration._support.roles import roles_on
 
 CREATE: Final = "mcp.server.create"
 CONNECTION: Final = "mcp.server.connection.update"
@@ -32,8 +33,8 @@ def proxy(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) ->
     with owned_proxy(
         session_gateway,
         directory,
-        {"LITELLM_ENABLE_ROLES": "true"},
-        config=config,
+        {},
+        config=roles_on(directory, config),
         state=OwnedState.SHARED_WITH_WORKER,
     ) as owned:
         yield owned
@@ -523,7 +524,7 @@ def test_an_approval_counts_what_another_worker_just_saved(
     assert submitted.status_code == 201, submitted.text
     waiting: Final = str(submitted.json()["server_id"])
     scenario.cleanups.callback(proxy.request, "DELETE", f"/v1/mcp/server/{waiting}")
-    key: Final = _holder(scenario, "mcp.submission.read", "mcp.submission.decide")
+    key: Final = _holder(scenario, "mcp.submission.read", "mcp.submission.approve")
     listed: Final = proxy.request("GET", "/v1/mcp/server/submissions", key=key).json()["items"]
     (seen,) = [item["updated_at"] for item in listed if item["server_id"] == waiting]
     _by_admin(gateway, scenario, server_name=f"{stem}_api", alias=f"{stem}_api")

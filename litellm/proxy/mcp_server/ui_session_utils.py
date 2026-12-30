@@ -94,13 +94,14 @@ async def admitted_user_context(user_api_key_auth: UserAPIKeyAuth) -> UserAPIKey
     on this request's tracing span. None for any other credential (a caller-passed key is never
     widened) and on reload failure, which every caller reads as "no user-level identity available"."""
 
-    user_id: Final = user_api_key_auth.user_id
-    if not is_ui_session_credential(user_api_key_auth) or user_id is None:
-        return None
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
         MCPRequestHandler,
+        mcp_grant_user_id,
     )
 
+    user_id: Final = mcp_grant_user_id(user_api_key_auth)
+    if not is_ui_session_credential(user_api_key_auth) or user_id is None:
+        return None
     try:
         admitted: Final = await MCPRequestHandler.reload_admitted_user(
             user_id, requires_fresh_policy=user_api_key_auth.requires_fresh_policy
@@ -108,7 +109,10 @@ async def admitted_user_context(user_api_key_auth: UserAPIKeyAuth) -> UserAPIKey
     except HTTPException as e:
         verbose_logger.warning("MCP dashboard session: admitted-subject reload failed for %s: %s", user_id, e.detail)
         return None
-    return admitted.model_copy(update={"parent_otel_span": user_api_key_auth.parent_otel_span})
+    acting: Final = admitted.model_copy(update={"parent_otel_span": user_api_key_auth.parent_otel_span})
+    if user_api_key_auth.user_id and user_api_key_auth.user_id != user_id:
+        acting.apply_user_attribution(user_api_key_auth.user_id)
+    return acting
 
 
 async def acting_user_auth(user_api_key_auth: UserAPIKeyAuth) -> UserAPIKeyAuth:
@@ -140,7 +144,9 @@ async def build_effective_auth_contexts(
     one per real team backing the session, plus the session user's own admitted identity, so a grant
     made directly to the user row is as visible to the dashboard as it is to a gateway session."""
 
-    resolved_team_ids: Final = await resolve_ui_session_team_ids(user_api_key_auth)
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import mcp_grant_view
+
+    resolved_team_ids: Final = await resolve_ui_session_team_ids(mcp_grant_view(user_api_key_auth))
     team_contexts: Final = (
         [clone_user_api_key_auth_with_team(user_api_key_auth, team_id) for team_id in resolved_team_ids]
         if resolved_team_ids
@@ -164,7 +170,7 @@ async def can_access_mcp_server(
     return False
 
 
-def _restricts_mcp(permission: LiteLLM_ObjectPermissionTable | None) -> bool:
+def restricts_mcp(permission: LiteLLM_ObjectPermissionTable | None) -> bool:
     return permission is not None and bool(
         permission.mcp_servers
         or permission.mcp_toolsets
@@ -185,16 +191,22 @@ async def toolset_grant_contexts(
     admitted_context: AdmittedContext = admitted_user_context,
     admitted_sources: EffectiveAuthContexts | None = None,
 ) -> Sequence[UserAPIKeyAuth]:
-    """The grant sources a toolset is looked up through. A virtual key is its own single source. A keyless
-    subject fans out exactly as the aggregate /mcp resolution does: its own user row plus every team whose
-    live roster still lists it, so a membership that only survives in the user's cached team list grants
-    nothing."""
+    """The grant sources a toolset is looked up through. A virtual key is its own single source, or its
+    team's and its user's when the user's grants are additive. A keyless subject fans out exactly as the
+    aggregate /mcp resolution does: its own user row plus every team whose live roster still lists it, so a
+    membership that only survives in the user's cached team list grants nothing."""
 
-    if not is_keyless_mcp_subject(user_api_key_auth):
-        return (user_api_key_auth,)
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
         MCPRequestHandler,
     )
+
+    if not is_keyless_mcp_subject(user_api_key_auth):
+        try:
+            grant: Final = await MCPRequestHandler.additive_grant_sources(user_api_key_auth)
+        except Exception as exc:  # noqa: BLE001  # an unreadable user grant grants no toolset
+            verbose_logger.warning("MCP toolset grants: user grant unreadable: %s", exc)
+            return ()
+        return (user_api_key_auth,) if grant is None else grant.sources
 
     load_sources: Final = admitted_sources or MCPRequestHandler.admitted_subject_sources
     acting: Final = await admitted_context(user_api_key_auth)
@@ -221,7 +233,7 @@ async def _own_toolset_ids(
         return ()
     if own is None:
         return ()
-    if not _restricts_mcp(own):
+    if not restricts_mcp(own):
         return None
     return own.mcp_toolsets or ()
 
@@ -251,7 +263,7 @@ async def _context_toolset_ids(
     own: Final = await _own_toolset_ids(context, load_own_permission)
     if own is not None:
         return own
-    if not inherits_team or not context.team_id:
+    if not inherits_team or not (context.team_id or context.mcp_grant_source == "user"):
         return ()
     return await _inherited_toolset_ids(context, load_team_permission)
 

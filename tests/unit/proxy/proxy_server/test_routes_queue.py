@@ -142,6 +142,33 @@ def test_queue_chat_completions_drops_only_the_user_api_key_fields_the_client_se
     assert forwarded["mock_response"] == "body reply"
 
 
+@pytest.mark.parametrize(
+    ("sent", "expected"),
+    [
+        ({"api_key": "caller-provider-key"}, ("api_key",)),
+        ({"organization": "caller-org"}, ("organization",)),
+        ({"extra_headers": {"x-caller-auth": "caller"}}, ("extra_headers",)),
+        ({"headers": {"x-caller-auth": "caller"}, "api_key": "caller-provider-key"}, ("api_key", "headers")),
+        ({"api_key": ""}, ()),
+        ({}, ()),
+    ],
+    ids=["api_key", "organization", "extra_headers", "headers_and_api_key", "blank_api_key", "nothing"],
+)
+def test_a_queued_call_records_the_provider_credential_fields_the_caller_sent(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_queue: MagicMock,
+    sent: dict[str, object],
+    expected: tuple[str, ...],
+) -> None:
+    payload: Final = {"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}], **sent}
+    with auth_as():
+        response: Final = client.post("/queue/chat/completions", json=payload)
+    assert response.status_code == 200, response.text
+    recorded: Final = patched_queue.schedule_acompletion.call_args.kwargs["proxy_server_request"]
+    assert recorded["caller_credential_fields"] == expected
+
+
 def test_queue_chat_completions_no_router_error(client, auth_as, queue_no_router):
     """Pins ``POST /queue/chat/completions`` (error: no llm_router)."""
     payload = {"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]}
@@ -175,6 +202,55 @@ class _QueueRequestLogger(CustomLogger):
 
     def log_pre_api_call(self, model: str, messages: object, kwargs: dict[str, object]) -> None:
         self.requests.put(kwargs)
+
+
+def test_a_queued_request_gives_loggers_none_of_the_trusted_callback_vars_the_caller_sent(
+    client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _queue_router(monkeypatch, default_priority=0)
+    logger: Final = _QueueRequestLogger()
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    caller_values: Final = {
+        "newrelic_api_key": "caller-newrelic-value",
+        "signoz_ingestion_endpoint": "https://collector.caller.example",
+        "signoz_ingestion_key": "caller-signoz-value",
+        "mixpanel_project_token": "caller-mixpanel-value",
+    }
+    with auth_as():
+        response: Final = client.post(
+            "/queue/chat/completions",
+            json={
+                "model": "gpt-4",
+                "messages": [{"role": "user", "content": "hi"}],
+                "litellm_trusted_callback_vars": caller_values,
+            },
+        )
+    assert response.status_code == 200, response.text
+    dynamic_params: Final = logger.requests.get_nowait()["standard_callback_dynamic_params"]
+    assert isinstance(dynamic_params, dict)
+    assert {key: dynamic_params.get(key) for key in caller_values} == dict.fromkeys(caller_values)
+
+
+def test_a_queued_request_hands_the_router_none_of_the_trusted_callback_vars_the_caller_sent(
+    client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], patched_queue: MagicMock
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/queue/chat/completions",
+            json={
+                "model": "gpt-4",
+                "messages": [{"role": "user", "content": "hi"}],
+                "priority": 0,
+                "litellm_trusted_callback_vars": {
+                    "dd_api_key": "caller-datadog-value",
+                    "dd_site": "caller.example",
+                    "newrelic_api_key": "caller-newrelic-value",
+                    "newrelic_region": "eu",
+                },
+            },
+        )
+    assert response.status_code == 200, response.text
+    assert "litellm_trusted_callback_vars" not in patched_queue.schedule_acompletion.call_args.kwargs
 
 
 @pytest.mark.parametrize("storage_mode", [None, "latest_turn"])
