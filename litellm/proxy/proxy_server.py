@@ -18547,6 +18547,13 @@ async def _count_request_tokens(
     forwarded_count_options: Final = _count_options_with_defaults(
         count_options, deployment_defaults, count_litellm_params.get("additional_drop_params")
     )
+    provider_messages: Final = (
+        [dict(message) for message in counted_chat.messages]
+        if counted_chat is not None
+        else [{"role": "user", "content": prompt}]
+        if prompt_as_message
+        else inference_messages
+    )
 
     counted_request: Final = partial(
         _counted_thinking_request,
@@ -18586,13 +18593,7 @@ async def _count_request_tokens(
                 _try_provider_token_count,
                 await _counter_with_sent_effort(provider_counter, settings, counted_request, counted_deployment),
                 custom_llm_provider,
-                messages=(
-                    [dict(message) for message in counted_chat.messages]
-                    if counted_chat is not None
-                    else [{"role": "user", "content": prompt}]
-                    if prompt_as_message
-                    else inference_messages
-                ),
+                messages=provider_messages,
                 contents=None if prompt_as_message else contents,
                 deployment=count_deployment,
                 request_model=request.model,
@@ -18629,6 +18630,7 @@ async def _count_request_tokens(
                     thinking=await counted_thinking(),
                 )
                 + (chat_template_tool_choice_count(template_model, sent_tool_choice) if counted_carries_tools else 0)
+                + settings.turn_framing.tokens(provider_messages)
             ),
             forwards_request_fields=(context_edits is not None and edited_request is None)
             or bool(forwarded_count_options),
@@ -18733,6 +18735,7 @@ async def _count_request_tokens(
             responses_api=native_responses,
             thinking=await counted_thinking(),
         )
+        + settings.turn_framing.tokens(counted_messages)
     )
     kimi_k3_messages: Final = counted_messages if settings.tokenizer == "kimi_k3" else None
     exact: Final = (

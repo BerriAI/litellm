@@ -8973,6 +8973,8 @@ def _look_up_model_info(
                 token_count_tool_framing=_model_info.get("token_count_tool_framing", None),
                 token_count_responses_framing=_model_info.get("token_count_responses_framing", None),
                 token_count_responses_tool_framing=_model_info.get("token_count_responses_tool_framing", None),
+                token_count_user_turn_framing=_model_info.get("token_count_user_turn_framing", None),
+                token_count_tool_call_framing=_model_info.get("token_count_tool_call_framing", None),
                 token_count_host_rendered_tool_framing=_model_info.get("token_count_host_rendered_tool_framing", None),
                 token_count_thinking_framing=_model_info.get("token_count_thinking_framing", None),
                 token_count_non_thinking_framing=_model_info.get("token_count_non_thinking_framing", None),
