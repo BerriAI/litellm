@@ -1663,15 +1663,18 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
             self.current_content_block_start = content_block_start
             return True
 
-        # For parallel tool calls, we'll necessarily have a new content block
-        # if we get a function name since it signals a new tool call
+        # For parallel tool calls, a function name signals a new tool call, unless it
+        # carries the open call's id: some OpenAI-compatible gateways repeat the id
+        # and name on every delta of one call
         if block_type == "tool_use":
             from typing import cast
 
             from litellm.types.llms.anthropic import ToolUseBlock
 
             tool_block = cast(ToolUseBlock, content_block_start)
-            if tool_block.get("name"):
+            open_block: Final = cast(Mapping[str, object], self.current_content_block_start)
+            repeats_open_call: Final = open_block.get("id") == tool_block["id"]
+            if tool_block.get("name") and not repeats_open_call:
                 self.current_content_block_type = block_type
                 self.current_content_block_start = content_block_start
                 return True
