@@ -7,7 +7,9 @@ import asyncio
 import math
 import os
 import sys
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime
 from functools import partial
@@ -45,6 +47,10 @@ from litellm.integrations.prometheus_helpers import (
 from litellm.integrations.prometheus_helpers.bounded_prometheus_series_tracker import (
     BoundedPrometheusSeriesTracker,
     PrometheusSeriesLimits,
+)
+from litellm.integrations.prometheus_helpers.deployment_state_series import (
+    DeploymentStateSeries,
+    DeploymentStateSeriesTracker,
 )
 from litellm.integrations.prometheus_helpers.event_loop_lag import start_event_loop_lag_sampler
 from litellm.integrations.prometheus_helpers.metrics_export_mode import (
@@ -403,6 +409,29 @@ def _number_or_none(value: object, limit: TypeAdapter[_SeriesLimitT]) -> _Series
         return limit.validate_python(value)
     except ValidationError:
         return None
+
+
+def _provider_call_started_at(request_kwargs: Mapping[str, object]) -> float | None:
+    started: Final = request_kwargs.get("api_call_start_time")
+    return started.timestamp() if isinstance(started, datetime) else None
+
+
+_LOGGED_REQUEST_SENT_AT: Final[ContextVar[float | None]] = ContextVar(
+    "litellm_prometheus_logged_request_sent_at", default=None
+)
+
+
+@contextmanager
+def _logging_request(sent_at: float | None) -> Generator[None]:
+    """
+    Hands the deployment state setters, while the block runs, when the provider call of the request being logged
+    started.
+    """
+    token: Final = _LOGGED_REQUEST_SENT_AT.set(sent_at)
+    try:
+        yield
+    finally:
+        _LOGGED_REQUEST_SENT_AT.reset(token)
 
 
 def _gauge_reading_or_none(value: object) -> float | None:
@@ -870,6 +899,9 @@ class PrometheusLogger(CustomLogger):
             _custom_buckets: Final = litellm.prometheus_latency_buckets
             self.latency_buckets = tuple(_custom_buckets) if _custom_buckets is not None else LATENCY_BUCKETS
             self._bounded_prometheus_series_tracker = BoundedPrometheusSeriesTracker()
+            self._deployment_state_tracker = DeploymentStateSeriesTracker(
+                write=self.set_litellm_deployment_state, exported_line=self._deployment_state_line
+            )
             _export_mode: Final = metrics_export_mode(litellm.prometheus_metrics_export_mode)
             # Pushed-only metrics write no multi-process files, so each worker caps and expires its own series
             _multiproc_dir: Final = None if _export_mode == "otlp" else os.environ.get("PROMETHEUS_MULTIPROC_DIR")
@@ -1328,6 +1360,12 @@ class PrometheusLogger(CustomLogger):
                 "LLM Deployment Analytics - Number of times a deployment has been cooled down by LiteLLM load balancing logic. exception_status is the status of the exception that caused the deployment to be cooled down",
                 # labelnames=_logged_llm_labels + [EXCEPTION_STATUS],
                 labelnames=self.get_labels_for_metric("litellm_deployment_cooled_down"),
+            )
+
+            self.litellm_deployment_pod_cooled_down = self._counter_factory(
+                "litellm_deployment_pod_cooled_down",
+                "LLM Deployment Analytics - Number of times one Kubernetes pod of a deployment has been cooled down by LiteLLM load balancing logic while the deployment kept serving. exception_status is the status of the exception that caused the pod to be cooled down",
+                labelnames=self.get_labels_for_metric("litellm_deployment_pod_cooled_down"),
             )
 
             self.litellm_deployment_success_responses = self._counter_factory(
@@ -4064,13 +4102,14 @@ class PrometheusLogger(CustomLogger):
             """
             # Only mark a deployment outage when one was actually picked.
             if deployment_selected:
-                self._set_deployment_state_after_failure(
-                    refused_prompt=refused_prompt,
-                    litellm_model_name=litellm_model_name or "",
-                    model_id=model_id,
-                    api_base=api_base,
-                    api_provider=llm_provider or "",
-                )
+                with _logging_request(_provider_call_started_at(request_kwargs)):
+                    self._set_deployment_state_after_failure(
+                        refused_prompt=refused_prompt,
+                        litellm_model_name=litellm_model_name or "",
+                        model_id=model_id,
+                        api_base=api_base,
+                        api_provider=llm_provider or "",
+                    )
             _deployment_label_ctx: Final = PrometheusLabelFactoryContext(enum_values)
             if refused_prompt:
                 PrometheusLogger._inc_labeled_counter(
@@ -4341,12 +4380,15 @@ class PrometheusLogger(CustomLogger):
             log these labels
             ["litellm_model_name", "requested_model", model_id", "api_base", "api_provider"]
             """
-            self.set_deployment_healthy(
-                litellm_model_name=litellm_model_name or "",
-                model_id=model_id or "",
-                api_base=api_base or "",
-                api_provider=llm_provider or "",
-            )
+            with _logging_request(llm_call_started_at_seconds):
+                self.set_deployment_healthy(
+                    litellm_model_name=litellm_model_name or "",
+                    model_id=("model_id" in standard_logging_payload and standard_logging_payload["model_id"])
+                    or model_id
+                    or "",
+                    api_base=api_base or "",
+                    api_provider=llm_provider or "",
+                )
 
             PrometheusLogger._inc_labeled_counter(
                 self,
@@ -4778,8 +4820,14 @@ class PrometheusLogger(CustomLogger):
         """
         Set the deployment state.
         """
-        ### get labels
-        _labels: Final = prometheus_label_factory(
+        self.litellm_deployment_state.labels(
+            **self._deployment_state_labels(litellm_model_name, model_id, api_base, api_provider)
+        ).set(state)
+
+    def _deployment_state_labels(
+        self, litellm_model_name: object, model_id: object, api_base: object, api_provider: object
+    ) -> Mapping[str, str | None]:
+        return prometheus_label_factory(
             supported_enum_labels=self.get_labels_for_metric(metric_name="litellm_deployment_state"),
             enum_values=UserAPIKeyLabelValues(
                 litellm_model_name=litellm_model_name,
@@ -4788,7 +4836,13 @@ class PrometheusLogger(CustomLogger):
                 api_provider=api_provider,
             ),
         )
-        self.litellm_deployment_state.labels(**_labels).set(state)
+
+    def _deployment_state_line(self, series: DeploymentStateSeries) -> tuple[str, ...]:
+        """The label values ``litellm_deployment_state`` exports the series under, after the configured label filters."""
+        labels: Final = self._deployment_state_labels(
+            series.litellm_model_name, series.model_id, series.api_base, series.api_provider
+        )
+        return tuple(str(value) for value in labels.values())
 
     def set_deployment_healthy(
         self,
@@ -4797,7 +4851,9 @@ class PrometheusLogger(CustomLogger):
         api_base: object,
         api_provider: object,
     ):
-        self.set_litellm_deployment_state(0, litellm_model_name, model_id, api_base, api_provider)
+        self._deployment_state_tracker.healthy(
+            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider), _LOGGED_REQUEST_SENT_AT.get()
+        )
 
     def _set_deployment_state_after_failure(
         self,
@@ -4820,7 +4876,9 @@ class PrometheusLogger(CustomLogger):
         api_base: object,
         api_provider: object,
     ):
-        self.set_litellm_deployment_state(1, litellm_model_name, model_id, api_base, api_provider)
+        self._deployment_state_tracker.partial_outage(
+            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider)
+        )
 
     def set_deployment_complete_outage(
         self,
@@ -4828,8 +4886,16 @@ class PrometheusLogger(CustomLogger):
         model_id: object,
         api_base: object,
         api_provider: object,
-    ):
-        self.set_litellm_deployment_state(2, litellm_model_name, model_id, api_base, api_provider)
+    ) -> int:
+        """Writes 2 on the cooled-down series and returns the report ``set_deployment_cooldown_time`` takes."""
+        return self._deployment_state_tracker.complete_outage(
+            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider)
+        )
+
+    def set_deployment_cooldown_time(
+        self, model_id: str | None, cooldown_time: float, report: int | None = None
+    ) -> None:
+        self._deployment_state_tracker.cooldown_lasts(model_id, cooldown_time, report=report)
 
     def increment_deployment_cooled_down(
         self,
@@ -4853,6 +4919,26 @@ class PrometheusLogger(CustomLogger):
             ),
         )
         self.litellm_deployment_cooled_down.labels(**_labels).inc()
+
+    def increment_deployment_pod_cooled_down(
+        self,
+        litellm_model_name: str,
+        model_id: str,
+        api_base: str,
+        api_provider: str,
+        exception_status: str,
+    ) -> None:
+        labels: Final = prometheus_label_factory(
+            supported_enum_labels=self.get_labels_for_metric(metric_name="litellm_deployment_pod_cooled_down"),
+            enum_values=UserAPIKeyLabelValues(
+                litellm_model_name=litellm_model_name,
+                model_id=model_id,
+                api_base=api_base,
+                api_provider=api_provider,
+                exception_status=exception_status,
+            ),
+        )
+        self.litellm_deployment_pod_cooled_down.labels(**labels).inc()
 
     def set_dynamic_limiter_share(
         self,

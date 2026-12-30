@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     content_parts,
     convert_content_list_to_str,
     filter_value_from_dict,
+    hoist_images_from_tool_messages,
     is_pdf_file_part,
     tool_reference_parts_as_text_in_tool_messages,
 )
@@ -674,6 +675,8 @@ class AzureAIStudioConfig(OpenAIConfig):
                last text part. Under drop_params each breakpoint goes out as `{"mode": "explicit"}`, the only
                shape Foundry takes, and a malformed one is dropped.
             3. If message contains an image, audio, or PDF file part, send as is (user-intended)
+            4. Moves PDF file parts out of tool messages into a following user message, since Foundry
+               tool messages only take text, refusal, image_url and input_audio parts.
 
         Operates on a deep copy so the caller's messages keep their thinking blocks
         and provider metadata, which a fallback to another provider still needs.
@@ -683,7 +686,7 @@ class AzureAIStudioConfig(OpenAIConfig):
             if reads_breakpoints is None
             else reads_breakpoints
         )
-        copied_messages: Final = copy.deepcopy(messages)
+        copied_messages: Final = copy.deepcopy(hoist_images_from_tool_messages(messages, is_pdf_file_part))
         rendered_messages: Final = tool_reference_parts_as_text_in_tool_messages(copied_messages)
         stripped_messages: Final = (
             [_with_breakpoints_for_foundry(message, drop_params) for message in rendered_messages]
