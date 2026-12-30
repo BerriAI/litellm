@@ -51,6 +51,7 @@ _WAIT_FOR_INDEXING: Final = MappingProxyType({"wait": "true"})
 _EMBEDDING_VECTOR: Final = TypeAdapter(object)
 _CACHED_RESPONSE: Final = TypeAdapter(object)
 _SEARCH_RESULTS: Final = TypeAdapter(object)
+_COLLECTION_DETAILS: Final = TypeAdapter(dict[str, object])
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -195,10 +196,18 @@ class QdrantSemanticCache(BaseCache):
         )
         try:
             exists: Final = self._collection_exists()
-        except ValueError as exists_error:
+        except Exception as exists_error:
             raise create_error from exists_error
         if not exists:
             raise create_error
+
+    @property
+    def collection_info(self) -> dict[str, object]:
+        response: Final = self.sync_client.get(
+            url=f"{self.qdrant_api_base}/collections/{self.collection_name}",
+            headers=self.headers,
+        )
+        return _COLLECTION_DETAILS.validate_python(response.json())
 
     def _collection_exists(self) -> bool:
         response: Final = self.sync_client.get(

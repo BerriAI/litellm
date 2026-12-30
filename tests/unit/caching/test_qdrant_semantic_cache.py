@@ -1175,15 +1175,21 @@ def test_qdrant_semantic_cache_exists_check_failure_names_the_qdrant_message():
             )
 
 
-def test_qdrant_semantic_cache_create_failure_keeps_its_message_when_the_recheck_fails():
+@pytest.mark.parametrize(
+    "recheck_failure",
+    [
+        pytest.param(_qdrant_error(503, "Service Unavailable: node is not ready"), id="qdrant-answers-an-error"),
+        pytest.param(httpx.ConnectError("node is not ready"), id="the-connection-fails"),
+    ],
+)
+def test_qdrant_semantic_cache_create_failure_keeps_its_message_when_the_recheck_fails(
+    recheck_failure: httpx.Response | httpx.ConnectError,
+):
     from litellm.caching.qdrant_semantic_cache import QdrantSemanticCache
 
     with respx.mock() as qdrant:
         qdrant.get(f"{RACE_COLLECTION_URL}/exists").mock(
-            side_effect=[
-                _qdrant_reply({"exists": False}),
-                _qdrant_error(503, "Service Unavailable: node is not ready"),
-            ]
+            side_effect=[_qdrant_reply({"exists": False}), recheck_failure]
         )
         qdrant.put(RACE_COLLECTION_URL).mock(return_value=_qdrant_error(400, "Wrong input: bad quantization"))
 
@@ -1195,3 +1201,20 @@ def test_qdrant_semantic_cache_create_failure_keeps_its_message_when_the_recheck
             )
 
     assert "node is not ready" in str(raised.value.__cause__)
+
+
+def test_qdrant_semantic_cache_collection_info_reads_the_collection_details_from_qdrant():
+    from litellm.caching.qdrant_semantic_cache import QdrantSemanticCache
+
+    details: Final = {"result": {"status": "green", "points_count": 3}, "status": "ok", "time": 0.001}
+    with respx.mock() as qdrant:
+        qdrant.get(f"{RACE_COLLECTION_URL}/exists").mock(return_value=_qdrant_reply({"exists": True}))
+        qdrant.put(f"{RACE_COLLECTION_URL}/index").mock(return_value=_qdrant_reply({"status": "acknowledged"}))
+        cache = QdrantSemanticCache(
+            collection_name="race_collection",
+            qdrant_api_base=QDRANT_TEST_BASE,
+            similarity_threshold=0.8,
+        )
+        qdrant.get(RACE_COLLECTION_URL).mock(return_value=httpx.Response(200, json=details))
+
+        assert cache.collection_info == details
