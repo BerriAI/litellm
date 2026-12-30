@@ -61,6 +61,7 @@ from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transform
     AmazonAnthropicClaudeConfig,
 )
 from litellm.llms.bedrock.claude_platform.transformation import BedrockClaudePlatformConfig
+from litellm.llms.opencode.chat.transformation import OpenCodeGoMessagesChatConfig, OpenCodeMessagesChatConfig
 from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation import (
     VertexAIAnthropicConfig,
 )
@@ -14599,6 +14600,8 @@ def _thinking_signed_with(signature: str) -> dict[str, object]:
             id="azure_deployment_name",
         ),
         pytest.param(VertexAIAnthropicConfig(), "claude-sonnet-5-5", {}, id="vertex_ai"),
+        pytest.param(OpenCodeMessagesChatConfig(), "claude-haiku-5-5", {}, id="opencode_zen"),
+        pytest.param(OpenCodeGoMessagesChatConfig(), "claude-haiku-5-5", {}, id="opencode_go"),
     ],
 )
 @pytest.mark.parametrize("signature", _OTHER_PROVIDER_SIGNATURES)

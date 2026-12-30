@@ -74,6 +74,12 @@ from litellm.llms.anthropic.wif import (
 from litellm.llms.base_llm.auth.provider_oauth import oauth_credential_free_headers, provider_oauth_token
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.opencode.common_utils import (
+    OPENCODE_GO_PROVIDER,
+    OPENCODE_PROVIDER,
+    is_opencode_api_base,
+    opencode_api_base,
+)
 from litellm.types.llms.anthropic import (
     ANTHROPIC_ADVISOR_TOOL_TYPE,
     ANTHROPIC_BETA_HEADER_VALUES,
@@ -322,15 +328,21 @@ _ANY_MODEL_ANTHROPIC_PROTOCOL_ROUTES: Final = frozenset({"anthropic", "opencode"
 _RELAY_PROVIDERS: Final = frozenset({"litellm_proxy", "openai", "openai_like", "custom_openai", "hosted_vllm"})
 
 
+def _anthropic_protocol_upstream(custom_llm_provider: str, api_base: str | None) -> str | None:
+    if custom_llm_provider == "anthropic":
+        return AnthropicModelInfo.resolve_anthropic_api_base(api_base)
+    if custom_llm_provider in (OPENCODE_PROVIDER, OPENCODE_GO_PROVIDER):
+        return opencode_api_base(api_base, provider=custom_llm_provider)
+    return api_base
+
+
 def reaches_claude_directly(custom_llm_provider: str | None, api_base: str | None) -> bool:
     if custom_llm_provider in _RELAY_PROVIDERS:
         return False
-    if custom_llm_provider not in _ANY_MODEL_ANTHROPIC_PROTOCOL_ROUTES:
+    if custom_llm_provider is None or custom_llm_provider not in _ANY_MODEL_ANTHROPIC_PROTOCOL_ROUTES:
         return True
-    upstream: Final = (
-        AnthropicModelInfo.resolve_anthropic_api_base(api_base) if custom_llm_provider == "anthropic" else api_base
-    )
-    return upstream is not None and serves_anthropic_api_versions(upstream)
+    upstream: Final = _anthropic_protocol_upstream(custom_llm_provider, api_base)
+    return upstream is not None and (serves_anthropic_api_versions(upstream) or is_opencode_api_base(upstream))
 
 
 def _thinking_claude_rejects(custom_llm_provider: str | None, api_base: str | None) -> Callable[[object], bool]:

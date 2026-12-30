@@ -24,6 +24,7 @@ from litellm.llms.deepseek.messages.transformation import DeepSeekAnthropicMessa
 from litellm.llms.github_copilot.messages.transformation import GithubCopilotAnthropicMessagesConfig
 from litellm.llms.minimax.messages.transformation import MinimaxMessagesConfig
 from litellm.llms.openai_like.messages.transformation import OpenAILikeAnthropicMessagesConfig
+from litellm.llms.opencode.messages.transformation import OpenCodeGoMessagesConfig, OpenCodeMessagesConfig
 from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.messages.transformation import (
     VertexAIPartnerModelsAnthropicMessagesConfig,
 )
@@ -282,6 +283,39 @@ def test_another_litellm_proxy_in_front_of_a_claude_name_gets_other_providers_si
     )
 
     assert sent[1] == turn
+
+
+@pytest.mark.parametrize(
+    ("config", "api_base", "keeps_signed_thinking"),
+    [
+        pytest.param(OpenCodeMessagesConfig(), None, False, id="opencode_zen"),
+        pytest.param(OpenCodeGoMessagesConfig(), None, False, id="opencode_go"),
+        pytest.param(OpenCodeMessagesConfig(), "https://opencode.ai/zen", False, id="opencode_zen_base"),
+        pytest.param(OpenCodeMessagesConfig(), "https://llm-gateway.example.com/opencode", True, id="gateway_base"),
+    ],
+)
+@pytest.mark.parametrize("signature", _OTHER_PROVIDER_SIGNATURES)
+def test_opencode_s_claude_gets_other_providers_signed_thinking_only_behind_a_gateway(
+    config: OpenCodeMessagesConfig,
+    api_base: str | None,
+    keeps_signed_thinking: bool,
+    signature: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OPENCODE_API_BASE", raising=False)
+    monkeypatch.delenv("OPENCODE_GO_API_BASE", raising=False)
+    turn: Final = _open_model_turn({"type": "thinking", "thinking": "open model plan", "signature": signature})
+    messages: Final = [{"role": "user", "content": "Solve it."}, turn, {"role": "user", "content": "Refine it."}]
+
+    sent: Final = config.transform_anthropic_messages_request(
+        model="claude-haiku-5-5",
+        messages=messages,
+        anthropic_messages_optional_request_params={"max_tokens": 1024},
+        litellm_params=GenericLiteLLMParams(api_base=api_base),
+        headers={},
+    )["messages"]
+
+    assert sent[1] == (turn if keeps_signed_thinking else {"role": "assistant", "content": [{"type": "text", "text": "Draft."}]})
 
 
 def test_unsigned_thinking_is_still_replayed_to_an_open_model() -> None:

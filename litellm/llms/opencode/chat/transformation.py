@@ -6,6 +6,7 @@ import httpx
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.litellm_core_utils.prompt_templates.reasoning_utils import MISTRAL_THINKING_SIGNATURE
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator as AnthropicModelResponseIterator
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig, JsonModeRequest, request_extra_body
@@ -85,7 +86,7 @@ class _OpenCodeReportedCostMixin:
 
 _CONTENT_BLOCKS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _OBJECT: Final = TypeAdapter(Mapping[str, object])
-_BLOCK_SIGNATURE: Final = "mistral"
+_BLOCK_SIGNATURE: Final = MISTRAL_THINKING_SIGNATURE
 _ASSISTANT_MESSAGE: Final[TypeAdapter[AllMessageValues]] = TypeAdapter(dict[str, object])  # pyright: ignore[reportAssignmentType]  # the replayed turn keeps the caller's keys
 
 
