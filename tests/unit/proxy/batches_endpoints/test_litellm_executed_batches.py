@@ -1330,6 +1330,39 @@ async def test_responses_rows_route_by_their_own_tags_else_the_batch_tags(
     }
 
 
+DEFAULT_BASE: Final = "http://batch-default.invalid/v1"
+PREMIUM_BASE: Final = "http://batch-premium.invalid/v1"
+
+
+async def test_a_row_cannot_turn_on_tag_filtering_for_itself(httpx_transport: None) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": BATCH_MODEL,
+                "litellm_params": {"model": "hosted_vllm/m", "api_base": base, "api_key": "<API_KEY>", **extra},
+            }
+            for base, extra in ((DEFAULT_BASE, {"order": 1}), (PREMIUM_BASE, {"order": 2, "tags": ["premium"]}))
+        ],
+    )
+    rows: Final = tuple(
+        responses_row("hi", litellm_metadata={"tags": ["premium"]}, enable_tag_filtering=True)
+        | {"custom_id": f"row-{n}"}
+        for n in range(4)
+    )
+    harness: Final = make_runner(content=jsonl(*rows))
+    harness.router.aresponses.side_effect = router.aresponses
+
+    with respx.mock(assert_all_called=False) as upstream:
+        routes: Final = {
+            base: upstream.post(f"{base}/responses").mock(return_value=httpx.Response(200, json=dict(RESPONSES_REPLY)))
+            for base in (DEFAULT_BASE, PREMIUM_BASE)
+        }
+        _, finished = await harness.create_and_finish("/v1/responses")
+
+    assert finished.request_counts == BatchRequestCounts(completed=4, failed=0, total=4)
+    assert {base: route.call_count for base, route in routes.items()} == {DEFAULT_BASE: 4, PREMIUM_BASE: 0}
+
+
 def responses_row(content: str, **body_extra: object) -> dict[str, object]:
     return {
         "custom_id": "row-1",
@@ -1371,6 +1404,48 @@ async def test_rows_price_by_the_deployment_unless_the_key_allows_client_pricing
     assert ("model_info" in (as_str_mapping(call.kwargs.get("litellm_metadata")) or {})) is (
         kept and endpoint == "/v1/chat/completions"
     )
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "row", "router_method"),
+    [
+        ("/v1/chat/completions", chat_row("row-1", "hi"), "acompletion"),
+        ("/v1/responses", responses_row("hi"), "aresponses"),
+    ],
+    ids=["chat-row", "responses-row"],
+)
+@pytest.mark.parametrize(
+    "claimed",
+    [
+        {"proxy_server_request": {"headers": {"user-agent": "forged-agent/9.9"}}},
+        {"enable_tag_filtering": True},
+        {"secret_fields": {"raw_headers": {"x-forged": "1"}}},
+        {"callbacks": ["langfuse"]},
+        {"mock_response": "canned"},
+        {"user_api_key_hash": "another-key"},
+    ],
+    ids=["proxy-server-request", "tag-filtering", "secret-fields", "callbacks", "mock-response", "user-api-key"],
+)
+async def test_rows_never_hand_the_router_a_field_a_direct_call_takes_only_from_the_proxy(
+    endpoint: str, row: Mapping[str, object], router_method: str, claimed: Mapping[str, object]
+) -> None:
+    body: Final = row["body"]
+    assert isinstance(body, dict)
+    harness: Final = make_runner(content=jsonl({**row, "body": {**body, **claimed}}))
+    await harness.create_and_finish(endpoint)
+
+    call: Final = getattr(harness.router, router_method).await_args
+    assert set(claimed).isdisjoint(call.kwargs)
+
+
+async def test_a_key_allowed_to_mock_keeps_its_rows_mock_response() -> None:
+    harness: Final = make_runner(
+        content=jsonl(chat_row("row-1", "hi", mock_response="canned")),
+        user=UserAPIKeyAuth(api_key="sk-batch-key", metadata={"allow_client_mock_response": True}),
+    )
+    await harness.create_and_finish()
+
+    assert harness.router.acompletion.await_args.kwargs["mock_response"] == "canned"
 
 
 async def test_responses_row_cannot_claim_another_keys_semantic_cache_scope() -> None:

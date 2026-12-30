@@ -43,6 +43,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     client_pricing_metadata_fields_stripped_for,
     metadata_variable_name_for_route,
     normalized_metadata_object,
+    untrusted_root_fields_stripped_for,
 )
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
@@ -152,6 +153,11 @@ def _without_internal_keys(fields: Mapping[str, object]) -> Mapping[str, object]
 
 def _without_fields(fields: Mapping[str, object], dropped: frozenset[str]) -> Mapping[str, object]:
     return {key: value for key, value in fields.items() if key not in dropped}
+
+
+def _without_untrusted_root_fields(body: Mapping[str, object], user: UserAPIKeyAuth) -> Mapping[str, object]:
+    stripped: Final = untrusted_root_fields_stripped_for(user)
+    return {key: value for key, value in body.items() if key not in stripped and not key.startswith("user_api_key_")}
 
 
 def _without_client_pricing(body: Mapping[str, object], user: UserAPIKeyAuth) -> Mapping[str, object]:
@@ -737,7 +743,9 @@ class LiteLLMExecutedBatchRunner:
         return RowOutcome(custom_id=line.custom_id, status_code=200, body=body, succeeded=True)
 
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
-        body: Final = _without_client_pricing(line.body, run.user_api_key_dict)
+        body: Final = _without_client_pricing(
+            _without_untrusted_root_fields(line.body, run.user_api_key_dict), run.user_api_key_dict
+        )
         params: Final = MappingProxyType(
             {
                 **_without_proxy_owned_metadata(body),
