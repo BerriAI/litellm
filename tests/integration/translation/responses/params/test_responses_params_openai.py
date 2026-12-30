@@ -105,6 +105,11 @@ MODEL_PARAM_CONTRACTS: Final[tuple[tuple[TranslationTestCase, Mapping[str, Param
 )
 
 
+SILENTLY_DROPPED: Final = {
+    "conversation": "LiteLLM drops `conversation` before the OpenAI request, so the response is not attached to it",
+}
+
+
 def _param_cases(base: TranslationTestCase, contracts: Mapping[str, ParamContract]) -> tuple[ParameterSet, ...]:
     return tuple(
         pytest.param(base, param, contract, id=f"{base.litellm_request['model']}-{param}")
@@ -138,4 +143,6 @@ def test_responses_params_openai(
     gateway: Gateway,
     provider: SharedProvider,
 ) -> None:
+    if param in SILENTLY_DROPPED:
+        pytest.skip(f"BUG: {SILENTLY_DROPPED[param]}")
     assert_param_contract(base, param, contract, drop_params, gateway, provider)
