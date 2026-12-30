@@ -1407,6 +1407,15 @@ def _refusing_drop_params_for(header: str, refused: str) -> Callable[[httpx.Requ
             ),
             id="header_credentials",
         ),
+        pytest.param(
+            "x-tenant-id",
+            "tenant-a",
+            (
+                {"api_key": "proxy-key", "extra_headers": {"x-tenant-id": "tenant-a"}},
+                {"api_key": "proxy-key", "extra_headers": {"x-tenant-id": "tenant-b"}},
+            ),
+            id="routing_headers",
+        ),
     ],
 )
 async def test_a_refused_drop_params_is_remembered_only_for_the_caller_that_was_refused(
@@ -1430,8 +1439,9 @@ async def test_a_refused_drop_params_is_remembered_only_for_the_caller_that_was_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("per_request_header", ("x-request-id", "traceparent"))
 async def test_a_header_that_changes_on_every_call_keeps_a_refused_drop_params_remembered(
-    respx_mock: respx.MockRouter,
+    per_request_header: str, respx_mock: respx.MockRouter
 ) -> None:
     root: Final = _unique_proxy_root()
     route: Final = respx_mock.post(f"{root}/v1/decisions").mock(
@@ -1445,7 +1455,7 @@ async def test_a_header_that_changes_on_every_call_keeps_a_refused_drop_params_r
             questions=[{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
             api_base=root,
             api_key="proxy-key",
-            extra_headers={"x-request-id": uuid.uuid4().hex},
+            extra_headers={per_request_header: uuid.uuid4().hex},
             drop_params=True,
         )
 

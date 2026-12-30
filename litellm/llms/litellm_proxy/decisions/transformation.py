@@ -19,7 +19,6 @@ from pydantic import TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
-from litellm.litellm_core_utils.secret_redaction import redact_structured_value
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.decisions.transformation import (
@@ -63,7 +62,7 @@ _UNANSWERED_FRESH_SECONDS: Final = 60
 _REMEMBERED_SECONDS: Final = 86400
 _NO_SUCH_ROUTE_STATUSES: Final = frozenset({404, 405, 410})
 _SHARE_OF_CALL_TIMEOUT: Final = 0.25
-_CREDENTIAL_PROBE: Final = "credential-probe"
+_PER_REQUEST_HEADERS: Final = frozenset({"traceparent", "tracestate", "baggage", "x-request-id"})
 _REFUSED_DROP_PARAMS: Final = re.compile(
     r"(?:Unknown parameter|Unrecognized request argument supplied):\s*'?drop_params\b"
 )
@@ -237,13 +236,11 @@ def _api_root(api_base: str) -> str:
     return api_base.rstrip("/").removesuffix("/v1")
 
 
-def _carries_a_credential(header: str) -> bool:
-    return redact_structured_value(header, _CREDENTIAL_PROBE) != _CREDENTIAL_PROBE
-
-
 def _refusal_key(api_base: str, model: str, api_key: str | None, headers: Mapping[str, str]) -> str:
-    credentials: Final = sorted((name.lower(), value) for name, value in headers.items() if _carries_a_credential(name))
-    caller: Final = json.dumps((_api_root(api_base), model, api_key, credentials))
+    lasting: Final = sorted(
+        (name.lower(), value) for name, value in headers.items() if name.lower() not in _PER_REQUEST_HEADERS
+    )
+    caller: Final = json.dumps((_api_root(api_base), model, api_key, lasting))
     return hashlib.sha256(caller.encode()).hexdigest()
 
 
