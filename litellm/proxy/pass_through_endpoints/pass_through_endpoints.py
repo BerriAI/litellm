@@ -4693,18 +4693,8 @@ class SafeRouteAdder:
         return bool(SafeRouteAdder.serving_routes(app, path, methods))
 
     @staticmethod
-    def builtin_methods(routes: Iterable[Route]) -> frozenset[str]:
-        return frozenset(
-            chain.from_iterable(
-                route.methods or ()
-                for route in routes
-                if getattr(route.endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is not True
-            )
-        )
-
-    @staticmethod
-    def routes_answering(routes: Iterable[Route], methods: Sequence[str]) -> tuple[Route, ...]:
-        return tuple(route for route in routes if not frozenset(route.methods or ()).isdisjoint(methods))
+    def any_builtin_route(routes: Iterable[Route]) -> bool:
+        return any(getattr(route.endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is not True for route in routes)
 
     @staticmethod
     def remove_unregistered_routes(app: FastAPI) -> None:
@@ -4819,7 +4809,7 @@ class InitPassThroughEndpointHelpers:
         strip_litellm_params: bool = True,
         auth_opt_out: bool = False,
     ) -> bool:
-        """Add the exact path route for the methods no built-in route serves there. False when none is left."""
+        """Add exact path route for pass-through endpoint. False when a built-in route serves the path instead."""
         # Default to all methods if none specified (backward compatibility)
         if methods is None or len(methods) == 0:
             methods = ["GET", "POST", "PUT", "DELETE", "PATCH"]
@@ -4829,11 +4819,8 @@ class InitPassThroughEndpointHelpers:
         route_key: Final = f"{endpoint_id}:exact:{path}:{methods_str}"
 
         serving: Final = SafeRouteAdder.serving_routes(app, path, methods)
-        answered: Final = SafeRouteAdder.builtin_methods(serving)
-        own_methods: Final = [method for method in methods if method not in answered]
-        if answered:
-            _warn_once_entry_never_serves(path, tuple(sorted(answered.intersection(methods))))
-        if not own_methods:
+        if SafeRouteAdder.any_builtin_route(serving):
+            _warn_once_entry_never_serves(path, tuple(sorted(methods)))
             InitPassThroughEndpointHelpers.forget_routes((route_key,))
             return False
 
@@ -4866,9 +4853,9 @@ class InitPassThroughEndpointHelpers:
             timeout=timeout,
             operation=GenAIOperation.LITELLM_PASSTHROUGH,
         )
-        if not SafeRouteAdder.routes_answering(serving, own_methods):
+        if not serving:
             SafeRouteAdder.add_api_route_if_not_exists(
-                app=app, path=path, endpoint=endpoint, methods=own_methods, dependencies=dependencies
+                app=app, path=path, endpoint=endpoint, methods=methods, dependencies=dependencies
             )
 
         # Always register/update the route metadata (headers, target) even if FastAPI route exists
@@ -4876,7 +4863,7 @@ class InitPassThroughEndpointHelpers:
             "endpoint_id": endpoint_id,
             "path": path,
             "type": "exact",
-            "methods": own_methods,
+            "methods": methods,
             "auth": auth,
             "auth_opt_out": auth_opt_out,
             "passthrough_params": {
@@ -4917,7 +4904,7 @@ class InitPassThroughEndpointHelpers:
         strip_litellm_params: bool = True,
         auth_opt_out: bool = False,
     ) -> bool:
-        """Add the sub-path route for the methods no built-in route serves there. False when none is left."""
+        """Add wildcard route for sub-paths. False when a built-in route serves them instead."""
         # Default to all methods if none specified (backward compatibility)
         if methods is None or len(methods) == 0:
             methods = ["GET", "POST", "PUT", "DELETE", "PATCH"]
@@ -4927,11 +4914,8 @@ class InitPassThroughEndpointHelpers:
         route_key: Final = f"{endpoint_id}:subpath:{path}:{methods_str}"
 
         serving: Final = SafeRouteAdder.serving_routes(app, wildcard_path, methods)
-        answered: Final = SafeRouteAdder.builtin_methods(serving)
-        own_methods: Final = [method for method in methods if method not in answered]
-        if answered:
-            _warn_once_entry_never_serves(wildcard_path, tuple(sorted(answered.intersection(methods))))
-        if not own_methods:
+        if SafeRouteAdder.any_builtin_route(serving):
+            _warn_once_entry_never_serves(wildcard_path, tuple(sorted(methods)))
             InitPassThroughEndpointHelpers.forget_routes((route_key,))
             return False
 
@@ -4965,9 +4949,9 @@ class InitPassThroughEndpointHelpers:
             timeout=timeout,
             operation=GenAIOperation.LITELLM_PASSTHROUGH,
         )
-        if not SafeRouteAdder.routes_answering(serving, own_methods):
+        if not serving:
             SafeRouteAdder.add_api_route_if_not_exists(
-                app=app, path=wildcard_path, endpoint=endpoint, methods=own_methods, dependencies=dependencies
+                app=app, path=wildcard_path, endpoint=endpoint, methods=methods, dependencies=dependencies
             )
 
         # Register the route to prevent duplicates only if it was added
@@ -4975,7 +4959,7 @@ class InitPassThroughEndpointHelpers:
             "endpoint_id": endpoint_id,
             "path": path,
             "type": "subpath",
-            "methods": own_methods,
+            "methods": methods,
             "auth": auth,
             "auth_opt_out": auth_opt_out,
             "passthrough_params": {

@@ -1995,50 +1995,10 @@ async def test_a_protected_entry_a_built_in_route_serves_leaves_that_route_as_it
     before: Final = _route_treatment("/builtin-admin")
 
     await initialize_pass_through_endpoints(
-        [
-            {
-                "id": "admin-entry",
-                "path": "/builtin-admin",
-                "target": "http://example.com",
-                "auth": True,
-                "methods": ["GET"],
-            }
-        ]
+        [{"id": "admin-entry", "path": "/builtin-admin", "target": "http://example.com", "auth": True}]
     )
 
     assert _route_treatment("/builtin-admin") == before
-
-
-def _answers_with_the_entry(app: FastAPI, method: str, path: str) -> bool:
-    from starlette.routing import Match
-
-    scope: Final = {"type": "http", "method": method, "path": path, "root_path": "", "headers": [], "query_string": b""}
-    matched: Final = next((route for route in app.router.routes if route.matches(dict(scope))[0] is Match.FULL), None)
-    return matched is not None and getattr(matched.endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is True
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "earlier_methods", [None, ["POST"]], ids=["created with both methods", "grown from POST alone"]
-)
-async def test_an_entry_beside_a_built_in_route_forwards_the_methods_the_built_in_route_does_not_answer(
-    pass_through_sync_app: FastAPI, earlier_methods: list[str] | None
-) -> None:
-    from litellm.proxy.auth.route_checks import RouteChecks
-
-    pass_through_sync_app.add_api_route("/builtin-admin", _built_in_handler, methods=["GET"])
-    entry: Final = {"id": "admin-entry", "path": "/builtin-admin", "target": "http://example.com", "auth": True}
-    if earlier_methods is not None:
-        await initialize_pass_through_endpoints([{**entry, "methods": earlier_methods}])
-
-    await initialize_pass_through_endpoints([{**entry, "methods": ["GET", "POST"]}])
-
-    assert (
-        _answers_with_the_entry(pass_through_sync_app, "POST", "/builtin-admin"),
-        _answers_with_the_entry(pass_through_sync_app, "GET", "/builtin-admin"),
-        RouteChecks.is_auth_enforced_pass_through_route(route="/builtin-admin", method="POST"),
-        RouteChecks.is_auth_enforced_pass_through_route(route="/builtin-admin", method="GET"),
-    ) == (True, False, True, False)
 
 
 @pytest.mark.asyncio
@@ -2282,6 +2242,63 @@ async def test_an_entry_gives_its_path_back_once_a_switched_off_built_in_route_i
     await initialize_pass_through_endpoints(entries)
 
     assert (while_off, _route_treatment("/switchable")) == ((True, True, True), untouched)
+
+
+def _answers_with_the_entry(app: FastAPI, method: str, path: str) -> bool:
+    from starlette.routing import Match
+
+    scope: Final = {"type": "http", "method": method, "path": path, "root_path": "", "headers": [], "query_string": b""}
+    matched: Final = next((route for route in app.router.routes if route.matches(dict(scope))[0] is Match.FULL), None)
+    return matched is not None and getattr(matched.endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is True
+
+
+@pytest.mark.asyncio
+async def test_an_entry_a_built_in_route_answers_in_part_forwards_none_of_its_methods(
+    pass_through_sync_app: FastAPI,
+) -> None:
+    pass_through_sync_app.add_api_route("/builtin-admin", _built_in_handler, methods=["GET"])
+
+    await initialize_pass_through_endpoints(
+        [
+            {
+                "id": "admin-entry",
+                "path": "/builtin-admin",
+                "target": "http://example.com",
+                "auth": False,
+                "methods": ["GET", "POST"],
+            }
+        ]
+    )
+
+    assert (
+        _answers_with_the_entry(pass_through_sync_app, "GET", "/builtin-admin"),
+        _answers_with_the_entry(pass_through_sync_app, "POST", "/builtin-admin"),
+    ) == (False, False)
+
+
+@pytest.mark.asyncio
+async def test_an_entry_takes_its_path_once_a_built_in_route_that_answered_it_is_switched_off(
+    pass_through_sync_app: FastAPI,
+) -> None:
+    from litellm.proxy.common_utils.switched_route import SwitchedRoute
+
+    switch: Final = {"off": False}
+
+    class _SwitchableRoute(SwitchedRoute):
+        @property
+        def switched_off(self) -> bool:
+            return switch["off"]
+
+    pass_through_sync_app.router.routes.append(_SwitchableRoute("/switchable", _built_in_handler, methods=["GET"]))
+    entries: Final = [{"id": "switch-entry", "path": "/switchable", "target": "http://example.com", "auth": True}]
+    await initialize_pass_through_endpoints(entries)
+    while_on: Final = _answers_with_the_entry(pass_through_sync_app, "GET", "/switchable")
+
+    switch["off"] = True
+    await initialize_pass_through_endpoints(entries)
+    await initialize_pass_through_endpoints(entries)
+
+    assert (while_on, _answers_with_the_entry(pass_through_sync_app, "GET", "/switchable")) == (False, True)
 
 
 def test_add_subpath_route_for_an_unrelated_prefix_leaves_the_route_order_untouched():
