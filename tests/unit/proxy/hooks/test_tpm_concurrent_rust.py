@@ -22,7 +22,7 @@ import json
 import math
 import time
 import tracemalloc
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial, reduce
 from datetime import datetime, timedelta
@@ -43,6 +43,7 @@ from litellm.caching.caching import DualCache
 from litellm.constants import DEFAULT_IMAGE_TOKEN_COUNT
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, Patch, on
 from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
 from litellm.llms.custom_llm import CustomLLM
 from litellm.litellm_core_utils.token_counter import UnsupportedContentTypeError, estimate_image_tokens
@@ -58,7 +59,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
 )
 from litellm.proxy.utils import InternalUsageCache, hash_token
 from litellm.redis.stores.rate_limits import CounterIncrement, RateLimitScope
-from litellm.types.router import GenericLiteLLMParams, RouterGeneralSettings
+from litellm.types.router import GenericLiteLLMParams, PreRoutingHookResponse, RouterGeneralSettings
 from litellm.types.utils import CredentialItem, ModelResponse, Usage
 from tests._support.rust_parallel_request_limiter import (
     PROXY_MaxParallelRequestsHandler_v3 as RateLimitHandler,
@@ -1203,6 +1204,19 @@ _DEEPLY_NESTED_FALLBACKS: Final = reduce(lambda nested, _: [nested], range(1000)
         pytest.param(
             (_MISTRAL,), {}, {"fallbacks": [{"model": "chat-group"}]}, 1, id="request-fallback-without-params"
         ),
+        pytest.param(
+            (_MISTRAL,), {}, {"fallbacks": [{"chat-group": ["chat-group"]}]}, 1, id="request-keyed-fallback-list"
+        ),
+        pytest.param(
+            (_MISTRAL,),
+            {},
+            {"fallbacks": [{"chat-group": "chat-group"}]},
+            3,
+            id="request-keyed-fallback-the-router-walks-letter-by-letter",
+        ),
+        pytest.param(
+            (_MISTRAL,), {}, {"fallbacks": [{"mock_response": "hi"}]}, 3, id="request-fallback-params-without-a-model"
+        ),
         pytest.param((_MISTRAL,), {}, {"deployment_id": "chat-deployment"}, 3, id="request-names-an-azure-deployment"),
         pytest.param((_MISTRAL,), {}, {"azure": True}, 3, id="request-asks-for-azure"),
         pytest.param(
@@ -1883,6 +1897,96 @@ def test_a_custom_handler_swapped_while_running_is_judged_again(monkeypatch: pyt
         [{"provider": "genai_adapter_test", "custom_handler": _NativeGenerateContentLLM()}],
     )
     assert resolve_returned_outputs(router, "swap-group", {}, None, "candidates") is True
+
+
+def test_a_cost_map_change_is_judged_again() -> None:
+    router: Final = Router(
+        model_list=[
+            {"model_name": "opencode-group", "litellm_params": {"model": "opencode/cost-map-probe", "api_key": "k"}}
+        ]
+    )
+
+    assert resolve_returned_outputs(router, "opencode-group", {}, None, "candidates") is False
+    litellm.register_model(
+        {
+            "opencode/cost-map-probe": {
+                "litellm_provider": "opencode",
+                "mode": "chat",
+                "supported_endpoints": ["/v1beta/models"],
+            }
+        }
+    )
+    assert resolve_returned_outputs(router, "opencode-group", {}, None, "candidates") is True
+
+
+class _PreCallModelSwap(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        return {**data, "model": "openai-group"}
+
+
+class _DeploymentModelSwap(CustomLogger):
+    async def async_pre_call_deployment_hook(self, kwargs: dict[str, object], call_type: object) -> dict[str, object]:
+        return {**kwargs, "model": "openai/gpt-5.5"}
+
+
+class _PreRoutingModelSwap(CustomLogger):
+    async def async_pre_routing_hook(
+        self,
+        model: str,
+        request_kwargs: dict[str, object],
+        messages: list[dict[str, object]] | None = None,
+        input: object = None,
+        specific_deployment: bool | None = False,
+    ) -> PreRoutingHookResponse:
+        return PreRoutingHookResponse(model="openai-group", messages=messages)
+
+
+class _V2ModelSwap(CustomLoggerV2):
+    @on(Hook.pre_call, reads={Field.model}, writes={Field.model})
+    async def pre_call(self, view: object, ctx: CallContext[object]) -> Patch:
+        return Patch().set(Field.model, "openai-group")
+
+
+class _V2Observer(CustomLoggerV2):
+    @on(Hook.pre_call, reads={Field.model})
+    async def pre_call(self, view: object, ctx: CallContext[object]) -> None:
+        return None
+
+
+class _SpendLogger(CustomLogger):
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        return None
+
+
+class _GuardrailWithoutItsOwnHooks(CustomGuardrail):
+    pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("make_callback", "returned_choices"),
+    [
+        pytest.param(_PreCallModelSwap, 3, id="pre-call-hook"),
+        pytest.param(_DeploymentModelSwap, 3, id="deployment-hook"),
+        pytest.param(_PreRoutingModelSwap, 3, id="pre-routing-hook"),
+        pytest.param(_V2ModelSwap, 3, id="v2-pre-call"),
+        pytest.param(_SpendLogger, 1, id="logging-only"),
+        pytest.param(partial(_GuardrailWithoutItsOwnHooks, guardrail_name="custom-check"), 1, id="shipped-hooks-only"),
+    ],
+)
+async def test_chat_n_reserves_every_choice_when_a_custom_hook_can_change_the_model(
+    monkeypatch: pytest.MonkeyPatch, make_callback: Callable[[], object], returned_choices: int
+) -> None:
+    router: Final = Router(
+        model_list=[{"model_name": "claude-group", **_CLAUDE}, {"model_name": "openai-group", **_OPENAI}]
+    )
+    monkeypatch.setattr(litellm, "callbacks", [make_callback()])
+
+    assert await _reserved_chat_choices(router, "claude-group") == returned_choices
 
 
 @pytest.mark.asyncio

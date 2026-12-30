@@ -20,6 +20,7 @@ from fastapi import Request
 
 import litellm
 from litellm.caching import DualCache
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.models.budget import BudgetLimit, LiteLLM_BudgetTable
@@ -1447,6 +1448,61 @@ async def test_a_budget_hold_counts_every_choice_for_a_session_a_guardrail_can_p
             user_api_key_cache=UserApiKeyCache(),
             proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
             request=Request({"type": "http", "path": route, "headers": [*headers]}),
+        )
+        assert result is not None
+        await reconcile_budget_reservation(result, actual_cost=0.0)
+        return result["reserved_cost"]
+
+    one_output: Final = await reserved(1)
+    one_more_output: Final = await reserved(2) - one_output
+
+    assert await reserved(3) - one_output == pytest.approx((returned_choices - 1) * one_more_output)
+    assert (one_more_output > 0) is (returned_choices > 1)
+
+
+class _SwapToGeminiHook(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        return {**data, "model": "gemini-group"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("hook_types", "returned_choices"),
+    [pytest.param((), 1, id="no-custom-hook"), pytest.param((_SwapToGeminiHook,), 3, id="hook-swaps-to-gemini")],
+)
+async def test_a_budget_hold_keeps_every_choice_when_a_custom_hook_can_change_the_model(
+    spend_counter_store: SpendCounterStore,
+    monkeypatch: pytest.MonkeyPatch,
+    hook_types: tuple[type[CustomLogger], ...],
+    returned_choices: int,
+) -> None:
+    prices: Final = {"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002}
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude-group",
+                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "k", **prices},
+            },
+            {"model_name": "gemini-group", "litellm_params": {"model": "vertex_ai/gemini-3.8-flash", **prices}},
+        ],
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm, "callbacks", [hook_type() for hook_type in hook_types])
+    route: Final = "/v1/chat/completions"
+
+    async def reserved(count: int) -> float:
+        result: Final = await reserve_budget_for_request(
+            request_body=_many_outputs_body("claude-group", route, count),
+            route=route,
+            llm_router=router,
+            valid_token=_budgeted_token(),
+            team_object=None,
+            user_object=None,
+            prisma_client=None,
+            user_api_key_cache=UserApiKeyCache(),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
         )
         assert result is not None
         await reconcile_budget_reservation(result, actual_cost=0.0)

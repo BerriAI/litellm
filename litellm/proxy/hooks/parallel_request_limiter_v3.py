@@ -54,6 +54,9 @@ from litellm.google_genai.adapters.transformation import (
     google_genai_request_config,
 )
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_logger_v2 import CustomLoggerV2
+from litellm.integrations.custom_logger_v2.enums import Hook
+from litellm.integrations.custom_logger_v2.hooks import HOOK_SPECS
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     ensure_response_additional_headers,
     response_has_hidden_params,
@@ -62,6 +65,7 @@ from litellm.litellm_core_utils.attempt_settlement import release_in_background
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping
 from litellm.litellm_core_utils.deployment_pricing import provider_qualified_model
 from litellm.litellm_core_utils.internal_call_metadata import SOCKET_TURN_TPM_RESERVATION_ID_KEY
+from litellm.litellm_core_utils.model_cost_table import ModelCostVersion, model_cost_version
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_str_from_messages,
@@ -521,6 +525,7 @@ def _route_key(params: Mapping[str, object]) -> str:
 class _Route:
     key: str
     custom_handlers: tuple[tuple[str, type], ...]
+    cost_map: ModelCostVersion
     params: Mapping[str, object] = field(compare=False)
 
 
@@ -548,7 +553,7 @@ def group_returns_every_output(
 ) -> bool:
     from litellm.router_api import RoutingContext
 
-    if router is None:
+    if router is None or _a_custom_hook_can_change_the_model():
         return True
     defaults: Final = RoutingContext(router).default_litellm_params()
     if keeps_every_output(defaults, outputs) or reroutes_at_call_time(defaults):
@@ -569,9 +574,37 @@ def group_returns_every_output(
         return True
     routes: Final = MappingProxyType({_route_key(params): params for params in called if params is not None})
     handlers: Final = _custom_handler_types()
+    cost_map: Final = model_cost_version()
     return any(
-        _route_returns_every_output_cached(_Route(key, handlers, params), outputs) for key, params in routes.items()
+        _route_returns_every_output_cached(_Route(key, handlers, cost_map, params), outputs)
+        for key, params in routes.items()
     )
+
+
+_MODEL_CHANGING_HOOKS: Final = (Hook.prompt_resolve, Hook.pre_route, Hook.pre_call, Hook.pre_deployment_call)
+_MODEL_CHANGING_METHODS: Final = frozenset(
+    itertools.chain.from_iterable(HOOK_SPECS[hook].legacy_methods for hook in _MODEL_CHANGING_HOOKS)
+)
+
+
+def _a_custom_hook_can_change_the_model() -> bool:
+    return any(_hook_type_can_change_the_model(type(callback)) for callback in litellm.callbacks)
+
+
+@functools.lru_cache(maxsize=256)
+def _hook_type_can_change_the_model(callback_type: type) -> bool:
+    not_shipped: Final = (klass for klass in callback_type.__mro__ if not _ships_with_litellm(klass))
+    defined: Final = frozenset(itertools.chain.from_iterable(map(vars, not_shipped)))
+    if issubclass(callback_type, CustomLoggerV2):
+        subscribed: Final = (
+            sub.handler for hook, sub in callback_type.subscriptions.items() if hook in _MODEL_CHANGING_HOOKS
+        )
+        return not defined.isdisjoint(subscribed)
+    return issubclass(callback_type, CustomLogger) and not defined.isdisjoint(_MODEL_CHANGING_METHODS)
+
+
+def _ships_with_litellm(klass: type) -> bool:
+    return klass.__module__.partition(".")[0] in ("litellm", "litellm_enterprise")
 
 
 _MOST_GROUPS_JUDGED: Final = 32
@@ -590,7 +623,9 @@ def resolve_returned_outputs(
 
     if router is None or "," in model or keeps_every_output(request, outputs):
         return True
-    if fallback_targets_carry_params(router, request) or get_session_id_from_request_data(request) is not None:
+    if _a_custom_hook_can_change_the_model() or fallback_targets_carry_params(router, request):
+        return True
+    if get_session_id_from_request_data(request) is not None:
         return True
     override: Final = as_str_mapping(request.get("router_settings_override")) or {}
     alias_maps: Final = (router.registry().aliases(), override.get("model_group_alias"))  # pyright: ignore[reportUnknownMemberType]  # registry().aliases() is the untyped model_group_alias dict

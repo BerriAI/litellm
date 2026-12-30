@@ -4666,12 +4666,12 @@ def _names_a_target_with_its_own_params(value: object) -> bool:
         return False
     if "model" in entry:
         return len(entry) > 1
-    return any(map(_lists_a_target_with_its_own_params, entry.values()))
+    return any(map(_is_not_a_list_of_bare_targets, entry.values()))
 
 
-def _lists_a_target_with_its_own_params(value: object) -> bool:
+def _is_not_a_list_of_bare_targets(value: object) -> bool:
     targets: Final = as_object_list(value)
-    return any(map(_carries_its_own_params, (value,) if targets is None else targets))
+    return targets is None or any(map(_carries_its_own_params, targets))
 
 
 def _carries_its_own_params(target: object) -> bool:
