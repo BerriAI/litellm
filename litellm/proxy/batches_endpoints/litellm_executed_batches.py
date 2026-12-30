@@ -28,6 +28,7 @@ from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import is_request_body_safe
+from litellm.proxy.container_endpoints.ownership import refuse_code_interpreter_containers_the_key_may_not_use
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
@@ -65,6 +66,7 @@ _ROUTER_METHODS: Final[Mapping[BatchEndpoint, str]] = MappingProxyType(
         "/v1/responses": "aresponses",
     }
 )
+_TOOL_CALLING_ENDPOINTS: Final[frozenset[BatchEndpoint]] = frozenset({"/v1/chat/completions", "/v1/responses"})
 _CANCELLING_TRANSITIONS: Final[Mapping[BatchStatus, BatchStatus]] = MappingProxyType(
     {"completed": "cancelled", "expired": "cancelled", "in_progress": "cancelling", "finalizing": "cancelling"}
 )
@@ -656,6 +658,10 @@ class LiteLLMExecutedBatchRunner:
         return RowOutcome(custom_id=line.custom_id, status_code=200, body=body, succeeded=True)
 
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
+        if run.endpoint in _TOOL_CALLING_ENDPOINTS:
+            await refuse_code_interpreter_containers_the_key_may_not_use(
+                {**line.body, "model": run.model}, run.user_api_key_dict, self.llm_router
+            )
         params: Final = MappingProxyType(
             {
                 **_without_proxy_owned_metadata(line.body),

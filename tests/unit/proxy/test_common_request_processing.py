@@ -147,6 +147,7 @@ from litellm.types.utils import (
 )
 from litellm.utils import ModelResponseListIterator
 from tests._support.clock_loops import AutojumpClockLoop
+from tests.unit.proxy.container_owner_store import ContainerOwners
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
 
@@ -20472,3 +20473,144 @@ async def test_a_passthrough_block_raised_after_content_went_out_still_ends_a_me
     ]
 
     assert [event["type"] for event in events] == ["message_start", "content_block_start", "error"], frames
+
+
+_CONTAINER_OWNER: Final = ProxyUserAPIKeyAuth(api_key="key-a", user_id="user-a")
+_CONTAINER_STRANGER: Final = ProxyUserAPIKeyAuth(api_key="key-b", user_id="user-b")
+_CONTAINER_PROVIDER_BASE: Final = "https://container-provider.example/v1"
+_FOREIGN_CONTAINER_TOOLS: Final = ({"type": "code_interpreter", "container": "cntr_owned_by_a"},)
+
+
+def _container_turn(path: str, model: str = "container-model") -> dict[str, object]:
+    prompt: Final = (
+        {"messages": [{"role": "user", "content": "list /mnt/data"}]}
+        if path.endswith("/chat/completions")
+        else {"input": "list /mnt/data"}
+    )
+    return {"model": model, **prompt, "tools": [dict(tool) for tool in _FOREIGN_CONTAINER_TOOLS]}
+
+
+async def _container_pre_call(
+    body: dict[str, object],
+    caller: ProxyUserAPIKeyAuth,
+    route_type: Literal["aresponses", "_aresponses_websocket", "acompletion"],
+    path: str,
+    llm_router: litellm.Router | None = None,
+) -> dict[str, object]:
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+
+    data, _ = await ProxyBaseLLMRequestProcessing(data=copy.deepcopy(body)).common_processing_pre_call_logic(
+        request=Request({"type": "http", "method": "POST", "path": path, "query_string": b"", "headers": []}),
+        general_settings={},
+        user_api_key_dict=caller,
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        proxy_config=RealProxyConfig(),
+        route_type=route_type,
+        llm_router=llm_router,
+    )
+    return data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_type", "path"),
+    [
+        ("aresponses", "/v1/responses"),
+        ("_aresponses_websocket", "/v1/responses"),
+        ("acompletion", "/v1/chat/completions"),
+    ],
+)
+async def test_pre_call_refuses_a_code_interpreter_container_the_key_does_not_own(
+    container_owners: ContainerOwners,
+    route_type: Literal["aresponses", "_aresponses_websocket", "acompletion"],
+    path: str,
+) -> None:
+    await container_owners.record("cntr_owned_by_a", _CONTAINER_OWNER)
+
+    with pytest.raises(HTTPException) as refused:
+        await _container_pre_call(_container_turn(path), _CONTAINER_STRANGER, route_type, path)
+    admitted: Final = await _container_pre_call(_container_turn(path), _CONTAINER_OWNER, route_type, path)
+
+    assert (refused.value.status_code, refused.value.detail) == (403, "Forbidden")
+    assert admitted["tools"] == list(_FOREIGN_CONTAINER_TOOLS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("router_source", ["argument", "proxy"])
+async def test_pre_call_checks_a_raw_container_under_the_provider_the_model_routes_to(
+    monkeypatch: pytest.MonkeyPatch, container_owners: ContainerOwners, router_source: str
+) -> None:
+    from litellm.proxy import proxy_server
+
+    await container_owners.record("cntr_owned_by_a", _CONTAINER_OWNER, "azure")
+    azure_router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "container-model",
+                "litellm_params": {
+                    "model": "azure/gpt-5",
+                    "api_base": "https://container-provider.example",
+                    "api_key": "provider-key",
+                    "api_version": "2025-04-01-preview",
+                },
+            }
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", azure_router if router_source == "proxy" else None)
+
+    admitted: Final = await _container_pre_call(
+        _container_turn("/v1/responses"),
+        _CONTAINER_OWNER,
+        "aresponses",
+        "/v1/responses",
+        llm_router=azure_router if router_source == "argument" else None,
+    )
+
+    assert admitted["tools"] == list(_FOREIGN_CONTAINER_TOOLS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/responses", "/v1/chat/completions"])
+async def test_a_key_naming_another_users_code_interpreter_container_never_reaches_the_provider(
+    monkeypatch: pytest.MonkeyPatch, container_owners: ContainerOwners, path: str
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    await container_owners.record("cntr_owned_by_a", _CONTAINER_OWNER)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "container-model",
+                "litellm_params": {
+                    "model": "openai/gpt-5",
+                    "api_base": _CONTAINER_PROVIDER_BASE,
+                    "api_key": "provider-key",
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    async def post_as(caller: ProxyUserAPIKeyAuth) -> httpx.Response:
+        monkeypatch.setitem(proxy_server.app.dependency_overrides, user_api_key_auth, lambda: caller)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(proxy_server.app), base_url="http://testserver"
+        ) as client:
+            return await client.post(path, json=_container_turn(path))
+
+    with respx.mock(assert_all_called=False) as transport:
+        provider: Final = transport.post(url__startswith=_CONTAINER_PROVIDER_BASE).respond(
+            400, json={"error": {"message": "stopped at the provider", "type": "invalid_request_error"}}
+        )
+        refused: Final = await post_as(_CONTAINER_STRANGER)
+        calls_after_refusal: Final = provider.call_count
+        admitted: Final = await post_as(_CONTAINER_OWNER)
+        calls_after_admission: Final = provider.call_count
+
+    assert refused.status_code == 403, refused.text
+    assert calls_after_refusal == 0
+    assert admitted.status_code == 400, admitted.text
+    assert calls_after_admission == 1

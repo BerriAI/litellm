@@ -8,7 +8,9 @@ from pydantic import BaseModel
 
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.in_memory_cache import InMemoryCache
-from litellm.litellm_core_utils.core_helpers import has_attributes
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes
+from litellm.litellm_core_utils.get_llm_provider_logic import declared_provider
+from litellm.litellm_core_utils.prompt_templates.file_id_utils import configuration_update_tool_definitions
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.resource_ownership import (
     get_primary_resource_owner_scope,
@@ -23,9 +25,11 @@ if TYPE_CHECKING:
     from prisma import models as prisma_models
 
     from litellm.proxy.utils import PrismaClient
+    from litellm.router import Router
 
 
 CONTAINER_OBJECT_PURPOSE: Final = "container"
+_DEFAULT_CONTAINER_PROVIDER: Final = "openai"
 
 # 60s LRU/TTL cache absorbs every container access check before it reaches
 # Prisma. ``_NEGATIVE_OWNER_SENTINEL`` lets us cache a true "untracked"
@@ -338,11 +342,65 @@ async def assert_user_can_access_container(
     # Untracked rows (no ownership) are admin-only. Pre-isolation rows
     # that pre-date this enforcement need an admin to either re-create
     # via the now-tracked flow or assign ``created_by`` on the row.
-    owner: Final = await _get_container_owner(original_container_id, resolved_provider)
-    if not user_can_access_resource_owner(owner, user_api_key_dict):
+    if not await _owner_admits(original_container_id, resolved_provider, user_api_key_dict):
         raise HTTPException(status_code=403, detail="Forbidden")
 
     return original_container_id, resolved_provider
+
+
+async def _owner_admits(
+    original_container_id: str, custom_llm_provider: str, user_api_key_dict: UserAPIKeyAuth
+) -> bool:
+    owner: Final = await _get_container_owner(original_container_id, custom_llm_provider)
+    return user_can_access_resource_owner(owner, user_api_key_dict)
+
+
+def _explicit_container_id(tool: object) -> str | None:
+    fields: Final = as_str_mapping(tool)
+    if fields is None or fields.get("type") != "code_interpreter":
+        return None
+    container: Final = fields.get("container")
+    return container if isinstance(container, str) else None
+
+
+def _explicit_code_interpreter_container_ids(data: Mapping[str, object]) -> frozenset[str]:
+    tools: Final = (
+        *(as_object_list(data.get("tools")) or ()),
+        *configuration_update_tool_definitions(data.get("input")),
+    )
+    return frozenset(container_id for container_id in map(_explicit_container_id, tools) if container_id is not None)
+
+
+def _container_provider_candidates(model: object, team_id: str | None, llm_router: "Router | None") -> tuple[str, ...]:
+    if not isinstance(model, str):
+        return (_DEFAULT_CONTAINER_PROVIDER,)
+    upstreams: Final = (
+        llm_router.registry().resolve(model, kind="upstreams", team_id=team_id) if llm_router is not None else ()
+    )
+    routed: Final = tuple(dict.fromkeys(provider or _DEFAULT_CONTAINER_PROVIDER for _, provider in upstreams))
+    return routed or (declared_provider(model) or _DEFAULT_CONTAINER_PROVIDER,)
+
+
+async def _key_may_use_container(
+    container_id: str, providers: Sequence[str], user_api_key_dict: UserAPIKeyAuth
+) -> bool:
+    for provider in providers:
+        original_container_id, resolved_provider = decode_container_id_for_ownership(container_id, provider)
+        if await _owner_admits(original_container_id, resolved_provider, user_api_key_dict):
+            return True
+    return False
+
+
+async def refuse_code_interpreter_containers_the_key_may_not_use(
+    data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth, llm_router: "Router | None"
+) -> None:
+    container_ids: Final = _explicit_code_interpreter_container_ids(data)
+    if not container_ids or is_proxy_admin(user_api_key_dict):
+        return
+    providers: Final = _container_provider_candidates(data.get("model"), user_api_key_dict.team_id, llm_router)
+    for container_id in sorted(container_ids):
+        if not await _key_may_use_container(container_id, providers, user_api_key_dict):
+            raise HTTPException(status_code=403, detail="Forbidden")
 
 
 def _get_container_list_data(response: object) -> Sequence[object] | None:

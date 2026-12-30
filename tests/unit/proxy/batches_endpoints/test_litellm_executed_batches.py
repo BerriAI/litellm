@@ -47,6 +47,7 @@ from litellm.router import Router
 from litellm.types.caching import ExactCacheScope, LiteLLMCacheType
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest, OpenAIFileObject, OpenAIFilesPurpose
 from litellm.types.utils import CallTypes, EmbeddingResponse, LiteLLMBatch, ModelResponse, SpecialEnums
+from tests.unit.proxy.container_owner_store import ContainerOwners
 
 BATCH_MODEL: Final = "batch-model"
 DEPLOYMENT_ID: Final = "deployment-id-1"
@@ -280,8 +281,8 @@ class FakeRegistry:
     def group(self, name: str, *, field: str = "info") -> None:
         return None
 
-    def resolve(self, name: str, *, kind: str = "group") -> None:
-        return None
+    def resolve(self, name: str, *, kind: str = "group", team_id: str | None = None) -> tuple[()] | None:
+        return () if kind == "upstreams" else None
 
     def deployments(
         self, model_name: str | None = None, *, source: str = "group", team_id: str | None = None
@@ -1098,6 +1099,39 @@ async def test_each_endpoint_awaits_only_its_router_method(
     assert kwargs["model"] == BATCH_MODEL
     assert kwargs["disable_fallbacks"] is True
     assert all(kwargs[key] == value for key, value in body.items())
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "body", "method"),
+    [
+        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "list /mnt/data"}]}, "acompletion"),
+        ("/v1/responses", {"input": "list /mnt/data"}, "aresponses"),
+    ],
+)
+async def test_a_row_naming_another_users_code_interpreter_container_fails_without_a_provider_call(
+    container_owners: ContainerOwners, endpoint: BatchEndpoint, body: Mapping[str, object], method: str
+) -> None:
+    owner: Final = UserAPIKeyAuth(api_key="key-a", user_id="user-a")
+    await container_owners.record("cntr_owned_by_a", owner)
+    row: Final = {
+        "custom_id": "a",
+        "method": "POST",
+        "url": endpoint,
+        "body": {"model": "row-model", "tools": [{"type": "code_interpreter", "container": "cntr_owned_by_a"}], **body},
+    }
+
+    stranger: Final = make_runner(content=jsonl(row), user=UserAPIKeyAuth(api_key="key-b", user_id="user-b"))
+    _, refused = await stranger.create_and_finish(endpoint)
+    owned: Final = make_runner(content=jsonl(row), user=owner)
+    _, admitted = await owned.create_and_finish(endpoint)
+
+    assert refused.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
+    error_response: Final = stranger.uploads.calls[0].lines()["a"]["response"]
+    assert isinstance(error_response, dict)
+    assert error_response["status_code"] == 403
+    assert getattr(stranger.router, method).await_count == 0
+    assert admitted.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert getattr(owned.router, method).await_count == 1
 
 
 @pytest.mark.parametrize(

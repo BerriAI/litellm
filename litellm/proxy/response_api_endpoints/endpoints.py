@@ -109,6 +109,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
 )
 from litellm.proxy.common_utils.token_count_log import answered_with_litellm_call_id, rejected_token_count
 from litellm.proxy.common_utils.token_count_settings import count_source_fields
+from litellm.proxy.container_endpoints.ownership import refuse_code_interpreter_containers_the_key_may_not_use
 from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 from litellm.proxy.hooks.responses_id_security import ResponsesIDSecurity, decrypted_response_id
 from litellm.proxy.litellm_pre_call_utils import (
@@ -2546,6 +2547,12 @@ async def _refuse_vector_stores_the_key_may_not_use(
     )
 
 
+async def _refuse_containers_the_key_may_not_use(data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth) -> None:
+    from litellm.proxy.proxy_server import llm_router
+
+    await refuse_code_interpreter_containers_the_key_may_not_use(data, user_api_key_dict, llm_router)
+
+
 async def _managed_file_ids_the_key_may_read(
     data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth, managed_files: _ManagedFileAccess | None
 ) -> Mapping[str, Mapping[str, str]]:
@@ -2565,6 +2572,9 @@ def _responses_ws_frame_guard(
     ),
     refuse_vector_stores: Callable[[Mapping[str, object], UserAPIKeyAuth], Awaitable[None]] = (
         _refuse_vector_stores_the_key_may_not_use
+    ),
+    refuse_containers: Callable[[Mapping[str, object], UserAPIKeyAuth], Awaitable[None]] = (
+        _refuse_containers_the_key_may_not_use
     ),
     managed_files: Callable[[], _ManagedFileAccess | None] = _proxy_managed_files_hook,
 ) -> ResponsesWsFrameGuard:
@@ -2642,6 +2652,7 @@ def _responses_ws_frame_guard(
             _reject_guarded_field_beside_nested_response(frame_obj, nested)
             await refuse_s3_media({**frame_obj, **body, "model": model}, user_api_key_dict)
             await refuse_vector_stores({**frame_obj, **body, "model": model}, user_api_key_dict)
+            await refuse_containers({**frame_obj, **body, "model": model}, user_api_key_dict)
             model_file_id_mapping: Final = await _managed_file_ids_the_key_may_read(
                 {**body, "model": model}, user_api_key_dict, managed_files()
             )

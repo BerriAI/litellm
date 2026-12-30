@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from tests._support.rust_parallel_request_limiter import RustParallelRequestLimiter
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
+from tests.unit.proxy.container_owner_store import ContainerOwners
 
 import httpx
 import pytest
@@ -4538,6 +4539,40 @@ class TestResponsesWSFirstFrameModelAuth:
             owned = await guard_for("team-owner")(frame)
 
         assert refused.value.status_code == 403
+        assert json.loads(owned.frame) == json.loads(frame)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("nested", [True, False])
+    async def test_frame_guard_refuses_a_code_interpreter_container_of_another_user(
+        self, monkeypatch: pytest.MonkeyPatch, container_owners: ContainerOwners, nested: bool
+    ):
+        from litellm.proxy import proxy_server
+        from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
+        from litellm.responses.streaming_iterator import ResponsesWsFrameRejection
+
+        owner: Final = UserAPIKeyAuth(api_key="key-a", user_id="user-a")
+        await container_owners.record("cntr_owned_by_a", owner)
+        monkeypatch.setattr(proxy_server, "llm_router", None)
+        body: Final = {"input": "list /mnt/data", "tools": [{"type": "code_interpreter", "container": "cntr_owned_by_a"}]}
+        frame: Final = json.dumps(
+            {"type": "response.create", "response": body} if nested else {"type": "response.create", **body}
+        )
+
+        def guard_for(caller: UserAPIKeyAuth):
+            proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
+            proxy_logging_obj.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+            return proxy_logging_obj, _responses_ws_frame_guard(
+                {"model": "gpt-5", "litellm_metadata": {}}, caller, proxy_logging_obj, MagicMock()
+            )
+
+        stranger_logging, stranger_guard = guard_for(UserAPIKeyAuth(api_key="key-b", user_id="user-b"))
+        with pytest.raises(ResponsesWsFrameRejection) as refused:
+            await stranger_guard(frame)
+        _, owner_guard = guard_for(owner)
+        owned = await owner_guard(frame)
+
+        assert refused.value.status_code == 403
+        stranger_logging.pre_call_hook.assert_not_awaited()
         assert json.loads(owned.frame) == json.loads(frame)
 
     @pytest.mark.asyncio

@@ -248,6 +248,7 @@ from litellm.proxy.common_utils.sse_keepalive import (
     seal_open_sse_frame,
     wrap_sse_stream_with_keepalive_pings,
 )
+from litellm.proxy.container_endpoints.ownership import refuse_code_interpreter_containers_the_key_may_not_use
 from litellm.proxy.dd_span_tagger import DDSpanTagger
 from litellm.proxy.guardrails.auto_router_compression import arm_pre_call as _arm_auto_router_compression
 from litellm.proxy.hooks.model_capacity_native import NativeDynamicRateLimiter
@@ -4074,6 +4075,12 @@ class ProxyBaseLLMRequestProcessing:
             await _authorize_response_file_search_vector_stores(
                 data=self.data,
                 user_api_key_dict=user_api_key_dict,
+            )
+        if route_type in {"aresponses", "_aresponses_websocket", "acompletion"}:
+            from litellm.proxy.proxy_server import llm_router as proxy_llm_router
+
+            await refuse_code_interpreter_containers_the_key_may_not_use(
+                request_fields, user_api_key_dict, llm_router if llm_router is not None else proxy_llm_router
             )
         # Calculate request queue time after add_litellm_data_to_request
         # which sets arrival_time in proxy_server_request. Ends at start_time
