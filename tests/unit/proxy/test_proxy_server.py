@@ -1,5 +1,6 @@
 import os
 import sys
+import secrets
 import traceback
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping
 from contextlib import asynccontextmanager
@@ -14,7 +15,8 @@ from tests.unit.proxy._prisma import prisma_with_empty_config
 
 import litellm.proxy
 import litellm.proxy.proxy_server
-from litellm.constants import LITELLM_SETTINGS_SAFE_DB_OVERRIDES
+from litellm.constants import LITELLM_SETTINGS_SAFE_DB_OVERRIDES, REDACTED_HEADER_VALUE
+from litellm.litellm_core_utils.logging_utils import logged_provider_request
 from litellm.proxy.config_resolvers import settings_rules
 from litellm.proxy.ui_crud_endpoints import proxy_setting_endpoints
 
@@ -5271,3 +5273,17 @@ def test_the_proxy_answers_a_google_client_on_v1_agents_with_gemini_404_carrying
     assert response.json()["error"]["status"] == "NOT_FOUND"
     assert response.headers["x-frame-options"] == "DENY"
     assert "access-control-allow-origin" in response.headers
+
+
+def test_proxy_logs_provider_request_extra_headers_through_its_logged_header_redactor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", {"litellm_key_header_name": "X-Gateway-Key"})
+    headers: Final = {"X-Gateway-Key": secrets.token_hex(16), "x-team-tag": "blue"}
+
+    logged: Final = logged_provider_request({"model": "gpt-4.1-mini", "extra_headers": headers})
+
+    assert logged == {
+        "model": "gpt-4.1-mini",
+        "extra_headers": {"X-Gateway-Key": REDACTED_HEADER_VALUE, "x-team-tag": "blue"},
+    }

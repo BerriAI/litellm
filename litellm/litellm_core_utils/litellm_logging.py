@@ -207,6 +207,8 @@ from litellm.litellm_core_utils.logging_utils import (
     content_leaves,
     logged_call_details,
     logged_call_input,
+    logged_provider_request,
+    logged_request_args,
     logged_request_body,
     logged_request_messages,
     logs_provider_request,
@@ -2138,7 +2140,7 @@ class Logging(LiteLLMLoggingBaseClass):
             if effective_retried_body is None
             else {
                 "recovered_provider_errors": recorded,
-                "retried_request_body": _copy_mapping_for_retry(effective_retried_body),
+                "retried_request_body": _copy_mapping_for_retry(logged_provider_request(effective_retried_body)),
             }
         )
 
@@ -2678,7 +2680,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 return json.loads(data)
             except Exception:
                 return {"error": f"Unable to parse raw request body. Got - {data}"}
-        return data
+        return dict(logged_provider_request(data))
 
     def _get_masked_api_base(self, api_base: str | None) -> str:
         return str(mask_api_base_credentials(api_base or ""))
@@ -2703,11 +2705,9 @@ class Logging(LiteLLMLoggingBaseClass):
         """
         Common helper function across the sync + async pre-call function
         """
+        logged_args: Final = logged_request_args(additional_args)
         if self.replaying_recovered_request:
-            request_args: Final = as_str_mapping(additional_args)
-            complete_input_dict: Final = (
-                as_str_mapping(request_args.get("complete_input_dict")) if request_args is not None else None
-            )
+            complete_input_dict: Final = as_str_mapping(logged_args.get("complete_input_dict"))
             if complete_input_dict is not None:
                 self.model_call_details["retried_request_body"] = _copy_mapping_for_retry(complete_input_dict)
             if "input" in self.model_call_details and "additional_args" in self.model_call_details:
@@ -2718,14 +2718,14 @@ class Logging(LiteLLMLoggingBaseClass):
         self._pending_retried_request_body = None
         self.model_call_details["input"] = input
         self.model_call_details["api_key"] = api_key
-        self.model_call_details["additional_args"] = additional_args
+        self.model_call_details["additional_args"] = logged_args
         self.model_call_details["log_event_type"] = "pre_api_call"
         if is_classifier_call(self.call_type, self.model_call_details.get("litellm_params") or EMPTY_MAPPING):
             self.classifier_input = (
                 None
                 if should_redact_message_logging(self.model_call_details)
                 else classifier_input_snapshot(
-                    additional_args.get("complete_input_dict"), openai_sdk=additional_args.get("openai_sdk") is True
+                    logged_args.get("complete_input_dict"), openai_sdk=logged_args.get("openai_sdk") is True
                 )
             )
         if model:  # if model name was changes pre-call, overwrite the initial model call name with the new one
@@ -2940,7 +2940,7 @@ class Logging(LiteLLMLoggingBaseClass):
         masked_headers: Final = self._get_masked_headers(headers)
         formatted_headers: Final = " ".join([f"-H '{k}: {v}'" for k, v in masked_headers.items()])
         curl_command += f"{formatted_headers} \\\n" if formatted_headers.strip() != "" else ""
-        curl_command += f"-d '{self._get_request_body(data)}'\n"
+        curl_command += f"-d '{self._get_request_body(logged_provider_request(data))}'\n"
         if additional_args.get("request_str", None) is not None:
             # print the sagemaker / bedrock client request
             curl_command = "\nRequest Sent from LiteLLM:\n"
@@ -2975,6 +2975,10 @@ class Logging(LiteLLMLoggingBaseClass):
                 and "input" in self.model_call_details
                 and "additional_args" in self.model_call_details
             )
+            incoming_additional_args: Final = as_str_mapping(additional_args)
+            logged_additional_args: Final = logged_request_args(
+                EMPTY_MAPPING if incoming_additional_args is None else incoming_additional_args
+            )
             self.model_call_details["api_key"] = api_key
             if not preserve_original:
                 self.model_call_details["input"] = input
@@ -2986,10 +2990,9 @@ class Logging(LiteLLMLoggingBaseClass):
                         else {"complete_input_dict": preserved_input}
                     )
                 else:
-                    self.model_call_details["additional_args"] = additional_args
+                    self.model_call_details["additional_args"] = logged_additional_args
             else:
                 existing_additional_args: Final = as_str_mapping(self.model_call_details.get("additional_args"))
-                incoming_additional_args: Final = as_str_mapping(additional_args)
                 has_incoming_body: Final = incoming_additional_args is not None and bool(
                     incoming_additional_args.get("complete_input_dict")
                 )
@@ -3010,7 +3013,7 @@ class Logging(LiteLLMLoggingBaseClass):
                         "complete_input_dict": preserved_replay_input,
                     }
                 else:
-                    self.model_call_details["additional_args"] = additional_args
+                    self.model_call_details["additional_args"] = logged_additional_args
             self.model_call_details["original_response"] = original_response
             self.model_call_details["log_event_type"] = "post_api_call"
 

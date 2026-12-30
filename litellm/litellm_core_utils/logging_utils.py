@@ -309,6 +309,46 @@ def logs_provider_request() -> bool:
     return litellm.strip_base64_files_from_logs is not True
 
 
+LoggedHeaderRedactor: TypeAlias = Callable[[Mapping[str, str]], Mapping[str, str]]
+
+_logged_header_redactor: Final[list[LoggedHeaderRedactor | None]] = [  # mutable-ok: one slot, set at proxy startup
+    None
+]
+
+
+def install_logged_header_redactor(redactor: LoggedHeaderRedactor | None) -> LoggedHeaderRedactor | None:
+    """Make *redactor* build every logged copy of the ``extra_headers`` a provider request carries, and return the one
+    it replaces. The proxy installs the redactor its logged request headers go through, so a header it masks there is
+    masked here too."""
+    previous: Final = _logged_header_redactor[0]
+    _logged_header_redactor[0] = redactor
+    return previous
+
+
+def _logged_extra_headers(headers: Mapping[str, object], redactor: LoggedHeaderRedactor) -> Mapping[str, object]:
+    redacted: Final = redactor({name: value for name, value in headers.items() if isinstance(value, str)})
+    return {name: redacted.get(name, value) if isinstance(value, str) else value for name, value in headers.items()}
+
+
+def logged_provider_request(body: _LoggedValue) -> _LoggedValue | Mapping[str, object]:
+    """*body*, a request in the provider's own format, as loggers record it. Its ``extra_headers`` reach the provider as
+    HTTP headers, so the logged copy takes them from the installed logged-header redactor while the provider still
+    gets *body* itself. *body* comes back unchanged when the redactor masks nothing."""
+    redactor: Final = _logged_header_redactor[0]
+    request: Final = as_str_mapping(body)
+    headers: Final = as_str_mapping(request.get("extra_headers")) if request is not None else None
+    if redactor is None or request is None or headers is None:
+        return body
+    logged_headers: Final = _logged_extra_headers(headers, redactor)
+    return body if logged_headers == headers else {**request, "extra_headers": logged_headers}
+
+
+def logged_request_args(additional_args: Mapping[str, object]) -> Mapping[str, object]:
+    body: Final = additional_args.get("complete_input_dict")
+    logged_body: Final = logged_provider_request(body)
+    return additional_args if logged_body is body else {**additional_args, "complete_input_dict": logged_body}
+
+
 def logged_call_input(details: Mapping[str, object]) -> object:
     """Return the ``input`` of *details* as loggers record it under ``litellm.strip_base64_files_from_logs``. A handler
     can set ``input`` to the body it sends the provider, as text, so the caller's messages take its place."""
