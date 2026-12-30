@@ -262,3 +262,12 @@ tests:
     template: gateway/deployment.yaml
     asserts:
       - failedTemplate: {}
+
+  - it: keeps the test-connection pod name within 63 characters on a long release name
+    release:
+      name: production-europe-west-inference-gateway
+    template: templates/tests/test-connection.yaml
+    asserts:
+      - equal:
+          path: metadata.name
+          value: production-europe-west-inference-gatew-a13deee5-test-connection

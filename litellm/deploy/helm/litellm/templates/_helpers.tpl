@@ -68,8 +68,18 @@ app.kubernetes.io/component: proxy
 {{- end -}}
 {{- end -}}
 
+{{- define "litellm.suffixedName" -}}
+{{- $full := printf "%s%s" .name .suffix -}}
+{{- if le (len $full) 63 -}}
+{{- $full -}}
+{{- else -}}
+{{- $keep := sub 54 (len .suffix) | int -}}
+{{- printf "%s-%s%s" (.name | trunc $keep | trimSuffix "-") (.name | sha256sum | trunc 8) .suffix -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "litellm.metricsServiceName" -}}
-{{- printf "%s-metrics" (. | trunc 55 | trimSuffix "-") -}}
+{{- include "litellm.suffixedName" (dict "name" . "suffix" "-metrics") -}}
 {{- end -}}
 
 {{- define "litellm.workload.selectorLabels" -}}
