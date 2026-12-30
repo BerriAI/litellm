@@ -112,7 +112,7 @@ def _metadata_entries(key: str, value: object) -> Sequence[object] | None:
     if items is not None or key not in _NAMED_ENTRY_METADATA_KEYS:
         return items
     entries_by_name: Final = as_str_mapping(value)
-    return None if entries_by_name is None else [{name: entry} for name, entry in entries_by_name.items()]
+    return None if entries_by_name is None else list(entries_by_name)
 
 
 def _entry_names(entry: object) -> frozenset[str]:
