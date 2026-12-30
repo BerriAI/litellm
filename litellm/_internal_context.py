@@ -9,10 +9,10 @@ asyncio task and cannot be injected via HTTP request bodies.
 import inspect
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager, suppress
-from contextvars import ContextVar, Token
+from contextvars import Context, ContextVar, Token
 from datetime import datetime, timezone
 from functools import wraps
-from typing import TYPE_CHECKING, Final, ParamSpec, TypeVar, cast
+from typing import TYPE_CHECKING, Final, Literal, ParamSpec, TypeVar, cast
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -27,6 +27,8 @@ _T = TypeVar("_T")
 # (e.g., emulated file-search steps that make nested LLM calls).
 is_internal_call: Final[ContextVar[bool]] = ContextVar("is_internal_call", default=False)
 internal_parent_request_id: Final[ContextVar[str | None]] = ContextVar("internal_parent_request_id", default=None)
+
+inside_retrying_call: Final[ContextVar[bool]] = ContextVar("inside_retrying_call", default=False)
 
 # One request prices its totals, its per-token-type lines and the rates it reports on
 # separate code paths. Each reads the clock for off-peak pricing, so without a pinned
@@ -43,9 +45,33 @@ _unsent_transform: Final[ContextVar[bool]] = ContextVar("unsent_transform", defa
 
 _resent_on: Final[ContextVar[Callable[[Exception], bool] | None]] = ContextVar("resent_on", default=None)
 
-_nested_tool_call_failure: Final[ContextVar[bool]] = ContextVar("nested_tool_call_failure", default=False)
+_nested_tool_call_failure: Final[ContextVar[Literal["marks_request_span", "spares_request_span"] | None]] = ContextVar(
+    "nested_tool_call_failure", default=None
+)
 
 _request_parent_otel_span: Final[ContextVar[Span | None]] = ContextVar("request_parent_otel_span", default=None)
+
+_service_call_requests: Final[ContextVar[tuple[Context, ...]]] = ContextVar("service_call_requests", default=())
+
+
+@contextmanager
+def retrying_call(*, retries_itself: bool) -> Generator[None]:
+    """Marks the calls made inside a call that retries itself, so they leave the global retry setting to it."""
+    token: Final = inside_retrying_call.set(retries_itself or inside_retrying_call.get())
+    try:
+        yield
+    finally:
+        inside_retrying_call.reset(token)
+
+
+@contextmanager
+def applying_global_retries() -> Generator[None]:
+    """Marks calls the enclosing call leaves the global retry setting to, since it does not retry them itself."""
+    token: Final = inside_retrying_call.set(False)
+    try:
+        yield
+    finally:
+        inside_retrying_call.reset(token)
 
 
 @contextmanager
@@ -186,8 +212,9 @@ def is_resent_failure(error: Exception) -> bool:
 
 
 @contextmanager
-def nested_tool_call_failure() -> Generator[None]:
-    token: Final = _nested_tool_call_failure.set(True)
+def nested_tool_call_failure(*, spares_request_span: bool = False) -> Generator[None]:
+    """``spares_request_span``: OTEL loggers put no error on the span of the request around the call, nor end it."""
+    token: Final = _nested_tool_call_failure.set("spares_request_span" if spares_request_span else "marks_request_span")
     try:
         yield
     finally:
@@ -195,7 +222,17 @@ def nested_tool_call_failure() -> Generator[None]:
 
 
 def reporting_nested_tool_call_failure() -> bool:
-    return _nested_tool_call_failure.get()
+    return _nested_tool_call_failure.get() is not None
+
+
+def nested_failure_spares_request_span() -> bool:
+    return _nested_tool_call_failure.get() == "spares_request_span"
+
+
+def is_tool_error_answered_to_model(error: object) -> bool:
+    """A model's tool answered isError: no LLM alert, no incident, still counted as a tool call."""
+    answered: Final[object] = getattr(error, "answered_to_model", False)
+    return answered is True
 
 
 def set_request_parent_otel_span(span: Span) -> None:
@@ -206,6 +243,24 @@ def set_request_parent_otel_span(span: Span) -> None:
 
 def current_request_parent_otel_span() -> Span | None:
     return _request_parent_otel_span.get()
+
+
+def request_parent_otel_span_in(request: Context) -> Span | None:
+    return request.get(_request_parent_otel_span)
+
+
+@contextmanager
+def service_call_for(requests: tuple[Context, ...]) -> Generator[None]:
+    """One datastore call that does the work of these requests, so it is traced in each of their contexts."""
+    token: Final = _service_call_requests.set(requests)
+    try:
+        yield
+    finally:
+        _restore(_service_call_requests, token)
+
+
+def current_service_call_requests() -> tuple[Context, ...]:
+    return _service_call_requests.get()
 
 
 @contextmanager

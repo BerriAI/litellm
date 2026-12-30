@@ -4,7 +4,10 @@ use litellm_secret_value::SecretValue;
 
 use litellm_env::resolve_non_empty;
 use litellm_llms_types::{
-    formats::messages::{MessagesOptionalParams, MessagesRequest, MessagesTool},
+    formats::messages::{
+        ContentBlock, ContentBlockType, Message, MessageContent, MessagesOptionalParams,
+        MessagesRequest, MessagesTool, ThinkingConfig,
+    },
     providers::anthropic::MESSAGES_PATH,
     recognized::Recognized,
 };
@@ -24,7 +27,7 @@ use crate::{
     base_llm::{
         auth::{AuthScheme, Headers, ValidatedEnvironment},
         messages::{
-            context::{MessagesShapeOptions, MessagesTransformContext},
+            context::{MessagesModelCapabilities, MessagesShapeOptions, MessagesTransformContext},
             tools::ToolCustomField,
             transformation::{MessagesAuth, MessagesDialect, MessagesEndpoint, MessagesReply},
         },
@@ -38,10 +41,13 @@ pub const DEFAULT_DEEPSEEK_ANTHROPIC_API_BASE: &str = "https://api.deepseek.com/
 
 const ANTHROPIC_PATH_SEGMENT: &str = "/anthropic";
 const CUSTOM_TOOL_TYPE: &str = "custom";
+const ASSISTANT_ROLE: &str = "assistant";
+const USER_ROLE: &str = "user";
 
 /// DeepSeek's Anthropic-compatible Messages API: the Anthropic payload shaping, a key in
 /// `x-api-key`, and a host that rejects the explicit `custom` tool discriminator and the
-/// first-party billing system blocks.
+/// first-party billing system blocks, and that in thinking mode needs a thinking block on every
+/// assistant turn of the open tool loop.
 pub struct DeepSeekMessagesConfig;
 
 pub const DEEPSEEK_MESSAGES_CONFIG: DeepSeekMessagesConfig = DeepSeekMessagesConfig;
@@ -137,7 +143,10 @@ impl MessagesDialect for DeepSeekMessagesConfig {
         context: &MessagesTransformContext,
     ) -> Result<MessagesRequest, Error> {
         let request = transform_messages_request(without_billing_system_blocks(request), context)?;
-        Ok(without_custom_tool_type(request))
+        Ok(with_open_tool_loop_thinking(
+            without_custom_tool_type(request),
+            &context.thinking.capabilities,
+        ))
     }
 
     fn default_headers(&self) -> &'static [(&'static str, &'static str)] {
@@ -241,6 +250,109 @@ fn sanitize_tool(tool: Recognized<MessagesTool>) -> Recognized<MessagesTool> {
             ))
         }
         other => other,
+    }
+}
+
+/// In thinking mode DeepSeek answers 400 unless every assistant turn after the last user turn that
+/// is more than tool results carries a thinking block once a tool result follows it, so each such
+/// turn without one gets an empty block first. Earlier turns and a prefill with no tool result
+/// before it are sent as given, and nothing changes when the request will not think, meaning
+/// thinking is disabled, or left unset on a model the model map lists without reasoning.
+fn with_open_tool_loop_thinking(
+    request: MessagesRequest,
+    capabilities: &MessagesModelCapabilities,
+) -> MessagesRequest {
+    let thinks = match request.params.thinking {
+        Some(Recognized::Known(ThinkingConfig::Disabled(_))) => false,
+        Some(_) => true,
+        None => !capabilities.known_non_reasoning,
+    };
+    if !thinks {
+        return request;
+    }
+    let loop_start = request
+        .messages
+        .iter()
+        .rposition(|message| !continues_tool_loop(message))
+        .map_or(0, |last_real_turn| last_real_turn + 1);
+    if !request.messages[loop_start..]
+        .iter()
+        .any(is_tool_result_turn)
+    {
+        return request;
+    }
+    MessagesRequest {
+        messages: request
+            .messages
+            .into_iter()
+            .enumerate()
+            .map(|(index, message)| {
+                if index < loop_start {
+                    message
+                } else {
+                    with_thinking_block(message)
+                }
+            })
+            .collect(),
+        ..request
+    }
+}
+
+fn continues_tool_loop(message: &Recognized<Message>) -> bool {
+    match message {
+        Recognized::Known(message) => message.role != USER_ROLE || only_tool_results(message),
+        Recognized::Unrecognized(message) => {
+            message.get("role").and_then(Value::as_str) != Some(USER_ROLE)
+        }
+    }
+}
+
+fn is_tool_result_turn(message: &Recognized<Message>) -> bool {
+    matches!(
+        message,
+        Recognized::Known(message) if message.role == USER_ROLE && only_tool_results(message)
+    )
+}
+
+fn only_tool_results(message: &Message) -> bool {
+    let blocks = message.blocks();
+    !blocks.is_empty()
+        && blocks
+            .iter()
+            .all(|block| block.is_type(ContentBlockType::ToolResult))
+}
+
+fn with_thinking_block(message: Recognized<Message>) -> Recognized<Message> {
+    match message {
+        Recognized::Known(message)
+            if message.role == ASSISTANT_ROLE
+                && !message
+                    .blocks()
+                    .iter()
+                    .any(|block| block.is_type(ContentBlockType::Thinking)) =>
+        {
+            let blocks = match message.content {
+                MessageContent::Text(text) => vec![ContentBlock::text(text)],
+                MessageContent::Blocks(blocks) => blocks,
+            };
+            Recognized::Known(Message {
+                content: MessageContent::Blocks(
+                    std::iter::once(empty_thinking_block())
+                        .chain(blocks)
+                        .collect(),
+                ),
+                ..message
+            })
+        }
+        other => other,
+    }
+}
+
+fn empty_thinking_block() -> ContentBlock {
+    ContentBlock {
+        block_type: Some(Recognized::Known(ContentBlockType::Thinking)),
+        thinking: Some(String::new()),
+        ..ContentBlock::default()
     }
 }
 
@@ -526,5 +638,241 @@ mod tests {
             headers
         );
         assert_eq!(transformed(body)["safeguards"], safeguards);
+    }
+
+    fn question() -> Value {
+        json!({"role": "user", "content": "What is the weather in Paris?"})
+    }
+
+    fn follow_up() -> Value {
+        json!({"role": "user", "content": "And in Berlin?"})
+    }
+
+    fn assistant(content: Value) -> Value {
+        json!({"role": "assistant", "content": content})
+    }
+
+    fn tool_use(id: &str) -> Value {
+        json!({"type": "tool_use", "id": id, "name": "get_weather", "input": {"city": "Paris"}})
+    }
+
+    fn tool_result(id: &str) -> Value {
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": "sunny"}]})
+    }
+
+    fn empty_thinking() -> Value {
+        json!({"type": "thinking", "thinking": ""})
+    }
+
+    fn outbound_messages(messages: Value, thinking: Option<Value>) -> Value {
+        transformed(json!({
+            "model": "deepseek-v4-pro",
+            "max_tokens": 100,
+            "thinking": thinking,
+            "messages": messages
+        }))["messages"]
+            .clone()
+    }
+
+    #[rstest]
+    #[case::open_loop_tool_use_turn(
+        json!([question(), assistant(json!([tool_use("toolu_1")])), tool_result("toolu_1")]),
+        json!([question(), assistant(json!([empty_thinking(), tool_use("toolu_1")])), tool_result("toolu_1")])
+    )]
+    #[case::every_turn_of_the_open_loop(
+        json!([
+            question(),
+            assistant(json!([tool_use("toolu_1")])),
+            tool_result("toolu_1"),
+            assistant(json!([tool_use("toolu_2")])),
+            tool_result("toolu_2")
+        ]),
+        json!([
+            question(),
+            assistant(json!([empty_thinking(), tool_use("toolu_1")])),
+            tool_result("toolu_1"),
+            assistant(json!([empty_thinking(), tool_use("toolu_2")])),
+            tool_result("toolu_2")
+        ])
+    )]
+    #[case::only_the_loop_after_the_last_user_text_turn(
+        json!([
+            question(),
+            assistant(json!([tool_use("toolu_1")])),
+            tool_result("toolu_1"),
+            assistant(json!("Paris is sunny.")),
+            follow_up(),
+            assistant(json!([tool_use("toolu_2")])),
+            tool_result("toolu_2")
+        ]),
+        json!([
+            question(),
+            assistant(json!([tool_use("toolu_1")])),
+            tool_result("toolu_1"),
+            assistant(json!("Paris is sunny.")),
+            follow_up(),
+            assistant(json!([empty_thinking(), tool_use("toolu_2")])),
+            tool_result("toolu_2")
+        ])
+    )]
+    #[case::string_prefill(
+        json!([question(), assistant(json!([tool_use("toolu_1")])), tool_result("toolu_1"), assistant(json!("It"))]),
+        json!([
+            question(),
+            assistant(json!([empty_thinking(), tool_use("toolu_1")])),
+            tool_result("toolu_1"),
+            assistant(json!([empty_thinking(), {"type": "text", "text": "It"}]))
+        ])
+    )]
+    #[case::list_prefill(
+        json!([
+            question(),
+            assistant(json!([tool_use("toolu_1")])),
+            tool_result("toolu_1"),
+            assistant(json!([{"type": "text", "text": "It"}]))
+        ]),
+        json!([
+            question(),
+            assistant(json!([empty_thinking(), tool_use("toolu_1")])),
+            tool_result("toolu_1"),
+            assistant(json!([empty_thinking(), {"type": "text", "text": "It"}]))
+        ])
+    )]
+    #[case::prefill_without_content_is_sent_as_given(
+        json!([question(), assistant(json!([tool_use("toolu_1")])), tool_result("toolu_1"), assistant(Value::Null)]),
+        json!([
+            question(),
+            assistant(json!([empty_thinking(), tool_use("toolu_1")])),
+            tool_result("toolu_1"),
+            assistant(Value::Null)
+        ])
+    )]
+    #[case::tool_result_with_text_closes_the_loop(
+        json!([
+            question(),
+            assistant(json!([tool_use("toolu_1")])),
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "sunny"},
+                {"type": "text", "text": "Go on."}
+            ]}
+        ]),
+        json!([
+            question(),
+            assistant(json!([tool_use("toolu_1")])),
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "sunny"},
+                {"type": "text", "text": "Go on."}
+            ]}
+        ])
+    )]
+    #[case::plain_conversation(
+        json!([question(), assistant(json!("Paris is sunny.")), follow_up()]),
+        json!([question(), assistant(json!("Paris is sunny.")), follow_up()])
+    )]
+    #[case::prefill_without_a_tool_result(
+        json!([question(), assistant(json!("{\"color\": \""))]),
+        json!([question(), assistant(json!("{\"color\": \""))])
+    )]
+    #[case::system_turn_after_the_tool_result(
+        json!([
+            question(),
+            assistant(json!([tool_use("toolu_1")])),
+            tool_result("toolu_1"),
+            {"role": "system", "content": "<total_tokens>1000 tokens left</total_tokens>"}
+        ]),
+        json!([
+            question(),
+            assistant(json!([empty_thinking(), tool_use("toolu_1")])),
+            tool_result("toolu_1"),
+            {"role": "system", "content": "<total_tokens>1000 tokens left</total_tokens>"}
+        ])
+    )]
+    fn open_tool_loop_turns_get_an_empty_thinking_block(
+        #[case] messages: Value,
+        #[case] expected: Value,
+    ) {
+        assert_eq!(outbound_messages(messages, None), expected);
+    }
+
+    #[rstest]
+    #[case::disabled(json!({"type": "disabled"}), json!([tool_use("toolu_1")]))]
+    #[case::enabled(
+        json!({"type": "enabled", "budget_tokens": 1024}),
+        json!([empty_thinking(), tool_use("toolu_1")])
+    )]
+    #[case::adaptive(json!({"type": "adaptive"}), json!([empty_thinking(), tool_use("toolu_1")]))]
+    fn disabled_thinking_leaves_the_open_tool_loop_as_sent(
+        #[case] thinking: Value,
+        #[case] expected_content: Value,
+    ) {
+        let messages = outbound_messages(
+            json!([
+                question(),
+                assistant(json!([tool_use("toolu_1")])),
+                tool_result("toolu_1")
+            ]),
+            Some(thinking),
+        );
+        assert_eq!(messages[1]["content"], expected_content);
+    }
+
+    #[rstest]
+    #[case::thinking_unset(None, false)]
+    #[case::thinking_enabled(Some(json!({"type": "enabled", "budget_tokens": 1024})), true)]
+    fn a_model_listed_without_reasoning_gets_the_block_only_when_the_request_thinks(
+        #[case] thinking: Option<Value>,
+        #[case] gets_block: bool,
+    ) {
+        let context = MessagesTransformContext::new(
+            MessagesModelCapabilities {
+                known_non_reasoning: true,
+                ..MessagesModelCapabilities::default()
+            },
+            false,
+        );
+        let sent = DEEPSEEK_MESSAGES_CONFIG
+            .transform_anthropic_messages_request(
+                request_from(json!({
+                    "model": "deepseek-chat",
+                    "max_tokens": 100,
+                    "thinking": thinking,
+                    "messages": [
+                        question(),
+                        assistant(json!([tool_use("toolu_1")])),
+                        tool_result("toolu_1")
+                    ]
+                })),
+                &context,
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(sent).unwrap()["messages"][1]["content"][0] == empty_thinking(),
+            gets_block
+        );
+    }
+
+    #[rstest]
+    #[case::output_config(json!({"output_config": {"effort": "none"}}))]
+    #[case::reasoning_effort(json!({"reasoning_effort": "none"}))]
+    fn effort_none_adds_the_block_only_while_the_sent_request_still_thinks(#[case] params: Value) {
+        let messages = json!([
+            question(),
+            assistant(json!([tool_use("toolu_1")])),
+            tool_result("toolu_1")
+        ]);
+        let body =
+            json!({"model": "deepseek-v4-pro", "max_tokens": 100, "messages": messages.clone()})
+                .as_object()
+                .into_iter()
+                .chain(params.as_object())
+                .flatten()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect::<serde_json::Map<_, _>>();
+        let sent = transformed(Value::Object(body));
+        let still_thinks = sent["thinking"]["type"] != "disabled";
+        assert_eq!(
+            sent["messages"][1]["content"][0] == empty_thinking(),
+            still_thinks
+        );
     }
 }

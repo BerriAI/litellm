@@ -14,6 +14,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { toast } from "@/lib/toast";
+import { ApiError, extractProxyErrorMessage } from "@/lib/http/client";
 import { ArrowLeft } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { getAgentInfo, patchAgentCall, getAgentCreateMetadata, AgentCreateInfo } from "@/components/networking";
@@ -250,7 +251,11 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({ agentId, onClose, accessT
       fetchAgentInfo();
     } catch (error) {
       console.error("Error updating agent:", error);
-      toast.error(t("agents.info.toasts.updateFailed"));
+      toast.error(
+        error instanceof ApiError && typeof error.body === "object"
+          ? t("agents.info.toasts.updateFailedWithError", { error: extractProxyErrorMessage(error) })
+          : t("agents.info.toasts.updateFailed"),
+      );
     } finally {
       setIsSaving(false);
     }

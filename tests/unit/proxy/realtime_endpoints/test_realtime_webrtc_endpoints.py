@@ -4,8 +4,11 @@ Tests for LiteLLM proxy realtime WebRTC HTTP endpoints:
 - POST /v1/realtime/calls
 """
 
+import asyncio
+import contextvars
 import functools
 import json
+import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timezone
@@ -20,6 +23,9 @@ from fastapi.testclient import TestClient
 from starlette.routing import Match
 
 import litellm
+from litellm._logging import verbose_proxy_logger
+from litellm.caching.caching import DualCache
+from litellm.litellm_core_utils.realtime_errors import close_after_upstream_handshake_refusal
 from litellm.litellm_core_utils.realtime_streaming import TRANSLATION_GUARDRAILS_UNSUPPORTED_MESSAGE
 from litellm.proxy._lazy_features import LAZY_FEATURES, attach_lazy_features, reserve_lazy_slot
 from litellm.proxy._types import UserAPIKeyAuth
@@ -35,6 +41,9 @@ from litellm.proxy.realtime_endpoints.endpoints import (
     _encode_realtime_token_payload,
     _prepare_client_secret_session,
 )
+from litellm.proxy.realtime_endpoints.sideband import SidebandClientWebSocket
+from litellm.proxy.utils import InternalUsageCache
+from litellm.redis.stores.rate_limits import RateLimitScope
 from litellm.types.realtime import (
     RealtimeAudioInputConfig,
     RealtimeAudioTranscriptionConfig,
@@ -42,6 +51,7 @@ from litellm.types.realtime import (
     RealtimeSessionAudioConfig,
     RealtimeSessionConfig,
 )
+from tests._support.rust_parallel_request_limiter import PROXY_MaxParallelRequestsHandler_v3
 
 # --- Unit tests: token encode/decode helpers ---
 
@@ -631,6 +641,80 @@ async def test_transcription_sessions_rejects_disallowed_resolved_model(
         assert response.status_code == 403
         assert "The requested model 'gpt-realtime-whisper' is not available for this API key" in response.text
         mock_route_request.assert_not_called()
+    finally:
+        proxy_app.dependency_overrides.pop(user_api_key_auth, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"input_audio_format": "pcm16"},
+        {"session": {"type": "transcription", "audio": {"input": {"transcription": {"model": "gpt-live-transcribe"}}}}},
+    ],
+)
+async def test_transcription_sessions_without_a_resolvable_model_answer_400_instead_of_a_default_model(
+    proxy_app: FastAPI,
+    body: dict[str, object],
+) -> None:
+    proxy_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="test-user",
+        models=["gpt-live-transcribe"],
+    )
+    try:
+        client: Final = TestClient(proxy_app, raise_server_exceptions=False)
+        with (
+            patch("litellm.proxy.proxy_server.route_request") as mock_route_request,
+            patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_logging,
+        ):
+            mock_logging.post_call_failure_hook = AsyncMock()
+
+            response: Final = client.post("/v1/realtime/transcription_sessions", json=body)
+
+        assert response.status_code == 400, response.text
+        assert response.json() == {
+            "error": {
+                "message": (
+                    "model is required. Set model, input_audio_transcription.model, or audio.input.transcription.model "
+                    "at the top level of the request body. No model was read from this request, and the caller does not "
+                    "have access to the default 'gpt-realtime-whisper'."
+                ),
+                "type": "invalid_request_error",
+                "param": "model",
+                "code": "400",
+            }
+        }
+        mock_route_request.assert_not_called()
+    finally:
+        proxy_app.dependency_overrides.pop(user_api_key_auth, None)
+
+
+@pytest.mark.asyncio
+async def test_transcription_sessions_without_a_model_still_route_the_default_model_for_a_key_that_can_use_it(
+    proxy_app: FastAPI,
+    mock_route_request_transcription_sessions: Callable[..., Awaitable[object]],
+    mock_add_litellm_data: AddLitellmDataToRequest,
+    mock_pre_call_hook: PreCallHook,
+) -> None:
+    proxy_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="test-user", models=["gpt-realtime-whisper"]
+    )
+    route: Final = AsyncMock(side_effect=mock_route_request_transcription_sessions)
+    try:
+        client: Final = TestClient(proxy_app)
+        with (
+            patch("litellm.proxy.proxy_server.route_request", route),
+            patch("litellm.proxy.proxy_server.add_litellm_data_to_request", side_effect=mock_add_litellm_data),
+            patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_logging,
+        ):
+            mock_logging.pre_call_hook = AsyncMock(side_effect=mock_pre_call_hook)
+            mock_logging.post_call_failure_hook = AsyncMock()
+
+            response: Final = client.post("/v1/realtime/transcription_sessions", json={"input_audio_format": "pcm16"})
+
+        assert response.status_code == 200, response.text
+        route.assert_awaited_once()
+        assert route.await_args.kwargs["data"]["model"] == "gpt-realtime-whisper"
     finally:
         proxy_app.dependency_overrides.pop(user_api_key_auth, None)
 
@@ -1999,6 +2083,163 @@ def test_realtime_calls_meter_the_call_on_a_sideband_for_the_key_that_minted_the
     assert started == expected_sidebands
 
 
+class _MeteredCall:
+    """A WebRTC offer admitted by the real limiter, whose metering sideband is admitted the way the proxy's is."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, limits: Mapping[str, int], limited_scope: RateLimitScope):
+        from litellm.proxy import proxy_server
+        from litellm.proxy.realtime_endpoints import sideband
+
+        self.cache: Final = DualCache()
+        self.limiter: Final = PROXY_MaxParallelRequestsHandler_v3(internal_usage_cache=InternalUsageCache(self.cache))
+        self.caller: Final = UserAPIKeyAuth(api_key="caller-key-hash", user_id="owner-1", **limits)
+        self.limited_scope: Final = limited_scope
+        self.hung_up: Final = asyncio.Event()
+        self.session_fails: Final = asyncio.Event()
+        self.ended: Final[asyncio.Future[None]] = asyncio.get_running_loop().create_future()
+        self.refused_while_handing_over: int | None = None
+        self.tasks: Final[set[asyncio.Task[object]]] = set()
+        monkeypatch.setattr(sideband, "_SIDEBAND_TASKS", self.tasks)
+        monkeypatch.setattr(proxy_server, "_route_realtime_websocket_session", self._metering_session)
+        monkeypatch.setattr(
+            proxy_server,
+            "proxy_logging_obj",
+            MagicMock(_arelease_max_parallel_requests_on_disconnect=self.release),
+        )
+
+    async def release(self, auth: UserAPIKeyAuth) -> None:
+        await self.limiter.async_release_max_parallel_requests_on_disconnect(auth)
+
+    async def admit(self, call_type: str, **request_fields: object) -> int | None:
+        try:
+            await self.limiter.async_pre_call_hook(
+                user_api_key_dict=self.caller.model_copy(),
+                cache=self.cache,
+                data={"model": "gpt-realtime", **request_fields},
+                call_type=call_type,
+            )
+        except HTTPException as refusal:
+            return refusal.status_code
+        return None
+
+    async def admit_as_another_request(self, call_type: str) -> int | None:
+        return await asyncio.create_task(self.admit(call_type), context=contextvars.Context())
+
+    def slots_held(self) -> int:
+        held: Final = self.limiter.rate_limits.local((self.limited_scope.gauge,))[0]
+        return len(held) if isinstance(held, dict) else int(held or 0)
+
+    async def _metering_session(self, client: SidebandClientWebSocket, auth: UserAPIKeyAuth, **_route: object) -> None:
+        from litellm.proxy import proxy_server
+
+        self.refused_while_handing_over = await self.admit_as_another_request("arealtime_calls")
+        try:
+            if await self.admit("_arealtime") is not None:
+                await client.send_text(json.dumps({"type": "error", "error": {"message": "refused"}}))
+                return
+            await client.send_text(json.dumps({"type": "session.created"}))
+            _ = await asyncio.wait(
+                {asyncio.ensure_future(self.hung_up.wait()), asyncio.ensure_future(self.session_fails.wait())},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if self.session_fails.is_set():
+                raise RuntimeError("the provider dropped the session")
+        finally:
+            await proxy_server._release_realtime_max_parallel_slot(auth)
+            self.ended.set_result(None)
+
+    async def start(self) -> bool:
+        assert await self.admit("arealtime_calls") is None
+        return await self.start_sideband()
+
+    async def start_sideband(self) -> bool:
+        from litellm.proxy.realtime_endpoints import endpoints as realtime_endpoints
+
+        return await realtime_endpoints._start_realtime_billing_sideband(
+            call_id="rtc_abc", model="gpt-realtime", caller_auth=self.caller, deployment_id=None
+        )
+
+
+_CAPPED_CALLERS: Final = pytest.mark.parametrize(
+    ("limits", "limited_scope"),
+    [
+        ({"max_parallel_requests": 1}, RateLimitScope("api_key", "caller-key-hash")),
+        ({"user_max_parallel_requests": 1}, RateLimitScope("user", "owner-1")),
+    ],
+    ids=["key-cap", "owner-cap"],
+)
+
+
+@pytest.mark.asyncio
+@_CAPPED_CALLERS
+@pytest.mark.parametrize("ending", ["hung up", "provider error", "cancelled"])
+async def test_a_metered_call_holds_one_parallel_slot_from_its_offer_until_its_sideband_ends(
+    monkeypatch: pytest.MonkeyPatch, limits: dict[str, int], limited_scope: RateLimitScope, ending: str
+) -> None:
+    call: Final = _MeteredCall(monkeypatch, limits, limited_scope)
+
+    metered: Final = await call.start()
+
+    assert metered is True, "the call's own sideband was refused for the slot its offer holds"
+    assert call.refused_while_handing_over == 429, "another request took the slot while the call handed it over"
+    assert call.slots_held() == 1
+    assert await call.admit_as_another_request("arealtime_calls") == 429
+    assert await call.admit_as_another_request("_arealtime") == 429
+    if ending == "hung up":
+        call.hung_up.set()
+    elif ending == "provider error":
+        call.session_fails.set()
+    else:
+        for task in call.tasks:
+            _ = task.cancel()
+    await asyncio.wait_for(call.ended, 5)
+    assert call.slots_held() == 0
+    assert await call.admit_as_another_request("arealtime_calls") is None
+
+
+@pytest.mark.asyncio
+@_CAPPED_CALLERS
+async def test_a_metered_call_refused_at_its_sideband_gives_its_parallel_slot_back(
+    monkeypatch: pytest.MonkeyPatch, limits: dict[str, int], limited_scope: RateLimitScope
+) -> None:
+    call: Final = _MeteredCall(monkeypatch, {**limits, "rpm_limit": 1}, limited_scope)
+
+    metered: Final = await call.start()
+
+    assert call.refused_while_handing_over == 429
+    assert metered is False, "the sideband was let in past the key's requests per minute"
+    await asyncio.wait_for(call.ended, 5)
+    assert call.slots_held() == 0
+
+
+@pytest.mark.asyncio
+@_CAPPED_CALLERS
+@pytest.mark.parametrize(
+    "request_fields",
+    [
+        {},
+        {"takes_over_request_slot": True, "nested": True, "parallel_slot_passes_to_realtime_session": True},
+        {"metadata": {"takes_over_request_slot": True}, "litellm_metadata": {"takes_over_request_slot": True}},
+    ],
+    ids=["plain", "claims-the-slot-in-its-body", "claims-the-slot-in-its-metadata"],
+)
+async def test_only_the_proxys_own_sideband_keeps_the_slot_of_the_request_that_started_it(
+    monkeypatch: pytest.MonkeyPatch,
+    limits: dict[str, int],
+    limited_scope: RateLimitScope,
+    request_fields: dict[str, object],
+) -> None:
+    call: Final = _MeteredCall(monkeypatch, limits, limited_scope)
+
+    assert await call.admit("arealtime_calls") is None
+    assert await call.admit("_arealtime", **request_fields) == 429
+    assert call.slots_held() == 1
+
+    assert await call.start_sideband() is True
+    assert await call.admit("_arealtime", **request_fields) == 429, "a second session rode the sideband's hand-over"
+    assert call.slots_held() == 1
+
+
 @pytest.mark.parametrize(
     ("sideband_joins", "expected_status"), [(True, 201), (False, 503)], ids=["metered", "refused-when-unmetered"]
 )
@@ -2054,14 +2295,21 @@ def test_translation_calls_are_metered_on_a_translation_sideband(
 
 
 def test_realtime_calls_refuse_a_call_the_proxy_could_not_join_to_meter(
-    proxy_app, monkeypatch: pytest.MonkeyPatch, mock_add_litellm_data, mock_pre_call_hook
+    proxy_app,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    mock_add_litellm_data,
+    mock_pre_call_hook,
 ) -> None:
-    from litellm.proxy.realtime_endpoints import endpoints as realtime_endpoints
+    from litellm.proxy import proxy_server
 
-    async def _sideband_does_not_join(**_call: object) -> bool:
-        return False
+    async def _provider_refuses_the_sideband(
+        client: SidebandClientWebSocket, *_args: object, **_kwargs: object
+    ) -> None:
+        await close_after_upstream_handshake_refusal(client, 404)
 
-    monkeypatch.setattr(realtime_endpoints, "_start_realtime_billing_sideband", _sideband_does_not_join)
+    monkeypatch.setattr(proxy_server, "_route_realtime_websocket_session", _provider_refuses_the_sideband)
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
     encrypted_token: Final = encrypt_value_helper(
         _encode_realtime_token_payload(
             ephemeral_key="fake_upstream_epk",
@@ -2083,13 +2331,18 @@ def test_realtime_calls_refuse_a_call_the_proxy_could_not_join_to_meter(
     ):
         mock_logging.pre_call_hook = AsyncMock(side_effect=mock_pre_call_hook)
         mock_logging.post_call_failure_hook = AsyncMock()
-        response: Final = TestClient(proxy_app).post(
-            "/v1/realtime/calls", headers={"Authorization": f"Bearer {encrypted_token}"}, content=b"v=0\r\n"
-        )
+        with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+            response: Final = TestClient(proxy_app).post(
+                "/v1/realtime/calls", headers={"Authorization": f"Bearer {encrypted_token}"}, content=b"v=0\r\n"
+            )
 
     assert response.status_code == 503, response.text
     assert b"v=0" not in response.content, "without the SDP answer the browser cannot start an unmetered call"
     assert "could not join this call to meter it" in response.text
+    assert (
+        "The proxy's sideband could not join rtc_abc on /v1/realtime to meter it: "
+        "Upstream realtime handshake rejected with HTTP 404"
+    ) in [record.getMessage() for record in caplog.records]
 
 
 def _post_realtime_call(proxy_app, mock_add_litellm_data, mock_pre_call_hook, token_payload: str) -> httpx.Response:
@@ -2164,6 +2417,59 @@ def test_a_token_minted_by_a_stored_key_carries_the_key_and_only_what_the_reques
 
     assert _caller_auth_for_token(caller, stored) == {"end_user_id": "customer-7"}
     assert _caller_auth_for_token(caller)["rpm_limit"] == 10, "a caller with no stored key is carried whole"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("minted_by", ["no stored key", "stored key", "stored key holding the owner limits"])
+@pytest.mark.parametrize("owner_cap", [0, 1, 3])
+async def test_a_realtime_token_restores_the_owner_limits_the_caller_was_authenticated_with(
+    monkeypatch: pytest.MonkeyPatch, minted_by: str, owner_cap: int
+) -> None:
+    from litellm.proxy.realtime_endpoints.endpoints import (
+        _caller_auth_for_token,
+        _caller_auth_from_token,
+        _decode_realtime_token_payload,
+    )
+
+    bare_key: Final = UserAPIKeyAuth(token="caller-key-hash", user_id="owner-1", max_parallel_requests=7)
+    caller: Final = bare_key.model_copy(
+        update={"user_max_parallel_requests": owner_cap, "user_rpm_limit": 9, "user_tpm_limit": 100}
+    )
+    stored: Final = caller if minted_by == "stored key holding the owner limits" else bare_key
+    _stored_keys(monkeypatch, {"caller-key-hash": stored})
+
+    token: Final = _encode_realtime_token_payload(
+        ephemeral_key="fake_upstream_epk",
+        model_id="gpt-realtime",
+        user_id="owner-1",
+        team_id=None,
+        expires_at=None,
+        caller_auth=_caller_auth_for_token(caller, None if minted_by == "no stored key" else stored),
+        key=None if minted_by == "no stored key" else "caller-key-hash",
+    )
+    restored: Final = await _caller_auth_from_token(
+        _decode_realtime_token_payload(token), "owner-1", None, Request({"type": "http"})
+    )
+
+    assert restored is not None
+    assert (
+        restored.user_id,
+        restored.user_max_parallel_requests,
+        restored.user_rpm_limit,
+        restored.user_tpm_limit,
+        restored.max_parallel_requests,
+    ) == ("owner-1", owner_cap, 9, 100, 7)
+    assert "user_max_parallel_requests" not in restored.model_dump(), "the owner cap stays out of the stored key"
+
+
+def test_a_realtime_token_carries_no_owner_cap_for_a_caller_without_one() -> None:
+    from litellm.proxy.realtime_endpoints.endpoints import _caller_auth_for_token
+
+    stored: Final = UserAPIKeyAuth(token="caller-key-hash", user_id="owner-1")
+    caller: Final = stored.model_copy(update={"user_rpm_limit": 9})
+
+    assert _caller_auth_for_token(caller, stored) == {"user_rpm_limit": 9}
+    assert "user_max_parallel_requests" not in _caller_auth_for_token(caller)
 
 
 class _UnreachableDatabase:
@@ -2443,12 +2749,65 @@ def test_a_guardrails_retry_after_reaches_the_realtime_client(
     monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging)
     proxy_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_id="test-user")
     try:
-        response = TestClient(proxy_app, raise_server_exceptions=False).post(
-            route, **request_kwargs()
-        )
+        response = TestClient(proxy_app, raise_server_exceptions=False).post(route, **request_kwargs())
     finally:
         proxy_app.dependency_overrides.pop(user_api_key_auth, None)
 
     assert response.status_code == 429
     assert response.headers.get("retry-after") == "3"
     assert "authorization" not in response.headers
+
+
+@pytest.mark.parametrize(
+    ("path", "call_type"),
+    [
+        ("/v1/realtime/client_secrets", "acreate_realtime_client_secret"),
+        ("/v1/realtime/translations/client_secrets", "acreate_realtime_translation_client_secret"),
+        ("/v1/realtime/transcription_sessions", "acreate_realtime_transcription_session"),
+    ],
+)
+def test_a_malformed_realtime_session_request_logs_the_realtime_call_type(
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+    path: str,
+    call_type: str,
+) -> None:
+    response: Final = admin_proxy_client.post(path, json={"model": 123})
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", call_type)
+
+
+@pytest.mark.parametrize(
+    ("path", "session_type", "call_type"),
+    [
+        ("/v1/realtime/calls", "realtime", "arealtime_calls"),
+        ("/v1/realtime/translations/calls", "translation", "arealtime_translation_calls"),
+    ],
+)
+def test_a_rejected_realtime_call_logs_the_realtime_call_type(
+    failed_spend_row: Callable[[], tuple[str, str]],
+    proxy_app: FastAPI,
+    path: str,
+    session_type: str,
+    call_type: str,
+) -> None:
+    token: Final = encrypt_value_helper(
+        _encode_realtime_token_payload(
+            ephemeral_key="fake_upstream_epk",
+            model_id="tts-1",
+            user_id=None,
+            team_id=None,
+            expires_at=int(time.time()) + 3600,
+            session_type=session_type,
+        )
+    )
+
+    response: Final = TestClient(proxy_app, raise_server_exceptions=False).post(
+        path,
+        headers={"Authorization": f"Bearer {token}"},
+        content=b"v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=-\r\n",
+    )
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", call_type)

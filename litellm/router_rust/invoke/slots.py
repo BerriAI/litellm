@@ -1,8 +1,8 @@
 """
 A deployment's ``max_parallel_requests`` slot on the Rust router core (``_deployment_slot`` and
 ``_get_client(client_type="max_parallel_requests")``): the attempt holds one of the deployment's
-slots around its provider call, an open chat stream keeps it until the stream is exhausted, closed,
-or falls back, and a streamed speech response keeps it until its audio ends. A caller arriving while
+slots around its provider call. Chat, text completion, and Responses streams keep it until they end,
+close, or fall back. A streamed speech response keeps it until its audio ends. A caller arriving while
 every slot is taken gets a 429, which the core records as that attempt's failure.
 
 The limit object is the one the Python router caches (``MaxParallelRequestsLimit``), kept in the
@@ -21,6 +21,7 @@ from litellm.router_rust.invoke.shaping import ROUTER_CLIENTS_TARGET, as_dict
 
 if TYPE_CHECKING:
     from litellm.router_rust.invoke.endpoints import EndpointCore, Plan
+    from litellm.router_utils.client_initalization_utils import MaxParallelRequestsLimit
 
 # The attempt helpers that run inside `_deployment_slot` (`_acompletion` holds the same slot
 # itself). Sync helpers, rerank, moderation and the search helper hold none.
@@ -41,12 +42,11 @@ _SLOTTED_KINDS: Final = frozenset(
 )
 
 
-@with_service_target(ROUTER_CLIENTS_TARGET)
-def max_parallel_requests_limit(
+def _slot_counter(
     core: "EndpointCore", deployment: Mapping[str, object], kwargs: Mapping[str, object]
-) -> object:
-    """`_get_client(client_type="max_parallel_requests")`: the cached limit, built on first use
-    (`InitalizeCachedClient.set_max_parallel_requests_client`)."""
+) -> "MaxParallelRequestsLimit | None":
+    """The deployment's cached counter, following its current setting. A deployment whose limit was
+    removed keeps its counter with no limit, so a limit set again still counts the requests running."""
     from litellm.litellm_core_utils.core_helpers import get_parent_otel_span_from_kwargs
     from litellm.router_utils.client_initalization_utils import MaxParallelRequestsLimit
     from litellm.utils import calculate_max_parallel_requests
@@ -55,9 +55,6 @@ def max_parallel_requests_limit(
     key: Final = f"{model_id}_max_parallel_requests_client"
     span: Final = get_parent_otel_span_from_kwargs(dict(kwargs))
     cache: Final = core.routing_cache
-    cached: Final[object] = cache.get_cache(key=key, local_only=True, parent_otel_span=span)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportArgumentType]  # the cache holds untyped values
-    if cached is not None:
-        return cached  # pyright: ignore[reportUnknownVariableType]  # the cache holds untyped values
     params: Final = as_dict(deployment.get("litellm_params"))
     calculated: Final = calculate_max_parallel_requests(
         rpm=params.get("rpm"),  # pyright: ignore[reportArgumentType]  # the configured value, as the Python router reads it
@@ -65,32 +62,52 @@ def max_parallel_requests_limit(
         tpm=params.get("tpm"),  # pyright: ignore[reportArgumentType]  # same
         default_max_parallel_requests=core.endpoints.default_max_parallel_requests,  # pyright: ignore[reportArgumentType]  # the setting as given, as the Python router passes it
     )
-    if calculated:
-        cache.set_cache(  # pyright: ignore[reportUnknownMemberType]  # the routing cache
-            key=key,
-            value=MaxParallelRequestsLimit(
-                max_parallel_requests=calculated,
-                model_id=str(model_id),
-                model_group=str(deployment.get("model_name", "")),
-            ),
-            local_only=True,
-        )
-    return cache.get_cache(key=key, local_only=True, parent_otel_span=span)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportArgumentType]  # see above
+    model_group: Final = str(deployment.get("model_name", ""))
+    cached: Final[object] = cache.get_cache(key=key, local_only=True, parent_otel_span=span)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportArgumentType]  # the cache holds untyped values
+    if isinstance(cached, MaxParallelRequestsLimit):
+        cached.max_parallel_requests = calculated or None
+        cached.model_group = model_group
+        return cached
+    if not calculated:
+        return None
+    limit: Final = MaxParallelRequestsLimit(
+        max_parallel_requests=calculated, model_id=str(model_id), model_group=model_group
+    )
+    cache.set_cache(key=key, value=limit, local_only=True)  # pyright: ignore[reportUnknownMemberType]  # the routing cache
+    return limit
+
+
+@with_service_target(ROUTER_CLIENTS_TARGET)
+def max_parallel_requests_limit(
+    core: "EndpointCore", deployment: Mapping[str, object], kwargs: Mapping[str, object]
+) -> object:
+    """`_get_client(client_type="max_parallel_requests")`: the cached limit, built on first use
+    (`InitalizeCachedClient.set_max_parallel_requests_client`), or None for a deployment without one."""
+    counter: Final = _slot_counter(core, deployment, kwargs)
+    return None if counter is None or counter.max_parallel_requests is None else counter
+
+
+@with_service_target(ROUTER_CLIENTS_TARGET)
+def _current_slot_counter(
+    core: "EndpointCore", deployment: Mapping[str, object], kwargs: Mapping[str, object]
+) -> "MaxParallelRequestsLimit | None":
+    """The counter under the deployment's settings as the registry holds them now, since an attempt
+    can reach its slot after the deployment it selected was updated."""
+    model_id: Final = as_dict(deployment.get("model_info")).get("id")
+    current: Final = core.registry().deployment_dict(model_id) if isinstance(model_id, str) else None
+    return _slot_counter(core, deployment if current is None else current, kwargs)
 
 
 def enter_deployment_slot(
     core: "EndpointCore", plan: "Plan", deployment: Mapping[str, object], kwargs: Mapping[str, object]
-) -> contextlib.ExitStack:
-    """The attempt's slot, entered (a full deployment raises its 429 here); an empty stack when
-    the plan's helper holds none or the deployment has no limit."""
-    from litellm.router_utils.client_initalization_utils import MaxParallelRequestsLimit
-
-    slot: Final = contextlib.ExitStack()
+) -> contextlib.AbstractContextManager[contextlib.ExitStack | None]:
     if plan.sync or plan.kind not in _SLOTTED_KINDS:
-        return slot
-    limit: Final = max_parallel_requests_limit(core, deployment, kwargs)
-    if isinstance(limit, MaxParallelRequestsLimit):
-        slot.enter_context(limit)
+        return contextlib.nullcontext()
+    counter: Final = _current_slot_counter(core, deployment, kwargs)
+    if counter is None:
+        return contextlib.nullcontext()
+    slot: Final = contextlib.ExitStack()
+    slot.enter_context(counter)
     return slot
 
 
@@ -98,12 +115,10 @@ def deployment_slot(
     core: "EndpointCore", deployment: Mapping[str, object], kwargs: Mapping[str, object]
 ) -> contextlib.ExitStack:
     """`_deployment_slot` outside a plan's attempt (a file created on every deployment)."""
-    from litellm.router_utils.client_initalization_utils import MaxParallelRequestsLimit
-
     slot: Final = contextlib.ExitStack()
-    limit: Final = max_parallel_requests_limit(core, deployment, kwargs)
-    if isinstance(limit, MaxParallelRequestsLimit):
-        slot.enter_context(limit)
+    counter: Final = _current_slot_counter(core, deployment, kwargs)
+    if counter is not None:
+        slot.enter_context(counter)
     return slot
 
 

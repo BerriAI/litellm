@@ -13,7 +13,7 @@ from litellm.proxy.common_utils.customer_usage import (
     customer_usage_key_fields,
     customer_usage_requested,
 )
-from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth
+from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, CustomerHierarchyIds
 from litellm.types.utils import StandardLoggingPayload
 
 
@@ -118,6 +118,29 @@ def failed_request_customer_attribution(row_kwargs: object) -> Mapping[str, obje
         },
     }
     return request_customer_attribution(buckets, {**buckets["metadata"], **buckets["litellm_metadata"]})
+
+
+def charged_customer_hierarchy(
+    row_kwargs: object, hierarchy: CustomerHierarchyIds | None
+) -> CustomerHierarchyIds | None:
+    """The customer rows a request's spend is charged to: the hierarchy auth stamped, else the customer usage
+    attribution of the key or the request, kept on the app the request was authenticated as."""
+    if hierarchy is not None and hierarchy.customer_org_id is not None:
+        return hierarchy
+    serialized: Final = failed_request_customer_attribution(row_kwargs).get(CUSTOMER_USAGE_METADATA_KEY)
+    if not isinstance(serialized, str):
+        return hierarchy
+    try:
+        attribution: Final = CustomerUsageAttribution.model_validate_json(serialized)
+    except ValidationError:
+        return hierarchy
+    return CustomerHierarchyIds(
+        customer_org_id=attribution.customer_org_id,
+        customer_team_id=attribution.customer_team_id,
+        customer_member_id=attribution.customer_member_id,
+        app_id=hierarchy.app_id if hierarchy is not None else None,
+        app_group_id=hierarchy.app_group_id if hierarchy is not None else None,
+    )
 
 
 def key_customer_cost_margin(valid_token: object, hierarchy: CustomerHierarchyAuth | None) -> float | None:

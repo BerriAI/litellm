@@ -6,6 +6,7 @@ import {
   cacheHitRatio,
   netCacheSavingsRate,
   positiveCacheSavingsRate,
+  uncachedPromptRatio,
   uncachedPromptTokens,
 } from "@/components/UsagePage/cacheMetrics";
 import { ToolSpendDailyEntry, ToolSpendEntry } from "@/components/networking";
@@ -47,7 +48,11 @@ export interface CacheLeakageRow {
   id: string;
   label: string;
   sublabel: string | null;
+  promptTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
   uncachedPromptTokens: number;
+  uncachedPromptRatio: number;
   cacheHitRatio: number;
   potentialSavings: number | null;
 }
@@ -142,7 +147,11 @@ const toLeakageRow = (
     id,
     label: dimension === "model" ? id : a.alias ?? `${id.slice(0, 8)}...`,
     sublabel: dimension === "model" ? null : a.teamId,
+    promptTokens: a.promptTokens,
+    cacheReadTokens: a.cacheReadTokens,
+    cacheWriteTokens: a.cacheCreationTokens,
     uncachedPromptTokens: uncachedTokens,
+    uncachedPromptRatio: uncachedPromptRatio(a.promptTokens, a.cacheReadTokens, a.cacheCreationTokens),
     cacheHitRatio: cacheHitRatio(a.promptTokens, a.cacheReadTokens),
     potentialSavings: rate != null ? uncachedTokens * rate : null,
   };

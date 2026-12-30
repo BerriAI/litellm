@@ -57,7 +57,6 @@ fn error_text(document: Value) -> Vec<String> {
 
 #[rstest]
 #[case::decisions("decisions", Mode::Decisions)]
-#[case::legacy_evaluation("evaluation", Mode::Evaluation)]
 #[case::three_d_generation("3d_generation", Mode::ThreeDGeneration)]
 fn parses_modes(#[case] mode: &str, #[case] expected: Mode) {
     let catalog = catalog(json!({"Test": {"litellm_provider": "test", "mode": mode}}));
@@ -577,4 +576,59 @@ fn the_bundled_catalog_serves_the_registry_like_a_full_parse() {
         bundled.fallback_rules().map(<[_]>::len),
         full.fallback_rules().map(<[_]>::len)
     );
+}
+
+#[rstest]
+fn the_converse_sampling_flag_is_read_from_its_flat_field() {
+    let document = json!({
+        "fallback_generalizations": {"rules": [{"name": "family", "pattern": "^new-", "model_info": {}}]},
+        "Test": {"litellm_provider": "bedrock_converse", "bedrock_converse_supports_sampling_params": false}
+    });
+    let problems: Vec<String> = Catalog::problems(document.to_string().as_bytes())
+        .iter()
+        .map(report)
+        .collect();
+    assert!(problems.is_empty(), "{problems:#?}");
+    let catalog = catalog(document);
+    let model = Model::from_fields(catalog.lookup("Test").unwrap().entry.fields()).unwrap();
+    assert_eq!(
+        model.attributes.bedrock_converse_supports_sampling_params,
+        Some(false)
+    );
+}
+
+#[rstest]
+fn the_converse_sampling_flag_inside_bedrock_provider_config_is_refused() {
+    let document = json!({
+        "fallback_generalizations": {"rules": [{"name": "family", "pattern": "^new-", "model_info": {}}]},
+        "Test": {
+            "litellm_provider": "bedrock_converse",
+            "bedrock_provider_config": {"converse_supports_sampling_params": false}
+        }
+    });
+    let problems: Vec<String> = Catalog::problems(document.to_string().as_bytes())
+        .iter()
+        .map(report)
+        .collect();
+    assert_eq!(problems.len(), 1, "{problems:#?}");
+    assert!(
+        problems[0].contains("unknown field `converse_supports_sampling_params`"),
+        "{problems:#?}"
+    );
+}
+
+#[rstest]
+#[case::string(json!("false"))]
+#[case::number(json!(0))]
+fn a_converse_sampling_flag_that_is_not_a_boolean_is_refused(#[case] value: Value) {
+    let document = json!({
+        "fallback_generalizations": {"rules": [{"name": "family", "pattern": "^new-", "model_info": {}}]},
+        "Test": {"litellm_provider": "bedrock_converse", "bedrock_converse_supports_sampling_params": value}
+    });
+    let problems: Vec<String> = Catalog::problems(document.to_string().as_bytes())
+        .iter()
+        .map(report)
+        .collect();
+    assert_eq!(problems.len(), 1, "{problems:#?}");
+    assert!(problems[0].contains("expected a boolean"), "{problems:#?}");
 }

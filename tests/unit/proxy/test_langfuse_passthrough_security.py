@@ -7,7 +7,7 @@ import pytest
 from fastapi import HTTPException, Request, Response
 
 import litellm
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.vertex_ai_endpoints import langfuse_endpoints
 from litellm.proxy.vertex_ai_endpoints.langfuse_endpoints import (
     _build_langfuse_proxy_target,
@@ -272,3 +272,59 @@ async def test_langfuse_route_refuses_a_config_team_whose_settings_were_ignored(
         await _langfuse_upstream_authorization(monkeypatch, {})
 
     assert exc.value.status_code == 400
+
+
+def _request_with_authorization(authorization: str | None) -> Request:
+    headers: Final = [] if authorization is None else [(b"authorization", authorization.encode())]
+    return Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/langfuse/api/public/projects",
+            "headers": headers,
+            "query_string": b"",
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "authorization",
+    [
+        pytest.param(None, id="no-header"),
+        pytest.param("Basic ", id="empty-credentials"),
+        pytest.param("Basic not-base64!", id="not-base64"),
+        pytest.param("Basic //4=", id="not-utf8"),
+        pytest.param("Basic " + base64.b64encode(b"no-separator").decode(), id="no-colon"),
+        pytest.param("Bearer proxy-virtual-key", id="bearer-scheme"),
+    ],
+)
+async def test_langfuse_route_rejects_unusable_basic_credentials_before_authenticating(monkeypatch, authorization):
+    authenticate: Final = AsyncMock(return_value=UserAPIKeyAuth())
+    monkeypatch.setattr(langfuse_endpoints, "user_api_key_auth", authenticate)
+
+    with pytest.raises(ProxyException) as exc:
+        await langfuse_proxy_route(
+            endpoint="api/public/projects",
+            request=_request_with_authorization(authorization),
+            fastapi_response=Response(),
+        )
+
+    assert str(exc.value.code) == "401", exc.value.message
+    authenticate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_langfuse_route_still_authenticates_the_secret_when_text_follows_a_second_colon(monkeypatch):
+    authenticate: Final = AsyncMock(side_effect=HTTPException(status_code=401))
+    monkeypatch.setattr(langfuse_endpoints, "user_api_key_auth", authenticate)
+    credentials: Final = base64.b64encode(b"any-public:virtual-key:extra").decode()
+
+    with pytest.raises(HTTPException):
+        await langfuse_proxy_route(
+            endpoint="api/public/projects",
+            request=_request_with_authorization(f"Basic {credentials}"),
+            fastapi_response=Response(),
+        )
+
+    assert authenticate.call_args.kwargs["api_key"] == "Bearer virtual-key"

@@ -11,11 +11,11 @@ class ModelInfoMetadata(TypedDict):
 
 
 class ModelInfoResponse(TypedDict):
-    """OpenAI-compatible model object. `mode`, `max_input_tokens`,
-    `max_output_tokens`, and reasoning metadata (`supports_reasoning`,
-    `reasoning_effort_levels`, `default_reasoning_effort`) are attached when
-    the cost map or deployment config knows them; `metadata` is present only
-    with include_metadata=true.
+    """OpenAI-compatible model object. `mode`, `supported_endpoints`,
+    `max_input_tokens`, `max_output_tokens`, and reasoning metadata
+    (`supports_reasoning`, `reasoning_effort_levels`,
+    `default_reasoning_effort`) are attached when the cost map or deployment
+    config knows them; `metadata` is present only with include_metadata=true.
     """
 
     id: str
@@ -23,6 +23,7 @@ class ModelInfoResponse(TypedDict):
     created: int
     owned_by: str
     mode: NotRequired[str]
+    supported_endpoints: NotRequired[ReadOnly[tuple[str, ...]]]
     max_input_tokens: NotRequired[int]
     max_output_tokens: NotRequired[int]
     supports_reasoning: ReadOnly[NotRequired[bool]]

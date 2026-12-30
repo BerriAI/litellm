@@ -6,8 +6,9 @@ import { useState } from "react";
 import type { ResourceListPage } from "@/app/(dashboard)/hooks/common/useResourceList";
 import type { Plugin } from "@/components/claude_code_plugins/types";
 import { apiClient, getPublicModelHubInfo, getUiConfig } from "@/components/networking";
-import type { ModelGroupInfo } from "@/components/PublicModelHubTableColumns";
+import type { AgentCard, MCPServerData, ModelGroupInfo } from "@/components/PublicModelHubTableColumns";
 
+import type { HubTab } from "./useHubUrlState";
 import { usePublicModelHubFacets } from "./usePublicModelHubFacets";
 import { PUBLIC_MODEL_HUB_PAGE_SIZE, PUBLIC_MODEL_HUB_PATH, usePublicModelHubList } from "./usePublicModelHubList";
 
@@ -25,7 +26,24 @@ const UI_CONFIG_QUERY = {
   retry: false,
 };
 
-export function useHubData() {
+function agentRows(cards: AgentCard[]) {
+  if (!Array.isArray(cards)) return [];
+  return cards.map((agent) => {
+    const catalogId = agent.url.slice(agent.url.lastIndexOf("/") + 1);
+    return { ...agent, catalogId, name: agent.name?.trim() ? agent.name : catalogId };
+  });
+}
+
+function mcpRows(servers: MCPServerData[]) {
+  if (!Array.isArray(servers)) return [];
+  return servers.map((server) => ({
+    ...server,
+    catalogId: server.server_id,
+    description: typeof server.mcp_info?.description === "string" ? server.mcp_info.description : undefined,
+  }));
+}
+
+export function useHubData(activeCatalog?: HubTab) {
   const config = useQuery(UI_CONFIG_QUERY);
   const ready = config.isSuccess || config.isError;
 
@@ -33,6 +51,16 @@ export function useHubData() {
     queryKey: ["publicAiHub", "info"],
     queryFn: () => getPublicModelHubInfo(),
     enabled: ready,
+  });
+  const agents = useQuery({
+    queryKey: ["publicAiHub", "agents"],
+    queryFn: ({ signal }) => apiClient.get<AgentCard[]>("/public/agent_hub", { signal }).then(agentRows),
+    enabled: ready && activeCatalog === "agents",
+  });
+  const mcp = useQuery({
+    queryKey: ["publicAiHub", "mcp"],
+    queryFn: ({ signal }) => apiClient.get<MCPServerData[]>("/public/mcp_hub", { signal }).then(mcpRows),
+    enabled: ready && activeCatalog === "mcp",
   });
   const skills = useQuery<Plugin[]>({
     queryKey: ["publicAiHub", "skills"],
@@ -49,7 +77,7 @@ export function useHubData() {
   const settledTotal = !listLoading && !models.hasActiveQuery && !models.error ? models.rowCount : modelTotal;
   if (settledTotal !== modelTotal) setModelTotal(settledTotal);
 
-  return { info, skills, models, facets, modelTotal: settledTotal };
+  return { info, agents, mcp, skills, models, facets, modelTotal: settledTotal };
 }
 
 export type HubData = ReturnType<typeof useHubData>;
