@@ -157,6 +157,10 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     messages_have_user_turn,
     messages_without_pdf_file_parts,
 )
+from litellm.litellm_core_utils.prompt_templates.tool_call_json_repair import (
+    members_received_whole,
+    parse_tool_call_arguments,
+)
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
 from litellm.litellm_core_utils.reasoning_effort_capability import (
     RequestedReasoningEffort,
@@ -4900,32 +4904,86 @@ class _ResponsesBridgeParams:
     bridges_bedrock: bool
 
 
-async def _resent_without_param_bedrock_responses_rejected(
-    pending: Awaitable[_DispatchedAnswer],
-    bridge: Callable[[Mapping[str, object]], Awaitable[_DispatchedAnswer] | _DispatchedAnswer],
-    optional_params: Mapping[str, object],
-    model: str,
-    drop_params: bool,
-) -> _DispatchedAnswer:
-    def without_rejected_param(error: Exception) -> Mapping[str, object] | None:
-        return without_param_bedrock_responses_rejected(error, optional_params, drop_params=drop_params)
-
+def _whole_arguments(tool_call: ChatCompletionMessageToolCall) -> str:
+    arguments: Final = tool_call.function.arguments
     try:
-        with resent_on(lambda error: without_rejected_param(error) is not None):
-            return await pending
-    except Exception as error:
-        narrowed: Final = without_rejected_param(error)
-        if narrowed is None:
-            raise
+        parse_tool_call_arguments(arguments, tool_name=tool_call.function.name)
+    except ValueError:
+        return json.dumps(members_received_whole(arguments))
+    return arguments
+
+
+def _with_whole_arguments_of_cut_off_tool_calls(answer: _DispatchedAnswer) -> _DispatchedAnswer:
+    """Converse answered a tool call the output token limit cut off with the arguments that arrived whole, while
+    bedrock-runtime's Responses API returns the cut-off JSON, which the /v1/messages adapter cannot parse."""
+    if not isinstance(answer, ModelResponse):
+        return answer
+    for choice in answer.choices:
+        if not isinstance(choice, Choices) or choice.finish_reason != "length":
+            continue
+        for tool_call in choice.message.tool_calls or ():
+            tool_call.function.arguments = _whole_arguments(tool_call)
+    return answer
+
+
+_Bridge: TypeAlias = Callable[[Mapping[str, object]], Awaitable[_DispatchedAnswer] | _DispatchedAnswer]
+
+
+def _narrowed_after_bedrock_responses_rejection(
+    error: Exception, optional_params: Mapping[str, object], model: str, drop_params: bool
+) -> Mapping[str, object] | None:
+    narrowed: Final = without_param_bedrock_responses_rejected(error, optional_params, drop_params=drop_params)
+    if narrowed is not None:
         verbose_logger.warning(
             "Bedrock's Responses API rejected %s for %s. Retrying without it.",
             "service_tier" if narrowed.keys() != optional_params.keys() else "the strict tool schemas",
             model,
         )
-    resent: Final = bridge(narrowed)
-    if not isinstance(resent, Awaitable):
-        return resent
-    return await _resent_without_param_bedrock_responses_rejected(resent, bridge, narrowed, model, drop_params)
+    return narrowed
+
+
+async def _awaited_without_param_bedrock_responses_rejected(
+    pending: Awaitable[_DispatchedAnswer],
+    bridge: _Bridge,
+    optional_params: Mapping[str, object],
+    model: str,
+    drop_params: bool,
+) -> _DispatchedAnswer:
+    try:
+        with resent_on(
+            lambda error: (
+                without_param_bedrock_responses_rejected(error, optional_params, drop_params=drop_params) is not None
+            )
+        ):
+            return _with_whole_arguments_of_cut_off_tool_calls(await pending)
+    except Exception as error:
+        narrowed: Final = _narrowed_after_bedrock_responses_rejection(error, optional_params, model, drop_params)
+        if narrowed is None:
+            raise
+    resent: Final = _bridged_without_param_bedrock_responses_rejected(bridge, narrowed, model, drop_params)
+    return await resent if isinstance(resent, Awaitable) else resent
+
+
+def _bridged_without_param_bedrock_responses_rejected(
+    bridge: _Bridge, optional_params: Mapping[str, object], model: str, drop_params: bool
+) -> Awaitable[_DispatchedAnswer] | _DispatchedAnswer:
+    """Converse answered a strict tool schema OpenAI rejects, and a service tier the model lacks under drop_params,
+    so the bridged request is sent again without the parameter bedrock-runtime's Responses API rejected."""
+    try:
+        with resent_on(
+            lambda error: (
+                without_param_bedrock_responses_rejected(error, optional_params, drop_params=drop_params) is not None
+            )
+        ):
+            attempt: Final = bridge(optional_params)
+    except Exception as error:
+        narrowed: Final = _narrowed_after_bedrock_responses_rejection(error, optional_params, model, drop_params)
+        if narrowed is None:
+            raise
+        return _bridged_without_param_bedrock_responses_rejected(bridge, narrowed, model, drop_params)
+    if isinstance(attempt, Awaitable):
+        return _awaited_without_param_bedrock_responses_rejected(attempt, bridge, optional_params, model, drop_params)
+    return _with_whole_arguments_of_cut_off_tool_calls(attempt)
 
 
 def _responses_bridge_request_params(
@@ -6038,17 +6096,15 @@ def completion(
                     ),
                 )
 
-            first_attempt: Final = bridge(responses_bridge_params.optional_params)
             bridged: Final = (
-                _resent_without_param_bedrock_responses_rejected(
-                    first_attempt,
+                _bridged_without_param_bedrock_responses_rejected(
                     bridge,
                     responses_bridge_params.optional_params,
                     model,
                     drops_unsupported_params(bridge_litellm_params.get("drop_params")),
                 )
-                if responses_bridge_params.bridges_bedrock and isinstance(first_attempt, Awaitable)
-                else first_attempt
+                if responses_bridge_params.bridges_bedrock
+                else bridge(responses_bridge_params.optional_params)
             )
             return _replayed_as_stream(  # pyright: ignore[reportReturnType]  # bridge returns a coroutine on the acompletion path; awaited by the async caller
                 bridged, replay_as_stream

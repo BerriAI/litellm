@@ -3447,3 +3447,103 @@ async def test_bridged_tools_with_reasoning_surface_a_rejection_no_dropped_param
         await _bridged_weather_call(client, tools=tools, drop_params=True)
 
     assert len(requests) == 1
+
+
+_CUT_OFF_REPORT_CALL: Final = {
+    "type": "function_call",
+    "id": "fc_0",
+    "call_id": "call_0",
+    "name": "get_weather",
+    "arguments": '{"city":"Paris","unit":"cel',
+    "status": "incomplete",
+}
+
+
+async def test_bridged_messages_turn_cut_off_by_the_token_limit_keeps_the_arguments_that_arrived_whole(
+    local_cost_map, fake_aws_env
+):
+    requests, client = _async_recording_client(
+        json={
+            **RESPONSES_TOOL_CALL_JSON,
+            "model": "us.openai.gpt-5.6-sol",
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [_CUT_OFF_REPORT_CALL],
+        }
+    )
+
+    response = await litellm.anthropic.messages.acreate(
+        model="bedrock/us.openai.gpt-5.6-sol",
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        max_tokens=40,
+        tools=[_MESSAGES_WEATHER_TOOL],
+        thinking={"type": "enabled", "budget_tokens": 2000},
+        client=client,
+    )
+
+    assert len(requests) == 1
+    assert response["stop_reason"] == "max_tokens"
+    assert [(block["name"], block["input"]) for block in response["content"] if block["type"] == "tool_use"] == [
+        ("get_weather", {"city": "Paris"})
+    ]
+
+
+def _sync_responses_client_rejecting(rejects, error):
+    requests: Final[list[httpx.Request]] = []
+
+    def handle(request):
+        requests.append(request)
+        if rejects(json.loads(request.content)):
+            return httpx.Response(400, json={"error": {"type": "invalid_request_error", "param": None, **error}})
+        return httpx.Response(200, json={**RESPONSES_TOOL_CALL_JSON, "model": "global.openai.gpt-6-sol"})
+
+    return requests, HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handle)))
+
+
+@pytest.mark.parametrize(
+    ("rejects", "error", "params"),
+    [
+        (lambda body: "service_tier" in body, _unsupported_tier("flex"), {"service_tier": "flex", "drop_params": True}),
+        (
+            lambda body: any(tool.get("strict") for tool in body["tools"]),
+            _INVALID_STRICT_SCHEMA,
+            {"tools": [STRICT_WEATHER_TOOL]},
+        ),
+    ],
+    ids=["service_tier_the_model_lacks", "schema_strict_mode_refuses"],
+)
+def test_sync_bridged_tools_with_reasoning_are_sent_again_without_the_rejected_param(
+    local_cost_map, fake_aws_env, rejects, error, params
+):
+    requests, client = _sync_responses_client_rejecting(rejects, error)
+
+    response = litellm.completion(
+        model="bedrock/global.openai.gpt-6-sol",
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        reasoning_effort="low",
+        client=client,
+        **{"tools": [GET_WEATHER_TOOL], **params},
+    )
+
+    assert response.choices[0].message.tool_calls[0].function.arguments == '{"city": "Paris"}'
+    assert [rejects(json.loads(request.content)) for request in requests] == [True, False]
+
+
+def test_sync_bridged_tools_with_reasoning_keep_a_rejected_service_tier_without_drop_params(
+    local_cost_map, fake_aws_env
+):
+    requests, client = _sync_responses_client_rejecting(
+        lambda body: "service_tier" in body, _unsupported_tier("flex")
+    )
+
+    with pytest.raises(litellm.BadRequestError, match="'flex' is not supported"):
+        litellm.completion(
+            model="bedrock/global.openai.gpt-6-sol",
+            messages=[{"role": "user", "content": "weather in Paris"}],
+            reasoning_effort="low",
+            tools=[GET_WEATHER_TOOL],
+            service_tier="flex",
+            client=client,
+        )
+
+    assert len(requests) == 1
