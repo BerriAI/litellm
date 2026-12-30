@@ -51,6 +51,7 @@ ROUTES_WITH_TOOLS: Final = frozenset(
 TOOL_FIELDS: Final = frozenset({"tools", "tool_choice", "parallel_tool_calls", "toolConfig", "tool_config"})
 _TOOLS: Final = TypeAdapter(list[object])
 _FIELD_LIST: Final = TypeAdapter(list[object], config=ConfigDict(strict=True))
+_FIELD_TUPLE: Final = TypeAdapter(tuple[object, ...], config=ConfigDict(strict=True))
 _JSON_OBJECT: Final = TypeAdapter(Json[dict[str, object]])
 
 
@@ -276,8 +277,9 @@ class MalformedField:
 
 
 def _field_names(value: object) -> frozenset[str]:
+    adapter: Final = _FIELD_TUPLE if isinstance(value, tuple) else _FIELD_LIST
     try:
-        return frozenset(name for name in _FIELD_LIST.validate_python(value) if isinstance(name, str))
+        return frozenset(name for name in adapter.validate_python(value) if isinstance(name, str))
     except ValidationError:
         return frozenset()
 

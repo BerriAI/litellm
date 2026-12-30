@@ -27,7 +27,7 @@ Tests cover (consolidating PRs #23706 and #22727):
 
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Final
 from unittest.mock import MagicMock, patch
 
@@ -374,11 +374,14 @@ def test_claude_toolsets_a_chat_route_cannot_send_answer_400_naming_each_toolset
     )
 
 
-def test_claude_toolsets_are_left_for_additional_drop_params_that_drop_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("dropped", [["tools", "tool_choice"], ("tools", "tool_choice")], ids=["list", "tuple"])
+def test_claude_toolsets_are_left_for_additional_drop_params_that_drop_tools(
+    monkeypatch: pytest.MonkeyPatch, dropped: Sequence[str]
+) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
 
     completion_kwargs, _ = _call_prepare(
-        extra_kwargs={"custom_llm_provider": "gemini", "additional_drop_params": ["tools", "tool_choice"]},
+        extra_kwargs={"custom_llm_provider": "gemini", "additional_drop_params": dropped},
         model="gemini-3.8-flash",
         tools=[_COMPUTER_TOOLSET, _WEATHER_TOOL],
     )
@@ -410,6 +413,11 @@ _NOVA_BASE_MODEL: Final = {"base_model": "us.amazon.nova-2-lite-v1:0"}
             "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent",
             {"base_model": "claude-opus-4-1"},
         ),
+        ("converse_like/us.anthropic.claude-sonnet-5-5", {}),
+        (
+            "converse_like/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent",
+            _CLAUDE_BASE_MODEL,
+        ),
     ],
     ids=[
         "converse-application-profile",
@@ -423,6 +431,8 @@ _NOVA_BASE_MODEL: Final = {"base_model": "us.amazon.nova-2-lite-v1:0"}
         "region-path-application-profile-of-claude",
         "region-path-provisioned-throughput",
         "application-profile-with-unlisted-claude-base-model",
+        "converse-like-claude",
+        "converse-like-application-profile-of-claude",
     ],
 )
 def test_claude_toolsets_reach_a_bedrock_arn_that_may_serve_claude(

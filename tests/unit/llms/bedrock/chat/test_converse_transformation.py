@@ -8231,6 +8231,31 @@ def test_unforced_json_tool_keeps_the_schema_description_on_a_non_claude_model(s
     assert [tool["toolSpec"]["description"] for tool in request["toolConfig"]["tools"]] == ["The capital of a country"]
 
 
+@pytest.mark.parametrize(
+    "model",
+    ["bedrock/converse/us.anthropic.claude-sonnet-5-5", "bedrock/converse_like/us.anthropic.claude-sonnet-5-5"],
+    ids=["converse", "converse-like"],
+)
+def test_forced_tool_choice_answers_400_on_a_claude_model_that_cannot_force_tool_use(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    write_cost_map_field(monkeypatch, "us.anthropic.claude-sonnet-5-5", "supports_forced_tool_use", False)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="does not support forced tool use"):
+        litellm.completion(
+            model=model,
+            api_base="https://bedrock-runtime.us-east-1.amazonaws.com/model/us.anthropic.claude-sonnet-5-5/converse",
+            messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+            tools=[_FUNCTION_WEATHER_TOOL],
+            tool_choice="required",
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+            aws_region_name="us-east-1",
+            client=HTTPHandler(),
+        )
+
+
 _FORCED_JSON_TOOL_CHOICE: Final = {"tool": {"name": "json_tool_call"}}
 
 

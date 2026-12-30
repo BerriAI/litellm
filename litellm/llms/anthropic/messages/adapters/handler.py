@@ -181,7 +181,7 @@ def carries_claude_toolsets(
     route_model: Final = model.removeprefix("bedrock/")
     return (
         target_provider == "bedrock"
-        and BedrockModelInfo.get_bedrock_route(route_model) == "converse"
+        and BedrockModelInfo.get_bedrock_route(route_model) in ("converse", "converse_like")
         and bedrock_deployment_may_serve_claude(
             route_model, None if deployment_model_info is None else deployment_model_info.get("base_model")
         )

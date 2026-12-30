@@ -1598,13 +1598,13 @@ class AmazonConverseConfig(BaseConfig):
                     status_code=400,
                 )
         elif tool_choice == "required":
-            if AnthropicModelInfo.forced_tool_use_downgraded(model, drop_params):
+            if AnthropicModelInfo.forced_tool_use_downgraded(model.removeprefix("converse_like/"), drop_params):
                 return self._auto_tool_choice()
             return ToolChoiceValuesBlock(any={})
         elif tool_choice == "auto":
             return self._auto_tool_choice()
         elif isinstance(tool_choice, dict):
-            if AnthropicModelInfo.forced_tool_use_downgraded(model, drop_params):
+            if AnthropicModelInfo.forced_tool_use_downgraded(model.removeprefix("converse_like/"), drop_params):
                 return self._auto_tool_choice()
             # only supported for anthropic + mistral models - https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ToolChoice.html
             specific_tool: Final = SpecificToolChoiceBlock(
