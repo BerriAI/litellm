@@ -1149,6 +1149,12 @@ def _strip_client_callback_credentials(
         )
 
 
+def strip_queued_request_callback_credentials(
+    data: dict[str, object],  # mutable-ok: strips in place on the queued request body before it is scheduled
+) -> None:
+    _strip_client_callback_credentials(data)
+
+
 async def _usd_request_prices(
     data: Mapping[str, object], route: str, rates: ReferenceRateLookup
 ) -> Mapping[str, float]:
