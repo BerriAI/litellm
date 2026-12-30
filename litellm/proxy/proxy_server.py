@@ -9138,6 +9138,10 @@ class ProxyConfig:
         Returns:
             dict: router_settings, or None if no settings found
         """
+        caller_is_proxy_admin: Final = (
+            isinstance(user_api_key_dict, UserAPIKeyAuth)
+            and user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
+        )
         # 1. Try key-level router_settings
         # user_api_key_dict is already the cached/authenticated key object —
         # no DB call needed.
@@ -9147,6 +9151,7 @@ class ProxyConfig:
                 return router_settings_with_safe_fallbacks(
                     key_settings,
                     team_id=user_api_key_dict.team_id,
+                    admits_stored_credential_name=caller_is_proxy_admin,
                     general_settings=general_settings_view(),
                     llm_router=llm_router,
                 )
@@ -9168,6 +9173,7 @@ class ProxyConfig:
                     return router_settings_with_safe_fallbacks(
                         team_settings,
                         team_id=user_api_key_dict.team_id,
+                        admits_stored_credential_name=caller_is_proxy_admin,
                         general_settings=general_settings_view(),
                         llm_router=llm_router,
                     )

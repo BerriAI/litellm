@@ -40,16 +40,31 @@ def _router(opted_in: tuple[str, ...] = ()) -> Router:
     )
 
 
-def _screened(settings: dict[str, object], router: Router, general_settings: dict[str, object] | None = None):
+def _screened(
+    settings: dict[str, object],
+    router: Router,
+    general_settings: dict[str, object] | None = None,
+    *,
+    proxy_admin: bool = False,
+):
     return router_settings_with_safe_fallbacks(
-        settings, team_id=None, general_settings=general_settings or {}, llm_router=router
+        settings,
+        team_id=None,
+        admits_stored_credential_name=proxy_admin,
+        general_settings=general_settings or {},
+        llm_router=router,
     )
 
 
-def _refusal(settings: object, stored: object = None) -> str | None:
+def _refusal(settings: object, stored: object = None, *, proxy_admin: bool = False) -> str | None:
     stored_row: Final = None if stored is None else LiteLLM_VerificationToken.model_construct(router_settings=stored)
     return router_settings_fallback_refusal(
-        settings, stored_row=stored_row, team_id=None, general_settings={}, llm_router=_router()
+        settings,
+        stored_row=stored_row,
+        team_id=None,
+        admits_stored_credential_name=proxy_admin,
+        general_settings={},
+        llm_router=_router(),
     )
 
 
@@ -183,6 +198,7 @@ def test_a_key_or_team_write_with_an_unsafe_fallback_target_is_refused(
         reject_unsafe_router_settings_fallbacks(
             {"fallbacks": [{"primary": ["openai-fallback", unsafe]}]},
             team_id="team-a",
+            admits_stored_credential_name=False,
             general_settings={},
             llm_router=_router(),
         )
@@ -200,6 +216,7 @@ def test_the_write_refusal_names_the_field_the_target_sets() -> None:
                 ]
             },
             team_id=None,
+            admits_stored_credential_name=False,
             general_settings={},
             llm_router=_router(),
         )
@@ -276,3 +293,15 @@ def test_the_write_refusal_points_to_a_model_list_deployment() -> None:
 
     assert refusal is not None
     assert "add a model_list deployment that sets it" in refusal
+
+
+def test_a_stored_credential_name_follows_the_request_body_rule_for_proxy_admins() -> None:
+    by_name: Final = {"model": "openai-fallback", "litellm_credential_name": "admin-stored"}
+    with_api_base: Final = {**by_name, "api_base": CALLER_HOST}
+    settings: Final = {"fallbacks": [{"primary": [by_name]}]}
+
+    assert _refusal(settings, proxy_admin=True) is None
+    assert _refusal(settings) is not None
+    assert _refusal({"fallbacks": [{"primary": [with_api_base]}]}, proxy_admin=True) is not None
+    assert _screened(settings, _router(), proxy_admin=True) == settings
+    assert _screened(settings, _router()) == {"fallbacks": [{"primary": [OPENAI_ONLY]}]}

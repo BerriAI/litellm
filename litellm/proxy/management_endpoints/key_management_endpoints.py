@@ -3701,6 +3701,8 @@ async def prepare_key_update_data(
             data.router_settings,
             stored_row=existing_key_row,
             team_id=data.team_id if "team_id" in data.model_fields_set else existing_key_row.team_id,
+            admits_stored_credential_name=user_api_key_dict is not None
+            and user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
             general_settings=_general_settings(),
             llm_router=llm_router,
         )
@@ -6364,6 +6366,7 @@ async def generate_key_helper_fn(
     reject_unsafe_router_settings_fallbacks(
         router_settings,
         team_id=team_id,
+        admits_stored_credential_name=actor is not None and actor.user_role == LitellmUserRoles.PROXY_ADMIN,
         general_settings=_general_settings(),
         llm_router=llm_router,
     )

@@ -2283,6 +2283,7 @@ async def new_team(
         reject_unsafe_router_settings_fallbacks(
             data.router_settings,
             team_id=data.team_id,
+            admits_stored_credential_name=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
             general_settings=_general_settings(),
             llm_router=llm_router,
         )
@@ -2994,6 +2995,7 @@ async def update_team(
             data.router_settings,
             stored_row=existing_team,
             team_id=data.team_id,
+            admits_stored_credential_name=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
             general_settings=_general_settings(),
             llm_router=llm_router,
         )

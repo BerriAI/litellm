@@ -26,7 +26,7 @@ _ENTRIES: Final[TypeAdapter[Sequence[object]]] = TypeAdapter(Sequence[object])
 _OBJECT: Final[TypeAdapter[object]] = TypeAdapter(object)
 _MALFORMED_TARGET: Final = "Rejected Request: a fallback target must be a JSON object with string keys."
 _TOO_DEEP: Final = "Rejected Request: fallback nesting exceeds the allowed validation depth."
-_SCREENED_TTL_SECONDS: Final = 5
+_SCREENED_TTL_SECONDS: Final = 60
 
 
 class RouterSettingsFallbackRefused(HTTPException):
@@ -41,6 +41,7 @@ class FallbackTargetJudge:
     general_settings: Mapping[str, object]
     llm_router: "Router | None"
     team_id: str | None
+    admits_stored_credential_name: bool
 
     def refusal(self, target: str | Mapping[str, object]) -> str | None:
         name: Final = fallback_target_model_name(target)
@@ -54,6 +55,7 @@ class FallbackTargetJudge:
                     llm_router=self.llm_router,
                     model=name or "",
                     team_id=self.team_id,
+                    admits_stored_credential_name=self.admits_stored_credential_name,
                 )
         except ValueError as error:
             return str(error)
@@ -198,21 +200,18 @@ def _router_ref(llm_router: "Router | None") -> "Callable[[], Router | None]":
 _SCREENED: Final = TTLCache[str, _Screened](maxsize=1000, ttl=_SCREENED_TTL_SECONDS)
 
 
-def _cache_key(
-    fields: Mapping[str, object],
-    team_id: str | None,
-    general_settings: Mapping[str, object],
-    llm_router: "Router | None",
-) -> str:
+def _cache_key(fields: Mapping[str, object], judge: FallbackTargetJudge) -> str:
+    general_settings: Final = judge.general_settings
     return _ordered_json(
         (
             fields,
-            team_id,
+            judge.team_id,
+            judge.admits_stored_credential_name,
             general_settings.get("allow_client_side_credentials"),
             general_settings.get("allowed_client_side_s3_buckets"),
             general_settings.get("allowed_client_side_s3_endpoint_urls"),
             getattr(litellm, "provider_url_destination_allowed_hosts", None),
-            id(llm_router),
+            id(judge.llm_router),
         )
     )
 
@@ -221,17 +220,19 @@ def router_settings_with_safe_fallbacks(
     settings: Mapping[str, object],
     *,
     team_id: str | None,
+    admits_stored_credential_name: bool,
     general_settings: Mapping[str, object],
     llm_router: "Router | None",
 ) -> Mapping[str, object]:
     fields: Final = {name: settings[name] for name in ROUTER_SETTINGS_FALLBACK_FIELDS if name in settings}
     if not fields:
         return settings
-    cache_key: Final = _cache_key(fields, team_id, general_settings, llm_router)
+    judge: Final = FallbackTargetJudge(general_settings, llm_router, team_id, admits_stored_credential_name)
+    cache_key: Final = _cache_key(fields, judge)
     cached: Final = _SCREENED.get(cache_key)
     if cached is not None and cached.router() is llm_router:
         return {**settings, **_TARGET.validate_json(cached.fields_json)}
-    screened: Final = _screen_fields(fields, FallbackTargetJudge(general_settings, llm_router, team_id))
+    screened: Final = _screen_fields(fields, judge)
     for name, kept in screened.items():
         for refused in kept.refused:
             verbose_proxy_logger.warning("Ignoring a key or team fallback target in %s: %s", name, refused.reason)
@@ -245,12 +246,13 @@ def router_settings_fallback_refusal(
     *,
     stored_row: BaseModel | None = None,
     team_id: str | None,
+    admits_stored_credential_name: bool,
     general_settings: Mapping[str, object],
     llm_router: "Router | None",
 ) -> str | None:
     if router_settings is None:
         return None
-    judge: Final = FallbackTargetJudge(general_settings, llm_router, team_id)
+    judge: Final = FallbackTargetJudge(general_settings, llm_router, team_id, admits_stored_credential_name)
     refused: Final = _named_refusals(_settings_mapping(router_settings), judge)
     if not refused:
         return None
@@ -272,6 +274,7 @@ def reject_unsafe_router_settings_fallbacks(
     *,
     stored_row: BaseModel | None = None,
     team_id: str | None,
+    admits_stored_credential_name: bool,
     general_settings: Mapping[str, object],
     llm_router: "Router | None",
 ) -> None:
@@ -279,6 +282,7 @@ def reject_unsafe_router_settings_fallbacks(
         router_settings,
         stored_row=stored_row,
         team_id=team_id,
+        admits_stored_credential_name=admits_stored_credential_name,
         general_settings=general_settings,
         llm_router=llm_router,
     )
