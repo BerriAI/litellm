@@ -21,6 +21,7 @@ from litellm.litellm_core_utils.core_helpers import (
     decoded_json_object,
     require_attributes,
 )
+from litellm.llms.base_llm.managed_resources.utils import is_base64_encoded_unified_id
 from litellm.proxy._types import CommonProxyErrors, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
@@ -33,9 +34,13 @@ from litellm.proxy.litellm_pre_call_utils import (
 from litellm.proxy.route_llm_request import JSON_OBJECT_ADAPTER
 from litellm.proxy.utils import jsonify_object
 from litellm.proxy.vector_store_endpoints.utils import (
+    GrantedDeploymentCredentials,
+    NoGrantedDeployment,
+    ProxyProviderCredentials,
     assert_proxy_admin_for_vector_store_index_management,
     assert_user_can_access_vector_store,
     get_litellm_managed_vector_store,
+    model_less_vector_store_credentials,
     resolve_vector_store_fallback_plan,
     with_managed_search_file_ids,
 )
@@ -142,6 +147,37 @@ def build_request_data_from_managed_vector_store(
     return MappingProxyType({**top_level, **store_search_params(litellm_params)})
 
 
+def _requested_provider(data: Mapping[str, object]) -> str:
+    provider: Final = data.get("custom_llm_provider")
+    return provider if isinstance(provider, str) and provider else LlmProviders.OPENAI.value
+
+
+def _carries_own_provider_credentials(data: Mapping[str, object]) -> bool:
+    return any(
+        isinstance(value, str) and value.strip() for value in (data.get("api_key"), data.get("litellm_credential_name"))
+    )
+
+
+async def _with_model_less_caller_credentials(
+    data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
+) -> Mapping[str, object]:
+    from litellm.proxy.proxy_server import llm_router
+
+    if data.get("model") or _carries_own_provider_credentials(data):
+        return data
+    match await model_less_vector_store_credentials(llm_router, user_api_key_dict, _requested_provider(data)):
+        case ProxyProviderCredentials():
+            return data
+        case GrantedDeploymentCredentials(credentials=credentials):
+            return {**{key: value for key, value in data.items() if key != "api_base"}, **credentials}
+        case NoGrantedDeployment(custom_llm_provider=provider):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Access denied: this key has no access to a {provider} deployment, "
+                f"so it cannot call the {provider} vector store API",
+            )
+
+
 async def _update_request_data_with_litellm_managed_vector_store_registry(
     data: dict[str, object] | dict[str, str],
     vector_store_id: str,
@@ -165,7 +201,9 @@ async def _update_request_data_with_litellm_managed_vector_store_registry(
         vector_store_id=vector_store_id
     )
     if vector_store_to_run is None:
-        return data
+        if user_api_key_dict is None or is_base64_encoded_unified_id(vector_store_id):
+            return data
+        return dict(await _with_model_less_caller_credentials(data, user_api_key_dict))
     if user_api_key_dict is not None:
         await assert_user_can_access_vector_store(
             vector_store=vector_store_to_run,
@@ -376,7 +414,9 @@ async def vector_store_create(
 
         return response
 
-    processor: Final = ProxyBaseLLMRequestProcessing(data=data)
+    processor: Final = ProxyBaseLLMRequestProcessing(
+        data=dict(await _with_model_less_caller_credentials(data, user_api_key_dict))
+    )
     try:
         return await processor.base_process_llm_request(
             request=request,
@@ -509,7 +549,9 @@ async def vector_store_list(
     if order is not None:
         data["order"] = order
 
-    processor: Final = ProxyBaseLLMRequestProcessing(data=data)
+    processor: Final = ProxyBaseLLMRequestProcessing(
+        data=dict(await _with_model_less_caller_credentials(data, user_api_key_dict))
+    )
     try:
         return await processor.base_process_llm_request(
             request=request,

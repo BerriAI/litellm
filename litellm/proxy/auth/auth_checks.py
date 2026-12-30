@@ -5635,6 +5635,13 @@ def _resolve_key_models_for_auth_check(valid_token: UserAPIKeyAuth) -> list[str]
     return models
 
 
+def caller_has_model_allowlist(valid_token: UserAPIKeyAuth) -> bool:
+    return any(
+        bool(models) and SpecialModelNames.all_proxy_models.value not in models
+        for models in (_resolve_key_models_for_auth_check(valid_token), valid_token.team_models or [])
+    )
+
+
 def _model_access_groups_serving_model(
     model: str | Sequence[str],
     llm_router: Router,

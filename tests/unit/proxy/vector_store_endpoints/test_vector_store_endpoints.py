@@ -1,6 +1,7 @@
 import json
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
-from typing import Final
+from typing import TYPE_CHECKING, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -41,6 +42,9 @@ from litellm.types.utils import EmbeddingResponse, LlmProviders
 from litellm.types.vector_stores import IndexCreateRequest, IndexListResponse
 from litellm.vector_stores.main import _direct_vector_store_embedding_executor
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
+
+if TYPE_CHECKING:
+    import httpx
 
 
 def _serialize_litellm_params(litellm_params):
@@ -4074,3 +4078,290 @@ async def test_fallback_search_uses_effective_pre_call_hook_filters(
             }
             for host in (("primary",) if primary_status == 200 else ("primary", "backup"))
         ]
+
+
+_PROCESS_OPENAI_KEY: Final = "process-openai-key"
+_GRANTED_OPENAI_DEPLOYMENT_KEY: Final = "granted-openai-deployment-key"
+_PROVIDER_NATIVE_STORE: Final = "vs_provider_native"
+_OPENAI_STORE: Final = {
+    "id": _PROVIDER_NATIVE_STORE,
+    "object": "vector_store",
+    "created_at": 1767052800,
+    "name": "docs",
+    "usage_bytes": 0,
+    "file_counts": {"in_progress": 0, "completed": 0, "failed": 0, "cancelled": 0, "total": 0},
+    "status": "completed",
+    "last_active_at": 1767052800,
+    "metadata": {},
+}
+_OPENAI_REPLIES: Final = {
+    ("GET", "/v1/vector_stores"): {
+        "object": "list",
+        "data": [_OPENAI_STORE],
+        "first_id": _PROVIDER_NATIVE_STORE,
+        "last_id": _PROVIDER_NATIVE_STORE,
+        "has_more": False,
+    },
+    ("GET", f"/v1/vector_stores/{_PROVIDER_NATIVE_STORE}"): _OPENAI_STORE,
+    ("POST", f"/v1/vector_stores/{_PROVIDER_NATIVE_STORE}"): _OPENAI_STORE,
+    ("DELETE", f"/v1/vector_stores/{_PROVIDER_NATIVE_STORE}"): {
+        "id": _PROVIDER_NATIVE_STORE,
+        "object": "vector_store.deleted",
+        "deleted": True,
+    },
+    ("POST", f"/v1/vector_stores/{_PROVIDER_NATIVE_STORE}/search"): {
+        "object": "vector_store.search_results.page",
+        "search_query": "q",
+        "data": [],
+        "has_more": False,
+        "next_page": None,
+    },
+    ("POST", "/v1/vector_stores"): _OPENAI_STORE,
+}
+_MODEL_LESS_VECTOR_STORE_CALLS: Final = (
+    pytest.param("GET", "/v1/vector_stores", None, id="list"),
+    pytest.param("GET", f"/v1/vector_stores/{_PROVIDER_NATIVE_STORE}", None, id="retrieve"),
+    pytest.param("DELETE", f"/v1/vector_stores/{_PROVIDER_NATIVE_STORE}", None, id="delete"),
+    pytest.param("POST", f"/v1/vector_stores/{_PROVIDER_NATIVE_STORE}", {"metadata": {"team": "docs"}}, id="update"),
+    pytest.param("POST", f"/v1/vector_stores/{_PROVIDER_NATIVE_STORE}/search", {"query": "q"}, id="search"),
+    pytest.param("POST", "/v1/vector_stores", {"name": "docs"}, id="create"),
+)
+
+
+def _openai_upstream_reply(request: "httpx.Request") -> "httpx.Response":
+    import httpx
+
+    return httpx.Response(200, json=_OPENAI_REPLIES[(request.method, request.url.path)])
+
+
+async def _call_vector_store_route(
+    monkeypatch: pytest.MonkeyPatch,
+    caller: UserAPIKeyAuth,
+    method: str,
+    path: str,
+    body: Mapping[str, object] | None,
+    registered_stores: Sequence[LiteLLM_ManagedVectorStore] = (),
+) -> tuple["httpx.Response", tuple["httpx.Request", ...]]:
+    import httpx
+    import respx
+    from fastapi import FastAPI
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.proxy.vector_store_endpoints.endpoints import router
+    from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
+
+    async def authorized() -> UserAPIKeyAuth:
+        return caller
+
+    monkeypatch.setenv("OPENAI_API_KEY", _PROCESS_OPENAI_KEY)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "vector_store_registry", VectorStoreRegistry(list(registered_stores)))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "gpt-qa",
+                    "litellm_params": {"model": "openai/gpt-5.5", "api_key": _GRANTED_OPENAI_DEPLOYMENT_KEY},
+                },
+                {
+                    "model_name": "claude-qa",
+                    "litellm_params": {"model": "anthropic/claude-haiku-4-5", "api_key": "anthropic-deployment-key"},
+                },
+            ]
+        ),
+    )
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(proxy_server.user_api_key_cache))
+    app: Final = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[user_api_key_auth] = authorized
+    with respx.mock(assert_all_called=False) as upstream:
+        upstream.route(host="api.openai.com").mock(side_effect=_openai_upstream_reply)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway") as client:
+            response: Final = await client.request(method, path, json=body)
+        return response, tuple(call.request for call in upstream.calls)
+
+
+def _bearer_tokens(upstream_requests: Sequence["httpx.Request"]) -> list[str]:
+    return [request.headers["authorization"].removeprefix("Bearer ") for request in upstream_requests]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("method", "path", "body"), _MODEL_LESS_VECTOR_STORE_CALLS)
+async def test_a_key_limited_to_other_models_cannot_reach_the_proxys_openai_vector_stores(
+    monkeypatch: pytest.MonkeyPatch, method: str, path: str, body: Mapping[str, object] | None
+) -> None:
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch, UserAPIKeyAuth(api_key="hashed-claude-key", models=["claude-qa"]), method, path, body
+    )
+
+    assert response.status_code == 403, response.text
+    assert "openai" in response.json()["detail"]
+    assert upstream_requests == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("method", "path", "body"), _MODEL_LESS_VECTOR_STORE_CALLS)
+async def test_a_key_granted_an_openai_deployment_reaches_vector_stores_with_that_deployments_key(
+    monkeypatch: pytest.MonkeyPatch, method: str, path: str, body: Mapping[str, object] | None
+) -> None:
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch, UserAPIKeyAuth(api_key="hashed-gpt-key", models=["gpt-qa"]), method, path, body
+    )
+
+    assert response.status_code == 200, response.text
+    assert _bearer_tokens(upstream_requests) == [_GRANTED_OPENAI_DEPLOYMENT_KEY]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller", "expected_status", "expected_tokens"),
+    [
+        pytest.param(UserAPIKeyAuth(api_key="hashed"), 200, [_PROCESS_OPENAI_KEY], id="no_model_list"),
+        pytest.param(
+            UserAPIKeyAuth(api_key="hashed", models=["all-proxy-models"]), 200, [_PROCESS_OPENAI_KEY], id="all_proxy"
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key="hashed", models=["all-team-models"]), 200, [_PROCESS_OPENAI_KEY], id="all_team"
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key="hashed", team_id="team-1", team_models=["all-proxy-models"]),
+            200,
+            [_PROCESS_OPENAI_KEY],
+            id="team_allows_all",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key="hashed", team_id="team-1", team_models=["claude-qa"]),
+            403,
+            [],
+            id="team_limited_to_claude",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key="hashed", models=["all-team-models"], team_id="team-1", team_models=["claude-qa"]),
+            403,
+            [],
+            id="all_team_models_of_a_claude_team",
+        ),
+    ],
+)
+async def test_only_a_caller_allowed_every_model_lists_vector_stores_on_the_proxys_own_key(
+    monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth, expected_status: int, expected_tokens: list[str]
+) -> None:
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch, caller, "GET", "/v1/vector_stores", None
+    )
+
+    assert response.status_code == expected_status, response.text
+    assert _bearer_tokens(upstream_requests) == expected_tokens
+
+
+@pytest.mark.asyncio
+async def test_a_model_less_call_for_another_provider_needs_a_deployment_of_that_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        UserAPIKeyAuth(api_key="hashed-gpt-key", models=["gpt-qa"]),
+        "POST",
+        "/v1/vector_stores",
+        {"name": "docs", "custom_llm_provider": "azure"},
+    )
+
+    assert response.status_code == 403, response.text
+    assert "azure" in response.json()["detail"]
+    assert upstream_requests == ()
+
+
+@pytest.mark.asyncio
+async def test_a_granted_deployments_key_never_goes_to_an_api_base_the_caller_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        UserAPIKeyAuth(api_key="hashed-gpt-key", models=["gpt-qa"]),
+        "POST",
+        "/v1/vector_stores",
+        {"name": "docs", "api_base": "https://caller-chosen.example/v1"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert [request.url.host for request in upstream_requests] == ["api.openai.com"]
+    assert _bearer_tokens(upstream_requests) == [_GRANTED_OPENAI_DEPLOYMENT_KEY]
+
+
+@pytest.mark.asyncio
+async def test_a_caller_sending_its_own_provider_key_uses_that_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        UserAPIKeyAuth(api_key="hashed-claude-key", models=["claude-qa"]),
+        "POST",
+        "/v1/vector_stores",
+        {"name": "docs", "api_key": "callers-own-openai-key"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert _bearer_tokens(upstream_requests) == ["callers-own-openai-key"]
+
+
+@pytest.mark.asyncio
+async def test_a_registered_store_a_model_limited_key_may_access_keeps_working(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registered: Final = LiteLLM_ManagedVectorStore(
+        is_config=True,
+        vector_store_id=_PROVIDER_NATIVE_STORE,
+        custom_llm_provider="openai",
+        litellm_params={},
+    )
+
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        UserAPIKeyAuth(api_key="hashed-admin-claude-key", user_role=LitellmUserRoles.PROXY_ADMIN, models=["claude-qa"]),
+        "GET",
+        f"/v1/vector_stores/{_PROVIDER_NATIVE_STORE}",
+        None,
+        registered_stores=(registered,),
+    )
+
+    assert response.status_code == 200, response.text
+    assert _bearer_tokens(upstream_requests) == [_PROCESS_OPENAI_KEY]
+
+
+@pytest.mark.asyncio
+async def test_a_managed_vector_store_id_is_left_to_the_managed_store_hook(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.llms.base_llm.managed_resources.utils import encode_unified_id, generate_unified_id_string
+    from litellm.proxy import proxy_server
+    from litellm.proxy.vector_store_endpoints.endpoints import (
+        _update_request_data_with_litellm_managed_vector_store_registry,
+    )
+
+    managed_id: Final = encode_unified_id(
+        generate_unified_id_string(
+            resource_type="vector_store",
+            unified_uuid="managed-uuid",
+            target_model_names=["claude-qa"],
+            provider_resource_id=_PROVIDER_NATIVE_STORE,
+            model_id="claude-qa",
+        )
+    )
+    monkeypatch.setattr(litellm, "vector_store_registry", None)
+    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=[]))
+    claude_only: Final = UserAPIKeyAuth(api_key="hashed-claude-key", models=["claude-qa"])
+
+    managed_request: Final = await _update_request_data_with_litellm_managed_vector_store_registry(
+        data={"vector_store_id": managed_id}, vector_store_id=managed_id, user_api_key_dict=claude_only
+    )
+    with pytest.raises(HTTPException) as provider_native:
+        await _update_request_data_with_litellm_managed_vector_store_registry(
+            data={"vector_store_id": _PROVIDER_NATIVE_STORE},
+            vector_store_id=_PROVIDER_NATIVE_STORE,
+            user_api_key_dict=claude_only,
+        )
+
+    assert managed_request == {"vector_store_id": managed_id}
+    assert provider_native.value.status_code == 403
