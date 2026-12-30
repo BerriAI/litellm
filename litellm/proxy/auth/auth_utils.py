@@ -470,8 +470,26 @@ def _model_group_deployments(
     return (
         registry.deployments(model, source="routed_group", team_id=team_id)
         or (registry.deployments(provider_group, team_id=team_id) if provider_group in provider_list else None)
-        or ()
+        or _deployments_serving_litellm_model(model, llm_router, team_id)
     )
+
+
+def _deployments_serving_litellm_model(
+    model: str, llm_router: Router, team_id: str | None
+) -> Sequence[DeploymentTypedDict]:
+    """The deployments the proxy serves a provider model name with when no group or wildcard has that name."""
+    registry: Final = llm_router.registry()
+    if model not in registry.names(kind="deployment_names"):
+        return ()
+    return tuple(
+        deployment
+        for deployment in registry.deployments(team_id=team_id) or ()
+        if _configured_model(deployment["litellm_params"]) == model
+    )
+
+
+def _configured_model(litellm_params: Mapping[str, object]) -> object:
+    return litellm_params.get("model")
 
 
 _VERTEX_TARGET_READING_PROVIDERS: Final[frozenset[str]] = frozenset(
@@ -538,8 +556,16 @@ def _leaves_aws_region_to_caller(litellm_params: Mapping[str, object]) -> bool:
     )
 
 
+def _never_reads_aws_fields(litellm_params: Mapping[str, object]) -> bool:
+    provider: Final = _deployment_provider(litellm_params)
+    return provider is not None and provider not in _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS
+
+
 def _deployment_allows(param: str, request_body_value: object, litellm_params: LiteLLMParamsTypedDict) -> bool:
-    return (param == "aws_region_name" and _leaves_aws_region_to_caller(litellm_params)) or _is_param_allowed(
+    return (
+        param == "aws_region_name"
+        and (_leaves_aws_region_to_caller(litellm_params) or _never_reads_aws_fields(litellm_params))
+    ) or _is_param_allowed(
         param=param,
         request_body_value=request_body_value,
         configurable_clientside_auth_params=deployment_clientside_auth_params(litellm_params),
