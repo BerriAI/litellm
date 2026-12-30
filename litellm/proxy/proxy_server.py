@@ -12057,7 +12057,7 @@ def _object_stream(stream: AsyncIterator[object]) -> AsyncIterator[object]:
 def _sent_by_mistral_sdk(request: Request | None) -> bool:
     return (
         request is not None
-        and request.scope.get("endpoint") is chat_completion
+        and request.scope.get("endpoint") in (chat_completion, async_queue_request)
         and is_mistral_sdk_user_agent(request.headers.get("user-agent", ""))
     )
 
