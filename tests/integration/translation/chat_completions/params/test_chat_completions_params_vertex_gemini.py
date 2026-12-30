@@ -12,7 +12,7 @@ from integration.translation.chat_completions.params.harness import (
     DROP_PARAMS_SETTINGS,
     Forwarded,
     ParamContract,
-    Rejected,
+    RejectedBecause,
     assert_param_contract,
 )
 from integration.translation.chat_completions.params.param_values import CHAT_COMPLETIONS_PARAMS
@@ -90,7 +90,14 @@ def _generation_config(**fields: JsonValue) -> ParamContract:
 
 
 def _rejected_unless_dropped(param: str, remaining: Mapping[str, JsonValue] | None = None) -> ParamContract:
-    return ParamContract(drop_params_off=Rejected((param,)), drop_params_on=Forwarded(remaining or {}))
+    return ParamContract(
+        drop_params_off=RejectedBecause(
+            f"vertex_ai does not support parameters: {[param]}, for model=gemini-4-argon. To drop these, set "
+            "`litellm.drop_params=True` or for proxy:\n\n`litellm_settings:\n drop_params: true`\n. \n If you want to "
+            f"use these params dynamically send allowed_openai_params={[param]} in your request."
+        ),
+        drop_params_on=Forwarded(remaining or {}),
+    )
 
 
 def _forwarded_unless_dropped(
