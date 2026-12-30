@@ -1435,12 +1435,15 @@ def _router_falling_back_to_a_backup_with_tpm(backup_tpm: int, backup_counts_cac
     )
 
 
-async def _file_search_through(router: litellm.Router, model: str, logging_obj: Logging | None = None) -> None:
+async def _file_search_through(
+    router: litellm.Router, model: str, logging_obj: Logging | None = None, num_retries: int | None = None
+) -> None:
     await router.aresponses(
         model=model,
         input="What is Zephyr's warehouse code?",
         tools=[{"type": "file_search", "vector_store_ids": [_EARLY_END_STORE]}],
         **({} if logging_obj is None else {"litellm_logging_obj": logging_obj}),
+        **({} if num_retries is None else {"num_retries": num_retries}),
     )
     await asyncio.sleep(0)
     await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
@@ -1479,6 +1482,40 @@ async def test_emulated_file_search_fallback_counts_only_its_own_rounds_toward_t
         await _file_search_through(router, "claude-fs-backup")
 
     assert (primary.call_count, backup.call_count) == (2, 4)
+
+
+@pytest.mark.asyncio
+async def test_emulated_file_search_retry_on_the_same_deployment_counts_the_failed_attempt_toward_its_tpm(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    anthropic: Final = _serve_early_end(
+        respx_mock,
+        monkeypatch,
+        [_search_round("msg_search_1", (610, 71)), _overloaded(), _search_round("msg_search_2", (640, 80)), _answer_round((900, 40))],
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "claude-fs",
+                "litellm_params": {
+                    "model": _EARLY_END_MODEL,
+                    "api_key": "fs-early-end-anthropic",
+                    "api_base": _EARLY_END_API_BASE,
+                    "tpm": 1500,
+                },
+                "model_info": {"id": "claude-fs"},
+            }
+        ],
+        routing_strategy="usage-based-routing-v2",
+        num_retries=1,
+        retry_after=0,
+    )
+
+    await _file_search_through(router, "claude-fs", _early_end_logging_obj("fs-early-end-retry-tpm"))
+    with pytest.raises(litellm.RateLimitError):
+        await _file_search_through(router, "claude-fs", num_retries=0)
+
+    assert anthropic.call_count == 4
 
 
 @pytest.mark.asyncio

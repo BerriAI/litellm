@@ -37,7 +37,7 @@ from litellm.redis.stores.router_usage import (
 )
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     deployment_tpm_tokens,
-    tokens_of_failed_attempts_billed_on_success,
+    failed_attempt_tokens_left_off_this_deployment,
 )
 from litellm.router_utils.router_callbacks.track_deployment_metrics import get_counted_usage_tokens
 from litellm.types.router import RouterErrors
@@ -353,7 +353,7 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
 
             total_tokens: Final = standard_logging_object.get("total_tokens")
             own_tokens: Final = deployment_tpm_tokens(
-                kwargs, response_obj, max(0, total_tokens - tokens_of_failed_attempts_billed_on_success(kwargs))
+                kwargs, response_obj, max(0, total_tokens - failed_attempt_tokens_left_off_this_deployment(kwargs))
             )
 
             # ------------
@@ -396,7 +396,7 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
             if model_group is None or not isinstance(model_id, (str, int)):
                 return
             own_tokens: Final = deployment_tpm_tokens(
-                kwargs, response_obj, max(0, total_tokens - tokens_of_failed_attempts_billed_on_success(kwargs))
+                kwargs, response_obj, max(0, total_tokens - failed_attempt_tokens_left_off_this_deployment(kwargs))
             )
             counted_tokens: Final = get_counted_usage_tokens(
                 _SUCCESS_KWARGS_ADAPTER.validate_python(kwargs).get("litellm_params") or {},
