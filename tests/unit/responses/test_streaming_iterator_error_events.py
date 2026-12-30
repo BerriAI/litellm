@@ -38,7 +38,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.litellm_logging import _get_provider_request_id
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.proxy.common_utils.openai_error_payload import openai_error_param, relayed_provider_specific_fields
 from litellm.responses.streaming_iterator import (
     _ERROR_CODE_HTTP_STATUS,
@@ -202,6 +202,26 @@ async def test_streamed_request_body_size_failure_is_a_413_not_a_context_window_
     assert provider_error.code == "context_length_exceeded"
     assert raised.value.is_pre_first_chunk is True
     assert REQUEST_BODY_SIZE_MESSAGE in str(provider_error)
+
+
+def test_sync_streamed_request_body_size_failure_raises_the_413_itself() -> None:
+    """No sync caller takes a mid-stream fallback, so a sync stream raises the provider's 413 as is."""
+    sse: Final = _single_failed_event_sse({"code": "context_length_exceeded", "message": REQUEST_BODY_SIZE_MESSAGE})
+    sync_client: Final = HTTPHandler(
+        client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, headers={"content-type": "text/event-stream"}, text=sse)
+            )
+        )
+    )
+    stream: Final = litellm.responses(
+        model="openai/gpt-5", input="hi", stream=True, api_key="<API_KEY>", client=sync_client
+    )
+    with pytest.raises(litellm.BadRequestError) as raised:
+        _ = list(stream)
+    assert not isinstance(raised.value, litellm.ContextWindowExceededError), raised.value
+    assert raised.value.status_code == 413
+    assert raised.value.code == "context_length_exceeded"
 
 
 @pytest.mark.parametrize(
