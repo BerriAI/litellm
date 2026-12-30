@@ -3352,6 +3352,26 @@ def test_bare_catch_all_with_its_own_key_under_a_team_scoped_provider_name_lists
 
 @respx.mock
 @pytest.mark.usefixtures("fresh_available_models_cache")
+def test_bare_catch_all_without_its_own_key_under_a_team_scoped_provider_name_lists_the_env_providers_ids_as_served(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.types.router import LiteLLM_Params
+
+    monkeypatch.setenv("OPENAI_API_KEY", _ENV_OPENAI_KEY)
+    respx.get("https://api.openai.com/v1/models").mock(
+        return_value=httpx.Response(200, json={"data": [{"id": "gpt-4o-mini"}]})
+    )
+    respx.route().mock(return_value=httpx.Response(401))
+
+    listed: Final = get_known_models_from_wildcard(
+        "openai/team-a/*", LiteLLM_Params(model="*", check_provider_endpoint=True)
+    )
+
+    assert listed == ["openai/team-a/gpt-4o-mini"]
+
+
+@respx.mock
+@pytest.mark.usefixtures("fresh_available_models_cache")
 def test_catch_all_pinned_to_an_openai_compatible_server_lists_the_ids_that_server_serves(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
