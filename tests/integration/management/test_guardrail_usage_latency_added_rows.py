@@ -5,7 +5,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from itertools import chain
+from itertools import chain, product
 from pathlib import Path
 from typing import Final
 
@@ -470,10 +470,10 @@ def test_a_concurrent_burst_with_quick_and_slow_during_guardrails_lands_every_ru
     rig: _Rig,
 ) -> None:
     model_calls: Final = tuple(
-        (cell, path, stream) for cell in ("burst-quick", "burst-slow") for path, stream in _ENDPOINT_CALLS * 3
+        (cell, path, stream) for cell, (path, stream) in product(("burst-quick", "burst-slow"), _ENDPOINT_CALLS * 3)
     )
     tool_calls: Final[tuple[tuple[str, EntryPoint], ...]] = tuple(
-        (cell, entry) for cell in ("burst-mcp-quick", "burst-mcp-slow") for entry in ("mcp", "rest") * 4
+        product(("burst-mcp-quick", "burst-mcp-slow"), ("mcp", "rest") * 4)
     )
     with ThreadPoolExecutor(max_workers=len(model_calls) + len(tool_calls)) as pool:
         model_futures: Final = tuple(pool.submit(_call, rig, cell, path, stream) for cell, path, stream in model_calls)
@@ -579,7 +579,7 @@ def _tagged_call(rig: _Rig, cell: str, stream: bool) -> int:
 
 def test_a_guardrail_saved_with_a_tag_mode_counts_only_the_wait_past_the_model_call(rig: _Rig) -> None:
     statuses: Final = tuple(
-        _tagged_call(rig, cell, stream) for cell in ("tag-quick", "tag-slow") for stream in (False, True)
+        _tagged_call(rig, cell, stream) for cell, stream in product(("tag-quick", "tag-slow"), (False, True))
     )
     assert statuses == (200,) * 4, statuses
     _assert_only_its_own_loop_time_counts(rig, "tag-quick", 2)

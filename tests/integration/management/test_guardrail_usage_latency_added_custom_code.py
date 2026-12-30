@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from itertools import chain
+from itertools import chain, product
 from pathlib import Path
 from typing import Final
 
@@ -454,11 +454,10 @@ def test_a_during_guardrail_whose_vendor_is_down_or_slow_lands_each_run_and_leav
 def test_a_burst_through_a_vendor_outage_lands_every_run_once_with_what_it_counts(rig: _Rig) -> None:
     model_calls: Final = tuple(
         (cell, path, stream)
-        for cell in ("burst-flaky", "burst-code-async", "burst-code-sync")
-        for path, stream in _ENDPOINT_CALLS * 2
+        for cell, (path, stream) in product(("burst-flaky", "burst-code-async", "burst-code-sync"), _ENDPOINT_CALLS * 2)
     )
     tool_calls: Final[tuple[tuple[str, EntryPoint], ...]] = tuple(
-        (cell, entry) for cell in ("burst-flaky", "burst-code-async") for entry in ("mcp", "rest") * 2
+        product(("burst-flaky", "burst-code-async"), ("mcp", "rest") * 2)
     )
     half: Final = len(model_calls) // 2
     with ThreadPoolExecutor(max_workers=len(model_calls) + len(tool_calls) + 2) as pool:

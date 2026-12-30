@@ -1,5 +1,4 @@
 import asyncio
-import time
 import types
 from collections.abc import Awaitable, Callable, Generator
 from typing import Final
@@ -468,22 +467,23 @@ async def test_a_record_of_a_run_counts_the_work_its_run_did_until_the_next_reco
 
 
 @pytest.mark.asyncio
-async def test_stamping_a_run_that_logs_a_record_per_vendor_call_takes_time_in_line_with_its_records() -> None:
+async def test_each_of_many_records_of_one_run_counts_its_work_from_its_start_until_the_next_record_starts() -> None:
     request: Final[dict[str, object]] = {}
     beside: Final = _ended_call()
+    clock: Final = _Clock(_CALL_END - 1000.0)
 
     async def guardrail() -> None:
-        for _ in range(3000):
-            started = time.time()
-            await asyncio.sleep(0)
-            _log(request, GuardrailEventHooks.during_call, time.time(), start_time=started, duration=0.0)
+        for _ in range(200):
+            started = clock.now
+            await _vendor_reply(clock, 0.5)
+            clock.now += 0.125
+            _log(request, GuardrailEventHooks.during_call, clock.now, start_time=started, duration=0.625)
+            clock.now += 0.25
 
-    await _timed(beside, guardrail)
-    stamping: Final = time.perf_counter()
+    await _timed(beside, guardrail, clock)
     beside.record_latency_added()
 
-    assert time.perf_counter() - stamping < 0.5
-    assert len(_runs(request)) == 3000
+    assert [run["latency_added"] for run in _runs(request)] == [0.375] * 200
 
 
 @pytest.mark.asyncio
