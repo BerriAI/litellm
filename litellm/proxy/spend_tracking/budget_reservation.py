@@ -5,7 +5,7 @@ import json
 import math
 import time
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache, partial
 from itertools import accumulate, chain, product
@@ -97,7 +97,7 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
 )
 from litellm.responses.main import will_bridge_to_chat_completions
 from litellm.router import Router
-from litellm.router_api import RoutingContext
+from litellm.router_api import RouterRegistry, RoutingContext
 from litellm.rust_bridge._rust import BOUND_DEFAULT_MAX_OUTPUT_TOKENS
 from litellm.types.proxy.auth.customer_hierarchy import (
     AppDurationLimit,
@@ -286,6 +286,7 @@ async def reserve_budget_for_request(
     raw_body: bytes | None = None,
     path_params: Mapping[str, object] | None = None,
     request: Request | None = None,
+    model_named_as_served: bool = False,
 ) -> dict[str, object] | None:
     if valid_token is None or not RouteChecks.runs_inference_checks(route=route):
         return None
@@ -318,6 +319,12 @@ async def reserve_budget_for_request(
     if not counters:
         return None
 
+    caller: Final = HoldCaller(
+        auth=valid_token,
+        group_alias=None if model_named_as_served else await _router_settings_group_alias(valid_token, route, model),
+        named_as_served=model_named_as_served,
+        serves_codex_turn=await _litellm_serves_codex_turn(request, model, route, llm_router, valid_token),
+    )
     sent_bodies: Final = _sent_generate_content_bodies(
         _sent_responses_body(_WINDOW_OBJECT.validate_python(request_body), route), route
     )
@@ -327,7 +334,7 @@ async def reserve_budget_for_request(
                 sent_body=sent_body,
                 route=route,
                 llm_router=llm_router,
-                team_id=valid_token.team_id,
+                caller=caller,
                 raw_body=raw_body if len(sent_bodies) == 1 else None,
                 path_params=path_params,
             )
@@ -378,6 +385,19 @@ def _sent_generate_content_bodies(request_body: Mapping[str, object], route: str
 
 
 @dataclass(frozen=True, slots=True)
+class HoldCaller:
+    """Who sends a request and how request preparation renames its model: the key's and team's aliases, the global
+    alias map, and the key's or team's router `group_alias`, unless `named_as_served` says the body already names the
+    model preparation serves. `serves_codex_turn` says LiteLLM serves a Codex turn the handler would otherwise forward
+    to ChatGPT as sent."""
+
+    auth: UserAPIKeyAuth
+    group_alias: object = None
+    named_as_served: bool = False
+    serves_codex_turn: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class _HoldEstimate:
     input_token_counts: Mapping[str, int | None]
     reservation_cost: float | None
@@ -388,7 +408,7 @@ async def _estimate_hold(
     sent_body: Mapping[str, object],
     route: str,
     llm_router: Router | None,
-    team_id: str | None,
+    caller: HoldCaller,
     raw_body: bytes | None,
     path_params: Mapping[str, object] | None,
 ) -> _HoldEstimate:
@@ -397,7 +417,7 @@ async def _estimate_hold(
         request_body=request_body,
         route=route,
         llm_router=llm_router,
-        team_id=team_id,
+        caller=caller,
         raw_body=raw_body,
         path_params=path_params,
     )
@@ -409,6 +429,7 @@ async def _estimate_hold(
             llm_router=llm_router,
             input_token_counts=input_token_counts,
             path_params=path_params,
+            caller=caller,
         ),
         input_cost=estimate_request_input_cost(
             request_body=request_body,
@@ -416,6 +437,7 @@ async def _estimate_hold(
             llm_router=llm_router,
             input_token_counts=input_token_counts,
             path_params=path_params,
+            caller=caller,
         ),
     )
 
@@ -509,17 +531,33 @@ async def _forwards_subscription_oauth(
         hierarchical_settings.get("model_group_alias") if hierarchical_settings is not None else None,
     )
     if llm_router is not None:
-        deployments: Final = llm_router.registry().deployments(
-            served_model, source="routable", request={"metadata": {"user_api_key_team_id": valid_token.team_id}}
+        registry: Final = llm_router.registry()
+        deployments: Final = registry.deployments(
+            served_model, source="routable", request=_routing_request(valid_token)
         )
         if not deployments or any(_uses_operator_oauth(deployment["litellm_params"]) for deployment in deployments):
             return False
-        upstreams: Final = llm_router.registry().resolve(served_model, kind="upstreams", team_id=valid_token.team_id)
+        upstreams: Final = tuple(
+            chain.from_iterable(
+                registry.resolve(group, kind="upstreams", team_id=valid_token.team_id)
+                for group in dict.fromkeys((served_model, *_team_deployment_groups(deployments)))
+            )
+        )
         return bool(upstreams) and all(provider == "anthropic" for _, provider in upstreams)
     try:
         return litellm.get_llm_provider(model=served_model)[1] == "anthropic"
     except litellm.BadRequestError:
         return False
+
+
+def _team_deployment_groups(deployments: Sequence[DeploymentTypedDict]) -> tuple[str, ...]:
+    """The internal group names of the team deployments among `deployments`, which a teamless proxy admin's call to a
+    team's public name routes to and the public name alone does not resolve."""
+    return tuple(
+        deployment["model_name"]
+        for deployment in deployments
+        if _get_value(_get_value(deployment, "model_info"), "team_id") is not None
+    )
 
 
 def _uses_operator_oauth(params: Mapping[str, object]) -> bool:
@@ -1335,8 +1373,9 @@ def estimate_request_max_cost(
     llm_router: Router | None,
     input_token_counts: Mapping[str, int | None] | None = None,
     path_params: Mapping[str, object] | None = None,
+    caller: HoldCaller | None = None,
 ) -> float | None:
-    return _bound(request_body, route, llm_router, input_token_counts, path_params)[0]
+    return _bound(request_body, route, llm_router, input_token_counts, path_params, caller)[0]
 
 
 def estimate_request_input_cost(
@@ -1345,6 +1384,7 @@ def estimate_request_input_cost(
     llm_router: Router | None,
     input_token_counts: Mapping[str, int | None] | None = None,
     path_params: Mapping[str, object] | None = None,
+    caller: HoldCaller | None = None,
 ) -> float | None:
     """Cost of the request's input tokens alone.
 
@@ -1353,7 +1393,7 @@ def estimate_request_input_cost(
     cancelled in-flight request has already incurred. A cancelled reservation is
     reconciled to this instead of being refunded to zero.
     """
-    return _bound(request_body, route, llm_router, input_token_counts, path_params)[1]
+    return _bound(request_body, route, llm_router, input_token_counts, path_params, caller)[1]
 
 
 _GroupRates = TypedDict(
@@ -1419,27 +1459,174 @@ def _bound(
     llm_router: Router | None,
     input_token_counts: Mapping[str, int | None] | None,
     path_params: Mapping[str, object] | None,
+    caller: HoldCaller | None,
 ) -> tuple[float | None, float | None]:
     """The budget hold and the input cost floor, priced by the Rust pricing core's ``bound``. Every cost shape of every
-    requested model is held against and the highest wins."""
+    group a requested model routes to is held against and the highest wins. A requested model none of whose groups has a
+    price is priced by its own name instead, so a request routed to an unpriced deployment keeps the hold its name has."""
     models: Final = _get_request_models(
         request_body=request_body, route=route, llm_router=llm_router, path_params=path_params
     )
     body: Final = _WINDOW_OBJECT.validate_python(request_body)
-    per_model: Final = tuple(_model_shapes(model, llm_router) for model in models)
-    offsets: Final = tuple(accumulate((len(shapes.rows) for shapes in per_model), initial=0))
-    document: Final = _BoundDocument(
-        models=tuple(
-            _BoundModel(
-                counted_input=_model_input_tokens(request_body, model, input_token_counts),
-                **_output_caps(body, route, shapes.serving, llm_router),
-                shapes=tuple(_offset_shape(shape, offset) for shape in shapes.shapes),
-            )
-            for model, shapes, offset in zip(models, per_model, offsets)
-        ),
-        request=_request_caps(body, route),
+
+    def bound_for(groups: Mapping[str, tuple[str, ...]]) -> tuple[float | None, float | None]:
+        priced: Final = tuple(
+            chain.from_iterable(((model, group) for group in routed) for model, routed in groups.items())
+        )
+        per_model: Final = tuple(_model_shapes(group, llm_router) for _, group in priced)
+        offsets: Final = tuple(accumulate((len(shapes.rows) for shapes in per_model), initial=0))
+        document: Final = _BoundDocument(
+            models=tuple(
+                _BoundModel(
+                    counted_input=_model_input_tokens(request_body, model, input_token_counts),
+                    **_output_caps(body, route, shapes.serving, llm_router),
+                    shapes=tuple(_offset_shape(shape, offset) for shape in shapes.shapes),
+                )
+                for (model, _), shapes, offset in zip(priced, per_model, offsets)
+            ),
+            request=_request_caps(body, route),
+        )
+        return model_cost_inputs.bound(document, tuple(chain.from_iterable(shapes.rows for shapes in per_model)))
+
+    def priced_or_as_sent(model: str, groups: tuple[str, ...]) -> tuple[str, ...]:
+        if groups == (model,) or bound_for(MappingProxyType({model: groups}))[0] is not None:
+            return groups
+        return (model,)
+
+    routed: Final = _routed_groups(models, route, llm_router, caller, path_params)
+    return bound_for(MappingProxyType({model: priced_or_as_sent(model, groups) for model, groups in routed.items()}))
+
+
+def _routed_groups(
+    models: Sequence[str],
+    route: str,
+    llm_router: Router | None,
+    caller: HoldCaller | None,
+    path_params: Mapping[str, object] | None,
+) -> Mapping[str, tuple[str, ...]]:
+    """Each requested model's router groups, the ones routing can send this caller's request to. The name is resolved
+    through every alias request preparation applies first, and a team's model is held under the internal
+    group name each of its deployments has, since routing sends the team's public name, or a teamless proxy admin's
+    call to it, only to those deployments. Aliases resolve the way `_served_name` says request preparation applies
+    them, never on the names of a list, which request preparation runs as named, and a pass-through route forwards
+    the name as sent, so it is priced as sent."""
+    named: Final = replace(caller, named_as_served=True) if caller is not None and len(models) > 1 else caller
+    return MappingProxyType({model: _caller_groups(model, route, llm_router, named, path_params) for model in models})
+
+
+def _caller_groups(
+    model: str,
+    route: str,
+    llm_router: Router | None,
+    caller: HoldCaller | None,
+    path_params: Mapping[str, object] | None,
+) -> tuple[str, ...]:
+    if caller is None or _forwards_the_name_as_sent(route, path_params, caller.serves_codex_turn):
+        return (model,)
+    target: Final = _served_name(model, route, llm_router, caller)
+    return _team_model_groups(target, llm_router, caller.auth) or (target,)
+
+
+def _served_name(model: str, route: str, llm_router: Router | None, caller: HoldCaller) -> str:
+    """The name request preparation serves `model` as. A body model on the chat, completions, responses, and messages
+    routes goes through the team's and key's aliases, the global alias map, and the router `group_alias`. A model a
+    router route names in its URL goes through the global alias map, the key's aliases, and the router `group_alias`,
+    never the team's aliases. Anything else, or a model its caller already resolved, is served as named."""
+    from litellm.proxy.auth.user_api_key_auth import ALIASED_BODY_MODEL_ROUTES
+    from litellm.proxy.litellm_pre_call_utils import pre_call_served_model, request_served_model
+
+    if caller.named_as_served:
+        return model
+    if route in ALIASED_BODY_MODEL_ROUTES:
+        return request_served_model(model, caller.auth, caller.group_alias, llm_router)
+    if _names_in_url(route, model):
+        return pre_call_served_model(model, caller.auth, caller.group_alias)
+    return model
+
+
+def _names_in_url(route: str, model: str) -> bool:
+    return RouteChecks.is_router_llm_route(route=route) and (f"/{model}:" in route or f"/{model}/" in route)
+
+
+def _forwards_the_name_as_sent(route: str, path_params: Mapping[str, object] | None, serves_codex_turn: bool) -> bool:
+    """Whether a provider pass-through forwards the model to its provider as sent. A Codex turn is forwarded to ChatGPT
+    unless LiteLLM serves it. When the request bound path params, the handler that serves it says so, since a provider
+    pass-through binds `endpoint`, even on a route the router lists. Otherwise (no request or a route with no params),
+    the route decides."""
+    from litellm.proxy.auth.user_api_key_auth import CODEX_NATIVE_RESPONSES_ROUTE
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import InitPassThroughEndpointHelpers
+
+    if route == CODEX_NATIVE_RESPONSES_ROUTE:
+        return not serves_codex_turn
+    if path_params:
+        return "endpoint" in path_params
+    if RouteChecks.is_router_llm_route(route=route):
+        return False
+    return RouteChecks.is_mapped_pass_through_route(
+        route=route
+    ) or InitPassThroughEndpointHelpers.is_registered_pass_through_route(route)
+
+
+async def _litellm_serves_codex_turn(
+    request: Request | None, model: object, route: str, llm_router: Router | None, valid_token: UserAPIKeyAuth
+) -> bool:
+    from litellm.proxy.auth.user_api_key_auth import CODEX_NATIVE_RESPONSES_ROUTE
+
+    if route != CODEX_NATIVE_RESPONSES_ROUTE or request is None:
+        return False
+    if llm_router is None or not isinstance(model, str):
+        return False
+    from litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints import native_turn_serves_through_litellm
+
+    return await native_turn_serves_through_litellm(model, llm_router, request, valid_token)
+
+
+async def _router_settings_group_alias(valid_token: UserAPIKeyAuth, route: str, model: object) -> object:
+    """The key's or team's `router_settings.model_group_alias`. Auth already rewrote a body that names one of its
+    aliases, so it matters for a name another alias renames into one, as `budget_served_model` reads it, and for a
+    model a router route names in its URL, which auth leaves in place."""
+    from litellm.proxy.auth.auth_checks import key_model_aliases_for_auth_check, team_model_aliases_for_auth_check
+
+    if not (
+        key_model_aliases_for_auth_check(valid_token)
+        or team_model_aliases_for_auth_check(valid_token)
+        or litellm.model_alias_map
+        or (isinstance(model, str) and _names_in_url(route, model))
+    ):
+        return None
+    from litellm.proxy.proxy_server import prisma_client, proxy_config, proxy_logging_obj
+
+    settings: Final = await proxy_config.get_hierarchical_router_settings(
+        user_api_key_dict=valid_token, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
     )
-    return model_cost_inputs.bound(document, tuple(chain.from_iterable(shapes.rows for shapes in per_model)))
+    return settings.get("model_group_alias") if isinstance(settings, Mapping) else None
+
+
+def _team_model_groups(model: str, llm_router: Router | None, caller: UserAPIKeyAuth) -> tuple[str, ...]:
+    if llm_router is None:
+        return ()
+    registry: Final = llm_router.registry()
+    if not _routing_may_leave_the_group(registry, model, caller.team_id):
+        return ()
+    try:
+        deployments: Final = registry.deployments(model, source="for_request", request=_routing_request(caller))
+    except litellm.BadRequestError:
+        return ()
+    return tuple(dict.fromkeys(deployment["model_name"] for deployment in deployments))
+
+
+def _routing_request(caller: UserAPIKeyAuth) -> Mapping[str, object]:
+    return MappingProxyType(
+        {"metadata": MappingProxyType({"user_api_key_team_id": caller.team_id, "user_api_key_auth": caller})}
+    )
+
+
+def _routing_may_leave_the_group(registry: RouterRegistry, model: str, team_id: str | None) -> bool:
+    """Whether routing can send `model` anywhere but the router group of that name: a team's own public name, or a
+    name no group has (a router alias, a team's public name for a teamless proxy admin)."""
+    return model not in registry.index("model_name") or (
+        team_id is not None and (team_id, model) in registry.index("team_model")
+    )
 
 
 def max_cost_for_cost_info(
@@ -1688,7 +1875,7 @@ async def count_request_input_tokens(
     request_body: dict[str, object],
     route: str,
     llm_router: Router | None,
-    team_id: str | None,
+    caller: HoldCaller | None,
     raw_body: bytes | None = None,
     path_params: Mapping[str, object] | None = None,
 ) -> Mapping[str, int | None]:
@@ -1700,11 +1887,24 @@ async def count_request_input_tokens(
     )
     if not models:
         return MappingProxyType({})
+    team_id: Final = caller.auth.team_id if caller is not None else None
+    groups: Final = _routed_groups(models, route, llm_router, caller, path_params)
     counted_models: Final = MappingProxyType(
-        {model: models_counted_for(model, llm_router, team_id) for model in models}
+        {
+            model: tuple(
+                dict.fromkeys(chain.from_iterable(models_counted_for(group, llm_router, team_id) for group in routed))
+            )
+            for model, routed in groups.items()
+        }
     )
     served_models: Final = (
-        tuple(dict.fromkeys(chain.from_iterable(models_served_for(model, llm_router, team_id) for model in models)))
+        tuple(
+            dict.fromkeys(
+                chain.from_iterable(
+                    models_served_for(group, llm_router, team_id) for group in chain.from_iterable(groups.values())
+                )
+            )
+        )
         if "contents" in request_body
         else ()
     )

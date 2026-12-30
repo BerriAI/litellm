@@ -377,11 +377,11 @@ async def _normalize_claude_model(
     rewrite_request_model(request_data, request, source)
 
 
-_CODEX_NATIVE_RESPONSES_ROUTE: Final = "/backend-api/codex/responses"
+CODEX_NATIVE_RESPONSES_ROUTE: Final = "/backend-api/codex/responses"
 
 
 def _is_codex_native_litellm_turn(route: str, model: object, llm_router: litellm.Router, team_id: str | None) -> bool:
-    if route != _CODEX_NATIVE_RESPONSES_ROUTE:
+    if route != CODEX_NATIVE_RESPONSES_ROUTE:
         return False
     from litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints import routes_to_litellm
 
@@ -389,7 +389,7 @@ def _is_codex_native_litellm_turn(route: str, model: object, llm_router: litellm
 
 
 _PERSISTENT_CHAT_TURN_ROUTE: Final = "/v1/litellm-chat/vercel-ai/chat"
-_SERVED_MODEL_BUDGET_WAIVER_ROUTES: Final = frozenset(
+ALIASED_BODY_MODEL_ROUTES: Final = frozenset(
     {
         "/chat/completions",
         "/v1/chat/completions",
@@ -431,7 +431,7 @@ async def budget_served_model(
         return await _persistent_chat_budget_model(request_data, llm_router, valid_token)
     if not isinstance(model, str):
         return model
-    if get_request_route_template(request) not in _SERVED_MODEL_BUDGET_WAIVER_ROUTES:
+    if get_request_route_template(request) not in ALIASED_BODY_MODEL_ROUTES:
         return model
     if request.scope.get(MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY) is not True or request_data.get("model") != model:
         return model
@@ -634,7 +634,7 @@ def _resolve_codex_native_chatgpt_model(
     route: str,
 ) -> None:
     requested: Final = request_data.get("model")
-    if route != _CODEX_NATIVE_RESPONSES_ROUTE or request is None or not isinstance(requested, str):
+    if route != CODEX_NATIVE_RESPONSES_ROUTE or request is None or not isinstance(requested, str):
         return
     from litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints import native_chatgpt_model
     from litellm.proxy.proxy_server import llm_router
@@ -1781,7 +1781,7 @@ async def user_api_key_auth_websocket_for_model(
         "client": ws_scope.get("client"),
         "state": ws_scope.setdefault("state", {}),
     }
-    for key in ("root_path", "app_root_path", "scheme", "server", "client"):
+    for key in ("root_path", "app_root_path", "scheme", "server", "client", "path_params"):
         if key in ws_scope:
             synthetic_scope[key] = ws_scope[key]
     request: Final = Request(scope=synthetic_scope)
@@ -3765,9 +3765,12 @@ async def _reserve_budget_after_common_checks(
             )
 
             async def reserve_chat(
-                *, request_body: Mapping[str, object]
+                *, request_body: Mapping[str, object], model_named_as_served: bool = False
             ) -> dict[str, object] | None:  # mutable-ok: native settlement tracks finalization
-                return await reserve(request_body={**request_body, "tags": list(tags)} if tags else request_body)
+                return await reserve(
+                    request_body={**request_body, "tags": list(tags)} if tags else request_body,
+                    model_named_as_served=model_named_as_served,
+                )
 
             request.state.reserve_chat_budget = reserve_chat  # rebind-ok: the turn supplies its server-owned payload
         else:
@@ -3780,7 +3783,7 @@ async def _reserve_budget_after_common_checks(
 
 class _ChatBudgetReservation(Protocol):
     async def __call__(
-        self, *, request_body: Mapping[str, object]
+        self, *, request_body: Mapping[str, object], model_named_as_served: bool = False
     ) -> dict[str, object] | None: ...  # mutable-ok: native settlement tracks finalization in the hold
 
 
@@ -3797,7 +3800,10 @@ async def reserve_chat_turn_budget(
     if reserve is None:
         return
     model: Final = await _persistent_chat_budget_model(payload, llm_router, auth) if llm_router is not None else None
-    reservation: Final = await reserve(request_body={**payload, "model": model} if model is not None else payload)
+    reservation: Final = await reserve(
+        request_body={**payload, "model": model} if model is not None else payload,
+        model_named_as_served=model is not None,
+    )
     auth.budget_reservation = reservation  # rebind-ok: stamp the deferred hold on auth
     request.state.budget_reservation = reservation  # rebind-ok: read by the release middleware
 

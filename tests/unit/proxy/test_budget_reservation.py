@@ -64,6 +64,49 @@ def _request_body() -> dict:
     }
 
 
+@pytest.mark.asyncio
+async def test_deferred_chat_holds_the_model_its_turn_runs_on_without_resolving_aliases_again(
+    spend_counter_state, native_budgets_on, monkeypatch
+):
+    import litellm.proxy.proxy_server as proxy
+    from litellm.router import Router
+
+    _, cache = spend_counter_state
+    store = SpendCounterStore(connect(None).spend_counters())
+    monkeypatch.setattr(proxy, "spend_counter_store", store)
+    monkeypatch.setattr(proxy, "user_model", None)
+    monkeypatch.setattr(proxy, "general_settings", {})
+    install_native_owner(store)
+
+    def priced(name: str, cost: float) -> dict[str, object]:
+        return {
+            "model_name": name,
+            "litellm_params": {"model": "openai/gpt-4o", "input_cost_per_token": cost, "output_cost_per_token": cost},
+        }
+
+    router = Router(model_list=[priced("tier-b", 1e-06), priced("tier-c", 1e-03)])
+    route = "/v1/litellm-chat/vercel-ai/chat"
+    request = Request({"type": "http", "method": "POST", "path": route, "headers": []})
+    auth = UserAPIKeyAuth(
+        token="chat-alias-key",
+        max_budget=100,
+        team_id="team-a",
+        team_model_aliases={"tier-a": "tier-b", "tier-b": "tier-c"},
+    )
+    await _reserve_budget_after_common_checks(
+        auth, {"model": "tier-a"}, route, router, None, None, object(), cache, ProxyLogging(user_api_key_cache=cache),
+        False, {}, request=request,
+    )
+
+    await reserve_chat_turn_budget(request, auth, {**_request_body(), "model": "tier-a"}, router)
+
+    expected = estimate_request_max_cost(
+        request_body={**_request_body(), "model": "tier-b"}, route="/v1/chat/completions", llm_router=router
+    )
+    assert expected is not None
+    assert auth.budget_reservation["reserved_cost"] == pytest.approx(expected)
+
+
 def test_should_not_serialize_budget_reservation_on_user_api_key_auth():
     auth = UserAPIKeyAuth(
         token="key-budget-runtime-state",

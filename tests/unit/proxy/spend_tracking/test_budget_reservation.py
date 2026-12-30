@@ -16,16 +16,19 @@ from unittest.mock import patch
 
 import jwt
 import pytest
+import respx
 from fastapi import Request
 
 import litellm
 from litellm.caching import DualCache
+from litellm.llms.chatgpt.common_utils import CHATGPT_API_BASE
 from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.models.budget import BudgetLimit, LiteLLM_BudgetTable
 from litellm.models.credentials import CredentialItem
 from litellm.proxy import proxy_server
 from litellm.proxy._types import (
+    LitellmUserRoles,
     LiteLLM_TeamMembership,
     LiteLLM_TeamTable,
     LiteLLM_TeamTableCachedObj,
@@ -36,6 +39,7 @@ from litellm.proxy.common_utils.timezone_utils import BudgetResetSettings, get_b
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.spend_tracking.budget_reservation import (
     DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK,
+    HoldCaller,
     _get_budget_counters,
     _get_team_member_budget_counter,
     count_request_input_tokens,
@@ -521,12 +525,14 @@ def test_deployment_pricing_update_invalidates_cached_estimate() -> None:
     assert math.isclose(after, before * 1000)
 
 
-def _priced_group(model_name: str, cost_per_token: float) -> dict[str, object]:
+def _priced_group(model_name: str, cost_per_token: float, team_id: str | None = None) -> dict[str, object]:
     return Deployment(
-        model_name=model_name,
+        model_name=f"model_name_{team_id}_{cost_per_token}" if team_id else model_name,
         litellm_params=LiteLLM_Params(model="dashscope/qwen3-max", api_key="sk-fake"),
         model_info=ModelInfo(
-            id=model_name,
+            id=f"{team_id}-{cost_per_token}" if team_id else model_name,
+            team_id=team_id,
+            team_public_model_name=model_name if team_id else None,
             max_output_tokens=1000,
             tiered_pricing=[
                 {"input_cost_per_token": cost_per_token, "output_cost_per_token": cost_per_token, "range": [0, 128000]}
@@ -553,6 +559,640 @@ def test_google_route_reserves_on_the_model_its_path_param_selects(monkeypatch: 
     assert url_model_cost is not None and cheap_cost is not None
     assert path_param_cost == cheap_cost
     assert math.isclose(url_model_cost, cheap_cost * 1000)
+
+
+TEAM_MODEL_BODY: Final = {"model": "team-flash", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 10}
+
+
+def _reference_hold() -> float | None:
+    return estimate_request_max_cost(
+        request_body={**TEAM_MODEL_BODY, "model": "reference-flash"},
+        route="/chat/completions",
+        llm_router=Router(model_list=[_priced_group("reference-flash", 1e-03)]),
+    )
+
+
+async def _reserve_for(router: Router, caller: UserAPIKeyAuth) -> dict[str, object] | None:
+    return await reserve_budget_for_request(
+        request_body=TEAM_MODEL_BODY,
+        route="/chat/completions",
+        llm_router=router,
+        valid_token=caller,
+        team_object=None,
+        user_object=None,
+        prisma_client=None,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team_prices", [(1e-03,), (1e-06, 1e-03), (1e-03, 1e-06)])
+async def test_team_key_holds_its_team_model_public_name_at_the_team_deployment_price(
+    spend_counter_store, team_prices: tuple[float, ...]
+) -> None:
+    expected: Final = _reference_hold()
+    team_router: Final = Router(
+        model_list=[_priced_group("team-flash", price, team_id="team-a") for price in team_prices]
+    )
+
+    own_team: Final = await _reserve_for(team_router, UserAPIKeyAuth(token="own", team_id="team-a", max_budget=10000))
+    other_team: Final = await _reserve_for(
+        team_router, UserAPIKeyAuth(token="other", team_id="team-b", max_budget=10000)
+    )
+
+    assert expected is not None and own_team is not None
+    assert own_team["reserved_cost"] == pytest.approx(expected)
+    assert other_team is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("role", "owning_teams", "held"),
+    [
+        (LitellmUserRoles.PROXY_ADMIN, ("team-a",), True),
+        (LitellmUserRoles.PROXY_ADMIN, ("team-a", "team-b"), False),
+        (LitellmUserRoles.INTERNAL_USER, ("team-a",), False),
+    ],
+)
+async def test_teamless_key_holds_a_team_model_public_name_only_where_routing_serves_it(
+    spend_counter_store, role: LitellmUserRoles, owning_teams: tuple[str, ...], held: bool
+) -> None:
+    expected: Final = _reference_hold()
+    router: Final = Router(model_list=[_priced_group("team-flash", 1e-03, team_id=team) for team in owning_teams])
+
+    reservation: Final = await _reserve_for(router, UserAPIKeyAuth(token="teamless", user_role=role, max_budget=10000))
+
+    assert expected is not None
+    assert (reservation["reserved_cost"] if reservation else None) == (pytest.approx(expected) if held else None)
+
+
+@pytest.mark.parametrize(("global_price", "team_price"), [(1e-06, 1e-03), (1e-03, 1e-06)])
+@pytest.mark.parametrize(
+    ("caller", "holds_team_price"),
+    [
+        (UserAPIKeyAuth(team_id="team-a"), True),
+        (UserAPIKeyAuth(team_id="team-b"), False),
+        (UserAPIKeyAuth(), False),
+        (UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN), False),
+    ],
+)
+def test_team_model_that_shares_a_global_name_holds_the_callers_own_deployment_price(
+    caller: UserAPIKeyAuth, holds_team_price: bool, global_price: float, team_price: float
+) -> None:
+    price_ratio: Final = team_price / global_price if holds_team_price else 1
+    router: Final = Router(
+        model_list=[
+            _priced_group("team-flash", global_price),
+            _priced_group("team-flash", team_price, team_id="team-a"),
+        ]
+    )
+    global_hold: Final = estimate_request_max_cost(
+        request_body=TEAM_MODEL_BODY, route="/chat/completions", llm_router=router
+    )
+
+    reserved: Final = estimate_request_max_cost(
+        request_body=TEAM_MODEL_BODY, route="/chat/completions", llm_router=router, caller=HoldCaller(caller)
+    )
+    floor: Final = estimate_request_input_cost(
+        request_body=TEAM_MODEL_BODY, route="/chat/completions", llm_router=router, caller=HoldCaller(caller)
+    )
+    global_floor: Final = estimate_request_input_cost(
+        request_body=TEAM_MODEL_BODY, route="/chat/completions", llm_router=router
+    )
+
+    assert global_hold is not None and reserved is not None and floor is not None and global_floor is not None
+    assert math.isclose(reserved, global_hold * price_ratio)
+    assert math.isclose(floor, global_floor * price_ratio)
+
+
+@pytest.mark.parametrize(
+    ("caller", "model"),
+    [
+        (
+            UserAPIKeyAuth(team_id="team-a", team_model_aliases={"legacy-flash": "model_name_team-a_0.001"}),
+            "legacy-flash",
+        ),
+        (UserAPIKeyAuth(team_id="team-a", aliases={"voice": "team-flash"}), "voice"),
+        (UserAPIKeyAuth(aliases={"voice": "reference-flash"}), "voice"),
+        (UserAPIKeyAuth(team_id="team-a", team_model_aliases={"voice": "reference-flash"}), "voice"),
+    ],
+)
+def test_an_alias_name_is_held_at_the_price_of_the_model_it_resolves_to(caller: UserAPIKeyAuth, model: str) -> None:
+    expected: Final = _reference_hold()
+    router: Final = Router(
+        model_list=[_priced_group("reference-flash", 1e-03), _priced_group("team-flash", 1e-03, team_id="team-a")]
+    )
+    body: Final = {**TEAM_MODEL_BODY, "model": model}
+
+    reserved: Final = estimate_request_max_cost(
+        request_body=body, route="/chat/completions", llm_router=router, caller=HoldCaller(caller)
+    )
+    unaliased: Final = estimate_request_max_cost(request_body=body, route="/chat/completions", llm_router=router)
+
+    assert expected is not None and reserved == pytest.approx(expected)
+    assert unaliased is None
+
+
+@pytest.mark.parametrize(
+    ("caller", "model"),
+    [
+        (UserAPIKeyAuth(team_id="team-a", aliases={"chain": "team-flash", "team-flash": "reference-flash"}), "chain"),
+        (UserAPIKeyAuth(team_id="team-a"), "global-alias"),
+        (UserAPIKeyAuth(team_id="team-a"), "hidden-alias"),
+        (UserAPIKeyAuth(), "hidden-alias"),
+    ],
+)
+def test_a_name_is_held_at_the_model_request_preparation_serves_it_with(
+    caller: UserAPIKeyAuth, model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "model_alias_map", {"global-alias": "reference-flash"})
+    expected: Final = _reference_hold()
+    router: Final = Router(
+        model_list=[_priced_group("reference-flash", 1e-03), _priced_group("team-flash", 1e-06, team_id="team-a")],
+        model_group_alias={"hidden-alias": {"model": "reference-flash", "hidden": True}},
+    )
+
+    reserved: Final = estimate_request_max_cost(
+        request_body={**TEAM_MODEL_BODY, "model": model},
+        route="/chat/completions",
+        llm_router=router,
+        caller=HoldCaller(caller),
+    )
+
+    assert expected is not None and reserved == pytest.approx(expected)
+
+
+def _unpriced_azure_deployment(model_name: str, team_id: str | None = None) -> dict[str, object]:
+    return {
+        "model_name": f"model_name_{team_id}_azure" if team_id else model_name,
+        "model_info": {
+            "id": f"{team_id or 'global'}-azure",
+            **({"team_id": team_id, "team_public_model_name": model_name} if team_id else {}),
+        },
+        "litellm_params": {"model": "azure/my-prod-deployment", "api_base": "https://example.invalid", "api_key": "k"},
+    }
+
+
+@pytest.mark.parametrize(
+    ("caller", "model", "deployments"),
+    [
+        (
+            UserAPIKeyAuth(team_id="team-a"),
+            "reference-flash",
+            (_unpriced_azure_deployment("reference-flash", "team-a"),),
+        ),
+        (
+            UserAPIKeyAuth(aliases={"reference-flash": "azure-4o"}),
+            "reference-flash",
+            (_unpriced_azure_deployment("azure-4o"),),
+        ),
+    ],
+)
+def test_a_name_routed_to_an_unpriced_deployment_keeps_the_hold_its_requested_name_has(
+    caller: UserAPIKeyAuth, model: str, deployments: tuple[dict[str, object], ...]
+) -> None:
+    router: Final = Router(model_list=[_priced_group("reference-flash", 1e-03), *deployments])
+    body: Final = {**TEAM_MODEL_BODY, "model": model}
+
+    reserved: Final = estimate_request_max_cost(
+        request_body=body, route="/chat/completions", llm_router=router, caller=HoldCaller(caller)
+    )
+    expected: Final = _reference_hold()
+
+    assert expected is not None and reserved == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("caller", "deployments"),
+    [
+        (UserAPIKeyAuth(aliases={"reference-flash": "cheap-flash"}), ()),
+        (UserAPIKeyAuth(team_id="team-a"), (_unpriced_azure_deployment("reference-flash", "team-a"),)),
+    ],
+)
+def test_a_list_of_models_keeps_the_hold_each_listed_name_has_as_written(
+    caller: UserAPIKeyAuth, deployments: tuple[dict[str, object], ...]
+) -> None:
+    router: Final = Router(
+        model_list=[_priced_group("reference-flash", 1e-03), _priced_group("cheap-flash", 1e-06), *deployments]
+    )
+    body: Final = {**TEAM_MODEL_BODY, "model": "reference-flash,cheap-flash"}
+
+    reserved: Final = estimate_request_max_cost(
+        request_body=body, route="/chat/completions", llm_router=router, caller=HoldCaller(caller)
+    )
+    as_written: Final = estimate_request_max_cost(request_body=body, route="/chat/completions", llm_router=router)
+
+    assert as_written is not None and reserved == pytest.approx(as_written)
+
+
+@pytest.mark.asyncio
+async def test_a_router_alias_named_in_a_url_is_held_at_the_group_it_lands_on(
+    spend_counter_store: SpendCounterStore, monkeypatch: pytest.MonkeyPatch, rust_auth_stores
+) -> None:
+    monkeypatch.setattr(litellm, "model_alias_map", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+    router: Final = Router(model_list=[_priced_group("reference-flash", 1e-03)])
+    body: Final = {
+        "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+        "generationConfig": {"maxOutputTokens": 10},
+    }
+
+    async def reserve(model: str, token: UserAPIKeyAuth) -> dict[str, object] | None:
+        return await reserve_budget_for_request(
+            request_body=body,
+            route=f"/v1beta/models/{model}:generateContent",
+            llm_router=router,
+            valid_token=token,
+            team_object=None,
+            user_object=None,
+            prisma_client=None,
+            user_api_key_cache=UserApiKeyCache(),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+            path_params={"model_name": model},
+        )
+
+    aliased: Final = await reserve(
+        "house",
+        _budgeted_token().model_copy(
+            update={"token": "url-alias", "router_settings": {"model_group_alias": {"house": "reference-flash"}}}
+        ),
+    )
+    direct: Final = await reserve("reference-flash", _budgeted_token().model_copy(update={"token": "url-direct"}))
+
+    assert aliased is not None and direct is not None
+    assert aliased["reserved_cost"] == pytest.approx(direct["reserved_cost"])
+
+
+@pytest.mark.parametrize(("named_as_served", "price"), [(True, 1e-06), (False, 1e-03)])
+def test_a_model_already_resolved_by_its_caller_is_not_resolved_again(named_as_served: bool, price: float) -> None:
+    router: Final = Router(model_list=[_priced_group("tier-b", 1e-06), _priced_group("tier-c", 1e-03)])
+    caller: Final = HoldCaller(
+        UserAPIKeyAuth(team_id="team-a", team_model_aliases={"tier-a": "tier-b", "tier-b": "tier-c"}),
+        named_as_served=named_as_served,
+    )
+    reference: Final = Router(model_list=[_priced_group("priced-reference", price)])
+
+    reserved: Final = estimate_request_max_cost(
+        request_body={**TEAM_MODEL_BODY, "model": "tier-b"}, route="/chat/completions", llm_router=router, caller=caller
+    )
+    expected: Final = estimate_request_max_cost(
+        request_body={**TEAM_MODEL_BODY, "model": "priced-reference"}, route="/chat/completions", llm_router=reference
+    )
+
+    assert expected is not None and reserved == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    "route",
+    ["/chat/completions", "/v1beta/models/{model}:generateContent", "/openai/deployments/{model}/chat/completions"],
+)
+def test_a_key_alias_into_a_key_router_alias_is_held_at_the_group_it_lands_on(route: str) -> None:
+    router: Final = Router(model_list=[_priced_group("reference-flash", 1e-03)])
+    caller: Final = HoldCaller(UserAPIKeyAuth(aliases={"fast": "house"}), group_alias={"house": "reference-flash"})
+
+    reserved: Final = estimate_request_max_cost(
+        request_body={**TEAM_MODEL_BODY, "model": "fast"},
+        route=route.format(model="fast"),
+        llm_router=router,
+        caller=caller,
+    )
+    expected: Final = estimate_request_max_cost(
+        request_body={**TEAM_MODEL_BODY, "model": "reference-flash"},
+        route=route.format(model="reference-flash"),
+        llm_router=router,
+    )
+
+    assert expected is not None and reserved == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("caller", "model", "route", "routed"),
+    [
+        (UserAPIKeyAuth(team_id="team-a"), "team-flash", "/v1/messages", True),
+        (UserAPIKeyAuth(team_id="team-a"), "team-flash", "/chat/completions", True),
+        (UserAPIKeyAuth(team_id="team-a"), "team-flash", "/openai/deployments/{model}/chat/completions", True),
+        (UserAPIKeyAuth(team_id="team-a"), "team-flash", "/v1beta/models/{model}:generateContent", True),
+        (UserAPIKeyAuth(team_id="team-a"), "team-flash", "/anthropic/v1/messages", False),
+        (UserAPIKeyAuth(aliases={"voice": "reference-flash"}), "voice", "/v1/messages", True),
+        (UserAPIKeyAuth(aliases={"voice": "reference-flash"}), "voice", "/chat/completions", True),
+        (
+            UserAPIKeyAuth(aliases={"voice": "reference-flash"}),
+            "voice",
+            "/openai/deployments/{model}/chat/completions",
+            True,
+        ),
+        (
+            UserAPIKeyAuth(aliases={"voice": "reference-flash"}),
+            "voice",
+            "/v1beta/models/{model}:generateContent",
+            True,
+        ),
+        (
+            UserAPIKeyAuth(team_id="team-a", team_model_aliases={"voice": "reference-flash"}),
+            "voice",
+            "/v1/messages",
+            True,
+        ),
+        (
+            UserAPIKeyAuth(team_id="team-a", team_model_aliases={"voice": "reference-flash"}),
+            "voice",
+            "/v1beta/models/{model}:generateContent",
+            False,
+        ),
+        (
+            UserAPIKeyAuth(team_id="team-a", team_model_aliases={"voice": "reference-flash"}),
+            "voice",
+            "/openai/deployments/{model}/chat/completions",
+            False,
+        ),
+        (UserAPIKeyAuth(aliases={"voice": "reference-flash"}), "voice", "/anthropic/v1/messages", False),
+    ],
+)
+@pytest.mark.parametrize("server_root_path", [None, "/api"])
+def test_a_name_is_held_at_what_its_route_serves_it_as(
+    caller: UserAPIKeyAuth,
+    model: str,
+    route: str,
+    routed: bool,
+    server_root_path: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if server_root_path is not None:
+        monkeypatch.setenv("SERVER_ROOT_PATH", server_root_path)
+    router: Final = Router(
+        model_list=[_priced_group("reference-flash", 1e-03), _priced_group("team-flash", 1e-03, team_id="team-a")]
+    )
+    body: Final = {**TEAM_MODEL_BODY, "model": model}
+    path: Final = route.format(model=model)
+
+    reserved: Final = estimate_request_max_cost(
+        request_body=body, route=path, llm_router=router, caller=HoldCaller(caller)
+    )
+    as_sent: Final = estimate_request_max_cost(request_body=body, route=path, llm_router=router)
+    routed_hold: Final = estimate_request_max_cost(
+        request_body={**TEAM_MODEL_BODY, "model": "reference-flash"},
+        route=route.format(model="reference-flash"),
+        llm_router=Router(model_list=[_priced_group("reference-flash", 1e-03)]),
+    )
+
+    assert routed_hold is not None
+    assert reserved == (pytest.approx(routed_hold) if routed else as_sent)
+
+
+@pytest.mark.parametrize(
+    ("route", "path_params", "routed"),
+    [
+        ("/openai/v1/realtime/client_secrets", {"endpoint": "v1/realtime/client_secrets"}, False),
+        ("/openai_passthrough/v1/realtime", {}, False),
+        ("/openai/deployments/team-flash/chat/completions", {"model": "team-flash"}, True),
+        ("/v1/chat/completions", {}, True),
+    ],
+)
+def test_the_handler_a_request_reached_decides_whether_its_name_is_held_as_sent(
+    route: str, path_params: dict[str, object], routed: bool
+) -> None:
+    router: Final = Router(
+        model_list=[_priced_group("reference-flash", 1e-03), _priced_group("team-flash", 1e-03, team_id="team-a")]
+    )
+    caller: Final = HoldCaller(UserAPIKeyAuth(team_id="team-a"))
+
+    reserved: Final = estimate_request_max_cost(
+        request_body=TEAM_MODEL_BODY, route=route, llm_router=router, path_params=path_params, caller=caller
+    )
+    as_sent: Final = estimate_request_max_cost(
+        request_body=TEAM_MODEL_BODY, route=route, llm_router=router, path_params=path_params
+    )
+    routed_hold: Final = estimate_request_max_cost(
+        request_body={**TEAM_MODEL_BODY, "model": "reference-flash"},
+        route=route.replace("team-flash", "reference-flash"),
+        llm_router=Router(model_list=[_priced_group("reference-flash", 1e-03)]),
+        path_params={key: "reference-flash" for key in path_params if key == "model"} or path_params,
+    )
+
+    assert routed_hold is not None
+    assert reserved == (pytest.approx(routed_hold) if routed else as_sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("catalog_status", "served_by_litellm"), [(200, True), (401, False)])
+async def test_a_codex_turn_is_held_at_the_team_price_only_when_litellm_serves_it_instead_of_chatgpt(
+    catalog_status: int,
+    served_by_litellm: bool,
+    spend_counter_store: SpendCounterStore,
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+) -> None:
+    monkeypatch.setattr(litellm, "model_alias_map", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+    monkeypatch.setattr(proxy_server, "master_key", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server.proxy_logging_obj.internal_usage_cache, "dual_cache", DualCache())
+    respx_mock.get(f"{CHATGPT_API_BASE}/models").respond(catalog_status, json={"models": [{"slug": "gpt-5.5"}]})
+    route: Final = "/backend-api/codex/responses"
+    codex_headers: Final = {
+        "authorization": "Bearer test-chatgpt-login",
+        "x-litellm-api-key": "sk-test",
+        "chatgpt-account-id": "account-a",
+        "originator": "codex_cli_rs",
+        "user-agent": "codex_cli_rs/0.165.0 (Ubuntu 24.4.0; x86_64) xterm-256color",
+    }
+
+    reservation: Final = await reserve_budget_for_request(
+        request_body=TEAM_MODEL_BODY,
+        route=route,
+        llm_router=Router(model_list=[_priced_group("team-flash", 1e-03, team_id="team-a")]),
+        valid_token=_budgeted_token().model_copy(update={"team_id": "team-a"}),
+        team_object=None,
+        user_object=None,
+        prisma_client=None,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+        path_params={"endpoint": "responses"},
+        request=Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": route,
+                "headers": [(name.encode(), value.encode()) for name, value in codex_headers.items()],
+            }
+        ),
+    )
+    team_price_hold: Final = estimate_request_max_cost(
+        request_body=TEAM_MODEL_BODY, route=route, llm_router=Router(model_list=[_priced_group("team-flash", 1e-03)])
+    )
+
+    assert team_price_hold is not None
+    assert (reservation["reserved_cost"] if reservation else None) == (
+        pytest.approx(team_price_hold) if served_by_litellm else None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_rates", [False, True])
+async def test_a_subscription_call_through_an_anthropic_wildcard_is_held_unless_priced_at_api_rates(
+    api_rates: bool,
+    spend_counter_store: SpendCounterStore,
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores,
+) -> None:
+    monkeypatch.setattr(litellm, "price_subscriptions_at_api_rates", api_rates)
+    monkeypatch.setattr(litellm, "model_alias_map", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "operator-bearer")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "anthropic/*",
+                "litellm_params": {
+                    "model": "anthropic/*",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                },
+            }
+        ]
+    )
+    subscription: Final = "-".join(("sk", "ant", "oat", "test"))
+
+    reservation: Final = await reserve_budget_for_request(
+        request_body={"model": "anthropic/claude-sonnet-4-5", "messages": ANTHROPIC_MESSAGES, "max_tokens": 1},
+        route="/v1/messages",
+        llm_router=router,
+        valid_token=_budgeted_token(),
+        team_object=None,
+        user_object=None,
+        prisma_client=None,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+        request=Request(
+            {
+                "type": "http",
+                "path": "/v1/messages",
+                "headers": [(b"authorization", f"Bearer {subscription}".encode()), (b"x-litellm-api-key", b"sk-test")],
+            }
+        ),
+    )
+
+    assert reservation is not None and reservation["reserved_cost"] > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_rates", [False, True])
+async def test_a_teamless_proxy_admins_subscription_call_to_a_team_model_skips_the_hold_like_a_team_key(
+    api_rates: bool,
+    spend_counter_store: SpendCounterStore,
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores,
+) -> None:
+    monkeypatch.setattr(litellm, "price_subscriptions_at_api_rates", api_rates)
+    monkeypatch.setattr(litellm, "model_alias_map", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "operator-bearer")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "model_name_team-a_claude",
+                "model_info": {"id": "team-a-claude-1", "team_id": "team-a", "team_public_model_name": "team-claude"},
+                "litellm_params": {
+                    "model": "anthropic/claude-sonnet-4-5",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                },
+            },
+            {
+                "model_name": "claude",
+                "litellm_params": {
+                    "model": "anthropic/claude-sonnet-4-5",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                },
+            },
+        ]
+    )
+    subscription: Final = "-".join(("sk", "ant", "oat", "test"))
+
+    async def reserve(caller: UserAPIKeyAuth) -> dict[str, object] | None:
+        return await reserve_budget_for_request(
+            request_body={"model": "team-claude", "messages": ANTHROPIC_MESSAGES, "max_tokens": 1},
+            route="/v1/messages",
+            llm_router=router,
+            valid_token=caller,
+            team_object=None,
+            user_object=None,
+            prisma_client=None,
+            user_api_key_cache=UserApiKeyCache(),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+            request=Request(
+                {
+                    "type": "http",
+                    "path": "/v1/messages",
+                    "headers": [
+                        (b"authorization", f"Bearer {subscription}".encode()),
+                        (b"x-litellm-api-key", b"sk-test"),
+                    ],
+                }
+            ),
+        )
+
+    team_key: Final = await reserve(_budgeted_token().model_copy(update={"team_id": "team-a"}))
+    teamless_admin: Final = await reserve(
+        _budgeted_token().model_copy(update={"token": "admin-token", "user_role": LitellmUserRoles.PROXY_ADMIN})
+    )
+
+    held: Final = tuple(
+        reservation["reserved_cost"] if reservation else None for reservation in (team_key, teamless_admin)
+    )
+    assert held[0] == held[1]
+    assert (held[0] is None) is not api_rates
+
+
+@pytest.mark.asyncio
+async def test_a_teamless_proxy_admin_counts_a_team_models_tokens_as_the_team_key_does() -> None:
+    body: Final = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {"text": "Transcribe this."},
+                    {"inlineData": {"mimeType": "audio/wav", "data": _wav_base64(4)}},
+                ],
+            }
+        ]
+    }
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "model_name_team-a_voice",
+                "model_info": {"id": "team-a-voice-1", "team_id": "team-a", "team_public_model_name": "team-voice"},
+                "litellm_params": {"model": "gemini/gemini-3.8-flash", "api_key": "k"},
+            }
+        ]
+    )
+
+    async def counted(caller: UserAPIKeyAuth | None) -> int | None:
+        counts: Final = await count_request_input_tokens(
+            request_body=body,
+            route="/v1beta/models/team-voice:generateContent",
+            llm_router=router,
+            caller=HoldCaller(caller) if caller is not None else None,
+            raw_body=json.dumps(body).encode(),
+        )
+        return counts["team-voice"]
+
+    team_key: Final = await counted(UserAPIKeyAuth(team_id="team-a"))
+    teamless_admin: Final = await counted(UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN))
+    by_name: Final = await counted(None)
+
+    assert team_key is not None and by_name is not None
+    assert teamless_admin == team_key > by_name
 
 
 @pytest.mark.asyncio
@@ -754,7 +1394,7 @@ async def test_reservation_counts_a_pdf_with_the_deployment_behind_a_gpt_named_g
     )
 
     counts: Final = await count_request_input_tokens(
-        request_body=request_body, route="/chat/completions", llm_router=router, team_id=None
+        request_body=request_body, route="/chat/completions", llm_router=router, caller=None
     )
 
     assert counts == {"gpt-4o": count_input_tokens_for_model(request_body=request_body, model="claude-haiku-5-5")}
@@ -778,14 +1418,14 @@ async def _input_tokens(router: Router, model: str) -> dict[str, int]:
             request_body={"model": model, "messages": _MULTILINGUAL_MESSAGES},
             route="/v1/chat/completions",
             llm_router=router,
-            team_id=None,
+            caller=None,
         )
     )
 
 
 async def _reserved_input_tokens(router: Router, model: str, route: str, messages: list[dict[str, object]]) -> int:
     counts: Final = await count_request_input_tokens(
-        request_body={"model": model, "messages": messages}, route=route, llm_router=router, team_id=None
+        request_body={"model": model, "messages": messages}, route=route, llm_router=router, caller=None
     )
     return counts[model]
 
@@ -829,7 +1469,7 @@ async def test_a_gemini_pdf_body_for_an_openai_deployment_reserves_what_the_chat
         },
         route="/v1/chat/completions",
         llm_router=router,
-        team_id=None,
+        caller=None,
     )
     gemini: Final = await count_request_input_tokens(
         request_body={
@@ -842,7 +1482,7 @@ async def test_a_gemini_pdf_body_for_an_openai_deployment_reserves_what_the_chat
         },
         route="/v1beta/models/pdf-reports:generateContent",
         llm_router=router,
-        team_id=None,
+        caller=None,
     )
 
     assert chat == gemini
@@ -1087,7 +1727,7 @@ async def test_a_gemini_tool_a_gpt_or_claude_named_gemini_group_cannot_count_hol
     router: Final = _router_with_groups((group, f"gemini/{GEMINI_MODEL}"))
     body: Final = GEMINI_QUESTION | {"tools": [{"urlContext": {}}], "generationConfig": {"maxOutputTokens": 64}}
     route: Final = f"/v1beta/models/{group}:generateContent"
-    counts: Final = await count_request_input_tokens(request_body=body, route=route, llm_router=router, team_id=None)
+    counts: Final = await count_request_input_tokens(request_body=body, route=route, llm_router=router, caller=None)
 
     reserved: Final = estimate_request_max_cost(
         request_body=body, route=route, llm_router=router, input_token_counts=counts
@@ -1576,7 +2216,7 @@ async def test_a_gemini_body_is_counted_for_the_reservation_from_its_raw_body(ro
         request_body=GEMINI_QUESTION,
         route=route,
         llm_router=None,
-        team_id=None,
+        caller=None,
         raw_body=json.dumps(GEMINI_QUESTION).encode(),
     )
 
@@ -1710,7 +2350,7 @@ async def test_inline_audio_sent_to_an_alias_counts_at_the_rate_of_the_gemini_mo
         request_body=body,
         route="/v1beta/models/voice-notes:generateContent",
         llm_router=router,
-        team_id=None,
+        caller=None,
         raw_body=json.dumps(body).encode(),
     )
 
