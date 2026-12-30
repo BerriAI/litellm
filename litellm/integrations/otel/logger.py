@@ -267,6 +267,7 @@ class OpenTelemetryV2(CustomLogger):
             )
         )
         self.tracer: Tracer = get_tracer(self._tracer_provider, LITELLM_TRACER_NAME)
+        self._generic_opt_out_names: Final = opt_out_names(self.config, callback_name)
         self._metrics_recorder = self._init_metrics(meter_provider)
         self._metric_filter_error_logged = False
         self._emitter = SpanEmitter(
@@ -320,7 +321,7 @@ class OpenTelemetryV2(CustomLogger):
         return GenAIEventRecorder(
             get_event_logger(provider, LITELLM_TRACER_NAME),
             provider.resource,
-            opt_out_names(self.config, self.callback_name),
+            self._generic_opt_out_names,
         )
 
     def _capture_span_content(self, span: Span | None = None) -> bool:
@@ -464,7 +465,7 @@ class OpenTelemetryV2(CustomLogger):
         malformed payload) must never break the span close or the request itself. A
         misconfigured attribute filter is operator-fixable, so it is surfaced once
         at ERROR instead of being swallowed."""
-        if self._metrics_recorder is None or request_disables(opt_out_names(self.config, self.callback_name)):
+        if self._metrics_recorder is None or request_disables(self._generic_opt_out_names):
             return
         try:
             record(self._metrics_recorder)

@@ -170,6 +170,7 @@ class _UnscopedSseTeamHeader:
 
 _MCP_PROTOCOL_VERSION_HEADER: Final = b"mcp-protocol-version"
 _DECODED_JSON: Final = TypeAdapter(object)
+_CALLBACK_NAMES: Final = TypeAdapter(frozenset[str])
 
 
 def reject_disallowed_mcp_origin(request: StarletteRequest) -> None:
@@ -520,7 +521,7 @@ def _otel_mcp_request_disabled_backends(req_ctx: object) -> Generator[None]:
         set_request_disabled_backends,
     )
 
-    token: Final = set_request_disabled_backends(TypeAdapter(frozenset[str]).validate_python(disabled))
+    token: Final = set_request_disabled_backends(_CALLBACK_NAMES.validate_python(disabled))
     try:
         yield
     finally:
