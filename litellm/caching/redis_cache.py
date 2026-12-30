@@ -997,6 +997,15 @@ class RedisCache(BaseCache):
         return _LUA_COUNT.validate_python(count)
 
     @_redis_circuit_breaker_guard_sync
+    def set_present(self, keys: Sequence[str], ttl: int) -> None:
+        """Write each of ``keys`` for ``ttl`` seconds with its own SET, all in one pipelined round trip, so a Redis
+        proxy routes every key to its own server."""
+        with self.redis_client.pipeline(transaction=False) as pipe:
+            for key in keys:
+                pipe.set(self.check_and_fix_namespace(key), 1, ex=ttl)
+            pipe.execute()
+
+    @_redis_circuit_breaker_guard_sync
     def batch_get_counts(self, key_list: list[str]) -> tuple[int | None, ...]:
         """Read integer counters for ``key_list``, in order, raising when Redis cannot answer.
 

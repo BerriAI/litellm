@@ -358,6 +358,10 @@ class FirstKeyRoutingProxy(RedisCache):
     def increment_with_floor(self, key: str, value: int, ttl: int) -> int:
         return self.server_of(key).increment_with_floor(key, value, ttl)
 
+    def set_present(self, keys: Sequence[str], ttl: int) -> None:
+        for key in keys:
+            self.server_of(key).set_present((key,), ttl)
+
     def batch_get_counts(self, key_list: list[str]) -> tuple[int | None, ...]:
         return tuple(self.server_of(key).batch_get_counts([key])[0] for key in key_list)
 
@@ -442,7 +446,7 @@ async def test_behind_a_proxy_over_one_server_an_async_pick_reserves_in_one_call
 
 
 async def test_behind_a_proxy_that_spreads_keys_a_pick_answers_with_every_counter_and_reserves_nothing(
-    two_servers_behind_one_proxy: FirstKeyRoutingProxy,
+    two_servers_behind_one_proxy: FirstKeyRoutingProxy, caplog: pytest.LogCaptureFixture
 ) -> None:
     proxy: Final = two_servers_behind_one_proxy
     busy: Final = next(
@@ -455,6 +459,7 @@ async def test_behind_a_proxy_that_spreads_keys_a_pick_answers_with_every_counte
     assert RedisPicks(proxy).pick(_IDLE, (busy, "least-busy-count-b"), _token()) == SharedCounts((3, 0))
     assert await RedisPicks(proxy).async_pick(_IDLE, (busy, "least-busy-count-b"), _token()) == SharedCounts((3, 0))
     assert sum(int(server.redis_client.exists(picks_key("a"), picks_key("b"))) for server in proxy.servers) == 0
+    assert [record.message for record in caplog.records if "hash_tag" in record.message] != []
 
 
 class RefusesOneScript(RedisCache):

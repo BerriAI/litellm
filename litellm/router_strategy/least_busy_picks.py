@@ -10,6 +10,7 @@ from typing import Final, NamedTuple, Protocol, TypeVar
 
 from pydantic import TypeAdapter
 
+from litellm._logging import verbose_router_logger
 from litellm.caching.redis_cache import RedisCache, is_redis_reply
 from litellm.caching.redis_cluster_cache import RedisClusterCache
 from litellm.litellm_core_utils.attempt_settlement import release_in_background
@@ -278,6 +279,7 @@ class RedisPicks:
         "_probe_lock",
         "_probing",
         "_spread_until",
+        "_warned_spread",
         "redis",
         "rejoin_after",
         "ttl_ms",
@@ -300,6 +302,7 @@ class RedisPicks:
         self._spread_until = 0.0
         self._probe_lock: Final = threading.Lock()
         self._probing: asyncio.Task[bool] | None = None
+        self._warned_spread = False
 
     def _joins(self) -> bool:
         return not self._cluster and self._clock() >= self._joined_from
@@ -308,8 +311,7 @@ class RedisPicks:
         self._joined_from = self._clock() + self.rejoin_after
 
     def _probe(self, keys: Sequence[str]) -> object:
-        for key in keys:
-            self.redis.increment_with_floor(key, 1, _ONE_SERVER_PROBE_TTL_SECONDS)
+        self.redis.set_present(keys, _ONE_SERVER_PROBE_TTL_SECONDS)
         return outcome(functools.partial(self.redis.run_sync_script, _ONE_SERVER_SCRIPT, keys, ()))
 
     async def _async_probe(self, keys: Sequence[str]) -> object:
@@ -366,8 +368,15 @@ class RedisPicks:
         return False
 
     def _settle_tagged_probe(self, answer: object) -> None:
-        if not _held_every_key(answer):
-            self._spread_until = self._joined_from
+        if _held_every_key(answer):
+            return
+        self._spread_until = self._joined_from
+        if not self._warned_spread:
+            self._warned_spread = True
+            verbose_router_logger.warning(
+                "least-busy routing found its Redis keys spread over several servers behind one proxy, so workers "
+                'share no picks; set hash_tag "{}" on the proxy, as twemproxy allows, to share them'
+            )
 
     def _spreads(self) -> bool:
         return self._clock() < self._spread_until
