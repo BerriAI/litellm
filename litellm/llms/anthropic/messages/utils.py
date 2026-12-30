@@ -821,7 +821,7 @@ def chat_reasoning_off_level(model: str, custom_llm_provider: str | None, *, dep
 
     return (
         REASONING_EFFORT_OFF
-        if xai_takes_reasoning_effort_none(_cost_map_model(model, deployment_model_info))
+        if xai_takes_reasoning_effort_none(model, deployment_model_info)
         else _UNCONFIRMED_MINIMAL_LOWEST_TIERS[0]
     )
 

@@ -167,6 +167,8 @@ def test_grok_4_5_and_later_and_unversioned_names_refuse_reasoning_effort_none(m
         ("grok-4.3", {"reasoning_effort_levels": ["low", "high"]}, False),
         ("my-grok", {"base_model": "xai/grok-4.3"}, True),
         ("grok-4-latest", {"base_model": "xai/grok-4.7"}, False),
+        ("grok-4.3", {"base_model": "XAI/grok-4.3"}, True),
+        ("grok-4.3", {"base_model": "azure_ai/grok-4.3"}, True),
     ],
 )
 def test_a_deployments_own_declaration_beats_the_version(

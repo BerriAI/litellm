@@ -15,6 +15,7 @@ from litellm.llms.xai.chat.transformation import (
     XAIChatCompletionStreamingHandler,
     XAIChatConfig,
 )
+from litellm.utils import get_optional_params
 from litellm.types.utils import (
     CompletionTokensDetailsWrapper,
     ModelResponse,
@@ -683,6 +684,15 @@ def test_a_deployments_own_declaration_decides_whether_drop_params_drops_none(
         model=model,
         drop_params=True,
         deployment_model_info=deployment_model_info,
+    )
+
+    assert ("reasoning_effort" in params) == forwarded
+
+
+@pytest.mark.parametrize("base_model, forwarded", [("xai/grok-4.3", True), ("xai/grok-4.7", False)])
+def test_drop_params_reads_a_base_model_set_in_litellm_params(base_model: str, forwarded: bool) -> None:
+    params: Final = get_optional_params(
+        model="grok-4.7", custom_llm_provider="xai", reasoning_effort="none", drop_params=True, base_model=base_model
     )
 
     assert ("reasoning_effort" in params) == forwarded

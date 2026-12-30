@@ -25,6 +25,10 @@ _GROK_VERSION: Final = re.compile(r"grok-(\d{1,4})(?:\.(\d{1,4}))?")
 _FIRST_GROK_REFUSING_REASONING_EFFORT_NONE: Final = Decimal("4.5")
 
 
+def _grok_version(model: str) -> re.Match[str] | None:
+    return _GROK_VERSION.match(model.rsplit("/", 1)[-1].lower())
+
+
 def xai_takes_reasoning_effort_none(model: str, deployment_model_info: object = None) -> bool:
     from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
 
@@ -36,8 +40,7 @@ def xai_takes_reasoning_effort_none(model: str, deployment_model_info: object = 
     if isinstance(declared_none, bool):
         return declared_none
     base_model: Final = own_info.get("base_model")
-    named_model: Final = base_model if isinstance(base_model, str) and base_model else model
-    version: Final = _GROK_VERSION.match(named_model.removeprefix("xai/"))
+    version: Final = (_grok_version(base_model) if isinstance(base_model, str) else None) or _grok_version(model)
     return (
         version is not None and Decimal(f"{version[1]}.{version[2] or 0}") < _FIRST_GROK_REFUSING_REASONING_EFFORT_NONE
     )
