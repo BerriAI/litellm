@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, Literal, NoReturn
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
 from fastapi import HTTPException
@@ -36,11 +36,13 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: E4
 from opentelemetry.trace import INVALID_SPAN, SpanKind  # noqa: E402
 from opentelemetry.trace.status import StatusCode  # noqa: E402
 
+import litellm  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
 from litellm._internal_context import (  # noqa: E402
     in_post_response_phase,
     post_response_phase,
     service_target,
 )
+from litellm.caching.caching import DualCache  # noqa: E402  # imported after the importorskip guard so the module skips without opentelemetry
 from litellm.constants import (  # noqa: E402
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
@@ -1684,6 +1686,15 @@ def test_record_error_attributes_on_span_does_not_duplicate_an_already_stamped_e
     assert span.status.status_code is StatusCode.ERROR
 
 
+class _ReplacesTheError(CustomLogger):
+    def __init__(self, replacement: HTTPException | None) -> None:
+        super().__init__()
+        self.replacement: Final = replacement
+
+    async def async_post_call_failure_hook(self, *_: object, **__: object) -> HTTPException | None:
+        return self.replacement
+
+
 def _answered_server_span(
     original: Exception,
     *,
@@ -1697,24 +1708,14 @@ def _answered_server_span(
     set_request_root_span(server)
     auth: Final = UserAPIKeyAuth()
 
-    async def run_failure_hooks(
-        *, user_api_key_dict: UserAPIKeyAuth, original_exception: Exception, **_: object
-    ) -> HTTPException | None:
-        await logger.async_post_call_failure_hook(
-            request_data={}, original_exception=original_exception, user_api_key_dict=user_api_key_dict
-        )
-        return replacement
-
-    hooks: Final = AsyncMock(spec=ProxyLogging)
-    hooks.post_call_failure_hook.side_effect = run_failure_hooks
-    hooks.post_call_response_headers_hook.return_value = {}
+    hooks: Final = ProxyLogging(user_api_key_cache=DualCache())
 
     async def fail() -> ProxyException:
         try:
             raise original
         except Exception as error:
             if returned_by_route:
-                await run_failure_hooks(user_api_key_dict=auth, original_exception=error)
+                await hooks.post_call_failure_hook(user_api_key_dict=auth, original_exception=error, request_data={})
                 unraised: Final = ProxyException(message=str(error), type="error", param=None, code=529)
                 logger.record_error_attributes_on_span(server, unraised, 529)
                 return unraised
@@ -1725,7 +1726,10 @@ def _answered_server_span(
         logger.record_error_attributes_on_span(server, raised.value, int(raised.value.code))
         return raised.value
 
-    with capture_request_auth(RequestAuthSlot()):
+    with (
+        patch.object(litellm, "callbacks", [logger, _ReplacesTheError(replacement)]),
+        capture_request_auth(RequestAuthSlot()),
+    ):
         if passed_auth:
             set_request_auth(auth)
         answered: Final = asyncio.run(fail())
@@ -1756,8 +1760,8 @@ def test_server_span_keeps_the_provider_error_class_once_auth_passed(
 
 def test_server_span_no_hook_stamped_describes_the_error_the_handler_got() -> None:
     logger, exporter = _logger()
-    server = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
-    answered = ProxyException(message="slow down", type="error", param=None, code=429)
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    answered: Final = ProxyException(message="slow down", type="error", param=None, code=429)
     answered.__cause__ = RateLimitError(message="slow down", llm_provider="openai", model="gpt-5.4-nano")
     with capture_request_auth(RequestAuthSlot()):
         set_request_auth(UserAPIKeyAuth())
