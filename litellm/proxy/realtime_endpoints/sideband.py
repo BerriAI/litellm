@@ -104,15 +104,46 @@ class _Settlement:
     reason: str
 
 
+def _no_other_name(_model: str) -> bool:
+    return False
+
+
+@dataclass(frozen=True, slots=True)
+class ExpectedCallModel:
+    """The model a call has to run for its sideband to meter it, which `also_named` says another name is."""
+
+    name: str
+    is_translation: bool
+    also_named: Callable[[str], bool] = _no_other_name
+
+    def runs(self, model: str | None) -> bool:
+        return model is not None and (model == self.name or self.also_named(model))
+
+    @property
+    def question(self) -> str:
+        """A `session.update` that changes nothing, which the call answers with a `session.updated` naming its
+        model. A translation session refuses a session type, and the error it answers with carries the
+        question's `event_id`, which tells it from the errors of the call's own events."""
+        session: Final[Mapping[str, str]] = {} if self.is_translation else {"type": "realtime"}
+        return json.dumps({"type": "session.update", "event_id": _MODEL_QUESTION_EVENT_ID, "session": session})
+
+
+_UNMETERED_CALL_REASON: Final = (
+    "The proxy left this call without metering it, since the call runs another model or session type than the "
+    "deployment it was attached with, or ended before it said which"
+)
+
+
 class SidebandClientWebSocket:
     """Stands in for the caller's socket on a session the proxy only listens to, sending it at most one
     `question`, and only once the relay to the provider started."""
 
-    def __init__(self, path: str, headers: RawHeaders = (), question: str | None = None) -> None:
+    def __init__(self, path: str, headers: RawHeaders = (), expected_model: ExpectedCallModel | None = None) -> None:
         self.scope: Final[Mapping[str, object]] = {"type": "websocket", "path": path, "headers": headers}
         self.headers: Final = Headers(raw=list(headers))
         self.url: Final = URL(path)
-        self._question: Final = question
+        self._expected_model: Final = expected_model
+        self._question: Final = None if expected_model is None else expected_model.question
         self._asked: Final = asyncio.Event()
         self._answered: Final = asyncio.Event()
         self._question_refused: Final = asyncio.Event()
@@ -125,7 +156,6 @@ class SidebandClientWebSocket:
         self._ended: Final = asyncio.Event()
         self._gone: Final = asyncio.Event()
         self._proxy_refusals: Final[list[str]] = []  # mutable-ok: written when the proxy turns the session away
-        self._unmetered_reasons: Final[list[Exception]] = []  # mutable-ok: written once, when the sideband leaves
         self._billed: Final[list[float]] = []  # mutable-ok: written once, when the session reports what it billed
 
     @property
@@ -145,11 +175,11 @@ class SidebandClientWebSocket:
 
     @property
     def unmetered_reason(self) -> Exception | None:
-        """Why the sideband left the call without metering it, so its session logs a refusal instead of a call."""
-        return self._unmetered_reasons[0] if self._unmetered_reasons else None
-
-    def leave_unmetered(self, reason: Exception) -> None:
-        self._unmetered_reasons.append(reason)
+        """Why the sideband leaves the call without metering it, so its session logs a refusal instead of a call,
+        as it does whenever the call runs another model than expected or ended before it said which."""
+        if self._expected_model is None or self._expected_model.runs(self.call_model):
+            return None
+        return BadRequestError(_UNMETERED_CALL_REASON, model=self._expected_model.name, llm_provider=None)
 
     @property
     def refused(self) -> bool:
@@ -316,30 +346,6 @@ SidebandJoin: TypeAlias = (
     | SidebandRunsOtherModel
     | SidebandRunsOtherKind
 )
-
-
-def _no_other_name(_model: str) -> bool:
-    return False
-
-
-@dataclass(frozen=True, slots=True)
-class ExpectedCallModel:
-    """The model a call has to run for its sideband to meter it, which `also_named` says another name is."""
-
-    name: str
-    is_translation: bool
-    also_named: Callable[[str], bool] = _no_other_name
-
-    def runs(self, model: str | None) -> bool:
-        return model is not None and (model == self.name or self.also_named(model))
-
-    @property
-    def question(self) -> str:
-        """A `session.update` that changes nothing, which the call answers with a `session.updated` naming its
-        model. A translation session refuses a session type, and the error it answers with carries the
-        question's `event_id`, which tells it from the errors of the call's own events."""
-        session: Final[Mapping[str, str]] = {} if self.is_translation else {"type": "realtime"}
-        return json.dumps({"type": "session.update", "event_id": _MODEL_QUESTION_EVENT_ID, "session": session})
 
 
 CallSidebandStart: TypeAlias = SidebandJoin | SidebandAlreadyAttached | SidebandClaimsUnreachable
@@ -617,7 +623,7 @@ async def _joined_session(
     metered_seconds: float,
     timeout: float,
     wind_down: float,
-    question: str | None = None,
+    expected_model: ExpectedCallModel | None = None,
 ) -> _JoinedSession | SidebandClientWebSocket:
     """Run one metering session in the background and hand it back once it joined the call, or its client if not.
 
@@ -625,7 +631,7 @@ async def _joined_session(
     One that is still on its way to the provider is stopped at once, so it cannot join and bill a call given up on,
     and so is one whose caller stopped waiting for it.
     """
-    client: Final = SidebandClientWebSocket(target.path, target.headers, question)
+    client: Final = SidebandClientWebSocket(target.path, target.headers, expected_model)
     task: Final = asyncio.create_task(start(client, metered_seconds))
     _SIDEBAND_TASKS.add(task)
     task.add_done_callback(_SIDEBAND_TASKS.discard)
@@ -806,12 +812,6 @@ async def _left(joined: _JoinedSession, wind_down: float) -> None:
         _ = joined.task.cancel()
 
 
-_UNMETERED_CALL_REASON: Final = (
-    "The proxy left this call without metering it, since the call runs another model or session type than the "
-    "deployment it was attached with"
-)
-
-
 async def join_sideband(
     path: str,
     call_id: str,
@@ -840,8 +840,7 @@ async def join_sideband(
     passes without its model.
     """
     target: Final = _SidebandTarget(path=path, headers=headers)
-    question: Final = None if expected_model is None else expected_model.question
-    joined: Final = await _joined_session(target, start, 0.0, timeout, wind_down, question)
+    joined: Final = await _joined_session(target, start, 0.0, timeout, wind_down, expected_model)
     if not isinstance(joined, _JoinedSession):
         verbose_proxy_logger.warning(
             "The proxy's sideband could not join %s on %s to meter it: %s", call_id, path, joined.refusal
@@ -854,9 +853,6 @@ async def join_sideband(
             await _stopped(joined.task, wind_down)
             raise
         if not expected_model.runs(model):
-            joined.client.leave_unmetered(
-                BadRequestError(_UNMETERED_CALL_REASON, model=expected_model.name, llm_provider=None)
-            )
             await _left(joined, wind_down)
             return SidebandRunsOtherKind() if joined.client.question_refused else SidebandRunsOtherModel(model=model)
     stopped: Final = asyncio.Event()

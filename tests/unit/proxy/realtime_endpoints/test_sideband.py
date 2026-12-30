@@ -444,6 +444,24 @@ async def test_a_call_that_refuses_the_model_question_runs_another_session_type_
     assert [type(client.unmetered_reason) for client in clients] == [BadRequestError]
 
 
+@pytest.mark.asyncio
+async def test_a_call_that_ends_before_it_names_its_model_ends_its_session_unmetered() -> None:
+    reasons_at_session_end: Final[list[Exception | None]] = []
+
+    async def _session(client: SidebandClientWebSocket, _metered_seconds: float) -> None:
+        _ = await client.receive_text()
+        await client.send_text(json.dumps({"type": "response.done", "response": {"usage": {"total_tokens": 7}}}))
+        reasons_at_session_end.append(client.unmetered_reason)
+
+    async with _sideband_tasks_finished():
+        joined: Final = await join_sideband(
+            "/v1/realtime", "rtc_test", _session, timeout=1, expected_model=_GPT_REALTIME
+        )
+
+    assert joined == SidebandRunsOtherModel(model=None)
+    assert [type(reason) for reason in reasons_at_session_end] == [BadRequestError]
+
+
 @pytest.mark.parametrize(
     ("expected_model", "joined"),
     [
