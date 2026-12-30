@@ -58,6 +58,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict, assert_never
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy.auth.dpop import DPOP_ALGORITHM, DPOP_PROOF_WINDOW_SECONDS, DpopProof, open_dpop_proof
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_bearer_token,
@@ -79,6 +80,7 @@ from litellm.proxy.mcp_server.oauth_utils import (
     get_request_base_url,
     is_loopback_redirect_host,
     validate_redirect_uri_shape,
+    validate_trusted_redirect_uri,
 )
 from litellm.proxy.mcp_server.outbound_credentials.session_credentials import (
     SessionRefreshOpened,
@@ -559,8 +561,33 @@ def _bounded_redirect_uri_strings(raw_uris: Sequence[object]) -> tuple[str, ...]
     return uris if len(uris) == len(raw_uris) else None
 
 
+def _restrict_dcr_redirect_uris_enabled() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    return general_settings_view().get("mcp_restrict_client_redirect_uris") is True
+
+
+def _rejected_restricted_redirect_uri(request: Request, redirect_uri: str) -> Response | None:
+    if not _restrict_dcr_redirect_uris_enabled():
+        return None
+    try:
+        validate_trusted_redirect_uri(request, redirect_uri)
+    except HTTPException as exc:
+        detail_mapping: Final = as_str_mapping(exc.detail)
+        description: Final = (
+            str(detail_mapping.get("error_description") or detail_mapping.get("message") or exc.detail)
+            if detail_mapping is not None
+            else str(exc.detail)
+        )
+        return _oauth_error(400, "invalid_redirect_uri", description)
+    return None
+
+
 async def register_aggregate_client(
-    request: Request, request_body: Mapping[str, object], token_exchange_available: bool
+    request: Request,
+    request_body: Mapping[str, object],
+    token_exchange_available: bool,
+    lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]] | None = None,
 ) -> Response:
     """RFC 7591 dynamic registration against the gateway itself, statelessly.
 
@@ -613,6 +640,13 @@ async def register_aggregate_client(
             "invalid_redirect_uri",
             "each redirect URI must be https, http on a loopback host, or a registered native callback",
         )
+    if _restrict_dcr_redirect_uris_enabled():
+        hosted_lookup: Final = lookup_hosted_redirect_origin or _no_hosted_redirect_origin
+        if await _connected_app_for(uris, hosted_lookup) is None:
+            for uri in uris:
+                rejected_uri = _rejected_restricted_redirect_uri(request, uri)
+                if rejected_uri is not None:
+                    return rejected_uri
     now: Final = datetime.now(timezone.utc)
     client_id: Final = _seal(
         GATEWAY_DCR_CLIENT_ID_PREFIX, GatewayDcrClient(redirect_uris=uris, iat=int(now.timestamp()))
@@ -763,7 +797,13 @@ def aggregate_authorize(
     RFC 6749 section 4.1.2.1.
     """
     rejected: Final = _rejected_authorize_request(
-        client_id, redirect_uri, state, code_challenge, code_challenge_method, response_type
+        client_id,
+        redirect_uri,
+        state,
+        code_challenge,
+        code_challenge_method,
+        response_type,
+        request=request,
     )
     if rejected is not None:
         return rejected
@@ -872,8 +912,19 @@ async def native_client_authorize(
     that callback is not asked again: they go straight back, or first pick a team when they have several.
     Nobody reviews a team picked that way, so those teams are read from the database row the minter
     re-checks instead of the cached user."""
+    allow_connected_app: Final = (
+        _restrict_dcr_redirect_uris_enabled()
+        and await _connected_app_for((redirect_uri,), lookup_hosted_redirect_origin) is not None
+    )
     rejected: Final = _rejected_authorize_request(
-        client_id, redirect_uri, state, code_challenge, code_challenge_method, response_type
+        client_id,
+        redirect_uri,
+        state,
+        code_challenge,
+        code_challenge_method,
+        response_type,
+        request=request,
+        allow_unlisted_redirect=allow_connected_app,
     )
     if rejected is not None:
         return rejected
@@ -988,12 +1039,18 @@ def _rejected_authorize_request(
     code_challenge: str | None,
     code_challenge_method: str | None,
     response_type: str | None,
+    request: Request | None = None,
+    allow_unlisted_redirect: bool = False,
 ) -> Response | None:
     client: Final = open_gateway_dcr_client(client_id)
     if client is None:
         return _oauth_error(400, "invalid_client", "unknown or malformed client_id")
     if redirect_uri not in client.redirect_uris:
         return _oauth_error(400, "invalid_request", "redirect_uri is not registered for this client")
+    if request is not None and not allow_unlisted_redirect:
+        restricted_rejection: Final = _rejected_restricted_redirect_uri(request, redirect_uri)
+        if restricted_rejection is not None:
+            return restricted_rejection
     if response_type != "code":
         return _oauth_error(400, "unsupported_response_type", "response_type must be 'code'")
     if not code_challenge or code_challenge_method != "S256":
