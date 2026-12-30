@@ -42,6 +42,11 @@ from litellm.litellm_core_utils.core_helpers import (
     has_attributes,
 )
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_param
+from litellm.litellm_core_utils.provider_error_fields import (
+    redact_prompt_fields_from_provider_error,
+    redact_prompt_fields_from_provider_specific_fields,
+    redact_prompt_leaks_in_error_string,
+)
 from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, keeps_original_output
 from litellm.litellm_core_utils.typed_result_redaction import redacted_typed_result
 from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
@@ -57,6 +62,7 @@ from litellm.types.utils import (
     CallTypes,
     StandardCallbackDynamicParams,
     StandardLoggingHiddenParams,
+    StandardLoggingPayloadErrorInformation,
     StandardLoggingRecoveredProviderError,
 )
 from litellm.types.vector_stores import RETRIEVAL_QUERY_PARAMS
@@ -104,6 +110,10 @@ MESSAGE_REDACTION_ENABLE_HEADERS: Final = ("litellm-enable-message-redaction", "
 
 def opted_out_of_message_logging(custom_logger: CustomLogger) -> bool:
     return hasattr(custom_logger, "message_logging") and custom_logger.message_logging is not True
+
+
+def redacts_message_logging_for(custom_logger: CustomLogger, model_call_details: Mapping[str, object]) -> bool:
+    return opted_out_of_message_logging(custom_logger) or should_redact_message_logging(dict(model_call_details))
 
 
 def redacted_model_call_details_for_custom_logger(
@@ -1332,7 +1342,55 @@ def _redact_standard_logging_object(
         else:
             # For other formats (empty dict, None, etc.), use simple text format
             standard_logging_object["response"] = {"text": redacted_str}
+
+    error_information: Final = _as_mapping(standard_logging_object.get("error_information"))
+    if redact_shared_fields and error_information is not None:
+        standard_logging_object["error_information"] = {
+            key: _error_field_without_prompt_leaks(key, value) for key, value in error_information.items()
+        }
+    error_str: Final = standard_logging_object.get("error_str")
+    if redact_shared_fields and isinstance(error_str, str):
+        standard_logging_object["error_str"] = error_text_without_prompt_leaks(error_str)
     return standard_logging_object
+
+
+_ERROR_TEXT_FIELDS: Final = frozenset({"error_message", "traceback"})
+
+
+def error_text_without_prompt_leaks(text: str) -> str:
+    return redact_prompt_leaks_in_error_string(text, REDACTED_BY_LITELLM)
+
+
+def _error_field_without_prompt_leaks(key: str, value: object) -> object:
+    if key in _ERROR_TEXT_FIELDS and isinstance(value, str):
+        return error_text_without_prompt_leaks(value)
+    if key == "provider_specific_fields":
+        return redact_prompt_fields_from_provider_error(value, REDACTED_BY_LITELLM)
+    return value
+
+
+def error_information_without_prompt_leaks(
+    error_information: StandardLoggingPayloadErrorInformation,
+) -> StandardLoggingPayloadErrorInformation:
+    error_message: Final = error_information.get("error_message")
+    traceback: Final = error_information.get("traceback")
+    provider_fields: Final = error_information.get("provider_specific_fields")
+    with_message: Final[StandardLoggingPayloadErrorInformation] = (
+        error_information
+        if error_message is None
+        else {**error_information, "error_message": error_text_without_prompt_leaks(error_message)}
+    )
+    with_traceback: Final[StandardLoggingPayloadErrorInformation] = (
+        with_message if traceback is None else {**with_message, "traceback": error_text_without_prompt_leaks(traceback)}
+    )
+    if provider_fields is None:
+        return with_traceback
+    return {
+        **with_traceback,
+        "provider_specific_fields": redact_prompt_fields_from_provider_specific_fields(
+            provider_fields, REDACTED_BY_LITELLM
+        ),
+    }
 
 
 def _redact_tool_calls_dict(message: Mapping[str, object]) -> None:

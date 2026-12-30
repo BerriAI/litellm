@@ -998,13 +998,13 @@ def test_failed_span_stamps_provider_specific_fields_attribute() -> None:
     from litellm.integrations.otel.model.semconv import LiteLLMError
 
     engine, exporter = _engine()
-    provider_fields = {
+    provider_fields: Final = {
         "innererror": {
             "code": "ContentFiltered",
             "content_filter_result": {"jailbreak": {"filtered": True, "detected": True}},
         }
     }
-    payload = _payload(
+    payload: Final = _payload(
         status="failure",
         error_information={
             "error_code": "400",
@@ -1014,13 +1014,13 @@ def test_failed_span_stamps_provider_specific_fields_attribute() -> None:
             "provider_specific_fields": provider_fields,
         },
     )
-    data = LLMCallSpanData.from_standard_logging_payload(payload)
+    data: Final = LLMCallSpanData.from_standard_logging_payload(payload)
     engine.emit(SpanRole.LLM_CALL, data)
     (span,) = exporter.get_finished_spans()
     assert json.loads(str(span.attributes[LiteLLMError.PROVIDER_SPECIFIC_FIELDS])) == provider_fields
 
     plain_engine, plain_exporter = _engine()
-    plain_payload = _payload(
+    plain_payload: Final = _payload(
         id="call-plain-error",
         status="failure",
         error_information={
@@ -1041,7 +1041,7 @@ def test_failed_span_redacts_prompt_bearing_provider_fields_when_content_capture
     from litellm.integrations.otel.model.semconv import LiteLLMError
 
     engine, exporter = _engine()
-    payload = _payload(
+    payload: Final = _payload(
         id="call-content-off",
         status="failure",
         error_information={
@@ -1052,21 +1052,32 @@ def test_failed_span_redacts_prompt_bearing_provider_fields_when_content_capture
             "provider_specific_fields": {
                 "innererror": {"code": "ContentFiltered"},
                 "input": [{"content": "private user prompt"}],
+                "request": json.dumps({"messages": [{"role": "user", "content": "encoded secret"}]}),
             },
         },
     )
     engine.emit(SpanRole.LLM_CALL, LLMCallSpanData.from_standard_logging_payload(payload, capture_content=False))
     (span,) = exporter.get_finished_spans()
-    stored = json.loads(str(span.attributes[LiteLLMError.PROVIDER_SPECIFIC_FIELDS]))
+    stored: Final = json.loads(str(span.attributes[LiteLLMError.PROVIDER_SPECIFIC_FIELDS]))
     assert stored["innererror"] == {"code": "ContentFiltered"}
-    assert stored["input"] == "REDACTED_BY_LITELM"
+    assert stored["input"] == "redacted-by-litellm"
+    assert "encoded secret" not in stored["request"]
+    assert json.loads(stored["request"])["messages"] == "redacted-by-litellm"
 
-    from litellm.integrations.otel.plumbing.providers import without_message_content
+    from litellm.integrations.otel.plumbing.providers import (
+        _redacted_provider_error_attribute,
+        without_message_content,
+    )
 
     mixed_engine, mixed_exporter = _engine()
     mixed_engine.emit(SpanRole.LLM_CALL, LLMCallSpanData.from_standard_logging_payload(payload, capture_content=True))
     (mixed_span,) = mixed_exporter.get_finished_spans()
-    stripped = without_message_content(mixed_span)
-    stripped_fields = json.loads(str(stripped.attributes[LiteLLMError.PROVIDER_SPECIFIC_FIELDS]))
+    stripped: Final = without_message_content(mixed_span)
+    stripped_fields: Final = json.loads(str(stripped.attributes[LiteLLMError.PROVIDER_SPECIFIC_FIELDS]))
     assert stripped_fields["innererror"] == {"code": "ContentFiltered"}
-    assert stripped_fields["input"] == "REDACTED_BY_LITELM"
+    assert stripped_fields["input"] == "redacted-by-litellm"
+    assert "encoded secret" not in stripped_fields["request"]
+
+    assert _redacted_provider_error_attribute(123) is None
+    assert _redacted_provider_error_attribute("not-json") is None
+    assert _redacted_provider_error_attribute('["not-a-mapping"]') is None
