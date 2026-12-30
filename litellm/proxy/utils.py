@@ -3909,7 +3909,9 @@ class ProxyLogging:
             )
 
             held: Final = completed and ProxyLogging._holds_fallback_block(
-                data, metrics_guardrail_name, recorded_before
+                cast("Mapping[str, object]", data),  # cast-ok: a hook may hand back an untyped request dict
+                str(metrics_guardrail_name),
+                recorded_before,
             )
             if not held:
                 self.emit_guardrail_metrics(
@@ -4698,7 +4700,7 @@ class ProxyLogging:
     def _holds_fallback_block(request_data: Mapping[str, object], guardrail_name: str, recorded_before: int) -> bool:
         """The run's block on reasoning only fallbacks read counts at the request's outcome, so it is not counted now."""
         return any(
-            holds_fallback_block(entry) and entry.get("guardrail_name") == guardrail_name
+            holds_fallback_block(entry) and "guardrail_name" in entry and entry["guardrail_name"] == guardrail_name
             for entry in recorded_guardrail_information(request_data)[recorded_before:]
         )
 

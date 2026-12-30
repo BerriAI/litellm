@@ -5,7 +5,7 @@ For handling OpenAI-like chat completions, like IBM WatsonX, etc.
 """
 
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from typing import Final
 
 import httpx
@@ -48,9 +48,10 @@ def openai_like_chat_messages(
         if not messages or custom_llm_provider is None
         else ProviderConfigManager.get_provider_chat_config(model=model, provider=LlmProviders(custom_llm_provider))
     )
-    if isinstance(provider_config, OpenAIGPTConfig | OpenAIConfig):
-        return provider_config.transform_messages(messages=messages, model=model)
-    return messages
+    if not isinstance(provider_config, OpenAIGPTConfig | OpenAIConfig):
+        return messages
+    transformed: Final = provider_config.transform_messages(messages=messages, model=model)
+    return messages if isinstance(transformed, Coroutine) else transformed
 
 
 def _fake_streamed_model_response(payload: object) -> ModelResponse:

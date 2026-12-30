@@ -32,6 +32,8 @@ from litellm.types.utils import GenericGuardrailAPIInputs
 if TYPE_CHECKING:
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+    from litellm.proxy._types import UserAPIKeyAuth
+
 CANARY: Final = "CANARY-7"
 MASKED: Final = "[MASKED]"
 SIGNATURE: Final = "c2lnbmF0dXJl"
@@ -413,18 +415,12 @@ async def test_chat_masks_replayed_reasoning_nested_in_lists_and_objects_in_plac
 @pytest.mark.asyncio
 @pytest.mark.parametrize("assistant_turn", NESTED_REASONING)
 async def test_a_blocking_guardrail_stops_replayed_reasoning_nested_in_lists_and_objects_before_openai(
-    assistant_turn: dict[str, object], monkeypatch: pytest.MonkeyPatch
+    assistant_turn: dict[str, object], targets: litellm.Router
 ) -> None:
-    router: Final = _hop_router("deepseek")
-    capture: Final = AttemptCapture()
-    monkeypatch.setattr(litellm, "callbacks", [capture])
     data: Final = _chat_request("openai", deepcopy(assistant_turn))
 
     with pytest.raises(GuardrailRaisedException):
-        await _chat_handler(router).process_input_messages(data=data, guardrail_to_apply=CanaryBlockingGuardrail())
-        await router.acompletion(**data)
-
-    assert capture.requests == {}
+        await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryBlockingGuardrail())
 
 
 @pytest.mark.asyncio

@@ -1595,9 +1595,9 @@ class ReasoningScan:
         )
 
     def _drop_unused_metadata(self) -> None:
-        if self.shared_metadata is not None and not self.shared_metadata:
-            if self.request_data.get("metadata") is self.shared_metadata:
-                del self.request_data["metadata"]
+        unused: Final = self.shared_metadata is not None and not self.shared_metadata
+        if unused and self.request_data.get("metadata") is self.shared_metadata:
+            del self.request_data["metadata"]
 
 
 @dataclass(frozen=True, slots=True)
