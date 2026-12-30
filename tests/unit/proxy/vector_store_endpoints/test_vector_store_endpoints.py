@@ -123,6 +123,7 @@ async def test_vector_store_embedding_executors_preserve_explicit_configuration(
         model="team-alias",
         input=["query"],
         metadata={"user_api_key_team_id": "team-a"},
+        proxy_server_request={"caller_aws_fields": ()},
     )
 
     with (
@@ -143,12 +144,14 @@ async def test_vector_store_embedding_executors_preserve_explicit_configuration(
         "input": ["query"],
         "api_key": "store-key",
         "metadata": {"user_api_key_team_id": "team-a"},
+        "proxy_server_request": {"caller_aws_fields": ()},
     }
     mock_router.aembedding.assert_awaited_once_with(
         model="openai/model",
         input=["query"],
         api_key="store-key",
         metadata={"user_api_key_team_id": "team-a"},
+        proxy_server_request={"caller_aws_fields": ()},
     )
 
 
@@ -2332,6 +2335,99 @@ async def test_new_vector_store_persists_embedding_reference_without_credentials
 
     response_vs = result["vector_store"]
     assert "api_key" not in _serialize_litellm_params(response_vs.get("litellm_params"))
+
+
+def _sap_embedding_config_naming_server_files() -> dict[str, object]:
+    return {
+        "api_key": json.dumps(
+            {
+                "clientid": "vector-store-client",
+                "url": "https://sap.example/auth",
+                "serviceurls": {"AI_API_URL": "https://sap.example/api"},
+                "cert_file_path": "/etc/litellm/cert.pem",
+                "key_file_path": "/etc/litellm/key.pem",
+            }
+        )
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user_role", "saved"),
+    [(LitellmUserRoles.INTERNAL_USER, False), (LitellmUserRoles.TEAM, False), (LitellmUserRoles.PROXY_ADMIN, True)],
+)
+async def test_only_a_proxy_admin_can_save_a_vector_store_whose_embedding_key_names_server_files(user_role, saved):
+    from litellm.proxy._types import ProxyException
+
+    prisma = MagicMock()
+    prisma.db.litellm_managedvectorstorestable.find_unique = AsyncMock(return_value=None)
+    created = MagicMock()
+    created.model_dump.return_value = {"vector_store_id": "sap-files-store", "custom_llm_provider": "milvus"}
+    prisma.db.litellm_managedvectorstorestable.create = AsyncMock(return_value=created)
+    registry = MagicMock()
+    registry.is_config_vector_store.return_value = False
+    vector_store: Final = {
+        "vector_store_id": "sap-files-store",
+        "custom_llm_provider": "milvus",
+        "litellm_params": {
+            "litellm_embedding_model": "sap/text-embedding-3-small",
+            "litellm_embedding_config": _sap_embedding_config_naming_server_files(),
+        },
+    }
+    caller: Final = UserAPIKeyAuth(user_role=user_role, user_id="vector-store-writer")
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", prisma),  # test-quality-ok: proxy_server global, no seam
+        patch.object(litellm, "vector_store_registry", registry),
+    ):
+        if saved:
+            result = await new_vector_store(vector_store=vector_store, user_api_key_dict=caller)
+            assert result["status"] == "success"
+        else:
+            with pytest.raises(ProxyException) as exc_info:
+                await new_vector_store(vector_store=vector_store, user_api_key_dict=caller)
+            assert (exc_info.value.code, exc_info.value.param) == ("403", "api_key")
+
+    assert prisma.db.litellm_managedvectorstorestable.create.await_count == (1 if saved else 0)
+
+
+@pytest.mark.asyncio
+async def test_a_non_admin_can_still_save_a_vector_store_whose_embedding_key_carries_inline_pem():
+    prisma = MagicMock()
+    prisma.db.litellm_managedvectorstorestable.find_unique = AsyncMock(return_value=None)
+    created = MagicMock()
+    created.model_dump.return_value = {"vector_store_id": "sap-inline-store", "custom_llm_provider": "milvus"}
+    prisma.db.litellm_managedvectorstorestable.create = AsyncMock(return_value=created)
+    registry = MagicMock()
+    registry.is_config_vector_store.return_value = False
+    inline_key: Final = json.dumps(
+        {
+            "clientid": "vector-store-client",
+            "url": "https://sap.example/auth",
+            "serviceurls": {"AI_API_URL": "https://sap.example/api"},
+            "certificate": "inline-certificate-text",
+            "key": "inline-key-text",
+        }
+    )
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", prisma),  # test-quality-ok: proxy_server global, no seam
+        patch.object(litellm, "vector_store_registry", registry),
+    ):
+        result = await new_vector_store(
+            vector_store={
+                "vector_store_id": "sap-inline-store",
+                "custom_llm_provider": "milvus",
+                "litellm_params": {
+                    "litellm_embedding_model": "sap/text-embedding-3-small",
+                    "litellm_embedding_config": {"api_key": inline_key},
+                },
+            },
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id="vector-store-writer"),
+        )
+
+    assert result["status"] == "success"
+    prisma.db.litellm_managedvectorstorestable.create.assert_awaited_once()
 
 
 @pytest.mark.asyncio
