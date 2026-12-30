@@ -3,6 +3,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Final, Literal
@@ -268,6 +269,31 @@ async def test_an_answered_frame_is_never_alerted_as_hanging(
     await alerts.slack_alerting_instance.hanging_request_check.send_alerts_for_hanging_requests()
     sent: Final = [call.kwargs["alert_type"] for call in send_alert.await_args_list]
     assert AlertType.llm_requests_hanging not in sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "status", "answer"),
+    [("about sparrows", 200, '"allow"'), ("about bluebird", 200, '"deny"'), ("about an outage", 503, "'words'")],
+)
+@pytest.mark.parametrize("callbacks", [(), (_RejectsKeylessRequests(),)], ids=["logged", "not_logged"])
+async def test_an_alert_that_cannot_be_stopped_is_logged_and_does_not_replace_the_verdict(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    text: str,
+    status: int,
+    answer: str,
+    callbacks: tuple[CustomLogger, ...],
+) -> None:
+    alerts: Final = ProxyLogging(user_api_key_cache=DualCache())
+    monkeypatch.setattr(alerts, "update_request_status", AsyncMock(side_effect=RuntimeError("status store is down")))
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", alerts)
+    monkeypatch.setattr(litellm, "callbacks", [_word_guardrail(), *callbacks])
+
+    with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"):
+        response: Final = await _send(text)
+    assert response.status_code == status and answer in response.text, response.text
+    assert "hanging-request alert" in caplog.text
 
 
 @pytest.mark.asyncio

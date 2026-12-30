@@ -151,8 +151,11 @@ async def _start_log(
         verbose_proxy_logger.exception("Anthropic Inference hooks: this verdict is returned but will not be logged")
         return None
     finally:
-        call_id: Final = request_litellm_call_id(processing.data)  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # a bare dict
-        await proxy_logging_obj.update_request_status(litellm_call_id=call_id, status="success")
+        try:
+            call_id: Final = request_litellm_call_id(processing.data)  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # a bare dict
+            await proxy_logging_obj.update_request_status(litellm_call_id=call_id, status="success")
+        except Exception:  # noqa: BLE001  # whatever stopping an alert raises, the verdict is already decided
+            verbose_proxy_logger.exception("Anthropic Inference hooks: the hanging-request alert was not stopped")
     return call
 
 
