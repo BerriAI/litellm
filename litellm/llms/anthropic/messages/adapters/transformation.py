@@ -23,6 +23,7 @@ from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig, openai_service_tier
 from litellm.llms.anthropic.common_utils import (
     claude_code_billing_header_text,
+    normalize_anthropic_tool_use_id,
     system_without_claude_code_billing_header,
 )
 from litellm.llms.anthropic.messages.convertible_blocks import tool_result_text_part
