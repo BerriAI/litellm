@@ -512,27 +512,42 @@ describe("HealthCheckComponent", () => {
 
       it("shows the stored result of a model from another page once the whole run ends", async () => {
         const answers = holdHealthChecks();
-        const page = { data: [makeModel("id-alpha")] };
-        const list = ["id-alpha", "id-beta"];
-        const view = await renderHealthCheck({
-          modelData: page,
-          allModelsOnProxy: ["id-alpha"],
-          rowCount: 2,
-          fetchAllModelIds: async () => list,
-        });
+        const alphaPage = { modelData: { data: [makeModel("id-alpha")] }, allModelsOnProxy: ["id-alpha"], rowCount: 2 };
+        const betaPage = { modelData: { data: [makeModel("id-beta")] }, allModelsOnProxy: ["id-beta"], rowCount: 2 };
+        const firstPage = { ...alphaPage, fetchAllModelIds: async () => bothIds };
+        const view = await renderHealthCheck(firstPage);
         await userEvent.setup().click(runButton());
         await act(async () => answers["id-alpha"]());
-        await act(async () =>
-          view.rerender(
-            <Harness modelData={{ data: [makeModel("id-beta")] }} allModelsOnProxy={["id-beta"]} rowCount={2} />,
-          ),
-        );
+        await act(async () => view.rerender(<Harness {...betaPage} />));
         const stored = { status: "unhealthy", checked_at: "2024-01-15T10:00:00Z", error_message: null };
         mockLatestHealthChecksCall.mockResolvedValue({ latest_health_checks: { "id-beta": stored } });
 
         await act(async () => answers["id-beta"]());
 
         expect(await screen.findByText("unhealthy")).toBeInTheDocument();
+      });
+
+      it("does not load stored results for the other pages of a replaced run", async () => {
+        const answers = holdHealthChecks();
+        const alphaPage = { modelData: { data: [makeModel("id-alpha")] }, allModelsOnProxy: ["id-alpha"], rowCount: 2 };
+        const betaPage = { modelData: { data: [makeModel("id-beta")] }, allModelsOnProxy: ["id-beta"], rowCount: 2 };
+        const fetchAllModelIds = async () => bothIds;
+        const view = await renderHealthCheck({ ...alphaPage, fetchAllModelIds });
+        await userEvent.setup().click(runButton());
+        const oldAnswers = { ...answers };
+        await goToNextPage();
+        await act(async () => view.rerender(<Harness {...betaPage} fetchAllModelIds={fetchAllModelIds} />));
+        await userEvent.setup().click(runButton());
+        const older = { status: "unhealthy", checked_at: "2024-01-15T10:00:00Z", error_message: null };
+        mockLatestHealthChecksCall.mockResolvedValue({ latest_health_checks: { "id-beta": older } });
+
+        await act(async () => bothIds.forEach((modelId) => oldAnswers[modelId]()));
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 20));
+        });
+
+        expect(checkedIds()).toHaveLength(4);
+        expect(screen.queryByText("unhealthy")).not.toBeInTheDocument();
       });
 
       it("frees every button after leaving the tab during a run, also when the stored results never load", async () => {

@@ -495,7 +495,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
       }
       await Promise.all(running);
       setActiveFullRun((active) => (active?.run === run ? null : active));
-      if (otherModelIds.length > 0) await showStoredResults(otherModelIds);
+      if (otherModelIds.length > 0 && !isReplaced()) await showStoredResults(otherModelIds);
     };
 
     if (!hasSelection && !isEveryModelLoaded) void checkOtherPages();
