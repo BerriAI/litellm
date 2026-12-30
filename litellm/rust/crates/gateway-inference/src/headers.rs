@@ -12,9 +12,10 @@
 //!
 //! Python only sends a custom header whose value is set, so a value that is empty is left out. It
 //! builds the call's details from the response's `_hidden_params`, which a `/v1/messages`
-//! response only carries for a stream, so the api base, the callback duration and the provider's
-//! headers of a complete Messages response are not sent. An OCR response carries them, but its
-//! provider headers are never copied in, so only its error response sends them.
+//! response only carries for a stream, so the api base and the callback duration of a complete
+//! Messages response are not sent. Its provider's headers are, since Python reads them off the
+//! call's logging object. An OCR response carries hidden params, but its provider headers are
+//! never copied in, so only its error response sends them.
 
 use std::time::Instant;
 
@@ -423,7 +424,9 @@ fn served_details(entries: &CallState, now: Instant) -> Vec<(String, String)> {
         );
     }
     let mut out = out.0;
-    if stream && let Some(record) = attempt {
+    if (stream || entries.call_type == Some(CallType::AnthropicMessages))
+        && let Some(record) = attempt
+    {
         out.extend(served_provider_headers(&record.provider_headers));
     }
     present(out)

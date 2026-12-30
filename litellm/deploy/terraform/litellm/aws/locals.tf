@@ -69,8 +69,6 @@ locals {
     "/v1/fine_tuning/*", "/fine_tuning/*",
     "/v1/fine-tuning/*", "/fine-tuning/*",
     "/v1/responses*", "/responses*",
-    "/v1/threads*", "/threads*",
-    "/v1/assistants*", "/assistants*",
     "/v1/vector_stores*", "/vector_stores*",
     "/v1/indexes*",
     "/v1/models*", "/models*",
@@ -98,6 +96,7 @@ locals {
     "/toolset/*",
     "/v1/realtime*", "/realtime*",
     "/health*", "/metrics", "/test*",
+    "/v1/interactions", "/v1/interactions/*",
   ]
 
   # Static UI asset prefixes — handled by the UI service, not the backend

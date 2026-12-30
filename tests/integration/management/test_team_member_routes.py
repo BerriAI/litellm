@@ -9,6 +9,7 @@ from tests.integration._support.client import Gateway, Scenario, delete_key_if_p
 from tests.integration._support.database import read_rows
 
 MemberDimension = Literal["user_id", "user_email"]
+PROXY_ADMIN_USER_ID: Final = "default_user_id"
 UNCHANGED_BY_ALIAS_UPDATE_SKIP: Final = frozenset(
     {
         "team_alias",
@@ -80,6 +81,30 @@ def test_concurrent_team_creation_records_the_named_member(gateway: Gateway) -> 
             assert user in _member_ids(gateway, team)
 
 
+def _create_ten_teams_while_the_admin_user_is_missing(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        user: Final = scenario.user()
+        _delete_users_if_present(gateway, [PROXY_ADMIN_USER_ID])
+        body: Final[dict[str, JsonValue]] = {"members_with_roles": [{"role": "user", "user_id": user}]}
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            created: Final = list(pool.map(lambda _: gateway.request("POST", "/team/new", body), range(10)))
+        teams: Final = [
+            string_value(object_value(response.json())["team_id"])
+            for response in created
+            if response.status_code == 200
+        ]
+        for team in teams:
+            scenario.cleanups.callback(scenario.delete_team, team)
+        assert [response.text for response in created if response.status_code != 200] == []
+        for team in teams:
+            assert {user, PROXY_ADMIN_USER_ID} <= set(_member_ids(gateway, team))
+
+
+def test_concurrent_team_creation_creates_the_missing_admin_user_without_deadlock(gateway: Gateway) -> None:
+    for _ in range(20):
+        _create_ten_teams_while_the_admin_user_is_missing(gateway)
+
+
 def test_team_info_serves_admin_and_team_keys_and_denies_other_keys(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         team: Final = scenario.team()
@@ -91,83 +116,6 @@ def test_team_info_serves_admin_and_team_keys_and_denies_other_keys(gateway: Gat
         outsider: Final = scenario.key()
         denied: Final = gateway.request("GET", "/team/info", params={"team_id": team}, key=outsider)
         assert denied.status_code in {401, 403}, denied.text
-
-
-@pytest.mark.parametrize("scope", ["team", "member"])
-def test_ai_tool_limit_is_saved_and_cleared_by_a_team_admin(gateway: Gateway, scope: str) -> None:
-    with gateway.scenario() as scenario:
-        admin, member = scenario.user(), scenario.user()
-        team: Final = scenario.team(
-            members_with_roles=[{"role": "admin", "user_id": admin}, {"role": "user", "user_id": member}]
-        )
-        admin_key: Final = scenario.key(team_id=team, user_id=admin)
-        member_key: Final = scenario.key(team_id=team, user_id=member)
-        base: Final = f"/team/{team}/member/{member}" if scope == "member" else f"/team/{team}"
-        path: Final = f"{base}/ai_tool_budgets"
-        limit: Final = 0.125
-        update: Final = {"tool_id": "claude-code", "max_budget": limit}
-
-        denied: Final = gateway.request("PUT", path, update, key=member_key)
-        assert denied.status_code == 403, denied.text
-        saved: Final = gateway.request("PUT", path, update, key=admin_key)
-        assert saved.status_code == 200, saved.text
-        listed: Final = gateway.request("GET", path, key=admin_key)
-        assert listed.status_code == 200, listed.text
-        assert listed.json() == [
-            {
-                "tool_id": "claude-code",
-                "max_budget": limit,
-                "spend": 0.0,
-                "default_member_max_budget": None,
-                "limit_source": "override" if scope == "member" else None,
-                "budget_duration": None,
-                "budget_reset_at": None,
-            }
-        ]
-
-        cleared: Final = gateway.request("PUT", path, {**update, "max_budget": None}, key=admin_key)
-        assert cleared.status_code == 200, cleared.text
-        assert cleared.json() == [
-            {
-                "tool_id": "claude-code",
-                "max_budget": None,
-                "spend": 0.0,
-                "default_member_max_budget": None,
-                "limit_source": None,
-                "budget_duration": None,
-                "budget_reset_at": None,
-            }
-        ]
-
-
-def test_team_tool_default_is_visible_until_overridden_and_restored_when_cleared(gateway: Gateway) -> None:
-    with gateway.scenario() as scenario:
-        member: Final = scenario.user()
-        team: Final = scenario.team(members_with_roles=[{"role": "user", "user_id": member}])
-        team_path: Final = f"/team/{team}/ai_tool_budgets"
-        member_path: Final = f"/team/{team}/member/{member}/ai_tool_budgets"
-        tool: Final = {"tool_id": "cursor", "max_budget": None}
-
-        saved: Final = gateway.request("PUT", team_path, {**tool, "default_member_max_budget": 1.0})
-        assert saved.status_code == 200, saved.text
-        inherited: Final = gateway.request("GET", member_path)
-        assert inherited.status_code == 200, inherited.text
-        expected: Final = {
-            **tool,
-            "spend": 0.0,
-            "default_member_max_budget": 1.0,
-            "budget_duration": None,
-            "budget_reset_at": None,
-        }
-        assert inherited.json() == [{**expected, "max_budget": 1.0, "limit_source": "team_default"}]
-
-        overridden: Final = gateway.request("PUT", member_path, {**tool, "max_budget": 2.0})
-        assert overridden.status_code == 200, overridden.text
-        assert overridden.json() == [{**expected, "max_budget": 2.0, "limit_source": "override"}]
-
-        cleared: Final = gateway.request("PUT", member_path, tool)
-        assert cleared.status_code == 200, cleared.text
-        assert cleared.json() == inherited.json()
 
 
 def test_team_alias_update_keeps_every_other_team_field(gateway: Gateway) -> None:

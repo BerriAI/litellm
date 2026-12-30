@@ -40,6 +40,16 @@ pub enum KeyError {
         "the key uses legacy OpenSSL PEM encryption, which Rust cannot read. Convert it to PKCS#8 with `openssl pkcs8 -topk8`"
     )]
     LegacyEncryption,
+    #[cfg(feature = "fips")]
+    #[error(
+        "the key uses {0}, which the FIPS build does not allow. Re-encrypt it with PBKDF2-HMAC-SHA256 and AES-256-CBC: `openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256`"
+    )]
+    NotApproved(&'static str),
+    #[cfg(feature = "fips")]
+    #[error(
+        "the key's PBKDF2 settings are below what the FIPS build allows: it needs a salt of at least 16 bytes, at least 1000 iterations and an ssl_password of at least 14 bytes. Re-encrypt it with OpenSSL 3.2 or newer, whose salt is 16 bytes: `openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256`"
+    )]
+    WeakPbkdf2,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +68,16 @@ const CONNECTION_ERR_MESSAGES: &[&str] = &[
 ];
 
 impl Error {
+    /// Whether Redis may have run the command, so sending it again unguarded could apply it twice.
+    /// Only a refused connection, a refusal from Redis or an open breaker proves it did not run.
+    pub fn may_have_applied(&self) -> bool {
+        match self {
+            Self::Transport(error) => error.is_io_error() && !error.is_connection_refusal(),
+            Self::Decode(_) => true,
+            Self::Server(_) | Self::BreakerOpen => false,
+        }
+    }
+
     pub(crate) fn classify(error: RedisError, deployment: Deployment) -> Self {
         match (error.kind(), deployment) {
             (ErrorKind::Parse | ErrorKind::UnexpectedReturnType, _) => Self::Decode(error),
@@ -96,6 +116,8 @@ fn is_unavailable(kind: ServerErrorKind, deployment: Deployment) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+
     use redis::{RedisError, Value};
     use rstest::rstest;
 
@@ -204,5 +226,32 @@ mod tests {
         #[case] transport: bool,
     ) {
         assert_eq!(is_transport(resp, deployment), transport);
+    }
+
+    fn io_error(kind: io::ErrorKind) -> Error {
+        Error::Transport(io::Error::from(kind).into())
+    }
+
+    #[rstest]
+    #[case::timed_out(io_error(io::ErrorKind::TimedOut), true)]
+    #[case::reset_after_sending(io_error(io::ErrorKind::ConnectionReset), true)]
+    #[case::closed_before_the_reply(io_error(io::ErrorKind::UnexpectedEof), true)]
+    #[case::flush_cancelled(io_error(io::ErrorKind::Interrupted), true)]
+    #[case::unreadable_reply(Error::Decode((redis::ErrorKind::UnexpectedReturnType, "not a list").into()), true)]
+    #[case::refused_connection(io_error(io::ErrorKind::ConnectionRefused), false)]
+    #[case::loading_node(
+        Error::Transport(reply("-LOADING Redis is loading the dataset in memory\r\n")),
+        false
+    )]
+    #[case::rejected(
+        Error::Server(reply("-ERR value is not an integer or out of range\r\n")),
+        false
+    )]
+    #[case::breaker_open(Error::BreakerOpen, false)]
+    fn a_command_may_have_run_unless_it_never_left_or_redis_refused_it(
+        #[case] error: Error,
+        #[case] may_have_applied: bool,
+    ) {
+        assert_eq!(error.may_have_applied(), may_have_applied);
     }
 }

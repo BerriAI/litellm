@@ -96,7 +96,13 @@ def test_databricks_responses_reasoning_summary_keeps_reasoning_effort_a_string(
         return Reply(body=_chat_completion_response(_BACKEND, {"role": "assistant", "content": "Hello."}, "stop"))
 
     with wire_server(respond) as wire, gateway.scenario() as scenario:
-        alias: Final = scenario.model(model=f"databricks/{_BACKEND}", api_base=wire.url, api_key=_API_KEY)
+        alias: Final = scenario.model(
+            model=f"databricks/{_BACKEND}",
+            api_base=wire.url,
+            api_key=_API_KEY,
+            input_cost_per_token=0.001,
+            output_cost_per_token=0.002,
+        )
         response: Final = gateway.request(
             "POST",
             "/v1/responses",
@@ -116,7 +122,7 @@ def test_databricks_responses_reasoning_summary_keeps_reasoning_effort_a_string(
             "total_tokens": 2,
             "input_tokens_details": None,
             "output_tokens_details": None,
-            "cost": None,
+            "cost": pytest.approx(1 * 0.001 + 1 * 0.002),
         }
         assert len(wire.drain()) == 1
 
@@ -463,6 +469,22 @@ def _shape_reply(identity: str, stream: bool) -> Reply:
             False,
             "/chat/completions",
             id="A8d-chat-json-object-trailing-thinking-turn-dropped",
+        ),
+        pytest.param(
+            "json-object-trailing-reasoning-turn-on-reasoning-model",
+            "/v1/chat/completions",
+            "databricks-gpt-oss-120b",
+            {
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "Reply"}, {"type": "text", "text": " in JSON"}]},
+                    {"role": "assistant", "content": "", "reasoning_content": "Plan."},
+                ],
+                "response_format": {"type": "json_object"},
+            },
+            [{"role": "user", "content": "Reply in JSON"}],
+            False,
+            "/chat/completions",
+            id="A8f-chat-json-object-trailing-reasoning-turn-dropped-on-reasoning-model",
         ),
         pytest.param(
             "json-object-external-endpoint",

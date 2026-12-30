@@ -31,10 +31,6 @@ def ledger_windows(monkeypatch: pytest.MonkeyPatch) -> None:
 _POST_CALL_KEYS: Final[frozenset[str]] = frozenset(scenarios.POST_CALL_KEYS)
 
 
-def _round_trip_commands(redis: RespRedis) -> list[tuple[str, ...]]:
-    return [command for command in redis.commands if command[0].upper() != "CLIENT"]
-
-
 @pytest.mark.asyncio
 async def test_post_call_increment_for_every_entity_costs_one_mget_and_one_pipeline(
     monkeypatch: pytest.MonkeyPatch,
@@ -56,7 +52,7 @@ async def test_post_call_increment_for_every_entity_costs_one_mget_and_one_pipel
         )
         reported: Final = await calls.reported(2)
 
-    commands: Final = _round_trip_commands(redis)
+    commands: Final = redis.commands
     assert Counter[str](reported) == Counter[str]({"MGET": 1, "pipeline": 1})
     assert commands[0][0] == "MGET"
     assert Counter[str](command[0] for command in commands)["MGET"] == 1
@@ -82,7 +78,7 @@ async def test_post_call_cold_counters_seed_from_the_mget_miss_without_a_second_
         await ps.increment_spend_counters(token="hashed", team_id="team", user_id=None, response_cost=0.5)
         reported: Final = await calls.reported(3)
 
-    commands: Final = _round_trip_commands(redis)
+    commands: Final = redis.commands
     seeds: Final = [command[:3] for command in commands if command[0] == "SET"]
     assert Counter[str](reported) == Counter[str]({"MGET": 1, "SET": 1, "pipeline": 1})
     assert [command[0] for command in commands[:2]] == ["MGET", "SET"]

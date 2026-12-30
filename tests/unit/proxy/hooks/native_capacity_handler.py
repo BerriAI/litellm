@@ -644,9 +644,10 @@ class FakeRedis:
         return _array([_bulk(_float_text(self._incrby(key, float(argv[index * 2])))) for index, key in enumerate(keys)])
 
     def _script(self, command: tuple[bytes, ...]) -> bytes:
-        count: Final = int(command[2])
+        settles: Final = 1 if int(command[2]) > 0 and b":settled:" in command[2 + int(command[2])] else 0
+        count: Final = int(command[2]) - settles
         keys: Final = [key.decode() for key in command[3 : 3 + count]]
-        argv: Final = command[3 + count :]
+        argv: Final = command[3 + count + settles : len(command) - settles]
         if not argv:
             return self._read(keys)
         if not self.emulate:
@@ -726,9 +727,26 @@ class FakeRedis:
                 connection.sendall(b"".join(replies))
 
 
+SERVED_PORTS: Final[set[int]] = set()  # mutable-ok: the ports this process already put a fake Redis on
+FRESH_PORT_ATTEMPTS: Final = 64
+
+
+def _listener_on_a_fresh_port() -> socket.socket:
+    """The Rust Redis clients are shared per endpoint for the whole process, so one a finished test left
+    uncollected would answer for a new fake Redis that the OS put on the same port."""
+    for _ in range(FRESH_PORT_ATTEMPTS):
+        listener: Final = socket.create_server(("127.0.0.1", 0))
+        port: Final = listener.getsockname()[1]
+        if port not in SERVED_PORTS:
+            SERVED_PORTS.add(port)
+            return listener
+        listener.close()
+    raise AssertionError(f"no port left that this process has not put a fake Redis on, {len(SERVED_PORTS)} used")
+
+
 @contextmanager
 def listening() -> Generator[tuple[socket.socket, int], None, None]:
-    listener: Final = socket.create_server(("127.0.0.1", 0))
+    listener: Final = _listener_on_a_fresh_port()
     try:
         yield listener, listener.getsockname()[1]
     finally:

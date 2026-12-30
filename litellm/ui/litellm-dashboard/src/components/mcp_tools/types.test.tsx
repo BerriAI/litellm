@@ -10,7 +10,9 @@ import {
   gatewayMintsClientFor,
   getOAuthAuthorizationIdentity,
   isHeldOAuthTokenStale,
+  oauthClientMissingError,
   preservedAdminCredentials,
+  preservedFormCredentials,
   oauth2FlowToFormValue,
   preservedDeclaredAppCredentials,
   withoutMintedTokenCredentials,
@@ -328,6 +330,13 @@ describe("preservedAdminCredentials vs preservedDeclaredAppCredentials", () => {
     expect(preservedAdminCredentials({ upstream_resource: "auto" })).toEqual({ upstream_resource: "auto" });
   });
 
+  it("keeps how the client authenticates in the form, and out of what client-forwarded modes send", () => {
+    const credentials = { token_endpoint_auth_method: "client_secret_basic", access_token: "tok" };
+    expect(preservedFormCredentials(credentials)).toEqual({ token_endpoint_auth_method: "client_secret_basic" });
+    expect(preservedFormCredentials({ access_token: "tok" })).toBeUndefined();
+    expect(preservedAdminCredentials(credentials)).toBeUndefined();
+  });
+
   it("strips minted token material", () => {
     const credentials = { client_id: "cid", upstream_resource: "auto", access_token: "tok", refresh_token: "r" };
     expect(preservedAdminCredentials(credentials)).toEqual({ client_id: "cid", upstream_resource: "auto" });
@@ -354,4 +363,18 @@ describe("preservedAdminCredentials vs preservedDeclaredAppCredentials", () => {
       client_id: "cid",
     });
   });
+});
+
+describe("oauthClientMissingError", () => {
+  it("carries the gateway's own explanation", () => {
+    const body = { detail: { error: "oauth_client_missing", error_description: "github needs an OAuth client" } };
+    expect(oauthClientMissingError(body)?.message).toBe("github needs an OAuth client");
+  });
+
+  it.each([null, {}, { detail: "Not found" }, { detail: { error: "invalid_client" } }])(
+    "ignores every other failure",
+    (body) => {
+      expect(oauthClientMissingError(body)).toBeNull();
+    },
+  );
 });

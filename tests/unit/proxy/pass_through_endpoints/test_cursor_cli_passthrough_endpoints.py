@@ -394,7 +394,6 @@ def member_gateway(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
 ) -> tuple[str, MagicMock]:
     database: Final = prisma_with_empty_config()
-    database.writer_db.query_raw = AsyncMock(return_value=[])
     monkeypatch.setattr(proxy_server, "prisma_client", database)
     cache: Final = UserApiKeyCache()
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
