@@ -44,7 +44,14 @@ from lint_base_counts import (
 REPO_ROOT: Final = Path(__file__).resolve().parents[2]
 CHECKER: Final = REPO_ROOT / "litellm/scripts" / "check_test_quality.py"
 TARGET: Final = "tests"
-TERMINATION_SIGNALS: Final = (signal.SIGTERM, signal.SIGHUP)
+
+
+def _termination_signals(sig_module: object = signal) -> tuple[signal.Signals, ...]:
+    sighup: Final[signal.Signals | None] = getattr(sig_module, "SIGHUP", None)
+    return (signal.SIGTERM, sighup) if sighup is not None else (signal.SIGTERM,)
+
+
+TERMINATION_SIGNALS: Final[tuple[signal.Signals, ...]] = _termination_signals()
 
 _HUNK: Final = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
 _FILE_HEADER: Final = re.compile(r"^\+\+\+ b/(.+)$", re.MULTILINE)

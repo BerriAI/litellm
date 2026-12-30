@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Final, NamedTuple
 
 import test_quality_gate as gate
@@ -27,6 +28,16 @@ _SCAN_BASE = (
     "gate.base_counts('HEAD', repo_root=pathlib.Path(sys.argv[1]), checker=pathlib.Path(sys.argv[2]))\n"
 )
 _SCAN_BASE_WITH_SIGHUP_IGNORED = "import signal\nsignal.signal(signal.SIGHUP, signal.SIG_IGN)\n" + _SCAN_BASE
+
+
+def test_termination_signals_handles_posix_and_non_posix_platforms() -> None:
+    posix_signals = gate._termination_signals(SimpleNamespace(SIGHUP=1))
+    assert posix_signals == (signal.SIGTERM, 1)
+
+    non_posix_signals = gate._termination_signals(SimpleNamespace())
+    assert non_posix_signals == (signal.SIGTERM,)
+
+    assert gate.TERMINATION_SIGNALS == gate._termination_signals(signal)
 
 
 def test_editing_the_checker_rekeys_the_base_counts(tmp_path: Path) -> None:
