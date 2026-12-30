@@ -20,7 +20,7 @@ import litellm
 from litellm import Router
 from litellm.constants import NO_MAX_TOKENS_TPM_RESERVATION_FRACTION
 from litellm.litellm_core_utils.attempt_settlement import routed_attempt
-from litellm.litellm_core_utils.internal_call_metadata import IO_TOKEN_RESERVATION_ID_KEY
+from litellm.litellm_core_utils.internal_call_metadata import IO_TOKEN_RESERVATION_SIGNATURE_KEY
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.redis.stores.connection import connect
@@ -31,6 +31,7 @@ from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     OTPM_COUNTER_KEY,
     OTPM_RESERVED_KEY,
     _explicit_max_tokens,
+    _reservation,
     _reservation_value,
     async_admit_io_token_turn,
     async_io_token_pre_call_check,
@@ -65,6 +66,15 @@ def _memory_usage() -> RouterUsageStore:
 
 def _io(deployment_id: str, model: str, kind: Literal["itpm", "otpm"], window: str) -> UsageCounter:
     return UsageCounter("global_router", deployment_id, model, window, kind)
+
+
+def _router_stash(
+    itpm_reserved: int = 0,
+    itpm: UsageCounter | None = None,
+    otpm_reserved: int = 0,
+    otpm: UsageCounter | None = None,
+) -> dict[str, object]:
+    return dict(_reservation(itpm_reserved, otpm_reserved, itpm, otpm))
 
 
 class _FailingKind(FakeUsageHandle):
@@ -339,7 +349,7 @@ class TestModelRateLimitingCheckIOTokens:
                 "hidden_params": {"litellm_model_name": "bedrock_mantle/test"},
                 "metadata": {},
             },
-            "metadata": {ITPM_RESERVED_KEY: 20, ITPM_COUNTER_KEY: asdict(itpm_key)},
+            "metadata": _router_stash(20, itpm_key),
             "litellm_params": {"metadata": {"user_api_key_hash": "abc123"}},
         }
         await check.async_log_failure_event(kwargs, None, None, None)
@@ -785,7 +795,7 @@ class TestModelRateLimitingCheckIOTokens:
                 "hidden_params": {"litellm_model_name": "bedrock_mantle/test"},
                 "metadata": {},
             },
-            "metadata": {ITPM_RESERVED_KEY: 10, ITPM_COUNTER_KEY: asdict(itpm_key)},
+            "metadata": _router_stash(10, itpm_key),
         }
         response = ModelResponse(
             choices=[{"message": {"role": "assistant", "content": "hi"}, "index": 0, "finish_reason": "stop"}],
@@ -806,7 +816,7 @@ class TestModelRateLimitingCheckIOTokens:
         usage.increment_local(CounterIncrement(itpm_key, 8, 60))
 
         # Shared request metadata carrying the first (IO) deployment's reservation.
-        metadata = {ITPM_RESERVED_KEY: 8, ITPM_COUNTER_KEY: asdict(itpm_key)}
+        metadata = _router_stash(8, itpm_key)
         fail_kwargs = {
             "metadata": metadata,
             "standard_logging_object": {
@@ -864,7 +874,7 @@ class TestModelRateLimitingCheckIOTokens:
 
         # Deployment A's still-unreconciled reservation, stashed on the shared
         # kwargs dict the retry loop reuses.
-        shared_kwargs = {"metadata": {ITPM_RESERVED_KEY: 9, ITPM_COUNTER_KEY: asdict(itpm_key_a)}}
+        shared_kwargs = {"metadata": _router_stash(9, itpm_key_a)}
 
         # Router calls this before overwriting kwargs for deployment B's attempt -
         # simulating the fix landing ahead of set_io_token_rate_limit_request_kwargs.
@@ -886,8 +896,7 @@ class TestModelRateLimitingCheckIOTokens:
         # same dict; it starts clean, unaffected by A's cleared sentinels.
         set_io_token_rate_limit_request_kwargs(shared_kwargs, metadata_channel="metadata")
         itpm_key_b = _io("io-retry-b", "bedrock_mantle/test-b", "itpm", minute)
-        shared_kwargs["metadata"][ITPM_RESERVED_KEY] = 4
-        shared_kwargs["metadata"][ITPM_COUNTER_KEY] = asdict(itpm_key_b)
+        shared_kwargs["metadata"].update(_router_stash(4, itpm_key_b))
         usage.increment_local(CounterIncrement(itpm_key_b, 4, 60))
         assert usage.get_local(itpm_key_b) == 4
 
@@ -970,7 +979,7 @@ class TestModelRateLimitingCheckIOTokens:
     @pytest.mark.asyncio
     async def test_reconcile_clears_stash_even_when_increment_errors(self):
         usage = usage_store(_FailingKind("itpm"))
-        metadata = {ITPM_RESERVED_KEY: 5, ITPM_COUNTER_KEY: asdict(_io("x", "model", "itpm", "00-00"))}
+        metadata = _router_stash(5, _io("x", "model", "itpm", "00-00"))
         kwargs = {"metadata": metadata}
         response = ModelResponse(
             choices=[{"message": {"role": "assistant", "content": "ok"}, "index": 0, "finish_reason": "stop"}],
@@ -1029,7 +1038,7 @@ class TestModelRateLimitingCheckIOTokens:
         itpm_key = _io("io-min-id", "bedrock_mantle/test", "itpm", "99-99")
         usage.increment_local(CounterIncrement(itpm_key, 10, 60))
 
-        kwargs = {"metadata": {ITPM_RESERVED_KEY: 10, ITPM_COUNTER_KEY: asdict(itpm_key)}}
+        kwargs = {"metadata": _router_stash(10, itpm_key)}
         response = ModelResponse(
             choices=[{"message": {"role": "assistant", "content": "hi"}, "index": 0, "finish_reason": "stop"}],
             usage=Usage(prompt_tokens=4, completion_tokens=0, total_tokens=4),
@@ -1046,9 +1055,7 @@ class TestModelRateLimitingCheckIOTokens:
         usage: Final = _memory_usage()
         reserved_minute_key: Final = _io("io-late-id", "bedrock_mantle/test", "otpm", "99-99")
         usage.increment_local(CounterIncrement(reserved_minute_key, 10, 60))
-        kwargs: Final = {
-            "metadata": {ITPM_RESERVED_KEY: 0, OTPM_RESERVED_KEY: 10, OTPM_COUNTER_KEY: asdict(reserved_minute_key)}
-        }
+        kwargs: Final = {"metadata": _router_stash(otpm_reserved=10, otpm=reserved_minute_key)}
         response: Final = ModelResponse(
             choices=[{"message": {"role": "assistant", "content": "hi"}, "index": 0, "finish_reason": "stop"}],
             usage=Usage(prompt_tokens=4, completion_tokens=25, total_tokens=29),
@@ -1075,14 +1082,7 @@ class TestModelRateLimitingCheckIOTokens:
         usage.increment_local(CounterIncrement(itpm_key, 8, 60))
         usage.increment_local(CounterIncrement(otpm_key, 5, 60))
 
-        kwargs = {
-            "metadata": {
-                ITPM_RESERVED_KEY: 8,
-                OTPM_RESERVED_KEY: 5,
-                ITPM_COUNTER_KEY: asdict(itpm_key),
-                OTPM_COUNTER_KEY: asdict(otpm_key),
-            }
-        }
+        kwargs = {"metadata": _router_stash(8, itpm_key, 5, otpm_key)}
         response = ModelResponse(
             choices=[{"message": {"role": "assistant", "content": "ok"}, "index": 0, "finish_reason": "stop"}],
         )
@@ -1107,14 +1107,7 @@ class TestModelRateLimitingCheckIOTokens:
         usage.increment_local(CounterIncrement(itpm_key, 8, 60))
         usage.increment_local(CounterIncrement(otpm_key, 5, 60))
 
-        kwargs = {
-            "metadata": {
-                ITPM_RESERVED_KEY: 8,
-                OTPM_RESERVED_KEY: 5,
-                ITPM_COUNTER_KEY: asdict(itpm_key),
-                OTPM_COUNTER_KEY: asdict(otpm_key),
-            }
-        }
+        kwargs = {"metadata": _router_stash(8, itpm_key, 5, otpm_key)}
         response = {"type": "message", "usage": {"total_tokens": 13}}
 
         await async_io_token_reconcile_success(usage, kwargs, response)
@@ -1128,7 +1121,7 @@ class TestModelRateLimitingCheckIOTokens:
         usage.set_local(itpm_key, 10)
 
         kwargs = {
-            "metadata": {ITPM_RESERVED_KEY: 10, ITPM_COUNTER_KEY: asdict(itpm_key)},
+            "metadata": _router_stash(10, itpm_key),
             "standard_logging_object": {"total_tokens": 4},
         }
         response = {"type": "message", "role": "assistant", "content": []}
@@ -1144,7 +1137,7 @@ class TestModelRateLimitingCheckIOTokens:
         usage.increment_local(CounterIncrement(itpm_key, 10, 60))
 
         kwargs = {
-            "metadata": {ITPM_RESERVED_KEY: 10, ITPM_COUNTER_KEY: asdict(itpm_key)},
+            "metadata": _router_stash(10, itpm_key),
             "standard_logging_object": {
                 "prompt_tokens": 4,
                 "completion_tokens": 0,
@@ -1164,14 +1157,7 @@ class TestModelRateLimitingCheckIOTokens:
         usage.set_local(itpm_key, 10)
         usage.set_local(otpm_key, 4)
 
-        kwargs = {
-            "metadata": {
-                ITPM_RESERVED_KEY: 10,
-                OTPM_RESERVED_KEY: 4,
-                ITPM_COUNTER_KEY: asdict(itpm_key),
-                OTPM_COUNTER_KEY: asdict(otpm_key),
-            }
-        }
+        kwargs = {"metadata": _router_stash(10, itpm_key, 4, otpm_key)}
         response = {
             "type": "message",
             "usage": {
@@ -1248,7 +1234,7 @@ class TestModelRateLimitingCheckIOTokens:
         usage.increment_local(CounterIncrement(itpm_key, 5, 60))
 
         kwargs = {
-            "metadata": {ITPM_RESERVED_KEY: 5, ITPM_COUNTER_KEY: asdict(itpm_key)},
+            "metadata": _router_stash(5, itpm_key),
             "standard_logging_object": {
                 "model_id": model_id,
                 "total_tokens": 7,
@@ -1280,7 +1266,7 @@ class TestModelRateLimitingCheckIOTokens:
         usage.set_local(itpm_key, 5)
 
         kwargs = {
-            "metadata": {ITPM_RESERVED_KEY: 5, ITPM_COUNTER_KEY: asdict(itpm_key)},
+            "metadata": _router_stash(5, itpm_key),
             "standard_logging_object": {
                 "model_id": model_id,
                 "total_tokens": 7,
@@ -1307,7 +1293,7 @@ class TestModelRateLimitingCheckIOTokens:
         itpm_key = _io("io-refund-id", "bedrock_mantle/test", "itpm", minute)
         usage.increment_local(CounterIncrement(itpm_key, 20, 60))
 
-        reservation = {ITPM_RESERVED_KEY: 20, ITPM_COUNTER_KEY: asdict(itpm_key)}
+        reservation = _router_stash(20, itpm_key)
         kwargs = {
             "standard_logging_object": {
                 "model_id": "io-refund-id",
@@ -1649,14 +1635,7 @@ async def test_success_settles_a_reservation_held_only_in_litellm_params_metadat
     otpm_key: Final = _io("proxy-shape", "openai/gpt-5-mini", "otpm", "12-34")
     usage.increment_local(CounterIncrement(itpm_key, 40, 60))
     usage.increment_local(CounterIncrement(otpm_key, 4096, 60))
-    kwargs: Final = _proxy_success_kwargs(
-        {
-            ITPM_RESERVED_KEY: 40,
-            OTPM_RESERVED_KEY: 4096,
-            ITPM_COUNTER_KEY: asdict(itpm_key),
-            OTPM_COUNTER_KEY: asdict(otpm_key),
-        }
-    )
+    kwargs: Final = _proxy_success_kwargs(_router_stash(40, itpm_key, 4096, otpm_key))
 
     for delivery in deliveries:
         await _deliver_success(check, delivery, kwargs, _reply_using(prompt_tokens=7, completion_tokens=3))
@@ -2131,14 +2110,7 @@ async def test_a_request_cancelled_mid_reservation_hands_back_what_it_reserved()
 
 def _stashed(itpm_reserved: int, otpm_reserved: int) -> dict[str, object]:
     itpm_key, otpm_key = _held_keys()
-    return {
-        "metadata": {
-            ITPM_RESERVED_KEY: itpm_reserved,
-            OTPM_RESERVED_KEY: otpm_reserved,
-            ITPM_COUNTER_KEY: asdict(itpm_key),
-            OTPM_COUNTER_KEY: asdict(otpm_key),
-        }
-    }
+    return {"metadata": _router_stash(itpm_reserved, itpm_key, otpm_reserved, otpm_key)}
 
 
 async def _reserved(cache: RouterUsageStore, itpm_reserved: int, otpm_reserved: int) -> dict[str, object]:
@@ -2336,11 +2308,6 @@ async def test_a_request_cancelled_after_its_provider_answered_keeps_the_tokens_
     assert otpm == 100
 
 
-def _stashed_as(reservation_id: str, itpm_reserved: int, otpm_reserved: int) -> dict[str, object]:
-    stashed: Final = _stashed(itpm_reserved, otpm_reserved)
-    return {"metadata": {**stashed["metadata"], IO_TOKEN_RESERVATION_ID_KEY: reservation_id}}  # pyright: ignore[reportGeneralTypeIssues]  # the stash is a dict
-
-
 @pytest.mark.asyncio
 async def test_a_settled_reservation_stays_settled_however_many_others_settle_after_it() -> None:
     cache: Final = _memory_usage()
@@ -2348,11 +2315,11 @@ async def test_a_settled_reservation_stays_settled_however_many_others_settle_af
     itpm_key, otpm_key = _held_keys()
     await cache.increment(itpm_key, 9, 60)
     await cache.increment(otpm_key, 100, 60)
-    first: Final = _stashed_as("first-reservation", 9, 100)
+    first: Final = _stashed(9, 100)
     logged_copy: Final = {"litellm_params": {"metadata": dict(first["metadata"])}}  # pyright: ignore[reportArgumentType]  # the stash is a dict
     await check.async_log_failure_event(first, None, None, None)
     for n in range(10_001):
-        io_token_refund_failure(cache, _stashed_as(f"later-reservation-{n}", 0, 0))
+        io_token_refund_failure(cache, _stashed(0, 0))
 
     await check.async_log_failure_event(logged_copy, None, None, None)
 
@@ -2463,3 +2430,50 @@ def test_a_sync_output_cap_too_large_for_the_store_to_count_is_refused_instead_o
 
     with pytest.raises(litellm.RateLimitError, match="OTPM limit=50"):
         check.pre_call_check(_otpm_limited_deployment())
+
+
+def _caller_request_fields(channel: str, fields: Mapping[str, object]) -> dict[str, object]:
+    bucket, _, nested = channel.partition(".")
+    return {bucket: {nested: dict(fields)}} if nested else {bucket: dict(fields)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("channel", "claimed_signature"),
+    [
+        ("metadata", None),
+        ("litellm_metadata", None),
+        ("litellm_params.metadata", None),
+        ("litellm_params.litellm_metadata", None),
+        ("litellm_params.metadata", "f" * 64),
+        ("litellm_params.metadata", "signé"),
+    ],
+)
+async def test_a_reservation_the_caller_writes_into_its_request_never_moves_the_deployment_counter(
+    channel: str, claimed_signature: str | None
+) -> None:
+    router: Final = _router_with_io_limits()
+    first_minute: Final = _current_minute()
+    deployment: Final = router.model_list[0]
+    own_counter: Final = _io(
+        deployment["model_info"]["id"], deployment["litellm_params"]["model"], "itpm", first_minute
+    )
+    signature: Final = {} if claimed_signature is None else {IO_TOKEN_RESERVATION_SIGNATURE_KEY: claimed_signature}
+    forged: Final = {ITPM_RESERVED_KEY: 1_000_000, ITPM_COUNTER_KEY: asdict(own_counter), **signature}
+
+    async def call(caller_fields: Mapping[str, object]) -> None:
+        _ = await router.acompletion(
+            model="limited",
+            messages=PROXY_MESSAGES,
+            max_tokens=100,
+            mock_response="hi",
+            **_caller_request_fields(channel, caller_fields),
+        )
+
+    await call({})
+    honest, _ = await _io_counters_since(router, first_minute)
+    await call(forged)
+    with_forged, _ = await _io_counters_since(router, first_minute)
+
+    assert honest > 0
+    assert with_forged == 2 * honest

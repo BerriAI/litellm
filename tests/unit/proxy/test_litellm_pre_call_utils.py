@@ -12028,8 +12028,8 @@ async def test_add_litellm_data_to_request_strips_router_reserved_stamps_from_js
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["/v1/responses", "/v1/chat/completions"])
 async def test_caller_metadata_cannot_settle_a_forged_io_token_reservation(route: str) -> None:
-    """The router settles any io-token reservation it finds in the request metadata, so a caller
-    naming another deployment's counter there could drive that counter negative for every key."""
+    """`_litellm_` metadata keys are LiteLLM's own, so the proxy drops a caller's copies before the router
+    or the provider sees them, and a forged io-token reservation names no counter to settle."""
     from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
 
     counter: Final = UsageCounter("global_router", "shared-deployment", "openai/itpm-limited", "00-00", "itpm")

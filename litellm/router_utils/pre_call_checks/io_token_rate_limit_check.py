@@ -14,6 +14,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import hashlib
+import hmac
+import json
+import secrets
 import threading
 import time
 from collections import OrderedDict
@@ -38,6 +42,7 @@ from litellm.litellm_core_utils.internal_call_metadata import (
     IO_TOKEN_ATTEMPT_KEY,
     IO_TOKEN_RESERVATION_ID_KEY,
     IO_TOKEN_RESERVATION_KEYS,
+    IO_TOKEN_RESERVATION_SIGNATURE_KEY,
     ITPM_COUNTER_KEY,
     ITPM_RESERVED_KEY,
     OTPM_COUNTER_KEY,
@@ -78,6 +83,15 @@ class _SettledReservations:
 
 
 _SETTLED_RESERVATIONS: Final = _SettledReservations(window=RoutingArgsTTL * 2)
+
+_RESERVATION_SIGNING_KEY: Final = secrets.token_bytes(32)
+_SIGNED_RESERVATION_FIELDS: Final = (
+    IO_TOKEN_RESERVATION_ID_KEY,
+    ITPM_RESERVED_KEY,
+    OTPM_RESERVED_KEY,
+    ITPM_COUNTER_KEY,
+    OTPM_COUNTER_KEY,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -487,7 +501,7 @@ def _reservation(
     itpm_reserved: int, otpm_reserved: int, itpm: UsageCounter | None, otpm: UsageCounter | None
 ) -> Mapping[str, object]:
     """The reservation as plain fields, which survive the copies logging makes of the request metadata."""
-    return MappingProxyType(
+    fields: Final = MappingProxyType(
         {
             IO_TOKEN_RESERVATION_ID_KEY: uuid.uuid4().hex,
             ITPM_RESERVED_KEY: itpm_reserved,
@@ -495,6 +509,20 @@ def _reservation(
             ITPM_COUNTER_KEY: None if itpm is None else asdict(itpm),
             OTPM_COUNTER_KEY: None if otpm is None else asdict(otpm),
         }
+    )
+    return MappingProxyType({**fields, IO_TOKEN_RESERVATION_SIGNATURE_KEY: _reservation_signature(fields)})
+
+
+def _reservation_signature(fields: Mapping[str, object]) -> str:
+    signed: Final = json.dumps([fields.get(field) for field in _SIGNED_RESERVATION_FIELDS], sort_keys=True, default=str)
+    return hmac.new(_RESERVATION_SIGNING_KEY, signed.encode(), hashlib.sha256).hexdigest()
+
+
+def _issued_here(stash: Mapping[str, object]) -> bool:
+    """Request metadata is caller controlled, so only a reservation this process signed names a counter to settle."""
+    signature: Final = stash.get(IO_TOKEN_RESERVATION_SIGNATURE_KEY)
+    return isinstance(signature, str) and hmac.compare_digest(
+        signature.encode(), _reservation_signature(stash).encode()
     )
 
 
@@ -575,7 +603,14 @@ def _reservation_channels(kwargs: Mapping[str, object] | None) -> tuple[object, 
 
 def _stashed_reservation(kwargs: Mapping[str, object] | None) -> Mapping[str, object] | None:
     channels: Final = (_as_mutable_mapping(channel) for channel in _reservation_channels(kwargs))
-    return next((channel for channel in channels if channel is not None and ITPM_RESERVED_KEY in channel), None)
+    return next(
+        (
+            channel
+            for channel in channels
+            if channel is not None and ITPM_RESERVED_KEY in channel and _issued_here(channel)
+        ),
+        None,
+    )
 
 
 def _claim_reservation_from_kwargs(kwargs: Mapping[str, object] | None, *, any_attempt: bool = False) -> _Reservation:

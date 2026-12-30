@@ -4,7 +4,6 @@ import threading
 from collections.abc import Awaitable, Iterator, Mapping
 from contextlib import nullcontext
 from contextvars import copy_context
-from dataclasses import asdict
 from typing import Final
 
 import pytest
@@ -45,12 +44,7 @@ from litellm.redis.stores.auth_cache import AUTH_CACHE_TARGET, AuthCacheSettings
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.router_usage import RouterUsageStore, UsageCounter
 from litellm.redis.stores.spend_counters import SpendCounterStore
-from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
-    ITPM_COUNTER_KEY,
-    ITPM_RESERVED_KEY,
-    OTPM_COUNTER_KEY,
-    OTPM_RESERVED_KEY,
-)
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import _reservation
 from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
 from litellm.rust_bridge.host import redis_events
 
@@ -420,10 +414,7 @@ async def test_a_failed_sdk_calls_io_token_refund_reports_its_redis_span_under_t
             mock_response=Exception("provider down"),
             metadata={
                 "litellm_parent_otel_span": caller,
-                ITPM_RESERVED_KEY: 5,
-                OTPM_RESERVED_KEY: 7,
-                ITPM_COUNTER_KEY: asdict(itpm),
-                OTPM_COUNTER_KEY: asdict(otpm),
+                **_reservation(5, 7, itpm, otpm),
             },
         )
 
