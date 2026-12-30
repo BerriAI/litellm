@@ -2256,6 +2256,12 @@ class Logging(LiteLLMLoggingBaseClass):
         if logged_params is not self.litellm_params:
             self.model_call_details["litellm_params"] = {**logged_params, "custom_llm_provider": provider}
 
+    def record_caller_timeout_marker(self, caller_set_deadline: bool) -> None:
+        self.litellm_params["client_side_timeout"] = caller_set_deadline
+        logged_params: Final[object] = self.model_call_details.get("litellm_params")
+        if is_str_keyed_dict(logged_params) and logged_params is not self.litellm_params:
+            self.model_call_details["litellm_params"] = {**logged_params, "client_side_timeout": caller_set_deadline}
+
     def bill_as_a2a_agent(self, agent_id: str | None, cost_per_query: object) -> None:
         self.a2a_agent_billing = A2AAgentBilling(agent_id=agent_id, cost_per_query=cost_per_query)
         self.resume_billing_as_a2a_agent()

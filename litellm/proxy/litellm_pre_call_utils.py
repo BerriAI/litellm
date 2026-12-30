@@ -1041,6 +1041,31 @@ def _key_or_team_allows_client_mock_response(
     )
 
 
+_CALLER_TIMEOUT_MARKERS: Final = ("client_side_timeout", "client_side_stream_ttft_timeout")
+
+
+def drop_client_set_timeout_markers(
+    fields: MutableMapping[str, object],  # mutable-ok: strips the request dict later hooks and logging share
+) -> None:
+    for marker in _CALLER_TIMEOUT_MARKERS:
+        fields.pop(marker, None)
+
+
+def caller_timeout_markers(fields: Mapping[str, object]) -> Mapping[str, bool]:
+    from litellm.router_rust.invoke.shaping import is_requested_stream_ttft_timeout
+
+    chose_timeout: Final = any(
+        fields.get(name) is not None for name in ("timeout", "request_timeout", "stream_timeout")
+    )
+    chose_stream_ttft_timeout: Final = is_requested_stream_ttft_timeout(fields.get("stream_ttft_timeout"))
+    return MappingProxyType(
+        {
+            **({"client_side_timeout": True} if chose_timeout else {}),
+            **({"client_side_stream_ttft_timeout": True} if chose_stream_ttft_timeout else {}),
+        }
+    )
+
+
 def drop_client_set_user_api_key_fields(
     fields: MutableMapping[str, object],  # mutable-ok: strips the request dict later hooks and logging share
 ) -> None:
@@ -2801,18 +2826,11 @@ class LiteLLMProxyRequestSetup:
         # so this marker (never trusted verbatim from the client; stripped above) must cover
         # every source router_rust.surface.health.RustHealthCallbacks.blocked_failure_exempt needs to
         # distinguish from a real deployment health signal.
-        if (
-            header_timeout is not None
-            or header_stream_timeout is not None
-            or request_data.get("timeout") is not None
-            or request_data.get("request_timeout") is not None
-            or request_data.get("stream_timeout") is not None
-        ):
+        markers: Final = caller_timeout_markers({**request_data, **data})
+        if markers.get("client_side_timeout"):
             data["client_side_timeout"] = True
         # This marker records that the caller chose the value. Cooldown exemption also requires the router's TTFT expiry.
-        from litellm.router_rust.invoke.shaping import is_requested_stream_ttft_timeout
-
-        if is_requested_stream_ttft_timeout(request_data.get("stream_ttft_timeout")):
+        if markers.get("client_side_stream_ttft_timeout"):
             data["client_side_stream_ttft_timeout"] = True
 
         num_retries: Final = LiteLLMProxyRequestSetup._get_num_retries_from_request(headers)

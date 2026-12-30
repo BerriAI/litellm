@@ -966,6 +966,83 @@ def update_kwargs_with_deployment(
         )
 
 
+_REQUEST_TIMEOUT_FIELDS: Final = ("timeout", "request_timeout", "stream_timeout")
+
+
+def _passthrough_timeout(shaping: Shaping, deployment_params: Mapping[str, object]) -> Callable[..., float]:
+    from litellm.passthrough.timeout_utils import resolve_llm_passthrough_timeout
+
+    router_timeout: Final = (
+        shaping.request_timeout
+        if shaping.request_timeout is not None
+        else float(shaping.explicit_timeout)
+        if isinstance(shaping.explicit_timeout, (int, float))
+        else None
+    )
+    router_stream_timeout: Final = (
+        shaping.stream_timeout
+        if shaping.stream_timeout is not None
+        else shaping.request_timeout
+        if shaping.request_timeout is not None
+        else shaping.default_litellm_params.get("stream_timeout")
+    )
+    return partial(
+        resolve_llm_passthrough_timeout,
+        litellm_params=deployment_params,
+        router_timeout=router_timeout,
+        router_stream_timeout=router_stream_timeout,  # pyright: ignore[reportArgumentType]  # a configured default, passed as the Python router passes it
+    )
+
+
+def _passthrough_timeout_request(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    return {**kwargs, "stream": True} if requests_streamed_retrieval(kwargs) else kwargs
+
+
+def _attempt_timeouts(
+    shaping: Shaping,
+    deployment_params: Mapping[str, object],
+    kwargs: Mapping[str, object],
+    function_name: str | None,
+    splits_stream_timeout: bool,
+) -> Mapping[str, object]:
+    if function_name == "_ageneric_api_call_with_fallbacks":
+        passthrough_timeout: Final = _passthrough_timeout(shaping, deployment_params)
+        timeout_request: Final = _passthrough_timeout_request(kwargs)
+        return (
+            CompletionTimeout.stream_request_kwargs(
+                passthrough_timeout(kwargs={**kwargs, "stream": False}), passthrough_timeout(kwargs=timeout_request)
+            )
+            if splits_stream_timeout and timeout_request.get("stream")
+            else MappingProxyType({"timeout": passthrough_timeout(kwargs=timeout_request)})
+        )
+    if splits_stream_timeout:
+        return CompletionTimeout.stream_request_kwargs(
+            non_stream_timeout(shaping, kwargs, deployment_params),
+            stream_timeout(shaping, kwargs, deployment_params) if kwargs.get("stream") else None,
+        )
+    return MappingProxyType({"timeout": call_timeout(shaping, kwargs, deployment_params)})
+
+
+def _attempt_deadline(
+    shaping: Shaping, deployment_params: Mapping[str, object], kwargs: Mapping[str, object], function_name: str | None
+) -> object:
+    if function_name == "_ageneric_api_call_with_fallbacks":
+        return _passthrough_timeout(shaping, deployment_params)(kwargs=_passthrough_timeout_request(kwargs))
+    return call_timeout(shaping, kwargs, deployment_params)
+
+
+def _request_sets_deadline(
+    shaping: Shaping, deployment_params: Mapping[str, object], kwargs: Mapping[str, object], function_name: str | None
+) -> bool:
+    try:
+        deployment_deadline: Final = _attempt_deadline(
+            shaping, deployment_params, without(kwargs, *_REQUEST_TIMEOUT_FIELDS), function_name
+        )
+    except ValueError:
+        return True
+    return deployment_deadline != _attempt_deadline(shaping, deployment_params, kwargs, function_name)
+
+
 def _set_timeouts(
     shaping: Shaping,
     deployment_params: Mapping[str, object],
@@ -973,48 +1050,22 @@ def _set_timeouts(
     function_name: str | None,
     splits_stream_timeout: bool,
 ) -> None:
-    if function_name == "_ageneric_api_call_with_fallbacks":
-        from litellm.passthrough.timeout_utils import resolve_llm_passthrough_timeout
+    timeouts: Final = _attempt_timeouts(shaping, deployment_params, kwargs, function_name, splits_stream_timeout)
+    if kwargs.get("client_side_timeout"):
+        _record_caller_timeout_marker(kwargs, _request_sets_deadline(shaping, deployment_params, kwargs, function_name))
+    kwargs.update(timeouts)
 
-        router_timeout: Final = (
-            shaping.request_timeout
-            if shaping.request_timeout is not None
-            else float(shaping.explicit_timeout)
-            if isinstance(shaping.explicit_timeout, (int, float))
-            else None
-        )
-        router_stream_timeout: Final = (
-            shaping.stream_timeout
-            if shaping.stream_timeout is not None
-            else shaping.request_timeout
-            if shaping.request_timeout is not None
-            else shaping.default_litellm_params.get("stream_timeout")
-        )
-        passthrough_timeout: Final = partial(
-            resolve_llm_passthrough_timeout,
-            litellm_params=deployment_params,
-            router_timeout=router_timeout,
-            router_stream_timeout=router_stream_timeout,  # pyright: ignore[reportArgumentType]  # a configured default, passed as the Python router passes it
-        )
-        timeout_request: Final = {**kwargs, "stream": True} if requests_streamed_retrieval(kwargs) else dict(kwargs)
-        kwargs.update(
-            CompletionTimeout.stream_request_kwargs(
-                passthrough_timeout(kwargs={**kwargs, "stream": False}), passthrough_timeout(kwargs=timeout_request)
-            )
-            if splits_stream_timeout and timeout_request.get("stream")
-            else {"timeout": passthrough_timeout(kwargs=timeout_request)}
-        )
-    elif splits_stream_timeout:
-        kwargs.update(
-            CompletionTimeout.stream_request_kwargs(
-                non_stream_timeout(shaping, kwargs, deployment_params),
-                stream_timeout(shaping, kwargs, deployment_params) if kwargs.get("stream") else None,
-            )
-        )
-    else:
-        kwargs["timeout"] = (  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
-            call_timeout(shaping, kwargs, deployment_params)
-        )
+
+def _record_caller_timeout_marker(
+    kwargs: MutableMapping[str, object],  # mutable-ok: the attempt's kwargs, shaped in place
+    caller_set_deadline: bool,
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    kwargs["client_side_timeout"] = caller_set_deadline  # rebind-ok: the attempt's kwargs are shaped in place
+    logging_obj: Final = kwargs.get("litellm_logging_obj")
+    if isinstance(logging_obj, Logging):
+        logging_obj.record_caller_timeout_marker(caller_set_deadline)
 
 
 def stamp_deployment_num_retries(error: BaseException, deployment: Mapping[str, object]) -> None:

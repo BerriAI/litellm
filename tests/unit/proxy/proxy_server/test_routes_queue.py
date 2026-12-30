@@ -169,6 +169,35 @@ def test_a_queued_call_records_the_provider_credential_fields_the_caller_sent(
     assert recorded["caller_credential_fields"] == expected
 
 
+@pytest.mark.parametrize(
+    ("sent", "expected"),
+    [
+        ({"timeout": 5}, ("client_side_timeout",)),
+        ({"request_timeout": 5}, ("client_side_timeout",)),
+        ({"stream_timeout": 5}, ("client_side_timeout",)),
+        ({"stream_ttft_timeout": 2}, ("client_side_stream_ttft_timeout",)),
+        ({"client_side_timeout": True, "client_side_stream_ttft_timeout": True}, ()),
+    ],
+    ids=["timeout", "request_timeout", "stream_timeout", "stream_ttft_timeout", "forged_markers"],
+)
+def test_a_queued_call_marks_only_the_timeouts_the_caller_chose(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_queue: MagicMock,
+    sent: dict[str, object],
+    expected: tuple[str, ...],
+) -> None:
+    payload: Final = {"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}], **sent}
+    with auth_as():
+        response: Final = client.post("/queue/chat/completions", json=payload)
+    assert response.status_code == 200, response.text
+    forwarded: Final = patched_queue.schedule_acompletion.call_args.kwargs
+    markers: Final = ("client_side_timeout", "client_side_stream_ttft_timeout")
+    assert {marker: forwarded.get(marker) for marker in markers} == {
+        marker: True if marker in expected else None for marker in markers
+    }
+
+
 def test_queue_chat_completions_no_router_error(client, auth_as, queue_no_router):
     """Pins ``POST /queue/chat/completions`` (error: no llm_router)."""
     payload = {"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]}
