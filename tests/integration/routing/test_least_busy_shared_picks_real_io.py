@@ -466,19 +466,39 @@ async def test_behind_a_proxy_that_spreads_keys_a_pick_answers_with_every_counte
     assert [record.message for record in caplog.records if "hash_tag" in record.message] != []
 
 
-class RefusesOneScript(RedisCache):
-    """Answers the first script with an error reply, then serves as usual."""
+class AnswersEveryScriptWithAnError(RedisCache):
+    """twemproxy in front of servers out of memory, which answers every script with ``ERR Invalid argument``
+    while plain reads still work."""
 
-    def __init__(self, refusal: ResponseError, *args: object, **kwargs: object) -> None:
+    def run_sync_script(self, script: str, keys: Sequence[str], args: Sequence[str | int]) -> object:
+        raise ResponseError("Invalid argument")
+
+    async def async_run_script(self, script: str, keys: Sequence[str], args: Sequence[str | int]) -> object:
+        raise ResponseError("Invalid argument")
+
+
+async def test_a_pick_redis_answers_with_an_error_answers_with_the_shared_counts(redis_server: OwnedRedis) -> None:
+    redis: Final = AnswersEveryScriptWithAnError(host=redis_server.host, port=redis_server.port)
+    counters: Final = _counters("ab")
+    await redis.async_increment_with_floor(counters[0], 5, 600)
+
+    assert RedisPicks(redis).pick(_IDLE, counters, _token()) == SharedCounts((5, 0))
+    assert await RedisPicks(redis).async_pick(_IDLE, counters, _token()) == SharedCounts((5, 0))
+
+
+class RefusesOneScript(RedisCache):
+    """Answers one script, the first unless ``refused_script`` names another, with an error reply, then serves as
+    usual."""
+
+    def __init__(self, refusal: ResponseError, *args: object, refused_script: int = 0, **kwargs: object) -> None:
         super().__init__(*args, **kwargs)
         self.refusal = refusal
-        self.refused = False
+        self.refused_script = refused_script
         self.keys_per_script: list[int] = []
 
     def run_sync_script(self, script: str, keys: Sequence[str], args: Sequence[str | int]) -> object:
         self.keys_per_script.append(len(keys))
-        if not self.refused:
-            self.refused = True
+        if len(self.keys_per_script) == self.refused_script + 1:
             raise self.refusal
         return super().run_sync_script(script, keys, args)
 
@@ -547,6 +567,7 @@ def test_a_refused_script_splits_picks_only_until_the_store_tries_one_call_again
             "@user_script: 1: -READONLY You can't write against a read only replica."
         ),
         ReadOnlyError("You can't write against a read only replica."),
+        ReadOnlyError("You can't write against a read only slave."),
         ResponseError("LOADING Redis is loading the dataset in memory"),
     ],
 )
@@ -562,6 +583,26 @@ def test_a_refusal_redis_gives_every_worker_fails_the_start_without_splitting_la
     picks.pick(_IDLE, counters, "")
 
     assert redis.keys_per_script == [2, 16, 4]
+
+
+@pytest.mark.parametrize("wording", ["replica", "slave"])
+def test_a_pick_a_read_only_replica_refuses_answers_with_the_shared_counts_and_keeps_the_one_call_pick(
+    redis_server: OwnedRedis, wording: str
+) -> None:
+    redis: Final = RefusesOneScript(
+        ReadOnlyError(f"You can't write against a read only {wording}."),
+        host=redis_server.host,
+        port=redis_server.port,
+        refused_script=1,
+    )
+    picks: Final = RedisPicks(redis)
+    counters: Final = _counters("ab")
+    redis.increment_with_floor(counters[0], 5, 600)
+
+    assert picks.pick(_IDLE, counters, _token()) == SharedCounts((5, 0))
+    picks.pick(_IDLE, counters, "")
+
+    assert redis.keys_per_script == [16, 4, 4]
 
 
 def _worker(redis: RedisCache) -> LeastBusyLoggingHandler:

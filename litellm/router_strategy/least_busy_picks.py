@@ -23,7 +23,7 @@ _ONE_SERVER_PROBE_TTL_SECONDS: Final = 10
 _REFUSED_FOR_NOW: Final = re.compile(
     r"(?:^|: -)(?:BUSY|LOADING|MASTERDOWN|MISCONF|NOREPLICAS|OOM|READONLY|TRYAGAIN) "
     r"|command not allowed when used memory > 'maxmemory'"
-    r"|You can't write against a read only replica"
+    r"|You can't write against a read only (?:replica|slave)"
     r"|Redis is loading the dataset in memory"
 )
 
@@ -140,6 +140,19 @@ def _refused_by_redis_for_now(error: Exception) -> bool:
     lifts once it recovers. redis-py drops the OOM, READONLY, and LOADING codes from that reply's message, and
     Redis 6 wraps a refusal inside a script as ``Error running script ...: -OOM``."""
     return _REFUSED_FOR_NOW.search(str(error)) is not None
+
+
+def _answered_with_an_error(error: Exception) -> bool:
+    """Redis, or a proxy in front of it, answered the pick with an error, so its counters may still be readable.
+    twemproxy, for one, turns a server's out-of-memory refusal into ``ERR Invalid argument``."""
+    if _refused_by_redis_for_now(error):
+        return True
+    if not is_redis_reply(error):
+        return False
+    verbose_router_logger.warning(
+        "least-busy routing picked from the shared in-flight counts because Redis answered its pick with: %s", error
+    )
+    return True
 
 
 def _refused_across_slots(answer: object) -> bool:
@@ -267,7 +280,7 @@ class RedisPicks:
     proxy may close the connection on SCRIPT LOAD. When some are missing the keys are spread over servers, so the
     store splits, and when probe keys sharing the picks' hash tag are spread too, it shares no picks for
     ``rejoin_after`` seconds and answers with the counters' totals. A refusal Redis gives every worker for a while,
-    such as OOM, never splits, and a pick it refuses answers with the counters' totals. Split, the store reads each
+    such as OOM, never splits, and a pick Redis answers with any error answers with the counters' totals. Split, the store reads each
     candidate's count of started calls, then the counters, then reserves, adding the calls started since its first
     read, so a call another worker starts between the reads counts as its pick, its count, or a start."""
 
@@ -383,7 +396,7 @@ class RedisPicks:
 
     def pick(self, candidates: Sequence[Candidate], counter_keys: Sequence[str], token: str) -> int | SharedCounts:
         picked: Final = outcome(functools.partial(self._pick, candidates, counter_keys, token))
-        if isinstance(picked, Exception) and _refused_by_redis_for_now(picked):
+        if isinstance(picked, Exception) and _answered_with_an_error(picked):
             return _shared_counts(candidates, self.redis.batch_get_counts(list(counter_keys)))
         return _answer(picked)
 
@@ -391,7 +404,7 @@ class RedisPicks:
         self, candidates: Sequence[Candidate], counter_keys: Sequence[str], token: str
     ) -> int | SharedCounts:
         picked: Final = await async_outcome(self._async_pick(candidates, counter_keys, token))
-        if isinstance(picked, Exception) and _refused_by_redis_for_now(picked):
+        if isinstance(picked, Exception) and _answered_with_an_error(picked):
             return _shared_counts(candidates, await self.redis.async_batch_get_counts(list(counter_keys)))
         return _answer(picked)
 
