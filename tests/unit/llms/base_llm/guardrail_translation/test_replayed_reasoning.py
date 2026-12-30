@@ -52,6 +52,18 @@ DEPLOYMENTS: Final = {
         "api_base": "https://example-resource.openai.azure.com",
         "api_version": "2025-04-01",
     },
+    "vertex-jamba": {
+        "model": "vertex_ai/jamba-1.5-large@001",
+        "vertex_project": "project-1",
+        "vertex_location": "us-central1",
+    },
+    "vertex-model-garden": {
+        "model": "vertex_ai/openai/1234567890",
+        "vertex_project": "project-1",
+        "vertex_location": "us-central1",
+    },
+    "maritalk": {"model": "maritalk/sabia-3"},
+    "amazon-nova": {"model": "amazon_nova/nova-pro-v1"},
     "openrouter": {"model": "openrouter/deepseek/deepseek-r1"},
     "xai": {"model": "xai/grok-4"},
     "together": {"model": "together_ai/deepseek-ai/DeepSeek-R1"},
@@ -257,6 +269,14 @@ EVERY_SHAPE: Final = {
         ("azure-ai-on-azure-openai", REASONING_CONTENT),
         ("azure-ai-on-azure-openai", UNSIGNED_BLOCK),
         ("azure-ai-on-azure-openai", STORED_REASONING),
+        ("vertex-jamba", UNSIGNED_BLOCK),
+        ("vertex-jamba", STORED_REASONING),
+        ("vertex-model-garden", UNSIGNED_BLOCK),
+        ("vertex-model-garden", STORED_REASONING),
+        ("maritalk", UNSIGNED_BLOCK),
+        ("maritalk", STORED_REASONING),
+        ("amazon-nova", UNSIGNED_BLOCK),
+        ("amazon-nova", STORED_REASONING),
         ("openrouter", REASONING_CONTENT),
         ("xai", REASONING_CONTENT),
         ("together", REASONING_CONTENT),
@@ -317,6 +337,46 @@ async def test_chat_leaves_reasoning_the_target_drops_unscanned(
 
     assert data["messages"][1] == assistant_turn
     assert not guardrail.saw_canary()
+
+
+OPENAI_LIKE_HOST: Final = "openai-like.internal"
+CHAT_COMPLETION: Final = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "served",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["maritalk/sabia-3", "amazon_nova/nova-pro-v1"])
+@pytest.mark.parametrize("assistant_turn", [UNSIGNED_BLOCK, STORED_REASONING], ids=["thinking-blocks", "stored"])
+async def test_a_provider_called_through_the_openai_like_handler_receives_its_reasoning_masked(
+    model: str, assistant_turn: dict[str, object], httpx_transport: None
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "openai-like",
+                "litellm_params": {"model": model, "api_key": "unused", "api_base": f"https://{OPENAI_LIKE_HOST}/v1"},
+            }
+        ]
+    )
+    data: Final = _chat_request("openai-like", deepcopy(assistant_turn))
+    await _chat_handler(router).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+    sent: Final[list[str]] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content.decode())
+        return httpx.Response(200, json=CHAT_COMPLETION)
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.route(host=OPENAI_LIKE_HOST).mock(side_effect=answer)
+        await router.acompletion(**data)
+
+    assert [(CANARY in body, MASKED in body) for body in sent] == [(False, True)]
 
 
 NESTED_REASONING: Final = (

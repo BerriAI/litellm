@@ -86,6 +86,7 @@ _BODY_NEUTRAL_PARAMS: Final = frozenset(
 _FALLBACK_KINDS: Final = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
 _REASONING_ROW_KEYS: Final = ("messages", "input")
 _UNREAD_API_KEY: Final = "unread"
+_OPENAI_LIKE_CHAT_PROVIDERS: Final = frozenset({LlmProviders.MARITALK.value, LlmProviders.AMAZON_NOVA.value})
 _NESTED_TEXT_KEYS: Final = frozenset({"text", "content", "thinking", "summary", "reasoning", "reasoning_content"})
 REPLAYED_REASONING_SCOPE: Final = REPLAYED_REASONING_GUARDRAIL_SCOPE
 _MARKER_PATTERN: Final = re.compile(r"\[litellm-replayed-reasoning-(\d+)\]")
@@ -725,9 +726,33 @@ def _chat_messages(
     return cast("list[AllMessageValues]", plain)  # cast-ok: the skeleton keeps each message's chat shape
 
 
+def _openai_like_chat_provider(target: _Target) -> str | None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIModelRoute, get_vertex_ai_model_route
+    from litellm.llms.vertex_ai.vertex_ai_partner_models.main import VertexAIPartnerModels
+
+    if target.provider in _OPENAI_LIKE_CHAT_PROVIDERS:
+        return target.provider
+    if target.provider != LlmProviders.VERTEX_AI.value:
+        return None
+    route: Final = get_vertex_ai_model_route(target.model, target.litellm_params)
+    calls_handler: Final = route == VertexAIModelRoute.MODEL_GARDEN or (
+        route == VertexAIModelRoute.PARTNER_MODELS
+        and VertexAIPartnerModels.chat_calls_openai_like_handler(target.model)
+    )
+    return target.provider if calls_handler else None
+
+
 async def _chat_body(
     target: _Target, messages: Sequence[Mapping[str, object]], request: Mapping[str, object]
 ) -> object:
+    from litellm.llms.openai_like.chat.handler import openai_like_chat_messages
+
+    handled_as: Final = _openai_like_chat_provider(target)
+    if handled_as is not None:
+        return {
+            "model": target.model,
+            "messages": openai_like_chat_messages(_chat_messages(messages), target.model, handled_as),
+        }
     config: Final = ProviderConfigManager.get_provider_chat_config(
         model=target.model,
         provider=LlmProviders(target.provider),

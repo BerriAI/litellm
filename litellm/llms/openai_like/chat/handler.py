@@ -37,6 +37,22 @@ class _ModelResponseFields(TypedDict, total=False, extra_items=object):
     pass
 
 
+def openai_like_chat_messages(
+    messages: list[AllMessageValues],  # mutable-ok: the provider transform takes and returns a list
+    model: str,
+    custom_llm_provider: str | None,
+) -> list[AllMessageValues]:  # mutable-ok: the handler sends a list
+    """The messages this handler sends for ``custom_llm_provider``, before it drops their text offsets."""
+    provider_config: Final = (
+        None
+        if not messages or custom_llm_provider is None
+        else ProviderConfigManager.get_provider_chat_config(model=model, provider=LlmProviders(custom_llm_provider))
+    )
+    if isinstance(provider_config, OpenAIGPTConfig | OpenAIConfig):
+        return provider_config.transform_messages(messages=messages, model=model)
+    return messages
+
+
 def _fake_streamed_model_response(payload: object) -> ModelResponse:
     """Build the single response a fake-streamed provider call replays as one chunk."""
     return ModelResponse(**_ModelResponseFields(**keyword_arguments(payload, ModelResponse)))
@@ -269,12 +285,7 @@ class OpenAILikeChatHandler(OpenAILikeBase):
         if not fake_stream:
             optional_params["stream"] = stream
 
-        if messages is not None and custom_llm_provider is not None:
-            provider_config: Final = ProviderConfigManager.get_provider_chat_config(
-                model=model, provider=LlmProviders(custom_llm_provider)
-            )
-            if isinstance(provider_config, OpenAIGPTConfig) or isinstance(provider_config, OpenAIConfig):
-                messages = provider_config.transform_messages(messages=messages, model=model)
+        messages = openai_like_chat_messages(messages, model, custom_llm_provider)
 
         data: Final = {
             "model": model,
