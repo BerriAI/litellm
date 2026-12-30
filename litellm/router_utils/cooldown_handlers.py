@@ -35,6 +35,7 @@ from litellm.exceptions import (
     UnresolvablePreviousResponseError,
     is_stream_ttft_expiry,
 )
+from litellm.litellm_core_utils.clientside_credential_handler import is_blank_credential
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
@@ -1148,11 +1149,11 @@ def is_caller_credential_failure(
     routed_headers: Final = (
         _caller_credential_headers(
             call_params,
-            _call_provider_specific_header(call_params, router_defaults, deployment),
+            _call_value("provider_specific_header", call_params, router_defaults, deployment),
             provider or "",
             deployment.litellm_params.model,
             call_type,
-            _call_extra_header_names(call_params, deployment),
+            _call_extra_header_names(call_params, router_defaults, deployment),
         )
         if _blamed(_AUTH_REJECTED, status)
         else ()
@@ -1211,23 +1212,23 @@ def _caller_credential_headers(
     return tuple((name.lower(), value) for name, value in on_the_wire.items() if name.lower() in read_by_provider)
 
 
-def _call_provider_specific_header(
-    call_params: Mapping[str, object], router_defaults: Mapping[str, object], deployment: Deployment
+def _call_value(
+    name: str, call_params: Mapping[str, object], router_defaults: Mapping[str, object], deployment: Deployment
 ) -> object:
-    """The ``provider_specific_header`` the call sends, whoever set it: the request's own, else the router default's,
-    else the deployment's, which the router merges in only where the request has none."""
-    return next(
-        (
-            value
-            for value in (
-                call_params.get("provider_specific_header"),
-                router_defaults.get("provider_specific_header"),
-                deployment.litellm_params.model_dump(exclude_none=True).get("provider_specific_header"),
-            )
-            if value is not None
-        ),
-        None,
+    """A field as the provider call gets it: the request's own whenever the request carries the key, even as null,
+    else a router default that is set, else the deployment's, as the router merges them, and the call's named
+    credential fills it when that leaves it blank."""
+    default: Final = router_defaults.get(name)
+    merged: Final = (
+        call_params[name]
+        if name in call_params
+        else default
+        if default is not None
+        else deployment.litellm_params.model_dump(exclude_none=True).get(name)
     )
+    if not is_blank_credential(merged):
+        return merged
+    return _named_credential_values(_call_credential_name(deployment, router_defaults)).get(name, merged)
 
 
 def _applied_provider_specific_entries(
@@ -1450,16 +1451,11 @@ def _uses_openai_workload_identity(sources: tuple[Mapping[str, object], ...]) ->
     return config is not None
 
 
-def _call_extra_header_names(call_params: Mapping[str, object], deployment: Deployment) -> frozenset[str]:
-    """The headers the call's ``extra_headers`` set, which litellm applies over a caller's ``headers``: the request's
-    own ``extra_headers`` (the caller's or the router default's) when it has them, else the deployment's."""
-    sent: Final = call_params.get("extra_headers")
-    applied: Final = (
-        sent
-        if as_str_mapping(sent) is not None
-        else deployment.litellm_params.model_dump(exclude_none=True).get("extra_headers")
-    )
-    return frozenset(_credential_headers(applied))
+def _call_extra_header_names(
+    call_params: Mapping[str, object], router_defaults: Mapping[str, object], deployment: Deployment
+) -> frozenset[str]:
+    """The headers the call's ``extra_headers`` set, which litellm applies over a caller's ``headers``."""
+    return frozenset(_credential_headers(_call_value("extra_headers", call_params, router_defaults, deployment)))
 
 
 def _blamed(blamed_for: _AnyFailure | _OnlyStatuses, status: int) -> bool:

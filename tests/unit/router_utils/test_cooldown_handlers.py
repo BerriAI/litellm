@@ -5250,6 +5250,64 @@ def test_a_configured_provider_specific_header_the_request_leaves_in_place_goes_
     assert is_caller_credential_failure(deployment, router_defaults, details, 401, _KEY_REJECTED) is caller_failure
 
 
+_CONFIGURED_ORG_ENTRY: Final = {
+    "custom_llm_provider": "openai",
+    "extra_headers": {"OpenAI-Organization": "org-configured"},
+}
+
+
+@pytest.mark.parametrize(
+    ("credential_values", "deployment_entry", "sent", "caller_failure"),
+    [
+        pytest.param(
+            {"provider_specific_header": _CONFIGURED_ORG_ENTRY},
+            None,
+            {"extra_headers": {"OpenAI-Organization": "org-caller"}},
+            False,
+            id="credential_entry_goes_out_over_the_caller_extra_header",
+        ),
+        pytest.param(
+            {"extra_headers": {"OpenAI-Organization": "org-configured"}},
+            None,
+            {"headers": {"OpenAI-Organization": "org-caller"}},
+            False,
+            id="credential_extra_header_goes_out_over_the_caller_header",
+        ),
+        pytest.param(
+            {},
+            _CONFIGURED_ORG_ENTRY,
+            {"extra_headers": {"OpenAI-Organization": "org-caller"}, "provider_specific_header": None},
+            True,
+            id="explicit_null_entry_keeps_the_deployment_entry_off_the_wire",
+        ),
+    ],
+)
+def test_a_header_the_named_credential_fills_or_a_null_request_field_keeps_off_is_judged_as_sent(
+    credential_values: Mapping[str, object],
+    deployment_entry: Mapping[str, object] | None,
+    sent: Mapping[str, object],
+    caller_failure: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [CredentialItem(credential_name="org-credential", credential_info={}, credential_values=credential_values)],
+    )
+    deployment: Final = Deployment(
+        model_name="shared-model",
+        litellm_params={
+            "model": "openai/gpt-6.2-sol",
+            "api_key": "configured-key",
+            "litellm_credential_name": "org-credential",
+            **({"provider_specific_header": deployment_entry} if deployment_entry is not None else {}),
+        },
+    )
+    details: Final = {"litellm_params": sent, "call_type": "acompletion"}
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _ORGANIZATION_REJECTED) is caller_failure
+
+
 @pytest.mark.parametrize(
     "api_key",
     [
