@@ -48,14 +48,14 @@ class OnyxGuardrail(CustomGuardrail):
         self,
         api_base: str | None = None,
         api_key: str | None = None,
-        timeout: float | None = 10.0,
+        timeout: float | None = None,
         **kwargs,
     ):
         kwargs.setdefault("supported_event_hooks", list(self.get_supported_event_hooks()))
-        timeout = timeout or int(os.getenv("ONYX_TIMEOUT", 10.0))
+        effective_timeout: Final[float] = timeout if timeout is not None else float(os.getenv("ONYX_TIMEOUT") or "10.0")
         self.async_handler = get_async_httpx_client(
             llm_provider=httpxSpecialProvider.GuardrailCallback,
-            params={"timeout": httpx.Timeout(timeout=timeout, connect=5.0)},
+            params={"timeout": httpx.Timeout(timeout=effective_timeout, connect=5.0)},
         )
         self.api_base = api_base or os.getenv(
             "ONYX_API_BASE",
