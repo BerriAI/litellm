@@ -1751,6 +1751,8 @@ def run_server(
         uvicorn_options,
     )
 
+    if api_version:
+        os.environ["AZURE_API_VERSION"] = api_version
     try:
         forward_mode: Final = rust_forward_mode(os.environ)
     except ValidationError as error:

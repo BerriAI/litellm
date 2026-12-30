@@ -5423,6 +5423,26 @@ class TestRustForwardServer:
         assert (result.exit_code, len(lines)) == (1, 1)
         assert lines[0].startswith("Error: LITELLM_RUST_FIRST is invalid: ")
 
+    def test_a_passed_api_version_reaches_the_environment_the_rust_gateway_starts_with(self) -> None:
+        from click.testing import CliRunner
+
+        api_version_at_supervise: Final = MagicMock(return_value=0)
+        environ: Final = {
+            **{k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "DIRECT_URL", "_LITELLM_GATEWAY_SUPERVISED")},
+            "LITELLM_RUST_FIRST": "true",
+            "AZURE_API_VERSION": "2025-04-01-preview",
+        }
+        with (
+            patch.dict(os.environ, environ, clear=True),
+            patch(
+                "litellm.proxy.rust_forward.supervisor.supervise",
+                side_effect=lambda _server: api_version_at_supervise(os.environ.get("AZURE_API_VERSION")),
+            ),
+        ):
+            result: Final = CliRunner().invoke(run_server, ["--port", "45999", "--api_version", "2024-10-21"])
+        assert result.exit_code == 0, result.output
+        api_version_at_supervise.assert_called_once_with("2024-10-21")
+
     def test_a_metrics_port_on_the_public_port_is_refused_before_forwarding_starts(self) -> None:
         from click.testing import CliRunner
 

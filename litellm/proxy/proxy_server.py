@@ -6470,17 +6470,24 @@ def _item_at(items: tuple[object, ...], index: int) -> object:
 
 
 def _as_a_restart_resolves(
-    raw: object, resolved: object, environment_at_start: Mapping[str, str], *, depth: int = 0
+    raw: object,
+    resolved: object,
+    environment_at_start: Mapping[str, str],
+    written_by_proxy: Mapping[str, str],
+    *,
+    depth: int = 0,
 ) -> object:
     if depth > DEFAULT_MAX_RECURSE_DEPTH:
         return resolved
     if isinstance(raw, str) and _is_env_reference(raw):
-        return _value_at_start(raw, resolved, environment_at_start)
+        return _value_at_start(raw, resolved, environment_at_start, written_by_proxy)
     raw_mapping: Final = _str_keyed(raw)
     resolved_mapping: Final = _str_keyed(resolved)
     if raw_mapping is not None and resolved_mapping is not None:
         return {
-            key: _as_a_restart_resolves(raw_mapping.get(key), value, environment_at_start, depth=depth + 1)
+            key: _as_a_restart_resolves(
+                raw_mapping.get(key), value, environment_at_start, written_by_proxy, depth=depth + 1
+            )
             for key, value in resolved_mapping.items()
         }
     resolved_items: Final = _list_items(resolved)
@@ -6488,16 +6495,23 @@ def _as_a_restart_resolves(
         return resolved
     raw_items: Final = _list_items(raw)
     return [
-        _as_a_restart_resolves(_item_at(raw_items, index), item, environment_at_start, depth=depth + 1)
+        _as_a_restart_resolves(
+            _item_at(raw_items, index), item, environment_at_start, written_by_proxy, depth=depth + 1
+        )
         for index, item in enumerate(resolved_items)
     ]
 
 
-def _value_at_start(reference: str, resolved: object, environment_at_start: Mapping[str, str]) -> object:
-    if not _is_missing(resolved) or secret_manager_would_be_consulted(reference):
+def _value_at_start(
+    reference: str, resolved: object, environment_at_start: Mapping[str, str], written_by_proxy: Mapping[str, str]
+) -> object:
+    if secret_manager_would_be_consulted(reference):
         return resolved
-    at_start: Final = environment_at_start.get(reference.removeprefix("os.environ/"))
-    if _is_missing(at_start):
+    name: Final = reference.removeprefix("os.environ/")
+    if not _is_missing(resolved):
+        return None if written_by_proxy.get(name) == resolved else resolved
+    at_start: Final = environment_at_start.get(name)
+    if _is_missing(at_start) or at_start == written_by_proxy.get(name):
         return resolved
     as_bool: Final = str_to_bool(at_start)
     return at_start if as_bool is None else as_bool
@@ -6939,6 +6953,7 @@ class ProxyConfig:
         self.environment_variables: Final[SettingsStore] = SettingsStore("environment_variables")
         self._environment_before_config: Mapping[str, str] | None = None
         self._environment_before_db: Mapping[str, str] | None = None
+        self._environment_written_by_proxy: Mapping[str, str] = MappingProxyType({})
         self._db_environment_revision: int | None = None
         self._environment_read_numbers: Final = itertools.count(1)
         self._latest_applied_environment_read: int = 0
@@ -9042,7 +9057,7 @@ class ProxyConfig:
         raw_entries: Final = _aligned_raw_config_model_entries(config)
         environment_at_start: Final = self._environment_before_db or MappingProxyType({})
         entries: Final = tuple(
-            _as_a_restart_resolves(raw_entry, entry, environment_at_start)
+            _as_a_restart_resolves(raw_entry, entry, environment_at_start, self._environment_written_by_proxy)
             for entry, raw_entry in zip(_config_model_entries(config.get("model_list")), raw_entries)
         )
         fingerprints: Final = tuple(map(_explicit_config_model_fingerprint, entries))
@@ -10128,6 +10143,9 @@ class ProxyConfig:
             self._sso_environment_removals - sso_table_keys, self._environment_before_db or MappingProxyType({})
         )
         self._sso_environment_removals = frozenset()
+
+    def keep_environment_written_by_proxy(self, written: Mapping[str, str]) -> None:
+        self._environment_written_by_proxy = written
 
     def _captured_environment_before_db(self) -> Mapping[str, str]:
         if self._environment_before_db is None:
@@ -11938,8 +11956,12 @@ async def initialize_from_worker_config(
 ) -> None:
     supported: Final = MappingProxyType({k: v for k, v in worker_config.items() if k not in LEGACY_WORKER_CONFIG_KEYS})
     await initialize(**supported, attach_coordination_redis=attach_coordination_redis)
-    if "api_version" in worker_config and not os.environ.get("AZURE_API_VERSION"):
+    writes_default_api_version: Final = "api_version" in worker_config and not os.environ.get("AZURE_API_VERSION")
+    if writes_default_api_version:
         os.environ["AZURE_API_VERSION"] = litellm.AZURE_DEFAULT_API_VERSION
+    proxy_config.keep_environment_written_by_proxy(
+        MappingProxyType({"AZURE_API_VERSION": litellm.AZURE_DEFAULT_API_VERSION} if writes_default_api_version else {})
+    )
 
 
 async def initialize(
