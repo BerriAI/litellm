@@ -139,11 +139,11 @@ def _failing_closed(guardrail: CustomGuardrail) -> CustomGuardrail:
 
 
 class _AskedGuardrail:
-    """``guardrail`` as the Messages translation calls it, with two replies the translation misreads put right.
+    """``guardrail`` as the Messages translation calls it, with the reply normalized for the translation.
 
     An emptied field, or another number of tool calls, reads as nothing to change there, so it is raised as the rewrite
-    it asks for. An equal copy of the structured messages reads as a rewrite, and writing it back reshapes the request,
-    so it is swapped for the original.
+    it asks for. The translation detects edits by list identity. Preserve it for equal copies and change it for
+    in-place edits.
     """
 
     def __init__(self, guardrail: CustomGuardrail) -> None:
@@ -173,7 +173,10 @@ class _AskedGuardrail:
         calls: Final = returned.get("tool_calls")
         if calls_given and calls is not None and len(calls) != calls_given:
             raise unappliable_request_rewrite(self._guardrail.guardrail_name)
-        if messages is not None and returned.get("structured_messages") == messages_before:
+        updated: Final = returned.get("structured_messages")
+        if messages is not None and updated is messages and updated != messages_before:
+            return {**returned, "structured_messages": list(messages)}
+        if messages is not None and updated == messages_before:
             return {**returned, "structured_messages": messages}
         return returned
 

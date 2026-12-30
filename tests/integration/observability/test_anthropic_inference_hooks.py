@@ -559,6 +559,30 @@ def test_the_verdict_is_logged_with_who_asked_and_without_what_they_wrote(strict
     assert "nothing else" not in json.dumps(entry)
 
 
+def test_a_guardrail_that_masks_a_structured_message_in_place_denies_the_prompt(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    (tmp_path / "structured_mask.py").write_text(
+        "from litellm.integrations.custom_guardrail import CustomGuardrail\n"
+        "class StructuredMask(CustomGuardrail):\n"
+        "    async def apply_guardrail(self, inputs, **kwargs):\n"
+        "        inputs['structured_messages'][0]['content'] = '[MASKED]'\n"
+        "        return inputs\n"
+    )
+    params: Final = {"guardrail": "structured_mask.StructuredMask", "mode": "pre_call", "default_on": True}
+    config: Final = _write_config(
+        tmp_path,
+        {"signing_secret": "os.environ/HOOK_SECRET"},
+        [{"guardrail_name": "mask", "litellm_params": params}],
+        [],
+    )
+    with owned_proxy(gateway, tmp_path, {"HOOK_SECRET": _SECRET}, config=config) as proxy:
+        frame: Final = _prompt(_CLEAN)
+        response: Final = _send(proxy, frame)
+        assert response.status_code == 200 and response.json()["action"] == "deny", response.text
+        assert _hook_log(_logged(proxy, frame))["redacted_by"] == ["mask"]
+
+
 def test_a_guardrail_only_a_policy_attaches_is_not_logged_as_applied(gateway: Gateway, tmp_path: Path) -> None:
     with wire_server(_scanner_reply) as scanner:
         config: Final = _write_config(

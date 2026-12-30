@@ -475,6 +475,14 @@ def test_a_guardrail_that_returns_fewer_texts_wanted_to_redact(
     assert _outcomes(_Guardrail("g", _returning(change)), frame=_RICH_FRAME) == (Redacted("g", ()),)
 
 
+def test_a_guardrail_that_replaces_a_message_in_the_original_list_redacted_it() -> None:
+    def mask(inputs: GenericGuardrailAPIInputs) -> GenericGuardrailAPIInputs:
+        inputs["structured_messages"][0] = {"role": "user", "content": "[MASKED]"}
+        return inputs
+
+    assert _outcomes(_Guardrail("mask", _returning(mask))) == (Redacted("mask", ()),)
+
+
 def _dropping_the_first_call_in_place(inputs: GenericGuardrailAPIInputs) -> GenericGuardrailAPIInputs:
     del inputs["tool_calls"][0]
     return inputs
