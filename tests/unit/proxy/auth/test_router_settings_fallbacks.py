@@ -260,3 +260,19 @@ def test_a_repeated_call_keeps_each_entry_s_primary_models_in_their_saved_order(
     for screened in (first, cached):
         assert list(screened) == ["fallbacks", "context_window_fallbacks"]
         assert get_fallback_model_group(screened["fallbacks"], "primary") == (["openai-fallback"], None)  # pyright: ignore[reportArgumentType]  # saved settings are untyped JSON
+
+
+def test_a_primary_whose_every_target_is_dropped_falls_through_to_the_generic_chain() -> None:
+    settings: Final = {"fallbacks": [{"primary": ["openai/" + CALLER_HOST]}, {"*": ["openai-fallback"]}]}
+
+    kept: Final = _screened(settings, _router())
+    chain_for_primary, _ = get_fallback_model_group(kept["fallbacks"], "primary")  # pyright: ignore[reportArgumentType]  # saved settings are untyped JSON
+
+    assert chain_for_primary == ["openai-fallback"]
+
+
+def test_the_write_refusal_points_to_a_model_list_deployment() -> None:
+    refusal: Final = _refusal({"fallbacks": [{"primary": [{"model": "openai-fallback", "api_base": CALLER_HOST}]}]})
+
+    assert refusal is not None
+    assert "add a model_list deployment that sets it" in refusal

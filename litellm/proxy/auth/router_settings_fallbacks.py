@@ -127,7 +127,8 @@ def _screen_mapping(
     rebuilt: Final = {key: kept.value for key, kept in nested.items()}
     nested_refused: Final = tuple(chain.from_iterable(kept.refused for kept in nested.values()))
     if _is_target_map(entry):
-        return _Kept(rebuilt, nested_refused)
+        chains: Final = {key: value for key, value in rebuilt.items() if value or not entry[key]}
+        return _Kept(chains, nested_refused) if chains else _Dropped(nested_refused)
     return _with_refused(_judged_target(rebuilt, judge), nested_refused)
 
 
@@ -208,6 +209,8 @@ def _cache_key(
             fields,
             team_id,
             general_settings.get("allow_client_side_credentials"),
+            general_settings.get("allowed_client_side_s3_buckets"),
+            general_settings.get("allowed_client_side_s3_endpoint_urls"),
             getattr(litellm, "provider_url_destination_allowed_hosts", None),
             id(llm_router),
         )
@@ -259,8 +262,8 @@ def router_settings_fallback_refusal(
     name, first = new[0]
     return (
         f"router_settings.{name}: {first.reason} A fallback target in key or team router_settings follows the "
-        "request body rules, which only the deployment's configurable_clientside_auth_params or "
-        "general_settings.allow_client_side_credentials relax."
+        "request body rules. To fall back to another endpoint, region, role, or credential, add a model_list "
+        "deployment that sets it and name that deployment as the fallback target."
     )
 
 
