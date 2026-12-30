@@ -15,7 +15,8 @@ from collections.abc import Iterable, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
 
-from pydantic import TypeAdapter
+import httpx
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import litellm
 from litellm._logging import print_verbose
@@ -63,6 +64,30 @@ class _QdrantCollectionDetailsResponse(Protocol):
 
 class _CacheKeyPayload(Protocol):
     def get(self, key: str, /) -> object: ...
+
+
+class _QdrantExists(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    exists: bool
+
+
+class _QdrantExistsResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    result: _QdrantExists
+
+
+class _QdrantCreateResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    result: bool
+
+
+def _create_reply_shows_collection_exists(response: httpx.Response) -> bool:
+    if response.status_code == 409:
+        return True
+    return response.status_code == 200 and _QdrantCreateResponse.model_validate(response.json()).result
 
 
 class QdrantSemanticCache(BaseCache):
@@ -133,14 +158,7 @@ class QdrantSemanticCache(BaseCache):
 
         if quantization_config is None:
             print_verbose("Quantization config is not provided. Default binary quantization will be used.")
-        collection_exists: Final = self.sync_client.get(
-            url=f"{self.qdrant_api_base}/collections/{self.collection_name}/exists",
-            headers=self.headers,
-        )
-        if collection_exists.status_code != 200:
-            raise ValueError(f"Error from qdrant checking if /collections exist {collection_exists.text}")
-
-        if collection_exists.json()["result"]["exists"]:
+        if self._collection_exists():
             collection_details: _QdrantCollectionDetailsResponse = self.sync_client.get(
                 url=f"{self.qdrant_api_base}/collections/{self.collection_name}",
                 headers=self.headers,
@@ -177,16 +195,27 @@ class QdrantSemanticCache(BaseCache):
                 },
                 headers=self.headers,
             )
-            if new_collection_status.json()["result"]:
-                collection_details = self.sync_client.get(
-                    url=f"{self.qdrant_api_base}/collections/{self.collection_name}",
-                    headers=self.headers,
+            if not _create_reply_shows_collection_exists(new_collection_status) and not self._collection_exists():
+                raise ValueError(
+                    f"Error from qdrant creating collection {self.collection_name}: "
+                    + f"HTTP {new_collection_status.status_code} {new_collection_status.text}"
                 )
-                self.collection_info = collection_details.json()
-                print_verbose(f"New collection created.\nCollection details:{self.collection_info}")
-                self._ensure_cache_key_payload_index()
-            else:
-                raise Exception("Error while creating new collection")
+            collection_details = self.sync_client.get(
+                url=f"{self.qdrant_api_base}/collections/{self.collection_name}",
+                headers=self.headers,
+            )
+            self.collection_info = collection_details.json()
+            print_verbose(f"Collection ready.\nCollection details:{self.collection_info}")
+            self._ensure_cache_key_payload_index()
+
+    def _collection_exists(self) -> bool:
+        response: Final = self.sync_client.get(
+            url=f"{self.qdrant_api_base}/collections/{self.collection_name}/exists",
+            headers=self.headers,
+        )
+        if response.status_code != 200:
+            raise ValueError(f"Error from qdrant checking if /collections exist {response.text}")
+        return _QdrantExistsResponse.model_validate(response.json()).result.exists
 
     def _get_cache_logic(self, cached_response: object) -> object:
         if cached_response is None:

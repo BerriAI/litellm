@@ -4,7 +4,9 @@ import types
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+import respx
 
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
@@ -1088,3 +1090,82 @@ async def test_qdrant_entries_are_stored_as_json_so_a_large_hit_is_not_parsed_as
     assert json.loads(stored) == entry
     assert cache._get_cache_logic(stored) == entry
     assert cache._get_cache_logic(str(entry)) == entry, "an entry an older proxy wrote must still be a hit"
+
+
+QDRANT_TEST_BASE = "http://qdrant.test"
+RACE_COLLECTION_URL = f"{QDRANT_TEST_BASE}/collections/race_collection"
+
+
+def _qdrant_reply(result: object) -> httpx.Response:
+    return httpx.Response(200, json={"result": result, "status": "ok", "time": 0.001})
+
+
+def _qdrant_error(status_code: int, message: str) -> httpx.Response:
+    return httpx.Response(status_code, json={"status": {"error": message}, "time": 0.001})
+
+
+@pytest.mark.parametrize(
+    ("create_reply", "exists_after_create"),
+    [
+        pytest.param(409, False, id="conflict-while-another-node-still-applies-the-create"),
+        pytest.param(400, True, id="older-qdrant-answers-400-for-an-existing-collection"),
+    ],
+)
+def test_qdrant_semantic_cache_uses_the_collection_another_worker_created_first(
+    create_reply: int, exists_after_create: bool
+):
+    from litellm.caching.qdrant_semantic_cache import QdrantSemanticCache
+
+    with respx.mock() as qdrant:
+        qdrant.get(f"{RACE_COLLECTION_URL}/exists").mock(
+            side_effect=[_qdrant_reply({"exists": False}), _qdrant_reply({"exists": exists_after_create})]
+        )
+        qdrant.put(RACE_COLLECTION_URL).mock(
+            return_value=_qdrant_error(create_reply, "Wrong input: Collection `race_collection` already exists!")
+        )
+        qdrant.get(RACE_COLLECTION_URL).mock(return_value=_qdrant_reply({"status": "green"}))
+        payload_index = qdrant.put(f"{RACE_COLLECTION_URL}/index").mock(
+            return_value=_qdrant_reply({"status": "acknowledged"})
+        )
+
+        cache = QdrantSemanticCache(
+            collection_name="race_collection",
+            qdrant_api_base=QDRANT_TEST_BASE,
+            similarity_threshold=0.8,
+        )
+
+    assert cache.collection_info["result"] == {"status": "green"}
+    assert payload_index.called
+
+
+def test_qdrant_semantic_cache_create_failure_names_the_qdrant_status_and_message():
+    from litellm.caching.qdrant_semantic_cache import QdrantSemanticCache
+
+    with respx.mock() as qdrant:
+        qdrant.get(f"{RACE_COLLECTION_URL}/exists").mock(return_value=_qdrant_reply({"exists": False}))
+        qdrant.put(RACE_COLLECTION_URL).mock(
+            return_value=_qdrant_error(400, "Wrong input: Not enough space on disk")
+        )
+
+        with pytest.raises(ValueError, match=r"race_collection: HTTP 400 .*Not enough space on disk"):
+            QdrantSemanticCache(
+                collection_name="race_collection",
+                qdrant_api_base=QDRANT_TEST_BASE,
+                similarity_threshold=0.8,
+            )
+
+
+def test_qdrant_semantic_cache_exists_check_failure_names_the_qdrant_message():
+    from litellm.caching.qdrant_semantic_cache import QdrantSemanticCache
+
+    with respx.mock() as qdrant:
+        qdrant.get(f"{RACE_COLLECTION_URL}/exists").mock(
+            return_value=_qdrant_error(503, "Service Unavailable: node is not ready")
+        )
+
+        with pytest.raises(ValueError, match="node is not ready"):
+            QdrantSemanticCache(
+                collection_name="race_collection",
+                qdrant_api_base=QDRANT_TEST_BASE,
+                similarity_threshold=0.8,
+            )
