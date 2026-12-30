@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Final, Protocol, TypeVar
 
 from pydantic import TypeAdapter
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.db_url_settings import add_missing_query_params, token_refresh_params_from_url
 from litellm.proxy.db.log_db_metrics import db_io_claimed, record_db_io
@@ -339,7 +339,7 @@ class _TrackedPrismaEngine:
             return
         failure: Final = done.exception()
         if failure is not None:
-            verbose_proxy_logger.debug("Prisma request abandoned by a cancelled caller failed: %s", failure)
+            verbose_db_logger.debug("Prisma request abandoned by a cancelled caller failed: %s", failure)
             return
         if abandoned is None:
             return
@@ -351,7 +351,7 @@ class _TrackedPrismaEngine:
         self._detached = self._detached.difference((settle,))
         if settle.cancelled() or settle.exception() is None:
             return
-        verbose_proxy_logger.debug(
+        verbose_db_logger.debug(
             "Rolling back a transaction abandoned by a cancelled caller failed: %s", settle.exception()
         )
 
@@ -551,7 +551,7 @@ class PrismaWrapper:
                     timeout=self.ENGINE_RETIREMENT_DRAIN_TIMEOUT_SECONDS,
                 )
             except asyncio.TimeoutError:
-                verbose_proxy_logger.warning(
+                verbose_db_logger.warning(
                     "%sReplaced prisma engine PID %s did not drain within %ss; killing it with work still in flight.",
                     self._log_prefix,
                     pid,
@@ -579,14 +579,14 @@ class PrismaWrapper:
         try:
             self.get_rds_iam_token()
         except Exception as e:  # noqa: BLE001 - the inherited URL may still work, and the fallback refresh covers it
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "%sCould not mint a %s before connecting, using the inherited URL: %s",
                 self._log_prefix,
                 self.token_label,
                 e,
             )
             return
-        verbose_proxy_logger.info(
+        verbose_db_logger.info(
             "%sMinted a fresh %s before connecting, since the inherited one was about to expire",
             self._log_prefix,
             self.token_label,
@@ -641,7 +641,7 @@ class PrismaWrapper:
             os.kill(pid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError, OSError):
             return  # Already dead or inaccessible
-        verbose_proxy_logger.warning(
+        verbose_db_logger.warning(
             "Sent SIGTERM to prisma-query-engine PID %s during reconnect.",
             pid,
         )
@@ -649,7 +649,7 @@ class PrismaWrapper:
         await asyncio.sleep(0.5)
         try:
             os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Sent SIGKILL to prisma-query-engine PID %s (did not exit after SIGTERM).",
                 pid,
             )
@@ -706,7 +706,7 @@ class PrismaWrapper:
 
         if expiration_time is None:
             # If we can't parse the token, use fallback interval
-            verbose_proxy_logger.debug(
+            verbose_db_logger.debug(
                 "Could not parse token expiration, using fallback interval of %ss",
                 self.FALLBACK_REFRESH_INTERVAL_SECONDS,
             )
@@ -734,7 +734,7 @@ class PrismaWrapper:
 
         if expiration_time is None:
             # If we can't parse the token, assume it's expired to trigger refresh
-            verbose_proxy_logger.debug("Could not parse token expiration, treating as expired")
+            verbose_db_logger.debug("Could not parse token expiration, treating as expired")
             return True
 
         return datetime.utcnow() > expiration_time
@@ -872,7 +872,7 @@ class PrismaWrapper:
         from prisma.types import DatasourceOverride
 
         if expected_generation is not None and expected_generation != self._engine_generation:
-            verbose_proxy_logger.info(
+            verbose_db_logger.info(
                 "%sSkipping Prisma client recreate: engine already replaced (generation %s != expected %s).",
                 self._log_prefix,
                 self._engine_generation,
@@ -968,15 +968,15 @@ class PrismaWrapper:
         Prisma client connection is established.
         """
         if not self.iam_token_db_auth:
-            verbose_proxy_logger.debug("Database token auth not enabled, skipping token refresh task")
+            verbose_db_logger.debug("Database token auth not enabled, skipping token refresh task")
             return
 
         if self._token_refresh_task is not None:
-            verbose_proxy_logger.debug("Token refresh task already running")
+            verbose_db_logger.debug("Token refresh task already running")
             return
 
         self._token_refresh_task = asyncio.create_task(self._token_refresh_loop())
-        verbose_proxy_logger.info(
+        verbose_db_logger.info(
             "%sStarted %s proactive refresh background task",
             self._log_prefix,
             self.token_label,
@@ -997,7 +997,7 @@ class PrismaWrapper:
         except asyncio.CancelledError:
             pass
         self._token_refresh_task = None
-        verbose_proxy_logger.info(
+        verbose_db_logger.info(
             "%sStopped %s refresh background task",
             self._log_prefix,
             self.token_label,
@@ -1011,7 +1011,7 @@ class PrismaWrapper:
         needs to be refreshed (expiration - 3 minute buffer), then refreshes.
         This is more efficient than polling, requiring only 1 wake-up per token cycle.
         """
-        verbose_proxy_logger.info(
+        verbose_db_logger.info(
             "%s%s refresh loop started. Tokens will be refreshed %ss before expiration.",
             self._log_prefix,
             self.token_label,
@@ -1024,14 +1024,14 @@ class PrismaWrapper:
                 sleep_seconds = self._calculate_seconds_until_refresh()
 
                 if sleep_seconds > 0:
-                    verbose_proxy_logger.info(
+                    verbose_db_logger.info(
                         f"{self._log_prefix}{self.token_label} refresh scheduled in "
                         f"{sleep_seconds:.0f} seconds ({sleep_seconds / 60:.1f} minutes)"
                     )
                     await asyncio.sleep(sleep_seconds)
 
                 # Refresh the token
-                verbose_proxy_logger.info(
+                verbose_db_logger.info(
                     "%sProactively refreshing %s...",
                     self._log_prefix,
                     self.token_label,
@@ -1039,14 +1039,14 @@ class PrismaWrapper:
                 await self._safe_refresh_token()
 
             except asyncio.CancelledError:
-                verbose_proxy_logger.info(
+                verbose_db_logger.info(
                     "%s%s refresh loop cancelled",
                     self._log_prefix,
                     self.token_label,
                 )
                 break
             except Exception as e:
-                verbose_proxy_logger.error(
+                verbose_db_logger.error(
                     "%sError in %s refresh loop: %s. Retrying in %ss...",
                     self._log_prefix,
                     self.token_label,
@@ -1073,7 +1073,7 @@ class PrismaWrapper:
             # the engine that refresh just spawned (issue #29176), so coalesce
             # by skipping when the current token still has comfortable runway.
             if self._token_refresh_not_needed(self._engine_token_url()):
-                verbose_proxy_logger.debug(
+                verbose_db_logger.debug(
                     "%s%s still fresh; skipping redundant refresh.",
                     self._log_prefix,
                     self.token_label,
@@ -1092,13 +1092,13 @@ class PrismaWrapper:
                         os.environ[self._db_url_env_var] = previous_db_url
                     raise
                 self._last_refresh_time = datetime.utcnow()
-                verbose_proxy_logger.info(
+                verbose_db_logger.info(
                     "%s%s refreshed successfully.",
                     self._log_prefix,
                     self.token_label,
                 )
             else:
-                verbose_proxy_logger.error(
+                verbose_db_logger.error(
                     "%sFailed to generate new %s during proactive refresh",
                     self._log_prefix,
                     self.token_label,
@@ -1181,7 +1181,7 @@ class PrismaWrapper:
                     running_loop = None
 
                 if running_loop is not None:
-                    verbose_proxy_logger.warning(
+                    verbose_db_logger.warning(
                         "%s%s expired in __getattr__ - proactive refresh "
                         "may have failed. Scheduling async refresh; the current "
                         "request may fail and be retried with the fresh token.",
@@ -1193,7 +1193,7 @@ class PrismaWrapper:
                     # `_safe_refresh_token` coalesces concurrent triggers.
                     running_loop.create_task(self._safe_refresh_token())
                 else:
-                    verbose_proxy_logger.warning(
+                    verbose_db_logger.warning(
                         "%s%s expired in __getattr__ - proactive refresh "
                         "may have failed. Triggering synchronous fallback refresh...",
                         self._log_prefix,
@@ -1204,7 +1204,7 @@ class PrismaWrapper:
                         asyncio.run(self.recreate_prisma_client(new_db_url))
                         # Re-fetch attribute against the recreated Prisma instance.
                         original_attr = getattr(self._original_prisma, name)
-                        verbose_proxy_logger.info(
+                        verbose_db_logger.info(
                             "%sSynchronous token refresh completed successfully",
                             self._log_prefix,
                         )
@@ -1275,7 +1275,7 @@ class PrismaManager:
                 env=os.environ.copy(),
             )
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Could not create the environment_variables revision trigger after prisma db push, so a removed "
                 "DB environment variable stays set on running proxies until they restart: %s",
                 e,
@@ -1321,7 +1321,7 @@ class PrismaManager:
                     try:
                         from litellm_proxy_extras.utils import ProxyExtrasDBManager
                     except ImportError as e:
-                        verbose_proxy_logger.error("\x1b[1;31mLiteLLM: Failed to import proxy extras. Got %s\x1b[0m", e)
+                        verbose_db_logger.error("\x1b[1;31mLiteLLM: Failed to import proxy extras. Got %s\x1b[0m", e)
                         return False
 
                     prisma_dir = PrismaManager._get_prisma_dir()
@@ -1337,7 +1337,7 @@ class PrismaManager:
                             run_prisma,
                         )
                     except ImportError as e:
-                        verbose_proxy_logger.error("\x1b[1;31mLiteLLM: Failed to import proxy extras. Got %s\x1b[0m", e)
+                        verbose_db_logger.error("\x1b[1;31mLiteLLM: Failed to import proxy extras. Got %s\x1b[0m", e)
                         return False
 
                     from litellm_proxy_extras.utils import ProxyExtrasDBManager
@@ -1364,12 +1364,12 @@ class PrismaManager:
                     PrismaManager._apply_replica_identity_full_if_requested()
                     return True
             except subprocess.TimeoutExpired as e:
-                verbose_proxy_logger.warning("Attempt %s timed out after %.0fs", attempt + 1, e.timeout)
+                verbose_db_logger.warning("Attempt %s timed out after %.0fs", attempt + 1, e.timeout)
                 time.sleep(random.randrange(5, 15))
             except subprocess.CalledProcessError as e:
                 attempts_left = 3 - attempt
                 retry_msg = f" Retrying... ({attempts_left} attempts left)" if attempts_left > 0 else ""
-                verbose_proxy_logger.warning("The process failed to execute. Details: %s.%s", e, retry_msg)
+                verbose_db_logger.warning("The process failed to execute. Details: %s.%s", e, retry_msg)
                 time.sleep(random.randrange(5, 15))
             finally:
                 os.chdir(original_dir)
@@ -1383,7 +1383,7 @@ class PrismaManager:
         try:
             from litellm_proxy_extras.utils import ProxyExtrasDBManager
         except ImportError as e:
-            verbose_proxy_logger.error("\x1b[1;31mLiteLLM: Failed to import proxy extras. Got %s\x1b[0m", e)
+            verbose_db_logger.error("\x1b[1;31mLiteLLM: Failed to import proxy extras. Got %s\x1b[0m", e)
             return False
         return ProxyExtrasDBManager.build_request_log_indexes()
 
@@ -1407,7 +1407,7 @@ class PrismaManager:
         try:
             from litellm_proxy_extras.utils import ProxyExtrasDBManager
         except ImportError as e:
-            verbose_proxy_logger.error("\x1b[1;31mLiteLLM: Failed to import proxy extras. Got %s\x1b[0m", e)
+            verbose_db_logger.error("\x1b[1;31mLiteLLM: Failed to import proxy extras. Got %s\x1b[0m", e)
             return
         ProxyExtrasDBManager.start_request_log_index_build()
 

@@ -12,7 +12,7 @@ from hypothesis import strategies as st
 from litellm.models.mcp_server import LiteLLM_MCPServerTable
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
-from litellm.proxy.mcp_server.role_toolsets import check_role_toolset
+from litellm.proxy.mcp_server.role_toolsets import check_role_toolset, servers_open_to_roles
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.mcp_server.mcp_toolset import MCPToolset, MCPToolsetTool
 
@@ -109,6 +109,27 @@ async def test_a_role_adds_only_tools_of_servers_it_may_hand_out(server_id: str)
         403,
         {"error": f"Only a proxy admin can add a tool of MCP server '{server_id}' to a toolset."},
     )
+
+
+async def test_a_role_is_offered_exactly_the_servers_whose_tools_it_may_save() -> None:
+    offered: Final = await servers_open_to_roles(_database(), EVERY_ID)
+
+    assert sorted(offered) == sorted(OPEN_TO_ROLES)
+
+
+async def test_a_role_is_told_only_about_the_servers_it_asks_about() -> None:
+    assert await servers_open_to_roles(_database(), ("older", "gone", "older")) == ("older",)
+
+
+async def test_a_role_is_not_offered_a_server_that_has_accounts() -> None:
+    database: Final = _database()
+
+    async def remote_has_accounts(query: str, *args: object) -> list[object]:
+        return [{"server_id": "remote"}]
+
+    database.writer_db.query_raw = remote_has_accounts
+
+    assert sorted(await servers_open_to_roles(database, EVERY_ID)) == ["filed", "older"]
 
 
 @pytest.mark.parametrize("name", ["from-config", "from-database"])
