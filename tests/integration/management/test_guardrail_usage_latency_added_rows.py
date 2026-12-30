@@ -380,7 +380,8 @@ def _copy_config(
             _falling_back(_BRIDGED_STANDBY_MODEL, succeeding, (succeeding,), _BRIDGED_UNPRICED_MODEL),
         ],
         "guardrails": [
-            _copied_guardrail(role, name, priced_url) for roles in copies.values() for role, name in roles.items()
+            _copied_guardrail(role, name, priced_url)
+            for role, name in chain.from_iterable(roles.items() for roles in copies.values())
         ],
         "policies": {policies[cell]: _pipeline_policy(pipeline, copies[cell]) for cell, pipeline in pipelined.items()},
     }
