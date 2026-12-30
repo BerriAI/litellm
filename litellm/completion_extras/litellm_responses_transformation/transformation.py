@@ -288,6 +288,16 @@ def _extra_body_params_to_lift(optional_params: Mapping[str, object]) -> Mapping
     }
 
 
+def _text_fields(key: str, value: object) -> Mapping[str, object] | None:
+    match key:
+        case "verbosity":
+            return MappingProxyType({"verbosity": value})
+        case "text":
+            return as_str_mapping(value)
+        case _:
+            return None
+
+
 def _null_reasoning_replaces_persistent_effort(optional_params: Mapping[str, object]) -> bool:
     return (
         "reasoning" in optional_params
@@ -1804,12 +1814,9 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                 text_format = self._transform_response_format_to_text_format(value)
                 if text_format:
                     responses_api_request["text"] = self._merge_text(responses_api_request, text_format)
-            elif key == "verbosity":
-                responses_api_request["text"] = self._merge_text(
-                    responses_api_request,
-                    MappingProxyType({"verbosity": value}),  # pyright: ignore[reportUnknownArgumentType]  # untyped value
-                )
-            elif key == "text" and (text_fields := as_str_mapping(value)) is not None:
+            elif (
+                text_fields := _text_fields(key, value)  # pyright: ignore[reportUnknownArgumentType]  # untyped value
+            ) is not None:
                 responses_api_request["text"] = self._merge_text(responses_api_request, text_fields)
             elif key == "tool_choice":
                 responses_api_request["tool_choice"] = self._normalize_tool_choice_for_responses_api(value)
