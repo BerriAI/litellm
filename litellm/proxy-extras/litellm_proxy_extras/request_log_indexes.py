@@ -364,14 +364,23 @@ def _too_large_to_build(
 def _bytes_left_to_read(
     connection: "psycopg.Connection[tuple[object, ...]]", schema: str, index: RequestLogIndex, parent_exists: bool
 ) -> int:
-    """Once a partitioned table's parent index exists, only the partitions still missing their copy are left to
-    read, so a partition added after an operator's build is finished by the next run instead of logged again."""
+    """Once a partitioned table's parent index exists, only the partitions still missing a finished copy are left to
+    read, so a partition added after an operator's build is finished by the next run instead of logged again, and a
+    finished copy that was never attached only costs its ATTACH."""
     if not parent_exists:
         return _table_bytes(connection, schema, index.table)
     return sum(
         _table_bytes(connection, child.schema, child.name)
         for child in _children_without_the_index(connection, schema, index.table, index.name)
+        if not _has_finished_copy(connection, child, index)
     )
+
+
+def _has_finished_copy(
+    connection: "psycopg.Connection[tuple[object, ...]]", child: _Relation, index: RequestLogIndex
+) -> bool:
+    existing: Final = _index_state(connection, child.schema, index.partition_index_name(child.name))
+    return existing is not None and existing.valid and existing.table == child.name
 
 
 def _gib(size: int) -> str:
