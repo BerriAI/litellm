@@ -18,7 +18,9 @@ export function PageTabs({ className, ...props }: ComponentProps<typeof Tabs>) {
   return <Tabs className={cn("min-h-0 min-w-0 flex-1 gap-6", className)} {...props} />;
 }
 
-export function PageTabsList({ className, ...props }: ComponentProps<typeof TabsList>) {
+type PageTabsListProps = Omit<ComponentProps<typeof TabsList>, "ref">;
+
+export function PageTabsList({ className, ...props }: PageTabsListProps) {
   const stripRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const strip = stripRef.current;
@@ -40,7 +42,7 @@ export function PageTabsList({ className, ...props }: ComponentProps<typeof Tabs
   );
 }
 
-type PageTabsBarProps = ComponentProps<typeof TabsList> & { actions?: ReactNode };
+type PageTabsBarProps = PageTabsListProps & { actions?: ReactNode };
 
 export function PageTabsBar({ actions, className, ...props }: PageTabsBarProps) {
   if (!actions) return <PageTabsList className={className} {...props} />;

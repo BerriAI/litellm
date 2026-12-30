@@ -5,6 +5,7 @@ import { Page } from "../../fixtures/pages";
 import { navigateToPage } from "../../helpers/navigation";
 
 const END_FADE_PX = 40;
+const STRIP_WIDTH_PX = 360;
 
 type TabUnderFade = { name: string; x: number; y: number };
 
@@ -54,9 +55,12 @@ test.describe("Settings tab strips", () => {
       const strip = page.getByRole("tablist").filter({ has: page.getByRole("tab", { name: oneTab, exact: true }) });
       const tabs = strip.getByRole("tab");
       await expect(tabs.first()).toBeVisible();
+      await strip.evaluate((list, width) => {
+        list.style.maxWidth = `${width}px`;
+      }, STRIP_WIDTH_PX);
       expect(
         await firstTabUnderEndFade(strip),
-        `some ${title} tab should start under the end fade at 800px`,
+        `some ${title} tab should start under the end fade in a ${STRIP_WIDTH_PX}px strip`,
       ).not.toBeNull();
 
       const tabCount = await tabs.count();
