@@ -7302,6 +7302,26 @@
               }
             },
             {
+              "description": "Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity.",
+              "in": "query",
+              "name": "entity_limit",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "maximum": 5000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Number of entities, highest spend first, in the per-entity usage and key counts. Omit to return every entity.",
+                "title": "Entity Limit"
+              }
+            },
+            {
               "description": "Include per-entity usage and key counts.",
               "in": "query",
               "name": "include_entity_breakdown",
