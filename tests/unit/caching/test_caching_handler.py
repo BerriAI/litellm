@@ -3160,6 +3160,41 @@ def _rewrite_stored_embeddings(
 
 
 @pytest.mark.asyncio
+async def test_embedding_cache_preserves_the_provider_indices_when_the_caller_relabels_rows(
+    length_embedder: _LengthEmbedder,
+) -> None:
+    first: Final = await litellm.aembedding(model=_EMBEDDER_MODEL, input=["aa", "bbbb"])
+    for row in first.data:
+        row["index"] = 1 - row["index"]
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    hit: Final = await litellm.aembedding(model=_EMBEDDER_MODEL, input=["aa", "bbbb"])
+
+    assert [row["embedding"] for row in hit.data] == [[2.0], [4.0]]
+    assert len(length_embedder.provider_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_cache_supports_the_original_embedding_writer_signature(
+    length_embedder: _LengthEmbedder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class CustomCache(Cache):
+        def add_embedding_response_to_cache(
+            self, result: EmbeddingResponse, input: str, kwargs: dict[str, object], idx_in_result_data: int = 0
+        ) -> tuple[str, dict[str, object], dict[str, object]]:
+            return super().add_embedding_response_to_cache(result, input, kwargs, idx_in_result_data)
+
+    monkeypatch.setattr(litellm, "cache", CustomCache(type="local"))
+    await litellm.aembedding(model=_EMBEDDER_MODEL, input=["aa", "bbbb"])
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    hit: Final = await litellm.aembedding(model=_EMBEDDER_MODEL, input=["bbbb"])
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    assert [row["embedding"] for row in hit.data] == [[4.0]]
+    assert len(length_embedder.provider_calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_async_embedding_refetches_a_misassigned_version_two_vector(
     length_embedder: _LengthEmbedder, monkeypatch: pytest.MonkeyPatch
 ) -> None:

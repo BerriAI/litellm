@@ -2625,6 +2625,12 @@ class EmbeddingResponse(OpenAIObject):
     def item_usage(self) -> tuple[Usage, ...]:
         return self._item_usage
 
+    def with_embedding_rows(self, rows: Sequence[object], item_usage: tuple[Usage, ...]) -> "EmbeddingResponse":
+        """Copy the response with matching rows and usage, preserving provider metadata."""
+        result: Final = self.model_copy(update={"data": list(rows)})
+        result._item_usage = item_usage
+        return result
+
     def __init__(
         self,
         model: str | None = None,

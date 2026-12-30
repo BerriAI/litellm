@@ -16,6 +16,7 @@ import time
 import traceback
 from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
@@ -147,6 +148,22 @@ def embedding_row_positions(response: _SupportsEmbeddingData) -> Sequence[int]:
     if len(positions) != len(order):
         return order
     return tuple(positions[index] for index in order)
+
+
+def embedding_rows_for_write(result: _SupportsEmbeddingData) -> Sequence[object]:
+    """Keep the provider's indices even if the caller relabels rows before the write runs."""
+    return [copy(row) for row in result.data]
+
+
+def _in_input_order(result: EmbeddingResponse) -> EmbeddingResponse:
+    positions: Final = embedding_row_positions(result)
+    if all(index == position for index, position in enumerate(positions)):
+        return result
+    usage: Final = result.item_usage
+    return result.with_embedding_rows(
+        rows=[_embedding_item(result, position) for position in positions],
+        item_usage=tuple(usage[position] for position in positions) if len(usage) == len(positions) else (),
+    )
 
 
 def _embedding_fields(embedding_response: object) -> _SupportsFieldLookup:
@@ -1535,11 +1552,8 @@ class Cache:
         input: str,
         kwargs: dict[str, object],
         idx_in_result_data: int = 0,
-        *,
-        input_index: int | None = None,
     ) -> tuple[str, dict[str, object], dict[str, object]]:
-        position: Final = idx_in_result_data if input_index is None else input_index
-        preset_cache_key: Final = self.get_cache_key(**kwargs_for_input(kwargs, input, position))
+        preset_cache_key: Final = self.get_cache_key(**kwargs_for_input(kwargs, input, idx_in_result_data))
         kwargs["cache_key"] = preset_cache_key
         embedding_response: Final = _embedding_item(result, idx_in_result_data)
 
@@ -1591,7 +1605,7 @@ class Cache:
                     )
                     return
 
-                rows: Final = embedding_row_positions(result)
+                ordered: Final = _in_input_order(result)
                 # set default ttl if not set
                 if self.ttl is not None:
                     kwargs["ttl"] = self.ttl
@@ -1603,7 +1617,7 @@ class Cache:
                             cache_key,
                             cached_data,
                             kwargs,
-                        ) = self.add_embedding_response_to_cache(result, i, kwargs, rows[idx], input_index=idx)
+                        ) = self.add_embedding_response_to_cache(ordered, i, kwargs, idx)
                         cache_list.append((cache_key, cached_data))
                 elif isinstance(kwargs["input"], str):
                     cache_key, cached_data, kwargs = self.add_embedding_response_to_cache(
