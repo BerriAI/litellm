@@ -89,6 +89,7 @@ CLAUDE_OPUS_5_5_PARAM_CONTRACTS: Final[Mapping[str, ParamContract]] = {
     "parallel_tool_calls": _translated(
         {"tools": [_PROVIDER_WEATHER_TOOL], "tool_choice": {"type": "auto", "disable_parallel_tool_use": True}}
     ),
+    "conversation": _refused_unless_dropped("conversation"),
     "previous_response_id": _translated({}),
     "reasoning": _translated({"output_config": {"effort": "low"}}),
     "store": _translated({}),
@@ -171,6 +172,11 @@ ECHOED_IN_LITELLM_RESPONSE: Final[Mapping[str, Mapping[str, JsonValue]]] = {
     "max_tool_calls": {"tools": [_ECHOED_WEATHER_TOOL]},
 }
 
+FORWARDED_UNTRANSLATED: Final[Mapping[str, str]] = {
+    "conversation": "`conversation` on Vertex Claude is copied into the Anthropic request body as an unknown top-level "
+    "field with or without drop_params, instead of being refused or dropped",
+}
+
 SILENTLY_IGNORED: Final[Mapping[str, str]] = {
     "metadata": "the proxy consumes `metadata` as LiteLLM metadata, so Vertex Claude never receives it and the caller "
     "gets a 200",
@@ -196,6 +202,8 @@ def test_param_table_covers_every_responses_api_param() -> None:
 def test_responses_params_vertex_ai_claude_opus_5_5(
     param: str, drop_params: bool | None, gateway: Gateway, provider: SharedProvider
 ) -> None:
+    if param in FORWARDED_UNTRANSLATED:
+        pytest.skip(f"BUG: {FORWARDED_UNTRANSLATED[param]}")
     if param in SILENTLY_IGNORED and not drop_params:
         pytest.skip(f"BUG: {SILENTLY_IGNORED[param]}")
     assert_param_contract(
