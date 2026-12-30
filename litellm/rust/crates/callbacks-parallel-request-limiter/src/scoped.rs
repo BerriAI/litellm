@@ -58,6 +58,9 @@ pub enum Action {
         input_tokens: i64,
         output_tokens: i64,
     },
+    /// Charge the tokens a request already used to every token window, opening one where none is
+    /// open, as a direct call's success settles.
+    SettleTokens { tokens: i64 },
     /// Reserve a router fallback target's per-model limits, recording the model on the request.
     FallbackTarget { model: String },
     /// Reserve one Responses WebSocket turn on every token window, the PTU share weighted.
@@ -290,6 +293,17 @@ impl ParallelRequestLimiter {
                     .await;
                 Outcome::Checked(Ok(Response::ok(Vec::new())))
             }
+            Action::SettleTokens { tokens } => {
+                let increments: Vec<_> = descriptors
+                    .iter()
+                    .filter(|descriptor| descriptor.limits().tokens_per_unit.is_some())
+                    .map(|descriptor| self.engine().tokens_increment(&descriptor.scope(), tokens))
+                    .collect();
+                self.engine()
+                    .increment_with_ttl_preservation(&increments, ctx)
+                    .await;
+                Outcome::Checked(Ok(Response::ok(Vec::new())))
+            }
         };
         Ok(Ok(Scoped {
             descriptors,
@@ -493,7 +507,10 @@ mod tests {
         };
         assert_eq!(
             built,
-            vec![tag("a", json!(2), json!(null)), tag("b", json!(null), json!(20))]
+            vec![
+                tag("a", json!(2), json!(null)),
+                tag("b", json!(null), json!(20))
+            ]
         );
     }
 

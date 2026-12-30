@@ -37,7 +37,6 @@ from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import is_request_body_safe
 from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
-from litellm.proxy.common_utils.http_parsing_utils import get_tags_from_request_body
 from litellm.proxy.litellm_pre_call_utils import (
     ROUTER_RESERVED_METADATA_FIELDS,
     LiteLLMProxyRequestSetup,
@@ -50,7 +49,6 @@ from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_B
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.managed_batch_repository import ManagedBatchRepository
-from litellm.router_strategy.tag_based_routing import get_routing_tags_from_request_kwargs
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest, OpenAIFileObject, OpenAIFilesPurpose
 from litellm.types.utils import LITELLM_EXECUTED_BATCH_PROVIDERS, ExtractedFileData, LiteLLMBatch, LlmProviders, Usage
@@ -167,8 +165,8 @@ def _without_client_pricing(body: Mapping[str, object], user: UserAPIKeyAuth) ->
     return {**_without_fields(body, client_pricing_fields_stripped_for(user)), **stripped_claim}
 
 
-def _caller_tags(fields: Mapping[str, object]) -> tuple[str, ...]:
-    tags: Final = as_object_list(fields.get("tags")) or ()
+def _caller_tags(fields: Mapping[str, object], key: str = "tags") -> tuple[str, ...]:
+    tags: Final = as_object_list(fields.get(key)) or ()
     return tuple(tag for tag in tags if isinstance(tag, str) and not is_system_tag(tag))
 
 
@@ -193,9 +191,13 @@ def _row_caller_fields(caller: Mapping[str, object], own: Mapping[str, object]) 
 
 
 def _row_request_tags(batch_tags: Sequence[str], params: Mapping[str, object]) -> tuple[str, ...]:
-    return tuple(
-        dict.fromkeys((*batch_tags, *get_tags_from_request_body(params), *get_routing_tags_from_request_kwargs(params)))
+    litellm_metadata: Final = as_str_mapping(params.get("litellm_metadata")) or _NO_FIELDS
+    sent: Final = (
+        *_caller_tags(params),
+        *_caller_tags(litellm_metadata),
+        *_caller_tags(litellm_metadata, ROUTING_REQUEST_TAGS_METADATA_KEY),
     )
+    return tuple(dict.fromkeys((*batch_tags, *sent)))
 
 
 def _session_of(trace_fields: Mapping[str, object], body: Mapping[str, object]) -> Mapping[str, object]:

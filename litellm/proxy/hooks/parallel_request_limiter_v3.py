@@ -2672,13 +2672,14 @@ async def charge_skill_hub_publish(limiter: ParallelRequestLimiterHook, identity
 def _rate_limited_tokens(usage: Usage | None, rate_limit_type: Literal["output", "input", "total"]) -> int:
     if usage is None:
         return 0
+    cached: Final = 0 if usage.prompt_tokens_details is None else usage.prompt_tokens_details.cached_tokens or 0
     match rate_limit_type:
         case "input":
-            return usage.prompt_tokens
+            return max(usage.prompt_tokens - cached, 0)
         case "output":
             return usage.completion_tokens
         case "total":
-            return usage.total_tokens
+            return max(usage.total_tokens - cached, 0)
 
 
 async def charge_tag_object_limits(
@@ -2686,35 +2687,29 @@ async def charge_tag_object_limits(
 ) -> Callable[[Usage | None], Awaitable[None]]:
     """Check and count a request the proxy runs outside its pre-call against the rpm and tpm limits set on its
     tags' Tag objects, raising the 429 a direct call gets once one is used up. The returned settlement charges the
-    tokens the request used to each of those tags with a tpm limit."""
+    tokens the request used to each of those tags with a tpm limit, as a direct call's success does."""
+    request: Final = MappingProxyType({"model": model, "metadata": {"tags": list(tags)}})
     scoped: Final = await run_scoped(
-        limiter,
-        user_api_key_dict,
-        MappingProxyType({"model": model, "metadata": {"tags": list(tags)}}),
-        {"kind": "tag_objects"},
-        {"kind": "check"},
-        batched=False,
+        limiter, user_api_key_dict, request, {"kind": "tag_objects"}, {"kind": "check"}, batched=False
     )
     response: Final = _native_reply(scoped.reply)
     if response["overall_code"] == "OVER_LIMIT":
         handle_rate_limit_error(limiter, response, scoped.descriptors, model)
-    token_scopes: Final = tuple(
-        RateLimitScope(descriptor["key"], descriptor["value"])
-        for descriptor in scoped.descriptors
-        if (descriptor["rate_limit"] or {}).get("tokens_per_unit") is not None
+    counts_tokens: Final = any(
+        (descriptor["rate_limit"] or {}).get("tokens_per_unit") is not None for descriptor in scoped.descriptors
     )
 
     async def settle(usage: Usage | None) -> None:
         tokens: Final = _rate_limited_tokens(usage, token_rate_limit_type())
-        if tokens <= 0:
+        if not counts_tokens or tokens <= 0:
             return
-        await increment_reservation_aware_tokens(
+        _ = await run_scoped(
             limiter,
-            tuple(
-                CounterIncrement(counter=scope.counter("tokens"), amount=tokens, ttl=limiter.window_size)
-                for scope in token_scopes
-            ),
-            user_api_key_dict.parent_otel_span,
+            user_api_key_dict,
+            request,
+            {"kind": "tag_objects"},
+            {"kind": "settle_tokens", "tokens": tokens},
+            batched=False,
         )
 
     return settle

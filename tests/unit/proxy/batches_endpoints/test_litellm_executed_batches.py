@@ -10,7 +10,6 @@ from typing import Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
-from fastapi import HTTPException
 import pytest
 import respx
 from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
@@ -56,6 +55,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     is_litellm_executed_batch,
 )
 from litellm.proxy.utils import InternalUsageCache, PrismaClient, ProxyLogging
+from litellm.redis.stores.rate_limits import RateLimitScope
 from litellm.repositories.managed_batch_repository import ManagedBatchRepository
 from litellm.router import Router
 from litellm.types.caching import ExactCacheScope, LiteLLMCacheType
@@ -941,26 +941,54 @@ async def test_rows_count_against_the_rpm_limit_of_the_tags_they_set_themselves(
     assert all("Rate limit exceeded for tag: row-tag" in json.dumps(response["body"]) for response in refused)
 
 
-async def test_row_tokens_count_against_the_tag_tpm_limit_that_then_refuses_a_direct_call(
+def tag_tokens(limiter: ParallelRequestLimiterHook, tag: str) -> int:
+    return int(limiter.rate_limits.local((RateLimitScope("tag", tag).counter("tokens"),))[0] or 0)
+
+
+async def test_rows_count_their_tokens_against_the_tag_exactly_as_the_same_direct_calls_do(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    usage: Final = Usage(prompt_tokens=40, completion_tokens=20, total_tokens=60)
+    limits: Final = {"tag-a": TagRateLimit(rpm_limit=None, tpm_limit=1000)}
+    batch_limiter: Final = tag_limited_limiter(monkeypatch, limits)
+    harness: Final = make_runner(content=rows(2), concurrency=1, charge_tag_rate_limits=charging(batch_limiter))
+    harness.router.acompletion.return_value = ModelResponse(model=BATCH_MODEL, usage=usage)
+
+    _, finished = await harness.create_and_finish()
+
+    direct_limiter: Final = tag_limited_limiter(monkeypatch, limits)
+    for _ in range(2):
+        await direct_limiter.async_pre_call_hook(
+            user_api_key_dict=harness.user,
+            cache=DualCache(),
+            data={"model": BATCH_MODEL, "metadata": {"tags": ["tag-a"]}},
+            call_type="",
+        )
+        await direct_limiter.async_log_success_event(
+            kwargs={"standard_logging_object": {"metadata": {"user_api_key_hash": harness.user.api_key}}},
+            response_obj=ModelResponse(usage=usage),
+            start_time=datetime.now(),
+            end_time=datetime.now(),
+        )
+        _request_stash.set(None)
+    assert finished.request_counts == BatchRequestCounts(completed=2, failed=0, total=2)
+    assert tag_tokens(batch_limiter, "tag-a") == tag_tokens(direct_limiter, "tag-a") >= 120
+
+
+async def test_rows_past_the_tag_tpm_limit_fail_with_429_once_earlier_rows_used_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     limiter: Final = tag_limited_limiter(monkeypatch, {"tag-a": TagRateLimit(rpm_limit=None, tpm_limit=100)})
-    harness: Final = make_runner(content=rows(2), concurrency=1, charge_tag_rate_limits=charging(limiter))
+    harness: Final = make_runner(content=rows(4), concurrency=1, charge_tag_rate_limits=charging(limiter))
     harness.router.acompletion.return_value = ModelResponse(
         model=BATCH_MODEL, usage=Usage(prompt_tokens=40, completion_tokens=20, total_tokens=60)
     )
 
     _, finished = await harness.create_and_finish()
 
-    assert finished.request_counts == BatchRequestCounts(completed=2, failed=0, total=2)
-    with pytest.raises(HTTPException) as refused:
-        await limiter.async_pre_call_hook(
-            user_api_key_dict=harness.user,
-            cache=DualCache(),
-            data={"model": BATCH_MODEL, "metadata": {"tags": ["tag-a"]}},
-            call_type=CallTypes.acompletion.value,
-        )
-    assert refused.value.status_code == 429
+    assert finished.request_counts == BatchRequestCounts(completed=2, failed=2, total=4)
+    refused: Final = [line["response"] for line in harness.uploads.calls[1].lines().values()]
+    assert all("Limit type: tokens" in json.dumps(response["body"]) for response in refused)
 
 
 async def test_create_rejects_an_unsupported_endpoint() -> None:
