@@ -240,6 +240,7 @@ pub struct GeneralSettings {
     #[serde(default, with = "serde_with::rust::double_option")]
     pub maximum_spend_logs_size: Option<Option<StorageSize>>,
     pub forward_client_headers_to_llm_api: Option<bool>,
+    pub forward_anthropic_user_profile_id: Option<bool>,
     pub cancel_on_disconnect: Option<bool>,
     pub return_raw_model_name: Option<bool>,
     pub infer_model_from_keys: Option<bool>,
@@ -397,6 +398,7 @@ impl Default for GeneralSettings {
             maximum_daily_tag_spend_retention_period: None,
             maximum_spend_logs_size: None,
             forward_client_headers_to_llm_api: None,
+            forward_anthropic_user_profile_id: None,
             cancel_on_disconnect: None,
             return_raw_model_name: None,
             infer_model_from_keys: None,

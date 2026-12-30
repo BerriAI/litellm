@@ -16889,6 +16889,7 @@ async def _provider_token_count(
     forwards_request_fields: bool = False,
     estimates_on_any_failure: bool = False,
     falls_back_to_estimate: bool = False,
+    sends_user_profile_id: bool = False,
 ) -> Union["TokenCountResponse", ProviderCountFailure, None]:
     """Count with the provider, using the token_count_model in its region when one is set.
 
@@ -16928,7 +16929,8 @@ async def _provider_token_count(
         or (pinned_count_model is not None and failure.denied_in_region)
     )
     estimate_stands_in: Final = local_estimate_allowed and (
-        (framing_can_stand_in and settings.frames_counts) or falls_back_to_estimate
+        (framing_can_stand_in and settings.frames_counts)
+        or (falls_back_to_estimate and not (sends_user_profile_id and failure.status_code == 400))
     )
     if not estimate_stands_in:
         raise failure.to_proxy_exception()
@@ -18583,6 +18585,12 @@ async def _count_request_tokens(
         settings,
     )
     counted_thinking: Final = partial(_thinks_when_counted, settings, counted_request, counted_deployment)
+    counted_user_profile_id: Final = _count_user_profile_id(
+        pinned_user_profile_id,
+        client_user_profile_id,
+        count_litellm_params,
+        deployment_base_model(count_litellm_params, model_info),
+    )
 
     ladder: Final = (
         None
@@ -18645,17 +18653,11 @@ async def _count_request_tokens(
             ),
             forwards_request_fields=(context_edits is not None and edited_request is None)
             or bool(forwarded_count_options)
-            or bool(
-                _count_user_profile_id(
-                    pinned_user_profile_id,
-                    client_user_profile_id,
-                    count_litellm_params,
-                    deployment_base_model(count_litellm_params, model_info),
-                )
-            ),
+            or bool(counted_user_profile_id),
             estimates_on_any_failure=provider_counter.estimates_on_any_failure,
             falls_back_to_estimate=_count_model_counter(settings) is None
             and is_bedrock_mantle_deployment(count_litellm_params),
+            sends_user_profile_id=bool(counted_user_profile_id),
         )
     )
     if isinstance(ladder, TokenCountResponse):

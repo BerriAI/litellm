@@ -12690,27 +12690,28 @@ async def test_an_unpinned_clients_profile_id_follows_the_credential_that_reache
     assert received[0].headers.get_list("anthropic-user-profile-id") == sent_profile
 
 
+_CALLER_HEADERS_FOR_OPENAI_AND_ANTHROPIC: Final = MappingProxyType(
+    {"x-custom-tenant": "tenant-7", "authorization": "Bearer caller-token", USER_PROFILE_ID_HEADER: "uprof_caller"}
+)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "key,openai_headers,anthropic_headers",
+    "key,anthropic_headers",
     [
-        (_PINNED_KEY, {"x-custom-tenant": "tenant-7"}, {USER_PROFILE_ID_HEADER: "uprof_key"}),
-        (
-            UserAPIKeyAuth(api_key="hashed-key", user_id="test-user"),
-            {"x-custom-tenant": "tenant-7"},
-            {"x-custom-tenant": "tenant-7"},
-        ),
+        (_PINNED_KEY, {"x-custom-tenant": "tenant-7", USER_PROFILE_ID_HEADER: "uprof_key"}),
+        (UserAPIKeyAuth(api_key="hashed-key", user_id="test-user"), dict(_CALLER_HEADERS_FOR_OPENAI_AND_ANTHROPIC)),
     ],
     ids=["pinned_key", "unpinned_key"],
 )
-async def test_a_pin_keeps_the_callers_provider_specific_headers_for_models_that_never_take_a_profile_id(
-    key: UserAPIKeyAuth, openai_headers: dict[str, str], anthropic_headers: dict[str, str]
+async def test_a_pin_replaces_only_the_callers_profile_id_and_credentials_in_its_provider_specific_headers(
+    key: UserAPIKeyAuth, anthropic_headers: dict[str, str]
 ) -> None:
     updated: Final = await _request_data_added_by_the_proxy(
         {
             "provider_specific_header": {
                 "custom_llm_provider": "openai,anthropic",
-                "extra_headers": {"x-custom-tenant": "tenant-7"},
+                "extra_headers": dict(_CALLER_HEADERS_FOR_OPENAI_AND_ANTHROPIC),
             }
         },
         {},
@@ -12723,7 +12724,7 @@ async def test_a_pin_keeps_the_callers_provider_specific_headers_for_models_that
             provider_specific_header=updated.get("provider_specific_header"), custom_llm_provider=provider, model=model
         )
 
-    assert resolved("gpt-5.5", "openai") == openai_headers
+    assert resolved("gpt-5.5", "openai") == dict(_CALLER_HEADERS_FOR_OPENAI_AND_ANTHROPIC)
     assert resolved("claude-sonnet-5-5", "anthropic") == anthropic_headers
 
 

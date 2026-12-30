@@ -335,6 +335,7 @@ fn general(
         maximum_daily_tag_spend_retention_period: _,
         maximum_spend_logs_size: _,
         forward_client_headers_to_llm_api: _,
+        forward_anthropic_user_profile_id,
         cancel_on_disconnect,
         return_raw_model_name,
         infer_model_from_keys,
@@ -390,6 +391,7 @@ fn general(
         on: [
             background_health_checks,
             cancel_on_disconnect,
+            forward_anthropic_user_profile_id,
             return_raw_model_name,
             infer_model_from_keys,
             dangerously_permit_weak_or_unset_master_key,
@@ -899,6 +901,10 @@ mod tests {
         "general_settings:\n  cancel_on_disconnect: true\n",
         "general_settings.cancel_on_disconnect"
     )]
+    #[case::forwarding_client_anthropic_user_profile_ids(
+        "general_settings:\n  forward_anthropic_user_profile_id: true\n",
+        "general_settings.forward_anthropic_user_profile_id"
+    )]
     #[case::forwarding_provider_auth_headers_beside_client_headers(
         "general_settings:\n  forward_client_headers_to_llm_api: true\n  forward_llm_provider_auth_headers: true\n",
         "general_settings.forward_llm_provider_auth_headers"
@@ -1053,7 +1059,7 @@ mod tests {
 
     #[rstest]
     fn a_flag_written_off_is_not_named() {
-        let yaml = "litellm_settings:\n  cache: false\n  modify_params: false\n  strip_base64_files_from_logs: false\n  use_chat_completions_url_for_anthropic_messages: false\n  prometheus_emit_stream_label: \"false\"\ngeneral_settings:\n  enable_oauth2_auth: false\n  enforce_rbac: false\n  cancel_on_disconnect: false\n  return_raw_model_name: false\n";
+        let yaml = "litellm_settings:\n  cache: false\n  modify_params: false\n  strip_base64_files_from_logs: false\n  use_chat_completions_url_for_anthropic_messages: false\n  prometheus_emit_stream_label: \"false\"\ngeneral_settings:\n  enable_oauth2_auth: false\n  enforce_rbac: false\n  cancel_on_disconnect: false\n  forward_anthropic_user_profile_id: false\n  return_raw_model_name: false\n";
 
         assert_eq!(
             (

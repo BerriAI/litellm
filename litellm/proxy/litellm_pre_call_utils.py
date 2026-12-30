@@ -6140,24 +6140,43 @@ _CALLER_PROVIDER_SPECIFIC_HEADERS: Final[
 _CALLER_PROVIDER_SPECIFIC_HEADER: Final = TypeAdapter(ProviderSpecificHeader)
 
 
-def _caller_entry_outside(providers: frozenset[str], entry: ProviderSpecificHeader) -> ProviderSpecificHeader | None:
-    scoped: Final = (provider.strip() for provider in entry["custom_llm_provider"].split(","))
-    remaining: Final = tuple(provider for provider in scoped if provider and provider not in providers)
-    if not remaining:
-        return None
-    return _CALLER_PROVIDER_SPECIFIC_HEADER.validate_python({**entry, "custom_llm_provider": ",".join(remaining)})
+_CALLER_CREDENTIAL_HEADERS_A_PIN_REPLACES: Final = frozenset(("authorization", "x-api-key", "api-key"))
 
 
-def _caller_entries_outside(
-    providers: frozenset[str], provider_specific_header: object
+def _caller_entries_beside_the_proxys(
+    providers: frozenset[str], entry: ProviderSpecificHeader, pinned: bool
+) -> tuple[ProviderSpecificHeader, ...]:
+    replaced: Final = frozenset(
+        (ANTHROPIC_USER_PROFILE_ID_HEADER, *(_CALLER_CREDENTIAL_HEADERS_A_PIN_REPLACES if pinned else ()))
+    )
+    scoped: Final = tuple(provider.strip() for provider in entry["custom_llm_provider"].split(",") if provider.strip())
+    groups: Final = (
+        (tuple(provider for provider in scoped if provider not in providers), entry["extra_headers"]),
+        (
+            tuple(provider for provider in scoped if provider in providers),
+            {name: value for name, value in entry["extra_headers"].items() if name.lower() not in replaced},
+        ),
+    )
+    return tuple(
+        _CALLER_PROVIDER_SPECIFIC_HEADER.validate_python(
+            {**entry, "custom_llm_provider": ",".join(group), "extra_headers": headers}
+        )
+        for group, headers in groups
+        if group and headers
+    )
+
+
+def _caller_entries_beside_the_proxys_entries(
+    providers: frozenset[str], provider_specific_header: object, pinned: bool
 ) -> tuple[ProviderSpecificHeader, ...]:
     try:
         validated: Final = _CALLER_PROVIDER_SPECIFIC_HEADERS.validate_python(provider_specific_header)
     except PydanticValidationError:
         return ()
     entries: Final = (validated,) if isinstance(validated, dict) else tuple(validated or ())
-    kept: Final = (_caller_entry_outside(providers, entry) for entry in entries)
-    return tuple(entry for entry in kept if entry is not None)
+    return tuple(
+        itertools.chain.from_iterable(_caller_entries_beside_the_proxys(providers, entry, pinned) for entry in entries)
+    )
 
 
 def _caller_profile_unless_a_configured_credential_authenticates(
@@ -6348,7 +6367,11 @@ def add_provider_specific_headers_to_request(
 
     kept_headers: Final = [
         *(
-            _caller_entries_outside(ANTHROPIC_USER_PROFILE_ID_PROVIDERS, request_fields.get("provider_specific_header"))
+            _caller_entries_beside_the_proxys_entries(
+                ANTHROPIC_USER_PROFILE_ID_PROVIDERS,
+                request_fields.get("provider_specific_header"),
+                pinned=user_profile_id is not None,
+            )
             if all(scoped_header.get("user_profile_id_models_only") for scoped_header in scoped_headers)
             else ()
         ),

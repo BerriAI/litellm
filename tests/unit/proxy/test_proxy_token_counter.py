@@ -13772,6 +13772,29 @@ async def test_a_bedrock_mantle_claude_count_mantle_cannot_answer_falls_back_to_
 
 @pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
 @pytest.mark.asyncio
+async def test_a_bedrock_mantle_claude_count_answers_the_400_mantle_gives_the_user_profile_id_it_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, sent = await _count_on_one_bedrock_deployment(
+        monkeypatch,
+        {
+            **_AWS_TEST_CREDENTIALS,
+            "model": "bedrock_mantle/anthropic.claude-opus-5-5",
+            "aws_region_name": "us-east-1",
+            "extra_headers": {ANTHROPIC_USER_PROFILE_ID_HEADER: "uprof_malformed"},
+        },
+        {"messages": [_PARIS_WEATHER_TURN]},
+        {"type": "error", "error": {"type": "invalid_request_error", "message": "user_profile_id: must be well-formed"}},
+        peer_status=400,
+    )
+
+    assert [json.loads(request.content).get("user_profile_id") for request in sent] == ["uprof_malformed"]
+    assert isinstance(response, JSONResponse)
+    assert response.status_code == 400
+
+
+@pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("timeout_params", "expected_read_timeout"),
     [({}, 30.0), ({"timeout": 5}, 5.0)],
