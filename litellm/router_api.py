@@ -332,6 +332,13 @@ def fallback_target_name(target: object) -> str | None:
     return target_name(target)
 
 
+def fallback_targets(fallbacks: object, lookup_groups: tuple[str, ...]) -> Sequence[object]:
+    """The targets the router falls back to from the first of ``lookup_groups`` with a chain, in any fallbacks shape."""
+    from litellm.router_utils.fallback_event_handlers import continuation_fallback_targets
+
+    return continuation_fallback_targets(fallbacks, lookup_groups)
+
+
 def request_fallback_chain(
     fallbacks: Sequence[Mapping[str, list[str]]],  # mutable-ok: the fallbacks config shape
     request_kwargs: Mapping[str, object],

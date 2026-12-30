@@ -1437,10 +1437,10 @@ class _RouterSettingsFallbacks:
 
 
 def _router_settings_fallback_targets(fallbacks: _RouterSettingsFallbacks, model: str) -> Iterator[str]:
-    from litellm.router_utils.fallback_event_handlers import continuation_fallback_targets
+    from litellm.router_api import fallback_targets
 
     targets: Final = chain.from_iterable(
-        continuation_fallback_targets(fallbacks.router_settings.get(field), (model,)) for field in fallbacks.fields
+        fallback_targets(fallbacks.router_settings.get(field), (model,)) for field in fallbacks.fields
     )
     nested: Final = chain.from_iterable(_iter_fallback_targets([target], 0) for target in targets)
     return (name for target in nested if (name := fallback_target_model_name(target)) is not None)
