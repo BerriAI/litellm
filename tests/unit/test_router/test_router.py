@@ -2676,6 +2676,24 @@ def test_model_group_info_warns_once_per_unreadable_field_naming_what_it_reads_i
     )
 
 
+def test_model_group_info_warning_keeps_a_caller_sent_model_name_on_one_line(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*"}, "model_info": {"description": 12345}}
+        ]
+    )
+    model_name: Final = f"openai/gpt-4o-mini\r\nforged-{uuid.uuid4().hex}"
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        router.get_model_group_info(model_name)
+
+    warnings: Final = _model_info_warnings(caplog)
+    assert warnings
+    assert all("\n" not in warning and "\r" not in warning for warning in warnings)
+
+
 @pytest.mark.parametrize("chat_deployment_first", [True, False])
 def test_model_group_info_lists_batch_for_a_mixed_chat_and_batch_group(chat_deployment_first: bool):
     chat: Final = _azure_sku_deployment(

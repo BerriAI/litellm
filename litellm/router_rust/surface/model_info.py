@@ -240,7 +240,7 @@ def _warn_ignored_model_info(model_group: str, field: str, value_type: str, outc
     verbose_router_logger.warning(
         "A deployment of %s reads %s for model_info.%s from its model_info or its cost map row, which the model "
         "group cannot read, so it %s",
-        model_group,
+        "".join(character for character in model_group if character.isprintable()),
         value_type,
         field,
         outcome,
