@@ -98,9 +98,10 @@ _OPENAI_DESTINATION: Final = (("api_base", "base_url"), ("OPENAI_BASE_URL", "OPE
 _ANTHROPIC_API_KEY_PREFIX: Final = "sk-ant-"
 _ALIAS_MARKER_FORWARDED_PARAMS_KWARG: Final = "_alias_marker_forwarded_params"
 _EFFORT_NONE_TIER_PIN_KWARG: Final = "_effort_none_tier_pin"
+GENERATE_CONTENT_STREAM_HANDLERS: Final = frozenset({"agenerate_content_stream", "generate_content_stream"})
 # Generic handlers whose stream timeout is split from the request timeout.
 STREAM_TIMEOUT_AWARE_GENERIC_HANDLERS: Final = frozenset(
-    {"anthropic_messages", "aresponses", "responses", "agenerate_content_stream", "generate_content_stream"}
+    {"anthropic_messages", "aresponses", "responses", *GENERATE_CONTENT_STREAM_HANDLERS}
 )
 
 
@@ -783,6 +784,7 @@ def update_kwargs_with_deployment(
     opens_responses_socket: bool = False,
     caller_only_keys: frozenset[str] = frozenset(),
     resolves_timeouts_like_chat: bool = False,
+    always_streams: bool = False,
 ) -> None:
     """``_update_kwargs_with_deployment``, in place on the attempt's kwargs."""
     deployment_params: Final = as_dict(deployment.get("litellm_params"))
@@ -921,7 +923,15 @@ def update_kwargs_with_deployment(
     kwargs["model_info"] = (  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
         call_model_info
     )
-    _set_timeouts(shaping, deployment_params, kwargs, function_name, splits_stream_timeout, resolves_timeouts_like_chat)
+    _set_timeouts(
+        shaping,
+        deployment_params,
+        kwargs,
+        function_name,
+        splits_stream_timeout,
+        resolves_timeouts_like_chat,
+        always_streams,
+    )
     ttft_timeout: Final = stream_ttft_timeout(kwargs, deployment_params)
     if kwargs.get("stream") and ttft_timeout is not None:
         kwargs["stream_ttft_timeout"] = ttft_timeout  # rebind-ok: the attempt's kwargs are shaped in place
@@ -945,6 +955,7 @@ def _set_timeouts(
     function_name: str | None,
     splits_stream_timeout: bool,
     resolves_timeouts_like_chat: bool,
+    always_streams: bool,
 ) -> None:
     if function_name == "_ageneric_api_call_with_fallbacks" and not resolves_timeouts_like_chat:
         from litellm.passthrough.timeout_utils import resolve_llm_passthrough_timeout
@@ -969,7 +980,9 @@ def _set_timeouts(
             router_timeout=router_timeout,
             router_stream_timeout=router_stream_timeout,  # pyright: ignore[reportArgumentType]  # a configured default, passed as the Python router passes it
         )
-        timeout_request: Final = {**kwargs, "stream": True} if requests_streamed_retrieval(kwargs) else dict(kwargs)
+        timeout_request: Final = (
+            {**kwargs, "stream": True} if always_streams or requests_streamed_retrieval(kwargs) else dict(kwargs)
+        )
         kwargs.update(
             CompletionTimeout.stream_request_kwargs(
                 passthrough_timeout(kwargs={**kwargs, "stream": False}), passthrough_timeout(kwargs=timeout_request)
@@ -981,7 +994,7 @@ def _set_timeouts(
         kwargs.update(
             CompletionTimeout.stream_request_kwargs(
                 non_stream_timeout(shaping, kwargs, deployment_params),
-                stream_timeout(shaping, kwargs, deployment_params) if kwargs.get("stream") else None,
+                stream_timeout(shaping, kwargs, deployment_params) if always_streams or kwargs.get("stream") else None,
             )
         )
     else:
@@ -1032,6 +1045,7 @@ def stamp_retry_skip_deployment_id(error: BaseException, kwargs: Mapping[str, ob
 NO_PARAMS: Final[Mapping[str, object]] = MappingProxyType({})
 
 __all__ = [
+    "GENERATE_CONTENT_STREAM_HANDLERS",
     "STREAM_TIMEOUT_AWARE_GENERIC_HANDLERS",
     "Shaping",
     "as_dict",
