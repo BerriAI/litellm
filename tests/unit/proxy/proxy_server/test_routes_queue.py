@@ -796,3 +796,48 @@ def test_the_queue_reports_its_queued_priority_over_a_callbacks_priority_tier_he
         queued: Final = client.post("/queue/chat/completions", json=request)
     assert (chat.status_code, queued.status_code) == (200, 200)
     assert (chat.headers.get("x-litellm-priority"), queued.headers.get("x-litellm-priority")) == ("premium", "2")
+
+
+USER_CONFIG_REPLY: Final = "answered by the caller's own deployment"
+
+
+def test_the_queue_routes_by_the_callers_user_config_like_chat_and_sends_it_to_no_provider(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _queue_router(monkeypatch, default_priority=0)
+    monkeypatch.setattr(proxy_server, "general_settings", {"allow_client_side_credentials": True})
+    logger: Final = _QueueRequestLogger()
+    for name in CALLBACK_LISTS:
+        monkeypatch.setattr(litellm, name, [logger] if name == "callbacks" else [])
+    callers_key: Final = "-".join(("callers", "own", "provider", "key"))
+    request: Final = {
+        "model": "gpt-4",
+        "messages": HI,
+        "user_config": {
+            "model_list": [
+                {
+                    "model_name": "gpt-4",
+                    "litellm_params": {
+                        "model": "openai/gpt-4o-mini",
+                        "api_key": callers_key,
+                        "mock_response": USER_CONFIG_REPLY,
+                    },
+                }
+            ]
+        },
+    }
+
+    def send(route: str) -> tuple[int, object, dict[str, object]]:
+        with auth_as():
+            response: Final = client.post(route, json=request)
+        return response.status_code, normalize(response.json()), logger.requests.get_nowait()
+
+    chat_status, chat_body, chat_call = send("/v1/chat/completions")
+    queue_status, queue_body, queue_call = send("/queue/chat/completions")
+
+    assert (queue_status, queue_body) == (chat_status, chat_body)
+    assert queue_body["choices"][0]["message"]["content"] == USER_CONFIG_REPLY
+    assert queue_call["model"] == chat_call["model"]
+    assert callers_key not in json.dumps(queue_call.get("optional_params"), default=str)
