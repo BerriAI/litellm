@@ -99,6 +99,8 @@ A new `N`, image size or resolution in an existing key shape parses with no Rust
 
 - A row whose token tiers price input bills the whole call from the tier
   - The flat text token prices the tiers replace are dropped, and `BilledPrices::for_prompt(0)` is the only reader of them, since Python picks no tier for an empty prompt
+  - A suffixed key inside a tier (`_priority`, `_flex`, `_batches`, a band) bills nothing and replaces nothing. While the first tier has no plain input price the flat input and cache prices stand in the first band, while it prices no output the standard flat output and reasoning stand, and when no tier has a plain input the whole flat row stands
+  - A row whose tiers build no prompt band (a `range` tier mixed with a `max_results_range` tier, or one tier carrying both) reads as flat
   - A tier's missing cache-read and cache-write rates are that tier's input rate, and its missing reasoning rate is that tier's output rate
   - A token tier starts where the one before it ends, so a ladder written `[0, 128000], [128001, ...]` bills the second tier from token 128001
 - Result tiers are left out, since the search calculator prices them

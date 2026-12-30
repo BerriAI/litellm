@@ -74,12 +74,12 @@ pub fn billed_prices(wire: &EntryWire) -> BilledPrices {
     if !wire.token_tiers_price_input() {
         return BilledPrices::Flat(empty_prompt);
     }
-    let Some(first_tier) = first_token_tier_billed(wire) else {
+    let Some(tiers) = token_tiers_billed(wire) else {
         return BilledPrices::Flat(empty_prompt);
     };
     let beside_tiers: Vec<FlatPrice> = flat
         .into_iter()
-        .filter(|flat| kept_beside_tiers(&flat.flat, &first_tier))
+        .filter(|flat| kept_beside_tiers(&flat.flat, &tiers))
         .collect();
     BilledPrices::Tiered {
         tiers: lower_prices(wire, &beside_tiers, Tiers::WholeCall).0,
@@ -119,35 +119,52 @@ impl EntryWire {
     }
 }
 
-/// The standard meters the first token tier bills, its missing cache and reasoning rates
-/// included, or `None` when no prompt tier can be read. `tier_price` refuses a suffixed key, so a
-/// tier whose only input price is `_priority`, `_flex` or `_batches` bills no input
-fn first_token_tier_billed(wire: &EntryWire) -> Option<Vec<Meter>> {
+/// The standard meters the token tiers bill, their missing cache and reasoning rates included.
+/// `tier_price` refuses a suffixed key, so a tier whose only input price is `_priority`, `_flex` or
+/// `_batches` bills no input
+struct TierBilled {
+    first_band: Vec<Meter>,
+    any_band: Vec<Meter>,
+}
+
+/// `None` when no prompt tier can be read
+fn token_tiers_billed(wire: &EntryWire) -> Option<TierBilled> {
     let mut ignored = Vec::new();
     let rungs = tier_rungs(wire, &mut ignored);
-    rungs
+    if !rungs
         .iter()
         .any(|rung| rung.basis == TierBasis::PromptTokens)
-        .then(|| {
-            with_tier_fallbacks(tier_rates(&rungs, &mut ignored))
-                .into_iter()
-                .filter(|sourced| sourced.price.when.band == Band::Base)
-                .map(|sourced| sourced.price.meter)
-                .collect()
-        })
+    {
+        return None;
+    }
+    let billed = with_tier_fallbacks(tier_rates(&rungs, &mut ignored));
+    Some(TierBilled {
+        first_band: billed
+            .iter()
+            .filter(|sourced| sourced.price.when.band == Band::Base)
+            .map(|sourced| sourced.price.meter.clone())
+            .collect(),
+        any_band: billed
+            .into_iter()
+            .map(|sourced| sourced.price.meter)
+            .collect(),
+    })
 }
 
 /// Whether a flat price bills beside the token tiers. A tier with a plain input price supplies the
 /// input and cache rates of its band and every band above it, and its output when it prices one.
 /// Below the first such tier Python billed from the flat prices, so while the first tier has no
 /// plain input the flat input and cache rates stand, in every service tier, and while it prices no
-/// output the standard flat output and the flat reasoning stand. A banded flat price, a long-lived
-/// or explicit cache price, and a service tier's flat output never bill beside tiers
-fn kept_beside_tiers(flat: &FlatKey, first_tier: &[Meter]) -> bool {
+/// output the standard flat output and the flat reasoning stand. When no tier has a plain input the
+/// whole row stands, a service tier's flat output and the long-lived and explicit cache prices
+/// included, since no tier band above could read them in its place. A banded flat price never
+/// bills beside tiers, except banded reasoning while no tier bills reasoning
+fn kept_beside_tiers(flat: &FlatKey, tiers: &TierBilled) -> bool {
     if matches!(flat.tier, Some(TierSuffix::Batches | TierSuffix::Decisions)) {
         return true;
     }
-    let first_tier_bills = |meter: &Meter| first_tier.contains(meter);
+    let first_tier_bills = |meter: &Meter| tiers.first_band.contains(meter);
+    let no_tier_bills_input = !tiers.any_band.contains(&TEXT_INPUT);
     match &flat.meter {
         Meter::Input(InputUnit::Token(TokenKind::Text))
         | Meter::CacheRead {
@@ -169,13 +186,16 @@ fn kept_beside_tiers(flat: &FlatKey, first_tier: &[Meter]) -> bool {
         | Meter::CacheWrite {
             kind: TokenKind::Text,
             ..
-        } => false,
+        } => flat.band == Band::Base && no_tier_bills_input && !first_tier_bills(&flat.meter),
         Meter::Output(OutputUnit::Token(TokenKind::Text)) => {
-            !flat.has_suffix() && !first_tier_bills(&flat.meter)
+            flat.band == Band::Base
+                && (flat.tier.is_none() || no_tier_bills_input)
+                && !first_tier_bills(&flat.meter)
         }
-        Meter::Output(OutputUnit::ReasoningToken) => {
-            flat.band == Band::Base && !first_tier_bills(&flat.meter)
+        Meter::Output(OutputUnit::ReasoningToken) if flat.band == Band::Base => {
+            !first_tier_bills(&flat.meter)
         }
+        Meter::Output(OutputUnit::ReasoningToken) => !tiers.any_band.contains(&flat.meter),
         _ => true,
     }
 }
@@ -1184,8 +1204,17 @@ mod tests {
     }
 
     fn quoted(billed: &BilledPrices, prompt_tokens: u64, meters: &[Meter]) -> Vec<Option<f64>> {
+        quoted_as(billed, prompt_tokens, ServiceTier::Standard, meters)
+    }
+
+    fn quoted_as(
+        billed: &BilledPrices,
+        prompt_tokens: u64,
+        tier: ServiceTier,
+        meters: &[Meter],
+    ) -> Vec<Option<f64>> {
         let call = CallContext {
-            tier: ServiceTier::Standard,
+            tier,
             channel: Channel::Online,
             residency: None,
             fedramp_endpoint: false,
@@ -1225,6 +1254,86 @@ mod tests {
                 &billed,
                 prompt_tokens,
                 &[TEXT_INPUT, TEXT_OUTPUT, CACHE_READ, CACHE_WRITE, REASONING]
+            ),
+            expected.map(Some)
+        );
+    }
+
+    #[rstest]
+    #[case::first_band(50, [8e-7, 5e-6, 5e-6])]
+    #[case::plain_input_band_without_output(150, [1e-6, 5e-6, 5e-6])]
+    #[case::band_with_output(250, [2e-6, 4e-6, 4e-6])]
+    fn a_band_whose_tier_prices_no_output_reads_the_flat_output_while_no_tier_below_prices_one(
+        #[case] prompt_tokens: u64,
+        #[case] expected: [f64; 3],
+    ) {
+        let billed = billed_wire(json!({
+            "input_cost_per_token": 8e-7,
+            "output_cost_per_token": 5e-6,
+            "tiered_pricing": [
+                {"range": [0, 100], "input_cost_per_token_priority": 1e-6},
+                {"range": [100, 200], "input_cost_per_token": 1e-6},
+                {"range": [200, 300], "input_cost_per_token": 2e-6, "output_cost_per_token": 4e-6}
+            ]
+        }));
+
+        assert_eq!(
+            quoted(
+                &billed,
+                prompt_tokens,
+                &[TEXT_INPUT, TEXT_OUTPUT, REASONING]
+            ),
+            expected.map(Some)
+        );
+    }
+
+    #[rstest]
+    #[case::below_the_band(1_000, 4e-6)]
+    #[case::above_the_band(300_000, 9e-6)]
+    fn banded_flat_reasoning_stands_while_no_tier_bills_reasoning(
+        #[case] prompt_tokens: u64,
+        #[case] expected: f64,
+    ) {
+        let billed = billed_wire(json!({
+            "input_cost_per_token": 9e-6,
+            "output_cost_per_token": 5e-6,
+            "output_cost_per_reasoning_token": 4e-6,
+            "output_cost_per_reasoning_token_above_200k_tokens": 9e-6,
+            "tiered_pricing": [{"range": [0, 1000000], "input_cost_per_token": 1e-6}]
+        }));
+
+        assert_eq!(
+            quoted(&billed, prompt_tokens, &[REASONING]),
+            [Some(expected)]
+        );
+    }
+
+    #[rstest]
+    #[case::standard(ServiceTier::Standard, [8e-7, 3.2e-6, 9e-6])]
+    #[case::priority(ServiceTier::Priority, [1.6e-6, 6.4e-6, 9e-6])]
+    fn tiers_without_a_plain_input_leave_every_flat_price_of_the_row(
+        #[case] tier: ServiceTier,
+        #[case] expected: [f64; 3],
+    ) {
+        let one_hour_write = Meter::CacheWrite {
+            kind: TokenKind::Text,
+            ttl: CacheTtl::OneHour,
+        };
+        let billed = billed_wire(json!({
+            "input_cost_per_token": 8e-7,
+            "input_cost_per_token_priority": 1.6e-6,
+            "output_cost_per_token": 3.2e-6,
+            "output_cost_per_token_priority": 6.4e-6,
+            "cache_creation_input_token_cost_above_1hr": 9e-6,
+            "tiered_pricing": [{"range": [0, 256000], "input_cost_per_token_priority": 1e-6}]
+        }));
+
+        assert_eq!(
+            quoted_as(
+                &billed,
+                1_000,
+                tier,
+                &[TEXT_INPUT, TEXT_OUTPUT, one_hour_write]
             ),
             expected.map(Some)
         );
