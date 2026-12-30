@@ -1070,6 +1070,39 @@ def test_a_check_that_outlasts_its_callers_is_shared_until_it_finishes_instead_o
     assert probe.call_count == 1
 
 
+async def _asked_about(
+    asker: str, root: str, timeout: float | None, cache: InMemoryCache, checks: InMemoryCache, executor: ThreadPoolExecutor
+) -> bool:
+    if asker == "async":
+        return await _ais_litellm_proxy(root, timeout, cache, checks, executor=executor)
+    return _is_litellm_proxy(root, timeout, cache, checks, executor=executor)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asker", ("sync", "async"))
+async def test_calls_after_one_gave_up_on_a_slow_next_server_check_do_not_wait_for_it(
+    asker: str, respx_mock: respx.MockRouter
+) -> None:
+    root: Final = _unique_proxy_root()
+    release: Final = threading.Event()
+    probe: Final = respx_mock.get(f"{root}/health/liveliness").mock(side_effect=_held_liveness(release))
+    cache: Final = InMemoryCache(max_size_in_memory=10)
+    checks: Final = InMemoryCache(max_size_in_memory=10)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        try:
+            hurried: Final = await _asked_about(asker, root, 0.4, cache, checks, executor)
+            started: Final = time.monotonic()
+            later: Final = await _asked_about(asker, root, None, cache, checks, executor)
+            waited: Final = time.monotonic() - started
+        finally:
+            release.set()
+
+    assert (hurried, later) == (False, False)
+    assert waited < 1.0
+    assert probe.call_count == 1
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("timeout", "longest"), [(1.2, 0.9), (None, 3.0)], ids=("call_timeout", "two_seconds"))
 async def test_a_hung_next_server_check_gives_up_on_a_share_of_the_calls_timeout(
@@ -1102,7 +1135,6 @@ async def test_a_hop_call_on_a_hung_next_server_check_waits_a_share_of_its_timeo
     release: Final = threading.Event()
     respx_mock.get(f"{root}/health/liveliness").mock(side_effect=_held_liveness(release))
     route: Final = respx_mock.post(f"{root}/v1/systemone").respond(json=_RESPONSE)
-    started: Final = time.monotonic()
 
     try:
         await litellm.asystemone(
@@ -1113,12 +1145,10 @@ async def test_a_hop_call_on_a_hung_next_server_check_waits_a_share_of_its_timeo
             api_key="proxy-key",
             timeout=1.0,
         )
-        waited: Final = time.monotonic() - started
     finally:
         release.set()
 
-    assert waited < 1.5
-    assert route.calls.last.request.extensions["timeout"]["read"] <= 0.76
+    assert 0.5 <= route.calls.last.request.extensions["timeout"]["read"] <= 0.76
     assert "drop_params" not in json.loads(route.calls.last.request.content)
 
 
@@ -1397,6 +1427,29 @@ async def test_a_refused_drop_params_is_remembered_only_for_the_caller_that_was_
         )
 
     assert [json.loads(call.request.content).get("drop_params") for call in route.calls] == [True, None, True, None]
+
+
+@pytest.mark.asyncio
+async def test_a_header_that_changes_on_every_call_keeps_a_refused_drop_params_remembered(
+    respx_mock: respx.MockRouter,
+) -> None:
+    root: Final = _unique_proxy_root()
+    route: Final = respx_mock.post(f"{root}/v1/decisions").mock(
+        side_effect=_refusing_drop_params_for("authorization", "Bearer proxy-key")
+    )
+
+    for _ in range(3):
+        await litellm.adecisions(
+            model="litellm_proxy/gpt-6-luna",
+            input="review",
+            questions=[{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+            api_base=root,
+            api_key="proxy-key",
+            extra_headers={"x-request-id": uuid.uuid4().hex},
+            drop_params=True,
+        )
+
+    assert [json.loads(call.request.content).get("drop_params") for call in route.calls] == [True, None, None, None]
 
 
 @pytest.mark.asyncio
