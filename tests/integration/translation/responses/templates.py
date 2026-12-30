@@ -152,6 +152,20 @@ RESPONSES_RESPONSE: Final[Mapping[str, JsonValue]] = {
                     "annotations": [],
                 }
             ],
+            "summary": [
+                {
+                    "type": "summary_text",
+                    "text": "The user wants the validation file read first, but since the test "
+                    "reads are independent, I can just include both in the same batch "
+                    "since it's effectively still prioritizing validation.\n"
+                    "\n"
+                    "I'll check `shop/validation.py` to see how `validate_quantity` "
+                    "handles zero, negative, and non-integer values, and read "
+                    "`tests/test_validation.py` alongside it to confirm the expected "
+                    "behavior.\n"
+                    "\n",
+                }
+            ],
             "phase": None,
             "encrypted_content": json.dumps(
                 [

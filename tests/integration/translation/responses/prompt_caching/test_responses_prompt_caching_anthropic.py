@@ -113,6 +113,19 @@ CLAUDE_SONNET_5_5_CACHE_HIT_TEST_CASE: Final = replace(
                         "annotations": [],
                     }
                 ],
+                "summary": [
+                    {
+                        "type": "summary_text",
+                        "text": "Since the files are independent, I can just read both in the same "
+                        "call, listing validation first to honor the user's stated order.\n"
+                        "\n"
+                        "I'll check `shop/validation.py` to see how `validate_quantity` "
+                        "handles zero, negative, and non-integer values, and also read "
+                        "`tests/test_validation.py` to confirm the expected behavior for "
+                        "zero.\n"
+                        "\n",
+                    }
+                ],
                 "phase": None,
                 "encrypted_content": json.dumps(
                     [

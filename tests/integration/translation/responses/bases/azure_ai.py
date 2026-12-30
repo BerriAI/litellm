@@ -682,6 +682,13 @@ CLAUDE_HAIKU_5_5_TEST_CASE: Final = TranslationTestCase(
                         "annotations": [],
                     }
                 ],
+                "summary": [
+                    {
+                        "type": "summary_text",
+                        "text": "I need to look at shop/validation.py to understand its contents, so I'll read "
+                        "through the first chunk of the file.\n\n",
+                    }
+                ],
                 "phase": None,
                 "encrypted_content": json.dumps(
                     [

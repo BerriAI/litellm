@@ -442,6 +442,13 @@ CLAUDE_HAIKU_5_5_TEST_CASE: Final = TranslationTestCase(
                         "annotations": [],
                     },
                 ],
+                "summary": [
+                    {
+                        "type": "summary_text",
+                        "text": "I need to check shop/validation.py to answer this, so I'll read the first chunk of "
+                        "lines to see its contents before responding.\n\n",
+                    }
+                ],
                 "phase": None,
                 "encrypted_content": json.dumps(
                     [
@@ -612,6 +619,16 @@ CLAUDE_SONNET_5_5_TEST_CASE: Final = TranslationTestCase(
                         "annotations": [],
                     },
                 ],
+                "summary": [
+                    {
+                        "type": "summary_text",
+                        "text": "The user asked to read validation first, though both files could technically be "
+                        "read independently. I'll follow their sequencing and read the validation file "
+                        "first.\n\nNow checking shop/validation.py to see how validate_quantity handles "
+                        "zero, negative, and non-integer inputs, starting with imports and helper functions "
+                        "near the top.\n\n",
+                    }
+                ],
                 "phase": None,
                 "encrypted_content": json.dumps(
                     [
@@ -772,6 +789,15 @@ CLAUDE_OPUS_5_5_TEST_CASE: Final = TranslationTestCase(
                         "with any related imports or constants.\n\n",
                         "annotations": [],
                     },
+                ],
+                "summary": [
+                    {
+                        "type": "summary_text",
+                        "text": "Since the user asked for the validation file first, I'll read shop/validation.py "
+                        "around line 18 before looking at the test file.\n\nI'll check "
+                        "`shop/validation.py`, reading lines 1–50 to see `validate_quantity` along "
+                        "with any related imports or constants.\n\n",
+                    }
                 ],
                 "phase": None,
                 "encrypted_content": json.dumps(
@@ -953,6 +979,13 @@ CLAUDE_FABLE_5_1_TEST_CASE: Final = TranslationTestCase(
                         "I'll respect that order: read validation.py now, then the test file next.\n\n",
                         "annotations": [],
                     },
+                ],
+                "summary": [
+                    {
+                        "type": "summary_text",
+                        "text": "The user wants validation read first even though the files are independent, so "
+                        "I'll respect that order: read validation.py now, then the test file next.\n\n",
+                    }
                 ],
                 "phase": None,
                 "encrypted_content": json.dumps(

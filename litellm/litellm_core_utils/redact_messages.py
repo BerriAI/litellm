@@ -95,6 +95,10 @@ class _HasInput(Protocol):
     input: str
 
 
+class _HasSummary(Protocol):
+    summary: object
+
+
 class _HasAction(Protocol):
     action: object
 
@@ -797,6 +801,14 @@ def _redact_field_when_present(item: object, field: str) -> None:
         setattr(item, field, REDACTED_BY_LITELLM)
 
 
+def _redacted_summary_part(part: object) -> object:
+    mapping: Final = _as_mapping(part)
+    if mapping is None:
+        _redact_field_when_present(part, "text")
+        return part
+    return {**mapping, "text": REDACTED_BY_LITELLM} if mapping.get("text") is not None else part
+
+
 def _drop_field_when_present(item: object, field: str) -> None:
     if getattr(item, field, None) is not None:
         setattr(item, field, None)
@@ -960,9 +972,12 @@ def _redact_responses_api_output(output_items: Iterable[object]) -> None:
             _drop_field_when_present(content_part, "logprobs")
             _empty_list_field_when_present(content_part, "annotations")
 
-        if output_type == "reasoning":
-            for summary_item in stream_item_items(output_item, "summary"):
-                _redact_field_when_present(summary_item, "text")
+        if (
+            output_type == "reasoning"
+            and has_attributes(output_item, _HasSummary, "summary")
+            and isinstance(output_item.summary, list)
+        ):
+            output_item.summary = [_redacted_summary_part(part) for part in stream_item_items(output_item, "summary")]
 
         if output_type == "compaction" and has_attributes(output_item, _HasEncryptedContent, "encrypted_content"):
             output_item.encrypted_content = REDACTED_BY_LITELLM

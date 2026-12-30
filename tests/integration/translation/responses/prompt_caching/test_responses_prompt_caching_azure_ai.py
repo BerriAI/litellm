@@ -71,6 +71,13 @@ CLAUDE_HAIKU_5_5_CACHE_HIT_TEST_CASE: Final = replace(
                         "annotations": [],
                     },
                 ],
+                "summary": [
+                    {
+                        "type": "summary_text",
+                        "text": "I'll read shop/validation.py to check its contents, starting with the first 60 lines "
+                        "or so since I don't know the file's full length yet.\n\n",
+                    }
+                ],
                 "phase": None,
                 "encrypted_content": json.dumps(
                     [
