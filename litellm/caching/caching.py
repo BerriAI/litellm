@@ -16,6 +16,7 @@ import time
 import traceback
 from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
@@ -41,7 +42,7 @@ from litellm.constants import (
     SEMANTIC_CACHE_POLICY_KEY,
 )
 from litellm.integrations.otel.runtime import phase_span
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes, require_attributes
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes, require_attributes
 from litellm.litellm_core_utils.hidden_params import recorded_model_prefix
 from litellm.litellm_core_utils.model_param_helper import (
     ModelParamHelper,
@@ -55,6 +56,7 @@ from litellm.types.caching import CallerMessageCount
 from litellm.types.litellm_params import prompt_management_applied
 from litellm.types.semantic_cache import response_cache_policy_ttl, semantic_cache_policy
 from litellm.types.utils import (
+    Embedding,
     EmbeddingResponse,
     ModelResponse,
     RebuiltStreamLogprobs,
@@ -132,12 +134,29 @@ def _embedding_item(response: _SupportsEmbeddingData, index: int) -> object:
 
 
 def _embedding_fields(embedding_response: object) -> _SupportsFieldLookup:
+    if isinstance(embedding_response, Embedding):
+        return embedding_response
     mapping: Final = as_str_mapping(embedding_response)
     if mapping is not None and isinstance(embedding_response, dict):
         return mapping
     if has_attributes(embedding_response, _SupportsModelDump, "model_dump"):
         return require_attributes(embedding_response.model_dump(), _SupportsFieldLookup, "get")
     return vars(embedding_response)
+
+
+def _embedding_cache_row(row: object) -> Mapping[str, object]:
+    fields: Final = _embedding_fields(row)
+    vector: Final = fields.get("embedding")
+    values: Final = as_object_list(vector)
+    return {
+        "embedding": list(values) if values is not None else vector,
+        "index": fields.get("index"),
+        "object": fields.get("object"),
+    }
+
+
+def _embedding_cache_rows(response: _SupportsEmbeddingData) -> Sequence[Mapping[str, object]]:
+    return [_embedding_cache_row(row) for row in response.data]
 
 
 def _extra_body_mapping(raw_extra_body: object) -> Mapping[str, object] | None:
@@ -1548,15 +1567,37 @@ class Cache:
         )
         return preset_cache_key, cached_data, kwargs
 
+    @contextmanager
+    def _handle_embedding_cache_errors(self) -> Generator[None]:
+        try:
+            yield
+        except Exception as e:
+            self._log_add_cache_failure(e)
+
+    def prepare_embedding_cache_write(
+        self, result: EmbeddingResponse, request: Mapping[str, object], dynamic_cache_object: BaseCache | None = None
+    ) -> Callable[[], Awaitable[None]] | None:
+        """Detach the caller's inputs and vectors before scheduling the background write."""
+        with self._handle_embedding_cache_errors():
+            kwargs: Final = {**request, "input": deepcopy(request["input"])}
+            snapshot: Final = result.model_copy(update={"data": _embedding_cache_rows(result)})
+            return partial(self._write_embedding_cache_pipeline, snapshot, kwargs, dynamic_cache_object)
+        return None
+
     async def async_add_cache_pipeline(
         self, result: EmbeddingResponse, dynamic_cache_object: BaseCache | None = None, **kwargs: object
-    ):
-        """
-        Async implementation of add_cache for Embedding calls
+    ) -> None:
+        write: Final = self.prepare_embedding_cache_write(result, kwargs, dynamic_cache_object)
+        if write is not None:
+            await write()
 
-        Does a bulk write, to prevent using too many clients
-        """
-        try:
+    async def _write_embedding_cache_pipeline(
+        self,
+        result: EmbeddingResponse,
+        kwargs: dict[str, object],  # mutable-ok: per-input writes set the TTL and cache key on this private copy
+        dynamic_cache_object: BaseCache | None,
+    ) -> None:
+        with self._handle_embedding_cache_errors():
             if self.should_use_cache(**kwargs) is not True:
                 return
 
@@ -1593,8 +1634,6 @@ class Cache:
                     await dynamic_cache_object.async_set_cache_pipeline(cache_list=cache_list, **kwargs)
                 else:
                     await self.cache.async_set_cache_pipeline(cache_list=cache_list, **kwargs)
-        except Exception as e:
-            self._log_add_cache_failure(e)
 
     def should_use_cache(self, **kwargs: object) -> bool:
         """
