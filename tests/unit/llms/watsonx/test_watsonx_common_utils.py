@@ -912,3 +912,48 @@ def test_a_url_only_caller_block_still_cools_down_a_deployment_whose_own_token_i
         router.embedding(model="wx", input="hi", watsonx_credentials={"url": "https://wx.example"})
 
     assert served.call_count == calls_before
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("route", ("chat", "embedding", "rerank"))
+@pytest.mark.parametrize(
+    ("deployment_params", "caller_params"),
+    (
+        (
+            {"watsonx_credentials": {"url": "https://wx.example", "token": "deploy-token"}},
+            {"api_base": "https://caller.example", "watsonx_credentials": {}},
+        ),
+        (
+            {"wx_credentials": {"url": "https://wx.example", "zen_api_key": "deploy-zen"}},
+            {"api_base": "https://caller.example", "wx_credentials": {"token": ""}},
+        ),
+        (
+            {"watsonx_credentials": {"url": "https://wx.example", "apikey": "deploy-apikey"}},
+            {"base_url": "https://caller.example", "watsonx_credentials": {}},
+        ),
+        (
+            {"litellm_credential_name": "wx-stored-credentials"},
+            {"api_base": "https://caller.example", "watsonx_credentials": {}},
+        ),
+    ),
+    ids=(
+        "empty caller block and api_base beside a deployment token block",
+        "caller block with an empty token and api_base beside a deployment zen key block",
+        "empty caller block and base_url beside a deployment api key block",
+        "empty caller block and api_base beside a stored token block",
+    ),
+)
+def test_a_caller_block_without_a_key_cannot_take_the_deployments_block_credential_to_another_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    route: str,
+    deployment_params: dict[str, object],
+    caller_params: dict[str, object],
+):
+    routes: Final = _router_with_stored_credentials(monkeypatch, respx_mock)
+    monkeypatch.setenv("WATSONX_TOKEN", "host-token")
+
+    with pytest.raises(litellm.BadRequestError, match="must come with the call's own api_key, token, or zen_api_key"):
+        _call_through_router(route, deployment_params, caller_params)
+
+    assert routes["caller.example"].call_count == 0

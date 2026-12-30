@@ -491,14 +491,15 @@ def watsonx_endpoint_refusal(
             llm_provider=LlmProviders.WATSONX.value,
             model=None,
         )
-    if any(
-        _names_other_watsonx_endpoint(litellm_params, own, key, endpoint)
-        for key, endpoint in _block_endpoints(request_kwargs)
-    ):
+    lifts_block_credential: Final = _sends_block_without_secret(request_kwargs) and any(
+        credentials_param_carries_secret(fields) for fields in blocks
+    )
+    requested: Final = _any_endpoints(request_kwargs) if lifts_block_credential else _block_endpoints(request_kwargs)
+    if any(_names_other_watsonx_endpoint(litellm_params, own, key, endpoint) for key, endpoint in requested):
         return BadRequestError(
             message=(
-                "A watsonx_credentials url other than the deployment's own must come with the call's own api_key, "
-                "token, or zen_api_key in the same request."
+                "This watsonx call sends a watsonx_credentials block with no key of its own and names an endpoint "
+                "other than the deployment's own, so it must come with the call's own api_key, token, or zen_api_key."
             ),
             llm_provider=LlmProviders.WATSONX.value,
             model=None,
