@@ -1203,3 +1203,45 @@ async def test_generate_content_through_the_proxy_sends_a_setting_a_pre_call_hoo
     )
 
     assert body["chat_template_kwargs"] == {"enable_thinking": True}
+
+
+_HOOK_GEMINI_NAMED_PARAMS: Final = {"labels": {"team": "hook"}, "output_config": {"effort": "high"}}
+_CALLER_GEMINI_NAMED_PARAMS: Final = {
+    "labels": {"team": "caller"},
+    "output_config": {"effort": "medium"},
+    "cache_control": {"type": "ephemeral", "ttl": "5m"},
+}
+
+
+@pytest.mark.parametrize(
+    "deployment_params", [_GEMINI_NAMED_DEPLOYMENT_PARAMS, {}], ids=["deployment-sets-them", "deployment-leaves-them"]
+)
+@pytest.mark.parametrize(
+    "caller_params", [{}, _CALLER_GEMINI_NAMED_PARAMS], ids=["caller-leaves-them", "caller-sends-others"]
+)
+@pytest.mark.asyncio
+async def test_generate_content_through_the_proxy_sends_settings_named_like_gemini_fields_a_pre_call_hook_sets(
+    _httpx_transport: None, deployment_params: Mapping[str, object], caller_params: Mapping[str, object]
+):
+    body: Final = await _upstream_body_after_hooks(
+        _routed_to_upstream(deployment_params), caller_params, _HOOK_GEMINI_NAMED_PARAMS
+    )
+
+    assert {key: body.get(key) for key in _HOOK_GEMINI_NAMED_PARAMS} == _HOOK_GEMINI_NAMED_PARAMS
+
+
+@pytest.mark.parametrize(
+    "deployment_params", [_GEMINI_NAMED_DEPLOYMENT_PARAMS, {}], ids=["deployment-sets-them", "deployment-leaves-them"]
+)
+@pytest.mark.asyncio
+async def test_generate_content_through_the_proxy_sends_only_the_deployment_settings_named_like_gemini_fields(
+    _httpx_transport: None, deployment_params: Mapping[str, object]
+):
+    body: Final = await _upstream_body_after_hooks(
+        _routed_to_upstream(deployment_params), _CALLER_GEMINI_NAMED_PARAMS, {"min_p": 0.2}
+    )
+
+    assert {key: body.get(key) for key in _GEMINI_NAMED_DEPLOYMENT_PARAMS} == {
+        key: deployment_params.get(key) for key in _GEMINI_NAMED_DEPLOYMENT_PARAMS
+    }
+    assert body["min_p"] == 0.2

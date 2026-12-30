@@ -90,12 +90,17 @@ def _field_names(value: object) -> frozenset[str] | None:
         return None
 
 
+def _recorded_caller_set_names(extra_kwargs: Mapping[str, object]) -> frozenset[str] | None:
+    proxy_request: Final = object_mapping(extra_kwargs.get("proxy_server_request"))
+    return _field_names(proxy_request.get(CALLER_SET_PARAM_NAMES_KEY)) if proxy_request is not None else None
+
+
 def _caller_request_fields(extra_kwargs: Mapping[str, object]) -> Mapping[str, object]:
     proxy_request: Final = object_mapping(extra_kwargs.get("proxy_server_request"))
     body: Final = object_mapping(proxy_request.get("body")) if proxy_request is not None else None
-    if proxy_request is None or body is None:
+    if body is None:
         return {}
-    caller_set: Final = _field_names(proxy_request.get(CALLER_SET_PARAM_NAMES_KEY))
+    caller_set: Final = _recorded_caller_set_names(extra_kwargs)
     if caller_set is None:
         return body
     return {key: value for key, value in body.items() if key in caller_set}
@@ -125,12 +130,19 @@ def _provider_specific_params(
         _GENERATE_CONTENT_ONLY_KWARGS - _GENERATE_CONTENT_REQUEST_SHAPE_KWARGS - never_forwarded
     )
     deployment: Final = _deployment_provider_params(extra_kwargs)
-    forwarded: Final = _params_the_caller_did_not_set(
-        get_non_default_completion_params(extra_kwargs), _caller_request_fields(extra_kwargs), deployment
+    forwarded: Final = dict(
+        _params_the_caller_did_not_set(
+            get_non_default_completion_params(extra_kwargs), _caller_request_fields(extra_kwargs), deployment
+        )
     )
-    from_request: Final = {key: value for key, value in forwarded if key not in kept_out_of_the_request}
+    from_request: Final = {key: value for key, value in forwarded.items() if key not in kept_out_of_the_request}
     from_deployment: Final = {key: value for key, value in deployment.items() if key in gemini_named_provider_params}
-    return {**from_request, **from_deployment}
+    gemini_named_from_request: Final = (
+        {key: value for key, value in forwarded.items() if key in gemini_named_provider_params}
+        if _recorded_caller_set_names(extra_kwargs) is not None
+        else {}
+    )
+    return {**from_request, **from_deployment, **gemini_named_from_request}
 
 
 def _parent_logging_controls(
@@ -197,7 +209,12 @@ class GenerateContentToCompletionHandler:
             **(extra_kwargs or {}),
         )
 
-        completion_kwargs: Final = dict[str, object](completion_request)
+        completion_kwargs: Final = dict[str, object](
+            {
+                **completion_request,
+                **(_provider_specific_params(extra_kwargs, completion_request) if extra_kwargs is not None else {}),
+            }
+        )
 
         # Forward extra_kwargs that should be passed to completion call
         if extra_kwargs is not None:
@@ -211,7 +228,6 @@ class GenerateContentToCompletionHandler:
                 completion_kwargs["proxy_server_request"] = extra_kwargs["proxy_server_request"]
             if "litellm_metadata" in extra_kwargs:
                 completion_kwargs["litellm_metadata"] = extra_kwargs["litellm_metadata"]
-            completion_kwargs.update(_provider_specific_params(extra_kwargs, completion_request))
             # The inner completion call is the one the response cache serves, so it keeps the caller's
             # cache controls, such as the namespace that keeps one tenant's replies from another's
             completion_kwargs.update(
