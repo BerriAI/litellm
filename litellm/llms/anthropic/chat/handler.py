@@ -30,7 +30,7 @@ from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_mapping
 from litellm.exceptions import Timeout, with_provider_reply
-from litellm.litellm_core_utils.core_helpers import map_finish_reason
+from litellm.litellm_core_utils.core_helpers import bills_provider_reported_cost, map_finish_reason
 from litellm.litellm_core_utils.hidden_params import set_hidden_params
 from litellm.litellm_core_utils.json_fragment_accumulator import JSONFragmentAccumulator
 from litellm.litellm_core_utils.prompt_templates.common_utils import FORWARDED_TEXT_OFFSETS_KEY
@@ -266,6 +266,7 @@ async def make_call(
     speed: str | None = None,
     tool_name_reverse_map: dict[str, str] | None = None,
     response_format_schema: ResponseFormatSchema | None = None,
+    bill_provider_reported_cost: bool = False,
 ) -> tuple["ModelResponseIterator", httpx.Headers]:
     if client is None:
         client = litellm.module_level_aclient
@@ -307,6 +308,7 @@ async def make_call(
         tool_name_reverse_map=tool_name_reverse_map,
         response_format_schema=response_format_schema,
         response=response,
+        bill_provider_reported_cost=bill_provider_reported_cost,
     )
 
     # LOGGING
@@ -333,6 +335,7 @@ def make_sync_call(
     speed: str | None = None,
     tool_name_reverse_map: dict[str, str] | None = None,
     response_format_schema: ResponseFormatSchema | None = None,
+    bill_provider_reported_cost: bool = False,
 ) -> tuple["ModelResponseIterator", httpx.Headers]:
     if client is None:
         client = litellm.module_level_client  # re-use a module level client
@@ -386,6 +389,7 @@ def make_sync_call(
         tool_name_reverse_map=tool_name_reverse_map,
         response_format_schema=response_format_schema,
         response=response,
+        bill_provider_reported_cost=bill_provider_reported_cost,
     )
 
     # LOGGING
@@ -735,6 +739,7 @@ class AnthropicChatCompletion(BaseLLM):
         from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 
         data["stream"] = True
+        deployment_params: Final[object] = litellm_params
 
         completion_stream, headers = await make_call(
             client=client,
@@ -753,6 +758,7 @@ class AnthropicChatCompletion(BaseLLM):
             response_format_schema=(
                 JsonModeRequest.model_validate(optional_params).tool_schema() if json_mode and optional_params else None
             ),
+            bill_provider_reported_cost=bills_provider_reported_cost(deployment_params),
         )
         streamwrapper: Final = CustomStreamWrapper(
             completion_stream=completion_stream,
@@ -1056,6 +1062,9 @@ class AnthropicChatCompletion(BaseLLM):
                     response_format_schema=(
                         JsonModeRequest.model_validate(optional_params).tool_schema() if json_mode else None
                     ),
+                    bill_provider_reported_cost=bills_provider_reported_cost(
+                        _STR_KEYED_MAPPING.validate_python(litellm_params)
+                    ),
                 )
                 return CustomStreamWrapper(
                     completion_stream=completion_stream,
@@ -1144,8 +1153,10 @@ class ModelResponseIterator:
         tool_name_reverse_map: dict[str, str] | None = None,
         response_format_schema: ResponseFormatSchema | None = None,
         response: httpx.Response | None = None,
+        bill_provider_reported_cost: bool = False,
     ):
         self.streaming_response = streaming_response
+        self.bill_provider_reported_cost: Final = bill_provider_reported_cost
         self.response_iterator = self.streaming_response
         self.sync_stream = sync_stream
         self._response = response
@@ -1253,6 +1264,7 @@ class ModelResponseIterator:
             usage_object=self._cumulative_usage,
             reasoning_content=reasoning_content,
             speed=self.speed,
+            bill_provider_reported_cost=self.bill_provider_reported_cost,
         )
         reported_speed: Final = self._cumulative_usage.get("speed")
         if isinstance(reported_speed, str):

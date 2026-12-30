@@ -303,10 +303,11 @@ fn sets_prices(fields: &Map<String, Value>, wire: &EntryWire) -> bool {
 }
 
 /// What a call to `deployment` is priced with. `None`, so the call goes unpriced, for one Python
-/// prices another way: custom pricing in its params or `model_info`, a `pricing_provider`, or a
-/// Bedrock `model_id`. A Vertex AI deployment prices in the location the call is sent to, and a
-/// Bedrock Mantle one in its Mantle region, as Python's `resolve_vertex_location_for_cost` and
-/// `_resolve_mantle_region_for_cost` resolve them, with `env_lookup` as the environment.
+/// prices another way: custom pricing in its params or `model_info`, a deployment that bills its
+/// provider's reported cost, a `pricing_provider`, or a Bedrock `model_id`. A Vertex AI
+/// deployment prices in the location the call is sent to, and a Bedrock Mantle one in its Mantle
+/// region, as Python's `resolve_vertex_location_for_cost` and `_resolve_mantle_region_for_cost`
+/// resolve them, with `env_lookup` as the environment.
 pub(crate) fn identity(
     deployment: &Deployment,
     catalog: &Catalog,
@@ -321,7 +322,11 @@ pub(crate) fn identity(
         &EntryWire::read(&deployment.raw_params),
     ) || sets_prices(model_info, &model_info_prices)
         || model_info_prices.off_peak.is_some();
-    if custom || set(params.extra.get("model_id")) || set(model_info.get("pricing_provider")) {
+    if custom
+        || params.bill_provider_reported_cost == Some(true)
+        || set(params.extra.get("model_id"))
+        || set(model_info.get("pricing_provider"))
+    {
         return None;
     }
     let regional = regional(deployment);
@@ -721,6 +726,8 @@ mod tests {
     #[case::a_custom_pricing_key_left_unset(json!({"input_cost_per_token": null}), json!({}), Some(None))]
     #[case::a_pricing_provider(json!({}), json!({"pricing_provider": "anthropic"}), None)]
     #[case::an_invoked_bedrock_model_id(json!({"model_id": "arn:aws:bedrock:model"}), json!({}), None)]
+    #[case::billing_its_providers_reported_cost(json!({"bill_provider_reported_cost": true}), json!({}), None)]
+    #[case::not_billing_its_providers_reported_cost(json!({"bill_provider_reported_cost": false}), json!({}), Some(None))]
     fn a_deployment_is_priced_unless_python_prices_it_another_way(
         #[case] params: Value,
         #[case] model_info: Value,

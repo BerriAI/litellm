@@ -6,6 +6,7 @@ import httpx
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.litellm_core_utils.core_helpers import bills_provider_reported_cost
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator as AnthropicModelResponseIterator
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig, JsonModeRequest, request_extra_body
@@ -79,7 +80,12 @@ class _OpenCodeReportedCostMixin:
         )
         priced: Final = TypeAdapter(ModelResponse).validate_python(response)
         raw_body: Final = TypeAdapter(dict[str, object]).validate_json(raw_response.content)
-        attach_opencode_reported_cost(priced, raw_body.get(self.usage_key), provider=self.custom_llm_provider)
+        attach_opencode_reported_cost(
+            priced,
+            raw_body.get(self.usage_key),
+            provider=self.custom_llm_provider,
+            bill_provider_reported_cost=bills_provider_reported_cost(litellm_params),
+        )
         return priced
 
 
@@ -335,6 +341,7 @@ class OpenCodeMessagesChatConfig(_OpenCodeReportedCostMixin, AnthropicConfig):
             sync_stream=sync_stream,
             json_mode=json_mode,
             response_format_schema=JsonModeRequest.model_validate(optional_params).tool_schema() if json_mode else None,
+            bill_provider_reported_cost=bills_provider_reported_cost(getattr(logging_obj, "litellm_params", None)),
         )
         return iter(iterator) if sync_stream else iterator
 

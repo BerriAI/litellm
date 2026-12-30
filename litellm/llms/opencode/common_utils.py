@@ -116,14 +116,19 @@ def opencode_billing_fields(usage_metadata: object) -> Mapping[str, object]:
     return MappingProxyType(billing)
 
 
-def opencode_reported_cost(usage: object, provider: str = OPENCODE_PROVIDER) -> float | None:
-    return provider_reported_usage_cost(usage, provider)
+def opencode_reported_cost(
+    usage: object, provider: str = OPENCODE_PROVIDER, bill_provider_reported_cost: bool = False
+) -> float | None:
+    return provider_reported_usage_cost(usage, provider, bill_provider_reported_cost)
 
 
 def attach_opencode_reported_cost(
-    response: ModelResponse | ResponsesAPIResponse, usage: object, provider: str = OPENCODE_PROVIDER
+    response: ModelResponse | ResponsesAPIResponse,
+    usage: object,
+    provider: str = OPENCODE_PROVIDER,
+    bill_provider_reported_cost: bool = False,
 ) -> None:
-    set_response_cost_in_hidden_params(response, opencode_reported_cost(usage, provider))
+    set_response_cost_in_hidden_params(response, opencode_reported_cost(usage, provider, bill_provider_reported_cost))
 
 
 def go_api_base(api_base: str | None, model: str = "") -> str:

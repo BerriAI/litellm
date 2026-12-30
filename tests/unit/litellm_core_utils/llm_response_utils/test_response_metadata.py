@@ -849,3 +849,48 @@ async def test_bedrock_reported_api_base_names_the_host_called(
     )
 
     assert response._hidden_params["api_base"] == expected_api_base
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reported_cost", ("0", "0.25"), ids=("zero", "positive"))
+async def test_an_opted_in_responses_call_carries_the_reported_cost_header_in_usage_cost(
+    monkeypatch: pytest.MonkeyPatch, reported_cost: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    body: Final = {
+        "id": "resp_reported",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "model": "gpt-4o-mini",
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_reported",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+            }
+        ],
+        "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+    }
+    upstream: Final = AsyncHTTPHandler(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200, json=body, headers={"x-litellm-response-cost": reported_cost}, request=request
+            )
+        )
+    )
+
+    response: Final = await litellm.aresponses(
+        model="openai/gpt-4o-mini",
+        api_base="http://reported-cost.test/v1",
+        api_key="test-key",
+        input="hi",
+        client=upstream,
+        input_cost_per_token=1e-06,
+        output_cost_per_token=1e-05,
+        bill_provider_reported_cost=True,
+    )
+
+    assert response.usage.cost == pytest.approx(float(reported_cost)), response.usage

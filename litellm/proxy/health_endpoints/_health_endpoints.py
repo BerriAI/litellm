@@ -32,6 +32,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     clientside_credential_keys,
     is_blank_credential,
 )
+from litellm.litellm_core_utils.core_helpers import BILL_PROVIDER_REPORTED_COST
 from litellm.litellm_core_utils.custom_logger_registry import CustomLoggerRegistry
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -175,6 +176,7 @@ _BANNED_CONNECTION_PARAMS: Final[tuple[str, ...]] = tuple(
     if param not in VERTEX_TARGET_PARAMS
     and param not in AWS_CREDENTIAL_AND_REGION_PARAMS
     and param not in CustomPricingLiteLLMParams.model_fields
+    and param != BILL_PROVIDER_REPORTED_COST
     and param != STORED_CREDENTIAL_PARAM
 )
 

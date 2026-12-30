@@ -265,11 +265,13 @@ def update_logging(
     litellm_params: dict[str, object],
     custom_llm_provider: str,
 ) -> None:
+    from litellm.litellm_core_utils.core_helpers import BILL_PROVIDER_REPORTED_COST, reported_cost_setting
+
     logger.update_from_kwargs(
         kwargs=kwargs,
         model=model,
         optional_params=optional_params,
-        litellm_params=litellm_params,
+        litellm_params={**litellm_params, **reported_cost_setting(kwargs.get(BILL_PROVIDER_REPORTED_COST))},
         custom_llm_provider=custom_llm_provider,
     )
 

@@ -2,12 +2,14 @@
 Test suite for XAI cost calculation functionality.
 """
 
+import datetime
 import math
 import os
 
 import pytest
 
 import litellm
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.cost.shared.tool_call_cost_tracking import (
     StandardBuiltInToolCostTracking,
 )
@@ -213,6 +215,37 @@ class TestXAICostCalculator:
         )
 
         assert math.isclose(billed, expected, rel_tol=1e-10)
+
+    def test_a_deployment_billing_the_reported_cost_bills_it_over_its_own_prices(self):
+        logging_obj = Logging(
+            model="xai/grok-4-latest",
+            messages=[{"role": "user", "content": "x"}],
+            stream=False,
+            call_type="completion",
+            start_time=datetime.datetime(2026, 1, 1),
+            litellm_call_id="xai-bills-reported-cost",
+            function_id="xai-bills-reported-cost",
+        )
+        logging_obj.update_environment_variables(
+            litellm_params={"bill_provider_reported_cost": True}, optional_params={}
+        )
+        response = ModelResponse(
+            id="chatcmpl-xai",
+            model="grok-4-latest",
+            choices=[Choices(index=0, message=Message(role="assistant", content="x"), finish_reason="stop")],
+            usage=Usage(prompt_tokens=198, completion_tokens=353, total_tokens=551, cost=0.0009956),
+        )
+
+        billed = litellm.completion_cost(
+            completion_response=response,
+            model="xai/grok-4-latest",
+            custom_llm_provider="xai",
+            custom_cost_per_token={"input_cost_per_token": 0.001, "output_cost_per_token": 0.001},
+            custom_pricing=True,
+            litellm_logging_obj=logging_obj,
+        )
+
+        assert math.isclose(billed, 0.0009956, rel_tol=1e-10)
 
 
 class TestXAIWebSearchCostHelpers:

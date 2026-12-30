@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING, ClassVar, Final
 
 import httpx
 
+from litellm.litellm_core_utils.core_helpers import bills_provider_reported_cost
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.llms.opencode.common_utils import (
@@ -22,6 +23,10 @@ from litellm.types.utils import LlmProviders
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging
+
+
+def _bills_provider_reported_cost(logging_obj: "Logging") -> bool:
+    return bills_provider_reported_cost(getattr(logging_obj, "litellm_params", None))
 
 
 class OpenCodeResponsesConfig(OpenAIResponsesAPIConfig):
@@ -63,7 +68,12 @@ class OpenCodeResponsesConfig(OpenAIResponsesAPIConfig):
         response: Final = super().transform_response_api_response(
             model=model, raw_response=raw_response, logging_obj=logging_obj
         )
-        attach_opencode_reported_cost(response, response.usage, provider=self.llm_provider.value)
+        attach_opencode_reported_cost(
+            response,
+            response.usage,
+            provider=self.llm_provider.value,
+            bill_provider_reported_cost=_bills_provider_reported_cost(logging_obj),
+        )
         return response
 
     def transform_streaming_response(

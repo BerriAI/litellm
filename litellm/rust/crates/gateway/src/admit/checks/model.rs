@@ -263,6 +263,7 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
         default_api_key_rpm_limit,
         use_in_pass_through,
         use_chat_completions_api,
+        bill_provider_reported_cost,
         litellm_credential_name,
         provider_affinity_header,
         extra,
@@ -303,7 +304,11 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
             litellm_credential_name,
             provider_affinity_header,
         ],
-        on: [use_in_pass_through, use_chat_completions_api]
+        on: [
+            use_in_pass_through,
+            use_chat_completions_api,
+            bill_provider_reported_cost
+        ]
     )
     .chain(unsent)
     .chain(other(

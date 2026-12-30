@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, fmt, ops::Deref};
 use crate::CacheControlInjectionPoints;
 use jiff::civil::Time;
 use litellm_auth_types::{AwsParams, ClaudePlatformParams, ParamSpec, VertexParams};
+use litellm_python_compat::lenient::LaxBool;
 use litellm_secret_value::SecretValue;
 
 use serde::Deserialize;
@@ -57,6 +58,12 @@ pub struct LitellmParams {
     pub default_api_key_rpm_limit: Option<u64>,
     pub use_in_pass_through: Option<bool>,
     pub use_chat_completions_api: Option<bool>,
+    /// Read by `lax_bool`, which strips text where Python's validation does not, so `" true "` is on
+    /// here and refused there, and which leaves a word that is no flag unset where Python refuses the
+    /// deployment.
+    #[serde(default)]
+    #[serde_as(as = "LaxBool")]
+    pub bill_provider_reported_cost: Option<bool>,
     pub litellm_credential_name: Option<String>,
     pub provider_affinity_header: Option<String>,
     /// Where LiteLLM adds prompt cache breakpoints to a call.

@@ -419,8 +419,8 @@ def test_get_complete_url_ignores_a_trailing_slash_on_api_base(api_base: str):
     )
 
 
-def test_perplexity_embedding_bills_the_cost_perplexity_reports_over_the_text_token_rate():
-    reported_cost = 0.5
+@pytest.mark.parametrize("reported_cost", (0.5, -0.25), ids=("positive", "negative"))
+def test_perplexity_embedding_bills_the_cost_perplexity_reports_over_the_text_token_rate(reported_cost: float):
     response = _transform(
         {
             "data": [FLOAT_ROW],
