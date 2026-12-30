@@ -64,7 +64,7 @@ def without_router_only_kwargs(kwargs: Mapping[str, _V]) -> dict[str, _V]:
     return {key: value for key, value in kwargs.items() if key not in ROUTER_ONLY_CALL_KWARGS}
 
 
-_ROUTER_OWNED_METADATA_KEYS: Final = frozenset({"caching_groups", "redis_namespace"})
+ROUTER_OWNED_METADATA_KEYS: Final = frozenset({"caching_groups", "redis_namespace"})
 _PRIVATE_SETTING_BY_FLAG: Final = MappingProxyType({"mask_input": True, "mask_output": True, "trace_public": False})
 _JOINED_LIST_METADATA_KEYS: Final = frozenset({"tags", "guardrails"})
 _NAMED_ENTRY_METADATA_KEYS: Final = frozenset({"guardrails"})
@@ -80,7 +80,7 @@ def metadata_defaults_under_request(
 
 
 def _default_under_request(key: str, default: object, requested: object) -> object:
-    if key in _ROUTER_OWNED_METADATA_KEYS or callable(default):
+    if key in ROUTER_OWNED_METADATA_KEYS or callable(default):
         return default
     if _PRIVATE_SETTING_BY_FLAG.get(key) is _is_flag_on(default):
         return default
@@ -95,7 +95,7 @@ def _is_flag_on(value: object) -> bool:
 
 
 def _request_items_then_default_items(key: str, default: object, requested: object) -> object:
-    default_items: Final = _metadata_entries(key=key, value=default)
+    default_items: Final = as_object_list(default) if requested is None else _metadata_entries(key=key, value=default)
     if default_items is None:
         return _request_value_over_default(default=default, requested=requested)
     default_names: Final = frozenset(chain.from_iterable(_entry_names(item) for item in default_items))
@@ -112,7 +112,13 @@ def _metadata_entries(key: str, value: object) -> Sequence[object] | None:
     if items is not None or key not in _NAMED_ENTRY_METADATA_KEYS:
         return items
     entries_by_name: Final = as_str_mapping(value)
-    return None if entries_by_name is None else list(entries_by_name)
+    if entries_by_name is None:
+        return None
+    return [_named_entry(name, settings) for name, settings in entries_by_name.items()]
+
+
+def _named_entry(name: str, settings: object) -> object:
+    return name if as_str_mapping(settings) is None else {name: settings}
 
 
 def _entry_names(entry: object) -> frozenset[str]:

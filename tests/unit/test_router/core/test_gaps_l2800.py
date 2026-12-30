@@ -669,28 +669,60 @@ async def test_a_default_guardrail_stays_on_with_its_own_settings_whatever_the_r
     assert _metadata(host.calls[0].kwargs)["guardrails"] == sent_guardrails
 
 
-@pytest.mark.parametrize("default_guardrails", [{"admin-guard": {"extra_body": {"threshold": 1}}}, {"admin-guard": True}])
+_ADMIN_GUARDRAIL_SETTINGS: Final = {"extra_body": {"threshold": 1}}
+
+
 @pytest.mark.parametrize(
-    ("request_metadata", "sent_guardrails"),
+    ("default_guardrails", "admin_entry"),
     [
-        ({}, ["admin-guard"]),
-        ({"guardrails": []}, ["admin-guard"]),
-        ({"guardrails": ["caller-guard"]}, ["caller-guard", "admin-guard"]),
-        ({"guardrails": {"caller-guard": True}}, ["caller-guard", "admin-guard"]),
+        ({"admin-guard": _ADMIN_GUARDRAIL_SETTINGS}, {"admin-guard": _ADMIN_GUARDRAIL_SETTINGS}),
+        ({"admin-guard": True}, "admin-guard"),
     ],
 )
-async def test_a_guardrails_default_keyed_by_name_stays_on_whatever_the_request_lists(
+@pytest.mark.parametrize(
+    ("request_guardrails", "request_entries"),
+    [([], []), (["caller-guard"], ["caller-guard"]), ({"caller-guard": True}, ["caller-guard"])],
+)
+async def test_a_guardrails_default_keyed_by_name_joins_whatever_guardrails_the_request_lists(
     make_core: MakeCore,
     host: ScriptedHost,
     default_guardrails: Mapping[str, object],
-    request_metadata: Mapping[str, object],
-    sent_guardrails: list[object],
+    admin_entry: object,
+    request_guardrails: object,
+    request_entries: list[object],
 ) -> None:
     core: Final = make_core(
         model_list=[deployment("g", "d1")], default_litellm_params={"metadata": {"guardrails": default_guardrails}}
     )
-    await core.acompletion(model="g", messages=MESSAGES, metadata=dict(request_metadata))  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
-    assert _metadata(host.calls[0].kwargs)["guardrails"] == sent_guardrails
+    await core.acompletion(model="g", messages=MESSAGES, metadata={"guardrails": request_guardrails})  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert _metadata(host.calls[0].kwargs)["guardrails"] == [*request_entries, admin_entry]
+
+
+async def test_a_guardrails_default_keyed_by_name_reaches_a_request_without_guardrails_unchanged(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    default_guardrails: Final = {"admin-guard": _ADMIN_GUARDRAIL_SETTINGS, "off-guard": False}
+    core: Final = make_core(
+        model_list=[deployment("g", "d1")], default_litellm_params={"metadata": {"guardrails": default_guardrails}}
+    )
+    await core.acompletion(model="g", messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert _metadata(host.calls[0].kwargs)["guardrails"] == default_guardrails
+
+
+async def test_a_litellm_metadata_default_never_sets_the_router_owned_cache_keys(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = make_core(
+        model_list=[deployment("g", "d1")],
+        caching_groups=[("g", "router-group")],
+        default_litellm_params={
+            "metadata": {"redis_namespace": "metadata-namespace"},
+            "litellm_metadata": {"caching_groups": [("g", "default-group")], "redis_namespace": "default-namespace"},
+        },
+    )
+    await core.acompletion(model="g", messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    sent: Final = _metadata(host.calls[0].kwargs)
+    assert (sent["caching_groups"], sent["redis_namespace"]) == ([("g", "router-group")], "metadata-namespace")
 
 
 async def test_a_default_guardrail_entry_keeps_the_admins_settings_over_the_callers(

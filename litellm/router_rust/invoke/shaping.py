@@ -43,6 +43,7 @@ from litellm.litellm_core_utils.per_call_pricing import model_info_with_request_
 from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
 from litellm.litellm_core_utils.request_timeout_resolver import get_service_tier_timeout
 from litellm.litellm_core_utils.routing_common_utils import (
+    ROUTER_OWNED_METADATA_KEYS,
     deployment_model_id_pin,
     metadata_defaults_under_request,
     request_user_api_key_auth,
@@ -524,7 +525,7 @@ def update_kwargs_with_default_litellm_params(
 
 def _metadata_defaults(defaults: Mapping[str, object]) -> Mapping[str, object]:
     metadata_default: Final = as_dict(defaults.get("metadata"))
-    litellm_metadata_default: Final = as_dict(defaults.get("litellm_metadata"))
+    litellm_metadata_default: Final = without(as_dict(defaults.get("litellm_metadata")), *ROUTER_OWNED_METADATA_KEYS)
     return {
         **litellm_metadata_default,
         **metadata_default,
