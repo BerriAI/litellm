@@ -3041,18 +3041,32 @@ def _include_litellm_headers() -> bool:
     return litellm.include_litellm_headers is not False
 
 
+@app.exception_handler(UnloadedCredentialError)
+async def unloaded_credential_exception_handler(
+    connection: Request | WebSocket, exc: UnloadedCredentialError
+) -> Response:
+    if isinstance(connection, WebSocket):
+        raise exc
+    return await _with_request_headers(
+        connection,
+        openai_exception_handler(
+            request=connection,
+            exc=ProxyException(
+                message=exc.message, type="invalid_request_error", param="litellm_credential_name", code=400
+            ),
+        ),
+    )
+
+
 @app.exception_handler(Exception)
 async def otel_unhandled_exception_handler(request: Request, exc: Exception):
     if isinstance(exc, (ProxyException, HTTPException, RequestValidationError)):
         raise exc
-    if isinstance(exc, UnloadedCredentialError):
-        return await openai_exception_handler(
-            request=request,
-            exc=ProxyException(
-                message=exc.message, type="invalid_request_error", param="litellm_credential_name", code=400
-            ),
-        )
-    response: Final = await _unhandled_exception_response(request, exc)
+    return await _with_request_headers(request, _unhandled_exception_response(request, exc))
+
+
+async def _with_request_headers(request: Request, pending: Awaitable[Response]) -> Response:
+    response: Final = await pending
     response.headers.update(trace_response_headers(getattr(request.state, "parent_otel_span", None)))
     litellm_call_id: Final = attribute_of(request.state, "litellm_call_id")
     if isinstance(litellm_call_id, str):
