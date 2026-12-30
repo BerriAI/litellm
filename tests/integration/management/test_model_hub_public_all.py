@@ -19,9 +19,13 @@ SUFFIX: Final = uuid.uuid4().hex[:10]
 NAMED: Final = f"hub-named-{SUFFIX}"
 OTHER: Final = f"hub-other-{SUFFIX}"
 HIDDEN: Final = f"hub-hidden-{SUFFIX}"
+PAUSED: Final = f"hub-paused-{SUFFIX}"
 TEAM_MODEL: Final = f"hub-team-{SUFFIX}"
 WILDCARD_PREFIX: Final = f"hubwild{SUFFIX}"
 WILDCARD: Final = f"{WILDCARD_PREFIX}/*"
+HIDDEN_WILDCARD_PREFIX: Final = f"hubwildhidden{SUFFIX}"
+PAUSED_WILDCARD_PREFIX: Final = f"hubwildpaused{SUFFIX}"
+OFF_HUB_PREFIXES: Final = (f"{HIDDEN_WILDCARD_PREFIX}/", f"{PAUSED_WILDCARD_PREFIX}/")
 V1_HUB: Final = "/public/v1/model_hub"
 LEGACY_HUB: Final = "/public/model_hub"
 HUB_PATHS: Final = (V1_HUB, LEGACY_HUB)
@@ -48,7 +52,10 @@ def _config(directory: Path, upstream_url: str, published: list[str]) -> Path:
             _deployment(NAMED, "openai/gpt-4o-mini", upstream_url),
             _deployment(OTHER, "openai/gpt-4o-mini", upstream_url),
             _deployment(HIDDEN, "openai/gpt-4o-mini", upstream_url, {"discoverable": False}),
+            _deployment(PAUSED, "openai/gpt-4o-mini", upstream_url, {"blocked": True}),
             _deployment(WILDCARD, "openai/*", upstream_url),
+            _deployment(f"{HIDDEN_WILDCARD_PREFIX}/*", "openai/*", upstream_url, {"discoverable": False}),
+            _deployment(f"{PAUSED_WILDCARD_PREFIX}/*", "openai/*", upstream_url, {"blocked": True}),
         ],
     }
     path: Final = directory / "public_all.yaml"
@@ -122,9 +129,32 @@ def test_star_keeps_undiscoverable_groups_off_the_hub(all_public: Gateway, path:
     assert NAMED in names and HIDDEN not in names, names
 
 
+def _listed_model_ids(gateway: Gateway) -> frozenset[str]:
+    return frozenset(
+        str(object_value(row)["id"]) for row in ROW_LIST.validate_python(gateway.get("/v1/models")["data"])
+    )
+
+
 @pytest.mark.parametrize("path", HUB_PATHS, ids=HUB_IDS)
-def test_star_lists_what_the_admin_sees_minus_undiscoverable_groups(all_public: Gateway, path: str) -> None:
-    admin_names: Final = frozenset(_admin_rows(all_public)) - {HIDDEN}
+def test_star_keeps_paused_groups_off_the_hub(all_public: Gateway, path: str) -> None:
+    assert PAUSED in _admin_rows(all_public)
+    listed: Final = _listed_model_ids(all_public)
+    assert NAMED in listed and PAUSED not in listed, sorted(listed)
+    names: Final = _hub_names(all_public, path)
+    assert NAMED in names and PAUSED not in names, names
+
+
+@pytest.mark.parametrize("path", HUB_PATHS, ids=HUB_IDS)
+def test_star_keeps_children_of_hidden_and_paused_wildcards_off_the_hub(all_public: Gateway, path: str) -> None:
+    names: Final = _hub_names(all_public, path)
+    assert any(name.startswith(f"{WILDCARD_PREFIX}/") for name in names), names
+    assert not any(name.startswith(OFF_HUB_PREFIXES) for name in names), names
+
+
+@pytest.mark.parametrize("path", HUB_PATHS, ids=HUB_IDS)
+def test_star_lists_what_the_admin_sees_minus_undiscoverable_and_paused_groups(all_public: Gateway, path: str) -> None:
+    off_hub: Final = (HIDDEN, PAUSED, *OFF_HUB_PREFIXES)
+    admin_names: Final = frozenset(name for name in _admin_rows(all_public) if not name.startswith(off_hub))
     assert frozenset(_hub_names(all_public, path)) == admin_names
 
 
@@ -163,6 +193,7 @@ def test_star_marks_every_listed_group_public_for_the_admin(all_public: Gateway)
     assert rows[NAMED].get("is_public_model_group") is True, rows[NAMED]
     assert rows[OTHER].get("is_public_model_group") is True, rows[OTHER]
     assert rows[HIDDEN].get("is_public_model_group") is False, rows[HIDDEN]
+    assert rows[PAUSED].get("is_public_model_group") is False, rows[PAUSED]
 
 
 @pytest.mark.parametrize("path", HUB_PATHS, ids=HUB_IDS)

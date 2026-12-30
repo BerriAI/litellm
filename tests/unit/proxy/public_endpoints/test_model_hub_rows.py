@@ -7,6 +7,11 @@ from litellm.proxy.public_endpoints.model_hub_rows import is_public_model_group,
 
 NAMED: Final = "hub-named"
 HIDDEN: Final = "hub-hidden"
+PAUSED: Final = "hub-paused"
+PARTLY_PAUSED: Final = "hub-partly-paused"
+ALIAS_TO_NAMED: Final = "hub-alias-to-named"
+ALIAS_TO_HIDDEN: Final = "hub-alias-to-hidden"
+UNSERVED: Final = "hub-unserved"
 TEAM_INTERNAL: Final = "hub-team-internal"
 TEAM_PUBLIC: Final = "hub-team-public"
 TEAM_ID: Final = "hub-team"
@@ -26,8 +31,30 @@ def _router() -> litellm.Router:
                 "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "k"},
                 "model_info": {"team_id": TEAM_ID, "team_public_model_name": TEAM_PUBLIC},
             },
+            {
+                "model_name": PAUSED,
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "k"},
+                "model_info": {"blocked": True},
+            },
+            {
+                "model_name": PARTLY_PAUSED,
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "k"},
+                "model_info": {"blocked": True},
+            },
+            {"model_name": PARTLY_PAUSED, "litellm_params": {"model": "openai/gpt-4o", "api_key": "k"}},
             {"model_name": "hubwild/*", "litellm_params": {"model": "openai/*", "api_key": "k"}},
-        ]
+            {
+                "model_name": "hubhidden/*",
+                "litellm_params": {"model": "openai/*", "api_key": "k"},
+                "model_info": {"discoverable": False},
+            },
+            {
+                "model_name": "hubpaused/*",
+                "litellm_params": {"model": "openai/*", "api_key": "k"},
+                "model_info": {"blocked": True},
+            },
+        ],
+        model_group_alias={ALIAS_TO_NAMED: NAMED, ALIAS_TO_HIDDEN: HIDDEN},
     )
 
 
@@ -55,6 +82,9 @@ async def test_star_publishes_every_discoverable_group_and_wildcard_child(monkey
     assert any(name.startswith("hubwild/") for name in names), names
     assert not any("*" in name for name in names), names
     assert HIDDEN not in names
+    assert PARTLY_PAUSED in names and PAUSED not in names, names
+    assert ALIAS_TO_NAMED in names and ALIAS_TO_HIDDEN not in names, names
+    assert not any(name.startswith(("hubhidden/", "hubpaused/")) for name in names), names
     assert not {TEAM_INTERNAL, TEAM_PUBLIC} & set(names), names
 
 
@@ -78,6 +108,14 @@ async def test_a_list_without_star_publishes_exactly_the_listed_names(monkeypatc
         (["*"], NAMED, None, True),
         (["*"], "hubwild/gpt-4o", None, True),
         (["*"], HIDDEN, None, False),
+        (["*"], PAUSED, None, False),
+        (["*"], PARTLY_PAUSED, None, True),
+        (["*", PAUSED], PAUSED, None, True),
+        (["*"], "hubhidden/gpt-4o", None, False),
+        (["*"], "hubpaused/gpt-4o", None, False),
+        (["*"], ALIAS_TO_NAMED, None, True),
+        (["*"], ALIAS_TO_HIDDEN, None, False),
+        (["*"], UNSERVED, None, False),
         (["*"], TEAM_INTERNAL, None, False),
         (["*"], TEAM_PUBLIC, TEAM_ID, False),
         (["*"], NAMED, TEAM_ID, True),
