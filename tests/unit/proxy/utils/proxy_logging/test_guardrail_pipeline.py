@@ -277,6 +277,7 @@ async def test_process_guardrail_callback_enriches_and_reraises_http_exception(
 
 
 def test_process_guardrail_metadata_calls_header_helper(proxy_logging, monkeypatch):
+    monkeypatch.setattr(litellm, "callbacks", [CustomGuardrail(guardrail_name="g1"), CustomGuardrail(guardrail_name="g2")])
     calls: List[Dict[str, Any]] = []
 
     def fake_add(request_data, guardrail_name):
@@ -302,6 +303,7 @@ def test_process_guardrail_metadata_calls_header_helper(proxy_logging, monkeypat
 
 
 def test_process_guardrail_metadata_skips_already_applied(proxy_logging, monkeypatch):
+    monkeypatch.setattr(litellm, "callbacks", [CustomGuardrail(guardrail_name="g1"), CustomGuardrail(guardrail_name="g2")])
     calls: List[str] = []
 
     def fake_add(request_data, guardrail_name):
