@@ -816,7 +816,7 @@ class ChunkProcessor:
 
                     delta_id = _field_of(tool_call, "id")
                     delta_names = tuple(_iter_name_pieces(tool_call))
-                    if delta_names and delta_id and key in last_ids and last_ids[key] != delta_id:
+                    if delta_id and key in last_ids and last_ids[key] != delta_id:
                         generations[key] = generations.get(key, 0) + 1
                     if delta_id:
                         last_ids[key] = delta_id
@@ -896,7 +896,7 @@ class ChunkProcessor:
 
                     delta_id = _field_of(tool_call, "id")
                     delta_names = tuple(_iter_name_pieces(tool_call))
-                    if delta_names and delta_id and tool_call_map[index].id not in (None, delta_id):
+                    if delta_id and tool_call_map[index].id not in (None, delta_id):
                         name_pieces.pop((index, "name"), None)
                         name_pieces.pop((index, "custom_name"), None)
                         tool_call_map[index] = replace(
