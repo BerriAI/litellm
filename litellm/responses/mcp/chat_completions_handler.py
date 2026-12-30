@@ -42,6 +42,19 @@ class _MCPCompletionKwargs(TypedDict, total=False, extra_items=object):
     """Extra keywords forwarded verbatim to ``litellm.acompletion``, which owns their contract."""
 
 
+def _tools_with_body_require_approval(tools: list | None, default: object) -> list | None:
+    if default is None:
+        return tools
+    if default not in ("never", "always"):
+        raise ValueError("require_approval must be 'never' or 'always' when set at the top level of the request body")
+    return [
+        {**tool, "require_approval": tool.get("require_approval", default)}
+        if isinstance(tool, Mapping) and tool.get("type") == "mcp"
+        else tool
+        for tool in tools or []
+    ]
+
+
 def _add_mcp_metadata_to_response(
     response: ModelResponse | CustomStreamWrapper,
     openai_tools: Sequence[object] | None,
@@ -127,26 +140,29 @@ async def acompletion_with_mcp(
     """
     from litellm import acompletion as litellm_acompletion
 
+    effective_tools: Final = _tools_with_body_require_approval(tools, kwargs.get("require_approval"))
+    forwarded_kwargs: Final = {k: v for k, v in kwargs.items() if k != "require_approval"}
+
     # Parse MCP tools and separate from other tools
     (
         mcp_tools_with_litellm_proxy,
         other_tools,
-    ) = await LiteLLM_Proxy_MCP_Handler.split_mcp_tools(tools)
+    ) = await LiteLLM_Proxy_MCP_Handler.split_mcp_tools(effective_tools)
 
     if not mcp_tools_with_litellm_proxy:
         # No MCP tools, proceed with regular completion
         return await litellm_acompletion(
             model=model,
             messages=messages,
-            tools=tools,
+            tools=effective_tools,
             _skip_mcp_handler=True,
-            **kwargs,
+            **forwarded_kwargs,
         )
     raise_if_mcp_tool_choice_forces_a_gateway_server(kwargs.get("tool_choice"), mcp_tools_with_litellm_proxy, model)
 
     user_api_key_auth: Final = await resolve_inference_mcp_auth(MCPRequestContext.caller_auth(kwargs))
     context: Final = MCPRequestContext.resolve(
-        kwargs=MappingProxyType({**kwargs, "model": model}), tools=tools, mcp_auth=user_api_key_auth
+        kwargs=MappingProxyType({**kwargs, "model": model}), tools=effective_tools, mcp_auth=user_api_key_auth
     )
     request_tags: Final = list(context.request_tags) if context.request_tags else None
     mcp_auth_header: Final = context.mcp_auth_header
@@ -186,7 +202,7 @@ async def acompletion_with_mcp(
 
     # Prepare call parameters
     # Remove keys that shouldn't be passed to acompletion
-    clean_kwargs: Final = {k: v for k, v in kwargs.items() if k not in ["acompletion"]}
+    clean_kwargs: Final = {k: v for k, v in forwarded_kwargs.items() if k not in ["acompletion"]}
 
     base_call_args: Final[dict[str, object]] = {
         "model": model,
