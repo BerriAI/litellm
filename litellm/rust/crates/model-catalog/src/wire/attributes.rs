@@ -58,13 +58,17 @@ attributes! {
     /// What depends on the Anthropic API serving the model.
     anthropic_provider_config: AnthropicProviderCostMapConfig,
     audio_transcription_config: String,
+    bedrock_converse_min_max_tokens: u64 as NumericCount,
     bedrock_converse_reasoning_signer: String,
+    bedrock_converse_supports_sampling_params: bool,
     bedrock_converse_supports_strict_tools: bool,
     bedrock_invoke_takes_openai_chat_body: bool,
     /// Highest reasoning effort the Bedrock output_config accepts for this model.
     bedrock_output_config_effort_ceiling: EffortLevel,
     /// What depends on Amazon Bedrock serving the model.
     bedrock_provider_config: BedrockProviderCostMapConfig,
+    /// Whether Bedrock Converse takes a cachePoint right after a non-PDF document with no earlier cachePoint in its message.
+    bedrock_supports_converse_cache_point_after_non_pdf_document: bool,
     /// Whether Bedrock Converse takes a tool schema `maxItems` above 10000 for this model.
     bedrock_supports_converse_tool_max_items_above_10000: bool,
     /// Whether Bedrock Converse serves the ultrafast service tier for this model.
@@ -372,6 +376,7 @@ provider_config! {
         supports_chat_completions_minimal_reasoning_effort: bool,
         supports_compaction: bool,
         supports_converse_cache_point: bool,
+        supports_converse_cache_point_after_non_pdf_document: bool,
         supports_converse_reasoning_effort_block: bool,
         supports_converse_tool_max_items_above_10000: bool,
         supports_converse_tool_result_images: bool,
@@ -716,6 +721,8 @@ mod tests {
     #[case::routes_to_successor_not_a_flag("routes_to_successor", json!("yes"), false)]
     #[case::web_search_tool_cost_per_query("web_search_tool_cost_per_query", json!({"search_context_size_medium": 0.01}), true)]
     #[case::web_search_tool_cost_per_query_unknown_size("web_search_tool_cost_per_query", json!({"search_context_size_huge": 0.01}), false)]
+    #[case::converse_min_max_tokens("bedrock_converse_min_max_tokens", json!(16), true)]
+    #[case::converse_min_max_tokens_not_a_count("bedrock_converse_min_max_tokens", json!("16"), false)]
     #[case::reasoning_signer("bedrock_converse_reasoning_signer", json!("oai"), true)]
     #[case::reasoning_signer_not_a_name("bedrock_converse_reasoning_signer", json!(["oai"]), false)]
     #[case::invoke_chat_body("bedrock_invoke_takes_openai_chat_body", json!(true), true)]

@@ -857,6 +857,18 @@
       ]
     },
     {
+      "declared": "litellm_deployment_pod_cooled_down",
+      "documentation": "LLM Deployment Analytics - Number of times one Kubernetes pod of a deployment has been cooled down by LiteLLM load balancing logic while the deployment kept serving. exception_status is the status of the exception that caused the pod to be cooled down",
+      "kind": "counter",
+      "labelnames": [
+        "litellm_model_name",
+        "model_id",
+        "api_base",
+        "api_provider",
+        "exception_status"
+      ]
+    },
+    {
       "declared": "litellm_deployment_success_responses",
       "documentation": "LLM Deployment Analytics - Total number of successful LLM API calls via litellm",
       "kind": "counter",
@@ -1812,6 +1824,13 @@
       "user_agent"
     ],
     "litellm_deployment_cooled_down": [
+      "litellm_model_name",
+      "model_id",
+      "api_base",
+      "api_provider",
+      "exception_status"
+    ],
+    "litellm_deployment_pod_cooled_down": [
       "litellm_model_name",
       "model_id",
       "api_base",

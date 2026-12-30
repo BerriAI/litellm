@@ -22,7 +22,7 @@ pub enum ServiceTier {
     Flex,
     Ultrafast,
     Balanced,
-    #[cfg_attr(feature = "serde", serde(rename = "latency_optimized"))]
+    #[cfg_attr(feature = "serde", serde(skip_deserializing))]
     LatencyOptimized,
 }
 

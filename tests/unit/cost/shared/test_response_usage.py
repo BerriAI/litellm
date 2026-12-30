@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict
 import litellm
 from litellm.cost.shared.response_usage import ResponseTokenCounts, response_token_counts
 from litellm.types.llms.openai import ResponseAPIUsage
-from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
+from litellm.types.utils import ImageResponse, ModelResponse, PromptTokensDetailsWrapper, Usage
 
 
 class _ProviderUsage(BaseModel):
@@ -208,3 +208,32 @@ def test_completion_cost_keeps_an_explicit_service_tier_over_the_served_latency(
     )
 
     assert cost == pytest.approx(_row_cost(NOVA_PRO_PROFILE, rate_suffix, 0))
+
+
+def _image_cost(requested_model: str, provider_model: dict[str, str]) -> float:
+    return litellm.completion_cost(
+        completion_response=ImageResponse(
+            created=1788457009,
+            data=[{"b64_json": "/9j/4AAQSkZJRg=="}],
+            usage={
+                "input_tokens": 9,
+                "output_tokens": 196,
+                "total_tokens": 205,
+                "input_tokens_details": {"text_tokens": 9, "image_tokens": 0},
+                "output_tokens_details": {"image_tokens": 196, "text_tokens": 0},
+            },
+            **provider_model,
+        ),
+        model=requested_model,
+        custom_llm_provider="openai",
+        call_type="image_generation",
+    )
+
+
+def test_image_cost_is_priced_by_the_requested_model_whatever_model_the_provider_reports() -> None:
+    assert _image_cost("gpt-image-2", {"model": "gpt-image-1-mini"}) == _image_cost("gpt-image-2", {})
+
+
+def test_image_model_with_no_price_row_is_not_priced_by_the_model_the_provider_reports() -> None:
+    with pytest.raises(Exception, match="Model not found in cost map"):
+        _image_cost("an-image-model-with-no-price-row", {"model": "gpt-image-1-mini"})

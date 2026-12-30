@@ -21,6 +21,10 @@ pub enum TierSuffix {
 }
 
 impl FlatKey {
+    pub fn is_latency_optimized(&self) -> bool {
+        self.tier == Some(TierSuffix::Service(ServiceTier::LatencyOptimized))
+    }
+
     pub fn parse(key: &str) -> Option<Self> {
         let (rest, tier) = split_tier(key);
         let (base, suffix) = split_above(rest)?;
@@ -138,6 +142,8 @@ fn meter(base: &str) -> Option<Meter> {
         }
         "ocr_cost_per_credit" => Some(Meter::Feature(Feature::OcrCredit)),
         "ocr_cost_per_page" => Some(Meter::Feature(Feature::OcrPage)),
+        "ocr_add_on_cost_per_page" => Some(Meter::Feature(Feature::OcrAddOnPage)),
+        "ocr_query_fields_cost_per_page" => Some(Meter::Feature(Feature::OcrQueryFieldsPage)),
         "browser_open_cost_per_request" => Some(Meter::Feature(Feature::BrowserOpen)),
         "cost_per_additional_result" => Some(Meter::Feature(Feature::AdditionalResult)),
         _ => None,
@@ -311,6 +317,14 @@ mod tests {
         "output_cost_per_image_0.5K",
         key(
             Meter::Output(OutputUnit::Image(ImageSize::new("0.5K"))),
+            Band::Base,
+            None
+        )
+    )]
+    #[case::lowercase_image_label(
+        "output_cost_per_image_2k",
+        key(
+            Meter::Output(OutputUnit::Image(ImageSize::new("2k"))),
             Band::Base,
             None
         )
