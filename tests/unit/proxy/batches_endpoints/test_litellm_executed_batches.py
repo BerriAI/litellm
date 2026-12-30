@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import itertools
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -17,10 +18,11 @@ from openai.types.batch_request_counts import BatchRequestCounts
 
 import litellm
 from litellm.caching.caching import Cache
+from litellm.constants import REDACTED_BY_LITELLM
 from litellm.integrations.code_interpreter_interception.handler import _SANDBOX_KEY, CodeInterpreterInterceptionLogger
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.batches_endpoints import litellm_executed_batches
@@ -1133,7 +1135,7 @@ GUARDRAIL_RECORD: Final = MappingProxyType(
 )
 
 
-class SuccessLog(CustomLogger):
+class CallLog(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.logged: asyncio.Queue[Mapping[str, object]] = asyncio.Queue()
@@ -1143,9 +1145,80 @@ class SuccessLog(CustomLogger):
     ) -> None:
         self.logged.put_nowait(kwargs)
 
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.logged.put_nowait(kwargs)
+
 
 @dataclass(frozen=True, slots=True)
-class RoutedResponsesRow:
+class UpstreamEndpoint:
+    router_method: str
+    path: str
+    reply: Mapping[str, object]
+
+
+UPSTREAM_USAGE: Final = MappingProxyType({"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2})
+UPSTREAM_ENDPOINTS: Final[Mapping[BatchEndpoint, UpstreamEndpoint]] = MappingProxyType(
+    {
+        "/v1/chat/completions": UpstreamEndpoint(
+            "acompletion",
+            "/chat/completions",
+            {
+                "id": "chatcmpl-row",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "upstream-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": dict(UPSTREAM_USAGE),
+            },
+        ),
+        "/v1/completions": UpstreamEndpoint(
+            "atext_completion",
+            "/completions",
+            {
+                "id": "cmpl-row",
+                "object": "text_completion",
+                "created": 0,
+                "model": "upstream-model",
+                "choices": [{"index": 0, "text": "ok", "finish_reason": "stop", "logprobs": None}],
+                "usage": dict(UPSTREAM_USAGE),
+            },
+        ),
+        "/v1/embeddings": UpstreamEndpoint(
+            "aembedding",
+            "/embeddings",
+            {
+                "object": "list",
+                "data": [{"object": "embedding", "index": 0, "embedding": [0.1]}],
+                "model": "upstream-model",
+                "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            },
+        ),
+        "/v1/responses": UpstreamEndpoint("aresponses", "/responses", RESPONSES_REPLY),
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class RoutedRows:
+    finished: LiteLLMBatch
+    upstream_bodies: tuple[Mapping[str, object], ...]
+    logged: tuple[Mapping[str, object], ...]
+    harness: Harness
+
+    def logged_message_contents(self) -> list[str]:
+        messages: Final = itertools.chain.from_iterable(logged_messages(logged) for logged in self.logged)
+        return sorted(str((as_str_mapping(message) or {}).get("content")) for message in messages)
+
+
+def logged_messages(logged: Mapping[str, object]) -> Sequence[object]:
+    payload: Final = as_str_mapping(logged.get("standard_logging_object"))
+    return as_object_list((logged if payload is None else payload).get("messages")) or ()
+
+
+@dataclass(frozen=True, slots=True)
+class RoutedRow:
     finished: LiteLLMBatch
     upstream_body: Mapping[str, object]
     logged_metadata: Mapping[str, object]
@@ -1153,7 +1226,14 @@ class RoutedResponsesRow:
     harness: Harness
 
 
-async def run_responses_row_through_a_router(body: Mapping[str, object], success_log: SuccessLog) -> RoutedResponsesRow:
+async def run_rows_through_a_router(
+    bodies: Sequence[Mapping[str, object]],
+    call_log: CallLog,
+    endpoint: BatchEndpoint = "/v1/responses",
+    user: UserAPIKeyAuth | None = None,
+    general_settings: Mapping[str, object] = MappingProxyType({}),
+) -> RoutedRows:
+    upstream_endpoint: Final = UPSTREAM_ENDPOINTS[endpoint]
     router: Final = Router(
         model_list=[
             {
@@ -1164,24 +1244,40 @@ async def run_responses_row_through_a_router(body: Mapping[str, object], success
                     "api_key": "<API_KEY>",
                 },
             }
-        ]
+        ],
+        num_retries=0,
     )
-    line: Final = {"custom_id": "row-1", "method": "POST", "url": "/v1/responses", "body": body}
-    harness: Final = make_runner(content=jsonl(line))
-    harness.router.aresponses.side_effect = router.aresponses
+    lines: Final = (
+        {"custom_id": f"row-{number}", "method": "POST", "url": endpoint, "body": body}
+        for number, body in enumerate(bodies, start=1)
+    )
+    harness: Final = make_runner(content=jsonl(*lines), user=user, general_settings=general_settings)
+    getattr(harness.router, upstream_endpoint.router_method).side_effect = getattr(
+        router, upstream_endpoint.router_method
+    )
     with respx.mock() as upstream:
-        route: Final = upstream.post(f"{UPSTREAM_BASE}/responses").mock(
-            return_value=httpx.Response(200, json=dict(RESPONSES_REPLY))
+        route: Final = upstream.post(f"{UPSTREAM_BASE}{upstream_endpoint.path}").mock(
+            return_value=httpx.Response(200, json=dict(upstream_endpoint.reply))
         )
-        _, finished = await harness.create_and_finish("/v1/responses")
-        logged: Final = await asyncio.wait_for(success_log.logged.get(), timeout=10)
-    logged_params: Final = as_str_mapping(logged["litellm_params"]) or {}
-    return RoutedResponsesRow(
+        _, finished = await harness.create_and_finish(endpoint)
+        logged: Final = [await asyncio.wait_for(call_log.logged.get(), timeout=10) for _ in bodies]
+    return RoutedRows(
         finished=finished,
-        upstream_body=json.loads(route.calls.last.request.content),
-        logged_metadata=as_str_mapping(logged_params.get("metadata")) or {},
-        logged_payload=as_str_mapping(logged["standard_logging_object"]) or {},
+        upstream_bodies=tuple(json.loads(call.request.content) for call in route.calls),
+        logged=tuple(logged),
         harness=harness,
+    )
+
+
+async def run_row_through_a_router(body: Mapping[str, object], call_log: CallLog) -> RoutedRow:
+    rows: Final = await run_rows_through_a_router((body,), call_log)
+    logged_params: Final = as_str_mapping(rows.logged[0]["litellm_params"]) or {}
+    return RoutedRow(
+        finished=rows.finished,
+        upstream_body=rows.upstream_bodies[-1],
+        logged_metadata=as_str_mapping(logged_params.get("metadata")) or {},
+        logged_payload=as_str_mapping(rows.logged[0]["standard_logging_object"]) or {},
+        harness=rows.harness,
     )
 
 
@@ -1218,8 +1314,8 @@ async def test_responses_rows_send_the_provider_only_the_rows_own_metadata(
     httpx_transport: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    success_log: Final = SuccessLog()
-    monkeypatch.setattr(litellm, "callbacks", [success_log])
+    call_log: Final = CallLog()
+    monkeypatch.setattr(litellm, "callbacks", [call_log])
     body: Final = {
         "model": "row-model",
         "input": "hi",
@@ -1234,7 +1330,7 @@ async def test_responses_rows_send_the_provider_only_the_rows_own_metadata(
         **row_metadata,
     }
 
-    row: Final = await run_responses_row_through_a_router(body, success_log)
+    row: Final = await run_row_through_a_router(body, call_log)
 
     assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
     assert row.upstream_body.get("metadata") == upstream_metadata
@@ -1253,8 +1349,8 @@ async def test_responses_rows_send_the_provider_only_the_rows_own_metadata(
 async def test_responses_row_trace_settings_in_metadata_reach_logging_unless_litellm_metadata_sets_them(
     httpx_transport: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    success_log: Final = SuccessLog()
-    monkeypatch.setattr(litellm, "callbacks", [success_log])
+    call_log: Final = CallLog()
+    monkeypatch.setattr(litellm, "callbacks", [call_log])
     body: Final = {
         "model": "row-model",
         "input": "hi",
@@ -1262,7 +1358,7 @@ async def test_responses_row_trace_settings_in_metadata_reach_logging_unless_lit
         "litellm_metadata": {"session_id": "session-from-litellm-metadata"},
     }
 
-    row: Final = await run_responses_row_through_a_router(body, success_log)
+    row: Final = await run_row_through_a_router(body, call_log)
 
     assert row.logged_metadata["trace_name"] == "trace-from-metadata"
     assert row.logged_metadata["session_id"] == "session-from-litellm-metadata"
@@ -1371,6 +1467,122 @@ async def test_rows_price_by_the_deployment_unless_the_key_allows_client_pricing
     assert ("model_info" in (as_str_mapping(call.kwargs.get("litellm_metadata")) or {})) is (
         kept and endpoint == "/v1/chat/completions"
     )
+
+
+REDACTION_OPT_OUT_FIELD: Final = MappingProxyType({"turn_off_message_logging": False})
+REDACTION_OPT_OUT_HEADER: Final = MappingProxyType({"headers": {"litellm-disable-message-redaction": "true"}})
+OPT_OUTS_EVERY_ROW_TYPE_READS: Final[Mapping[str, Mapping[str, object]]] = MappingProxyType(
+    {
+        "top-level-false": REDACTION_OPT_OUT_FIELD,
+        "top-level-false-string": {"turn_off_message_logging": "false"},
+        "litellm-params-metadata-false": {"litellm_params": {"metadata": dict(REDACTION_OPT_OUT_FIELD)}},
+    }
+)
+CHAT_FAMILY_OPT_OUTS: Final[Mapping[str, Mapping[str, object]]] = MappingProxyType(
+    {
+        **OPT_OUTS_EVERY_ROW_TYPE_READS,
+        "litellm-metadata-false": {"litellm_metadata": dict(REDACTION_OPT_OUT_FIELD)},
+        "litellm-metadata-header": {"litellm_metadata": dict(REDACTION_OPT_OUT_HEADER)},
+    }
+)
+OPT_OUTS_BY_ENDPOINT: Final[Mapping[BatchEndpoint, Mapping[str, Mapping[str, object]]]] = MappingProxyType(
+    {
+        "/v1/chat/completions": CHAT_FAMILY_OPT_OUTS,
+        "/v1/completions": CHAT_FAMILY_OPT_OUTS,
+        "/v1/embeddings": CHAT_FAMILY_OPT_OUTS,
+        "/v1/responses": {
+            **OPT_OUTS_EVERY_ROW_TYPE_READS,
+            "metadata-false": {"metadata": dict(REDACTION_OPT_OUT_FIELD)},
+            "metadata-json-string-false": {"metadata": json.dumps(dict(REDACTION_OPT_OUT_FIELD))},
+        },
+    }
+)
+ALLOW_CLIENT_SIDE_CREDENTIALS: Final = MappingProxyType({"allow_client_side_credentials": True})
+KEY_WITHOUT_OPT_OUT_PERMISSION: Final = UserAPIKeyAuth(api_key="batch-key")
+KEY_ALLOWED_TO_OPT_OUT: Final = UserAPIKeyAuth(
+    api_key="batch-key", metadata={"allow_client_message_redaction_opt_out": True}
+)
+TEAM_ALLOWED_TO_OPT_OUT: Final = UserAPIKeyAuth(
+    api_key="batch-key", team_metadata={"allow_client_message_redaction_opt_out": True}
+)
+
+
+def prompt_body(endpoint: BatchEndpoint, prompt: str) -> Mapping[str, object]:
+    match endpoint:
+        case "/v1/chat/completions":
+            return {"model": "row-model", "messages": [{"role": "user", "content": prompt}]}
+        case "/v1/completions":
+            return {"model": "row-model", "prompt": prompt}
+        case "/v1/embeddings" | "/v1/responses":
+            return {"model": "row-model", "input": prompt}
+
+
+@pytest.mark.parametrize("endpoint", tuple(OPT_OUTS_BY_ENDPOINT))
+@pytest.mark.parametrize(
+    ("user", "redacted"),
+    [(KEY_WITHOUT_OPT_OUT_PERMISSION, True), (KEY_ALLOWED_TO_OPT_OUT, False), (TEAM_ALLOWED_TO_OPT_OUT, False)],
+    ids=["key-without-permission", "key-allows-opt-out", "team-allows-opt-out"],
+)
+async def test_rows_log_redacted_like_a_direct_call_unless_the_key_or_team_allows_the_opt_out(
+    endpoint: BatchEndpoint,
+    user: UserAPIKeyAuth,
+    redacted: bool,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    call_log: Final = CallLog()
+    monkeypatch.setattr(litellm, "callbacks", [call_log])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    opt_outs: Final = OPT_OUTS_BY_ENDPOINT[endpoint]
+    prompts: Final = tuple(f"prompt that opts out with {name}" for name in opt_outs)
+    bodies: Final = tuple(
+        {**prompt_body(endpoint, prompt), **opt_out} for prompt, opt_out in zip(prompts, opt_outs.values())
+    )
+
+    rows: Final = await run_rows_through_a_router(bodies, call_log, endpoint, user, ALLOW_CLIENT_SIDE_CREDENTIALS)
+
+    assert rows.logged_message_contents() == sorted(REDACTED_BY_LITELLM if redacted else prompt for prompt in prompts)
+
+
+@pytest.mark.parametrize("endpoint", tuple(UPSTREAM_ENDPOINTS))
+async def test_rows_whose_litellm_metadata_is_a_json_string_never_log_the_prompt(
+    endpoint: BatchEndpoint, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call_log: Final = CallLog()
+    monkeypatch.setattr(litellm, "callbacks", [call_log])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    opt_outs: Final = json.dumps({**REDACTION_OPT_OUT_FIELD, **REDACTION_OPT_OUT_HEADER})
+    body: Final = {**prompt_body(endpoint, "private prompt"), "litellm_metadata": opt_outs}
+
+    rows: Final = await run_rows_through_a_router(
+        (body,), call_log, endpoint, KEY_WITHOUT_OPT_OUT_PERMISSION, ALLOW_CLIENT_SIDE_CREDENTIALS
+    )
+
+    assert rows.logged_message_contents() == [REDACTED_BY_LITELLM]
+
+
+@pytest.mark.parametrize(
+    "opt_out",
+    [dict(REDACTION_OPT_OUT_FIELD), {"litellm_metadata": dict(REDACTION_OPT_OUT_HEADER)}],
+    ids=["field", "header"],
+)
+async def test_a_no_log_row_reaches_the_router_without_an_opt_out_even_when_the_key_allows_one(
+    opt_out: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    monkeypatch.setattr(litellm, "no_log_mode", "redact")
+    row: Final = chat_row("row-1", "hi", **{"no-log": True, **opt_out})
+    harness: Final = make_runner(
+        content=jsonl(row), user=KEY_ALLOWED_TO_OPT_OUT, general_settings=ALLOW_CLIENT_SIDE_CREDENTIALS
+    )
+
+    await harness.create_and_finish()
+
+    kwargs: Final = harness.router.acompletion.await_args.kwargs
+    claimed: Final = as_str_mapping(kwargs.get("litellm_metadata")) or {}
+    assert kwargs["no-log"] is True
+    assert "turn_off_message_logging" not in kwargs
+    assert (as_str_mapping(claimed.get("headers")) or {}) == {}
 
 
 async def test_responses_row_cannot_claim_another_keys_semantic_cache_scope() -> None:

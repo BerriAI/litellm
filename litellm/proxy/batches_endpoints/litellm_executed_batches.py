@@ -43,6 +43,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     client_pricing_metadata_fields_stripped_for,
     metadata_variable_name_for_route,
     normalized_metadata_object,
+    without_client_message_redaction_opt_outs,
 )
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
@@ -737,7 +738,9 @@ class LiteLLMExecutedBatchRunner:
         return RowOutcome(custom_id=line.custom_id, status_code=200, body=body, succeeded=True)
 
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
-        body: Final = _without_client_pricing(line.body, run.user_api_key_dict)
+        body: Final = _without_client_pricing(
+            without_client_message_redaction_opt_outs(line.body, run.user_api_key_dict), run.user_api_key_dict
+        )
         params: Final = MappingProxyType(
             {
                 **_without_proxy_owned_metadata(body),

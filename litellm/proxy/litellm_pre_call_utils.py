@@ -1113,6 +1113,65 @@ def _strip_client_message_redaction_opt_out(data: dict[str, object]) -> None:
         )
 
 
+def _without_header_controls(headers: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        name: value for name, value in headers.items() if name.lower() not in UNTRUSTED_REQUEST_HEADER_CONTROL_FIELDS
+    }
+
+
+def _without_redaction_opt_out_field(fields: Mapping[str, object], strips_field: bool) -> Mapping[str, object]:
+    if not (strips_field and _opts_out_of_message_redaction(fields)):
+        return fields
+    return {key: value for key, value in fields.items() if key != "turn_off_message_logging"}
+
+
+def _metadata_without_redaction_opt_outs(metadata: Mapping[str, object], strips_field: bool) -> Mapping[str, object]:
+    headers: Final = as_str_mapping(metadata.get("headers"))
+    stripped_headers: Final = {} if headers is None else {"headers": _without_header_controls(headers)}
+    return {**_without_redaction_opt_out_field(metadata, strips_field), **stripped_headers}
+
+
+def _json_metadata_without_redaction_opt_outs(text: str, strips_field: bool) -> str:
+    metadata: Final = as_str_mapping(_metadata_json(text))
+    if metadata is None:
+        return text
+    stripped: Final = _metadata_without_redaction_opt_outs(metadata, strips_field)
+    return text if stripped == metadata else json.dumps(stripped)
+
+
+def _own_metadata_without_redaction_opt_outs(value: object, strips_field: bool) -> Mapping[str, object]:
+    if isinstance(value, str):
+        return {"metadata": _json_metadata_without_redaction_opt_outs(value, strips_field)}
+    own: Final = as_str_mapping(value)
+    return {} if own is None else {"metadata": _metadata_without_redaction_opt_outs(own, strips_field)}
+
+
+def _litellm_params_without_redaction_opt_out(value: object, strips_field: bool) -> Mapping[str, object]:
+    params: Final = as_str_mapping(value)
+    metadata: Final = None if params is None else as_str_mapping(params.get("metadata"))
+    if params is None or metadata is None:
+        return {}
+    return {"litellm_params": {**params, "metadata": _without_redaction_opt_out_field(metadata, strips_field)}}
+
+
+def without_client_message_redaction_opt_outs(
+    body: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
+) -> Mapping[str, object]:
+    if not redacts_no_log_request(body) and _key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict):
+        return body
+    strips_field: Final = litellm.turn_off_message_logging is True
+    claimed: Final = as_str_mapping(body.get("litellm_metadata"))
+    stripped_claim: Final = (
+        {} if claimed is None else {"litellm_metadata": _metadata_without_redaction_opt_outs(claimed, strips_field)}
+    )
+    return {
+        **_without_redaction_opt_out_field(body, strips_field),
+        **_own_metadata_without_redaction_opt_outs(body.get("metadata"), strips_field),
+        **stripped_claim,
+        **_litellm_params_without_redaction_opt_out(body.get("litellm_params"), strips_field),
+    }
+
+
 def _strip_client_callback_credentials(
     data: dict[str, object],  # mutable-ok: strips in place on the request body the pre-call pipeline threads through
 ) -> None:
