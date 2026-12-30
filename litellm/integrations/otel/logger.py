@@ -73,6 +73,7 @@ from litellm.integrations.otel.plumbing.context import (
     is_recordable_span,
     mcp_message_transport_span,
     post_response_root,
+    request_disables,
     request_root_http_route,
     request_root_span,
     request_traces_excluded,
@@ -98,6 +99,7 @@ from litellm.integrations.otel.plumbing.providers import (
     get_event_logger,
     get_meter,
     get_tracer,
+    opt_out_names,
     resolve_logger_provider,
     resolve_meter_provider,
 )
@@ -258,7 +260,10 @@ class OpenTelemetryV2(CustomLogger):
             tracer_provider
             if tracer_provider is not None
             else build_tracer_provider(
-                _config_with_exclusion_policy(self.config), tenant_overrides=True, console_default=console_default
+                _config_with_exclusion_policy(self.config),
+                tenant_overrides=True,
+                console_default=console_default,
+                callback_name=callback_name,
             )
         )
         self.tracer: Tracer = get_tracer(self._tracer_provider, LITELLM_TRACER_NAME)
@@ -312,7 +317,11 @@ class OpenTelemetryV2(CustomLogger):
         provider: Final = resolve_logger_provider(self.config, logger_provider)
         if provider is None:
             return None
-        return GenAIEventRecorder(get_event_logger(provider, LITELLM_TRACER_NAME), provider.resource)
+        return GenAIEventRecorder(
+            get_event_logger(provider, LITELLM_TRACER_NAME),
+            provider.resource,
+            opt_out_names(self.config, self.callback_name),
+        )
 
     def _capture_span_content(self, span: Span | None = None) -> bool:
         """Whether content is captured: for ``span``, a destination that already dropped
@@ -455,7 +464,7 @@ class OpenTelemetryV2(CustomLogger):
         malformed payload) must never break the span close or the request itself. A
         misconfigured attribute filter is operator-fixable, so it is surfaced once
         at ERROR instead of being swallowed."""
-        if self._metrics_recorder is None:
+        if self._metrics_recorder is None or request_disables(opt_out_names(self.config, self.callback_name)):
             return
         try:
             record(self._metrics_recorder)

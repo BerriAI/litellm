@@ -18,6 +18,7 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.trace import SpanContext
 
 from litellm.integrations.otel.model.semconv import ExceptionEvent, GenAIEvent
+from litellm.integrations.otel.plumbing.context import GENERIC_OTEL_NAMES, request_disables
 
 try:
     from opentelemetry.sdk._logs import LogRecord as _SDKLogRecord
@@ -31,6 +32,7 @@ SDK_LOG_RECORD: Final[type[LogRecord] | None] = _SDKLogRecord
 class GenAIEventRecorder:
     event_logger: Logger
     resource: Resource | None = None
+    opt_out_names: frozenset[str] = GENERIC_OTEL_NAMES
 
     def record_operation_exception(
         self,
@@ -40,6 +42,8 @@ class GenAIEventRecorder:
         stack_trace: str | None,
         timestamp_ns: int | None,
     ) -> None:
+        if request_disables(self.opt_out_names):
+            return
         stacktrace: Final = ((ExceptionEvent.STACKTRACE, stack_trace),) if stack_trace else ()
         attributes: Final = dict(
             (

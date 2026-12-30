@@ -7017,6 +7017,12 @@ class TestOpenTelemetryMetricAttributeFiltering(unittest.TestCase):
                 self.assertIn(self.RETAINED_LOW_CARDINALITY_KEY, keys)
 
     def test_proxy_callback_settings_attributes_applied_without_kwarg(self):
+        self._assert_callback_settings_attributes_apply(callback_name=None)
+
+    def test_proxy_callback_settings_attributes_apply_to_logfire(self):
+        self._assert_callback_settings_attributes_apply(callback_name="logfire")
+
+    def _assert_callback_settings_attributes_apply(self, callback_name: str | None) -> None:
         """Regression for the proxy path: the OpenTelemetry logger is constructed
         before the proxy populates litellm.callback_settings['otel']['attributes'],
         and without the attributes kwarg, so the filter must be resolved at record
@@ -7036,6 +7042,7 @@ class TestOpenTelemetryMetricAttributeFiltering(unittest.TestCase):
                 config=OpenTelemetryConfig(exporter="console", enable_metrics=True),
                 tracer_provider=tracer_provider,
                 meter_provider=meter_provider,
+                callback_name=callback_name,
             )
             otel.tracer = tracer_provider.get_tracer(__name__)
             # The proxy sets this only after the logger already exists.

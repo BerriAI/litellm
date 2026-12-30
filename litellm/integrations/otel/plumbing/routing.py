@@ -25,7 +25,7 @@ from opentelemetry.trace import Tracer
 from litellm._logging import verbose_logger
 from litellm.constants import OTEL_SERVICE_NAME_METADATA_KEYS
 from litellm.integrations.otel.model.config import ExporterSpec, OpenTelemetryV2Config
-from litellm.integrations.otel.plumbing.context import destination_backends
+from litellm.integrations.otel.plumbing.context import destination_backends, request_disabled_backends
 from litellm.integrations.otel.plumbing.providers import (
     build_tracer_provider,
     exporter_transport,
@@ -245,8 +245,9 @@ class TenantTracerCache:
         # so the tenant would get the request tree plus a stray one-span trace.
         if self._callback_name is not None and self._callback_name in destination_backends():
             return TenantRoute(tracer=default, detached=False)
-        credential_headers: Final = self._credential_headers(dynamic_params)
-        project_headers: Final = self._project_headers(auth_metadata)
+        turned_off: Final = self._callback_name in request_disabled_backends()
+        credential_headers: Final = _NO_HEADERS if turned_off else self._credential_headers(dynamic_params)
+        project_headers: Final = _NO_HEADERS if turned_off else self._project_headers(auth_metadata)
         service_name: Final = tenant_service_name(auth_metadata)
         tenant_account: Final = bool(credential_headers) or bool(project_headers)
         # A service name on its own only relabels the operator's own backend, so moving
@@ -294,6 +295,7 @@ class TenantTracerCache:
             self._routed_config(credential_headers, project_headers, endpoint, service_name),
             strip_message_content=not self._config.capture_span_content,
             console_default=self._console_default,
+            callback_name=self._callback_name,
         )
         self._providers[cache_key] = built
         return built

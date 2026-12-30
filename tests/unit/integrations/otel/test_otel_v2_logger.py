@@ -62,10 +62,12 @@ from litellm.integrations.otel.plumbing import providers  # noqa: E402
 from litellm.integrations.otel.plumbing.context import (  # noqa: E402
     request_trace_scope,
     reset_mcp_message_trace_carrier,
+    reset_request_disabled_backends,
     reset_mcp_message_transport_span,
     set_mcp_message_trace_carrier,
     set_mcp_message_transport_span,
     set_request_destinations,
+    set_request_disabled_backends,
     set_request_root_span,
 )
 from litellm.proxy.request_auth_context import REQUEST_AUTH  # noqa: E402
@@ -528,6 +530,55 @@ def test_enable_events_records_operation_exception_through_failure_callback():
     assert record.attributes[ExceptionEvent.STACKTRACE] == "Traceback (most recent call last) ..."
     assert record.trace_id == span.context.trace_id
     assert record.span_id == span.context.span_id
+
+
+@pytest.mark.parametrize(
+    ("callback_name", "disabled", "exported"),
+    [
+        pytest.param(None, ("s3", "otel"), False, id="otel"),
+        pytest.param("langfuse_otel", ("opentelemetry",), False, id="opentelemetry-behind-a-preset"),
+        pytest.param("langtrace", ("langtrace",), False, id="langtrace-exports-through-the-generic-exporter"),
+        pytest.param("langfuse_otel", ("langfuse_otel",), True, id="a-preset-name-keeps-the-generic-signals"),
+        pytest.param(None, ("langtrace",), True, id="another-callback"),
+        pytest.param(None, (), True, id="nothing-disabled"),
+    ],
+)
+def test_a_failed_call_reaches_the_generic_logs_and_metrics_unless_the_request_disabled_them(
+    callback_name: str | None, disabled: tuple[str, ...], exported: bool
+) -> None:
+    from opentelemetry.sdk._logs.export import InMemoryLogExporter
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    cfg: Final = OpenTelemetryV2Config(
+        exporters=(
+            ExporterSpec(kind="in_memory"),
+            *((ExporterSpec(kind="in_memory", owner=callback_name),) if callback_name == "langfuse_otel" else ()),
+        ),
+        enable_events=True,
+        enable_metrics=True,
+    )
+    logs: Final = InMemoryLogExporter()
+    reader: Final = InMemoryMetricReader()
+    logger: Final = OpenTelemetryV2(
+        config=cfg,
+        callback_name=callback_name,
+        logger_provider=providers.build_logger_provider(cfg, log_exporter=logs),
+        meter_provider=MeterProvider(metric_readers=[reader]),
+    )
+    payload: Final = _payload(
+        status="failure", error_information={"error_class": "BadRequestError", "error_message": "bad prompt"}
+    )
+    start: Final = datetime(2026, 5, 26, 12, 0, 0)
+    kwargs: Final = {**_kwargs(payload=payload), "model": "gpt-4o", "call_type": "acompletion"}
+    token: Final = set_request_disabled_backends(frozenset(disabled))
+    try:
+        logger.log_pre_api_call(model="gpt-4o", messages=[], kwargs=kwargs)
+        asyncio.run(logger.async_log_failure_event(kwargs, None, start, start + timedelta(seconds=1)))
+    finally:
+        reset_request_disabled_backends(token)
+
+    assert (bool(logs.get_finished_logs()), reader.get_metrics_data() is not None) == (exported, exported)
 
 
 def test_events_off_by_default_records_no_log_event_on_failure():
