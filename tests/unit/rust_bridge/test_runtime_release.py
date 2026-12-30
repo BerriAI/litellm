@@ -38,6 +38,20 @@ def test_the_sdk_accepts_only_the_runtime_released_at_its_own_version(
     assert judge(sdk, runtime) == verdict
 
 
+@pytest.mark.parametrize(
+    ("sdk", "importable", "verdict"),
+    [
+        pytest.param(UNKNOWN, True, UnknownSdkRelease(), id="no install records and a runtime on the path"),
+        pytest.param(UNKNOWN, False, NoRuntime(), id="no install records and no runtime"),
+        pytest.param(SDK, True, NoRuntime(), id="a recorded SDK and an unrecorded runtime"),
+    ],
+)
+def test_a_bundle_stripped_of_install_records_loads_the_runtime_it_carries(
+    sdk: str, importable: bool, verdict: Verdict
+) -> None:
+    assert judge(sdk, None, runtime_importable=importable) == verdict
+
+
 def _folder_recording(tmp_path: Path, name: str, package: str, *releases: str) -> Path:
     folder: Final = tmp_path / name
     for release in releases:

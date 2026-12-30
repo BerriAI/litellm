@@ -40,6 +40,7 @@ else:
             _installed_runtime(),
             _sdk_records(Path(__file__).parents[1]),
             _runtime_records(),
+            find_spec("litellm_runtime") is not None,
         ),
     )
     if _refusal is not None:

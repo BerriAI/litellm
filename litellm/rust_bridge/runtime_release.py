@@ -40,9 +40,10 @@ def judge(
     runtime: str | None,
     sdk_records: frozenset[str] = frozenset(),
     runtime_records: frozenset[str] = frozenset(),
+    runtime_importable: bool = False,
 ) -> Verdict:
     if runtime is None:
-        return NoRuntime()
+        return UnknownSdkRelease() if sdk == UNKNOWN and runtime_importable else NoRuntime()
     if sdk == UNKNOWN:
         return UnknownSdkRelease()
     if runtime == sdk or not sdk_records.isdisjoint(runtime_records):
