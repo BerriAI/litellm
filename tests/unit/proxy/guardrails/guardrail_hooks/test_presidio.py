@@ -8082,6 +8082,49 @@ async def test_latest_role_message_only_skips_a_responses_reasoning_item_after_t
     assert data["input"][0]["content"] == "card <CREDIT_CARD>"
 
 
+@pytest.mark.parametrize(
+    "reasoning",
+    [
+        {"type": "reasoning", "id": "rs_1", "summary": [], "content": []},
+        {"type": "reasoning", "id": "rs_1", "summary": [], "content": [], "encrypted_content": "gAAAAB"},
+    ],
+)
+@pytest.mark.asyncio
+async def test_latest_role_message_only_masks_the_latest_prompt_before_a_reasoning_item_without_text(
+    reasoning: dict[str, object],
+) -> None:
+    data: Final = {
+        "model": "gpt-5-mini",
+        "input": [
+            {"role": "user", "content": f"card {_CARD_NUMBER}"},
+            reasoning,
+            {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "tool output"},
+        ],
+    }
+    async with _latest_only_guardrail(PiiAction.MASK) as (guardrail, analyzed):
+        await OpenAIResponsesHandler().process_input_messages(data, guardrail, _logging_obj_for("aresponses"))
+
+    assert analyzed == [f"card {_CARD_NUMBER}"]
+    assert data["input"][0]["content"] == "card <CREDIT_CARD>"
+
+
+@pytest.mark.asyncio
+async def test_latest_role_message_only_scans_every_text_when_the_latest_user_message_has_no_text() -> None:
+    data: Final = {
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "user", "content": f"my card {_CARD_NUMBER}"},
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]},
+        ],
+    }
+    async with _latest_only_guardrail(PiiAction.MASK) as (guardrail, analyzed):
+        await OpenAIChatCompletionsHandler().process_input_messages(data, guardrail, _logging_obj_for("acompletion"))
+
+    assert analyzed == [f"my card {_CARD_NUMBER}"]
+    assert data["messages"][0]["content"] == "my card <CREDIT_CARD>"
+
+
 def _chat_history_with_an_input_list_that_marks_the_latest_prompt_as_reasoning() -> dict[str, object]:
     return {
         "model": "gpt-4o",

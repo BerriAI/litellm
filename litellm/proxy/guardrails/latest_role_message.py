@@ -142,14 +142,22 @@ def call_reasoning_text_indices(
     return frozenset()
 
 
+def _without_content(message: Mapping[str, object]) -> bool:
+    return not message.get("content")
+
+
 def latest_role_text_indices(
     texts: Sequence[str],
     messages: Sequence[AllMessageValues],
     reasoning_texts: frozenset[int] | None,
     *,
     roles: Collection[str],
+    skip_contentless: bool = False,
 ) -> frozenset[int] | None:
     """Return the ``texts`` indices of only the latest message whose role is one of ``roles``.
+
+    With ``skip_contentless``, a message with no content at all, such as a Responses ``reasoning`` item
+    that carries no text, is never that message.
 
     The latest message is chosen from ``messages`` itself, so a latest turn without text
     (image only) yields an empty set rather than promoting an earlier turn. Messages
@@ -163,7 +171,13 @@ def latest_role_text_indices(
         return None
     reasoning_messages: Final = frozenset(sources[text_idx] for text_idx in reasoning_texts)
     latest: Final = max(
-        (idx for idx, message in enumerate(messages) if idx not in reasoning_messages and message.get("role") in roles),
+        (
+            idx
+            for idx, message in enumerate(messages)
+            if idx not in reasoning_messages
+            and message.get("role") in roles
+            and not (skip_contentless and _without_content(message))
+        ),
         default=None,
     )
     if latest is None:
