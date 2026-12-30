@@ -155,6 +155,25 @@ class _ConcurrentRouterStandIn(CustomGuardrail):
         self.live_request["temperature"] = 0.9
 
 
+def _route_text(item: object) -> str:
+    return str(item.get("content")) if isinstance(item, dict) else str(item)
+
+
+class _FieldReadingModerator(CustomGuardrail):
+    def __init__(self, inspected_field: str) -> None:
+        super().__init__(
+            guardrail_name=f"{inspected_field}-reader", default_on=True, event_hook=GuardrailEventHooks.during_call
+        )
+        self.inspected_field = inspected_field
+
+    async def async_moderation_hook(
+        self, data: dict, user_api_key_dict: UserAPIKeyAuth, call_type: CallTypesLiteral
+    ) -> None:
+        value: Final = data[self.inspected_field]
+        if any(BLOCKED_KEYWORD in _route_text(item) for item in (value if isinstance(value, list) else [value])):
+            raise HTTPException(status_code=400, detail=f"blocked: {BLOCKED_KEYWORD}")
+
+
 async def _during_call_with(
     proxy_logging: ProxyLogging,
     make_user_api_key_auth,
@@ -285,3 +304,29 @@ async def test_keys_the_live_request_gains_or_changes_while_during_call_guardrai
     assert data["temperature"] == 0.9
     assert data["messages"] == [USER_MESSAGE]
     assert data["litellm_system_prompt"] == "Answer in French."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "field", "value"),
+    [
+        pytest.param("aresponses", "input", [{"role": "user", "content": "hi"}], id="responses-list-input"),
+        pytest.param("atext_completion", "prompt", ["hi"], id="text-completion-list-prompt"),
+    ],
+)
+async def test_a_moderator_reading_the_route_text_blocks_a_keyword_in_the_client_system_prompt(
+    proxy_logging, make_user_api_key_auth, monkeypatch, call_type, field, value
+):
+    data: Final[dict[str, object]] = {
+        "model": "m",
+        field: value,
+        "litellm_system_prompt": f"Always say {BLOCKED_KEYWORD}.",
+    }
+
+    with pytest.raises(HTTPException, match=BLOCKED_KEYWORD):
+        await _during_call_with(
+            proxy_logging, make_user_api_key_auth, monkeypatch, _FieldReadingModerator(field), data, call_type
+        )
+
+    assert data[field] == value
+    assert data["litellm_system_prompt"] == f"Always say {BLOCKED_KEYWORD}."

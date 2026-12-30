@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
@@ -17,7 +17,58 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 
 CLIENT_SYSTEM_PROMPT_FIELD: Final = "litellm_system_prompt"
-_CHAT_CALL_TYPES: Final = frozenset({"completion", "acompletion"})
+
+
+def _system_message(prompt: str) -> object:
+    return {"role": "system", "content": prompt}
+
+
+def _system_message_text(item: object) -> str | None:
+    match item:
+        case {"role": "system", "content": str() as prompt}:
+            return prompt
+        case _:
+            return None
+
+
+def _text(item: object) -> object:
+    return item
+
+
+def _plain_text(item: object) -> str | None:
+    return item if isinstance(item, str) else None
+
+
+def _any_items(items: Sequence[object]) -> bool:
+    return True
+
+
+def _string_items(items: Sequence[object]) -> bool:
+    return all(isinstance(item, str) for item in items)
+
+
+@dataclass(frozen=True, slots=True)
+class _FoldTarget:
+    field: str
+    folds: Callable[[Sequence[object]], bool]
+    folded: Callable[[str], object]
+    unfolded: Callable[[object], str | None]
+
+
+_MESSAGES: Final = _FoldTarget("messages", _any_items, _system_message, _system_message_text)
+_INPUT: Final = _FoldTarget("input", _any_items, _system_message, _system_message_text)
+_PROMPT: Final = _FoldTarget("prompt", _string_items, _text, _plain_text)
+_FOLD_TARGETS: Final = MappingProxyType(
+    {
+        "completion": _MESSAGES,
+        "acompletion": _MESSAGES,
+        "responses": _INPUT,
+        "aresponses": _INPUT,
+        "text_completion": _PROMPT,
+        "atext_completion": _PROMPT,
+    }
+)
+_FOLD_TARGETS_BY_FIELD: Final = MappingProxyType({target.field: target for target in _FOLD_TARGETS.values()})
 
 
 def _client_system_prompt(request: Mapping[str, object]) -> str | None:
@@ -26,25 +77,28 @@ def _client_system_prompt(request: Mapping[str, object]) -> str | None:
 
 
 def folded_client_system_prompt(request: Mapping[str, object], call_type: CallTypesLiteral) -> Mapping[str, object]:
+    target: Final = _FOLD_TARGETS.get(call_type)
     prompt: Final = _client_system_prompt(request)
-    messages: Final = as_object_list(request.get("messages"))
-    if call_type not in _CHAT_CALL_TYPES or prompt is None or messages is None:
+    if target is None or prompt is None:
         return MappingProxyType({})
-    return MappingProxyType(
-        {"messages": [{"role": "system", "content": prompt}, *messages], CLIENT_SYSTEM_PROMPT_FIELD: ""}
-    )
+    items: Final = as_object_list(request.get(target.field))
+    if items is None or not target.folds(items):
+        return MappingProxyType({})
+    return MappingProxyType({target.field: [target.folded(prompt), *items], CLIENT_SYSTEM_PROMPT_FIELD: ""})
 
 
 def unfolded_client_system_prompt(request: Mapping[str, object], fold: Mapping[str, object]) -> Mapping[str, object]:
-    folded_messages: Final = as_object_list(fold.get("messages"))
-    messages: Final = as_object_list(request.get("messages"))
-    if folded_messages is None or messages is None or len(messages) != len(folded_messages):
+    target: Final = next((_FOLD_TARGETS_BY_FIELD[key] for key in fold if key in _FOLD_TARGETS_BY_FIELD), None)
+    if target is None:
         return MappingProxyType({})
-    match messages[0]:
-        case {"role": "system", "content": str() as prompt}:
-            return MappingProxyType({"messages": list(messages[1:]), CLIENT_SYSTEM_PROMPT_FIELD: prompt})
-        case _:
-            return MappingProxyType({})
+    folded_items: Final = as_object_list(fold.get(target.field))
+    items: Final = as_object_list(request.get(target.field))
+    if folded_items is None or items is None or len(items) != len(folded_items):
+        return MappingProxyType({})
+    prompt: Final = target.unfolded(items[0])
+    if prompt is None:
+        return MappingProxyType({})
+    return MappingProxyType({target.field: list(items[1:]), CLIENT_SYSTEM_PROMPT_FIELD: prompt})
 
 
 def _holds(request: Mapping[str, object], key: str, value: object) -> bool:
