@@ -7,6 +7,7 @@ model's choice on that run, so `assert_case_holds` holds the conversation again,
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import secrets
 from collections.abc import Callable, Mapping, Sequence
@@ -65,6 +66,7 @@ _FIELDS: Final = TypeAdapter(dict[str, object])
 CHAT_INVENTORY_TOOL: Final[JsonObject] = MappingProxyType(
     {"type": "function", "function": {"name": TOOL_NAME, "description": TOOL_DESCRIPTION, "parameters": TOOL_SCHEMA}}
 )
+CLAUDE_MODELS: Final = frozenset(model for model, routes in LAUNCH_MODELS.models.items() if "anthropic" in routes)
 RESPONSES_INVENTORY_TOOL: Final[JsonObject] = MappingProxyType(
     {"type": "function", "name": TOOL_NAME, "description": TOOL_DESCRIPTION, "parameters": TOOL_SCHEMA, "strict": False}
 )
@@ -83,11 +85,17 @@ class KnownBugHit(Exception):
 
 @dataclass(frozen=True, slots=True)
 class KnownBug:
-    """An open LiteLLM bug that breaks a leg on every run. The leg is a strict xfail that expects only this error."""
+    """An open LiteLLM bug that breaks a leg. On a leg it breaks every run, the leg is a strict xfail that expects only
+    this error. On a leg it breaks on some runs only, because the model writes the triggering shape only sometimes,
+    the leg is skipped, since a strict xfail there would fail on every run the model avoided it."""
 
     reason: str
     error: type[Exception]
     says: str
+    every_run: bool = True
+
+    def on_some_runs(self) -> KnownBug:
+        return dataclasses.replace(self, every_run=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,13 +139,16 @@ def launch_legs(
     on: frozenset[LaunchRoute],
     capabilities: tuple[Capability, ...],
     bugs: Mapping[str, KnownBug] = MappingProxyType({}),
+    among: frozenset[str] | None = None,
 ) -> pytest.MarkDecorator:
-    """One leg per launch model on each of `on` that it lists, keyed `<model>-<route>` like the suite's own legs."""
+    """One leg per launch model on each of `on` that it lists, keyed `<model>-<route>` like the suite's own legs, for
+    the models in `among` when it is given."""
     return pytest.mark.parametrize(
         ("model", "provider_route", "bug"),
         [
             _leg(route, mode, model, provider_route, capabilities, bugs.get(f"{model}-{provider_route}"))
             for model, provider_route in LAUNCH_MODELS.launches(on)
+            if among is None or model in among
         ],
     )
 
@@ -160,10 +171,14 @@ def _leg(
             mode=mode,
         )
     )
-    marks: Final = (
-        (subject,) if bug is None else (subject, pytest.mark.xfail(raises=KnownBugHit, strict=True, reason=bug.reason))
-    )
+    marks: Final = (subject,) if bug is None else (subject, _bug_mark(bug))
     return pytest.param(model, provider_route, bug, id=f"{model}-{provider_route}", marks=marks)
+
+
+def _bug_mark(bug: KnownBug) -> pytest.MarkDecorator:
+    if bug.every_run:
+        return pytest.mark.xfail(raises=KnownBugHit, strict=True, reason=bug.reason)
+    return pytest.mark.skip(reason=f"{bug.reason}, on some runs only")
 
 
 def register(

@@ -18,6 +18,7 @@ from llm_translation.sdk_clients import SdkClients
 from model_launch.conversations import USER_TURNS
 from model_launch.hosted_conversations import (
     CHAT_INVENTORY_TOOL,
+    CLAUDE_MODELS,
     MESSAGES_INVENTORY_TOOL,
     RESPONSES_INVENTORY_TOOL,
     JsonObject,
@@ -53,6 +54,7 @@ COMPACT_EDIT: Final[JsonObject] = {
     "trigger": {"type": "input_tokens", "value": TRIGGER_TOKENS},
 }
 COMPACT_BETA: Final = "compact-2026-01-12"
+CLAUDE_VERTEX: Final = frozenset[LaunchRoute]({"vertex_ai"})
 CONTEXT_MANAGEMENT_BETA: Final = "context-management-2025-06-27"
 TRANSPORT_REPORT: Final = "\n".join(
     f"Transport report line {n}: the road section {n} between Linz and Graz has a {n % 7 + 1} percent grade, a toll "
@@ -106,7 +108,7 @@ def _messages_compacted(index: int, replies: tuple[BetaMessage, ...]) -> None:
 
 
 class TestCompactionMidConversation:
-    @launch_legs(Route.CHAT_COMPLETIONS, Mode.NONSTREAM, frozenset({"azure_ai"}), CAPABILITIES)
+    @launch_legs(Route.CHAT_COMPLETIONS, Mode.NONSTREAM, CLAUDE_VERTEX, CAPABILITIES, among=CLAUDE_MODELS)
     def test_chat_conversation_that_compacts(
         self,
         proxy: ProxyClient,
@@ -121,12 +123,10 @@ class TestCompactionMidConversation:
     @launch_legs(
         Route.CHAT_COMPLETIONS,
         Mode.STREAM,
-        frozenset({"azure_ai"}),
+        CLAUDE_VERTEX,
         CAPABILITIES,
-        bugs={
-            "claude-opus-5-6-azure_ai": CHAT_STREAM_COMPACTION_BUG,
-            "claude-sonnet-5-6-azure_ai": CHAT_STREAM_COMPACTION_BUG,
-        },
+        bugs=dict.fromkeys(("claude-opus-5-6-vertex_ai", "claude-sonnet-5-6-vertex_ai"), CHAT_STREAM_COMPACTION_BUG),
+        among=CLAUDE_MODELS,
     )
     def test_streamed_chat_conversation_that_compacts(
         self,
@@ -139,7 +139,7 @@ class TestCompactionMidConversation:
     ) -> None:
         self._hold_chat(proxy, resources, sdk, model, provider_route, bug, stream=True)
 
-    @launch_legs(Route.RESPONSES, Mode.NONSTREAM, frozenset({"azure_ai"}), CAPABILITIES)
+    @launch_legs(Route.RESPONSES, Mode.NONSTREAM, CLAUDE_VERTEX, CAPABILITIES, among=CLAUDE_MODELS)
     def test_responses_conversation_that_compacts(
         self,
         proxy: ProxyClient,
@@ -151,7 +151,7 @@ class TestCompactionMidConversation:
     ) -> None:
         self._hold_responses(proxy, resources, sdk, model, provider_route, bug, stream=False)
 
-    @launch_legs(Route.RESPONSES, Mode.STREAM, frozenset({"azure_ai"}), CAPABILITIES)
+    @launch_legs(Route.RESPONSES, Mode.STREAM, CLAUDE_VERTEX, CAPABILITIES, among=CLAUDE_MODELS)
     def test_streamed_responses_conversation_that_compacts(
         self,
         proxy: ProxyClient,

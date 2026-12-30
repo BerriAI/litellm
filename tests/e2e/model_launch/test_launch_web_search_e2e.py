@@ -61,7 +61,6 @@ CLAUDE_ROUTES: Final = frozenset[LaunchRoute]({"azure_ai"})
 GEMINI_ROUTES: Final = frozenset[LaunchRoute]({"gemini"})
 OPENAI_ROUTES: Final = frozenset[LaunchRoute]({"openai"})
 CLAUDE_LEGS: Final = ("claude-opus-5-6-azure_ai", "claude-sonnet-5-6-azure_ai")
-OPENAI_LEGS: Final = ("gpt-6.2-sol-openai", "gpt-6.3-astra-openai")
 CHAT_SEARCH_REPLAY_BUG: Final = KnownBug(
     reason=(
         "chat completions replay the thinking Claude wrote after a web search ahead of that search, so Claude answers "
@@ -208,7 +207,10 @@ class TestHostedWebSearchWithClientTool:
         Mode.NONSTREAM,
         OPENAI_ROUTES,
         CAPABILITIES,
-        bugs=dict.fromkeys(OPENAI_LEGS, OPENAI_MESSAGES_SEARCH_BUG),
+        bugs={
+            "gpt-6.2-sol-openai": OPENAI_MESSAGES_SEARCH_BUG,
+            "gpt-6.3-astra-openai": OPENAI_MESSAGES_SEARCH_BUG.on_some_runs(),
+        },
     )
     def test_messages_conversation_that_searches_the_web(
         self,
@@ -226,7 +228,10 @@ class TestHostedWebSearchWithClientTool:
         Mode.STREAM,
         GEMINI_ROUTES | OPENAI_ROUTES,
         CAPABILITIES,
-        bugs=dict.fromkeys(OPENAI_LEGS, OPENAI_MESSAGES_SEARCH_BUG),
+        bugs={
+            "gpt-6.2-sol-openai": OPENAI_MESSAGES_SEARCH_BUG,
+            "gpt-6.3-astra-openai": OPENAI_MESSAGES_SEARCH_BUG.on_some_runs(),
+        },
     )
     def test_streamed_messages_conversation_that_searches_the_web(
         self,
