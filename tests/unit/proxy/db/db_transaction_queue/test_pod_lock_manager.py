@@ -8,6 +8,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 
+from litellm._logging import verbose_db_logger, verbose_proxy_logger
+from litellm._logging_facilities import configure_logging_facilities
 from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
 from litellm.constants import DEFAULT_CRON_JOB_LOCK_TTL_SECONDS
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
@@ -217,6 +219,25 @@ async def test_redis_error_handling(pod_lock_manager, mock_redis):
         cronjob_id="test_job",
     )
 
+
+@pytest.mark.asyncio
+async def test_shared_cron_lock_lines_follow_the_proxy_level_while_the_database_level_is_quiet(
+    pod_lock_manager, mock_redis, caplog
+):
+    mock_redis.async_set_cache.return_value = True
+    original_levels: Final = tuple((logger, logger.level) for logger in (verbose_proxy_logger, verbose_db_logger))
+    caplog.set_level(logging.DEBUG)
+    try:
+        configure_logging_facilities({"facilities": {"proxy": "INFO", "database": "ERROR"}})
+        assert await pod_lock_manager.acquire_lock(cronjob_id="slack_alerting_job") is True
+    finally:
+        configure_logging_facilities(None)
+        for logger, level in original_levels:
+            logger.setLevel(level)
+
+    assert [(r.name, r.levelname) for r in caplog.records if "successfully acquired" in r.getMessage()] == [
+        ("LiteLLM Proxy", "INFO")
+    ]
 
 @pytest.mark.asyncio
 async def test_lock_refused_by_the_open_circuit_breaker_is_not_logged_as_an_error(pod_lock_manager, mock_redis, caplog):

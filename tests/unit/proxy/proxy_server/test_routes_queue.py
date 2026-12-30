@@ -142,6 +142,33 @@ def test_queue_chat_completions_drops_only_the_user_api_key_fields_the_client_se
     assert forwarded["mock_response"] == "body reply"
 
 
+@pytest.mark.parametrize(
+    ("sent", "expected"),
+    [
+        ({"api_key": "caller-provider-key"}, ("api_key",)),
+        ({"organization": "caller-org"}, ("organization",)),
+        ({"extra_headers": {"x-caller-auth": "caller"}}, ("extra_headers",)),
+        ({"headers": {"x-caller-auth": "caller"}, "api_key": "caller-provider-key"}, ("api_key", "headers")),
+        ({"api_key": ""}, ()),
+        ({}, ()),
+    ],
+    ids=["api_key", "organization", "extra_headers", "headers_and_api_key", "blank_api_key", "nothing"],
+)
+def test_a_queued_call_records_the_provider_credential_fields_the_caller_sent(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_queue: MagicMock,
+    sent: dict[str, object],
+    expected: tuple[str, ...],
+) -> None:
+    payload: Final = {"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}], **sent}
+    with auth_as():
+        response: Final = client.post("/queue/chat/completions", json=payload)
+    assert response.status_code == 200, response.text
+    recorded: Final = patched_queue.schedule_acompletion.call_args.kwargs["proxy_server_request"]
+    assert recorded["caller_credential_fields"] == expected
+
+
 def test_queue_chat_completions_no_router_error(client, auth_as, queue_no_router):
     """Pins ``POST /queue/chat/completions`` (error: no llm_router)."""
     payload = {"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]}

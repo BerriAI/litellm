@@ -1521,3 +1521,25 @@ describe("credential calls address a credential by its exact name", () => {
     expect(await requestedPath(() => Networking.credentialDeleteCall("token", "a?b#c"))).toBe("/credentials/a%3Fb%23c");
   });
 });
+
+describe("organizationMemberAddCall", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("rejects with the proxy's status and message when the add is refused", async () => {
+    const body = { error: { type: "organization_member_already_in_organization", message: "Already here" } };
+    const mockFetch = vi.fn().mockResolvedValue(new Response(JSON.stringify(body), { status: 400 }));
+    vi.stubGlobal("fetch", mockFetch);
+    const member: Networking.Member = { user_id: "u-1", user_email: null, role: "internal_user" };
+
+    await expect(Networking.organizationMemberAddCall("sk-key", "org-1", member)).rejects.toMatchObject({
+      status: 400,
+      message: "Already here",
+      body,
+    });
+
+    expect(String(mockFetch.mock.calls[0][0])).toMatch(/\/organization\/member_add$/);
+    expect(JSON.parse(mockFetch.mock.calls[0][1].body)).toEqual({ organization_id: "org-1", member });
+  });
+});
