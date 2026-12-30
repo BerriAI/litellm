@@ -14,7 +14,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mappin
 from datetime import datetime, timezone
 from functools import partial
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, TypeAlias
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -4688,6 +4688,63 @@ class TestWebSocketTurnAdmission:
             await router._aresponses_websocket(model="ws-io", websocket=client, first_message=first, input="one")
 
         assert _errors(client) == [(429, {"type": "rate_limit_exceeded", "message": http_refusal})]
+        assert [frame.get("input") for frame in provider.sent] == ["one"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("limit", "kind"), [("itpm", "itpm"), ("weighted_tpm", "wtpm")])
+    async def test_a_first_frame_too_large_for_the_input_budget_leaves_its_deployment_serving_a_smaller_one(
+        self, monkeypatch: pytest.MonkeyPatch, limit: str, kind: Literal["itpm", "wtpm"]
+    ) -> None:
+        from datetime import timedelta
+        from unittest.mock import patch
+
+        from litellm import Router
+        from litellm.exceptions import RateLimitError
+        from litellm.router import router_arguments
+        from litellm.router_config import build_router_config
+        from litellm.utils import get_utc_datetime
+
+        monkeypatch.setenv("LITELLM_RUST", "false")
+        usage: Final = _memory_usage()
+        deployment_id: Final = f"ws-first-frame-{limit}"
+        params: Final = {"model": "openai/gpt-5-mini", "api_key": "sk-fake", limit: 350}
+        router: Final = Router.from_config(
+            build_router_config(
+                router_arguments(
+                    model_list=[
+                        {"model_name": "ws-io", "litellm_params": params, "model_info": {"id": deployment_id}},
+                        {"model_name": "ws-io", "litellm_params": params, "model_info": {"id": f"{deployment_id}-2"}},
+                    ],
+                    optional_pre_call_checks=["enforce_model_rate_limits"],
+                    num_retries=0,
+                )
+            ),
+            _HostCountingIn(usage),
+        )
+        now: Final = get_utc_datetime()
+        for counted_id, minute in itertools.product(
+            (deployment_id, f"{deployment_id}-2"),
+            (now.strftime("%H-%M"), (now + timedelta(minutes=1)).strftime("%H-%M")),
+        ):
+            usage.increment_local(
+                CounterIncrement(UsageCounter("global_router", counted_id, "openai/gpt-5-mini", minute, kind), 310, 60)
+            )
+        provider: Final = _SilentProviderResponsesSocket()
+        first, _, _ = _turn_frames()
+
+        with patch("websockets.connect", provider.connect):
+            for _ in range(4):
+                with pytest.raises(RateLimitError, match="limit=350, current usage="):
+                    await router._aresponses_websocket(
+                        model="ws-io",
+                        websocket=_ClientSocket(),
+                        first_message=first,
+                        input=_INPUT_PAST_THE_ITPM_HEADROOM,
+                    )
+            await router._aresponses_websocket(
+                model="ws-io", websocket=_ClientSocket(), first_message=first, input="one"
+            )
+
         assert [frame.get("input") for frame in provider.sent] == ["one"]
 
     @pytest.mark.asyncio

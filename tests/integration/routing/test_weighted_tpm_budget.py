@@ -26,6 +26,7 @@ from integration.routing.test_payment_required_mapping import (
     OPENAI_MODEL,
     is_model_info_probe,
     model_list_reply,
+    provider_calls,
 )
 from pydantic import JsonValue
 
@@ -80,6 +81,8 @@ ATTEMPTS: Final = ("first", "retry")
 CONTROL_GROUP: Final = "control-without-a-weighted-budget"
 MIXED_GROUP: Final = "one-weighted-budget-of-two-deployments"
 PAIR_CASES: Final = ("one-full", "both-full")
+CAPPED_CASE: Final = "capped-deployment"
+DEPLOYMENT_CAP: Final = 4_000
 
 
 def _settle_case(surface: Surface, stream: bool) -> str:
@@ -227,6 +230,10 @@ def _config(directory: Path, upstream: Wire) -> Path:
                     _deployment(f"{case}-{attempt}", claude, budget, order=order)
                     for case, attempt, order in product(PAIR_CASES, ATTEMPTS, (1, 2))
                 ),
+                (
+                    _deployment(f"{CAPPED_CASE}-{attempt}", claude, {**budget, "max_tokens": DEPLOYMENT_CAP})
+                    for attempt in ATTEMPTS
+                ),
                 (_deployment(MIXED_GROUP, claude, limits, order=order) for order, limits in ((1, budget), (2, {}))),
             )
         ),
@@ -251,11 +258,15 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
         yield Rig(owned, upstream, release)
 
 
-def _body(surface: Surface, group: str, text: str, max_tokens: int, stream: bool) -> dict[str, JsonValue]:
+def _body(surface: Surface, group: str, text: str, max_tokens: int | None, stream: bool) -> dict[str, JsonValue]:
     common: Final[Mapping[str, JsonValue]] = {"model": group, "stream": stream}
     if surface in ("bridged_responses", "native_responses"):
-        return {**common, "input": text, "max_output_tokens": max_tokens}
-    return {**common, "messages": [{"role": "user", "content": text}], "max_tokens": max_tokens}
+        return {**common, "input": text, **({} if max_tokens is None else {"max_output_tokens": max_tokens})}
+    return {
+        **common,
+        "messages": [{"role": "user", "content": text}],
+        **({} if max_tokens is None else {"max_tokens": max_tokens}),
+    }
 
 
 def _send(
@@ -303,7 +314,7 @@ def _in_one_minute(case: str, observe: Callable[[str], T]) -> T:
 
 
 @contextmanager
-def _held_stream(rig: Rig, group: str, max_tokens: int) -> Iterator[httpx.Headers]:
+def _held_stream(rig: Rig, group: str, max_tokens: int | None) -> Iterator[httpx.Headers]:
     rig.release.clear()
     gateway: Final = rig.owned.gateway
     try:
@@ -331,6 +342,19 @@ def test_an_open_request_holds_its_input_estimate_and_max_tokens_unweighted(rig:
         return over.status_code, fits.status_code
 
     assert _in_one_minute("reservation", observe) == (429, 200)
+
+
+def test_an_open_request_without_a_cap_holds_the_deployment_max_tokens_the_provider_is_sent(rig: Rig) -> None:
+    def observe(group: str) -> tuple[int, tuple[JsonValue, ...]]:
+        estimate: Final = _estimated_input(rig, group)
+        held_estimate: Final = _estimated_input(rig, group, HELD)
+        rig.upstream.drain()
+        with _held_stream(rig, group, None):
+            held_output: Final = _counted(rig, group, estimate) - held_estimate
+        sent: Final = (JSON_OBJECT.validate_json(request.body) for request in provider_calls(rig.upstream))
+        return held_output, tuple(body.get("max_tokens") for body in sent)
+
+    assert _in_one_minute(CAPPED_CASE, observe) == (DEPLOYMENT_CAP, (DEPLOYMENT_CAP,))
 
 
 @pytest.mark.parametrize(("surface", "stream"), SETTLE_CASES)

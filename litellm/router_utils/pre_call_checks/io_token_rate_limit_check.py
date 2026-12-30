@@ -347,6 +347,18 @@ def _otpm_reservation(
     return default if from_deployment is None else min(from_deployment, default)
 
 
+def _weighted_output_reservation(
+    request_kwargs: Mapping[str, object] | None,
+    deployment: Mapping[str, object],
+    model_name: str,
+    weighted_tpm_limit: int,
+) -> int:
+    """The output cap the provider is sent, which a deployment cap sets in full when the request sets none."""
+    from_request: Final = _explicit_max_tokens(request_kwargs)
+    sent: Final = from_request if from_request is not None else _deployment_output_cap(request_kwargs, deployment)
+    return sent if sent is not None else _default_otpm_reservation(deployment, model_name, weighted_tpm_limit)
+
+
 TPM_COUNTS_CACHED_TOKENS_KEY: Final = "tpm_counts_cached_tokens"
 
 
@@ -561,7 +573,7 @@ def _planned_holds(
             case "itpm":
                 return _reservation_value(estimated_input, limited.limit)
             case "wtpm":
-                return _reservation_value(estimated_input, limited.limit) + _otpm_reservation(
+                return _reservation_value(estimated_input, limited.limit) + _weighted_output_reservation(
                     request_kwargs, deployment, served_model, limited.limit
                 )
             case _:
@@ -905,7 +917,10 @@ async def _raise_if_at_limit(usage: RouterUsage, limited: _LimitedCounter) -> No
         raise _rate_limit_error(limited.label, limited.limit, count)
 
 
-async def _turn_itpm_tokens(
+_TURN_INPUT_KINDS: Final[frozenset[CounterKind]] = frozenset({"itpm", "wtpm"})
+
+
+async def _turn_input_tokens(
     deployment: Mapping[str, object],
     limit: int,
     turn_params: Mapping[str, object] | None,
@@ -920,21 +935,32 @@ async def _turn_itpm_tokens(
     return _reservation_value(estimated_input, limit)
 
 
-async def _raise_if_turn_input_passes_itpm(
+async def _raise_if_turn_input_does_not_fit(
     usage: RouterUsage,
-    counter: UsageCounter,
-    limit: int,
+    limited: _LimitedCounter,
     deployment: Mapping[str, object],
     turn_params: Mapping[str, object] | None,
 ) -> None:
-    turn_tokens: Final = await _turn_itpm_tokens(deployment, limit, turn_params)
-    count: Final = await usage.shared_or_local(counter) or 0
+    turn_tokens: Final = await _turn_input_tokens(deployment, limited.limit, turn_params)
+    count: Final = await usage.shared_or_local(limited.counter) or 0
     with_turn: Final = count + turn_tokens
-    if with_turn <= limit:
+    if with_turn <= limited.limit:
         return
-    refusal: Final = _rate_limit_error("ITPM", limit, with_turn)
-    refusal.deployment_has_itpm_room = count < limit  # pyright: ignore[reportAttributeAccessIssue]  # read by the router's refusal handling
+    refusal: Final = _rate_limit_error(limited.label, limited.limit, with_turn)
+    refusal.deployment_has_itpm_room = count < limited.limit  # pyright: ignore[reportAttributeAccessIssue]  # read by the router's refusal handling
     raise refusal
+
+
+async def _turn_input_misses_room(
+    usage: RouterUsage,
+    limited: _LimitedCounter,
+    deployment: Mapping[str, object],
+    turn_params: Mapping[str, object],
+) -> bool:
+    count: Final = await usage.shared_or_local(limited.counter) or 0
+    if count >= limited.limit:
+        return False
+    return count + await _turn_input_tokens(deployment, limited.limit, turn_params) > limited.limit
 
 
 @with_service_target(ROUTER_USAGE_TARGET)
@@ -945,11 +971,12 @@ async def async_socket_turn_misses_itpm_room(
     turn_params: Mapping[str, object],
 ) -> bool:
     limited: Final = _limited_counters(deployment, now.strftime("%H-%M"))
-    itpm: Final = next((entry for entry in limited if entry.counter.kind == "itpm"), None)
-    if itpm is None:
-        return False
-    count: Final = await usage.shared_or_local(itpm.counter) or 0
-    return count < itpm.limit and count + await _turn_itpm_tokens(deployment, itpm.limit, turn_params) > itpm.limit
+    for entry in limited:
+        if entry.counter.kind in _TURN_INPUT_KINDS and await _turn_input_misses_room(
+            usage, entry, deployment, turn_params
+        ):
+            return True
+    return False
 
 
 @with_service_target(ROUTER_USAGE_TARGET)
@@ -963,8 +990,8 @@ async def async_admit_io_token_turn(
     if not limited:
         return MappingProxyType({})
     for entry in limited:
-        if entry.counter.kind == "itpm":
-            await _raise_if_turn_input_passes_itpm(usage, entry.counter, entry.limit, deployment, turn_params)
+        if entry.counter.kind in _TURN_INPUT_KINDS:
+            await _raise_if_turn_input_does_not_fit(usage, entry, deployment, turn_params)
         else:
             await _raise_if_at_limit(usage, entry)
     return _reservation(tuple(_Hold(entry, 0) for entry in limited), deployment)
