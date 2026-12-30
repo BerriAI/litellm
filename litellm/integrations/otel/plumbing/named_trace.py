@@ -118,8 +118,8 @@ class LookaheadBudget:
         self.max_bytes: Final = max_bytes
         self.held_bytes = 0
 
-    def try_hold(self, size: int) -> bool:
-        if self.held_bytes + size > self.max_bytes:
+    def try_hold(self, size: int, spare: int = 0) -> bool:
+        if self.held_bytes + size + spare > self.max_bytes:
             return False
         self.held_bytes += size
         return True
@@ -135,8 +135,8 @@ class _Hold:
         self.budget: Final = budget
         self.size = 0
 
-    def grow(self, size: int) -> bool:
-        if not self.budget.try_hold(size):
+    def grow(self, size: int, spare: int = 0) -> bool:
+        if not self.budget.try_hold(size, spare):
             return False
         self.size += size
         return True
@@ -593,7 +593,7 @@ async def _read_named_trace(
         if isinstance(decoded, str):
             return _unread(headers, route, decoded), replay
         body, whole = decoded
-        if whole and hold.grow(len(body)):
+        if whole and ignores_context_propagation() and hold.grow(len(body), spare=2 * cap):
             from litellm.proxy.middleware.request_body_decompression_middleware import keep_decoded_ahead
 
             keep_decoded_ahead(scope, sent, body)

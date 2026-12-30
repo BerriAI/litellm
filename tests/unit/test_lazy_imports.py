@@ -143,3 +143,14 @@ def test_kwargs_funnel_and_its_importers_load_first_in_fresh_process(module: str
     the funnel and all_litellm_params must not turn that into a cycle."""
     result = run_child_interpreter(f"import {module}", timeout=120)
     assert result.returncode == 0, result.stderr
+
+
+def test_the_otel_trace_context_module_loads_without_the_otel_sdk():
+    """Routes that forward trace headers import it whether or not OTel V2 is on."""
+    result: Final = run_child_interpreter(
+        "import sys, litellm.integrations.otel.plumbing.context\n"
+        "print(any(name.startswith('opentelemetry.sdk') for name in sys.modules))\n",
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == "False"

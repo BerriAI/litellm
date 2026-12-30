@@ -382,7 +382,7 @@ def test_an_mcp_tool_call_forwarding_the_traceparent_keeps_the_callers_session_w
     assert sessions == [{"session_id": caller_trace_id}], sessions
     assert (trace_id == caller_trace_id) is not rig.ignores, headers
     assert parent_id != CALLER_SPAN, headers
-    assert headers.get("tracestate") == CALLER_TRACESTATE, headers
+    assert headers.get("tracestate") == (None if rig.ignores else CALLER_TRACESTATE), headers
 
 
 def _a2a_agent_card(url: str, name: str) -> dict[str, JsonValue]:

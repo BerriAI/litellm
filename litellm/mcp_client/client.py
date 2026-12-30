@@ -364,10 +364,14 @@ class _MCPHTTPClient(httpx2.AsyncClient):
     ) -> httpx2.Response:
         try:
             from litellm.integrations.otel.plumbing.context import mcp_trace_headers
+            from litellm.integrations.otel.plumbing.named_trace import ignores_context_propagation
         except ImportError:
             pass
         else:
-            request.headers.update(mcp_trace_headers(request.headers))
+            trace_headers: Final = mcp_trace_headers(request.headers)
+            if trace_headers and ignores_context_propagation():
+                request.headers.pop("tracestate", None)
+            request.headers.update(trace_headers)
         if request.method == "DELETE" and self.cleanup_scope is not None:
 
             async def terminate() -> httpx2.Response:

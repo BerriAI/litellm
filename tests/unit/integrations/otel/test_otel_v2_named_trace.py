@@ -1351,9 +1351,13 @@ async def test_a_body_the_app_has_read_gives_its_budget_back_while_the_request_r
 
 
 @pytest.mark.asyncio
-async def test_a_gzip_body_kept_for_the_app_stays_in_the_budget_until_the_app_reads_it():
+async def test_a_gzip_body_kept_for_the_app_stays_in_the_budget_until_the_app_reads_it(
+    monkeypatch: pytest.MonkeyPatch,
+):
     import gzip
 
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", "true")
     body: Final = _named_body()
     sent: Final = {"type": "http.request", "body": gzip.compress(body), "more_body": False}
     budget: Final = named_trace.LookaheadBudget()
@@ -1363,6 +1367,32 @@ async def test_a_gzip_body_kept_for_the_app_stays_in_the_budget_until_the_app_re
         assert budget.held_bytes == len(sent["body"]) + len(body)
         assert await replay() == sent
         assert budget.held_bytes == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ignoring, spare", [("false", 0), ("true", 1)], ids=["flag_off", "no_room_left"])
+async def test_a_gzip_body_is_not_kept_for_the_app_with_the_flag_off_or_without_room_for_another_lookahead(
+    monkeypatch: pytest.MonkeyPatch, ignoring: str, spare: int
+):
+    import gzip
+
+    from litellm import constants
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", ignoring)
+    body: Final = _named_body()
+    sent: Final = {"type": "http.request", "body": gzip.compress(body), "more_body": False}
+    cap: Final = 10 * len(body)
+    limit: Final = min(cap, len(sent["body"]) * constants.MAX_REQUEST_BODY_DECOMPRESSION_RATIO)
+    keeps: Final = len(sent["body"]) + limit + len(body)
+    budget: Final = named_trace.LookaheadBudget(max_bytes=keeps + 2 * cap - spare) if spare else named_trace.LookaheadBudget()
+    scope: Final = {**GZIP_JSON_POST}
+
+    async with named_trace.read_named_trace(scope, _sends(sent), budget, cap) as (named, replay):
+        assert named == NAMED
+        assert budget.held_bytes == len(sent["body"])
+        assert "state" not in scope
+        assert await replay() == sent
 
 
 @pytest.mark.asyncio
@@ -1528,3 +1558,36 @@ def test_a_call_sent_to_a_request_level_langfuse_account_joins_the_trace_its_req
     assert (llm.parent, f"{llm.context.trace_id:032x}") == (None, UUID_HEX)
     assert [span.name for span in operator.get_finished_spans()] == ["request"]
     assert request_span.get_span_context() in [link.context for link in llm.links]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ignoring", ["true", "false"])
+async def test_an_mcp_call_forwarding_the_callers_tracestate_drops_it_only_when_the_proxy_ignores_context_propagation(
+    monkeypatch: pytest.MonkeyPatch, ignoring: str
+):
+    import httpx2
+
+    from litellm.mcp_client.client import _MCPHTTPClient
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", ignoring)
+    caller_traceparent: Final = f"00-{OTHER_HEX}-00f067aa0ba902b7-01"
+    sent: Final[list[httpx2.Request]] = []
+
+    def answer(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request)
+        return httpx2.Response(200)
+
+    tracer: Final = TracerProvider().get_tracer("mcp")
+    with tracer.start_as_current_span("proxy") as span:
+        async with _MCPHTTPClient(transport=httpx2.MockTransport(answer)) as client:
+            await client.post(
+                "http://mcp.test/mcp", headers={"traceparent": caller_traceparent, "tracestate": "vendor=caller"}
+            )
+
+    (request,) = sent
+    trace_id: Final = request.headers["traceparent"].split("-")[1]
+    if ignoring == "true":
+        assert (trace_id, request.headers.get("tracestate")) == (format(span.get_span_context().trace_id, "032x"), None)
+    else:
+        assert (trace_id, request.headers.get("tracestate")) == (OTHER_HEX, "vendor=caller")
