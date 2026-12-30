@@ -3573,6 +3573,31 @@ async def test_a_no_cache_message_replaces_the_copy_a_plain_read_left_in_worker_
     assert isinstance(after, Mapping) and after["id"] == "msg_refreshed"
 
 
+class _UnkeyableCache(Cache):
+    def get_cache_key(self, **kwargs: object) -> str:
+        raise ValueError("this request cannot be keyed")
+
+
+@pytest.mark.asyncio
+async def test_a_no_cache_message_whose_request_cannot_be_keyed_is_answered_and_not_stored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache: Final = _UnkeyableCache(type=LiteLLMCacheType.LOCAL, supported_call_types=["aanthropic_messages"])
+    monkeypatch.setattr(litellm, "cache", cache)
+    request: Final = {"model": "claude-sonnet-5", "messages": _unique_messages(), "max_tokens": 16}
+    reply: Final = {
+        "id": "msg_fresh",
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "text", "text": "1"}],
+    }
+
+    served: Final = await _served_message(request, {"cache": {"no-cache": True}}, reply)
+
+    assert served == reply
+    assert isinstance(cache.cache, InMemoryCache) and cache.cache.cache_dict == {}
+
+
 def _responses_api_response_without_output() -> ResponsesAPIResponse:
     return ResponsesAPIResponse(
         id=f"resp_{uuid.uuid4()}", created_at=0, status="incomplete", model="gpt-4o", object="response", output=[]
