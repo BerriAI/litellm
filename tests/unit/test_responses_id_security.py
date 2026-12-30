@@ -1818,6 +1818,19 @@ _ITEM_ID_CARRIERS: Final = {
 
 class TestOutputItemIdsAreTiedToTheKeyThatReceivedThem:
     @pytest.mark.asyncio
+    async def test_an_admin_gets_raw_item_ids_back_while_another_key_gets_managed_ones(self, salt_key_env: str) -> None:
+        hook: Final = _hook()
+        item: Final = _message_item(_RAW_MESSAGE_ITEM_ID)
+
+        (admin_id,) = await _issued_item_ids(hook, _admin(), item)
+        (owner_id,) = await _issued_item_ids(hook, _auth(), item)
+        forwarded: Final = await _forwarded(hook, _admin(), {"input": [_item_reference(admin_id)]})
+
+        assert admin_id == _RAW_MESSAGE_ITEM_ID
+        assert owner_id.startswith("msg_") and owner_id != _RAW_MESSAGE_ITEM_ID
+        assert forwarded["input"] == [_item_reference(_RAW_MESSAGE_ITEM_ID)]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("item", "raw_item_id", "visible_prefix"),
         [
@@ -2182,6 +2195,19 @@ class TestStreamedItemIds:
         assert streamed == [_RAW_MESSAGE_ITEM_ID] * 7
 
     @pytest.mark.asyncio
+    async def test_an_admin_stream_keeps_raw_item_ids_while_another_keys_stream_is_managed(
+        self, salt_key_env: str
+    ) -> None:
+        hook: Final = _hook()
+        route: Final = {"request_route": "/v1/responses"}
+
+        admin_ids: Final = _streamed_item_ids(await _drained(hook, _admin().model_copy(update=route), _item_stream()))
+        owner_ids: Final = _streamed_item_ids(await _drained(hook, _auth().model_copy(update=route), _item_stream()))
+
+        assert admin_ids == [_RAW_MESSAGE_ITEM_ID] * 7
+        assert len(set(owner_ids)) == 1 and owner_ids[0] != _RAW_MESSAGE_ITEM_ID
+
+    @pytest.mark.asyncio
     async def test_chunks_that_are_not_response_events_pass_through_as_they_are(self, salt_key_env: str) -> None:
         caller: Final = _auth().model_copy(update={"request_route": "/v1/responses"})
         chunks: Final = ["data: keep-alive", {"item_id": _RAW_MESSAGE_ITEM_ID}]
@@ -2301,6 +2327,12 @@ class TestInputItemsPages:
         assert (next_page["after"], next_page["extra_query"]) == (_RAW_REASONING_ITEM_ID, {})
 
     @pytest.mark.asyncio
+    async def test_an_admin_lists_raw_item_ids_and_cursors(self, salt_key_env: str) -> None:
+        page: Final = await _listed_page(_hook(), _admin())
+
+        assert page == _input_items_page()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("route", ["/v1/files", "/v1/responses", None])
     async def test_a_list_on_another_route_is_left_alone(self, salt_key_env: str, route: str | None) -> None:
         page: Final = _input_items_page()
@@ -2310,3 +2342,147 @@ class TestInputItemsPages:
         )
 
         assert result is page
+
+
+class TestExtraBodyPreviousResponseId:
+    @pytest.mark.asyncio
+    async def test_the_owner_continues_from_a_managed_id_sent_in_extra_body(self, salt_key_env: str) -> None:
+        hook: Final = _hook()
+        owner: Final = _auth()
+        issued: Final = _issue_managed_id(hook, owner)
+
+        forwarded: Final = await _forwarded(
+            hook, owner, {"input": "hi", "extra_body": {"previous_response_id": issued, "store": True}}
+        )
+
+        assert forwarded["extra_body"] == {"previous_response_id": _FABRICATED_PROVIDER_RESPONSE_ID, "store": True}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("caller", "detail"),
+        [
+            (_auth(user_id="other-user"), "not associated with the user"),
+            (_auth(team_id="other-team"), "team"),
+        ],
+        ids=["another-user", "another-team"],
+    )
+    async def test_another_key_cannot_continue_from_a_managed_id_in_extra_body(
+        self, salt_key_env: str, caller: UserAPIKeyAuth, detail: str
+    ) -> None:
+        hook: Final = _hook()
+        issued: Final = _issue_managed_id(hook, _auth())
+
+        with pytest.raises(HTTPException) as exc_info:
+            await _forwarded(hook, caller, {"input": "hi", "extra_body": {"previous_response_id": issued}})
+
+        assert exc_info.value.status_code == 403
+        assert detail in exc_info.value.detail
+
+    @pytest.mark.asyncio
+    async def test_a_raw_id_in_extra_body_from_a_non_admin_key_is_refused(self, salt_key_env: str) -> None:
+        with pytest.raises(HTTPException) as exc_info:
+            await _forwarded(
+                _hook(),
+                _auth(),
+                {"input": "hi", "extra_body": {"previous_response_id": _FABRICATED_PROVIDER_RESPONSE_ID}},
+            )
+
+        assert exc_info.value.status_code == 403
+        assert "allow_unmanaged_response_ids" in exc_info.value.detail
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("hook", "caller"),
+        [
+            (_hook(), _admin()),
+            (_hook(general_settings={"allow_unmanaged_response_ids": True}), _auth()),
+        ],
+        ids=["proxy-admin", "allow-unmanaged-response-ids"],
+    )
+    async def test_a_raw_id_in_extra_body_passes_where_raw_ids_are_allowed(
+        self, salt_key_env: str, hook: ResponsesIDSecurity, caller: UserAPIKeyAuth
+    ) -> None:
+        sent: Final = {"previous_response_id": _FABRICATED_PROVIDER_RESPONSE_ID}
+
+        forwarded: Final = await _forwarded(hook, caller, {"input": "hi", "extra_body": sent})
+
+        assert forwarded["extra_body"] == sent
+
+
+def _approval_request_item(item_id: str) -> dict[str, object]:
+    return {
+        "type": "mcp_approval_request",
+        "id": item_id,
+        "server_label": "fabricated",
+        "name": "lookup",
+        "arguments": "{}",
+    }
+
+
+def _mcp_call_item(item_id: str, approval_request_id: str | None) -> dict[str, object]:
+    return {
+        "type": "mcp_call",
+        "id": item_id,
+        "server_label": "fabricated",
+        "name": "lookup",
+        "arguments": "{}",
+        "output": "42",
+        "approval_request_id": approval_request_id,
+    }
+
+
+_RAW_MCP_CALL_ITEM_ID: Final = "mcp_fabricatedmcpcallitemffffffffffffffff"
+
+
+class TestMcpCallApprovalRequestIds:
+    @pytest.mark.asyncio
+    async def test_an_mcp_call_names_its_approval_request_by_the_id_the_caller_holds(self, salt_key_env: str) -> None:
+        hook: Final = _hook()
+        owner: Final = _auth()
+
+        request_id, call_id = await _issued_item_ids(
+            hook,
+            owner,
+            _approval_request_item(_RAW_APPROVAL_REQUEST_ITEM_ID),
+            _mcp_call_item(_RAW_MCP_CALL_ITEM_ID, _RAW_APPROVAL_REQUEST_ITEM_ID),
+        )
+        answer: Final = await hook.async_post_call_success_hook(
+            data={},
+            user_api_key_dict=owner,
+            response=_answer_with_output(
+                _approval_request_item(_RAW_APPROVAL_REQUEST_ITEM_ID),
+                _mcp_call_item(_RAW_MCP_CALL_ITEM_ID, _RAW_APPROVAL_REQUEST_ITEM_ID),
+            ),
+        )
+        forwarded: Final = await _forwarded(hook, owner, {"input": list(answer.output)})
+
+        assert answer.output[1]["approval_request_id"] == answer.output[0]["id"]
+        assert _RAW_APPROVAL_REQUEST_ITEM_ID not in answer.output[0]["id"]
+        assert (request_id.startswith("mcpr_"), call_id.startswith("mcp_")) == (True, True)
+        assert forwarded["input"] == [
+            _approval_request_item(_RAW_APPROVAL_REQUEST_ITEM_ID),
+            _mcp_call_item(_RAW_MCP_CALL_ITEM_ID, _RAW_APPROVAL_REQUEST_ITEM_ID),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_an_mcp_call_without_an_approval_request_keeps_it_empty(self, salt_key_env: str) -> None:
+        answer: Final = await _hook().async_post_call_success_hook(
+            data={},
+            user_api_key_dict=_auth(),
+            response=_answer_with_output(_mcp_call_item(_RAW_MCP_CALL_ITEM_ID, None)),
+        )
+
+        assert answer.output[0]["approval_request_id"] is None
+        assert answer.output[0]["id"] != _RAW_MCP_CALL_ITEM_ID
+
+    @pytest.mark.asyncio
+    async def test_a_raw_approval_request_id_on_a_replayed_mcp_call_is_refused(self, salt_key_env: str) -> None:
+        hook: Final = _hook()
+        owner: Final = _auth()
+        (call_id,) = await _issued_item_ids(hook, owner, _mcp_call_item(_RAW_MCP_CALL_ITEM_ID, None))
+
+        with pytest.raises(HTTPException) as exc_info:
+            await _forwarded(hook, owner, {"input": [_mcp_call_item(call_id, _RAW_APPROVAL_REQUEST_ITEM_ID)]})
+
+        assert exc_info.value.status_code == 403
+        assert "item id was not issued by this proxy" in exc_info.value.detail

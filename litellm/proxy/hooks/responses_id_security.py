@@ -70,7 +70,8 @@ _PROXY_ADMIN_ROLES: Final = frozenset({LitellmUserRoles.PROXY_ADMIN, LitellmUser
 _ITEM_ID_PAYLOAD_PREFIX: Final = SpecialEnums.LITELLM_MANAGED_RESPONSE_API_ITEM_ID_COMPLETE_STR.value.partition("{}")[0]
 _UNPREFIXED_ITEM_ID_PREFIX: Final = "item_"
 _ITEM_ID_FIELDS: Final = ("id",)
-_APPROVAL_RESPONSE_ID_FIELDS: Final = ("id", "approval_request_id")
+_APPROVAL_LINKED_ID_FIELDS: Final = ("id", "approval_request_id")
+_APPROVAL_LINKED_ITEM_TYPES: Final = frozenset({"mcp_approval_response", "mcp_call"})
 _INPUT_ITEMS_ROUTE_SUFFIX: Final = "/input_items"
 _INPUT_ITEMS_REQUEST_CURSORS: Final = ("after", "before")
 _INPUT_ITEMS_PAGE_CURSORS: Final = ("first_id", "last_id")
@@ -187,21 +188,27 @@ def _visible_item_id_prefix(raw_item_id: str) -> str:
     return f"{kind}_" if separator else _UNPREFIXED_ITEM_ID_PREFIX
 
 
-def _item_id_fields(item: Mapping[str, object]) -> tuple[str, ...]:
-    return _APPROVAL_RESPONSE_ID_FIELDS if item.get("type") == "mcp_approval_response" else _ITEM_ID_FIELDS
+def _item_id_fields(item_type: object) -> tuple[str, ...]:
+    return _APPROVAL_LINKED_ID_FIELDS if item_type in _APPROVAL_LINKED_ITEM_TYPES else _ITEM_ID_FIELDS
+
+
+def _managed_id_fields(read: Callable[[str], object], manage: Callable[[str], str]) -> Mapping[str, str]:
+    return {
+        name: manage(item_id)
+        for name in _item_id_fields(read("type"))
+        if isinstance(item_id := read(name), str) and item_id
+    }
 
 
 def _with_managed_item_id(item: object, manage: Callable[[str], str]) -> object:
     if isinstance(item, BaseModel):
-        model_item_id: Final = attribute_or_none(item, "id")
-        if not isinstance(model_item_id, str) or not model_item_id:
-            return item
-        return item.model_copy(update={"id": manage(model_item_id)})
+        model_updates: Final = _managed_id_fields(lambda name: attribute_or_none(item, name), manage)
+        return item.model_copy(update=model_updates) if model_updates else item
     fields: Final = as_str_mapping(item)
-    item_id: Final = None if fields is None else fields.get("id")
-    if fields is None or not isinstance(item_id, str) or not item_id:
+    if fields is None:
         return item
-    return {**fields, "id": manage(item_id)}
+    updates: Final = _managed_id_fields(fields.get, manage)
+    return {**fields, **updates} if updates else item
 
 
 def _with_managed_item_ids(items: Sequence[object], manage: Callable[[str], str]) -> Sequence[object]:
@@ -324,7 +331,11 @@ class ResponsesIDSecurity(CustomLogger):
                     **data,
                     **self._authorized_comparison_response_id_fields(data, user_api_key_dict),
                 }
-                return {**compared, **self._authorized_input_fields(compared, user_api_key_dict)}
+                continued: Final = {
+                    **compared,
+                    **self._authorized_extra_body_previous_response(compared, user_api_key_dict),
+                }
+                return {**continued, **self._authorized_input_fields(continued, user_api_key_dict)}
             case "acompact_responses":
                 return {**data, **self._authorized_input_fields(data, user_api_key_dict)}
             case "alist_input_items":
@@ -370,7 +381,7 @@ class ResponsesIDSecurity(CustomLogger):
             return item
         authorized: Final = {
             name: self._authorize_item_id(item_id, user_api_key_dict)
-            for name in _item_id_fields(fields)
+            for name in _item_id_fields(fields.get("type"))
             if isinstance(item_id := fields.get(name), str) and item_id
         }
         unchanged: Final = all(fields.get(name) == authorized_id for name, authorized_id in authorized.items())
@@ -418,6 +429,18 @@ class ResponsesIDSecurity(CustomLogger):
             return cursor
         self.check_user_access_to_response_id(managed.user_id, managed.team_id, user_api_key_dict)
         return managed.raw_id
+
+    def _authorized_extra_body_previous_response(
+        self,
+        data: Mapping[str, object],
+        user_api_key_dict: "UserAPIKeyAuth",
+    ) -> Mapping[str, object]:
+        extra_body: Final = as_str_mapping(data.get("extra_body"))
+        previous_response_id: Final = None if extra_body is None else extra_body.get("previous_response_id")
+        if extra_body is None or not isinstance(previous_response_id, str) or not previous_response_id:
+            return {}
+        authorized_id: Final = self.authorize_response_id(previous_response_id, user_api_key_dict)
+        return {"extra_body": {**extra_body, "previous_response_id": authorized_id}}
 
     def _authorized_comparison_response_id_fields(
         self,
@@ -632,7 +655,7 @@ class ResponsesIDSecurity(CustomLogger):
         return encrypt
 
     def _item_id_encrypter(self, user_api_key_dict: "UserAPIKeyAuth") -> Callable[[str], str] | None:
-        if self._get_signing_key() is None:
+        if user_api_key_dict.user_role in _PROXY_ADMIN_ROLES or self._get_signing_key() is None:
             return None
         owner_id: Final = _response_owner_id(user_api_key_dict) or ""
         team_id: Final = user_api_key_dict.team_id or ""
