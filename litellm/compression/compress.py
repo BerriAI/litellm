@@ -1128,9 +1128,7 @@ def compress(
             request_index,
             kept_indices,
             model,
-            sent_beside_kept_rows=sum(left_out for _whole, left_out in tool_exchange_costs)
-            + ranking_target
-            - compression_target,
+            sent_beside_kept_rows=sum(left_out for _whole, left_out in tool_exchange_costs),
             limit=compression_trigger if stub_attachments_past_tokens is None else stub_attachments_past_tokens,
         )
     )

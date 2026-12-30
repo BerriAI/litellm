@@ -458,6 +458,55 @@ def test_tool_calls_sent_with_stubbed_results_count_against_the_request_limit() 
     assert [m for m in sent if m in writes[::2]] == list(writes[::2])
 
 
+def test_a_search_result_kept_whole_counts_once_against_the_request_limit() -> None:
+    sources: Final = _document("billing invoice source")
+    search_call: Final = {
+        "role": "assistant",
+        "content": [{"type": "tool_use", "id": "toolu_s", "name": "search", "input": {}}],
+    }
+    search_result: Final = {
+        "role": "user",
+        "content": [
+            {
+                "type": "tool_result",
+                "tool_use_id": "toolu_s",
+                "content": [
+                    {
+                        "type": "search_result",
+                        "source": "https://example.com/billing",
+                        "title": "Billing",
+                        "content": [{"type": "text", "text": sources}],
+                    }
+                ],
+            }
+        ],
+    }
+    request_and_latest: Final = (
+        {"role": "user", "content": _REQUEST},
+        _SEARCH_CALL,
+        {"role": "user", "content": [_SEARCH_RESULT]},
+    )
+    messages: Final = (
+        {"role": "user", "content": _document("old notes", 200)},
+        {"role": "assistant", "content": "ok"},
+        search_call,
+        search_result,
+        *request_and_latest,
+    )
+
+    sent: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=_tokens(_REQUEST),
+        compression_target=_tokens(_REQUEST),
+        stub_attachments_past_tokens=token_counter(model="gpt-4o", messages=[dict(m) for m in messages]) + 100,
+    )["messages"]
+
+    assert sent[3] == search_result
+    assert sent[4]["content"] == _REQUEST
+
+
 def test_text_beside_an_earlier_tool_result_stays_while_that_result_is_stubbed() -> None:
     listing: Final = _document("old listing")
     note: Final = {"type": "text", "text": "Also check the rounding"}
