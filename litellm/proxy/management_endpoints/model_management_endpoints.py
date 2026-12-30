@@ -3078,7 +3078,7 @@ _GRANTING_MODEL_NAMES: Final = frozenset(
     (SpecialModelNames.all_proxy_models.value, SpecialModelNames.all_team_models.value)
 )
 _GROUPED_MODEL_INFOS_SQL: Final = """
-SELECT model_info FROM "LiteLLM_ProxyModelTable" WHERE model_info::text LIKE '%access_groups%'
+SELECT model_id, model_info FROM "LiteLLM_ProxyModelTable" WHERE model_info::text LIKE '%access_groups%'
 """
 
 
@@ -3091,10 +3091,12 @@ class _WriterRawQueryClient(Protocol):
     def writer_db(self) -> _RawQueryDatabase: ...
 
 
-async def _writer_model_infos(prisma_client: PrismaClient) -> tuple[object, ...]:
+async def _writer_model_infos(prisma_client: PrismaClient, written_model_id: str | None = None) -> tuple[object, ...]:
     writer: Final = require_attributes(prisma_client, _WriterRawQueryClient, "writer_db").writer_db
     rows: Final = await writer.query_raw(_GROUPED_MODEL_INFOS_SQL)
-    return tuple(row.get("model_info") for row in rows)
+    return tuple(
+        row.get("model_info") for row in rows if written_model_id is None or row.get("model_id") != written_model_id
+    )
 
 
 def _proxy_alias_names(llm_router: Router | None) -> frozenset[str]:
@@ -3132,13 +3134,34 @@ def _saved_alias_keys(param: ConfigParam | None, key: str) -> frozenset[str]:
     return frozenset(aliases)
 
 
-async def _saved_alias_names(prisma_client: PrismaClient) -> frozenset[str]:
+async def _saved_param(config: ConfigRepository, param_name: str) -> ConfigParam | None:
+    try:
+        return await config.get_param(param_name)
+    except ValueError:
+        return None
+
+
+async def _saved_alias_names(prisma_client: PrismaClient, config_owns: Callable[[str, str], bool]) -> frozenset[str]:
+    """Saved aliases count only where the config file does not set the same field, since its value wins."""
     config: Final = ConfigRepository(prisma_client, use_writer=True)
-    router_settings: Final = await config.get_param("router_settings")
-    litellm_settings: Final = await config.get_param("litellm_settings")
-    return _saved_alias_keys(router_settings, "model_group_alias") | _saved_alias_keys(
-        litellm_settings, "model_alias_map"
+    router_aliases: Final[frozenset[str]] = (
+        frozenset()
+        if config_owns("router_settings", "model_group_alias")
+        else _saved_alias_keys(await _saved_param(config, "router_settings"), "model_group_alias")
     )
+    global_aliases: Final[frozenset[str]] = (
+        frozenset()
+        if config_owns("litellm_settings", "model_alias_map")
+        else _saved_alias_keys(await _saved_param(config, "litellm_settings"), "model_alias_map")
+    )
+    return router_aliases | global_aliases
+
+
+def _proxy_config_owns(section: str, key: str) -> bool:
+    from litellm.proxy.proxy_server import proxy_config
+
+    store: Final = proxy_config.router_settings if section == "router_settings" else proxy_config.litellm_settings
+    return store.owned_by_config(key)
 
 
 class ModelManagementAuthChecks:
@@ -3344,6 +3367,7 @@ class ModelManagementAuthChecks:
         prisma_client: PrismaClient,
         llm_router: Router | None,
         written_model_id: str | None = None,
+        config_owns: Callable[[str, str], bool] = _proxy_config_owns,
     ) -> Literal[True]:
         checked: Final = (
             bool(public_name) and bool(team_id) and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN
@@ -3353,9 +3377,9 @@ class ModelManagementAuthChecks:
             team_id=team_id,
             user_api_key_dict=user_api_key_dict,
             llm_router=llm_router,
-            stored_model_infos=await _writer_model_infos(prisma_client) if checked else (),
+            stored_model_infos=await _writer_model_infos(prisma_client, written_model_id) if checked else (),
             written_model_id=written_model_id,
-            saved_alias_names=await _saved_alias_names(prisma_client) if checked else frozenset(),
+            saved_alias_names=await _saved_alias_names(prisma_client, config_owns) if checked else frozenset(),
         )
 
     @staticmethod

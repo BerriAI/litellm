@@ -1399,6 +1399,75 @@ class TestModelManagementAuthChecks:
         )
 
     @pytest.mark.asyncio
+    async def test_team_admin_may_move_a_model_its_saved_row_alone_groups_when_its_stored_id_drifted(self):
+        mock_prisma = MagicMock()
+        mock_prisma.writer_db.query_raw = AsyncMock(
+            return_value=[
+                {
+                    "model_id": "moved-model",
+                    "model_info": {"id": "drifted-id", "team_id": "test_team", "access_groups": ["own-tag"]},
+                }
+            ]
+        )
+        mock_prisma.writer_db.litellm_config.find_unique = AsyncMock(return_value=None)
+        assert (
+            await ModelManagementAuthChecks.authorize_team_model_name(
+                public_name="own-tag",
+                team_id="destination_team",
+                user_api_key_dict=self.team_admin_user,
+                prisma_client=mock_prisma,
+                llm_router=None,
+                written_model_id="moved-model",
+            )
+            is True
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("config_owns_aliases", "refused"), [(False, True), (True, False)])
+    async def test_a_saved_alias_counts_only_while_the_config_file_does_not_set_the_alias_field(
+        self, config_owns_aliases: bool, refused: bool
+    ):
+        mock_prisma = MagicMock()
+        mock_prisma.writer_db.query_raw = AsyncMock(return_value=[])
+        mock_prisma.writer_db.litellm_config.find_unique = AsyncMock(
+            side_effect=lambda where: (
+                MagicMock(param_value='{"model_group_alias": {"saved-alias": "holder"}}')
+                if where["param_name"] == "router_settings"
+                else None
+            )
+        )
+        authorization = ModelManagementAuthChecks.authorize_team_model_name(
+            public_name="saved-alias",
+            team_id="test_team",
+            user_api_key_dict=self.team_admin_user,
+            prisma_client=mock_prisma,
+            llm_router=None,
+            config_owns=lambda section, key: config_owns_aliases,
+        )
+        if refused:
+            with pytest.raises(ProxyException, match="because it is a proxy model alias"):
+                await authorization
+            return
+        assert await authorization is True
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_saved_settings_row_reads_as_no_saved_aliases(self):
+        mock_prisma = MagicMock()
+        mock_prisma.writer_db.query_raw = AsyncMock(return_value=[])
+        mock_prisma.writer_db.litellm_config.find_unique = AsyncMock(return_value=MagicMock(param_value="{not json"))
+        assert (
+            await ModelManagementAuthChecks.authorize_team_model_name(
+                public_name="qa-plain-name",
+                team_id="test_team",
+                user_api_key_dict=self.team_admin_user,
+                prisma_client=mock_prisma,
+                llm_router=None,
+                config_owns=lambda section, key: False,
+            )
+            is True
+        )
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("model_name", "team_public_model_name"),
         [("my-tag", None), ("", "my-tag"), ("saved-alias", None)],
