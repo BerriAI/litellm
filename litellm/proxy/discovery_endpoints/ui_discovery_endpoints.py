@@ -1,5 +1,6 @@
 #### Analytics Endpoints #####
 import os
+import re
 from functools import cache
 from typing import Final
 
@@ -19,11 +20,12 @@ from litellm.types.proxy.discovery_endpoints.ui_discovery_endpoints import (
 router: Final = APIRouter()
 
 SSO_FALLBACK_COOKIE: Final = "litellm_sso_fallback"
+_NEXT_URL_IN_LIST: Final = re.compile(r",\s*https?://", re.IGNORECASE)
 
 
 @cache
 def _gateway_base_url(configured: str) -> str | None:
-    if "," in configured:
+    if _NEXT_URL_IN_LIST.search(configured):
         verbose_proxy_logger.warning(
             "Ignoring LITELLM_GATEWAY_URL because it holds more than one URL. Set a single URL, and add regional URLs "
             "under Gateway URLs in the Admin UI settings."
