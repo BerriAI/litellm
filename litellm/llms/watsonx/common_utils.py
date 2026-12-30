@@ -98,7 +98,10 @@ def reject_url_param(url: object, api_base: str | None) -> None:
     if url and not api_base:
         raise WatsonXAIError(
             status_code=400,
-            message="Error: watsonx does not take its endpoint from 'url'. Pass it as 'api_base=' or set WATSONX_URL.",
+            message=(
+                "Error: watsonx does not take its endpoint from 'url'. Pass it as 'api_base=', or drop 'url' to use "
+                "WATSONX_URL."
+            ),
         )
 
 

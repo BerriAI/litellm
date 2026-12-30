@@ -584,6 +584,18 @@ def _call_through_router(route: str, deployment_params: dict[str, object], calle
             "wx.example",
             "Bearer deploy-stored-token",
         ),
+        (
+            {"wx_credentials": {"url": "https://wx.example", "token": "deploy-token"}},
+            {"watsonx_credentials": {"apikey": "caller-apikey"}},
+            "wx.example",
+            "Bearer iam-for-caller-apikey",
+        ),
+        (
+            {"watsonx_credentials": {"url": "https://wx.example", "apikey": "deploy-apikey"}},
+            _CALLER_KEY_AND_BASE,
+            "caller.example",
+            "Bearer iam-for-caller-apikey",
+        ),
     ),
     ids=(
         "caller key over deployment token",
@@ -605,6 +617,8 @@ def _call_through_router(route: str, deployment_params: dict[str, object], calle
         "caller api_base beside deployment watsonx_credentials with their own url stays on that url",
         "caller api_base that matches the deployment's but for a trailing slash keeps its token",
         "caller api_base that matches the stored credential's keeps its token",
+        "caller watsonx_credentials over deployment wx_credentials, deployment endpoint kept",
+        "caller key and api_base over deployment watsonx_credentials go to the caller's endpoint",
     ),
 )
 def test_a_callers_credential_replaces_the_deployments_through_the_router(
@@ -670,3 +684,70 @@ def test_a_caller_endpoint_on_a_token_deployment_needs_the_callers_own_credentia
 
     assert routes["caller.example"].call_count == 0
     assert routes["wx.example"].call_count == 0
+
+
+def _served_unless_the_caller_credential_is_bad(request: httpx.Request) -> httpx.Response:
+    if "bad-caller" in request.headers["authorization"]:
+        return httpx.Response(401, json={"errors": [{"code": "authentication_token_not_valid", "message": "bad"}]})
+    return httpx.Response(200, json=_EMBEDDING_RESPONSE if request.url.path.endswith("/embeddings") else _RERANK_RESPONSE)
+
+
+def _send(router: litellm.Router, route: str, caller_params: dict[str, object]) -> None:
+    if route == "embedding":
+        router.embedding(model="wx", input="hi", **caller_params)
+    else:
+        asyncio.run(router.arerank(model="wx", query="q", documents=["a"], **caller_params))
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize(
+    ("route", "caller_params"),
+    (
+        ("embedding", {"token": "bad-caller-token"}),
+        ("rerank", {"zen_api_key": "bad-caller-zen"}),
+        ("embedding", {"watsonx_credentials": {"token": "bad-caller-token"}}),
+        ("rerank", {"wx_credentials": {"zen_api_key": "bad-caller-zen"}}),
+    ),
+    ids=("caller token", "caller zen key", "caller watsonx_credentials token", "caller wx_credentials zen key"),
+)
+def test_a_callers_rejected_credential_leaves_the_deployments_serving_other_callers(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, route: str, caller_params: dict[str, object]
+):
+    _use_watsonx_env(monkeypatch, {})
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://iam.cloud.ibm.com/identity/token").mock(side_effect=_iam_token_for_apikey)
+    served: Final = respx_mock.route(host="wx.example").mock(side_effect=_served_unless_the_caller_credential_is_bad)
+    model: Final = "watsonx/ibm/slate-30m-english-rtrvr" if route == "embedding" else "watsonx/ibm/slate-rr"
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "wx", "litellm_params": {"model": model, **_HOST_BASE, "api_key": f"deploy-apikey-{n}"}}
+            for n in (1, 2)
+        ],
+        allowed_fails=1,
+        cooldown_time=300,
+        num_retries=0,
+    )
+
+    for _ in range(4):
+        with pytest.raises(litellm.AuthenticationError):
+            _send(router, route, caller_params)
+    _send(router, route, {})
+
+    assert served.calls.last.request.headers["authorization"].startswith("Bearer iam-for-deploy-apikey-")
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("route", ("chat", "embedding", "rerank"))
+def test_a_caller_api_base_that_repeats_the_hosts_watsonx_url_keeps_the_deployments_token(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, route: str
+):
+    routes: Final = _router_with_stored_credentials(monkeypatch, respx_mock)
+    monkeypatch.setenv("WATSONX_URL", "https://wx.example/")
+
+    _call_through_router(route, {"token": "deploy-token"}, {"api_base": "https://wx.example"})
+
+    assert routes["wx.example"].calls.last.request.headers["authorization"] == "Bearer deploy-token"
+
+    with pytest.raises(litellm.BadRequestError, match="must bring its own api_key, token, or zen_api_key"):
+        _call_through_router(route, {"token": "deploy-token"}, {"api_base": "https://caller.example"})
+    assert routes["caller.example"].call_count == 0

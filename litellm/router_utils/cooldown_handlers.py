@@ -106,6 +106,12 @@ _VERTEX_FIELDS: Final = (
 )
 _AZURE_FIELDS: Final = (_CallerField("azure_ad_token", _AUTH_REJECTED), _CallerField("api_version", _NOT_FOUND))
 _OPENAI_FIELDS: Final = (_CallerField("organization", _AUTH_REJECTED),)
+_WATSONX_FIELDS: Final = (
+    _CallerField("token", _AUTH_REJECTED),
+    _CallerField("zen_api_key", _AUTH_REJECTED),
+    _CallerField("watsonx_credentials", _AUTH_REJECTED, ("wx_credentials",)),
+    _CallerField("wx_credentials", _AUTH_REJECTED, ("watsonx_credentials",)),
+)
 _CALLER_FIELDS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerField, ...]]] = MappingProxyType(
     {
         "bedrock": _AWS_FIELDS,
@@ -120,6 +126,8 @@ _CALLER_FIELDS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerField, ...]]] = Mapp
         "azure_ai": _AZURE_FIELDS,
         "openai": _OPENAI_FIELDS,
         "text-completion-openai": _OPENAI_FIELDS,
+        "watsonx": _WATSONX_FIELDS,
+        "watsonx_text": _WATSONX_FIELDS,
     }
 )
 

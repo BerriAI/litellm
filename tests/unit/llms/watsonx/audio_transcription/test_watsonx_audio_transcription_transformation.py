@@ -14,6 +14,7 @@ import pytest
 import respx
 from pydantic import ValidationError
 
+import litellm
 from litellm.llms.watsonx.audio_transcription.transformation import (
     IBMWatsonXAudioTranscriptionConfig,
 )
@@ -186,3 +187,34 @@ def test_audio_transcription_authenticates_with_its_own_api_key_over_the_env_tok
     )
 
     assert headers["Authorization"] == expected_authorization
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("credentials_param", ("watsonx_credentials", "wx_credentials"))
+def test_audio_transcription_runs_on_the_calls_own_watsonx_credentials(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, credentials_param: str
+):
+    for env_name in ("WATSONX_ZENAPIKEY", "WATSONX_TOKEN", "WATSONX_API_KEY", "WX_API_KEY", "WATSONX_IAM_URL"):
+        monkeypatch.delenv(env_name, raising=False)
+    monkeypatch.setenv("WATSONX_APIKEY", "host-apikey")
+    monkeypatch.setenv("WATSONX_URL", "https://wx.example")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    iam_token_cache.flush_cache()
+    respx_mock.post("https://iam.cloud.ibm.com/identity/token").mock(
+        side_effect=lambda request: httpx.Response(
+            200,
+            json={"access_token": f"iam-for-{parse_qs(request.content.decode())['apikey'][0]}", "expires_in": 3600},
+        )
+    )
+    host: Final = respx_mock.route(host="wx.example").mock(return_value=httpx.Response(200, json={"text": "hi"}))
+    caller: Final = respx_mock.route(host="caller.example").mock(return_value=httpx.Response(200, json={"text": "hi"}))
+
+    litellm.transcription(
+        model="watsonx/whisper-large-v3-turbo",
+        file=("hi.wav", b"RIFF0000WAVEfmt ", "audio/wav"),
+        project_id="project",
+        **{credentials_param: {"url": "https://caller.example", "apikey": "caller-apikey"}},
+    )
+
+    assert caller.calls.last.request.headers["authorization"] == "Bearer iam-for-caller-apikey"
+    assert host.call_count == 0

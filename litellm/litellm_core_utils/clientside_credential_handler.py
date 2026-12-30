@@ -131,12 +131,15 @@ def without_credentials_the_caller_replaced(
         return dict(deployment_params)
     replaced: Final = (*_DEPLOYMENT_CREDENTIALS_A_CALLER_REPLACES, *_CREDENTIALS_PARAMS)
     kept: Final = {key: value for key, value in deployment_params.items() if key not in replaced}
-    endpoints: Final = {
-        key: {"url": url}
-        for key in _CREDENTIALS_PARAMS
-        if (url := credentials_param_fields(deployment_params.get(key)).get("url")) is not None
-    }
-    return {**kept, **endpoints}
+    url: Final = _credentials_param_url(deployment_params)
+    if url is None or any(not is_blank_credential(request.get(key)) for key in _ENDPOINT_KEYS):
+        return kept
+    return {**kept, "api_base": url}
+
+
+def _credentials_param_url(params: Mapping[str, object]) -> str | None:
+    urls: Final = (credentials_param_fields(params.get(key)).get("url") for key in _CREDENTIALS_PARAMS)
+    return next((url for url in urls if isinstance(url, str) and url), None)
 
 
 AWS_CREDENTIAL_KEYS: Final = frozenset(
@@ -283,6 +286,16 @@ def _set_endpoints(params: Mapping[str, object]) -> tuple[str, ...]:
     return tuple(endpoint.rstrip("/") for key in _ENDPOINT_KEYS if isinstance(endpoint := params.get(key), str))
 
 
+_HOST_WATSONX_ENDPOINT_ENV_VARS: Final = ("WATSONX_API_BASE", "WATSONX_URL", "WX_URL", "WML_URL")
+
+
+def _host_watsonx_endpoint() -> tuple[str, ...]:
+    from litellm.secret_managers.main import get_secret_str
+
+    endpoint: Final = next((value for name in _HOST_WATSONX_ENDPOINT_ENV_VARS if (value := get_secret_str(name))), None)
+    return (endpoint.rstrip("/"),) if endpoint else ()
+
+
 def _names_other_watsonx_endpoint(
     litellm_params: Mapping[str, object], own: frozenset[str], key: str, endpoint: object
 ) -> bool:
@@ -295,7 +308,8 @@ def _request_chooses_watsonx_endpoint(
     litellm_params: Mapping[str, object], request_kwargs: Mapping[str, object]
 ) -> bool:
     stored: Final = _named_credential_values(request_kwargs, (litellm_params,))
-    own: Final = frozenset((*_set_endpoints(litellm_params), *_set_endpoints(stored)))
+    configured: Final = (*_set_endpoints(litellm_params), *_set_endpoints(stored))
+    own: Final = frozenset(configured or _host_watsonx_endpoint())
     requested: Final = (
         *((key, request_kwargs.get(key)) for key in _ENDPOINT_KEYS),
         *(("api_base", credentials_param_fields(request_kwargs.get(key)).get("url")) for key in _CREDENTIALS_PARAMS),
