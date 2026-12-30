@@ -3144,13 +3144,15 @@ class GuardedResponsesWsFrame:
     may rewrite ``input`` and ``instructions``), the guardrail records that bill against this turn only, the
     Presidio ``pii_tokens`` the walk masked with, which the handler needs to unmask the provider's reply, how
     to bill the turn as its own failed request when the deployment then refuses it, and each managed file the
-    frame names that the key may read, mapped to its provider file id per deployment as on HTTP."""
+    frame names that the key may read, mapped to its provider file id per deployment as on HTTP, and the guardrail
+    run markers and policy pipelines the turn's deployment-level guardrail hooks read, as an HTTP request carries them."""
 
     frame: str
     guardrail_information: tuple[Mapping[str, object], ...] = ()
     pii_tokens: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     bill_refusal: Callable[[Exception], Awaitable[None]] | None = None
     model_file_id_mapping: Mapping[str, Mapping[str, str]] = field(default_factory=lambda: MappingProxyType({}))
+    guardrail_state: Mapping[str, object] = field(default_factory=lambda: MappingProxyType({}))
 
 
 ResponsesWsFrameGuard: TypeAlias = Callable[[str], Awaitable[GuardedResponsesWsFrame]]
@@ -4940,6 +4942,12 @@ class ManagedResponsesWebSocketHandler:
             call_kwargs["litellm_metadata"] = self._metadata_with_turn_guardrails(
                 call_kwargs.get("litellm_metadata"), guarded.guardrail_information
             )
+        if guarded.guardrail_state:
+            existing_metadata: Final = call_kwargs.get("litellm_metadata")
+            call_kwargs["litellm_metadata"] = {
+                **(existing_metadata if _is_json_object(existing_metadata) else {}),
+                **guarded.guardrail_state,
+            }
         self._update_proxy_request(call_kwargs, requested_model or self.model_group or model)
         call_kwargs.update(self.extra_kwargs)
         verdict: Final = await _admit_frame_turn(

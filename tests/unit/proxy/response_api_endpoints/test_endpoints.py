@@ -3514,6 +3514,61 @@ class TestResponsesWSFirstFrameModelAuth:
         assert [json.loads(call.request.content)["model"] for call in backup.calls] == ["claude-haiku-5-5"] * 3
 
     @pytest.mark.parametrize(
+        ("on_disallowed_action", "turn_ending"), [("block", "error"), ("rewrite", "response.completed")]
+    )
+    def test_managed_websocket_turn_naming_a_code_execution_deny_guardrail_never_runs_code_interpreter_on_claude(
+        self, monkeypatch: pytest.MonkeyPatch, on_disallowed_action: Literal["block", "rewrite"], turn_ending: str
+    ) -> None:
+        from litellm.proxy.guardrails.guardrail_hooks.tool_permission import ToolPermissionGuardrail
+
+        _serve_managed_fallback(
+            monkeypatch,
+            UserAPIKeyAuth(api_key="hashed-fixture-key"),
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-sonnet-5-6"),
+        )
+        monkeypatch.setattr(
+            litellm,
+            "callbacks",
+            [
+                ToolPermissionGuardrail(
+                    guardrail_name="deny-code",
+                    rules=[{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}],
+                    default_action="allow",
+                    on_disallowed_action=on_disallowed_action,
+                    event_hook=GuardrailEventHooks.pre_call,
+                    default_on=False,
+                )
+            ],
+        )
+        ProxyLogging._callback_capabilities_cache.clear()
+        try:
+            with respx.mock(assert_all_called=False) as transport:
+                claude: Final = transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+                with TestClient(app).websocket_connect("/v1/responses") as websocket:
+                    websocket.send_json(
+                        {
+                            "type": "response.create",
+                            "model": "managed-group",
+                            "input": "Add 2 and 2 with python.",
+                            "guardrails": ["deny-code"],
+                            "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}],
+                        }
+                    )
+                    ending: Final = next(
+                        kind for kind in iter(lambda: websocket.receive_json()["type"], None) if kind in _TURN_ENDINGS
+                    )
+        finally:
+            ProxyLogging._callback_capabilities_cache.clear()
+        sent_tool_types: Final = [
+            tool["type"] for call in claude.calls for tool in json.loads(call.request.content).get("tools", [])
+        ]
+
+        assert ending == turn_ending
+        assert not any(tool_type.startswith("code_execution") for tool_type in sent_tool_types)
+        assert claude.call_count == (0 if on_disallowed_action == "block" else 1)
+
+    @pytest.mark.parametrize(
         ("caller", "other_model"),
         [
             (UserAPIKeyAuth(api_key="hashed-fixture-key"), "anthropic/claude-haiku-5-5"),

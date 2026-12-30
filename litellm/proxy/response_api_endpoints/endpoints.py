@@ -41,6 +41,7 @@ from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     EMPTY_MAPPING,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
+    PRE_CALL_EXECUTED_GUARDRAILS_KEY,
     PROXY_BATCH_POLLING_ENABLED,
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
@@ -2462,6 +2463,7 @@ _MODEL_FILE_ID_MAPPING: Final = TypeAdapter(dict[str, dict[str, str]])
 _GUARDRAIL_INFORMATION: Final = TypeAdapter(list[dict[str, object]])
 _PII_TOKENS: Final = TypeAdapter(dict[str, str])
 _GUARDRAIL_INFORMATION_KEY: Final = "standard_logging_guardrail_information"
+_GUARDRAIL_PIPELINES_KEY: Final = "_guardrail_pipelines"
 _GUARDED_FRAME_FIELDS: Final = ("input", "instructions", "tools", "tool_choice", "extra_body")
 _CLIENT_METADATA_KEYS: Final = ("metadata", "litellm_metadata")
 _CLIENT_GUARDRAIL_SELECTORS: Final = ("guardrails", "guardrail_config", "policies")
@@ -2687,6 +2689,7 @@ def _responses_ws_frame_guard(
             pii_tokens=pii_tokens,
             bill_refusal=partial(bill_refusal, guarded_data, guardrail_information, started_at),
             model_file_id_mapping=model_file_id_mapping,
+            guardrail_state=_turn_guardrail_state(guarded_data.get(metadata_key)),
         )
 
     return guard
@@ -3082,6 +3085,17 @@ class _RefusedTurns:
                 else {}
             ),
         }
+
+
+def _turn_guardrail_state(bucket: object) -> Mapping[str, object]:
+    fields: Final = as_str_mapping(bucket) or EMPTY_MAPPING
+    return MappingProxyType(
+        {
+            key: _OBJECTS.validate_python(value)
+            for key in (PRE_CALL_EXECUTED_GUARDRAILS_KEY, _GUARDRAIL_PIPELINES_KEY)
+            if isinstance(value := fields.get(key), list) and value
+        }
+    )
 
 
 def _recorded_guardrail_information(bucket: object) -> tuple[Mapping[str, object], ...]:
