@@ -3,14 +3,12 @@ import uuid
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from itertools import chain
-from pathlib import Path
 from typing import Final
 
 import anthropic
 import pytest
 from integration._support.client import Gateway, Scenario, string_value
 from integration._support.pdf_document import LETTER, Page, document, encoded, pdf_bytes
-from integration._support.process import owned_proxy_process
 from integration._support.wire import Reply, Request, Wire, wire_server
 from pydantic import JsonValue, TypeAdapter
 
@@ -561,21 +559,18 @@ def _gigachat_reply(file_id: str) -> Callable[[Request], Reply]:
     return respond
 
 
-def test_anthropic_sdk_pdf_document_reaches_gigachat_as_an_uploaded_attachment(
-    gateway: Gateway, tmp_path: Path
-) -> None:
+def test_anthropic_sdk_pdf_document_reaches_gigachat_as_an_uploaded_attachment(gateway: Gateway) -> None:
     marker: Final = uuid.uuid4().hex
     file_id: Final = f"file-{marker}"
     pdf: Final = pdf_bytes((Page(text=f"PELICAN-42 {marker}"), LETTER))
-    with (
-        wire_server(_gigachat_reply(file_id)) as wire,
-        owned_proxy_process(gateway, tmp_path, {"GIGACHAT_ACCESS_TOKEN": _API_KEY}) as owned,
-        owned.gateway.scenario() as scenario,
-    ):
-        model: Final = scenario.model(model="gigachat/GigaChat-Pro", api_base=f"{wire.url}/v1", api_key=_API_KEY)
-        client: Final = anthropic.Anthropic(
-            base_url=str(owned.gateway.client.base_url), api_key=owned.gateway.key, max_retries=0
+    with wire_server(_gigachat_reply(file_id)) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(
+            model="gigachat/GigaChat-Pro",
+            api_base=f"{wire.url}/v1",
+            api_key=_API_KEY,
+            gigachat_access_token=_API_KEY,
         )
+        client: Final = anthropic.Anthropic(base_url=str(gateway.client.base_url), api_key=gateway.key, max_retries=0)
         message: Final = client.messages.create(
             model=model,
             max_tokens=64,
