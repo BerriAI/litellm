@@ -540,6 +540,7 @@ def _proxy(
     sleep: Callable[[float], Awaitable[None]] = _no_wait,
     database: bool = True,
     delete_billing_timeout_seconds: float = 30,
+    record_wait_seconds: float = 30,
 ) -> _Proxy:
     clock: Final = _Clock()
     released_slots: Final[list[str]] = []
@@ -580,6 +581,7 @@ def _proxy(
             clock=lambda: SWEEP_TIME,
             sleep=sleep,
             delete_billing_timeout_seconds=delete_billing_timeout_seconds,
+            record_wait_seconds=record_wait_seconds,
         ),
         released_slots=released_slots,
         billing_tasks=[],
@@ -2012,6 +2014,30 @@ async def test_a_delete_goes_out_within_its_billing_cap_when_openai_never_lists_
     )
 
     assert all(run.claimed_at is None for run in proxy.runs.rows.values())
+
+
+class _HangingCreatorTable(_CreatorTable):
+    def __init__(self) -> None:
+        super().__init__()
+        self.answer: Final = asyncio.Event()
+
+    async def create_many(self, data: Sequence[Mapping[str, object]], *, skip_duplicates: bool) -> int:
+        await self.answer.wait()
+        return await super().create_many(data, skip_duplicates=skip_duplicates)
+
+
+@pytest.mark.asyncio
+async def test_a_hanging_database_holds_an_automation_create_only_up_to_its_cap_and_the_record_still_lands(
+    local_model_cost_map: None,
+):
+    creators: Final = _HangingCreatorTable()
+    proxy: Final = _proxy(_AgentsApi({}), creators=creators, record_wait_seconds=0.05)
+
+    await asyncio.wait_for(_create_automation(proxy), timeout=5)
+    assert creators.rows == {}
+    creators.answer.set()
+
+    await _until(lambda: AUTOMATION_ID in creators.rows)
 
 
 class _FailingFirstUpdateCreatorTable(_CreatorTable):

@@ -108,6 +108,8 @@ from .llm_provider_handlers.gemini_passthrough_logging_handler import (
 )
 from .llm_provider_handlers.openai_agents_automation_billing import (
     AgentsAutomationRun,
+    CreatedAgentsAutomation,
+    InvokedAgentsAutomation,
     OpenAIAgentsAutomationSweep,
     agent_created_automations,
     changed_agents_automation,
@@ -372,11 +374,13 @@ class PassThroughEndpointLogging:
         clock: Callable[[], datetime] = _utc_now,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         delete_billing_timeout_seconds: float = OPENAI_AGENTS_AUTOMATION_DELETE_BILLING_TIMEOUT_SECONDS,
+        record_wait_seconds: float = BACKGROUND_RESPONSE_SETTLEMENT_TIMEOUT_SECONDS,
     ):
         self.clock: Final = clock
         self._sleep: Final = sleep
         self._delete_billing_timeout_seconds: Final = delete_billing_timeout_seconds
-        self._registration_retries: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: asyncio holds tasks weakly
+        self._record_wait_seconds: Final = record_wait_seconds
+        self._background_writes: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: asyncio holds tasks weakly
         self.creator_logging_wiring: Final = creator_logging_wiring
         self.agents_automation_creators: Final[AgentsAutomationCreatorStore] = (
             agents_automation_creators
@@ -496,13 +500,42 @@ class PassThroughEndpointLogging:
     ) -> None:
         deleted: Final = deleted_agents_automation_call(url_route, custom_llm_provider, httpx_response)
         if deleted is not None:
-            await self.agents_automation_creators.retire(deleted)
+            await self._write_without_holding_the_response(self.agents_automation_creators.retire(deleted))
             return
         created: Final = created_agents_automation(url_route, custom_llm_provider, httpx_response, response_body)
         changed: Final = changed_agents_automation(url_route, custom_llm_provider, httpx_response, response_body)
         invoked: Final = invoked_agents_automation(url_route, custom_llm_provider, httpx_response, response_body)
         if created is None and changed is None and invoked is None:
             return
+        await self._write_without_holding_the_response(
+            self._record_automation_call(
+                httpx_response, logging_obj, start_time, custom_llm_provider, created, changed, invoked
+            )
+        )
+
+    async def _write_without_holding_the_response(self, write: Coroutine[object, object, None]) -> None:
+        task: Final = asyncio.create_task(write)
+        self._background_writes.add(task)
+        task.add_done_callback(self._background_writes.discard)
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=self._record_wait_seconds)
+        except asyncio.TimeoutError:
+            verbose_proxy_logger.warning(
+                "OpenAI Agents passthrough: the database took over %ss to record an automation call, so the "
+                "response goes out while the write finishes",
+                self._record_wait_seconds,
+            )
+
+    async def _record_automation_call(
+        self,
+        httpx_response: httpx.Response,
+        logging_obj: LiteLLMLoggingObj,
+        start_time: datetime,
+        custom_llm_provider: str | None,
+        created: CreatedAgentsAutomation | None,
+        changed: CreatedAgentsAutomation | None,
+        invoked: InvokedAgentsAutomation | None,
+    ) -> None:
         calling_key: Final = await self._payer(
             openai_scope_headers(
                 proxy_request_headers(as_str_mapping(logging_obj.model_call_details.get("litellm_params")))
@@ -562,8 +595,8 @@ class PassThroughEndpointLogging:
         retry: Final = asyncio.create_task(
             self._retry(write, OPENAI_AGENTS_AUTOMATION_REGISTER_RETRY_SECONDS, give_up_level, give_up)
         )
-        self._registration_retries.add(retry)
-        retry.add_done_callback(self._registration_retries.discard)
+        self._background_writes.add(retry)
+        retry.add_done_callback(self._background_writes.discard)
 
     async def _retry(
         self, write: Callable[[], Awaitable[bool]], delays: Sequence[float], give_up_level: int, give_up: str
