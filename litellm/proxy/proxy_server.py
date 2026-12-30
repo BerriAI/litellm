@@ -206,13 +206,30 @@ from litellm.proxy.common_utils.token_count_capability_drops import (
     pdf_free_messages,
 )
 from litellm.proxy.common_utils.token_count_settings import (
+    CUSTOM_TOKENIZER_LOAD_MAX_RUNNING,
+    CUSTOM_TOKENIZER_LOAD_WAIT_SECONDS,
+    CUSTOM_TOKENIZER_RETRY_SECONDS,
     TOKENIZER_LOAD_MAX_RUNNING,
+    TOKENIZER_LOAD_MAX_WAITING,
     TOKENIZER_LOAD_REUSE_SECONDS,
     TOKENIZER_LOAD_WAIT_SECONDS,
     ProviderCountFailure,
     TokenCountSettings,
+    configured_custom_tokenizer,
     cost_map_entry,
+    custom_tokenizer_not_loaded,
     resolve_token_count_settings,
+)
+from litellm.proxy.common_utils.token_count_thinking import (
+    THINKING_SWITCHES,
+    ChatCount,
+    CountedDeployment,
+    CountedRequest,
+    MessagesCount,
+    NativeMessages,
+    ResponsesCount,
+    host_reasoning_effort,
+    thinks,
 )
 from litellm.proxy.management_helpers.auto_router_availability import AutoRouterCatalogEntry, build_auto_router_catalog
 from litellm.proxy.management_helpers.model_group_custom_fields import model_group_custom_fields
@@ -264,6 +281,7 @@ from litellm.utils import (
     cost_map_omits_token_price,
     model_cost_registration_batch,
     native_structured_output_support,
+    ollama_routed_model,
     with_named_credential,
 )
 
@@ -371,7 +389,9 @@ def generate_feedback_box():
 
 import contextlib
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextvars import copy_context
 from functools import lru_cache, partial
 
 import litellm
@@ -388,6 +408,7 @@ from litellm._logging import (
     verbose_proxy_logger,
     verbose_router_logger,
 )
+from litellm._logging_facilities import configure_logging_facilities
 from litellm.caching.caching import DualCache, RedisCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_batch import drain_post_call_redis_batches
@@ -418,6 +439,7 @@ from litellm.constants import (
     PROXY_BUDGET_RESCHEDULER_MIN_TIME,
     PROXY_CONFIG_RELOAD_INTERVAL_SECONDS,
     REALTIME_SESSION_FAILURE_LOGGED_KEY,
+    REALTIME_SESSION_SLOT_RELEASED_KEY,
     REALTIME_SESSION_SUCCESS_LOGGED_KEY,
     ROUTER_SETTINGS_MANAGED_OUTSIDE_CONFIG,
     SCHEDULED_JOB_POLL_INTERVAL_SECONDS,
@@ -434,7 +456,7 @@ from litellm.integrations.lens.proxy.adapter import router as lens_router
 from litellm.integrations.lens.proxy.collection_endpoints import router as lens_collection_router
 from litellm.integrations.lens.proxy.pages import router as lens_pages_router
 from litellm.integrations.lens.proxy.privacy_endpoints import router as lens_privacy_router
-from litellm.integrations.otel.runtime import background_job_span, traced_background_job
+from litellm.integrations.otel.runtime import background_job_span, stamp_server_span_metadata, traced_background_job
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.litellm_core_utils.agentic_loop_settings import (
     validated_max_agentic_loops,
@@ -446,6 +468,7 @@ from litellm.litellm_core_utils.audio_utils.transcription_streaming import (
 )
 from litellm.litellm_core_utils.audio_utils.utils import resolve_speech_media_type
 from litellm.litellm_core_utils.core_helpers import (
+    allowed_openai_param_names,
     apply_best_effort_alias,
     as_object_list,
     as_str_mapping,
@@ -457,6 +480,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_parent_otel_span_from_kwargs,
     has_attributes,
     http_response_status,
+    is_mistral_sdk_user_agent,
     iter_items,
     json_contains,
     normalize_drop_params,
@@ -476,7 +500,7 @@ from litellm.litellm_core_utils.sensitive_data_masker import (
     SensitiveDataMasker,
     mask_sensitive_keys,
 )
-from litellm.litellm_core_utils.stream_usage_chunks import is_injected_stream_usage_artifact
+from litellm.litellm_core_utils.stream_usage_chunks import is_injected_stream_usage_artifact, mistral_shaped_stream
 from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
 from litellm.llms.anthropic.messages.context_management.inference_view import (
     InferenceRequestView,
@@ -492,18 +516,22 @@ from litellm.llms.anthropic.messages.convertible_blocks import (
     non_string_user_text_error,
     without_non_string_system_texts,
 )
+from litellm.llms.anthropic.messages.native.handler import native_messages_config
 from litellm.llms.anthropic.messages.native.utils import native_messages_to_send
 from litellm.llms.custom_httpx.aiohttp_pool_diagnostics import build_pool_wait_trace_config
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, exclude_rsa_key_exchange_and_chacha20
 from litellm.llms.custom_httpx.httpx_handler import HTTPHandler as JwksHTTPHandler
+from litellm.llms.openai.common_utils import start_reading_openai_api_base_from_secrets
 from litellm.llms.openai.live import parse_live_session_start
 from litellm.llms.openai.live.handler import LiveAttach, LiveProviderFrameGate
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+from litellm.llms.xai.common_utils import xai_served_model
 from litellm.messages.dispatch import messages_target
 from litellm.proxy._lazy_features import attach_lazy_features, reserve_lazy_slot
 from litellm.proxy._types import *
+from litellm.proxy.agent_discovery.flag import resource_discovery_enabled
 from litellm.proxy.agent_endpoints.auth.agent_access_groups import CeilingResolver, resolve_agent_access_group_ceiling
 from litellm.proxy.agent_endpoints.change_request_routes import router as change_request_router
 from litellm.proxy.alerting_endpoints.alerts import router as alerts_router
@@ -614,6 +642,7 @@ from litellm.proxy.common_utils.anthropic_error_payload import (
     anthropic_internal_server_error_response,
     anthropic_validation_error_response,
     keeps_raised_http_status,
+    route_error_content,
     uses_anthropic_error_envelope,
 )
 from litellm.proxy.common_utils.cache_invalidation_pubsub import publish_cache_invalidation
@@ -652,6 +681,7 @@ from litellm.proxy.common_utils.html_forms.default_credentials_hint import shoul
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF100  # legacy module exports
     check_file_size_under_limit,
     decode_form_routing_fields,
+    dispatches_model_kind,
     dispatches_url_model,
     get_form_data,
     parse_json_route_body,
@@ -659,11 +689,16 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF10
     read_request_body,
     resolve_inference_model,
     safe_get_request_headers,
+    safe_get_request_parsed_body,
 )
 from litellm.proxy.common_utils.http_parsing_utils import (
     resolve_realtime_route_model as _resolve_realtime_route_model,
 )
-from litellm.proxy.common_utils.load_config_utils import BucketReadErrorLog, get_config_from_bucket
+from litellm.proxy.common_utils.load_config_utils import (
+    BucketReadErrorLog,
+    config_file_text,
+    get_config_from_bucket,
+)
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse, rendered_model_response
 from litellm.proxy.common_utils.model_deprecation import collect_model_deprecations
 from litellm.proxy.common_utils.model_listing_utils import (
@@ -676,7 +711,7 @@ from litellm.proxy.common_utils.model_listing_utils import (
     alias_target,
     caller_alias_maps,
     claude_code_view_ids,
-    configured_descriptions,
+    configured_descriptions_in_batches,
     configured_display_names,
     dispatched_model,
     dispatcher,
@@ -858,12 +893,14 @@ from litellm.proxy.litellm_pre_call_utils import (
     SCHEDULER_PRIORITY_HEADER,
     LiteLLMProxyRequestSetup,
     add_litellm_data_to_request,
+    caller_credential_fields,
     drop_client_set_user_api_key_fields,
     parse_litellm_settings_drop_params,
     request_routing_metadata,
     request_served_model,
     sanitize_for_log,
     should_auto_drop_params_for_agentic_cli,
+    strip_queued_request_callback_credentials,
 )
 from litellm.proxy.logging_endpoints.callback_logs_endpoints import (
     rust_control_plane_router,
@@ -1004,6 +1041,10 @@ from litellm.proxy.middleware.budget_reservation_release_middleware import (
     BudgetReservationReleaseMiddleware,
 )
 from litellm.proxy.middleware.litellm_response_headers_middleware import LiteLLMResponseHeadersMiddleware
+from litellm.proxy.middleware.malformed_host_header_middleware import (
+    INVALID_HOST_MESSAGE,
+    MalformedHostHeaderMiddleware,
+)
 from litellm.proxy.middleware.redis_request_batch_middleware import RedisRequestBatchMiddleware
 from litellm.proxy.plugin_routes import (
     register_plugins_from_config,
@@ -1052,18 +1093,20 @@ except ImportError:
 from fastapi.exception_handlers import http_exception_handler
 from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.types import Receive, Scope, Send
+from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocketState
 
 from litellm.integrations.lens.config import LensController
 from litellm.integrations.lens.proxy import tracing_endpoints
 from litellm.integrations.lens.proxy.tracing_runtime import manage_tracing
 from litellm.litellm_core_utils.on_end_byte_stream import OnEndAsyncByteStream
+from litellm.proxy.middleware.access_log_middleware import AccessLogMiddleware
 from litellm.proxy.middleware.admission_control_middleware import (
     AdmissionControlMiddleware,
     admission_control_state,
     get_admission_control_settings,
 )
+from litellm.proxy.middleware.google_client_agents_not_found_middleware import GoogleClientAgentsNotFoundMiddleware
 from litellm.proxy.middleware.gzip_middleware import GZipBufferedResponseMiddleware
 from litellm.proxy.middleware.in_flight_requests_middleware import (
     InFlightRequestsMiddleware,
@@ -1133,6 +1176,7 @@ from litellm.proxy.spend_tracking.experimental_cost_features import (
     prompt_cache_alerts_flag_enabled,
     spend_reconciliation_flag_enabled,
 )
+from litellm.proxy.spend_tracking.own_hold import own_hold_on
 from litellm.proxy.spend_tracking.rust_spend_counters import charge_spend_counters
 from litellm.proxy.spend_tracking.spend_capture_rate import (
     run_scheduled_spend_capture_rate_check,
@@ -1287,7 +1331,11 @@ from litellm.types.utils import (
     SelectTokenizerResponse,
     StandardLoggingPayload,
 )
-from litellm.utils import add_custom_logger_callback_to_specific_event
+from litellm.utils import (
+    add_custom_logger_callback_to_specific_event,
+    derived_max_tokens,
+    shows_own_output_limit_as_max_tokens,
+)
 
 try:
     from litellm._version import version
@@ -1837,7 +1885,7 @@ def _forget_prisma_client() -> None:
 
 @asynccontextmanager
 async def proxy_startup_event(app: FastAPI) -> AsyncGenerator[ProxyLifespanState, None]:
-    with GracefulShutdownManager.capture_sigterm():
+    with GracefulShutdownManager.drain_sse_responses_on_exit_signal():
         async with AsyncExitStack() as resources:
             try:
                 state: Final = await resources.enter_async_context(_proxy_lifespan(app, resources))
@@ -1917,6 +1965,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     existing_database: Final = await _own_database(resources, prisma_client)
 
     init_verbose_loggers()
+    configure_logging_facilities(None)
 
     running_loop: Final = asyncio.get_running_loop()
     _bind_lens_callback_loop(resources, running_loop)
@@ -1998,6 +2047,9 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
             decoded_worker_config: Final = as_str_mapping(_UNTYPED_VALUE.validate_python(json.loads(worker_config)))
             if decoded_worker_config is not None:
                 await initialize_from_worker_config(decoded_worker_config, attach_coordination_redis=False)
+    start_reading_openai_api_base_from_secrets(
+        (llm_router.registry().deployments() or []) if llm_router is not None else ()
+    )
 
     if LensController.is_lens_setup():
         from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # MCP is loaded only when Lens is configured.
@@ -2381,10 +2433,16 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         if telemetry_start is not None:
             telemetry_start.add_done_callback(_log_telemetry_start_failure)
         startup_callbacks: Final = tuple(litellm.logging_callback_manager.get_all_callbacks())
+        discovery: asyncio.Task[None] | None = None  # rebind-ok: set only when discovery starts
         try:
             async with AsyncExitStack() as admin_mcp_stack:
                 try:
                     await admin_mcp_stack.enter_async_context(admin_mcp_lifespan(app))
+                    if resource_discovery_enabled():
+                        from litellm.proxy.agent_discovery.startup import lifespan as discovery_lifespan
+
+                        started: Final = discovery_lifespan(app, lambda: prisma_client)
+                        discovery = await admin_mcp_stack.enter_async_context(started)  # rebind-ok: started here
                     await setup_proxy_callbacks(app, startup_callbacks)
                     gc.freeze()
                     verbose_proxy_logger.warning("gc.freeze pinned %d startup objects", gc.get_freeze_count())
@@ -2400,6 +2458,8 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
                     # Shutdown event - stop starting scheduled jobs; the ones already running keep the drain window
                     if scheduler is not None:
                         pause_scheduled_jobs(scheduler)
+                    if discovery is not None:
+                        discovery.cancel()
 
                     # Shutdown event - drain in-flight requests before tearing down dependencies
                     # so SIGTERM (rolling update, scale-down, liveness kill) doesn't drop them.
@@ -2678,9 +2738,9 @@ def _build_openapi_schema(inputs: _OpenAPIInputs) -> OpenAPISchema:
     openapi_schema = CustomOpenAPISpec.add_llm_api_request_schema_body(openapi_schema)
 
     # Stub unloaded lazy features so they appear as Swagger sections.
-    from litellm.proxy._lazy_features import inject_lazy_stubs
+    from litellm.proxy._lazy_features import inject_lazy_stubs, lazy_path_filter
 
-    openapi_schema = inject_lazy_stubs(openapi_schema, inputs.loaded_lazy_modules)
+    openapi_schema = inject_lazy_stubs(openapi_schema, inputs.loaded_lazy_modules, serves=lazy_path_filter(app))
     openapi_schema = ensure_unique_openapi_operation_ids(openapi_schema)
 
     # Fix Swagger UI execute path error when server_root_path is set
@@ -2713,9 +2773,9 @@ def _build_docs_filtered_openapi_schema(inputs: _OpenAPIInputs) -> OpenAPISchema
     openapi_schema = CustomOpenAPISpec.add_llm_api_request_schema_body(openapi_schema)
 
     # Stub unloaded lazy features so they appear as Swagger sections.
-    from litellm.proxy._lazy_features import inject_lazy_stubs
+    from litellm.proxy._lazy_features import inject_lazy_stubs, lazy_path_filter
 
-    openapi_schema = inject_lazy_stubs(openapi_schema, inputs.loaded_lazy_modules)
+    openapi_schema = inject_lazy_stubs(openapi_schema, inputs.loaded_lazy_modules, serves=lazy_path_filter(app))
     openapi_schema = ensure_unique_openapi_operation_ids(openapi_schema)
 
     # Fix Swagger UI execute path error when server_root_path is set
@@ -3110,6 +3170,7 @@ app.add_middleware(
     get_max_request_size_mb=lambda: configured_max_request_size_mb() if premium_user is True else None,
     route_max_request_size_mb=_ROUTE_MAX_REQUEST_SIZE_MB,
 )
+app.add_middleware(GoogleClientAgentsNotFoundMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
@@ -3543,17 +3604,20 @@ async def get_current_spend(
     if fallback_authoritative:
         verified = True
 
-    if max_budget is None or current >= max_budget:
-        return current
+    own_hold: Final = own_hold_on(counter_key)
+    spent: Final = max(current - own_hold, 0.0) if own_hold else current
+    if max_budget is None or spent >= max_budget:
+        return spent
 
     # Cheap staleness signal for primary counters: the counter reads below the
     # spend this caller already knows about. Window counters have no such signal
     # (fallback is 0), so they always re-check, bounded by the cache. Strict mode
     # (fail_closed_budget_enforcement) always re-checks against the authoritative
     # source too, so a counter that is stale-low at the same time as the caller's
-    # cached spend cannot slip through; the 5s cache keeps that bounded.
-    needs_recorded_floor: Final = window_start is not None or recheck_recorded_spend
-    if fallback_spend > current or needs_recorded_floor or _fail_closed_budget_enforcement():
+    # cached spend cannot slip through; the 5s cache keeps that bounded. Leaving out an
+    # own hold re-checks as well, since a counter lost and reseeded no longer has it.
+    needs_recorded_floor: Final = window_start is not None or recheck_recorded_spend or own_hold > 0
+    if fallback_spend > spent or needs_recorded_floor or _fail_closed_budget_enforcement():
         authoritative: Final = await _authoritative_floor_spend(
             counter_key=counter_key,
             window_entity_type=window_entity_type,
@@ -3565,8 +3629,9 @@ async def get_current_spend(
             verified = True
             if authoritative > current:
                 await _repair_stale_spend_counter(counter_key=counter_key, db_spend=authoritative)
+            if authoritative > spent:
                 return authoritative
-        elif fallback_spend > current and (verified or not _fail_closed_budget_enforcement()):
+        elif fallback_spend > spent and (verified or not _fail_closed_budget_enforcement()):
             # nothing to read (tag counters, an end user without a row or a DB client, a
             # failed read); fallback_spend is the authoritative recorded value loaded in auth.
             return fallback_spend
@@ -3578,7 +3643,7 @@ async def get_current_spend(
     if not verified and _fail_closed_budget_enforcement():
         _raise_budget_unverifiable(counter_key)
 
-    return current
+    return spent
 
 
 @with_service_target(SPEND_COUNTERS_TARGET)
@@ -5097,6 +5162,7 @@ def _resolve_coordination_redis_env_refs(raw_params: Mapping[str, object]) -> di
 
 
 _CACHE_PARAMS: Final = TypeAdapter(Mapping[str, object])
+_NO_LOG_MODE: Final[TypeAdapter[Literal["skip", "redact"]]] = TypeAdapter(Literal["skip", "redact"])
 _REDIS_BLOCK_OF_SECTION: Final = MappingProxyType(
     {"litellm_settings": "cache_params", "general_settings": "coordination_redis"}
 )
@@ -5678,6 +5744,7 @@ _GENERAL_SETTINGS_READ_AT_STARTUP: Final = frozenset(
         "disable_reset_budget",
         "enable_health_check_routing",
         "enable_jwt_auth",
+        "enable_resource_discovery",
         "fail_startup_on_invalid_guardrail",
         "health_check_concurrency",
         "health_check_details",
@@ -5983,10 +6050,14 @@ def _auto_routers_replaced_by(
 
 def _db_credential_names() -> frozenset[str]:
     """
-    The live credentials the database stores, whether a sync loaded them or the API just created them.
+    The live credentials a restart would load from the database, whether a sync loaded them or the API just
+    created them.
 
-    A bucket upload naming one of them leaves it alone, as a restart does once the database is read.
+    A bucket upload naming one of them leaves it alone, as a restart does once the database is read. A restart
+    only reads them with `store_model_in_db` on, so without it the upload's credential wins.
     """
+    if store_model_in_db is not True:
+        return frozenset()
     return frozenset(credential.credential_name for credential in litellm.credential_list if credential.source == "db")
 
 
@@ -6295,19 +6366,6 @@ def _with_config_file_pass_through_endpoints(
     )
 
 
-def _methods_served_with_auth(endpoint: Mapping[str, SettingsJsonValue]) -> tuple[str, ...]:
-    path: Final = endpoint.get("path")
-    if not isinstance(path, str):
-        return ()
-    # an entry can answer methods it does not list, so check every method a route answers on its path
-    answered: Final = InitPassThroughEndpointHelpers.registered_methods(path)
-    return tuple(
-        method
-        for method in sorted(answered | {"HEAD"} if "GET" in answered else answered)
-        if InitPassThroughEndpointHelpers.serves_with_auth(path, method)
-    )
-
-
 def _with_auth_kept_where_served_with_auth(
     endpoints: Sequence[SettingsJsonValue], paths: frozenset[object] | None = None
 ) -> tuple[SettingsJsonValue, ...]:
@@ -6316,15 +6374,22 @@ def _with_auth_kept_where_served_with_auth(
     A request is open only when no entry serving it requires auth, so those methods keep requiring a key
     while every other method keeps the auth its own entry sets.
     """
-    guarded: Final = (
-        (endpoint.get("path"), _methods_served_with_auth(endpoint))
-        for endpoint in endpoints
-        if isinstance(endpoint, dict) and (paths is None or endpoint.get("path") in paths)
+    guarded: Final = InitPassThroughEndpointHelpers.methods_served_with_auth(
+        path
+        for path in (endpoint.get("path") for endpoint in endpoints if isinstance(endpoint, dict))
+        if isinstance(path, str) and (paths is None or path in paths)
     )
     return (
         *endpoints,
-        *({"path": path, "methods": list(methods), "auth": True} for path, methods in guarded if methods),
+        *({"path": path, "methods": list(methods), "auth": True} for path, methods in guarded.items() if methods),
     )
+
+
+def _without_kept_auth_entries(endpoints: SettingsJsonValue) -> SettingsJsonValue:
+    """The saved endpoints, without the target-less auth entries ``_with_auth_kept_where_served_with_auth`` adds."""
+    if not isinstance(endpoints, list):
+        return endpoints
+    return [endpoint for endpoint in endpoints if not isinstance(endpoint, dict) or "target" in endpoint]
 
 
 def _reload_settings_store(
@@ -6598,7 +6663,8 @@ class ProxyConfig:
         self._bucket_config_refusal_logged: tuple[Mapping[str, object], str] | None = None
         self._bucket_models_refused: tuple[Mapping[str, object], frozenset[str]] | None = None
         self._bucket_config_at_start: Mapping[str, object] | None = None
-        self._jwt_auth_turned_off: bool = False
+        self._db_environment_set_aside: Mapping[str, str] = MappingProxyType({})
+        self._jwt_auth_off_by_the_file: bool = False
         self._jwt_settings_at_start: Mapping[str, object] = MappingProxyType({})
         self._bucket_config_unresolved: frozenset[str] = frozenset()
         self._litellm_setting_defaults: Final = MappingProxyType(
@@ -6697,8 +6763,8 @@ class ProxyConfig:
         Load and parse a YAML file
         """
         try:
-            with open(file_path, "r") as file:
-                return yaml.safe_load(file) or {}
+            with open(file_path, "rb") as file:
+                return yaml.safe_load(config_file_text(file)) or {}
         except Exception as e:
             raise Exception(f"Error loading yaml file {file_path}: {e}")
 
@@ -6718,8 +6784,8 @@ class ProxyConfig:
         # Load existing config
         ## Yaml
         if os.path.exists(f"{file_path}"):
-            with open(f"{file_path}", "r") as config_file:
-                config = yaml.safe_load(config_file)
+            with open(f"{file_path}", "rb") as config_file:
+                config = yaml.safe_load(config_file_text(config_file))
         elif file_path is not None:
             raise Exception(f"Config file not found: {file_path}")
         else:
@@ -7559,6 +7625,8 @@ class ProxyConfig:
             environment_first=not self._bucket_config_accepted and ProxyStartupEvent.bucket_config_reload_enabled(),
         )
         self._bucket_config_unresolved = _unresolved_secret_names(self._bucket_config_read, config)
+        logging_settings: Final = _GENERAL_SETTINGS_VIEW.validate_python(config).get("logging_settings")
+        configure_logging_facilities(logging_settings)
 
         self._warn_on_misplaced_jwt_keys(config=config)
 
@@ -7909,6 +7977,8 @@ class ProxyConfig:
                     setattr(litellm, key, value)
                 elif key == "drop_params":
                     litellm.drop_params = parse_litellm_settings_drop_params(value)
+                elif key == "no_log_mode":
+                    litellm.no_log_mode = _NO_LOG_MODE.validate_python(value)
                 elif key == "suppress_startup_output":
                     continue
                 elif key == "model_fallbacks":
@@ -7937,6 +8007,8 @@ class ProxyConfig:
 
                         reset_audit_log_callback_cache()
                         _in_memory_loggers[:] = [cb for cb in _in_memory_loggers if not isinstance(cb, S3V2Logger)]
+
+        configure_logging_facilities(logging_settings)
 
         if redis_usage_cache is None:
             env_coordination_redis_cache: Final = await self._init_coordination_redis_env_fallback(
@@ -8394,6 +8466,7 @@ class ProxyConfig:
                 if key in self.settings
             }
         )
+        self._jwt_auth_off_by_the_file = self.settings.get("enable_jwt_auth") is not True
         return router, router.registry().deployments(), self.settings
 
     async def _init_non_llm_configs(self, config: dict, config_file_path: str | None = None):
@@ -9732,22 +9805,35 @@ class ProxyConfig:
                 for key, value in running.items()
                 if key != "enable_jwt_auth" and not _setting_reloads("general_settings", key)
             },
-            **self._jwt_auth_in_use(uploaded),
+            **self._jwt_auth_in_use(uploaded, _environment_keys(content)),
         }
         return {**content, "general_settings": in_use} if in_use or "general_settings" in content else content
 
-    def _jwt_auth_in_use(self, uploaded: Mapping[str, object]) -> Mapping[str, object]:
+    def _jwt_auth_in_use(self, uploaded: Mapping[str, object], set_by_the_file: frozenset[str]) -> Mapping[str, object]:
         """
-        An upload that turns JWT auth off applies as written, one that turns it on waits for a restart.
+        An upload that turns JWT auth off applies at once, one that turns it on applies when the proxy can honor it.
 
-        Turning it back on needs no restart when the proxy started with it on and with the same
-        litellm_jwtauth restrictions. With other restrictions it stays off until a restart loads them.
+        A proxy with JWT auth on keeps it on. One the config file turned off turns it on only for the litellm_jwtauth
+        restrictions it started with, since other restrictions load at a restart.
         """
-        if _upload_turns_jwt_auth_off("enable_jwt_auth", uploaded.get("enable_jwt_auth")):
-            return _jwt_auth_flag(uploaded)
-        if self._jwt_auth_turned_off and not self._restricts_jwt_auth_as_at_start(uploaded):
-            return _EMPTY_SETTINGS_MAPPING
-        return _jwt_auth_flag(self._jwt_settings_at_start)
+        if not self._upload_turns_jwt_auth_on(uploaded.get("enable_jwt_auth"), set_by_the_file):
+            if master_key is not None:
+                return _jwt_auth_flag(uploaded)
+            running: Final = self.settings.get("enable_jwt_auth") is True
+            return {"enable_jwt_auth": True} if running else _jwt_auth_flag(self._jwt_settings_at_start)
+        if not self._jwt_auth_off_by_the_file or self._restricts_jwt_auth_as_at_start(uploaded):
+            return {"enable_jwt_auth": True}
+        return _jwt_auth_flag(self._jwt_settings_at_start) if master_key is None else _EMPTY_SETTINGS_MAPPING
+
+    def _upload_turns_jwt_auth_on(self, flag: object, set_by_the_file: frozenset[str]) -> bool:
+        """
+        A variable only the DB sets is out of the environment while an upload is prepared, so it is read from the copy.
+        """
+        if isinstance(flag, str) and flag.startswith(_SECRET_REFERENCE_PREFIX):
+            name: Final = flag.removeprefix(_SECRET_REFERENCE_PREFIX)
+            if name in self._db_environment_set_aside and name not in set_by_the_file:
+                return str_to_bool(self._db_environment_set_aside[name]) is True
+        return _turns_jwt_auth_on(flag)
 
     def _restricts_jwt_auth_as_at_start(self, uploaded: Mapping[str, object]) -> bool:
         restrictions: Final = self._resolved_config_value(
@@ -9785,7 +9871,11 @@ class ProxyConfig:
     def _prepared_bucket_config(self, content: Mapping[str, object], *, location: str) -> _BucketConfigUpload | None:
         db_values: Final = self._db_environment_values()
         _restore_environment(self._db_environment_keys, self._environment_before_db or MappingProxyType({}))
-        upload: Final = self._prepared_bucket_config_without_db_environment(content, location=location)
+        self._db_environment_set_aside = db_values
+        try:
+            upload: Final = self._prepared_bucket_config_without_db_environment(content, location=location)
+        finally:
+            self._db_environment_set_aside = MappingProxyType({})
         if upload is None:
             return None
         set_by_the_file: Final = _environment_keys(upload.content)
@@ -10047,7 +10137,10 @@ class ProxyConfig:
         replaced_ids: Final = _auto_routers_replaced_by(previous, upload, upsert_ids, delete_ids)
         refused_last_poll: Final = self._bucket_models_refused_from(upload.content)
         retried_ids: Final = tuple(model_id for model_id in upsert_ids if model_id in refused_last_poll)
-        still_refused: Final = _router_refusal(llm_router, upload, retried_ids, replaced_ids) if retried_ids else None
+        replaced_by_retried: Final = _auto_routers_replaced_by(previous, upload, retried_ids, delete_ids)
+        still_refused: Final = (
+            _router_refusal(llm_router, upload, retried_ids, replaced_by_retried) if retried_ids else None
+        )
         refusal: Final = still_refused or _router_refusal(llm_router, upload, upsert_ids, replaced_ids)
         if refusal is not None:
             self._bucket_models_refused = (upload.content, frozenset(refusal[0]))
@@ -10058,7 +10151,7 @@ class ProxyConfig:
                 upload,
                 upsert_ids if still_refused is None else retried_ids,
                 served_before,
-                replaced_ids,
+                replaced_ids if still_refused is None else replaced_by_retried,
             )
             refused_names: Final = sorted(_config_model_names(upload.models, refusal[0]))
             if rollback_failure is None:
@@ -10244,8 +10337,9 @@ class ProxyConfig:
         cache_size_was_db: Final = self.settings.source("user_api_key_cache_max_size") == "db"
         previous_cleanup_schedule: Final = self._resolved_cleanup_schedule()
         previous, current = self._reload_bucket_section("general_settings", upload)
-        self._jwt_auth_turned_off = self._jwt_auth_turned_off or _upload_turns_jwt_auth_off(
-            "enable_jwt_auth", current.get("enable_jwt_auth")
+        self._jwt_auth_off_by_the_file = self.settings.get("enable_jwt_auth") is not True and (
+            self._jwt_auth_off_by_the_file
+            or _upload_turns_jwt_auth_off("enable_jwt_auth", current.get("enable_jwt_auth"))
         )
         (
             self.claude_code_gateway,
@@ -11981,6 +12075,20 @@ def _object_stream(stream: AsyncIterator[object]) -> AsyncIterator[object]:
     return stream
 
 
+def _sent_by_mistral_sdk(request: Request | None) -> bool:
+    return (
+        request is not None
+        and request.scope.get("endpoint") is chat_completion
+        and is_mistral_sdk_user_agent(request.headers.get("user-agent", ""))
+    )
+
+
+def _usage_left_to_the_proxy(request: Request | None, settings: Mapping[str, object]) -> bool:
+    if isinstance(settings.get("always_include_stream_usage"), bool):
+        return False
+    return "stream_options" not in (safe_get_request_parsed_body(request) or {})
+
+
 async def _iter_with_keepalive(
     aiter: AsyncIterator[object],
     resolve_keepalive_seconds: Callable[[object], float],
@@ -12268,14 +12376,19 @@ async def async_data_generator(
         # happens to start with it off.
         resolve_keepalive_seconds: Final = _make_keepalive_resolver(request_data)
         initial_keepalive_seconds: Final = resolve_keepalive_seconds(response)
+        chunk_source: Final = (
+            mistral_shaped_stream(stream_iterator)
+            if _sent_by_mistral_sdk(request) and _usage_left_to_the_proxy(request, response_model_settings)
+            else stream_iterator
+        )
         stream_source = (
             _iter_with_keepalive(
-                stream_iterator.__aiter__(),
+                chunk_source.__aiter__(),
                 resolve_keepalive_seconds,
                 initial_keepalive_seconds,
             )
             if llm_router is not None or initial_keepalive_seconds > 0
-            else stream_iterator
+            else chunk_source
         )
 
         loop_released_at = time.monotonic()  # rebind-ok: last time this stream let other tasks run
@@ -12415,6 +12528,7 @@ async def async_data_generator(
             # The iterator-wrap path fires deferred logging itself; fire it
             # here for the no-wrap fast path so non-callback deployments
             # still flush their post-stream logging.
+            stamp_server_span_metadata(request_data)
             ProxyLogging.fire_deferred_stream_logging(request_data)
 
         if raw_sse_buffer:
@@ -12552,7 +12666,7 @@ def get_litellm_model_info(model: Mapping[str, object] = MappingProxyType({})) -
         provider_base_model_key(priced_base_model, own_model, litellm_params.get("custom_llm_provider"))
         or priced_base_model
         if "azure" in own_model or priced_base_model
-        else own_model
+        else ollama_routed_model(own_model, litellm_params.get("custom_llm_provider"))
     )
     if model_to_lookup is None:
         return {}
@@ -14425,14 +14539,28 @@ async def accessible_model_names(auth: UserAPIKeyAuth) -> tuple[str, ...]:
     return tuple([row["id"] for row in listing.rows if await allowed(row["id"])])
 
 
+async def _listing_descriptions(
+    entries: Sequence[tuple[str, str]], *, team_id: str | None, include_all_teams: bool
+) -> Mapping[str, str]:
+    return await configured_descriptions_in_batches(
+        entries, llm_router, team_id=team_id, include_all_teams=include_all_teams
+    )
+
+
 async def codex_catalog_rows_for_key(user_api_key_dict: UserAPIKeyAuth) -> tuple[CodexCatalogRow, ...]:
     listing: Final = await _key_model_listing(
         user_api_key_dict,
         await request_caller_aliases(user_api_key_dict),
         await _listing_hidden_names(None),
     )
+    team_id: Final = user_api_key_dict.team_id
+    descriptions: Final = await _listing_descriptions(
+        listing.entries,
+        team_id=team_id,
+        include_all_teams=team_id is None and user_api_key_has_admin_view(user_api_key_dict),
+    )
     return await asyncio.to_thread(
-        codex_catalog_rows, listing.rows, listing.entries, llm_router, user_api_key_dict.team_id, listing.labels
+        codex_catalog_rows, listing.rows, listing.entries, llm_router, team_id, listing.labels, descriptions
     )
 
 
@@ -14611,6 +14739,11 @@ async def model_list(
                     client_version=client_version,
                     stock=admin_codex_stock.models,
                     instructions=admin_codex_stock.instructions,
+                    descriptions=await _listing_descriptions(
+                        admin_entries,
+                        team_id=effective_team_id,
+                        include_all_teams=effective_team_id is None,
+                    ),
                 ),
                 media_type="application/json",
             )
@@ -14619,8 +14752,8 @@ async def model_list(
             return create_anthropic_model_list_response(
                 admin_listing,
                 display_names=configured_display_names(admin_entries, llm_router),
-                descriptions=configured_descriptions(
-                    admin_entries, llm_router, team_id=effective_team_id, include_all_teams=effective_team_id is None
+                descriptions=await _listing_descriptions(
+                    admin_entries, team_id=effective_team_id, include_all_teams=effective_team_id is None
                 ),
                 listed_ids=claude_code_view_ids(
                     admin_listing,
@@ -14662,6 +14795,11 @@ async def model_list(
                 client_version=client_version,
                 stock=codex_stock.models,
                 instructions=codex_stock.instructions,
+                descriptions=await _listing_descriptions(
+                    entries,
+                    team_id=effective_team_id,
+                    include_all_teams=effective_team_id is None and user_api_key_has_admin_view(user_api_key_dict),
+                ),
             ),
             media_type="application/json",
         )
@@ -14670,9 +14808,8 @@ async def model_list(
         return create_anthropic_model_list_response(
             listing,
             display_names=configured_display_names(labels, llm_router),
-            descriptions=configured_descriptions(
-                labels,
-                llm_router,
+            descriptions=await _listing_descriptions(
+                entries,
                 team_id=effective_team_id,
                 include_all_teams=effective_team_id is None and user_api_key_has_admin_view(user_api_key_dict),
             ),
@@ -15359,6 +15496,7 @@ def _embedding_block_exception(block: ModifyResponseException) -> HTTPException:
     response_class=MeteorJSONResponse,
     tags=["moderations"],
 )
+@dispatches_model_kind("moderation")
 async def moderations(
     request: Request,
     fastapi_response: Response,
@@ -15725,6 +15863,7 @@ def _transcription_failure_headers(
         }
     },
 )
+@dispatches_model_kind("moderation")
 async def audio_transcriptions(
     request: Request,
     fastapi_response: Response,
@@ -15990,6 +16129,27 @@ async def _release_realtime_max_parallel_slot(user_api_key_dict: UserAPIKeyAuth)
     await release_like_http_disconnect(user_api_key_dict)
 
 
+async def _release_realtime_holds(user_api_key_dict: UserAPIKeyAuth, *, holds: bool = True) -> None:
+    if holds:
+        await _release_realtime_budget_reservation(user_api_key_dict)
+        await _release_realtime_max_parallel_slot(user_api_key_dict)
+
+
+async def _release_realtime_holds_its_logging_kept(
+    user_api_key_dict: UserAPIKeyAuth, model_call_details: Mapping[str, object], *, holds: bool
+) -> None:
+    if not holds or model_call_details.get(REALTIME_SESSION_SUCCESS_LOGGED_KEY):
+        return
+    await _release_realtime_budget_reservation(user_api_key_dict)
+    if not model_call_details.get(REALTIME_SESSION_FAILURE_LOGGED_KEY):
+        await _release_realtime_max_parallel_slot(user_api_key_dict)
+
+
+def _mark_realtime_session_holding_no_slot(logging_obj: LiteLLMLoggingObj, *, holds: bool) -> None:
+    if not holds:
+        logging_obj.model_call_details[REALTIME_SESSION_SLOT_RELEASED_KEY] = True  # rebind-ok: it took no slot
+
+
 class _RealtimeErrorBody(TypedDict):
     type: ReadOnly[str]
     message: ReadOnly[str]
@@ -16010,6 +16170,7 @@ async def _reject_realtime_session(
     error_message: str | None = None,
     error_type: str = "guardrail_error",
     error_code: str | None = None,
+    holds: bool = True,
 ) -> None:
     try:
         if error_message is not None:
@@ -16025,8 +16186,7 @@ async def _reject_realtime_session(
                 verbose_proxy_logger.debug("Could not send realtime pre-call error event to client; closing anyway")
         await websocket.close(code=code, reason=reason)
     finally:
-        await _release_realtime_budget_reservation(user_api_key_dict)
-        await _release_realtime_max_parallel_slot(user_api_key_dict)
+        await _release_realtime_holds(user_api_key_dict, holds=holds)
 
 
 @app.websocket("/openai/v1/realtime")
@@ -16096,6 +16256,7 @@ async def _route_realtime_websocket_session(
     live_attach: LiveAttach | None = None,
     pinned_deployment_id: str | None = None,
     live_client_frame_gate: LiveProviderFrameGate | None = None,
+    limits_apply: bool = True,
 ) -> None:
     # Only use explicit parameters, not all query params
     query_model: Final = route_model if is_translation else model
@@ -16172,6 +16333,7 @@ async def _route_realtime_websocket_session(
             user_max_tokens=user_max_tokens,
             user_api_base=user_api_base,
             route_type="_arealtime",
+            guardrails_only=not limits_apply,
         )
     except Exception as e:
         if sideband_call_id is None and live_attach is None:
@@ -16185,12 +16347,13 @@ async def _route_realtime_websocket_session(
             reason="Pre-call error",
             error_message=str(e),
             error_code=None if sideband_call_id is None and live_attach is None else SESSION_NOT_ADMITTED_CODE,
+            holds=limits_apply,
         )
         return
     except BaseException:
-        await _release_realtime_budget_reservation(user_api_key_dict)
-        await _release_realtime_max_parallel_slot(user_api_key_dict)
+        await _release_realtime_holds(user_api_key_dict, holds=limits_apply)
         raise
+    _mark_realtime_session_holding_no_slot(litellm_logging_obj, holds=limits_apply)
 
     # Phase 2: route to upstream LLM.
     try:
@@ -16220,10 +16383,9 @@ async def _route_realtime_websocket_session(
         except Exception:  # noqa: BLE001  # the lower layer may have closed the socket already; closing twice is not an error
             verbose_proxy_logger.debug("Could not close realtime client websocket; it is already gone")
     finally:
-        if not litellm_logging_obj.model_call_details.get(REALTIME_SESSION_SUCCESS_LOGGED_KEY):
-            await _release_realtime_budget_reservation(user_api_key_dict)
-            if not litellm_logging_obj.model_call_details.get(REALTIME_SESSION_FAILURE_LOGGED_KEY):
-                await _release_realtime_max_parallel_slot(user_api_key_dict)
+        await _release_realtime_holds_its_logging_kept(
+            user_api_key_dict, litellm_logging_obj.model_call_details, holds=limits_apply
+        )
 
 
 async def _reject_invalid_live_session_start(
@@ -16470,7 +16632,6 @@ def _get_provider_token_counter(
             api_key=deployment.get("litellm_params", {}).get("api_key"),
         )
 
-        # Switch case pattern using get_provider_token_counter_model_info
         from litellm.utils import ProviderConfigManager
 
         # Convert string provider to LlmProviders enum
@@ -16833,27 +16994,51 @@ class _TokenizerLoadsBusy(Exception):
     pass
 
 
+_WhenTokenizerLoadsBusy: TypeAlias = Literal["fall_back", "wait_for_a_slot"]
+
+
 @dataclass(frozen=True, slots=True)
 class _TokenizerLoadOutcome:
     tokenizer: SelectTokenizerResponse | BaseException
     finished_at: float
 
+    def reusable(self, now: float, reuse_seconds: float) -> bool:
+        huggingface_loaded: Final = (
+            not isinstance(self.tokenizer, BaseException) and self.tokenizer["type"] == "huggingface_tokenizer"
+        )
+        return huggingface_loaded or now - self.finished_at < reuse_seconds
+
 
 @dataclass(frozen=True, slots=True)
 class _SharedTokenizerLoad:
     outcome: asyncio.Task[_TokenizerLoadOutcome]
-    started_at: float
+    queued_at: float
+    began_at: asyncio.Future[float]
 
-    def reusable(self, now: float) -> bool:
-        return not self.outcome.done() or now - self.outcome.result().finished_at < TOKENIZER_LOAD_REUSE_SECONDS
+    def reusable(self, now: float, reuse_seconds: float) -> bool:
+        return not self.outcome.done() or self.outcome.result().reusable(now, reuse_seconds)
+
+
+def _selected_tokenizer_once_begun(
+    model: str, custom_tokenizer: CustomHuggingfaceTokenizer | None, began: Callable[[], object]
+) -> SelectTokenizerResponse:
+    began()
+    return litellm.utils.select_tokenizer(model=model, custom_tokenizer=custom_tokenizer)
+
+
+def _mark_begun(began_at: asyncio.Future[float], loop: asyncio.AbstractEventLoop) -> asyncio.Handle:
+    return loop.call_soon_threadsafe(began_at.set_result, loop.time())
 
 
 async def _loaded_tokenizer(
-    model: str, custom_tokenizer: CustomHuggingfaceTokenizer | None, threads: anyio.CapacityLimiter
+    model: str,
+    custom_tokenizer: CustomHuggingfaceTokenizer | None,
+    threads: anyio.CapacityLimiter,
+    began_at: asyncio.Future[float],
 ) -> SelectTokenizerResponse | BaseException:
     try:
-        return await asyncify(litellm.utils.select_tokenizer, limiter=threads)(
-            model=model, custom_tokenizer=custom_tokenizer
+        return await asyncify(_selected_tokenizer_once_begun, limiter=threads)(
+            model, custom_tokenizer, partial(_mark_begun, began_at, asyncio.get_running_loop())
         )
     except asyncio.CancelledError:
         raise
@@ -16862,46 +17047,65 @@ async def _loaded_tokenizer(
 
 
 async def _tokenizer_load_outcome(
-    model: str, custom_tokenizer: CustomHuggingfaceTokenizer | None, threads: anyio.CapacityLimiter
+    model: str,
+    custom_tokenizer: CustomHuggingfaceTokenizer | None,
+    threads: anyio.CapacityLimiter,
+    began_at: asyncio.Future[float],
 ) -> _TokenizerLoadOutcome:
-    tokenizer: Final = await _loaded_tokenizer(model, custom_tokenizer, threads)
+    tokenizer: Final = await _loaded_tokenizer(model, custom_tokenizer, threads, began_at)
     return _TokenizerLoadOutcome(tokenizer=tokenizer, finished_at=asyncio.get_running_loop().time())
+
+
+_TokenizerLoadKey: TypeAlias = str | _CustomTokenizerKey
 
 
 @dataclass(slots=True)
 class _TokenizerLoads:
     threads: anyio.CapacityLimiter
-    running: int = 0
+    unfinished: Mapping[_TokenizerLoadKey, _SharedTokenizerLoad]
 
     def start(
-        self, model: str, custom_tokenizer: CustomHuggingfaceTokenizer | None, loop: asyncio.AbstractEventLoop
+        self,
+        key: _TokenizerLoadKey,
+        model: str,
+        custom_tokenizer: CustomHuggingfaceTokenizer | None,
+        loop: asyncio.AbstractEventLoop,
+        when_busy: _WhenTokenizerLoadsBusy,
     ) -> _SharedTokenizerLoad | None:
-        if self.running >= self.threads.total_tokens:
+        unfinished: Final = self.unfinished.get(key)
+        if unfinished is not None:
+            return unfinished
+        waiting_room: Final = 0 if when_busy == "fall_back" else TOKENIZER_LOAD_MAX_WAITING
+        if len(self.unfinished) >= self.threads.total_tokens + waiting_room:
             return None
-        self.running += 1
-        outcome: Final = loop.create_task(_tokenizer_load_outcome(model, custom_tokenizer, self.threads))
-        outcome.add_done_callback(self._finished)
-        return _SharedTokenizerLoad(outcome=outcome, started_at=loop.time())
+        began_at: Final[asyncio.Future[float]] = loop.create_future()
+        outcome: Final = loop.create_task(_tokenizer_load_outcome(model, custom_tokenizer, self.threads, began_at))
+        started: Final = _SharedTokenizerLoad(outcome=outcome, queued_at=loop.time(), began_at=began_at)
+        self.unfinished = MappingProxyType({**self.unfinished, key: started})
+        outcome.add_done_callback(partial(self._finished, key))
+        return started
 
-    def _finished(self, _outcome: asyncio.Task[_TokenizerLoadOutcome]) -> None:
-        self.running -= 1
+    def _finished(self, key: _TokenizerLoadKey, _outcome: asyncio.Task[_TokenizerLoadOutcome]) -> None:
+        self.unfinished = MappingProxyType({k: load for k, load in self.unfinished.items() if k != key})
 
 
 _TOKENIZER_LOADS: Final = anyio.lowlevel.RunVar[_TokenizerLoads]("litellm_proxy_tokenizer_loads")
+_CUSTOM_TOKENIZER_LOADS: Final = anyio.lowlevel.RunVar[_TokenizerLoads]("litellm_proxy_custom_tokenizer_loads")
 _BASE_MODEL_TOKENIZER_LOADS: Final = anyio.lowlevel.RunVar[_TokenizerLoads]("litellm_proxy_base_model_tokenizer_loads")
 
 
-def _tokenizer_loads_for_this_loop(loads: anyio.lowlevel.RunVar[_TokenizerLoads]) -> _TokenizerLoads:
+def _tokenizer_loads_for_this_loop(loads: anyio.lowlevel.RunVar[_TokenizerLoads], max_running: int) -> _TokenizerLoads:
     existing: Final = loads.get(None)
     if existing is not None:
         return existing
-    created: Final = _TokenizerLoads(threads=anyio.CapacityLimiter(TOKENIZER_LOAD_MAX_RUNNING))
+    created: Final = _TokenizerLoads(threads=anyio.CapacityLimiter(max_running), unfinished=MappingProxyType({}))
     loads.set(created)
     return created
 
 
 @dataclass(slots=True)
 class _TokenizerLoadSlot:
+    key: _TokenizerLoadKey
     current: _SharedTokenizerLoad | None = None
 
     def load(
@@ -16910,42 +17114,84 @@ class _TokenizerLoadSlot:
         custom_tokenizer: CustomHuggingfaceTokenizer | None,
         loads: _TokenizerLoads,
         loop: asyncio.AbstractEventLoop,
+        when_busy: _WhenTokenizerLoadsBusy,
     ) -> _SharedTokenizerLoad | None:
         current: Final = self.current
-        if current is not None and current.reusable(loop.time()):
+        if current is not None and current.reusable(loop.time(), _failed_tokenizer_load_reuse_seconds(when_busy)):
             return current
-        self.current = loads.start(model, custom_tokenizer, loop)
+        self.current = loads.start(self.key, model, custom_tokenizer, loop, when_busy)
         return self.current
 
 
 @lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
-def _tokenizer_load_slot(
-    model: str, custom_tokenizer: _CustomTokenizerKey | None, loop: asyncio.AbstractEventLoop
+def _tokenizer_load_slot(model: str, loop: asyncio.AbstractEventLoop) -> _TokenizerLoadSlot:
+    return _TokenizerLoadSlot(model)
+
+
+@lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
+def _custom_tokenizer_load_slot(
+    custom_tokenizer: _CustomTokenizerKey, when_busy: _WhenTokenizerLoadsBusy, loop: asyncio.AbstractEventLoop
 ) -> _TokenizerLoadSlot:
-    return _TokenizerLoadSlot()
+    return _TokenizerLoadSlot(custom_tokenizer)
 
 
 @lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
 def _base_model_tokenizer_load_slot(
     kind: HuggingFaceTokenizerKind, loop: asyncio.AbstractEventLoop
 ) -> _TokenizerLoadSlot:
-    return _TokenizerLoadSlot()
+    return _TokenizerLoadSlot(kind)
 
 
 def _model_tokenizer_load_slot(
-    model: str, custom_tokenizer: CustomHuggingfaceTokenizer | None, loop: asyncio.AbstractEventLoop
+    model: str,
+    custom_tokenizer: CustomHuggingfaceTokenizer | None,
+    when_busy: _WhenTokenizerLoadsBusy,
+    loop: asyncio.AbstractEventLoop,
 ) -> _TokenizerLoadSlot:
-    return _tokenizer_load_slot(
-        model,
-        None
-        if custom_tokenizer is None
-        else _CustomTokenizerKey(
+    if custom_tokenizer is None:
+        return _tokenizer_load_slot(model, loop)
+    return _custom_tokenizer_load_slot(
+        _CustomTokenizerKey(
             identifier=custom_tokenizer["identifier"],
             revision=custom_tokenizer["revision"],
             auth_token=custom_tokenizer["auth_token"],
         ),
+        when_busy,
         loop,
     )
+
+
+def _tokenizer_load_wait_seconds(when_busy: _WhenTokenizerLoadsBusy) -> float:
+    match when_busy:
+        case "fall_back":
+            return TOKENIZER_LOAD_WAIT_SECONDS
+        case "wait_for_a_slot":
+            return CUSTOM_TOKENIZER_LOAD_WAIT_SECONDS
+
+
+def _failed_tokenizer_load_reuse_seconds(when_busy: _WhenTokenizerLoadsBusy) -> float:
+    match when_busy:
+        case "fall_back":
+            return TOKENIZER_LOAD_REUSE_SECONDS
+        case "wait_for_a_slot":
+            return CUSTOM_TOKENIZER_RETRY_SECONDS
+
+
+def _model_tokenizer_loads(when_busy: _WhenTokenizerLoadsBusy) -> _TokenizerLoads:
+    match when_busy:
+        case "fall_back":
+            return _tokenizer_loads_for_this_loop(_TOKENIZER_LOADS, TOKENIZER_LOAD_MAX_RUNNING)
+        case "wait_for_a_slot":
+            return _tokenizer_loads_for_this_loop(_CUSTOM_TOKENIZER_LOADS, CUSTOM_TOKENIZER_LOAD_MAX_RUNNING)
+
+
+async def _load_outcome_within_wait(
+    load: _SharedTokenizerLoad, wait_seconds: float, loop: asyncio.AbstractEventLoop
+) -> _TokenizerLoadOutcome:
+    began_at: Final = await asyncio.wait_for(
+        asyncio.shield(load.began_at), timeout=max(load.queued_at + wait_seconds - loop.time(), 0)
+    )
+    return await asyncio.wait_for(asyncio.shield(load.outcome), timeout=max(began_at + wait_seconds - loop.time(), 0))
 
 
 async def _tokenizer_within_load_wait(
@@ -16953,35 +17199,63 @@ async def _tokenizer_within_load_wait(
     custom_tokenizer: CustomHuggingfaceTokenizer | None,
     loads: _TokenizerLoads,
     slot: Callable[[asyncio.AbstractEventLoop], _TokenizerLoadSlot],
+    when_busy: _WhenTokenizerLoadsBusy,
 ) -> SelectTokenizerResponse | BaseException:
     loop: Final = asyncio.get_running_loop()
     try:
-        load: Final = slot(loop).load(model, custom_tokenizer, loads, loop)
+        load: Final = slot(loop).load(model, custom_tokenizer, loads, loop, when_busy)
         if load is None:
             return _TokenizerLoadsBusy()
-        outcome: Final = await asyncio.wait_for(
-            asyncio.shield(load.outcome),
-            timeout=max(load.started_at + TOKENIZER_LOAD_WAIT_SECONDS - loop.time(), 0),
-        )
+        outcome: Final = await _load_outcome_within_wait(load, _tokenizer_load_wait_seconds(when_busy), loop)
     except Exception as e:  # noqa: BLE001  # each caller decides what a tokenizer that cannot be read, loaded in time, or loaded at all answers
         return e
     return outcome.tokenizer
 
 
-async def _tokenizer_or_provider_error(
-    model: str, custom_tokenizer: CustomHuggingfaceTokenizer | None, provider_failure: ProviderCountFailure
-) -> SelectTokenizerResponse:
+async def _model_tokenizer_within_load_wait(
+    model: str, custom_tokenizer: CustomHuggingfaceTokenizer | None, when_busy: _WhenTokenizerLoadsBusy
+) -> SelectTokenizerResponse | BaseException:
     tokenizer: Final = await _tokenizer_within_load_wait(
         model,
         custom_tokenizer,
-        _tokenizer_loads_for_this_loop(_TOKENIZER_LOADS),
-        partial(_model_tokenizer_load_slot, model, custom_tokenizer),
+        _model_tokenizer_loads(when_busy),
+        partial(_model_tokenizer_load_slot, model, custom_tokenizer, when_busy),
+        when_busy,
     )
+    if isinstance(tokenizer, BaseException) and not _answers_provider_error(tokenizer):
+        raise tokenizer.with_traceback(None)
+    return tokenizer
+
+
+async def _tokenizer_or_provider_error(
+    model: str, custom_tokenizer: CustomHuggingfaceTokenizer | None, provider_failure: ProviderCountFailure
+) -> SelectTokenizerResponse:
+    tokenizer: Final = await _model_tokenizer_within_load_wait(model, custom_tokenizer, "fall_back")
     if not isinstance(tokenizer, BaseException):
         return tokenizer
-    if not _answers_provider_error(tokenizer):
-        raise tokenizer.with_traceback(None)
     raise _provider_error_after_failed_estimate(provider_failure, tokenizer) from tokenizer
+
+
+async def _loaded_custom_tokenizer(model: str, custom_tokenizer: CustomHuggingfaceTokenizer) -> SelectTokenizerResponse:
+    tokenizer: Final = await _model_tokenizer_within_load_wait(model, custom_tokenizer, "wait_for_a_slot")
+    if not isinstance(tokenizer, BaseException):
+        return tokenizer
+    verbose_proxy_logger.warning(
+        "Custom tokenizer %s is not loaded: %s", custom_tokenizer["identifier"], type(tokenizer).__name__
+    )
+    raise custom_tokenizer_not_loaded(
+        custom_tokenizer["identifier"], still_loading=isinstance(tokenizer, (asyncio.TimeoutError, _TokenizerLoadsBusy))
+    ) from tokenizer
+
+
+async def _estimate_tokenizer(
+    model: str, custom_tokenizer: CustomHuggingfaceTokenizer | None, provider_failure: ProviderCountFailure | None
+) -> SelectTokenizerResponse:
+    if provider_failure is not None:
+        return await _tokenizer_or_provider_error(model, custom_tokenizer, provider_failure)
+    if custom_tokenizer is not None:
+        return await _loaded_custom_tokenizer(model, custom_tokenizer)
+    return await asyncify(litellm.utils.select_tokenizer)(model=model)
 
 
 async def _tokenizer_model(model: str, base_model: str | None) -> str:
@@ -16994,8 +17268,9 @@ async def _tokenizer_model(model: str, base_model: str | None) -> str:
     loaded: Final = await _tokenizer_within_load_wait(
         base_model,
         None,
-        _tokenizer_loads_for_this_loop(_BASE_MODEL_TOKENIZER_LOADS),
+        _tokenizer_loads_for_this_loop(_BASE_MODEL_TOKENIZER_LOADS, TOKENIZER_LOAD_MAX_RUNNING),
         partial(_base_model_tokenizer_load_slot, base_kind),
+        "fall_back",
     )
     return model if isinstance(loaded, BaseException) else base_model
 
@@ -17010,11 +17285,7 @@ async def _local_token_estimate(
     custom_tokenizer: CustomHuggingfaceTokenizer | None,
     provider_failure: ProviderCountFailure | None,
 ) -> _LocalTokenEstimate:
-    tokenizer: Final = (
-        await asyncify(litellm.utils.select_tokenizer)(model=model, custom_tokenizer=custom_tokenizer)
-        if provider_failure is None
-        else await _tokenizer_or_provider_error(model, custom_tokenizer, provider_failure)
-    )
+    tokenizer: Final = await _estimate_tokenizer(model, custom_tokenizer, provider_failure)
     count: Final = offload_token_count(litellm.token_counter)(
         model=template_model,
         text=prompt,
@@ -17093,8 +17364,12 @@ def _tokenizer_base_model(deployment: _TokenCountDeployment) -> str | None:
     return base_model.split("/", 1)[-1]
 
 
-def _token_count_settings_model(deployment: _TokenCountDeployment, request_model: str) -> tuple[str, str | None]:
+def _token_count_settings_model(
+    deployment: _TokenCountDeployment, request_model: str, xai_model: str | None
+) -> tuple[str, str | None]:
     params: Final = deployment.get("litellm_params", {})
+    if xai_model is not None:
+        return xai_model, None
     base_model: Final = _deployment_base_model(deployment)
     if base_model is not None:
         return base_model, None
@@ -17388,6 +17663,13 @@ def _deployment_served_model(
     model, provider = resolved
     served_by: Final = "xai" if _is_xai_api_base(_deployment_api_base(deployment, responses_request)) else provider
     return f"{served_by}/{model}"
+
+
+def _xai_count_model(served_model: str | None, base_model: str | None) -> str | None:
+    served_by, _, model = (served_model or "").partition("/")
+    named: Final = model if base_model is None else base_model.rpartition("/")[2]
+    served_as: Final = xai_served_model(named)
+    return f"xai/{served_as}" if served_by == "xai" and served_as != named else None
 
 
 def _is_xai_api_base(api_base: str | None) -> bool:
@@ -17850,6 +18132,92 @@ async def route_count(
     )
 
 
+def _counted_thinking_request(
+    request: TokenCountRequest,
+    messages_format: TokenCountMessagesFormat,
+    count_options: Mapping[str, JsonValue],
+    request_litellm_params: Mapping[str, JsonValue],
+    responses_request: Mapping[str, object] | None,
+    native_responses: bool,
+    deployment: _TokenCountDeployment,
+) -> CountedRequest:
+    if responses_request is not None:
+        return ResponsesCount(request=responses_request, native=native_responses)
+    if messages_format == "anthropic":
+        return MessagesCount(
+            options=count_options, params=request_litellm_params, native=_native_messages(deployment, request.model)
+        )
+    return ChatCount(params=request.model_dump(include=set(THINKING_SWITCHES), exclude_none=True))
+
+
+def _native_messages(deployment: _TokenCountDeployment, request_model: str) -> NativeMessages | None:
+    resolved: Final = _deployment_llm_provider(deployment, request_model, None)
+    if resolved is None:
+        return None
+    model, provider = resolved
+    config: Final = native_messages_config(
+        model, provider, deployment.get("model_info"), _deployment_api_base(deployment)
+    )
+    return None if config is None else NativeMessages(config=config, custom_llm_provider=provider)
+
+
+def _counted_thinking_deployment(
+    deployment: _TokenCountDeployment,
+    params: Mapping[str, object],
+    sent_params: Mapping[str, object],
+    request_model: str,
+    model_group: str,
+    responses_request: Mapping[str, object] | None,
+    policy: DropPolicy,
+    settings: TokenCountSettings,
+) -> CountedDeployment:
+    resolved: Final = _deployment_llm_provider(deployment, request_model, responses_request)
+    return CountedDeployment(
+        model=request_model if resolved is None else resolved[0],
+        custom_llm_provider=None if resolved is None else resolved[1],
+        params=params,
+        model_info=deployment.get("model_info"),
+        base_model=_inference_base_model(deployment, responses_request or {}),
+        model_group=model_group,
+        drop_params=policy.drop_params,
+        additional_drop_params=tuple(sorted(policy.additional_drop_params)),
+        allowed_openai_params=allowed_openai_param_names({**params, **sent_params}.get("allowed_openai_params")),
+        thinks_by_default=settings.thinks_by_default,
+        host_switches=settings.host_switches,
+        responses_host_switches=settings.responses_host_switches,
+    )
+
+
+_TokenCountJobT = TypeVar("_TokenCountJobT")
+_TOKEN_COUNT_EXECUTOR: Final = ThreadPoolExecutor(thread_name_prefix="litellm-token-count")
+
+
+async def _off_the_event_loop(job: Callable[[], _TokenCountJobT]) -> _TokenCountJobT:
+    return await asyncio.get_running_loop().run_in_executor(_TOKEN_COUNT_EXECUTOR, copy_context().run, job)
+
+
+async def _thinks_when_counted(
+    settings: TokenCountSettings,
+    request: Callable[[], CountedRequest],
+    deployment: Callable[[], CountedDeployment],
+) -> bool:
+    return settings.counts_thinking and await _off_the_event_loop(lambda: thinks(request(), deployment()))
+
+
+async def _counter_with_sent_effort(
+    counter: BaseTokenCounter,
+    settings: TokenCountSettings,
+    request: Callable[[], CountedRequest],
+    deployment: Callable[[], CountedDeployment],
+) -> BaseTokenCounter:
+    effort: Final = (
+        await _off_the_event_loop(lambda: host_reasoning_effort(request(), deployment()))
+        if settings.counts_thinking
+        else None
+    )
+    return counter if effort is None else counter.with_reasoning_effort(effort)
+
+
 def _with_chat_timeout(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
     if llm_router is None:
         return litellm_params
@@ -17969,7 +18337,11 @@ async def _count_request_tokens(
     deployment_view: Final = _TOKEN_COUNT_DEPLOYMENT.validate_python(
         deployment or count_route.usable_deployment() or {}
     )
-    cost_map_row: Final = await asyncify(cost_map_entry)(*_token_count_settings_model(deployment_view, request.model))
+    served_model: Final = _deployment_served_model(deployment_view, request.model, responses_request)
+    xai_model: Final = _xai_count_model(served_model, _deployment_base_model(deployment_view))
+    cost_map_row: Final = await asyncify(cost_map_entry)(
+        *_token_count_settings_model(deployment_view, request.model, xai_model)
+    )
     settings: Final = await asyncify(resolve_token_count_settings)(
         configured=deployment_view.get("model_info", {}),
         default=cost_map_row,
@@ -18141,7 +18513,7 @@ async def _count_request_tokens(
     )
     provider_carries_tools: Final = sends_function_tools(count_tools if counted_chat is None else counted_chat.tools)
     openai_model: Final = deployment_openai_model(deployment_view)
-    template_model: Final = openai_model or _deployment_base_model(deployment_view) or model_to_use
+    template_model: Final = openai_model or xai_model or _deployment_base_model(deployment_view) or model_to_use
     tool_section: Final = chat_template_tool_section(template_model)
     strict_by_default: Final = (
         native_responses
@@ -18158,14 +18530,10 @@ async def _count_request_tokens(
     sent_tool_choice: Final = (
         host_tool_choice
         if isinstance(host_tool_choice, (str, Mapping))
-        and not _xai_tool_choice_off_xai(
-            template_model, tool_section, _deployment_served_model(deployment_view, request.model, responses_request)
-        )
+        and not _xai_tool_choice_off_xai(template_model, tool_section, served_model)
         else None
     )
-    host_omits_tools: Final = _host_omits_tools(
-        tool_section, _deployment_served_model(deployment_view, request.model, responses_request), host_tool_choice
-    )
+    host_omits_tools: Final = _host_omits_tools(tool_section, served_model, host_tool_choice)
     counted_carries_tools: Final = provider_carries_tools and not host_omits_tools
     chat_params: Final[Mapping[str, JsonValue]] = (
         counted_chat.params
@@ -18184,6 +18552,37 @@ async def _count_request_tokens(
     forwarded_count_options: Final = _count_options_with_defaults(
         count_options, deployment_defaults, count_litellm_params.get("additional_drop_params")
     )
+    provider_messages: Final = (
+        [dict(message) for message in counted_chat.messages]
+        if counted_chat is not None
+        else [{"role": "user", "content": prompt}]
+        if prompt_as_message
+        else inference_messages
+    )
+
+    counted_request: Final = partial(
+        _counted_thinking_request,
+        request,
+        messages_format,
+        forwarded_count_options,
+        request_litellm_params,
+        responses_request,
+        native_responses,
+        deployment_view,
+    )
+    counted_deployment: Final = partial(
+        _counted_thinking_deployment,
+        deployment_view,
+        deployment_defaults,
+        {**request_litellm_params, **(responses_request or {})},
+        request.model,
+        count_route.served,
+        responses_request,
+        count_policy,
+        settings,
+    )
+    counted_thinking: Final = partial(_thinks_when_counted, settings, counted_request, counted_deployment)
+
     ladder: Final = (
         None
         if provider_counter is None
@@ -18197,15 +18596,9 @@ async def _count_request_tokens(
             )
             or partial(
                 _try_provider_token_count,
-                provider_counter,
+                await _counter_with_sent_effort(provider_counter, settings, counted_request, counted_deployment),
                 custom_llm_provider,
-                messages=(
-                    [dict(message) for message in counted_chat.messages]
-                    if counted_chat is not None
-                    else [{"role": "user", "content": prompt}]
-                    if prompt_as_message
-                    else inference_messages
-                ),
+                messages=provider_messages,
                 contents=None if prompt_as_message else contents,
                 deployment=count_deployment,
                 request_model=request.model,
@@ -18236,8 +18629,13 @@ async def _count_request_tokens(
             added_framing=(
                 0
                 if provider_counter.includes_framing
-                else settings.hidden_prompt_tokens(carries_tools=counted_carries_tools, responses_api=native_responses)
+                else settings.hidden_prompt_tokens(
+                    carries_tools=counted_carries_tools,
+                    responses_api=native_responses,
+                    thinking=await counted_thinking(),
+                )
                 + (chat_template_tool_choice_count(template_model, sent_tool_choice) if counted_carries_tools else 0)
+                + settings.turn_framing.tokens(provider_messages)
             ),
             forwards_request_fields=(context_edits is not None and edited_request is None)
             or bool(forwarded_count_options),
@@ -18287,13 +18685,11 @@ async def _count_request_tokens(
         else post_edit_system
     )
 
-    # Default LiteLLM token counting
-    custom_tokenizer: CustomHuggingfaceTokenizer | None = None
-    if model_info is not None:
-        custom_tokenizer = cast(
-            CustomHuggingfaceTokenizer | None,
-            _with_get(model_info).get("custom_tokenizer", None),
-        )
+    custom_tokenizer: Final = configured_custom_tokenizer(
+        None if model_info is None else _with_get(model_info).get("custom_tokenizer"), request.model
+    )
+    if isinstance(custom_tokenizer, ProxyException):
+        raise custom_tokenizer if ladder is None else _provider_error_after_failed_estimate(ladder, custom_tokenizer)
     system_message: Final = _system_message(local_system)
     sent_system, sent_instructions = (
         _sent_system_and_instructions(
@@ -18340,8 +18736,11 @@ async def _count_request_tokens(
         0
         if counted_messages is None
         else settings.hidden_prompt_tokens(
-            carries_tools=sends_function_tools(counted_tools), responses_api=native_responses
+            carries_tools=sends_function_tools(counted_tools),
+            responses_api=native_responses,
+            thinking=await counted_thinking(),
         )
+        + settings.turn_framing.tokens(counted_messages)
     )
     kimi_k3_messages: Final = counted_messages if settings.tokenizer == "kimi_k3" else None
     exact: Final = (
@@ -18487,6 +18886,7 @@ async def transform_request(
             llm_router=llm_router,
             model=request.request_body.get("model", ""),
             team_id=user_api_key_dict.team_id,
+            admits_stored_credential_name=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail={"error": str(e)})
@@ -18992,7 +19392,7 @@ def _enrich_model_info_with_litellm_data(
             ),
         }
     )
-    merged_model_info: Final = {
+    filled_model_info: Final = {
         **stamped_model_info,
         **{
             k: None if unpriced and k in ("input_cost_per_token", "output_cost_per_token") else v
@@ -19000,6 +19400,15 @@ def _enrich_model_info_with_litellm_data(
             if k not in stamped_model_info or (stamped_model_info[k] is None and k in discovered_model_info)
         },
     }
+    backend_params: Final = _model_info_mapping(model.get("litellm_params") or _EMPTY_MAPPING)
+    shows_own_output_limit: Final = shows_own_output_limit_as_max_tokens(
+        model_info, backend_params.get("model"), backend_params.get("custom_llm_provider")
+    )
+    merged_model_info: Final = (
+        {**filled_model_info, "max_tokens": derived_max_tokens(filled_model_info)}
+        if shows_own_output_limit
+        else filled_model_info
+    )
     native_output_info: Final = {
         **merged_model_info,
         "supports_bedrock_native_structured_output_by_default": litellm_model_info.get(
@@ -21645,6 +22054,7 @@ async def async_queue_request(
         data: Final = str_keyed_body if isinstance(str_keyed_body, dict) else {**unpackable_mapping(queued_body)}
         data.pop(STREAM_USAGE_INJECTED_FIELD, None)
         drop_client_set_user_api_key_fields(data)
+        strip_queued_request_callback_credentials(data)
         await refuse_s3_media_the_key_may_not_read(
             data, user_api_key_dict, general_settings, proxy_logging_obj.get_proxy_hook("managed_files")
         )
@@ -21655,6 +22065,7 @@ async def async_queue_request(
             "method": request.method,
             "headers": safe_get_request_headers(request).copy(),
             "body": copy.copy(data),  # use copy instead of deepcopy
+            "caller_credential_fields": caller_credential_fields(data),
         }
 
         data["model"] = (
@@ -23194,6 +23605,7 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "apply_user_budget_to_team_keys": "Boolean",
         "agent_access_default_deny": "Boolean",
         "enable_change_requests": "Boolean",
+        "enable_custom_roles": "Boolean",
         "user_api_key_cache_max_size": "Integer",
         "transcribe_media_buckets": "List",
     }
@@ -23855,7 +24267,7 @@ async def get_config_list(
                         field_description=field_info.description or "",
                         field_value=_redact_general_setting_value(
                             field_name,
-                            general_settings.get(field_name, None),
+                            _without_kept_auth_entries(general_settings.get(field_name, None)),
                             is_full_admin,
                         ),
                         stored_in_db=_stored_in_db,
@@ -25181,7 +25593,36 @@ app.add_middleware(
     get_settings=lambda: get_admission_control_settings(general_settings),
     state=admission_control_state,
 )
+
+
+def _invalid_host_response(scope: Scope) -> ASGIApp:
+    otlp_response: Final = tracing_endpoints.otlp_error_response(Request(scope), status.HTTP_400_BAD_REQUEST)
+    if otlp_response is not None:
+        return SecurityHeadersMiddleware(otlp_response)
+    return SecurityHeadersMiddleware(
+        JSONResponse(
+            route_error_content(
+                scope,
+                "invalid_request_error",
+                INVALID_HOST_MESSAGE,
+                {
+                    "error": {
+                        "message": INVALID_HOST_MESSAGE,
+                        "type": "invalid_request_error",
+                        "param": None,
+                        "code": "400",
+                    }
+                },
+            ),
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+    )
+
+
+app.add_middleware(MalformedHostHeaderMiddleware, invalid_host_response=_invalid_host_response)
+app.add_middleware(AccessLogMiddleware)
 app.add_middleware(LiteLLMResponseHeadersMiddleware, include_litellm_headers=_include_litellm_headers)
+
 
 # Added last on purpose - last-added is outermost, and the client-visible URL
 # prefix must be resolved into scope["root_path"] before any inner middleware
@@ -25214,6 +25655,7 @@ async def _stream_mcp_asgi_response(
 
     headers_ready: Final[asyncio.Future] = asyncio.get_running_loop().create_future()
     body_queue: Final[asyncio.Queue] = asyncio.Queue(maxsize=1024)
+    eof_sent: Final = asyncio.Event()
 
     async def bridging_send(message: Mapping[str, object]) -> None:
         if message["type"] == "http.response.start":
@@ -25225,10 +25667,11 @@ async def _stream_mcp_asgi_response(
                 await body_queue.put(chunk)
             if not message.get("more_body", False):
                 await body_queue.put(None)  # EOF sentinel
+                eof_sent.set()
 
     handler_task: Final = asyncio.create_task(handle_fn(scope, receive, bridging_send))
 
-    # If the handler task dies (exception or cancellation) without sending the EOF
+    # If the handler task ends (return, exception or cancellation) without sending the EOF
     # sentinel, body_iter() would block forever on body_queue.get().  The callback
     # below guarantees the queue gets unblocked regardless of how the task ends.
     # When this happens before response headers, propagate the original exception
@@ -25239,9 +25682,9 @@ async def _stream_mcp_asgi_response(
             return
 
         task_exception: Final = task.exception()
-        if task_exception is not None:
-            if not headers_ready.done():
-                headers_ready.set_exception(task_exception)
+        if task_exception is not None and not headers_ready.done():
+            headers_ready.set_exception(task_exception)
+        if task_exception is not None or not eof_sent.is_set():
             body_queue.put_nowait(None)
 
     handler_task.add_done_callback(_ensure_eof)

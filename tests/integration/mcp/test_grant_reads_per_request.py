@@ -210,7 +210,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
                             **peer.registration(),
                             **_machine(authorization, "ordinary"),
                             "server_id": _PROFILED,
-                            "additional_auth": [
+                            "auth_profiles": [
                                 {**_machine(authorization, profile.lower()), "id": profile}
                                 for profile in ("Reader", "Writer")
                             ],

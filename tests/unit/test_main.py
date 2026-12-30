@@ -54,6 +54,7 @@ from litellm.litellm_core_utils import litellm_logging
 from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs
 from litellm.litellm_core_utils.get_litellm_params import stored_control_options
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+from litellm.litellm_core_utils.prompt_templates.common_utils import TOOL_RESULT_PDF_DROPPED_NOTE
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
@@ -10290,6 +10291,260 @@ async def test_acompletion_falls_back_to_a_model_behind_a_prompt_routing_prefix(
     assert tuple(body["model"] for body in _sent_bodies(requests)) == ("primary", "backup")
 
 
+_OPENAI_BLUE_REPLY: Final = MappingProxyType(
+    {
+        "id": "chatcmpl-blue",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "gpt-4.1-mini",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Blue"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+)
+_ANTHROPIC_BLUE_REPLY: Final = MappingProxyType(
+    {
+        "id": "msg_blue",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-haiku-5-5",
+        "content": [{"type": "text", "text": "Blue"}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+@pytest.mark.parametrize("unset_provider", [None, ""], ids=["none", "empty"])
+async def test_a_litellm_agent_model_without_a_prompt_id_reaches_the_model_after_its_prefix(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool, unset_provider: str | None
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    openai_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        200, json=dict(_OPENAI_BLUE_REPLY)
+    )
+
+    await _call_completion(
+        is_async,
+        model="litellm_agent/openai/gpt-4.1-mini",
+        messages=[SKY_QUESTION],
+        api_key="test-key",
+        custom_llm_provider=unset_provider,
+    )
+
+    assert [json.loads(call.request.content)["model"] for call in openai_route.calls] == ["gpt-4.1-mini"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+@pytest.mark.parametrize("custom_llm_provider", ["openai", "litellm_proxy"])
+async def test_a_litellm_agent_model_name_sent_to_a_named_provider_keeps_its_prefix(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool, custom_llm_provider: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    gateway_route: Final = respx_mock.post("https://gateway.test/v1/chat/completions").respond(
+        200, json=dict(_OPENAI_BLUE_REPLY)
+    )
+
+    await _call_completion(
+        is_async,
+        model="litellm_agent/support-bot",
+        messages=[SKY_QUESTION],
+        custom_llm_provider=custom_llm_provider,
+        api_base="https://gateway.test/v1",
+        api_key="gateway-key",
+    )
+
+    assert [json.loads(call.request.content)["model"] for call in gateway_route.calls] == ["litellm_agent/support-bot"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+@pytest.mark.parametrize("gateway_switch", ["env", "global"])
+async def test_a_litellm_agent_model_sent_to_a_litellm_gateway_by_default_keeps_its_prefix(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool, gateway_switch: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("LITELLM_PROXY_API_BASE", "https://gateway.test/v1")
+    monkeypatch.setenv("LITELLM_PROXY_API_KEY", "gateway-key")
+    if gateway_switch == "env":
+        monkeypatch.setenv("USE_LITELLM_PROXY", "True")
+    if gateway_switch == "global":
+        monkeypatch.setattr(litellm, "use_litellm_proxy", True)
+    gateway_route: Final = respx_mock.post("https://gateway.test/v1/chat/completions").respond(
+        200, json=dict(_OPENAI_BLUE_REPLY)
+    )
+
+    await _call_completion(is_async, model="litellm_agent/support-bot", messages=[SKY_QUESTION])
+
+    assert [json.loads(call.request.content)["model"] for call in gateway_route.calls] == ["litellm_agent/support-bot"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+async def test_a_model_alias_named_like_a_litellm_agent_model_still_reaches_its_aliased_model(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "model_alias_map", {"litellm_agent/support": "openai/gpt-4.1-mini"})
+    openai_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        200, json=dict(_OPENAI_BLUE_REPLY)
+    )
+
+    await _call_completion(is_async, model="litellm_agent/support", messages=[SKY_QUESTION], api_key="test-key")
+
+    assert [json.loads(call.request.content)["model"] for call in openai_route.calls] == ["gpt-4.1-mini"]
+
+
+@pytest.mark.asyncio
+async def test_a_router_reaches_the_provider_behind_an_agent_group_of_several_deployments_and_through_a_fallback(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    openai_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        401, json={"error": {"message": "invalid key", "type": "authentication_error", "param": None, "code": None}}
+    )
+    anthropic_route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").respond(
+        200, json=dict(_ANTHROPIC_BLUE_REPLY)
+    )
+    agent: Final = {"model": "litellm_agent/anthropic/claude-haiku-5-5", "api_key": "anthropic-key"}
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "agent", "litellm_params": agent},
+            {"model_name": "agent", "litellm_params": agent},
+            {"model_name": "broken", "litellm_params": {"model": "openai/gpt-4.1-mini", "api_key": "bad-key"}},
+        ],
+        fallbacks=[{"broken": ["agent"]}],
+        num_retries=0,
+    )
+
+    await router.acompletion(model="agent", messages=[SKY_QUESTION])
+    await router.acompletion(model="broken", messages=[SKY_QUESTION])
+
+    assert len(openai_route.calls) == 1
+    assert [json.loads(call.request.content)["model"] for call in anthropic_route.calls] == [
+        "claude-haiku-5-5",
+        "claude-haiku-5-5",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_provider", ["openai", ""], ids=["named", "empty"])
+async def test_a_router_agent_group_reaches_the_model_after_its_prefix_whatever_provider_the_request_names(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, request_provider: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    openai_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        200, json=dict(_OPENAI_BLUE_REPLY)
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "agent",
+                "litellm_params": {"model": "litellm_agent/openai/gpt-4.1-mini", "api_key": "openai-key"},
+            }
+        ],
+        num_retries=0,
+    )
+
+    await router.acompletion(
+        model="agent",
+        messages=[SKY_QUESTION],
+        custom_llm_provider=request_provider,
+        litellm_logging_obj=LiteLLMLogging(
+            model="agent",
+            messages=[SKY_QUESTION],
+            stream=False,
+            call_type="acompletion",
+            start_time=datetime.now(),
+            litellm_call_id="agent-group-request-provider",
+            function_id="agent-group",
+        ),
+    )
+
+    assert [json.loads(call.request.content)["model"] for call in openai_route.calls] == ["gpt-4.1-mini"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+async def test_fallbacks_between_litellm_agent_models_reach_each_provider_without_a_prompt_id(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    openai_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        401, json={"error": {"message": "invalid key", "type": "authentication_error", "param": None, "code": None}}
+    )
+    anthropic_route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").respond(
+        200, json=dict(_ANTHROPIC_BLUE_REPLY)
+    )
+
+    await _call_completion(
+        is_async,
+        model="litellm_agent/openai/gpt-4.1-mini",
+        messages=[SKY_QUESTION],
+        api_key="bad-openai-key",
+        fallbacks=[{"model": "litellm_agent/anthropic/claude-haiku-5-5", "api_key": "anthropic-key"}],
+        max_retries=0,
+    )
+
+    assert [json.loads(call.request.content)["model"] for call in openai_route.calls] == ["gpt-4.1-mini"]
+    assert [json.loads(call.request.content)["model"] for call in anthropic_route.calls] == ["claude-haiku-5-5"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+async def test_a_prompt_template_applies_behind_a_litellm_agent_prefix_on_sync_and_async_calls(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    openai_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        200, json=dict(_OPENAI_BLUE_REPLY)
+    )
+
+    await _call_completion(
+        is_async,
+        model="litellm_agent/openai/backup",
+        messages=[SKY_QUESTION],
+        prompt_id="one-word",
+        callbacks=[_SyncOnlyPromptManager()],
+        api_key="test-key",
+    )
+
+    assert [json.loads(call.request.content) for call in openai_route.calls] == [
+        {"model": "backup", "messages": [ONE_WORD_INSTRUCTION, SKY_QUESTION]}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+@pytest.mark.parametrize(
+    "caching_params",
+    [{"cache_control_injection_points": [{"location": "message", "role": "system"}]}, {"enable_prompt_caching": True}],
+    ids=["injection-points", "enable-prompt-caching"],
+)
+async def test_prompt_caching_applies_behind_a_litellm_agent_prefix_on_sync_and_async_calls(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool, caching_params: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    anthropic_route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").respond(
+        200, json=dict(_ANTHROPIC_BLUE_REPLY)
+    )
+
+    await _call_completion(
+        is_async,
+        model="litellm_agent/anthropic/claude-haiku-5-5",
+        messages=[{"role": "system", "content": "You answer in colors. " * 400}, SKY_QUESTION],
+        api_key="anthropic-key",
+        **caching_params,
+    )
+
+    sent: Final = [json.loads(call.request.content) for call in anthropic_route.calls]
+    assert [body["model"] for body in sent] == ["claude-haiku-5-5"]
+    assert sent[0]["system"][0]["cache_control"] == {"type": "ephemeral"}
+
+
 @pytest.mark.asyncio
 async def test_acompletion_without_a_model_raises_a_bad_request_error() -> None:
     with pytest.raises(litellm.BadRequestError):
@@ -14922,6 +15177,33 @@ def test_thinking_false_turns_off_default_thinking_on_openrouter_with_reasoning_
 
 
 @pytest.mark.parametrize(
+    "own_reasoning",
+    [{"reasoning": {"effort": "high"}}, {"extra_body": {"reasoning": {"effort": "high"}}}],
+    ids=["reasoning-param", "extra-body-reasoning"],
+)
+def test_thinking_false_sends_one_effort_to_openrouter_when_the_call_sets_its_own_reasoning(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter, own_reasoning: Mapping[str, object]
+) -> None:
+    model: Final = f"openrouter/anthropic/{thinking_rows[0]}"
+
+    sent: Final = _chat_body_sent(respx_mock, model, None, None, thinking=False, **own_reasoning)
+
+    assert sent["reasoning"] == {"effort": "high"}
+    assert "reasoning_effort" not in sent
+    assert sent == _chat_body_sent(respx_mock, model, None, None, **own_reasoning)
+
+
+def test_thinking_false_still_turns_thinking_off_on_openrouter_when_reasoning_is_empty(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    model: Final = f"openrouter/anthropic/{thinking_rows[0]}"
+
+    sent: Final = _chat_body_sent(respx_mock, model, None, None, thinking=False, reasoning={})
+
+    assert sent["reasoning_effort"] == "none"
+
+
+@pytest.mark.parametrize(
     "row, reasoning_effort", [(1, None), (0, "high")], ids=["model-thinks-only-on-request", "level-set"]
 )
 def test_thinking_false_leaves_openrouter_alone_unless_the_model_thinks_by_default_and_no_level_is_set(
@@ -16312,6 +16594,59 @@ def test_drop_params_keeps_a_pdf_an_azure_ai_deployment_declares_it_reads(respx_
     assert _sent_messages(respx_mock) == _pdf_messages()
 
 
+_READ_FILE_CALL: Final = {
+    "id": "call_read",
+    "type": "function",
+    "function": {"name": "read_file", "arguments": '{"path": "report.pdf"}'},
+}
+_TOOL_READ_TEXT_PART: Final = {"type": "text", "text": "PDF file read: report.pdf"}
+_DROPPED_PDF_NOTE_PART: Final = {"type": "text", "text": TOOL_RESULT_PDF_DROPPED_NOTE}
+
+
+@pytest.mark.parametrize(
+    "model,model_info",
+    (
+        ("openai/qa-text-only-model", {"supports_pdf_input": False}),
+        ("fireworks_ai/accounts/fireworks/models/qa-text-only-model", None),
+    ),
+    ids=["declared_without_pdf_input", "fireworks_undeclared"],
+)
+@pytest.mark.parametrize(
+    "tool_content,sent_tool_content",
+    (
+        ([_PDF_FILE_PART], [_DROPPED_PDF_NOTE_PART]),
+        ([_TOOL_READ_TEXT_PART, _PDF_FILE_PART], [_TOOL_READ_TEXT_PART, _DROPPED_PDF_NOTE_PART]),
+    ),
+    ids=["pdf_only_result", "text_and_pdf_result"],
+)
+def test_drop_params_leaves_a_note_where_a_tool_result_pdf_was(
+    respx_mock: respx.MockRouter,
+    model: str,
+    model_info: dict[str, object] | None,
+    tool_content: list[dict[str, object]],
+    sent_tool_content: list[dict[str, object]],
+) -> None:
+    api_base: Final = "http://localhost:12358/v1"
+    _mock_pdf_chat_route(respx_mock, api_base)
+
+    litellm.completion(
+        model=model,
+        messages=[
+            {"role": "user", "content": "What does report.pdf say?"},
+            {"role": "assistant", "content": None, "tool_calls": [_READ_FILE_CALL]},
+            {"role": "tool", "tool_call_id": "call_read", "content": tool_content},
+        ],
+        api_base=api_base,
+        api_key="fake_api_key",
+        model_info=model_info,
+        drop_params=True,
+    )
+
+    assert _sent_messages(respx_mock)[2:] == [
+        {"role": "tool", "tool_call_id": "call_read", "content": sent_tool_content}
+    ]
+
+
 @pytest.mark.parametrize("stream", (False, True))
 @pytest.mark.parametrize("asynchronous", (False, True))
 @pytest.mark.parametrize("profile,custom_price", ((None, False), ("us.openai.gpt-6-sol", False), (None, True)))
@@ -16398,6 +16733,56 @@ async def test_converse_fallback_prices_the_current_attempt(
         await client.close()
     else:
         client.close()
+    configuration.reset_rust_configuration()
+
+
+def test_cached_fallback_does_not_log_the_failed_attempts_model_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.caching.caching import Cache
+    from litellm.rust_bridge import configuration
+
+    monkeypatch.setenv("LITELLM_RUST", "0")
+    configuration.rust(False)
+    monkeypatch.setattr(litellm, "cache", Cache())
+    failed_profile: Final = "us.amazon.nova-micro-v1:0"
+    fallback: Final = {
+        "model": "bedrock/converse/openai.gpt-6-sol",
+        "messages": [{"role": "user", "content": "hi"}],
+        "caching": True,
+    }
+    litellm.completion(**fallback, mock_response="hello")
+    logging_obj: Final = LiteLLMLogging(
+        model="amazon.nova-micro-v1:0",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="completion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="bedrock-cached-fallback",
+        function_id="bedrock-cached-fallback",
+    )
+    refusing: Final = HTTPHandler(
+        client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _request: httpx.Response(400, json={"message": "Input is too long for requested model."})
+            )
+        )
+    )
+    with pytest.raises(litellm.BadRequestError):
+        litellm.completion(
+            model="bedrock/converse/amazon.nova-micro-v1:0",
+            model_id=failed_profile,
+            messages=[{"role": "user", "content": "hi"}],
+            api_key="test-bearer",
+            aws_region_name="us-east-1",
+            client=refusing,
+            litellm_logging_obj=logging_obj,
+            num_retries=0,
+        )
+    assert logging_obj.model_call_details["model_id"] == failed_profile
+
+    cached: Final = litellm.completion(**fallback, litellm_logging_obj=logging_obj)
+
+    assert cached._hidden_params["cache_hit"] is True, "the fallback must be served from the cache for this test"
+    assert logging_obj.model_call_details.get("model_id") is None
     configuration.reset_rust_configuration()
 
 
@@ -17111,7 +17496,7 @@ def _if_chain_route(model: str, custom_llm_provider: str | None, text_completion
         return "with_provider_config"
     if custom_llm_provider == "groq":
         return "with_provider_config"
-    if custom_llm_provider == "opencode_go":
+    if custom_llm_provider in ("opencode", "opencode_go"):
         return "with_provider_config"
     if custom_llm_provider == "bedrock_mantle":
         return "bedrock_mantle"

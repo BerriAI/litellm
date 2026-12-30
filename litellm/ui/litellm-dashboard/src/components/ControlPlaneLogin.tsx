@@ -1,11 +1,14 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { controlPlaneApi } from "@/lib/http/controlPlane";
+import { useZodForm } from "@/lib/forms/useZodForm";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { mapControlPlaneLoginInput } from "./control-plane-login-form/mapper";
+import { controlPlaneLoginSchema, defaultControlPlaneLoginValues } from "./control-plane-login-form/schema";
 import { ErrorNotice } from "./ControlPlaneShared";
 import { LoginLogo } from "@/app/login/LoginPage";
 
@@ -19,26 +22,22 @@ export function ControlPlaneLogin({
   onLogin: (token: string) => void;
 }) {
   const { t } = useTranslation();
-  const [pending, setPending] = useState(false);
   const [error, setError] = useState<unknown>();
+  const form = useZodForm(controlPlaneLoginSchema, {
+    defaultValues: defaultControlPlaneLoginValues,
+  });
+  const pending = form.formState.isSubmitting;
 
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setPending(true);
+  const submit = form.handleSubmit(async (values) => {
     setError(undefined);
-    const fields = new FormData(event.currentTarget);
+    const { username, password } = mapControlPlaneLoginInput(values);
     try {
-      const response = await controlPlaneApi(prefix).login(
-        String(fields.get("username") ?? ""),
-        String(fields.get("password") ?? ""),
-      );
+      const response = await controlPlaneApi(prefix).login(username, password);
       onLogin(response.access_token);
     } catch (failure) {
       setError(failure);
-    } finally {
-      setPending(false);
     }
-  }
+  });
   return (
     <main className="flex min-h-screen items-center justify-center bg-muted p-4">
       <Card className="w-full max-w-lg shadow-md">
@@ -50,11 +49,17 @@ export function ControlPlaneLogin({
           <form className="grid gap-4" onSubmit={submit}>
             <label className="grid gap-1 text-sm font-medium">
               {t("login.form.username.label")}
-              <Input name="username" className="h-10" autoComplete="username" required />
+              <Input {...form.register("username")} className="h-10" autoComplete="username" required />
             </label>
             <label className="grid gap-1 text-sm font-medium">
               {t("login.form.password.label")}
-              <Input name="password" type="password" className="h-10" autoComplete="current-password" required />
+              <Input
+                {...form.register("password")}
+                type="password"
+                className="h-10"
+                autoComplete="current-password"
+                required
+              />
             </label>
             <ErrorNotice
               error={error ?? (expired ? new Error("Your control plane session expired. Sign in again.") : undefined)}
