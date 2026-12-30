@@ -564,6 +564,12 @@ def _string_or_empty(  # pyright: ignore[reportUnusedFunction]  # shared with le
     return value if isinstance(value, str) else ""
 
 
+def _scalar_text(  # pyright: ignore[reportUnusedFunction]  # shared with legacy_spend_log_rows and rust_spend_log_rows
+    value: object,
+) -> str:
+    return "" if value is None or isinstance(value, (Mapping, list, tuple, set, frozenset)) else str(value)
+
+
 def _deployment_provider(deployment: DeploymentTypedDict) -> str | None:
     litellm_params: Final[LiteLLM_Params] = LiteLLM_Params.model_validate(deployment["litellm_params"])
     return deployment_params_provider(litellm_params)

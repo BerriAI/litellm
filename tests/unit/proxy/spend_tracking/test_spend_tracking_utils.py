@@ -6827,6 +6827,31 @@ def spend_log_writer(request: pytest.FixtureRequest) -> Iterator[None]:
     forget()
 
 
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize(
+    ("client_provider", "expected_provider"),
+    [(123, "123"), (1.5, "1.5"), (["anthropic"], "openai"), ({"name": "anthropic"}, "openai")],
+)
+def test_get_logging_payload_stores_a_client_provider_that_is_not_a_string_as_text(
+    client_provider: object, expected_provider: str
+):
+    payload: Final = get_logging_payload(
+        kwargs={
+            "model": "openai-group",
+            "custom_llm_provider": client_provider,
+            "litellm_params": {
+                "metadata": {"user_api_key": "test-key", "model_group": "openai-group", "status": "failure"}
+            },
+        },
+        response_obj={},
+        start_time=_ATTRIBUTION_TIME,
+        end_time=_ATTRIBUTION_TIME,
+        llm_router=_openai_and_anthropic_router(),
+    )
+
+    assert payload["custom_llm_provider"] == expected_provider
+
+
 _RERANK_CONTENT: Final = MappingProxyType(
     {"query": "private query", "documents": ["private document"], "instruction": "private instruction"}
 )

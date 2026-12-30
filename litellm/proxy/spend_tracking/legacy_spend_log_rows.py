@@ -86,6 +86,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (
     _masked_ip_text,
     _model_group_provider,
     _sanitize_request_body_for_spend_logs_payload,
+    _scalar_text,
     _snapshotless_cost_breakdown,
     _string_or_empty,
     _without_tokens,
@@ -890,7 +891,7 @@ def logging_payload(
     upstream_provider: Final = upstream_provider_value if isinstance(upstream_provider_value, str) else None
 
     logged_provider: Final = (
-        kwargs.get("custom_llm_provider")
+        _scalar_text(kwargs.get("custom_llm_provider"))
         or _sl_attribution_fallback(standard_logging_payload, "custom_llm_provider")
         or None
     )

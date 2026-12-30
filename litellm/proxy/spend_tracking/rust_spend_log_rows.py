@@ -323,6 +323,7 @@ def spend_log_row_input(
         _adapter_route_call_type,  # pyright: ignore[reportPrivateUsage]  # the route table lookup stays with the route table
         _is_configured_model_group,  # pyright: ignore[reportPrivateUsage]  # router registry lookups stay with the router
         _model_group_provider,  # pyright: ignore[reportPrivateUsage]  # router registry lookups stay with the router
+        _scalar_text,  # pyright: ignore[reportPrivateUsage]  # the provider is read as text the way the row builder reads it
         _snapshotless_cost_breakdown,  # pyright: ignore[reportPrivateUsage]  # validated against the CostBreakdown type
         _string_or_empty,  # pyright: ignore[reportPrivateUsage]  # the router lookup key is read the logging payload's way
         get_spend_logs_id,
@@ -354,7 +355,7 @@ def spend_log_row_input(
     model_group: Final = _string_or_empty(metadata.get("model_group")) or (
         _string_or_empty(payload.get("model_group")) if payload is not None else ""
     )
-    logged_provider: Final = kwargs.get("custom_llm_provider") or (
+    logged_provider: Final = _scalar_text(kwargs.get("custom_llm_provider")) or (
         _string_or_empty(payload.get("custom_llm_provider")) if payload is not None else ""
     )
     cache_key: Final = (
