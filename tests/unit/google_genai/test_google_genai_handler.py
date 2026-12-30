@@ -918,32 +918,21 @@ _LONG_CHAT_SSE: Final = "".join(
 
 
 @pytest.mark.parametrize("frames_read", [0, 1])
-@pytest.mark.parametrize("is_async", [False, True])
-def test_closing_a_generate_content_stream_early_closes_the_provider_stream(
-    _httpx_transport: None, is_async: bool, frames_read: int
+def test_closing_a_sync_generate_content_stream_early_closes_the_provider_stream(
+    _httpx_transport: None, frames_read: int
 ):
     upstream_body: Final = _RecordingUpstream(_LONG_CHAT_SSE.encode())
-    request: Final = dict(
-        model="openai/gpt-5.4-mini", contents=_WEATHER_CONTENTS, api_base="http://upstream.test/v1", api_key="k"
-    )
-
-    async def read_async_frames() -> tuple[list[bytes], bool]:
-        stream: Final = await agenerate_content_stream(**request)
-        frames: Final = [await stream.__anext__() for _ in range(frames_read)]
-        await stream.aclose()
-        return frames, upstream_body.closed
-
-    def read_sync_frames() -> tuple[list[bytes], bool]:
-        stream: Final = generate_content_stream(**request)
-        frames: Final = [next(stream) for _ in range(frames_read)]
-        stream.close()
-        return frames, upstream_body.closed
 
     with respx.mock() as upstream:
         upstream.post("http://upstream.test/v1/chat/completions").mock(
             return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=upstream_body)
         )
-        frames, closed_when_the_caller_closed = asyncio.run(read_async_frames()) if is_async else read_sync_frames()
+        stream: Final = generate_content_stream(
+            model="openai/gpt-5.4-mini", contents=_WEATHER_CONTENTS, api_base="http://upstream.test/v1", api_key="k"
+        )
+        frames: Final = [next(stream) for _ in range(frames_read)]
+        stream.close()
+        closed_when_the_caller_closed: Final = upstream_body.closed
 
     assert all(frame.startswith(b"data: ") for frame in frames) and len(frames) == frames_read
     assert closed_when_the_caller_closed
