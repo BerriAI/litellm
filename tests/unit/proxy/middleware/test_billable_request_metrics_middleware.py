@@ -212,7 +212,7 @@ def test_classify_non_billable_returns_none(path: str):
 
 
 def test_native_soniox_route_does_not_classify_http_passthrough_as_inference():
-    assert RouteChecks.is_llm_api_route("/soniox") is True
+    assert RouteChecks.is_llm_api_route("/soniox") is False
     assert RouteChecks.is_llm_api_route("/soniox/custom-passthrough") is False
     assert classify_billable_request("/soniox") is None
     assert classify_billable_request("/soniox/custom-passthrough") is None
