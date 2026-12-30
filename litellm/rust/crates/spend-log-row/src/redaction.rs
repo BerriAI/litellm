@@ -789,25 +789,22 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fireworks_raw_output_leaves_the_redacted_choice() {
-        let response = parsed(
-            r#"{"choices":[{"message":{"content":"hi"},"raw_output":{"prompt_fragments":["say hi"],"completion":"hi"}}]}"#,
-        );
+    #[rstest]
+    #[case::on_the_choice(
+        r#"{"choices":[{"message":{"content":"hi"},"raw_output":{"prompt_fragments":["say hi"],"completion":"hi"}}]}"#,
+        r#"{"choices":[{"message":{"content":"redacted-by-litellm"},"raw_output":null}]}"#
+    )]
+    #[case::in_provider_specific_fields(
+        r#"{"choices":[{"message":{"content":"hi","provider_specific_fields":{"raw_output":{"prompt_fragments":["say hi"]}}},"provider_specific_fields":{"raw_output":{"completion":"hi"}}}]}"#,
+        r#"{"choices":[{"message":{"content":"redacted-by-litellm","provider_specific_fields":{"raw_output":null}},"provider_specific_fields":{"raw_output":null}}]}"#
+    )]
+    fn fireworks_raw_output_leaves_the_redacted_choice(
+        #[case] response: &str,
+        #[case] expected: &str,
+    ) {
         assert_eq!(
-            json::dumps_compact(&redacted_response(&response)).unwrap(),
-            r#"{"choices":[{"message":{"content":"redacted-by-litellm"},"raw_output":null}]}"#
-        );
-    }
-
-    #[test]
-    fn raw_output_in_provider_specific_fields_leaves_the_redacted_choice() {
-        let response = parsed(
-            r#"{"choices":[{"message":{"content":"hi","provider_specific_fields":{"raw_output":{"prompt_fragments":["say hi"]}}},"provider_specific_fields":{"raw_output":{"completion":"hi"}}}]}"#,
-        );
-        assert_eq!(
-            json::dumps_compact(&redacted_response(&response)).unwrap(),
-            r#"{"choices":[{"message":{"content":"redacted-by-litellm","provider_specific_fields":{"raw_output":null}},"provider_specific_fields":{"raw_output":null}}]}"#
+            json::dumps_compact(&redacted_response(&parsed(response))).unwrap(),
+            expected
         );
     }
 
