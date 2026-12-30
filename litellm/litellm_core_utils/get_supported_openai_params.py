@@ -35,10 +35,11 @@ def get_supported_openai_params(
             deployment, which sets the request shape, so its params are the whole answer.
             Any other base_model on an azure_ai deployment adds only the params that
             deployment's request carries.
-        deployment_model_info: A router deployment's own ``model_info``. A Bedrock deployment it pins to the
-            Responses API also takes the sampling params only Converse rejects, as ``completion()`` sends them.
-        responses_call: The call came in on the Responses API, so a Bedrock model that Bedrock's Responses
-            API serves natively takes those sampling params too, as ``responses()`` sends them.
+        deployment_model_info: A router deployment's own ``model_info``. When it pins a Bedrock deployment to
+            the Responses API and Bedrock's Responses API serves the model, the deployment also takes the
+            sampling params only Converse rejects.
+        responses_call: The call came in on the Responses API, so a Bedrock model Bedrock's Responses API
+            serves takes those sampling params too.
 
     Returns:
     - List if custom_llm_provider is mapped
@@ -351,15 +352,19 @@ def _sampling_params_the_responses_api_restores(
 ) -> tuple[str, ...]:
     if custom_llm_provider != LlmProviders.BEDROCK.value:
         return ()
-    if responses_call:
-        served_natively: Final = litellm.BedrockOpenAIResponsesConfig.for_model(model) is not None
-        return (
-            litellm.AmazonConverseConfig.sampling_params_only_converse_rejects(model, base_model)
-            if served_natively
-            else ()
-        )
-    if deployment_model_info is None:
+    responses_model: Final = (
+        model if responses_call else _model_a_responses_pin_bridges(model, custom_llm_provider, deployment_model_info)
+    )
+    if responses_model is None or litellm.BedrockOpenAIResponsesConfig.for_model(responses_model) is None:
         return ()
+    return litellm.AmazonConverseConfig.sampling_params_only_converse_rejects(responses_model, base_model)
+
+
+def _model_a_responses_pin_bridges(
+    model: str, custom_llm_provider: str, deployment_model_info: Mapping[str, object] | None
+) -> str | None:
+    if deployment_model_info is None:
+        return None
     from litellm.responses.bridge_check import responses_api_bridge_check
 
     bridge_info, bridged_model = responses_api_bridge_check(
@@ -368,6 +373,4 @@ def _sampling_params_the_responses_api_restores(
         deployment_model_info=deployment_model_info,
         model_is_provider_local=True,
     )
-    if bridge_info.get("mode") != "responses":
-        return ()
-    return litellm.AmazonConverseConfig.sampling_params_only_converse_rejects(bridged_model, base_model)
+    return bridged_model if bridge_info.get("mode") == "responses" else None
