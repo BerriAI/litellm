@@ -3462,6 +3462,24 @@ class TestToolPermissionGuardrailAnthropicMessages:
         assert (result["tools"], result["tool_choice"]) == ([], relaxed_choice)
 
     @pytest.mark.asyncio
+    async def test_pre_call_rewrite_keeps_a_forced_choice_naming_an_allowed_tool_addition_tool(self) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "rewrite")
+        get_time = self._tool_addition({"name": "get_time", "input_schema": {"type": "object"}})
+        data = {
+            **self._request_adding_tools(
+                get_time, self._tool_addition({"name": "delete_user", "input_schema": {"type": "object"}})
+            ),
+            "tool_choice": {"type": "tool", "name": "get_time"},
+        }
+
+        result = await self._run_pre_call(guardrail, data, "anthropic_messages")
+
+        assert (result["tool_choice"], result["messages"][1]["content"]) == (
+            {"type": "tool", "name": "get_time"},
+            [get_time],
+        )
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("action", ["tool_addition", "tool_removal"])
     async def test_pre_call_rewrite_drops_a_tool_change_naming_a_tool_it_removed(self, action: str) -> None:
         guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "rewrite")
@@ -3678,8 +3696,16 @@ class TestToolPermissionGuardrailAnthropicMessages:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("turn_fields", "kept_turns"),
-        [({}, []), ({"output_config": {"effort": "low"}}, [{"role": "system", "content": [], "output_config": {"effort": "low"}}])],
-        ids=["bare_turn_goes", "directive_turn_stays"],
+        [
+            ({}, []),
+            ({"output_config": {"effort": "low"}}, [{"role": "system", "content": [], "output_config": {"effort": "low"}}]),
+            ({"clear_at": "never"}, []),
+            (
+                {"clear_at": "never", "output_config": {"effort": "low"}},
+                [{"role": "system", "content": [], "output_config": {"effort": "low"}}],
+            ),
+        ],
+        ids=["bare_turn_goes", "directive_turn_stays", "clear_at_turn_goes", "directive_turn_drops_clear_at"],
     )
     async def test_pre_call_rewrite_keeps_a_tool_addition_turn_only_while_it_still_says_something(
         self, turn_fields: dict[str, object], kept_turns: list[dict[str, object]]

@@ -97,7 +97,7 @@ _REFERENCE_NAME_KEYS: Final = MappingProxyType(
     {"tool_reference": "name", "mcp_toolset_reference": "server_name", "mcp_tool_reference": "server_name"}
 )
 _COMPACTION_BLOCK_TYPE: Final = "compaction"
-_BARE_MESSAGE_KEYS: Final = frozenset({"role", "content"})
+_DIRECTIVE_FIELD: Final = "output_config"
 _DECLARATION_KEYS: Final = ("functionDeclarations", "function_declarations")
 _NON_TOOL_PART_KEYS: Final = frozenset({*_DECLARATION_KEYS, "cachePoint", "type"})
 _TOOL_CONFIG_KEYS: Final = ("toolConfig", "tool_config")
@@ -1872,15 +1872,22 @@ class ToolPermissionGuardrail(CustomGuardrail):
             effective_definitions=effective_definitions,
         )
         kept: Final = list(chain.from_iterable(map(kept_block, content)))
-        emptied: Final = not kept and any(map(_is_tool_change, content)) and fields.keys() <= _BARE_MESSAGE_KEYS
-        return () if emptied else ({**fields, "content": kept},)
+        if kept or not any(map(_is_tool_change, content)):
+            return ({**fields, "content": kept},)
+        directive: Final = fields.get(_DIRECTIVE_FIELD)
+        return () if directive is None else ({"role": fields.get("role"), "content": [], _DIRECTIVE_FIELD: directive},)
 
     def _tool_types_in(self, tools: Sequence[object]) -> frozenset[str]:
         targets: Final = chain.from_iterable(self._get_request_tool_targets(tool) for tool in tools)
         return frozenset(tool_type for _, tool_type in targets if tool_type is not None)
 
     def _rewritten_tool_choice(
-        self, tool_choice: object, removed_names: frozenset[str], removed_types: frozenset[str], tools_remain: bool
+        self,
+        tool_choice: object,
+        removed_names: frozenset[str],
+        removed_types: frozenset[str],
+        tools_remain: bool,
+        added_names: frozenset[str],
     ) -> object:
         named: Final = self._get_named_tool_choice(tool_choice)
         if named is not None and named in removed_names:
@@ -1893,7 +1900,8 @@ class ToolPermissionGuardrail(CustomGuardrail):
         if choice is not None and allowed is not None:
             kept: Final = [entry for entry in allowed if not _is_removed_entry(entry, removed_names, removed_types)]
             return _with_allowed_tool_entries(choice, kept) if kept and tools_remain else _none_tool_choice(choice)
-        if not tools_remain and (named is not None or _requires_a_tool(tool_choice)):
+        names_a_missing_tool: Final = named is not None and named not in added_names
+        if not tools_remain and (names_a_missing_tool or _requires_a_tool(tool_choice)):
             return _none_tool_choice(tool_choice)
         return tool_choice
 
@@ -1920,10 +1928,8 @@ class ToolPermissionGuardrail(CustomGuardrail):
         sent_tools: Final = (*_layer_sent_tools(_sent_fields(request)), *inline_tools)
         kept_sent: Final = reduce(_KeptLayer.overlaid_by, kept_layers)
         kept_listed_tools: Final = kept_sent.sent_tools()
-        kept_sent_tools: Final = (
-            *kept_listed_tools,
-            *self._kept_tool_list(inline_tools, denied_targets, denied_names),
-        )
+        kept_added_tools: Final = self._kept_tool_list(inline_tools, denied_targets, denied_names)
+        kept_sent_tools: Final = (*kept_listed_tools, *kept_added_tools)
         removed_names: Final = denied_names | (
             self._referable_names_in(sent_tools) - self._referable_names_in(kept_sent_tools)
         )
@@ -1936,6 +1942,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
             removed_names=removed_names,
             removed_types=removed_types,
             tools_remain=tools_remain,
+            added_names=self._referable_names_in(kept_added_tools),
         )
         rewritten: Final = tuple(
             self._rewritten_layer_fields(kept, rewrite_choice, removed_names, "function" in kept_types)
