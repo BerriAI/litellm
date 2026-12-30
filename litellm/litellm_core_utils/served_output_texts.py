@@ -32,6 +32,7 @@ class ServedChoiceText(NamedTuple):
     refusal: str | None = None
     tool_calls: tuple[Mapping[str, object], ...] | None = None
     finish_reason: str | None = None
+    replayed: bool = False
 
 
 ServedTexts = tuple[ServedChoiceText, ...]
@@ -201,9 +202,9 @@ def _with_served_tool_calls(served: ServedChoiceText, choices: Sequence[Streamin
     )
 
     last_round, replayed = _last_model_round(choices)
-    calls: Final = combined_stream_tool_calls(last_round)
     return served._replace(
-        tool_calls=tuple({"id": call.id} for call in calls) if replayed else tuple(call.model_dump() for call in calls),
+        tool_calls=tuple(call.model_dump() for call in combined_stream_tool_calls(last_round)),
+        replayed=replayed,
         finish_reason=next(
             (choice.finish_reason for choice in reversed(choices) if choice.finish_reason is not None), None
         ),
@@ -218,8 +219,8 @@ def _ran_proxy_tools(choice: StreamingChoices) -> bool:
 def _last_model_round(choices: Sequence[StreamingChoices]) -> tuple[Sequence[StreamingChoices], bool]:
     """When the proxy runs MCP tools itself inside a streamed chat call, each model call streams in turn and the chunk
     that ends a round marks the tools it ran, while the logged reply holds only the last model call. A marked chunk
-    that carries tool calls and ends the stream is every round replayed as one chunk, whose calls join every round's
-    arguments, so only the ids it served are trusted."""
+    that carries tool calls and ends the stream is every round replayed as one chunk, which also holds the calls the
+    proxy ran, so only its calls the logged reply names count."""
     marked: Final = tuple(position for position, choice in enumerate(choices) if _ran_proxy_tools(choice))
     if not marked:
         return choices, False
@@ -326,27 +327,22 @@ def _visible_call(call: object) -> tuple[object, ...]:
     return (fields.get("id"), function.get("name"), function.get("arguments"), custom.get("name"), custom.get("input"))
 
 
-def _served_tool_calls(
-    message: Mapping[str, object], served_calls: tuple[Mapping[str, object], ...] | None
-) -> Mapping[str, object]:
-    if served_calls is None:
+def _served_tool_calls(message: Mapping[str, object], served: ServedChoiceText) -> Mapping[str, object]:
+    if served.tool_calls is None:
         return {}
     try:
         logged_calls: Final = _JSON_LIST.validate_python(message.get("tool_calls") or [])
     except ValidationError:
         return {}
+    logged_by_id: Final = {_visible_call(call)[0]: _as_json_object(call) or {} for call in logged_calls}
+    served_calls: Final = (
+        tuple(call for call in served.tool_calls if call.get("id") in logged_by_id)
+        if served.replayed
+        else served.tool_calls
+    )
     if tuple(map(_visible_call, logged_calls)) == tuple(map(_visible_call, served_calls)):
         return {}
-    logged_by_id: Final = {_visible_call(call)[0]: _as_json_object(call) for call in logged_calls}
-    merged: Final = tuple(_served_call(logged_by_id.get(call.get("id")), call) for call in served_calls)
-    kept: Final = [call for call in merged if call is not None]
-    return {} if kept == logged_calls else {"tool_calls": kept or None}
-
-
-def _served_call(logged: Mapping[str, object] | None, served: Mapping[str, object]) -> Mapping[str, object] | None:
-    if "function" not in served and "custom" not in served:
-        return logged
-    return {**(logged or {}), **served}
+    return {"tool_calls": [{**logged_by_id.get(call.get("id"), {}), **call} for call in served_calls] or None}
 
 
 def _served_finish_reason(choice_obj: Mapping[str, object], served: ServedChoiceText) -> Mapping[str, object]:
@@ -359,7 +355,7 @@ def _choice_with_message_texts(
     choice: object, choice_obj: Mapping[str, object], message: Mapping[str, object], served: ServedChoiceText
 ) -> object:
     changed: Final = _changed_message_texts(message, served)
-    served_calls: Final = _served_tool_calls(message, served.tool_calls)
+    served_calls: Final = _served_tool_calls(message, served)
     served_finish: Final[Mapping[str, object]] = _served_finish_reason(choice_obj, served) if served_calls else {}
     if not changed and not served_calls and not served_finish:
         return choice

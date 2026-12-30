@@ -543,23 +543,38 @@ def _replayed_as_one_chunk(delta: Delta, finish_reason: str) -> tuple[ModelRespo
     return (ModelResponseStream(choices=[StreamingChoices(index=0, delta=delta, finish_reason=finish_reason)]),)
 
 
-def test_every_round_replayed_as_one_chunk_with_an_allowed_call_leaves_the_logged_call():
+@pytest.mark.parametrize(
+    "served_arguments", ('{"key": "alpha"}' + SECRET_ARGUMENTS, MASKED_ARGUMENTS), ids=("allowed", "masked")
+)
+def test_every_round_replayed_as_one_chunk_logs_each_logged_call_as_the_client_received_it(
+    served_arguments: str,
+) -> None:
     replayed: Final = _replayed_as_one_chunk(
         _ran_tools_delta(
             tool_calls=[
                 {
                     "index": 0,
+                    "id": "call_proxy_run",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": '{"key": "alpha"}'},
+                },
+                {
+                    "index": 1,
                     "id": "call_client_run",
                     "type": "function",
-                    "function": {"name": "run_shell", "arguments": '{"key": "alpha"}' + SECRET_ARGUMENTS},
-                }
+                    "function": {"name": "run_shell", "arguments": served_arguments},
+                },
             ]
         ),
         "tool_calls",
     )
-    logged_choice: Final = _logged_choice([_logged_shell_call(SECRET_ARGUMENTS)], None, "tool_calls")
 
-    assert _overlaid_choices([logged_choice], served_stream_output_texts(replayed)) == [logged_choice]
+    (choice,) = _overlaid_choices(
+        [_logged_choice([_logged_shell_call(SECRET_ARGUMENTS)], None, "tool_calls")],
+        served_stream_output_texts(replayed),
+    )
+
+    assert choice["message"]["tool_calls"] == [_logged_shell_call(served_arguments)]
 
 
 def test_every_round_replayed_as_one_chunk_with_every_call_denied_drops_the_logged_call():
@@ -619,5 +634,8 @@ def test_every_round_replayed_as_one_chunk_drops_only_the_logged_call_the_client
         served_stream_output_texts(replayed),
     )
 
-    assert (choice["message"]["tool_calls"], choice["finish_reason"]) == ([weather_call], "tool_calls")
+    assert (choice["message"]["tool_calls"], choice["finish_reason"]) == (
+        [{**weather_call, "function": {"name": "get_weather", "arguments": '{"key": "alpha"}{"city": "Paris"}'}}],
+        "tool_calls",
+    )
     assert SECRET_ARGUMENTS not in repr(choice)
