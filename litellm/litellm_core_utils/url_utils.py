@@ -147,6 +147,17 @@ def redact_key_params_anywhere(url: str) -> str:
     return _PIECE_AFTER_DELIMITER.sub(lambda found: _redacted_piece(found.group(0)), url)
 
 
+def _redacted_value_piece(piece: str) -> str:
+    name, equals, _ = piece.partition("=")
+    if holds_a_key(name) or (not equals and holds_a_key(piece)):
+        return REDACTED_HEADER_VALUE
+    return f"{name}={REDACTED_HEADER_VALUE}" if equals else piece
+
+
+def redact_param_values_anywhere(url: str) -> str:
+    return _PIECE_AFTER_DELIMITER.sub(lambda found: _redacted_value_piece(found.group(0)), url)
+
+
 def redact_key_query(query: str) -> str:
     return "&".join(_redacted_piece(segment) for segment in query.split("&"))
 

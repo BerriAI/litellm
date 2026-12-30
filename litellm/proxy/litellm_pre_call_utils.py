@@ -110,8 +110,8 @@ from litellm.litellm_core_utils.url_utils import (
     holds_a_key,
     is_url_destination_allowed_by_host,
     provider_url_destination_candidates,
-    redact_key_params_anywhere,
     redact_key_query_suffix,
+    redact_param_values_anywhere,
 )
 from litellm.llms.anthropic.common_utils import ANTHROPIC_OAUTH_FORWARD_PROVIDERS
 from litellm.llms.anthropic.messages.utils import (
@@ -3793,7 +3793,7 @@ def _url_with_redacted_query_values(request: HTTPConnection) -> str:
     url: Final = str(request.url)
     query: Final = _sent_query(request)
     if query and url.endswith(f"?{query}"):
-        return f"{redact_key_params_anywhere(url.removesuffix(query))}{_redacted_query_values(query)}"
+        return f"{redact_param_values_anywhere(url.removesuffix(query))}{_redacted_query_values(query)}"
     parts: Final = urlsplit(url)
     return urlunsplit((parts.scheme, parts.netloc, parts.path, _redacted_query_values(parts.query), parts.fragment))
 

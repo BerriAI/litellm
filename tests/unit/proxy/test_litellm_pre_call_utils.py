@@ -15888,6 +15888,10 @@ async def test_native_generate_content_logs_its_url_with_the_query_key_masked(pa
             f"/gemini/v1beta/models/gemini-3.8-flash:generateContent?key={_QUERY_KEY}",
             f"/gemini/v1beta/models/gemini-3.8-flash:generateContent?key={REDACTED_HEADER_VALUE}",
         ),
+        (
+            "/vertex_ai/v1/projects/p/files/report?name=quarterly-numbers",
+            f"/vertex_ai/v1/projects/p/files/report?name={REDACTED_HEADER_VALUE}",
+        ),
     ],
 )
 def test_guardrail_request_context_hides_every_query_value_whatever_the_path_holds(path: str, logged_path: str) -> None:
