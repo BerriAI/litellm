@@ -1,0 +1,588 @@
+"""Tests for tests/code_coverage_tests/check_unbounded_reads.py.
+
+Each case writes source files and a small Prisma schema into tmp_path and asserts on what the
+checker reports, so a broken resolver, bound rule, marker, or baseline shows up as a wrong finding.
+"""
+
+import importlib.util
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+_HERE = Path(__file__).resolve().parent
+_SPEC = importlib.util.spec_from_file_location("check_unbounded_reads", _HERE / "check_unbounded_reads.py")
+assert _SPEC is not None and _SPEC.loader is not None
+checker = importlib.util.module_from_spec(_SPEC)
+sys.modules[_SPEC.name] = checker
+_SPEC.loader.exec_module(checker)
+
+_SIBLING_SPEC = importlib.util.spec_from_file_location(
+    "check_unbounded_in_lists", _HERE / "check_unbounded_in_lists.py"
+)
+assert _SIBLING_SPEC is not None and _SIBLING_SPEC.loader is not None
+sibling = importlib.util.module_from_spec(_SIBLING_SPEC)
+sys.modules[_SIBLING_SPEC.name] = sibling
+_SIBLING_SPEC.loader.exec_module(sibling)
+
+SCHEMA = """
+model LiteLLM_EndUserTable {
+  user_id   String  @id
+  alias     String?
+  budget_id String?
+}
+
+model LiteLLM_SpendLogs {
+  request_id String   @id
+  api_key    String   @default("") // hashed key, the leading column of the index below
+  startTime  DateTime
+  team_id    String? // read by team, but not an @id or @unique
+  @@index([api_key, startTime])
+}
+
+model LiteLLM_SpendLogDelivery {
+  delivery_id String  @id @default(uuid())
+  request_id  String
+  is_batch    Boolean
+  state       String
+}
+
+model LiteLLM_UserTable {
+  user_id     String   @id
+  sso_user_id String?  @unique
+  user_email  String?
+  teams       String[]
+}
+
+model LiteLLM_AuditLog {
+  id         String @id @map("audit_id")
+  table_name String
+  @@map("audit_log_rows")
+}
+
+model LiteLLM_DailyTeamSpend {
+  id      String  @id
+  team_id String?
+  date    String
+  @@unique([date, team_id], map: "daily_team_key")
+}
+
+model LiteLLM_TeamTable {
+  team_id    String  @id
+  team_alias String?
+}
+"""
+
+REPOSITORIES = """
+class BaseRepository:
+    def __init__(self, prisma_client):
+        self._prisma_client = prisma_client
+
+    @property
+    def table(self):
+        ...
+
+    async def find_many(self, where=None, skip=None, take=None, order=None):
+        return await self.table.find_many(take=take, skip=skip, where=where, order=order)
+
+
+class PrismaTableRepository:
+    table_name: str
+
+    def __init__(self, prisma_client, *, use_writer=False):
+        self._prisma_client = prisma_client
+
+    @property
+    def table(self):
+        return getattr(self._prisma_client.db, self.table_name)
+
+
+class EndUserRepository(PrismaTableRepository):
+    table_name = "litellm_endusertable"
+
+
+class WriterEndUserRepository(EndUserRepository):
+    pass
+
+
+class TeamRepository(PrismaTableRepository):
+    table_name = "litellm_teamtable"
+
+
+class _UserTable(PrismaTableRepository):
+    table_name = "litellm_usertable"
+
+
+class UserRepository(BaseRepository):
+    @property
+    def table(self):
+        return _UserTable(self._prisma_client).table
+
+
+class SpendLogsRepository(PrismaTableRepository):
+    table_name = "litellm_spendlogs"
+
+    async def find_many(self, request_ids):
+        return await self.table.find_many()
+"""
+
+
+def _write(root: Path, files: dict[str, str]) -> tuple[Path, ...]:
+    root.mkdir(parents=True, exist_ok=True)
+    written = tuple(root / name for name in files)
+    for path, source in zip(written, files.values()):
+        path.write_text(textwrap.dedent(source), encoding="utf-8")
+    return written
+
+
+def _scan(tmp_path: Path, files: dict[str, str], lowered: frozenset = frozenset()) -> tuple:
+    paths = _write(tmp_path / "src", files)
+    return checker.scan(paths, checker.parse_schema(SCHEMA, lowered))
+
+
+def _reported(tmp_path: Path, source: str, *, with_repositories: bool = False) -> tuple:
+    files = {"repositories.py": REPOSITORIES, "module.py": source} if with_repositories else {"module.py": source}
+    return tuple(
+        (finding.kind, finding.table, finding.line)
+        for finding in _scan(tmp_path, files)
+        if finding.path.name == "module.py"
+    )
+
+
+def _tables(tmp_path: Path, source: str, *, with_repositories: bool = False) -> tuple:
+    return tuple(table for _, table, _ in _reported(tmp_path, source, with_repositories=with_repositories))
+
+
+def _read(body: str) -> str:
+    return (
+        f"async def read(prisma_client, page_size, page, uid, uids, x, where_clause):\n{textwrap.indent(body, '    ')}"
+    )
+
+
+class TestLit10218EndUserList:
+    def test_the_unpaged_client_read_is_reported(self, tmp_path):
+        source = _read(
+            "return await prisma_client.db.litellm_endusertable.find_many(\n"
+            '    include={"litellm_budget_table": True, "object_permission": True}\n'
+            ")\n"
+        )
+        assert _reported(tmp_path, source) == (("prisma", "LiteLLM_EndUserTable", 2),)
+
+    def test_the_unpaged_repository_read_defined_in_another_file_is_reported(self, tmp_path):
+        source = "from repositories import EndUserRepository\n\n" + _read(
+            "return await EndUserRepository(prisma_client).table.find_many(\n"
+            '    include={"litellm_budget_table": True, "object_permission": True}\n'
+            ")\n"
+        )
+        assert _reported(tmp_path, source, with_repositories=True) == (("prisma", "LiteLLM_EndUserTable", 4),)
+
+    def test_the_paged_fix_is_not_reported(self, tmp_path):
+        source = _read(
+            "return await EndUserRepository(prisma_client).table.find_many(\n"
+            '    include={"litellm_budget_table": True},\n'
+            "    take=page_size,\n"
+            "    skip=(page - 1) * page_size,\n"
+            ")\n"
+        )
+        assert _reported(tmp_path, source, with_repositories=True) == ()
+
+    def test_take_none_is_no_bound(self, tmp_path):
+        source = _read("return await prisma_client.db.litellm_endusertable.find_many(take=None)\n")
+        assert _tables(tmp_path, source) == ("LiteLLM_EndUserTable",)
+
+
+class TestWhereFilters:
+    @pytest.mark.parametrize(
+        "where",
+        [
+            '{"user_id": uid}',
+            '{"user_id": {"equals": uid}}',
+            '{"user_id": {"in": uids}}',
+            '{"sso_user_id": x}',
+            '{"AND": [{"teams": {"has": x}}, {"user_id": uid}]}',
+        ],
+    )
+    def test_an_equality_on_a_key_bounds_the_read(self, tmp_path, where):
+        assert (
+            _tables(tmp_path, _read(f"return await prisma_client.db.litellm_usertable.find_many(where={where})\n"))
+            == ()
+        )
+
+    @pytest.mark.parametrize(
+        "where",
+        [
+            '{"user_email": x}',
+            '{"user_id": None}',
+            '{"user_id": {"not": uid}}',
+            "{}",
+            "where_clause",
+            '{"AND": [{"teams": {"has": x}}]}',
+            '{"OR": [{"user_id": uid}, {"user_email": x}]}',
+        ],
+    )
+    def test_anything_else_is_reported(self, tmp_path, where):
+        source = _read(f"return await prisma_client.db.litellm_usertable.find_many(where={where})\n")
+        assert _tables(tmp_path, source) == ("LiteLLM_UserTable",)
+
+    def test_only_the_leading_column_of_an_index_bounds(self, tmp_path):
+        leading = _read('return await prisma_client.db.litellm_spendlogs.find_many(where={"api_key": x})\n')
+        trailing = _read('return await prisma_client.db.litellm_spendlogs.find_many(where={"startTime": x})\n')
+        ranged = _read('return await prisma_client.db.litellm_spendlogs.find_many(where={"startTime": {"gte": x}})\n')
+        assert _tables(tmp_path / "leading", leading) == ()
+        assert _tables(tmp_path / "trailing", trailing) == ("LiteLLM_SpendLogs",)
+        assert _tables(tmp_path / "ranged", ranged) == ("LiteLLM_SpendLogs",)
+
+    def test_a_block_unique_bounds_by_its_first_column_only(self, tmp_path):
+        first = _read('return await prisma_client.db.litellm_dailyteamspend.find_many(where={"date": x})\n')
+        second = _read('return await prisma_client.db.litellm_dailyteamspend.find_many(where={"team_id": x})\n')
+        assert _tables(tmp_path / "first", first) == ()
+        assert _tables(tmp_path / "second", second) == ("LiteLLM_DailyTeamSpend",)
+
+    def test_a_local_filter_bound_once_is_read(self, tmp_path):
+        once = _read(
+            'where = {"user_id": uid}\nreturn await prisma_client.db.litellm_usertable.find_many(where=where)\n'
+        )
+        twice = _read(
+            'where = {}\nwhere = {"user_id": uid}\nreturn await prisma_client.db.litellm_usertable.find_many(where=where)\n'
+        )
+        assert _tables(tmp_path / "once", once) == ()
+        assert _tables(tmp_path / "twice", twice) == ("LiteLLM_UserTable",)
+
+    def test_a_filter_built_by_a_helper_is_read_with_its_arguments(self, tmp_path):
+        helper = 'def _in_filter(field, values):\n    return {field: {"in": sorted(values)}}\n\n\n'
+        keyed = helper + _read(
+            'return await prisma_client.db.litellm_usertable.find_many(where=_in_filter("user_id", uids))\n'
+        )
+        loose = helper + _read(
+            'return await prisma_client.db.litellm_usertable.find_many(where=_in_filter("user_email", uids))\n'
+        )
+        partial = (
+            'def _in_filter(field, values):\n    if not values:\n        return {}\n    return {field: {"in": values}}\n\n\n'
+            + _read('return await prisma_client.db.litellm_usertable.find_many(where=_in_filter("user_id", uids))\n')
+        )
+        assert _tables(tmp_path / "keyed", keyed) == ()
+        assert _tables(tmp_path / "loose", loose) == ("LiteLLM_UserTable",)
+        assert _tables(tmp_path / "partial", partial) == ("LiteLLM_UserTable",)
+
+    def test_a_mapped_field_bounds_by_its_prisma_name(self, tmp_path):
+        source = _read('return await prisma_client.db.litellm_auditlog.find_many(where={"id": x})\n')
+        assert _tables(tmp_path, source) == ()
+
+
+class TestReceiverResolution:
+    def test_a_helper_returning_a_table_is_followed(self, tmp_path):
+        source = "def _end_user_table(prisma_client):\n    return prisma_client.db.litellm_endusertable\n\n\n" + _read(
+            "return await _end_user_table(prisma_client).find_many()\n"
+        )
+        assert _tables(tmp_path, source) == ("LiteLLM_EndUserTable",)
+
+    def test_a_helper_defined_in_another_file_is_followed(self, tmp_path):
+        files = {
+            "helpers.py": "def _end_user_table(c):\n    return c.db.litellm_endusertable\n",
+            "module.py": _read("return await _end_user_table(prisma_client).find_many()\n"),
+        }
+        assert tuple(f.table for f in _scan(tmp_path, files)) == ("LiteLLM_EndUserTable",)
+
+    def test_a_local_alias_is_followed(self, tmp_path):
+        source = _read("t = prisma_client.db.litellm_endusertable\nreturn await t.find_many()\n")
+        assert _tables(tmp_path, source) == ("LiteLLM_EndUserTable",)
+
+    @pytest.mark.parametrize(
+        "receiver",
+        [
+            'getattr(prisma_client.db, "litellm_endusertable")',
+            'cast("Table", prisma_client.db.litellm_endusertable)',
+            "(await prisma_client.connect()).litellm_endusertable",
+        ],
+    )
+    def test_other_spellings_of_the_table_resolve(self, tmp_path, receiver):
+        assert _tables(tmp_path, _read(f"return await {receiver}.find_many()\n")) == ("LiteLLM_EndUserTable",)
+
+    def test_an_awaited_helper_and_both_branches_of_a_conditional_resolve(self, tmp_path):
+        source = "async def _table(c):\n    return c.db.litellm_endusertable\n\n\n" + _read(
+            "await (await _table(prisma_client)).find_many()\n"
+            "t = prisma_client.db.litellm_endusertable if x else prisma_client.writer_db.litellm_endusertable\n"
+            "return await t.find_many()\n"
+        )
+        assert _tables(tmp_path, source) == ("LiteLLM_EndUserTable", "LiteLLM_EndUserTable")
+
+    def test_branches_or_returns_that_disagree_resolve_to_nothing(self, tmp_path):
+        source = (
+            "def _maybe(c):\n    if c is None:\n        return\n    return c.db.litellm_endusertable\n\n\n"
+            + _read(
+                "t = prisma_client.db.litellm_endusertable if x else prisma_client.db.litellm_teamtable\n"
+                "await t.find_many()\n"
+                "return await _maybe(prisma_client).find_many()\n"
+            )
+        )
+        assert _tables(tmp_path, source) == ()
+
+    def test_a_rebound_parameter_is_not_the_argument(self, tmp_path):
+        source = "def _rebinding(repo):\n    repo = make_repo()\n    return repo.table\n\n\n" + _read(
+            "return await _rebinding(EndUserRepository(prisma_client)).find_many()\n"
+        )
+        assert _tables(tmp_path, source, with_repositories=True) == ()
+
+    def test_a_subclass_inherits_its_repository_table(self, tmp_path):
+        source = _read("return await WriterEndUserRepository(prisma_client, use_writer=True).table.find_many()\n")
+        assert _tables(tmp_path, source, with_repositories=True) == ("LiteLLM_EndUserTable",)
+
+    def test_positional_arguments_are_not_guessed_at(self, tmp_path):
+        assert _tables(tmp_path, _read("return await prisma_client.db.litellm_spendlogs.find_many(x)\n")) == ()
+
+    def test_a_table_that_does_not_grow_is_never_reported(self, tmp_path):
+        source = _read(
+            "await prisma_client.db.litellm_teamtable.find_many()\n"
+            "return await TeamRepository(prisma_client).table.find_many()\n"
+        )
+        assert _tables(tmp_path, source, with_repositories=True) == ()
+
+    def test_an_unresolved_receiver_is_not_reported(self, tmp_path):
+        assert _tables(tmp_path, _read("return await x.find_many()\n")) == ()
+
+    def test_a_forwarding_helper_with_overloads_resolves_the_repository_it_is_given(self, tmp_path):
+        source = (
+            "from typing import overload\n\n\n"
+            "@overload\ndef _typed_table(repo: EndUserRepository) -> object: ...\n"
+            "@overload\ndef _typed_table(repo: TeamRepository) -> object: ...\n"
+            "def _typed_table(repo):\n    return repo.table\n\n\n"
+            + _read(
+                "await _typed_table(TeamRepository(prisma_client)).find_many()\n"
+                "return await _typed_table(EndUserRepository(prisma_client)).find_many()\n"
+            )
+        )
+        assert _tables(tmp_path, source, with_repositories=True) == ("LiteLLM_EndUserTable",)
+
+    def test_a_table_property_and_an_inherited_pass_through_find_many_resolve(self, tmp_path):
+        source = _read(
+            "await UserRepository(prisma_client).table.find_many()\n"
+            "return await UserRepository(prisma_client).find_many()\n"
+        )
+        assert _tables(tmp_path, source, with_repositories=True) == ("LiteLLM_UserTable", "LiteLLM_UserTable")
+
+    def test_a_repository_with_its_own_find_many_is_checked_inside_it(self, tmp_path):
+        files = {
+            "repositories.py": REPOSITORIES,
+            "module.py": _read("return await SpendLogsRepository(prisma_client).find_many(request_ids=uids)\n"),
+        }
+        findings = _scan(tmp_path, files)
+        assert tuple((f.path.name, f.table, f.scope) for f in findings) == (
+            ("repositories.py", "LiteLLM_SpendLogs", "SpendLogsRepository.find_many"),
+        )
+
+    def test_a_table_assigned_to_self_is_followed(self, tmp_path):
+        source = (
+            "class Reader:\n"
+            "    def __init__(self, prisma_client):\n"
+            "        self.logs = prisma_client.db.litellm_spendlogs\n\n"
+            "    async def everything(self):\n"
+            "        return await self.logs.find_many()\n"
+        )
+        assert _reported(tmp_path, source) == (("prisma", "LiteLLM_SpendLogs", 6),)
+
+
+class TestRawSql:
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            'SELECT COUNT(*) FROM "LiteLLM_SpendLogDelivery" WHERE is_batch',
+            'SELECT COUNT(*) FROM "LiteLLM_SpendLogDelivery" WHERE is_batch LIMIT 1',
+            'SELECT * FROM "LiteLLM_SpendLogs" WHERE request_id LIKE $1',
+            'SELECT * FROM "LiteLLM_SpendLogs" WHERE request_id NOT IN (SELECT 1)',
+            'SELECT * FROM "LiteLLM_SpendLogs" sl, other o WHERE o.request_id = $1',
+            'UPDATE "LiteLLM_UserTable" SET user_id = $1',
+            'SELECT * FROM "LiteLLM_SpendLogs" -- WHERE request_id = $1',
+            'SELECT * FROM "LiteLLM_SpendLogs" WHERE team_id IN (SELECT team_id FROM teams LIMIT 5)',
+            'SELECT COUNT(*) FROM (SELECT * FROM "LiteLLM_SpendLogs") s LIMIT 1',
+            'SELECT COUNT(*) FILTER (WHERE request_id = $1) FROM "LiteLLM_SpendLogs"',
+            'SELECT * FROM "LiteLLM_UserTable" u JOIN "LiteLLM_TeamTable" t ON t.team_id = u.user_id',
+            'SELECT model, COUNT(*) FROM "LiteLLM_SpendLogs" GROUP BY model LIMIT 10',
+            'SELECT DISTINCT team_id FROM "LiteLLM_SpendLogs" LIMIT 10',
+        ],
+    )
+    def test_unbounded_sql_is_reported(self, tmp_path, sql):
+        assert _reported(tmp_path, f"QUERY = {sql!r}\n")[0][0] == "raw-sql"
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            'SELECT * FROM "LiteLLM_SpendLogs" WHERE request_id = $1',
+            'SELECT * FROM "LiteLLM_SpendLogs" ORDER BY "startTime" DESC LIMIT 50',
+            'SELECT * FROM "LiteLLM_SpendLogs" sl WHERE sl.request_id = ANY($1::text[])',
+            'SELECT * FROM "LiteLLM_SpendLogs" AS sl WHERE sl."api_key" IN ($1, $2)',
+            'SELECT * FROM "LiteLLM_SpendLogs" WHERE "LiteLLM_SpendLogs".request_id = $1',
+            'SELECT * FROM "LiteLLM_SpendLogs" WHERE team_id IS DISTINCT FROM $1 LIMIT 5',
+            'SELECT DISTINCT model FROM (SELECT model FROM "LiteLLM_SpendLogs" ORDER BY "startTime" DESC LIMIT $1) r',
+            'SELECT * FROM (SELECT * FROM "LiteLLM_SpendLogs" ORDER BY "startTime" DESC) recent LIMIT 10',
+            'SELECT * FROM "LiteLLM_TeamTable" t JOIN "LiteLLM_UserTable" u ON t.team_id = u.user_id WHERE t.team_id = $1',
+            'SELECT * FROM caller c JOIN "LiteLLM_UserTable" u USING (user_id)',
+            "SELECT * FROM audit_log_rows WHERE audit_id = $1",
+            'SELECT * FROM "LiteLLM_SpendLogsArchive"',
+            'SELECT * FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id = $1 FOR UPDATE',
+        ],
+    )
+    def test_bounded_sql_is_not_reported(self, tmp_path, sql):
+        assert _reported(tmp_path, f"QUERY = {sql!r}\n") == ()
+
+    def test_the_column_name_of_a_mapped_field_is_what_bounds_sql(self, tmp_path):
+        assert _tables(tmp_path, 'QUERY = "SELECT * FROM audit_log_rows WHERE id = $1"\n') == ("LiteLLM_AuditLog",)
+
+    def test_each_unbounded_table_in_a_statement_is_its_own_finding(self, tmp_path):
+        source = (
+            'QUERY = """\nSELECT * FROM "LiteLLM_SpendLogs" s\nJOIN "LiteLLM_UserTable" u ON u.teams = s.team_id\n"""\n'
+        )
+        assert _reported(tmp_path, source) == (
+            ("raw-sql", "LiteLLM_SpendLogs", 1),
+            ("raw-sql", "LiteLLM_UserTable", 1),
+        )
+
+    def test_an_fstring_slot_never_bounds(self, tmp_path):
+        filtered = "def q(clause):\n    return f'SELECT * FROM \"LiteLLM_SpendLogs\" WHERE {clause}'\n"
+        limited = "def q(n):\n    return f'SELECT * FROM \"LiteLLM_SpendLogs\" ORDER BY request_id LIMIT {n}'\n"
+        assert _tables(tmp_path / "filtered", filtered) == ("LiteLLM_SpendLogs",)
+        assert _tables(tmp_path / "limited", limited) == ()
+
+    def test_a_concatenated_statement_is_read_whole(self, tmp_path):
+        bounded = 'SET = " SET spend = 0"\nQUERY = \'UPDATE "LiteLLM_UserTable"\' + SET + " WHERE user_id = $1"\n'
+        unbounded = 'SET = " SET spend = 0"\nQUERY = \'UPDATE "LiteLLM_UserTable"\' + SET + " WHERE spend > 0"\n'
+        assert _tables(tmp_path / "bounded", bounded) == ()
+        assert _tables(tmp_path / "unbounded", unbounded) == ("LiteLLM_UserTable",)
+
+    def test_a_docstring_is_not_sql(self, tmp_path):
+        source = 'def f():\n    """Reads everything FROM LiteLLM_SpendLogs for the report."""\n'
+        assert _reported(tmp_path, source) == ()
+
+    def test_a_lower_expression_index_bounds_only_the_lowered_lookup(self, tmp_path):
+        lowered = frozenset({("litellm_usertable", "user_email")})
+        lookup = 'QUERY = "SELECT 1 FROM \\"LiteLLM_UserTable\\" WHERE lower(user_email) = lower($1)"\n'
+        plain = 'QUERY = "SELECT 1 FROM \\"LiteLLM_UserTable\\" WHERE user_email = $1"\n'
+        assert _scan(tmp_path / "indexed", {"module.py": lookup}, lowered) == ()
+        assert len(_scan(tmp_path / "unindexed", {"module.py": lookup})) == 1
+        assert len(_scan(tmp_path / "plain", {"module.py": plain}, lowered)) == 1
+
+    def test_migrations_add_a_lower_index_until_one_drops_it(self):
+        created = 'CREATE INDEX IF NOT EXISTS "u_email_lower" ON "LiteLLM_UserTable"(LOWER("user_email"));'
+        dropped = 'DROP INDEX IF EXISTS "u_email_lower";'
+        plain = 'CREATE INDEX "u_alias" ON "LiteLLM_UserTable"("user_alias");'
+        assert checker.lower_indexes((created, plain)) == frozenset({("litellm_usertable", "user_email")})
+        assert checker.lower_indexes((created, dropped)) == frozenset()
+        assert checker.lower_indexes((dropped, created)) == frozenset({("litellm_usertable", "user_email")})
+        assert checker.lower_indexes((f"{created}\n{dropped}",)) == frozenset()
+        assert checker.lower_indexes((f"{dropped}\n{created}",)) == frozenset({("litellm_usertable", "user_email")})
+
+
+class TestSqlFiles:
+    def test_an_unbounded_query_file_is_reported_at_its_reference(self, tmp_path):
+        (query,) = _write(tmp_path, {"q.sql": 'SELECT user_id\nFROM "LiteLLM_EndUserTable"\nWHERE blocked\n'})
+        findings = checker.scan((query,), checker.parse_schema(SCHEMA))
+        assert tuple((f.kind, f.table, f.line, f.scope) for f in findings) == (
+            ("raw-sql", "LiteLLM_EndUserTable", 2, "<file>"),
+        )
+
+    def test_a_reasoned_marker_exempts_the_file(self, tmp_path):
+        sql = '-- bounded-read-ok: one row per blocked customer, capped by the caller\nSELECT * FROM "LiteLLM_EndUserTable"\n'
+        (query,) = _write(tmp_path, {"q.sql": sql})
+        assert checker.scan((query,), checker.parse_schema(SCHEMA)) == ()
+
+    def test_a_bare_marker_is_a_finding_and_exempts_nothing(self, tmp_path):
+        (query,) = _write(tmp_path, {"q.sql": '-- bounded-read-ok\nSELECT * FROM "LiteLLM_EndUserTable"\n'})
+        findings = checker.scan((query,), checker.parse_schema(SCHEMA))
+        assert tuple((f.kind, f.line) for f in findings) == (("marker", 1), ("raw-sql", 2))
+
+
+class TestMarkers:
+    _READ = "prisma_client.db.litellm_spendlogs.find_many()"
+
+    def test_a_reasoned_marker_on_the_line_or_alone_above_exempts(self, tmp_path):
+        same = f"async def f(prisma_client):\n    return await {self._READ}  # bounded-read-ok: test table\n"
+        above = f"async def f(prisma_client):\n    # bounded-read-ok: test table\n    return await {self._READ}\n"
+        assert _reported(tmp_path / "same", same) == ()
+        assert _reported(tmp_path / "above", above) == ()
+
+    def test_a_trailing_marker_does_not_reach_the_next_line(self, tmp_path):
+        source = (
+            f"async def f(prisma_client):\n    x = 1  # bounded-read-ok: test table\n    return await {self._READ}\n"
+        )
+        assert _reported(tmp_path, source) == (("prisma", "LiteLLM_SpendLogs", 3),)
+
+    def test_a_bare_marker_is_a_finding_and_exempts_nothing(self, tmp_path):
+        source = f"async def f(prisma_client):\n    return await {self._READ}  # bounded-read-ok\n"
+        findings = _scan(tmp_path, {"module.py": source})
+        assert tuple((f.kind, f.subject) for f in findings) == (("marker", "bounded-read-ok"), ("prisma", "find_many"))
+
+    def test_the_sibling_marker_does_not_exempt_and_this_one_does_not_reach_the_sibling(self, tmp_path):
+        source = f"async def f(prisma_client):\n    return await {self._READ}  # bounded-ok: test table\n"
+        assert _reported(tmp_path, source) == (("prisma", "LiteLLM_SpendLogs", 2),)
+        sibling_source = 'where = {"user_id": {"in": user_ids}}  # bounded-read-ok: not this check\n'
+        target = tmp_path / "sibling.py"
+        target.write_text(sibling_source, encoding="utf-8")
+        assert tuple(f.kind for f in sibling.check_file(target)) == ("prisma",)
+
+
+class TestBaseline:
+    _UNBOUNDED = (
+        "async def everything(prisma_client):\n    return await prisma_client.db.litellm_spendlogs.find_many()\n"
+    )
+
+    def _run(self, tmp_path: Path, *extra: str) -> int:
+        schema = tmp_path / "schema.prisma"
+        if not schema.exists():
+            schema.write_text(SCHEMA, encoding="utf-8")
+        return checker.main(
+            [
+                str(tmp_path / "src"),
+                "--schema",
+                str(schema),
+                "--migrations",
+                str(tmp_path / "no-migrations"),
+                "--baseline",
+                str(tmp_path / "baseline.txt"),
+                *extra,
+            ]
+        )
+
+    def test_a_baselined_finding_passes_and_a_new_one_fails(self, tmp_path, capsys):
+        _write(tmp_path / "src", {"module.py": self._UNBOUNDED})
+        assert self._run(tmp_path, "--update-baseline") == 0
+        assert self._run(tmp_path) == 0
+        _write(tmp_path / "src", {"other.py": self._UNBOUNDED})
+        capsys.readouterr()
+        assert self._run(tmp_path) == 1
+        assert "other.py:2: prisma" in capsys.readouterr().out
+
+    def test_a_stale_entry_fails(self, tmp_path, capsys):
+        _write(tmp_path / "src", {"module.py": self._UNBOUNDED})
+        assert self._run(tmp_path, "--update-baseline") == 0
+        _write(tmp_path / "src", {"module.py": self._UNBOUNDED.replace("find_many()", "find_many(take=10)")})
+        capsys.readouterr()
+        assert self._run(tmp_path) == 1
+        assert "stale entry" in capsys.readouterr().out
+
+    def test_moving_code_down_keeps_its_key(self, tmp_path):
+        _write(tmp_path / "src", {"module.py": self._UNBOUNDED})
+        assert self._run(tmp_path, "--update-baseline") == 0
+        _write(tmp_path / "src", {"module.py": "import os\n\n\n\n" + self._UNBOUNDED})
+        assert self._run(tmp_path) == 0
+
+    def test_a_missing_schema_fails_loudly(self, tmp_path, capsys):
+        _write(tmp_path / "src", {"module.py": self._UNBOUNDED})
+        assert checker.main([str(tmp_path / "src"), "--schema", str(tmp_path / "missing.prisma")]) == 2
+        assert "missing" in capsys.readouterr().err
+
+    def test_a_schema_without_growing_tables_fails_loudly(self, tmp_path, capsys):
+        _write(tmp_path / "src", {"module.py": self._UNBOUNDED})
+        (tmp_path / "schema.prisma").write_text("model LiteLLM_TeamTable {\n  team_id String @id\n}\n")
+        assert self._run(tmp_path) == 2
+        assert "none of the growing tables" in capsys.readouterr().err
+
+    def test_lower_indexes_come_from_the_migrations_directory(self, tmp_path):
+        lookup = 'QUERY = "SELECT 1 FROM \\"LiteLLM_UserTable\\" WHERE lower(user_email) = lower($1)"\n'
+        _write(tmp_path / "src", {"module.py": lookup})
+        _write(
+            tmp_path / "no-migrations" / "001_create",
+            {"migration.sql": 'CREATE INDEX "u_lower" ON "LiteLLM_UserTable"(LOWER("user_email"));'},
+        )
+        assert self._run(tmp_path) == 0
+        _write(tmp_path / "no-migrations" / "002_drop", {"migration.sql": 'DROP INDEX "u_lower";'})
+        assert self._run(tmp_path) == 1

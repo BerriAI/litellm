@@ -1,0 +1,1326 @@
+#!/usr/bin/env python3
+"""Fail CI on reads of tables that grow with traffic when nothing bounds the rows they read.
+
+One admin page load or one background flush that reads every row of a growing table pins Postgres.
+Reported under litellm/: a Prisma `find_many` on a growing table with no `take=` and no equality filter
+on a column `litellm/proxy/schema.prisma` keys or indexes first, and SQL (Python string literals and the
+`.sql` files under litellm/rust) that reads a growing table with neither a `LIMIT` on a non-aggregate
+statement nor an equality on such a column. Expression indexes the schema cannot declare, `LOWER(column)`,
+come from the migrations. Receivers resolve through repositories, helper functions, `self` attributes and
+local names across the scanned files; a receiver that does not resolve is skipped.
+Record a real bound with `# bounded-read-ok: <reason>` on the reported line or alone on the line above,
+or with `-- bounded-read-ok: <reason>` anywhere in a `.sql` file.
+
+Existing findings live in `unbounded_reads_baseline.txt`, keyed without line numbers. A finding the
+baseline lacks fails the run, as does an entry no finding matches; `--update-baseline` rewrites it.
+
+Usage: python check_unbounded_reads.py [--update-baseline] [--baseline FILE] [--schema FILE]
+       [--migrations DIR] [files-or-dirs...]
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import io
+import re
+import sys
+import tokenize
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass, replace
+from functools import cache, reduce
+from itertools import groupby, takewhile
+from pathlib import Path
+from types import MappingProxyType
+from typing import Final, TypeAlias, TypeVar
+
+REPO_ROOT: Final = Path(__file__).resolve().parents[2]
+DEFAULT_TARGETS: Final = ("litellm",)
+SQL_ROOTS: Final = ("litellm/rust",)
+DEFAULT_SCHEMA: Final = REPO_ROOT / "litellm" / "proxy" / "schema.prisma"
+DEFAULT_MIGRATIONS: Final = REPO_ROOT / "litellm" / "proxy-extras" / "litellm_proxy_extras" / "migrations"
+DEFAULT_BASELINE: Final = Path(__file__).resolve().with_name("unbounded_reads_baseline.txt")
+MODULE_SCOPE: Final = "<module>"
+SQL_FILE_SCOPE: Final = "<file>"
+BASELINE_HEADER: Final = (
+    "# Grandfathered findings of check_unbounded_reads.py: path scope kind table subject occurrence.\n"
+    "# Fix a site and delete its line; regenerate with `check_unbounded_reads.py --update-baseline`.\n"
+)
+
+GROWING_TABLES: Final = frozenset(
+    {
+        "LiteLLM_SpendLogs",
+        "LiteLLM_SpendLogDelivery",
+        "LiteLLM_EndUserTable",
+        "LiteLLM_VerificationToken",
+        "LiteLLM_UserTable",
+        "LiteLLM_AuditLog",
+        "LiteLLM_ErrorLogs",
+    }
+)
+GROWING_PATTERN: Final = re.compile(r"LiteLLM_Daily\w*Spend")
+PASS_THROUGH_REPOSITORIES: Final = frozenset({"BaseRepository", "PrismaTableRepository"})
+EQUALITY_OPERATORS: Final = frozenset({"equals", "in"})
+NON_METHOD_DECORATORS: Final = frozenset({"staticmethod", "classmethod"})
+TABLE_PROPERTY: Final = "table"
+MAX_RESOLUTION_DEPTH: Final = 32
+MIN_REASON_LEN: Final = 3
+SLOT: Final = "\x00"
+NEVER: Final = r"(?!x)x"
+
+MARKER: Final = re.compile(r"#\s*bounded-read-ok(?::[ \t]*(?P<reason>[^#]*))?")
+SQL_MARKER: Final = re.compile(r"--\s*bounded-read-ok(?::[ \t]*(?P<reason>[^\n]*))?")
+
+CLASS_DEFINITION: Final = re.compile(r"^[ \t]*class[ \t]+(\w+)", re.MULTILINE)
+FUNCTION_DEFINITION: Final = re.compile(r"^[ \t]*(?:async[ \t]+)?def[ \t]+(\w+)", re.MULTILINE)
+MODEL_BLOCK: Final = re.compile(r"^model\s+(?P<name>\w+)\s*\{(?P<body>.*?)^\}", re.MULTILINE | re.DOTALL)
+SCHEMA_COMMENT: Final = re.compile(r"(?:^|\s)//.*$")
+FIELD: Final = re.compile(r"^\s*(?P<name>\w+)\s+\w")
+FIELD_KEY: Final = re.compile(r"@(?:id|unique)\b")
+FIELD_COLUMN: Final = re.compile(r'@map\(\s*"(?P<column>[^"]+)"')
+BLOCK_KEY: Final = re.compile(r"^\s*@@(?:id|unique|index)\(\s*(?:fields\s*:\s*)?\[\s*(?P<field>\w+)")
+MODEL_TABLE: Final = re.compile(r'^\s*@@map\(\s*"(?P<table>[^"]+)"', re.MULTILINE)
+MIGRATION_INDEX: Final = re.compile(
+    r'\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?"?(?P<name>\w+)"?\s+'
+    r'ON\s+(?:ONLY\s+)?(?:"?public"?\.)?"?(?P<table>\w+)"?\s*(?:USING\s+\w+\s*)?\(\s*'
+    r'(?:LOWER\s*\(\s*"?(?P<lowered>\w+)"?\s*\)|[^,)]*)',
+    re.IGNORECASE,
+)
+MIGRATION_DROP: Final = re.compile(
+    r'\bDROP\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?(?:"?public"?\.)?"?(?P<name>\w+)"?', re.IGNORECASE
+)
+
+SQL_COMMENT: Final = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
+SQL_STATEMENT: Final = re.compile(r"[^;]+")
+SQL_LIMIT: Final = re.compile(r"\bLIMIT\b", re.IGNORECASE)
+SQL_AGGREGATE: Final = re.compile(
+    r"\b(?:COUNT|SUM|AVG|MIN|MAX)\s*\(|\bGROUP\s+BY\b|\bDISTINCT\b(?!\s+FROM\b)", re.IGNORECASE
+)
+SQL_SUBQUERY: Final = re.compile(r"\s*(?:SELECT|WITH)\b", re.IGNORECASE)
+SQL_FILTER_START: Final = re.compile(r"\b(?:WHERE|ON|USING)\b", re.IGNORECASE)
+SQL_NOT_AN_ALIAS: Final = (
+    "WHERE|JOIN|INNER|LEFT|RIGHT|FULL|CROSS|OUTER|NATURAL|LATERAL|ON|USING|GROUP|ORDER|LIMIT|OFFSET|SET|"
+    "UNION|INTERSECT|EXCEPT|HAVING|WINDOW|RETURNING|FOR|AS|WITH|AND|OR|SELECT|VALUES|FETCH|INTO|TABLESAMPLE|"
+    "WHEN|THEN|ELSE|END"
+)
+
+FunctionNode: TypeAlias = ast.FunctionDef | ast.AsyncFunctionDef
+T = TypeVar("T")
+
+
+@dataclass(frozen=True, slots=True)
+class Table:
+    model: str
+    sql_name: str
+    fields: frozenset[str]
+    columns: frozenset[str]
+    lowered: frozenset[str] = frozenset()
+
+    @property
+    def accessor(self) -> str:
+        return self.model.lower()
+
+    @property
+    def growing(self) -> bool:
+        return any(name in GROWING_TABLES or GROWING_PATTERN.fullmatch(name) for name in (self.model, self.sql_name))
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class Schema:
+    by_accessor: Mapping[str, Table]
+    by_sql_name: Mapping[str, Table]
+    references: re.Pattern[str]
+    mentions: re.Pattern[str]
+
+
+def _field_entry(line: str) -> tuple[str, str, bool] | None:
+    match: Final = FIELD.match(line)
+    if match is None:
+        return None
+    column: Final = FIELD_COLUMN.search(line)
+    name: Final = match.group("name")
+    return name, column.group("column") if column else name, FIELD_KEY.search(line) is not None
+
+
+def _table(model: str, body: str) -> Table:
+    lines: Final = tuple(SCHEMA_COMMENT.sub("", line) for line in body.splitlines())
+    entries: Final = tuple(entry for entry in map(_field_entry, lines) if entry is not None)
+    column_of: Final = {field: column for field, column, _ in entries}
+    block_keys: Final = frozenset(match.group("field") for match in map(BLOCK_KEY.match, lines) if match)
+    keyed: Final = frozenset(field for field, _, key in entries if key) | block_keys
+    mapped: Final = MODEL_TABLE.search(body)
+    return Table(
+        model=model,
+        sql_name=mapped.group("table") if mapped else model,
+        fields=keyed,
+        columns=frozenset(column_of.get(field, field) for field in keyed),
+    )
+
+
+def _alternation(names: Iterable[str]) -> str:
+    return "|".join(sorted((re.escape(name) for name in names), key=len, reverse=True)) or NEVER
+
+
+LowerIndexes: TypeAlias = Mapping[str, tuple[str, str] | None]
+
+
+def _migration_step(indexes: LowerIndexes, match: re.Match[str]) -> LowerIndexes:
+    name: Final = match.group("name").lower()
+    lowered: Final = match.groupdict().get("lowered")
+    entry: Final = (match.group("table").lower(), lowered.lower()) if lowered else None
+    return MappingProxyType({**indexes, name: entry})
+
+
+def lower_indexes(migrations: Iterable[str]) -> frozenset[tuple[str, str]]:
+    statements: Final = (
+        match
+        for text in migrations
+        for match in sorted(
+            (*MIGRATION_INDEX.finditer(text), *MIGRATION_DROP.finditer(text)), key=lambda found: found.start()
+        )
+    )
+    live: Final = reduce(_migration_step, statements, MappingProxyType({}))
+    return frozenset(entry for entry in live.values() if entry is not None)
+
+
+def read_migrations(directory: Path) -> tuple[str, ...]:
+    return tuple(path.read_text(encoding="utf-8") for path in sorted(directory.rglob("*.sql")))
+
+
+def parse_schema(text: str, lowered: frozenset[tuple[str, str]] = frozenset()) -> Schema:
+    parsed: Final = tuple(_table(match.group("name"), match.group("body")) for match in MODEL_BLOCK.finditer(text))
+    tables: Final = tuple(
+        replace(table, lowered=frozenset(column for name, column in lowered if name == table.sql_name.lower()))
+        for table in parsed
+    )
+    growing: Final = _alternation(table.sql_name for table in tables if table.growing)
+    return Schema(
+        by_accessor=MappingProxyType({table.accessor: table for table in tables}),
+        by_sql_name=MappingProxyType({table.sql_name.lower(): table for table in tables}),
+        references=re.compile(
+            rf'\b(?P<keyword>FROM|JOIN|UPDATE)\s+(?:ONLY\s+)?(?:"?public"?\s*\.\s*)?"?(?P<table>{growing})"?(?![\w"])'
+            rf"(?:\s+(?:AS\s+)?(?!(?:{SQL_NOT_AN_ALIAS})\b)(?P<alias>[A-Za-z_]\w*))?",
+            re.IGNORECASE,
+        ),
+        mentions=re.compile(growing, re.IGNORECASE),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class Finding:
+    path: Path
+    line: int
+    kind: str
+    message: str
+    scope: str = MODULE_SCOPE
+    table: str = ""
+    subject: str = ""
+
+    def render(self) -> str:
+        return f"{self.path}:{self.line}: {self.kind} {self.message}"
+
+
+@dataclass(frozen=True, slots=True)
+class Marker:
+    reason: str
+    standalone: bool
+
+    @property
+    def valid(self) -> bool:
+        return len(self.reason) >= MIN_REASON_LEN
+
+
+@dataclass(frozen=True, slots=True)
+class Markers:
+    by_line: Mapping[int, Marker]
+
+    def exempt(self, line: int) -> bool:
+        same: Final = self.by_line.get(line)
+        above: Final = self.by_line.get(line - 1)
+        return (same is not None and same.valid) or (above is not None and above.standalone and above.valid)
+
+
+def read_markers(source: str) -> Markers:
+    if "bounded-read-ok" not in source:
+        return Markers({})
+    try:
+        tokens: Final = tuple(tokenize.generate_tokens(io.StringIO(source).readline))
+    except (tokenize.TokenError, SyntaxError):
+        return Markers({})
+    return Markers(
+        {
+            token.start[0]: Marker(
+                reason=(match.group("reason") or "").strip(),
+                standalone=not token.line[: token.start[1]].strip(),
+            )
+            for token in tokens
+            if token.type == tokenize.COMMENT
+            for match in (MARKER.search(token.string),)
+            if match is not None
+        }
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class Span:
+    start: int
+    end: int
+    qualname: str
+
+
+def _spans(node: ast.AST, prefix: str) -> Iterator[Span]:
+    for child in ast.iter_child_nodes(node):
+        match child:
+            case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name) | ast.ClassDef(name=name):
+                yield Span(child.lineno, child.end_lineno or child.lineno, prefix + name)
+                yield from _spans(child, f"{prefix}{name}.")
+            case _:
+                yield from _spans(child, prefix)
+
+
+def scope_finder(tree: ast.AST) -> Callable[[int], str]:
+    spans: Final = cache(lambda: tuple(_spans(tree, "")))
+
+    def scope_of(line: int) -> str:
+        enclosing: Final = tuple(span for span in spans() if span.start <= line <= span.end)
+        return max(enclosing, key=lambda span: (span.start, -span.end)).qualname if enclosing else MODULE_SCOPE
+
+    return scope_of
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class Module:
+    path: Path
+    source: str
+    tree: ast.Module
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class ClassInfo:
+    module: Module
+    node: ast.ClassDef
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class FunctionInfo:
+    module: Module
+    node: FunctionNode
+
+
+@dataclass(frozen=True, slots=True)
+class TableValue:
+    accessor: str
+
+
+@dataclass(frozen=True, slots=True)
+class Instance:
+    cls: ClassInfo
+
+
+Value: TypeAlias = TableValue | Instance
+
+
+@dataclass(frozen=True, slots=True)
+class Frame:
+    node: FunctionNode
+    arguments: Mapping[str, Value | None]
+
+
+@dataclass(frozen=True, slots=True)
+class Context:
+    module: Module
+    frames: tuple[Frame, ...]
+    active: frozenset[int] = frozenset()
+
+    def entering(self, key: int) -> Context | None:
+        if key in self.active or len(self.active) >= MAX_RESOLUTION_DEPTH:
+            return None
+        return replace(self, active=self.active | {key})
+
+
+@dataclass(frozen=True, slots=True)
+class Bound:
+    expr: ast.expr
+    context: Context
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class Index:
+    schema: Schema
+    class_files: Mapping[str, tuple[Path, ...]]
+    function_files: Mapping[str, tuple[Path, ...]]
+    load: Callable[[Path], Module | Finding]
+
+
+def _grouped(items: Iterable[tuple[T, object]]) -> Mapping[T, tuple]:
+    ordered: Final = sorted(items, key=lambda item: str(item[0]))
+    return MappingProxyType(
+        {key: tuple(value for _, value in group) for key, group in groupby(ordered, key=lambda item: item[0])}
+    )
+
+
+def _decorator_names(node: FunctionNode) -> frozenset[str]:
+    return frozenset(
+        name
+        for decorator in node.decorator_list
+        for name in (
+            decorator.id
+            if isinstance(decorator, ast.Name)
+            else decorator.attr
+            if isinstance(decorator, ast.Attribute)
+            else "",
+        )
+    )
+
+
+def _is_callable_definition(node: FunctionNode) -> bool:
+    return not _decorator_names(node) & {"overload", "setter", "deleter"}
+
+
+def _definitions(node: ast.AST, in_class: bool) -> Iterator[tuple[ast.AST, bool]]:
+    for child in ast.iter_child_nodes(node):
+        match child:
+            case ast.ClassDef():
+                yield child, in_class
+                yield from _definitions(child, True)
+            case ast.FunctionDef() | ast.AsyncFunctionDef():
+                yield child, in_class
+            case ast.stmt() | ast.excepthandler() | ast.match_case():
+                yield from _definitions(child, in_class)
+            case _:
+                continue
+
+
+@cache
+def module_classes(module: Module) -> Mapping[str, tuple[ClassInfo, ...]]:
+    return _grouped(
+        (node.name, ClassInfo(module, node))
+        for node, _ in _definitions(module.tree, False)
+        if isinstance(node, ast.ClassDef)
+    )
+
+
+@cache
+def module_functions(module: Module) -> Mapping[str, tuple[FunctionInfo, ...]]:
+    return _grouped(
+        (node.name, FunctionInfo(module, node))
+        for node, in_class in _definitions(module.tree, False)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not in_class and _is_callable_definition(node)
+    )
+
+
+@cache
+def class_at(module: Module) -> Mapping[int, ClassInfo]:
+    return MappingProxyType({id(info.node): info for infos in module_classes(module).values() for info in infos})
+
+
+def parse_module(path: Path, source: str) -> Module | Finding:
+    try:
+        return Module(path, source, ast.parse(source, filename=str(path)))
+    except (SyntaxError, ValueError) as exc:
+        return Finding(path, getattr(exc, "lineno", None) or 0, "unreadable", str(exc))
+
+
+def build_index(schema: Schema, sources: Mapping[Path, str]) -> Index:
+    return Index(
+        schema=schema,
+        class_files=_grouped(
+            (name, path) for path, source in sources.items() for name in set(CLASS_DEFINITION.findall(source))
+        ),
+        function_files=_grouped(
+            (name, path) for path, source in sources.items() for name in set(FUNCTION_DEFINITION.findall(source))
+        ),
+        load=cache(lambda path: parse_module(path, sources[path])),
+    )
+
+
+def _single(found: tuple[T, ...]) -> T | None:
+    return found[0] if len(found) == 1 else None
+
+
+def _loaded(index: Index, paths: tuple[Path, ...]) -> Iterator[Module]:
+    return (module for module in map(index.load, paths) if isinstance(module, Module))
+
+
+def find_class(index: Index, module: Module, name: str) -> ClassInfo | None:
+    local: Final = module_classes(module).get(name, ())
+    if local:
+        return _single(local)
+    return _single(
+        tuple(
+            info
+            for found in _loaded(index, index.class_files.get(name, ()))
+            for info in module_classes(found).get(name, ())
+        )
+    )
+
+
+def find_function(index: Index, module: Module, name: str) -> FunctionInfo | None:
+    local: Final = module_functions(module).get(name, ())
+    if local:
+        return _single(local)
+    return _single(
+        tuple(
+            info
+            for found in _loaded(index, index.function_files.get(name, ()))
+            for info in module_functions(found).get(name, ())
+        )
+    )
+
+
+def _scope_nodes(node: ast.AST) -> Iterator[ast.AST]:
+    for child in ast.iter_child_nodes(node):
+        yield child
+        if not isinstance(
+            child,
+            (
+                ast.FunctionDef,
+                ast.AsyncFunctionDef,
+                ast.ClassDef,
+                ast.Lambda,
+                ast.ListComp,
+                ast.SetComp,
+                ast.DictComp,
+                ast.GeneratorExp,
+            ),
+        ):
+            yield from _scope_nodes(child)
+
+
+def _target_names(target: ast.expr, value: ast.expr | None) -> Iterator[tuple[str, ast.expr | None]]:
+    match target:
+        case ast.Name(id=name):
+            yield name, value
+        case ast.Tuple(elts=elts) | ast.List(elts=elts):
+            yield from (pair for element in elts for pair in _target_names(element, None))
+        case ast.Starred(value=inner):
+            yield from _target_names(inner, None)
+        case _:
+            return
+
+
+def _bindings_of(node: ast.AST) -> Iterator[tuple[str, ast.expr | None]]:
+    match node:
+        case ast.Assign(targets=targets, value=value):
+            yield from (pair for target in targets for pair in _target_names(target, value))
+        case ast.AnnAssign(target=ast.Name(id=name), value=ast.expr() as value):
+            yield name, value
+        case ast.AugAssign(target=target) | ast.For(target=target) | ast.AsyncFor(target=target):
+            yield from _target_names(target, None)
+        case ast.withitem(optional_vars=ast.expr() as target):
+            yield from _target_names(target, None)
+        case ast.NamedExpr(target=ast.Name(id=name), value=value):
+            yield name, value
+        case ast.ExceptHandler(name=str(name)) | ast.MatchAs(name=str(name)) | ast.MatchStar(name=str(name)):
+            yield name, None
+        case ast.Import(names=aliases) | ast.ImportFrom(names=aliases):
+            yield from ((alias.asname or alias.name.split(".")[0], None) for alias in aliases)
+        case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name) | ast.ClassDef(name=name):
+            yield name, None
+        case _:
+            return
+
+
+def _parameters(node: FunctionNode) -> tuple[str, ...]:
+    arguments: Final = node.args
+    return tuple(
+        arg.arg
+        for arg in (
+            *arguments.posonlyargs,
+            *arguments.args,
+            *((arguments.vararg,) if arguments.vararg else ()),
+            *arguments.kwonlyargs,
+            *((arguments.kwarg,) if arguments.kwarg else ()),
+        )
+    )
+
+
+@cache
+def scope_bindings(node: ast.AST) -> Mapping[str, tuple[ast.expr | None, ...]]:
+    parameters: Final = _parameters(node) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else ()
+    return _grouped(
+        (
+            *((name, None) for name in parameters),
+            *(pair for child in _scope_nodes(node) for pair in _bindings_of(child)),
+        )
+    )
+
+
+def _only_binding(values: tuple[ast.expr | None, ...], context: Context) -> Bound | None:
+    return Bound(values[0], context) if len(values) == 1 and values[0] is not None else None
+
+
+def lookup(name: str, context: Context, depth: int | None = None) -> Bound | Value | None:
+    level: Final = len(context.frames) if depth is None else depth
+    if level == 0:
+        return _only_binding(scope_bindings(context.module.tree).get(name, ()), replace(context, frames=()))
+    frame: Final = context.frames[level - 1]
+    bindings: Final = scope_bindings(frame.node)
+    if name not in bindings:
+        return lookup(name, context, level - 1)
+    if name in _parameters(frame.node):
+        return frame.arguments.get(name) if len(bindings[name]) == 1 else None
+    return _only_binding(bindings[name], replace(context, frames=context.frames[:level]))
+
+
+@cache
+def return_values(node: FunctionNode) -> tuple[ast.expr | None, ...]:
+    return tuple(child.value for child in _scope_nodes(node) if isinstance(child, ast.Return))
+
+
+@cache
+def class_function(node: ast.ClassDef, name: str) -> FunctionNode | None:
+    found: Final = tuple(
+        child
+        for child in node.body
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and child.name == name
+        and _is_callable_definition(child)
+    )
+    return found[-1] if found else None
+
+
+@cache
+def table_name(node: ast.ClassDef) -> str | None:
+    found: Final = tuple(
+        value
+        for child in node.body
+        for target, value in (
+            (child.targets[0], child.value)
+            if isinstance(child, ast.Assign) and len(child.targets) == 1
+            else (child.target, child.value)
+            if isinstance(child, ast.AnnAssign)
+            else (None, None),
+        )
+        if isinstance(target, ast.Name)
+        and target.id == "table_name"
+        and isinstance(value, ast.Constant)
+        and isinstance(value.value, str)
+    )
+    return str(found[-1].value) if found else None
+
+
+def self_parameter(node: FunctionNode) -> str | None:
+    positional: Final = (*node.args.posonlyargs, *node.args.args)
+    if not positional or _decorator_names(node) & NON_METHOD_DECORATORS:
+        return None
+    return positional[0].arg
+
+
+def _assigned_attribute(child: ast.AST, owner: str, attr: str) -> ast.expr | None:
+    match child:
+        case ast.Assign(targets=[ast.Attribute(value=ast.Name(id=name), attr=assigned)], value=value):
+            return value if name == owner and assigned == attr else None
+        case ast.AnnAssign(target=ast.Attribute(value=ast.Name(id=name), attr=assigned), value=ast.expr() as value):
+            return value if name == owner and assigned == attr else None
+        case _:
+            return None
+
+
+@cache
+def self_assignments(node: ast.ClassDef, attr: str) -> tuple[tuple[FunctionNode, str, ast.expr], ...]:
+    methods: Final = tuple(
+        (method, owner)
+        for method in node.body
+        if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef))
+        for owner in (self_parameter(method),)
+        if owner is not None
+    )
+    return tuple(
+        (method, owner, value)
+        for method, owner in methods
+        for child in _scope_nodes(method)
+        for value in (_assigned_attribute(child, owner, attr),)
+        if value is not None
+    )
+
+
+def _base_name(base: ast.expr) -> str | None:
+    match base:
+        case ast.Name(id=name) | ast.Attribute(attr=name):
+            return name
+        case ast.Subscript(value=inner):
+            return _base_name(inner)
+        case _:
+            return None
+
+
+@cache
+def mro(index: Index, cls: ClassInfo, seen: frozenset[int] = frozenset()) -> tuple[ClassInfo, ...]:
+    if id(cls) in seen:
+        return ()
+    bases: Final = tuple(
+        base
+        for name in map(_base_name, cls.node.bases)
+        if name is not None
+        for base in (find_class(index, cls.module, name),)
+        if base is not None
+    )
+    chain: Final = (cls, *(ancestor for base in bases for ancestor in mro(index, base, seen | {id(cls)})))
+    return tuple(dict.fromkeys(chain))
+
+
+def defines_find_many(index: Index, cls: ClassInfo) -> bool:
+    return any(
+        class_function(owner.node, "find_many") is not None
+        for owner in mro(index, cls)
+        if owner.node.name not in PASS_THROUGH_REPOSITORIES
+    )
+
+
+def _agreed(values: Iterator[Value | None]) -> Value | None:
+    first: Final = next(values, None)
+    if first is None:
+        return None
+    return first if all(value == first for value in values) else None
+
+
+def _bind_arguments(
+    index: Index, node: FunctionNode, bound_self: Value | None, call: ast.Call | None, context: Context
+) -> Mapping[str, Value | None]:
+    positional: Final = tuple(arg.arg for arg in (*node.args.posonlyargs, *node.args.args))
+    passed: Final = () if call is None else tuple(takewhile(lambda arg: not isinstance(arg, ast.Starred), call.args))
+    leading: Final = () if bound_self is None else (bound_self,)
+    values: Final = (*leading, *(resolve(index, arg, context) for arg in passed))
+    keywords: Final = () if call is None else call.keywords
+    return MappingProxyType(
+        {
+            **dict(zip(positional, values)),
+            **{keyword.arg: resolve(index, keyword.value, context) for keyword in keywords if keyword.arg is not None},
+        }
+    )
+
+
+def inline(
+    index: Index, module: Module, node: FunctionNode, bound_self: Value | None, call: ast.Call | None, context: Context
+) -> Value | None:
+    inner: Final = context.entering(id(node))
+    returns: Final = return_values(node)
+    if inner is None or not returns or any(value is None for value in returns):
+        return None
+    frame: Final = Frame(node, _bind_arguments(index, node, bound_self, call, inner))
+    body_context: Final = Context(module, (frame,), inner.active)
+    return _agreed(resolve(index, value, body_context) for value in returns if value is not None)
+
+
+def _assigned_member(index: Index, owner: ClassInfo, attr: str, instance: Instance, context: Context) -> Value | None:
+    return _agreed(
+        resolve(index, value, entered)
+        for method, parameter, value in self_assignments(owner.node, attr)
+        for entered in (
+            Context(owner.module, (Frame(method, MappingProxyType({parameter: instance})),), context.active).entering(
+                id(value)
+            ),
+        )
+        if entered is not None
+    )
+
+
+def class_member(index: Index, instance: Instance, attr: str, context: Context) -> Value | None:
+    for owner in mro(index, instance.cls):
+        method = class_function(owner.node, attr)
+        if method is not None:
+            return inline(index, owner.module, method, instance, None, context)
+        declared = table_name(owner.node) if attr == TABLE_PROPERTY else None
+        if declared is not None:
+            return TableValue(declared) if declared in index.schema.by_accessor else None
+        if self_assignments(owner.node, attr):
+            return _assigned_member(index, owner, attr, instance, context)
+    return None
+
+
+def _call_member(index: Index, call: ast.Call, owner: ast.expr, attr: str, context: Context) -> Value | None:
+    receiver: Final = resolve(index, owner, context)
+    if not isinstance(receiver, Instance):
+        return None
+    for cls in mro(index, receiver.cls):
+        method = class_function(cls.node, attr)
+        if method is not None:
+            return inline(index, cls.module, method, receiver, call, context)
+    return None
+
+
+def _call_named(index: Index, call: ast.Call, name: str, context: Context) -> Value | None:
+    cls: Final = find_class(index, context.module, name)
+    if cls is not None:
+        return Instance(cls)
+    function: Final = find_function(index, context.module, name)
+    return None if function is None else inline(index, function.module, function.node, None, call, context)
+
+
+def _resolve_name(index: Index, name: str, context: Context) -> Value | None:
+    found: Final = lookup(name, context)
+    match found:
+        case Bound(expr=expr, context=bound_context):
+            entered = bound_context.entering(id(expr))
+            return None if entered is None else resolve(index, expr, entered)
+        case _:
+            return found
+
+
+def resolve(index: Index, expr: ast.expr, context: Context) -> Value | None:
+    match expr:
+        case ast.Await(value=inner):
+            return resolve(index, inner, context)
+        case ast.Attribute(attr=attr) if attr in index.schema.by_accessor:
+            return TableValue(attr)
+        case ast.Attribute(value=owner, attr=attr):
+            receiver = resolve(index, owner, context)
+            return class_member(index, receiver, attr, context) if isinstance(receiver, Instance) else None
+        case ast.Call(func=ast.Name(id="getattr"), args=[_, ast.Constant(value=str(attr)), *_]):
+            return TableValue(attr) if attr in index.schema.by_accessor else None
+        case ast.Call(func=ast.Name(id="cast") | ast.Attribute(attr="cast"), args=[_, inner]):
+            return resolve(index, inner, context)
+        case ast.Call(func=ast.Name(id=name)):
+            return _call_named(index, expr, name, context)
+        case ast.Call(func=ast.Attribute(value=owner, attr=attr)):
+            return _call_member(index, expr, owner, attr, context)
+        case ast.Name(id=name):
+            return _resolve_name(index, name, context)
+        case ast.IfExp(body=body, orelse=orelse):
+            return _agreed(resolve(index, branch, context) for branch in (body, orelse))
+        case _:
+            return None
+
+
+def _default_arguments(node: FunctionNode, cls: ClassInfo | None) -> Mapping[str, Value | None]:
+    owner: Final = None if cls is None else self_parameter(node)
+    return MappingProxyType({} if owner is None or cls is None else {owner: Instance(cls)})
+
+
+def find_many_calls(
+    index: Index, module: Module, node: ast.AST, frames: tuple[Frame, ...], cls: ClassInfo | None
+) -> Iterator[tuple[ast.Call, Context]]:
+    for child in ast.iter_child_nodes(node):
+        match child:
+            case ast.FunctionDef() | ast.AsyncFunctionDef():
+                frame = Frame(child, _default_arguments(child, cls))
+                yield from find_many_calls(index, module, child, (*frames, frame), None)
+            case ast.ClassDef():
+                yield from find_many_calls(index, module, child, frames, class_at(module).get(id(child)))
+            case ast.Call(func=ast.Attribute(attr="find_many")):
+                yield child, Context(module, frames)
+                yield from find_many_calls(index, module, child, frames, cls)
+            case _:
+                yield from find_many_calls(index, module, child, frames, cls)
+
+
+def read_table(index: Index, call: ast.Call, context: Context) -> Table | None:
+    if not isinstance(call.func, ast.Attribute):
+        return None
+    target: Final = resolve(index, call.func.value, context)
+    match target:
+        case TableValue(accessor=accessor):
+            return index.schema.by_accessor.get(accessor)
+        case Instance(cls=cls) if not defines_find_many(index, cls):
+            table = class_member(index, target, TABLE_PROPERTY, context)
+            return index.schema.by_accessor.get(table.accessor) if isinstance(table, TableValue) else None
+        case _:
+            return None
+
+
+def _is_none(expr: ast.expr) -> bool:
+    return isinstance(expr, ast.Constant) and expr.value is None
+
+
+def _is_equality(value: ast.expr) -> bool:
+    match value:
+        case ast.Dict(keys=keys):
+            return any(isinstance(key, ast.Constant) and key.value in EQUALITY_OPERATORS for key in keys)
+        case _:
+            return not _is_none(value)
+
+
+def _key_name(key: ast.expr | None, names: Mapping[str, str]) -> str | None:
+    match key:
+        case ast.Constant(value=str(name)):
+            return name
+        case ast.Name(id=parameter):
+            return names.get(parameter)
+        case _:
+            return None
+
+
+def _pair_bounds(key: ast.expr | None, value: ast.expr, table: Table, names: Mapping[str, str]) -> bool:
+    field: Final = _key_name(key, names)
+    if field == "AND":
+        return isinstance(value, (ast.List, ast.Tuple)) and any(
+            isinstance(element, ast.Dict) and dict_bounds(element, table, names) for element in value.elts
+        )
+    return field in table.fields and _is_equality(value)
+
+
+def dict_bounds(where: ast.Dict, table: Table, names: Mapping[str, str]) -> bool:
+    return any(_pair_bounds(key, value, table, names) for key, value in zip(where.keys, where.values))
+
+
+def _string_arguments(node: FunctionNode, call: ast.Call) -> Mapping[str, str]:
+    positional: Final = tuple(arg.arg for arg in (*node.args.posonlyargs, *node.args.args))
+    passed: Final = tuple(takewhile(lambda arg: not isinstance(arg, ast.Starred), call.args))
+    pairs: Final = (
+        *zip(positional, passed),
+        *((keyword.arg, keyword.value) for keyword in call.keywords if keyword.arg is not None),
+    )
+    return MappingProxyType(
+        {name: value.value for name, value in pairs if isinstance(value, ast.Constant) and isinstance(value.value, str)}
+    )
+
+
+def _helper_bounds(index: Index, call: ast.Call, name: str, table: Table, context: Context) -> bool:
+    function: Final = find_function(index, context.module, name)
+    returns: Final = () if function is None else return_values(function.node)
+    if function is None or not returns:
+        return False
+    names: Final = _string_arguments(function.node, call)
+    return all(isinstance(value, ast.Dict) and dict_bounds(value, table, names) for value in returns)
+
+
+def where_bounds(index: Index, where: ast.expr, table: Table, context: Context) -> bool:
+    match where:
+        case ast.Dict():
+            return dict_bounds(where, table, MappingProxyType({}))
+        case ast.Name(id=name):
+            found = lookup(name, context)
+            entered = found.context.entering(id(found.expr)) if isinstance(found, Bound) else None
+            return isinstance(found, Bound) and entered is not None and where_bounds(index, found.expr, table, entered)
+        case ast.Call(func=ast.Name(id=name)):
+            return _helper_bounds(index, where, name, table, context)
+        case _:
+            return False
+
+
+def bounded_or_opaque(index: Index, call: ast.Call, table: Table, context: Context) -> bool:
+    if call.args or any(keyword.arg is None for keyword in call.keywords):
+        return True
+    keywords: Final = {keyword.arg: keyword.value for keyword in call.keywords}
+    take: Final = keywords.get("take")
+    where: Final = keywords.get("where")
+    return (take is not None and not _is_none(take)) or (
+        where is not None and where_bounds(index, where, table, context)
+    )
+
+
+def _columns_hint(names: frozenset[str]) -> str:
+    return ", ".join(f"`{name}`" for name in sorted(names)) or "none in the schema"
+
+
+def prisma_findings(index: Index, module: Module, scope_of: Callable[[int], str]) -> Iterator[Finding]:
+    if "find_many" not in module.source:
+        return
+    for call, context in find_many_calls(index, module, module.tree, (), None):
+        table = read_table(index, call, context)
+        if table is None or not table.growing or bounded_or_opaque(index, call, table, context):
+            continue
+        line = call.func.end_lineno or call.lineno
+        yield Finding(
+            module.path,
+            line,
+            "prisma",
+            f"`find_many` reads `{table.model}`, a table that grows with traffic, with no `take=` and no equality "
+            f"filter on a keyed or leading-index field ({_columns_hint(table.fields)}), so one call reads every "
+            f"matching row. Page it with `take=`, filter on one of those fields, or record the bound with "
+            f"`# bounded-read-ok: <reason>`",
+            scope=scope_of(line),
+            table=table.model,
+            subject="find_many",
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class Reference:
+    offset: int
+    table: Table
+    keyword: str
+
+
+def _blank(match: re.Match[str]) -> str:
+    return re.sub(r"[^\n]", " ", match.group())
+
+
+@cache
+def equality_pattern(table: Table, alias: str | None, joined: bool) -> re.Pattern[str]:
+    qualifier: Final = rf'"?(?:{_alternation((table.sql_name, *((alias,) if alias else ())))})"?\s*\.\s*'
+    columns: Final = _alternation(table.columns)
+    forward: Final = rf'(?<![\w."])(?:{qualifier})?"?(?:{columns})"?\s*(?:=|\bIN\s*\()'
+    lowered: Final = rf'\bLOWER\s*\(\s*(?:{qualifier})?"?(?:{_alternation(table.lowered)})"?\s*\)\s*(?:=|\bIN\s*\()'
+    shared: Final = rf'\bUSING\s*\(\s*(?:"?\w+"?\s*,\s*)*"?(?:{columns})"?\s*[,)]'
+    reverse: Final = rf'=\s*{qualifier}"?(?:{columns})"?(?![\w"])'
+    return re.compile("|".join((forward, lowered, *((shared, reverse) if joined else ()))), re.IGNORECASE)
+
+
+Parens: TypeAlias = tuple[tuple[int, ...], tuple[tuple[int, int], ...]]
+
+
+def _paren_step(state: Parens, item: tuple[int, str]) -> Parens:
+    stack, pairs = state
+    index, char = item
+    if char == "(":
+        return (*stack, index), pairs
+    return (stack[:-1], (*pairs, (stack[-1], index))) if stack else state
+
+
+@cache
+def subquery_spans(statement: str) -> tuple[tuple[int, int], ...]:
+    parens: Final = ((index, char) for index, char in enumerate(statement) if char in "()")
+    unclosed, pairs = reduce(_paren_step, parens, ((), ()))
+    return tuple(
+        (start, end)
+        for start, end in (*pairs, *((start, len(statement)) for start in unclosed))
+        if SQL_SUBQUERY.match(statement, start + 1)
+    )
+
+
+@cache
+def own_text(statement: str, start: int, end: int) -> str:
+    nested: Final = tuple((inner, close) for inner, close in subquery_spans(statement) if start < inner and close < end)
+    return "".join(
+        char if start < index < end and not any(inner < index < close for inner, close in nested) else " "
+        for index, char in enumerate(statement)
+    )
+
+
+def _limited(levels: Iterable[str]) -> bool:
+    for text in levels:
+        if SQL_AGGREGATE.search(text):
+            return False
+        if SQL_LIMIT.search(text):
+            return True
+    return False
+
+
+def statement_is_bounded(statement: str, offset: int, table: Table, alias: str | None, joined: bool) -> bool:
+    enclosing: Final = sorted(
+        (span for span in subquery_spans(statement) if span[0] < offset < span[1]), key=lambda span: -span[0]
+    )
+    levels: Final = (*enclosing, (-1, len(statement)))
+    innermost: Final = own_text(statement, *levels[0])
+    start: Final = SQL_FILTER_START.search(innermost, offset)
+    if start is not None and equality_pattern(table, alias, joined).search(innermost, start.start()) is not None:
+        return True
+    return _limited(own_text(statement, *level) for level in levels)
+
+
+def unbounded_references(schema: Schema, text: str) -> Iterator[Reference]:
+    if not schema.mentions.search(text):
+        return
+    cleaned: Final = SQL_COMMENT.sub(_blank, text)
+    for statement in SQL_STATEMENT.finditer(cleaned):
+        body = statement.group()
+        for match in schema.references.finditer(body):
+            table = schema.by_sql_name[match.group("table").lower()]
+            keyword = match.group("keyword").upper()
+            if not statement_is_bounded(body, match.start(), table, match.group("alias"), keyword == "JOIN"):
+                yield Reference(statement.start() + match.start(), table, keyword)
+
+
+def _raw_sql_message(reference: Reference, marker: str) -> str:
+    return (
+        f"SQL reads `{reference.table.sql_name}` (after `{reference.keyword}`), a table that grows with traffic, "
+        f"with no `LIMIT` on a non-aggregate statement and no equality on a keyed or leading-index column "
+        f"({_columns_hint(reference.table.columns)}), so it reads every matching row. Page it, filter on one of "
+        f"those columns, or record the bound with `{marker} bounded-read-ok: <reason>`"
+    )
+
+
+def _fstring_part_ids(tree: ast.AST) -> frozenset[int]:
+    return frozenset(
+        id(part)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.JoinedStr)
+        for value in node.values
+        for part in (
+            (value,)
+            if isinstance(value, ast.Constant)
+            else tuple(ast.walk(value.format_spec))
+            if isinstance(value, ast.FormattedValue) and value.format_spec is not None
+            else ()
+        )
+    )
+
+
+def _docstring_ids(tree: ast.AST) -> frozenset[int]:
+    return frozenset(
+        id(first.value)
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body
+        for first in (node.body[0],)
+        if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str)
+    )
+
+
+def _literal_text(node: ast.AST) -> str | None:
+    match node:
+        case ast.Constant(value=str(text)):
+            return text
+        case ast.JoinedStr(values=values):
+            return "".join(value.value if isinstance(value, ast.Constant) else SLOT for value in values)
+        case _:
+            return None
+
+
+def _added_pieces(node: ast.expr) -> tuple[ast.expr, ...]:
+    match node:
+        case ast.BinOp(left=left, op=ast.Add(), right=right):
+            return (*_added_pieces(left), *_added_pieces(right))
+        case _:
+            return (node,)
+
+
+def sql_texts(tree: ast.AST) -> Iterator[tuple[ast.expr, str]]:
+    additions: Final = tuple(
+        node for node in ast.walk(tree) if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add)
+    )
+    operands: Final = frozenset(id(operand) for node in additions for operand in (node.left, node.right))
+    chains: Final = tuple(
+        (node, pieces)
+        for node in additions
+        if id(node) not in operands
+        for pieces in (tuple((piece, _literal_text(piece)) for piece in _added_pieces(node)),)
+        if any(text is not None for _, text in pieces)
+    )
+    joined: Final = frozenset(id(piece) for _, pieces in chains for piece, text in pieces if text is not None)
+    excluded: Final = _fstring_part_ids(tree) | _docstring_ids(tree) | joined
+    yield from ((node, "".join(SLOT if text is None else text for _, text in pieces)) for node, pieces in chains)
+    yield from (
+        (node, text)
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Constant, ast.JoinedStr)) and id(node) not in excluded
+        for text in (_literal_text(node),)
+        if text is not None
+    )
+
+
+def raw_sql_findings(index: Index, module: Module, scope_of: Callable[[int], str]) -> Iterator[Finding]:
+    if not index.schema.mentions.search(module.source):
+        return
+    for node, text in sql_texts(module.tree):
+        for reference in unbounded_references(index.schema, text):
+            yield Finding(
+                module.path,
+                node.lineno,
+                "raw-sql",
+                _raw_sql_message(reference, "#"),
+                scope=scope_of(node.lineno),
+                table=reference.table.model,
+                subject=reference.keyword,
+            )
+
+
+def marker_findings(path: Path, markers: Markers, scope_of: Callable[[int], str]) -> Iterator[Finding]:
+    for line, marker in sorted(markers.by_line.items()):
+        if not marker.valid:
+            yield Finding(
+                path,
+                line,
+                "marker",
+                "`# bounded-read-ok` needs a reason naming the bound: `# bounded-read-ok: <reason>`",
+                scope=scope_of(line),
+                subject="bounded-read-ok",
+            )
+
+
+def check_module(index: Index, module: Module) -> tuple[Finding, ...]:
+    markers: Final = read_markers(module.source)
+    scope_of: Final = scope_finder(module.tree)
+    return (
+        *marker_findings(module.path, markers, scope_of),
+        *(
+            finding
+            for finding in (*prisma_findings(index, module, scope_of), *raw_sql_findings(index, module, scope_of))
+            if not markers.exempt(finding.line)
+        ),
+    )
+
+
+def _line_at(text: str, offset: int) -> int:
+    return text.count("\n", 0, offset) + 1
+
+
+def check_sql_file(schema: Schema, path: Path) -> tuple[Finding, ...]:
+    try:
+        text: Final = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return (Finding(path, 0, "unreadable", str(exc)),)
+    markers: Final = tuple(SQL_MARKER.finditer(text))
+    invalid: Final = tuple(
+        Finding(
+            path,
+            _line_at(text, marker.start()),
+            "marker",
+            "`-- bounded-read-ok` needs a reason naming the bound: `-- bounded-read-ok: <reason>`",
+            scope=SQL_FILE_SCOPE,
+            subject="bounded-read-ok",
+        )
+        for marker in markers
+        if len((marker.group("reason") or "").strip()) < MIN_REASON_LEN
+    )
+    if len(invalid) < len(markers):
+        return invalid
+    return (
+        *invalid,
+        *(
+            Finding(
+                path,
+                _line_at(text, reference.offset),
+                "raw-sql",
+                _raw_sql_message(reference, "--"),
+                scope=SQL_FILE_SCOPE,
+                table=reference.table.model,
+                subject=reference.keyword,
+            )
+            for reference in unbounded_references(schema, text)
+        ),
+    )
+
+
+def read_source(path: Path) -> str | Finding:
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return Finding(path, 0, "unreadable", str(exc))
+
+
+def repo_relative(path: Path) -> str:
+    resolved: Final = path.resolve()
+    return resolved.relative_to(REPO_ROOT).as_posix() if resolved.is_relative_to(REPO_ROOT) else resolved.as_posix()
+
+
+def _in_sql_root(path: Path) -> bool:
+    relative: Final = repo_relative(path)
+    return any(relative.startswith(f"{root}/") for root in SQL_ROOTS)
+
+
+def collect_paths(raw: Iterable[str]) -> Iterator[Path]:
+    for item in raw:
+        path = Path(item)
+        if path.is_dir():
+            yield from sorted(path.rglob("*.py"))
+            yield from sorted(sql for sql in path.rglob("*.sql") if _in_sql_root(sql))
+        elif path.suffix in (".py", ".sql"):
+            yield path
+
+
+def scan(paths: Iterable[Path], schema: Schema) -> tuple[Finding, ...]:
+    chosen: Final = tuple(dict.fromkeys(paths))
+    read: Final = tuple((path, read_source(path)) for path in chosen if path.suffix == ".py")
+    sources: Final = MappingProxyType({path: source for path, source in read if isinstance(source, str)})
+    index: Final = build_index(schema, sources)
+    loaded: Final = tuple(
+        index.load(path)
+        for path, source in sources.items()
+        if "find_many" in source or schema.mentions.search(source) or "bounded-read-ok" in source
+    )
+    modules: Final = tuple(module for module in loaded if isinstance(module, Module))
+    return tuple(
+        sorted(
+            (
+                *(finding for _, finding in read if isinstance(finding, Finding)),
+                *(finding for finding in loaded if isinstance(finding, Finding)),
+                *(finding for module in modules for finding in check_module(index, module)),
+                *(finding for path in chosen if path.suffix == ".sql" for finding in check_sql_file(schema, path)),
+            ),
+            key=lambda f: (str(f.path), f.line, f.kind),
+        )
+    )
+
+
+def identify(findings: tuple[Finding, ...]) -> Mapping[str, Finding]:
+    ordered: Final = sorted(findings, key=lambda f: (str(f.path), f.line))
+    keys: Final = tuple(
+        f"{repo_relative(f.path)} {f.scope} {f.kind} {f.table or '-'} {f.subject or '-'}" for f in ordered
+    )
+    return {f"{key} {keys[:index].count(key)}": finding for index, (key, finding) in enumerate(zip(keys, ordered))}
+
+
+def read_baseline(path: Path) -> frozenset[str]:
+    if not path.exists():
+        return frozenset()
+    return frozenset(
+        stripped
+        for line in path.read_text(encoding="utf-8").splitlines()
+        for stripped in (line.strip(),)
+        if stripped and not stripped.startswith("#")
+    )
+
+
+def covered_by(targets: tuple[str, ...]) -> Callable[[str], bool]:
+    roots: Final = tuple(repo_relative(Path(target)) for target in targets)
+
+    def covers(entry: str) -> bool:
+        entry_path: Final = entry.split(" ", 1)[0]
+        return any(entry_path == root or entry_path.startswith(f"{root}/") for root in roots)
+
+    return covers
+
+
+@dataclass(frozen=True, slots=True)
+class Options:
+    targets: tuple[str, ...]
+    baseline: Path
+    schema: Path
+    migrations: Path
+    update_baseline: bool
+
+
+def parse_options(argv: Iterable[str]) -> Options:
+    parser: Final = argparse.ArgumentParser(description="Fail on unbounded reads of tables that grow with traffic.")
+    parser.add_argument("targets", nargs="*", default=list(DEFAULT_TARGETS))
+    parser.add_argument("--baseline", default=str(DEFAULT_BASELINE))
+    parser.add_argument("--schema", default=str(DEFAULT_SCHEMA))
+    parser.add_argument("--migrations", default=str(DEFAULT_MIGRATIONS))
+    parser.add_argument("--update-baseline", action="store_true")
+    namespace: Final = parser.parse_args(list(argv))
+    return Options(
+        targets=tuple(str(target) for target in namespace.targets),
+        baseline=Path(str(namespace.baseline)),
+        schema=Path(str(namespace.schema)),
+        migrations=Path(str(namespace.migrations)),
+        update_baseline=bool(namespace.update_baseline),
+    )
+
+
+def load_schema(path: Path, migrations: Path) -> Schema | str:
+    if not path.is_file():
+        return f"Prisma schema {path} is missing: the check reads its keys and indexes"
+    lowered: Final = lower_indexes(read_migrations(migrations)) if migrations.is_dir() else frozenset()
+    schema: Final = parse_schema(path.read_text(encoding="utf-8"), lowered)
+    if not any(table.growing for table in schema.by_accessor.values()):
+        return f"Prisma schema {path} declares none of the growing tables the check guards"
+    return schema
+
+
+def main(argv: Iterable[str]) -> int:
+    options: Final = parse_options(argv)
+    schema: Final = load_schema(options.schema, options.migrations)
+    if isinstance(schema, str):
+        sys.stderr.write(f"{schema}\n")
+        return 2
+    findings: Final = scan(collect_paths(options.targets), schema)
+    current: Final = identify(findings)
+    baseline: Final = read_baseline(options.baseline)
+    covers: Final = covered_by(options.targets)
+    if options.update_baseline:
+        entries: Final = sorted({*(entry for entry in baseline if not covers(entry)), *current})
+        options.baseline.write_text(BASELINE_HEADER + "".join(f"{entry}\n" for entry in entries), encoding="utf-8")
+        sys.stdout.write(f"Wrote {len(entries)} baseline entries to {options.baseline}\n")
+        return 0
+    new: Final = tuple(finding for key, finding in current.items() if key not in baseline)
+    stale: Final = sorted(entry for entry in baseline if covers(entry) and entry not in current)
+    sys.stdout.writelines(f"{finding.render()}\n" for finding in new)
+    sys.stdout.writelines(
+        f"{options.baseline}: stale entry `{entry}`: no finding matches it any more, delete the line\n"
+        for entry in stale
+    )
+    counts: Final = {
+        kind: sum(1 for f in findings if f.kind == kind) for kind in ("prisma", "raw-sql", "marker", "unreadable")
+    }
+    summary: Final = ", ".join(f"{count} {kind}" for kind, count in counts.items() if count)
+    sys.stdout.write(
+        f"\n{len(findings)} unbounded read(s) of growing tables ({summary or 'none'}): "
+        f"{len(findings) - len(new)} baselined, {len(new)} new, {len(stale)} stale baseline entries.\n"
+    )
+    return 1 if new or stale else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
