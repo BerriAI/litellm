@@ -198,6 +198,19 @@ def test_add_callbacks_from_db_config():
     assert len(litellm.failure_callback) == 1
 
 
+def test_removing_a_callback_saved_in_the_database_keeps_the_config_files_one(monkeypatch: pytest.MonkeyPatch):
+    for name in ("callbacks", "success_callback", "_async_success_callback", "_async_failure_callback"):
+        monkeypatch.setattr(litellm, name, [])
+    monkeypatch.setattr(litellm, "failure_callback", ["sentry"])
+    proxy_config = ProxyConfig()
+    proxy_config._add_callbacks_from_db_config({"litellm_settings": {"callbacks": ["sentry"]}})
+
+    proxy_config._add_callbacks_from_db_config({"litellm_settings": {"callbacks": []}})
+
+    assert litellm.callbacks == []
+    assert litellm.failure_callback == ["sentry"]
+
+
 def test_add_callbacks_invalid_input():
     """Test handling of invalid input for callbacks"""
     proxy_config = ProxyConfig()

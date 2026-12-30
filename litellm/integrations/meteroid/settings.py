@@ -7,7 +7,6 @@ from typing import Final, get_args
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
-from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CallbackSettingsError
 from litellm.litellm_core_utils.env_utils import get_env_float_in_range, get_env_int_in_range
 from litellm.secret_managers.main import get_secret_str, str_to_bool
@@ -65,10 +64,14 @@ def _customer_sources(configured: tuple[CustomerSource, ...] | None) -> tuple[Cu
     if not raw:
         return DEFAULT_CUSTOMER_SOURCES
     names: Final = tuple(name.strip() for name in raw.split(",") if name.strip())
-    known: Final = tuple(name for name in names if name in get_args(CustomerSource))
-    if len(known) < len(names):
-        verbose_logger.warning("Meteroid: METEROID_CUSTOMER_FROM=%s names unknown sources, ignored", raw)
-    return _CUSTOMER_SOURCES.validate_python(known) or DEFAULT_CUSTOMER_SOURCES
+    unknown: Final = tuple(name for name in names if name not in get_args(CustomerSource))
+    if unknown:
+        # Dropped, a typo would bill whoever the remaining sources name.
+        raise CallbackSettingsError(
+            f"Meteroid: METEROID_CUSTOMER_FROM names unknown sources {', '.join(unknown)}, "
+            f"not one of {', '.join(get_args(CustomerSource))}"
+        )
+    return _CUSTOMER_SOURCES.validate_python(names) or DEFAULT_CUSTOMER_SOURCES
 
 
 def _flag(configured: bool | None, env_var: str, default: bool) -> bool:

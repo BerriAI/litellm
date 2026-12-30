@@ -50,6 +50,38 @@ async def test_optional_work_budget_preserves_callback_context_and_reserves_logg
         await worker.stop()
 
 
+def test_a_loggers_exit_flush_sends_what_the_last_queued_callbacks_handed_it() -> None:
+    worker: Final = LoggingWorker()
+    batched: Final[list[str]] = []  # mutable-ok: the logger's batch the callbacks add to
+    sent: Final[list[list[str]]] = []  # mutable-ok: what the logger's exit flush sent
+
+    async def callback() -> None:
+        batched.append("last call")
+
+    worker._queue = asyncio.Queue()
+    worker.enqueue(callback())
+    worker.run_after_exit_flush(lambda: sent.append(list(batched)))
+
+    worker._exit()
+
+    assert sent == [["last call"]]
+
+
+def test_a_failing_exit_flush_does_not_stop_the_next_loggers() -> None:
+    worker: Final = LoggingWorker()
+    flushed: Final[list[str]] = []  # mutable-ok: the loggers whose flush ran
+
+    def failing() -> None:
+        raise RuntimeError("unreachable")
+
+    worker.run_after_exit_flush(failing)
+    worker.run_after_exit_flush(lambda: flushed.append("second"))
+
+    worker._exit()
+
+    assert flushed == ["second"]
+
+
 def test_exit_flush_bounds_optional_work_and_restores_callers_budget() -> None:
     from queue import SimpleQueue
 

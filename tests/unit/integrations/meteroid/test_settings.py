@@ -1,8 +1,10 @@
-import pytest
-import time_machine
 from typing import Final
 
+import pytest
+import time_machine
+
 import litellm
+from litellm.integrations.custom_logger import CallbackSettingsError
 from litellm.integrations.meteroid import MeteroidLogger
 from litellm.integrations.meteroid.settings import configured_params, parse_access_check, resolve_settings
 from litellm.types.integrations.meteroid import BalanceCheck, FeatureCheck, MeteroidInitParams
@@ -28,7 +30,7 @@ def test_config_params_win_over_the_environment(monkeypatch: pytest.MonkeyPatch)
 def test_unset_params_fall_back_to_the_environment(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("METEROID_API_KEY", "mtr_from_env")
     monkeypatch.setenv("METEROID_API_BASE", "https://meteroid.example")
-    monkeypatch.setenv("METEROID_CUSTOMER_FROM", "team_alias, nonsense ,user_id")
+    monkeypatch.setenv("METEROID_CUSTOMER_FROM", "team_alias, user_id")
     monkeypatch.setenv("METEROID_ACCESS_FAIL_OPEN", "false")
 
     settings: Final = resolve_settings(MeteroidInitParams())
@@ -37,6 +39,14 @@ def test_unset_params_fall_back_to_the_environment(monkeypatch: pytest.MonkeyPat
     assert settings.api_base == "https://meteroid.example"
     assert settings.customer_sources == ("team_alias", "user_id")
     assert settings.access_fail_open is False
+
+
+def test_a_misspelled_customer_source_in_the_environment_stops_the_proxy(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("METEROID_API_KEY", "mtr_from_env")
+    monkeypatch.setenv("METEROID_CUSTOMER_FROM", "end_users")
+
+    with pytest.raises(CallbackSettingsError, match="end_users"):
+        resolve_settings(MeteroidInitParams())
 
 
 def test_an_os_environ_reference_resolves_and_an_unset_one_is_a_missing_key(monkeypatch: pytest.MonkeyPatch):

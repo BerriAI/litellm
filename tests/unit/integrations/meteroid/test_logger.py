@@ -1,5 +1,4 @@
 import asyncio
-import atexit
 import json
 import threading
 import time
@@ -7,31 +6,32 @@ import traceback
 from collections import deque
 from collections.abc import Callable, Coroutine, Iterable, Iterator, Mapping
 from concurrent.futures import Future
+from dataclasses import dataclass
+from itertools import chain
+from typing import Any, Final
 
 import httpx
 import pytest
 import time_machine
-from dataclasses import dataclass
-from itertools import chain
-from typing import Any, Final
 from fastapi import HTTPException
 from pydantic import ValidationError
 
 import litellm
 from litellm.caching.dual_cache import DualCache
-from litellm.integrations.meteroid import MeteroidLogger
-from litellm.integrations.meteroid.client import MeteroidClient
 from litellm.constants import X_LITELLM_DISABLE_CALLBACKS
 from litellm.integrations.custom_logger import CallbackSettingsError
+from litellm.integrations.meteroid import MeteroidLogger
+from litellm.integrations.meteroid.client import MeteroidClient
+from litellm.integrations.meteroid.settings import configured_params, resolve_settings
 from litellm.litellm_core_utils.litellm_logging import (
     build_custom_logger_compatible_class,
     callback_disabled_dynamically,
     init_custom_logger_compatible_class_at_startup,
 )
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.proxy._types import ProxyException
 from litellm.proxy.common_utils.callback_lifecycle import close_proxy_callbacks
-from litellm.integrations.meteroid.settings import configured_params, resolve_settings
 from litellm.types.integrations.meteroid import (
     SETTINGS_REFRESH_SECONDS,
     CustomerSource,
@@ -552,7 +552,7 @@ def empty_callback_lists(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     yield
     for logger in built:
         if isinstance(logger, MeteroidLogger):
-            atexit.unregister(logger.flush_at_exit)
+            GLOBAL_LOGGING_WORKER.forget_exit_flush(logger.flush_at_exit)
             logger.sync_flusher.pending.clear()
             logger.sync_flusher.drain()
 
@@ -820,6 +820,31 @@ async def _call_for(
 ) -> dict[str, object] | None:  # mutable-ok: the pre-call hook hands back the request body as a dict
     data: Final = {"model": "test-model", "messages": []}
     return await logger.async_pre_call_hook(UserAPIKeyAuth(team_id=customer), cache or DualCache(), data, "acompletion")
+
+
+@pytest.mark.parametrize("call_type", ["acancel_batch", "afile_delete", "afile_list", "aretrieve_batch"])
+async def test_a_customer_out_of_credit_can_still_manage_batches_and_files(call_type: str):
+    wallet: Final = Wallet()
+    wallet.exhausted = True
+    logger: Final = _gated(wallet)
+    data: Final[dict[str, object]] = {"batch_id": "batch_1"}  # mutable-ok: the hook's body
+
+    assert await logger.async_pre_call_hook(UserAPIKeyAuth(team_id="acme"), DualCache(), data, call_type)
+
+    assert wallet.requests == []
+
+
+async def test_a_customer_out_of_credit_cannot_start_a_batch():
+    wallet: Final = Wallet()
+    wallet.exhausted = True
+    logger: Final = _gated(wallet)
+    data: Final[dict[str, object]] = {"input_file_id": "file_1"}  # mutable-ok: the hook's body
+
+    refusal: Final = await _refusal_of(
+        logger.async_pre_call_hook(UserAPIKeyAuth(team_id="acme"), DualCache(), data, "acreate_batch")
+    )
+
+    assert refusal == (422, "Meteroid: the credit of acme is used up")
 
 
 async def test_a_callers_user_does_not_choose_the_customer_by_default():

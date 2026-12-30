@@ -1,7 +1,6 @@
 """Bills each successful call in Meteroid, and optionally refuses calls Meteroid says the customer may not make."""
 
 import asyncio
-import atexit
 import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
@@ -9,6 +8,7 @@ from itertools import accumulate
 from typing import TYPE_CHECKING, ClassVar, Final
 
 from litellm._logging import verbose_logger
+from litellm.constants import NON_INFERENCE_CALL_TYPES
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
 from litellm.integrations.meteroid.client import IngestOutage, MeteroidClient, ingest_batches
 from litellm.integrations.meteroid.settings import configured_params, resolve_settings
@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.internal_call_metadata import (
     is_unbilled_non_inference_call_from_params,
     logged_event_key,
 )
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # factory stub leaves params untyped
     get_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # factory stub leaves params untyped
@@ -39,6 +40,30 @@ if TYPE_CHECKING:
     from litellm.caching.dual_cache import DualCache
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
     from litellm.types.utils import CallTypesLiteral
+
+
+# Pass whatever credit the customer has left: they spend nothing, and one out of credit must still be able
+# to cancel a running batch or manage its files. Listed rather than the billed ones, so a call type LiteLLM
+# adds later is checked.
+_SPENDS_NOTHING: Final = NON_INFERENCE_CALL_TYPES | frozenset(
+    {
+        "retrieve_batch",
+        "aretrieve_batch",
+        "alist_batches",
+        "cancel_batch",
+        "acancel_batch",
+        "create_file",
+        "acreate_file",
+        "file_list",
+        "afile_list",
+        "file_retrieve",
+        "afile_retrieve",
+        "file_content",
+        "afile_content",
+        "file_delete",
+        "afile_delete",
+    }
+)
 
 
 def _is_sync_call(kwargs: Mapping[str, object]) -> bool:
@@ -124,7 +149,7 @@ class MeteroidLogger(CustomBatchLogger):
         params: MeteroidInitParams | None = None,
         client: MeteroidClient | None = None,
         start_periodic_flush: bool = True,
-        register_at_exit: Callable[[Callable[[], None]], object] = atexit.register,
+        register_at_exit: Callable[[Callable[[], None]], object] = GLOBAL_LOGGING_WORKER.run_after_exit_flush,
     ) -> None:
         self.params: Final = params if params is not None else configured_params()
         resolved: Final = resolve_settings(self.params)  # refuse to start without a key, not at the first flush
@@ -300,7 +325,7 @@ class MeteroidLogger(CustomBatchLogger):
         call_type: "CallTypesLiteral",
     ) -> dict[str, object] | None:  # mutable-ok: the proxy forwards the returned body as a dict
         check: Final = self.settings.access_check
-        if check is None:
+        if check is None or call_type in _SPENDS_NOTHING:
             return data
         customer: Final = self._customer_before_call(user_api_key_dict, data)
         if customer is None:
