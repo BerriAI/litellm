@@ -1131,6 +1131,7 @@ _PROXY_ALLOWLIST_SETTING_BY_PARAM: Final[Mapping[str, _ClientSideAllowlistSettin
 )
 
 TEAM_S3_BUCKET_ALLOWLIST_METADATA_KEY: Final = "allowed_s3_buckets"
+ALLOW_CLIENT_PROMPT_TEXT_PARAMS_METADATA_KEY: Final = "allow_client_prompt_text_params"
 _BUCKET_NAMES: Final = TypeAdapter(tuple[str, ...])
 
 
@@ -2810,9 +2811,13 @@ _ADMIN_ONLY_METADATA_KEYS: Final = (
     TEAM_S3_BUCKET_ALLOWLIST_METADATA_KEY,
     MODEL_LIMIT_MAX_BORROW_MULTIPLE_METADATA_KEY,
     REQUIRED_CUSTOMER_HEADERS_SETTING,
+    ALLOW_CLIENT_PROMPT_TEXT_PARAMS_METADATA_KEY,
 )
 _ADMIN_ONLY_METADATA_REASONS: Final[Mapping[str, str]] = MappingProxyType(
     {
+        ALLOW_CLIENT_PROMPT_TEXT_PARAMS_METADATA_KEY: (
+            "It lets the holder add prompt text that the pre-call guardrails never see."
+        ),
         TEAM_S3_BUCKET_ALLOWLIST_METADATA_KEY: (
             "It lets the holder read and write those buckets with the proxy's AWS credentials."
         ),

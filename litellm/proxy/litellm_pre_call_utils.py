@@ -7,7 +7,7 @@ import re
 import secrets
 import time
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Container, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -131,6 +131,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_utils import (
+    ALLOW_CLIENT_PROMPT_TEXT_PARAMS_METADATA_KEY,
     caller_aws_field_paths,
     coerce_user_id_to_str,
     get_request_route,
@@ -784,6 +785,18 @@ ROUTER_RESERVED_METADATA_FIELDS: Final = frozenset(
     }
 )
 _ALLOW_CLIENT_PRICING_OVERRIDE_METADATA_KEY: Final = "allow_client_pricing_override"
+_CLIENT_PROMPT_TEXT_FIELDS: Final = frozenset(
+    {
+        "assistant_continue_message",
+        "user_continue_message",
+        "initial_prompt_value",
+        "final_prompt_value",
+        "roles",
+        "bos_token",
+        "eos_token",
+        "hf_model_name",
+    }
+)
 
 # Request fields whose value, when URL-valued, becomes the outbound destination
 # for a provider call. Letting a proxy caller pin the destination is an SSRF
@@ -1081,6 +1094,15 @@ def _key_or_team_allows_client_pricing_override(
     )
 
 
+def _key_or_team_allows_client_prompt_text_params(
+    user_api_key_dict: UserAPIKeyAuth,
+) -> bool:
+    return _key_or_team_metadata_flag_is_true(
+        user_api_key_dict=user_api_key_dict,
+        metadata_key=ALLOW_CLIENT_PROMPT_TEXT_PARAMS_METADATA_KEY,
+    )
+
+
 def client_pricing_fields_stripped_for(user_api_key_dict: UserAPIKeyAuth) -> frozenset[str]:
     return (
         frozenset()
@@ -1306,30 +1328,65 @@ def _caller_settable_metadata(metadata: object) -> object:
     }
 
 
-def _fallbacks_without_target_metadata(fallbacks: object, depth: int = 0) -> object:
+def _fallbacks_without_target_fields(fallbacks: object, dropped: Container[str], depth: int = 0) -> object:
     entries: Final = as_object_list(fallbacks)
     if entries is None:
         return fallbacks
     if depth > 2 * litellm.ROUTER_MAX_FALLBACKS:
         return []
-    return [_fallback_entry_without_target_metadata(entry, depth) for entry in entries]
+    return [_fallback_entry_without_target_fields(entry, dropped, depth) for entry in entries]
 
 
-def _fallback_entry_without_target_metadata(entry: object, depth: int) -> object:
+def _fallback_entry_without_target_fields(entry: object, dropped: Container[str], depth: int) -> object:
     fields: Final = as_str_mapping(entry)
     if fields is None:
         return entry
     if isinstance(fields.get("model"), str):
         return {
-            key: _fallbacks_without_target_metadata(value, depth + 1) if key in _FALLBACK_LIST_KEYS else value
+            key: _fallbacks_without_target_fields(value, dropped, depth + 1) if key in _FALLBACK_LIST_KEYS else value
             for key, value in fields.items()
-            if key not in _METADATA_SLOTS
+            if key not in dropped
         }
     return {
-        key: value if as_object_list(value) is None else _fallbacks_without_target_metadata(value, depth + 1)
+        key: value if as_object_list(value) is None else _fallbacks_without_target_fields(value, dropped, depth + 1)
         for key, value in fields.items()
-        if key not in _METADATA_SLOTS or as_object_list(value) is not None
+        if key not in dropped or as_object_list(value) is not None
     }
+
+
+def _router_settings_without_client_prompt_text_params(router_settings: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        key: _fallbacks_without_target_fields(value, _CLIENT_PROMPT_TEXT_FIELDS)
+        if key in _FALLBACK_LIST_KEYS
+        else value
+        for key, value in router_settings.items()
+        if key not in _CLIENT_PROMPT_TEXT_FIELDS
+    }
+
+
+def router_settings_the_caller_may_apply(
+    router_settings: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
+) -> Mapping[str, object]:
+    if _key_or_team_allows_client_prompt_text_params(user_api_key_dict):
+        return router_settings
+    return _router_settings_without_client_prompt_text_params(router_settings)
+
+
+def _without_client_prompt_text_params(data: Mapping[str, object]) -> Mapping[str, object]:
+    """These params add text to the prompt inside the provider call, after the pre-call guardrails ran, so a
+    caller-sent value would reach the provider unscanned. The deployment's own values still apply."""
+    stripped: Final = sorted(_CLIENT_PROMPT_TEXT_FIELDS & data.keys())
+    if stripped:
+        verbose_proxy_logger.debug(
+            "Stripped client-supplied prompt text fields from request body: %s. Set "
+            "`allow_client_prompt_text_params: true` on the key or team metadata to keep them.",
+            ", ".join(stripped),
+        )
+    cleaned: Final = _router_settings_without_client_prompt_text_params(data)
+    override: Final = as_str_mapping(data.get("router_settings_override"))
+    if override is None:
+        return cleaned
+    return {**cleaned, "router_settings_override": _router_settings_without_client_prompt_text_params(override)}
 
 
 def _caller_settable_param(key: str, value: object) -> object:
@@ -1338,7 +1395,7 @@ def _caller_settable_param(key: str, value: object) -> object:
     if key == "tags":
         return _without_system_tags(value)
     if key in _FALLBACK_LIST_KEYS:
-        return _fallbacks_without_target_metadata(value)
+        return _fallbacks_without_target_fields(value, _METADATA_SLOTS)
     return value
 
 
@@ -1380,7 +1437,7 @@ def _user_config_entry_without_proxy_owned_metadata(key: str, value: object) -> 
     if key == "default_litellm_params":
         return _default_params_without_proxy_owned_metadata(value)
     if key in _FALLBACK_LIST_KEYS:
-        return _fallbacks_without_target_metadata(value)
+        return _fallbacks_without_target_fields(value, _METADATA_SLOTS)
     deployments: Final = as_object_list(value) if key == "model_list" else None
     if deployments is None:
         return value
@@ -4239,6 +4296,10 @@ async def add_litellm_data_to_request(
     # would silently skip the field.
     if not _key_or_team_allows_client_pricing_override(user_api_key_dict):
         _strip_client_pricing_overrides(data)
+    if not _key_or_team_allows_client_prompt_text_params(user_api_key_dict):
+        _body_without_prompt_text: Final = _without_client_prompt_text_params(_body)
+        _body.clear()
+        _body.update(_body_without_prompt_text)
     if PRICING_CURRENCY_FIELD in data:
         usd_prices: Final = await _usd_request_prices(
             _REQUEST_FIELDS.validate_python(data),

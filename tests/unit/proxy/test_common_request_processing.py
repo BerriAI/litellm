@@ -21078,3 +21078,39 @@ async def test_a_passthrough_block_raised_after_content_went_out_still_ends_a_me
     ]
 
     assert [event["type"] for event in events] == ["message_start", "content_block_start", "error"], frames
+
+
+@pytest.mark.parametrize(
+    ("key_metadata", "keeps_prompt_text"),
+    [({}, False), ({"allow_client_prompt_text_params": True}, True)],
+    ids=["no_opt_in", "key_opt_in"],
+)
+@pytest.mark.asyncio
+async def test_key_router_settings_fallback_targets_carry_no_prompt_text_without_the_opt_in(
+    key_metadata: dict[str, object], keeps_prompt_text: bool
+) -> None:
+    from litellm.proxy.common_request_processing import hierarchical_router_settings_updates
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+
+    continue_message: Final = {"role": "assistant", "content": "zebracorn"}
+    target: Final = {"model": "gpt-b", "assistant_continue_message": continue_message}
+    updates: Final = await hierarchical_router_settings_updates(
+        requested_model="gpt-a",
+        user_api_key_dict=ProxyUserAPIKeyAuth(
+            api_key="hash",
+            metadata=key_metadata,
+            router_settings={"fallbacks": [{"gpt-a": [target]}], "num_retries": 1},
+        ),
+        llm_router=litellm.Router(
+            model_list=[
+                {"model_name": "gpt-a", "litellm_params": {"model": "openai/gpt-5.4-mini"}},
+                {"model_name": "gpt-b", "litellm_params": {"model": "openai/gpt-5.4-nano"}},
+            ]
+        ),
+        proxy_config=RealProxyConfig(),
+        proxy_logging_obj=MagicMock(spec=ProxyLogging),
+        apply_model_group_alias=False,
+    )
+
+    applied_target: Final = target if keeps_prompt_text else {"model": "gpt-b"}
+    assert updates["router_settings_override"] == {"fallbacks": [{"gpt-a": [applied_target]}], "num_retries": 1}

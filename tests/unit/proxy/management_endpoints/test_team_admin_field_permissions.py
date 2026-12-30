@@ -339,6 +339,7 @@ _PROXY_READ_TEAM_METADATA_KEYS: Final = (
     "allow_client_mock_response",
     "allow_client_message_redaction_opt_out",
     "allow_client_pricing_override",
+    "allow_client_prompt_text_params",
     "allow_litellm_changed_by_header",
     "otel_service_name_override",
     "otel_service_name",

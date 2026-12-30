@@ -446,6 +446,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     pre_call_served_model,
     refresh_proxy_server_request_body_snapshot,
     reject_url_valued_destination,
+    router_settings_the_caller_may_apply,
     sanitize_for_log,
 )
 from litellm.proxy.policy_engine.response_retrieval import attach_post_call_pipelines_to_retrieval
@@ -1625,7 +1626,7 @@ async def hierarchical_router_settings_updates(
         else None
     )
     settings_updates: Final[Mapping[str, object]] = {
-        "router_settings_override": router_settings,
+        "router_settings_override": router_settings_the_caller_may_apply(router_settings, user_api_key_dict),
         "_router_weights": router_weights,
         **({"model": alias_target} if alias_target is not None else {}),
     }

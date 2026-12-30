@@ -16534,3 +16534,145 @@ def test_clean_headers_never_forwards_the_claude_code_connection_token():
     )
     assert "x-litellm-claude-connection-token" not in result
     assert result.get("content-type") == "application/json"
+
+
+_PROMPT_TEXT_PRIMARY_API_BASE: Final = "https://prompt-text-primary.example/v1"
+_PROMPT_TEXT_FALLBACK_API_BASE: Final = "https://prompt-text-fallback.example/v1"
+_CLIENT_PROMPT_TEXT_PARAMS: Final = (
+    ("assistant_continue_message", {"role": "assistant", "content": "zebracorn"}),
+    ("user_continue_message", {"role": "user", "content": "zebracorn"}),
+    ("initial_prompt_value", "zebracorn"),
+    ("final_prompt_value", "zebracorn"),
+    ("roles", {"user": {"pre_message": "zebracorn", "post_message": ""}}),
+    ("bos_token", "zebracorn"),
+    ("eos_token", "zebracorn"),
+    ("hf_model_name", "zebracorn/chat-template"),
+)
+
+
+async def _prompt_text_request(data: dict[str, object], caller: UserAPIKeyAuth) -> dict[str, object]:
+    return await add_litellm_data_to_request(
+        data=data,
+        request=_make_chat_request_mock(),
+        user_api_key_dict=caller,
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+
+@pytest.mark.parametrize(("field", "value"), _CLIENT_PROMPT_TEXT_PARAMS)
+@pytest.mark.asyncio
+async def test_client_prompt_text_params_are_dropped_from_the_body_and_every_fallback_target(
+    field: str, value: object
+) -> None:
+    updated: Final = await _prompt_text_request(
+        {
+            "model": "gpt-5.4-mini",
+            "messages": [{"role": "user", "content": "hi"}],
+            "ensure_alternating_roles": True,
+            field: value,
+            "fallbacks": [{"model": "gpt-5.4-nano", field: value}],
+            "content_policy_fallbacks": [{"gpt-5.4-mini": [{"model": "gpt-5.4-nano", field: value}]}],
+            "router_settings_override": {"context_window_fallbacks": [{"model": "gpt-5.4-nano", field: value}]},
+        },
+        UserAPIKeyAuth(api_key="hashed-key"),
+    )
+
+    assert field not in updated
+    assert updated["ensure_alternating_roles"] is True
+    assert updated["fallbacks"] == [{"model": "gpt-5.4-nano"}]
+    assert updated["content_policy_fallbacks"] == [{"gpt-5.4-mini": [{"model": "gpt-5.4-nano"}]}]
+    assert updated["router_settings_override"] == {"context_window_fallbacks": [{"model": "gpt-5.4-nano"}]}
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [
+        UserAPIKeyAuth(api_key="hashed-key", metadata={"allow_client_prompt_text_params": True}),
+        UserAPIKeyAuth(api_key="hashed-key", team_metadata={"allow_client_prompt_text_params": True}),
+    ],
+    ids=["key", "team"],
+)
+@pytest.mark.asyncio
+async def test_key_or_team_opt_in_keeps_client_prompt_text_params(caller: UserAPIKeyAuth) -> None:
+    continue_message: Final = {"role": "assistant", "content": "zebracorn"}
+    updated: Final = await _prompt_text_request(
+        {
+            "model": "gpt-5.4-mini",
+            "messages": [{"role": "user", "content": "hi"}],
+            "assistant_continue_message": continue_message,
+            "fallbacks": [{"model": "gpt-5.4-nano", "assistant_continue_message": continue_message}],
+        },
+        caller,
+    )
+
+    assert updated["assistant_continue_message"] == continue_message
+    assert updated["fallbacks"] == [{"model": "gpt-5.4-nano", "assistant_continue_message": continue_message}]
+
+
+@pytest.mark.asyncio
+async def test_client_continue_message_never_reaches_the_provider_while_the_deployment_one_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "prompt-text-primary",
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-mini",
+                    "api_key": "<API_KEY>",
+                    "api_base": _PROMPT_TEXT_PRIMARY_API_BASE,
+                },
+            },
+            {
+                "model_name": "prompt-text-fallback",
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-mini",
+                    "api_key": "<API_KEY>",
+                    "api_base": _PROMPT_TEXT_FALLBACK_API_BASE,
+                    "ensure_alternating_roles": True,
+                    "assistant_continue_message": {"role": "assistant", "content": "deployment continue"},
+                },
+            },
+        ],
+        num_retries=0,
+    )
+    client_continue: Final = {"role": "assistant", "content": "zebracorn"}
+    updated: Final = await _prompt_text_request(
+        {
+            "model": "prompt-text-primary",
+            "messages": [{"role": "user", "content": "hi"}, {"role": "user", "content": "again"}],
+            "ensure_alternating_roles": True,
+            "assistant_continue_message": client_continue,
+            "fallbacks": [{"model": "prompt-text-fallback", "assistant_continue_message": client_continue}],
+        },
+        UserAPIKeyAuth(api_key="hashed-key"),
+    )
+
+    with respx.mock(assert_all_called=True) as respx_mock:
+        primary: Final = respx_mock.post(f"{_PROMPT_TEXT_PRIMARY_API_BASE}/chat/completions").mock(
+            return_value=httpx.Response(500, json={"error": {"message": "primary down", "type": "server_error"}})
+        )
+        fallback: Final = respx_mock.post(f"{_PROMPT_TEXT_FALLBACK_API_BASE}/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "gpt-5.4-mini",
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                    ],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                },
+            )
+        )
+        await router.acompletion(**updated)
+
+    primary_messages: Final = json.loads(primary.calls.last.request.content)["messages"]
+    fallback_messages: Final = json.loads(fallback.calls.last.request.content)["messages"]
+    assert "zebracorn" not in json.dumps(primary_messages)
+    assert [message["content"] for message in fallback_messages] == ["hi", "deployment continue", "again"]
