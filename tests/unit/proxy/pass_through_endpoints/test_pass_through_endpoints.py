@@ -16648,12 +16648,9 @@ async def test_turning_auth_off_on_an_entry_at_a_built_in_llm_path_leaves_the_bu
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from litellm.proxy import proxy_server
-    from litellm.proxy._types import ConfigFieldInfo, ConfigFieldUpdate, LiteLLMRoutes, PassThroughGenericEndpoint
+    from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, PassThroughGenericEndpoint
     from litellm.proxy.auth.route_checks import RouteChecks
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import update_pass_through_endpoints
-
-    async def serve_stored_endpoints(data: ConfigFieldUpdate, **_: object) -> None:
-        await initialize_pass_through_endpoints(data.field_value)
 
     stored_endpoint: Final = {
         "id": "containers-entry",
@@ -16662,6 +16659,19 @@ async def test_turning_auth_off_on_an_entry_at_a_built_in_llm_path_leaves_the_bu
         "auth": True,
         "include_subpath": True,
     }
+    stored_rows: Final = {"general_settings": {"pass_through_endpoints": [stored_endpoint]}}
+
+    async def find_stored_row(where: dict[str, str], **_: object) -> SimpleNamespace | None:
+        value: Final = stored_rows.get(where["param_name"])
+        return None if value is None else SimpleNamespace(param_name=where["param_name"], param_value=value)
+
+    async def upsert_stored_row(where: dict[str, str], data: dict[str, dict[str, str]]) -> SimpleNamespace:
+        stored_rows[where["param_name"]] = json.loads(data["update"]["param_value"])
+        return SimpleNamespace(param_name=where["param_name"], param_value=stored_rows[where["param_name"]])
+
+    config_table: Final = SimpleNamespace(
+        find_first=find_stored_row, find_unique=find_stored_row, upsert=upsert_stored_row
+    )
     saved_registry: Final = dict(_registered_pass_through_routes)
     saved_openai_routes: Final = tuple(LiteLLMRoutes.openai_routes.value)
     try:
@@ -16669,23 +16679,19 @@ async def test_turning_auth_off_on_an_entry_at_a_built_in_llm_path_leaves_the_bu
         monkeypatch.setattr(proxy_server, "app", FastAPI())
         monkeypatch.setattr(proxy_server, "premium_user", True)
         monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+        database: Final = SimpleNamespace(litellm_config=config_table)
+        monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=database, writer_db=database))
         await initialize_pass_through_endpoints([stored_endpoint])
-        with (
-            patch(
-                "litellm.proxy.proxy_server.get_config_general_settings",
-                return_value=ConfigFieldInfo(field_name="pass_through_endpoints", field_value=[stored_endpoint]),
+        await update_pass_through_endpoints(
+            endpoint_id="containers-entry",
+            data=PassThroughGenericEndpoint.model_validate(
+                {"path": "/containers", "target": "http://example.com/api", "auth": False}
             ),
-            patch("litellm.proxy.proxy_server.update_config_general_settings", side_effect=serve_stored_endpoints),
-        ):
-            await update_pass_through_endpoints(
-                endpoint_id="containers-entry",
-                data=PassThroughGenericEndpoint.model_validate(
-                    {"path": "/containers", "target": "http://example.com/api", "auth": False}
-                ),
-                request=MagicMock(spec=Request),
-                user_api_key_dict=MagicMock(spec=UserAPIKeyAuth),
-            )
+            request=MagicMock(spec=Request),
+            user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
 
+        assert stored_rows["general_settings"]["pass_through_endpoints"][0]["auth"] is False
         assert RouteChecks.is_llm_api_route(route="/containers/cntr_123/files")
     finally:
         _registered_pass_through_routes.clear()
