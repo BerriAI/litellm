@@ -44,6 +44,7 @@ import anyio
 import httpx
 import meteorjson
 from fastapi import HTTPException, Request, status
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -2572,12 +2573,16 @@ def _encoded_chunk(chunk: str | bytes | memoryview) -> bytes:
     return chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
 
 
+def _rendered_response(produced: object) -> object:
+    return produced if isinstance(produced, Response) else JSONResponse(content=jsonable_encoder(produced))
+
+
 async def _relay_late_response(produced: object, framing: LateSseFraming) -> AsyncGenerator[bytes, None]:
     """Replay a Response that was built after a keepalive had already opened the wire."""
     if not isinstance(produced, StreamingResponse):
         # The status line is already on the wire, so a non-streaming body, an error
         # body included, can only reach the client as an SSE frame.
-        for frame in framing.body(produced):
+        for frame in framing.body(_rendered_response(produced)):
             yield frame
         return
 

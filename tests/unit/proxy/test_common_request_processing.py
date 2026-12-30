@@ -20532,3 +20532,61 @@ async def test_an_embeddings_request_that_asks_to_stream_gets_its_embedding_back
 
     assert isinstance(response, litellm.EmbeddingResponse)
     assert [item["embedding"] for item in response.model_dump()["data"]] == [[0.1, 0.2]]
+
+
+_ANSWERED_ONCE: Final[Mapping[str, object]] = MappingProxyType({"id": "answered-once", "object": "vector_store"})
+
+
+async def _answer_once_after_a_keepalive_interval(self: ProxyBaseLLMRequestProcessing, **kwargs: object) -> object:
+    await asyncio.sleep(0.25)
+    return dict(_ANSWERED_ONCE)
+
+
+async def _base_process_a_stream_request(route_type: str) -> object:
+    with patch.object(litellm, "sse_keepalive_ping_interval_seconds", 0.05):
+        with patch.object(ProxyBaseLLMRequestProcessing, "_process_llm_request", _answer_once_after_a_keepalive_interval):
+            return await ProxyBaseLLMRequestProcessing(data={"model": "m", "stream": True}).base_process_llm_request(
+                request=MagicMock(spec=Request, headers={}),
+                fastapi_response=Response(),
+                user_api_key_dict=MagicMock(spec=UserAPIKeyAuth),
+                route_type=route_type,
+                proxy_logging_obj=MagicMock(spec=ProxyLogging),
+                general_settings={},
+                proxy_config=MagicMock(spec=ProxyConfig),
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route_type",
+    [
+        "adecisions",
+        "asystemone",
+        "aextraction",
+        "aembedding",
+        "amoderation",
+        "arerank",
+        "aocr",
+        "asearch",
+        "avector_store_search",
+        "avideo_generation",
+        "avideo_remix",
+        "acreate_container",
+    ],
+)
+async def test_a_route_that_returns_one_response_opens_no_keepalive_stream(route_type: str) -> None:
+    response: Final = await _base_process_a_stream_request(route_type)
+
+    assert response == dict(_ANSWERED_ONCE)
+
+
+@pytest.mark.asyncio
+async def test_a_single_response_after_a_keepalive_ping_reaches_the_client_as_one_data_frame() -> None:
+    response: Final = await _base_process_a_stream_request("avector_store_create")
+
+    assert isinstance(response, StreamingResponse)
+    collected: Final = await _drain(response)
+    assert collected[0] == TTFT_PING
+    data_frames: Final = [chunk for chunk in collected if chunk != TTFT_PING]
+    assert data_frames == [b"data: " + json.dumps(dict(_ANSWERED_ONCE), separators=(",", ":")).encode() + b"\n\n", b"data: [DONE]\n\n"]
+
