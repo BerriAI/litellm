@@ -196,6 +196,8 @@ pub struct ModelInfoFields {
     pub ocr_cost_per_credit: Option<f64>,
     pub annotation_cost_per_page: Option<f64>,
     pub annotation_cost_per_page_batches: Option<f64>,
+    pub ocr_add_on_cost_per_page: Option<f64>,
+    pub ocr_query_fields_cost_per_page: Option<f64>,
     pub provider_specific_entry: Option<Value>,
     pub uses_embed_content: Option<bool>,
     pub supports_image_size: Option<bool>,
