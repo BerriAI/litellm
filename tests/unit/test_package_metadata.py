@@ -1,5 +1,6 @@
 import sys
 from importlib import import_module
+from modulefinder import ModuleFinder
 from pathlib import Path
 from typing import Final
 
@@ -94,6 +95,17 @@ def test_runtime_repair_excludes_incompatible_local_build(tmp_path: Path, monkey
     assert repair.name == "litellm-runtime"
     assert version in repair.specifier
     assert local not in repair.specifier
+
+
+def test_a_bundler_scanning_source_imports_collects_the_native_runtime() -> None:
+    import litellm.rust_bridge as bridge
+
+    native: Final = Path(bridge._rust.__file__)
+    finder: Final = ModuleFinder(path=[str(native.parents[1])], excludes=["litellm"])
+    finder.load_package(bridge.__name__, str(Path(bridge.__file__).parent))
+
+    collected: Final = finder.modules.get(bridge._rust.__name__)
+    assert collected is not None and Path(collected.__file__) == native
 
 
 def test_gateway_binary_package_ships_at_the_litellm_release_version() -> None:

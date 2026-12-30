@@ -70,7 +70,7 @@ from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.total_deadline import current_total_deadline
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.messages.responses_adapters.streaming_iterator import AnthropicResponsesStreamWrapper
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, MaskedHTTPStatusError
 from litellm.llms.openai.common_utils import CreatedButUnreadable, read_create_answer
 from litellm.llms.vertex_ai.gemini.long_decode import AsyncStreamResume
 from litellm.proxy._types import Litellm_EntityType, LitellmUserRoles, ProxyErrorTypes, ProxyException
@@ -113,6 +113,7 @@ from litellm.proxy.common_request_processing import (
     ttft_keepalive_interval,
 )
 from litellm.proxy.common_utils.callback_utils import add_guardrail_to_applied_guardrails_header
+from litellm.proxy.common_utils.openai_error_payload import ProxyHeadersHTTPException
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.common_utils.sse_keepalive import ANTHROPIC_PING_SSE_CHUNK
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -139,6 +140,7 @@ from litellm.types.utils import (
     CachingDetails,
     Delta,
     GenericStreamingChunk,
+    ImageResponse,
     ModelResponse,
     ModelResponseStream,
     SpecialEnums,
@@ -202,6 +204,31 @@ async def test_failed_router_request_releases_body_without_cyclic_gc() -> None:
     finally:
         gc.enable()
         router.reset()
+
+
+@pytest.mark.asyncio
+async def test_a_raw_provider_error_reads_its_body_by_the_declared_charset() -> None:
+    body: Final = '{"error":{"code":429,"message":"Café quota"}}'
+    request: Final = httpx.Request("POST", "https://example.com/v1/models")
+    response: Final = httpx.Response(
+        429,
+        request=request,
+        content=body.encode("utf-8"),
+        headers={"content-type": "application/json; charset=utf-32-le"},
+    )
+    error: Final = MaskedHTTPStatusError(
+        httpx.HTTPStatusError(message="Too many requests", request=request, response=response), text=body
+    )
+
+    with pytest.raises(ProxyHeadersHTTPException) as raised:
+        await ProxyBaseLLMRequestProcessing(data={}).handle_llm_api_exception(
+            e=error,
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+        )
+
+    assert raised.value.status_code == 429
+    assert raised.value.detail == {"error": body}
 
 
 def test_attach_guardrail_information_copies_recorded_entries_onto_model_response():
@@ -851,7 +878,7 @@ class TestProxyBaseLLMRequestProcessing:
         async def mock_add_litellm_data_to_request(*args, **kwargs):
             return {}
 
-        async def mock_common_processing_pre_call_logic(user_api_key_dict, data, call_type, skip_guardrails=False):
+        async def mock_common_processing_pre_call_logic(user_api_key_dict, data, call_type, guardrails_only=False, skip_guardrails=False):
             data_copy = copy.deepcopy(data)
             return data_copy
 
@@ -1454,6 +1481,7 @@ class TestProxyBaseLLMRequestProcessing:
             user_api_key_dict: UserAPIKeyAuth,
             data: dict[str, object],
             call_type: str,
+            guardrails_only: bool = False,
             skip_guardrails: bool = False,
         ) -> dict[str, object]:
             logging_obj: Final = data["litellm_logging_obj"]
@@ -1515,7 +1543,7 @@ class TestProxyBaseLLMRequestProcessing:
         async def mock_add_litellm_data_to_request(*args, **kwargs):
             return copy.deepcopy(request_body)
 
-        async def mock_pre_call_hook(user_api_key_dict, data, call_type, skip_guardrails=False):
+        async def mock_pre_call_hook(user_api_key_dict, data, call_type, guardrails_only=False, skip_guardrails=False):
             data.setdefault("metadata", {}).setdefault("tags", []).extend(guardrail_tags)
             return data
 
@@ -1691,7 +1719,7 @@ class TestProxyBaseLLMRequestProcessing:
         async def retry_add_litellm_data_to_request(*args, **kwargs):
             return first_pass_data
 
-        async def idempotent_pre_call_hook(user_api_key_dict, data, call_type, skip_guardrails=False):
+        async def idempotent_pre_call_hook(user_api_key_dict, data, call_type, guardrails_only=False, skip_guardrails=False):
             return data
 
         monkeypatch.setattr(
@@ -1875,7 +1903,7 @@ class TestProxyBaseLLMRequestProcessing:
 
         seen_metadata: dict = {}
 
-        async def mock_pre_call_hook(user_api_key_dict, data, call_type, skip_guardrails=False):
+        async def mock_pre_call_hook(user_api_key_dict, data, call_type, guardrails_only=False, skip_guardrails=False):
             seen_metadata.update(data.get("metadata") or {})
             return data
 
@@ -1946,7 +1974,7 @@ class TestProxyBaseLLMRequestProcessing:
         async def mock_add_litellm_data_to_request(*args, **kwargs):
             return {}
 
-        async def mock_common_processing_pre_call_logic(user_api_key_dict, data, call_type, skip_guardrails=False):
+        async def mock_common_processing_pre_call_logic(user_api_key_dict, data, call_type, guardrails_only=False, skip_guardrails=False):
             data_copy = copy.deepcopy(data)
             return data_copy
 
@@ -2877,7 +2905,7 @@ class TestProxyBaseLLMRequestProcessing:
             data["metadata"] = data.get("metadata", {})
             return data
 
-        async def mock_pre_call_hook(user_api_key_dict, data, call_type, skip_guardrails=False):
+        async def mock_pre_call_hook(user_api_key_dict, data, call_type, guardrails_only=False, skip_guardrails=False):
             return copy.deepcopy(data)
 
         mock_proxy_logging_obj = MagicMock(spec=ProxyLogging)
@@ -4092,6 +4120,17 @@ class TestOverrideOpenAIResponseModel:
 
         expected_model = "gpt-4o-mini" if return_raw_model_name else "auto_router/complexity_router"
         assert response_obj["model"] == expected_model
+
+    @pytest.mark.parametrize("provider_model", [{"model": "provider-resolved-snapshot"}, {}])
+    def test_image_response_keeps_the_model_the_provider_reported(self, provider_model: dict[str, str]) -> None:
+        result: Final = _override_openai_response_model(
+            response_obj=ImageResponse(created=1788457009, data=[{"b64_json": "/9j/4AAQSkZJRg=="}], **provider_model),
+            requested_model="public-alias",
+            log_context="test_context",
+        )
+
+        served: Final = result.model_dump()
+        assert {key: served[key] for key in served if key == "model"} == provider_model, served
 
     @pytest.mark.parametrize("as_dict", [False, True])
     @pytest.mark.parametrize(
@@ -6549,11 +6588,16 @@ class TestHandleLLMApiExceptionFramingHeaders:
         assert "x-frame-options" not in proxy_exc.headers
         assert proxy_exc.headers["x-request-id"] == "abc-123"
 
-    async def test_strips_unsafe_headers_added_by_response_headers_hook(self):
-        exc = litellm.RateLimitError(
-            message="Resource exhausted",
-            llm_provider="vertex_ai",
-            model="gemini-2.0-flash",
+    @pytest.mark.parametrize("raised_as_proxy_exception", [False, True])
+    async def test_strips_unsafe_headers_added_by_response_headers_hook(self, raised_as_proxy_exception: bool):
+        from litellm.proxy._types import ProxyException
+
+        exc: Final = (
+            ProxyException(message="rejected", type="invalid_request_error", param=None, code=400)
+            if raised_as_proxy_exception
+            else litellm.RateLimitError(
+                message="Resource exhausted", llm_provider="vertex_ai", model="gemini-2.0-flash"
+            )
         )
         exc.headers = {"x-request-id": "abc-123"}
         proxy_exc = await self._invoke(
@@ -6622,9 +6666,17 @@ class TestHandleLLMApiExceptionFramingHeaders:
         assert proxy_exc.headers["authorization"] == "<OPERATOR_CREDENTIAL>"
         assert "x-api-key" not in proxy_exc.headers
 
-    async def test_a_hook_header_replaces_a_raised_one_spelled_in_another_case(self) -> None:
-        raised: Final = HTTPException(
-            status_code=429, detail="busy", headers={"Retry-After": "3", "X-Request-Id": "raised"}
+    @pytest.mark.parametrize("raised_as_proxy_exception", [False, True])
+    async def test_a_hook_header_replaces_a_raised_one_spelled_in_another_case(
+        self, raised_as_proxy_exception: bool
+    ) -> None:
+        from litellm.proxy._types import ProxyException
+
+        raised_headers: Final = {"Retry-After": "3", "X-Request-Id": "raised"}
+        raised: Final = (
+            ProxyException(message="busy", type="rate_limit_error", param=None, code=429, headers=raised_headers)
+            if raised_as_proxy_exception
+            else HTTPException(status_code=429, detail="busy", headers=raised_headers)
         )
 
         proxy_exc: Final = await self._invoke(raised, callback_headers={"x-request-id": "set-by-hook"})
@@ -6632,6 +6684,17 @@ class TestHandleLLMApiExceptionFramingHeaders:
         assert [value for name, value in proxy_exc.headers.items() if name.lower() == "x-request-id"] == [
             "set-by-hook"
         ]
+
+    async def test_a_hook_header_replaces_a_proxy_one_that_carries_a_mixed_case_model_name(self) -> None:
+        metadata: Final = {"model_group": "GPT-4o", "litellm-key-remaining-requests-GPT-4o": 5}
+
+        proxy_exc: Final = await self._invoke(
+            ValueError("bad request"),
+            callback_headers={"x-litellm-key-remaining-requests-gpt-4o": "9"},
+            data={"metadata": metadata},
+        )
+
+        assert [value for name, value in proxy_exc.headers.items() if "remaining-requests" in name] == ["9"]
 
     async def test_a_raised_proxy_error_keeps_its_differently_cased_call_id_beside_the_logged_one(self) -> None:
         from litellm.proxy._types import ProxyException
@@ -12058,6 +12121,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
             user_api_key_dict: ProxyUserAPIKeyAuth,
             data: dict[str, object],
             call_type: str,
+            guardrails_only: bool = False,
             skip_guardrails: bool = False,
         ) -> dict[str, object]:
             limiter_models.append(str(data["model"]))
@@ -12636,6 +12700,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
             user_api_key_dict: ProxyUserAPIKeyAuth,
             data: dict[str, object],
             call_type: str,
+            guardrails_only: bool = False,
             skip_guardrails: bool = False,
         ) -> dict[str, object]:
             limited = await run_limiter(user_api_key_dict=user_api_key_dict, data=data, call_type=call_type)
@@ -14838,18 +14903,23 @@ class TestStreamingDisconnectDrainsProviderUsage:
         assert provider.read_after_the_cut is True
         assert provider.closed is True
 
+    @pytest.mark.parametrize("exit_signal", ["SIGTERM", "SIGINT"])
     @pytest.mark.parametrize(
         ("graceful_shutdown_timeout", "provider_finishes"),
         [("30", True), ("1", False)],
         ids=["provider-finishes-in-the-shutdown-window", "shutdown-window-spent"],
     )
     @pytest.mark.asyncio
-    async def test_a_bridged_messages_read_on_running_when_sigterm_arrives_reads_on_only_within_the_shutdown_window(
-        self, monkeypatch: pytest.MonkeyPatch, graceful_shutdown_timeout: str, provider_finishes: bool
+    async def test_a_bridged_messages_read_on_running_when_an_exit_signal_arrives_reads_on_only_within_the_window(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        graceful_shutdown_timeout: str,
+        provider_finishes: bool,
+        exit_signal: str,
     ) -> None:
         import signal
 
-        from litellm.proxy.common_request_processing import stop_reading_on_at_sigterm
+        from litellm.proxy.common_request_processing import stop_reading_on_at_exit_signal
         from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 
         monkeypatch.setenv("GRACEFUL_SHUTDOWN_TIMEOUT", graceful_shutdown_timeout)
@@ -14866,18 +14936,20 @@ class TestStreamingDisconnectDrainsProviderUsage:
         await asyncio.sleep(0.2)
         reading_on_before_sigterm: Final = not finalizing.done()
 
-        server_handler: Final = signal.signal(signal.SIGTERM, lambda signum, frame: None)
+        server_sigterm_handler: Final = signal.signal(signal.SIGTERM, lambda signum, frame: None)
+        server_sigint_handler: Final = signal.signal(signal.SIGINT, lambda signum, frame: None)
         try:
-            with GracefulShutdownManager.capture_sigterm(
-                on_sigterm=stop_reading_on_at_sigterm(asyncio.get_running_loop())
+            with GracefulShutdownManager.drain_sse_responses_on_exit_signal(
+                on_exit_signal=stop_reading_on_at_exit_signal(asyncio.get_running_loop())
             ):
-                signal.raise_signal(signal.SIGTERM)
+                signal.raise_signal(signal.Signals[exit_signal])
             await asyncio.sleep(0.2)
             if provider_finishes:
                 provider.released.set()
             await asyncio.wait_for(finalizing, timeout=5)
         finally:
-            _ = signal.signal(signal.SIGTERM, server_handler)
+            _ = signal.signal(signal.SIGTERM, server_sigterm_handler)
+            _ = signal.signal(signal.SIGINT, server_sigint_handler)
             GracefulShutdownManager.reset()
         await asyncio.wait_for(recorder.logged.wait(), timeout=10)
 
@@ -15806,7 +15878,7 @@ class TestPerRequestModelGroupAlias:
         async def mock_add_litellm_data_to_request(*args, **kwargs):
             return kwargs.get("data", {})
 
-        async def passthrough_pre_call_hook(user_api_key_dict, data, call_type, skip_guardrails=False):
+        async def passthrough_pre_call_hook(user_api_key_dict, data, call_type, guardrails_only=False, skip_guardrails=False):
             return copy.deepcopy(data)
 
         mock_proxy_logging_obj = MagicMock(spec=ProxyLogging)
@@ -15855,7 +15927,7 @@ class TestPerRequestModelGroupAlias:
         async def mock_add_litellm_data_to_request(*args, **kwargs):
             return kwargs.get("data", {})
 
-        async def passthrough_pre_call_hook(user_api_key_dict, data, call_type, skip_guardrails=False):
+        async def passthrough_pre_call_hook(user_api_key_dict, data, call_type, guardrails_only=False, skip_guardrails=False):
             return copy.deepcopy(data)
 
         mock_proxy_logging_obj = MagicMock(spec=ProxyLogging)
@@ -15894,7 +15966,7 @@ class TestPerRequestModelGroupAlias:
         async def mock_add_litellm_data_to_request(*args, **kwargs):
             return kwargs.get("data", {})
 
-        async def passthrough_pre_call_hook(user_api_key_dict, data, call_type, skip_guardrails=False):
+        async def passthrough_pre_call_hook(user_api_key_dict, data, call_type, guardrails_only=False, skip_guardrails=False):
             return copy.deepcopy(data)
 
         mock_proxy_logging_obj = MagicMock(spec=ProxyLogging)
@@ -15977,7 +16049,7 @@ class TestVideoServedModelPin:
         async def mock_add_litellm_data_to_request(*args, **kwargs):
             return kwargs.get("data", {})
 
-        async def pre_call_hook(user_api_key_dict, data, call_type, skip_guardrails=False):
+        async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only=False, skip_guardrails=False):
             hooked_data = copy.deepcopy(data)
             return hooked_data if hook_rewrite is None else {**hooked_data, "model": hook_rewrite}
 
@@ -18732,6 +18804,7 @@ class TestBackgroundResponseRetrievalGovernance:
             user_api_key_dict: ProxyUserAPIKeyAuth,
             data: dict[str, object],
             call_type: str,
+            guardrails_only: bool = False,
             skip_guardrails: bool = False,
         ) -> dict[str, object]:
             if data.get("response_id") == client_facing_response_id:
