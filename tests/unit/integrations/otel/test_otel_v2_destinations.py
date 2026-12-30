@@ -7014,7 +7014,7 @@ class TestSamplingDecidedAtRequestStart:
 
         def run():
             set_request_destinations((arize, langfuse))
-            provider = TracerProvider(id_generator=_FixedTraceId(DROPPED_AT_HALF))
+            provider: Final = TracerProvider(id_generator=_FixedTraceId(DROPPED_AT_HALF))
             with get_tracer(provider, "litellm").start_as_current_span("chat gpt-4") as span:
                 set_request_sampled_out(DROPPED_AT_HALF, (arize,))
                 return logger._capture_span_content(span)
