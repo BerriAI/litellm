@@ -18,7 +18,7 @@ from litellm.litellm_core_utils.routing_common_utils import MID_STREAM_CONTINUAT
 from litellm.litellm_core_utils.rules import Rules
 from litellm.types.llms.openai import AllMessageValues, OutputTextDeltaEvent
 from litellm.types.utils import ModelResponse, ModelResponseStream, Usage
-from litellm.utils import model_cost_row_provider, supports_assistant_prefill
+from litellm.utils import model_cost_row_flag, model_cost_row_provider, supports_assistant_prefill
 
 
 class _ContinuationMarker:
@@ -51,9 +51,11 @@ def _underlying_model(deployment: object) -> str | None:
 
 
 def _ollama_served_model_takes_prefill(model: str) -> bool:
-    """An Ollama deployment without its own row serves the model its name gives, so that model's row decides."""
+    """An Ollama deployment whose own row does not say serves the model its name gives, so that model's row decides."""
     provider, _, served_model = model.partition("/")
-    row_provider: Final = model_cost_row_provider(served_model) if provider in OLLAMA_PROVIDERS else None
+    if provider not in OLLAMA_PROVIDERS or model_cost_row_flag(model, "supports_assistant_prefill") is False:
+        return False
+    row_provider: Final = model_cost_row_provider(served_model)
     return row_provider is not None and supports_assistant_prefill(model=served_model, custom_llm_provider=row_provider)
 
 
