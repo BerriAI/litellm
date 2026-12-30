@@ -1692,6 +1692,7 @@ async def test_serves_pdf_makes_no_request_when_url_downloads_are_disabled(probe
         ("application/octet-stream", "br", _brotli),
         ("application/octet-stream", "zstd", _zstd),
         ("application/octet-stream", "gzip, gzip", _gzip_twice),
+        ("application/octet-stream", "gzip, gzip", lambda body: _gzip_twice(body + os.urandom(4096))),
     ),
 )
 async def test_serves_pdf_recognizes_a_pdf_whatever_content_coding_its_host_labels_it_with(

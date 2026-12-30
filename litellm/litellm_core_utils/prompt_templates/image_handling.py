@@ -663,23 +663,35 @@ def _decoded_prefix(decode: Callable[[bytes, int], _Decoded], chunks: Iterable[b
     return bytes(body)
 
 
-def _decoded_layer(data: bytes, coding: str, max_bytes: int, budget: _DecodeBudget, *, credited: bool) -> bytes:
-    if len(data) >= max_bytes:
-        return data
+class _LayerDecoder(Protocol):
+    def __call__(self, data: bytes, coding: str, max_bytes: int, budget: _DecodeBudget, *, credited: bool) -> bytes: ...
+
+
+def _layer_prefix(data: bytes, coding: str, max_bytes: int, budget: _DecodeBudget, *, credited: bool) -> bytes:
     decode: Final = _LAYER_DECODERS[coding](data)
     slices: Final = (data[start : start + _DECODE_INPUT_BYTES] for start in range(0, len(data), _DECODE_INPUT_BYTES))
     return _decoded_prefix(lambda piece, limit: budget(decode, piece, limit, credited=credited), slices, max_bytes)
 
 
-def _decoded_layers(codings: tuple[str, ...], body: bytes, max_bytes: int, budget: _DecodeBudget) -> bytes:
+def _decoded_layer(data: bytes, coding: str, max_bytes: int, budget: _DecodeBudget, *, credited: bool) -> bytes:
+    return data if len(data) >= max_bytes else _layer_prefix(data, coding, max_bytes, budget, credited=credited)
+
+
+def _decoded_layers(
+    codings: tuple[str, ...],
+    body: bytes,
+    max_bytes: int,
+    budget: _DecodeBudget,
+    decode_layer: _LayerDecoder = _decoded_layer,
+) -> bytes:
     if len(codings) < 2:
         return body
     inner: Final = reduce(
-        lambda data, coding: _decoded_layer(data, coding, max_bytes, budget, credited=False),
+        lambda data, coding: decode_layer(data, coding, max_bytes, budget, credited=False),
         reversed(codings[1:]),
         body,
     )
-    return _decoded_layer(inner, codings[0], max_bytes, budget, credited=True)
+    return decode_layer(inner, codings[0], max_bytes, budget, credited=True)
 
 
 def _deadline_after(timeout: float | httpx.Timeout | None) -> float:
@@ -771,7 +783,9 @@ async def _async_leading_bytes(chunks: AsyncIterator[bytes]) -> bytes:
     return first + await anext(chunks, b"") if 0 < len(first) < _COMPRESSION_HEADER_SIZE else first
 
 
-async def _async_decoded_prefix(response: Response, max_bytes: int, max_wire_bytes: int) -> bytes:
+async def _async_decoded_prefix(
+    response: Response, max_bytes: int, max_wire_bytes: int, decode_layer: _LayerDecoder
+) -> bytes:
     wire_cap: Final = _WireCap(max_wire_bytes)
     chunks: Final = (wire_cap(chunk) async for chunk in response.aiter_raw())
     first: Final = await _async_leading_bytes(chunks)
@@ -784,7 +798,7 @@ async def _async_decoded_prefix(response: Response, max_bytes: int, max_wire_byt
         body.extend(decoded.data)
         if decoded.finished or len(body) >= max_bytes:
             break
-    return _without_lzw_body(response, _decoded_layers(codings, bytes(body), max_bytes, budget))
+    return _without_lzw_body(response, _decoded_layers(codings, bytes(body), max_bytes, budget, decode_layer))
 
 
 @dataclass(frozen=True, slots=True)
@@ -793,6 +807,7 @@ class _AsyncBodyPrefixReader:
     max_bytes: int
     max_wire_bytes: int
     reads_body: Callable[[Response], bool] = _reads_every_body
+    decode_layer: _LayerDecoder = _decoded_layer
 
     async def get(
         self,
@@ -817,7 +832,7 @@ class _AsyncBodyPrefixReader:
             prefix: Final = (
                 response.content[: self.max_bytes]
                 if response.is_stream_consumed
-                else await _async_decoded_prefix(response, self.max_bytes, self.max_wire_bytes)
+                else await _async_decoded_prefix(response, self.max_bytes, self.max_wire_bytes, self.decode_layer)
             )
             return _with_body_prefix(response, prefix)
 
@@ -874,6 +889,7 @@ async def async_serves_pdf(url: str, timeout: float = NON_LLM_CONNECTION_TIMEOUT
                     _PDF_SIGNATURE_WINDOW,
                     _wire_cap(int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)),
                     _pdf_probe_reads_body,
+                    _layer_prefix,
                 ),
                 url,
                 headers=dict(_PDF_PROBE_HEADERS),
