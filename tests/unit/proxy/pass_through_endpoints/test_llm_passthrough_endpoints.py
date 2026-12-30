@@ -2405,14 +2405,17 @@ _RELAY_ROUTES: Final = {
 }
 
 
-async def _call_relay_route(route: str, caller: UserAPIKeyAuth) -> int | None:
+async def _call_relay_route(
+    route: str, caller: UserAPIKeyAuth, extra_body: Mapping[str, object] | None = None
+) -> int | None:
     from fastapi import Response
+    from fastapi.responses import StreamingResponse
 
     from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints
 
     _, path, query, payload = _RELAY_ROUTES[route]
     prefix: Final = f"/{route}/"
-    body: Final = json.dumps(payload).encode()
+    body: Final = json.dumps({**payload, **(extra_body or {})}).encode()
     scope: Final = {
         "type": "http",
         "http_version": "1.1",
@@ -2441,6 +2444,9 @@ async def _call_relay_route(route: str, caller: UserAPIKeyAuth) -> int | None:
         )
     except ProxyException as refused:
         return int(refused.code)
+    if isinstance(answered, StreamingResponse):
+        async for _ in answered.body_iterator:
+            pass
     return getattr(answered, "status_code", None)
 
 
@@ -2476,3 +2482,70 @@ async def test_router_model_relay_refuses_a_call_beyond_the_key_parallel_limit_w
     assert beyond_the_limit == 429
     assert await first == 200
     assert upstream.call_count == 1
+
+
+_OPENAI_CHAT_RELAY_ROUTES: Final = ("vllm", "azure", "nvidia_nim")
+_BILLED_CHAT_USAGE: Final = {"prompt_tokens": 300, "completion_tokens": 100, "total_tokens": 400}
+_SMALL_STREAM_USAGE: Final = {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}
+_USAGE_REPORTING_STREAM: Final = (
+    b'data: {"id":"chatcmpl-relay-limits","object":"chat.completion.chunk","model":"served-model",'
+    b'"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n'
+    b'data: {"id":"chatcmpl-relay-limits","object":"chat.completion.chunk","model":"served-model","choices":[],'
+    + json.dumps({"usage": _SMALL_STREAM_USAGE}).encode()[1:]
+    + b"\n\ndata: [DONE]\n\n"
+)
+
+
+def _relay_reservation(extra_body: Mapping[str, object]) -> int:
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import estimate_tokens_for_request
+
+    return estimate_tokens_for_request(
+        {"model": "relay-group", "messages": _RELAY_MESSAGES, **extra_body}, call_type="allm_passthrough_route"
+    )
+
+
+@pytest.mark.parametrize("route", _OPENAI_CHAT_RELAY_ROUTES)
+@pytest.mark.asyncio
+async def test_router_model_relay_counts_a_chat_answers_billed_tokens_toward_the_key_tpm_limit(
+    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+    _relay_limited_proxy(monkeypatch, {"model_name": "relay-group", "litellm_params": _RELAY_ROUTES[route][0]})
+    upstream: Final = respx_mock.post(url__startswith="http://relay-upstream.local").mock(
+        return_value=httpx.Response(200, json={**_VLLM_CHAT_ANSWER, "usage": _BILLED_CHAT_USAGE})
+    )
+    short_answer: Final = {"max_tokens": 10}
+    reserved: Final = _relay_reservation(short_answer)
+    caller: Final = _relay_caller(tpm_limit=reserved + 1)
+
+    first: Final = await asyncio.create_task(_call_relay_route(route, caller, short_answer))
+    await GLOBAL_LOGGING_WORKER.flush()
+    second: Final = await asyncio.create_task(_call_relay_route(route, caller, short_answer))
+
+    assert _BILLED_CHAT_USAGE["total_tokens"] > reserved + 1, "only the first answer's bill can fill the window"
+    assert [first, second] == [200, 429]
+    assert upstream.call_count == 1
+
+
+@pytest.mark.parametrize("route", _OPENAI_CHAT_RELAY_ROUTES)
+@pytest.mark.asyncio
+async def test_router_model_relay_settles_a_streamed_chat_answers_reservation_to_its_billed_tokens(
+    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+    _relay_limited_proxy(monkeypatch, {"model_name": "relay-group", "litellm_params": _RELAY_ROUTES[route][0]})
+    respx_mock.post(url__startswith="http://relay-upstream.local").mock(
+        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_USAGE_REPORTING_STREAM)
+    )
+    streamed: Final = {"stream": True, "max_tokens": 200}
+    reserved: Final = _relay_reservation(streamed)
+    caller: Final = _relay_caller(tpm_limit=reserved + _SMALL_STREAM_USAGE["total_tokens"])
+
+    first: Final = await asyncio.create_task(_call_relay_route(route, caller, streamed))
+    await GLOBAL_LOGGING_WORKER.flush()
+    second: Final = await asyncio.create_task(_call_relay_route(route, caller, streamed))
+
+    assert reserved > _SMALL_STREAM_USAGE["total_tokens"], "the second stream fits only once the first is settled"
+    assert [first, second] == [200, 200]

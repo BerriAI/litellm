@@ -12,6 +12,7 @@ from litellm.llms.base_llm.passthrough.transformation import (
     relayed_body,
     strip_leading_model_segment,
 )
+from litellm.llms.openai_like.passthrough.transformation import logged_openai_like_response, logged_openai_like_stream
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.router import DeploymentTypedDict
@@ -136,4 +137,17 @@ class NvidiaNimPassthroughConfig(BasePassthroughConfig):
         logging_obj: Logging,
         endpoint: str,
     ) -> LoggedRelayResponse | OCRResponse | StandardPassThroughResponseObject | None:
+        openai_shaped: Final = logged_openai_like_response(model, httpx_response, request_data, logging_obj, endpoint)
+        if openai_shaped is not None:
+            return openai_shaped
         return StandardPassThroughResponseObject(response=relayed_body(httpx_response))
+
+    def handle_logging_collected_chunks(
+        self,
+        all_chunks: Sequence[str],
+        litellm_logging_obj: Logging,
+        model: str,
+        custom_llm_provider: str,
+        endpoint: str,
+    ) -> LoggedRelayResponse | None:
+        return logged_openai_like_stream(all_chunks, litellm_logging_obj, model, endpoint)
