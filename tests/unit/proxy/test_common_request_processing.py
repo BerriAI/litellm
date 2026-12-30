@@ -13484,30 +13484,36 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
         assert rig[3] == [primary_model, primary_model, fallback_model]
 
 
-@pytest.mark.parametrize(("call_types", "admits"), ((("aimage_generation", "image_generation"), False), (("acompletion",), True)))
-def test_a_priced_fallback_is_admitted_only_when_the_zero_priced_model_asked_for_bills_this_call(
-    call_types: tuple[str, ...], admits: bool
-) -> None:
-    """A zero-priced litellm_proxy deployment bills nothing on an image call, so auth waived the budget and a priced
-    fallback is refused, while a chat call bills the upstream's stated cost and was budget checked at auth."""
+def test_a_zero_priced_proxy_deployment_stays_a_free_fallback_target_for_a_free_model() -> None:
+    """The budget check refuses an over-budget caller on a zero-priced deployment whose provider states the cost, but
+    the pre-call fallback step still treats it as free, so a free model's fallback to it keeps working for callers
+    that never had a budget to check."""
     from litellm.proxy.common_request_processing import _fallback_pricing_admits
 
     router: Final = litellm.Router(
         model_list=[
             {
+                "model_name": "free-local",
+                "litellm_params": {
+                    "model": "ollama/qwen3:0.6b",
+                    "api_base": "http://localhost:11434",
+                    "input_cost_per_token": 0,
+                    "output_cost_per_token": 0,
+                },
+            },
+            {
                 "model_name": "zero-priced-proxy",
                 "litellm_params": {
-                    "model": "litellm_proxy/image-real",
+                    "model": "litellm_proxy/gpt-real",
                     "api_base": "http://127.0.0.1:4000",
                     "input_cost_per_token": 0,
                     "output_cost_per_token": 0,
                 },
             },
-            {"model_name": "priced", "litellm_params": {"model": "gpt-4o", "api_key": "fake"}},
         ]
     )
 
-    assert _fallback_pricing_admits("zero-priced-proxy", "priced", router, call_types) is admits
+    assert _fallback_pricing_admits("free-local", "zero-priced-proxy", router) is True
 
 
 class _RecordingSuccessLogger(CustomLogger):

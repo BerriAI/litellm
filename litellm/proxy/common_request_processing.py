@@ -3460,18 +3460,16 @@ def _reservation_covers(
     return held <= frozenset(access_groups)
 
 
-def _fallback_pricing_admits(
-    requested_model: str, fallback_model: str, llm_router: Router, call_types: Sequence[str] = ()
-) -> bool:
+def _fallback_pricing_admits(requested_model: str, fallback_model: str, llm_router: Router) -> bool:
     """A zero-cost ``requested_model`` waived the aggregate budget checks at auth, so only another zero-cost model may
     take its place, and an unpriced fallback is refused while ``block_requests_for_models_without_pricing`` is on."""
     from litellm.proxy.auth.auth_checks import (
         _unpriced_models_in_request,  # pyright: ignore[reportPrivateUsage]  # the pre-call walk shares the auth-time fallback contract
     )
 
-    if is_model_cost_zero(
-        model=requested_model, llm_router=llm_router, call_types=call_types
-    ) and not is_model_cost_zero(model=fallback_model, llm_router=llm_router, call_types=call_types):
+    if is_model_cost_zero(model=requested_model, llm_router=llm_router) and not is_model_cost_zero(
+        model=fallback_model, llm_router=llm_router
+    ):
         return False
     return not (
         litellm.block_requests_for_models_without_pricing
@@ -3541,7 +3539,7 @@ async def _fallback_grant(
         model=fallback_model, valid_token=user_api_key_dict, llm_router=llm_router
     ):
         return None
-    if not _fallback_pricing_admits(requested_model, fallback_model, llm_router, call_types):
+    if not _fallback_pricing_admits(requested_model, fallback_model, llm_router):
         return None
     try:
         if not await dashboard_fallback_billing_allowed(fallback_model, user_api_key_dict, llm_router):
