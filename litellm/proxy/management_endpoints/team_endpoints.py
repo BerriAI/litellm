@@ -44,7 +44,7 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.caching.redis_batch import active_request_redis_batches
-from litellm.constants import TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS
+from litellm.constants import TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS, TEAM_MOVE_MAX_BROADCAST_KEYS
 from litellm.integrations.lens.policy import keeping_lens_switch
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, subscript
@@ -1731,6 +1731,20 @@ def _team_update_tx(
 class _WrittenTeam:
     row: "prisma_models.LiteLLM_TeamTable | None"
     moved_keys: TeamKeysMoved | None = None
+
+
+async def _drop_moved_keys_from_auth_cache(
+    hashed_tokens: tuple[str, ...], user_api_key_cache: UserApiKeyCache, proxy_logging_obj: ProxyLogging
+) -> None:
+    """Every key broadcast here delays the other cache updates on the channel, so the other workers' copies of a large
+    move's keys are left to expire instead."""
+    if hashed_tokens:
+        await delete_cache_key_objects(
+            hashed_tokens=hashed_tokens,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+            broadcast=len(hashed_tokens) <= TEAM_MOVE_MAX_BROADCAST_KEYS,
+        )
 
 
 def _raise_team_changed_during_update() -> NoReturn:
@@ -3432,12 +3446,8 @@ async def update_team(
         )
         team_row: Final = written_team.row
         moved_keys: Final = written_team.moved_keys
-        if moved_keys is not None and moved_keys.stale_tokens:
-            await delete_cache_key_objects(
-                hashed_tokens=moved_keys.stale_tokens,
-                user_api_key_cache=user_api_key_cache,
-                proxy_logging_obj=proxy_logging_obj,
-            )
+        if moved_keys is not None:
+            await _drop_moved_keys_from_auth_cache(moved_keys.stale_tokens, user_api_key_cache, proxy_logging_obj)
 
         if team_row is None or team_row.team_id is None:
             raise HTTPException(
@@ -3456,17 +3466,9 @@ async def update_team(
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
         )
-        late_key_tokens: Final = (
-            await move_late_team_keys(prisma_client.writer_db, data.team_id, moved_keys)
-            if moved_keys is not None
-            else ()
-        )
-        if late_key_tokens:
-            await delete_cache_key_objects(
-                hashed_tokens=late_key_tokens,
-                user_api_key_cache=user_api_key_cache,
-                proxy_logging_obj=proxy_logging_obj,
-            )
+        if moved_keys is not None:
+            late_key_tokens: Final = await move_late_team_keys(prisma_client.writer_db, data.team_id, moved_keys)
+            await _drop_moved_keys_from_auth_cache(late_key_tokens, user_api_key_cache, proxy_logging_obj)
         if existing_team.team_alias and existing_team.team_alias != team_row.team_alias:
             await evict_and_broadcast(
                 cache_keys=(AuthObject.team_alias(existing_team.team_alias).key,),

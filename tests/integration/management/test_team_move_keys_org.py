@@ -24,6 +24,7 @@ from tests.integration._support.client import (
 from tests.integration._support.database import write_rows
 
 _KEY_CACHE_OUTLIVES_SECONDS: Final = 45
+_LARGE_TEAM_KEYS: Final = 30_000
 
 
 def _stored_organization(gateway: Gateway, key: str) -> JsonValue:
@@ -435,6 +436,45 @@ def test_a_move_locks_keys_in_the_order_spend_writes_lock_them(gateway: Gateway,
 
         assert move.result().status_code == 200, move.result().text
         assert tuple(_stored_organization(gateway, key) for key in keys) == (new, new)
+
+
+def _seed_keys(team: str, organization: str, count: int) -> None:
+    write_rows(
+        'INSERT INTO "LiteLLM_VerificationToken" (token, team_id, organization_id) '
+        "SELECT encode(sha256(convert_to(%s || '-' || number, 'UTF8')), 'hex'), %s, %s "
+        "FROM generate_series(1, %s::int) AS number",
+        (team, team, organization, str(count)),
+    )
+
+
+def test_moving_a_large_team_does_not_delay_blocking_another_teams_key(gateway: Gateway, peer: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        old: Final = scenario.organization()
+        new: Final = scenario.organization()
+        large_team: Final = scenario.team(organization_id=old)
+        scenario.cleanups.callback(
+            write_rows, 'DELETE FROM "LiteLLM_VerificationToken" WHERE team_id = %s', (large_team,)
+        )
+        _seed_keys(large_team, old, _LARGE_TEAM_KEYS)
+        blocked: Final = scenario.key(team_id=scenario.team())
+        for proxy in (gateway, peer):
+            _served_request(proxy, model, blocked)
+
+        moved: Final = gateway.client.post(
+            "/team/update",
+            json={"team_id": large_team, "organization_id": new},
+            headers={"Authorization": f"Bearer {gateway.key}"},
+            timeout=60,
+        )
+        assert moved.status_code == 200, moved.text
+        gateway.post("/key/block", {"key": blocked})
+
+        eventually(
+            lambda: peer.request("GET", "/v1/models", key=blocked).status_code,
+            lambda status: status == 401,
+            seconds=5,
+        )
 
 
 def test_a_rotated_key_follows_the_team_while_its_old_secret_still_works(gateway: Gateway, peer: Gateway) -> None:

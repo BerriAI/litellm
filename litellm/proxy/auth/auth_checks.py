@@ -3704,6 +3704,7 @@ async def delete_cache_key_objects(
     hashed_tokens: Sequence[str],
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging | None,
+    broadcast: bool = True,
 ) -> None:
     """
     Evict a batch of deleted key objects here and on every other worker. Auth resolves a cached key
@@ -3720,6 +3721,8 @@ async def delete_cache_key_objects(
     dropped keys would keep authenticating there until their TTL. The internal usage cache is not
     an auth refill source, so its batch delete runs beside that chain and a hung Redis costs one
     bounded wait there instead of another in line.
+
+    Without ``broadcast`` the other workers are not told, and serve their own copies until the TTL expires.
     """
     keys: Final = (*hashed_tokens, *(AuthObject.customer_app_key_resource(token).key for token in hashed_tokens))
     evict_local(cache_keys=keys, user_api_key_cache=user_api_key_cache)
@@ -3729,7 +3732,9 @@ async def delete_cache_key_objects(
         else (evict_shared(cache_keys=hashed_tokens, cache=proxy_logging_obj.internal_usage_cache.dual_cache),)
     )
     _ = await asyncio.gather(
-        _evict_auth_cache_then_broadcast(hashed_tokens=keys, user_api_key_cache=user_api_key_cache),
+        _evict_auth_cache_then_broadcast(hashed_tokens=keys, user_api_key_cache=user_api_key_cache)
+        if broadcast
+        else evict_shared(cache_keys=keys, cache=user_api_key_cache),
         *usage_eviction,
     )
 

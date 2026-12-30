@@ -18,6 +18,7 @@ from pydantic import ValidationError
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.azure.ptu_capacity import AZURE_PTU_CAPACITY
+from litellm.constants import TEAM_MOVE_MAX_BROADCAST_KEYS
 from litellm.proxy._types import (
     LiteLLM_BudgetTable,
     LiteLLM_BudgetTableFull,
@@ -115,6 +116,7 @@ from tests.unit.proxy.rust_auth_stores import (
     RustAuthStores,
     install_rust_auth_stores,
 )
+from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 from tests.unit.redis.stores.cache_invalidation_double import Worker, channel
 
 # Setup TestClient
@@ -21690,6 +21692,47 @@ async def test_taking_a_team_out_of_its_organization_evicts_its_cached_keys_on_e
         for token in (*moved, *late):
             assert await cache.async_get_cache(key=AuthObject.virtual_key(token)) is None
         assert await cache.async_get_cache(key=AuthObject.virtual_key("key-of-another-team")) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", ("moved_tokens", "late_tokens"))
+@pytest.mark.parametrize(
+    ("size", "peer_keeps_its_copy"),
+    (
+        pytest.param(TEAM_MOVE_MAX_BROADCAST_KEYS, False, id="at-the-cap"),
+        pytest.param(TEAM_MOVE_MAX_BROADCAST_KEYS + 1, True, id="above-the-cap"),
+    ),
+)
+async def test_a_large_move_leaves_only_the_other_workers_copies_to_expire(
+    disable_audit_logging_for_mocked_team: None,
+    monkeypatch: pytest.MonkeyPatch,
+    batch: str,
+    size: int,
+    peer_keeps_its_copy: bool,
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+
+    cached = AuthObject.virtual_key("cached-key")
+    handling, redis = shared_cache(FakeAuthCache(redis={"cached-key": {"token": "cached-key"}}))
+    peer = UserApiKeyCache()
+    for cache in (handling, peer):
+        cache.set_local(cached, {"token": "cached-key"}, None)
+    invalidation, _ = channel(Worker(peer))
+    monkeypatch.setattr(proxy_server.proxy_config, "cache_invalidation", invalidation)
+
+    with ExitStack() as stack:
+        _wire_team_move(stack, **{batch: ("cached-key", *(f"key-{index}" for index in range(size - 1)))})
+        stack.enter_context(patch.object(proxy_server, "user_api_key_cache", handling))
+        await update_team(
+            data=UpdateTeamRequest(team_id="test_team_id", organization_id=None),
+            http_request=_update_request_stub(),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+        )
+
+    assert handling.get_local(cached) is None
+    assert redis.redis == {}
+    assert (peer.get_local(cached) is not None) is peer_keeps_its_copy
 
 
 @pytest.mark.asyncio
