@@ -350,16 +350,21 @@ def _prompt_tokens_holding_cache_reads(usage: object) -> object:
     return _usage_field(usage, "input_tokens")
 
 
-def cache_read_tokens(kwargs: Mapping[str, object], response_obj: object) -> int:
-    logged: Final = _usage_field(_usage_field(kwargs.get("standard_logging_object"), "metadata"), "usage_object")
-    usage: Final = _readable_openai_shaped_usage(
-        logged if logged is not None else _extract_response_usage(response_obj)
-    )
+def _cache_reads_of(reported_usage: object) -> int:
+    usage: Final = _readable_openai_shaped_usage(reported_usage)
     cached: Final = _cache_reads_every_report_agrees_on(usage)
     prompt_tokens: Final = _prompt_tokens_holding_cache_reads(usage)
     if isinstance(prompt_tokens, int | float) and cached > prompt_tokens:
         return 0
     return cached if _total_holds_the_prompt(usage, prompt_tokens) else 0
+
+
+def cache_read_tokens(kwargs: Mapping[str, object], response_obj: object) -> int:
+    logged: Final = _usage_field(_usage_field(kwargs.get("standard_logging_object"), "metadata"), "usage_object")
+    if logged is None:
+        return _cache_reads_of(_extract_response_usage(response_obj))
+    carried: Final = sum(_cache_reads_of(usage) for usage, _ in _failed_attempts_billed_on_success(kwargs))
+    return max(0, _cache_reads_of(logged) - carried)
 
 
 def _readable_openai_shaped_usage(usage: object) -> object:
@@ -389,11 +394,14 @@ def _leaves_cache_reads_out(model_info: object) -> bool:
     return _usage_field(model_info, TPM_COUNTS_CACHED_TOKENS_KEY) is False
 
 
-def tokens_of_failed_attempts_billed_on_success(kwargs: object) -> int:
-    carried: Final = _FAILED_ATTEMPT_USAGES.validate_python(
+def _failed_attempts_billed_on_success(kwargs: object) -> tuple[tuple[Usage, float], ...]:
+    return _FAILED_ATTEMPT_USAGES.validate_python(
         (as_str_mapping(kwargs) or {}).get("failed_attempts_billed_on_success", ())
     )
-    return sum(usage.total_tokens for usage, _ in carried)
+
+
+def tokens_of_failed_attempts_billed_on_success(kwargs: object) -> int:
+    return sum(usage.total_tokens for usage, _ in _failed_attempts_billed_on_success(kwargs))
 
 
 def deployment_tpm_tokens(kwargs: Mapping[str, object], response_obj: object, total_tokens: int) -> int:

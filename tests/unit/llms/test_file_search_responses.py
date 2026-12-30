@@ -1147,7 +1147,9 @@ _EARLY_END_API_BASE: Final = "https://fs-early-end.example.com"
 _EARLY_END_STORE: Final = "vs_fs_early_end"
 
 
-def _anthropic_message(message_id: str, content: list[dict[str, object]], stop_reason: str, usage: tuple[int, int]) -> httpx.Response:
+def _anthropic_message(
+    message_id: str, content: list[dict[str, object]], stop_reason: str, usage: tuple[int, int], cache_read: int = 0
+) -> httpx.Response:
     return httpx.Response(
         200,
         json={
@@ -1158,12 +1160,12 @@ def _anthropic_message(message_id: str, content: list[dict[str, object]], stop_r
             "content": content,
             "stop_reason": stop_reason,
             "stop_sequence": None,
-            "usage": {"input_tokens": usage[0], "output_tokens": usage[1]},
+            "usage": {"input_tokens": usage[0], "output_tokens": usage[1], "cache_read_input_tokens": cache_read},
         },
     )
 
 
-def _search_round(message_id: str, usage: tuple[int, int]) -> httpx.Response:
+def _search_round(message_id: str, usage: tuple[int, int], cache_read: int = 0) -> httpx.Response:
     return _anthropic_message(
         message_id,
         [
@@ -1176,6 +1178,7 @@ def _search_round(message_id: str, usage: tuple[int, int]) -> httpx.Response:
         ],
         "tool_use",
         usage,
+        cache_read,
     )
 
 
@@ -1402,7 +1405,7 @@ async def test_emulated_file_search_retry_that_succeeds_also_bills_the_failed_at
 _BACKUP_API_BASE: Final = "https://fs-early-end-backup.example.com"
 
 
-def _router_falling_back_to_a_backup_with_tpm(backup_tpm: int) -> litellm.Router:
+def _router_falling_back_to_a_backup_with_tpm(backup_tpm: int, backup_counts_cache_reads: bool) -> litellm.Router:
     return litellm.Router(
         model_list=[
             {
@@ -1421,6 +1424,7 @@ def _router_falling_back_to_a_backup_with_tpm(backup_tpm: int) -> litellm.Router
                     "api_key": "fs-early-end-anthropic",
                     "api_base": _BACKUP_API_BASE,
                     "tpm": backup_tpm,
+                    **({} if backup_counts_cache_reads else {"tpm_counts_cached_tokens": False}),
                 },
                 "model_info": {"id": "claude-fs-backup"},
             },
@@ -1443,10 +1447,22 @@ async def _file_search_through(router: litellm.Router, model: str, logging_obj: 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failed_round_cache_read", "backup_counts_cache_reads"),
+    [
+        pytest.param(0, True, id="backup counts every token"),
+        pytest.param(500, False, id="failed round read the cache and the backup leaves cache reads out"),
+    ],
+)
 async def test_emulated_file_search_fallback_counts_only_its_own_rounds_toward_the_fallback_deployments_tpm(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    failed_round_cache_read: int,
+    backup_counts_cache_reads: bool,
 ):
-    primary: Final = _serve_early_end(respx_mock, monkeypatch, [_search_round("msg_search_1", (610, 71)), _overloaded()])
+    primary: Final = _serve_early_end(
+        respx_mock, monkeypatch, [_search_round("msg_search_1", (610, 71), failed_round_cache_read), _overloaded()]
+    )
     backup: Final = respx_mock.post(f"{_BACKUP_API_BASE}/v1/messages").mock(
         side_effect=[
             _search_round("msg_search_2", (640, 80)),
@@ -1455,7 +1471,7 @@ async def test_emulated_file_search_fallback_counts_only_its_own_rounds_toward_t
             _answer_round((900, 40)),
         ]
     )
-    router: Final = _router_falling_back_to_a_backup_with_tpm(1500)
+    router: Final = _router_falling_back_to_a_backup_with_tpm(1500, backup_counts_cache_reads)
 
     await _file_search_through(router, "claude-fs", _early_end_logging_obj("fs-early-end-fallback-tpm"))
     await _file_search_through(router, "claude-fs-backup")
