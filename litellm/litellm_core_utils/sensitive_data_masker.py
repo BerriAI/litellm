@@ -146,7 +146,8 @@ class SensitiveDataMasker:
         masked_data: Final[dict[str, object]] = {}
         for k, v in _object_items(data):
             try:
-                effective_sensitive = key_is_sensitive or self.is_sensitive_key(k, excluded_keys)
+                own_sensitive = self.is_sensitive_key(k, excluded_keys)
+                effective_sensitive = key_is_sensitive or own_sensitive
                 if isinstance(v, Mapping):
                     masked_data[k] = self.mask_dict(
                         dict(v), depth + 1, max_depth, excluded_keys, effective_sensitive
@@ -157,7 +158,9 @@ class SensitiveDataMasker:
                     masked_data[k] = self.mask_dict(
                         vars(v), depth + 1, max_depth, excluded_keys, effective_sensitive
                     )
-                elif effective_sensitive:
+                # Inherited sensitivity masks strings only; preserve numeric/bool config
+                # (e.g. token_thresholds) so a masked view can be saved back.
+                elif effective_sensitive and (own_sensitive or isinstance(v, str)):
                     str_value = str(v) if v is not None else ""
                     masked_data[k] = self.mask_value(str_value)
                 else:
