@@ -5615,6 +5615,9 @@ async def test_tag_object_tpm_limit_enforced_v3(monkeypatch):
     await call([])
 
 
+_TAGGED_REQUEST: Final = {"model": "gpt-3.5-turbo", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 60}
+
+
 @pytest.mark.asyncio
 async def test_charging_tag_objects_shares_the_tag_window_with_direct_calls_but_not_the_key_limits(monkeypatch):
     monkeypatch.setenv("LITELLM_RATE_LIMIT_WINDOW_SIZE", "60")
@@ -5635,22 +5638,50 @@ async def test_charging_tag_objects_shares_the_tag_window_with_direct_calls_but_
         data={"model": "gpt-3.5-turbo", "metadata": {"tags": ["cell-1"]}},
         call_type="",
     )
-    await charge_tag_object_limits(handler, batch_key, ["cell-1"], "gpt-3.5-turbo")
-    await charge_tag_object_limits(handler, batch_key, ["cell-3"], "gpt-3.5-turbo")
+    await charge_tag_object_limits(handler, batch_key, ["cell-1"], _TAGGED_REQUEST, "acompletion")
+    await charge_tag_object_limits(handler, batch_key, ["cell-3"], _TAGGED_REQUEST, "acompletion")
     with pytest.raises(ProxyRateLimitError) as refused:
-        await charge_tag_object_limits(handler, batch_key, ["cell-3", "cell-1"], "gpt-3.5-turbo")
+        await charge_tag_object_limits(handler, batch_key, ["cell-3", "cell-1"], _TAGGED_REQUEST, "acompletion")
 
     assert refused.value.status_code == 429
     assert "Rate limit exceeded for tag: cell-1" in str(refused.value.detail)
 
 
 @pytest.mark.parametrize(
-    "token_rate_limit_type, cached_tokens, settled_tokens",
-    [("output", 0, 5), ("input", 0, 10), ("total", 0, 15), ("input", 4, 6), ("total", 4, 11), ("output", 4, 5)],
+    "token_rate_limit_type, usage, call_type, settled_tokens",
+    [
+        ("output", Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15), "acompletion", 5),
+        ("input", Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15), "acompletion", 10),
+        ("total", Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15), "acompletion", 15),
+        (
+            "input",
+            Usage(
+                prompt_tokens=10,
+                completion_tokens=5,
+                total_tokens=15,
+                prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=4),
+            ),
+            "acompletion",
+            6,
+        ),
+        (
+            "total",
+            Usage(
+                prompt_tokens=10,
+                completion_tokens=5,
+                total_tokens=15,
+                prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=4),
+            ),
+            "acompletion",
+            11,
+        ),
+        ("input", Usage(prompt_tokens=0, completion_tokens=0, total_tokens=30), "acompletion", 30),
+        ("total", Usage(prompt_tokens=12, completion_tokens=0, total_tokens=0), "aembedding", 12),
+    ],
 )
 @pytest.mark.asyncio
 async def test_a_tag_object_charge_settles_the_used_tokens_on_its_tpm_limited_tags_only(
-    monkeypatch, token_rate_limit_type, cached_tokens, settled_tokens
+    monkeypatch, token_rate_limit_type, usage, call_type, settled_tokens
 ):
     from litellm.proxy import proxy_server
     from litellm.proxy.config_resolvers.settings_store import SettingsStore
@@ -5659,6 +5690,7 @@ async def test_a_tag_object_charge_settles_the_used_tokens_on_its_tpm_limited_ta
     settings.load_yaml({"token_rate_limit_type": token_rate_limit_type})
     monkeypatch.setattr(proxy_server, "general_settings", settings)
     monkeypatch.setenv("LITELLM_RATE_LIMIT_WINDOW_SIZE", "60")
+    monkeypatch.setenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", "false")
     _request_stash.set(None)
     resolver, _ = _static_tag_limits(
         {
@@ -5671,17 +5703,14 @@ async def test_a_tag_object_charge_settles_the_used_tokens_on_its_tpm_limited_ta
     )
 
     settle: Final = await charge_tag_object_limits(
-        handler, UserAPIKeyAuth(api_key=hash_token("sk-batch-tokens")), ["tpm-tag", "rpm-tag"], "gpt-3.5-turbo"
+        handler,
+        UserAPIKeyAuth(api_key=hash_token("sk-batch-tokens")),
+        ["tpm-tag", "rpm-tag"],
+        _TAGGED_REQUEST,
+        call_type,
     )
     tpm_tag_before: Final = _tokens_counted(handler, "tag", "tpm-tag")
-    await settle(
-        Usage(
-            prompt_tokens=10,
-            completion_tokens=5,
-            total_tokens=15,
-            prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=cached_tokens),
-        )
-    )
+    await settle(usage)
 
     assert _tokens_counted(handler, "tag", "tpm-tag") - tpm_tag_before == settled_tokens
     assert _tokens_counted(handler, "tag", "rpm-tag") == 0
@@ -5690,6 +5719,7 @@ async def test_a_tag_object_charge_settles_the_used_tokens_on_its_tpm_limited_ta
 @pytest.mark.asyncio
 async def test_a_tag_object_charge_settled_after_its_window_rolls_over_counts_in_the_next_window(monkeypatch):
     monkeypatch.setenv("LITELLM_RATE_LIMIT_WINDOW_SIZE", "60")
+    monkeypatch.setenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", "false")
     _request_stash.set(None)
     controller = TimeController()
     resolver, _ = _static_tag_limits({"tpm-tag": TagRateLimit(rpm_limit=None, tpm_limit=100)})
@@ -5700,12 +5730,32 @@ async def test_a_tag_object_charge_settled_after_its_window_rolls_over_counts_in
     )
     batch_key: Final = UserAPIKeyAuth(api_key=hash_token("sk-batch-rollover"))
 
-    settle: Final = await charge_tag_object_limits(handler, batch_key, ["tpm-tag"], "gpt-3.5-turbo")
+    settle: Final = await charge_tag_object_limits(handler, batch_key, ["tpm-tag"], _TAGGED_REQUEST, "acompletion")
     controller.advance(handler.window_size + 1)
     await settle(Usage(prompt_tokens=100, completion_tokens=50, total_tokens=150))
 
     with pytest.raises(ProxyRateLimitError) as refused:
-        await charge_tag_object_limits(handler, batch_key, ["tpm-tag"], "gpt-3.5-turbo")
+        await charge_tag_object_limits(handler, batch_key, ["tpm-tag"], _TAGGED_REQUEST, "acompletion")
+    assert "Limit type: tokens" in str(refused.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_a_tag_object_charge_reserves_its_estimated_tokens_and_gives_back_what_it_did_not_use(monkeypatch):
+    monkeypatch.setenv("LITELLM_RATE_LIMIT_WINDOW_SIZE", "60")
+    monkeypatch.setenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", "true")
+    _request_stash.set(None)
+    resolver, _ = _static_tag_limits({"tpm-tag": TagRateLimit(rpm_limit=None, tpm_limit=100)})
+    handler = _PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), tag_rate_limit_resolver=resolver
+    )
+    batch_key: Final = UserAPIKeyAuth(api_key=hash_token("sk-batch-reservation"))
+
+    first: Final = await charge_tag_object_limits(handler, batch_key, ["tpm-tag"], _TAGGED_REQUEST, "acompletion")
+    with pytest.raises(ProxyRateLimitError) as refused:
+        await charge_tag_object_limits(handler, batch_key, ["tpm-tag"], _TAGGED_REQUEST, "acompletion")
+    await first(None)
+    await charge_tag_object_limits(handler, batch_key, ["tpm-tag"], _TAGGED_REQUEST, "acompletion")
+
     assert "Limit type: tokens" in str(refused.value.detail)
 
 

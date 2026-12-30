@@ -355,12 +355,12 @@ async def test_executed_batch_rows_are_limited_by_their_tags_only_through_the_pr
     charge: Final = endpoints._tag_rate_limit(proxy_logging)
     user: Final = UserAPIKeyAuth(api_key="sk-executed-batch-rows")
 
-    await charge(("limited",), user, "batch-model")
+    await charge(("limited",), user, {"model": "batch-model"}, "acompletion")
     if not registered:
-        await charge(("limited",), user, "batch-model")
+        await charge(("limited",), user, {"model": "batch-model"}, "acompletion")
         return
     with pytest.raises(ProxyRateLimitError) as refused:
-        await charge(("limited",), user, "batch-model")
+        await charge(("limited",), user, {"model": "batch-model"}, "acompletion")
     assert "Rate limit exceeded for tag: limited" in str(refused.value.detail)
 
 

@@ -127,10 +127,12 @@ def _require_batch_response(response: LLMResponseTypes) -> LiteLLMBatch:
 def _tag_rate_limit(proxy_logging_obj: ProxyLogging) -> TagRateLimitCharge:
     limiter: Final = proxy_logging_obj.get_proxy_hook("parallel_request_limiter")
 
-    async def charge(tags: Sequence[str], user_api_key_dict: UserAPIKeyAuth, model: str) -> TagTokenSettlement:
+    async def charge(
+        tags: Sequence[str], user_api_key_dict: UserAPIKeyAuth, request: Mapping[str, object], call_type: str
+    ) -> TagTokenSettlement:
         if not tags or not isinstance(limiter, ParallelRequestLimiterHook):
             return settle_nothing
-        return await charge_tag_object_limits(limiter, user_api_key_dict, tags, model)
+        return await charge_tag_object_limits(limiter, user_api_key_dict, tags, request, call_type)
 
     return charge
 

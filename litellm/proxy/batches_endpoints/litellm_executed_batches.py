@@ -190,10 +190,13 @@ def _row_caller_fields(caller: Mapping[str, object], own: Mapping[str, object]) 
     return {**promoted, **kept}
 
 
-def _row_request_tags(batch_tags: Sequence[str], params: Mapping[str, object]) -> tuple[str, ...]:
+def _row_request_tags(
+    batch_tags: Sequence[str], body: Mapping[str, object], params: Mapping[str, object]
+) -> tuple[str, ...]:
     litellm_metadata: Final = as_str_mapping(params.get("litellm_metadata")) or _NO_FIELDS
     sent: Final = (
         *_caller_tags(params),
+        *_caller_tags(as_str_mapping(body.get("metadata")) or _NO_FIELDS),
         *_caller_tags(litellm_metadata),
         *_caller_tags(litellm_metadata, ROUTING_REQUEST_TAGS_METADATA_KEY),
     )
@@ -287,7 +290,7 @@ class TagTokenSettlement(Protocol):
 
 class TagRateLimitCharge(Protocol):
     def __call__(
-        self, tags: Sequence[str], user_api_key_dict: UserAPIKeyAuth, model: str, /
+        self, tags: Sequence[str], user_api_key_dict: UserAPIKeyAuth, request: Mapping[str, object], call_type: str, /
     ) -> Awaitable[TagTokenSettlement]: ...
 
 
@@ -774,9 +777,16 @@ class LiteLLMExecutedBatchRunner:
             }
         )
         settle: Final = await self.charge_tag_rate_limits(
-            _row_request_tags(run.request_tags, params), run.user_api_key_dict, run.model
+            _row_request_tags(run.request_tags, body, params),
+            run.user_api_key_dict,
+            params,
+            _ROUTER_METHODS[run.endpoint],
         )
-        response: Final = await self._router_call(run.endpoint)(**params)
+        try:
+            response: Final = await self._router_call(run.endpoint)(**params)
+        except BaseException:
+            await settle(None)
+            raise
         await settle(get_usage_object(response))
         return _dump(response)
 

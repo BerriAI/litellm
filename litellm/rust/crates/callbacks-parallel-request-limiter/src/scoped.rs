@@ -18,14 +18,16 @@ use crate::{
         ParallelRequestLimiter, PolicyFacts, agent_policy, auth_members, customer_scopes,
         min_tpm_limit, python_int_error, request_facts,
     },
+    logged::{UsageObject, settled_tokens},
     refusal,
+    settings::TokenRateLimitType,
     socket_turn::{ReservedTurn, TurnTokens, reserved_turn, turn_amounts},
     state::LimiterState,
     status::Response,
 };
 
 /// What an entry point does with the descriptors it built.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Action {
     /// Only build them.
@@ -58,9 +60,16 @@ pub enum Action {
         input_tokens: i64,
         output_tokens: i64,
     },
-    /// Charge the tokens a request already used to every token window, opening one where none is
-    /// open, as a direct call's success settles.
-    SettleTokens { tokens: i64 },
+    /// Charge the tokens a request used, counted as a logged success counts them, to every token
+    /// window, opening one where none is open.
+    SettleUsage {
+        #[serde(default)]
+        usage: Option<UsageObject>,
+        #[serde(default)]
+        rate_limit_type: Value,
+        #[serde(default)]
+        embedding: bool,
+    },
     /// Reserve a router fallback target's per-model limits, recording the model on the request.
     FallbackTarget { model: String },
     /// Reserve one Responses WebSocket turn on every token window, the PTU share weighted.
@@ -293,10 +302,21 @@ impl ParallelRequestLimiter {
                     .await;
                 Outcome::Checked(Ok(Response::ok(Vec::new())))
             }
-            Action::SettleTokens { tokens } => {
+            Action::SettleUsage {
+                usage,
+                rate_limit_type,
+                embedding,
+            } => {
+                let tokens = settled_tokens(
+                    usage.as_ref(),
+                    TokenRateLimitType::from_setting(&rate_limit_type),
+                    embedding,
+                );
                 let increments: Vec<_> = descriptors
                     .iter()
-                    .filter(|descriptor| descriptor.limits().tokens_per_unit.is_some())
+                    .filter(|descriptor| {
+                        tokens > 0 && descriptor.limits().tokens_per_unit.is_some()
+                    })
                     .map(|descriptor| self.engine().tokens_increment(&descriptor.scope(), tokens))
                     .collect();
                 self.engine()
