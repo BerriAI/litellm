@@ -65,7 +65,7 @@ def _record(entries: tuple[tuple[ZipInfo, bytes], ...], record: str) -> bytes:
 
 
 def map_wheel(wheel: Path, *, source: Path | None = None) -> None:
-    package, version, _ = wheel.name.split("-", 2)
+    version: Final = wheel.name.split("-")[1]
     with ZipFile(wheel) as archive:
         records: Final = tuple(info for info in archive.infolist() if info.filename.endswith(".dist-info/RECORD"))
         if len(records) != 1:
@@ -79,15 +79,13 @@ def map_wheel(wheel: Path, *, source: Path | None = None) -> None:
             and (source is None or not info.filename.startswith(f"{PACKAGE_DIR}/"))
         )
     additions: Final = (
-        ((f"{package}/_release.py", f"version = {version!r}\n".encode()),)
-        if source is None
-        else editable_support(source)
+        (("litellm/_release.py", f"version = {version!r}\n".encode()),) if source is None else editable_support(source)
     )
     contents: Final = (*entries, *((ZipInfo(name), data) for name, data in additions))
     names: Final = tuple(info.filename for info, _ in contents)
     if len(names) != len(frozenset(names)):
-        raise ValueError("The package mapping would overwrite a wheel member")
-    if package == "litellm" and source is None and not any(name.startswith(f"{PACKAGE_NAME}/") for name in names):
+        raise ValueError("The CLI package mapping would overwrite a wheel member")
+    if source is None and not any(name.startswith(f"{PACKAGE_NAME}/") for name in names):
         raise ValueError("The wheel does not contain the CLI package")
     with NamedTemporaryFile(dir=wheel.parent, suffix=".whl", delete=False) as temporary:
         destination: Final = Path(temporary.name)

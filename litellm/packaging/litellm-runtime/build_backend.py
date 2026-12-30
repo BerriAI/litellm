@@ -1,3 +1,4 @@
+import os
 import shutil
 import subprocess
 import sys
@@ -38,20 +39,36 @@ ROOT: Final = PACKAGE.parents[2]
 CHECKOUT_BACKEND: Final = 'build-backend = "build_backend"\nbackend-path = ["."]'
 
 
+def stage_runtime(stage: Path, rust: str) -> None:
+    template: Final = (PACKAGE / "pyproject.toml").read_text()
+    manifest: Final = staged_manifest(template, rust)
+    version: Final = tomllib.loads(manifest)["project"]["version"]
+    (stage / "pyproject.toml").write_text(manifest)
+    shutil.copyfile(ROOT / "LICENSE", stage / "LICENSE")
+    package: Final = stage / "litellm_runtime"
+    package.mkdir()
+    shutil.copyfile(PACKAGE / "litellm_runtime/__init__.py", package / "__init__.py")
+    (package / "_release.py").write_text(f"version = {version!r}\n")
+
+
 def build_wheel(
     wheel_directory: str,
     config_settings: Mapping[str, str | list[str]] | None = None,
     metadata_directory: str | None = None,
 ) -> str:
-    filename: Final = maturin_build_wheel(wheel_directory, config_settings, metadata_directory)
-    subprocess.run(
-        [sys.executable, str(ROOT / ".github/packaging/cli_package.py"), str(Path(wheel_directory) / filename)],
-        check=True,
-    )
-    return filename
+    destination: Final = str(Path(wheel_directory).resolve())
+    metadata: Final = str(Path(metadata_directory).resolve()) if metadata_directory else None
+    with TemporaryDirectory(prefix="litellm-runtime-") as directory:
+        stage_runtime(Path(directory), (ROOT / "litellm/rust").as_posix())
+        previous: Final = Path.cwd()
+        try:
+            os.chdir(directory)
+            return maturin_build_wheel(destination, config_settings, metadata)
+        finally:
+            os.chdir(previous)
 
 
-def archive_manifest(template: str) -> str:
+def staged_manifest(template: str, rust: str) -> str:
     manifest, _, checkout_only = template.partition("\n[tool.uv]\n")
     if CHECKOUT_BACKEND not in manifest or "\n[" in checkout_only:
         raise SystemExit(
@@ -59,13 +76,13 @@ def archive_manifest(template: str) -> str:
             + CHECKOUT_BACKEND.replace("\n", " directly above ")
             + " and must end with the [tool.uv] table, which the archive leaves out."
         )
-    return manifest.replace("../../rust/", "litellm/rust/").replace(CHECKOUT_BACKEND, 'build-backend = "maturin"')
+    return manifest.replace("../../rust/", f"{rust}/").replace(CHECKOUT_BACKEND, 'build-backend = "maturin"')
 
 
 def build_sdist(sdist_directory: str, config_settings: Mapping[str, str | list[str]] | None = None) -> str:
-    manifest: Final = archive_manifest((PACKAGE / "pyproject.toml").read_text())
     with TemporaryDirectory(prefix="litellm-runtime-") as directory:
         stage: Final = Path(directory)
+        stage_runtime(stage, "litellm/rust")
         crates: Final = subprocess.check_output(
             ["git", "ls-files", "-z", "--", "litellm/rust/crates"], cwd=ROOT, text=True
         ).split("\0")
@@ -73,7 +90,6 @@ def build_sdist(sdist_directory: str, config_settings: Mapping[str, str | list[s
             *(
                 (ROOT / name, stage / name)
                 for name in (
-                    "LICENSE",
                     "model_prices_and_context_window.json",
                     "litellm/rust/Cargo.toml",
                     "litellm/rust/Cargo.lock",
@@ -81,14 +97,10 @@ def build_sdist(sdist_directory: str, config_settings: Mapping[str, str | list[s
                 )
             ),
             *((ROOT / "litellm/rust" / name, stage / name) for name in ("rust-toolchain.toml", ".cargo/config.toml")),
-            (PACKAGE / "litellm_runtime/__init__.py", stage / "litellm_runtime/__init__.py"),
         )
         for source, target in sources:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, target)
-        (stage / "pyproject.toml").write_text(manifest)
-        version: Final = tomllib.loads(manifest)["project"]["version"]
-        (stage / "litellm_runtime/_release.py").write_text(f"version = {version!r}\n")
         subprocess.run(
             [sys.executable, "-c", "import sys, maturin; maturin.build_sdist(sys.argv[1])", "dist"],
             cwd=stage,

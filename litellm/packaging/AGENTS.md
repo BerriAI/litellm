@@ -42,7 +42,7 @@ A stock backend cannot build these projects from their folders
 - `uv` warns that `tool.uv.build-backend` is configured while another backend is named. That table is read by `uv_build` when it builds the staged copy
 - The root `litellm` backend is `.github/packaging/build_backend.py`. It maps the CLI and dashboard to their installed locations and stamps the wheel release
 
-Both SDK wheels and the runtime wheel carry their release in `_release.py` inside the import package. Stamp the manifests before building the archives. The core and runtime archives carry the stamp so stock backends can rebuild them. The full SDK and direct runtime wheel builds add the stamp when writing the wheel and its RECORD. Editable installs use installed metadata.
+Both SDK wheels and the runtime wheel carry their release in `_release.py` inside the import package. Stamp the manifests before building the archives. The core and runtime backends stage the release alongside their Python sources for both wheels and source archives. The full SDK adds it when mapping the wheel and writing RECORD. Editable installs use installed metadata.
 
 The crates would build with stock Maturin if everything they compile in lived under `litellm/rust`. That would remove the `litellm-proxy` and `litellm-runtime` backends, and it means changing where the cost map is read from
 
