@@ -62,6 +62,7 @@ _REMEMBERED_SECONDS: Final = 86400
 _NO_SUCH_ROUTE_STATUSES: Final = frozenset({404, 405, 410})
 _SHARE_OF_CALL_TIMEOUT: Final = 0.25
 _DROP_PARAMS: Final = "drop_params"
+_PER_REQUEST_HEADERS: Final = frozenset({"traceparent", "tracestate", "baggage", "x-request-id"})
 _ERROR_STATUS_FLOOR: Final = 400
 _LITELLM_DROP_PARAMS_HINT: Final = "litellm.drop_params"
 _RELAYED_BY_LITELLM: Final = "litellm."
@@ -235,8 +236,12 @@ def _api_root(api_base: str) -> str:
     return api_base.rstrip("/").removesuffix("/v1")
 
 
-def _server_refusal_key(api_base: str, model: str) -> str:
-    return json.dumps(("server", _api_root(api_base), model))
+def _server_refusal_key(api_base: str, model: str, api_key: str | None, headers: Mapping[str, str]) -> str:
+    lasting: Final = sorted(
+        (name.lower(), value) for name, value in headers.items() if name.lower() not in _PER_REQUEST_HEADERS
+    )
+    caller: Final = json.dumps(("server", _api_root(api_base), model, api_key, lasting))
+    return hashlib.sha256(caller.encode()).hexdigest()
 
 
 def _global_refusal_key(api_base: str, model: str, api_key: str | None) -> str:
@@ -383,15 +388,19 @@ class _LiteLLMProxyHop(BaseDecisionsConfig):
     async def aforwards_global_drop_params(self, api_base: str, timeout: float | httpx.Timeout | None) -> bool:
         return await _ais_litellm_proxy(api_base, timeout)
 
-    def server_refuses_drop_params(self, api_base: str, model: str) -> bool:
-        return _is_refused(_server_refusal_key(api_base, model))
+    def server_refuses_drop_params(
+        self, api_base: str, model: str, api_key: str | None, headers: Mapping[str, str]
+    ) -> bool:
+        return _is_refused(_server_refusal_key(api_base, model, api_key, headers))
 
     def refuses_global_drop_params(self, api_base: str, model: str, api_key: str | None) -> bool:
         return _is_refused(_global_refusal_key(api_base, model, api_key))
 
-    def remember_server_drop_params_refusal(self, api_base: str, model: str, error: Exception) -> None:
+    def remember_server_drop_params_refusal(
+        self, api_base: str, model: str, api_key: str | None, headers: Mapping[str, str], error: Exception
+    ) -> None:
         if isinstance(error, BaseLLMException) and _RELAYED_BY_LITELLM not in error.message:
-            _remember_refusal(_server_refusal_key(api_base, model))
+            _remember_refusal(_server_refusal_key(api_base, model, api_key, headers))
 
     def remember_global_drop_params_refusal(self, api_base: str, model: str, api_key: str | None) -> None:
         _remember_refusal(_global_refusal_key(api_base, model, api_key))

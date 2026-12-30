@@ -1480,7 +1480,7 @@ def _after_next_hop_check(call: DecisionsCall, forwards: bool, started: float) -
 def _refused_global_drop_params_before(call: DecisionsCall) -> bool:
     return call.provider_config.refuses_global_drop_params(
         call.api_base, call.model, call.api_key
-    ) or call.provider_config.server_refuses_drop_params(call.api_base, call.model)
+    ) or call.provider_config.server_refuses_drop_params(call.api_base, call.model, call.api_key, call.headers)
 
 
 def _with_global_drop_params(call: DecisionsCall) -> DecisionsCall:
@@ -1508,13 +1508,17 @@ def _without_drop_params(call: DecisionsCall) -> DecisionsCall:
 
 
 def _without_a_drop_params_the_server_refuses(call: DecisionsCall) -> DecisionsCall:
-    if call.ir_request.drop_params and call.provider_config.server_refuses_drop_params(call.api_base, call.model):
+    if call.ir_request.drop_params and call.provider_config.server_refuses_drop_params(
+        call.api_base, call.model, call.api_key, call.headers
+    ):
         return _without_drop_params(call)
     return call
 
 
 def _remember_the_refusal(call: DecisionsCall, sent: DecisionsCall, error: Exception) -> None:
-    sent.provider_config.remember_server_drop_params_refusal(sent.api_base, sent.model, error)
+    sent.provider_config.remember_server_drop_params_refusal(
+        sent.api_base, sent.model, sent.api_key, sent.headers, error
+    )
     if not call.ir_request.drop_params:
         sent.provider_config.remember_global_drop_params_refusal(sent.api_base, sent.model, sent.api_key)
 

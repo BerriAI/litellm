@@ -1410,6 +1410,60 @@ async def test_an_error_about_another_field_that_echoes_drop_params_keeps_the_gl
     assert json.loads(route.calls.last.request.content).get("drop_params") is True
 
 
+def _refusing_drop_params_directly_for(header: str, refused: str) -> Callable[[httpx.Request], httpx.Response]:
+    def reply(request: httpx.Request) -> httpx.Response:
+        sends_drop_params: Final = "drop_params" in json.loads(request.content)
+        if request.headers.get(header) == refused:
+            return httpx.Response(
+                400 if sends_drop_params else 200,
+                json=_REFUSED_DROP_PARAMS_BODY if sends_drop_params else _OPENAI_PREDICATE_RESPONSE,
+                request=request,
+            )
+        return _needing_drop_params(request)
+
+    return reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("header", "refused", "callers"),
+    [
+        pytest.param(
+            "authorization", "Bearer key-a", ({"api_key": "key-a"}, {"api_key": "key-b"}), id="tenants_by_api_key"
+        ),
+        pytest.param(
+            "x-tenant-id",
+            "tenant-a",
+            (
+                {"api_key": "proxy-key", "extra_headers": {"x-tenant-id": "tenant-a"}},
+                {"api_key": "proxy-key", "extra_headers": {"x-tenant-id": "tenant-b"}},
+            ),
+            id="tenants_by_header",
+        ),
+    ],
+)
+async def test_a_per_call_drop_params_one_tenant_is_refused_still_reaches_another_tenant(
+    header: str, refused: str, callers: tuple[dict[str, object], dict[str, object]], respx_mock: respx.MockRouter
+) -> None:
+    root: Final = _unique_proxy_root()
+    route: Final = respx_mock.post(f"{root}/v1/decisions").mock(
+        side_effect=_refusing_drop_params_directly_for(header, refused)
+    )
+    refused_caller, other_caller = callers
+
+    for caller in (refused_caller, other_caller, refused_caller):
+        await litellm.adecisions(
+            model="litellm_proxy/gpt-6-luna",
+            input="review",
+            questions=[{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+            api_base=root,
+            drop_params=True,
+            **caller,
+        )
+
+    assert [json.loads(call.request.content).get("drop_params") for call in route.calls] == [True, None, True, None]
+
+
 @pytest.mark.asyncio
 async def test_a_caller_that_sets_drop_params_false_keeps_the_global_setting_from_the_next_proxy(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
