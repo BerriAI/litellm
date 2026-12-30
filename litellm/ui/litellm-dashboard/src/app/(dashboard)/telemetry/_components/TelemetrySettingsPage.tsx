@@ -15,7 +15,9 @@ import {
   type TelemetryDestination,
   type TelemetryGroup,
   type TelemetrySettings,
+  useOssTelemetryConsent,
   useTelemetrySettings,
+  useUpdateOssTelemetryConsent,
   useUpdateTelemetrySettings,
 } from "@/app/(dashboard)/hooks/telemetry/useTelemetrySettings";
 import { GROUP_COPY, PROXY_GROUPS, UI_GROUPS, relativeDepths, toggleGroup, type Requires } from "./telemetryGroups";
@@ -188,6 +190,35 @@ function TelemetrySwitch({
   );
 }
 
+function OssTelemetrySection() {
+  const { t } = useTranslation();
+  const { data: consent } = useOssTelemetryConsent();
+  const update = useUpdateOssTelemetryConsent();
+  if (!consent) return null;
+  return (
+    <section className="space-y-2 rounded-md border border-border/60 p-4">
+      <div className="flex items-center justify-between gap-4">
+        <div className="space-y-1">
+          <h3 className="font-medium">{t("telemetry.oss.title")}</h3>
+          <p className="text-xs text-muted-foreground">{t("telemetry.oss.description")}</p>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <Switch
+            aria-label={t("telemetry.oss.switchLabel")}
+            checked={consent.enabled}
+            disabled={!consent.editable || update.isPending}
+            onCheckedChange={(next) => update.mutate(Boolean(next))}
+          />
+          <span aria-hidden>{consent.enabled ? t("telemetry.switch.on") : t("telemetry.switch.off")}</span>
+        </div>
+      </div>
+      {consent.locked_by_environment && (
+        <p className="text-xs text-muted-foreground">{t("telemetry.oss.lockedByEnvironment")}</p>
+      )}
+    </section>
+  );
+}
+
 function ReportPreview({ settings }: { settings: TelemetrySettings }) {
   const { t } = useTranslation();
   return (
@@ -254,6 +285,7 @@ export default function TelemetrySettingsPage() {
         </p>
         <p className="text-xs text-muted-foreground">{t("telemetry.howSent.offByDefault")}</p>
       </section>
+      <OssTelemetrySection />
       <ReportPreview settings={settings} />
       <TelemetryEnterpriseDialog
         open={enableDialogOpen}

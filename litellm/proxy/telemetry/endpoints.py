@@ -8,9 +8,10 @@ from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import CommonProxyErrors, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.route_metadata import RouteCategory, route_category
+from litellm.proxy.telemetry.oss_runtime import OssTelemetryRuntime
 from litellm.proxy.telemetry.runtime import StoredChoice, TelemetryRuntime
 from litellm.proxy.telemetry.settings import FLUSH_INTERVAL_SECONDS, TelemetryDestination
-from litellm.proxy.telemetry.store import StoredReport, TelemetryStore, store_read_errors
+from litellm.proxy.telemetry.store import Database, StoredReport, TelemetryStore, store_read_errors
 from litellm.telemetry.consent import OFF, REQUIRES, TelemetryConsent, parse_consent
 from litellm.telemetry.records import TelemetryGroup, UIAction, UIEvent
 from litellm.telemetry.report import report_to_json
@@ -280,3 +281,78 @@ async def ui_events_enabled(
     consent: Annotated[TelemetryConsent, Depends(telemetry_consent)],
 ) -> UIEventsEnabledResponse:
     return UIEventsEnabledResponse(enabled=consent.allows(TelemetryGroup.PAGE_NAVIGATION))
+
+
+class OssTelemetryConsentResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    enabled: bool
+    stored_consent: bool | None
+    editable: bool
+    locked_by_environment: bool
+
+
+class OssTelemetryConsentUpdate(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    enabled: bool
+
+
+def oss_telemetry_runtime_dependency() -> OssTelemetryRuntime:
+    from litellm.proxy.proxy_server import oss_telemetry_runtime
+
+    return oss_telemetry_runtime
+
+
+def _oss_telemetry_db() -> Database | None:
+    from litellm.proxy.proxy_server import prisma_client
+
+    if prisma_client is None:
+        return None
+    return prisma_client.writer_db  # pyright: ignore[reportReturnType]  # PrismaWrapper forwards raw queries via __getattr__
+
+
+@router.get("/telemetry/oss", tags=["Telemetry"], response_model=OssTelemetryConsentResponse)
+async def get_oss_telemetry_consent(
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    runtime: Annotated[OssTelemetryRuntime, Depends(oss_telemetry_runtime_dependency)],
+) -> OssTelemetryConsentResponse:
+    if user_api_key_dict.user_role not in (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY):
+        raise HTTPException(status_code=403, detail="Only proxy admin roles can view OSS telemetry settings")
+    db: Final = _oss_telemetry_db()
+    effective, stored, locked = await runtime.consent_status(database=db)
+    editable: Final = user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN and db is not None and not locked
+    return OssTelemetryConsentResponse(
+        enabled=effective,
+        stored_consent=stored,
+        editable=editable,
+        locked_by_environment=locked,
+    )
+
+
+@router.put("/telemetry/oss", tags=["Telemetry"], response_model=OssTelemetryConsentResponse)
+async def update_oss_telemetry_consent(
+    update: OssTelemetryConsentUpdate,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    runtime: Annotated[OssTelemetryRuntime, Depends(oss_telemetry_runtime_dependency)],
+) -> OssTelemetryConsentResponse:
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(status_code=403, detail="Only the proxy admin can change OSS telemetry settings")
+    db: Final = _oss_telemetry_db()
+    if db is None:
+        raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
+    _, _, locked = await runtime.consent_status(database=db)
+    if locked:
+        raise HTTPException(status_code=409, detail="OSS telemetry is locked by environment or license configuration")
+    try:
+        await runtime.set_consent(update.enabled, database=db)
+    except store_read_errors() as e:
+        verbose_proxy_logger.warning("oss_telemetry: could not save consent: %s", e)
+        raise HTTPException(status_code=503, detail=_STORE_UNAVAILABLE) from e
+    effective, stored, is_locked = await runtime.consent_status(database=db)
+    return OssTelemetryConsentResponse(
+        enabled=effective,
+        stored_consent=stored,
+        editable=not is_locked,
+        locked_by_environment=is_locked,
+    )

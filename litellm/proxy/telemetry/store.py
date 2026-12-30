@@ -18,6 +18,7 @@ from litellm.telemetry.sink import ExportOutcome
 INSTANCE_ID_PARAM: Final = "telemetry_instance_id"
 HASH_SECRET_PARAM: Final = "telemetry_deployment_hash_secret"
 SETTINGS_PARAM: Final = "telemetry_settings"
+OSS_TELEMETRY_CONSENT_PARAM: Final = "oss_telemetry_consent"
 
 
 class Database(Protocol):
@@ -59,7 +60,20 @@ class _SettingsRow(BaseModel):
     param_value: _StoredGroups
 
 
+class _StoredOssConsent(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    enabled: bool
+
+
+class _OssConsentRow(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    param_value: _StoredOssConsent
+
+
 _SETTINGS_ROWS: Final = TypeAdapter(tuple[_SettingsRow, ...])
+_OSS_CONSENT_ROWS: Final = TypeAdapter(tuple[_OssConsentRow, ...])
 _VALUE_ROWS: Final = TypeAdapter(tuple[_ValueRow, ...])
 _REPORT_ROWS: Final = TypeAdapter(tuple[StoredReport, ...])
 
@@ -114,6 +128,25 @@ class TelemetryStore:
                     "destination": destination.value if destination is not None else None,
                 }
             ),
+        )
+
+    async def oss_telemetry_consent(self) -> bool | None:
+        rows: Final = _OSS_CONSENT_ROWS.validate_python(
+            await self._db.query_raw(
+                """SELECT param_value FROM "LiteLLM_Config" WHERE param_name = $1""",
+                OSS_TELEMETRY_CONSENT_PARAM,
+            )
+        )
+        if not rows:
+            return None
+        return rows[0].param_value.enabled
+
+    async def save_oss_telemetry_consent(self, enabled: bool) -> None:
+        await self._db.execute_raw(
+            """INSERT INTO "LiteLLM_Config" (param_name, param_value) VALUES ($1, $2::jsonb)
+            ON CONFLICT (param_name) DO UPDATE SET param_value = EXCLUDED.param_value""",
+            OSS_TELEMETRY_CONSENT_PARAM,
+            json.dumps({"enabled": enabled}),
         )
 
     async def save(self, report_id: str, report: Report) -> None:
