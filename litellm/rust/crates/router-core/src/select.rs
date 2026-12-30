@@ -786,7 +786,13 @@ impl<H: RouterHost> Call<'_, H> {
 
         // A deployment under probe is skipped here, past the filters, so a request only it can
         // serve still reaches it.
-        let explicit_order = inputs.target_order.or(request_order);
+        let order_without_held = inputs.target_order.or(request_order).or_else(|| {
+            healthy
+                .iter()
+                .filter(|d| !is_held(d))
+                .filter_map(|d| d.order())
+                .min()
+        });
         let has_other = healthy.iter().any(|d| {
             !is_held(d)
                 && !request.excluded_ids.contains(&d.id)
@@ -794,7 +800,7 @@ impl<H: RouterHost> Call<'_, H> {
                 && !inputs.refused_ids.contains(&d.id)
                 && !inputs.skipped_ids.contains(&d.id)
                 && !request.retry_skipped_ids.contains(&d.id)
-                && explicit_order.is_none_or(|order| d.order() == Some(order))
+                && order_without_held.is_none_or(|order| d.order() == Some(order))
                 && (request.pass_through != Some(PassThrough::Healthy) || uses_pass_through(d))
         });
         if has_other && !inputs.keep_probed {

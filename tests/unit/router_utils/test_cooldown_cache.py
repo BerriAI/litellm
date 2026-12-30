@@ -256,18 +256,30 @@ async def test_a_first_choice_deployment_under_probe_gives_way_to_the_second_cho
     assert sorted(await _burst(router, 5)) == ["bad", "good", "good", "good", "good"]
 
 
+@pytest.mark.parametrize(
+    "second_choices", ((), (("later", "openai/m-small", "litellm.ContextWindowExceededError", 0.05, 1, 2),))
+)
 @pytest.mark.asyncio
-async def test_a_prompt_the_peer_refuses_reaches_the_deployment_under_probe() -> None:
+async def test_a_prompt_the_peer_refuses_reaches_the_deployment_under_probe(
+    second_choices: tuple[tuple[str, str, str, float, int, int], ...],
+) -> None:
     router: Final = Router(
         model_list=[
             {
                 "model_name": "g",
-                "litellm_params": {"model": model, "mock_response": reply, "mock_delay": delay, "weight": weight},
+                "litellm_params": {
+                    "model": model,
+                    "mock_response": reply,
+                    "mock_delay": delay,
+                    "weight": weight,
+                    "order": order,
+                },
                 "model_info": {"id": name},
             }
-            for name, model, reply, delay, weight in (
-                ("bad", "openai/m", "bad", 1.0, 999),
-                ("good", "openai/m-small", "litellm.ContextWindowExceededError", 0.05, 1),
+            for name, model, reply, delay, weight, order in (
+                ("bad", "openai/m", "bad", 1.0, 999, 1),
+                ("good", "openai/m-small", "litellm.ContextWindowExceededError", 0.05, 1, 1),
+                *second_choices,
             )
         ],
         num_retries=1,
@@ -355,9 +367,7 @@ class _LeaseRecorder(RouterCooldownStore):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("cooldown_time", "lease"), ((5.0, 60.0), (300.0, 300.0), (7 * 24 * 60 * 60.0, 600.0)))
-async def test_a_probe_claims_lease_follows_the_cooldown_up_to_ten_minutes(
-    cooldown_time: float, lease: float
-) -> None:
+async def test_a_probe_claims_lease_follows_the_cooldown_up_to_ten_minutes(cooldown_time: float, lease: float) -> None:
     store: Final = _LeaseRecorder(connect(None).router_cooldowns())
     now: Final = time.time()
     cache: Final = CooldownCache(store, cooldown_time, clock=lambda: now - cooldown_time)
