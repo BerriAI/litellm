@@ -81,13 +81,16 @@ def _json_object_caller_instructions(request: object, base_instructions: str) ->
             "text": {"format": {"type": "json_object"}},
             "instructions": str() as instructions,
         } if instructions.startswith(base_instructions):
-            return instructions.removeprefix(base_instructions).strip() or None
+            caller_text: Final = instructions.removeprefix(base_instructions).removeprefix("\n\n")
+            return caller_text if caller_text.strip() else None
         case _:
             return None
 
 
 def _input_items(request_input: object) -> tuple[object, ...] | None:
     match request_input:
+        case str() if request_input:
+            return ({"role": "user", "content": request_input},)
         case list() | tuple() if request_input:
             return tuple(_OBJECT_LIST.validate_python(request_input))
         case _:
