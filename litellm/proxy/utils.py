@@ -1761,7 +1761,7 @@ def _timed_out_earlier_records(
     return tuple(record for identity, record in by_identity.items() if identity != final_identity)
 
 
-_PROVIDERS_UNBILLED_FOR_A_STREAM_CLOSED_BEFORE_OUTPUT: Final = frozenset({"openai"})
+_PROVIDERS_BILLING_A_STREAM_CLOSED_BEFORE_OUTPUT: Final = frozenset({"anthropic"})
 
 
 def _record_provider(model_call_details: Mapping[str, object], record: Mapping[str, object]) -> str | None:
@@ -1778,11 +1778,11 @@ def _record_provider(model_call_details: Mapping[str, object], record: Mapping[s
 
 def _record_is_billed_timeout(record: Mapping[str, object], provider: str | None) -> bool:
     """A ``stream_ttft_timeout`` expiry is the router closing a stream before its first output, which
-    OpenAI does not bill while Anthropic bills the prompt and the tokens generated so far."""
+    Anthropic bills (the prompt and the tokens generated so far) while OpenAI and Bedrock bill nothing."""
     if record.get("exception_type") != litellm.Timeout.__name__:
         return False
     if record.get("stream_ttft_expired") is True:
-        return provider not in _PROVIDERS_UNBILLED_FOR_A_STREAM_CLOSED_BEFORE_OUTPUT
+        return provider in _PROVIDERS_BILLING_A_STREAM_CLOSED_BEFORE_OUTPUT
     return record.get("exception_cause_type", httpx.ReadTimeout.__name__) == httpx.ReadTimeout.__name__
 
 

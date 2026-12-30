@@ -4625,6 +4625,7 @@ def test_an_earlier_connect_timeout_is_not_billed_while_a_read_timeout_is(
     ("provider", "expected_attempts"),
     (
         pytest.param("openai", 0, id="openai-does-not-bill-a-stream-closed-before-output"),
+        pytest.param("bedrock", 0, id="bedrock-does-not-bill-a-stream-closed-before-output"),
         pytest.param("anthropic", 1, id="anthropic-bills-a-stream-closed-before-output"),
     ),
 )
@@ -4684,26 +4685,32 @@ def test_an_earlier_stream_ttft_timeout_expiry_is_billed_only_where_the_provider
         assert attempts[0].response_cost == pytest.approx(24 * 0.25)
 
 
-def test_an_earlier_ttft_expiry_keeps_its_own_provider_after_a_fallback_to_another_model() -> None:
+def test_an_earlier_ttft_expiry_keeps_its_own_provider_after_a_fallback_to_another_model(monkeypatch) -> None:
     from litellm.exceptions import MidStreamFallbackError
     from litellm.proxy.utils import _billed_earlier_attempts
     from litellm.router_rust.invoke.walk import log_retry_into
 
-    unlisted_model: Final = "unlisted-openai-compatible-model"
+    unlisted_model: Final = "unlisted-anthropic-compatible-model"
+    deployment_id: Final = "dep-unlisted-anthropic"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        deployment_id,
+        {"litellm_provider": "anthropic", "mode": "chat", "input_cost_per_token": 0.25, "output_cost_per_token": 1.0},
+    )
     expiry: Final = litellm.Timeout(
-        message="No model output within stream_ttft_timeout=1.0s", model=unlisted_model, llm_provider="openai"
+        message="No model output within stream_ttft_timeout=1.0s", model=unlisted_model, llm_provider="anthropic"
     )
     expiry.stream_ttft_expired = True  # pyright: ignore[reportAttributeAccessIssue]  # the router's own expiry marker
     retry_kwargs: dict[str, object] = {
         "model": "primary",
-        "metadata": {"model_info": {"id": "dep-unlisted-openai"}, "attempted_retries": 0, "deployment": unlisted_model},
+        "metadata": {"model_info": {"id": deployment_id}, "attempted_retries": 0, "deployment": unlisted_model},
     }
     log_retry_into(
         retry_kwargs,
         MidStreamFallbackError(
             message=str(expiry),
             model=unlisted_model,
-            llm_provider="openai",
+            llm_provider="anthropic",
             original_exception=expiry,
             is_pre_first_chunk=True,
         ),
@@ -4714,20 +4721,21 @@ def test_an_earlier_ttft_expiry_keeps_its_own_provider_after_a_fallback_to_anoth
     (record,) = metadata["previous_models"]
 
     attempts = _billed_earlier_attempts(
-        model_call_details={"model": "claude-haiku-4-5", "custom_llm_provider": "anthropic"},
+        model_call_details={"model": FAILURE_USAGE_MODEL, "custom_llm_provider": "openai"},
         litellm_params={
             "metadata": {
                 "attempted_retries": 0,
-                "model_info": {"id": "dep-anthropic-fallback"},
+                "model_info": {"id": "dep-openai-fallback"},
                 "previous_models": (record,),
             }
         },
         estimated_usage=litellm.Usage(prompt_tokens=24, completion_tokens=0, total_tokens=24),
         base_model=None,
-        deployment_id="dep-anthropic-fallback",
+        deployment_id="dep-openai-fallback",
     )
 
-    assert attempts == ()
+    assert [(a.attempted_retries, a.deployment_id) for a in attempts] == [(0, deployment_id)]
+    assert attempts[0].response_cost == pytest.approx(24 * 0.25)
 
 
 def _failed_fallback_metadata() -> dict[str, object]:  # mutable-ok: the router's metadata dict
