@@ -237,7 +237,8 @@ class CompressionInterceptionLogger(CustomLogger):
             )
         )
         # TODO(#61439): compress GitHub Copilot like every other route once a Copilot login that can call Claude on
-        # /v1/messages gives live proof there. Until then its requests are compressed exactly as before that change.
+        # /v1/messages gives live proof there. Until then its requests are compressed exactly as before that change,
+        # with the last user message taken as the request even when it holds only tool results.
         context_window: Final = _context_window(catalog_model, model_info)
         reads_back: Final = not _is_github_copilot(model, kwargs)
         left_whole_until_overflow: Final = reads_back and (
@@ -261,6 +262,7 @@ class CompressionInterceptionLogger(CustomLogger):
                 thinking_block_binding=thinking_block_binding if isinstance(thinking_block_binding, bool) else None,
                 stub_attachments_past_tokens=int(context_window * _COUNTED_SHARE_OF_CONTEXT_WINDOW),
                 drops_left_out_tool_exchanges=drops_left_out_tool_exchanges,
+                reads_request_past_tool_results=reads_back,
             )
 
         # The local count never reads above the provider's, so a request it puts past the window is one the provider

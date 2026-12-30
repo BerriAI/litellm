@@ -913,6 +913,7 @@ def compress(
     thinking_block_binding: bool | None = None,
     stub_attachments_past_tokens: int | None = None,
     drops_left_out_tool_exchanges: bool = False,
+    reads_request_past_tool_results: bool = True,
 ) -> CompressedResult:
     """
     Compress a list of messages by replacing low-relevance content with stubs.
@@ -959,6 +960,10 @@ def compress(
             left-out tool calls, for a route with no live proof of the newer behavior. A
             left-out tool exchange is dropped whole, attachments and server tool turns get
             no special handling, and a result that saves nothing is still returned.
+        reads_request_past_tool_results: Take the newest text the user typed as the request,
+            ranking history against it and keeping it whole while tool results follow it. A
+            route with no live proof of that passes False, so history is ranked against the
+            last user message and only that message is kept whole, as before.
 
     Returns:
         A ``CompressedResult`` dict containing compressed messages, token
@@ -1017,6 +1022,7 @@ def compress(
                 base_model=base_model,
                 stub_attachments_past_tokens=stub_attachments_past_tokens,
                 drops_left_out_tool_exchanges=drops_left_out_tool_exchanges,
+                reads_request_past_tool_results=reads_request_past_tool_results,
             )
 
         return _compress_around_replayed_thinking(
@@ -1031,7 +1037,7 @@ def compress(
         )
 
     # Extract query for relevance scoring
-    request_index: Final = _request_index(original_messages)
+    request_index: Final = _request_index(original_messages) if reads_request_past_tool_results else None
     query: Final = _ranking_query(original_messages, request_index)
 
     # Score each message
