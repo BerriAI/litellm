@@ -390,9 +390,8 @@ def _status_code_for_error_fields(error_type: str | None, error_code: str | None
 
 
 def _status_code_for_error_event(message: str, error_type: str | None, error_code: str | None) -> int:
-    if is_request_body_size_error_message(message):
-        return 413
-    return _status_code_for_error_fields(error_type, error_code)
+    status_code: Final = _status_code_for_error_fields(error_type, error_code)
+    return 413 if status_code == 400 and is_request_body_size_error_message(message) else status_code
 
 
 def stream_error_status_and_message(error_obj: object) -> tuple[int, str]:
@@ -467,7 +466,7 @@ def _mid_stream_fallback_eligible(mapped_exception: Exception) -> bool:
     if isinstance(mapped_exception, litellm.ContentPolicyViolationError):
         return True
     status_code: Final = getattr(mapped_exception, "status_code", None)
-    return not isinstance(status_code, int) or status_code >= 500 or status_code == 429
+    return not isinstance(status_code, int) or status_code >= 500 or status_code in (413, 429)
 
 
 PRE_OUTPUT_LIFECYCLE_EVENT_TYPES: Final = frozenset({"response.created", "response.in_progress", "response.queued"})

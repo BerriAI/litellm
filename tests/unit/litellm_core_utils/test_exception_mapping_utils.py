@@ -1053,6 +1053,32 @@ def test_http_400_with_body_size_wording_and_context_length_code_still_maps_to_c
         )
 
 
+def test_openai_like_provider_413_body_size_error_with_context_length_code_is_not_context_window() -> None:
+    with pytest.raises(openai.APIError) as excinfo:
+        exception_type(
+            model="databricks-meta-llama",
+            original_exception=_openai_style_error(413, _OPENCODE_GO_BODY_SIZE_ERROR),
+            custom_llm_provider="databricks",
+        )
+
+    assert not isinstance(excinfo.value, litellm.ContextWindowExceededError)
+    assert excinfo.value.status_code == 413
+
+
+def test_http_413_page_without_a_context_length_code_stays_an_api_error() -> None:
+    """A proxy's own 413 page never read as a context window error, so its class must not change either."""
+    page: Final = "<html><head><title>413 Request Entity Too Large</title></head><body>nginx</body></html>"
+    with pytest.raises(openai.APIError) as excinfo:
+        exception_type(
+            model="deepseek-v4.1-flash",
+            original_exception=_openai_style_error(413, page),
+            custom_llm_provider="openai",
+        )
+
+    assert type(excinfo.value) is litellm.APIError
+    assert excinfo.value.status_code == 413
+
+
 def test_openai_compatible_400_with_bare_429_in_body_maps_to_bad_request():
     """A provider 400 whose echoed body contains a 429 must stay a 400.
 

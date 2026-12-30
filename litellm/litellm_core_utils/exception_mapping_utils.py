@@ -476,6 +476,7 @@ _REQUEST_BODY_SIZE_ERROR_MARKERS: Final = (
     "request body too large",
     "request entity too large",
     "payload too large",
+    "content too large",
 )
 
 
@@ -573,9 +574,16 @@ def _map_openai_exception(
             response=response,
             body=body,
         )
-    elif ExceptionCheckers.is_error_str_context_window_exceeded(error_str) and not _is_http_413_request_body_size_error(
-        original_exception, error_str
-    ):
+    elif ExceptionCheckers.is_error_str_context_window_exceeded(error_str):
+        if _is_http_413_request_body_size_error(original_exception, error_str):
+            raise BadRequestError(
+                message=f"{exception_provider} - {message}",
+                llm_provider=custom_llm_provider,
+                model=model,
+                response=response,
+                litellm_debug_info=extra_information,
+                body=body,
+            )
         raise ContextWindowExceededError(
             message=f"ContextWindowExceededError: {exception_provider} - {message}",
             llm_provider=custom_llm_provider,
@@ -734,7 +742,7 @@ def _map_openai_exception(
             response=_upstream_reply(response, 500),
         )
     elif hasattr(original_exception, "status_code"):
-        if original_exception.status_code == 400 or _is_http_413_request_body_size_error(original_exception, error_str):
+        if original_exception.status_code == 400:
             raise BadRequestError(
                 message=f"{exception_provider} - {message}",
                 llm_provider=custom_llm_provider,

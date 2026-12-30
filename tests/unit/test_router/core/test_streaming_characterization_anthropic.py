@@ -192,22 +192,40 @@ async def test_an_error_frame_after_content_is_forwarded_without_fallback(
     assert host.deployments_called() == ["a"]
 
 
-@pytest.mark.parametrize(
-    "error_type,message",
-    (
-        ("invalid_request_error", "bad request"),
-        ("request_too_large", "Request bodies must be at most 64 MiB."),
-    ),
-)
 async def test_a_non_retriable_error_frame_is_forwarded_even_with_a_fallback(
-    make_core: MakeCore, host: ScriptedHost, error_type: str, message: str
+    make_core: MakeCore, host: ScriptedHost
 ) -> None:
-    frame = error_frame(error_type, message)
+    frame = error_frame("invalid_request_error", "bad request")
     host.answer("openai/a", anthropic_stream(MESSAGE_START, frame))
+    host.answer("openai/b", fallback_ok())
+    core = make_core(model_list=GROUPS_AB, fallbacks=[{"a": ["b"]}], num_retries=0)
+    frames = await collect_bytes(await open_stream(core))
+    assert frames == [MESSAGE_START, frame]
+    assert host.deployments_called() == ["a"]
+
+
+REQUEST_TOO_LARGE_FRAME: Final = error_frame("request_too_large", "Request bodies must be at most 64 MiB.")
+
+
+async def test_a_request_too_large_frame_goes_to_the_fallback_without_a_retry(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, REQUEST_TOO_LARGE_FRAME))
     host.answer("openai/b", fallback_ok())
     core = make_core(model_list=GROUPS_AB, fallbacks=[{"a": ["b"]}], num_retries=2)
     frames = await collect_bytes(await open_stream(core))
-    assert frames == [MESSAGE_START, frame]
+    assert frames == [MESSAGE_START, text_delta("B"), MESSAGE_STOP]
+    assert host.deployments_called() == ["a", "b"]
+
+
+async def test_a_request_too_large_frame_is_forwarded_when_only_context_window_fallbacks_are_set(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, REQUEST_TOO_LARGE_FRAME))
+    host.answer("openai/b", fallback_ok())
+    core = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], num_retries=2)
+    frames = await collect_bytes(await open_stream(core))
+    assert frames == [MESSAGE_START, REQUEST_TOO_LARGE_FRAME]
     assert host.deployments_called() == ["a"]
 
 
