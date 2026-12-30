@@ -3026,6 +3026,7 @@ def test_is_model_cost_zero_judges_an_alias_chain_by_the_deployment_its_entry_ro
         ("/v1/embeddings", "perplexity/pplx-embed-v1-0.6b", True),
         ("/v1/audio/transcriptions", "litellm_proxy/transcribe-real", True),
         ("/v1/audio/speech", "edenai/tts-real", True),
+        ("/v1/chat/completions", "vercel_ai_gateway/openai/gpt-real", True),
     ],
 )
 @pytest.mark.asyncio
