@@ -8081,16 +8081,10 @@ def aggregated_date_range_error(start_date: str | None, end_date: str | None) ->
     return None
 
 
-_TEAM_ROLLUP_SQL: Final = f"""
-        SUM(spend)::float AS spend,
-        SUM(prompt_tokens)::bigint AS prompt_tokens,
-        SUM(completion_tokens)::bigint AS completion_tokens,
-        SUM(api_requests)::bigint AS api_requests,
-        SUM(successful_requests)::bigint AS successful_requests,
-        SUM(failed_requests)::bigint AS failed_requests,
-        BOOL_OR(
-            sole_user_id IS NULL AND (api_requests > 0 OR prompt_tokens > 0 OR completion_tokens > 0 OR spend > 0)
-        ) AS from_old_release
+_FROM_AN_OLD_RELEASE_SQL: Final = """
+    sole_user_id IS NULL AND (api_requests > 0 OR prompt_tokens > 0 OR completion_tokens > 0 OR spend > 0)
+"""
+_TEAM_DAILY_ROWS_SQL: Final = f"""
     FROM "LiteLLM_DailyTeamSpend"
     WHERE team_id = ANY($1::text[]) AND date >= $2 AND date <= $3 AND api_key <> '{PTU_SENTINEL_API_KEY}'
 """
@@ -8099,38 +8093,105 @@ _TEAM_USER_SPEND_SQL: Final = f"""
         team_id,
         COALESCE(sole_user_id, '') AS user_id,
         CASE WHEN COALESCE(sole_user_id, '') = '' THEN api_key ELSE '' END AS api_key,
-        {_TEAM_ROLLUP_SQL}
+        SUM(spend)::float AS spend,
+        SUM(prompt_tokens)::bigint AS prompt_tokens,
+        SUM(completion_tokens)::bigint AS completion_tokens,
+        SUM(api_requests)::bigint AS api_requests,
+        SUM(successful_requests)::bigint AS successful_requests,
+        SUM(failed_requests)::bigint AS failed_requests,
+        MIN(date) FILTER (WHERE {_FROM_AN_OLD_RELEASE_SQL}) AS first_old_day,
+        MAX(date) FILTER (WHERE {_FROM_AN_OLD_RELEASE_SQL}) AS last_old_day
+    {_TEAM_DAILY_ROWS_SQL}
     GROUP BY 1, 2, 3
 """
-_TEAM_USER_SPEND_BY_DAY_SQL: Final = f"""
-    SELECT team_id, COALESCE(sole_user_id, '') AS user_id, api_key, date, {_TEAM_ROLLUP_SQL}
-    GROUP BY 1, 2, 3, 4
-"""
-OLD_DAYS_READ_TIMEOUT: Final = timedelta(seconds=5)
-_KEYED: Final = "= ANY($2::text[])"
-_KEYLESS: Final = "= ''"
+OLD_DAYS_READ_TIMEOUT: Final = timedelta(seconds=10)
+_COUNTERS: Final = (
+    "spend",
+    "prompt_tokens",
+    "completion_tokens",
+    "api_requests",
+    "successful_requests",
+    "failed_requests",
+)
 
 
-def _logged_usage_by_day_sql(first: date, last: date, api_key: str) -> str:
-    """Dates and the empty key are no parameters, since the plan Postgres caches without them skips the key index."""
+def _each_counter(expression: str, name: str = "{0}") -> str:
+    return ", ".join(f"{expression.format(counter)} AS {name.format(counter)}" for counter in _COUNTERS)
+
+
+def _team_user_spend_with_logs_sql(first: date, last: date, daily_keys: str, logged_keys: str) -> str:
+    """
+    The rows of _TEAM_USER_SPEND_SQL, where the logs name the users of each day and key an old release wrote to. When
+    logs are missing, a user has the logged or the stored counters, whichever hold more requests. What the daily rows
+    hold beyond that stays with the key.
+
+    Dates and the empty key are no parameters, since the plan Postgres caches without them skips the key index.
+    """
     return f"""
+    WITH usage AS (
         SELECT
-            team_id,
-            COALESCE("user", '') AS user_id,
-            api_key,
-            to_char("startTime", 'YYYY-MM-DD') AS date,
-            SUM(spend)::float AS spend,
-            SUM(prompt_tokens)::bigint AS prompt_tokens,
-            SUM(completion_tokens)::bigint AS completion_tokens,
-            COUNT(*)::bigint AS api_requests,
-            COUNT(*) FILTER (WHERE status IS DISTINCT FROM 'failure')::bigint AS successful_requests,
-            COUNT(*) FILTER (WHERE status = 'failure')::bigint AS failed_requests
-        FROM "LiteLLM_SpendLogs"
-        WHERE team_id = ANY($1::text[])
-            AND "startTime" >= '{first.isoformat()}'::timestamp
-            AND "startTime" < '{last.isoformat()}'::timestamp + INTERVAL '1 day'
-            AND api_key {api_key}
+            team_id, date, api_key, user_id,
+            BOOL_OR(NOT is_log) AS is_stored,
+            BOOL_OR(BOOL_OR(from_old_release)) OVER key_and_day AS from_logs,
+            SUM(SUM(api_requests) FILTER (WHERE is_log)) OVER key_and_day
+                >= SUM(SUM(api_requests) FILTER (WHERE NOT is_log)) OVER key_and_day AS all_logged,
+            {_each_counter("COALESCE(SUM({0}::float) FILTER (WHERE NOT is_log), 0)")},
+            {_each_counter("COALESCE(SUM({0}::float) FILTER (WHERE is_log), 0)", "logged_{0}")}
+        FROM (
+            SELECT
+                team_id, date, api_key, COALESCE(sole_user_id, '') AS user_id,
+                {_FROM_AN_OLD_RELEASE_SQL} AS from_old_release, FALSE AS is_log, {", ".join(_COUNTERS)}
+            {_TEAM_DAILY_ROWS_SQL} AND {daily_keys}
+            UNION ALL
+            SELECT
+                team_id, to_char("startTime", 'YYYY-MM-DD'), api_key, COALESCE("user", ''), FALSE, TRUE,
+                SUM(spend), SUM(prompt_tokens), SUM(completion_tokens), COUNT(*),
+                COUNT(*) FILTER (WHERE status IS DISTINCT FROM 'failure'), COUNT(*) FILTER (WHERE status = 'failure')
+            FROM "LiteLLM_SpendLogs"
+            WHERE team_id = ANY($1::text[])
+                AND "startTime" >= '{first.isoformat()}'::timestamp
+                AND "startTime" < '{last.isoformat()}'::timestamp + INTERVAL '1 day'
+                AND api_key {logged_keys}
+            GROUP BY 1, 2, 3, 4
+        ) AS daily_and_logged
         GROUP BY 1, 2, 3, 4
+        WINDOW key_and_day AS (PARTITION BY team_id, date, api_key)
+    ), chosen AS (
+        SELECT *, from_logs AND (user_id = '' OR all_logged OR logged_api_requests > api_requests) AS use_logs
+        FROM usage
+    ), named AS (
+        SELECT *, {_each_counter("CASE WHEN use_logs THEN logged_{0} ELSE {0} END", "named_{0}")}
+        FROM chosen
+    ), left_over AS (
+        SELECT team_id, api_key, {_each_counter("GREATEST(SUM({0}) - SUM(named_{0}), 0)")}
+        FROM named
+        WHERE from_logs
+        GROUP BY team_id, api_key, date
+    )
+    SELECT
+        team_id, user_id, api_key,
+        SUM(spend)::float AS spend,
+        SUM(prompt_tokens)::bigint AS prompt_tokens,
+        SUM(completion_tokens)::bigint AS completion_tokens,
+        SUM(api_requests)::bigint AS api_requests,
+        SUM(successful_requests)::bigint AS successful_requests,
+        SUM(failed_requests)::bigint AS failed_requests
+    FROM (
+        SELECT
+            team_id, user_id, CASE WHEN user_id = '' AND NOT from_logs THEN api_key ELSE '' END AS api_key,
+            named_spend AS spend, named_prompt_tokens AS prompt_tokens, named_completion_tokens AS completion_tokens,
+            named_api_requests AS api_requests, named_successful_requests AS successful_requests,
+            named_failed_requests AS failed_requests
+        FROM named
+        WHERE CASE WHEN use_logs THEN logged_api_requests > 0 ELSE is_stored END
+        UNION ALL
+        SELECT
+            team_id, '', api_key, spend, prompt_tokens, completion_tokens, api_requests,
+            api_requests - LEAST(failed_requests, api_requests), LEAST(failed_requests, api_requests)
+        FROM left_over
+        WHERE spend > 0.000001 OR prompt_tokens > 0 OR completion_tokens > 0 OR api_requests > 0
+    ) AS spend_of_users
+    GROUP BY 1, 2, 3
     """
 
 
@@ -8147,136 +8208,46 @@ class _TeamUserSpendDbRow(TypedDict):
 
 
 class _TeamRollupDbRow(_TeamUserSpendDbRow):
-    from_old_release: ReadOnly[bool]
+    first_old_day: ReadOnly[date | None]
+    last_old_day: ReadOnly[date | None]
 
 
-class _LoggedDayDbRow(_TeamUserSpendDbRow):
-    date: ReadOnly[str]
-
-
-class _TeamDayDbRow(_TeamRollupDbRow):
-    date: ReadOnly[str]
-
-
-_TEAM_USER_SPEND_ROWS: Final = TypeAdapter(tuple[_TeamRollupDbRow, ...])
-_TEAM_DAY_ROWS: Final = TypeAdapter(tuple[_TeamDayDbRow, ...])
-_LOGGED_DAY_ROWS: Final = TypeAdapter(tuple[_LoggedDayDbRow, ...])
-
-
-def _counters(row: _TeamUserSpendDbRow) -> tuple[float, ...]:
-    return (
-        row["spend"],
-        row["prompt_tokens"],
-        row["completion_tokens"],
-        row["api_requests"],
-        row["successful_requests"],
-        row["failed_requests"],
-    )
-
-
-def _usage_row(team_id: str, user_id: str, api_key: str, counters: Sequence[float]) -> _TeamUserSpendDbRow:
-    return {
-        "team_id": team_id,
-        "user_id": user_id,
-        "api_key": api_key,
-        "spend": counters[0],
-        "prompt_tokens": int(counters[1]),
-        "completion_tokens": int(counters[2]),
-        "api_requests": int(counters[3]),
-        "successful_requests": int(counters[4]),
-        "failed_requests": int(counters[5]),
-    }
-
-
-_NO_USAGE: Final = (0.0, 0, 0, 0, 0, 0)
-_LEAST_SPEND_SHOWN: Final = 0.000001
-
-
-def _total(usage: Iterable[Sequence[float]]) -> tuple[float, ...]:
-    return tuple(map(sum, zip(_NO_USAGE, *usage)))
-
-
-def _usage_of_a_key_on_an_old_day(
-    daily: Sequence[_TeamDayDbRow], logged: Sequence[_LoggedDayDbRow]
-) -> Iterator[_TeamUserSpendDbRow]:
-    """The logs name the users. What the daily rows hold beyond the logs stays with the user or the key they name."""
-    team_id, api_key = daily[0]["team_id"], daily[0]["api_key"]
-    held: Final = _total(map(_counters, daily))
-    stored: Final = {row["user_id"]: _counters(row) for row in daily if row["user_id"]}
-    in_logs: Final = {row["user_id"]: _counters(row) for row in logged}
-    every_request_logged: Final = _total(in_logs.values())[3] >= held[3]
-    named: Final = (
-        in_logs
-        if every_request_logged
-        else {
-            user: max(stored.get(user, _NO_USAGE), in_logs.get(user, _NO_USAGE), key=lambda usage: usage[3])
-            for user in stored.keys() | in_logs.keys()
-        }
-    )
-    yield from (_usage_row(team_id, user, "", counters) for user, counters in named.items())
-    spend, prompt_tokens, completion_tokens, requests, _, failures = (
-        max(have - shown, 0) for have, shown in zip(held, _total(named.values()))
-    )
-    if spend > _LEAST_SPEND_SHOWN or any((prompt_tokens, completion_tokens, requests)):
-        failed: Final = min(failures, requests)
-        yield _usage_row(
-            team_id, "", api_key, (spend, prompt_tokens, completion_tokens, requests, requests - failed, failed)
-        )
-
-
-def _key_and_day(row: _LoggedDayDbRow | _TeamDayDbRow) -> tuple[str, str, str]:
-    return row["team_id"], row["date"], row["api_key"]
-
-
-def spend_with_users_from_logs(
-    daily: Sequence[_TeamDayDbRow], logged: Sequence[_LoggedDayDbRow]
-) -> tuple[_TeamUserSpendDbRow, ...]:
-    daily_of: Final = {
-        key: tuple(rows) for key, rows in itertools.groupby(sorted(daily, key=_key_and_day), key=_key_and_day)
-    }
-    logged_of: Final = {
-        key: tuple(rows) for key, rows in itertools.groupby(sorted(logged, key=_key_and_day), key=_key_and_day)
-    }
-    return tuple(
-        chain.from_iterable(
-            _usage_of_a_key_on_an_old_day(rows, logged_of.get(key, ()))
-            if any(row["from_old_release"] for row in rows)
-            else rows
-            for key, rows in daily_of.items()
-        )
-    )
+_TEAM_USER_SPEND_ROWS: Final = TypeAdapter(tuple[_TeamUserSpendDbRow, ...])
+_TEAM_ROLLUP_ROWS: Final = TypeAdapter(tuple[_TeamRollupDbRow, ...])
 
 
 async def _spend_with_old_days(
     prisma_client: PrismaClient, rollup: Sequence[_TeamRollupDbRow], start_date: str, end_date: str
 ) -> tuple[_TeamUserSpendDbRow, ...] | None:
     """None when the spend logs do not answer in time."""
-    teams: Final = tuple(sorted(frozenset(row["team_id"] for row in rollup if row["from_old_release"])))
+    old: Final = tuple(row for row in rollup if row["first_old_day"] is not None)
+    teams: Final = tuple(sorted(frozenset(row["team_id"] for row in old)))
+    days: Final = tuple(filter(None, chain.from_iterable((row["first_old_day"], row["last_old_day"]) for row in old)))
+    keys: Final = tuple(sorted(frozenset(row["api_key"] for row in old if row["api_key"])))
+    has_keyless: Final = any(not row["api_key"] for row in old)
 
-    async def read(table: str, sql: str, *params: object) -> Sequence[Mapping[str, object]]:
-        async with db_span("daily_activity_query", table):
+    async def read(daily_keys: str, logged_keys: str, *params: object) -> Sequence[Mapping[str, object]]:
+        async with db_span("daily_activity_query", "LiteLLM_SpendLogs"):
             return await query_raw_within_statement_timeout(
-                prisma_client, sql, teams, *params, what="Users of older days", timeout=OLD_DAYS_READ_TIMEOUT
+                prisma_client,
+                _team_user_spend_with_logs_sql(min(days), max(days), daily_keys, logged_keys),
+                teams,
+                start_date,
+                end_date,
+                *params,
+                what="Users of older days",
+                timeout=OLD_DAYS_READ_TIMEOUT,
             )
 
     try:
-        daily: Final = _TEAM_DAY_ROWS.validate_python(
-            await read("LiteLLM_DailyTeamSpend", _TEAM_USER_SPEND_BY_DAY_SQL, start_date, end_date)
+        # One read of both would scan the whole table for the keyed usage too, since no index helps an empty key.
+        answers: Final = await asyncio.gather(
+            *((read("api_key <> ''" if has_keyless else "TRUE", "= ANY($4::text[])", keys),) if keys else ()),
+            *((read("api_key = ''" if keys else "TRUE", "= ''"),) if has_keyless else ()),
         )
-        unnamed: Final = tuple(row for row in daily if row["from_old_release"])
-        days: Final = tuple(date.fromisoformat(row["date"]) for row in unnamed)
-        keys: Final = tuple(sorted(frozenset(row["api_key"] for row in unnamed if row["api_key"])))
-        has_keyless: Final = any(not row["api_key"] for row in unnamed)
-        keyed_sql: Final = _logged_usage_by_day_sql(min(days), max(days), _KEYED)
-        keyless_sql: Final = _logged_usage_by_day_sql(min(days), max(days), _KEYLESS)
-        logged: Final = await asyncio.gather(
-            *((read("LiteLLM_SpendLogs", keyed_sql, keys),) if keys else ()),
-            *((read("LiteLLM_SpendLogs", keyless_sql),) if has_keyless else ()),
-        )
-        logged_rows: Final = _LOGGED_DAY_ROWS.validate_python(tuple(chain.from_iterable(logged)))
         return (
             *(row for row in rollup if row["team_id"] not in teams),
-            *await asyncio.to_thread(spend_with_users_from_logs, daily, logged_rows),
+            *_TEAM_USER_SPEND_ROWS.validate_python(tuple(chain.from_iterable(answers))),
         )
     except Exception as exc:  # noqa: BLE001  # no failure of this optional read may fail the card
         verbose_proxy_logger.warning("Showing older team usage under the key owners: %s", exc)
@@ -8372,19 +8343,17 @@ async def get_team_spend_by_user(
 
     own_user_only: Final = scope.api_key_filter is not None
     async with db_span("team_user_spend", "LiteLLM_DailyTeamSpend"):
-        rollup: Final = _TEAM_USER_SPEND_ROWS.validate_python(
+        rollup: Final = _TEAM_ROLLUP_ROWS.validate_python(
             await query_raw_within_statement_timeout(
                 prisma_client, _TEAM_USER_SPEND_SQL, scoped_team_ids, start_date, end_date, what="Spend per user"
             )
         )
-    has_old_days: Final = any(row["from_old_release"] for row in rollup)
+    has_old_days: Final = any(row["first_old_day"] is not None for row in rollup)
     with_old_days: Final = (
         await _spend_with_old_days(prisma_client, rollup, start_date, end_date) if has_old_days else None
     )
     spend_rows: Final = rollup if with_old_days is None else with_old_days
-    keys_without_a_user: Final = frozenset(
-        row["api_key"] for row in spend_rows if row["api_key"] and not row["user_id"]
-    )
+    keys_without_a_user: Final = frozenset(row["api_key"] for row in spend_rows if row["api_key"])
     key_metadata: Final = await daily_activity_repository(prisma_client).key_metadata(keys_without_a_user, None)
     owners: Final = {api_key: metadata.user_id or "" for api_key, metadata in key_metadata.items()}
     every_row: Final = spend_per_team_and_user(spend_rows, owners)

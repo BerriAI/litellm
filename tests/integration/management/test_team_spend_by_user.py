@@ -816,6 +816,68 @@ def test_a_key_both_releases_wrote_on_the_upgrade_day_is_split_from_its_spend_lo
     }
 
 
+@pytest.mark.parametrize(
+    "logged,shown",
+    [
+        pytest.param(
+            {"alice": (10, 0), "bob": (1, 3)},
+            {"alice": (10, 0, 10, 0.5), "bob": (4, 1, 3, 1.0), "owner": (10, 9, 1, 8.5)},
+            id="stored_rows_hold_as_many_requests",
+        ),
+        pytest.param(
+            {"alice": (9, 0), "bob": (1, 0)},
+            {"alice": (10, 0, 10, 0.5), "bob": (2, 2, 0, 0.5), "owner": (12, 8, 4, 9.0)},
+            id="stored_rows_hold_more_requests",
+        ),
+        pytest.param(
+            {"alice": (3, 8), "carol": (12, 0)},
+            {"alice": (11, 3, 8, 2.75), "bob": (2, 2, 0, 0.5), "carol": (12, 12, 0, 3.0), "owner": (0, 0, 0, 3.75)},
+            id="each_source_for_some_users",
+        ),
+    ],
+)
+def test_partly_deleted_logs_show_only_results_that_fit_together(
+    gateway: Gateway,
+    scenario: Scenario,
+    logged: Mapping[str, tuple[int, int]],
+    shown: Mapping[str, tuple[int, int, int, float]],
+) -> None:
+    team: Final = _team_with_old_usage(scenario)
+    members: Final = {name: _member(scenario, team) for name in ("owner", "alice", "bob", "carol")}
+    key: Final = members["owner"].stored_key
+    of_nobody, of_alice, of_bob = (
+        replace(
+            _daily_total(team, key, OLD_DAY, succeeded + failed, model),
+            successful_requests=succeeded,
+            failed_requests=failed,
+            spend=spend,
+        )
+        for model, succeeded, failed, spend in (("nobody", 8, 4, 9.0), ("alice", 0, 10, 0.5), ("bob", 2, 0, 0.5))
+    )
+    insert_daily_rows((of_nobody,))
+    _insert_rows_storing_a_user((of_alice,), members["alice"].user)
+    _insert_rows_storing_a_user((of_bob,), members["bob"].user)
+    for name, (succeeded, failed) in logged.items():
+        _log_requests(team, key, OLD_DAY, {members[name].user: succeeded})
+        _log_requests(team, key, OLD_DAY, {members[name].user: failed}, status="failure")
+    rows: Final = _reported(_spend_by_user(gateway, (team,), OLD_DAY, OLD_DAY))
+    assert {
+        row["user_id"]: tuple(row[name] for name in ("api_requests", "successful_requests", "failed_requests", "spend"))
+        for row in rows
+    } == {members[name].user: pytest.approx(counters) for name, counters in shown.items()}
+
+
+def test_a_rounding_difference_between_logs_and_daily_usage_shows_no_row(gateway: Gateway, scenario: Scenario) -> None:
+    team: Final = _team_with_old_usage(scenario)
+    owner: Final = _member(scenario, team)
+    user: Final = _member(scenario, team)
+    row: Final = _daily_total(team, owner.stored_key, OLD_DAY, 3)
+    insert_daily_rows((replace(row, spend=row.spend + 1e-9),))
+    _log_requests(team, owner.stored_key, OLD_DAY, {user.user: 3})
+    rows: Final = _reported(_spend_by_user(gateway, (team,), OLD_DAY, OLD_DAY))
+    assert rows == [pytest.approx(_seeded(team, user.user, user.email, 3))]
+
+
 def test_days_after_the_upgrade_keep_shared_usage_under_the_key_owner_next_to_old_days(
     gateway: Gateway, scenario: Scenario
 ) -> None:
@@ -864,14 +926,16 @@ def test_a_day_only_the_new_release_wrote_reads_the_same_in_every_range(gateway:
     first: Final = _member(scenario, team)
     second: Final = _member(scenario, team)
     insert_daily_rows((_daily_total(team, owner.stored_key, OLD_DAY, 3),))
-    _insert_rows_storing_a_user((_daily_total(team, owner.stored_key, NEW_DAY, 2),))
+    _insert_rows_storing_a_user(
+        (_daily_total(team, owner.stored_key, NEW_DAY, 2), _daily_total(team, "", NEW_DAY, 4))
+    )
     _log_requests(team, owner.stored_key, OLD_DAY, {first.user: 3})
     _log_requests(team, owner.stored_key, NEW_DAY, {first.user: 1, second.user: 1})
     alone, with_old_days = (
         _requests_per_user(_reported(_spend_by_user(gateway, (team,), start, NEW_DAY))) for start in (NEW_DAY, OLD_DAY)
     )
-    assert alone == {(team, owner.user): 2}
-    assert with_old_days == {(team, owner.user): 2, (team, first.user): 3}
+    assert alone == {(team, owner.user): 2, (team, ""): 4}
+    assert with_old_days == {(team, owner.user): 2, (team, ""): 4, (team, first.user): 3}
 
 
 @pytest.mark.shares_worker_state
@@ -915,4 +979,4 @@ def test_old_days_stay_under_the_key_owner_when_the_spend_logs_do_not_answer_in_
         pytest.approx(_seeded(team, "", None, 2)),
     ]
     assert _older_usage_by_key_owner(answer.value) is True
-    assert_enforced_within(answer.seconds, configured=OLD_DAYS_READ_TIMEOUT.total_seconds(), slack=20)
+    assert_enforced_within(answer.seconds, configured=OLD_DAYS_READ_TIMEOUT.total_seconds(), slack=10)

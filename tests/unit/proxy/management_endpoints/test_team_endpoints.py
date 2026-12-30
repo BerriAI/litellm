@@ -18344,7 +18344,8 @@ def _team_key_spend(
         "api_requests": requests,
         "successful_requests": requests - 1,
         "failed_requests": 1,
-        "from_old_release": False,
+        "first_old_day": None,
+        "last_old_day": None,
     }
 
 
@@ -18760,149 +18761,18 @@ async def test_get_team_spend_by_user_statement_timeout_returns_503(mock_db_clie
     assert "longer than 30s" in str(exc_info.value.detail)
 
 
-def _day_usage(
-    date: str, api_key: str, requests: int, user_id: str = "", team_id: str = "team-alpha", old: bool = False
-) -> dict[str, object]:
-    return {
-        **_team_key_spend(team_id, api_key, 0.25 * requests, requests),
-        "user_id": user_id,
-        "successful_requests": requests,
-        "failed_requests": 0,
-        "date": date,
-        "from_old_release": old,
-    }
-
-
-def _requests_shown(rows: Sequence[Mapping[str, object]]) -> dict[tuple[object, ...], int]:
-    keys: Final = {(row["team_id"], row["user_id"], "" if row["user_id"] else row["api_key"]) for row in rows}
-    return {
-        key: sum(
-            row["api_requests"]
-            for row in rows
-            if (row["team_id"], row["user_id"], "" if row["user_id"] else row["api_key"]) == key
-        )
-        for key in keys
-    }
-
-
-def test_spend_with_users_from_logs_splits_only_the_usage_an_old_release_wrote():
-    from litellm.proxy.management_endpoints.team_endpoints import spend_with_users_from_logs
-
-    old, upgrade, new = "2026-09-01", "2026-09-02", "2026-09-03"
-    daily = (
-        _day_usage(old, "sk-shared", 5, old=True),
-        _day_usage(old, "", 4, old=True),
-        _day_usage(upgrade, "sk-shared", 3, old=True),
-        _day_usage(upgrade, "sk-alice", 2, "alice"),
-        _day_usage(new, "sk-shared", 7),
-    )
-    logged = (
-        _day_usage(old, "sk-shared", 2, "alice"),
-        _day_usage(old, "sk-shared", 1, "bob"),
-        _day_usage(old, "", 3, "dana"),
-        _day_usage(old, "", 2),
-        _day_usage(upgrade, "sk-shared", 3, "bob"),
-        _day_usage(upgrade, "sk-alice", 9, "bob"),
-        _day_usage(new, "sk-shared", 7, "bob"),
-        _day_usage(old, "sk-of-no-daily-row", 6, "bob"),
-    )
-
-    assert _requests_shown(spend_with_users_from_logs(daily, logged)) == {
-        ("team-alpha", "alice", ""): 4,
-        ("team-alpha", "bob", ""): 4,
-        ("team-alpha", "dana", ""): 3,
-        ("team-alpha", "", ""): 2,
-        ("team-alpha", "", "sk-shared"): 9,
-    }
-
-
-@pytest.mark.parametrize(
-    "logged,shown",
-    [
-        ({"alice": 2, "bob": 4}, {"alice": 2, "bob": 4}),
-        ({"alice": 1, "bob": 2}, {"alice": 3, "bob": 2, "": 1}),
-        ({"alice": 5}, {"alice": 5, "": 1}),
-        ({"alice": 9}, {"alice": 9}),
-        ({}, {"alice": 3, "": 3}),
-    ],
-    ids=["every_log", "some_logs", "logs_of_one_user", "more_logs_than_daily_usage", "no_logs"],
-)
-def test_spend_with_users_from_logs_keeps_stored_users_and_never_shows_less_than_the_daily_usage(
-    logged: Mapping[str, int], shown: Mapping[str, int]
-):
-    from litellm.proxy.management_endpoints.team_endpoints import spend_with_users_from_logs
-
-    day = "2026-09-01"
-    daily = (_day_usage(day, "sk-shared", 3, old=True), _day_usage(day, "sk-shared", 3, "alice"))
-
-    rows = spend_with_users_from_logs(
-        daily, tuple(_day_usage(day, "sk-shared", requests, user) for user, requests in logged.items())
-    )
-
-    assert {row["user_id"]: row["api_requests"] for row in rows} == shown
-    assert sum(row["spend"] for row in rows) == 0.25 * max(6, sum(logged.values()))
-
-
-def _day_results(user_id: str, succeeded: int, failed: int, spend: float, old: bool = False) -> dict[str, object]:
-    return {
-        **_day_usage("2026-09-01", "sk-shared", succeeded + failed, user_id, old=old),
-        "successful_requests": succeeded,
-        "failed_requests": failed,
-        "spend": spend,
-    }
-
-
-@pytest.mark.parametrize(
-    "logged,shown",
-    [
-        (
-            (_day_results("alice", 10, 0, 1.0), _day_results("bob", 1, 3, 0.5)),
-            {"alice": (10, 0, 10, 0.5), "bob": (4, 1, 3, 0.5), "": (10, 9, 1, 3.0)},
-        ),
-        (
-            (_day_results("alice", 9, 0, 3.0), _day_results("bob", 1, 0, 0.75)),
-            {"alice": (10, 0, 10, 0.5), "bob": (2, 2, 0, 0.5), "": (12, 8, 4, 3.0)},
-        ),
-        (
-            (_day_results("alice", 3, 8, 0.25), _day_results("carol", 12, 0, 1.0)),
-            {"alice": (11, 3, 8, 0.25), "bob": (2, 2, 0, 0.5), "carol": (12, 12, 0, 1.0), "": (0, 0, 0, 2.25)},
-        ),
-    ],
-    ids=["stored_rows_hold_as_many_requests", "stored_rows_hold_more_requests", "each_source_for_some_users"],
-)
-def test_spend_with_users_from_logs_shows_only_results_that_fit_together(
-    logged: Sequence[Mapping[str, object]], shown: Mapping[str, tuple[int, int, int, float]]
-):
-    from litellm.proxy.management_endpoints.team_endpoints import spend_with_users_from_logs
-
-    daily = (
-        _day_results("", 8, 4, 3.0, old=True),
-        _day_results("alice", 0, 10, 0.5),
-        _day_results("bob", 2, 0, 0.5),
-    )
-
-    rows = spend_with_users_from_logs(daily, logged)
-
-    assert {
-        row["user_id"]: (row["api_requests"], row["successful_requests"], row["failed_requests"], row["spend"])
-        for row in rows
-    } == shown
-
-
-def test_spend_with_users_from_logs_shows_no_row_for_a_rounding_difference():
-    from litellm.proxy.management_endpoints.team_endpoints import spend_with_users_from_logs
-
-    day = "2026-09-01"
-    daily = {**_day_usage(day, "sk-shared", 3, old=True), "spend": 0.1 + 0.2}
-    logged = {**_day_usage(day, "sk-shared", 3, "alice"), "spend": 0.3}
-
-    assert [row["user_id"] for row in spend_with_users_from_logs((daily,), (logged,))] == ["alice"]
-
-
 def _spend_with_an_old_day() -> list[dict[str, object]]:
     return [
-        {**_team_key_spend("team-alpha", "sk-shared", 0.75, 3), "from_old_release": True},
-        {**_team_key_spend("team-alpha", "", 0.25, 1), "from_old_release": True},
+        {
+            **_team_key_spend("team-alpha", "sk-shared", 0.75, 3),
+            "first_old_day": "2026-09-01",
+            "last_old_day": "2026-09-02",
+        },
+        {
+            **_team_key_spend("team-alpha", "", 0.25, 1),
+            "first_old_day": "2026-09-02",
+            "last_old_day": "2026-09-03",
+        },
         _team_key_spend("team-beta", "", 0.0625, 1, user_id="bob"),
     ]
 
@@ -18918,23 +18788,20 @@ async def test_get_team_spend_by_user_names_the_users_of_old_days_from_the_spend
     _team_spend_by_user_database(
         mock_db_client, teams=[alpha], key_spend=(), keys=[_team_spend_by_user_key("sk-shared", "olga")]
     )
-    old, day = "2026-09-01", "2026-09-02"
-    daily = [
-        _day_usage(old, "sk-shared", 2, old=True),
-        _day_usage(day, "sk-shared", 1, old=True),
-        _day_usage(old, "", 1, old=True),
+    of_keys = [
+        _team_key_spend("team-alpha", "", 0.5, 2, user_id="alice"),
+        _team_key_spend("team-alpha", "sk-shared", 0.25, 1),
     ]
-    logs = {
-        (("sk-shared",),): [_day_usage(old, "sk-shared", 2, "alice"), _day_usage(day, "sk-shared", 1, "bob")],
-        (): [_day_usage(old, "", 1, "bob")],
-    }
+    of_no_key = [_team_key_spend("team-alpha", "", 0.375, 1, user_id="bob")]
 
-    async def answer(sql: str, *params: object) -> list[dict[str, object]]:
+    async def answer(sql: str, teams: tuple[str, ...], start: str, end: str, *keys: object) -> list[dict[str, object]]:
         record_db_io()
-        if sql_relation(sql) == "LiteLLM_SpendLogs":
-            teams, *keys = params
-            return logs[tuple(keys)] if teams == ("team-alpha",) and old in sql and day in sql else []
-        return daily if "date," in sql.split("FROM")[0] else _spend_with_an_old_day()
+        if "LiteLLM_SpendLogs" not in sql:
+            return _spend_with_an_old_day()
+        reads_every_old_day = "'2026-09-01'" in sql and "'2026-09-03'" in sql
+        if not reads_every_old_day or (teams, start, end) != (("team-alpha",), "2026-09-01", "2026-09-04"):
+            return []
+        return of_keys if keys == (("sk-shared",),) else of_no_key
 
     mock_db_client.read_db.tx = MagicMock(
         side_effect=lambda **_: RecordingReadTransaction(AsyncMock(side_effect=answer))
@@ -18946,12 +18813,12 @@ async def test_get_team_spend_by_user_names_the_users_of_old_days_from_the_spend
 
     assert _reported_team_user_spend(response) == [
         ("team-alpha", "alice", 0.5, 2),
-        ("team-alpha", "bob", 0.5, 2),
+        ("team-alpha", "bob", 0.375, 1),
+        ("team-alpha", "olga", 0.25, 1),
         ("team-beta", "bob", 0.0625, 1),
     ]
     assert response.older_usage_by_key_owner is False
     assert sorted(await postgres_span_names()) == [
-        "postgres.select LiteLLM_DailyTeamSpend",
         "postgres.select LiteLLM_DailyTeamSpend",
         "postgres.select LiteLLM_SpendLogs",
         "postgres.select LiteLLM_SpendLogs",
