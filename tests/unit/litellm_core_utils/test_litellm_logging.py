@@ -22027,6 +22027,7 @@ async def test_a_refused_stream_log_and_the_failure_of_its_fallback_see_each_oth
             logged.put(("status", payload["status"]))
             logged.put(("holds the exception", "exception" in kwargs))
             logged.put(("billed", payload["response_cost"]))
+            logged.put(("kwargs cost", kwargs["response_cost"]))
             seen_by_logger: Final = [kwargs["messages"], kwargs["input"], payload]
             logged.put(("prompt", "made-up prompt" in json.dumps(seen_by_logger, default=str)))
 
@@ -22085,6 +22086,7 @@ async def test_a_refused_stream_log_and_the_failure_of_its_fallback_see_each_oth
         "status": "failure",
         "holds the exception": False,
         "billed": 0,
+        "kwargs cost": 0 if fails == "before-streaming" else refusal_cost,
         "named": ("gpt-5.4-mini", "gpt-5.4-mini", "gpt-5.4-mini"),
         "prompt": not redacted,
         "prompt in function": not redacted,
