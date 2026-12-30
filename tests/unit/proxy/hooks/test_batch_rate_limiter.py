@@ -2596,6 +2596,112 @@ async def test_a_raw_file_sent_to_the_callers_own_api_base_is_checked_by_the_mod
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "named_endpoint",
+    [{"litellm_credential_name": "some-stored-credential"}, {"api_base": "https://routed.example/v1"}],
+    ids=["stored credential name", "api_base without api_key"],
+)
+async def test_a_raw_file_whose_request_names_an_endpoint_it_cannot_switch_to_still_runs_on_the_alias_deployment(
+    alias_routed_batch: respx.MockRouter, named_endpoint: dict[str, str]
+):
+    alias_routed_batch.get(_ROUTED_FILE_URL).mock(
+        side_effect=_serve_file_to_the_deployment_key((_row_naming(_DEPLOYMENT_MODEL),))
+    )
+    _, _, batch_limiter = _make_limiters()
+
+    usage: Final = await batch_limiter.count_input_file_usage(
+        file_id=_RAW_BATCH["input_file_id"],
+        user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-batch"), models=[_BATCH_ALIAS]),
+        data={**_RAW_BATCH, **named_endpoint},
+    )
+
+    assert usage.per_model_usage[(_BATCH_ALIAS, _DEPLOYMENT_MODEL)]["request_count"] == 1
+
+
+@pytest.fixture
+def wildcard_routed_batch(openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> respx.MockRouter:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "openai/*",
+                    "litellm_params": {
+                        "model": "openai/*",
+                        "api_key": "sk-deployment",
+                        "api_base": "https://routed.example/v1",
+                    },
+                    "model_info": {"id": "wildcard-deployment"},
+                }
+            ]
+        ),
+    )
+    return openai_files
+
+
+@pytest.mark.asyncio
+async def test_a_key_granted_a_provider_wildcard_can_batch_a_raw_file_on_the_wildcard_deployment(
+    wildcard_routed_batch: respx.MockRouter,
+):
+    wildcard_routed_batch.get(_ROUTED_FILE_URL).mock(
+        side_effect=_serve_file_to_the_deployment_key((_row_naming(_DEPLOYMENT_MODEL),))
+    )
+    _, _, batch_limiter = _make_limiters()
+
+    usage: Final = await batch_limiter.count_input_file_usage(
+        file_id=_RAW_BATCH["input_file_id"],
+        user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-batch"), models=["openai/*"]),
+        data=dict(_RAW_BATCH),
+    )
+
+    assert usage.per_model_usage[(f"openai/{_DEPLOYMENT_MODEL}", _DEPLOYMENT_MODEL)]["request_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_key_granted_one_model_behind_a_wildcard_cannot_batch_another_model_through_it(
+    wildcard_routed_batch: respx.MockRouter,
+):
+    wildcard_routed_batch.get(_ROUTED_FILE_URL).mock(
+        side_effect=_serve_file_to_the_deployment_key((_row_naming("another-model"),))
+    )
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as denied:
+        await batch_limiter.count_input_file_usage(
+            file_id=_RAW_BATCH["input_file_id"],
+            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-batch"), models=[f"openai/{_DEPLOYMENT_MODEL}"]),
+            data=dict(_RAW_BATCH),
+        )
+
+    assert denied.value.status_code == 403
+    assert "another-model" in str(denied.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_a_raw_batch_on_a_provider_with_no_usable_credentials_gets_the_providers_own_error(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    for name in ("AZURE_API_KEY", "AZURE_OPENAI_API_KEY", "AZURE_AD_TOKEN", "AZURE_OPENAI_AD_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AZURE_API_BASE", "https://batch-provider.openai.azure.test")
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=_caller_with_enqueued_allowance(1),
+            cache=DualCache(),
+            data={"input_file_id": "file-azure-raw", "custom_llm_provider": "azure"},
+            call_type="acreate_batch",
+        )
+
+    assert refused.value.status_code == 500
+    assert "Missing credentials" in str(refused.value.detail)
+
+
+@pytest.mark.asyncio
 async def test_managed_file_usage_stays_keyed_by_the_row_model(
     openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):

@@ -64,6 +64,20 @@ BATCH_INPUT_ROW: Final[Mapping[str, JsonValue]] = MappingProxyType(
     }
 )
 BATCH_INPUT: Final = ("batch.jsonl", (json.dumps(dict(BATCH_INPUT_ROW)) + "\n").encode(), "application/jsonl")
+OUTSIDE_ALLOWLIST_MODEL: Final = "gpt-4.1-nano"
+BATCH_INPUT_OUTSIDE_ALLOWLIST: Final = (
+    "batch.jsonl",
+    (
+        json.dumps(
+            {
+                **BATCH_INPUT_ROW,
+                "body": {"model": OUTSIDE_ALLOWLIST_MODEL, "messages": [{"role": "user", "content": "batch input"}]},
+            }
+        )
+        + "\n"
+    ).encode(),
+    "application/jsonl",
+)
 FAILING_STORE_NAMES: Final = MappingProxyType({"rag-upstream-401": 401, "rag-upstream-429": 429})
 OWNED_PROXY_CELL_SECONDS: Final = 2 * graceful_stop_seconds() + 120
 STARTED_WORKER: Final = re.compile(r"Started server process \[(\d+)\]")
@@ -230,12 +244,13 @@ def _file_object(identity: str) -> dict[str, JsonValue]:
     }
 
 
-def _file_reply(prefix: str) -> Reply:
-    return _json_reply(_file_object(f"file-{prefix}-{uuid.uuid4().hex}"))
+def _file_reply(request: Request, prefix: str) -> Reply:
+    outside: Final = BATCH_INPUT_OUTSIDE_ALLOWLIST[1] in request.body
+    return _json_reply(_file_object(f"file-{prefix}-{'outside-' if outside else ''}{uuid.uuid4().hex}"))
 
 
-def _batch_input_reply() -> Reply:
-    return Reply(status=200, body=BATCH_INPUT[1])
+def _batch_input_reply(file_id: str) -> Reply:
+    return Reply(status=200, body=(BATCH_INPUT_OUTSIDE_ALLOWLIST if "-outside-" in file_id else BATCH_INPUT)[1])
 
 
 def _batch_object(identity: str, input_file_id: str, status: str) -> dict[str, JsonValue]:
@@ -290,7 +305,7 @@ def _openai_get(route: str, prefix: str) -> Reply:
         return _owned_reply(prefix, store_file[2], _store_file_object(store_file[1], store_file[2]))
     content: Final = FILE_CONTENT.match(route)
     if content is not None:
-        return _batch_input_reply() if _owned_by(prefix, content[1]) else _error_reply(404)
+        return _batch_input_reply(content[1]) if _owned_by(prefix, content[1]) else _error_reply(404)
     file_item: Final = FILE_ITEM.match(route)
     if file_item is not None:
         return _owned_reply(prefix, file_item[1], _file_object(file_item[1]))
@@ -507,7 +522,7 @@ def _openai_reply(request: Request, prefix: str, route: str, outage: threading.E
     if route == "/v1/vector_stores":
         return _vector_store_reply(request, outage)
     if route in {"/v1/files", "/openai/files"}:
-        return _file_reply(prefix)
+        return _file_reply(request, prefix)
     if route == "/v1/batches":
         return _batch_reply(request, prefix)
     cancelled: Final = BATCH_CANCEL.match(route)
@@ -2108,8 +2123,8 @@ def test_batch_list_by_a_key_restricted_under_the_team_wildcard_is_answered_by_t
     assert rag_rig.signatures() == ()
 
 
-def _upload_batch_input(rig: RagRig, key: str) -> str:
-    uploaded: Final = rig.gateway.request_multipart("/v1/files", {"purpose": "batch"}, {"file": BATCH_INPUT}, key=key)
+def _upload_batch_input(rig: RagRig, key: str, batch_input: tuple[str, bytes, str] = BATCH_INPUT) -> str:
+    uploaded: Final = rig.gateway.request_multipart("/v1/files", {"purpose": "batch"}, {"file": batch_input}, key=key)
     assert uploaded.status_code == 200, uploaded.text
     return string_value(object_value(uploaded.json())["id"])
 
@@ -2148,16 +2163,31 @@ def test_batch_whose_input_names_a_model_outside_the_key_allowlist_is_rejected_b
     rag_rig: RagRig,
 ) -> None:
     key: Final = rag_rig.tenants.restricted_key
-    file_id: Final = _upload_batch_input(rag_rig, key)
+    file_id: Final = _upload_batch_input(rag_rig, key, BATCH_INPUT_OUTSIDE_ALLOWLIST)
 
     response: Final = _create_batch(rag_rig, key, file_id)
 
     assert response.status_code == 403, response.text
-    assert BARE_WILDCARD_MODEL in response.text, response.text
+    assert OUTSIDE_ALLOWLIST_MODEL in response.text, response.text
     bearer: Final = f"Bearer {SHARED_API_KEY}"
     assert rag_rig.signatures() == (
         ("shared", "POST", "/v1/files", bearer),
         ("shared", "GET", f"/v1/files/{file_id}/content", bearer),
+    )
+
+
+def test_batch_whose_input_names_the_model_of_the_deployment_it_runs_on_is_created_there(rag_rig: RagRig) -> None:
+    key: Final = rag_rig.tenants.restricted_key
+    file_id: Final = _upload_batch_input(rag_rig, key)
+
+    response: Final = _create_batch(rag_rig, key, file_id)
+
+    assert response.status_code == 200, response.text
+    bearer: Final = f"Bearer {SHARED_API_KEY}"
+    assert rag_rig.signatures() == (
+        ("shared", "POST", "/v1/files", bearer),
+        ("shared", "GET", f"/v1/files/{file_id}/content", bearer),
+        ("shared", "POST", "/v1/batches", bearer),
     )
 
 

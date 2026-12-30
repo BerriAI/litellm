@@ -5,7 +5,7 @@ import itertools
 import logging
 import mimetypes
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import IntEnum
@@ -73,7 +73,6 @@ BATCH_CREATE_PROVIDER_HIDDEN_PARAM: Final = "batch_create_provider"
 BATCH_CREATE_MODEL_HIDDEN_PARAM: Final = "batch_create_model"
 LITELLM_EXECUTED_BATCH_ID_PREFIX: Final = "litellm_batch_"
 EXPLICIT_CREDENTIAL_KEYS: Final = frozenset({"api_key", "api_base", "litellm_credential_name"})
-_EXPLICIT_ENDPOINT_KEYS: Final = frozenset({"api_base", "litellm_credential_name"})
 
 
 def validate_file_list_limit(limit: int | None) -> None:
@@ -631,14 +630,17 @@ async def model_less_alias_by_row_model(
     user_api_key_dict: "UserAPIKeyAuth",
     custom_llm_provider: str,
     request: Mapping[str, object],
+    row_models: Iterable[str],
 ) -> Mapping[str, str]:
     """
-    Map the model a batch row names for the deployment ``model_less_provider_credentials``
-    sends a call that names no model to, back to that deployment's public model name, so
-    the rows of a raw batch run there are checked and charged as that model. A request
-    that names its own ``api_base`` or stored credential runs somewhere else, so it maps nothing.
+    Map the models a raw batch's rows name to the names the caller reaches the deployment
+    ``model_less_provider_credentials`` sends a call that names no model to by, so rows run
+    there are checked and charged as that deployment. A row naming the deployment's model is
+    its public model name, and on a wildcard deployment a row the wildcard covers is the
+    provider-prefixed name a request routed through it would use. A request whose own
+    ``api_key`` comes with its own ``api_base`` runs somewhere else, so it maps nothing.
     """
-    if any(_non_blank_string(request.get(key)) is not None for key in _EXPLICIT_ENDPOINT_KEYS):
+    if explicit_request_credentials(request).get("api_base") is not None:
         return MappingProxyType({})
     deployment: Final = await _model_less_deployment(llm_router, user_api_key_dict, custom_llm_provider)
     if deployment is None or llm_router is None:
@@ -646,8 +648,24 @@ async def model_less_alias_by_row_model(
     deployment_model: Final = _deployment_model(llm_router.registry(), deployment.lookup_id, user_api_key_dict.team_id)
     if deployment_model is None:
         return MappingProxyType({})
+    if "*" in deployment_model:
+        return _wildcard_rows_by_routed_name(deployment_model, custom_llm_provider, row_models)
     return MappingProxyType(
         {batch_row_model_for_deployment(deployment_model, custom_llm_provider): deployment.public_model_name}
+    )
+
+
+def _wildcard_rows_by_routed_name(
+    deployment_model: str, custom_llm_provider: str, row_models: Iterable[str]
+) -> Mapping[str, str]:
+    from litellm.proxy.auth.auth_checks import is_model_allowed_by_pattern
+
+    return MappingProxyType(
+        {
+            row_model: f"{custom_llm_provider}/{row_model}"
+            for row_model in row_models
+            if is_model_allowed_by_pattern(f"{custom_llm_provider}/{row_model}", deployment_model)
+        }
     )
 
 

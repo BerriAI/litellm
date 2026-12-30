@@ -14,14 +14,18 @@ from typing import Final
 import pytest
 
 import litellm
-from litellm.models.managed_files import BatchInputRowGroup
+from litellm.constants import DEFAULT_IMAGE_TOKEN_COUNT
+from litellm.models.managed_files import BatchInputFileSummary, BatchInputRowGroup
 from litellm.batches.batch_utils import estimate_batch_entry_tokens
 from litellm.proxy.hooks.batch_input_file_summary import (
     _COUNT_AT_UPLOAD_MAX_BYTES,
+    _ESTIMATE_AT_UPLOAD_MAX_BYTES,
     MAX_BATCH_ROW_MODEL_CHARS,
     MAX_BATCH_ROW_MODELS,
     copy_readabilities,
     deployment_model_counted_at_upload,
+    estimate_upload_to_deployment,
+    estimate_uploaded_batch_input,
     summarize_batch_input,
     summarize_upload_to_deployment,
     run_batch_create_count,
@@ -172,18 +176,92 @@ def test_each_recorded_copy_is_read_back_as_its_provider_allows(
     assert copy_readabilities(_router(), model_ids) == readabilities
 
 
-@pytest.mark.parametrize("as_stream", [False, True], ids=["bytes", "file object"])
-def test_an_upload_over_the_counting_cap_is_left_uncounted(as_stream: bool):
-    oversized: Final = b"\n" * (_COUNT_AT_UPLOAD_MAX_BYTES + 1)
-    content: Final = io.BytesIO(oversized) if as_stream else oversized
-
-    assert summarize_uploaded_batch_input(("rows.jsonl", content, "application/jsonl")) is None
-    assert (
-        summarize_upload_to_deployment(
-            {"file": ("rows.jsonl", content, "application/jsonl"), "purpose": "batch"}, "gemini-3.8-flash"
-        )
-        is None
+def _image_rows(count: int, padding: int = 0) -> bytes:
+    return b"\n".join(
+        json.dumps(
+            {
+                "custom_id": str(index),
+                "method": "POST",
+                "url": "/v1/chat/completions",
+                "body": {
+                    "model": "model-0",
+                    "max_tokens": 7,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "hi"},
+                                {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+                                {"type": "image_url", "image_url": {"url": "https://example.com/b.png"}},
+                            ],
+                        }
+                    ],
+                },
+                "padding": "x" * padding,
+            }
+        ).encode()
+        for index in range(count)
     )
+
+
+def _totals(summary: BatchInputFileSummary | None) -> tuple[int, int, int]:
+    assert summary is not None
+    return (
+        sum(group.request_count for group in summary.row_groups),
+        sum(group.input_tokens for group in summary.row_groups),
+        sum(group.capped_output_tokens for group in summary.row_groups),
+    )
+
+
+@pytest.mark.parametrize("as_stream", [False, True], ids=["bytes", "file object"])
+def test_an_upload_over_the_counting_cap_is_estimated_from_its_rows_with_every_image(as_stream: bool):
+    oversized: Final = _image_rows(2_100, padding=10_000)
+    assert len(oversized) > _COUNT_AT_UPLOAD_MAX_BYTES
+
+    for summary in (
+        summarize_uploaded_batch_input(("rows.jsonl", io.BytesIO(oversized) if as_stream else oversized, "a")),
+        summarize_upload_to_deployment(
+            {"file": ("rows.jsonl", io.BytesIO(oversized) if as_stream else oversized, "a"), "purpose": "batch"},
+            "gemini-3.8-flash",
+        ),
+    ):
+        requests, input_tokens, capped_outputs = _totals(summary)
+        assert requests == 2_100
+        assert capped_outputs == 2_100 * 7
+        assert input_tokens >= 2_100 * 2 * DEFAULT_IMAGE_TOKEN_COUNT
+
+
+def test_an_upload_over_the_estimate_cap_is_left_uncounted():
+    with tempfile.TemporaryFile() as handle:
+        handle.truncate(_ESTIMATE_AT_UPLOAD_MAX_BYTES + 1)
+
+        assert summarize_uploaded_batch_input(("rows.jsonl", handle, "application/jsonl")) is None
+        assert (
+            summarize_upload_to_deployment(
+                {"file": ("rows.jsonl", handle, "application/jsonl"), "purpose": "batch"}, "gemini-3.8-flash"
+            )
+            is None
+        )
+
+
+def test_an_estimate_never_charges_image_rows_less_than_their_count():
+    rows: Final = _image_rows(50)
+
+    counted: Final = _totals(summarize_uploaded_batch_input(("rows.jsonl", rows, "application/jsonl")))
+    estimated: Final = _totals(estimate_uploaded_batch_input(("rows.jsonl", rows, "application/jsonl")))
+
+    assert estimated[0] == counted[0]
+    assert estimated[2] == counted[2]
+    assert estimated[1] >= counted[1]
+
+
+def test_an_estimate_of_a_managed_upload_charges_its_rows_to_the_deployment_model():
+    summary: Final = estimate_upload_to_deployment(
+        {"file": ("rows.jsonl", _image_rows(3), "application/jsonl"), "purpose": "batch"}, "gemini-3.8-flash"
+    )
+
+    assert summary is not None
+    assert [group.row_model for group in summary.row_groups] == ["gemini-3.8-flash"]
 
 
 def test_a_file_whose_rows_each_name_a_different_model_is_counted_once_per_model():
@@ -282,7 +360,7 @@ async def test_batch_file_counts_leave_the_threads_completion_calls_wait_for_fre
     default_threads: Final = ThreadPoolExecutor(max_workers=2)
     loop.set_default_executor(default_threads)
     release: Final = threading.Event()
-    counts: Final = tuple(asyncio.create_task(run_upload_count(release.wait)) for _ in range(3))
+    counts: Final = tuple(asyncio.create_task(run_upload_count(release.wait, release.wait)) for _ in range(3))
     await asyncio.sleep(0)
     try:
         assert await asyncio.wait_for(loop.run_in_executor(None, lambda: "ran"), timeout=2) == "ran"
@@ -295,7 +373,7 @@ async def test_batch_file_counts_leave_the_threads_completion_calls_wait_for_fre
 @pytest.mark.asyncio
 async def test_a_batch_create_count_does_not_queue_behind_upload_counts():
     release: Final = threading.Event()
-    uploads: Final = tuple(asyncio.create_task(run_upload_count(release.wait)) for _ in range(3))
+    uploads: Final = tuple(asyncio.create_task(run_upload_count(release.wait, release.wait)) for _ in range(3))
     await asyncio.sleep(0)
     try:
         assert await asyncio.wait_for(run_batch_create_count(lambda: "counted"), timeout=2) == "counted"
@@ -333,7 +411,9 @@ async def test_an_upload_count_that_fails_leaves_the_file_uncounted_instead_of_f
         pass
 
     counted: Final = await run_upload_count(
-        summarize_uploaded_batch_input, ("rows.jsonl", HandleTheCounterCannotRead(), "application/jsonl")
+        summarize_uploaded_batch_input,
+        estimate_uploaded_batch_input,
+        ("rows.jsonl", HandleTheCounterCannotRead(), "application/jsonl"),
     )
 
     assert counted is None
@@ -432,13 +512,20 @@ def test_counting_an_upload_handle_reads_it_a_line_at_a_time():
 
 
 @pytest.mark.asyncio
-async def test_an_upload_arriving_while_every_count_thread_is_busy_is_left_uncounted_at_once():
+async def test_an_upload_arriving_while_every_count_thread_is_busy_is_estimated_at_once_with_every_image():
     release: Final = threading.Event()
-    busy: Final = tuple(asyncio.create_task(run_upload_count(release.wait)) for _ in range(2))
+    busy: Final = tuple(asyncio.create_task(run_upload_count(release.wait, release.wait)) for _ in range(2))
     await asyncio.sleep(0)
+    rows: Final = ("rows.jsonl", _image_rows(4), "application/jsonl")
     try:
-        assert await asyncio.wait_for(run_upload_count(lambda: "counted"), timeout=1) is None
+        estimated: Final = await asyncio.wait_for(
+            run_upload_count(summarize_uploaded_batch_input, estimate_uploaded_batch_input, rows), timeout=5
+        )
     finally:
         release.set()
         await asyncio.gather(*busy)
-    assert await run_upload_count(lambda: "counted") == "counted"
+
+    requests, input_tokens, _ = _totals(estimated)
+    assert requests == 4
+    assert input_tokens >= 4 * 2 * DEFAULT_IMAGE_TOKEN_COUNT
+    assert await run_upload_count(lambda: "counted", lambda: "estimated") == "counted"

@@ -156,14 +156,23 @@ def _batch_create_routing_model(data: Mapping[str, object]) -> str | None:
 
 
 async def _model_less_alias_by_row_model(
-    user_api_key_dict: UserAPIKeyAuth | None, custom_llm_provider: str, data: Mapping[str, object]
+    user_api_key_dict: UserAPIKeyAuth | None,
+    custom_llm_provider: str,
+    data: Mapping[str, object],
+    summary: BatchInputFileSummary,
 ) -> Mapping[str, str]:
     from litellm.proxy.openai_files_endpoints.common_utils import model_less_alias_by_row_model
     from litellm.proxy.proxy_server import llm_router
 
     if user_api_key_dict is None:
         return MappingProxyType({})
-    return await model_less_alias_by_row_model(llm_router, user_api_key_dict, custom_llm_provider, data)
+    return await model_less_alias_by_row_model(
+        llm_router,
+        user_api_key_dict,
+        custom_llm_provider,
+        data,
+        tuple(group.row_model for group in summary.row_groups if group.row_model is not None),
+    )
 
 
 def _batch_create_provider(data: Mapping[str, object]) -> str:
@@ -204,8 +213,9 @@ def _usage_of(
     summary: BatchInputFileSummary,
     routing_alias_by_row_model: Mapping[str, str],
     output_floor: int,
-) -> tuple[BatchFileUsage, frozenset[str]]:
-    """The batch's usage under this caller's limits, and the models its rows name, read from a row count."""
+) -> tuple[BatchFileUsage, frozenset[tuple[str, ...]]]:
+    """The batch's usage under this caller's limits, and the names each row's model can be allowed by, read from a row
+    count."""
     if summary.too_many_row_models:
         raise HTTPException(
             status_code=400,
@@ -239,7 +249,7 @@ def _usage_of(
                 for charged_to, group in named
             },
         ),
-        frozenset(charged_to[0] for charged_to, _ in named),
+        frozenset(charged_to for charged_to, _ in named),
     )
 
 
@@ -392,6 +402,22 @@ def _unreadable_batch_input_file(
     )
 
 
+def _refused_before_reaching_the_provider(error: Exception) -> bool:
+    """The provider SDK refused the read before calling the provider, such as for missing credentials, which the batch
+    create would meet too, so the caller gets that refusal instead of advice to retry."""
+    return isinstance(error, openai.OpenAIError) and not isinstance(error, openai.APIError)
+
+
+def _sdk_refusal(error: Exception) -> HTTPException:
+    return HTTPException(status_code=500, detail=str(error))
+
+
+def _raise_read_refusal(file_id: str, error: Exception, reupload: bool) -> NoReturn:
+    if _refused_before_reaching_the_provider(error):
+        raise _sdk_refusal(error) from error
+    raise _provider_read_refusal(file_id, error, reupload) from error
+
+
 def _provider_read_refusal(file_id: str, error: Exception, reupload: bool) -> UnreadableBatchInputFile:
     provider_status: Final = _provider_status(error)
     refused_by_provider: Final = provider_status is not None and 400 <= provider_status < 500 and provider_status != 429
@@ -419,7 +445,7 @@ async def _provider_file_size(file_id: str, provider_file_id: str, fetch_kwargs:
             file_id=provider_file_id, **_FileContentFetchKwargs(**fetch_kwargs)
         )
     except Exception as e:  # noqa: BLE001  # any failed lookup refuses the batch, with the provider's status kind
-        raise _provider_read_refusal(file_id, e, reupload=True) from e
+        _raise_read_refusal(file_id, e, reupload=True)
     return file_object.bytes or 0
 
 
@@ -1424,13 +1450,6 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                 (self._get_file_bound_batch_model(data) or _batch_create_routing_model(data)) if data else None
             )
             alias_by_deployment_row_model: Final = self._routing_alias_by_row_model(routing_model)
-            routing_alias_by_row_model: Final = (
-                MappingProxyType({})
-                if is_managed_file
-                else alias_by_deployment_row_model
-                if routing_model is not None
-                else await _model_less_alias_by_row_model(user_api_key_dict, custom_llm_provider, data or {})
-            )
             summary: Final = await self._batch_input_summary(
                 file_id=file_id,
                 is_managed_file=bool(is_managed_file),
@@ -1439,7 +1458,14 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                 data=data or {},
                 estimate_row_model=next(iter(alias_by_deployment_row_model), routing_model),
             )
-            usage, models = _usage_of(
+            routing_alias_by_row_model: Final[Mapping[str, str]] = (
+                MappingProxyType({})
+                if is_managed_file
+                else alias_by_deployment_row_model
+                if routing_model is not None
+                else await _model_less_alias_by_row_model(user_api_key_dict, custom_llm_provider, data or {}, summary)
+            )
+            usage, model_choices = _usage_of(
                 file_id, summary, routing_alias_by_row_model, no_max_tokens_output_floor(min_configured_otpm_limit)
             )
 
@@ -1448,12 +1474,13 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             # could smuggle restricted/expensive models inside the file
             # and the upstream provider would execute the batch under
             # the proxy's shared API key.
-            if user_api_key_dict is not None:
+            if user_api_key_dict is not None and target_model_names:
                 await self._enforce_batch_file_model_access(
-                    user_api_key_dict=user_api_key_dict,
-                    models=models,
-                    target_model_names=target_model_names or None,
+                    user_api_key_dict=user_api_key_dict, target_model_names=target_model_names
                 )
+            elif user_api_key_dict is not None:
+                for names in model_choices:
+                    await self._enforce_one_of_batch_file_models(user_api_key_dict, names)
 
         except HTTPException as e:
             # Distinguish intentional 403s from `_enforce_batch_file_model_access`
@@ -1469,6 +1496,8 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                 )
             raise
         except Exception as e:
+            if _refused_before_reaching_the_provider(e):
+                raise _sdk_refusal(e) from e
             verbose_proxy_logger.error("Error counting input file usage for %s: %s", file_id, e)
             raise _unreadable_batch_input_file(file_id, 503, _RETRY_ADVICE) from e
         else:
@@ -1511,7 +1540,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             if not isinstance(downloaded, Exception):
                 return await run_batch_create_count(_summary_of_content, file_id, downloaded)
             if readability == "served":
-                raise _provider_read_refusal(file_id, downloaded, reupload=False) from downloaded
+                _raise_read_refusal(file_id, downloaded, reupload=False)
         if row is not None and row.batch_input_summary is not None:
             return row.batch_input_summary
         if (
@@ -1525,6 +1554,18 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             _recorded_size(row) or await _provider_file_size(file_id, provider_file_id, fetch_kwargs),
             estimate_row_model,
         )
+
+    async def _enforce_one_of_batch_file_models(
+        self, user_api_key_dict: UserAPIKeyAuth, names: tuple[str, ...]
+    ) -> None:
+        """Allow a row the caller may run by any of its names: the deployment name it runs on, or its own model."""
+        for name in names[:-1]:
+            try:
+                await self._enforce_batch_file_model_access(user_api_key_dict=user_api_key_dict, models=(name,))
+            except HTTPException:
+                continue
+            return
+        await self._enforce_batch_file_model_access(user_api_key_dict=user_api_key_dict, models=names[-1:])
 
     async def _enforce_batch_file_model_access(
         self,
@@ -1707,7 +1748,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                 return stored
             if _estimated_when_unread(readabilities):
                 return _size_estimate(file_id, _recorded_size(row), estimate_row_model)
-            raise _provider_read_refusal(file_id, e, reupload=False) from e
+            _raise_read_refusal(file_id, e, reupload=False)
         return await run_batch_create_count(_summary_of_content, file_id, file_content)
 
     async def _batch_limits_apply(
