@@ -52,13 +52,13 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.proxy.common_proxy_errors import CommonProxyErrors
 from litellm.types.proxy.management_endpoints.internal_user_endpoints import InsensitiveContains
-from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 from tests.unit.proxy.auth._user_table import UserTable, prisma_over, user_row
 from tests.unit.proxy.management_endpoints.jwt_key_mapping_doubles import (
     CascadingJWTMappingTable,
     JWTMappingRow,
 )
 from tests.unit.proxy.rust_auth_stores import RustAuthStores, install_rust_auth_stores
+from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
 client = TestClient(app)
 

@@ -747,7 +747,7 @@ def test_a_key_default_tier_expiring_resets_only_the_unlinked_customers_that_spe
     ]
     assert counter_cache.deleted() == {"spend:end_user:customer-spruce"}
     assert counter_cache.redis is not None
-    assert counter_cache.redis["spend:committed:end_user:customer-spruce"] == 0.0
+    assert "spend:committed:end_user:customer-spruce" not in counter_cache.redis
 
 
 def test_a_key_default_tier_expiring_writes_nothing_when_no_unlinked_customer_spent_through_its_keys(
@@ -2547,7 +2547,7 @@ def test_reset_budget_for_keys_invalidates_redis_counter(reset_budget_job, mock_
 
     assert "spend:key:sk-abc" in counter_cache.deleted()
     assert counter_cache.redis is not None
-    assert counter_cache.redis["spend:committed:key:sk-abc"] == 0.0
+    assert "spend:committed:key:sk-abc" not in counter_cache.redis
 
 
 def test_a_repair_carrying_the_spend_from_before_a_key_budget_reset_cannot_refill_its_counter(
@@ -3025,9 +3025,7 @@ def test_enduser_invalidation_is_paged_and_batched(reset_budget_job, mock_prisma
     invalidated: Final = counter_cache.deleted()
     assert invalidated == {f"spend:end_user:cust-{i:06d}" for i in range(population)}
     assert counter_cache.redis is not None
-    assert {key for key in counter_cache.redis if key.startswith("spend:committed:")} == {
-        f"spend:committed:end_user:cust-{i:06d}" for i in range(population)
-    }
+    assert not any(key.startswith("spend:committed:") for key in counter_cache.redis)
     evicted: Final = {
         key for call in counter_cache.user_api_key_cache.async_delete_cache_keys.await_args_list for key in call.args[0]
     }

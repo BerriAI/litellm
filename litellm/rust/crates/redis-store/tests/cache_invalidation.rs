@@ -13,7 +13,7 @@ use litellm_redis_store::{
     Number,
     auth_cache::{AuthCache, AuthObject, Settings},
     cache_invalidation::{self, CacheInvalidation, Invalidation, channel},
-    spend_counters::{SpendCounter, SpendCounters},
+    spend_counters::{RESET_FENCE_TTL, SpendCounter, SpendCounters},
 };
 use litellm_redis_testing::{RedisDeployment, RedisServer, TcpProxy, Topology, eventually};
 use rstest::rstest;
@@ -424,7 +424,7 @@ async fn a_spend_reset_redis_refused_is_broadcast_to_every_worker() {
             Some(set(
                 &set_back.resend_key(),
                 Number::Float(0.5),
-                Some(Number::Float(10.0))
+                Some(Number::Float(RESET_FENCE_TTL.as_secs_f64()))
             )),
             Some(evict(&dropped.resend_key())),
         ]

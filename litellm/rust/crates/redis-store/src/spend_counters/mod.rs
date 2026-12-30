@@ -6,13 +6,14 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use tokio::sync::{Mutex, MutexGuard};
 
+use futures_util::future::join_all;
 use litellm_python_compat::repr::to_str;
 use litellm_redis_client::{Declared, Expiry, RedisBatch, commands};
 
@@ -47,10 +48,11 @@ const SET_MAX: &str = concat!(
 /// window.
 pub const FLOOR_TTL: Duration = Duration::from_secs(5);
 
-/// How long a spend reset caps a repair or seed that may carry the spend from before it: one that
-/// read the row before the reset committed, or a floor another process cached for up to
-/// [`FLOOR_TTL`].
-pub const RESET_FENCE_TTL: Duration = Duration::from_secs(2 * FLOOR_TTL.as_secs());
+/// How long a spend reset caps a repair or seed that may carry the spend from before it: one whose
+/// row read started before the reset committed, which Python bounds at 10s
+/// (`PROXY_DB_LOOKUP_DEADLINE_SECONDS`), then kept as a floor for up to [`FLOOR_TTL`], with room
+/// to spare for a read replica running behind.
+pub const RESET_FENCE_TTL: Duration = Duration::from_secs(30);
 
 const RESET_FENCE: &str = "reset_fence";
 
@@ -95,6 +97,10 @@ pub struct SpendCounters {
     /// Where a reset Redis refused is broadcast, so another worker sends it again if this one dies
     /// first.
     resend_channel: OnceLock<CacheInvalidation>,
+    /// Resets Redis refused, this process's or heard from another, one per counter, all sent again
+    /// together by one task (see [`Self::queue_resends`]).
+    resends: std::sync::Mutex<HashMap<String, Resend>>,
+    resending: AtomicBool,
     /// `SpendCounterReseed._get_lock`'s per counter locks, striped: a seed in this process holds
     /// its counter's lock from the cold read to the write, and a memory-only increment waits for it.
     seed_locks: Box<[Mutex<()>]>,
@@ -116,6 +122,8 @@ impl SpendCounters {
             pending_resets: std::sync::Mutex::new(HashMap::new()),
             reset_generation: AtomicU64::new(0),
             resend_channel: OnceLock::new(),
+            resends: std::sync::Mutex::new(HashMap::new()),
+            resending: AtomicBool::new(false),
             seed_locks: (0..SEED_LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
         }
     }
@@ -161,10 +169,11 @@ impl SpendCounters {
             ttl: self.ttl(&counter, remote.default_ttl),
             counter,
             spend: None,
+            if_present: false,
             cap,
         };
         let generation = self.claim_reset(&reset.counter);
-        self.retry_resets(vec![(reset, generation)], self.give_up_after(remote));
+        self.queue_resends(vec![(reset, generation)], self.give_up_after(remote));
     }
 
     fn give_up_after(&self, remote: &Remote) -> Duration {
@@ -584,6 +593,7 @@ impl SpendCounters {
         let reset = Reset {
             counter: counter.clone(),
             spend: Some(spend),
+            if_present: false,
             cap: Some(spend),
             ttl: ttl.unwrap_or_else(|| self.ttl(counter, remote.default_ttl)),
         };
@@ -620,6 +630,7 @@ impl SpendCounters {
                 spend: matches!(counter, SpendCounter::Committed(_))
                     .then_some(*left)
                     .flatten(),
+                if_present: true,
                 cap: *left,
                 ttl: self.ttl(counter, remote.default_ttl),
             })
@@ -629,12 +640,8 @@ impl SpendCounters {
 
     /// Sends `resets` to Redis, fences first. A committed twin lives as long as the DB write that
     /// holds its charges, and an expired counter reseeds from it, so a reset Redis refused would
-    /// leave the spend from before it enforced that long: until Redis takes it, the reset is sent
-    /// again with a doubling wait, giving up once the twin it left has had time to expire on its
-    /// own or a newer reset of the counter was sent from this process. A resend drops the counter
-    /// rather than writing the spend back, so the next read reseeds it from the row, which holds
-    /// any newer reset another process sent meanwhile, and it fences only a counter no newer reset
-    /// has fenced.
+    /// leave the spend from before it enforced that long: each write Redis refused is broadcast and
+    /// sent again (see [`Self::queue_resends`]), while the writes it took stand.
     async fn reset(self: &Arc<Self>, remote: &Remote, resets: Vec<Reset>) -> Result<(), Error> {
         let claimed: Vec<(Reset, u64)> = resets
             .into_iter()
@@ -643,46 +650,90 @@ impl SpendCounters {
                 (reset, generation)
             })
             .collect();
-        match write_resets(remote, claimed.iter().map(|(reset, _)| reset)).await {
-            Ok(()) => {
-                self.release_resets(&claimed);
-                Ok(())
-            }
-            Err(error) => {
-                self.broadcast_refused(&claimed);
-                self.retry_resets(claimed, self.give_up_after(remote));
-                Err(error)
-            }
+        let outcomes = write_resets(remote, claimed.iter().map(|(reset, _)| reset)).await;
+        let (landed, refused): (Vec<_>, Vec<_>) = claimed
+            .into_iter()
+            .zip(outcomes)
+            .partition(|(_, outcome)| outcome.is_ok());
+        self.release_resets(landed.iter().map(|(claim, _)| claim));
+        let (refused, errors): (Vec<(Reset, u64)>, Vec<Error>) = refused
+            .into_iter()
+            .filter_map(|(claim, outcome)| outcome.err().map(|error| (claim, error)))
+            .unzip();
+        let Some(error) = errors.into_iter().next() else {
+            return Ok(());
+        };
+        self.broadcast_refused(&refused);
+        self.queue_resends(refused, self.give_up_after(remote));
+        Err(error)
+    }
+
+    /// Queues `refused` to be sent again, each until Redis takes it, a newer reset of its counter is
+    /// sent from this process, or its twin has had time to expire on its own. One task per process
+    /// sends every queued reset in one pipeline, waiting a second at first and doubling up to
+    /// [`RESET_RETRY_MAX`] while Redis refuses, so a bulk reset during an outage costs each worker
+    /// one pipeline a tick. A resend drops the counter rather than writing the spend back, so the
+    /// next read reseeds it from the row, which holds any newer reset another process sent
+    /// meanwhile, and it fences only a counter no newer reset has fenced.
+    fn queue_resends(self: &Arc<Self>, refused: Vec<(Reset, u64)>, give_up_after: Duration) {
+        let deadline = tokio::time::Instant::now() + give_up_after;
+        self.resends()
+            .extend(refused.into_iter().map(|(reset, generation)| {
+                (
+                    reset.counter.stored_key(),
+                    Resend {
+                        reset,
+                        generation,
+                        deadline,
+                    },
+                )
+            }));
+        if !self.resending.swap(true, Ordering::AcqRel) {
+            let store = Arc::clone(self);
+            drop(litellm_call_scope::spawn_detached(store.drain_resends()));
         }
     }
 
-    fn retry_resets(self: &Arc<Self>, claimed: Vec<(Reset, u64)>, give_up_after: Duration) {
-        let store = Arc::clone(self);
-        drop(litellm_call_scope::spawn_detached(async move {
-            let deadline = tokio::time::Instant::now() + give_up_after;
-            let mut pending = claimed;
-            let mut wait = RESET_RETRY_FIRST;
-            while tokio::time::Instant::now() + wait < deadline {
-                tokio::time::sleep(wait).await;
-                pending.retain(|(reset, generation)| {
-                    store.is_newest_reset(&reset.counter, *generation)
-                });
-                let Some(remote) = store.cache.redis().get() else {
-                    return;
-                };
-                if pending.is_empty() {
+    async fn drain_resends(self: Arc<Self>) {
+        let mut wait = RESET_RETRY_FIRST;
+        loop {
+            tokio::time::sleep(wait).await;
+            let due = self.due_resends();
+            let Some(remote) = self.cache.redis().get().filter(|_| !due.is_empty()) else {
+                self.resending.store(false, Ordering::Release);
+                if self.resends().is_empty() || self.resending.swap(true, Ordering::AcqRel) {
                     return;
                 }
-                if write_resent_resets(remote, pending.iter().map(|(reset, _)| reset))
-                    .await
-                    .is_ok()
-                {
-                    store.release_resets(&pending);
-                    return;
-                }
-                wait = (wait * 2).min(RESET_RETRY_MAX);
-            }
-            let keys: Vec<String> = pending
+                continue;
+            };
+            let outcomes = write_resent_resets(remote, due.iter().map(|(reset, _)| reset)).await;
+            let refused = outcomes.iter().any(Result::is_err);
+            let landed: Vec<(Reset, u64)> = due
+                .into_iter()
+                .zip(outcomes)
+                .filter_map(|(claim, outcome)| outcome.is_ok().then_some(claim))
+                .collect();
+            self.finish_resends(&landed);
+            wait = if refused {
+                (wait * 2).min(RESET_RETRY_MAX)
+            } else {
+                RESET_RETRY_FIRST
+            };
+        }
+    }
+
+    /// The queued resets still worth sending: a newer reset of the counter was not sent from here
+    /// since, and its twin could not have expired on its own yet.
+    fn due_resends(&self) -> Vec<(Reset, u64)> {
+        let now = tokio::time::Instant::now();
+        let mut resends = self.resends();
+        let expired: Vec<(Reset, u64)> = resends
+            .values()
+            .filter(|resend| resend.deadline <= now)
+            .map(|resend| (resend.reset.clone(), resend.generation))
+            .collect();
+        if !expired.is_empty() {
+            let keys: Vec<String> = expired
                 .iter()
                 .map(|(reset, _)| reset.counter.stored_key())
                 .collect();
@@ -690,8 +741,32 @@ impl SpendCounters {
                 counters = ?keys,
                 "spend reset never reached Redis; the counters keep the spend from before it until they expire"
             );
-            store.release_resets(&pending);
-        }));
+            self.release_resets(expired.iter());
+        }
+        resends.retain(|_, resend| {
+            resend.deadline > now && self.is_newest_reset(&resend.reset.counter, resend.generation)
+        });
+        resends
+            .values()
+            .map(|resend| (resend.reset.clone(), resend.generation))
+            .collect()
+    }
+
+    fn finish_resends(&self, landed: &[(Reset, u64)]) {
+        let mut resends = self.resends();
+        for (reset, generation) in landed {
+            let key = reset.counter.stored_key();
+            if resends.get(&key).map(|resend| resend.generation) == Some(*generation) {
+                resends.remove(&key);
+            }
+        }
+        self.release_resets(landed.iter());
+    }
+
+    fn resends(&self) -> std::sync::MutexGuard<'_, HashMap<String, Resend>> {
+        self.resends
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn claim_reset(&self, counter: &SpendCounter) -> u64 {
@@ -705,7 +780,7 @@ impl SpendCounters {
         self.pending_resets().get(&counter.stored_key()) == Some(&generation)
     }
 
-    fn release_resets(&self, claimed: &[(Reset, u64)]) {
+    fn release_resets<'a>(&self, claimed: impl Iterator<Item = &'a (Reset, u64)>) {
         let mut pending = self.pending_resets();
         for (reset, generation) in claimed {
             let key = reset.counter.stored_key();
@@ -806,48 +881,67 @@ fn seed_target(spend: Number, committed: Option<Number>, cap: Option<Number>) ->
         .or(capped)
 }
 
-/// One counter's spend reset: set to `spend` for `ttl`, or dropped so the next read reseeds it from
-/// the row, its fence holding `cap`, the spend the reset left, when known.
+/// One counter's spend reset: set to `spend` for `ttl`, only where it exists when `if_present`, or
+/// dropped so the next read reseeds it from the row, its fence holding `cap`, the spend the reset
+/// left, when known.
 #[derive(Clone)]
 struct Reset {
     counter: SpendCounter,
     spend: Option<Number>,
+    if_present: bool,
     cap: Option<Number>,
     ttl: Duration,
 }
 
-/// Each reset's fence, then its write, in one pipeline. A failed fence only logs, since the reset
-/// it guards still landed.
+/// Each reset's fence, then its write, in one pipeline, with each write's outcome in order. A
+/// failed fence only logs, since the reset it guards still went through.
 async fn write_resets<'a>(
     remote: &Remote,
     resets: impl Iterator<Item = &'a Reset> + Clone,
-) -> Result<(), Error> {
+) -> Vec<Result<(), Error>> {
     let pipeline = RedisBatch::pipelined(remote.client.clone());
     let fences = fence(&pipeline, remote, resets.clone());
-    let sets: Vec<Declared<()>> = resets
-        .clone()
-        .filter_map(|reset| {
-            reset.spend.map(|spend| {
-                pipeline.add(commands::set(
-                    &reset.counter.stored_key(),
-                    spend.to_json(),
-                    reset.ttl,
-                ))
-            })
-        })
-        .collect();
-    let drops: Vec<Declared<usize>> = resets
-        .filter(|reset| reset.spend.is_none())
-        .map(|reset| pipeline.add(commands::del(&[&reset.counter.stored_key()])))
-        .collect();
-    let set = Declared::all(sets).await;
-    let dropped = Declared::all(drops).await;
+    let writes: Vec<Write> = resets.map(|reset| Write::add(&pipeline, reset)).collect();
+    let outcomes = join_all(writes.into_iter().map(Write::outcome)).await;
     log_failed_fences(Declared::all(fences).await);
-    set.into_iter().try_for_each(|set| set)?;
-    dropped
-        .into_iter()
-        .try_for_each(|dropped| dropped.map(drop))?;
-    Ok(())
+    outcomes
+}
+
+/// One reset's write on a pipeline.
+enum Write {
+    Set(Declared<()>),
+    SetIfPresent(Declared<bool>),
+    Drop(Declared<usize>),
+}
+
+impl Write {
+    fn add(pipeline: &RedisBatch, reset: &Reset) -> Self {
+        let key = reset.counter.stored_key();
+        match (reset.spend, reset.if_present) {
+            (Some(spend), true) => {
+                Self::SetIfPresent(pipeline.add(commands::set_xx(&key, spend.to_json(), reset.ttl)))
+            }
+            (Some(spend), false) => {
+                Self::Set(pipeline.add(commands::set(&key, spend.to_json(), reset.ttl)))
+            }
+            (None, _) => Self::Drop(pipeline.add(commands::del(&[&key]))),
+        }
+    }
+
+    async fn outcome(self) -> Result<(), Error> {
+        match self {
+            Self::Set(set) => Ok(set.resolve().await?),
+            Self::SetIfPresent(set) => Ok(set.resolve().await.map(drop)?),
+            Self::Drop(dropped) => Ok(dropped.resolve().await.map(drop)?),
+        }
+    }
+}
+
+/// A reset Redis refused, waiting to be sent again.
+struct Resend {
+    reset: Reset,
+    generation: u64,
+    deadline: tokio::time::Instant,
 }
 
 /// A reset's fence on each counter, in the counter's cluster slot, holding the spend the reset
@@ -865,12 +959,12 @@ fn fence<'a>(
         .collect()
 }
 
-/// A resent reset's drops in one pipeline, each behind its fence unless a newer reset's fence is
-/// already there.
+/// Resent resets' drops in one pipeline, each behind its fence unless a newer reset's fence is
+/// already there, with each drop's outcome in order.
 async fn write_resent_resets<'a>(
     remote: &Remote,
     resets: impl Iterator<Item = &'a Reset> + Clone,
-) -> Result<(), Error> {
+) -> Vec<Result<(), Error>> {
     let pipeline = RedisBatch::pipelined(remote.client.clone());
     let fences: Vec<Declared<bool>> = resets
         .clone()
@@ -892,8 +986,8 @@ async fn write_resent_resets<'a>(
     );
     dropped
         .into_iter()
-        .try_for_each(|dropped| dropped.map(drop))?;
-    Ok(())
+        .map(|dropped| Ok(dropped.map(drop)?))
+        .collect()
 }
 
 fn fence_of(remote: &Remote, reset: &Reset) -> Option<(String, String)> {

@@ -9638,7 +9638,7 @@ async def test_update_key_spend_updates_counter(monkeypatch):
         assert spend.memory == {f"spend:key:{hashed_key}": 0.0}
         assert spend.commands == [
             f"SET spend:key:{hashed_key} 0.0 60",
-            f"SET spend:committed:key:{hashed_key} 0.0",
+            f"SET spend:committed:key:{hashed_key} 0.0 XX",
         ]
         late_twin_seed = await spend.store().seed(
             f"spend:committed:key:{hashed_key}", 100.0, increment_if_lost=False

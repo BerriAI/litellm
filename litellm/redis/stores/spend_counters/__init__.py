@@ -169,6 +169,7 @@ class SpendCounterStore:
         """What the counter's committed twin holds in Redis, None for a counter with no twin or without Redis."""
         return await self._handle.committed_spend(counter)
 
+    @with_service_target(SPEND_COUNTERS_TARGET)
     async def refresh_ttl(self, counter: str) -> bool:
         return await self._handle.refresh_ttl(counter)
 

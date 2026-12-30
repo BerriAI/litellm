@@ -1067,6 +1067,7 @@ async fn a_cold_counter_seeds_no_lower_than_its_committed_twin(
 
 /// A twin whose reset left a known spend is set to it rather than dropped, so it goes on counting
 /// from there, and a Redis that refuses only deletes still takes it while the counter's drop fails.
+/// Only the refused drop is sent again, so the twin keeps the charges that follow the reset.
 #[tokio::test]
 async fn a_twin_reset_sets_the_spend_it_left_even_when_redis_refuses_deletes() {
     let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
@@ -1092,6 +1093,14 @@ async fn a_twin_reset_sets_the_spend_it_left_even_when_redis_refuses_deletes() {
         .await
         .unwrap();
     pod.increment(&twin, Number::Float(1.0)).await.unwrap();
+    litellm_redis_testing::eventually(async || {
+        raw.send(commands::get::<String>(&counter.key()))
+            .await
+            .unwrap()
+            .is_none()
+            .then_some(())
+    })
+    .await;
 
     assert!(reset.is_err());
     assert_eq!(
@@ -1100,6 +1109,27 @@ async fn a_twin_reset_sets_the_spend_it_left_even_when_redis_refuses_deletes() {
             .unwrap()
             .map(|stored| stored.parse::<f64>().unwrap()),
         Some(1.5)
+    );
+}
+
+/// A reset never creates a twin for an entity that has none, so a scheduled reset over many idle
+/// keys writes no twin for them.
+#[tokio::test]
+async fn a_twin_reset_leaves_a_missing_twin_missing() {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let raw = connect(&deployment);
+    let pod = store(Some(connect(&deployment)));
+    let twin = committed(team("idle"));
+
+    pod.delete_after_reset(&[(twin.clone(), Some(Number::Float(0.0)))])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        raw.send(commands::get::<String>(&twin.key()))
+            .await
+            .unwrap(),
+        None
     );
 }
 
@@ -1264,6 +1294,38 @@ async fn a_seed_while_redis_refuses_writes_fails_rather_than_answering_the_twin(
     refuse_writes(&deployment, false).await;
 
     assert!(seeded.is_err(), "{seeded:?}");
+}
+
+/// A bulk reset Redis refused, many counters at once, is sent again in full once Redis takes writes.
+#[tokio::test]
+async fn every_counter_of_a_bulk_reset_redis_refused_is_dropped_once_redis_takes_writes() {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let raw = connect(&deployment);
+    let pod = store(Some(connect(&deployment)));
+    let counters: Vec<SpendCounter> = (0..200).map(|index| team(&format!("t{index}"))).collect();
+    for counter in &counters {
+        pod.increment(counter, Number::Float(20.0)).await.unwrap();
+    }
+    let resets: Vec<(SpendCounter, Option<Number>)> = counters
+        .iter()
+        .map(|counter| (counter.clone(), Some(Number::Float(0.0))))
+        .collect();
+
+    refuse_writes(&deployment, true).await;
+    assert!(pod.delete_after_reset(&resets).await.is_err());
+    refuse_writes(&deployment, false).await;
+
+    litellm_redis_testing::eventually(async || {
+        let keys: Vec<String> = counters.iter().map(SpendCounter::key).collect();
+        let left = raw
+            .send(commands::mget::<String>(
+                &keys.iter().map(String::as_str).collect::<Vec<_>>(),
+            ))
+            .await
+            .unwrap();
+        left.iter().all(Option::is_none).then_some(())
+    })
+    .await;
 }
 
 #[tokio::test]
