@@ -55,7 +55,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
                         {
                             "model_name": _MODEL,
                             "litellm_params": {
-                                "model": "openai/gpt-4o-mini",
+                                "model": "openai/gpt-5.4-mini",
                                 "api_base": f"{provider.url}/v1",
                                 "api_key": "synthetic-provider-key",
                             },
