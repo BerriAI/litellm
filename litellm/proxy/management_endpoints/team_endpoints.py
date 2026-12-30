@@ -1386,6 +1386,7 @@ async def _check_org_team_limits(
     data: NewTeamRequest | UpdateTeamRequest,
     prisma_client: PrismaClient,
     llm_router: Router | None = None,
+    kept_models: Sequence[str] = (),
 ) -> None:
     """
     Check organization team limits including:
@@ -1422,12 +1423,12 @@ async def _check_org_team_limits(
                 is_allowed = False
                 if isinstance(m, str) and "*" not in m:
                     try:
-                        is_allowed = check_model_access_helper(
-                            model=m,
-                            llm_router=llm_router,
-                            models=org_table.models,
+                        is_allowed = (
+                            check_model_access_helper(model=m, llm_router=llm_router, models=org_table.models)
+                            if m in kept_models
+                            else can_org_access_model(model=m, org_object=org_table, llm_router=llm_router)
                         )
-                    except re.error:
+                    except (ProxyException, re.error):
                         is_allowed = False
                 if not is_allowed:
                     raise HTTPException(
@@ -3146,6 +3147,7 @@ async def update_team(
                     data=data,
                     prisma_client=prisma_client,
                     llm_router=llm_router,
+                    kept_models=existing_team.models if org_id_to_check == existing_team.organization_id else (),
                 )
                 if _requests_guaranteed_throughput(data):
                     org_allocation = _OrgAllocation(  # rebind-ok: set once the org check ran
