@@ -678,22 +678,62 @@ async def _personal_key_owner_models(user_api_key_dict: "UserAPIKeyAuth") -> tup
     return grant.models if isinstance(grant, RestrictedModelGrant) else ()
 
 
-async def _list_the_caller_is_held_to(llm_router: "Router", user_api_key_dict: "UserAPIKeyAuth") -> tuple[str, ...]:
-    if user_api_key_dict.dashboard_session_origin is not None or user_api_key_dict.access_group_ids:
-        return ()
-    key_allowlist: Final = _key_model_allowlist(llm_router, user_api_key_dict)
-    if key_allowlist:
-        return key_allowlist
-    team_list: Final = _expanded(llm_router, user_api_key_dict.team_id, tuple(user_api_key_dict.team_models or ()))
-    if team_list:
-        return team_list
-    return _expanded(llm_router, None, await _personal_key_owner_models(user_api_key_dict))
+_MODEL_NAMES: Final = TypeAdapter(tuple[str, ...])
+
+
+async def _key_access_group_models(user_api_key_dict: "UserAPIKeyAuth") -> tuple[str, ...]:
+    from litellm.proxy.auth.auth_checks import get_access_group_tables
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    groups: Final = await get_access_group_tables(
+        user_api_key_dict.access_group_ids or (), prisma_client, user_api_key_cache, proxy_logging_obj
+    )
+    return tuple(itertools.chain.from_iterable(group.access_model_names for group in groups))
+
+
+async def _agent_ceiling_models(user_api_key_dict: "UserAPIKeyAuth") -> tuple[str, ...] | None:
+    from litellm.proxy.agent_endpoints.auth.agent_access_groups import resolve_agent_access_group_ceiling
+    from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_agent_policy
+
+    if not user_api_key_dict.agent_id:
+        return None
+    managed: Final = managed_agent_policy(user_api_key_dict)
+    if managed is not None:
+        try:
+            return _MODEL_NAMES.validate_python((managed.object_permission or {}).get("models", ()))
+        except ValidationError:
+            return ()
+    try:
+        ceiling: Final = await resolve_agent_access_group_ceiling(user_api_key_dict.agent_id)
+    except Exception:  # noqa: BLE001  # an unreadable ceiling only skips the narrowing, the full check still runs
+        return None
+    return None if ceiling is None else tuple(ceiling.models)
+
+
+async def _list_the_caller_is_held_to(
+    llm_router: "Router", user_api_key_dict: "UserAPIKeyAuth"
+) -> tuple[str, ...] | None:
+    from litellm.proxy._types import UI_TEAM_ID
+
+    if user_api_key_dict.dashboard_session_origin is not None or user_api_key_dict.team_id == UI_TEAM_ID:
+        return None
+    agent_models: Final = await _agent_ceiling_models(user_api_key_dict)
+    if agent_models is not None:
+        return agent_models
+    held: Final = (
+        _key_model_allowlist(llm_router, user_api_key_dict)
+        or _expanded(llm_router, user_api_key_dict.team_id, tuple(user_api_key_dict.team_models or ()))
+        or _expanded(llm_router, None, await _personal_key_owner_models(user_api_key_dict))
+    )
+    if not held:
+        return None
+    return (*held, *await _key_access_group_models(user_api_key_dict))
 
 
 def _names_the_caller_may_reach(
-    names: Sequence[str], allowlist: Sequence[str], aliases: Mapping[str, str]
+    names: Sequence[str], allowlist: Sequence[str] | None, aliases: Mapping[str, str]
 ) -> tuple[str, ...]:
-    if not allowlist:
+    if allowlist is None:
         return tuple(names)
     aliases_of: Final = {
         target: tuple(alias for alias, aliased in aliases.items() if aliased == target) for target in names

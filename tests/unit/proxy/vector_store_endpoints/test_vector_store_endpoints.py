@@ -4721,3 +4721,21 @@ async def test_with_no_models_configured_only_an_unlimited_key_keeps_the_proxys_
     decision: Final = await model_less_vector_store_credentials(None, caller, "openai")
 
     assert type(decision).__name__ == expected
+
+
+@pytest.mark.asyncio
+async def test_a_teams_only_personal_key_whose_owner_cannot_be_read_is_refused_like_chat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", True)
+
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        UserAPIKeyAuth(api_key="hashed-personal-key", user_id="owner-nobody-stored"),
+        "GET",
+        "/v1/vector_stores",
+        None,
+    )
+
+    assert response.status_code == 403, response.text
+    assert upstream_requests == ()
