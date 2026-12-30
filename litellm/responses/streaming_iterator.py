@@ -51,7 +51,6 @@ from litellm.exceptions import (
 )
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.core_helpers import (
-    PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS,
     UPSTREAM_USAGE_COST,
     as_object_list,
     as_str_mapping,
@@ -62,14 +61,13 @@ from litellm.litellm_core_utils.core_helpers import (
     get_provider_response_headers_from_hidden_params,
     int_of,
     process_response_headers,
+    provider_reported_usage_cost,
     require_attributes,
     set_item,
     set_response_cost_in_hidden_params,
     stamp_litellm_bill_on_usage,
-    upstream_usage_cost,
 )
 from litellm.litellm_core_utils.exception_mapping_utils import mapped_stream_exception, with_deployment_debug_info
-from litellm.litellm_core_utils.hidden_params import served_from_cache
 from litellm.litellm_core_utils.internal_call_metadata import (
     is_background_response,
     requests_background,
@@ -127,7 +125,7 @@ from litellm.types.responses.streaming_websocket import (
     ResponsesWsTurnHistory,
     ResponsesWsTurnTokenReserver,
 )
-from litellm.types.utils import CallTypes, ModelResponse
+from litellm.types.utils import CallTypes, LlmProviders, ModelResponse
 from litellm.utils import (
     async_post_call_success_deployment_hook,
     get_base_model_from_metadata,
@@ -1414,11 +1412,6 @@ class BaseResponsesAPIStreamingIterator:
                 **self._relayed_search_tool_usage(),
             }
         )
-        if reported is not None:
-            partial.hidden_params = {
-                **partial.hidden_params,
-                **carried_upstream_usage_cost(getattr(self.completed_response, "response", None)),
-            }
         stamp_responses_usage_cost(partial, self.logging_obj, self._raw_response_headers)
         return ResponseIncompleteEvent(type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE, response=partial)
 
@@ -2475,8 +2468,9 @@ def stamp_responses_usage_cost(
     provider_headers: Mapping[str, str] | None = None,
 ) -> None:
     """The terminal response's ``usage.cost`` is the bill litellm writes to the spend row. It is priced on a copy
-    with the usage in chat shape, so the client and the row read the same number. A cached replay's ``usage.cost``
-    is a bill litellm already settled, so only an upstream's own report is billed as a charge to adjust."""
+    shaped the way the success handler shapes the spend row's result (the reported ``usage.cost`` in the
+    response-cost header, the usage in chat shape), so the client and the row read the same number. A response that
+    carries the upstream's own figure under ``upstream_usage_cost`` is billed from it with discounts and margins."""
     if response_obj is None:
         return
     usage_obj: Final[ResponseAPIUsage | None] = _usage_as_model(getattr(response_obj, "usage", None))
@@ -2489,15 +2483,15 @@ def stamp_responses_usage_cost(
         update={"usage": ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage_obj)}
     )
     custom_llm_provider: Final = logging_obj.model_call_details.get("custom_llm_provider")
-    reported: Final = upstream_usage_cost(response_obj, usage_obj, custom_llm_provider)
-    billed_through_usage: Final = (
-        custom_llm_provider not in PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS and not served_from_cache(response_obj)
-    )
-    priced.hidden_params = {
-        **({"headers": {**provider_headers}} if provider_headers else {}),
-        **({UPSTREAM_USAGE_COST: reported} if billed_through_usage else {}),
-    }
-    if not billed_through_usage:
+    reported: Final = provider_reported_usage_cost(usage_obj, custom_llm_provider)
+    upstream_figure: Final = carried_upstream_usage_cost(response_obj)
+    headers: Final[Mapping[str, object]] = {"headers": {**provider_headers}} if provider_headers else {}
+    if upstream_figure:
+        priced.hidden_params = {**headers, **upstream_figure}
+    elif custom_llm_provider == LlmProviders.EMPIRIOLABS.value and reported is not None:
+        priced.hidden_params = {UPSTREAM_USAGE_COST: reported}
+    else:
+        priced.hidden_params = {**headers}
         set_response_cost_in_hidden_params(priced, reported)
     try:
         bill: Final = logging_obj.response_cost_calculator(result=priced)

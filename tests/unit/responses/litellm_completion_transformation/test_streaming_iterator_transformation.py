@@ -3671,3 +3671,6 @@ def test_a_cut_bridged_stream_bills_the_margin_once(monkeypatch: pytest.MonkeyPa
         else usage.input_tokens * _BRIDGED_INPUT_COST_PER_TOKEN + usage.output_tokens * _BRIDGED_OUTPUT_COST_PER_TOKEN
     )
     assert usage.cost == pytest.approx(charge * (1 + _BRIDGED_MARGIN_PERCENT) + _BRIDGED_MARGIN_FIXED)
+    assert litellm.completion_cost(
+        completion_response=incomplete.response, model=_BRIDGED_MODEL, custom_llm_provider="openai"
+    ) == pytest.approx(usage.cost)

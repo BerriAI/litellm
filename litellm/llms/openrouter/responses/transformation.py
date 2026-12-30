@@ -12,9 +12,20 @@ from collections.abc import Mapping
 from typing import Final
 
 import litellm
+from litellm.litellm_core_utils.core_helpers import UPSTREAM_USAGE_COST, finite_cost
+from litellm.litellm_core_utils.hidden_params import set_hidden_params
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+from litellm.responses.utils import responses_api_response_typed_where_valid
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.openai import (
+    ResponseCompletedEvent,
+    ResponseFailedEvent,
+    ResponseIncompleteEvent,
+    ResponsesAPIResponse,
+    ResponsesAPIStreamingResponse,
+)
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 
@@ -34,6 +45,21 @@ class OpenRouterResponsesAPIConfig(OpenAIResponsesAPIConfig):
     @property
     def custom_llm_provider(self) -> LlmProviders:
         return LlmProviders.OPENROUTER
+
+    def transform_streaming_response(
+        self,
+        model: str,
+        parsed_chunk: Mapping[str, object],
+        logging_obj: LiteLLMLoggingObj,
+    ) -> ResponsesAPIStreamingResponse:
+        response_event: Final = super().transform_streaming_response(
+            model=model,
+            parsed_chunk=dict(parsed_chunk),
+            logging_obj=logging_obj,
+        )
+        if isinstance(response_event, (ResponseCompletedEvent, ResponseFailedEvent, ResponseIncompleteEvent)):
+            _declare_reported_cost(response_event.response)
+        return response_event
 
     def validate_environment(
         self,
@@ -75,3 +101,10 @@ class OpenRouterResponsesAPIConfig(OpenAIResponsesAPIConfig):
     def supports_native_websocket(self) -> bool:
         """OpenRouter does not support native WebSocket for Responses API"""
         return False
+
+
+def _declare_reported_cost(response: ResponsesAPIResponse) -> None:
+    usage: Final = responses_api_response_typed_where_valid(response).usage
+    cost: Final = finite_cost(usage.cost) if usage is not None else None
+    if cost is not None:
+        set_hidden_params(response, {**response.hidden_params, UPSTREAM_USAGE_COST: cost})

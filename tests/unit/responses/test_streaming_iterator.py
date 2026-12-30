@@ -1611,6 +1611,7 @@ def test_stamp_responses_usage_cost_stamps_computed_cost():
 
 
 def test_stamp_responses_usage_cost_bills_the_spend_row_price_over_the_provider_reported_cost():
+    from litellm.litellm_core_utils.core_helpers import response_cost_in_hidden_params
     from litellm.responses.streaming_iterator import stamp_responses_usage_cost
 
     response = _responses_api_response_with_usage()
@@ -1623,7 +1624,7 @@ def test_stamp_responses_usage_cost_bills_the_spend_row_price_over_the_provider_
 
     assert getattr(response.usage, "cost", None) == pytest.approx(0.00032), "the client sees what the row bills"
     priced = logging_obj.response_cost_calculator.call_args.kwargs["result"]
-    assert billed_usage_cost(priced, "openai") == pytest.approx(0.5), "the reported cost reaches the calculator"
+    assert response_cost_in_hidden_params(priced) == pytest.approx(0.5), "the reported cost reaches the calculator"
 
 
 def _unvalidated_response_with_dict_usage(usage: dict) -> ResponsesAPIResponse:
@@ -1830,6 +1831,53 @@ async def test_streamed_responses_outside_the_usage_channel_keep_their_bill(
     assert terminal.response.usage is not None
     assert terminal.response.usage.cost == pytest.approx(expected)
     assert recorder.costs == (pytest.approx(expected),)
+
+
+@pytest.mark.asyncio
+async def test_an_upstream_litellm_proxy_bills_streamed_and_non_streamed_responses_the_same(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model: Final = "litellm_proxy/test-upstream-gateway-model"
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    _register_streamed_cost_model(model, "litellm_proxy")
+    monkeypatch.setattr(
+        litellm,
+        "cost_margin_config",
+        {"litellm_proxy": {"percentage": _STREAM_MARGIN_PERCENT, "fixed_amount": _STREAM_MARGIN_FIXED}},
+    )
+    usage: Final = {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30, "cost": 0.25}
+    completed: Final = {
+        "id": "resp_upstream_gateway",
+        "created_at": 1,
+        "model": "test-upstream-gateway-model",
+        "object": "response",
+        "output": [],
+        "status": "completed",
+        "usage": usage,
+    }
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content).get("stream") is not True
+        return httpx.Response(200, json=completed, headers={"x-litellm-response-cost": "0.25"})
+
+    recorder: Final = _LoggedResponseCosts()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    terminal: Final = await _stream_upstream_usage(model, usage, recorder)
+    streamed_logged: Final = recorder.costs
+
+    non_streamed: Final = await litellm.aresponses(
+        model=model,
+        input="hi",
+        api_key="sk-test",
+        api_base="https://upstream.test/v1",
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(respond)),
+    )
+
+    assert isinstance(non_streamed, ResponsesAPIResponse)
+    assert terminal.response.usage is not None
+    assert terminal.response.usage.cost == pytest.approx(non_streamed._hidden_params["response_cost"])
+    assert streamed_logged == (pytest.approx(non_streamed._hidden_params["response_cost"]),)
 
 
 def test_a_cached_replay_of_a_streamed_openrouter_bill_is_not_adjusted_again(monkeypatch: pytest.MonkeyPatch) -> None:
