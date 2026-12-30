@@ -1464,6 +1464,32 @@ async def test_body_snapshot_masks_the_provider_credentials_a_caller_sends_but_t
     )
 
 
+def test_body_snapshot_keeps_non_secret_names_and_hides_short_secrets_url_keys_and_gateway_auth() -> None:
+    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
+
+    url_key: Final = "-".join(("caller", "url", "key", "0123456789abcdef"))
+    gateway_auth: Final = " ".join(("Bearer", "-".join(("caller", "gateway", "0123456789abcdef"))))
+    short_password: Final = "".join(("Summer", "2026!!"))
+    not_secret: Final = {"litellm_credential_name": "prod-openai", "cache_key": "conversation-cache", "eos_token": "</s>"}
+    data: Final = {
+        "model": "gpt-4o-mini",
+        **not_secret,
+        "azure_password": short_password,
+        "api_base": f"https://example.com/v1beta?key={url_key}",
+        "extra_headers": {"Helicone-Auth": gateway_auth, "Idempotency-Key": "request-0001"},
+        "proxy_server_request": {"body": None},
+    }
+
+    refresh_proxy_server_request_body_snapshot(data)
+
+    body: Final = data["proxy_server_request"]["body"]
+    assert [value for value in (url_key, gateway_auth, short_password) if value in json.dumps(body)] == []
+    assert body["azure_password"] == "*" * len(short_password)
+    assert {name: body[name] for name in not_secret} == not_secret
+    assert body["extra_headers"] == {"Helicone-Auth": "***REDACTED***", "Idempotency-Key": "request-0001"}
+    assert (data["azure_password"], data["api_base"]) == (short_password, f"https://example.com/v1beta?key={url_key}")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("blank", [None, ""])
 async def test_credential_fields_leave_out_a_blank_api_key(blank: str | None) -> None:

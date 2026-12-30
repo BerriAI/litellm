@@ -20,7 +20,7 @@ from pydantic import TypeAdapter
 
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, sends_api_key_secret_reference
-from litellm.litellm_core_utils.sensitive_data_masker import REQUEST_BODY_CREDENTIAL_MASKER
+from litellm.litellm_core_utils.sensitive_data_masker import CALLER_CREDENTIAL_LOG_MASKER
 from litellm.types.router import CredentialLiteLLMParams
 from litellm.types.utils import LlmProviders, server_owned_wif_litellm_params
 
@@ -93,7 +93,7 @@ UPSTREAM_BOUND_PARAMS: Final = frozenset((*clientside_credential_keys, *_ADMIN_C
 
 
 def credential_as_logged(value: object) -> object:
-    return REQUEST_BODY_CREDENTIAL_MASKER.mask_value(value) if isinstance(value, str) and value else value
+    return CALLER_CREDENTIAL_LOG_MASKER.mask_value(value) if isinstance(value, str) and value else value
 
 
 def is_clientside_credential(request_kwargs: Mapping[str, object]) -> bool:

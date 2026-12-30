@@ -104,9 +104,10 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
 )
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
 from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call, redacts_no_log_request
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
-from litellm.litellm_core_utils.sensitive_data_masker import REQUEST_BODY_CREDENTIAL_MASKER, mask_credentials_in_payload
+from litellm.litellm_core_utils.sensitive_data_masker import CALLER_CREDENTIAL_LOG_MASKER, mask_credentials_in_payload
 from litellm.litellm_core_utils.url_utils import (
     is_url_destination_allowed_by_host,
     provider_url_destination_candidates,
@@ -3774,14 +3775,22 @@ class LiteLLMProxyRequestSetup:
         )
 
 
-_LOGGED_AS_SENT_PARAMS: Final = frozenset({"prompt_cache_key"})
 _HEADER_DICT_PARAMS: Final = frozenset({"extra_headers", "default_headers"})
+_URL_PARAMS: Final = frozenset({"api_base", "base_url"})
+
+
+def _is_logged_credential_header(name: str, custom: str | None) -> bool:
+    return (
+        _is_credential_header(name)
+        or matches_proxy_key_header(name, custom)
+        or CALLER_CREDENTIAL_LOG_MASKER.is_sensitive_key(name)
+    )
 
 
 def _logged_header_dict(headers: Mapping[str, object]) -> Mapping[str, object]:
     custom: Final = configured_proxy_key_header()
     redacted: Final = {
-        name: REDACTED_HEADER_VALUE if _is_credential_header(name) or matches_proxy_key_header(name, custom) else value
+        name: REDACTED_HEADER_VALUE if _is_logged_credential_header(name, custom) else value
         for name, value in headers.items()
     }
     return headers if redacted == headers else redacted
@@ -3793,9 +3802,11 @@ def _logged_param(name: str, value: object) -> object:
         return value if nested is None else _logged_header_dict(nested)
     if name == "extra_body":
         return value if nested is None else _with_caller_credentials_masked(nested)
-    if name in _LOGGED_AS_SENT_PARAMS or not REQUEST_BODY_CREDENTIAL_MASKER.is_sensitive_key(name):
+    if name in _URL_PARAMS and isinstance(value, str):
+        return mask_api_base_credentials(value)
+    if not CALLER_CREDENTIAL_LOG_MASKER.is_sensitive_key(name):
         return value
-    return (as_str_mapping(mask_credentials_in_payload({name: value}, REQUEST_BODY_CREDENTIAL_MASKER)) or {}).get(name)
+    return (as_str_mapping(mask_credentials_in_payload({name: value}, CALLER_CREDENTIAL_LOG_MASKER)) or {}).get(name)
 
 
 def _with_caller_credentials_masked(fields: Mapping[str, object]) -> Mapping[str, object]:

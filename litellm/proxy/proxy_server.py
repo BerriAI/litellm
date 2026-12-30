@@ -21985,10 +21985,11 @@ async def async_queue_request(
         )
 
         # Include original request and headers in the data
+        logged_headers: Final = logging_safe_request_headers(request, general_settings_view(), user_api_key_dict)
         data["proxy_server_request"] = {
             "url": str(request.url),
             "method": request.method,
-            "headers": logging_safe_request_headers(request, general_settings_view(), user_api_key_dict),
+            "headers": logged_headers,
             "body": None,
             "caller_credential_fields": caller_credential_fields(data),
         }
@@ -22020,7 +22021,7 @@ async def async_queue_request(
         queued_metadata.update(LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_dict))
         _headers: Final = safe_get_request_headers(request).copy()
         _headers.pop("authorization", None)  # do not store the original `sk-..` api key in the db
-        queued_metadata["headers"] = _headers
+        queued_metadata["headers"] = logged_headers
         queued_metadata["user_api_key_alias"] = getattr(user_api_key_dict, "key_alias", None)
         queued_metadata["user_api_key_user_id"] = user_api_key_dict.user_id
         queued_metadata["user_api_key_team_id"] = getattr(user_api_key_dict, "team_id", None)
