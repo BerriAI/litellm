@@ -990,6 +990,12 @@ async def test_custom_native_content_maps_errors(
             litellm.generate_content(model="native_image_test/image-model", contents=[])
 
 
+async def _stream_frames(stream: object, is_async: bool) -> list[bytes]:
+    if is_async:
+        return [chunk async for chunk in stream]
+    return list(stream)
+
+
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.asyncio
 async def test_custom_content_stream_uses_completion_adapter(
@@ -1002,7 +1008,7 @@ async def test_custom_content_stream_uses_completion_adapter(
         if is_async
         else generate_content_stream(model="native_image_test/chat-model", contents=[])
     )
-    chunks: Final = [chunk async for chunk in stream]
+    chunks: Final = await _stream_frames(stream, is_async)
     assert any(b"stream adapter" in chunk for chunk in chunks)
     assert handler.requests == ()
 
@@ -1166,7 +1172,7 @@ async def test_custom_content_stream_delivers_per_request_success_callbacks_once
     callback: Final = request_recorder.async_log_success_event if is_async else request_recorder.log_success_event
     request: Final = dict(model="native_image_test/chat-model", contents=[], success_callback=[callback])
     stream: Final = await agenerate_content_stream(**request) if is_async else generate_content_stream(**request)
-    chunks: Final = [chunk async for chunk in stream]
+    chunks: Final = await _stream_frames(stream, is_async)
     assert any(b"stream adapter" in chunk for chunk in chunks)
     if is_async:
         await asyncio.wait_for(request_recorder.async_logged.wait(), timeout=5)
@@ -1195,7 +1201,7 @@ async def test_custom_content_adapter_logs_under_the_callers_call_id(
         stream_response: Final = (
             await agenerate_content_stream(**request) if is_async else generate_content_stream(**request)
         )
-        _ = [chunk async for chunk in stream_response]
+        _ = await _stream_frames(stream_response, is_async)
     else:
         _ = await litellm.agenerate_content(**request) if is_async else litellm.generate_content(**request)
     if is_async:
@@ -1425,7 +1431,7 @@ async def test_custom_content_adapter_rejects_generation_config_it_cannot_send(
             response: Final = (
                 await agenerate_content_stream(**request) if is_async else generate_content_stream(**request)
             )
-            return [chunk async for chunk in response]
+            return await _stream_frames(response, is_async)
         return await litellm.agenerate_content(**request) if is_async else litellm.generate_content(**request)
 
     if not drop_params:

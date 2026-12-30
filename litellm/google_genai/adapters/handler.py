@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator, Coroutine, Mapping
+from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping
 from typing import Final, cast
 
 from openai.types.chat import ChatCompletionStreamOptionsParam
@@ -198,7 +198,12 @@ class GenerateContentToCompletionHandler:
         _is_async: bool = False,
         custom_logging_obj: LiteLLMLoggingObj | None = None,
         **kwargs: object,
-    ) -> dict[str, object] | AsyncIterator[bytes] | Coroutine[None, None, dict[str, object] | AsyncIterator[bytes]]:
+    ) -> (
+        dict[str, object]
+        | Iterator[bytes]
+        | AsyncIterator[bytes]
+        | Coroutine[None, None, dict[str, object] | AsyncIterator[bytes]]
+    ):
         """Handle generate_content call using completion adapter"""
 
         if _is_async:
@@ -234,14 +239,7 @@ class GenerateContentToCompletionHandler:
             if not hasattr(completion_response, "__iter__"):
                 # If it's not a stream, treat it as a regular response
                 return _generate_content_response(completion_response, kwargs)
-            else:
-                # Transform streaming completion response to generate_content format
-                transformed_stream: Final = GOOGLE_GENAI_ADAPTER.translate_completion_output_params_streaming(
-                    completion_response
-                )
-                if transformed_stream is not None:
-                    return transformed_stream
-                raise ValueError("Failed to transform streaming response")
+            return GOOGLE_GENAI_ADAPTER.translate_completion_output_params_sync_streaming(completion_response)
         else:
             # Transform completion response back to generate_content format
             return _generate_content_response(

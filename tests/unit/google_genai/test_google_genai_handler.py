@@ -6,6 +6,7 @@ Test to verify the Google GenAI generate_content handler functionality
 import asyncio
 import json
 import time
+from collections.abc import Iterator, Sequence
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -14,40 +15,11 @@ import pytest
 import respx
 
 import litellm
+from litellm.google_genai import agenerate_content_stream, generate_content_stream
 from litellm.google_genai.adapters.handler import GenerateContentToCompletionHandler
 from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter, GoogleGenAIStreamWrapper
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices, Usage
-
-
-def test_stream_response_when_stream_requested_sync():
-    """
-    Test that when a stream response is returned and streaming was requested,
-    the sync handler correctly transforms it to generate_content streaming format.
-    """
-    # Mock a stream response
-    mock_stream = MagicMock()
-    mock_stream.__iter__ = MagicMock(return_value=iter([]))
-
-    # Mock the GoogleGenAIAdapter's translate_completion_output_params_streaming method
-    with patch.object(
-        GoogleGenAIAdapter,
-        "translate_completion_output_params_streaming",
-        return_value=mock_stream,
-    ) as mock_translate:
-        with patch("litellm.completion", return_value=mock_stream):
-            # Call the handler with stream=True
-            result = GenerateContentToCompletionHandler.generate_content_handler(
-                model="gemini-pro",
-                contents=[{"role": "user", "parts": [{"text": "Hello"}]}],
-                litellm_params={},  # Empty dict for params
-                stream=True,
-            )
-
-            # Verify that translate_completion_output_params_streaming was called
-            mock_translate.assert_called_once_with(mock_stream)
-            # Verify the result is the transformed stream
-            assert result == mock_stream
 
 
 @pytest.mark.asyncio
@@ -140,32 +112,6 @@ async def test_bridged_sdk_stream_supports_async_generator_protocol(_httpx_trans
             await stream.athrow(RuntimeError("caller stopped"))
         with pytest.raises(StopAsyncIteration):
             await stream.__anext__()
-
-def test_stream_transformation_error_sync():
-    """
-    Test that when a stream transformation fails, the sync handler raises a ValueError.
-    """
-    # Mock a stream response
-    mock_stream = MagicMock()
-    mock_stream.__iter__ = MagicMock(return_value=iter([]))
-
-    # Mock the GoogleGenAIAdapter's translate_completion_output_params_streaming method to return None
-    with patch.object(
-        GoogleGenAIAdapter,
-        "translate_completion_output_params_streaming",
-        return_value=None,
-    ):
-        # Patch litellm.completion directly to prevent real API calls
-        with patch("litellm.completion", return_value=mock_stream):
-            # Call the handler with stream=True and expect a ValueError
-            with pytest.raises(ValueError, match="Failed to transform streaming response"):
-                GenerateContentToCompletionHandler.generate_content_handler(
-                    model="gemini-pro",
-                    contents=[{"role": "user", "parts": [{"text": "Hello"}]}],
-                    litellm_params={},  # Empty dict for params
-                    stream=True,
-                )
-
 
 @pytest.mark.asyncio
 async def test_stream_transformation_error_async():
@@ -765,3 +711,160 @@ async def test_stream_generate_content_bridged_to_another_provider_adds_no_provi
 
     assert get_hidden_params_dict(stream) == {}
     assert [frame async for frame in stream] == []
+
+
+_CHAT_TOOL_SSE: Final = (
+    "".join(
+        f"data: {json.dumps({'id': 'c', 'object': 'chat.completion.chunk', 'created': 1, 'model': 'm', **chunk})}\n\n"
+        for chunk in (
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "get_weather", "arguments": ""},
+                                }
+                            ],
+                        },
+                        "finish_reason": None,
+                    }
+                ]
+            },
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"tool_calls": [{"index": 0, "function": {"arguments": '{"city": "Paris"}'}}]},
+                        "finish_reason": None,
+                    }
+                ]
+            },
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+            {"choices": [], "usage": {"prompt_tokens": 40, "completion_tokens": 9, "total_tokens": 49}},
+        )
+    )
+    + "data: [DONE]\n\n"
+)
+_WEATHER_TOOLS: Final = [
+    {
+        "functionDeclarations": [
+            {
+                "name": "get_weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+            }
+        ]
+    }
+]
+_WEATHER_CONTENTS: Final = [{"role": "user", "parts": [{"text": "What is the weather in Paris?"}]}]
+
+
+def _generate_content_payloads(frames: Sequence[bytes]) -> list[dict[str, object]]:
+    return [
+        json.loads(line.removeprefix("data: "))
+        for line in b"".join(frames).decode().splitlines()
+        if line.startswith("data: {")
+    ]
+
+
+def _sync_generate_content_stream(
+    entrypoint: str, deployment: dict[str, str], options: dict[str, object]
+) -> Iterator[bytes]:
+    match entrypoint:
+        case "router":
+            router: Final = litellm.Router(model_list=[{"model_name": "chat", "litellm_params": deployment}])
+            return router.generate_content_stream(
+                model="chat", contents=_WEATHER_CONTENTS, tools=_WEATHER_TOOLS, **options
+            )
+        case _:
+            return generate_content_stream(contents=_WEATHER_CONTENTS, tools=_WEATHER_TOOLS, **deployment, **options)
+
+
+async def _async_generate_content_stream(
+    entrypoint: str, deployment: dict[str, str], options: dict[str, object]
+) -> object:
+    match entrypoint:
+        case "router":
+            router: Final = litellm.Router(model_list=[{"model_name": "chat", "litellm_params": deployment}])
+            return await router.agenerate_content_stream(
+                model="chat", contents=_WEATHER_CONTENTS, tools=_WEATHER_TOOLS, **options
+            )
+        case _:
+            return await agenerate_content_stream(
+                contents=_WEATHER_CONTENTS, tools=_WEATHER_TOOLS, **deployment, **options
+            )
+
+
+async def _async_generate_content_frames(
+    entrypoint: str, deployment: dict[str, str], options: dict[str, object]
+) -> tuple[bytes, ...]:
+    stream: Final = await _async_generate_content_stream(entrypoint, deployment, options)
+    return tuple([frame async for frame in stream])
+
+
+@pytest.mark.parametrize("entrypoint", ["sdk", "router"])
+@pytest.mark.parametrize(
+    ("model", "api_base", "upstream_url", "upstream_sse", "options", "first_part", "prompt_tokens"),
+    [
+        (
+            "hosted_vllm/grok",
+            "http://upstream.test/v1",
+            "http://upstream.test/v1/chat/completions",
+            _CHAT_TOOL_SSE,
+            {},
+            {"functionCall": {"name": "get_weather", "args": {"city": "Paris"}}},
+            40,
+        ),
+        (
+            "hosted_vllm/grok",
+            "http://upstream.test/v1",
+            "http://upstream.test/v1/chat/completions",
+            _CHAT_SSE,
+            {"stream_options": {"include_usage": False}},
+            {"text": "144"},
+            0,
+        ),
+        (
+            "anthropic/claude-haiku-4-5",
+            "http://upstream.test",
+            "http://upstream.test/v1/messages",
+            _ANTHROPIC_SSE,
+            {},
+            {"text": "144"},
+            20,
+        ),
+    ],
+    ids=["openai_compatible_tool_call", "openai_compatible_without_usage", "anthropic"],
+)
+def test_sync_generate_content_stream_yields_the_async_frames_and_forwards_tools(
+    _httpx_transport: None,
+    entrypoint: str,
+    model: str,
+    api_base: str,
+    upstream_url: str,
+    upstream_sse: str,
+    options: dict[str, object],
+    first_part: dict[str, object],
+    prompt_tokens: int,
+):
+    deployment: Final = {"model": model, "api_base": api_base, "api_key": "k"}
+    with respx.mock() as upstream:
+        route: Final = upstream.post(upstream_url).mock(
+            side_effect=lambda _: httpx.Response(200, text=upstream_sse, headers={"content-type": "text/event-stream"})
+        )
+        sync_frames: Final = tuple(_sync_generate_content_stream(entrypoint, deployment, options))
+        async_frames: Final = asyncio.run(_async_generate_content_frames(entrypoint, deployment, options))
+
+    sync_payloads: Final = _generate_content_payloads(sync_frames)
+    assert sync_payloads == _generate_content_payloads(async_frames)
+    assert sync_payloads[0]["candidates"][0]["content"]["parts"] == [first_part]
+    assert sync_payloads[-1]["candidates"][0]["finishReason"] == "STOP"
+    assert sync_payloads[-1]["usageMetadata"]["promptTokenCount"] == prompt_tokens
+    sent_tools: Final = [json.loads(call.request.content)["tools"] for call in route.calls]
+    assert [[tool.get("function", tool)["name"] for tool in tools] for tools in sent_tools] == [["get_weather"]] * 2
+

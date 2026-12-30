@@ -577,47 +577,39 @@ class GoogleGenAIStreamWrapper(AdapterCompletionStreamWrapper):
         except Exception:
             raise StopAsyncIteration
 
+    def _sse_frame(self, chunk: object) -> bytes | None:
+        if isinstance(chunk, dict):
+            return f"data: {json.dumps(chunk)}\n\n".encode()
+        if isinstance(chunk, ModelResponseStream):
+            transformed_chunk: Final = GoogleGenAIAdapter().translate_streaming_completion_to_generate_content(
+                chunk, self
+            )
+            return (
+                f"data: {json.dumps(transformed_chunk)}\n\n".encode() if isinstance(transformed_chunk, dict) else None
+            )
+        if isinstance(chunk, str):
+            return chunk.encode()
+        return str(chunk).encode()
+
+    def _held_finish_frame(self) -> bytes | None:
+        finish_chunk: Final = self.take_finish_chunk_awaiting_usage()
+        return f"data: {json.dumps(finish_chunk)}\n\n".encode() if finish_chunk else None
+
     def google_genai_sse_wrapper(self) -> Iterator[bytes]:
-        """
-        Convert Google GenAI streaming chunks to Server-Sent Events format.
-        """
         for chunk in self.completion_stream:
-            if isinstance(chunk, dict):
-                payload = f"data: {json.dumps(chunk)}\n\n"
-                yield payload.encode()
-            else:
-                yield chunk
+            if (frame := self._sse_frame(chunk)) is not None:
+                yield frame
+        finish_frame: Final = self._held_finish_frame()
+        if finish_frame is not None:
+            yield finish_frame
 
     async def async_google_genai_sse_wrapper(self) -> AsyncGenerator[bytes, None]:
-        """
-        Async version of google_genai_sse_wrapper.
-        """
-        from litellm.types.utils import ModelResponseStream
-
         async for chunk in self.completion_stream:
-            if isinstance(chunk, dict):
-                payload = f"data: {json.dumps(chunk)}\n\n"
-                yield payload.encode()
-            elif isinstance(chunk, ModelResponseStream):
-                # Transform OpenAI streaming chunk to Google GenAI format
-                transformed_chunk = GoogleGenAIAdapter().translate_streaming_completion_to_generate_content(chunk, self)
-
-                if isinstance(transformed_chunk, dict):  # Only return non-empty chunks
-                    payload = f"data: {json.dumps(transformed_chunk)}\n\n"
-                    yield payload.encode()
-                else:
-                    # For empty chunks, continue to next iteration
-                    continue
-            else:
-                # For other chunk types, yield them directly
-                if hasattr(chunk, "encode"):
-                    yield chunk.encode()
-                else:
-                    yield str(chunk).encode()
-
-        finish_chunk: Final = self.take_finish_chunk_awaiting_usage()
-        if finish_chunk:
-            yield f"data: {json.dumps(finish_chunk)}\n\n".encode()
+            if (frame := self._sse_frame(chunk)) is not None:
+                yield frame
+        finish_frame: Final = self._held_finish_frame()
+        if finish_frame is not None:
+            yield finish_frame
 
 
 class GoogleGenAIAdapter:
@@ -744,6 +736,9 @@ class GoogleGenAIAdapter:
         google_genai_wrapper: Final = GoogleGenAIStreamWrapper(completion_stream=completion_stream)
         # Return the SSE-wrapped version for proper event formatting
         return google_genai_wrapper.async_google_genai_sse_wrapper()
+
+    def translate_completion_output_params_sync_streaming(self, completion_stream: object) -> Iterator[bytes]:
+        return GoogleGenAIStreamWrapper(completion_stream=completion_stream).google_genai_sse_wrapper()
 
     def _transform_google_genai_tools_to_openai(
         self,
