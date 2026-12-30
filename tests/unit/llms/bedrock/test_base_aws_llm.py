@@ -2699,6 +2699,7 @@ def test_failed_web_identity_login_logs_no_tag_warning(
     monkeypatch.setenv("UNIT_WEB_IDENTITY_TOKEN", "web-identity-jwt")
     sts: Final = MagicMock()
     sts.exceptions.InvalidIdentityTokenException = type("InvalidIdentityTokenException", (Exception,), {})
+    sts.exceptions.ClientError = ClientError
     sts.assume_role_with_web_identity.side_effect = ClientError(
         {"Error": {"Code": "ServiceUnavailable", "Message": "sts unavailable"}}, "AssumeRoleWithWebIdentity"
     )
