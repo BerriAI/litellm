@@ -168,7 +168,7 @@ fn token_tiers_billed(wire: &EntryWire) -> Option<TierBilled> {
 /// output, and flat reasoning stands while no tier names an output or reasoning price. A first tier
 /// without one is what main billed at $0, so the flat input and cache rates stand in its band, the
 /// flat output and reasoning while it prices neither, and the explicit and long-lived cache prices
-/// too when no tier has a plain input, since no tier band above could read them in its place
+/// too while no tier has a plain input or cache price to derive them from
 fn kept_beside_tiers(flat: &FlatKey, tiers: &TierBilled) -> bool {
     if matches!(flat.tier, Some(TierSuffix::Batches | TierSuffix::Decisions)) {
         return true;
@@ -195,8 +195,20 @@ fn kept_beside_tiers(flat: &FlatKey, tiers: &TierBilled) -> bool {
             ..
         } => {
             standard_and_unbanded
-                && !tiers.any_band.contains(&TEXT_INPUT)
-                && !first_tier_bills(&flat.meter)
+                && !tiers.any_band.iter().any(|meter| {
+                    matches!(
+                        meter,
+                        Meter::Input(InputUnit::Token(TokenKind::Text))
+                            | Meter::CacheRead {
+                                kind: TokenKind::Text,
+                                ..
+                            }
+                            | Meter::CacheWrite {
+                                kind: TokenKind::Text,
+                                ..
+                            }
+                    )
+                })
         }
         Meter::Output(OutputUnit::Token(TokenKind::Text)) if first_tier_has_input => {
             standard_and_unbanded && !tiers.any_band.contains(&flat.meter)
@@ -1157,6 +1169,50 @@ mod tests {
                 (TEXT_OUTPUT, Standard, Band::Base, 3.2e-6),
                 (CACHE_READ, Standard, Band::Base, 2e-7),
             ]
+        );
+    }
+
+    #[rstest]
+    #[case::tier_cache_write(json!({"cache_creation_input_token_cost": 5e-6}), [8e-7, 8e-6])]
+    #[case::tier_cache_read(json!({"cache_read_input_token_cost": 1e-7}), [1e-7, 1.6e-6])]
+    #[case::no_tier_cache_price(json!({}), [3e-7, 4e-6])]
+    fn a_tier_cache_price_sets_the_explicit_read_and_one_hour_write_beside_a_suffixed_input(
+        #[case] tier_cache: Value,
+        #[case] expected: [f64; 2],
+    ) {
+        let Value::Object(tier_cache) = tier_cache else {
+            unreachable!()
+        };
+        let tier: serde_json::Map<String, Value> = [
+            ("range".to_owned(), json!([0, 256000])),
+            ("input_cost_per_token_priority".to_owned(), json!(1e-6)),
+        ]
+        .into_iter()
+        .chain(tier_cache)
+        .collect();
+        let billed = billed_wire(json!({
+            "input_cost_per_token": 8e-7,
+            "output_cost_per_token": 3.2e-6,
+            "explicit_cache_read_input_token_cost": 3e-7,
+            "cache_creation_input_token_cost_above_1hr": 4e-6,
+            "tiered_pricing": [tier]
+        }));
+        let explicit_read = Meter::CacheRead {
+            kind: TokenKind::Text,
+            mode: CacheReadMode::Explicit,
+        };
+        let one_hour_write = Meter::CacheWrite {
+            kind: TokenKind::Text,
+            ttl: CacheTtl::OneHour,
+        };
+
+        let quotes = quoted(&billed, 1_000, &[explicit_read, one_hour_write]);
+        assert!(
+            quotes
+                .iter()
+                .zip(expected)
+                .all(|(quote, rate)| quote.is_some_and(|quote| (quote - rate).abs() < 1e-15)),
+            "{quotes:?}"
         );
     }
 
