@@ -9342,61 +9342,6 @@ async def _current_object_permission(
     return loaded if current is None else current
 
 
-async def may_gain_key_grant(caller: UserAPIKeyAuth) -> bool:
-    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
-
-    if prisma_client is None or caller.token is None or caller.object_permission_id is not None:
-        return False
-    try:
-        await get_key_object(
-            hashed_token=caller.token,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            parent_otel_span=caller.parent_otel_span,
-            proxy_logging_obj=proxy_logging_obj,
-        )
-    except ProxyException as e:
-        return e.type != ProxyErrorTypes.token_not_found_in_db
-    except Exception:  # noqa: BLE001  # a key read that fails at batch create keeps the per-row re-read, so rows fail closed
-        return True
-    return True
-
-
-def _object_permission_id_after_key_read_failure(caller: UserAPIKeyAuth, error: Exception) -> str | None:
-    if isinstance(error, ProxyException) and error.type == ProxyErrorTypes.token_not_found_in_db:
-        return None
-    if not PrismaDBExceptionHandler.is_database_connection_error(error):
-        raise ProxyException(
-            message="Authentication Error, the key could not be read",
-            type=ProxyErrorTypes.auth_error,
-            param=None,
-            code=status.HTTP_401_UNAUTHORIZED,
-        ) from error
-    if PrismaDBExceptionHandler.should_allow_request_on_db_unavailable():
-        return caller.object_permission_id
-    raise PrismaDBExceptionHandler.service_unavailable_proxy_exception(error) from error
-
-
-async def _current_key_object_permission_id(
-    caller: UserAPIKeyAuth, prisma_client: PrismaClient, reread_key: bool
-) -> str | None:
-    from litellm.proxy.proxy_server import proxy_logging_obj, user_api_key_cache
-
-    if not reread_key or caller.token is None:
-        return caller.object_permission_id
-    try:
-        current_key: Final = await get_key_object(
-            hashed_token=caller.token,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            parent_otel_span=caller.parent_otel_span,
-            proxy_logging_obj=proxy_logging_obj,
-        )
-    except Exception as e:  # noqa: BLE001  # a failed key read is answered the way the direct route's auth answers it
-        return _object_permission_id_after_key_read_failure(caller, e)
-    return current_key.object_permission_id
-
-
 async def _current_team_object_permission_id(caller: UserAPIKeyAuth, prisma_client: PrismaClient) -> str | None:
     from litellm.proxy.proxy_server import proxy_logging_obj, user_api_key_cache
 
@@ -9415,21 +9360,21 @@ async def _current_team_object_permission_id(caller: UserAPIKeyAuth, prisma_clie
     return current_team.object_permission_id
 
 
-async def with_current_object_permissions(caller: UserAPIKeyAuth, *, reread_key: bool) -> UserAPIKeyAuth:
+async def with_current_object_permissions(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:
         return caller
-    key_grant_id: Final = await _current_key_object_permission_id(caller, prisma_client, reread_key)
     team_grant_id: Final = await _current_team_object_permission_id(caller, prisma_client)
-    key_grant: Final = await _current_object_permission(key_grant_id, caller.object_permission, prisma_client, caller)
+    key_grant: Final = await _current_object_permission(
+        caller.object_permission_id, caller.object_permission, prisma_client, caller
+    )
     team_grant: Final = await _current_object_permission(
         team_grant_id, caller.team_object_permission, prisma_client, caller
     )
     return caller.model_copy(
         update=MappingProxyType(
             {
-                "object_permission_id": key_grant_id,
                 "object_permission": key_grant,
                 "team_object_permission_id": team_grant_id,
                 "team_object_permission": team_grant,
