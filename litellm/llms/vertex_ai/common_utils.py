@@ -2086,7 +2086,8 @@ def _converted_node(
     node: Mapping[str, object], depth: int, budget: AnyOfMergeBudget
 ) -> tuple[Mapping[str, object], AnyOfMergeBudget]:
     type_val: Final = node.get("type")
-    type_names: Final = (type_val,) if isinstance(type_val, str) else _list_field(node, "type")
+    listed_types: Final = (type_val,) if isinstance(type_val, str) else _list_field(node, "type")
+    type_names: Final = listed_types or (("object",) if _dict_field(node, "properties") else ())
     existing_branches: Final = _list_field(node, "anyOf")
     if len(type_names) <= 1 and not any((existing_branches, "items" in node, _dict_field(node, "properties"))):
         return ({**node, "type": type_names[0]} if type_names else {**node}), budget

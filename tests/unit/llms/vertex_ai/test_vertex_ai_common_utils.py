@@ -1147,7 +1147,6 @@ def test_vertex_ai_complex_response_schema():
     subfield2 = field3_items["properties"]["subfield2"]
     assert subfield2["type"] == "array"
 
-    # Check subfield2 items structure: each oneOf branch goes out as an anyOf branch with the node's properties
     subfield2_branches = subfield2["items"]["anyOf"]
     assert [branch["required"] for branch in subfield2_branches] == [["Type1"], ["Type2"], ["Type3"]]
     for branch in subfield2_branches:
@@ -3839,6 +3838,22 @@ def test_build_vertex_schema_keeps_todays_output_for_a_oneof_at_the_schema_root(
 
     assert "anyOf" not in built
     assert "oneOf" not in built
+
+
+@pytest.mark.parametrize("keyword", ["oneOf", "anyOf"])
+def test_build_vertex_schema_sends_untyped_properties_next_to_union_branches_as_an_object(keyword: str):
+    contact: Final = {
+        "properties": {"email": {"type": "string"}, "phone": {"type": "string"}},
+        keyword: [{"required": ["email"]}, {"required": ["phone"]}],
+    }
+
+    built: Final = build_vertex_schema({"type": "object", "properties": {"contact": contact}})
+
+    assert built == build_vertex_schema({"type": "object", "properties": {"contact": {**contact, "type": "object"}}})
+    assert [(list(branch["properties"]), branch["required"]) for branch in built["properties"]["contact"]["anyOf"]] == [
+        (["email", "phone"], ["email"]),
+        (["email", "phone"], ["phone"]),
+    ]
 
 
 def test_map_function_sends_oneof_tool_branches_and_leaves_caller_tools_alone():
