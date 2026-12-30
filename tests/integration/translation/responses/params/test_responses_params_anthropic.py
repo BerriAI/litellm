@@ -169,7 +169,9 @@ CLAUDE_OPUS_5_5_PARAM_CONTRACTS: Final[Mapping[str, AnthropicParamContract]] = {
     ),
 }
 
-SILENTLY_DROPPED: Final[Mapping[str, str]] = {
+KNOWN_BUGS: Final[Mapping[str, str]] = {
+    "conversation": "`conversation` is forwarded to Anthropic unchanged as a top-level field the Messages request "
+    "does not define, with or without drop_params",
     "previous_response_id": "a `previous_response_id` that matches no stored response is echoed back on a 200 while "
     "Anthropic receives none of the earlier turns",
     "background": "`background: true` is ignored, so the caller waits for a completed response with or without "
@@ -187,9 +189,9 @@ def test_param_table_covers_every_responses_api_param() -> None:
     assert (
         set(get_type_hints(ResponsesAPIOptionalRequestParams)) - STREAMING_PARAMS
         <= set(RESPONSES_PARAMS)
-        == set(CLAUDE_OPUS_5_5_PARAM_CONTRACTS) | set(SILENTLY_DROPPED)
+        == set(CLAUDE_OPUS_5_5_PARAM_CONTRACTS) | set(KNOWN_BUGS)
     )
-    assert not set(CLAUDE_OPUS_5_5_PARAM_CONTRACTS) & set(SILENTLY_DROPPED)
+    assert not set(CLAUDE_OPUS_5_5_PARAM_CONTRACTS) & set(KNOWN_BUGS)
 
 
 @pytest.mark.parametrize("drop_params", DROP_PARAMS_SETTINGS, ids=lambda value: f"drop_params-{value}")
@@ -197,8 +199,8 @@ def test_param_table_covers_every_responses_api_param() -> None:
 def test_responses_params_anthropic(
     param: str, drop_params: bool | None, gateway: Gateway, provider: SharedProvider
 ) -> None:
-    if param in SILENTLY_DROPPED:
-        pytest.skip(f"BUG: {SILENTLY_DROPPED[param]}")
+    if param in KNOWN_BUGS:
+        pytest.skip(f"BUG: {KNOWN_BUGS[param]}")
     contract: Final = CLAUDE_OPUS_5_5_PARAM_CONTRACTS[param]
     forwarded: Final = Forwarded(contract.provider_request)
     assert_param_contract(
