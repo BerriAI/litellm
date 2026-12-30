@@ -110,21 +110,25 @@ pub(super) fn to_charged(identity: &Authenticated<RustRows>) -> Charged {
             (session_key, None, user_id, None, None, None)
         }
     };
+    let team = holder.team().map(Team::label);
+    let end_user_id = end_user
+        .as_ref()
+        .and_then(|end_user| end_user.end_user_id.clone());
+    let names_no_one =
+        key_hash.is_none() && user_id.is_none() && team.is_none() && end_user_id.is_none();
     Charged {
+        signed_in_without_key: names_no_one && matches!(credential, Credential::Jwt { .. }),
         key_hash,
         key_alias,
         user_id,
-        team: holder.team().map(Team::label),
+        team,
         org: org.as_ref().map(Named::label),
         project: project.as_ref().map(Named::label),
-        end_user_id: end_user
-            .as_ref()
-            .and_then(|end_user| end_user.end_user_id.clone()),
+        end_user_id,
         spend: budget.as_ref().map(|budget| budget.spend),
         max_budget: budget.and_then(|budget| budget.max),
         budget_reset_at,
         metadata,
-        signed_in_without_key: matches!(credential, Credential::Jwt { .. }),
     }
 }
 
@@ -1027,7 +1031,6 @@ mod tests {
         Charged {
             key_hash: Some("jwt-session-u1".to_owned()),
             user_id: Some("u1".to_owned()),
-            signed_in_without_key: true,
             ..Charged::default()
         }
     )]
@@ -1036,7 +1039,6 @@ mod tests {
         Charged {
             key_hash: Some("jwt-session-jane.doe@example.com".to_owned()),
             user_id: Some("jane.doe@example.com".to_owned()),
-            signed_in_without_key: true,
             ..Charged::default()
         }
     )]
@@ -1044,7 +1046,6 @@ mod tests {
         jwt(Holder::User(jwt_user(""))),
         Charged {
             user_id: Some(String::new()),
-            signed_in_without_key: true,
             ..Charged::default()
         }
     )]
@@ -1055,7 +1056,6 @@ mod tests {
                 id: "t1".to_owned(),
                 alias: Some("team one".to_owned()),
             }),
-            signed_in_without_key: true,
             ..Charged::default()
         }
     )]
@@ -1072,7 +1072,6 @@ mod tests {
                 id: "t1".to_owned(),
                 alias: Some("team one".to_owned()),
             }),
-            signed_in_without_key: true,
             ..Charged::default()
         }
     )]

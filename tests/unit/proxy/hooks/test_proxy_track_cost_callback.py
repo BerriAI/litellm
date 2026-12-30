@@ -4879,11 +4879,20 @@ async def test_a_sub_call_for_a_jwt_caller_with_no_key_user_or_team_gets_a_succe
         (UserAPIKeyAuth(api_key=None, jwt_claims={"sub": "svc-unmapped"}), True),
         (UserAPIKeyAuth(api_key=None, user_id="mapped-user", jwt_claims={"email": "mapped-user"}), False),
         (UserAPIKeyAuth(api_key="hashed-key", jwt_claims={"sub": "svc-mapped-to-a-key"}), False),
+        (UserAPIKeyAuth(api_key=None, team_id="team-1", jwt_claims={"sub": "svc-team"}), False),
+        (UserAPIKeyAuth(api_key=None, end_user_id="customer-1", jwt_claims={"sub": "svc-customer"}), False),
         (UserAPIKeyAuth(api_key="hashed-key"), False),
     ],
-    ids=["jwt_with_no_logged_key", "jwt_mapped_to_a_user", "jwt_mapped_to_a_key", "virtual_key"],
+    ids=[
+        "jwt_that_names_no_one",
+        "jwt_mapped_to_a_user",
+        "jwt_mapped_to_a_key",
+        "jwt_mapped_to_a_team",
+        "jwt_mapped_to_an_end_user",
+        "virtual_key",
+    ],
 )
-def test_callbacks_see_the_sign_in_flag_only_for_a_caller_with_no_logged_key(
+def test_callbacks_see_the_sign_in_flag_only_for_a_caller_that_names_no_one(
     caller: UserAPIKeyAuth, flagged: bool
 ) -> None:
     metadata: Final = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
